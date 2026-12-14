@@ -79,7 +79,7 @@ export async function requestWooErasure(email: string): Promise<WooErasureOutcom
   const requestId = asRequestId(body?.request_id)
   if (res.status === 200 && body?.status === 'completed' && requestId !== null) return { status: 'completed', requestId, replayed: body.replayed === true }
   if (res.status === 202) return { status: 'incomplete', requestId }
-  const detail = res.status === 400 ? 'The storefront would not accept this address (it is invalid or WordPress would alter it). Erase this person by hand in WP admin (Tools > Erase Personal Data); IMS will not erase them until that is done and this record is handled manually.'
+  const detail = res.status === 400 ? 'The storefront would not accept this address (it is invalid or WordPress would alter it). This person has to be erased by hand in WP admin (Tools > Erase Personal Data); IMS has not erased them.'
     : res.status === 401 || res.status === 403 ? 'The storefront refused the erasure user (check the application password and that its role can erase personal data).'
     : res.status === 404 ? 'The storefront has no erasure endpoint: enable the erasure-api module of the o3d-privacy plugin.'
     : res.status === 409 ? 'An erasure for this person is already running on the storefront.'

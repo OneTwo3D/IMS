@@ -75,7 +75,7 @@ export async function runStorefrontErasureStep(customerId: string, expectedMembe
     const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
     const email = (m.email ?? '').trim()
     if (linked && (!email || isPlaceholderEmail(email))) {
-      return { ok: false, error: 'A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it. Nothing was erased. Erase that person by hand in WP admin (Tools > Erase Personal Data) or fix the record first.' }
+      return { ok: false, error: 'A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it. Nothing was erased. That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.' }
     }
   }
 
