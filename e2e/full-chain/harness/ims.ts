@@ -39,13 +39,35 @@ export async function allocateAndShip(
   // unless something promotes it. Clicking Auto-Allocate/Re-Allocate is what an
   // operator does, and it runs allocateSalesOrder, which performs the
   // PROCESSING -> ALLOCATED transition (allocation-service.ts:881).
+  // NOT a bare "Allocate": the only button with that exact name is the per-line link on a SHORT line, which just
+  // opens the manual add-allocation form (so-detail-client.tsx, "Short N of M") and allocates nothing.
+  let allocateMessages: string[] = []
   const processBtn = page.getByRole('button', { name: 'Process' })
   if (await processBtn.isVisible().catch(() => false)) {
     await processBtn.click()
   } else {
-    const allocateBtn = page.getByRole('button', { name: /^(Auto-Allocate|Re-Allocate|Allocate)$/ })
+    const allocateBtn = page.getByRole('button', { name: /^(Auto-Allocate|Re-Allocate)$/ })
     if (await allocateBtn.isVisible().catch(() => false)) {
       await allocateBtn.click()
+      // Capture the action's own feedback (error / "N unit(s) remain unallocated") BEFORE the reload below wipes it.
+      await page.waitForLoadState('networkidle').catch(() => {})
+      await expect(allocateBtn).toBeEnabled({ timeout: 30_000 }).catch(() => {})
+      allocateMessages = (await page.locator('p.text-destructive, p.text-muted-foreground').allInnerTexts())
+        .map((t) => t.trim())
+        .filter((t) => /alloc|stock|warehouse|fail|unit\(s\)/i.test(t))
+    }
+  }
+
+  // Fail fast with the reason when the allocate click produced NO allocation at all (typically: no stock of the
+  // SKU in the warehouse this order ships from) rather than waiting 90 s for a "Create Shipments" that cannot come.
+  if (allocateMessages.length > 0 || (await page.getByText(/No allocations yet/).isVisible().catch(() => false))) {
+    await page.reload()
+    if (await page.getByText(/No allocations yet/).isVisible().catch(() => false)) {
+      throw new Error(
+        `allocateAndShip: the order still has no allocation after clicking allocate (${page.url()}). ` +
+          `Page messages: ${allocateMessages.length ? allocateMessages.join(' | ') : '(none)'}. ` +
+          'Check the SKU has stock in the warehouse IMS ships this order from (see storefrontShipFromWarehouseId).',
+      )
     }
   }
 
@@ -235,6 +257,23 @@ export async function createAndSendPo(
 }
 
 /**
+ * The warehouse IMS assigns to an imported WooCommerce order as its ship-from (and so the first one it allocates
+ * from): active + syncToStore, default first — the same selection as the order import
+ * (lib/connectors/woocommerce/sync/order-import.ts, wcDefaultWarehouseId). Resolved from the DB at run time, never
+ * a hard-coded code. Stock a spec ships through such an order must be received here, not into the DEFAULT warehouse.
+ */
+export async function storefrontShipFromWarehouseId(): Promise<string> {
+  const { queryRows } = await import('./fx-fixture.ts')
+  const rows = await queryRows<{ id: string }>(
+    `select id from warehouses where active = true and "syncToStore" = true and type <> 'QUARANTINE'
+      order by "isDefault" desc, "createdAt" asc limit 1`,
+    [],
+  )
+  if (!rows.length) throw new Error('storefrontShipFromWarehouseId: no active storefront-synced warehouse exists')
+  return rows[0].id
+}
+
+/**
  * Receive goods against the open PO.
  *
  * `expectStatus` is the caller's claim about the outcome: a full receipt lands RECEIVED,
@@ -244,11 +283,22 @@ export async function createAndSendPo(
  */
 export async function receiveGoods(
   page: Page,
-  opts: { expectStatus: 'Received' | 'Partially Received'; qty?: string } = { expectStatus: 'Received' },
+  opts: { expectStatus: 'Received' | 'Partially Received'; qty?: string; warehouseId?: string } = { expectStatus: 'Received' },
 ): Promise<void> {
   await page.getByRole('button', { name: /receive goods/i }).click()
   const dialog = page.getByRole('dialog', { name: /Receive Goods/ })
   await expect(dialog).toBeVisible()
+  // Receive into a specific warehouse (by id). Without it the dialog books the PO's destination / the default
+  // warehouse, which is NOT where a storefront order ships from. The select is per line; one line is the norm here.
+  if (opts.warehouseId !== undefined) {
+    const selects = dialog.locator('select')
+    for (let i = 0; i < (await selects.count()); i++) {
+      await selects.nth(i).selectOption(opts.warehouseId)
+    }
+    // A non-destination warehouse needs an explicit confirmation before the receipt is accepted.
+    const confirmBox = dialog.getByRole('checkbox')
+    if (await confirmBox.count()) await confirmBox.first().check().catch(() => {})
+  }
   if (opts.qty !== undefined) {
     await dialog.locator('input[type="number"]').first().fill(opts.qty)
   }
