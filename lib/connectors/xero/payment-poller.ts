@@ -34,7 +34,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_BACKLOG, REMOVAL_LEDGER_ACTION_MANUAL, REMOVAL_LEDGER_ACTION_SUPERSEDED, REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
-import { liveRemovalCreditNotes, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe, type DecimalInput } from '@/lib/domain/math/decimal'
 import { xeroGet } from './api'
 import { logActivity, logActivityPersisted } from '@/lib/activity-log'
@@ -57,7 +57,7 @@ import {
 } from '@/lib/domain/accounting/partial-payment-removal'
 import { appendShortfallCleared, recordPaymentRemoval } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
-import { ledgerStanding } from '@/lib/domain/accounting/ledger-standing'
+import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
   closeWithheldMarker,
   deferWithheldMarker,
@@ -911,19 +911,27 @@ async function removalCreditNoteWillBeRaised(): Promise<boolean> {
  * write hold is released. Never throws and never holds the cursor.
  */
 export async function reportRemovalWithdrawals(orderId: string, ref: string, restored: DecimalInput, currency: string, w: RestorationWithdrawals | undefined): Promise<void> {
-  if (!w || (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0)) return
+  if (!w || (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0)) return
   try {
     await logActivity({
       entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING',
       description: withLedgerCheck(
         `The payment removed from order ${ref} is back in the ledger (${toDecimalSafe(restored).toString()} ${currency} restored). `
         + (w.withdrawn.length > 0 ? `${w.withdrawn.length} removal credit note(s) were withdrawn before they were sent, together with their refund record and revenue-unwind journals. ` : '')
+        + (w.uncreditedResolved.length > 0 ? `${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: their money is back, so none will be raised. ` : '')
         + (w.partlyRestored.length > 0 ? `${w.partlyRestored.length} removal credit note(s) were only partly covered by the restoration: they were withdrawn as well (nothing is credited for money that came back), and the part still missing is for you to credit by hand. ` : '')
         + (w.blocked.length > 0 ? `${w.blocked.length} removal credit note(s) could NOT be withdrawn and nothing was changed on them (see the alert). ` : ''),
       ),
       metadata: { connector: XERO_CONNECTOR, withdrawn: w.withdrawn, partlyRestored: w.partlyRestored, blocked: w.blocked.map((b) => ({ recordId: b.recordId, refundId: b.refundId })) },
       resolveUser: false,
     })
+    if (w.partlyRestored.length > 0) {
+      // The credit note was withdrawn and only part of the money came back: what is still missing is NOT credited by IMS, and the removal alert said nothing would be needed.
+      const missing = w.partlyRestored.map((p) => `${p.missing} ${currency}`).join(' + ')
+      const message = withLedgerCheck(`The payment removed from order ${ref} came back only in part (${toDecimalSafe(restored).toString()} ${currency}). IMS withdrew its credit note for the removal so nothing is credited for money that was received, and it will NOT credit the rest: ${missing} is still missing and must be credited (or written off) by hand if it is owed.`)
+      await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_partly_restored_manual_credit', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
+      await alertAdmins({ title: 'A removed payment came back only in part', message, actionUrl: `/sales/${orderId}` })
+    }
     if (w.blocked.length > 0) {
       const message = withLedgerCheck(
         `The payment removed from order ${ref} is back in the ledger, but ${w.blocked.length} credit note(s) IMS raised for the removal cannot be withdrawn automatically: ${w.blocked.map((b) => `refund ${b.refundId}: ${b.reasons.join(' ')}`).join(' | ')} `
@@ -987,7 +995,7 @@ export async function retryPartialRemovalCreditNotes(): Promise<void> {
       const ref = row.order.orderNumber ?? row.order.externalOrderNumber ?? row.orderId
       // Only a removal the order still carries is credited (its shortfall covers the amount). One that no longer is (a partial restoration took the shortfall below it) is
       // SUPERSEDED: terminal and warned once, so it leaves the retry set instead of filling the window and starving newer removals.
-      if (row.order.paymentRemovedForeign == null || compareDecimal(toDecimalSafe(row.order.paymentRemovedForeign), toDecimalSafe(row.amountForeign)) < 0) {
+      if (row.order.paymentRemovedForeign == null || compareDecimal(await shortfallFreeForNewRemovalCredit(db, row.orderId), toDecimalSafe(row.amountForeign)) < 0) {
         const marked = await db.paymentRemovalReconciliation.updateMany({ where: { id: row.id, refundId: null, ledgerAction: 'OPERATOR_DECISION' }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED } })
         if (marked.count > 0) {
           await logActivity({
@@ -1099,7 +1107,15 @@ export async function restorePaidAgainOrders(
 
       if (paid === null || !Number.isFinite(paid) || paid < 0 || !noCredit) {
         // A credit note IMS raised for the removal (o3d-hqvrp.395) is the answer, not a question for the order owner: nothing to warn about.
-        if ((await liveRemovalCreditNotes(db, order.id)).length > 0) continue
+        // Silent ONLY when the credit Xero shows IS IMS's own removal credit note: every live note is confirmed posted and the allocated credit equals their sum. Otherwise (a hand credit,
+        // or IMS's note still unsent) the warning stands, and says IMS's note must be withdrawn if it is still waiting.
+        const liveNotes = await liveRemovalCreditNotes(db, order.id)
+        if (liveNotes.length > 0 && credited !== null && paid !== null && Number.isFinite(paid)) {
+          const syncRows = await db.accountingSyncLog.findMany({ where: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: { in: liveNotes.map((n) => n.refundId) } }, select: { ...LEDGER_STANDING_SELECT, referenceId: true } })
+          const allPosted = liveNotes.every((n) => syncRows.some((r) => (r as { referenceId?: string }).referenceId === n.refundId && ledgerStanding(r as never) === 'CONFIRMED_POSTED'))
+          const ownTotal = liveNotes.reduce((sum, n) => sum.plus(toDecimalSafe(n.amountForeign)), toDecimalSafe(0))
+          if (allPosted && compareDecimal(credited.minus(ownTotal).abs(), epsilon) <= 0) continue
+        }
         // Settled by something other than a proved payment (a credit, or figures not stated): keep the shortfall, say so once.
         const seen = await db.activityLog.findFirst({
           where: { entityId: order.id, action: 'payment_removal_credit_settled', ...(order.paymentRemovedAt ? { createdAt: { gte: order.paymentRemovedAt } } : {}) },

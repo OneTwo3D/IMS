@@ -16,7 +16,7 @@ import type { RefundRequestLine } from '@/lib/domain/sales/refund-service'
 // invoice carries it): the lines are credited at their PRE-discount nets and the discount line at the same fraction of the discount, so every line, and the discount
 // at the order default tax code, carries VAT at its own rate and the credit note's gross equals the removed amount, on a mixed-rate order too.
 
-export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput }
+export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput; /** The line's VAT rate as a fraction (0.2), for the gross check; omit to skip the check. */ taxRate?: number }
 
 export type RemovalCreditPlan =
   | { ok: true; lines: RefundRequestLine[]; ratio: Decimal; netTotalBase: Decimal; /** The order-level discount (net, base) the plan mirrors as a negative line; 0 when the order has none. */ discountBase: Decimal }
@@ -42,6 +42,10 @@ export function planRemovalCreditNoteLines(input: {
   /** The order's gross total and the removed part of it, both in the order currency. */
   totalForeign: DecimalInput
   removedForeign: DecimalInput
+  /** For the gross check (all three needed, with every line's `taxRate`): the order's shipping and discount rates (fractions), and the order's base per foreign unit. */
+  shippingTaxRate?: number
+  discountTaxRate?: number
+  baseOverForeign?: DecimalInput
 }): RemovalCreditPlan {
   const total = toDecimal(input.totalForeign)
   const removed = toDecimal(input.removedForeign)
@@ -91,6 +95,20 @@ export function planRemovalCreditNoteLines(input: {
   if (kept.length === 0) return { ok: false, reason: 'the removed amount is too small to credit' }
   if (compareDecimal(discountCredit, 0) > 0) {
     kept.push({ lineId: null, productId: null, description: 'Order discount', qty: 0, totalBase: discountCredit.neg().toNumber(), lineKind: 'discount' })
+  }
+  // THE GROSS CHECK: Xero works VAT out per line, so on a multi-line mixed-rate order the credit note's gross can drift from the removed amount by pennies. It is computed here as
+  // the credit note will post (each line at its own rate, rounded once per line) and the plan refuses beyond a small allowance, so the invoice is never left with a residual.
+  if (input.baseOverForeign != null && input.shippingTaxRate != null && input.discountTaxRate != null && input.lines.every((l) => l.taxRate != null)) {
+    const rateOfLine = new Map(input.lines.map((l) => [l.lineId, l.taxRate as number]))
+    let grossBase = toDecimal(0)
+    for (const l of kept) {
+      const rate = l.lineKind === 'shipping' ? input.shippingTaxRate : l.lineKind === 'discount' ? input.discountTaxRate : (rateOfLine.get(l.lineId ?? '') ?? 0)
+      grossBase = addMoney(grossBase, roundQuantity(multiplyMoney(l.totalBase, 1 + rate), 2))
+    }
+    const expectedBase = multiplyMoney(removed, input.baseOverForeign)
+    const drift = subtractMoney(grossBase, expectedBase).abs()
+    const allowance = toDecimal(Math.max(0.02, 0.01 * kept.length))
+    if (compareDecimal(drift, allowance) > 0) return { ok: false, reason: `the credit note's gross (${grossBase.toFixed(2)}) would differ from the removed amount (${expectedBase.toFixed(2)}) by more than rounding` }
   }
   return { ok: true, lines: kept, ratio, netTotalBase: targetNet, discountBase }
 }

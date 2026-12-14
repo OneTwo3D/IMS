@@ -21,7 +21,8 @@ import { db } from '@/lib/db'
 import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-backorder-allocation'
 import { getSettingValue } from '@/lib/settings-store'
-import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
+import { shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
@@ -4812,9 +4813,9 @@ export async function raisePartialPaymentRemovalCreditNote(
     where: { id: orderId },
     select: {
       orderNumber: true, externalOrderNumber: true, totalForeign: true, totalBase: true, taxBase: true, shippingBase: true, discountRestatement: true,
-      discountAmount: true, currency: true, fxRateToBase: true, taxRatePercent: true, pricesIncludeVat: true,
+      discountAmount: true, discountTaxSplit: true, accountingInvoiceId: true, currency: true, fxRateToBase: true, taxRatePercent: true, pricesIncludeVat: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
-      lines: { select: { id: true, productId: true, description: true, totalBase: true } },
+      lines: { select: { id: true, productId: true, description: true, totalBase: true, taxRate: { select: { rate: true } } } },
     },
   })
   if (!order) return { raised: false, error: 'Order not found' }
@@ -4830,8 +4831,31 @@ export async function raisePartialPaymentRemovalCreditNote(
     })
     return { raised: false, reason: `${why} — manual credit note required` }
   }
+  // The missing money may be credited ONCE: what the order still records as not received, less every live removal credit note, must hold this removal. One that does not (its money
+  // came back, or a live credit note already covers it) is superseded, terminal and warned once.
+  const superseded = async () => {
+    const marked = await db.paymentRemovalReconciliation.updateMany({ where: { id: record.id, refundId: null, ledgerAction: 'OPERATOR_DECISION' }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED } })
+    if (marked.count > 0) {
+      await logActivity({
+        entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_superseded', tag: 'accounting', level: 'WARNING',
+        description: withLedgerCheck(`The payment removed from order ${orderRef} is no longer missing in full (the order's recorded shortfall, less the removal credit notes already raised, no longer holds ${record.amountForeign.toString()}), so IMS did not raise a credit note for it; credit what is still missing by hand if it is owed.`),
+        metadata: { recordId: record.id, ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED }, resolveUser: false,
+      })
+    }
+    return { raised: false, reason: 'the removed amount is no longer missing, or is already covered by a removal credit note' }
+  }
+  if ((await shortfallFreeForNewRemovalCredit(db, orderId)).lt(record.amountForeign)) return superseded()
   if (order.discountRestatement != null) return manual('the order\'s discount was restated after it was invoiced, so the credit cannot be mirrored against the posted invoice')
 
+  if (compareDecimal(order.discountAmount, 0) > 0) {
+    // Same guards as the chargeback: a discount taxed per line rate was posted per rate (one header-coded discount line would credit the wrong VAT), and the posted invoice's own
+    // discount must be the order's stored one (a restated or omitted discount would over- or under-credit).
+    if (parseDiscountTaxSplit(order.discountTaxSplit)) return manual('the order\'s discount was taxed at its lines\' rates (apportioned across the tax rates), so one discount line would credit the wrong VAT per rate')
+    const posted = await resolvePostedOrderDiscount(db, { id: orderId, currency: order.currency, discountAmount: decimalToNumber(order.discountAmount), discountRestatement: order.discountRestatement, accountingInvoiceId: order.accountingInvoiceId })
+    const decision = decideChargebackOrderDiscount({ posted, orderDiscountAmount: decimalToNumber(order.discountAmount) })
+    if (decision.action === 'MANUAL') return manual(`the order-level discount the invoice actually posted could not be matched to the order's (${decision.detail})`)
+    if (decision.amount !== decimalToNumber(order.discountAmount)) return manual('the posted invoice\'s discount differs from the order\'s stored discount')
+  }
   // The invoice's discount line is built from the order's stored discount (queueSalesInvoiceForOrder), net of VAT when the stored amounts include it, at the order's booked rate.
   // The credit mirrors THAT figure, never one inferred from the other totals; a foreign order without a booked rate is handed to a person (nothing is guessed at 1).
   let orderDiscountBase = 0
@@ -4847,10 +4871,13 @@ export async function raisePartialPaymentRemovalCreditNote(
     }
   }
   const plan = planRemovalCreditNoteLines({
-    lines: order.lines.map((l) => ({ lineId: l.id, productId: l.productId, description: l.description ?? 'Line', totalBase: l.totalBase })),
+    lines: order.lines.map((l) => ({ lineId: l.id, productId: l.productId, description: l.description ?? 'Line', totalBase: l.totalBase, taxRate: l.taxRate?.rate == null ? undefined : decimalToNumber(l.taxRate.rate) })),
     shippingBase: order.shippingBase ?? 0,
     orderNetTotalBase: subtractMoney(order.totalBase, order.taxBase ?? 0),
     orderDiscountBase,
+    shippingTaxRate: decimalToNumber(order.taxRatePercent),
+    discountTaxRate: decimalToNumber(order.taxRatePercent),
+    baseOverForeign: compareDecimal(order.totalForeign, 0) > 0 ? toDecimal(order.totalBase).div(order.totalForeign) : undefined,
     totalForeign: order.totalForeign,
     removedForeign: record.amountForeign,
   })
@@ -4861,7 +4888,11 @@ export async function raisePartialPaymentRemovalCreditNote(
   }
 
   const result = await createRefund(orderId, plan.lines, partialRemovalCreditReason(record.id), undefined, { internalBypassToken: INTERNAL_ACTION_BYPASS, paymentRemovalRecordId: record.id })
-  if (result.conflict === 'removal-already-credited') return { raised: false, reason: 'a credit note was already raised for this removal' }
+  if (result.conflict === 'removal-already-credited') {
+    const again = await db.paymentRemovalReconciliation.findUnique({ where: { id: record.id }, select: { refundId: true, ledgerAction: true } })
+    if (again && again.refundId === null && again.ledgerAction === 'OPERATOR_DECISION') return superseded()
+    return { raised: false, reason: 'a credit note was already raised for this removal' }
+  }
   if (result.conflict) return manual(result.conflict === 'prior-refund' ? 'the order already carries a refund (it may already credit this money, and what remains is ambiguous)' : 'a refund was recorded concurrently')
   if (result.quarantine) return manual(`the credit note was refused: ${result.error ?? ''}`.trim())
   if (!result.success) {

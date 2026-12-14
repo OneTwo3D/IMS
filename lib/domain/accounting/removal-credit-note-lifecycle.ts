@@ -13,6 +13,10 @@ import { deleteSalesOrderRefund, evaluateRefundDeletion } from '@/lib/domain/sal
 // delete service, so the order's refunded totals, deferral and balance read as if the removal credit had never been raised). If ANY part is past the point of withdrawal
 // (being sent, sent, in doubt) NOTHING is changed and the caller is told, so it can raise an ERROR for the operator: a half-withdrawn refund is the one outcome that is never allowed.
 //
+// LIVENESS IS READ FROM THE RECORD, never from the credit note's sync row. Under the Xero producer hold the credit note row is born CANCELLED with the HELD_SHADOW basis (IMS
+// shadows a document another system posts), so a row's status says nothing about whether the removal credit is still standing in IMS: the record (ledgerAction CREDIT_NOTE)
+// and its refund (not soft-deleted) do. A withdrawal of a refund whose rows are all shadows has nothing to retire and just soft-deletes the refund.
+//
 // The record of the removal is stamped with where it ended: REMOVAL_LEDGER_ACTION_WITHDRAWN (the credit is no longer owed), or MANUAL_CREDIT_NOTE when a restoration covered
 // only part of it (what is still missing is for a person). A record in either state is no longer a LIVE removal credit note, so it neither blocks later refunds nor is
 // matched against a later restoration.
@@ -25,6 +29,10 @@ export const REMOVAL_WITHDRAWAL_ACTOR_REASON = 'Payment restored in the ledger: 
 
 type TxLike = Prisma.TransactionClient
 
+/** A removal that never got its credit note and is still waiting for one (or was handed to a person): a restoration resolves it, and nothing may credit its money afterwards. */
+export const UNCREDITED_REMOVAL_ACTIONS = ['OPERATOR_DECISION', 'MANUAL_CREDIT_NOTE'] as const
+export const REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION = 'SUPERSEDED'
+
 export type RemovalWithdrawalOutcome =
   | { refundId: string; outcome: 'withdrawn' }
   | { refundId: string; outcome: 'already-withdrawn' }
@@ -32,11 +40,12 @@ export type RemovalWithdrawalOutcome =
   | { refundId: string; outcome: 'blocked'; reasons: string[] }
 
 /**
- * The removal credit notes that are LIVE on an order: the record points at a refund that still exists (not soft-deleted) and whose credit note was not cancelled. This is
- * the one definition every guard and every restoration matches against, so a withdrawn, deleted or cancelled credit note can never block a refund or soak up a restoration.
+ * The removal credit notes that are LIVE on an order: the record says a credit note stands (ledgerAction CREDIT_NOTE) and its refund still exists (not soft-deleted). Read from
+ * the record and the refund only: the credit note's sync row is deliberately NOT consulted (under the producer hold it is a CANCELLED shadow from birth, and a hold-released or
+ * sent one is live too).
  */
 export async function liveRemovalCreditNotes(
-  tx: Pick<TxLike, 'paymentRemovalReconciliation' | 'salesOrderRefund' | 'accountingSyncLog'>,
+  tx: Pick<TxLike, 'paymentRemovalReconciliation' | 'salesOrderRefund'>,
   orderId: string,
 ): Promise<Array<{ id: string; refundId: string; amountForeign: Prisma.Decimal; createdAt: Date; creditNoteNumber: string | null }>> {
   const links = await tx.paymentRemovalReconciliation.findMany({
@@ -44,23 +53,28 @@ export async function liveRemovalCreditNotes(
     select: { id: true, refundId: true, amountForeign: true, createdAt: true },
   })
   if (links.length === 0) return []
-  const refundIds = links.map((l) => l.refundId as string)
-  const refunds = await tx.salesOrderRefund.findMany({ where: { id: { in: refundIds }, deletedAt: null }, select: { id: true, creditNoteNumber: true } })
+  const refunds = await tx.salesOrderRefund.findMany({ where: { id: { in: links.map((l) => l.refundId as string) }, deletedAt: null }, select: { id: true, creditNoteNumber: true } })
   const alive = new Map(refunds.map((r) => [r.id, r.creditNoteNumber]))
-  const notes = await tx.accountingSyncLog.findMany({ where: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: { in: [...alive.keys()] } }, select: { referenceId: true, status: true } })
-  const cancelledOnly = new Set<string>()
-  for (const id of alive.keys()) {
-    const rows = notes.filter((n) => n.referenceId === id)
-    if (rows.length > 0 && rows.every((n) => n.status === 'CANCELLED')) cancelledOnly.add(id)
-  }
   return links
-    .filter((l) => alive.has(l.refundId as string) && !cancelledOnly.has(l.refundId as string))
+    .filter((l) => alive.has(l.refundId as string))
     .map((l) => ({ id: l.id, refundId: l.refundId as string, amountForeign: l.amountForeign, createdAt: l.createdAt, creditNoteNumber: alive.get(l.refundId as string) ?? null }))
 }
 
 /**
- * Withdraw ONE removal refund as a unit, inside the caller's transaction, under the order lock. All or nothing: it evaluates every refusal first (a credit note or journal
- * past PENDING, a refund whose accounting is unfinished, one the deferral batch has netted, allocated inventory, a settled credit note) and changes nothing if any applies.
+ * How much of the order's recorded shortfall is still FREE to credit: the shortfall less every live removal credit note. A new removal credit note may be raised only for an
+ * amount that fits in it, so the same missing money can never be credited twice (a removal whose money came back is resolved by the restoration, and this is the backstop).
+ */
+export async function shortfallFreeForNewRemovalCredit(tx: Pick<TxLike, 'paymentRemovalReconciliation' | 'salesOrderRefund' | 'salesOrder'>, orderId: string): Promise<Decimal> {
+  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true } })
+  let free = order?.paymentRemovedForeign == null ? toDecimal(0) : toDecimal(order.paymentRemovedForeign)
+  for (const live of await liveRemovalCreditNotes(tx, orderId)) free = subtractMoney(free, live.amountForeign)
+  return free
+}
+
+/**
+ * Withdraw ONE removal refund as a unit, inside the caller's transaction, under the order lock. It evaluates every refusal first and changes nothing if any applies; but the
+ * delete service can still lose a compare-and-swap AFTER it has retired some rows (a worker claimed the credit note meanwhile) and reports that as a refusal, with the earlier
+ * writes already made. The CALLER therefore rolls the whole unit back to its savepoint on every outcome that is not a success (withdrawRemovalCreditNotesForRestoration).
  */
 export async function withdrawRemovalRefund(tx: TxLike, orderId: string, refundId: string, now: Date = new Date()): Promise<RemovalWithdrawalOutcome> {
   await lockSalesOrder(tx, orderId)
@@ -81,69 +95,92 @@ export async function withdrawRemovalRefund(tx: TxLike, orderId: string, refundI
 export type RestorationWithdrawals = {
   /** Removals whose credit note was withdrawn. */
   withdrawn: Array<{ recordId: string; refundId: string }>
-  /** Removals only PARTLY covered by the restoration: withdrawn too (nothing posts for money that came back) and left for a person to credit what is still missing. */
-  partlyRestored: Array<{ recordId: string; refundId: string }>
+  /** Removals only PARTLY covered by the restoration: withdrawn too (nothing posts for money that came back); `missing` is what is still owed and must be credited by hand. */
+  partlyRestored: Array<{ recordId: string; refundId: string | null; missing: string }>
   /** Credit notes that could NOT be withdrawn: they may reach the ledger for money that was received, and need an operator now. */
   blocked: Array<{ recordId: string; refundId: string; reasons: string[] }>
+  /** Removals that never got a credit note and whose money came back: resolved (superseded), never to be credited. */
+  uncreditedResolved: Array<{ recordId: string }>
   leftover: Decimal
 }
 
 /**
- * A restoration of `restored` (a payment, or part of one, is back in the ledger): withdraw the live removal credit notes it covers, newest removal first. Runs inside the
- * restoration's own transaction (recordPaymentRemoval), so a credit note is never left staged beside a restoration that was recorded. A removal covered only in part is
- * withdrawn as well and handed to a person (the amount still missing is theirs to credit): staying silent would let the whole credit note go out for money that came back.
+ * The money that comes back: a restoration of `restored` (a payment, or part of one, is back in the ledger; or the shortfall was cleared outright). Every OUTSTANDING removal
+ * on the order is matched newest first: those with a live credit note are withdrawn (all or nothing per refund, under a savepoint: any outcome but success rolls the whole
+ * unit back and is reported as blocked), and those that never got a credit note (waiting, or handed to a person) are resolved, so a later removal can never credit the same
+ * missing money again. A removal covered only in part is withdrawn / resolved as well and the amount still missing is returned for a person to credit by hand.
  */
 export async function withdrawRemovalCreditNotesForRestoration(tx: TxLike, orderId: string, restored: DecimalInput, now: Date = new Date()): Promise<RestorationWithdrawals> {
-  const out: RestorationWithdrawals = { withdrawn: [], partlyRestored: [], blocked: [], leftover: toDecimal(restored) }
+  const out: RestorationWithdrawals = { withdrawn: [], partlyRestored: [], blocked: [], uncreditedResolved: [], leftover: toDecimal(restored) }
   const live = await liveRemovalCreditNotes(tx, orderId)
-  if (live.length === 0) return out
-  const { covered, partlyCovered, leftover } = removalsCoveredByRestoration(live.map((l) => ({ id: l.id, refundId: l.refundId, amountForeign: l.amountForeign, createdAt: l.createdAt })), restored)
+  const uncredited = await tx.paymentRemovalReconciliation.findMany({
+    where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } },
+    select: { id: true, amountForeign: true, createdAt: true },
+  })
+  if (live.length === 0 && uncredited.length === 0) return out
+  const outstanding = [
+    ...live.map((l) => ({ id: l.id, refundId: l.refundId as string | null, amountForeign: l.amountForeign, createdAt: l.createdAt })),
+    ...uncredited.map((u) => ({ id: u.id, refundId: null as string | null, amountForeign: u.amountForeign, createdAt: u.createdAt })),
+  ]
+  const { covered, partlyCovered, leftover } = removalsCoveredByRestoration(outstanding, restored)
   out.leftover = leftover
-  const byRefund = new Map(live.map((l) => [l.refundId, l]))
-  for (const [ids, finalAction, bucket] of [[covered, REMOVAL_LEDGER_ACTION_WITHDRAWN, out.withdrawn], [partlyCovered, REMOVAL_LEDGER_ACTION_PARTLY_RESTORED, out.partlyRestored]] as const) {
-    for (const refundId of ids) {
-      const link = byRefund.get(refundId)!
-      // A SAVEPOINT per withdrawal: an unexpected failure rolls back only this one (a withdrawal is all or nothing) and is reported as blocked, so the restoration is still recorded
-      // and the poll cursor is not held by a refund that cannot be unwound.
-      await tx.$executeRaw`SAVEPOINT removal_withdrawal`
-      let outcome: RemovalWithdrawalOutcome
-      try {
-        outcome = await withdrawRemovalRefund(tx, orderId, refundId, now)
-        await tx.$executeRaw`RELEASE SAVEPOINT removal_withdrawal`
-      } catch (error) {
-        await tx.$executeRaw`ROLLBACK TO SAVEPOINT removal_withdrawal`
-        outcome = { refundId, outcome: 'blocked', reasons: [`the withdrawal failed unexpectedly (${error instanceof Error ? error.message : String(error)}) and was rolled back`] }
-      }
-      if (outcome.outcome === 'blocked') {
-        out.blocked.push({ recordId: link.id, refundId, reasons: outcome.reasons })
-        continue
-      }
-      await tx.paymentRemovalReconciliation.updateMany({ where: { id: link.id, refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE }, data: { ledgerAction: finalAction } })
-      bucket.push({ recordId: link.id, refundId })
+  const byId = new Map(outstanding.map((o) => [o.id, o]))
+
+  const resolve = async (recordId: string, partial: { missing: string } | null): Promise<void> => {
+    const rec = byId.get(recordId)!
+    if (rec.refundId === null) {
+      await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: null, ledgerAction: { in: [...UNCREDITED_REMOVAL_ACTIONS] } }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_SUPERSEDED_BY_RESTORATION } })
+      if (partial) out.partlyRestored.push({ recordId, refundId: null, missing: partial.missing })
+      else out.uncreditedResolved.push({ recordId })
+      return
+    }
+    // A SAVEPOINT per withdrawal: all or nothing. Any outcome but success (a refusal, a lost compare-and-swap after earlier rows were retired, an exception) rolls the unit back,
+    // so the credit note is never left posting alone beside retired journals, and the restoration is still recorded.
+    await tx.$executeRaw`SAVEPOINT removal_withdrawal`
+    let outcome: RemovalWithdrawalOutcome
+    try {
+      outcome = await withdrawRemovalRefund(tx, orderId, rec.refundId, now)
+    } catch (error) {
+      outcome = { refundId: rec.refundId, outcome: 'blocked', reasons: [`the withdrawal failed unexpectedly (${error instanceof Error ? error.message : String(error)}) and was rolled back`] }
+    }
+    if (outcome.outcome === 'blocked') {
+      await tx.$executeRaw`ROLLBACK TO SAVEPOINT removal_withdrawal`
+      out.blocked.push({ recordId, refundId: rec.refundId, reasons: outcome.reasons })
+      return
+    }
+    await tx.$executeRaw`RELEASE SAVEPOINT removal_withdrawal`
+    if (partial) {
+      await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_PARTLY_RESTORED } })
+      out.partlyRestored.push({ recordId, refundId: rec.refundId, missing: partial.missing })
+    } else {
+      await tx.paymentRemovalReconciliation.updateMany({ where: { id: recordId, refundId: rec.refundId, ledgerAction: REMOVAL_LEDGER_ACTION_CREDIT_NOTE }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN } })
+      out.withdrawn.push({ recordId, refundId: rec.refundId })
     }
   }
+  for (const id of covered) await resolve(id, null)
+  for (const p of partlyCovered) await resolve(p.id, { missing: p.missing.toString() })
   return out
 }
 
 /**
- * Which credit-noted removals does a restoration of `restored` cover? Newest removal first (the latest money lost is the first to come back); a removal is covered
- * only when the whole of its amount is restored. What is left over, and any removal only partly covered, is for a person.
+ * Which outstanding removals does a restoration of `restored` cover? Newest removal first (the latest money lost is the first to come back); a removal is covered
+ * only when the whole of its amount is restored. A removal only partly covered is returned with the amount still MISSING. Keyed on the removal RECORD id.
  */
 export function removalsCoveredByRestoration(
-  removals: ReadonlyArray<{ id: string; refundId: string; amountForeign: DecimalInput; createdAt: Date }>,
+  removals: ReadonlyArray<{ id: string; amountForeign: DecimalInput; createdAt: Date }>,
   restored: DecimalInput,
-): { covered: string[]; partlyCovered: string[]; leftover: Decimal } {
+): { covered: string[]; partlyCovered: Array<{ id: string; missing: Decimal }>; leftover: Decimal } {
   let left = toDecimal(restored)
   const covered: string[] = []
-  const partlyCovered: string[] = []
+  const partlyCovered: Array<{ id: string; missing: Decimal }> = []
   for (const removal of [...removals].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())) {
     if (compareDecimal(left, 0) <= 0) break
     const amount = toDecimal(removal.amountForeign)
     if (compareDecimal(left, amount) >= 0) {
-      covered.push(removal.refundId)
+      covered.push(removal.id)
       left = subtractMoney(left, amount)
     } else {
-      partlyCovered.push(removal.refundId)
+      partlyCovered.push({ id: removal.id, missing: subtractMoney(amount, left) })
       left = toDecimal(0)
     }
   }

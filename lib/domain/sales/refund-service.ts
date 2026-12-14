@@ -2,7 +2,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { shareLockOrderTaxRates } from '@/lib/tax/writable-tax-rate'
 import { mintRequiredDocumentNumber } from '@/lib/domain/numbering/mint'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
-import { liveRemovalCreditNotes } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { resolveWarrantyCostAccount } from '@/lib/domain/accounting/warranty-coupons'
 import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { Prisma, type AccountingSyncType } from '@/app/generated/prisma/client'
@@ -5019,12 +5019,17 @@ export async function createSalesOrderRefund(
     const liveRemovalNotes = await liveRemovalCreditNotes(tx, input.orderId)
     const removalRefundIds = new Set(liveRemovalNotes.map((link) => link.refundId))
     if (input.paymentRemovalRecordId) {
-      const record = await tx.paymentRemovalReconciliation.findUnique({ where: { id: input.paymentRemovalRecordId }, select: { id: true, orderId: true, kind: true, refundId: true, ledgerAction: true } })
+      const record = await tx.paymentRemovalReconciliation.findUnique({ where: { id: input.paymentRemovalRecordId }, select: { id: true, orderId: true, kind: true, refundId: true, ledgerAction: true, amountForeign: true } })
       if (!record || record.orderId !== input.orderId || record.kind !== 'REMOVED') {
         return removalConflict('removal-already-credited', 'There is no such payment removal record on this order, so no credit note was raised.')
       }
       if (record.refundId || record.ledgerAction !== 'OPERATOR_DECISION') {
         return removalConflict('removal-already-credited', 'A credit note was already raised for this payment removal, or it is no longer awaiting one.')
+      }
+      // The missing money must not be credited twice: what the order still records as not received, less every live removal credit note, must hold this one.
+      const free = await shortfallFreeForNewRemovalCredit(tx, input.orderId)
+      if (free.lt(record.amountForeign)) {
+        return removalConflict('removal-already-credited', 'The order no longer records this amount as not received, or live removal credit notes already cover it, so no credit note was raised.')
       }
       const others = (await tx.salesOrderRefund.findMany({ where: { orderId: input.orderId, deletedAt: null }, select: { id: true, creditNoteNumber: true } })).filter((row) => !removalRefundIds.has(row.id))
       if (others.length > 0) {

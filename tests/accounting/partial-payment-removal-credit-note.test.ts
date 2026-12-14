@@ -94,3 +94,17 @@ test('a removal equal to the whole order credits every part in full', () => {
 test('the credit note reason names the removal, so a retry finds the credit note it already raised', () => {
   assert.match(partialRemovalCreditReason('rec_1'), /rec_1/)
 })
+
+test('the credit note gross is checked against the removed amount, per line at its own rate: a mixed-rate order that cannot settle within rounding is refused', () => {
+  const ok = planRemovalCreditNoteLines({
+    lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100, taxRate: 0.2 }, { lineId: 'b', productId: 'q', description: 'B', totalBase: 100, taxRate: 0 }],
+    shippingBase: 0, orderNetTotalBase: 200, orderDiscountBase: 0, totalForeign: 220, removedForeign: 110, shippingTaxRate: 0.2, discountTaxRate: 0.2, baseOverForeign: 1,
+  })
+  assert.equal(ok.ok, true)
+  // The same lines but the order's total says VAT of a different size: the gross would not equal the removed amount.
+  const off = planRemovalCreditNoteLines({
+    lines: [{ lineId: 'a', productId: 'p', description: 'A', totalBase: 100, taxRate: 0.2 }, { lineId: 'b', productId: 'q', description: 'B', totalBase: 100, taxRate: 0 }],
+    shippingBase: 0, orderNetTotalBase: 200, orderDiscountBase: 0, totalForeign: 250, removedForeign: 125, shippingTaxRate: 0.2, discountTaxRate: 0.2, baseOverForeign: 1,
+  })
+  assert.equal(off.ok, false)
+})

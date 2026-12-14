@@ -251,6 +251,9 @@ export async function evaluateRefundDeletion(client: RefundDeleteClient, refundI
   let cogsDisposition: SyncDisposition['kind'] = 'ignore'
   const journals: SyncRow[] = []
   for (const row of syncs) {
+    // A removal withdrawal under the producer hold: the credit note (and its journals) are SHADOWS (IMS recorded them instead of queuing, another system owns the posting), so IMS
+    // never sent anything and there is nothing to retire; the refund is simply soft-deleted. Any OTHER row is judged as usual.
+    if (opts.removalWithdrawal && ledgerStanding(row) === 'SHADOW_NOT_SENT_BY_IMS') continue
     if (row.type === 'CREDIT_NOTE_VOID') {
       // The void of a two-phase delete: not an obstacle (the delete is waiting on it). A cancelled one never ran and is ignored.
       if (mayHaveReachedLedger(row)) voidRow = { id: row.id, status: row.status }

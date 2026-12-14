@@ -228,7 +228,7 @@ type State = {
   refunds: Refund[]
   refundLines: RefundLine[]
   /** o3d-hqvrp.395: payment removal records (PaymentRemovalReconciliation), so the removal credit note's claim and conflict guard are testable. Default none. */
-  paymentRemovals?: Array<{ id: string; orderId: string; kind: string; refundId: string | null; ledgerAction?: string }>
+  paymentRemovals?: Array<{ id: string; orderId: string; kind: string; refundId: string | null; ledgerAction?: string; amountForeign?: string; createdAt?: Date }>
   // o3d-ee9: actionable WooCommerce refund parks, so createSalesOrderRefund's under-lock park check is testable.
   shoppingSyncLogs?: Array<{ id: string; connector: string; direction: string; entityType: string; entityId: string | null; externalId: string; status: string }>
 
@@ -556,6 +556,8 @@ function createClient(state: State): RefundServiceClient {
       findUnique: async ({ where, select }: { where: { id: string }; select: Record<string, unknown> }) => {
         const order = state.orders.find((row) => row.id === where.id)
         if (!order) return null
+        // The removal credit note's free-shortfall read: only the recorded shortfall is selected.
+        if (Object.keys(select).length === 1 && select.paymentRemovedForeign) return { paymentRemovedForeign: (order as { paymentRemovedForeign?: string }).paymentRemovedForeign ?? '25' }
         if (select.fxRateToBase) {
           return {
             ...order,
@@ -678,11 +680,11 @@ function createClient(state: State): RefundServiceClient {
       },
     },
     paymentRemovalReconciliation: {
-      findMany: async ({ where }: { where: { orderId?: string; kind?: string; refundId?: { not: null } } }) =>
+      findMany: async ({ where }: { where: { orderId?: string; kind?: string; refundId?: { not: null }; ledgerAction?: string } }) =>
         (state.paymentRemovals ?? [])
-          .filter((r) => (where.orderId === undefined || r.orderId === where.orderId) && (where.kind === undefined || r.kind === where.kind) && (where.refundId === undefined || r.refundId !== null))
-          .map((r) => ({ id: r.id, refundId: r.refundId })),
-      findUnique: async ({ where }: { where: { id: string } }) => (state.paymentRemovals ?? []).find((r) => r.id === where.id) ?? null,
+          .filter((r) => (where.orderId === undefined || r.orderId === where.orderId) && (where.kind === undefined || r.kind === where.kind) && (where.refundId === undefined || r.refundId !== null) && (where.ledgerAction === undefined || r.ledgerAction === where.ledgerAction))
+          .map((r) => ({ id: r.id, refundId: r.refundId, amountForeign: r.amountForeign ?? '25', createdAt: r.createdAt ?? new Date(0) })),
+      findUnique: async ({ where }: { where: { id: string } }) => { const r = (state.paymentRemovals ?? []).find((row) => row.id === where.id); return r ? { amountForeign: '25', ...r } : null },
       updateMany: async ({ where, data }: { where: { id: string; refundId: null }; data: { refundId: string; ledgerAction: string } }) => {
         const row = (state.paymentRemovals ?? []).find((r) => r.id === where.id && r.refundId === where.refundId)
         if (!row) return { count: 0 }
@@ -732,7 +734,8 @@ function createClient(state: State): RefundServiceClient {
       findMany: async ({ where, select }: { where: { orderId?: string; creditNoteNumber?: { startsWith: string } }; select: Record<string, boolean> }) => {
         // o3d-hqvrp.395: the removal-credit-note guard lists the order's refunds by id.
         if (select.id && select.creditNoteNumber) {
-          return state.refunds.filter((refund) => where.orderId == null || refund.orderId === where.orderId).map((refund) => ({ id: refund.id, creditNoteNumber: refund.creditNoteNumber }))
+          const ids = (where as { id?: { in: string[] } }).id?.in
+          return state.refunds.filter((refund) => (where.orderId == null || refund.orderId === where.orderId) && (ids === undefined || ids.includes(refund.id))).map((refund) => ({ id: refund.id, creditNoteNumber: refund.creditNoteNumber }))
         }
         if (select.creditNoteNumber) {
           return state.refunds
