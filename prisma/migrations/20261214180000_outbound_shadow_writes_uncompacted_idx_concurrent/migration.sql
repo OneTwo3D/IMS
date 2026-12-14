@@ -7,4 +7,5 @@
 -- names the repair:
 --   DROP INDEX CONCURRENTLY IF EXISTS "outbound_shadow_writes_uncompacted_idx";
 --   then rerun `migrate deploy` (this file is recorded failed only if the build itself errors: `prisma migrate resolve --rolled-back` it first). ADDITIVE ONLY.
+-- prisma-schema-scope-ok: db-native partial index | reason: Prisma schema cannot represent a partial index (WHERE compacted_at IS NULL)
 CREATE INDEX CONCURRENTLY IF NOT EXISTS "outbound_shadow_writes_uncompacted_idx" ON "outbound_shadow_writes" ("destination", "last_produced_at") WHERE "compacted_at" IS NULL;
