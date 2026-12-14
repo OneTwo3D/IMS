@@ -184,3 +184,18 @@ test('one hour boundary crossed: the remainder moves once; a failed move sends n
   assert.equal(before, 0)
   assert.equal(reached, 3)
 })
+
+test('CLOCK SKEW AT THE HOUR EDGE: the hold is moved early, so a request the database already counts in the next hour is never counted in the old one', async () => {
+  // The database clock is 5 s ahead of the application clock; the application still reads 10:59:57 when the database reads 11:00:02.
+  const db = { t: Date.UTC(2026, 11, 13, 10, 59, 0) }
+  const app = { t: db.t }
+  const r = bucketRig(db)
+  const budget = createXeroRunBudget(4, { now: () => new Date(app.t), open: r.open })
+  await budget.reserve(r.client, TENANT)
+  const port = budget.capPort({ async get() { return { ok: true, status: 200, body: {} } } })
+  await port.get('Organisation', {})
+  db.t = Date.UTC(2026, 11, 13, 11, 0, 2)
+  app.t = db.t - 5_000
+  await port.get('Organisation', {})
+  assert.deepEqual(Object.fromEntries(r.buckets), { '2026-12-13T10:00:00.000000': 1, '2026-12-13T11:00:00.000000': 3 }, 'the second request and the remainder sit in the database current hour')
+})

@@ -48,6 +48,7 @@
  * XERO_AUDIT_CLIENT_ID / XERO_AUDIT_CLIENT_SECRET override them.
  */
 import { Client } from 'pg'
+import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { createDecipheriv, randomBytes } from 'node:crypto'
@@ -107,6 +108,9 @@ const OUT_PATH = arg('out', `./xero-live-reconciliation-${new Date().toISOString
 const CALLBACK_PORT = Number(arg('port', '53100'))
 const TOKEN_FILE = arg('token-file', '/root/.xero-audit-token.json')!
 const MAX_CALLS = Number(arg('max-calls', '500'))
+/** Reserved from the shared Xero call count before the first request (see scripts/lib/xero-script-budget.ts); null until then, and no request is sent without it. */
+let budget: ScriptXeroBudget | null = null
+
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}/callback`
 
 // ---------------------------------------------------------------------------
@@ -546,9 +550,12 @@ async function xeroGet<T>(
   opts?: { ifModifiedSince?: string },
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   if (callCount >= MAX_CALLS) throw new Error(`API call ceiling (${MAX_CALLS}) reached — aborting rather than spending more budget`)
+  if (budget === null) throw new Error('BUG: a Xero request was attempted before the shared call count was reserved')
 
   const wait = MIN_CALL_INTERVAL_MS - (Date.now() - lastCallAt)
   if (wait > 0) await sleep(wait)
+  // Right before the request, after the pacing sleep: the hour the call is counted in is decided as close to sending as it can be.
+  await budget.beforeRequest()
 
   const headers: Record<string, string> = {
     'Authorization': `Bearer ${token.accessToken}`,
@@ -960,6 +967,7 @@ async function main() {
   }
 
   const token = await authorize()
+  budget = await reserveScriptXeroBudget(token.tenantId, MAX_CALLS)
 
   // Confirm the organisation from Xero itself before reading anything else. A stale token row is
   // not evidence of which org we are on — the same reasoning as provision-xero-demo's guard.
@@ -1022,7 +1030,11 @@ async function main() {
   console.log(`\nThe audit token is cached at ${TOKEN_FILE}. Delete it when the cleanup is done.`)
 }
 
-main().catch((e) => {
-  console.error(`\nFAILED: ${e.message}`)
-  process.exit(1)
-})
+main().then(
+  () => budget?.finish(),
+  async (e) => {
+    console.error(`\nFAILED: ${e.message}`)
+    await budget?.finish()
+    process.exit(1)
+  },
+)

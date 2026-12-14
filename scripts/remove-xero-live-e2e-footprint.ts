@@ -37,12 +37,15 @@
  *   node_modules/.bin/tsx scripts/remove-xero-live-e2e-footprint.ts              # dry run
  *   node_modules/.bin/tsx scripts/remove-xero-live-e2e-footprint.ts --apply      # writes
  *   ... --steps 1,2,3        run only some phases (default: all)
+ *   ... --allow-partial      with --apply: accept a run whose writes do not all fit --max-calls (needed when stdin is not a terminal)
  */
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { createDecipheriv, randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { Client } from 'pg'
+import { askOnce } from './lib/ask-once.ts'
+import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
 import { guardedExternalFetch } from '@/lib/security/guarded-external-fetch'
 
 const XERO_AUTHORIZE_URL = 'https://login.xero.com/identity/connect/authorize'
@@ -86,7 +89,10 @@ const READ_TOKEN_FILE = arg('read-token', '/root/.xero-audit-token.json')!
 const WRITE_TOKEN_FILE = arg('write-token', '/root/.xero-cleanup-token.json')!
 const CALLBACK_PORT = Number(arg('port', '53100'))
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}/callback`
-const MAX_CALLS = Number(arg('max-calls', '1500'))
+const MAX_CALLS = Number(arg('max-calls', '400'))
+/** Reserved from the shared Xero call count before the first request (see scripts/lib/xero-script-budget.ts); null until then, and no request is sent without it. */
+let budget: ScriptXeroBudget | null = null
+
 const STEPS = new Set((arg('steps', '1,2,3,4,5')!).split(',').map((s) => s.trim()))
 
 type Token = { accessToken: string; refreshToken?: string; tenantId: string; tenantName: string; expiresAt?: number }
@@ -261,10 +267,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 async function xero<T>(token: Token, method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   if (callCount >= MAX_CALLS) throw new Error(`API call ceiling (${MAX_CALLS}) reached`)
+  if (budget === null) throw new Error('BUG: a Xero request was attempted before the shared call count was reserved')
   if (method !== 'GET' && !APPLY) throw new Error(`BUG: attempted ${method} ${path} without --apply`)
 
   const wait = MIN_CALL_INTERVAL_MS - (Date.now() - lastCallAt)
   if (wait > 0) await sleep(wait)
+  // Right before the request, after the pacing sleep: the hour the call is counted in is decided as close to sending as it can be.
+  await budget.beforeRequest()
   callCount++; lastCallAt = Date.now()
 
   const requestUrl = `${XERO_API_BASE}/${path}`
@@ -337,12 +346,32 @@ function terminalStatusFor(status: string): 'VOIDED' | 'DELETED' {
   return status === 'DRAFT' || status === 'SUBMITTED' ? 'DELETED' : 'VOIDED'
 }
 
+/** The result so far. Also printed when the run fails, so the operator sees which writes happened before it stopped (a re-run is safe: it re-reads and skips what is already terminal). */
+function printSummary(interrupted: boolean) {
+  console.log(`\n=== ${APPLY ? 'APPLIED' : 'DRY RUN'}${interrupted ? ' (STOPPED EARLY)' : ''} ===`)
+  console.log(`  allocations deleted: ${stats.allocationsDeleted}`)
+  console.log(`  refund payments deleted: ${stats.refundsDeleted}`)
+  console.log(`  credit notes voided: ${stats.creditNotesVoided}`)
+  console.log(`  invoices voided:     ${stats.invoicesVoided}`)
+  console.log(`  contacts archived:   ${stats.contactsArchived}`)
+  console.log(`  items deleted:       ${stats.itemsDeleted}`)
+  console.log(`  skipped (already terminal / not E2E): ${stats.skipped}`)
+  console.log(`  failed:              ${stats.failed}`)
+  if (failures.length) {
+    console.log('\nfailures:')
+    for (const f of failures.slice(0, 40)) console.log(`  - ${f}`)
+    if (failures.length > 40) console.log(`  ... and ${failures.length - 40} more`)
+  }
+  console.log(`\nAPI calls used: ${callCount}`)
+}
+
 async function main() {
   if (!existsSync(READ_TOKEN_FILE)) throw new Error(`No read token at ${READ_TOKEN_FILE}`)
   const readToken = JSON.parse(readFileSync(READ_TOKEN_FILE, 'utf8')) as Token
 
   // Plan on the read-only token; only mint a write token when actually applying.
   const token: Token = APPLY ? await getWriteToken() : readToken
+  budget = await reserveScriptXeroBudget(token.tenantId, MAX_CALLS)
 
   const org = await xero<{ Organisations?: Array<{ Name: string }> }>(token, 'GET', 'Organisation')
   // Distinguish "could not ask" from "asked and got the wrong org". Both must stop the run, but
@@ -362,6 +391,26 @@ async function main() {
   const creditNotes = await pageAll<CreditNote>(token, `CreditNotes?where=${where}`, 'CreditNotes')
   const invoices = await pageAll<Invoice>(token, `Invoices?where=${where}`, 'Invoices')
   console.log(`\nfound ${invoices.length} invoices, ${creditNotes.length} credit notes with an E2E contact`)
+
+  // The writes steps 1-3 will make, against what is left of the reservation (steps 4-5 read their lists later, so they are not counted).
+  if (APPLY) {
+    let planned = 0
+    if (STEPS.has('1')) for (const cn of creditNotes) if (isE2eContact(cn.Contact?.Name)) planned += (cn.Allocations ?? []).filter((a) => a.AllocationID).length + (cn.Payments ?? []).length
+    if (STEPS.has('2')) planned += creditNotes.filter((cn) => isE2eContact(cn.Contact?.Name) && !TERMINAL.has(cn.Status)).length
+    if (STEPS.has('3')) planned += invoices.filter((inv) => isE2eContact(inv.Contact?.Name) && !TERMINAL.has(inv.Status)).length
+    const room = budget.remaining()
+    console.log(`\nplanned writes (steps 1-3): ${planned}; calls left in this run's reservation: ${room}`)
+    if (planned > room) {
+      console.log(`The reservation will run out partway through (--max-calls ${MAX_CALLS}). A partial run leaves some allocations or credit notes done and their invoices not yet voided; it is safe to re-run.`)
+      console.log('Better: run fewer steps at a time (--steps) or raise --max-calls if the shared day count has room.')
+      // Never prompt where nobody can answer: a closed or silent stdin would hang or exit without giving the reservation back.
+      if (!process.stdin.isTTY && !process.argv.includes('--allow-partial')) {
+        throw new Error('Stopped before the first write: the planned writes do not fit the reservation, and stdin is not a terminal so there is nobody to confirm a partial run. Run fewer --steps, raise --max-calls, or pass --allow-partial to accept a partial run (it is safe to re-run).')
+      }
+      const answer = process.argv.includes('--allow-partial') ? 'partial' : await askOnce('Continue with a partial run anyway? Type "partial" to continue: ')
+      if (answer.trim() !== 'partial') throw new Error('Stopped before the first write: the planned writes do not fit the reservation.')
+    }
+  }
 
   // --- step 1: release allocations (they block BOTH sides from being voided)
   if (STEPS.has('1')) {
@@ -457,22 +506,16 @@ async function main() {
     }
   }
 
-  console.log(`\n=== ${APPLY ? 'APPLIED' : 'DRY RUN'} ===`)
-  console.log(`  allocations deleted: ${stats.allocationsDeleted}`)
-  console.log(`  refund payments deleted: ${stats.refundsDeleted}`)
-  console.log(`  credit notes voided: ${stats.creditNotesVoided}`)
-  console.log(`  invoices voided:     ${stats.invoicesVoided}`)
-  console.log(`  contacts archived:   ${stats.contactsArchived}`)
-  console.log(`  items deleted:       ${stats.itemsDeleted}`)
-  console.log(`  skipped (already terminal / not E2E): ${stats.skipped}`)
-  console.log(`  failed:              ${stats.failed}`)
-  if (failures.length) {
-    console.log('\nfailures:')
-    for (const f of failures.slice(0, 40)) console.log(`  - ${f}`)
-    if (failures.length > 40) console.log(`  ... and ${failures.length - 40} more`)
-  }
-  console.log(`\nAPI calls used: ${callCount}`)
+  printSummary(false)
   if (!APPLY) console.log('\nRe-run with --apply to perform these changes.')
 }
 
-main().catch((e) => { console.error(`\nFAILED: ${e.message}`); process.exit(1) })
+main().then(
+  () => budget?.finish(),
+  async (e) => {
+    console.error(`\nFAILED: ${e.message}`)
+    if (APPLY && (Object.entries(stats).some(([k, v]) => k !== 'skipped' && v > 0) || failures.length > 0)) { printSummary(true); console.error('Some writes may have been made before the failure. Re-run to finish: it re-reads Xero and skips documents that are already voided.') }
+    await budget?.finish()
+    process.exit(1)
+  },
+)

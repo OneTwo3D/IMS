@@ -915,6 +915,28 @@ t_the_release_gate_does_not_fail_open_on_a_large_env_file_under_pipefail() {
   done
 }
 
+t_the_release_gate_fails_closed_when_no_temp_file_can_be_created() {
+  # A here-string larger than the pipe buffer needs a temp file; when bash cannot make one the redirection fails and a gate that read that as
+  # "no match" passed. Run the gate in a private mount namespace whose /tmp is a 4 KiB tmpfs (and TMPDIR unset), with a ~300 KB env stream
+  # that carries a release variable: it must be REFUSED, and a clean large stream must pass without needing any temp file.
+  command -v unshare >/dev/null || { echo "    (unshare missing; skipped)"; return 0; }
+  unshare -rm true 2>/dev/null || { echo "    (no user+mount namespaces here; skipped)"; return 0; }
+  local f="$T/bigenv" body
+  body='PRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\n'
+  { printf "$body"; printf 'XERO_WRITE_ALLOWED_TENANT=t\n'; local i; for i in $(seq 1 3000); do printf 'IMS_FILLER_%s=%0100d\n' "$i" 0; done; } > "$f"
+  chmod 600 "$f"
+  [ "$(wc -c < "$f")" -gt 262144 ] || fail "the fixture is too small to prove anything"
+  rc=0
+  env -u TMPDIR IMS_ENV_FILE="$f" BIN="$BIN" unshare -rm bash -c 'mount -t tmpfs -o size=4k tmpfs /tmp && . "$BIN/lib.sh" && set -o pipefail && check_env_file' > "$T/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] || fail "a ~300 KB env stream with a release variable was ACCEPTED when no temp file could be created: $(tail -c 300 "$T/out")"
+  grep -q 'XERO_WRITE_ALLOWED_TENANT' "$T/out" || fail "the refusal does not name the variable: $(tail -c 300 "$T/out")"
+  { printf "$body"; for i in $(seq 1 3000); do printf 'IMS_FILLER_%s=%0100d\n' "$i" 0; done; } > "$f"
+  rc=0
+  env -u TMPDIR IMS_ENV_FILE="$f" BIN="$BIN" unshare -rm bash -c 'mount -t tmpfs -o size=4k tmpfs /tmp && . "$BIN/lib.sh" && set -o pipefail && check_env_file' > "$T/out" 2>&1 || rc=$?
+  grep -q 'which can release' "$T/out" && fail "a clean large env file was refused as holding a release variable: $(tail -c 300 "$T/out")"
+  return 0
+}
+
 t_an_indented_heartbeat_flag_in_the_env_file_turns_heartbeats_on_for_the_host_too() {
   seed_active blue "$A"
   export IMS_WRAPPER_TEST_ROOT="$T/wroot"; mkdir -p "$T/wroot/usr/local/bin"
