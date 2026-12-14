@@ -1,0 +1,8 @@
+### Resolve relief releases a refund withheld only on a Group B relief journal (accounting)
+- A full refund whose only blocker is an unknown Group B relief journal (cancelled without proof, shadow, asserted not posted, or no longer on record) is now selected by Resolve relief, the exit release and the scheduled re-check, under the same gate as the other withheld refunds (every journal confirmed, proven not posted or decided; never twice; no over-credit path). Before, the dialog said "No refund was withheld on it" and the refund stayed withheld for good.
+- The refusal text for that case carries a stable marker so selection no longer depends on the word "operator".
+- A decision taken when no refund is withheld now writes a journal-level activity-log row, and the dialog says so.
+- The contradicted-decision error now says whether any order was actually released on the decision (no over-credit claim when nothing was released) and also fires when a document id is typed against a journal decided NOT_POSTED.
+- Stale comments claiming an asserted not-posted journal is zeroed by itself corrected.
+- Only refund notes whose every reason the release re-checks are released; a note that also carries relief on another connector/account, no journal, an over-large share or an unproved earlier refund stays withheld and untouched. Every Group B reason is kept (one per shipment), and an expired shadow journal is releasable once decided.
+- A used POSTED decision is recorded in the release row, so its later contradiction is an error naming the released orders; a contradicted decision is no longer applied; the decision and its journal-level log row are written in one transaction.

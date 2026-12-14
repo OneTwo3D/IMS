@@ -308,7 +308,7 @@ export async function resolveWithheldReliefAction(input: { decisions: Array<{ sy
     const accepted: string[] = []
     stage = 'while recording the decisions (decisions recorded before this point are kept and applied by the scheduled re-check)'
     for (const [syncLogId, outcome] of seen) {
-      const recorded = await recordReliefDecision(db, { syncLogId, outcome, userId: session.user.id, note })
+      const recorded = await recordReliefDecision(db, { syncLogId, outcome, userId: session.user.id, note }, { userLabel })
       if (recorded.ok) accepted.push(syncLogId)
       else ignored.push({ syncLogId, reason: recorded.reason })
     }

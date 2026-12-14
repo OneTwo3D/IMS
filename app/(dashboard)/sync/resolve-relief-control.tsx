@@ -55,7 +55,7 @@ function ResolveDialog({ journals, onClose, onResolved }: { journals: ReliefJour
       else if (!result.success) setMessage(result.error)
       else if (result.released.length > 0) { setMessage(`Recorded. The Allocated Inventory credit was released.${result.ignored.length > 0 ? ` Not taken: ${result.ignored.map((entry) => `${entry.syncLogId}: ${entry.reason}`).join('; ')}` : ''}`); setDone(true); onResolved?.() }
       else {
-        setMessage((result.stillWithheld.length > 0 ? `Recorded, but still withheld: ${result.stillWithheld.map((entry) => entry.reason).join('; ')}` : 'Recorded. No refund was withheld on it.') + (result.ignored.length > 0 ? ` Not taken: ${result.ignored.map((entry) => `${entry.syncLogId}: ${entry.reason}`).join('; ')}` : ''))
+        setMessage((result.stillWithheld.length > 0 ? `Recorded, but still withheld: ${result.stillWithheld.map((entry) => entry.reason).join('; ')}` : 'Recorded. No fully refunded order is withheld on it right now; the decision is kept against the journal, logged, and applied if one is.') + (result.ignored.length > 0 ? ` Not taken: ${result.ignored.map((entry) => `${entry.syncLogId}: ${entry.reason}`).join('; ')}` : ''))
         onResolved?.()
       }
     } catch {
