@@ -5161,7 +5161,16 @@ async function healHandLinkedTasksAfterIdRecorded(orderId: string, externalOrder
     const { healHandLinkedWarehouseIdTasks } = await import('@/lib/connectors/woocommerce/sync/hand-link')
     await healHandLinkedWarehouseIdTasks(orderId)
   } catch (error) {
-    console.error(`[wms-order-push] could not point the hand-linked warehouse task of ${orderId} at the recorded warehouse id: ${scrubWmsError(error, 'write failed')}`)
+    const reason = scrubWmsError(error, 'write failed')
+    console.error(`[wms-order-push] could not point the hand-linked warehouse task of ${orderId} at the recorded warehouse id: ${reason}`)
+    // Visible to the operator, not console only: the task is still raised (it names the order reference to search by), only its warehouse id was not updated.
+    const { logActivity } = await import('@/lib/activity-log')
+    await logActivity({
+      entityType: 'SALES_ORDER', entityId: orderId, action: 'wms_hand_linked_task_heal_failed', tag: 'sync', level: 'WARNING',
+      description: `The warehouse task for this hand-linked order could not be pointed at the warehouse order id that was just recorded (${reason}). The task is still open: search the warehouse system by the order reference.`,
+      metadata: { connector: 'mintsoft', externalOrderId },
+      resolveUser: false,
+    }).catch(() => undefined)
   }
 }
 
@@ -5937,7 +5946,13 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       return count > 0
     },
     async bindAdoptedCreate(args) {
-      return bindAdoptedCreateWithLines(db, { ...args, where: { state: 'AMBIGUOUS_CREATE' } })
+      const bind = await bindAdoptedCreateWithLines(db, { ...args, where: { state: 'AMBIGUOUS_CREATE' } })
+      // A hand-linked task raised while this create's id was unknown is pointed at the adopted warehouse order now (best effort, after the bind committed).
+      if (bind.bound) {
+        const link = await db.wmsOrderPushLink.findUnique({ where: { id: args.linkId }, select: { orderId: true } })
+        if (link) await healHandLinkedTasksAfterIdRecorded(link.orderId, args.externalOrderId)
+      }
+      return bind
     },
     async updateLinkIfState(id, fromState, data) {
       // updateMany, not update: `update` has no way to express a predicate beyond the unique
@@ -5949,6 +5964,10 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         where: { id, state: fromState as never },
         data: toDbLinkWrite(data),
       })
+      if (count > 0 && typeof data.externalOrderId === 'string' && data.externalOrderId) {
+        const link = await db.wmsOrderPushLink.findUnique({ where: { id }, select: { orderId: true } })
+        if (link) await healHandLinkedTasksAfterIdRecorded(link.orderId, data.externalOrderId)
+      }
       return count > 0
     },
     recordEvent: (event) => recordWmsMutationEvent(event),

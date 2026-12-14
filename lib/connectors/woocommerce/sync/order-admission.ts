@@ -790,6 +790,13 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
       } catch (surfaceError) {
         console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })
       }
+      // A "not verified" hold still standing on an order that is ALREADY in the warehouse needs its check-it task (the link transaction never raises it).
+      try {
+        const { raiseTaskForStandingUnverifiedHold } = await import('./hand-link')
+        await raiseTaskForStandingUnverifiedHold(outcome.orderId)
+      } catch (taskError) {
+        console.error('wc_hand_link: could not raise the warehouse check-it task for the link-time hold; the hold row stays', { externalOrderId: outcome.externalOrderId, error: taskError instanceof Error ? taskError.constructor.name : typeof taskError })
+      }
       await logActivity({
         userId: input.userId,
         entityType: 'SALES_ORDER',
