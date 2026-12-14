@@ -226,7 +226,7 @@ export const ERASURE_CLASSIFICATION: Record<string, ModelClassification> = {
   },
   WmsReturnsInbox: {
     erased: ['reason', 'rawPayload', 'resolutionNote'],
-    notPersonal: ['connector', 'externalReturnId', 'sku', 'reference', 'resolvedBy'],
+    notPersonal: ['connector', 'externalReturnId', 'sku', 'reference', 'resolvedBy', 'clearedLines'],
     retained: {},
   },
   // Sales-order custom field values (product values are not personal and are not linked to an order). The text and JSON an operator types

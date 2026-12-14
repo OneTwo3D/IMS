@@ -23,7 +23,7 @@ mock.module('@/lib/domain/inventory/return-parcel-ledger', {
         const open = l.qty.sub(l.qty_received).sub(l.qty_written_off)
         return [l.id, { open, byParcel: new AnyParcel(open) }]
       }))
-      return { documents, documentOrder: ledgerLines.current.map((l) => l.id) }
+      return { documents, documentOrder: ledgerLines.current.map((l) => l.id), bookingsByParcel: new Map() }
     },
   },
 })

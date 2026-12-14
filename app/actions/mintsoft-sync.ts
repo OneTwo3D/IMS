@@ -1,20 +1,18 @@
 'use server'
 
-import { netUnpricedReturnRowsAgainstRefunds, priceUnpricedReturnRows, queueReturnRestockValueJournal } from '@/lib/domain/sales/return-restock-cost'
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
-import { isQuarantineWarehouseType, QUARANTINE_WMS_BINDING_REFUSAL, readReturnConditionCheckEnabled, RETURN_CONDITIONS, wmsReturnRestockRefusal, wmsUnsellableReturnRefusal, type ReturnCondition } from '@/lib/domain/inventory/quarantine-warehouse'
+import { isQuarantineWarehouseType, QUARANTINE_WMS_BINDING_REFUSAL, readReturnConditionCheckEnabled, RETURN_CONDITIONS, wmsUnsellableReturnRefusal } from '@/lib/domain/inventory/quarantine-warehouse'
 import { parseShopIossNumber, SHOP_IOSS_NUMBER_SETTING } from '@/lib/domain/accounting/shop-ioss-number'
 import { randomUUID } from 'node:crypto'
 
 import { revalidatePath } from 'next/cache'
 import { Prisma, type WmsAsnStatus, type WmsStockMasterSystem, type WmsStockSyncMode } from '@/app/generated/prisma/client'
 import { z } from 'zod'
-import { applyReturnInboundStockTx, type RefundReturnRow } from '@/lib/domain/sales/refund-service'
-import { readReceiptAccounting, receiveReturnAgainstExpectationsTx } from '@/lib/domain/sales/return-expectation-receipt'
+import { readReceiptAccounting } from '@/lib/domain/sales/return-expectation-receipt'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
-import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { restockWmsReturnInboxTx, UnsellableAtThreePlRefusal, type WmsReturnRestockActivityMetadata } from '@/lib/domain/inventory/wms-return-restock'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
@@ -416,17 +414,6 @@ export type MintsoftDiscrepancyRow = {
   lastSeenAt: string
 }
 
-type MintsoftReturnRestockActivityMetadata = {
-  inboxId: string
-  externalReturnId: string
-  warehouseId: string
-  warehouseCode: string
-  productId: string
-  qty: number
-  orderId: string | null
-  /** Only with the switch return_condition_check_enabled on: the condition the operator recorded. */
-  condition?: ReturnCondition | null
-}
 
 // ASN view-models conform to the connector-agnostic WMS contract
 // (lib/connectors/wms/asn-types.ts); core flows consume the generic types via
@@ -5917,15 +5904,6 @@ export async function updateMintsoftReturnInboxStatus(
   return { success: true }
 }
 
-/** Thrown inside the restock transaction to roll it back; the refusal (with its write-off route) is built after. */
-class UnsellableAtThreePlRefusal extends Error {
-  readonly warehouseId: string | null
-  constructor(warehouseId: string | null) {
-    super('unsellable unit at the 3PL')
-    this.warehouseId = warehouseId
-  }
-}
-
 export async function restockMintsoftReturnInboxItem(
   input: unknown,
 ): Promise<{ success: boolean; error?: string; message?: string }> {
@@ -5939,8 +5917,7 @@ export async function restockMintsoftReturnInboxItem(
   const data = parsedInput.data
   let returnedProductIds: string[] = []
   let successMessage = 'Mintsoft return restocked.'
-  let activityMetadata: MintsoftReturnRestockActivityMetadata | null = null
-  let partlyCoveredQty = 0
+  let activityMetadata: WmsReturnRestockActivityMetadata | null = null
 
   // Pool read before the transaction: the ledger an arrival that clears a refund's Stock in Transit would post to.
   const receiptAccounting = await readReceiptAccounting()
@@ -5949,152 +5926,10 @@ export async function restockMintsoftReturnInboxItem(
 
   try {
     await db.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM wms_returns_inbox WHERE id = ${data.id} FOR UPDATE`
-
-      const [item, warehouse] = await Promise.all([
-        tx.wmsReturnsInbox.findFirst({
-          where: {
-            id: data.id,
-            connector: 'mintsoft',
-          },
-          select: {
-            id: true,
-            externalReturnId: true,
-            status: true,
-            orderId: true,
-            productId: true,
-            sku: true,
-            qty: true,
-            receivedAt: true,
-            warehouseId: true,
-            order: {
-              select: {
-                id: true,
-                orderNumber: true,
-                externalOrderNumber: true,
-              },
-            },
-          },
-        }),
-        tx.warehouse.findUnique({
-          where: { id: data.warehouseId },
-          select: {
-            id: true,
-            code: true,
-            name: true,
-            active: true,
-            type: true,
-          },
-        }),
-      ])
-
-      if (!item) {
-        throw new Error('Mintsoft return inbox item not found.')
-      }
-      if (item.status === 'RESTOCKED') {
-        throw new Error('This Mintsoft return has already been restocked.')
-      }
-      if (!warehouse || !warehouse.active) {
-        throw new Error('Select an active warehouse for restocking.')
-      }
-      // The write-off route of an unsellable unit depends on the binding of the warehouse the return arrived at (the inbox row's own warehouse,
-      // set from the binding when it was polled); only read when that refusal can fire.
-      // An unsellable unit at the 3PL is refused; its write-off route is read AFTER this transaction rolls back (not under the row lock).
-      if (conditionCheck && data.condition === 'UNSELLABLE') throw new UnsellableAtThreePlRefusal(item.warehouseId)
-      const conditionRefusal = wmsReturnRestockRefusal({ enabled: conditionCheck, condition: data.condition ?? null, warehouse })
-      if (conditionRefusal) throw new Error(conditionRefusal)
-      if (!item.productId) {
-        throw new Error('This Mintsoft return cannot be restocked because its SKU is not mapped to an IMS product.')
-      }
-
-      const qty = Number(item.qty ?? 0)
-      if (!Number.isFinite(qty) || qty <= 0) {
-        throw new Error('This Mintsoft return does not have a positive quantity to restock.')
-      }
-
-      let rows: RefundReturnRow[] = [{
-        productId: item.productId,
-        qty,
-      }]
-      // A parcel for an order whose refund sent its goods in transit CLEARS that refund's return expectation: the
-      // units come back at the refund's own dispatch cost and Stock in Transit is released to Inventory. Whatever
-      // no expectation covers (an over-return, a legacy refund that already restocked, no refund at all) is booked
-      // exactly as before. Order lock first, then the expectation lines: the refund transaction takes them in the
-      // same order, so the two serialise.
-      if (item.orderId) {
-        await lockSalesOrder(tx, item.orderId)
-        const now = new Date()
-        const arrivedAt = item.receivedAt && item.receivedAt.getTime() < now.getTime() ? item.receivedAt : now
-        const receipt = await receiveReturnAgainstExpectationsTx(tx, {
-          inboxId: item.id,
-          orderId: item.orderId,
-          productId: item.productId,
-          qty,
-          arrivedAt,
-          accounting: receiptAccounting,
-        })
-        if (receipt.expectationIds.length > 0) rows = receipt.rows
-      }
-
-      // Units a refund already restocked (or whose expectation covers them) are not restocked or journalled again: the
-      // refund's own COGS reversal already credited them. Only the uncovered remainder is valued below.
-      if (item.orderId) {
-        const netted = await netUnpricedReturnRowsAgainstRefunds(tx, { inboxId: item.id, orderId: item.orderId, rows })
-        if (netted.coveredQty > 0) {
-          if (netted.rows.length === 0) {
-            throw new Error(
-              `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already restocked by the refund on this order. Mark the item Refunded only; it was not restocked again and nothing was valued or journalled.`,
-            )
-          }
-          partlyCoveredQty = netted.coveredQty
-        }
-        rows = netted.rows
-      }
-      // A row no expectation priced has no unit cost; give it one so the units enter with a cost layer.
-      const pricedRows = await priceUnpricedReturnRows(tx, warehouse.id, rows)
-      const alreadyBooked = await tx.stockMovement.count({
-        where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: item.id, toWarehouseId: warehouse.id },
-      })
-      const returnedRows = await applyReturnInboundStockTx(tx, {
-        referenceType: 'WmsReturnsInbox',
-        referenceId: item.id,
-        warehouseId: warehouse.id,
-        rows: pricedRows,
-        note: 'Mintsoft return restock',
-      })
-      // The value that pricing added is journalled in this transaction (Dr Inventory / Cr COGS), so the GL ties to the layers.
-      if (alreadyBooked === 0) {
-        await queueReturnRestockValueJournal(tx, {
-          inboxId: item.id,
-          warehouse: { id: warehouse.id, code: warehouse.code, name: warehouse.name },
-          originalRows: rows,
-          pricedRows,
-          adjustmentReasonId: data.adjustmentReasonId ?? null,
-        })
-      }
-
-      await tx.wmsReturnsInbox.update({
-        where: { id: item.id },
-        data: {
-          status: 'RESTOCKED',
-          warehouseId: warehouse.id,
-          resolvedAt: new Date(),
-          resolutionNote: `Restocked ${qty - partlyCoveredQty} unit${qty - partlyCoveredQty === 1 ? '' : 's'} to ${warehouse.code}${conditionCheck && data.condition === 'SELLABLE' ? ' (condition: sellable)' : ''}${partlyCoveredQty > 0 ? `; ${partlyCoveredQty} already restocked by the refund` : ''}`,
-        },
-      })
-
-      returnedProductIds = returnedRows.map((row) => row.productId)
-      successMessage = `Restocked ${qty - partlyCoveredQty} unit${qty - partlyCoveredQty === 1 ? '' : 's'} of ${item.sku ?? 'the product'} to ${warehouse.code}.${partlyCoveredQty > 0 ? ` ${partlyCoveredQty} unit${partlyCoveredQty === 1 ? ' was' : 's were'} already covered by the refund's restock, so only the remainder was valued.` : ''}`
-      activityMetadata = {
-        inboxId: item.id,
-        externalReturnId: item.externalReturnId,
-        warehouseId: warehouse.id,
-        warehouseCode: warehouse.code,
-        productId: item.productId,
-        qty,
-        orderId: item.orderId,
-        ...(conditionCheck ? { condition: data.condition ?? null } : {}),
-      }
+      const out = await restockWmsReturnInboxTx(tx, data, { receiptAccounting, conditionCheck, connector: 'mintsoft', connectorLabel: 'Mintsoft' })
+      returnedProductIds = out.returnedProductIds
+      successMessage = out.successMessage
+      activityMetadata = out.activityMetadata
     })
   } catch (error) {
     if (error instanceof UnsellableAtThreePlRefusal) {
@@ -6128,7 +5963,7 @@ export async function restockMintsoftReturnInboxItem(
     }
   }
 
-  const metadata = activityMetadata as MintsoftReturnRestockActivityMetadata | null
+  const metadata = activityMetadata as WmsReturnRestockActivityMetadata | null
   if (metadata) {
     await logActivity({
       entityType: 'SYNC',
@@ -6143,6 +5978,7 @@ export async function restockMintsoftReturnInboxItem(
   revalidatePath('/sync')
   return { success: true, message: successMessage }
 }
+
 
 export async function deleteMintsoftBinding(
   id: unknown,

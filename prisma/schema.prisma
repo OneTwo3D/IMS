@@ -6109,6 +6109,8 @@ model WmsReturnsInbox {
   resolutionNote   String?
   /// Set when an erasure cleared this row (see the erased_returns_inbox_marker_guard trigger). The returns sync treats a marked row as erased whatever order it resolves to.
   erasedAt         DateTime?
+  /// The return-document lines this parcel's restock cleared, [{ lineId, qty }], written by the restock that clears them (the parcel ledger reads it to pin received units to the parcel that actually cleared them). NULL = a row restocked before this was recorded (the ledger falls back to a deterministic assignment); [] = restocked, cleared nothing.
+  clearedLines     Json?                 @map("cleared_lines")
   createdAt        DateTime              @default(now())
   updatedAt        DateTime              @updatedAt
 

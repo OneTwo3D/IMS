@@ -64,7 +64,8 @@ const WRITERS: Record<string, Record<string, number>> = {
     'lib/domain/wms/dispatch-sweep.ts': 10, 'lib/domain/wms/double-postage.ts': 2, 'lib/domain/wms/mixed-scope-record.ts': 6, 'lib/domain/wms/operator-task-done.ts': 1, 'lib/domain/wms/order-push-sweep.ts': 20, 'lib/domain/wms/order-reconcile-sweep.ts': 1, 'lib/domain/wms/scope-dirty.ts': 1, 'lib/fulfillment/external-fulfillment.ts': 1,
   },
   wmsOrderDiscrepancy: { 'app/actions/sync-exceptions.ts': 2, 'lib/domain/wms/dispatch-sweep.ts': 3, 'lib/domain/wms/order-reconcile-sweep.ts': 12 },
-  wmsReturnsInbox: { 'app/actions/mintsoft-sync.ts': 2, 'lib/connectors/mintsoft/sync/returns-sync.ts': 1 },
+  // The restock transaction body (moved out of the Mintsoft action so a test can drive it) writes the row's status, warehouse, cleared lines and a resolution note built from the quantity and warehouse code: no customer text; pinned all the same.
+  wmsReturnsInbox: { 'app/actions/mintsoft-sync.ts': 1, 'lib/connectors/mintsoft/sync/returns-sync.ts': 1, 'lib/domain/inventory/wms-return-restock.ts': 1 },
   salesOrderRefund: {
     // o3d-pnc8p: "Repayment applied" stamps fee_repayment_applied_at/_by/_note (the operator's own note, retained), and #1127 R1 M6 "Not a duplicate" writes the
     // operator's acknowledgement and the shrunk hold (ids, numbers, totals, dates): no customer text; pinned on purpose.
