@@ -13,6 +13,7 @@ import { z } from 'zod'
 import { readReceiptAccounting } from '@/lib/domain/sales/return-expectation-receipt'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
 import { restockWmsReturnInboxTx, UnsellableAtThreePlRefusal, type WmsReturnRestockActivityMetadata } from '@/lib/domain/inventory/wms-return-restock'
+import { keptResolvedAt } from '@/lib/domain/inventory/return-parcel-ledger'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
@@ -5858,6 +5859,7 @@ export async function updateMintsoftReturnInboxStatus(
       id: true,
       externalReturnId: true,
       status: true,
+      resolvedAt: true,
     },
   })
   if (!item) {
@@ -5878,7 +5880,8 @@ export async function updateMintsoftReturnInboxStatus(
     where: { id: item.id, connector: 'mintsoft', status: { not: 'RESTOCKED' } },
     data: {
       status: parsedStatus.data,
-      resolvedAt: isResolvedStatus ? new Date() : null,
+      // A re-close keeps the FIRST resolve time: the parcel ledger's fence reads it (Replaced -> Refunded only must not move the row past a refund made in between).
+      resolvedAt: isResolvedStatus ? keptResolvedAt(item.resolvedAt, new Date()) : null,
       resolutionNote: !isResolvedStatus
         ? null
         : `Marked ${parsedStatus.data.toLowerCase().replace(/_/g, ' ')} from Mintsoft sync dashboard`,

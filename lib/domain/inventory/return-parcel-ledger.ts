@@ -30,8 +30,9 @@
  *                2. every claimant in order takes what is left, earliest parcel first: a booking may take any parcel, an OPEN document unit only
  *                   a parcel that is not yet restocked (a restocked parcel is spent: it can never arrive again, so an open unit parked on it
  *                   could neither be received nor written off).
- *              A row closed REPLACED or INSPECT is never taken by a booking (owner rule: only REFUNDED_ONLY proves a refunded unit among the rows an
- *              operator closed without restocking; see NEVER_PROVES_A_BOOKING).
+ *              A row closed REPLACED or INSPECT is never taken by a booking, nor by a document's open unit (owner rule: only REFUNDED_ONLY proves a
+ *              refunded unit among the rows an operator closed without restocking; see NEVER_PROVES). The one exception is the parcel an operator is
+ *              RESTOCKING right now (`arrivingParcelId`): it is physically here and clears its own document, whatever it was closed as before.
  *              THE FENCE: a restock-at-once booking never takes a parcel logged once a LATER return document of the order and product existed: that parcel
  *              is the document's (the one documented rule, kept). A document is not fenced by bookings.
  *              A parcel that was already RESTOCKED (or resolved without a restock) before a claimant existed was an earlier return's, so that
@@ -61,10 +62,18 @@ const RESOLVED_WITHOUT_RESTOCK = ['REPLACED', 'REFUNDED_ONLY', 'INSPECT'] as con
 
 /**
  * OWNER RULE (2026-12-14): for a returns-inbox row the warehouse logged, only a row closed REFUNDED_ONLY proves that a refunded unit came back. A row closed
- * REPLACED (a replacement was sent: a different unit) or INSPECT (still open, nothing decided) never stands for a restock-at-once refund's booking, so it
- * neither takes the booking nor uses up its shortfall; the refund's real parcel proves it when it is logged.
+ * REPLACED (a replacement was sent: a different unit) or INSPECT (still open, nothing decided) never stands for a restock-at-once refund's booking, nor for a
+ * return document's open unit, so it neither takes them nor uses up a shortfall; the refund's real parcel proves it when it is logged.
  */
-const NEVER_PROVES_A_BOOKING = ['REPLACED', 'INSPECT'] as const
+const NEVER_PROVES = ['REPLACED', 'INSPECT'] as const
+
+/**
+ * The resolve time an operator's re-close keeps: the FIRST one. The fence reads it (a row resolved before a claimant existed was an earlier return's), so
+ * re-closing Replaced as Refunded only must not move a row past a booking it was fenced from.
+ */
+export function keptResolvedAt(previous: Date | null | undefined, now: Date): Date {
+  return previous ?? now
+}
 
 const OPEN_STATUSES = ['IN_TRANSIT', 'PARTIALLY_RECEIVED', 'PARTIALLY_WRITTEN_OFF'] as const
 
@@ -110,7 +119,13 @@ export type LedgerDocumentLine = {
   received: DecimalInput
 }
 
-export type LedgerInput = { parcels: readonly LedgerParcel[]; bookings: readonly LedgerBooking[]; documents: readonly LedgerDocumentLine[] }
+export type LedgerInput = {
+  parcels: readonly LedgerParcel[]
+  bookings: readonly LedgerBooking[]
+  documents: readonly LedgerDocumentLine[]
+  /** The parcel an operator is restocking right now: it may clear its own document even when it is closed Replaced or Inspect (it is physically here). */
+  arrivingParcelId?: string
+}
 
 export type LedgerResult = {
   /** Parcel units assigned to each restock-at-once refund's booking, per `bookingKey(refundId, productId)`. */
@@ -139,7 +154,7 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 export function assignReturnParcels(input: LedgerInput): LedgerResult {
   const zero = toDecimal(0)
   const result: LedgerResult = { bookings: new Map(), documents: new Map(), documentOrder: [], bookingsByParcel: new Map(), bookingShortfall: zero, bookingShortfalls: [], parcelsLeft: new Map() }
-  type Pooled = { id: string; at: Date; restocked: boolean; noBookingProof: boolean; fenceResolvedAt: Date | null; left: Decimal; pinned: Map<string, Decimal> | null }
+  type Pooled = { id: string; at: Date; restocked: boolean; noProof: boolean; fenceResolvedAt: Date | null; left: Decimal; pinned: Map<string, Decimal> | null }
   const parcelsByKey = new Map<string, Pooled[]>()
   for (const parcel of input.parcels) {
     // A row with no quantity proves nothing (the arrival refuses to restock one too).
@@ -158,7 +173,7 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
         if (units.gt(0)) pinned.set(pin.lineId, (pinned.get(pin.lineId) ?? zero).add(units))
       }
     }
-    pool.push({ id: parcel.id, at: parcel.at, restocked, noBookingProof: (NEVER_PROVES_A_BOOKING as readonly string[]).includes(parcel.status), fenceResolvedAt, left: qty, pinned })
+    pool.push({ id: parcel.id, at: parcel.at, restocked, noProof: (NEVER_PROVES as readonly string[]).includes(parcel.status), fenceResolvedAt, left: qty, pinned })
     parcelsByKey.set(key, pool)
   }
   const claimsByKey = new Map<string, Claim[]>()
@@ -193,7 +208,7 @@ export function assignReturnParcels(input: LedgerInput): LedgerResult {
         if (toTake.lte(0)) break
         if (scope === 'legacy-restocked' && (!pooled.restocked || pooled.pinned !== null)) continue
         if (scope === 'unrestocked' && pooled.restocked) continue
-        if (forBooking && pooled.noBookingProof) continue
+        if (pooled.noProof && (forBooking || (scope === 'unrestocked' && pooled.id !== input.arrivingParcelId))) continue
         if (beforeAt && pooled.at.getTime() >= beforeAt.getTime()) continue
         if (!eligible(pooled, claimAt)) continue
         const units = pooled.left.lt(toTake) ? pooled.left : toTake
@@ -273,7 +288,7 @@ export type JudgedRefund = { refundId: string; quantities: ReadonlyMap<string, D
  */
 export async function loadReturnParcelLedger(
   client: LedgerReader,
-  params: { orderIds: readonly string[]; productIds: readonly string[]; judged?: JudgedRefund },
+  params: { orderIds: readonly string[]; productIds: readonly string[]; judged?: JudgedRefund; arrivingParcelId?: string },
 ): Promise<LedgerResult & { judgedKnown: boolean; judgedHasDocument: boolean; judgedWarehouseId: string | null }> {
   const orderIds = [...new Set(params.orderIds.filter(Boolean))]
   const productIds = [...new Set(params.productIds.filter(Boolean))]
@@ -345,5 +360,5 @@ export async function loadReturnParcelLedger(
     }
   }
   const bookings: LedgerBooking[] = [...booked.values()].map((entry) => ({ refundId: entry.refund.id, orderId: entry.refund.orderId, productId: entry.productId, qty: entry.qty, at: entry.refund.createdAt }))
-  return { ...assignReturnParcels({ parcels, bookings, documents }), judgedKnown, judgedHasDocument, judgedWarehouseId }
+  return { ...assignReturnParcels({ parcels, bookings, documents, arrivingParcelId: params.arrivingParcelId }), judgedKnown, judgedHasDocument, judgedWarehouseId }
 }

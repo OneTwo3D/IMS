@@ -83,8 +83,11 @@ test('a row already RESTOCKED before the claimant existed is an earlier return\'
   assert.equal(booked(run([parcel('a', 1, 10, { status: 'RESTOCKED', resolvedAt: day(13) })], [booking('r0', 1, 12)], []), 'r0'), '1', 'a booking may take a parcel restocked after it existed')
   for (const status of ['REPLACED', 'REFUNDED_ONLY', 'INSPECT']) {
     assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(5) })], [], d1), 'l1'), '0', `${status} resolved before`)
-    assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(9) })], [], d1), 'l1'), '1', `${status} resolved after`)
-    assert.equal(opened(run([parcel('a', 1, 2, { status })], [], d1), 'l1'), '1', `${status} with no resolve time is not fenced`)
+    // Owner rule 2026-12-14: only REFUNDED_ONLY proves a document's open unit; Replaced and Inspect never do (the parcel being restocked right now is the exception).
+    const proves = status === 'REFUNDED_ONLY' ? '1' : '0'
+    assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(9) })], [], d1), 'l1'), proves, `${status} resolved after`)
+    assert.equal(opened(run([parcel('a', 1, 2, { status })], [], d1), 'l1'), proves, `${status} with no resolve time is not fenced`)
+    if (status !== 'REFUNDED_ONLY') assert.equal(opened(assignReturnParcels({ parcels: [parcel('a', 1, 2, { status, resolvedAt: day(9) })], bookings: [], documents: d1, arrivingParcelId: 'a' }), 'l1'), '1', `${status} being restocked clears its own document`)
   }
   for (const status of ['NEW', 'UNDER_REVIEW', 'QUARANTINED']) assert.equal(opened(run([parcel('a', 1, 2, { status, resolvedAt: day(5) })], [], d1), 'l1'), '1', `${status} is never fenced`)
 })

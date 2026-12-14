@@ -739,7 +739,9 @@ test('[db] M2: a row the operator resolved WITHOUT a restock (replaced / refunde
     await resolved('REFUNDED_ONLY', 25)
     assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '0', 'old rows resolved to a non-return outcome prove nothing later')
     await resolved('REPLACED', 2)
-    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '1')
+    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '0', 'owner rule: a Replaced row never proves a document unit, even one resolved after the document existed')
+    await resolved('REFUNDED_ONLY', 2)
+    assert.equal((await panelRow(tx, fx.expectationId))!.qtyProvenReturned.toFixed(0), '1', 'a Refunded only row resolved after the document existed does')
   })
 })
 

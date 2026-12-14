@@ -261,7 +261,7 @@ export async function receiveReturnAgainstExpectationsTx(
   // THE SHARED LEDGER decides which of these lines THIS parcel clears (return-parcel-ledger.ts): a parcel that stands behind an earlier restock-at-once
   // refund's booking, or behind an older document, clears nothing here, so the arrival, the panel and the backorder gate can never give one parcel to two
   // refunds. A parcel the ledger does not know (erased, dismissed, adopted, not on this order) clears nothing: the units are booked as a plain restock.
-  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId] })
+  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId], arrivingParcelId: params.inboxId })
   const ledgerRank = new Map(ledger.documentOrder.map((lineId, index) => [lineId, index]))
   const candidates = [...openLines].sort((a, b) => (ledgerRank.get(a.line_id) ?? Number.MAX_SAFE_INTEGER) - (ledgerRank.get(b.line_id) ?? Number.MAX_SAFE_INTEGER))
   const plan = planReturnReceipt(params.qty, candidates.map((row) => ({

@@ -2,6 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { wmsReturnRestockRefusal, type ReturnCondition } from '@/lib/domain/inventory/quarantine-warehouse'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { applyReturnInboundStockTx, type RefundReturnRow } from '@/lib/domain/sales/refund-service'
+import { loadReturnParcelLedger } from '@/lib/domain/inventory/return-parcel-ledger'
 import { receiveReturnAgainstExpectationsTx, type ReceiptAccounting } from '@/lib/domain/sales/return-expectation-receipt'
 import { netUnpricedReturnRowsAgainstRefunds, priceUnpricedReturnRows, queueReturnRestockValueJournal } from '@/lib/domain/sales/return-restock-cost'
 
@@ -147,15 +148,17 @@ export async function restockWmsReturnInboxTx(
     const netted = await netUnpricedReturnRowsAgainstRefunds(tx, { inboxId: item.id, orderId: item.orderId, rows, bookedByRefundQty })
     if (netted.coveredQty > 0) {
       if (netted.rows.length === 0) {
-        // The refunded unit may be an EARLIER row an operator closed as Replaced or Inspect (it proves nothing while closed that way): name those rows.
-        const candidates = await tx.wmsReturnsInbox.findMany({
+        // The refunded unit may in fact be an EARLIER row an operator closed as Replaced or Inspect (it proves nothing while closed that way). Name only the rows the
+        // ledger's fence lets stand for a booking that has no parcel (not resolved before that booking existed): any other row was an earlier return's.
+        const ledger = await loadReturnParcelLedger(tx, { orderIds: [item.orderId], productIds: [item.productId] })
+        const candidates = (await tx.wmsReturnsInbox.findMany({
           where: { orderId: item.orderId, productId: item.productId, id: { not: item.id }, status: { in: ['REPLACED', 'INSPECT'] }, erasedAt: null },
-          select: { externalReturnId: true, status: true },
+          select: { externalReturnId: true, status: true, resolvedAt: true },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        })
+        })).filter((row) => ledger.bookingShortfalls.some((shortfall) => row.resolvedAt == null || row.resolvedAt.getTime() >= shortfall.at.getTime()))
         const candidateHint = candidates.length === 0
           ? ''
-          : ` If the refunded unit was an earlier parcel of this order and product that was closed as Replaced or Inspect (${candidates.map((row) => `${row.externalReturnId}: ${row.status === 'REPLACED' ? 'Replaced' : 'Inspect'}`).join(', ')}), re-close THAT one as Refunded only instead: Replaced and Inspect rows never prove a refunded unit, and marking this parcel Refunded only would leave a real unit unstocked.`
+          : ` Only if you know that an earlier parcel of this order and product was in fact this refund's own unit (${candidates.map((row) => `${row.externalReturnId}, closed ${row.status === 'REPLACED' ? 'Replaced' : 'Inspect'}`).join('; ')}) should you re-close that one as Refunded only instead and leave this parcel to be restocked. Never do that for a genuine exchange or an unrelated unit: the refund's unit would be counted as covered and this parcel stocked as well, one unit twice.`
         throw new Error(
           `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark this item Refunded only (closing it as Replaced or Inspect does not count: only Refunded only proves the refunded unit came back); it was not restocked again and nothing was valued or journalled.${candidateHint}`,
         )
