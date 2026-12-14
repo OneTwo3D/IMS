@@ -1248,12 +1248,12 @@ async function buildMixedWorld(rig: Rig): Promise<World & { zeroLineId: string; 
   }
 }
 
-type WcRefundSpec = { total: number; basis: 'NET' | 'GROSS' | null; lines?: Array<{ lineId: string; net: number; chargedTax?: number }> }
+type WcRefundSpec = { total: number; basis: 'NET' | 'GROSS' | null; lines?: Array<{ lineId: string | null; net: number; chargedTax?: number; postedTaxRate?: number }> }
 async function addWcRefund(rig: Rig, w: World, spec: WcRefundSpec) {
   await rig.db.salesOrderRefund.create({
     data: {
       orderId: w.orderId, externalRefundId: 9_000_000 + Math.floor(Math.random() * 1_000_000), totalForeign: String(spec.total), totalBase: String(spec.total), reason: 'WooCommerce refund', totalsBasis: spec.basis,
-      ...(spec.lines ? { lines: { create: spec.lines.map((l) => ({ salesOrderLineId: l.lineId, description: 'wc refund line', qty: '1', unitPriceBase: String(l.net), totalForeign: String(l.net), totalBase: String(l.net), ...(l.chargedTax != null ? { chargedTaxForeign: String(l.chargedTax) } : {}) })) } } : {}),
+      ...(spec.lines ? { lines: { create: spec.lines.map((l) => ({ ...(l.lineId ? { salesOrderLineId: l.lineId } : {}), ...(l.postedTaxRate != null ? { postedTaxRate: String(l.postedTaxRate) } : {}), description: 'wc refund line', qty: '1', unitPriceBase: String(l.net), totalForeign: String(l.net), totalBase: String(l.net), ...(l.chargedTax != null ? { chargedTaxForeign: String(l.chargedTax) } : {}) })) } } : {}),
     },
   })
 }
@@ -1309,7 +1309,7 @@ test('au4ra M1: a NET refund whose line tax cannot be established counts at its 
   const rig = await openRig()
   const restoreSetting = await enableRemovalCredit(rig)
   try {
-    // 1) no lines at all; 2) a line that names no sales line and states no VAT; 3) lines that do not add up to the header total.
+    // 1) no lines at all; 2) a line that names no sales line and states no VAT (and no frozen rate).
     const cases: WcRefundSpec[] = [
       { total: 100, basis: 'NET' },
       { total: 100, basis: 'NET', lines: [{ lineId: '', net: 100 }] },
@@ -1363,7 +1363,7 @@ test('au4ra M2: a WooCommerce refund that covers the removal is not offered agai
       await rig.poller.notifyReversalAdmins({ ...reversedOrder(w), orderNumber: w.prefix } as never, true, false, undefined, new Date(Date.now() - 3600_000))
     } finally { /* the notification is read and removed below, then the user */ }
     const alert = await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title: 'Payment reversal detected' } })
-    assert.match(alert.message, /covers FIRST/)
+    assert.match(alert.message, /records a payment removal of 30 GBP/)
     assert.match(alert.message, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
     await rig.db.notification.deleteMany({ where: { userId: admin.id } })
     await rig.db.user.delete({ where: { id: admin.id } })
@@ -1392,5 +1392,57 @@ test('au4ra: a chargeback REFUSED for a person covers the withdrawn removal thro
     const after = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { paidAt: true, paymentRemovedForeign: true } })
     assert.equal(after.paidAt, null)
     assert.equal(after.paymentRemovedForeign, null)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+async function expectWc(rig: Rig, w: World, removal: number, refunds: WcRefundSpec[], expect: { covered: true } | { counted: number; owed: number }) {
+  const { done } = await mixedReversal(rig, w, removal, refunds)
+  assert.equal(done.outcome, 'reversed')
+  if ('covered' in expect) {
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: ASKED } }), 0)
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 1)
+  } else {
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 0)
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
+    assert.match(ask.description, new RegExp(`refund\\(s\\) of ${expect.counted} GBP`))
+    assert.match(ask.description, new RegExp(`credit ${expect.owed} GBP by hand`))
+  }
+}
+
+test('au4ra r1 M: a monetary-only NET refund (one unlinked line, no stated VAT) is grossed up at its own frozen rate: 120 covers a 120 removal; without a frozen rate it counts at net', { skip }, async () => {
+  const rig = await openRig()
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    let w = await buildMixedWorld(rig)
+    try { await expectWc(rig, w, 120, [{ total: 100, basis: 'NET', lines: [{ lineId: null, net: 100, postedTaxRate: 0.2 }] }], { covered: true }) } finally { await w.cleanup() }
+    w = await buildMixedWorld(rig)
+    try { await expectWc(rig, w, 120, [{ total: 100, basis: 'NET', lines: [{ lineId: null, net: 100 }] }], { counted: 100, owed: 20 }) } finally { await w.cleanup() }
+  } finally { await restoreSetting() }
+})
+
+test('au4ra r1 L: a refund with a negative (discount) line counts at its net, never above it', { skip }, async () => {
+  const rig = await openRig()
+  const restoreSetting = await enableRemovalCredit(rig)
+  const w = await buildMixedWorld(rig)
+  try {
+    await expectWc(rig, w, 108, [{ total: 90, basis: 'NET', lines: [{ lineId: w.stdLineId, net: 100, chargedTax: 20 }, { lineId: null, net: -10, chargedTax: -2 }] }], { counted: 90, owed: 18 })
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra r1 L: lines that do not add up to the header total count the refund at its net header figure', { skip }, async () => {
+  const rig = await openRig()
+  const restoreSetting = await enableRemovalCredit(rig)
+  const w = await buildMixedWorld(rig)
+  try {
+    await expectWc(rig, w, 130, [{ total: 120, basis: 'NET', lines: [{ lineId: w.stdLineId, net: 100, chargedTax: 20 }] }], { counted: 120, owed: 10 })
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra r1 L: two refunds in one window add up (a NET zero-rated 100 and a GROSS 12 count 112): a 120 removal is short by 8', { skip }, async () => {
+  const rig = await openRig()
+  const restoreSetting = await enableRemovalCredit(rig)
+  const w = await buildMixedWorld(rig)
+  try {
+    await expectWc(rig, w, 120, [{ total: 100, basis: 'NET', lines: [{ lineId: w.zeroLineId, net: 100 }] }, { total: 12, basis: 'GROSS' }], { counted: 112, owed: 8 })
   } finally { await restoreSetting(); await w.cleanup() }
 })

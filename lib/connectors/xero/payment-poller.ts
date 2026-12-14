@@ -152,7 +152,7 @@ export async function notifyReversalAdmins(
     const row = await db.salesOrder.findUnique({ where: { id: order.id }, select: { paymentRemovedForeign: true, currency: true } })
     if (row?.paymentRemovedForeign != null && Number(row.paymentRemovedForeign) > 0) {
       const refunded = await sumWcRefundsGrossSince(db as unknown as Parameters<typeof sumWcRefundsGrossSince>[0], order.id, windowStart)
-      removalSplit = ` The order also records a payment removal of ${row.paymentRemovedForeign.toString()} ${row.currency}, which that refund covers FIRST.${wcSplitText(refunded, row.paymentRemovedForeign.toString(), row.currency)}`
+      removalSplit = ` The order also records a payment removal of ${row.paymentRemovedForeign.toString()} ${row.currency}.${wcSplitText(refunded, row.paymentRemovedForeign.toString(), row.currency)}`
     }
   }
   // o3d-w00 (Codex r10 #1): this alert is written BEFORE paidAt is cleared, because clearing it is what

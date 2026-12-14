@@ -129,7 +129,7 @@ export async function sumWcRefundsGrossSince(tx: Prisma.TransactionClient, order
     where: { orderId, externalRefundId: { not: null }, createdAt: { gte: since }, deletedAt: null },
     select: {
       totalForeign: true, totalsBasis: true, statedGrossForeign: true,
-      lines: { select: { totalForeign: true, chargedTaxForeign: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
+      lines: { select: { totalForeign: true, chargedTaxForeign: true, postedTaxRate: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
     },
   })
   let sum = toDecimal(0)
@@ -144,10 +144,12 @@ export async function sumWcRefundsGrossSince(tx: Prisma.TransactionClient, order
 }
 
 /** A NET refund's gross, built per line; whatever cannot be placed is counted at its net (an understatement, so the hand-credit warning is the one that fires). */
-function netRefundAsGross(r: { totalForeign: DecimalInput; lines: Array<{ totalForeign: DecimalInput; chargedTaxForeign: DecimalInput | null; salesOrderLine: { totalForeign: DecimalInput; taxForeign: DecimalInput } | null }> }): Decimal {
+function netRefundAsGross(r: { totalForeign: DecimalInput; lines: Array<{ totalForeign: DecimalInput; chargedTaxForeign: DecimalInput | null; postedTaxRate?: DecimalInput | null; salesOrderLine: { totalForeign: DecimalInput; taxForeign: DecimalInput } | null }> }): Decimal {
   const header = toDecimal(r.totalForeign)
   let linesNet = toDecimal(0)
   let tax = toDecimal(0)
+  // A negative line (a discount) carries negative VAT that is not placed here: the refund counts at its net, which cannot overstate.
+  if (r.lines.some((l) => compareDecimal(toDecimal(l.totalForeign), 0) < 0)) return header
   for (const l of r.lines) {
     const net = toDecimal(l.totalForeign)
     linesNet = linesNet.plus(net)
@@ -157,7 +159,11 @@ function netRefundAsGross(r: { totalForeign: DecimalInput; lines: Array<{ totalF
       continue
     }
     const sl = l.salesOrderLine
-    if (!sl) continue
+    if (!sl) {
+      // A monetary-only refund line (no sales line, no stated VAT): its own frozen rate is the rate its credit note posts at.
+      if (l.postedTaxRate != null && compareDecimal(l.postedTaxRate, 0) >= 0 && compareDecimal(net, 0) > 0) tax = tax.plus(net.mul(toDecimal(l.postedTaxRate)))
+      continue
+    }
     const slNet = toDecimal(sl.totalForeign)
     const slTax = toDecimal(sl.taxForeign)
     // Placeable only against a positive stored net, a non-negative stored tax and a credit that is a share (0 to 100%) of that net; otherwise it adds no tax (counted at net).
@@ -184,7 +190,8 @@ export function splitWcRefundAgainstRemoval(refunded: DecimalInput, removal: Dec
 /** The one-use sentence: how much of the window's WooCommerce refund(s) this removal consumed, so the reversal alert's "verify the refund covers the reversal" is not applied to the same money again. */
 export function wcSplitText(refunded: DecimalInput | undefined, removal: DecimalInput, currency: string): string {
   const { againstRemoval, leftForRest } = splitWcRefundAgainstRemoval(refunded ?? 0, removal, currency)
-  return ` ${againstRemoval.toString()} ${currency} of the WooCommerce refund(s) is set against this removal and is NOT available against the rest of the reversed payment: only ${leftForRest.toString()} ${currency} of the refund(s) is left for it.`
+  const partial = compareDecimal(roundMoney(refunded ?? 0, currency), roundMoney(removal, currency)) < 0 ? ' (it covers only part of the removal)' : ''
+  return ` ${againstRemoval.toString()} ${currency} of the WooCommerce refund(s) is set against this removal${partial} and is NOT available against the rest of the reversed payment: only ${leftForRest.toString()} ${currency} of the refund(s) is left for it.`
 }
 
 /** Whole minor units of `amount` in `currency`. */
