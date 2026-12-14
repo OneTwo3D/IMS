@@ -106,7 +106,7 @@ type ClearedReport = { level: 'INFO' | 'WARNING' | 'ERROR'; action: string; desc
 export type RemovalClearCoverage = 'chargeback-refused' | 'voided' | 'wc-refund'
 
 const COVERAGE_TEXT: Record<RemovalClearCoverage, string> = {
-  'chargeback-refused': 'the chargeback credit note was refused and the WHOLE order is credited by hand (see the reversal alert)',
+  'chargeback-refused': 'the chargeback credit note was refused for a person, and the reversal alert covers crediting the WHOLE order',
   voided: 'the invoice is VOIDED in the accounting system, which has already reversed the whole receivable',
   'wc-refund': 'a WooCommerce refund already reversed the order',
 }
