@@ -5168,7 +5168,7 @@ async function healHandLinkedTasksAfterIdRecorded(orderId: string, externalOrder
     await logActivity({
       entityType: 'SALES_ORDER', entityId: orderId, action: 'wms_hand_linked_task_heal_failed', tag: 'sync', level: 'WARNING',
       description: `The warehouse task for this hand-linked order could not be pointed at the warehouse order id that was just recorded (${reason}). The task is still open: search the warehouse system by the order reference.`,
-      metadata: { connector: 'mintsoft', externalOrderId },
+      metadata: { externalOrderId },
       resolveUser: false,
     }).catch(() => undefined)
   }

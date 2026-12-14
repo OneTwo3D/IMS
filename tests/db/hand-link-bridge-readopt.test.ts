@@ -346,7 +346,8 @@ test('L3 (low fixes): a handled hold whose payload has no inWarehouse field rais
   t.after(() => cleanup(w, s.orderId))
   await surface(w, s.externalOrderId)
   const row = (await openRows(w, s.orderId))[0]!
-  const { inWarehouse: _drop, ...rest } = row.payload as Record<string, unknown>
+  const rest = { ...(row.payload as Record<string, unknown>) }
+  delete rest.inWarehouse
   await w.db.shoppingSyncLog.update({ where: { id: row.id }, data: { status: 'SYNCED', payload: rest as never } })
   await bridgeLink(w, s.orderId, synced)
   const raised = await tasks(w, s.orderId)
