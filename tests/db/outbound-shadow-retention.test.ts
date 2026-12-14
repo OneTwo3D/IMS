@@ -12,14 +12,16 @@ import { config } from 'dotenv'
  * run with its own query shape against the original rows, then again after the REAL compaction has run, and must answer identically; a control
  * proves the compaction really changed the rows.
  *
- * Probe rows carry a unique subject id and are removed afterwards. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ * Probe rows carry a unique subject id and are removed afterwards. The compaction is a whole-table job, so every test that runs it first REFUSES unless no
+ * other row of the destination is eligible (a scratch database, as test:db uses) and afterwards asserts no row outside the probe set changed; the
+ * attestations and settings it writes are removed or restored. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
   throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1: tests/db/outbound-shadow-retention.test.ts would have been skipped.')
 }
 
-const ENV_KEYS = ['PRODUCER_HOLD_ENFORCED_DESTINATIONS', 'XERO_WRITE_ALLOWED_TENANT', 'XERO_WRITES_LIVE_FROM']
+const ENV_KEYS = ['PRODUCER_HOLD_ENFORCED_DESTINATIONS', 'XERO_WRITE_ALLOWED_TENANT', 'XERO_WRITES_LIVE_FROM', 'MINTSOFT_WRITE_ALLOWED', 'MINTSOFT_WRITES_LIVE_FROM']
 const XERO_LIVE = {
   PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero',
   XERO_WRITE_ALLOWED_TENANT: '123e4567-e89b-12d3-a456-426614174000',
@@ -53,6 +55,19 @@ async function load() {
   const { payloadDigest } = await import('../../lib/domain/outbound-shadow/digest.ts')
   const evidence = await import('../../lib/domain/outbound-shadow/durable-evidence.ts')
   return { db, retention, findShadowOfWork, payloadDigest, evidence }
+}
+
+/** The compaction acts on the whole table, not on probe rows: never run it where it would touch rows that are not ours. */
+async function assertNoForeignEligibleRows(d: Awaited<ReturnType<typeof load>>, tag: string, destinations: string[]) {
+  const foreign = await d.db.outboundShadowWrite.count({
+    where: { destination: { in: destinations }, compactedAt: null, lastProducedAt: { lt: monthsAgo(5) }, NOT: { subjectId: { startsWith: `osr-${tag}` } } },
+  })
+  assert.equal(foreign, 0, `refusing to run: ${foreign} real shadow row(s) older than 5 months would be compacted irreversibly; run test:db against a scratch database`)
+}
+
+async function foreignFingerprint(d: Awaited<ReturnType<typeof load>>, tag: string) {
+  const rows = await d.db.outboundShadowWrite.findMany({ where: { NOT: { subjectId: { startsWith: `osr-${tag}` } } }, select: { id: true, compactedAt: true, summary: true }, orderBy: { id: 'asc' } })
+  return JSON.stringify(rows)
 }
 
 async function seedAttestationsAndStamp(d: Awaited<ReturnType<typeof load>>, t: { after: (fn: () => Promise<unknown>) => void }, stamp: Date | null) {
@@ -130,6 +145,8 @@ test('RETENTION: reader decisions are identical for the original and the compact
     return out
   }
 
+  await assertNoForeignEligibleRows(d, tag, ['xero', 'mintsoft'])
+  const foreignBefore = await foreignFingerprint(d, tag)
   await seedAttestationsAndStamp(d, t, monthsAgo(7))
   const before = await battery()
   // CONTROL: the battery really finds the rows (an all-empty answer would make the comparison vacuous).
@@ -165,6 +182,7 @@ test('RETENTION: reader decisions are identical for the original and the compact
 
   // A second run skips the compacted rows.
   assert.equal(await withEnv(XERO_LIVE, () => d.retention.compactOutboundShadowWrites(d.db)), 0)
+  assert.equal(await foreignFingerprint(d, tag), foreignBefore, 'no row outside the probe set was touched')
 })
 
 test('RETENTION: nothing is compacted while the hold is on, and the stamp is removed', { skip }, async (t) => {
@@ -183,8 +201,64 @@ test('RETENTION: first night live stamps the instant and compacts nothing, howev
   const tag = randomUUID()
   t.after(() => d.db.outboundShadowWrite.deleteMany({ where: { subjectId: { startsWith: `osr-${tag}` } } }))
   await d.db.outboundShadowWrite.create({ data: { destination: 'xero', operation: 'sales.invoice', subjectType: 'SalesOrder', subjectId: `osr-${tag}-a`, payloadDigest: 'a'.repeat(64), summary: { amount: '1' }, reason: 'no_grant', owner: 'xeroom', phase: 'P1', grantState: 'absent', firstProducedAt: monthsAgo(30), lastProducedAt: monthsAgo(30) } })
+  await assertNoForeignEligibleRows(d, tag, ['xero'])
   await seedAttestationsAndStamp(d, t, null)
   assert.equal(await withEnv(XERO_LIVE, () => d.retention.compactOutboundShadowWrites(d.db)), 0)
   assert.equal((await d.db.outboundShadowWrite.findFirstOrThrow({ where: { subjectId: `osr-${tag}-a` } })).compactedAt, null)
   assert.ok(await d.db.setting.findUnique({ where: { key: d.retention.liveSinceSettingKey('xero') } }), 'the first live night is stamped')
+})
+
+test('RETENTION: work produced again onto a compacted row still matches it, leaves it compacted, and Mintsoft compacts on its own live-from', { skip }, async (t) => {
+  const d = await load()
+  const tag = randomUUID()
+  const old = monthsAgo(8)
+  const payload = { doc: tag }
+  t.after(() => d.db.outboundShadowWrite.deleteMany({ where: { subjectId: { startsWith: `osr-${tag}` } } }))
+  const subjectId = `osr-${tag}-order`
+  const wmsId = `osr-${tag}-wms`
+  const base = { payloadDigest: d.payloadDigest(payload), reason: 'no_grant', owner: 'xeroom', phase: 'P1', grantState: 'absent', firstProducedAt: old, lastProducedAt: old, occurrences: 2 }
+  await d.db.outboundShadowWrite.createMany({
+    data: [
+      { ...base, destination: 'xero', operation: 'sales.invoice', subjectType: 'SalesOrder', subjectId, summary: { type: 'SALES_INVOICE', amount: '9.99', keyDigest: sha('k') } },
+      { ...base, destination: 'mintsoft', operation: 'order.create', subjectType: 'SalesOrder', subjectId: wmsId, summary: { type: 'ORDER', reference: 'SO-1' } },
+    ],
+  })
+  await assertNoForeignEligibleRows(d, tag, ['xero', 'mintsoft'])
+  const foreignBefore = await foreignFingerprint(d, tag)
+  await seedAttestationsAndStamp(d, t, monthsAgo(7))
+  const mintsoftKey = d.retention.liveSinceSettingKey('mintsoft')
+  const mintsoftBefore = await d.db.setting.findUnique({ where: { key: mintsoftKey } })
+  t.after(async () => {
+    if (mintsoftBefore) await d.db.setting.upsert({ where: { key: mintsoftKey }, create: { key: mintsoftKey, value: mintsoftBefore.value }, update: { value: mintsoftBefore.value } })
+    else await d.db.setting.deleteMany({ where: { key: mintsoftKey } })
+  })
+  await d.db.setting.upsert({ where: { key: mintsoftKey }, create: { key: mintsoftKey, value: monthsAgo(7).toISOString() }, update: { value: monthsAgo(7).toISOString() } })
+  const live = { ...XERO_LIVE, PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero,mintsoft', MINTSOFT_WRITE_ALLOWED: 'https://api.mintsoft.co.uk|89', MINTSOFT_WRITES_LIVE_FROM: '2026-01-01T00:00:00Z' }
+  assert.ok(await withEnv(live, () => d.retention.compactOutboundShadowWrites(d.db)) >= 2)
+  const compactedRow = await d.db.outboundShadowWrite.findFirstOrThrow({ where: { subjectId } })
+  assert.ok(compactedRow.compactedAt)
+  assert.deepEqual(compactedRow.summary, { type: 'SALES_INVOICE', keyDigest: sha('k') })
+  assert.ok((await d.db.outboundShadowWrite.findFirstOrThrow({ where: { subjectId: wmsId } })).compactedAt, 'Mintsoft compacted once its own step is live')
+
+  // The same work comes round again: the compacted row is counted (not duplicated), stays compacted, and every reader still matches it.
+  const { recordOutboundShadow } = await import('../../lib/domain/outbound-shadow/record.ts')
+  const recorded = await recordOutboundShadow(d.db, {
+    destination: 'xero', operation: 'sales.invoice', subjectType: 'SalesOrder', subjectId, payload,
+    summary: { type: 'SALES_INVOICE', amount: '9.99', keyDigest: sha('k') },
+    decision: { disposition: 'SHADOW', reason: 'no_grant', owner: 'xeroom', phase: 'P1', cutoff: null, grant: 'absent' },
+  })
+  assert.equal(recorded.inserted, false)
+  assert.equal(recorded.id, compactedRow.id)
+  assert.equal(recorded.occurrences, 3)
+  const again = await d.db.outboundShadowWrite.findFirstOrThrow({ where: { subjectId } })
+  assert.equal(again.compactedAt?.getTime(), compactedRow.compactedAt?.getTime(), 'compacted_at is left as it was')
+  assert.deepEqual(again.summary, compactedRow.summary, 'the summary is not refilled')
+  assert.equal(await d.db.outboundShadowWrite.count({ where: { subjectId } }), 1)
+  const work = { destination: 'xero', operations: ['sales.invoice'], subjectType: 'SalesOrder', subjectId, payload, type: 'SALES_INVOICE' }
+  assert.equal((await d.findShadowOfWork(d.db, { ...work, idempotencyKey: 'k' }))?.id, compactedRow.id)
+  assert.equal((await d.findShadowOfWork(d.db, { ...work, subjectLevel: true }))?.id, compactedRow.id)
+  assert.equal((await d.evidence.findDurableShadowRecords(d.db, 'xero', [{ subjectType: 'SalesOrder', exactIds: [subjectId] }])).length, 1)
+  // The row was produced again just now, so a further run leaves it alone.
+  assert.equal(await withEnv(live, () => d.retention.compactOutboundShadowWrites(d.db)), 0)
+  assert.equal(await foreignFingerprint(d, tag), foreignBefore, 'no row outside the probe set was touched')
 })

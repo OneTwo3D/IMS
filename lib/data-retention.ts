@@ -17,7 +17,7 @@ import { ledgerStanding, namesADocument } from '@/lib/domain/accounting/ledger-s
 import { invoiceRowTombstonePayload, POSTED_INVOICE_RECORD_WHERE, postedInvoicePayloadProjection } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { REMOTE_MONEY_EVIDENCE_TYPES } from '@/lib/domain/accounting/remote-money-evidence'
 import { UNRESOLVED_ABANDONED_CLAIM_WHERE } from '@/lib/domain/accounting/unresolved-abandoned-claim'
-import { compactOutboundShadowWrites } from '@/lib/domain/outbound-shadow/retention'
+import { compactOutboundShadowWrites, newShadowRetentionReport } from '@/lib/domain/outbound-shadow/retention'
 import {
   compactableInboundEventWhere,
   inboundEventCompactionData,
@@ -163,6 +163,8 @@ export async function purgeExpiredData(): Promise<{
   wmsSyncJobsDeleted: number
   /** Outbound shadow records COMPACTED (never deleted), 6 months after their destination's writes were first seen live. */
   outboundShadowWritesCompacted: number
+  /** Failures of that compaction (recorded in the activity log); a failure never stops the rest of the run. */
+  outboundShadowCompactionFailures: number
   /**
    * Expired-but-unresolved accounting sync rows reduced to an attribution-only tombstone: unresolved
    * back-reference evidence (o3d-9kek) and unresolved abandoned claims (o3d-nepa). One counter for
@@ -187,6 +189,7 @@ export async function purgeExpiredData(): Promise<{
   let wmsInboundEventsCompacted = 0
   let wmsSyncJobsDeleted = 0
   let outboundShadowWritesCompacted = 0
+  let outboundShadowCompactionFailures = 0
   let backReferenceEvidenceCompacted = 0
   let backReferenceEvidenceKeptUnsummarisable = 0
   const unsummarisableSyncLogIds: string[] = []
@@ -760,7 +763,36 @@ export async function purgeExpiredData(): Promise<{
 
   // Outbound shadow records — COMPACT to a tombstone in batches (never delete: the guards read them), 6 months after the destination's egress was first seen open
   // (lib/domain/outbound-shadow/retention.ts). No setting: the policy is fixed, and nothing is compacted while the hold is on or its end cannot be read.
-  outboundShadowWritesCompacted = await compactOutboundShadowWrites(db)
+  // It never takes the rest of the run down: a failure is recorded in the activity log and the run goes on (nothing is compacted for what failed).
+  const shadowReport = newShadowRetentionReport()
+  try {
+    outboundShadowWritesCompacted = await compactOutboundShadowWrites(db, process.env, new Date(), shadowReport)
+  } catch (error) {
+    shadowReport.failures.push(error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300))
+  }
+  outboundShadowCompactionFailures = shadowReport.failures.length
+  if (shadowReport.failures.length > 0) {
+    await logActivity({
+      entityType: 'SYSTEM',
+      action: 'outbound_shadow_compaction_failed',
+      tag: 'system',
+      level: 'WARNING',
+      description: `Outbound shadow record compaction failed and was skipped for tonight: ${shadowReport.failures.join('; ')}`,
+      metadata: { failures: shadowReport.failures },
+      resolveUser: false,
+    })
+  }
+  for (const removed of shadowReport.stampsRemoved) {
+    await logActivity({
+      entityType: 'SYSTEM',
+      action: 'outbound_shadow_compaction_stopped',
+      tag: 'system',
+      level: 'WARNING',
+      description: `Outbound shadow records for ${removed.destination} will not be compacted: its writes no longer read as live (${removed.state === 'legacy' ? 'write enforcement switched off for it' : 'a rollback, a lost grant or a missing confirmation'}), so the 6-month count was cleared. It starts again only after the destination is seen live again.`,
+      metadata: { destination: removed.destination, state: removed.state },
+      resolveUser: false,
+    })
+  }
 
   // Stock movements — hard delete (exclude historical import types)
   const movementMonths = settings.retention_stock_movements_months
@@ -864,10 +896,10 @@ export async function purgeExpiredData(): Promise<{
       action: 'cleanup',
       tag: 'system',
       description: `Data retention cleanup: ${parts.join(', ')}`,
-      metadata: { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, unsummarisableSyncLogIds, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, salesOrdersArchived, purchaseOrdersArchived, customersArchived },
+      metadata: { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, unsummarisableSyncLogIds, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, outboundShadowCompactionFailures, salesOrdersArchived, purchaseOrdersArchived, customersArchived },
       resolveUser: false,
     })
   }
 
-  return { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, salesOrdersArchived, purchaseOrdersArchived, customersArchived }
+  return { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, outboundShadowCompactionFailures, salesOrdersArchived, purchaseOrdersArchived, customersArchived }
 }

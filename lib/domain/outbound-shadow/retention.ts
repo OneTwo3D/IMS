@@ -15,12 +15,13 @@
  *            accounting_sync_log_id, owner, phase, grant_state, and summary keys `type`, `keyDigest`, `paymentId`
  *   cleared  every other summary key (document ids, amounts, dates, the connector) and `cutoff`
  *
- * and `compacted_at` is set, which later runs skip. tests/outbound-shadow-retention-readers.test.ts proves each reader decides identically.
+ * and `compacted_at` is set, which later runs skip. tests/db/outbound-shadow-retention.test.ts proves each reader decides identically, and tests/outbound-shadow-summary-keys-guard.test.ts fails when any reader filters on a summary key outside SHADOW_SUMMARY_KEPT_KEYS (the compaction SQL is built from that same list).
  *
  * WHEN THE HOLD WENT OFF is recorded, not read from the environment: the first night a destination's egress reads OPEN (the producer's own
  * per-operation verdict, attestation included, for every operation IMS owns after the flip) a settings row stamps that instant; a night it reads
- * held (a rollback, a lost grant, a missing confirmation) removes the stamp, so a later re-grant starts the 6 months again. Anything unreadable
- * is held, and held compacts nothing.
+ * held (a rollback, a lost grant, a missing confirmation, enforcement switched off) removes the stamp, so a later re-grant starts the 6 months again, and
+ * a WARNING is reported once (the caller logs it) so a permanent stop is visible. Only a rollback that SPANS a nightly run is seen: one lifted again before
+ * the next run leaves the old stamp. Anything unreadable is held, and held compacts nothing. A failure never propagates: it is recorded in the report.
  */
 
 import { Prisma } from '@/app/generated/prisma/client'
@@ -28,7 +29,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { OUTBOUND_CONNECTORS, type OutboundConnector } from '@/lib/security/outbound-write-hold-constants'
 import { producerOperationEgressVerdict } from '@/lib/security/producer-seam'
 import { WRITER_OWNERSHIP_MAP, type OwnershipRow } from '@/lib/security/writer-ownership-map'
-import { WRITER_ATTESTATION_KINDS } from '@/lib/security/writer-attestation-constants'
+import { readAttestationKinds } from '@/lib/security/writer-attestation-snapshot'
 
 /** Months a shadow row is kept whole after the destination went live. */
 export const SHADOW_RETENTION_MONTHS_AFTER_FLIP = 6
@@ -46,20 +47,36 @@ export function liveSinceSettingKey(destination: OutboundConnector): string {
 
 type Env = Record<string, string | undefined>
 
+/** Why a destination's egress is not open (or 'open'): for the report that makes a permanent stop visible. */
+export type DestinationEgressState = 'open' | 'legacy' | 'held' | 'no_operations'
+
 /**
  * Whether EVERY operation of the destination that IMS owns after the switch is open at egress right now, by the producer's own per-operation
- * verdict (grant, live-from instant, IMS ownership and the owner's confirmation). False when the destination is not enforced, has no such
- * operation, or anything cannot be read.
+ * verdict (grant, live-from instant, IMS ownership and the owner's confirmation). Not open when the destination is not enforced ('legacy'), has
+ * no such operation, or any operation is held or cannot be read.
  */
+export function destinationEgressState(
+  destination: OutboundConnector,
+  context: { env: Env; now: Date; attestations: ReadonlySet<string> },
+): DestinationEgressState {
+  const operations = (WRITER_OWNERSHIP_MAP as readonly OwnershipRow[]).filter(
+    (row) => row.destination === destination && row.step !== 'never' && row.owners.P2 === 'IMS',
+  )
+  if (operations.length === 0) return 'no_operations'
+  let legacy = false
+  for (const row of operations) {
+    const kind = producerOperationEgressVerdict(destination, row.operation as never, context).kind
+    if (kind === 'legacy') legacy = true
+    else if (kind !== 'open') return 'held'
+  }
+  return legacy ? 'legacy' : 'open'
+}
+
 export function destinationEgressOpen(
   destination: OutboundConnector,
   context: { env: Env; now: Date; attestations: ReadonlySet<string> },
 ): boolean {
-  const operations = (WRITER_OWNERSHIP_MAP as readonly OwnershipRow[]).filter(
-    (row) => row.destination === destination && row.step !== 'never' && row.owners.P2 === 'IMS',
-  )
-  if (operations.length === 0) return false
-  return operations.every((row) => producerOperationEgressVerdict(destination, row.operation as never, context).kind === 'open')
+  return destinationEgressState(destination, context) === 'open'
 }
 
 function daysInUtcMonth(year: number, monthIndex: number): number {
@@ -91,12 +108,20 @@ type RetentionClient = {
   writerAttestation: { findFirst(args: { where: { kind: string }; select: { id: true } }): Promise<{ id: string } | null> }
 }
 
-async function readAttestations(client: RetentionClient): Promise<ReadonlySet<string>> {
-  const kinds = new Set<string>()
-  for (const kind of WRITER_ATTESTATION_KINDS) {
-    if (await client.writerAttestation.findFirst({ where: { kind }, select: { id: true } })) kinds.add(kind)
-  }
-  return kinds
+/** What a run saw, for the caller to log. Filled in place; the compaction itself never throws. */
+export type ShadowRetentionReport = {
+  /** A destination whose live-since stamp was removed because its egress no longer reads open (a rollback, a lost grant, enforcement off). */
+  stampsRemoved: Array<{ destination: OutboundConnector; state: Exclude<DestinationEgressState, 'open'> }>
+  /** Failures that stopped the run (or one destination of it) from compacting; nothing was compacted for what failed. */
+  failures: string[]
+}
+
+export function newShadowRetentionReport(): ShadowRetentionReport {
+  return { stampsRemoved: [], failures: [] }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)
 }
 
 /** Compacts expired shadow rows in batches; returns the number compacted. Fails safe: any unreadable input compacts nothing. */
@@ -104,30 +129,56 @@ export async function compactOutboundShadowWrites(
   client: RetentionClient,
   env: Env = process.env,
   now: Date = new Date(),
+  report: ShadowRetentionReport = newShadowRetentionReport(),
 ): Promise<number> {
   let attestations: ReadonlySet<string>
   try {
-    attestations = await readAttestations(client)
-  } catch {
+    attestations = await readAttestationKinds(client)
+  } catch (error) {
+    report.failures.push(`confirmations unreadable: ${describe(error)}`)
     return 0
   }
   let compacted = 0
   for (const destination of OUTBOUND_CONNECTORS) {
+    try {
+      compacted += await compactDestination(client, destination, env, now, attestations, report)
+    } catch (error) {
+      report.failures.push(`${destination}: ${describe(error)}`)
+    }
+  }
+  return compacted
+}
+
+async function compactDestination(
+  client: RetentionClient,
+  destination: OutboundConnector,
+  env: Env,
+  now: Date,
+  attestations: ReadonlySet<string>,
+  report: ShadowRetentionReport,
+): Promise<number> {
+  let compacted = 0
+  {
     const key = liveSinceSettingKey(destination)
-    if (!destinationEgressOpen(destination, { env, now, attestations })) {
-      // Held (or unreadable): the stamp goes, so a later re-grant counts its 6 months from its own first live night.
+    const state = destinationEgressState(destination, { env, now, attestations })
+    if (state !== 'open') {
+      // Held (or unreadable): the stamp goes, so a later re-grant counts its 6 months from its own first live night. A stamp that goes is reported once.
+      const had = await client.setting.findUnique({ where: { key } })
       await client.setting.deleteMany({ where: { key } })
-      continue
+      if (had) report.stampsRemoved.push({ destination, state })
+      return 0
     }
     const stamp = await client.setting.findUnique({ where: { key } })
     const stamped = stamp ? new Date(stamp.value) : null
     if (stamped === null || !Number.isFinite(stamped.getTime())) {
       await client.setting.upsert({ where: { key }, create: { key, value: now.toISOString() }, update: { value: now.toISOString() } })
-      continue
+      return 0
     }
     const cutoff = shadowCompactCutoff(stamped, now)
-    if (cutoff === null) continue
+    if (cutoff === null) return 0
     const cutoffIso = cutoff.toISOString()
+    // Bound parameters, from the one constant list the readers are guarded against (never string-built).
+    const keptKeys = Prisma.join([...SHADOW_SUMMARY_KEPT_KEYS])
     for (let batch = 0; batch < SHADOW_PRUNE_MAX_BATCHES; batch++) {
       const rows = await client.$queryRaw(Prisma.sql`
         WITH doomed AS (
@@ -141,7 +192,7 @@ export async function compactOutboundShadowWrites(
         ), compacted AS (
           UPDATE "outbound_shadow_writes" AS w
              SET "summary" = CASE WHEN jsonb_typeof(w."summary") = 'object'
-                   THEN COALESCE((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(w."summary") AS e WHERE e.key IN ('type', 'keyDigest', 'paymentId')), '{}'::jsonb)
+                   THEN COALESCE((SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(w."summary") AS e WHERE e.key IN (${keptKeys})), '{}'::jsonb)
                    ELSE '{}'::jsonb END,
                  "cutoff" = NULL,
                  "compacted_at" = (clock_timestamp() AT TIME ZONE 'UTC')

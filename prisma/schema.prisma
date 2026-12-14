@@ -5656,6 +5656,7 @@ model OutboundShadowWrite {
 
   @@unique([destination, operation, subjectType, subjectId, payloadDigest], map: "outbound_shadow_writes_work_key")
   @@index([destination, lastProducedAt], map: "outbound_shadow_writes_destination_last_idx")
+  // Partial index (migration only): (destination, last_produced_at) WHERE compacted_at IS NULL, for the retention scan. Prisma cannot declare it.
   @@map("outbound_shadow_writes")
 }
 

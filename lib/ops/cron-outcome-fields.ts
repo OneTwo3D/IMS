@@ -44,7 +44,7 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
     consumed: ['failed', 'backReferenceRepair.failed', 'creditNoteAllocationReenqueue.failed', 'landedCostJournalOutbox.failed', 'provisionalPostingRefusals.failed', 'errors'],
     ignored: { provisionalPostingRefusals: 'the replay result as a whole; its failure count is `provisionalPostingRefusals.failed`, which is consumed' },
   },
-  'activity-cleanup': { consumed: ['attachmentFiles.failed'] },
+  'activity-cleanup': { consumed: ['attachmentFiles.failed', 'dataRetention.outboundShadowCompactionFailures'] },
   backup: { consumed: ['error', 'uploadError', 'cleanupError'], skipState: { skipped: true, reason: 'x' } },
   'delivery-status': { consumed: ['failed'] },
   'email-outbox': {

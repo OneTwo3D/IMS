@@ -104,7 +104,8 @@ export function resetAttestationSnapshotForTests(): void {
   current.lastAttemptAt = 0
 }
 
-async function readAll(db: Reader): Promise<Set<string>> {
+/** Which confirmation kinds are on record (any row of the kind). The one reader: the producer path and the retention job both use it. */
+export async function readAttestationKinds(db: Reader): Promise<Set<string>> {
   const kinds = new Set<string>()
   for (const kind of WRITER_ATTESTATION_KINDS) {
     if (await db.writerAttestation.findFirst({ where: { kind }, select: { id: true } })) kinds.add(kind)
@@ -118,7 +119,7 @@ async function readAll(db: Reader): Promise<Set<string>> {
  */
 export async function refreshAttestationSnapshot(db: Reader): Promise<void> {
   const current = slot()
-  const read = await readAll(db)
+  const read = await readAttestationKinds(db)
   if (current.kinds !== null) for (const kind of current.kinds) read.add(kind)
   current.kinds = read
 }
