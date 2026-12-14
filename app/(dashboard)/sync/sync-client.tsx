@@ -229,7 +229,7 @@ function ErasureRequestCard({
       <p className="text-xs text-muted-foreground">
         When on, <strong>Anonymise</strong> on a contact that has a storefront account or orders first asks WooCommerce to run its own personal-data erasure request (the o3d-privacy plugin&apos;s
         <code className="mx-1 rounded bg-muted px-1 py-0.5">erasure-api</code> module, which must be enabled on the store). The operator&apos;s click confirms the request; the customer is not emailed.
-        IMS erases locally only after the storefront request completed. Off by default. Use a dedicated WordPress user whose role has only the capability <em>erase_others_personal_data</em>, with an application password.
+        IMS erases locally only after the storefront request completed. Off by default. Use a dedicated WordPress user with its own application password. It must pass both <em>erase_others_personal_data</em> and <em>delete_users</em>, which in WordPress means an Administrator-equivalent role (a role with only the first capability does not work), so protect this credential as shop-admin.
       </p>
       <label className="flex items-center gap-2 text-sm cursor-pointer">
         <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} className="rounded border-input" />

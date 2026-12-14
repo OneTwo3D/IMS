@@ -15,7 +15,7 @@ const state = {
   logged: [] as Array<Record<string, unknown>>,
   customers: [] as Array<{ id: string; email: string | null; _count: { shoppingLinks: number } }>,
   orderLinks: [] as Array<{ order: { customerId: string } }>,
-  pending: null as { id: string } | null,
+  pending: null as { id: string; memberIds: string[]; excludedMemberIds: string[] } | null,
   clusterIds: [] as string[],
   asked: [] as string[],
 }
@@ -37,7 +37,7 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       customerClusterErasure: { findFirst: async () => state.pending },
-      customer: { findMany: async () => state.customers },
+      customer: { findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)) },
       shoppingOrderLink: { findMany: async () => state.orderLinks },
     },
   },
@@ -165,21 +165,78 @@ test('step: a failed, held or incomplete call refuses (so IMS erases nothing), i
     make()
     const r = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
     assert.equal(r.ok, false)
-    assert.match((r as { error: string }).error, /Nothing was erased in IMS/)
+    assert.match((r as { error: string }).error, /Nothing (else )?was erased|already erased 0|Nothing was erased in IMS or at the storefront/)
     assert.equal(state.logged.length, 1, 'stopped at the first failure')
     assert.equal(state.logged[0]!.level, 'WARNING')
   }
 })
 
-test('step: a changed person (the list the operator saw is not the cluster) is refused before anything is sent, unless an erasure is already open', async () => {
+test('step: a changed person (the list the operator saw is not the cluster) is refused before anything is sent', async () => {
   reset()
   state.clusterIds = ['c1', 'c2']
-  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }]
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]
   const r = await runStorefrontErasureStep('c1', ['c1'], 'u1')
   assert.deepEqual(r, { ok: false, error: 'changed' })
   assert.equal(state.fetchCalls.length, 0)
+})
 
-  state.pending = { id: 'req' }
-  const resumed = await runStorefrontErasureStep('c1', ['c1'], 'u1')
-  assert.equal(resumed.ok, true)
+test('step (resume): an operator-EXCLUDED record never gets a storefront request, even if the browser sends it; the server derives who is asked', async () => {
+  reset()
+  state.pending = { id: 'req', memberIds: ['c1', 'c2', 'reseller'], excludedMemberIds: ['reseller'] }
+  state.clusterIds = ['c1', 'c2']
+  state.customers = [
+    { id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } },
+    { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } },
+    { id: 'reseller', email: 'shop@reseller.co', _count: { shoppingLinks: 1 } },
+  ]
+  const sent = await runStorefrontErasureStep('c1', ['c1', 'c2', 'reseller'], 'u1')
+  assert.deepEqual(sent, { ok: false, error: 'changed' })
+  assert.equal(state.fetchCalls.length, 0, 'nothing is sent for a browser list that includes the excluded record')
+  const ok = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
+  assert.equal(ok.ok, true)
+  assert.deepEqual(state.asked, ['c1', 'c2'], 'only the saved members minus the excluded one')
+  assert.ok(state.fetchCalls.every((c) => !String(c.init.body).includes('reseller')))
+})
+
+test('step (resume): a saved member missing from the browser list is refused (it would be erased locally without a storefront request); one that joined the cluster since is covered', async () => {
+  reset()
+  state.pending = { id: 'req', memberIds: ['c1', 'c2'], excludedMemberIds: [] }
+  state.clusterIds = ['c1', 'c2']
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }, { id: 'c3', email: 'n@w.co', _count: { shoppingLinks: 1 } }]
+  assert.deepEqual(await runStorefrontErasureStep('c1', ['c1'], 'u1'), { ok: false, error: 'changed' })
+  assert.equal(state.fetchCalls.length, 0)
+  state.clusterIds = ['c1', 'c2', 'c3']
+  const grown = await runStorefrontErasureStep('c1', ['c1', 'c2', 'c3'], 'u1')
+  assert.equal(grown.ok, true)
+  assert.deepEqual(state.asked, ['c1', 'c2', 'c3'])
+})
+
+test('step: a linked record with no usable email refuses BEFORE any request is sent', async () => {
+  reset()
+  state.clusterIds = ['c1', 'c2']
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: null, _count: { shoppingLinks: 1 } }]
+  const r = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
+  assert.equal(r.ok, false)
+  assert.match((r as { error: string }).error, /no usable email/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('step: a failure after an earlier record completed says the earlier one was erased at the storefront (not "nothing erased")', async () => {
+  reset()
+  state.clusterIds = ['c1', 'c2']
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]
+  let n = 0
+  state.fetchResult = () => (++n === 1 ? Response.json({ request_id: 1, status: 'completed' }, { status: 200 }) : Response.json({}, { status: 500 }))
+  const r = await runStorefrontErasureStep('c1', ['c1', 'c2'], 'u1')
+  assert.equal(r.ok, false)
+  assert.match((r as { error: string }).error, /already erased 1 earlier record/)
+  assert.ok(!/Nothing was erased in IMS or at the storefront/.test((r as { error: string }).error))
+})
+
+test('requestWooErasure: a 400 says to erase by hand in WP admin', async () => {
+  reset()
+  state.fetchResult = () => Response.json({ code: 'o3d_privacy_bad_email' }, { status: 400 })
+  const out = await requestWooErasure('a@b.co')
+  assert.equal(out.status, 'failed')
+  assert.match((out as { error: string }).error, /by hand in WP admin/)
 })

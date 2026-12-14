@@ -44,9 +44,9 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
 
 function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }>): string {
   switch (outcome.status) {
-    case 'held': return `The storefront erasure request was not sent: ${outcome.notice} Nothing was erased in IMS.`
-    case 'incomplete': return 'The storefront has not finished erasing this person yet. Nothing was erased in IMS; click Anonymise again in a minute (it continues safely).'
-    case 'not_configured': return `${outcome.error} Nothing was erased in IMS.`
+    case 'held': return `The storefront erasure request was not sent: ${outcome.notice}`
+    case 'incomplete': return 'The storefront has not finished erasing this person yet. Click Anonymise again in a minute (it continues where it stopped).'
+    case 'not_configured': return outcome.error
     case 'failed': return outcome.error
   }
 }
@@ -54,35 +54,44 @@ function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }
 export async function runStorefrontErasureStep(customerId: string, expectedMemberIds: ReadonlyArray<string>, userId: string | null): Promise<StorefrontStepResult> {
   if (!(await isWooErasureRequestEnabled())) return { ok: true, mode: 'off', requestIds: [], replayed: 0 }
 
-  // The list the operator saw must still be the person's cluster (unless an erasure of this person is already open: that one resumes from its own saved list).
-  const open = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { has: customerId } }, select: { id: true } })
-  if (!open) {
-    const cluster = await currentErasureCluster(customerId)
-    if (cluster.truncated) return { ok: false, error: CLUSTER_TOO_LARGE_ERROR }
-    if ([...expectedMemberIds].sort().join('|') !== cluster.ids.join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
-  }
-
+  // WHO IS ASKED IS DECIDED BY THE SERVER, never by the browser's list. A new erasure: the live cluster, which the operator's list must equal exactly. An erasure of this
+  // person already PENDING resumes from its own saved list: that list plus any record that has joined the cluster since, MINUS the records an operator excluded (an excluded
+  // record is never erased, so it never gets a storefront request either), live ones only; the operator's list must equal that set.
+  const open = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { has: customerId } }, select: { id: true, memberIds: true, excludedMemberIds: true } })
+  const cluster = await currentErasureCluster(customerId)
+  if (cluster.truncated) return { ok: false, error: CLUSTER_TOO_LARGE_ERROR }
+  const excluded = new Set(open?.excludedMemberIds ?? [])
+  const candidateIds = [...new Set([...(open?.memberIds ?? []), ...cluster.ids])].filter((id) => !excluded.has(id))
   const members = await db.customer.findMany({
-    where: { id: { in: [...expectedMemberIds] }, gdprAnonymisedAt: null },
+    where: { id: { in: candidateIds }, gdprAnonymisedAt: null },
     select: { id: true, email: true, _count: { select: { shoppingLinks: { where: { connector: CONNECTOR } } } } },
   })
+  if ([...expectedMemberIds].sort().join('|') !== members.map((m) => m.id).sort().join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
   const withOrders = await db.shoppingOrderLink.findMany({ where: { connector: CONNECTOR, order: { customerId: { in: members.map((m) => m.id) } } }, select: { order: { select: { customerId: true } } }, distinct: ['orderId'] })
   const hasOrders = new Set(withOrders.map((o) => o.order.customerId))
+
+  // Decide everything that can be refused BEFORE the first request leaves, so a refusal never follows a storefront erasure.
+  for (const m of members) {
+    const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
+    const email = (m.email ?? '').trim()
+    if (linked && (!email || isPlaceholderEmail(email))) {
+      return { ok: false, error: 'A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it. Nothing was erased. Erase that person by hand in WP admin (Tools > Erase Personal Data) or fix the record first.' }
+    }
+  }
 
   const requestIds: number[] = []
   let replayed = 0
   let asked = 0
   for (const m of members) {
     const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
-    const email = (m.email ?? '').trim()
-    if (!linked || !email || isPlaceholderEmail(email)) {
+    if (!linked) {
       await audit({ memberId: m.id, outcome: 'local-only' }, userId)
       continue
     }
     asked += 1
     // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.
     const shadow = await wooErasureRequestShadow(m.id)
-    const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure(email)
+    const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure((m.email ?? '').trim())
     if (outcome.status === 'completed') {
       requestIds.push(outcome.requestId)
       if (outcome.replayed) replayed += 1
@@ -90,7 +99,11 @@ export async function runStorefrontErasureStep(customerId: string, expectedMembe
       continue
     }
     await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
-    return { ok: false, error: failureText(outcome) }
+    const earlier = requestIds.length
+    const tail = earlier > 0
+      ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. Nothing else was erased by this click, and clicking Anonymise again continues safely.`
+      : ' Nothing was erased in IMS or at the storefront by this click.'
+    return { ok: false, error: failureText(outcome) + tail }
   }
   return { ok: true, mode: asked > 0 ? 'storefront' : 'local-only', requestIds, replayed }
 }

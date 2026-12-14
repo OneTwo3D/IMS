@@ -337,7 +337,7 @@ async function getCurrentWcConnectionFingerprint(): Promise<string> {
 
 export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
   await requireSyncPermission()
-  if (shouldFreshGateSecretWrite(data, 'wc_webhook_secret') || shouldFreshGateSecretWrite(data, 'wc_erasure_api_password')) {
+  if (shouldFreshGateSecretWrite(data, 'wc_webhook_secret') && data.wc_webhook_secret !== '' || shouldFreshGateSecretWrite(data, 'wc_erasure_api_password') && data.wc_erasure_api_password !== '') {
     // audit-ohou: return the structured fresh-auth failure so the client can
     // prompt step-up re-auth and retry, instead of throwing an opaque 500 that
     // surfaces as "An unexpected response was received from the server".
@@ -381,6 +381,8 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
     // (shouldFreshGateSecretWrite), so it must also skip the write, or a caller could set the
     // webhook secret to a value it knows ("abcd****") without ever re-authenticating.
     .filter(([k, v]) => !(isMaskedSecret(v) && SENSITIVE_SETTING_KEYS.has(k)))
+    // The form echoes a secret as '' (the server never sends it): an empty value means "unchanged", never "clear" (this wiped the stored webhook secret and erasure password on every routine save).
+    .filter(([k, v]) => !(v === '' && SENSITIVE_SETTING_KEYS.has(k)))
     .map(([k, v]) =>
       db.setting.upsert({
         where: { key: k },

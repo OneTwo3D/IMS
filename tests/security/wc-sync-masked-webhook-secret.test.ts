@@ -45,3 +45,11 @@ test('saveWcSyncSettings never writes a masked wc_webhook_secret, and still writ
     assert.equal(upserts.length, 0)
   }
 })
+
+test('saveWcSyncSettings treats an empty secret as unchanged: the form echoes "" for secrets it never received', async () => {
+  const { saveWcSyncSettings } = await import('@/app/actions/wc-sync')
+  upserts.length = 0
+  const r = await saveWcSyncSettings({ wc_webhook_secret: '', wc_erasure_api_password: '', wc_erasure_api_user: 'eraser' })
+  assert.equal(r.success, true, 'no step-up is demanded for an unchanged secret')
+  assert.deepEqual(upserts.map((u) => u.key), ['wc_erasure_api_user'], 'neither secret is overwritten with an empty value')
+})
