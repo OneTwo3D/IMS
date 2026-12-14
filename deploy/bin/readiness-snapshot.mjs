@@ -1,10 +1,10 @@
-#!/usr/bin/env node
+#!/usr/bin/node
 // READINESS SNAPSHOT: what the SERVING blue/green container is, for the readiness gate. Run as ROOT on the deploy host:
 //
 //   /usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json
 //
 // The directory /var/lib/ims-readiness is root-owned, mode 0755, NOT sticky (host-bootstrap.sh creates it): the `ims` account cannot create anything in it,
-// so it cannot pre-create the target or a temporary name to block the snapshot. Run it with the ROOT-owned node (the helper refuses any other).
+// so it cannot pre-create the target or a temporary name to block the snapshot. Run it with the ROOT-owned node, /usr/bin/node (the shebang names it; the interpreter check below only catches an honest misconfiguration: a tampered interpreter skips it, so the real guard is invoking a root-owned node).
 //
 // WHY A SEPARATE ROOT-OWNED FILE. Reading the serving container needs root (docker) and nginx on this host. The IMS checkout is writable by the
 // `ims` account, so root must never run code from it: this file is installed by host-bootstrap.sh next to deploy.sh (root-owned, outside the
@@ -158,6 +158,8 @@ export function writeSnapshotFile(target, snapshot) {
 /**
  * The interpreter running this file is trusted code only if it is root's: the real path of `process.execPath` and every directory above it must be owned
  * by root and not writable by group or others (a `node` under an `ims`-owned directory, nvm say, would run `ims`'s binary as root). Returns the problem or null.
+ * This runs INSIDE the interpreter it judges, so it catches only a misconfigured but honest one: an `ims`-planted binary simply skips it. The real guard
+ * is that root invokes a root-owned node from a root-controlled PATH (the shebang is `#!/usr/bin/node`).
  */
 export function interpreterProblem(execPath = process.execPath, stat = (p) => lstatSync(p), real = (p) => realpathSync(p)) {
   let resolved

@@ -420,7 +420,7 @@ Production runs on one Proxmox container (CT 115, Debian 13) with PostgreSQL 17 
 CI-built images above, deployed by full commit SHA with the scripts in `deploy/bin`:
 
 - `host-bootstrap.sh`: one-time, re-runnable host setup (Docker from Debian's `docker.io` plus the separate `docker-cli` package where it exists (Debian 13 ships the CLI separately), checked with `docker info`, `/srv/ims/state`, `/etc/ims`, the nginx
-  site on :3000 replacing the `ims-holding` page, the scripts under `/usr/local/lib/ims-deploy`, the cron-render timer). It never
+  site on :3000 replacing the `ims-holding` page, the scripts under `/usr/local/lib/ims-deploy`, the cron-render timer, the `nodejs` package (a root-owned `/usr/bin/node` for `readiness-snapshot.mjs`; a non-root-owned `node` only logs a warning and disables that helper, the bootstrap still finishes), and `/var/lib/ims-readiness`, a root-owned non-sticky directory (0755) for the readiness snapshot). It never
   touches PostgreSQL, OpenLiteSpeed, `ims.env` or `cron.env`. The images are public: no `docker login` and no token.
 - `deploy.sh [--allow-contract-migration --maintenance] <full-sha>`, `rollback.sh [--force-schema-mismatch]`, `cron-render.sh`.
 

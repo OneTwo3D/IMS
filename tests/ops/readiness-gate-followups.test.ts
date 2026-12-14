@@ -75,7 +75,12 @@ test('the helper runs only under a root-owned node with root-only ancestors', ()
   assert.match(interpreterProblem('/usr/bin/node', tree({}), () => { throw Object.assign(new Error('x'), { code: 'ENOENT' }) }) ?? '', /cannot resolve/)
   const bootstrap = readFileSync(path.join(process.cwd(), 'deploy/bin/host-bootstrap.sh'), 'utf8')
   assert.match(bootstrap, /command -v node/)
-  assert.match(bootstrap, /readiness-snapshot\.mjs needs a root-owned node/)
+  assert.match(bootstrap, /want=\([^)]*\bnodejs\b[^)]*\)/, 'nodejs is installed by the bootstrap (root-owned /usr/bin/node)')
+  assert.match(bootstrap, /log "WARNING: \$node_problem/, 'a node that is not root\'s is a warning')
+  assert.ok(!/die "[^"]*node/.test(bootstrap), 'no node problem aborts the bootstrap before the deploy scripts are installed')
+  const helper = readFileSync(path.join(process.cwd(), 'deploy/bin/readiness-snapshot.mjs'), 'utf8')
+  assert.equal(helper.split('\n')[0], '#!/usr/bin/node', 'the shebang names the root-owned node, not PATH')
+  assert.match(helper, /only catches an honest misconfiguration/)
 })
 
 test('git as root in a root-owned checkout also needs a root-owned, not group/other-writable .git/config', () => {
