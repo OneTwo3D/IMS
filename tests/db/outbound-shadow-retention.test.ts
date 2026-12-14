@@ -14,7 +14,12 @@ import { config } from 'dotenv'
  *
  * Probe rows carry a unique subject id and are removed afterwards. The compaction is a whole-table job, so every test that runs it first REFUSES unless no
  * other row of the destination is eligible (a scratch database, as test:db uses) and afterwards asserts no row outside the probe set changed; the
- * attestations and settings it writes are removed or restored. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ * writer confirmations it seeds are removed again and every `outbound_shadow_live_since_*` / `..._stop_notice_*` setting is snapshotted and restored.
+ *
+ * SCRATCH DATABASE ONLY. The compaction walks every destination (it deletes the live-since stamp of any destination that is not live under the test
+ * environment) and the tests seed every writer-confirmation kind, which a running app on the same database would keep treating as given until it restarted.
+ * Neither can be scoped to the probe destination, so load() REFUSES unless the database is the stamped, declared scratch database the concurrency tier
+ * uses (`npm run db:stamp-scratch -- <name>` and IMS_CONCURRENCY_SCRATCH_DB=<name>; tests/concurrency/scratch-database-guard.ts). GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
@@ -45,11 +50,29 @@ async function withEnv<T>(values: Record<string, string>, fn: () => Promise<T>):
 const monthsAgo = (months: number) => new Date(Date.now() - months * 30.5 * 24 * 3600 * 1000)
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
 
+/**
+ * Refuses (throws, before any write) unless the connected database is stamped disposable FOR ITS OWN NAME and declared in IMS_CONCURRENCY_SCRATCH_DB, the
+ * same two facts the concurrency tier requires (tests/concurrency/scratch-database-guard.ts). The tier's data probe ("no application rows") is NOT applied:
+ * the other files of this tier have already written users and settings into the shared test database by the time this one runs.
+ */
+async function assertDisposableDatabase(db: { $queryRaw: (query: TemplateStringsArray) => Promise<unknown> }) {
+  const { ALWAYS_REFUSED_DATABASE, SCRATCH_DATABASE_OPT_IN_ENV, expectedScratchDatabaseMarker } = await import('../concurrency/scratch-database-guard.ts')
+  const rows = (await db.$queryRaw`SELECT current_database() AS name, shobj_description(oid, 'pg_database') AS comment FROM pg_database WHERE datname = current_database()`) as Array<{ name: string; comment: string | null }>
+  const { name, comment } = rows[0] ?? { name: '', comment: null }
+  const refuse = (why: string) => {
+    throw new Error(`REFUSING to run tests/db/outbound-shadow-retention.test.ts against "${name}": ${why}. It runs the whole-table shadow compaction and seeds every writer confirmation; use a scratch database: npm run db:stamp-scratch -- <name>, then ${SCRATCH_DATABASE_OPT_IN_ENV}=<name>.`)
+  }
+  if (!name || ALWAYS_REFUSED_DATABASE.test(name)) refuse('the name is on the always-refused list')
+  if (process.env[SCRATCH_DATABASE_OPT_IN_ENV] !== name) refuse(`${SCRATCH_DATABASE_OPT_IN_ENV} does not name it`)
+  if (comment !== expectedScratchDatabaseMarker(name)) refuse('it carries no disposable stamp for its own name')
+}
+
 async function load() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
   const { db } = await import('../../lib/db/index.ts')
+  await assertDisposableDatabase(db)
   const retention = await import('../../lib/domain/outbound-shadow/retention.ts')
   const { findShadowOfWork } = await import('../../lib/domain/outbound-shadow/record.ts')
   const { payloadDigest } = await import('../../lib/domain/outbound-shadow/digest.ts')
@@ -70,18 +93,28 @@ async function foreignFingerprint(d: Awaited<ReturnType<typeof load>>, tag: stri
   return JSON.stringify(rows)
 }
 
+const RETENTION_SETTING_PREFIXES = ['outbound_shadow_live_since_', 'outbound_shadow_stop_notice_']
+
+/** Every setting the compaction writes or deletes, whatever the destination, put back as it was when the test ends. */
+async function snapshotRetentionSettings(d: Awaited<ReturnType<typeof load>>, t: { after: (fn: () => Promise<unknown>) => void }) {
+  const where = { OR: RETENTION_SETTING_PREFIXES.map((prefix) => ({ key: { startsWith: prefix } })) }
+  const before = await d.db.setting.findMany({ where, select: { key: true, value: true } })
+  t.after(async () => {
+    await d.db.setting.deleteMany({ where })
+    for (const row of before) await d.db.setting.create({ data: row })
+  })
+}
+
 async function seedAttestationsAndStamp(d: Awaited<ReturnType<typeof load>>, t: { after: (fn: () => Promise<unknown>) => void }, stamp: Date | null) {
+  await snapshotRetentionSettings(d, t)
   const { WRITER_ATTESTATION_KINDS } = await import('../../lib/security/writer-attestation-constants.ts')
   const tag = `osr-att-${randomUUID()}`
   await d.db.writerAttestation.createMany({ data: WRITER_ATTESTATION_KINDS.map((kind) => ({ kind, userId: tag })) })
   const key = d.retention.liveSinceSettingKey('xero')
-  const before = await d.db.setting.findUnique({ where: { key } })
   if (stamp) await d.db.setting.upsert({ where: { key }, create: { key, value: stamp.toISOString() }, update: { value: stamp.toISOString() } })
   else await d.db.setting.deleteMany({ where: { key } })
   t.after(async () => {
     await d.db.writerAttestation.deleteMany({ where: { userId: tag } })
-    if (before) await d.db.setting.upsert({ where: { key }, create: { key, value: before.value }, update: { value: before.value } })
-    else await d.db.setting.deleteMany({ where: { key } })
   })
 }
 
@@ -190,6 +223,7 @@ test('RETENTION: nothing is compacted while the hold is on, and the stamp is rem
   const tag = randomUUID()
   t.after(() => d.db.outboundShadowWrite.deleteMany({ where: { subjectId: { startsWith: `osr-${tag}` } } }))
   await d.db.outboundShadowWrite.create({ data: { destination: 'xero', operation: 'sales.invoice', subjectType: 'SalesOrder', subjectId: `osr-${tag}-a`, payloadDigest: 'a'.repeat(64), summary: { amount: '1' }, reason: 'no_grant', owner: 'xeroom', phase: 'P1', grantState: 'absent', firstProducedAt: monthsAgo(30), lastProducedAt: monthsAgo(30) } })
+  await assertNoForeignEligibleRows(d, tag, ['xero', 'mintsoft', 'woocommerce'])
   await seedAttestationsAndStamp(d, t, monthsAgo(12))
   assert.equal(await withEnv({}, () => d.retention.compactOutboundShadowWrites(d.db)), 0)
   assert.equal((await d.db.outboundShadowWrite.findFirstOrThrow({ where: { subjectId: `osr-${tag}-a` } })).compactedAt, null)
@@ -227,11 +261,6 @@ test('RETENTION: work produced again onto a compacted row still matches it, leav
   const foreignBefore = await foreignFingerprint(d, tag)
   await seedAttestationsAndStamp(d, t, monthsAgo(7))
   const mintsoftKey = d.retention.liveSinceSettingKey('mintsoft')
-  const mintsoftBefore = await d.db.setting.findUnique({ where: { key: mintsoftKey } })
-  t.after(async () => {
-    if (mintsoftBefore) await d.db.setting.upsert({ where: { key: mintsoftKey }, create: { key: mintsoftKey, value: mintsoftBefore.value }, update: { value: mintsoftBefore.value } })
-    else await d.db.setting.deleteMany({ where: { key: mintsoftKey } })
-  })
   await d.db.setting.upsert({ where: { key: mintsoftKey }, create: { key: mintsoftKey, value: monthsAgo(7).toISOString() }, update: { value: monthsAgo(7).toISOString() } })
   const live = { ...XERO_LIVE, PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero,mintsoft', MINTSOFT_WRITE_ALLOWED: 'https://api.mintsoft.co.uk|89', MINTSOFT_WRITES_LIVE_FROM: '2026-01-01T00:00:00Z' }
   assert.ok(await withEnv(live, () => d.retention.compactOutboundShadowWrites(d.db)) >= 2)

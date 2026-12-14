@@ -1,6 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityPersisted } from '@/lib/activity-log'
 import { compactableShoppingWebhookEventWhere } from '@/lib/connectors/shopping-webhook-retention'
 import { alignmentDryRunEvidenceQuery } from '@/lib/domain/wms/alignment-dry-run'
 import {
@@ -17,7 +17,7 @@ import { ledgerStanding, namesADocument } from '@/lib/domain/accounting/ledger-s
 import { invoiceRowTombstonePayload, POSTED_INVOICE_RECORD_WHERE, postedInvoicePayloadProjection } from '@/lib/domain/sales/posted-invoice-tax-codes'
 import { REMOTE_MONEY_EVIDENCE_TYPES } from '@/lib/domain/accounting/remote-money-evidence'
 import { UNRESOLVED_ABANDONED_CLAIM_WHERE } from '@/lib/domain/accounting/unresolved-abandoned-claim'
-import { compactOutboundShadowWrites, newShadowRetentionReport } from '@/lib/domain/outbound-shadow/retention'
+import { acknowledgeStopNotice, compactOutboundShadowWrites, newShadowRetentionReport } from '@/lib/domain/outbound-shadow/retention'
 import {
   compactableInboundEventWhere,
   inboundEventCompactionData,
@@ -770,6 +770,33 @@ export async function purgeExpiredData(): Promise<{
   } catch (error) {
     shadowReport.failures.push(error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300))
   }
+  // A stamp that was removed is an irreversible decision, so its warning is PERSISTED (logActivityPersisted) and the notice is kept until it is: a write that
+  // fails is counted as a failure (the cron outcome goes red) and raised again on the next run.
+  for (const removed of shadowReport.stampsRemoved) {
+    const cause = removed.state === 'legacy'
+      ? 'write enforcement switched off for it'
+      : removed.state === 'no_operations'
+        ? 'the ownership map gives IMS no second-phase operation for it'
+        : 'a rollback, a lost grant or a missing confirmation'
+    const persisted = await logActivityPersisted({
+      entityType: 'SYSTEM',
+      action: 'outbound_shadow_compaction_stopped',
+      tag: 'system',
+      level: 'WARNING',
+      description: `Outbound shadow records for ${removed.destination} will not be compacted: its writes no longer read as live (${cause}), so the 6-month count was cleared. It starts again only after the destination is seen live again.`,
+      metadata: { destination: removed.destination, state: removed.state },
+      resolveUser: false,
+    })
+    if (persisted) {
+      try {
+        await acknowledgeStopNotice(db, removed.destination)
+      } catch (error) {
+        shadowReport.failures.push(`${removed.destination}: stop notice not cleared: ${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)}`)
+      }
+    } else {
+      shadowReport.failures.push(`${removed.destination}: the stopped-compaction warning could not be written; it is raised again on the next run`)
+    }
+  }
   outboundShadowCompactionFailures = shadowReport.failures.length
   if (shadowReport.failures.length > 0) {
     await logActivity({
@@ -777,19 +804,8 @@ export async function purgeExpiredData(): Promise<{
       action: 'outbound_shadow_compaction_failed',
       tag: 'system',
       level: 'WARNING',
-      description: `Outbound shadow record compaction failed and was skipped for tonight: ${shadowReport.failures.join('; ')}`,
+      description: `Outbound shadow record compaction hit a failure tonight (rows compacted before it stay compacted and are counted): ${shadowReport.failures.join('; ')}`,
       metadata: { failures: shadowReport.failures },
-      resolveUser: false,
-    })
-  }
-  for (const removed of shadowReport.stampsRemoved) {
-    await logActivity({
-      entityType: 'SYSTEM',
-      action: 'outbound_shadow_compaction_stopped',
-      tag: 'system',
-      level: 'WARNING',
-      description: `Outbound shadow records for ${removed.destination} will not be compacted: its writes no longer read as live (${removed.state === 'legacy' ? 'write enforcement switched off for it' : 'a rollback, a lost grant or a missing confirmation'}), so the 6-month count was cleared. It starts again only after the destination is seen live again.`,
-      metadata: { destination: removed.destination, state: removed.state },
       resolveUser: false,
     })
   }

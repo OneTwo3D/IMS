@@ -12,6 +12,8 @@ import {
   liveSinceSettingKey,
   monthsBeforeClamped,
   shadowCompactCutoff,
+  acknowledgeStopNotice,
+  stopNoticeSettingKey,
 } from '@/lib/domain/outbound-shadow/retention'
 
 // Owner-approved policy: shadow rows are kept whole for the held-off phase and 6 months after the destination's writes went live, then COMPACTED
@@ -204,14 +206,34 @@ test('Woo and Mintsoft each stamp on their first open night and compact after 6 
   }
 })
 
-test('a stamp removed because enforcement was switched off is reported once, as legacy', async () => {
+test('a stamp removed because enforcement was switched off is reported as legacy, every night until the warning is persisted', async () => {
   const client = fakeClient({ settings: { [liveSinceSettingKey('xero')]: '2026-12-12T00:00:00.000Z' } })
   const report = newShadowRetentionReport()
   await compactOutboundShadowWrites(client, {}, NOW, report)
   assert.deepEqual(report.stampsRemoved, [{ destination: 'xero', state: 'legacy' }])
+  // The warning could not be written: the notice is still there, so the next night raises it again.
   const again = newShadowRetentionReport()
   await compactOutboundShadowWrites(client, {}, NOW, again)
-  assert.deepEqual(again.stampsRemoved, [], 'nothing left to remove, so nothing to report the next night')
+  assert.deepEqual(again.stampsRemoved, [{ destination: 'xero', state: 'legacy' }], 'raised again while unacknowledged')
+  await acknowledgeStopNotice(client, 'xero')
+  const last = newShadowRetentionReport()
+  await compactOutboundShadowWrites(client, {}, NOW, last)
+  assert.deepEqual(last.stampsRemoved, [], 'acknowledged, so not raised again')
+  assert.equal(client.settings.has(stopNoticeSettingKey('xero')), false)
+})
+
+test('a failure after earlier batches counts the rows already compacted and says so', async () => {
+  const client = fakeClient({ settings: { [liveSinceSettingKey('xero')]: '2026-12-12T00:00:00.000Z' }, batches: [SHADOW_PRUNE_BATCH_SIZE, SHADOW_PRUNE_BATCH_SIZE] })
+  const real = client.$queryRaw
+  let calls = 0
+  client.$queryRaw = async (query: { sql: string; values: unknown[] }) => {
+    if (++calls === 3) throw new Error('lock timeout')
+    return real(query)
+  }
+  const report = newShadowRetentionReport()
+  assert.equal(await compactOutboundShadowWrites(client, XERO_ENV, NOW, report), 2 * SHADOW_PRUNE_BATCH_SIZE, 'the two committed batches are counted')
+  assert.equal(report.failures.length, 1)
+  assert.match(report.failures[0]!, new RegExp(`^xero: stopped after ${2 * SHADOW_PRUNE_BATCH_SIZE} row\\(s\\) compacted: lock timeout`))
 })
 
 test('the compaction SQL keeps exactly SHADOW_SUMMARY_KEPT_KEYS, as bound parameters', async () => {
@@ -239,7 +261,7 @@ test('a failure while compacting is recorded, compacts nothing further for that 
   assert.equal(compacted, 2, 'xero still compacted')
   assert.equal(calls, 2)
   assert.equal(report.failures.length, 1)
-  assert.match(report.failures[0]!, /^mintsoft: lock timeout/)
+  assert.match(report.failures[0]!, /^mintsoft: stopped after 0 row\(s\) compacted: lock timeout/)
 })
 
 test('an unreadable confirmation table is recorded in the report', async () => {
