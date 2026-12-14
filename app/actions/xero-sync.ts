@@ -237,7 +237,11 @@ export async function saveXeroSettings(
     if (rcSalesNew !== '' && rcSalesNew !== ((await getSettingValue(rcSalesKey)) ?? '').trim()) {
       const check = await storedReverseChargeSalesTypeCheck(rcSalesNew)
       if (check !== null) {
-        swapRefusal = check.listNotCurrent
+        swapRefusal = check.connectionProblem === 'not_connected'
+          ? `The reverse-charge sales tax type was not saved: ${check.problem}. No Xero organisation is connected; connect Xero under Sync, Xero, then save this field again.`
+          : check.connectionProblem === 'other_organisation'
+          ? `The reverse-charge sales tax type was not saved: ${check.problem}. The stored Xero tax-rate list is for a different organisation than the one connected now. If you just connected this organisation, the list is replaced by the hourly refresh: try again after it has run. Otherwise reconnect the organisation you intended.`
+          : check.listNotCurrent
           ? `The reverse-charge sales tax type was not saved: ${check.problem}. The stored Xero tax-rate list is not up to date yet; it refreshes hourly, so try again after it has run.`
           : `The reverse-charge sales tax type was not saved: ${check.problem}. Choose a zero-rated, active Xero tax type (typically ECOUTPUTSERVICES).`
       }
