@@ -1,0 +1,4 @@
+### Return parcel cover: closing a refused parcel and adopted rows (review lows of the parcel pinning)
+- A parcel refused because an earlier refund already booked its unit back now stops being refused once the operator closes it as **Replaced** as well as **Refunded only** (each stands for the unit once). **Inspect** (still open) and **Dismissed** (no proof) do not, so the next parcel is still refused: stock is never booked twice.
+- A partly covered restocked row that a later refund adopts keeps counting the units it covered, so a later genuine parcel is no longer refused for them.
+- Tests: close-status cases, the adopted partly covered row, and the interleaved property now scopes its stock allowance to the step that causes it (a ratchet, no running allowance) and can close a random parcel as Refunded only or Replaced.

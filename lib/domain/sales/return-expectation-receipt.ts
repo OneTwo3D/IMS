@@ -445,8 +445,12 @@ export async function receiveReturnAgainstExpectationsTx(
  * a second time. (2) is the booking shortfall less the units OTHER rows already used it up for, capped by this parcel's unassigned units and by what the arrival
  * left over. A row used up shortfall for exactly the units it did not book into stock and did not clear a document with: a RESTOCKED row's covered units (its
  * quantity less what its restock booked, which includes the document units it cleared, so a legacy row without a pin counts right), and the unassigned units of
- * a row an operator closed as Refunded only (that is what the refusal tells them to do). A row a refund ADOPTED belongs to that refund (it booked nothing and is
- * not part of the shortfall), so it is left out. The cover is therefore spent exactly once: a parcel refused for it spends nothing until the operator closes it.
+ * a row an operator closed as Refunded only (that is what the refusal tells them to do) or as Replaced (final, never stocked). Inspect does NOT spend it (the row is
+ * still open: it can be restocked or quarantined later, and a pending parcel must not stand for a booking), and a Dismissed row is no proof at all (the ledger
+ * never reads it). A RESTOCKED row a refund later ADOPTED stays in: the adoption takes the units the restock BOOKED (never its covered ones), and the ledger no
+ * longer reads the row, so its quantity less its movements is exactly the units that stood for bookings (its covered units plus those the ledger once gave a
+ * booking, which now show as that booking's shortfall). The cover is therefore spent exactly once: a parcel refused for it spends nothing until the operator
+ * closes it.
  */
 async function bookedByRefundCover(
   tx: Prisma.TransactionClient,
@@ -459,7 +463,7 @@ async function bookedByRefundCover(
   const left = ledger.parcelsLeft?.get(params.inboxId)
   if (!shortfall?.gt(0) || !left?.gt(0)) return assigned
   const others = await tx.wmsReturnsInbox.findMany({
-    where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId }, status: { in: ['RESTOCKED', 'REFUNDED_ONLY'] }, refundAdoptions: { none: {} } },
+    where: { orderId: params.orderId, productId: params.productId, id: { not: params.inboxId }, status: { in: ['RESTOCKED', 'REFUNDED_ONLY', 'REPLACED'] } },
     select: { id: true, qty: true, status: true, resolvedAt: true, receivedAt: true, createdAt: true },
   })
   const restockedIds = others.filter((row) => row.status === 'RESTOCKED').map((row) => row.id)
