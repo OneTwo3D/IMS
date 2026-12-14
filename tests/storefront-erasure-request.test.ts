@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test, { mock } from 'node:test'
 
 /**
@@ -15,7 +16,9 @@ const state = {
   logged: [] as Array<Record<string, unknown>>,
   customers: [] as Array<{ id: string; email: string | null; _count: { shoppingLinks: number } }>,
   orderLinks: [] as Array<{ order: { customerId: string } }>,
-  request: { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: [] as string[] } as { status: string; memberIds: string[]; excludedMemberIds: string[] } | null,
+  request: { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: [] as string[], memberIdentityKeys: {} as Record<string, unknown> } as { status: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys?: Record<string, unknown> } | null,
+  orders: [] as Array<{ customerId: string; customerEmail: string | null; externalCustomerId: number | null }>,
+  wooLinks: [] as Array<{ customerId: string; externalCustomerId: string }>,
   clusterIds: [] as string[],
   asked: [] as string[],
 }
@@ -37,7 +40,12 @@ mock.module('@/lib/db', {
   namedExports: {
     db: {
       customerClusterErasure: { findUnique: async () => state.request },
-      customer: { findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)) },
+      customer: {
+        findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)),
+        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, gdprAnonymisedAt: null } : null },
+      },
+      salesOrder: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.orders.filter((o) => (typeof a.where.customerId === 'string' ? o.customerId === a.where.customerId && o.externalCustomerId !== null : a.where.customerId.in.includes(o.customerId))) },
+      shoppingCustomerLink: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.wooLinks.filter((l) => (typeof a.where.customerId === 'string' ? l.customerId === a.where.customerId : a.where.customerId.in.includes(l.customerId))) },
       shoppingOrderLink: { findMany: async () => state.orderLinks },
     },
   },
@@ -60,6 +68,8 @@ function reset() {
   state.logged = []
   state.customers = []
   state.orderLinks = []
+  state.orders = []
+  state.wooLinks = []
   state.request = { status: 'PENDING', memberIds: ['c1', 'c2', 'reseller'], excludedMemberIds: [] }
   state.clusterIds = []
   state.asked = []
@@ -249,4 +259,67 @@ test('step: a send failure on a mid-run call says earlier records were already e
   assert.match(r.error!, /already erased in IMS and at the storefront/)
   assert.match(r.error!, /resumes it/)
   assert.ok(!/Nothing was erased/.test(r.error!))
+})
+
+const spareReq = (spared: string[], keys: Record<string, unknown> = {}) => { state.request = { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: spared, memberIdentityKeys: keys } }
+const hashOf = (e: string) => createHash('sha256').update(e.trim().toLowerCase(), 'utf8').digest('hex')
+
+test('step: a member whose email equals (ignoring capitals) a SPARED record\'s is refused before anything is sent, with the colliding record on the audit row and no address in the text', async () => {
+  reset()
+  state.customers = [
+    { id: 'c1', email: 'Shared@Example.com', _count: { shoppingLinks: 1 } },
+    { id: 'c2', email: 'other@example.com', _count: { shoppingLinks: 1 } },
+    { id: 'spared', email: ' shared@example.COM ', _count: { shoppingLinks: 1 } },
+  ]
+  spareReq(['spared'])
+  const r = await runStep(['c2', 'c1'])
+  assert.match(r.error ?? '', /Cancel the erasure request, or resolve this identity by hand/)
+  assert.doesNotMatch(r.error ?? '', /different (email )?address/i, 'the refusal never offers an address edit as the way through')
+  assert.equal(state.fetchCalls.length, 0, 'not even the unrelated member was sent first')
+  assert.deepEqual(state.logged.map((l) => [(l.metadata as { outcome: string }).outcome, (l.metadata as { collidesWith?: string }).collidesWith]), [['refused-shared-identity', 'spared']])
+  assert.ok(!JSON.stringify([state.logged, r.error]).toLowerCase().includes('shared@example'))
+})
+
+test('step: the Woo side counts, not only the spared record\'s IMS email: a spared person whose IMS email was EDITED after sparing (saved hash), whose order billing email, or whose storefront account differs, still blocks the send', async () => {
+  // (1) edited after sparing: the request still holds the address it had when it was spared
+  reset()
+  state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'edited@elsewhere.test', _count: { shoppingLinks: 0 } }]
+  spareReq(['spared'], { 'sparedEmail:spared': hashOf('Shared@Example.com') })
+  assert.match((await runStep(['c1'])).error ?? '', /shares an email address/)
+  assert.equal(state.fetchCalls.length, 0)
+  // (2) the billing email on the spared person's order at the shop
+  reset()
+  state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'x@other.test', _count: { shoppingLinks: 0 } }]
+  state.orders = [{ customerId: 'spared', customerEmail: ' SHARED@example.com', externalCustomerId: null }]
+  spareReq(['spared'])
+  assert.match((await runStep(['c1'])).error ?? '', /shares an email address/)
+  assert.equal(state.fetchCalls.length, 0)
+  // (3) the same storefront customer id (the member's address is unrelated)
+  reset()
+  state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'b@two.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'c1', externalCustomerId: '77' }, { customerId: 'spared', externalCustomerId: '77' }]
+  spareReq(['spared'])
+  assert.match((await runStep(['c1'])).error ?? '', /shares an email address \(ignoring capitals\) or a storefront customer/)
+  assert.equal(state.fetchCalls.length, 0)
+  // (4) a record HELD BACK by the erasure is protected the same way, through its orders
+  reset()
+  state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'held', email: 'held@x.test', _count: { shoppingLinks: 0 } }]
+  state.orders = [{ customerId: 'held', customerEmail: 'SHARED@example.com', externalCustomerId: 5 }]
+  spareReq([])
+  const m = await import('@/lib/domain/erasure/storefront-erasure')
+  const step = m.createStorefrontErasureStep('u1')
+  assert.match((await step.run(['c1'], 'req1', 0, ['held'])) ?? '', /held back/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('step: a +tag variant of a spared address is not the same storefront address, so it is sent as usual', async () => {
+  reset()
+  state.customers = [
+    { id: 'c1', email: 'shared+tag@example.com', _count: { shoppingLinks: 1 } },
+    { id: 'spared', email: 'shared@example.com', _count: { shoppingLinks: 1 } },
+  ]
+  spareReq(['spared'])
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.equal(state.fetchCalls.length, 1)
 })

@@ -35,6 +35,10 @@ mock.module('@/lib/auth/server', {
   },
 })
 mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
+// The storefront erasure request: no call leaves the process; the emails it was asked about are recorded.
+const shop = { sent: [] as string[] }
+mock.module('@/lib/connectors/woocommerce/erasure-request', { namedExports: { isWooErasureRequestEnabled: async () => true, requestWooErasure: async (email: string) => { shop.sent.push(email); return { status: 'completed', requestId: 1, replayed: false, retained: [] } } } })
+mock.module('@/lib/connectors/woocommerce/operator-action-seam', { namedExports: { wooErasureRequestShadow: async () => null } })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 
 async function setup() {
@@ -643,6 +647,137 @@ test('a record SPARED by an open erasure is a wall: an alias of it, a record mer
   assert.deepEqual([...new Set(seen.slice(1).flat())].sort(), [p, q].sort())
   for (const id of [p, q]) assert.equal(await live(id), false, 'the person is erased')
   for (const id of [x, x2, y, z]) assert.equal(await live(id), true, 'nothing beyond the wall is erased')
+})
+
+test('a record SPARED after joining by the EMAIL rule (not a merge) is a wall too: a later case or +tag alias of its mailbox is held back, never erased, asked about or reported as erased', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData, ERASURE_HELD_BACK_ACTION } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
+  const live = async (id: string) => (await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null
+  // p and x share one folded mailbox (a shared office address); x is a different person, so the operator spares it
+  const p = await customer('p', `shared.${RUN}@example.test`)
+  const x = await customer('x', `Shared.${RUN}+sales@example.test`)
+  const seen: string[][] = []
+  const stop = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x].sort(), beforeMembers: async (ids) => { seen.push([...ids]); return 'stop' } })
+  assert.equal(stop.success, false)
+  const request = await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: p } } })
+  assert.equal((await excludeClusterErasureMember(request.id, x, 'a different person on the same mailbox', userId)).success, true)
+  // x places a new guest order under another case / +tag variant of its address: the importer creates x2, which links to p DIRECTLY (same folded key), not through x
+  const x2 = await customer('x2', `SHARED.${RUN}+Other@Example.TEST`)
+  const resumed = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x, x2].sort(), beforeMembers: async (ids) => { seen.push([...ids]); return null } })
+  assert.equal(resumed.success, true, JSON.stringify(resumed))
+  assert.deepEqual([...new Set(seen.slice(1).flat())], [p], 'the storefront step is only ever given the person, never the spared record or its alias')
+  assert.equal(await live(p), false)
+  assert.equal(await live(x), true, 'the spared record is untouched')
+  assert.equal(await live(x2), true, 'its new alias is untouched too')
+  assert.deepEqual((resumed as { heldBackCustomerIds?: string[] }).heldBackCustomerIds, [x2], 'the operator is told which record was held back')
+  assert.equal(await db.activityLog.count({ where: { action: ERASURE_HELD_BACK_ACTION, entityId: x2 } }), 1, 'and an audit row says so')
+})
+
+test('STOREFRONT guard against the real data: an order billing email at the shop, an IMS email edited after sparing and a held record with the same address each stop the shop step; nothing is sent or erased', { skip }, async (t) => {
+  const { db, RUN, customer, order, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
+  const { createStorefrontErasureStep } = await import('@/lib/domain/erasure/storefront-erasure')
+  const { mergeCustomers } = await import('@/lib/domain/crm/merge-service')
+  const live = async (id: string) => (await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null
+  const click = async (customerId: string, expected: string[]) => {
+    const step = createStorefrontErasureStep(userId)
+    const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId, expectedMemberIds: expected.sort(), beforeMembers: (ids, requestId, erasedSoFar, heldBack) => step.run(ids, requestId, erasedSoFar, heldBack) })
+    return result
+  }
+  const stopAt = async (customerId: string, expected: string[]) => {
+    const stop = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId, expectedMemberIds: expected.sort(), beforeMembers: async () => 'stop' })
+    assert.equal(stop.success, false)
+    return db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: customerId }, status: 'PENDING' } })
+  }
+  let wooId = 90_000 + Math.floor(Math.random() * 9_000)
+
+  // (1) Woo side: x (spared, joined to p by an operator merge) has a different IMS email, but its order at the shop carries p's address
+  const p1 = await customer('p1', `woo.${RUN}@example.test`)
+  const x1 = await customer('x1', `x1.${RUN}@example.test`)
+  await db.shoppingCustomerLink.create({ data: { connector: 'woocommerce', customerId: p1, externalCustomerId: String(wooId += 1) } })
+  await order('x1', x1, { customerEmail: ` WOO.${RUN}@Example.test` })
+  assert.equal((await mergeCustomers(p1, x1, userId)).success, true)
+  const r1 = await stopAt(p1, [p1, x1])
+  assert.equal((await excludeClusterErasureMember(r1.id, x1, 'another person', userId)).success, true)
+  shop.sent.length = 0
+  const refused1 = await click(p1, [p1, x1]) as { success: boolean; error?: string }
+  assert.equal(refused1.success, false)
+  assert.match(refused1.error ?? '', /Cancel the erasure request, or resolve this identity by hand/)
+  assert.deepEqual(shop.sent, [], 'nothing was sent to the storefront')
+  assert.equal(await live(p1) && await live(x1), true, 'nothing was erased')
+
+  // (2) the spared record's IMS email is EDITED after it was spared (straight in the table, as any other writer could): the address it had is still protected
+  const p2 = await customer('p2', `edit.${RUN}@example.test`)
+  const x2 = await customer('x2', `EDIT.${RUN}@Example.test`)
+  await db.shoppingCustomerLink.create({ data: { connector: 'woocommerce', customerId: p2, externalCustomerId: String(wooId += 1) } })
+  const r2 = await stopAt(p2, [p2, x2])
+  assert.equal((await excludeClusterErasureMember(r2.id, x2, 'another person', userId)).success, true)
+  await db.customer.update({ where: { id: x2 }, data: { email: `moved.${RUN}@example.test` } })
+  shop.sent.length = 0
+  const refused2 = await click(p2, [p2, x2]) as { success: boolean; error?: string }
+  assert.equal(refused2.success, false, JSON.stringify(refused2))
+  assert.deepEqual(shop.sent, [])
+  assert.equal(await live(p2) && await live(x2), true)
+
+  // (3) a HELD record with exactly the member's address: held back from the storefront step too
+  const p3 = await customer('p3', `held.${RUN}@example.test`)
+  const x3 = await customer('x3', `held.${RUN}+sales@example.test`)
+  await db.shoppingCustomerLink.create({ data: { connector: 'woocommerce', customerId: p3, externalCustomerId: String(wooId += 1) } })
+  const r3 = await stopAt(p3, [p3, x3])
+  assert.equal((await excludeClusterErasureMember(r3.id, x3, 'another person', userId)).success, true)
+  const h3 = await customer('h3', `HELD.${RUN}@Example.test`)
+  shop.sent.length = 0
+  const refused3 = await click(p3, [p3, x3, h3]) as { success: boolean; error?: string; heldBackCustomerIds?: string[] }
+  assert.equal(refused3.success, false)
+  assert.deepEqual(shop.sent, [], 'the held record\'s address is never sent')
+  assert.deepEqual(refused3.heldBackCustomerIds, [h3])
+  assert.equal(await live(p3) && await live(h3), true)
+  assert.equal(await db.activityLog.count({ where: { action: 'customer_erasure_held_back', entityId: h3 } }), 1, 'the held-back row was written in the planning transaction, before any step ran')
+})
+
+test('a record reachable ONLY through a held-back record is reported held, not dropped; and an email edit of a record of an open erasure is refused', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
+  const { mergeCustomers } = await import('@/lib/domain/crm/merge-service')
+  const { updateCustomer } = await import('@/app/actions/customers')
+  const live = async (id: string) => (await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null
+  const p = await customer('p', `thru.${RUN}@example.test`)
+  const x = await customer('x', `thru.${RUN}+sales@example.test`)
+  const stop = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x].sort(), beforeMembers: async () => 'stop' })
+  assert.equal(stop.success, false)
+  const request = await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: p } } })
+  assert.equal((await excludeClusterErasureMember(request.id, x, 'another person', userId)).success, true)
+  // an alias of the spared mailbox arrives (held), and an operator merges it with an unrelated address (neither is a member or spared, so the merge is allowed)
+  const h = await customer('h', `thru.${RUN}+new@example.test`)
+  const q = await customer('q', `private.${RUN}@example.test`)
+  assert.equal((await mergeCustomers(h, q, userId)).success, true)
+  const resumed = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x, h, q].sort() })
+  assert.equal(resumed.success, true, JSON.stringify(resumed))
+  assert.deepEqual((resumed as { heldBackCustomerIds?: string[] }).heldBackCustomerIds, [h, q].sort(), 'both the held alias and the record joined only through it are reported')
+  for (const id of [x, h, q]) assert.equal(await live(id), true)
+  for (const id of [h, q]) assert.equal(await db.activityLog.count({ where: { action: 'customer_erasure_held_back', entityId: id } }), 1)
+  assert.equal(await live(p), false)
+
+  // email edits: refused for a member and for a spared record of an OPEN request; allowed for an unrelated record
+  const a = await customer('a', `open.${RUN}@example.test`)
+  const b = await customer('b', `open.${RUN}+b@example.test`)
+  const free = await customer('free', `free.${RUN}@example.test`)
+  const stop2 = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a, b].sort(), beforeMembers: async () => 'stop' })
+  assert.equal(stop2.success, false)
+  const open = await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: a }, status: 'PENDING' } })
+  const refusedEdit = await updateCustomer(a, { email: `new.${RUN}@example.test` })
+  assert.equal(refusedEdit.success, false)
+  assert.match(refusedEdit.error ?? '', /open erasure request/)
+  assert.equal((await excludeClusterErasureMember(open.id, b, 'another person', userId)).success, true)
+  assert.equal((await updateCustomer(b, { email: `new.${RUN}@example.test` })).success, false, 'a spared record is covered too')
+  assert.equal((await updateCustomer(free, { email: `free2.${RUN}@example.test` })).success, true)
+  assert.equal((await db.customer.findUniqueOrThrow({ where: { id: a }, select: { email: true } })).email, `open.${RUN}@example.test`)
 })
 
 test('a cluster erasure refuses when the merged records changed since the operator was shown them, and saves nothing', { skip }, async (t) => {

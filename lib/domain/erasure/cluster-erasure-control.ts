@@ -12,6 +12,8 @@
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
+import type { Prisma } from '@/app/generated/prisma/client'
+import { emailHash, SPARED_EMAIL_PREFIX } from './spared-identity'
 
 export const ERASURE_CANCELLED_ACTION = 'customer_erasure_cancelled'
 export const ERASURE_MEMBER_EXCLUDED_ACTION = 'customer_erasure_member_excluded'
@@ -58,12 +60,17 @@ export async function excludeClusterErasureMember(requestId: string, memberId: s
     if (!request.memberIds.includes(memberId)) return { success: false, error: 'That customer is not part of this erasure request' }
     if (memberId === request.requestedCustomerId) return { success: false, error: 'The customer the erasure was requested for cannot be excluded: cancel the request instead' }
     if (request.memberIds.length < 2) return { success: false, error: 'An erasure request keeps at least one customer: cancel it instead' }
-    const member = await tx.customer.findUnique({ where: { id: memberId }, select: { gdprAnonymisedAt: true } })
+    const member = await tx.customer.findUnique({ where: { id: memberId }, select: { gdprAnonymisedAt: true, email: true } })
     if (!member) return { success: false, error: 'Customer not found' }
     if (member.gdprAnonymisedAt) return { success: false, error: 'This record is already erased and cannot be excluded' }
     await tx.customerClusterErasure.update({
       where: { id: requestId },
-      data: { memberIds: request.memberIds.filter((id) => id !== memberId), excludedMemberIds: [...request.excludedMemberIds, memberId] },
+      data: {
+        memberIds: request.memberIds.filter((id) => id !== memberId),
+        excludedMemberIds: [...request.excludedMemberIds, memberId],
+        // the address the spared record has NOW (as a hash): the storefront step must never send it, whatever the IMS email is edited to later
+        memberIdentityKeys: { ...(request.memberIdentityKeys && typeof request.memberIdentityKeys === 'object' && !Array.isArray(request.memberIdentityKeys) ? request.memberIdentityKeys as Record<string, unknown> : {}), ...(emailHash(member.email) ? { [`${SPARED_EMAIL_PREFIX}${memberId}`]: emailHash(member.email) } : {}) } as Prisma.InputJsonValue,
+      },
     })
     await logActivityInTransaction(tx, {
       entityType: 'CUSTOMER',
@@ -76,4 +83,10 @@ export async function excludeClusterErasureMember(requestId: string, memberId: s
     })
     return { success: true }
   }, { maxWait: 10_000, timeout: 30_000 })
+}
+
+/** True when `customerId` is a member of, or was spared by, a PENDING person erasure: its email must not be edited meanwhile (the storefront step compares emails). Takes the CRM identity lock. */
+export async function emailEditRefusedByOpenErasure(tx: Prisma.TransactionClient, customerId: string): Promise<boolean> {
+  await lockCrmIdentity(tx)
+  return (await tx.customerClusterErasure.count({ where: { status: 'PENDING', OR: [{ memberIds: { has: customerId } }, { excludedMemberIds: { has: customerId } }] } })) > 0
 }

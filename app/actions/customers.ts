@@ -9,6 +9,7 @@ import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-e
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
+import { emailEditRefusedByOpenErasure } from '@/lib/domain/erasure/cluster-erasure-control'
 import { createStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
 import {
@@ -319,6 +320,11 @@ export async function updateCustomer(id: string, input: Partial<CustomerInput> &
     // it until the row exists, so an erasure either runs first (this updates nothing and writes nothing) or blocks on that lock
     // until the row is committed and then finds it, and scrubs it.
     const written = await db.$transaction(async (tx) => {
+      // An email edit is refused while an open person erasure covers or spared this record: the storefront step compares the emails it sends with the spared records' emails, so
+      // the addresses must not move under it. Taken under the CRM identity lock, like merge and unmerge.
+      if (input.email !== undefined) {
+        if (await emailEditRefusedByOpenErasure(tx, id)) return 'erasure-open' as const
+      }
       const result = await tx.customer.updateMany({
       where: { id, gdprAnonymisedAt: null },
       data: {
@@ -339,6 +345,7 @@ export async function updateCustomer(id: string, input: Partial<CustomerInput> &
       }
       return result
     })
+    if (written === 'erasure-open') return { success: false, error: 'This contact is part of an open erasure request (or was spared by one), so its email cannot be changed now. Finish or cancel the erasure request first.' }
     if (written.count === 0) {
       const exists = await db.customer.findUnique({ where: { id }, select: { gdprAnonymisedAt: true } })
       return { success: false, error: exists?.gdprAnonymisedAt ? ANONYMISED_CUSTOMER_REFUSAL : 'Customer not found' }
@@ -552,9 +559,13 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
   const storefront = createStorefrontErasureStep(session.user.id ?? null)
   // The erasure itself, and its name-free proof live in one place: see lib/domain/erasure. A customer merged with others is one person (owner decision
   // 2026-11-18): the erasure covers EVERY live record of the cluster, each by the same core, each with its own name-free record.
-  const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds, beforeMembers: (ids, requestId, erasedSoFar) => storefront.run(ids, requestId, erasedSoFar) })
+  const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds, beforeMembers: (ids, requestId, erasedSoFar, heldBack) => storefront.run(ids, requestId, erasedSoFar, heldBack) })
   if (result.success) revalidatePath('/sales/contacts')
-  if (!result.success) return { success: false, error: result.error }
+  // Records that share a mailbox with a record the operator SPARED were held back (neither erased nor sent to the storefront): say so, in the success AND the failure result.
+  const heldNote = result.heldBackCustomerIds && result.heldBackCustomerIds.length > 0
+    ? `${result.heldBackCustomerIds.length} other record${result.heldBackCustomerIds.length === 1 ? ' was' : 's were'} NOT erased and not sent to the storefront: ${result.heldBackCustomerIds.length === 1 ? 'it has' : 'they have'} the same mailbox as a record spared (excluded) from this erasure. Check ${result.heldBackCustomerIds.length === 1 ? 'it' : 'them'} by hand.`
+    : null
+  if (!result.success) return { success: false, error: [result.error, heldNote].filter(Boolean).join(' ') }
   // The operator is told AT THE TIME OF ERASURE what the erasure did not reach: warehouse orders still open hold the person's name and address, and IMS
   // does not write to the live warehouse. The sentence carries a number only.
   const open = result.warehouse.open
@@ -566,7 +577,8 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
       : `Storefront erasure request${sf.requestIds.length === 1 ? '' : 's'} ${sf.requestIds.map((id) => `#${id}`).join(', ')} completed${sf.replayed > 0 ? ' (already done earlier)' : ''}.`
     : null
   if (open + ambiguous > 0) {
-    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
+    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, heldNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
   }
-  return storefrontNote ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: storefrontNote } : { success: true, erasedRecords: result.erasedCustomerIds.length }
+  const note = [storefrontNote, heldNote].filter(Boolean).join(' ')
+  return note ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: note } : { success: true, erasedRecords: result.erasedCustomerIds.length }
 }

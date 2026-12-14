@@ -300,6 +300,8 @@ mock.module('@/lib/db', {
     db: {
       // The edit and its activity row run in one transaction; the double hands the same client to the callback.
       $transaction: async function (this: unknown, fn: (tx: unknown) => Promise<unknown>) { return fn(this) },
+      $executeRaw: async () => 1,
+      customerClusterErasure: { count: async () => 0 },
       customer: {
         updateMany: async ({ where }: { where: Record<string, unknown> }) => { calls.push({ op: 'updateMany', where }); return { count: 0 } },
         findUnique: async () => ({ gdprAnonymisedAt: existsAnonymised ? new Date() : null }),
