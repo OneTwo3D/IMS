@@ -101,6 +101,7 @@ export async function createWcOrder(
   opts: {
     lines: Array<{ productId: number; quantity: number }>
     status?: string
+    // Defaults to 'GBP' (see below). The created order's currency is asserted to equal this.
     currency?: string
     setPaid?: boolean
     // Pins the order's WC payment_method (and its title). order-import carries it into the accounting
@@ -112,11 +113,14 @@ export async function createWcOrder(
     customerNote?: string
   },
 ): Promise<WcOrder> {
+  // Always pin the currency. Without it stage's REST-created orders come out in EUR (store currency
+  // switcher), and the rig deliberately holds no FX rates, so import would park the order on a missing rate.
+  const currency = opts.currency ?? 'GBP'
   const created = await wcRequest<WcOrder>(c, '/orders', {
     method: 'POST',
     body: JSON.stringify({
       status: opts.status ?? 'processing',
-      currency: opts.currency,
+      currency,
       set_paid: opts.setPaid ?? true,
       payment_method: opts.paymentMethod,
       payment_method_title: opts.paymentMethod ? opts.paymentMethod.toUpperCase() : undefined,
@@ -135,6 +139,12 @@ export async function createWcOrder(
     }),
   })
   createdOrders.push(created.id)
+  if (created.currency !== currency) {
+    throw new Error(
+      `createWcOrder: requested currency ${currency} but Woo created order ${created.id} in ${created.currency}. ` +
+        `The store is overriding the REST currency; the rig has no FX rates for it, so the import would fail.`,
+    )
+  }
   return created
 }
 
