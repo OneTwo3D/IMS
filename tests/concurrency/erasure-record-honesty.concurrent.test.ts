@@ -401,3 +401,43 @@ test('[erasure record] a Xeroom-only customer (linked storefront orders, no IMS 
   const pc = await db.activityLog.findFirstOrThrow({ where: { entityType: 'CUSTOMER', entityId: control.id, action: 'gdpr_erasure_recorded' } })
   assert.equal((pc.metadata as { systems: Record<string, string> }).systems.accounting, 'not-applicable')
 })
+
+test('[erasure record] a customer with a storefront id is retained-legal-obligation dated from the ERASURE date, even beside an older imported posted order; an order-only erasure follows the order storefront id', { skip }, async (t) => {
+  const db = await loadDb()
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  const uniq = () => Math.floor(Math.random() * 1_000_000_000) + 1_000_000
+  const mkCustomer = (extra: Record<string, unknown> = {}) => db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email: `sf.${randomUUID().slice(0, 8)}@example.test`, ...extra } })
+  const mkOrder = (customerId: string, extra: Record<string, unknown> = {}) => db.salesOrder.create({ data: { orderNumber: `SFH-${randomUUID().slice(0, 8)}`, status: 'PROCESSING', currency: 'GBP', customerId, customerName: NAME, subtotalForeign: 1, totalForeign: 1, subtotalBase: 1, totalBase: 1, ...extra } as never })
+  const onlyId = await mkCustomer({ externalCustomerId: uniq() })
+  const idOnlyOrder = await mkOrder(onlyId.id)
+  const withOld = await mkCustomer({ externalCustomerId: uniq() })
+  const oldOrder = await mkOrder(withOld.id, { createdAt: new Date('2025-01-10T10:00:00Z') })
+  await db.shoppingOrderLink.create({ data: { orderId: oldOrder.id, connector: 'woocommerce', externalOrderId: `wc-${randomUUID().slice(0, 8)}` } })
+  const none = await mkCustomer()
+  const noneOrder = await mkOrder(none.id)
+  const keeper = await mkCustomer()
+  const keeperOrder = await mkOrder(keeper.id, { externalCustomerId: uniq() })
+  const keeperOther = await mkOrder(keeper.id) // keeps the customer live, so the erasure of keeperOrder is order-only
+  const ids = [idOnlyOrder.id, oldOrder.id, noneOrder.id, keeperOrder.id, keeperOther.id]
+  const custs = [onlyId.id, withOld.id, none.id, keeper.id]
+  t.after(async () => {
+    await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: ids } } })
+    await db.activityLog.deleteMany({ where: { entityId: { in: [...ids, ...custs] } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: ids } } })
+    await db.customer.deleteMany({ where: { id: { in: custs } } })
+  })
+  for (const c of [onlyId, withOld, none]) assert.equal((await eraseCustomerPersonalData(c.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const rec = async (entityType: 'CUSTOMER' | 'SALES_ORDER', entityId: string) => (await db.activityLog.findFirstOrThrow({ where: { entityType, entityId, action: 'gdpr_erasure_recorded' } })).metadata as { systems: Record<string, string>; retention?: { accounting?: { retainUntil: string } } }
+  const year = new Date().getUTCFullYear()
+  const a = await rec('CUSTOMER', onlyId.id)
+  assert.equal(a.systems.accounting, 'retained-legal-obligation')
+  assert.ok(Number(a.retention!.accounting!.retainUntil.slice(0, 4)) >= year + 6, `from the erasure date, got ${JSON.stringify(a.retention)}`)
+  const b = await rec('CUSTOMER', withOld.id)
+  assert.equal(b.systems.accounting, 'retained-legal-obligation')
+  assert.ok(Number(b.retention!.accounting!.retainUntil.slice(0, 4)) >= year + 6, `not from the 2025 order, got ${JSON.stringify(b.retention)}`)
+  assert.equal((await rec('CUSTOMER', none.id)).systems.accounting, 'not-applicable')
+  // an order-only erasure (the customer stays live): the order's own storefront customer id is the signal
+  const { eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  assert.equal((await eraseOrderPersonalData(keeperOrder.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  assert.equal((await rec('SALES_ORDER', keeperOrder.id)).systems.accounting, 'retained-legal-obligation')
+})

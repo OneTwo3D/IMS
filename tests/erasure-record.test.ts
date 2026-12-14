@@ -220,6 +220,15 @@ test('a customer with a storefront customer id counts as having a ledger trace (
   assert.equal(hasStorefrontHistory([null, undefined, 7]), true)
   assert.equal(hasStorefrontHistory([]), false)
   assert.equal(hasStorefrontHistory([null, undefined]), false)
-  const src = readFileSync(new URL('../lib/domain/erasure/erase-personal-data.ts', import.meta.url), 'utf8')
-  assert.match(src, /\|\| hasStorefrontHistory\(storefrontCustomerIds\)/)
+  assert.equal(hasStorefrontHistory([0, '0', 'abc', NaN, -3, '']), false, 'only a positive integer id counts')
+  assert.equal(hasStorefrontHistory(['12']), true)
+})
+
+test('with a storefront history the retention is dated from the LATER of the posted documents and the erasure date', async () => {
+  const erasedAt = D('2026-12-12T00:00:00Z')
+  const ledger = () => mkLedger({ orders: [{ id: 'o', createdAt: D('2025-01-10T00:00:00Z'), paidAt: D('2025-01-10T00:00:00Z') }], links: [woo('o')], fy: '03-31' })
+  assert.equal((await accountingRetentionInTx(ledger(), ['o'], [], erasedAt)).accounting?.retainUntil, '2031-03-31')
+  assert.equal((await accountingRetentionInTx(ledger(), ['o'], [], erasedAt, true)).accounting?.retainUntil, '2033-03-31', 'runs from the erasure date, not the 2025 order')
+  const later = mkLedger({ orders: [{ id: 'o', createdAt: D('2027-05-01T00:00:00Z') }], links: [woo('o')], fy: '03-31' })
+  assert.equal((await accountingRetentionInTx(later, ['o'], [], erasedAt, true)).accounting?.retainUntil, '2034-03-31', 'a later document still wins')
 })
