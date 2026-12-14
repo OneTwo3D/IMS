@@ -94,8 +94,8 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
       stdout.log(a
         ? `  last audit: ${a.at.toISOString()} by ${a.by ?? 'unknown'}: ${a.oldValue ?? '(unset)'} -> ${a.newValue ?? '?'} (${a.reason ?? 'no reason recorded'})`
         : '  last audit: none (never set through settings:set)')
-      if (def.turnOnInterlock === 'purchase-fx-bill-writer' && current.stored === 'true' && a?.newValue !== 'true') {
-        stdout.log(`  WARNING: ${def.key} is ON and in effect, but no settings:set audit entry turned it on, so the turn-on checks never ran for it. Run \`settings:set --value true --env-file <the installation env file>\` to run them and record an audit entry; if it is refused, the switch is still ON: turn it off with --value false.`)
+      if (def.turnOnInterlock === 'purchase-fx-bill-writer' && current.stored === 'true' && await (await import('@/lib/domain/purchasing/purchase-event-fx-settings')).purchaseEventFxOnWithoutAudit(db as never)) {
+        stdout.log(`  WARNING: ${def.key} is ON and in effect, but no settings:set audit entry verified this stored value on this installation (it was written around the command, changed since, or restored from another installation), so the turn-on checks have not run for it. Run \`settings:set --value true --env-file <the installation env file>\` to run them and record an audit entry; if it is refused, the switch is still ON: turn it off with --value false.`)
       }
       return 0
     }
@@ -115,6 +115,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     }
     // Also when a `true` is already stored: the interlock is released, so a `true` written around this command (a database edit, a restore) reads as on;
     // re-asserting it here runs the bill-writer check rather than skipping it as a no-op.
+    let turnOnChecksPassed = false
     if (def.turnOnInterlock === 'purchase-fx-bill-writer' && proposed === 'true') {
       const { purchaseFxSwitchOnRefusal } = await import('@/lib/domain/purchasing/purchase-event-fx-switch-on')
       // Judged on the installation's env file (the one the application's service runs with) only; --env-file is mandatory here.
@@ -127,6 +128,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
       }
       const writer = purchaseFxSwitchOnRefusal({ installationEnv })
       if (writer) { stderr.error(stillOn(writer)); return 3 }
+      turnOnChecksPassed = true
     }
     // Turning the condition check on returns ON: refused while any quarantine warehouse still looks sellable, here (the dry run too) and again
     // inside the write transaction.
@@ -157,7 +159,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
       stdout.log('Nothing written; add --yes to apply.')
       return 0
     }
-    const result = await writeSwitch(db, { def, value: proposed, by, reason, adminConfirmed: confirmAdmin, turnOnTxCheck })
+    const result = await writeSwitch(db, { def, value: proposed, by, reason, adminConfirmed: confirmAdmin, turnOnTxCheck, turnOnChecksPassed })
     if (!result.ok) { stderr.error(result.error); return 3 }
     if (!result.changed && result.audited) { stdout.log(`${def.key} is already ${proposed} and stays ${proposed}: the turn-on checks passed, no value changed, and an audit entry of this re-assertion was written.`); return 0 }
     if (!result.changed) { stdout.log(`${def.key} is already ${proposed}; nothing written, no audit entry added.`); return 0 }

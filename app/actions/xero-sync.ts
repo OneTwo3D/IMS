@@ -1220,7 +1220,7 @@ export async function getXeroSyncReadiness(): Promise<XeroSyncReadiness> {
 
   const warnings: string[] = []
   if (await purchaseEventFxOnWithoutAudit(db as unknown as Parameters<typeof purchaseEventFxOnWithoutAudit>[0])) {
-    warnings.push('The per-event purchase FX switch (purchase_event_fx_rates_enabled) is ON, but no settings:set entry in the activity log turned it on, so its turn-on checks (accounts mapped, IMS writing supplier bills) never ran. Run `npm run settings:set -- --key purchase_event_fx_rates_enabled --value true --env-file <the installation env file> ...` to run them and record it; if that is refused, turn the switch off with --value false.')
+    warnings.push('The per-event purchase FX switch (purchase_event_fx_rates_enabled) is ON, but no settings:set entry in the activity log verifies the value stored now on this installation (it was written around the command, changed since, or restored from another installation), so its turn-on checks (accounts mapped, IMS writing supplier bills) have not run for it. Run `npm run settings:set -- --key purchase_event_fx_rates_enabled --value true --env-file <the installation env file> ...` to run them and record it; if that is refused, turn the switch off with --value false.')
   }
 
   const missingTaxTypes = taxRates

@@ -74,3 +74,39 @@ test('settings switch: upsert + audit + read-back commit together; a failed audi
   const parity = await db.setting.findUnique({ where: { key: 'mintsoft_product_parity_enabled' } })
   if (!parity || parity.value !== 'true') assert.equal(refused.ok, false)
 })
+
+test('purchase FX switch: the audit row is stamped with the stored row version and the database, so a SQL flip or a foreign audit row warns (real Postgres xmin)', { skip }, async (t) => {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
+  const { db } = await import('../../lib/db/index.ts')
+  const { findSwitch, writeSwitch, SWITCH_AUDIT_ACTION } = await import('../../lib/domain/settings/system-switches.ts')
+  const { purchaseEventFxOnWithoutAudit } = await import('../../lib/domain/purchasing/purchase-event-fx-settings.ts')
+
+  const KEY = 'purchase_event_fx_rates_enabled'
+  const before = await db.setting.findMany({ where: { key: KEY } })
+  const priorAudits = new Set((await db.activityLog.findMany({ where: { action: SWITCH_AUDIT_ACTION, entityId: KEY }, select: { id: true } })).map((r) => r.id))
+  t.after(async () => {
+    await db.activityLog.deleteMany({ where: { action: SWITCH_AUDIT_ACTION, entityId: KEY, id: { notIn: [...priorAudits] } } })
+    await db.setting.deleteMany({ where: { key: KEY } })
+    for (const row of before) await db.setting.create({ data: { key: row.key, value: row.value } })
+  })
+  await db.setting.deleteMany({ where: { key: KEY } })
+  const input = { def: findSwitch(KEY)!, value: 'true', by: 'db-test', reason: 'stamp proof', adminConfirmed: true, turnOnChecksPassed: true }
+
+  assert.equal((await writeSwitch(db as never, input)).ok, true)
+  assert.equal(await purchaseEventFxOnWithoutAudit(db as never), false, 'verified: no warning')
+  // SQL flip to false and back: the newest audit row still says true, but the stored row is another version.
+  await db.$executeRaw`UPDATE settings SET value = 'false' WHERE key = ${KEY}`
+  await db.$executeRaw`UPDATE settings SET value = 'true' WHERE key = ${KEY}`
+  assert.equal(await purchaseEventFxOnWithoutAudit(db as never), true)
+  // Re-asserted through the command: a new audit row for the current version.
+  assert.equal((await writeSwitch(db as never, input)).ok, true)
+  assert.equal(await purchaseEventFxOnWithoutAudit(db as never), false)
+  // An audit row carried over from another database names that database, not this one.
+  const newest = await db.activityLog.findFirst({ where: { action: SWITCH_AUDIT_ACTION, entityId: KEY, id: { notIn: [...priorAudits] } }, orderBy: { createdAt: 'desc' } })
+  const meta = newest!.metadata as Record<string, unknown>
+  assert.match(String(meta.installation), /:\d+$/)
+  await db.activityLog.update({ where: { id: newest!.id }, data: { metadata: { ...meta, installation: 'ims_stage:99999' } } })
+  assert.equal(await purchaseEventFxOnWithoutAudit(db as never), true)
+})
