@@ -904,9 +904,10 @@ export async function allocatePurchaseCreditNote(
     idempotencyKey?: string; /** 'invoice' on the sales side; the supplier side says 'bill'. */ documentNoun?: string
     /**
      * Awaited immediately before the PUT, after every read and decision: the caller's durable record that the PUT is
-     * about to leave. A throw means the record could not be made, and then NO PUT is sent.
+     * about to leave. A throw means the record could not be made, and then NO PUT is sent. The record is conditional on the
+     * caller still holding its claim: when it does not, the callback returns `{ refused }` and NO PUT is sent either.
      */
-    beforePut?: () => Promise<void>
+    beforePut?: () => Promise<void | { refused: string }>
   },
 ): Promise<{
   success: boolean
@@ -973,7 +974,8 @@ export async function allocatePurchaseCreditNote(
     : opts
   if (opts?.beforePut) {
     try {
-      await opts.beforePut()
+      const recorded = await opts.beforePut()
+      if (recorded && typeof recorded === 'object' && 'refused' in recorded) return { success: false, error: recorded.refused }
     } catch (error) {
       return { success: false, error: `Allocation not sent: the record that it was about to be sent could not be written (${error instanceof Error ? error.message : String(error)}). Nothing was sent to Xero; retry.` }
     }
