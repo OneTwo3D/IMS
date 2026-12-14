@@ -68,7 +68,7 @@ function heldRow(overrides: Partial<HeldRow> & { id: string; entityId: string })
       salesOrderId: overrides.entityId,
       orderNumber: 'WC-164981',
       metaKey: '_wcpdf_invoice_number',
-      accountingPayload: { contactName: 'A Customer', date: '2026-08-01', currency: 'GBP', lines: [], _euVatTreatment: { applied: true, route: 'none', regimePolicy: { mode: 'adopt_plugin', cutIn: 'unset', ioss: '821', ddp: '232', fee: '232', rounding: '860', baseCurrency: 'GBP' } } },
+      accountingPayload: { contactName: 'A Customer', date: '2026-08-01', currency: 'GBP', lines: [], _euVatTreatment: { applied: true, route: 'none', taxBinding: { lineRateIds: [], shippingRateIds: [], rates: {}, reverseChargeSalesTaxType: '', lines: [], shipping: { rateId: null, type: null }, discount: { rateId: null, source: 'default', type: null } }, regimePolicy: { mode: 'adopt_plugin', cutIn: 'unset', ioss: '821', ddp: '232', fee: '232', rounding: '860', baseCurrency: 'GBP' } } },
       // o3d-j625: whose chart the frozen account codes are. Present on every hold this build parks, and
       // the release REFUSES a hold that cannot name one (o3d-j625 r2) — see the legacy-hold test below.
       chartConnector: 'xero',
