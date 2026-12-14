@@ -111,9 +111,9 @@ test('an invoice number is matched only as "Sales invoice <number>" followed by 
   assert.deepEqual((await findLostStoreCreditAllocations(client)).map((l) => l.orderId), ['amount', 'account'])
 })
 
-test('a later flag on an order with an open row lists every unhandled invoice, and carries a note the open row held; a handled row starts clean', async () => {
+test('a later flag on an order with an open row lists every unhandled invoice, and carries a note the open row held; a handled row starts a new episode but keeps naming the invoices it covered', async () => {
   const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
-  const mk = (open: { detail: string; firstSeenAt: Date } | null, flagged: string[]) => {
+  const mk = (open: { detail: string; firstSeenAt: Date; resolvedAt: Date | null } | null, flagged: string[]) => {
     const { client } = fakeClient([{ referenceId: 'o', payload: { ...plan([refund]), invoiceNumber: 'INV-2' } }], new Set())
     const c = client as unknown as { refusedAction: { findFirst: unknown }; activityLog: { findMany: unknown } }
     c.refusedAction.findFirst = async () => open
@@ -123,7 +123,7 @@ test('a later flag on an order with an open row lists every unhandled invoice, a
     return { client, raised }
   }
   const text = (raised: unknown[][]) => raised[0].map(String).join('|')
-  const a = mk({ detail: 'Sales invoice INV-1: the credit note was applied, but the record of it could not be written.', firstSeenAt: new Date('2026-12-01') }, ['Sales invoice INV-0: no record of applying credit note(s) SC-3 to it; flagged on the Exceptions inbox.'])
+  const a = mk({ detail: 'Sales invoice INV-1: the credit note was applied, but the record of it could not be written.', firstSeenAt: new Date('2026-12-01'), resolvedAt: null }, ['Sales invoice INV-0: no record of applying credit note(s) SC-3 to it; flagged on the Exceptions inbox.'])
   await (await import('@/lib/connectors/xero/store-credit-settlement-sweep')).raiseLostStoreCreditAllocations(a.client)
   assert.match(text(a.raised), /Sales invoice INV-0 is posted[^|]*SC-3/)
   assert.match(text(a.raised), /Sales invoice INV-2 is posted[^|]*SC-7/)
@@ -132,6 +132,11 @@ test('a later flag on an order with an open row lists every unhandled invoice, a
   await raiseLostStoreCreditAllocations(b.client)
   assert.doesNotMatch(text(b.raised), /INV-0|Earlier note/)
   assert.match(text(b.raised), /INV-2/)
+  const c = mk({ detail: 'Sales invoice INV-1 is posted, but nothing records what became of applying the credit note(s) SC-1 to it (x).', firstSeenAt: new Date('2026-12-01'), resolvedAt: new Date('2026-12-02') }, [])
+  await raiseLostStoreCreditAllocations(c.client)
+  assert.match(text(c.raised), /Sales invoice INV-2 is posted[^|]*SC-7/)
+  assert.match(text(c.raised), /Earlier note on this row: [^|]*Sales invoice INV-1: seen earlier/)
+  assert.doesNotMatch(text(c.raised), /INV-1 is posted/, 'a handled invoice is named as seen, not re-listed as lost')
 })
 
 test('the raised row tells the operator the same remedy as the other refusals: do it by hand, then mark the row handled', async () => {

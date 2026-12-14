@@ -412,10 +412,15 @@ async function prepareStoreCreditForPost(input: {
 }
 
 /** The activity entry that evidences an allocation could not be written: say so on the Exceptions inbox instead, so the nightly check (which reads the entries) neither misses a real problem nor raises a false one. */
-async function recordStoreCreditOutcomeFallback(orderId: string, invoiceNumber: string): Promise<void> {
+export async function recordStoreCreditOutcomeFallback(orderId: string, invoiceNumber: string): Promise<void> {
   try {
-    await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'LOW',
-      detail: `Sales invoice ${invoiceNumber}: the credit note was applied, but the record of it could not be written. No action is needed beyond checking the invoice is settled in the ledger.` })
+    // Its OWN gate: the lost-allocation row (SC_ALLOCATION_UNRECORDED) is the nightly check's, and a LOW "no action needed" text must never replace its HIGH evidence for another invoice.
+    // Within this gate an earlier invoice's text is kept and this one is appended, so the nightly check still sees that earlier allocation as applied.
+    const line = `Sales invoice ${invoiceNumber}: the credit note was applied, but the record of it could not be written. No action is needed beyond checking the invoice is settled in the ledger.`
+    const existing = await db.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_RECORD_UNWRITTEN' }, select: { detail: true } })
+    const prior = existing?.detail ?? ''
+    const detail = prior.includes(`Sales invoice ${invoiceNumber}: `) ? prior : prior ? `${prior} ${line}` : line
+    await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_RECORD_UNWRITTEN', permanence: 'PERMANENT', severity: 'LOW', detail })
   } catch (error) {
     console.error('store-credit outcome record could not be written', orderId, error instanceof Error ? error.message : String(error))
   }

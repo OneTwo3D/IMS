@@ -49,7 +49,7 @@ export const REFUSED_ACTIONS = {
   /** A sales invoice or credit note posted with its coupon discount on the discount account whose returned Xero total or VAT differs from what IMS predicted for the document it sent. Nothing is reversed; it is raised so someone looks. */
   XERO_COUPON_SHAPE: { label: 'Coupon-discount document needs an operator', gates: ['XERO_RESPONSE_TOTALS_DIFFER', 'CREDIT_NOTE_SHAPE_MISMATCH'] },
   /** A sales invoice whose store credit (a refund's credit note) could not be settled the intended way: either the credit note could not be allocated before posting and the credit was booked on the issued-credit liability (813) instead, the allocation failed after the invoice posted, the nightly check found a posted credit invoice with no record of its allocation, or the invoice was parked for a missing number and cannot be released. A person checks the credit note in the ledger. */
-  XERO_STORE_CREDIT_SETTLEMENT: { label: 'Store credit settled by a fallback: review the credit note', gates: ['SC_CREDIT_NOTE_NOT_ALLOCATABLE', 'SC_ALLOCATION_FAILED', 'SC_ALLOCATION_UNRECORDED', 'SC_HELD_INVOICE_NOT_RELEASABLE'] },
+  XERO_STORE_CREDIT_SETTLEMENT: { label: 'Store credit settled by a fallback: review the credit note', gates: ['SC_CREDIT_NOTE_NOT_ALLOCATABLE', 'SC_ALLOCATION_FAILED', 'SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_RECORD_UNWRITTEN', 'SC_HELD_INVOICE_NOT_RELEASABLE'] },
 } as const
 export type RefusedActionName = keyof typeof REFUSED_ACTIONS
 
@@ -130,6 +130,8 @@ export type RefusedActionInput = {
   intent?: Prisma.InputJsonValue | null
   /** One fixed-wording line. Never remote free text. */
   detail?: string | null
+  /** An OPEN row that gained new evidence (for example one more lost invoice) clears alertedAt, so the escalation alerts it again. Default: an open row keeps its alertedAt. */
+  reAlert?: boolean
   now?: Date
 }
 
@@ -146,7 +148,7 @@ type RawClient = Pick<Prisma.TransactionClient, '$queryRaw'>
  * Record a refusal. IDEMPOTENT on (entityType, entityId, action, gate): INSERT ... ON CONFLICT DO UPDATE, so two overlapping writers make one row.
  *
  *   - A standing refusal seen again: lastSeenAt moves forward (never back), attempts counts, the intent and detail are the latest (the amendment is a
- *     full push, so the latest intent includes every earlier change), the severity is the latest, and firstSeenAt and alertedAt are kept.
+ *     full push, so the latest intent includes every earlier change), the severity is the latest, and firstSeenAt and alertedAt are kept (alertedAt clears when the caller passes reAlert: new evidence on an open row alerts again).
  *   - A RESOLVED row refused again is a NEW episode on the same row: firstSeenAt restarts, attempts restarts, alertedAt clears, resolvedAt clears.
  */
 export async function recordRefusedAction(client: RawClient, input: RefusedActionInput): Promise<RecordedRefusal> {
@@ -165,7 +167,7 @@ export async function recordRefusedAction(client: RawClient, input: RefusedActio
       attempts = CASE WHEN refused_actions.resolved_at IS NULL THEN refused_actions.attempts + 1 ELSE 1 END,
       first_seen_at = CASE WHEN refused_actions.resolved_at IS NULL THEN refused_actions.first_seen_at ELSE EXCLUDED.first_seen_at END,
       last_seen_at = GREATEST(refused_actions.last_seen_at, EXCLUDED.last_seen_at),
-      alerted_at = CASE WHEN refused_actions.resolved_at IS NULL THEN refused_actions.alerted_at ELSE NULL END,
+      alerted_at = CASE WHEN refused_actions.resolved_at IS NULL AND NOT ${input.reAlert === true} THEN refused_actions.alerted_at ELSE NULL END,
       resolution = NULL,
       resolved_at = NULL
     RETURNING id, attempts
@@ -194,6 +196,9 @@ export async function resolveRefusedActions(
 /**
  * Close the open sales-order refusals whose order no longer needs the action: it was cancelled, fully refunded, despatched or completed, or deleted.
  * One statement, so it is cheap to run every pass. (A refusal against an order still in flight stays open until it succeeds or the order ends.)
+ *
+ * EXCEPT a lost store-credit allocation (SC_ALLOCATION_UNRECORDED): the order's shipping state says nothing about whether a Xero credit note was applied, so that row closes only
+ * when an operator marks it handled (or the allocation is recorded), never because the order shipped.
  */
 export async function resolveObsoleteRefusedActions(client: RawClient, now: Date = new Date()): Promise<number> {
   const at = now.toISOString()
@@ -202,6 +207,7 @@ export async function resolveObsoleteRefusedActions(client: RawClient, now: Date
        SET resolved_at = ${at}::timestamptz AT TIME ZONE 'UTC', resolution = 'NO_LONGER_NEEDED'
      WHERE r.resolved_at IS NULL
        AND r.entity_type = ${REFUSED_ACTION_ENTITY_SALES_ORDER}
+       AND NOT (r.action = 'XERO_STORE_CREDIT_SETTLEMENT' AND r.gate = 'SC_ALLOCATION_UNRECORDED')
        AND NOT EXISTS (
          SELECT 1 FROM sales_orders o
           WHERE o.id = r.entity_id

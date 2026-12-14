@@ -84,7 +84,7 @@ test('[db] two lost invoices on one order found on two nights: the open row name
     await db.activityLog.deleteMany({ where: { entityId: order } }).catch(() => {})
     await db.accountingSyncLog.deleteMany({ where: { id: { in: ids } } }).catch(() => {})
   })
-  const mine = (list: Array<{ orderId: string }>) => list.filter((l) => l.orderId === order)
+  const mine = (list: Array<{ orderId: string; invoiceNumber: string }>) => list.filter((l) => l.orderId === order)
   await mk(`INV-${run}-A`, 1)
   assert.equal(mine(await raiseLostStoreCreditAllocations(db)).length, 1)
   await mk(`INV-${run}-B`, 2)
@@ -96,4 +96,116 @@ test('[db] two lost invoices on one order found on two nights: the open row name
   await db.refusedAction.updateMany({ where: { entityId: order }, data: { resolvedAt: new Date(), resolution: 'handled' } })
   assert.equal(mine(await raiseLostStoreCreditAllocations(db)).length, 0, 'handled: neither is raised again')
   assert.notEqual((await db.refusedAction.findFirstOrThrow({ where: { entityId: order } })).resolvedAt, null)
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// The lost-allocation row must outlive the order's life cycle, keep its evidence, and re-alert on a new invoice.
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+async function lostWorld(prefix: string) {
+  const w = await load()
+  const { recordStoreCreditOutcomeFallback } = await import('../../lib/connectors/xero/sync-processor')
+  const { resolveObsoleteRefusedActions } = await import('../../lib/domain/refused-actions')
+  const run = randomUUID().slice(0, 8)
+  const order = `${prefix}-${run}`
+  const ids: string[] = []
+  const mk = async (invoiceNumber: string, refundId: number) => {
+    const row = await w.db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: order, payload: payloadFor(invoiceNumber, refundId) } as never, select: { id: true } })
+    ids.push(row.id)
+  }
+  const cleanup = async () => {
+    await w.db.refusedAction.deleteMany({ where: { entityId: order } }).catch(() => {})
+    await w.db.activityLog.deleteMany({ where: { entityId: order } }).catch(() => {})
+    await w.db.accountingSyncLog.deleteMany({ where: { id: { in: ids } } }).catch(() => {})
+    await w.db.salesOrder.deleteMany({ where: { id: order } }).catch(() => {})
+  }
+  const mine = (list: Array<{ orderId: string; invoiceNumber: string }>) => list.filter((l) => l.orderId === order)
+  const row = (gate = 'SC_ALLOCATION_UNRECORDED') => w.db.refusedAction.findFirstOrThrow({ where: { entityId: order, gate } })
+  return { ...w, run, order, mk, cleanup, mine, row, recordStoreCreditOutcomeFallback, resolveObsoleteRefusedActions }
+}
+
+test('[db] the watchdog never auto-closes a lost-allocation row on a shipped order; other store-credit rows still close', { skip }, async (t) => {
+  const w = await lostWorld('so-ship')
+  t.after(w.cleanup)
+  await w.db.salesOrder.create({ data: { id: w.order, orderNumber: `IMSTEST-${w.order}`, status: 'SHIPPED', currency: 'GBP', subtotalForeign: 1, totalForeign: 1, subtotalBase: 1, totalBase: 1, customerEmail: 'x@example.test', billingAddress: {}, shippingAddress: {} } })
+  await w.mk(`INV-${w.run}-A`, 1)
+  assert.equal(w.mine(await w.raiseLostStoreCreditAllocations(w.db)).length, 1)
+  await w.db.refusedAction.create({ data: { entityType: 'SALES_ORDER', entityId: w.order, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail: 'failed' } })
+  await w.resolveObsoleteRefusedActions(w.db)
+  assert.equal((await w.row('SC_ALLOCATION_UNRECORDED')).resolvedAt, null, 'the lost-allocation row stays open on a shipped order')
+  assert.notEqual((await w.row('SC_ALLOCATION_FAILED')).resolvedAt, null, 'the other gates keep the existing behaviour')
+})
+
+test('[db] the outcome fallback never overwrites or downgrades an open lost-allocation row, and keeps earlier invoices of its own record', { skip }, async (t) => {
+  const w = await lostWorld('so-fb')
+  t.after(w.cleanup)
+  const A = `INV-${w.run}-A`, B = `INV-${w.run}-B`, C = `INV-${w.run}-C`
+  await w.mk(A, 1)
+  await w.raiseLostStoreCreditAllocations(w.db)
+  const before = await w.row()
+  await w.recordStoreCreditOutcomeFallback(w.order, B)
+  const after = await w.row()
+  assert.equal(after.severity, 'HIGH')
+  assert.equal(after.detail, before.detail, 'the open HIGH row for invoice A is untouched')
+  await w.recordStoreCreditOutcomeFallback(w.order, C)
+  const fb = await w.row('SC_ALLOCATION_RECORD_UNWRITTEN')
+  assert.match(fb.detail ?? '', new RegExp(`Sales invoice ${B}:`))
+  assert.match(fb.detail ?? '', new RegExp(`Sales invoice ${C}:`), 'a second invoice is appended, the first kept')
+  // Both are applied, so neither is raised as lost, even once the fallback row is handled or auto-closed.
+  await w.db.refusedAction.updateMany({ where: { entityId: w.order, gate: 'SC_ALLOCATION_RECORD_UNWRITTEN' }, data: { resolvedAt: new Date(), resolution: 'handled' } })
+  await w.mk(B, 2)
+  await w.mk(C, 3)
+  assert.deepEqual(w.mine(await w.raiseLostStoreCreditAllocations(w.db)), [])
+})
+
+test('[db] after a handled row, a new lost invoice does not re-raise an invoice whose only evidence was the old row text', { skip }, async (t) => {
+  const w = await lostWorld('so-ev')
+  t.after(w.cleanup)
+  const A = `INV-${w.run}-A`, B = `INV-${w.run}-B`
+  await w.mk(A, 1)
+  await w.raiseLostStoreCreditAllocations(w.db)
+  // A's flagged entry could not be written (best effort), so the row text is its only trace.
+  await w.db.activityLog.deleteMany({ where: { entityId: w.order, action: 'xero_store_credit_allocation_flagged' } })
+  await w.db.refusedAction.updateMany({ where: { entityId: w.order }, data: { resolvedAt: new Date(), resolution: 'handled' } })
+  await w.mk(B, 2)
+  const found = w.mine(await w.raiseLostStoreCreditAllocations(w.db))
+  assert.deepEqual(found.map((l) => l.invoiceNumber), [B], 'only the new invoice is raised')
+  const row = await w.row()
+  assert.equal(row.resolvedAt, null)
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice ${B} is posted`))
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice ${A}:`), 'the earlier invoice stays named on the row')
+  // Handled again, then a third invoice: both earlier ones are still recognised.
+  await w.db.activityLog.deleteMany({ where: { entityId: w.order, action: 'xero_store_credit_allocation_flagged' } })
+  await w.db.refusedAction.updateMany({ where: { entityId: w.order }, data: { resolvedAt: new Date(), resolution: 'handled' } })
+  await w.mk(`INV-${w.run}-C`, 3)
+  assert.deepEqual(w.mine(await w.raiseLostStoreCreditAllocations(w.db)).map((l) => l.invoiceNumber), [`INV-${w.run}-C`])
+})
+
+test('[db] an open row whose flagged entry was never written keeps that invoice on the row when another is added', { skip }, async (t) => {
+  const w = await lostWorld('so-open')
+  t.after(w.cleanup)
+  const A = `INV-${w.run}-A`, B = `INV-${w.run}-B`
+  await w.mk(A, 1)
+  await w.raiseLostStoreCreditAllocations(w.db)
+  await w.db.activityLog.deleteMany({ where: { entityId: w.order, action: 'xero_store_credit_allocation_flagged' } })
+  await w.mk(B, 2)
+  await w.raiseLostStoreCreditAllocations(w.db)
+  const row = await w.row()
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice ${A} is posted`))
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice ${B} is posted`))
+})
+
+test('[db] a new lost invoice added to an already-alerted open row clears alertedAt so it alerts again; a re-run with nothing new does not', { skip }, async (t) => {
+  const w = await lostWorld('so-alert')
+  t.after(w.cleanup)
+  await w.mk(`INV-${w.run}-A`, 1)
+  await w.raiseLostStoreCreditAllocations(w.db)
+  await w.db.refusedAction.updateMany({ where: { entityId: w.order }, data: { alertedAt: new Date() } })
+  await w.raiseLostStoreCreditAllocations(w.db)
+  assert.notEqual((await w.row()).alertedAt, null, 'nothing new: the alert stands')
+  await w.mk(`INV-${w.run}-B`, 2)
+  await w.raiseLostStoreCreditAllocations(w.db)
+  const row = await w.row()
+  assert.equal(row.alertedAt, null, 'a newly lost invoice alerts again')
+  assert.equal(row.resolvedAt, null)
 })

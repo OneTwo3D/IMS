@@ -26,7 +26,7 @@ import {
 /** The activity entry the raiser writes against the order when it flags an allocation: it names the invoice, so the next run knows THAT allocation was already flagged (the Exceptions row is one per order and gate, and is overwritten by the next flag). */
 export const STORE_CREDIT_ALLOCATION_FLAGGED_ACTION = 'xero_store_credit_allocation_flagged'
 /** The Exceptions gates that record what became of ONE invoice's allocation. The held-invoice gate is about an order whose invoice was never posted, so it says nothing about any allocation and is not one of them. */
-const ALLOCATION_OUTCOME_GATES = ['SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_FAILED', 'SC_CREDIT_NOTE_NOT_ALLOCATABLE']
+const ALLOCATION_OUTCOME_GATES = ['SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_RECORD_UNWRITTEN', 'SC_ALLOCATION_FAILED', 'SC_CREDIT_NOTE_NOT_ALLOCATABLE']
 const ALLOCATION_OUTCOME_ACTIONS = [STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_FALLBACK_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_ALLOCATION_FLAGGED_ACTION]
 
 /** Does this free text name this invoice the way every writer of these records does ("Sales invoice <number>" then ":" or a space)? A bare number elsewhere in the text (an amount, an account code) never matches. */
@@ -38,6 +38,11 @@ function namesInvoice(text: string | null | undefined, invoiceNumber: string): b
 
 const FLAGGED_ROW_HEADING = 'Lost store-credit allocations on this order: '
 const EARLIER_NOTE = ' Earlier note on this row: '
+const SEEN_NOTE = 'Invoices of this order already raised or recorded earlier (nothing to do for them here): '
+/** Every invoice number a row's text names the way the writers do ("Sales invoice <number>" then ":" or a space). */
+function invoicesNamedIn(text: string): string[] {
+  return [...new Set([...text.matchAll(/Sales invoice ([^\s:]+)(?=[: ])/g)].map((m) => m[1]))]
+}
 const creditNotes = (refundIds: number[]) => refundIds.map((r) => `SC-${r}`).join(', ')
 
 export type LostAllocation = { orderId: string; invoiceNumber: string; refundIds: number[] }
@@ -87,7 +92,8 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
   const byOrder = new Map<string, LostAllocation[]>()
   for (const l of lost) byOrder.set(l.orderId, [...(byOrder.get(l.orderId) ?? []), l])
   for (const [orderId, found] of byOrder) {
-    const open = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', resolvedAt: null }, select: { detail: true, firstSeenAt: true } })
+    const prior = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED' }, select: { detail: true, firstSeenAt: true, resolvedAt: true } })
+    const open = prior && prior.resolvedAt === null ? prior : null
     const all = new Map<string, number[]>()
     let note = ''
     if (open) {
@@ -98,13 +104,25 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
         if (m) all.set(m[1], [...new Set([...(e.description.match(/SC-(\d+)/g) ?? []).map((x) => Number(x.slice(3)))])])
       }
       const detail = open.detail ?? ''
+      // The row's own listing too: an invoice named there whose flagged entry could not be written is still unhandled, so it stays on the row.
+      const listing = detail.includes(EARLIER_NOTE) ? detail.slice(0, detail.indexOf(EARLIER_NOTE)) : detail
+      for (const m of listing.matchAll(/Sales invoice ([^\s:]+) is posted, but nothing records what became of applying the credit note\(s\) ([^)]*?) to it/g)) {
+        if (!all.has(m[1])) all.set(m[1], [...new Set([...(m[2].match(/SC-(\d+)/g) ?? []).map((x) => Number(x.slice(3)))])])
+      }
       const carried = detail.includes(EARLIER_NOTE) ? detail.slice(detail.indexOf(EARLIER_NOTE) + EARLIER_NOTE.length) : (detail.startsWith(FLAGGED_ROW_HEADING) || detail.includes(`${FLAGGED_ROW_HEADING}`) ? '' : detail)
       if (carried) note = `${EARLIER_NOTE}${carried}`
+    } else if (prior?.detail) {
+      // A handled (or auto-closed) row starts a new episode, but what its text said about an invoice is evidence that invoice was seen (applied, handled or only noted): keep the names,
+      // so the next flag does not wipe them and an applied allocation is not raised again as lost.
+      const seen = invoicesNamedIn(prior.detail)
+      if (seen.length > 0) note = `${EARLIER_NOTE}${SEEN_NOTE}${seen.map((n) => `Sales invoice ${n}: seen earlier.`).join(' ')}`
     }
     for (const l of found) all.set(l.invoiceNumber, l.refundIds)
     const lines = [...all].map(([number, refundIds]) => `Sales invoice ${number} is posted, but nothing records what became of applying the credit note(s) ${creditNotes(refundIds)} to it (the worker probably stopped between the post and the allocation).`)
     await recordRefusedAction(client, {
       entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'HIGH',
+      // A newly lost invoice on an already-alerted open row alerts again: an operator working from the first alert must see it.
+      reAlert: open !== null,
       detail: withLedgerCheck(`${FLAGGED_ROW_HEADING}${lines.join(' ')} `
         + `For each invoice named: check in Xero whether the credit was applied to it; if not, apply the credit note(s) named for it to that invoice by hand, then mark this row handled. If an invoice was posted by hand with the credit booked on a liability line, do nothing for it but mark this row handled: applying the note as well would settle it twice.${note}`),
     })
