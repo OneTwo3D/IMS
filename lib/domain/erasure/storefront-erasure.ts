@@ -21,7 +21,7 @@ import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome }
 
 const CONNECTOR = 'woocommerce'
 
-type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only'; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
+type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled'; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
 
 async function audit(a: Audit, userId: string | null): Promise<void> {
   await logActivity({
@@ -54,9 +54,11 @@ function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }
 export function createStorefrontErasureStep(userId: string | null) {
   const summary = { mode: 'off' as 'off' | 'local-only' | 'storefront', requestIds: [] as number[], replayed: 0, retained: [] as string[] }
 
-  async function run(memberIds: string[]): Promise<string | null> {
+  async function run(memberIds: string[], requestId: string, erasedSoFar: number): Promise<string | null> {
     if (!(await isWooErasureRequestEnabled())) return null
-    summary.mode = 'local-only'
+    // Only ever upgrade the mode across calls: a later local-only call must not hide the storefront note or the retained warning.
+    if (summary.mode === 'off') summary.mode = 'local-only'
+    const midRun = erasedSoFar > 0
     const members = await db.customer.findMany({
       where: { id: { in: memberIds }, gdprAnonymisedAt: null },
       select: { id: true, email: true, _count: { select: { shoppingLinks: { where: { connector: CONNECTOR } } } } },
@@ -69,7 +71,7 @@ export function createStorefrontErasureStep(userId: string | null) {
       const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
       const email = (m.email ?? '').trim()
       if (linked && (!email || isPlaceholderEmail(email))) {
-        return 'A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it. Nothing was erased. That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.'
+        return `A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it.${midRun ? '' : ' Nothing was erased.'} That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.`
       }
     }
 
@@ -78,6 +80,16 @@ export function createStorefrontErasureStep(userId: string | null) {
       const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
       if (!linked) {
         await audit({ memberId: m.id, outcome: 'local-only' }, userId)
+        continue
+      }
+      // Re-read the request just before each send: a manager may have cancelled it, or spared this record, while the earlier requests were running.
+      const live = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { status: true, memberIds: true, excludedMemberIds: true } })
+      if (!live || live.status !== 'PENDING') {
+        await audit({ memberId: m.id, outcome: 'stopped-cancelled' }, userId)
+        return 'This erasure request was cancelled while the storefront step was running. No further storefront request was sent; records already erased stay erased.'
+      }
+      if (live.excludedMemberIds.includes(m.id) || !live.memberIds.includes(m.id)) {
+        await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
         continue
       }
       asked += 1
@@ -94,12 +106,15 @@ export function createStorefrontErasureStep(userId: string | null) {
       await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
       const earlier = summary.requestIds.length
       const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
-      const tail = earlier > 0
+      const kept = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
+      const tail = midRun
+        ? ` Earlier records of this person were already erased in IMS and at the storefront; this request stays open and clicking Anonymise again resumes it.${kept}`
+        : earlier > 0
         ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.`
         : mayHavePartlyErased
           ? ' The storefront may already have erased part of this person\'s data; IMS has not erased anything yet, and clicking Anonymise again continues safely.'
           : ' Nothing was erased in IMS or at the storefront by this click.'
-      return failureText(outcome) + tail
+      return failureText(outcome) + tail + (midRun ? '' : kept)
     }
     if (asked > 0) summary.mode = 'storefront'
     return null

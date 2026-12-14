@@ -60,7 +60,7 @@ type Options = {
    * any of them is erased, first for the planned members and again for any record that joined mid-run. Returns an error text to stop (the request stays PENDING and the same
    * click resumes it), or null to go on. The storefront step uses it, so the shop is asked about EXACTLY the members this erasure covers, never a second, separately derived list.
    */
-  beforeMembers?: (memberIds: string[], requestId: string) => Promise<string | null>
+  beforeMembers?: (memberIds: string[], requestId: string, erasedSoFar: number) => Promise<string | null>
 }
 
 type Plan = { ok: true; requestId: string; members: string[] } | { ok: false; error: string }
@@ -113,7 +113,7 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
   const found = new Set<string>()
   let truncated = false
   for (const id of seeds) {
-    const cluster = await clusterForErasure(tx, id)
+    const cluster = await clusterForErasure(tx, id, excluded)
     truncated = truncated || cluster.truncated
     for (const m of cluster.order) if (!known.has(m) && !excluded.has(m)) found.add(m)
   }
@@ -294,7 +294,7 @@ export async function eraseCustomerClusterPersonalData(
     warehouse = mergeWarehouse(warehouse, r.warehouse)
   }
   if (options.beforeMembers) {
-    const refusal = await options.beforeMembers(plan.members, plan.requestId)
+    const refusal = await options.beforeMembers(plan.members, plan.requestId, 0)
     if (refusal) return { success: false, error: refusal, erasedCustomerIds: [] }
   }
   const head = await eraseMembers(plan.requestId, plan.members.slice(0, -1), options, deps)
@@ -319,8 +319,8 @@ export async function eraseCustomerClusterPersonalData(
     }
     await recordNotice('grew', customerId, plan.requestId, phase.extra.length, options.userId)
     if (options.beforeMembers) {
-      const refusal = await options.beforeMembers(phase.extra, plan.requestId)
-      if (refusal) return { success: false, error: refusal, erasedCustomerIds: erased }
+      const refusal = await options.beforeMembers(phase.extra, plan.requestId, erased.length)
+      if (refusal) return { success: false, error: `${erased.length} of ${plan.members.length} records of this person were already erased in IMS (and at the storefront) before this stopped. The request stays open and clicking Anonymise again resumes it. ${refusal}`, erasedCustomerIds: erased }
     }
     const next = await eraseMembers(plan.requestId, phase.extra, options, deps)
     if (!next.success) return { ...next, erasedCustomerIds: [...erased, ...next.erasedCustomerIds] }

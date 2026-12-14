@@ -604,6 +604,47 @@ test('a record SPARED by an open erasure (excluded) is never asked about or eras
   assert.ok((await db.customer.findUniqueOrThrow({ where: { id: x }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null, 'the spared record is still live')
 })
 
+test('a record SPARED by an open erasure is a wall: an alias of it, a record merged into it and a merge into it are never reached, asked about or erased', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
+  const { mergeCustomers, ERASURE_IN_PROGRESS_ERROR } = await import('@/lib/domain/crm/merge-service')
+  const live = async (id: string) => (await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt === null
+  // the person is p + q (one mailbox, +tag); the reseller x was joined to p by an operator MERGE (a different address), then spared
+  const p = await customer('p', `wall.${RUN}@example.test`)
+  const q = await customer('q', `wall.${RUN}+q@example.test`)
+  const x = await customer('x', `reseller.${RUN}@example.test`)
+  assert.equal((await mergeCustomers(p, x, userId)).success, true)
+  const seen: string[][] = []
+  const stop = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, q, x].sort(), beforeMembers: async (ids) => { seen.push([...ids]); return 'stop' } })
+  assert.equal(stop.success, false)
+  const request = await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: p } } })
+  assert.equal((await excludeClusterErasureMember(request.id, x, 'a reseller joined by mistake', userId)).success, true)
+
+  // (1) a later ALIAS of the spared record: it joins x (same loose key), and through x the person
+  const x2 = await customer('x2', `RESELLER.${RUN}@example.test`)
+  // (2) a record merged into the spared record BEFORE the guard existed (written straight to the audit table, as an older write or a race would have)
+  const y = await customer('y', `other.${RUN}@example.test`)
+  const [lo, hi] = x < y ? [x, y] : [y, x]
+  await db.customerMergeEvent.create({ data: { kind: 'MERGE', source: 'OPERATOR', customerId: lo, otherCustomerId: hi, decidedByUserId: userId } })
+  // (3) a NEW merge into the spared record is refused like a merge of a member
+  const z = await customer('z', `third.${RUN}@example.test`)
+  const refusedMerge = await mergeCustomers(z, x, userId) as { success: boolean; error?: string }
+  assert.deepEqual([refusedMerge.success, refusedMerge.error], [false, ERASURE_IN_PROGRESS_ERROR])
+  assert.equal((await mergeCustomers(x, z, userId) as { error?: string }).error, ERASURE_IN_PROGRESS_ERROR, 'either order')
+
+  // the browser still sends the whole live cluster; the resume ignores it and works from the saved list
+  const resumed = await eraseCustomerClusterPersonalData(q, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, q, x, x2, y].sort(), beforeMembers: async (ids) => { seen.push([...ids]); return null } })
+  assert.equal(resumed.success, true, JSON.stringify(resumed))
+  for (const call of seen.slice(1)) {
+    for (const spared of [x, x2, y, z]) assert.ok(!call.includes(spared), `the storefront step is never given ${spared === x ? 'the spared record' : spared === x2 ? 'its alias' : spared === y ? 'the record merged into it' : 'the refused merge'}`)
+  }
+  assert.deepEqual([...new Set(seen.slice(1).flat())].sort(), [p, q].sort())
+  for (const id of [p, q]) assert.equal(await live(id), false, 'the person is erased')
+  for (const id of [x, x2, y, z]) assert.equal(await live(id), true, 'nothing beyond the wall is erased')
+})
+
 test('a cluster erasure refuses when the merged records changed since the operator was shown them, and saves nothing', { skip }, async (t) => {
   const { db, RUN, customer, cleanup } = await setup()
   t.after(cleanup)
