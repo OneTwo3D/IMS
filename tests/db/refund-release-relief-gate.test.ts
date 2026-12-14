@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { config } from 'dotenv'
+import { ASSERTED_SETTLED_CLAUSE } from '../../lib/domain/accounting/allocation-debit-posting-proof.ts'
 
 /**
  * THE WITHHELD FULL REFUND'S ALLOCATED INVENTORY RELEASE AGAINST A REAL DATABASE (real order lock, real transaction, real reversal enqueue).
@@ -28,7 +29,7 @@ const SETTINGS: Array<[string, string]> = [
   ['xero_allocated_inventory_account', ALLOCATED],
 ]
 const GB_PAYLOAD = { lines: [{ accountCode: ALLOCATED, credit: 40 }, { accountCode: '5000', debit: 40 }] }
-const NOTE = 'the Group A2 debit journal was settled as posted by an operator typing in a document id, so it is not proved in the ledger'
+const NOTE = `the A2 journal this order was staged into was ${ASSERTED_SETTLED_CLAUSE} (SYNCED on an operator's assertion), so it is not proved in the ledger`
 
 async function deps() {
   config({ path: '.env.local', quiet: true })
@@ -626,6 +627,140 @@ test('[db] recordReliefDecision with an audit writes the journal-level activity 
     assert.equal(await d.db.activityLog.count({ where: { entityId: fx.journalIds[1], action: 'relief_decision_recorded' } }), 1)
     assert.deepEqual(await d.release.recordReliefDecision(d.db, { syncLogId: fx.journalIds[1], outcome: 'NOT_POSTED', userId: user.id, note: 'again' }, { userLabel: 'Pat' }), { ok: true, created: false })
     assert.equal(await d.db.activityLog.count({ where: { entityId: fx.journalIds[1], action: 'relief_decision_recorded' } }), 1, 'a repeat writes no second row')
+    await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
+  })
+})
+
+// ---- follow-ups to the Resolve-relief release ----------------------------------------------------------------------------------------------------------------
+const assertedA2 = `the A2 journal this order was staged into was ${ASSERTED_SETTLED_CLAUSE} (SYNCED on an operator's assertion), so it is not proved in the ledger`
+const REVERSAL_PAYLOAD = { lines: [{ accountCode: '1200', debit: 5 }, { accountCode: ALLOCATED, credit: 5 }] }
+
+/** A prior refund of the order that recorded £5 of Allocated Inventory relief under its own reversal journal (returned so cleanup removes the journal). */
+async function addPriorRefund(d: Deps, fx: Fixture, journal: Record<string, unknown>) {
+  const { db, Prisma } = d
+  const refund = await db.salesOrderRefund.create({
+    data: { orderId: fx.orderId, totalForeign: new Prisma.Decimal('1'), totalBase: new Prisma.Decimal('1'), allocatedReliefAmount: new Prisma.Decimal('5'), reversalStagingState: 'STAGED' },
+    select: { id: true },
+  })
+  const row = await db.accountingSyncLog.create({
+    data: { connector: 'xero', type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: refund.id, payload: REVERSAL_PAYLOAD, ...journal } as never,
+    select: { id: true },
+  })
+  fx.journalIds.push(row.id)
+  return { refundId: refund.id, journalId: row.id }
+}
+
+test('[db] M2: R1\'s reversal cancelled without proof and R2\'s operator-settled (iterated last): the note keeps BOTH reasons, the release refuses, even after R2 is confirmed, and the note is untouched', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { BLOCKING_REASONS_END, REASON_SEPARATOR, unprovedJournalClause } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const fx = await seed(d, 'none')
+    t.after(() => cleanup(d, fx))
+    const r1 = await addPriorRefund(d, fx, { status: 'CANCELLED' })
+    const r2 = await addPriorRefund(d, fx, { status: 'SYNCED', externalTransactionId: 'TYPED-R2', settlementBasis: 'OPERATOR_ASSERTION', syncedAt: new Date() })
+    const reasonOf = (id: string, statuses: string, asserted: boolean) => `prior refund ${id} recorded £5.00 of Allocated Inventory relief but its reversal journal is ${unprovedJournalClause({ statuses, asserted })} — whether that credit reached the ledger is not established`
+    const note = [reasonOf(r1.refundId, 'CANCELLED', false), reasonOf(r2.refundId, "SYNCED on an operator's assertion", true)].join(REASON_SEPARATOR) + `${BLOCKING_REASONS_END}. Recorded A2 debit £100.00; this refund credited Allocated Inventory £0.00.`
+    await d.db.salesOrderRefund.update({ where: { id: fx.refundId }, data: { allocationBasisUnresolved: note } })
+    for (const stage of ['R2 asserted', 'R2 confirmed']) {
+      if (stage === 'R2 confirmed') await d.db.accountingSyncLog.update({ where: { id: r2.journalId }, data: { settlementBasis: 'OPERATOR_CONFIRMED' } })
+      const result = await scheduled(d, fx)
+      assert.equal(result.released.length, 0, `${stage}: ${JSON.stringify(result)}`)
+      assert.equal(result.stillWithheld.length, 1)
+      assert.match(result.stillWithheld[0].reason, /also withheld for a reason this release does not re-check/)
+      assert.equal((await reversals(d, fx)).length, 0, `${stage}: nothing is credited`)
+      assert.equal(await noteOf(d, fx), note, `${stage}: the note (the finding) is untouched`)
+    }
+  })
+})
+
+test('[db] M1: a legacy note (no end marker) with one operator reason and the known remedy text still releases; one with a second reason stays withheld and untouched', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { assertedJournalRemedy, REASON_SEPARATOR } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const remedy = assertedJournalRemedy({ full: true, withheldAmount: null, openBalance: { recordedDebit: 100, relieved: 0, open: 100 } })
+    const figures = 'Recorded A2 debit £100.00; this refund credited Allocated Inventory £0.00.'
+    const operatorOnly = `${assertedA2}. ${figures}. ${remedy}`
+    const two = `${assertedA2}${REASON_SEPARATOR}prior refund R1 recorded £5.00 of Allocated Inventory relief but its reversal journal is CANCELLED, not SYNCED. ${figures}. ${remedy}`
+    const ok = await seed(d, 'none', 0, null, operatorOnly)
+    const blocked = await seed(d, 'none', 0, null, two)
+    for (const fx of [ok, blocked]) t.after(() => cleanup(d, fx))
+    const released = await scheduled(d, ok)
+    assert.equal(released.released.length, 1, JSON.stringify(released))
+    assert.equal(creditOf((await reversals(d, ok))[0].payload), 100)
+    assert.equal(await noteOf(d, ok), null, 'a legacy note keeps nothing')
+    const refused = await scheduled(d, blocked)
+    assert.equal(refused.released.length, 0)
+    assert.equal(refused.stillWithheld.length, 1)
+    assert.equal((await reversals(d, blocked)).length, 0)
+    assert.equal(await noteOf(d, blocked), two)
+  })
+})
+
+test('[db] L4: the release clears only the blocking-reasons head; the assumed-relief and cap findings after the end marker stay on the note', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { BLOCKING_REASONS_END } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const assumed = "£5.00 of Allocated Inventory relief was counted against this order's A2 debit WITHOUT the journal that was to carry it being legible, so the open balance may be overstated as relieved by up to that much: shipment S9's £5.00 of Allocated Inventory relief was counted from its own record because the journal it names is no longer on record (retention)"
+    const note = `${assertedA2}${BLOCKING_REASONS_END}. ${assumed}. Recorded A2 debit £100.00; this refund credited Allocated Inventory £0.00.. WHAT TO DO: open the journal in Xero, then on the Sync page use "Confirm in ledger" on that journal and enter the amount it carries. If the journal is not the only one resting on an operator's assertion, confirm each of them`
+    const fx = await seed(d, 'none', 0, null, note)
+    t.after(() => cleanup(d, fx))
+    const result = await scheduled(d, fx)
+    assert.equal(result.released.length, 1, JSON.stringify(result))
+    assert.equal(await noteOf(d, fx), assumed, 'only the finding the gate never re-checked is kept: no remedy, no figures, no blocking reason')
+    // The kept finding is not a withheld refusal: nothing selects it again.
+    assert.equal((await d.release.withheldFullRefundOrderIds(d.db)).includes(fx.orderId), false)
+    assert.equal((await scheduled(d, fx)).released.length, 0)
+    assert.equal((await reversals(d, fx)).length, 1)
+  })
+})
+
+test('[db] L5: a Group B journal unproved at staging that later CONFIRMS is re-checked: one that credits less than the recorded share, or another account, keeps the refund withheld', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { GROUP_B_RELIEF_UNPROVED_MARKER } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const note = groupBOnlyNote(GROUP_B_RELIEF_UNPROVED_MARKER)
+    const confirm = { status: 'SYNCED' as const, externalTransactionId: 'JNL-LATE', settlementBasis: 'OPERATOR_CONFIRMED', syncedAt: new Date() }
+    const cases: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['credits less than the recorded £40', { ...confirm, payload: { lines: [{ accountCode: ALLOCATED, credit: 10 }, { accountCode: '5000', debit: 10 }] } }, /more than the £10\.00 its journal credited/],
+      ['credits nothing to Allocated Inventory', { ...confirm, payload: { lines: [{ accountCode: '9999', credit: 40 }, { accountCode: '5000', debit: 40 }] } }, /credits nothing to 1210/],
+      ['was raised on another connector', { ...confirm, connector: 'quickbooks', payload: GB_PAYLOAD }, /raised on quickbooks/],
+    ]
+    for (const [label, change, expected] of cases) {
+      const fx = await seed(d, 'cancelled', 0, null, note)
+      t.after(() => cleanup(d, fx))
+      await d.db.accountingSyncLog.update({ where: { id: fx.journalIds[1] }, data: change as never })
+      const result = await scheduled(d, fx)
+      assert.equal(result.released.length, 0, `${label}: ${JSON.stringify(result)}`)
+      assert.equal(result.stillWithheld.length, 1)
+      assert.match(result.stillWithheld[0].reason, expected, label)
+      assert.equal(result.stillWithheld[0].operatorExit, undefined, 'a confirmed journal takes no decision')
+      assert.equal((await reversals(d, fx)).length, 0, `${label}: nothing is credited`)
+      assert.equal(await noteOf(d, fx), note, `${label}: the note is untouched`)
+    }
+    // The same journal confirming with the figures the refund recorded releases, netting the £40.
+    const ok = await seed(d, 'cancelled', 0, null, note)
+    t.after(() => cleanup(d, ok))
+    await d.db.accountingSyncLog.update({ where: { id: ok.journalIds[1] }, data: { ...confirm, payload: GB_PAYLOAD } })
+    assert.equal((await scheduled(d, ok)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, ok))[0].payload), 60)
+  })
+})
+
+test('[db] L6: a POSTED decision whose journal is later released BY STANDING (proven not posted) raises no false under-credit ERROR', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    assert.equal((await decide(d, fx.journalIds[1], 'POSTED')).ok, true)
+    // Before any release used the decision, IMS proves the journal never reached the ledger: the gate zeroes it by standing and credits the whole A2 amount.
+    await d.db.accountingSyncLog.update({ where: { id: fx.journalIds[1] }, data: { abandonedBeforeRemoteCall: true } })
+    assert.equal((await scheduled(d, fx)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, fx))[0].payload), 100, 'relief zeroed by standing: correct full credit')
+    assert.equal(await d.release.raiseContradictedReliefDecisions(d.db), 1)
+    const rows = await d.db.activityLog.findMany({ where: { entityId: fx.journalIds[1], action: 'relief_decision_contradicted' }, select: { level: true, description: true } })
+    assert.equal(rows.length, 1)
+    assert.notEqual(rows[0].level, 'ERROR', 'the release did not use the decision: nothing was under-credited')
+    assert.doesNotMatch(rows[0].description, /under-credited/)
     await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
   })
 })

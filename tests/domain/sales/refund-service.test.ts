@@ -4851,6 +4851,35 @@ test('a full refund DOES net a prior refund reversal that actually posted (o3d-o
   assert.equal(findAllocatedInventoryCredit(result), 30, 'the £40 posted less the £10 already reversed')
 })
 
+test('EVERY prior refund\'s unresolved reversal is kept in the note: a later operator-asserted one does not replace an earlier one cancelled without proof', async () => {
+  const state = a2StagedFourUnitState()
+  seedPriorAllocationRefund(state)
+  const second = state.refunds[state.refunds.length - 1]
+  state.refunds.push({ ...second, id: 'refund-prior-2', creditNoteNumber: 'CN-000002' })
+  const line = state.refundLines[state.refundLines.length - 1]
+  state.refundLines.push({ ...line, id: 'refund-prior-2-line-1', refundId: 'refund-prior-2' })
+  const payload = { lines: [{ accountCode: '1200', debit: 10 }, { accountCode: '1210', credit: 10 }] }
+  state.accountingSyncLogs = [...(state.accountingSyncLogs ?? []),
+    // R1: cancelled without proof. R2 (iterated last): settled on an operator's typed id.
+    { connector: 'xero', type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: 'refund-prior', status: 'CANCELLED', payload },
+    { connector: 'xero', type: 'UNEARNED_REV_REVERSAL', referenceType: 'SalesOrderRefund', referenceId: 'refund-prior-2', status: 'SYNCED', externalTransactionId: 'TYPED-R2', settlementBasis: 'OPERATOR_ASSERTION', payload },
+  ]
+  const result = await createSalesOrderRefund(createClient(state), {
+    orderId: 'order-1',
+    lines: [{ lineId: null, productId: null, description: 'Monetary refund', qty: 0, totalBase: 50, lineKind: 'sale' }],
+    reason: 'Goodwill full refund',
+    creditNotePrefix: 'CN-',
+    accountingSettings,
+    activeAccountingConnector: 'xero',
+  })
+  assert.equal(result.success, true)
+  const note = String(state.refunds.find((refund) => !refund.id.startsWith('refund-prior'))!.allocationBasisUnresolved)
+  assert.match(note, /prior refund refund-prior [^|]*CANCELLED, not SYNCED/, 'the unchecked reason survives')
+  assert.match(note, /prior refund refund-prior-2 [^|]*operator's assertion/, 'and so does the asserted one')
+  const { isReleasableWithheldRefusal } = await import('@/lib/domain/accounting/allocation-debit-posting-proof')
+  assert.equal(isReleasableWithheldRefusal(note), false, 'a note holding an unchecked reason is never released')
+})
+
 test('a partial refund then a full one credit the A2 debit exactly once, end to end (o3d-o97 r2)', async () => {
   // Both refunds go through the real service. The first one's journal is queued into the sync log
   // between them, exactly as queueRefundAccountingActions does in production, so the second refund
