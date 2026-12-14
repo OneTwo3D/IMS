@@ -16,6 +16,8 @@ const cleared: string[] = []
 let live: { status: string } | null = null
 let liveThrows = false
 let failHold = false
+let raiseThrows = false
+let raiseCalls = 0
 
 const tx = {
   shoppingSyncLog: {
@@ -39,7 +41,7 @@ mock.module('@/lib/connectors/woocommerce/sync/hand-link', {
       return { status, kind: status === 'cancelled' ? 'cancelled' : status === 'pending-wdraw' ? 'withdrawal' : null }
     },
     readInWarehouse: async () => null,
-    raiseTaskForStandingUnverifiedHold: async () => false,
+    raiseTaskForStandingUnverifiedHold: async () => { raiseCalls += 1; if (raiseThrows) throw new Error('lock wait'); return false },
     writeHandLinkedStatusRow: async (_tx: unknown, input: Record<string, unknown>) => { if (failHold) throw new Error('write failed'); calls.push('hold.write'); held.push(input); return true },
     surfaceHandLinkedWooStatusChange: async (o: Record<string, unknown>) => { surfaced.push(o); return o.status === 'cancelled' || o.status === 'pending-wdraw' },
     clearUnverifiedHandLinkedStatusRow: async (orderId: string) => { cleared.push(orderId) },
@@ -49,6 +51,7 @@ mock.module('@/lib/connectors/woocommerce/sync/withdrawal', { namedExports: { re
 mock.module('@/lib/domain/sales/wc-sync-row-families', { namedExports: { WC_ADMISSION_REFUSAL_QUEUE_MARKER: 'x' } })
 
 function reset(over: { tombstones?: number; payloadStatus?: string; live?: { status: string } | null; liveThrows?: boolean } = {}) {
+  raiseThrows = false; raiseCalls = 0
   calls.length = 0; held.length = 0; surfaced.length = 0; cleared.length = 0; logged.length = 0
   tombstones = over.tombstones ?? 0; recordedPayloadStatus = over.payloadStatus ?? 'processing'; live = over.live ?? null; liveThrows = over.liveThrows ?? false
 }
@@ -97,4 +100,21 @@ test('a failure writing the hold row inside the link transaction FAILS the link 
   } finally {
     failHold = false
   }
+})
+
+test('a live read that throws AND a check-it task raise that throws: both failures are logged, each under its own label, and the link still succeeds', async () => {
+  reset({ payloadStatus: 'processing', liveThrows: true })
+  raiseThrows = true
+  const errors: unknown[][] = []
+  const spy = mock.method(console, 'error', (...args: unknown[]) => { errors.push(args) })
+  try {
+    assert.equal((await link()).success, true)
+  } finally {
+    spy.mock.restore()
+  }
+  assert.equal(raiseCalls, 1, 'the raise is still attempted after a failed live read')
+  assert.equal(errors.length, 2)
+  assert.match(String(errors[0][0]), /could not refine the link-time hold from the live WooCommerce status/)
+  assert.match(String(errors[1][0]), /could not raise the check-it task/)
+  assert.doesNotMatch(String(errors[1][0]), /live WooCommerce status/)
 })

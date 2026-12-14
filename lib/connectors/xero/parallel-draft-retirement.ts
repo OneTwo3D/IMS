@@ -65,7 +65,7 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     },
     orderBy: { createdAt: 'asc' },
     take: SWEEP_BATCH,
-    select: { id: true, referenceId: true, payload: true, status: true, processingStartedAt: true, remoteAttemptedAt: true, retryCount: true, attemptRevision: true },
+    select: { id: true, referenceId: true, payload: true, status: true, processingStartedAt: true, remoteAttemptedAt: true, retryCount: true, attemptRevision: true, attemptedInvoiceNumber: true },
   })
   const drafts = candidates.filter((row) => isParallelDraftSyncRow(row))
   if (drafts.length === 0) return { skipped: 'none', retired: 0 }
@@ -80,7 +80,8 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     if (onNow) break
     const stale = row.status === 'PROCESSING'
     // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
-    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0
+    // A STAMPED row (attemptedInvoiceNumber) was set to post: its retryCount may have been reset to 0 by an operator Retry or a follow-up revival, so the stamp counts too.
+    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0 || (row.attemptedInvoiceNumber?.trim() ?? '') !== ''
     let flippedOn = false
     const done = await db.$transaction(async (tx) => {
       // The authoritative read: inside this transaction, the setting row share-locked. An ON here, or a read that fails, cancels nothing and stops the sweep.
@@ -97,6 +98,7 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
           attemptRevision: row.attemptRevision,
           remoteAttemptedAt: row.remoteAttemptedAt,
           retryCount: row.retryCount,
+          attemptedInvoiceNumber: row.attemptedInvoiceNumber,
           // the exact claim / retry-gate instant that was read: a PENDING row claimed since (PROCESSING, new instant) no longer matches, and a PROCESSING row is retired only under the claim it was judged stale under
           processingStartedAt: { equals: row.processingStartedAt },
         },

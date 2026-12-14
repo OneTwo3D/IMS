@@ -782,16 +782,23 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
       try {
         const { readLiveWcOrder } = await import('./withdrawal')
         const { surfaceHandLinkedWooStatusChange, clearUnverifiedHandLinkedStatusRow, raiseTaskForStandingUnverifiedHold } = await import('./hand-link')
+        const errName = (e: unknown) => (e instanceof Error ? e.constructor.name : typeof e)
         try {
           const live = await readLiveWcOrder(outcome.externalOrderId)
           if (live) {
             const surfaced = await surfaceHandLinkedWooStatusChange({ id: outcome.externalOrderId, number: outcome.externalOrderNumber, status: live.status })
             if (!surfaced) await clearUnverifiedHandLinkedStatusRow(outcome.orderId, { status: live.status ?? '', live: true })
           }
-        } finally {
-          // A "not verified" hold still standing on an order that is ALREADY in the warehouse (a live read that failed or proved nothing) needs its check-it task:
-          // the link transaction never raises it. Runs whether or not the live read succeeded.
+        } catch (liveError) {
+          console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: errName(liveError) })
+        }
+        // A "not verified" hold still standing on an order that is ALREADY in the warehouse (a live read that failed or proved nothing) needs its check-it task:
+        // the link transaction never raises it. Runs whether or not the live read succeeded, and its own failure is logged separately under its own label (it must
+        // neither replace the live-read error nor be reported as a live-read failure).
+        try {
           await raiseTaskForStandingUnverifiedHold(outcome.orderId)
+        } catch (raiseError) {
+          console.error('wc_hand_link: could not raise the check-it task for the standing "not verified" hold; check the order in WooCommerce', { externalOrderId: outcome.externalOrderId, error: errName(raiseError) })
         }
       } catch (surfaceError) {
         console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })

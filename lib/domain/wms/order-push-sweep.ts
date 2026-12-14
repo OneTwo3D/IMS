@@ -5174,6 +5174,17 @@ async function healHandLinkedTasksAfterIdRecorded(orderId: string, externalOrder
   }
 }
 
+async function healHandLinkedTasksAfterLinkIdRecorded(linkId: string, externalOrderId: string): Promise<void> {
+  // The link write has COMMITTED by now: the order lookup is part of the best-effort heal, so a read error here (a pool timeout, a dropped connection) is logged and
+  // swallowed instead of making the caller report a committed bind or compare-and-set as failed (which would lose the adoption audit).
+  try {
+    const link = await db.wmsOrderPushLink.findUnique({ where: { id: linkId }, select: { orderId: true } })
+    if (link) await healHandLinkedTasksAfterIdRecorded(link.orderId, externalOrderId)
+  } catch (error) {
+    console.error(`[wms-order-push] could not look up link ${linkId} to point its hand-linked warehouse task at the recorded warehouse id: ${scrubWmsError(error, 'read failed')}`)
+  }
+}
+
 export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
   /** The remap option for one connector, only while the `wms_sku_rename_remap_enabled` setting is on (create and amendment loads alike). */
   const remapOptions = async (connector: string | undefined): Promise<{ remapForConnector?: string }> => (connector && await isSkuRenameRemapEnabled() ? { remapForConnector: connector } : {})
@@ -5948,10 +5959,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
     async bindAdoptedCreate(args) {
       const bind = await bindAdoptedCreateWithLines(db, { ...args, where: { state: 'AMBIGUOUS_CREATE' } })
       // A hand-linked task raised while this create's id was unknown is pointed at the adopted warehouse order now (best effort, after the bind committed).
-      if (bind.bound) {
-        const link = await db.wmsOrderPushLink.findUnique({ where: { id: args.linkId }, select: { orderId: true } })
-        if (link) await healHandLinkedTasksAfterIdRecorded(link.orderId, args.externalOrderId)
-      }
+      if (bind.bound) await healHandLinkedTasksAfterLinkIdRecorded(args.linkId, args.externalOrderId)
       return bind
     },
     async updateLinkIfState(id, fromState, data) {
@@ -5965,8 +5973,7 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         data: toDbLinkWrite(data),
       })
       if (count > 0 && typeof data.externalOrderId === 'string' && data.externalOrderId) {
-        const link = await db.wmsOrderPushLink.findUnique({ where: { id }, select: { orderId: true } })
-        if (link) await healHandLinkedTasksAfterIdRecorded(link.orderId, data.externalOrderId)
+        await healHandLinkedTasksAfterLinkIdRecorded(id, data.externalOrderId)
       }
       return count > 0
     },

@@ -453,9 +453,12 @@ type RawQueryClient = { $queryRaw?: (query: TemplateStringsArray, ...values: unk
  *
  * `row` is the Postgres `xmin` of the stored setting row: the id of the transaction that last wrote it. ANY later write of that row (a settings screen, a
  * database edit by SQL, a flip to false and back, a restore) gives it another xmin, so an audit row stamped with the xmin of the row as it was when the checks
- * passed is only still true of THAT stored value. `database` is the database name plus its oid (a restore into a new database gets a new oid; a different
- * installation has another name or oid), so an audit row carried over in a restore from a stage or demo install does not match the target.
- * A physical copy of the very same cluster keeps both; that is the same installation, and the help page still says to re-assert after any restore.
+ * passed is only still true of THAT stored value. `database` is the database name plus its oid. It is NOT a reliable installation identity: installations are
+ * often all named alike and a fresh cluster's first database usually gets the same oid, so the stamps of two installations can be equal. What catches a LOGICAL
+ * restore (a dump loaded into another database, an audit row carried over from a stage or demo install) is the row's xmin, which the restoring transaction changes. A PHYSICAL copy of
+ * the data directory (a base backup, point-in-time recovery, a ZFS snapshot or clone used to build another installation) keeps the xmin, the name and the oid, so it
+ * is NOT detected: the help page tells operators to re-assert after any restore or copy. Non-write events that rewrite the row or change the oid (a table-rewriting
+ * migration on settings, an in-place major-version upgrade from a version before 15, a dump-and-load upgrade, a no-op UPDATE of the row) give a one-off false warning until re-asserted.
  * Both are null when the client cannot run a raw query (a test fake): then nothing is stamped and nothing can be compared.
  */
 export type SwitchVersionStamp = { database: string | null; row: string | null }
