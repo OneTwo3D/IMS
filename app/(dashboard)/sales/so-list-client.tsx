@@ -22,6 +22,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { countryName } from '@/lib/countries'
 import { SoBulkActionBar } from '@/components/sales/so-bulk-actions'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 const STATUS_LABELS: Record<SoStatus, string> = {
   DRAFT: 'Draft',
@@ -37,19 +38,6 @@ const STATUS_LABELS: Record<SoStatus, string> = {
   CANCELLED: 'Cancelled',
 }
 
-const STATUS_CLASS: Record<SoStatus, string> = {
-  DRAFT: 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-200',
-  PENDING_PAYMENT: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  ON_HOLD: 'bg-muted text-muted-foreground border-muted',
-  PROCESSING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  ALLOCATED: 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-900 dark:text-cyan-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKING: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-900 dark:text-purple-200',
-  COMPLETED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-  DELIVERED: 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-900 dark:text-emerald-200',
-  CANCELLED: 'text-destructive border-destructive/30',
-}
 
 const INVOICING_FILTERS: readonly InvoicingState[] = INVOICING_STATES
 const FILTER_STATUSES: SoStatus[] = ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
@@ -351,9 +339,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
       case 'status':
         return (
           <TableCell key={key} className="space-x-1">
-            <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[so.status]}`}>
-              {STATUS_LABELS[so.status]}
-            </span>
+            <StatusBadge domain="salesOrder" status={so.status} size="sm" />
             {so.isQuote && <QuoteBadges so={so} />}
             <FulfilmentChip so={so} />
           </TableCell>
@@ -597,9 +583,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
                         )}
                       </div>
                       <div className="flex flex-col items-end gap-2">
-                        <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[so.status]}`}>
-                          {STATUS_LABELS[so.status]}
-                        </span>
+                        <StatusBadge domain="salesOrder" status={so.status} size="sm" />
             {so.isQuote && <QuoteBadges so={so} />}
                         <FulfilmentChip so={so} />
                         <span className="text-sm font-semibold tabular-nums">

@@ -70,6 +70,7 @@ import { getTrackingUrl } from '@/lib/tracking'
 import { countryName, formatCountryDisplay } from '@/lib/countries'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type WarehouseInfo = { id: string; code: string; name: string; type?: string; isDefault?: boolean }
 
@@ -159,25 +160,6 @@ type Props = {
   pegs?: SalesOrderPegRow[]
 }
 
-const STATUS_LABELS: Record<SoStatus, string> = {
-  DRAFT: 'Draft', PENDING_PAYMENT: 'Pending Payment', ON_HOLD: 'On Hold',
-  PROCESSING: 'Processing', ALLOCATED: 'Allocated', PICKING: 'Picking', PACKING: 'Packing',
-  SHIPPED: 'Shipped', COMPLETED: 'Completed', DELIVERED: 'Delivered',
-  CANCELLED: 'Cancelled',
-}
-const STATUS_CLASS: Record<SoStatus, string> = {
-  DRAFT: 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-200',
-  PENDING_PAYMENT: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  ON_HOLD: 'bg-muted text-muted-foreground border-muted',
-  PROCESSING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  ALLOCATED: 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-900 dark:text-cyan-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKING: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-900 dark:text-purple-200',
-  COMPLETED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-  DELIVERED: 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-900 dark:text-emerald-200',
-  CANCELLED: 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200',
-}
 // Workflow buttons come from the shared flow (lib/domain/sales/status-flow.ts), which the list's bulk Advance also reads.
 const STATUS_ACTION_ICON: Partial<Record<SoStatus, typeof Truck>> = { PROCESSING: Package, ALLOCATED: Package, COMPLETED: PackageCheck, DELIVERED: PackageCheck }
 
@@ -967,12 +949,6 @@ function AllocationPanel({
 const SHIPMENT_STATUS_LABELS: Record<string, string> = {
   PENDING: 'Pending', PICKING: 'Picking', PACKED: 'Packed', SHIPPED: 'Shipped',
 }
-const SHIPMENT_STATUS_CLASS: Record<string, string> = {
-  PENDING: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKED: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-}
 const SHIPMENT_FLOW: Record<string, { label: string; target: string }> = {
   PENDING: { label: 'Start Picking', target: 'PICKING' },
   PICKING: { label: 'Mark Packed', target: 'PACKED' },
@@ -1144,9 +1120,7 @@ function ShipmentsPanel({
               <div className="flex items-center gap-2">
                 <Truck className="h-4 w-4 text-muted-foreground" />
                 <span className="text-sm font-medium">Shipment from <span className="font-mono">{s.warehouseCode}</span></span>
-                <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${SHIPMENT_STATUS_CLASS[s.status] ?? ''}`}>
-                  {SHIPMENT_STATUS_LABELS[s.status] ?? s.status}
-                </span>
+                <StatusBadge domain="shipment" status={s.status} size="sm" />
                 {s.trackingNumber && (() => {
                   const url = deliveryTrackingEnabled ? getTrackingUrl(s.shippingService, s.trackingNumber) : null
                   return url ? (
@@ -1638,9 +1612,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
     <div className="space-y-4 max-w-5xl">
       {/* Status + Actions */}
       <div className="flex flex-wrap items-center gap-2">
-        <span className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${STATUS_CLASS[so.status]}`}>
-          {so.isQuote ? 'Quote' : STATUS_LABELS[so.status]}
-        </span>
+        <StatusBadge domain="salesOrder" status={so.status} label={so.isQuote ? 'Quote' : undefined} />
         {so.isQuote && (
           <span className="text-sm text-muted-foreground">
             {so.quoteValidUntil ? `Valid until ${so.quoteValidUntil}` : 'No validity date'}

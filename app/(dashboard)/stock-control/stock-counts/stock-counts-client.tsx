@@ -43,18 +43,13 @@ import { ProductThumb } from '@/components/inventory/product-thumb'
 import { formatMoney } from '@/lib/utils'
 import { ProductPickerDialog } from './product-picker-dialog'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 const TAB_LABEL: Record<VarianceTab, string> = { ALL: 'All lines', NONE: 'No variance', SMALL: 'Small variance', REVIEW: 'Needs review' }
 const SORT_LABEL: Record<VarianceSort, string> = { DEFAULT: 'Default order', QTY: 'Variance (quantity)', VALUE: 'Variance (value)' }
 
-const STATUS_CLASS: Record<StockCountRow['status'], string> = {
-  DRAFT: 'bg-muted text-muted-foreground',
-  IN_PROGRESS: 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300',
-  COMPLETED: 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300',
-  CANCELLED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400',
-}
 
 export function StockCountsClient({
   initialCounts,
@@ -454,7 +449,7 @@ function StockCountRowView({
         <TableCell className="font-medium">{count.reference}</TableCell>
         <TableCell>{count.warehouseCode} — {count.warehouseName}</TableCell>
         <TableCell className="text-xs">{count.prepared ? 'Prepared' : 'Whole location'}</TableCell>
-        <TableCell><span className={`inline-block rounded px-2 py-0.5 text-xs ${STATUS_CLASS[count.status]}`}>{stockCountStatusLabel(count.status)}</span></TableCell>
+        <TableCell><StatusBadge domain="stockCount" status={count.status} label={stockCountStatusLabel(count.status)} size="sm" /></TableCell>
         <TableCell className="text-right font-mono text-xs">{count.lineCount}</TableCell>
         <TableCell className="text-right font-mono text-xs">{count.countedCount} / {count.lineCount}</TableCell>
         <TableCell className="w-8">{expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}</TableCell>

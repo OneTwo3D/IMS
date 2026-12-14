@@ -15,38 +15,9 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-const STATUS_LABELS: Record<string, string> = {
-  DRAFT: 'Draft',
-  PENDING_PAYMENT: 'Pending Payment',
-  ON_HOLD: 'On Hold',
-  PROCESSING: 'Processing',
-  ALLOCATED: 'Allocated',
-  PICKING: 'Picking',
-  PACKING: 'Packing',
-  SHIPPED: 'Shipped',
-  COMPLETED: 'Completed',
-  DELIVERED: 'Delivered',
-  CANCELLED: 'Cancelled',
-  REFUNDED: 'Refunded',
-  PARTIALLY_REFUNDED: 'Part. Refunded',
-}
 
-const STATUS_CLASS: Record<string, string> = {
-  DRAFT: 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-200',
-  PENDING_PAYMENT: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
-  ON_HOLD: 'bg-muted text-muted-foreground border-muted',
-  PROCESSING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  ALLOCATED: 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-900 dark:text-cyan-200',
-  PICKING: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',
-  PACKING: 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-900 dark:text-indigo-200',
-  SHIPPED: 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-900 dark:text-purple-200',
-  COMPLETED: 'bg-green-100 text-green-800 border-green-200 dark:bg-green-900 dark:text-green-200',
-  DELIVERED: 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-900 dark:text-emerald-200',
-  CANCELLED: 'text-destructive border-destructive/30',
-  REFUNDED: 'bg-red-100 text-red-800 border-red-200 dark:bg-red-900 dark:text-red-200',
-  PARTIALLY_REFUNDED: 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-900 dark:text-orange-200',
-}
 
 function formatAddr(a: AddressData | null): string {
   if (!a) return '—'
@@ -259,13 +230,9 @@ export function CustomerDetailClient({ customer, clusterMembers = [] }: Props) {
                   </TableCell>
                   <TableCell className="px-4 text-muted-foreground text-xs">{fmtDate(o.createdAt)}</TableCell>
                   <TableCell className="px-4">
-                    <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[o.status] ?? ''}`}>
-                      {STATUS_LABELS[o.status] ?? o.status}
-                    </span>
+                    <StatusBadge domain="salesOrder" status={o.status} size="sm" />
                     {o.refundStatus !== 'NONE' && (
-                      <span className={`ml-1 inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${o.refundStatus === 'FULL' ? STATUS_CLASS.REFUNDED : STATUS_CLASS.PARTIALLY_REFUNDED}`}>
-                        {o.refundStatus === 'FULL' ? 'Refunded' : 'Part. Refunded'}
-                      </span>
+                      <StatusBadge domain="salesOrder" status={o.refundStatus === 'FULL' ? 'REFUNDED' : 'PARTIALLY_REFUNDED'} label={o.refundStatus === 'FULL' ? 'Refunded' : 'Part. Refunded'} size="sm" className="ml-1" />
                     )}
                   </TableCell>
                   <TableCell className="px-4 text-right text-xs tabular-nums">{o.lineCount}</TableCell>

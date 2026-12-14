@@ -18,6 +18,7 @@ import { ChevronRight, Search, Settings2, Filter, ArrowUp, ArrowDown, ArrowUpDow
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatCalendarDate } from '@/lib/format-datetime'
 import { formatMoney } from '@/lib/utils'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()
@@ -44,20 +45,6 @@ const STATUS_LABELS: Record<PoStatus, string> = {
   CANCELLED: 'Cancelled',
 }
 
-const STATUS_CLASS: Record<PoStatus, string> = {
-  DRAFT: 'text-muted-foreground',
-  RFQ_SENT: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200 border-yellow-200',
-  QUOTE_RECEIVED: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900 dark:text-cyan-200 border-cyan-200',
-  PO_SENT: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 border-blue-200',
-  SHIPPED: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200 border-indigo-200',
-  PARTIALLY_RECEIVED: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200',
-  RECEIVED: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 border-green-200',
-  CLOSED: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200 border-emerald-200',
-  INVOICED: 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border-purple-200',
-  PARTIALLY_RETURNED: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200',
-  RETURNED: 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border-gray-200',
-  CANCELLED: 'text-destructive',
-}
 
 const ALL_STATUSES: PoStatus[] = ['DRAFT', 'RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'CLOSED', 'CANCELLED']
 
@@ -282,9 +269,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
         return (
           <TableCell key={key}>
             <div className="flex flex-wrap gap-1">
-              <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[po.status]}`}>
-                {STATUS_LABELS[po.status]}
-              </span>
+              <StatusBadge domain="purchaseOrder" status={po.status} size="sm" />
               {po.approvalState === 'AWAITING' && (
                 <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200">
                   Awaiting approval
@@ -458,9 +443,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
                         )}
                       </div>
                       <div className="flex flex-col items-end gap-2">
-                        <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${STATUS_CLASS[po.status]}`}>
-                          {STATUS_LABELS[po.status]}
-                        </span>
+                        <StatusBadge domain="purchaseOrder" status={po.status} size="sm" />
                         <span className="text-sm font-semibold tabular-nums">
                           {fmtForeign(po.totalForeign, po.currency)}
                         </span>

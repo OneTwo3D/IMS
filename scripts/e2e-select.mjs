@@ -11,6 +11,7 @@ const WORKFLOW_OPTIONS = [
       'e2e/sales-fulfillment.spec.ts',
       'e2e/navigation-detail.spec.ts',
       'e2e/regressions.spec.ts',
+      'e2e/accessibility.spec.ts',
     ],
     integrationSpecs: [
       'e2e/woocommerce.spec.ts',

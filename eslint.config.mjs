@@ -1,10 +1,26 @@
 import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
+import jsxA11y from "eslint-plugin-jsx-a11y";
+import { a11yBaseline } from "./eslint-a11y-baseline.mjs";
 
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
+  // Accessibility lint (docs/ui-guidelines.md). The plugin is already registered by eslint-config-next (6 rules);
+  // this turns on the whole recommended set as errors. Existing violations are baselined in
+  // eslint-a11y-baseline.mjs (per file, per rule), so CI stays green but a NEW violation, or a new file with
+  // one, fails. Shrink the baseline as the per-screen work lands; never grow it.
+  {
+    files: ["**/*.{jsx,tsx}"],
+    rules: { ...jsxA11y.flatConfigs.recommended.rules },
+  },
+  ...Object.entries(
+    Object.entries(a11yBaseline).reduce((byRule, [file, rules]) => {
+      for (const rule of rules) (byRule[rule] ??= []).push(file)
+      return byRule
+    }, {}),
+  ).map(([rule, files]) => ({ files: files.map((f) => f.replace(/[\[\]()]/g, "\\$&")), rules: { [rule]: "off" } })),
   {
     files: ["app/api/**/*.{js,jsx,ts,tsx}"],
     rules: {

@@ -39,13 +39,8 @@ import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { FX_RATE_CHANGED_MO_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate } from '@/lib/currencies/form-fx-rate'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
 
-const STATUS_BADGE: Record<string, string> = {
-  DRAFT: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-  IN_PROGRESS: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
-  COMPLETED: 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300',
-  CANCELLED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-}
 
 const STATUS_OPTIONS = ['ALL', 'DRAFT', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'] as const
 const TYPE_OPTIONS = ['ALL', 'ASSEMBLY', 'DISASSEMBLY'] as const
@@ -212,9 +207,7 @@ export function ManufacturingClient({ initialRows, initialTotal }: Props) {
                 <TableCell className="text-right">{r.qtyPlanned}</TableCell>
                 <TableCell className="text-right">{r.qtyProduced}</TableCell>
                 <TableCell>
-                  <Badge variant="secondary" className={`text-xs font-normal ${STATUS_BADGE[r.status] ?? ''}`}>
-                    {r.status.replace('_', ' ')}
-                  </Badge>
+                  <StatusBadge domain="manufacturing" status={r.status} size="sm" />
                 </TableCell>
                 <TableCell className="text-muted-foreground text-xs">{fmtDate(r.createdAt)}</TableCell>
               </TableRow>

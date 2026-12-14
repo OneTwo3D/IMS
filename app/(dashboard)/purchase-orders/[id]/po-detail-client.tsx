@@ -35,7 +35,6 @@ import {
   markBillPaid,
   getBillPaymentAccounts,
   type PoDetail,
-  type PoStatus,
   type InvoiceRow,
 } from '@/app/actions/purchase-orders'
 import type {
@@ -71,6 +70,7 @@ import { PoLineNote } from '../po-line-note'
 import { SupplierCreditNotesCard } from './supplier-credit-notes-card'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Warehouse = { id: string; code: string; name: string; availableForPurchaseOrders?: boolean; isDefault?: boolean }
 
@@ -117,35 +117,7 @@ type Props = {
   supplierSkus?: Record<string, string | null>
 }
 
-const STATUS_LABELS: Record<PoStatus, string> = {
-  DRAFT: 'Draft',
-  RFQ_SENT: 'RFQ Sent',
-  QUOTE_RECEIVED: 'Quote Received',
-  PO_SENT: 'PO Sent',
-  SHIPPED: 'Shipped',
-  PARTIALLY_RECEIVED: 'Partially Received',
-  RECEIVED: 'Received',
-  CLOSED: 'Closed',
-  INVOICED: 'Invoiced',
-  PARTIALLY_RETURNED: 'Partially Returned',
-  RETURNED: 'Returned',
-  CANCELLED: 'Cancelled',
-}
 
-const STATUS_CLASS: Record<PoStatus, string> = {
-  DRAFT: 'bg-muted text-muted-foreground border-muted',
-  RFQ_SENT: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200 border-yellow-200',
-  QUOTE_RECEIVED: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900 dark:text-cyan-200 border-cyan-200',
-  PO_SENT: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 border-blue-200',
-  SHIPPED: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200 border-indigo-200',
-  PARTIALLY_RECEIVED: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200',
-  RECEIVED: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 border-green-200',
-  CLOSED: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200 border-emerald-200',
-  INVOICED: 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border-purple-200',
-  PARTIALLY_RETURNED: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200 border-orange-200',
-  RETURNED: 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300 border-gray-200',
-  CANCELLED: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200 border-red-200',
-}
 
 const ACCOUNTING_SYNC_TYPE_LABEL: Record<RejectedAccountingDocumentUpdateWarning['type'], string> = {
   SALES_INVOICE_UPDATE: 'sales invoice update',
@@ -2295,9 +2267,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
     <div className="space-y-4 max-w-6xl">
       {/* Status + Actions bar */}
       <div className="flex flex-wrap items-center gap-3">
-        <span className={`inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium ${STATUS_CLASS[po.status]}`}>
-          {STATUS_LABELS[po.status]}
-        </span>
+        <StatusBadge domain="purchaseOrder" status={po.status} />
         {po.approvalState === 'AWAITING' && (
           <span
             className="inline-flex items-center rounded-full border px-3 py-1 text-sm font-medium bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100 border-amber-200"

@@ -18,6 +18,7 @@ import { OnboardingBanner } from '@/components/layout/onboarding-banner'
 import { NeedsAttentionCard } from '@/components/dashboard/needs-attention-card'
 import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories'
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
+import { StatusBadge } from '@/components/ui/status-badge'
 
 type Props = {
   kpi: KpiSummary; chartData: ChartPoint[]; topProducts: TopProduct[]
@@ -172,16 +173,6 @@ function ChangeBadge({ current, previous, comparable = true, incomparableReason 
   return <span className="text-[11px] text-destructive flex items-center gap-0.5"><TrendingDown className="h-3 w-3" />{pct}%</span>
 }
 
-const STATUS_COLORS: Record<string, string> = {
-  DRAFT: 'bg-gray-100 text-gray-700', PENDING_PAYMENT: 'bg-yellow-100 text-yellow-700',
-  ON_HOLD: 'bg-yellow-100 text-yellow-700',
-  PROCESSING: 'bg-blue-100 text-blue-700', ALLOCATED: 'bg-cyan-100 text-cyan-700',
-  PICKING: 'bg-indigo-100 text-indigo-700', PACKING: 'bg-indigo-100 text-indigo-700',
-  SHIPPED: 'bg-purple-100 text-purple-700', COMPLETED: 'bg-green-100 text-green-700',
-  DELIVERED: 'bg-emerald-100 text-emerald-700',
-  CANCELLED: 'bg-gray-100 text-gray-700',
-  PO_SENT: 'bg-blue-100 text-blue-700', PARTIALLY_RECEIVED: 'bg-indigo-100 text-indigo-700',
-}
 
 const PERIOD_OPTIONS: { value: Period; label: string }[] = [
   { value: 'today', label: 'Today' }, { value: 'this_week', label: 'This Week' },
@@ -698,7 +689,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
                   <TableCell className="py-1.5 font-mono text-xs"><Link href={`/sales/${o.id}`} className="hover:underline">{o.orderNumber}</Link></TableCell>
                   <TableCell className="py-1.5 text-xs">{o.customerName}</TableCell>
                   <TableCell className="py-1.5 text-right tabular-nums text-xs font-mono">{fmtBaseFull(o.totalBase)}</TableCell>
-                  <TableCell className="py-1.5"><span className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${STATUS_COLORS[o.status] ?? 'bg-gray-100 text-gray-700'}`}>{o.status}</span></TableCell>
+                  <TableCell className="py-1.5"><StatusBadge domain="salesOrder" status={o.status} size="sm" /></TableCell>
                   <TableCell className="py-1.5 text-xs text-muted-foreground">{fmtDateShort(o.createdAt)}</TableCell>
                 </TableRow>
               ))}
@@ -717,7 +708,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-xs font-medium truncate">{o.orderNumber}</span>
-                  <span className={`inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${STATUS_COLORS[o.status] ?? 'bg-gray-100 text-gray-700'}`}>{o.status}</span>
+                  <StatusBadge domain="salesOrder" status={o.status} size="sm" className="shrink-0" />
                 </div>
                 <p className="text-xs text-muted-foreground truncate mt-0.5">{o.customerName}</p>
                 <p className="text-[10px] text-muted-foreground mt-0.5">{fmtDateShort(o.createdAt)}</p>
