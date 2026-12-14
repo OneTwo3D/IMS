@@ -19,7 +19,7 @@ import type { RefundRequestLine } from '@/lib/domain/sales/refund-service'
 export type RemovalCreditOrderLine = { lineId: string; productId: string | null; description: string; totalBase: DecimalInput; /** The line's VAT rate as a fraction (0.2), for the gross check; the caller passes the rate of the code the line will POST at (its own rate, else the order default's: the credit note's tax code chain). Omit it only when that rate cannot be named: the gross check is then NOT run (a guess at 0% would move the wrong drift onto the largest line). */ taxRate?: number }
 
 export type RemovalCreditPlan =
-  | { ok: true; lines: RefundRequestLine[]; ratio: Decimal; netTotalBase: Decimal; /** The order-level discount (net, base) the plan mirrors as a negative line; 0 when the order has none. */ discountBase: Decimal }
+  | { ok: true; lines: RefundRequestLine[]; ratio: Decimal; netTotalBase: Decimal; /** The order-level discount (net, base) the plan mirrors as a negative line; 0 when the order has none. */ discountBase: Decimal; /** False when the gross check was SKIPPED (a rate could not be named, or the order's base/foreign rate is unknown): the credit note is raised without it, and the caller says so. */ grossCheckRan: boolean }
   | { ok: false; reason: string }
 
 /**
@@ -103,9 +103,13 @@ export function planRemovalCreditNoteLines(input: {
   // line's own rate), so the invoice is not left with a residual; a drift that cannot be closed to within one minor unit refuses the plan. A line whose posting rate the caller could not name is
   // never assumed to be zero-rated (the credit note posts it at its code or the order default, with VAT): the check is not run at all for such an order, and nothing is moved.
   const everyRateKnown = kept.every((l) => l.lineKind === 'shipping' || l.lineKind === 'discount' || (l.lineId != null && input.lines.find((x) => x.lineId === l.lineId)?.taxRate != null))
-  if (everyRateKnown && input.baseOverForeign != null && input.shippingTaxRate != null && input.discountTaxRate != null) {
+  // The shipping / discount rate is needed only when the credit actually carries such a line (an order with neither must not skip the check for want of a rate it never uses).
+  const shippingNeedsRate = kept.some((l) => l.lineKind === 'shipping')
+  const discountNeedsRate = kept.some((l) => l.lineKind === 'discount')
+  const grossCheckRan = everyRateKnown && input.baseOverForeign != null && (!shippingNeedsRate || input.shippingTaxRate != null) && (!discountNeedsRate || input.discountTaxRate != null)
+  if (grossCheckRan) {
     const rateOfLine = new Map(input.lines.map((l) => [l.lineId, l.taxRate as number]))
-    const rateOf = (l: RefundRequestLine): number => (l.lineKind === 'shipping' ? input.shippingTaxRate! : l.lineKind === 'discount' ? input.discountTaxRate! : (rateOfLine.get(l.lineId ?? '') ?? 0))
+    const rateOf = (l: RefundRequestLine): number => (l.lineKind === 'shipping' ? (input.shippingTaxRate ?? 0) : l.lineKind === 'discount' ? (input.discountTaxRate ?? 0) : (rateOfLine.get(l.lineId ?? '') ?? 0))
     const grossOf = (): Decimal => kept.reduce((sum, l) => addMoney(sum, roundQuantity(multiplyMoney(l.totalBase, 1 + rateOf(l)), 2)), toDecimal(0))
     const expectedBase = roundQuantity(multiplyMoney(removed, input.baseOverForeign), 2)
     let grossBase = grossOf()
@@ -124,7 +128,7 @@ export function planRemovalCreditNoteLines(input: {
     const drift = subtractMoney(grossBase, expectedBase).abs()
     if (compareDecimal(drift, MINOR_UNIT) > 0) return { ok: false, reason: `the credit note's gross (${grossBase.toFixed(2)}) would differ from the removed amount (${expectedBase.toFixed(2)}) by more than rounding` }
   }
-  return { ok: true, lines: kept, ratio, netTotalBase: targetNet, discountBase }
+  return { ok: true, lines: kept, ratio, netTotalBase: targetNet, discountBase, grossCheckRan }
 }
 
 /** The reason text on the credit note. It names the removal record for the reader only: the link that stops a second credit note is the record's own refund id, claimed in the refund transaction. */

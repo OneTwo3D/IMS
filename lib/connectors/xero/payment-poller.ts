@@ -34,7 +34,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_BACKLOG, REMOVAL_LEDGER_ACTION_MANUAL, REMOVAL_LEDGER_ACTION_SUPERSEDED, REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
-import { liveRemovalCreditNotes, markHandCreditsReported, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, markHandCreditsReported, REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe, type DecimalInput } from '@/lib/domain/math/decimal'
 import { xeroGet } from './api'
@@ -549,7 +549,9 @@ async function readResidualVerdicts<T extends {
       out.provenGone.set(invoice.InvoiceID, { doc, invoice, paymentIds: verdict.paymentIds })
       continue
     }
-    if (referenceType === 'SalesOrder') out.paymentStillHeld.push(doc)
+    // Only a PROVEN reading says money is held: a stated, non-zero AmountPaid (`part-payment`) AND a verdict that is not itself in doubt. An unstated AmountPaid, an unregistered receipt or an undecided registration
+    // proves nothing, and putting a withdrawn removal back on it only churns (a new credit note, withdrawn again by the next zero read).
+    if (referenceType === 'SalesOrder' && reason === 'part-payment' && (verdict.verdict === 'STILL_HELD' || verdict.verdict === 'NOTHING_REGISTERED')) out.paymentStillHeld.push(doc)
     const measured = reason === 'part-payment' && measurePartial ? measurePartial(doc, invoice, verdict) : null
     if (measured && measured !== 'ALREADY_RECORDED' && (measured.kind === 'REMOVED' || measured.kind === 'RESTORED')) {
       out.partialRemoved.set(invoice.InvoiceID, { doc, invoice, verdict, measurement: measured })
@@ -837,14 +839,18 @@ export async function reconcilePartialRemovals(
 ): Promise<void> {
   // A removal withdrawn ahead of a chargeback whose reversal did not happen (the ledger holds money again) goes back to waiting for a credit note BEFORE the measurements below, so a restoration
   // recorded in this same pass resolves it like any other waiting removal. A failure holds the pass (reported, measured again next poll).
+  const heldOrderIds = new Set<string>()
   for (const order of residual.paymentStillHeld) {
     try {
       await reopenRemovalsPendingChargeback(order.id, 'the ledger holds money against the invoice again')
     } catch (e) {
+      // This order's measurement is skipped for the pass: recording a restoration while the removal is still waiting for its chargeback would lower the shortfall past it, so it could never be put back or reported.
+      heldOrderIds.add(order.id)
       result.errors.push(`Putting back the removal credit note(s) withdrawn ahead of a chargeback for order ${order.orderNumber ?? order.externalOrderNumber ?? order.id} failed: ${String(e)}`)
     }
   }
   for (const { doc: order, invoice, measurement } of residual.partialRemoved.values()) {
+    if (heldOrderIds.has(order.id)) continue
     const ref = order.orderNumber ?? order.externalOrderNumber ?? order.id
     try {
       const shortfallBefore = order.paymentRemovedForeign as never
@@ -861,7 +867,7 @@ export async function reconcilePartialRemovals(
             resolveUser: false,
           })
           // The payment is back: the credit note IMS staged for it was withdrawn inside the recording transaction (recordPaymentRemoval); say what happened.
-          await reportRemovalWithdrawals(order.id, ref, measurement.restored, measurement.currency, recorded.withdrawals)
+          result.errors.push(...await reportRemovalWithdrawals(order.id, ref, measurement.restored, measurement.currency, recorded.withdrawals))
         }
         continue
       }
@@ -937,13 +943,15 @@ function removalCreditNoteIsShadowed(): boolean {
 /**
  * The operator-facing report of a restoration's effect on the removal credit notes (the withdrawal itself already happened, atomically, in recordPaymentRemoval). A credit
  * note that could NOT be withdrawn is an ERROR with an admin alert: it may still reach the ledger for money that was received, so it must be dealt with before the outbound
- * write hold is released. Never throws and never holds the cursor.
+ * write hold is released. Never throws. Returns the reports that could NOT be made durable (empty when all were); the restoration paths put them on the poll result, and a failed hand-credit report is repeated by `reportUnreportedHandCredits`.
  */
-export async function reportRemovalWithdrawals(orderId: string, ref: string, restored: DecimalInput, currency: string, w: RestorationWithdrawals | undefined, context: 'restoration' | 'retry' = 'restoration'): Promise<void> {
-  if (!w || (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0)) return
+export async function reportRemovalWithdrawals(orderId: string, ref: string, restored: DecimalInput, currency: string, w: RestorationWithdrawals | undefined, context: 'restoration' | 'retry' | 'hand-credit-retry' = 'restoration'): Promise<string[]> {
+  if (!w || (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0)) return []
+  // Returns what could NOT be made durable (empty = everything reported), so the caller can put it on the poll result.
+  const failures: string[] = []
   try {
     const shadowed = w.withdrawn.filter((x) => x.shadow).length
-    await logActivity({
+    if (context !== 'hand-credit-retry') await logActivity({
       entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING',
       description: withLedgerCheck(
         (context === 'retry'
@@ -965,8 +973,9 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
       const message = withLedgerCheck(context === 'retry'
         ? `The withdrawal of a removal credit note of order ${ref} was retried and succeeded, but the money that had come back (or the cleared shortfall) covered only part of that note (${toDecimalSafe(restored).toString()} ${currency}). IMS withdrew the whole note so nothing is credited for money that was received, and it will NOT credit the rest: ${missing} is still missing and must be credited (or written off) by hand if it is owed.`
         : `The payment removed from order ${ref} came back only in part (${toDecimalSafe(restored).toString()} ${currency}). IMS withdrew its credit note for the removal so nothing is credited for money that was received, and it will NOT credit the rest: ${missing} is still missing and must be credited (or written off) by hand if it is owed.`)
-      await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_partly_restored_manual_credit', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
-      await alertAdmins({ title: 'A removed payment came back only in part', message, actionUrl: `/sales/${orderId}` })
+      const loggedPartly = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_partly_restored_manual_credit', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
+      const alertedPartly = await alertAdmins({ title: 'A removed payment came back only in part', message, actionUrl: `/sales/${orderId}` })
+      if (!loggedPartly || !alertedPartly) failures.push(`the "came back only in part" report for order ${ref} could not be fully written`)
     }
     if (w.handCredits.length > 0) {
       const message = handCreditWarning(ref, currency, w.handCredits)
@@ -974,6 +983,9 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
       const alerted = await alertAdmins({ title: 'A hand credit for a removed payment may now be wrong', message, actionUrl: `/sales/${orderId}` })
       // The remainders are marked as reported only NOW, once the report is persisted (a failed report is made again on the next restoration, not lost).
       if (logged && alerted) await markHandCreditsReported(db, w.handCredits.filter((h) => h.state === 'remainder').map((h) => h.recordId))
+      // A report that failed is made again: by the sweep in retryPartialRemovalCreditNotes (`reportUnreportedHandCredits`) once the order's shortfall no longer covers the remainder (the paid-again path takes it to
+      // zero, so no later restoration would ever repeat it), and by any later restoration. It is also put on the poll result, so a failed report is visible.
+      else failures.push(`the hand-credit warning for order ${ref} could not be fully written (${logged ? '' : 'activity '}${alerted ? '' : 'alert'}); it is repeated by the next poll`)
     }
     if (w.blocked.length > 0) {
       const message = withLedgerCheck(
@@ -985,6 +997,34 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
     }
   } catch (e) {
     console.warn(`[xero] could not report the removal credit note withdrawal for order ${ref}: ${String(e)}`)
+    failures.push(`the removal credit note withdrawal report for order ${ref} failed: ${String(e)}`)
+  }
+  return failures
+}
+
+/**
+ * The hand-credit warnings whose report FAILED and that no later restoration will repeat: a partly restored removal (MANUAL_CREDIT_NOTE with what is still missing) not yet reported (`handCreditReportedAt` null)
+ * on an order that no longer records a shortfall (the money came back in full, e.g. the invoice reads PAID again). Reported once; marked only after the report is persisted. Never throws.
+ */
+export async function reportUnreportedHandCredits(limit = 20): Promise<void> {
+  try {
+    const rows = await db.paymentRemovalReconciliation.findMany({
+      where: { kind: 'REMOVED', ledgerAction: 'MANUAL_CREDIT_NOTE', handCreditReportedAt: null, OR: [{ refundId: { not: null } }, { missingForeign: { not: null } }], order: { paymentRemovedForeign: null } },
+      select: { id: true, orderId: true, amountForeign: true, missingForeign: true, currency: true, order: { select: { orderNumber: true, externalOrderNumber: true } } },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+    })
+    const byOrder = new Map<string, typeof rows>()
+    for (const r of rows) byOrder.set(r.orderId, [...(byOrder.get(r.orderId) ?? []), r])
+    for (const [orderId, list] of byOrder) {
+      const first = list[0]!
+      const ref = first.order.orderNumber ?? first.order.externalOrderNumber ?? orderId
+      const w: RestorationWithdrawals = { withdrawn: [], partlyRestored: [], blocked: [], uncreditedResolved: [], handCredits: list.map((r) => ({ recordId: r.id, amount: (r.missingForeign ?? r.amountForeign).toString(), state: 'remainder' as const })), leftover: toDecimalSafe(0) }
+      const failed = await reportRemovalWithdrawals(orderId, ref, 0, first.currency, w, 'hand-credit-retry')
+      if (failed.length > 0) console.warn(`[xero] ${failed.join('; ')}`)
+    }
+  } catch (e) {
+    console.warn(`[xero] repeating the hand-credit reports failed: ${String(e)}`)
   }
 }
 
@@ -1077,6 +1117,7 @@ const REMOVAL_CREDIT_NOTES_PER_POLL = 20
 export async function retryPartialRemovalCreditNotes(): Promise<void> {
   // A blocked withdrawal is retried whatever the setting says now: a note that exists must not post for money that came back.
   await retryStrandedRemovalWithdrawals()
+  await reportUnreportedHandCredits()
   try {
     const enabledAt = await syncRemovalCreditNoteEnabledAt()
     if (!enabledAt) return
@@ -1085,7 +1126,7 @@ export async function retryPartialRemovalCreditNotes(): Promise<void> {
     await reportBackloggedRemovals(cutoff)
 
     const rows = await db.paymentRemovalReconciliation.findMany({
-      where: { kind: 'REMOVED', refundId: null, ledgerAction: 'OPERATOR_DECISION', createdAt: { gte: cutoff }, order: { paymentRemovedForeign: { not: null } } },
+      where: { kind: 'REMOVED', refundId: null, ledgerAction: 'OPERATOR_DECISION', createdAt: { gte: cutoff }, order: { paymentRemovedForeign: { not: null }, paymentRemovals: { none: { kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK } } } },
       select: { id: true, orderId: true, amountForeign: true, order: { select: { orderNumber: true, externalOrderNumber: true, paymentRemovedForeign: true } } },
       orderBy: { createdAt: 'asc' },
       take: REMOVAL_CREDIT_NOTES_PER_POLL,
@@ -1268,7 +1309,7 @@ export async function restorePaidAgainOrders(
           resolveUser: false,
         })
         // The PAID-again path withdraws exactly like the part-restored one: it is the same recordPaymentRemoval.
-        await reportRemovalWithdrawals(order.id, ref, restored, order.currency, recorded.withdrawals)
+        result.errors.push(...await reportRemovalWithdrawals(order.id, ref, restored, order.currency, recorded.withdrawals))
       }
     } catch (e) {
       result.errors.push(`Clearing the recorded payment shortfall for order ${ref} failed: ${String(e)}`)

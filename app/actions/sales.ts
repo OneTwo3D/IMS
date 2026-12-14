@@ -21,7 +21,7 @@ import { db } from '@/lib/db'
 import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-backorder-allocation'
 import { getSettingValue } from '@/lib/settings-store'
-import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, orderHasRemovalPendingChargeback, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
@@ -4809,6 +4809,9 @@ export async function raisePartialPaymentRemovalCreditNote(
   if (!record || record.orderId !== orderId || record.kind !== 'REMOVED') return { raised: false, reason: 'no such removal record for this order' }
   if (record.refundId) return { raised: false, reason: 'a credit note was already raised for this removal' }
   if (record.ledgerAction !== 'OPERATOR_DECISION') return { raised: false, reason: `this removal is already ${record.ledgerAction}; it is not credited automatically` }
+  // A FULL REVERSAL OF THE ORDER IS PENDING (a removal of it waits in WITHDRAWN_FOR_CHARGEBACK): the chargeback credits the whole order once, so NO removal of this order is credited meanwhile. Nothing is changed on
+  // the record: if the payment turns out not to be reversed after all, the reopen puts the records back and the retry sweep raises them then.
+  if (await orderHasRemovalPendingChargeback(db, orderId)) return { raised: false, reason: 'the order\'s full reversal is pending (its chargeback credits the whole order), so no removal credit note is raised for it meanwhile' }
   // Backlog: only a removal detected after the setting was turned on is credited automatically.
   const enabledAt = parseEnabledAt(await getSettingValue(PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY))
   if (!enabledAt) return { raised: false, reason: 'the time the setting was turned on is not recorded yet; the payment poller records it' }
@@ -4906,6 +4909,22 @@ export async function raisePartialPaymentRemovalCreditNote(
     removedForeign: record.amountForeign,
   })
   if (!plan.ok) return manual(plan.reason)
+  if (!plan.grossCheckRan) {
+    // The gross check could not be run (a code that cannot be priced to ONE rate, or no code at all): the credit note is raised without it, so any per-line VAT drift stays as a pence-level residual on the invoice.
+    // Say so, naming what could not be priced, instead of skipping silently.
+    const unpriced: string[] = []
+    for (const l of order.lines) {
+      const code = lineCodeOf({ lineId: l.id, lineKind: 'sale' })
+      if (rateOfCode(code) === undefined) unpriced.push(`line "${l.description ?? 'Line'}" (${code ? `tax code ${code}` : 'no tax code'})`)
+    }
+    if (compareDecimal(order.shippingBase ?? 0, 0) > 0 && rateOfCode(lineCodeOf({ lineId: null, lineKind: 'shipping' })) === undefined) unpriced.push('shipping')
+    if (plan.discountBase.gt(0) && rateOfCode(lineCodeOf({ lineId: null, lineKind: 'discount' })) === undefined) unpriced.push('the order discount')
+    await logActivity({
+      entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_credit_note_gross_check_skipped', tag: 'accounting', level: 'INFO',
+      description: withLedgerCheck(`The credit note for the payment removed from order ${orderRef} was raised without the VAT gross check: ${unpriced.length > 0 ? `${unpriced.join(', ')} could not be priced to one rate` : 'the order has no usable exchange rate for the check'}. Any rounding difference per line stays as a pence-level residual on the invoice; check it in Xero.`),
+      metadata: { recordId: record.id, unpriced }, resolveUser: false,
+    })
+  }
   // The discount line posts to the discount account; without one the invoice carried no such line and mirroring it would under-credit.
   if (plan.discountBase.gt(0) && !(await getAccountingSettings().catch(() => null))?.discountAccount) {
     return manual('the order carries an order-level discount but no discount account is configured')
