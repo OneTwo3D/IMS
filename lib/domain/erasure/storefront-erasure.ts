@@ -14,8 +14,7 @@
  */
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { clusterForErasure } from '@/lib/domain/crm/cluster-resolver'
-import { CLUSTER_CHANGED_ERROR, CLUSTER_TOO_LARGE_ERROR } from './cluster-erasure'
+import { CLUSTER_CHANGED_ERROR, CLUSTER_TOO_LARGE_ERROR, currentErasureCluster } from './cluster-erasure'
 import { STOREFRONT_ERASURE_REQUEST_ACTION } from './erasure-record'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
@@ -58,7 +57,7 @@ export async function runStorefrontErasureStep(customerId: string, expectedMembe
   // The list the operator saw must still be the person's cluster (unless an erasure of this person is already open: that one resumes from its own saved list).
   const open = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { has: customerId } }, select: { id: true } })
   if (!open) {
-    const cluster = await clusterForErasure(db, customerId)
+    const cluster = await currentErasureCluster(customerId)
     if (cluster.truncated) return { ok: false, error: CLUSTER_TOO_LARGE_ERROR }
     if ([...expectedMemberIds].sort().join('|') !== cluster.ids.join('|')) return { ok: false, error: CLUSTER_CHANGED_ERROR }
   }

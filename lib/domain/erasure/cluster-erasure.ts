@@ -38,6 +38,12 @@ export type EraseClusterResult =
   | { success: true; requestId: string; erasedCustomerIds: string[]; warehouse: ErasureWarehouseSummary }
   | { success: false; error: string; erasedCustomerIds: string[] }
 
+/** The person's live cluster as the erasure would see it now (ids sorted), for a caller that must check the operator's list BEFORE doing anything else (the storefront step). Read only. */
+export async function currentErasureCluster(customerId: string): Promise<{ ids: string[]; truncated: boolean }> {
+  const cluster = await clusterForErasure(db, customerId)
+  return { ids: cluster.ids, truncated: cluster.truncated }
+}
+
 export const CLUSTER_CHANGED_ERROR = 'The merged records of this person changed since this page was opened. Nothing was erased; reload the page and check the list again.'
 
 export const CLUSTER_TOO_LARGE_ERROR = `This person is merged with more than ${MAX_CLUSTER_MEMBERS} customer records, which cannot be erased in one request. Nothing was erased; unmerge some records first.`

@@ -42,11 +42,8 @@ mock.module('@/lib/db', {
     },
   },
 })
-mock.module('@/lib/domain/crm/cluster-resolver', {
-  namedExports: { clusterForErasure: async () => ({ ids: state.clusterIds, order: state.clusterIds, truncated: false }), MAX_CLUSTER_MEMBERS: 50, liveCustomersByIdentityDigest: async () => [] },
-})
 mock.module('@/lib/domain/erasure/cluster-erasure', {
-  namedExports: { CLUSTER_CHANGED_ERROR: 'changed', CLUSTER_TOO_LARGE_ERROR: 'too large' },
+  namedExports: { CLUSTER_CHANGED_ERROR: 'changed', CLUSTER_TOO_LARGE_ERROR: 'too large', currentErasureCluster: async () => ({ ids: state.clusterIds, truncated: false }) },
 })
 
 const requestWooErasure = (email: string) => import('@/lib/connectors/woocommerce/erasure-request').then((m) => m.requestWooErasure(email))
