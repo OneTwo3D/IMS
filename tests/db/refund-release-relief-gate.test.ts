@@ -45,7 +45,7 @@ type Deps = Awaited<ReturnType<typeof deps>>
 
 type GroupB = 'none' | 'confirmed' | 'cancelled' | 'unrecorded' | 'proven' | 'asserted_not_posted' | 'shadow' | 'deleted' | 'failed'
 
-async function seed(d: Deps, groupB: GroupB, extraRefunds = 0, secondGroupB: GroupB | null = null) {
+async function seed(d: Deps, groupB: GroupB, extraRefunds = 0, secondGroupB: GroupB | null = null, note: string = NOTE) {
   const { db, Prisma } = d
   const D = (v: string) => new Prisma.Decimal(v)
   const suffix = randomUUID().replace(/-/g, '').slice(0, 10)
@@ -108,7 +108,7 @@ async function seed(d: Deps, groupB: GroupB, extraRefunds = 0, secondGroupB: Gro
     shipmentId = shipment.id
   }
   const refund = await db.salesOrderRefund.create({
-    data: { orderId: order.id, totalForeign: D('100'), totalBase: D('100'), allocationBasisUnresolved: NOTE, allocatedReliefAmount: D('0'), reversalStagingState: 'STAGED' },
+    data: { orderId: order.id, totalForeign: D('100'), totalBase: D('100'), allocationBasisUnresolved: note, allocatedReliefAmount: D('0'), reversalStagingState: 'STAGED' },
     select: { id: true },
   })
   let secondShipmentId: string | null = null
@@ -465,5 +465,83 @@ test('[db] one journal naming shipments of SEVERAL orders: a single decision rel
     const result = await d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds, userId: null, userLabel: 'Admin', reason: 'decided' })
     assert.deepEqual(result.released.map((r) => r.orderId), [one.orderId], 'only the order with a withheld refund is released')
     assert.equal((await reversals(d, two)).length, 0)
+  })
+})
+
+// THE GROUP-B-ONLY CASE: the A2 debit is CONFIRMED, so the refund note names no operator at all (the refund service writes the Group B unproved-journal wording).
+const groupBOnlyNote = (marker: string) => `the ${marker} Allocated Inventory £40.00 for shipment S1 is CANCELLED, not SYNCED — whether those pounds moved is not established, and guessing either way moves real money`
+
+test('[db] a refund withheld ONLY on an unknown Group B relief journal (no "operator" in its note) is selected, stays withheld until decided, then releases through the same gate', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const { GROUP_B_RELIEF_UNPROVED_MARKER } = await import('../../lib/domain/accounting/allocation-debit-posting-proof.ts')
+    const note = groupBOnlyNote(GROUP_B_RELIEF_UNPROVED_MARKER)
+    assert.doesNotMatch(note, /operator/i, 'the fixture is the case the old selector could not see')
+    const notPosted = await seed(d, 'cancelled', 0, null, note)
+    const posted = await seed(d, 'cancelled', 0, null, note)
+    const undecided = await seed(d, 'cancelled', 0, null, note)
+    const failed = await seed(d, 'failed', 0, null, note)
+    const confirmed = await seed(d, 'confirmed', 0, null, note)
+    for (const fx of [notPosted, posted, undecided, failed, confirmed]) t.after(() => cleanup(d, fx))
+
+    // Selected by the cron's page query and by the operator's order list.
+    const swept = await d.release.withheldFullRefundOrderIds(d.db)
+    for (const fx of [notPosted, posted, undecided, failed, confirmed]) assert.ok(swept.includes(fx.orderId), 'the Group-B-only refund is a release candidate')
+
+    // Not decided: withheld, nothing credited, the operator exit offered.
+    const refused = await scheduled(d, undecided)
+    assert.equal(refused.released.length, 0)
+    assert.equal(refused.stillWithheld.length, 1)
+    assert.equal(refused.stillWithheld[0].operatorExit?.length, 1)
+    assert.equal((await reversals(d, undecided)).length, 0)
+    assert.equal(await noteOf(d, undecided), note)
+
+    // A FAILED journal can still post: it waits, no decision is taken, nothing is credited.
+    assert.equal((await decide(d, failed.journalIds[1], 'NOT_POSTED')).ok, false)
+    const waiting = await scheduled(d, failed)
+    assert.equal(waiting.released.length, 0)
+    assert.equal((await reversals(d, failed)).length, 0)
+
+    // The Resolve-relief path: decide, then release the orders naming the journal (what the action does).
+    assert.equal((await decide(d, notPosted.journalIds[1], 'NOT_POSTED')).ok, true)
+    const viaExit = await d.release.releaseWithheldFullRefundAllocationReversals(d.db, { orderIds: [notPosted.orderId], userId: null, userLabel: 'Admin', reason: 'an administrator decided the Group B relief journal(s)' })
+    assert.equal(viaExit.released.length, 1, JSON.stringify(viaExit))
+    const rows = await reversals(d, notPosted)
+    assert.equal(rows.length, 1)
+    assert.equal(creditOf(rows[0].payload), 100, 'relief is GBP 0, so the whole open A2 amount is credited')
+    assert.equal(await noteOf(d, notPosted), null)
+    // Once: neither a repeat nor the cron queues a second credit.
+    assert.equal((await retry(d, notPosted)).released.length, 0)
+    assert.equal((await scheduled(d, notPosted)).released.length, 0)
+    assert.equal((await reversals(d, notPosted)).length, 1)
+
+    // POSTED nets the recorded relief (no over-credit).
+    assert.equal((await decide(d, posted.journalIds[1], 'POSTED')).ok, true)
+    assert.equal((await scheduled(d, posted)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, posted))[0].payload), 60)
+
+    // A confirmed Group B journal needs no decision: the cron releases it, netting the relief.
+    assert.equal((await scheduled(d, confirmed)).released.length, 1)
+    assert.equal(creditOf((await reversals(d, confirmed))[0].payload), 60)
+    // The undecided one is untouched by all of the above.
+    assert.equal((await reversals(d, undecided)).length, 0)
+  })
+})
+
+test('[db] a decision contradicted by the ledger when NO order was released on it is a WARNING that says nothing moved (no over-credit claim)', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'cancelled')
+    t.after(() => cleanup(d, fx))
+    assert.equal((await decide(d, fx.journalIds[1], 'NOT_POSTED')).ok, true)
+    // The relief posted before any release used the decision (a connector writeback gives the row an id).
+    await d.db.accountingSyncLog.update({ where: { id: fx.journalIds[1] }, data: { externalTransactionId: `JNL-LATE-${fx.orderId}`, status: 'SYNCED', syncedAt: new Date() } })
+    assert.equal(await d.release.raiseContradictedReliefDecisions(d.db), 1)
+    const rows = await d.db.activityLog.findMany({ where: { entityId: fx.journalIds[1], action: 'relief_decision_contradicted' }, select: { level: true, description: true } })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].level, 'WARNING')
+    assert.match(rows[0].description, /No fully refunded order has been released on that decision/)
+    assert.doesNotMatch(rows[0].description, /over-credited/)
+    await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
   })
 })

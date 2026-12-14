@@ -397,6 +397,7 @@ function releaseWorld(w: ReleaseWorld) {
   const activity: Array<Record<string, unknown>> = []
   const refundMatches = (r: RefundRow, where: Record<string, unknown>): boolean => {
     for (const [key, condition] of Object.entries(where)) {
+      if (key === 'OR') { if (!(condition as Array<Record<string, unknown>>).some((alternative) => refundMatches(r, alternative))) return false; continue }
       if (key === 'order') { if (!matchesValue(r.order.refundStatus, (condition as { refundStatus: unknown }).refundStatus)) return false; continue }
       if (!matchesValue((r as unknown as Record<string, unknown>)[key], condition)) return false
     }

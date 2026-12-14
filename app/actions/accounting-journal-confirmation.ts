@@ -306,10 +306,11 @@ export async function resolveWithheldReliefAction(input: { decisions: Array<{ sy
     }
     const ignored: Array<{ syncLogId: string; reason: string }> = []
     const accepted: string[] = []
+    const created: string[] = []
     stage = 'while recording the decisions (decisions recorded before this point are kept and applied by the scheduled re-check)'
     for (const [syncLogId, outcome] of seen) {
       const recorded = await recordReliefDecision(db, { syncLogId, outcome, userId: session.user.id, note })
-      if (recorded.ok) accepted.push(syncLogId)
+      if (recorded.ok) { accepted.push(syncLogId); if (recorded.created) created.push(syncLogId) }
       else ignored.push({ syncLogId, reason: recorded.reason })
     }
     if (accepted.length === 0) return { success: false, code: 'NO_DECISION_TAKEN', error: `No decision was taken, so nothing was changed: ${ignored.map((entry) => entry.reason).join('; ')}`, ignored }
@@ -332,6 +333,20 @@ export async function resolveWithheldReliefAction(input: { decisions: Array<{ sy
         description: `${userLabel} decided the Group B relief journal(s) of this order's shipments (${decided.join('; ')}) with the note "${note}". `
           + (released.released.some((r) => r.orderId === id) ? 'The withheld Allocated Inventory reversal was released.' : failed.some((f) => f.orderId === id) ? 'The release failed; nothing was credited, and the scheduled re-check retries it with the decisions applied.' : 'The refund stays withheld: another journal of the order still blocks it, or the reversal was refused. The decisions are kept and the scheduled re-check applies them.'),
         metadata: { orderId: id, decisions: decided, note },
+        userId: session.user.id,
+      })
+    }
+    // One journal-level row per decision CREATED, written whether or not a refund is withheld on it right now: a decision taken ahead of any withheld refund is applied later
+    // by the scheduled re-check, and this row is then the first trace of who decided what and why.
+    for (const syncLogId of created) {
+      await logActivity({
+        entityType: 'SYSTEM',
+        entityId: syncLogId,
+        action: 'relief_decision_recorded',
+        tag: 'accounting',
+        level: 'WARNING',
+        description: `${userLabel} decided that Group B relief journal ${syncLogId} ${seen.get(syncLogId) === 'NOT_POSTED' ? 'did NOT post (relief GBP 0)' : 'POSTED (the recorded relief is netted)'} with the note "${note}". The decision is kept against the journal and applied to any fully refunded order withheld on it, now or later.`,
+        metadata: { syncLogId, outcome: seen.get(syncLogId), note },
         userId: session.user.id,
       })
     }

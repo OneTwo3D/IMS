@@ -83,6 +83,7 @@ import {
   cappedAllocationCredit,
   describeJournalRowState,
   isAssertedJournalRefusal,
+  GROUP_B_RELIEF_UNPROVED_MARKER,
   journalRowProvesAmount,
   proveAllocationDebitPosting,
   proveJournalPosting,
@@ -2334,7 +2335,7 @@ async function stageRefundAccountingReversals(
       if (proof.kind === 'unproved') {
         return {
           kind: 'unresolved',
-          reason: `the journal that was to credit Allocated Inventory £${record.recorded.toFixed(2)} for ${record.subject} is ${unprovedJournalClause(proof)} — whether those pounds moved is not established, and guessing either way moves real money`,
+          reason: `the ${GROUP_B_RELIEF_UNPROVED_MARKER} Allocated Inventory £${record.recorded.toFixed(2)} for ${record.subject} is ${unprovedJournalClause(proof)} — whether those pounds moved is not established, and guessing either way moves real money`,
         }
       }
       if (proof.amount <= 0) {

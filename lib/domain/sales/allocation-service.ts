@@ -1039,7 +1039,7 @@ async function recordStandingAllocationDebitOnCancel(
 export async function recordedAllocatedRelief(
   tx: Prisma.TransactionClient,
   orderId: string,
-  /** Shipments whose recorded Group B relief is resolved at GBP 0 by the caller (their relief journal is proven or asserted not posted, or an operator said so on the record): they contribute nothing and are never `unreadable`. */
+  /** Shipments whose recorded Group B relief is resolved at GBP 0 by the caller (their relief journal is PROVEN not posted, or an administrator's stored NOT_POSTED decision says so): they contribute nothing and are never `unreadable`. */
   zeroedReliefShipmentIds: ReadonlySet<string> = new Set(),
 ): Promise<{ groupB: Prisma.Decimal; refunds: Prisma.Decimal; unreadable: { reason: string; /** Journaling will change the answer: wait for the daily batch rather than post by hand. */ wait?: true } | null }> {
   const [shipments, refunds] = await Promise.all([

@@ -126,6 +126,22 @@ export function isAssertedJournalRefusal(reason: string): boolean {
 }
 
 /**
+ * The STABLE marker of a refusal that waits on a Group B shipment-relief journal which is not a connector-confirmed posting (cancelled without proof, a shadow,
+ * queued, failed ...). Its wording names no operator, so `isAssertedJournalRefusal` cannot see it; the release selects on this marker too. The refund service builds
+ * the reason from this constant, so the text and the match cannot drift apart.
+ */
+export const GROUP_B_RELIEF_UNPROVED_MARKER = 'Group B relief journal that was to credit'
+
+/**
+ * True when a refund's unresolved-basis note is one the withheld-refund release may act on: it waits on an operator-asserted journal, OR on a Group B relief
+ * journal that is not a confirmed posting. The release's own gate (`assessJournalsOfOrder`) still decides whether it can proceed; a note that matches neither
+ * keeps its own remedy.
+ */
+export function isReleasableWithheldRefusal(reason: string): boolean {
+  return isAssertedJournalRefusal(reason) || reason.includes(GROUP_B_RELIEF_UNPROVED_MARKER)
+}
+
+/**
  * o3d-3la07 - WHAT AN OPERATOR CAN DO about a refund withheld on an operator-asserted journal.
  *
  * The action is "Confirm in ledger" on the Sync page (`confirmJournalVerifiedInLedgerAction`): the operator opens the journal in the ledger and
