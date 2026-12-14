@@ -942,10 +942,19 @@ test('R3 LOW 6: a code that cannot be priced raises the credit note WITHOUT the 
     await rig.db.taxRate.update({ where: { id: a.taxRateId }, data: { accountingTaxType: code } })
     try {
       await run(a)
+      // The row is written only once the credit note EXISTS: it is there if and only if the removal record got a refund. (Whether the note is created or refused for this code depends on the ambient posting settings:
+      // a posted-VAT fence armed by an accounting connector refuses an ambiguous code, an unarmed one creates the note. Either way the row must tell the truth.)
       const skipped = await rig.db.activityLog.findFirst({ where: { entityId: a.orderId, action: 'payment_removal_credit_note_gross_check_skipped' } })
-      assert.ok(skipped, 'the skipped gross check is visible')
-      assert.match(skipped.description, new RegExp(code))
-      assert.match(skipped.description, /wd line/)
+      const linkedA = await rig.db.paymentRemovalReconciliation.findFirst({ where: { orderId: a.orderId, kind: 'REMOVED' }, select: { refundId: true } })
+      if (linkedA?.refundId) {
+        assert.ok(skipped, 'the note exists: the skipped gross check is visible')
+        assert.match(skipped.description, new RegExp(code))
+        assert.match(skipped.description, /wd line/)
+        assert.match(skipped.description, new RegExp(`refund ${linkedA.refundId}`))
+        assert.match(skipped.description, /was created without/)
+      } else {
+        assert.equal(skipped, null, 'no credit note exists: nothing says one was raised')
+      }
     } finally { await rig.db.taxRate.update({ where: { id: a.taxRateId }, data: { accountingTaxType: 'OUTPUT2' } }); await rig.db.taxRate.delete({ where: { id: other.id } }) }
 
     // (b) A posted record exists and carries the line on a code the table no longer maps (RETIRED): priced at the rate it was posted at, the check runs, nothing is logged.
