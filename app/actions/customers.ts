@@ -9,7 +9,7 @@ import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-e
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
-import { emailEditRefusedByOpenErasure } from '@/lib/domain/erasure/cluster-erasure-control'
+import { emailChangeRefusedByOpenErasure, EMAIL_EDIT_REFUSED_ERROR } from '@/lib/domain/erasure/cluster-erasure-control'
 import { createStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
 import {
@@ -320,10 +320,10 @@ export async function updateCustomer(id: string, input: Partial<CustomerInput> &
     // it until the row exists, so an erasure either runs first (this updates nothing and writes nothing) or blocks on that lock
     // until the row is committed and then finds it, and scrubs it.
     const written = await db.$transaction(async (tx) => {
-      // An email edit is refused while an open person erasure covers or spared this record: the storefront step compares the emails it sends with the spared records' emails, so
-      // the addresses must not move under it. Taken under the CRM identity lock, like merge and unmerge.
+      // An email CHANGE is refused while an open person erasure covers, spared or held back this record: the storefront step compares the emails it sends with those of the spared and
+      // held records, so the addresses must not move under it. Only a real change (new vs stored, trimmed, ignoring capitals) is looked at, and only then is the CRM identity lock taken.
       if (input.email !== undefined) {
-        if (await emailEditRefusedByOpenErasure(tx, id)) return 'erasure-open' as const
+        if (await emailChangeRefusedByOpenErasure(tx, id, input.email)) return 'erasure-open' as const
       }
       const result = await tx.customer.updateMany({
       where: { id, gdprAnonymisedAt: null },
@@ -344,8 +344,8 @@ export async function updateCustomer(id: string, input: Partial<CustomerInput> &
         await logActivityInTransaction(tx, { entityType: 'CUSTOMER', entityId: id, tag: 'sales', action: 'updated', description: `Updated customer: ${input.firstName ?? ''}${input.lastName ? ' ' + input.lastName : ''}`.trim(), userId: session.user.id ?? null })
       }
       return result
-    })
-    if (written === 'erasure-open') return { success: false, error: 'This contact is part of an open erasure request (or was spared by one), so its email cannot be changed now. Finish or cancel the erasure request first.' }
+    }, { maxWait: 10_000, timeout: 30_000 })
+    if (written === 'erasure-open') return { success: false, error: EMAIL_EDIT_REFUSED_ERROR }
     if (written.count === 0) {
       const exists = await db.customer.findUnique({ where: { id }, select: { gdprAnonymisedAt: true } })
       return { success: false, error: exists?.gdprAnonymisedAt ? ANONYMISED_CUSTOMER_REFUSAL : 'Customer not found' }
@@ -471,26 +471,32 @@ async function importContactsCsvInner(formData: FormData): Promise<CsvImportActi
         if (existing) {
           const billingAddress = mergeImportedAddress(r, 'billing', existing.billingAddress as AddressData | null)
           const shippingAddress = mergeImportedAddress(r, 'shipping', existing.shippingAddress as AddressData | null)
-          if (!preview) {
-            const written = await db.customer.updateMany({
-              where: { id: existing.id, gdprAnonymisedAt: null },
-              data: {
-                ...(firstName ? { firstName } : {}),
-                ...(lastName ? { lastName } : {}),
-                ...(email ? { email } : {}),
-                ...(r.phone?.trim() ? { phone: r.phone.trim() } : {}),
-                ...(company ? { company } : {}),
-                ...(r.taxNumber?.trim() || r.taxnumber?.trim() || r['tax number']?.trim() ? { taxNumber: (r.taxNumber || r.taxnumber || r['tax number']).trim() } : {}),
-                ...(billingAddress ? { billingAddress } : {}),
-                ...(shippingAddress ? { shippingAddress } : {}),
-                ...(r.notes?.trim() ? { notes: r.notes.trim() } : {}),
-              },
-            })
-            if (written.count === 0) {
-              errors.push(`Row ${lineNum}: ${ANONYMISED_CUSTOMER_REFUSAL}`)
-              skipped++
-              continue
-            }
+          // The same refusal as the contact dialog: the email of a record in an open person erasure (member, spared or held back) is not changed by an import. The check and the update
+          // share one transaction (and, for a real email change, the CRM identity lock), so no erasure step runs between them.
+          const data = {
+            ...(firstName ? { firstName } : {}),
+            ...(lastName ? { lastName } : {}),
+            ...(email ? { email } : {}),
+            ...(r.phone?.trim() ? { phone: r.phone.trim() } : {}),
+            ...(company ? { company } : {}),
+            ...(r.taxNumber?.trim() || r.taxnumber?.trim() || r['tax number']?.trim() ? { taxNumber: (r.taxNumber || r.taxnumber || r['tax number']).trim() } : {}),
+            ...(billingAddress ? { billingAddress } : {}),
+            ...(shippingAddress ? { shippingAddress } : {}),
+            ...(r.notes?.trim() ? { notes: r.notes.trim() } : {}),
+          }
+          const written = await db.$transaction(async (tx) => {
+            if (email && await emailChangeRefusedByOpenErasure(tx, existing.id, email, { lock: !preview })) return 'erasure-open' as const
+            return preview ? { count: 1 } : tx.customer.updateMany({ where: { id: existing.id, gdprAnonymisedAt: null }, data })
+          }, { maxWait: 10_000, timeout: 30_000 })
+          if (written === 'erasure-open') {
+            errors.push(`Row ${lineNum}: ${EMAIL_EDIT_REFUSED_ERROR}`)
+            skipped++
+            continue
+          }
+          if (written.count === 0) {
+            errors.push(`Row ${lineNum}: ${ANONYMISED_CUSTOMER_REFUSAL}`)
+            skipped++
+            continue
           }
           updated++
         } else {

@@ -21,6 +21,9 @@ const state = {
   wooLinks: [] as Array<{ customerId: string; externalCustomerId: string }>,
   clusterIds: [] as string[],
   asked: [] as string[],
+  wooReads: [] as string[],
+  erasedBefore: 0,
+  wooReply: (() => ({ data: { email: 'account@shop.test' } })) as (path: string) => { data: unknown; error?: string },
 }
 
 mock.module('@/lib/settings-store', {
@@ -28,6 +31,9 @@ mock.module('@/lib/settings-store', {
 })
 mock.module('@/lib/security/connector-fetch', {
   namedExports: { connectorFetch: async (url: string, init: RequestInit) => { state.fetchCalls.push({ url: String(url), init }); return state.fetchResult() } },
+})
+mock.module('@/lib/connectors/woocommerce/api', {
+  namedExports: { wcFetch: async (path: string) => { state.wooReads.push(path); return state.wooReply(path) } },
 })
 mock.module('@/lib/connectors/woocommerce/producer-egress', {
   namedExports: { wooEgressHold: () => (state.egressHeld ? { held: true, notice: 'egress held', queuedNotice: '', reason: 'x' } : { held: false }) },
@@ -42,7 +48,8 @@ mock.module('@/lib/db', {
       customerClusterErasure: { findUnique: async () => state.request },
       customer: {
         findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)),
-        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, gdprAnonymisedAt: null } : null },
+        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, gdprAnonymisedAt: null, firstName: `First ${c.id}`, lastName: 'Last', company: null } : null },
+        count: async () => state.erasedBefore,
       },
       salesOrder: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.orders.filter((o) => (typeof a.where.customerId === 'string' ? o.customerId === a.where.customerId && o.externalCustomerId !== null : a.where.customerId.in.includes(o.customerId))) },
       shoppingCustomerLink: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.wooLinks.filter((l) => (typeof a.where.customerId === 'string' ? l.customerId === a.where.customerId : a.where.customerId.in.includes(l.customerId))) },
@@ -73,6 +80,9 @@ function reset() {
   state.request = { status: 'PENDING', memberIds: ['c1', 'c2', 'reseller'], excludedMemberIds: [] }
   state.clusterIds = []
   state.asked = []
+  state.wooReads = []
+  state.erasedBefore = 0
+  state.wooReply = () => ({ data: { email: 'account@shop.test' } })
 }
 
 test('requestWooErasure posts the email to the plugin route with Basic auth and maps a completed answer', async () => {
@@ -273,7 +283,10 @@ test('step: a member whose email equals (ignoring capitals) a SPARED record\'s i
   ]
   spareReq(['spared'])
   const r = await runStep(['c2', 'c1'])
-  assert.match(r.error ?? '', /Cancel the erasure request, or resolve this identity by hand/)
+  assert.match(r.error ?? '', /exclude .* from this erasure request/)
+  assert.match(r.error ?? '', /customer id spared/, 'the colliding record is named by id and name')
+  assert.match(r.error ?? '', /First spared Last/)
+  assert.match(r.error ?? '', /nothing was erased/)
   assert.doesNotMatch(r.error ?? '', /different (email )?address/i, 'the refusal never offers an address edit as the way through')
   assert.equal(state.fetchCalls.length, 0, 'not even the unrelated member was sent first')
   assert.deepEqual(state.logged.map((l) => [(l.metadata as { outcome: string }).outcome, (l.metadata as { collidesWith?: string }).collidesWith]), [['refused-shared-identity', 'spared']])
@@ -322,4 +335,69 @@ test('step: a +tag variant of a spared address is not the same storefront addres
   const r = await runStep(['c1'])
   assert.equal(r.error, null)
   assert.equal(state.fetchCalls.length, 1)
+})
+
+test('step: held records saved on the request protect the send on a later click, even though this click recomputed no held ids', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'held', email: 'edited@x.test', _count: { shoppingLinks: 0 } }]
+  spareReq([], { 'heldEmail:held': hashOf('SHARED@example.com') })
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /was held back/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('step: the CURRENT Woo account email of a spared record is read (GET only) and blocks a member with that address; a failed read refuses the send (fail closed)', async () => {
+  // the spared record is linked to Woo customer 42, whose account email is now the member's address
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  state.wooReply = () => ({ data: { email: 'Office@Example.com' } })
+  spareReq(['spared'])
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /shares an email address/)
+  assert.deepEqual(state.wooReads, ['/customers/42'])
+  assert.equal(state.fetchCalls.length, 0, 'nothing was written to the shop')
+  assert.ok(!JSON.stringify([state.logged, r.error]).toLowerCase().includes('office@example'))
+  // a different account email: sent, and the shop was only READ before
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  spareReq(['spared'])
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.deepEqual(state.wooReads, ['/customers/42'], 'read once for the check, cached for the re-check before the send')
+  assert.equal(state.fetchCalls.length, 1)
+  assert.equal(state.fetchCalls[0]!.init.method, 'POST')
+  // the read fails: refused, nothing sent
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  state.wooReply = () => ({ data: null, error: 'WC API error: 500 boom' })
+  spareReq(['spared'])
+  const failed = await runStep(['c1'])
+  assert.match(failed.error ?? '', /could not be read from the shop/)
+  assert.equal(state.fetchCalls.length, 0)
+  // a customer the shop no longer has (404) holds nothing
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  state.wooReply = () => ({ data: null, error: 'WC API error: 404 invalid id' })
+  spareReq(['spared'])
+  assert.equal((await runStep(['c1'])).error, null)
+  // no member to send (local only): the shop is not read at all
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 0 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
+  spareReq(['spared'])
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.deepEqual(state.wooReads, [])
+})
+
+test('step: a shared-identity refusal on a resume does not say nothing was erased when earlier clicks already erased records', async () => {
+  reset()
+  state.erasedBefore = 2
+  state.customers = [{ id: 'c1', email: 'shared@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'SHARED@example.com', _count: { shoppingLinks: 1 } }]
+  spareReq(['spared'])
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /already erased stay erased/)
+  assert.doesNotMatch(r.error ?? '', /nothing was erased/)
 })

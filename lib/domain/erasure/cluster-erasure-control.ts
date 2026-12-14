@@ -13,7 +13,7 @@ import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
 import type { Prisma } from '@/app/generated/prisma/client'
-import { emailHash, SPARED_EMAIL_PREFIX } from './spared-identity'
+import { emailHash, emailKey, savedHeldIds, SPARED_EMAIL_PREFIX } from './spared-identity'
 
 export const ERASURE_CANCELLED_ACTION = 'customer_erasure_cancelled'
 export const ERASURE_MEMBER_EXCLUDED_ACTION = 'customer_erasure_member_excluded'
@@ -85,8 +85,18 @@ export async function excludeClusterErasureMember(requestId: string, memberId: s
   }, { maxWait: 10_000, timeout: 30_000 })
 }
 
-/** True when `customerId` is a member of, or was spared by, a PENDING person erasure: its email must not be edited meanwhile (the storefront step compares emails). Takes the CRM identity lock. */
-export async function emailEditRefusedByOpenErasure(tx: Prisma.TransactionClient, customerId: string): Promise<boolean> {
-  await lockCrmIdentity(tx)
-  return (await tx.customerClusterErasure.count({ where: { status: 'PENDING', OR: [{ memberIds: { has: customerId } }, { excludedMemberIds: { has: customerId } }] } })) > 0
+export const EMAIL_EDIT_REFUSED_ERROR = 'The email address of this contact cannot be changed now: the contact is part of an open person erasure request, was spared (excluded) from one, or was held back from one, and the storefront step compares email addresses. Other details can still be saved. Finish or cancel the erasure request first.'
+
+/**
+ * True when `customerId` is a member of, was spared by, or was HELD BACK from a PENDING person erasure AND `newEmail` really differs from its stored email (trimmed, compared ignoring
+ * capitals): the email must not move meanwhile, because the storefront step compares the emails it sends with those of the spared and held records. A save that leaves the email as it
+ * is (the contact dialog always sends it) is never refused, and takes no lock. Only an actual change takes the exclusive CRM identity lock (`lock: false` is for a read-only preview).
+ */
+export async function emailChangeRefusedByOpenErasure(tx: Prisma.TransactionClient, customerId: string, newEmail: string | null | undefined, options: { lock?: boolean } = {}): Promise<boolean> {
+  if (newEmail === undefined) return false
+  const row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+  if (!row || emailKey(row.email) === emailKey(newEmail)) return false
+  if (options.lock !== false) await lockCrmIdentity(tx)
+  const pending = await tx.customerClusterErasure.findMany({ where: { status: 'PENDING' }, select: { memberIds: true, excludedMemberIds: true, memberIdentityKeys: true } })
+  return pending.some((r) => r.memberIds.includes(customerId) || r.excludedMemberIds.includes(customerId) || savedHeldIds(r.memberIdentityKeys).includes(customerId))
 }
