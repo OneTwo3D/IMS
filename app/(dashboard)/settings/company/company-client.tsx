@@ -535,8 +535,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     <div className="text-[11px] text-muted-foreground">{r.description}</div>
                   </div>
                   <div className="space-y-1">
-                    <Label htmlFor="co-prefix" className="text-xs">Prefix</Label>
-                    <Input id="co-prefix"
+                    <Label htmlFor={`co-prefix-${r.key}`} className="text-xs">Prefix</Label>
+                    <Input id={`co-prefix-${r.key}`}
                       value={num[r.key]}
                       onChange={(e) => setNum((p) => ({ ...p, [r.key]: e.target.value }))}
                       className="h-8 w-32 text-xs font-mono"
@@ -576,8 +576,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     <div className="text-[11px] text-muted-foreground">Order and invoice numbers for imported orders</div>
                   </div>
                   <div className="space-y-1">
-                    <Label htmlFor="co-order-prefix" className="text-xs">Order Prefix</Label>
-                    <Input id="co-order-prefix"
+                    <Label htmlFor={`co-order-prefix-${c.id}`} className="text-xs">Order Prefix</Label>
+                    <Input id={`co-order-prefix-${c.id}`}
                       value={cp.orderPrefix}
                       onChange={(e) =>
                         setNum((p) => ({
@@ -590,8 +590,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label htmlFor="co-invoice-prefix" className="text-xs">Invoice Prefix</Label>
-                    <Input id="co-invoice-prefix"
+                    <Label htmlFor={`co-invoice-prefix-${c.id}`} className="text-xs">Invoice Prefix</Label>
+                    <Input id={`co-invoice-prefix-${c.id}`}
                       value={cp.invPrefix}
                       onChange={(e) =>
                         setNum((p) => ({
@@ -842,8 +842,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
                     </div>
                     {tpl.type !== 'quote' && tpl.showPaymentTerms && (
                       <div className="space-y-1.5 max-w-xs">
-                        <Label htmlFor="co-payment-terms-text" className="text-xs">Payment Terms Text</Label>
-                        <Input id="co-payment-terms-text"
+                        <Label htmlFor={`co-payment-terms-${tpl.type}`} className="text-xs">Payment Terms Text</Label>
+                        <Input id={`co-payment-terms-${tpl.type}`}
                           value={tpl.paymentTermsText}
                           onChange={(e) => updateTpl(tpl.type, 'paymentTermsText', e.target.value)}
                           className="h-8 text-xs"

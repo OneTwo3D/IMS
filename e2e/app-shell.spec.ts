@@ -30,6 +30,27 @@ test.describe('app shell', () => {
     await expect(page.getByRole('search')).toBeVisible()
   })
 
+  test('a pill is grey at 0 and coloured only above 0', async ({ page }) => {
+    await page.goto('/dashboard')
+    const pill = page.getByRole('navigation', { name: 'Status summary' }).getByRole('link', { name: /needs action/i })
+    await expect(pill).toBeVisible()
+    const count = Number(((await pill.locator('b').textContent()) ?? '').trim())
+    await expect(pill).toHaveClass(count === 0 ? /bg-neutral-soft/ : /bg-danger-soft/)
+  })
+
+  test('search asks for 3 characters before it looks anything up', async ({ page }) => {
+    await page.goto('/dashboard')
+    const search = page.getByRole('combobox', { name: /search orders, products and customers/i })
+    await search.fill('ab')
+    await expect(page.getByText('Type at least 3 characters to search.')).toBeVisible()
+  })
+
+  test('the Warnings pill filter (On Hold) can be seen and cleared in the sales list', async ({ page }) => {
+    await page.goto('/sales?status=ON_HOLD,PENDING_PAYMENT')
+    await page.getByRole('button', { name: /2 statuses/i }).click()
+    await expect(page.getByRole('menuitemcheckbox', { name: 'On Hold' })).toBeChecked()
+  })
+
   test('"/" focuses the search field', async ({ page }) => {
     await page.goto('/dashboard')
     await page.locator('main').click()

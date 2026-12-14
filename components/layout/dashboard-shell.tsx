@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { Sidebar } from './sidebar'
 import { Topbar } from './topbar'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -58,6 +58,16 @@ export function DashboardShell({
   const isPhone = useSyncExternalStore(subscribePhone, () => window.matchMedia(PHONE_QUERY).matches, () => false)
   const isSupplier = userRole === 'SUPPLIER'
 
+  // A page whose hydration fails makes React rebuild <html> from scratch, which drops the attribute the before-paint
+  // script set. Re-apply the stored choice once mounted so the sidebar still stays hidden on such pages.
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(STORAGE_KEY) === 'collapsed' && !readCollapsed()) writeCollapsed(true)
+    } catch {
+      /* storage unavailable */
+    }
+  }, [])
+
   // One toggle: on a phone it opens the off-canvas drawer, elsewhere it hides or shows the sidebar completely.
   const toggle = useCallback(() => {
     if (isPhone) setDrawerOpen((o) => !o)
@@ -90,7 +100,7 @@ export function DashboardShell({
               <SheetTitle>Navigation</SheetTitle>
             </SheetHeader>
             <div className="h-full">
-              <Sidebar {...sidebarProps} onNavigate={() => setDrawerOpen(false)} />
+              <Sidebar {...sidebarProps} id="app-sidebar-drawer" onNavigate={() => setDrawerOpen(false)} />
             </div>
           </SheetContent>
         </Sheet>
@@ -102,6 +112,7 @@ export function DashboardShell({
             userPictureUrl={userPictureUrl}
             onToggleSidebar={toggle}
             sidebarOpen={sidebarOpen}
+            sidebarControlsId={isPhone ? 'app-sidebar-drawer' : 'app-sidebar'}
             statusSummary={statusSummary}
             showSearch={!isSupplier}
           />

@@ -1,5 +1,6 @@
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
+import { normaliseListQuery, ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
 /**
  * Minimal read-only navigation search behind the top-bar search field: orders, products, customers and purchase
@@ -11,13 +12,16 @@ export type SearchGroup = { key: 'orders' | 'products' | 'customers' | 'purchase
 
 const LIMIT = 5
 
+/** Same 3-character floor as the order lists: pg_trgm cannot serve a 2-character pattern, so it would be a table scan. */
+export const GLOBAL_SEARCH_MIN_CHARS = ORDER_LIST_MIN_SUBSTRING_LENGTH
+
 export function normaliseQuery(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ').slice(0, 80)
+  return normaliseListQuery(raw.replace(/\s+/g, ' ')).slice(0, 80)
 }
 
 export async function globalSearch(role: string, rawQuery: string): Promise<SearchGroup[]> {
   const q = normaliseQuery(rawQuery)
-  if (q.length < 2) return []
+  if (q.length < GLOBAL_SEARCH_MIN_CHARS) return []
   const contains = { contains: q, mode: 'insensitive' as const }
   const enc = encodeURIComponent(q)
   const groups: SearchGroup[] = []
@@ -25,7 +29,7 @@ export async function globalSearch(role: string, rawQuery: string): Promise<Sear
   const [orders, products, customers, purchaseOrders] = await Promise.all([
     hasPermission(role, 'sales')
       ? db.salesOrder.findMany({
-          where: { archived: false, OR: [{ orderNumber: contains }, { externalOrderNumber: contains }, { customerName: contains }] },
+          where: { OR: [{ orderNumber: contains }, { externalOrderNumber: contains }, { customerName: contains }] },
           select: { id: true, orderNumber: true, externalOrderNumber: true, customerName: true, status: true },
           orderBy: { createdAt: 'desc' },
           take: LIMIT,

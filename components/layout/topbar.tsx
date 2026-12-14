@@ -29,6 +29,8 @@ interface TopbarProps {
   /** Shows or hides the sidebar (phone: opens the drawer). */
   onToggleSidebar?: () => void
   sidebarOpen: boolean
+  /** id of the sidebar element the toggle controls (the drawer copy on a phone). */
+  sidebarControlsId: string
   statusSummary: ShellStatusSummary
   showSearch: boolean
 }
@@ -153,7 +155,7 @@ function timeAgo(dateStr: string) {
   return `${days}d ago`
 }
 
-export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, sidebarOpen, statusSummary, showSearch }: TopbarProps) {
+export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, sidebarOpen, sidebarControlsId, statusSummary, showSearch }: TopbarProps) {
   const { setTheme, resolvedTheme } = useTheme()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -257,7 +259,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
                 onClick={onToggleSidebar}
                 aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
                 aria-expanded={sidebarOpen}
-                aria-controls="app-sidebar"
+                aria-controls={sidebarControlsId}
                 className="size-9"
               />
             }

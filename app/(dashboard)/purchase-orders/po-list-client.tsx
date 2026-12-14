@@ -36,7 +36,7 @@ const STATUS_LABELS: Record<PoStatus, string> = {
   QUOTE_RECEIVED: 'Quote Received',
   PO_SENT: 'PO Sent',
   SHIPPED: 'Shipped',
-  PARTIALLY_RECEIVED: 'Part. Received',
+  PARTIALLY_RECEIVED: 'Partially received',
   RECEIVED: 'Received',
   CLOSED: 'Closed',
   INVOICED: 'Invoiced',

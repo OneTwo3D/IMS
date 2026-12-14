@@ -15,9 +15,13 @@ const PAGES: Array<{ name: string; path: string; known?: string[] }> = [
 
 for (const page of PAGES) {
   test(`axe: ${page.name} has no serious or critical violations`, async ({ page: p }) => {
+    // Reduced motion: nothing is mid-animation (fade, slide) when the colour contrast is measured.
+    await p.emulateMedia({ reducedMotion: 'reduce' })
     await p.goto(page.path)
     await expect(p.locator('main')).toBeVisible()
-    await p.waitForTimeout(1500) // let client components hydrate and fetch before the scan
+    // Ready signal instead of a fixed sleep: fonts loaded and no loading skeleton / spinner left on screen.
+    await p.evaluate(() => document.fonts.ready)
+    await expect(p.locator('[data-slot="skeleton"], .animate-pulse, .animate-spin')).toHaveCount(0)
     const results = await new AxeBuilder({ page: p }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze()
     const blocking = results.violations.filter(
       (v) => (v.impact === 'serious' || v.impact === 'critical') && !(page.known ?? []).includes(v.id),

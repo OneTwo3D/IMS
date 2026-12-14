@@ -4,8 +4,10 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search } from 'lucide-react'
 import type { SearchGroup } from '@/lib/shell/global-search'
+import { ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
-const MIN_CHARS = 2
+// Same 3-character floor the order lists and the search API enforce.
+const MIN_CHARS = ORDER_LIST_MIN_SUBSTRING_LENGTH
 
 /**
  * Top-bar search (role=search, "/" focuses it). A combobox over /api/shell/search: orders, products, customers and
@@ -96,12 +98,14 @@ export function GlobalSearch() {
       }
     } else if (e.key === 'Enter') {
       e.preventDefault()
+      if (!searchable) return
       if (active >= 0 && flat[active]) go(flat[active].href)
       else if (groups[0]) go(groups[0].moreHref)
     }
   }
 
-  const showPanel = open && searchable
+  const panelOpen = open && q.length > 0
+  const showPanel = panelOpen && searchable && groups.length > 0
   const empty = searchable && !loading && groups.length === 0
   // Index of each group's first option within the flat list (for aria-activedescendant).
   const offsets = groups.map((_, gi) => groups.slice(0, gi).reduce((n, g) => n + g.hits.length, 0))
@@ -149,40 +153,40 @@ export function GlobalSearch() {
         {searchable && !loading ? (flat.length ? `${flat.length} results` : 'No results') : ''}
       </div>
       <div
-        id={listId}
-        role="listbox"
-        aria-label="Search results"
-        hidden={!showPanel}
+        hidden={!panelOpen}
         className="absolute left-0 right-0 top-full z-50 mt-2 max-h-[70vh] overflow-y-auto rounded-xl border bg-popover p-2 text-popover-foreground shadow-lg"
       >
-        {loading && groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">Searching…</p>}
+        {!searchable && <p className="px-3 py-2 text-muted-foreground">Type at least {MIN_CHARS} characters to search.</p>}
+        {searchable && loading && groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">Searching…</p>}
         {empty && <p className="px-3 py-2 text-muted-foreground">No orders, products or customers match “{q}”.</p>}
-        {groups.map((group, gi) => (
-          <div key={group.key} role="group" aria-label={group.title}>
-            <p aria-hidden="true" className="px-3 pb-1 pt-2 text-sm font-bold text-muted-foreground">
-              {group.title}
-            </p>
-            {group.hits.map((hit, hi) => {
-              const i = offsets[gi] + hi
-              return (
-                // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/interactive-supports-focus -- combobox pattern: focus stays in the input (aria-activedescendant) and the keys are handled there
-                <div
-                  key={hit.id}
-                  id={`${listId}-opt-${i}`}
-                  role="option"
-                  aria-selected={active === i}
-                  onMouseEnter={() => setActive(i)}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => go(hit.href)}
-                  className={`flex cursor-pointer items-baseline gap-3 rounded-lg px-3 py-2 ${active === i ? 'bg-primary-tint text-primary-tint-foreground' : ''}`}
-                >
-                  <span className="font-semibold">{hit.label}</span>
-                  {hit.detail && <span className="truncate text-sm text-muted-foreground">{hit.detail}</span>}
-                </div>
-              )
-            })}
-          </div>
-        ))}
+        <div id={listId} role="listbox" aria-label="Search results" hidden={groups.length === 0 || !searchable}>
+          {groups.map((group, gi) => (
+            <div key={group.key} role="group" aria-label={group.title}>
+              <p aria-hidden="true" className="px-3 pb-1 pt-2 text-sm font-bold text-muted-foreground">
+                {group.title}
+              </p>
+              {group.hits.map((hit, hi) => {
+                const i = offsets[gi] + hi
+                return (
+                  // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/interactive-supports-focus -- combobox pattern: focus stays in the input (aria-activedescendant) and the keys are handled there
+                  <div
+                    key={hit.id}
+                    id={`${listId}-opt-${i}`}
+                    role="option"
+                    aria-selected={active === i}
+                    onMouseEnter={() => setActive(i)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => go(hit.href)}
+                    className={`flex cursor-pointer items-baseline gap-3 rounded-lg px-3 py-2 ${active === i ? 'bg-primary-tint text-primary-tint-foreground' : ''}`}
+                  >
+                    <span className="font-semibold">{hit.label}</span>
+                    {hit.detail && <span className="truncate text-sm text-muted-foreground">{hit.detail}</span>}
+                  </div>
+                )
+              })}
+            </div>
+          ))}
+        </div>
       </div>
     </form>
   )

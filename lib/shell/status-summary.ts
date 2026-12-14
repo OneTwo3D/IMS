@@ -43,7 +43,8 @@ export async function getShellStatusSummary(
 ): Promise<ShellStatusSummary> {
   if (!hasPermission(role, 'internal')) return { needsAction: null, warnings: null, inProgress: null }
   const canSales = hasPermission(role, 'sales')
-  const canAttention = hasPermission(role, 'dashboard')
+  // The same test the Needs attention loader uses: a role that cannot act on sync rows or company-level reviews has nothing to count.
+  const canAttention = hasPermission(role, 'dashboard') && (hasPermission(role, 'sync') || hasPermission(role, 'settings.company'))
   const [needs, orders] = await Promise.all([
     canAttention ? loadNeedsAttentionTotal().catch(() => null) : Promise.resolve(null),
     canSales ? orderCounts.get().catch(() => null) : Promise.resolve(null),

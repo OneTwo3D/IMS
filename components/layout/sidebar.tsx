@@ -69,6 +69,8 @@ type SidebarProps = {
   accountingIntegrationEnabled: boolean
   wmsIntegrationEnabled: boolean
   onNavigate?: () => void
+  /** The desktop copy keeps `app-sidebar`; the phone drawer copy passes its own id so ids stay unique. */
+  id?: string
 }
 
 export function Sidebar({
@@ -79,6 +81,7 @@ export function Sidebar({
   accountingIntegrationEnabled,
   wmsIntegrationEnabled,
   onNavigate,
+  id = 'app-sidebar',
 }: SidebarProps) {
   const can = (p: Permission) => hasPermission(userRole, p)
   const isSupplier = userRole === 'SUPPLIER'
@@ -90,7 +93,7 @@ export function Sidebar({
   // Supplier gets a completely different navigation
   if (isSupplier) {
     return (
-      <SidebarFrame homeHref="/supplier/rfqs" logoUrl={logoUrl} companyName={companyName}>
+      <SidebarFrame id={id} homeHref="/supplier/rfqs" logoUrl={logoUrl} companyName={companyName}>
         {SUPPLIER_NAV.map((item) => (
           <NavItem key={item.href} {...item} onNavigate={onNavigate} />
         ))}
@@ -100,7 +103,7 @@ export function Sidebar({
   }
 
   return (
-    <SidebarFrame homeHref="/dashboard" logoUrl={logoUrl} companyName={companyName}>
+    <SidebarFrame id={id} homeHref="/dashboard" logoUrl={logoUrl} companyName={companyName}>
       {can('dashboard') && <NavItem href="/dashboard" label="Dashboard" icon={LayoutDashboard} onNavigate={onNavigate} />}
       {can('inventory') && <NavItem href="/inventory" label="Inventory" icon={Package} alsoActiveFor={INVENTORY_ALSO_ACTIVE_FOR} onNavigate={onNavigate} />}
       {can('stock_control') ? (
@@ -131,9 +134,9 @@ export function Sidebar({
 }
 
 /** The sidebar chrome: brand and the labelled main navigation. The show/hide toggle lives in the top bar. */
-function SidebarFrame({ homeHref, logoUrl, companyName, children }: { homeHref: string; logoUrl?: string | null; companyName?: string; children: React.ReactNode }) {
+function SidebarFrame({ id, homeHref, logoUrl, companyName, children }: { id: string; homeHref: string; logoUrl?: string | null; companyName?: string; children: React.ReactNode }) {
   return (
-    <aside id="app-sidebar" aria-label="Sidebar" className="flex h-full w-64 shrink-0 flex-col gap-4 overflow-y-auto border-r bg-sidebar p-3">
+    <aside id={id} aria-label="Sidebar" className="flex h-full w-64 shrink-0 flex-col gap-4 overflow-y-auto border-r bg-sidebar p-3">
       <Link href={homeHref} className="flex min-h-12 items-center gap-3 rounded-lg px-1.5 font-extrabold">
         {logoUrl ? (
           // eslint-disable-next-line @next/next/no-img-element

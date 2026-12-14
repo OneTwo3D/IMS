@@ -41,12 +41,28 @@ test('an unknown status falls back to neutral with a readable label and does not
   assert.equal(spec.label, 'Awaiting foo bar')
 })
 
-test('the order maps cover every status of the Prisma enums', async () => {
-  const { SalesOrderStatus, PurchaseOrderStatus } = await import('@/app/generated/prisma/enums')
-  for (const status of Object.values(SalesOrderStatus)) {
-    assert.ok(status in STATUS_MAP.salesOrder, `salesOrder map is missing ${status}`)
+test('the maps cover every status of the matching Prisma enums', async () => {
+  const e = await import('@/app/generated/prisma/enums')
+  const pairs: Array<[StatusDomain, Record<string, string>]> = [
+    ['salesOrder', e.SalesOrderStatus],
+    ['purchaseOrder', e.PurchaseOrderStatus],
+    ['transfer', e.StockTransferStatus],
+    ['stockCount', e.StockCountStatus],
+    ['manufacturing', e.ProductionOrderStatus],
+    ['shipment', e.ShipmentStatus],
+    ['productLifecycle', e.ProductLifecycleStatus],
+  ]
+  for (const [domain, enumObj] of pairs) {
+    for (const status of Object.values(enumObj)) {
+      assert.ok(status in STATUS_MAP[domain], `${domain} map is missing ${status}`)
+    }
   }
-  for (const status of Object.values(PurchaseOrderStatus)) {
-    assert.ok(status in STATUS_MAP.purchaseOrder, `purchaseOrder map is missing ${status}`)
+})
+
+test('a status is a state, never a category tone (cat-1..8 are for tags and chart series)', () => {
+  for (const [domain, statuses] of Object.entries(STATUS_MAP)) {
+    for (const [code, spec] of Object.entries(statuses)) {
+      assert.doesNotMatch(spec.tone, /^cat-/, `${domain}.${code} uses a category tone`)
+    }
   }
 })

@@ -40,7 +40,7 @@ const STATUS_LABELS: Record<SoStatus, string> = {
 
 
 const INVOICING_FILTERS: readonly InvoicingState[] = INVOICING_STATES
-const FILTER_STATUSES: SoStatus[] = ['DRAFT', 'PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
+const FILTER_STATUSES: SoStatus[] = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
 
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()
