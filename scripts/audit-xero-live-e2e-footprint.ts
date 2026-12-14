@@ -23,6 +23,7 @@
  * (/root/.xero-audit-token.json), so it needs no consent of its own.
  */
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
 
 const XERO_API_BASE = 'https://api.xero.com/api.xro/2.0'
 
@@ -34,6 +35,8 @@ const TOKEN_FILE = arg('token-file', '/root/.xero-audit-token.json')!
 const OUT_PATH = arg('out', `./xero-live-e2e-footprint-${new Date().toISOString().slice(0, 10)}.csv`)!
 const CSV_PATH = arg('csv', '/root/xero-live-e2e-contamination-20260804.csv')!
 const MAX_CALLS = Number(arg('max-calls', '400'))
+/** Reserved from the shared Xero call count before the first request (see scripts/lib/xero-script-budget.ts); null until then, and no request is sent without it. */
+let budget: ScriptXeroBudget | null = null
 
 /**
  * The e2e fixtures stamp every contact and SKU with these. They are the only durable handle.
@@ -57,6 +60,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 /** GET only. Deliberately no write counterpart — this file cannot alter the live ledger. */
 async function xeroGet<T>(token: StoredToken, path: string): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   if (callCount >= MAX_CALLS) throw new Error(`API call ceiling (${MAX_CALLS}) reached`)
+  if (budget === null) throw new Error('BUG: a Xero request was attempted before the shared call count was reserved')
+  await budget.beforeRequest()
   const wait = MIN_CALL_INTERVAL_MS - (Date.now() - lastCallAt)
   if (wait > 0) await sleep(wait)
 
@@ -140,6 +145,7 @@ function toCsv(rows: Row[]): string {
 async function main() {
   if (!existsSync(TOKEN_FILE)) throw new Error(`No cached token at ${TOKEN_FILE}. Run audit-xero-live-contamination.ts first to authorize.`)
   const token = JSON.parse(readFileSync(TOKEN_FILE, 'utf8')) as StoredToken
+  budget = await reserveScriptXeroBudget(token.tenantId, MAX_CALLS)
 
   const org = await xeroGet<{ Organisations?: Array<{ Name: string; PeriodLockDate?: string; EndOfYearLockDate?: string }> }>(token, 'Organisation')
   if (!org.ok || !org.data?.Organisations?.length) throw new Error(`Could not read Organisation: HTTP ${org.status}`)
@@ -253,7 +259,11 @@ async function main() {
   console.log(`API calls used: ${callCount}`)
 }
 
-main().catch((e) => {
-  console.error(`\nFAILED: ${e.message}`)
-  process.exit(1)
-})
+main().then(
+  () => budget?.finish(),
+  async (e) => {
+    console.error(`\nFAILED: ${e.message}`)
+    await budget?.finish()
+    process.exit(1)
+  },
+)

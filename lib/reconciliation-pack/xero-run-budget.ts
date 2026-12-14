@@ -34,13 +34,21 @@ export type XeroRunBudget = {
 }
 
 const HOUR_MS = 3_600_000
+/**
+ * The application clock decides WHEN to move the hold, but the bucket it moves into is chosen by the database clock (`now()` in the move statement).
+ * The two clocks can differ by a few seconds, so the move is made EARLY: from this long before the hold's hour ends. In that window every request
+ * moves the remainder again, into whichever bucket the database calls current (the same one until its own hour changes), so a request is never
+ * counted in an earlier hour than the database's current one. The cost is a few extra moves, and requests sent in the window may be counted in the
+ * next hour (over-counted, the safe direction).
+ */
+export const XERO_HOLD_MOVE_EARLY_MS = 120_000
 const bucketHourMs = (bucketStart: string): number => Math.floor(Date.parse(`${bucketStart}Z`) / HOUR_MS) * HOUR_MS
 
 export function createXeroRunBudget(
   cap: number,
   options: {
     limit?: number
-    /** The clock that decides when the hour has changed (a test passes a fake one). */
+    /** The clock that decides when to move the hold, a little before the hour ends (a test passes a fake one). The target bucket is the database's. */
     now?: () => Date
     /** Opens a connection of its own for moving the held remainder into a later hour. Absent = the hold is never moved (a test of the reservation alone). */
     open?: () => Promise<{ client: SharedBudgetConnection; close: () => Promise<void> }>
@@ -56,7 +64,7 @@ export function createXeroRunBudget(
           if (sent >= cap) return { ok: false }
           // Every request must be counted in the hour it is SENT in: when the hour has changed since the hold was placed, the not-yet-sent remainder
           // (this request included) moves into the current hour first. If it cannot be moved, nothing more is sent.
-          if (held !== null && options.open !== undefined && (options.now ?? (() => new Date()))().getTime() >= bucketHourMs(held.slot.bucketStart) + HOUR_MS) {
+          if (held !== null && options.open !== undefined && (options.now ?? (() => new Date()))().getTime() >= bucketHourMs(held.slot.bucketStart) + HOUR_MS - XERO_HOLD_MOVE_EARLY_MS) {
             const remaining = cap - sent
             let moved: SharedBudgetSlot | null = null
             try {

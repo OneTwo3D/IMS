@@ -43,6 +43,7 @@ import { createInterface } from 'node:readline'
 import { createDecipheriv, randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { Client } from 'pg'
+import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
 import { guardedExternalFetch } from '@/lib/security/guarded-external-fetch'
 
 const XERO_AUTHORIZE_URL = 'https://login.xero.com/identity/connect/authorize'
@@ -86,7 +87,10 @@ const READ_TOKEN_FILE = arg('read-token', '/root/.xero-audit-token.json')!
 const WRITE_TOKEN_FILE = arg('write-token', '/root/.xero-cleanup-token.json')!
 const CALLBACK_PORT = Number(arg('port', '53100'))
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}/callback`
-const MAX_CALLS = Number(arg('max-calls', '1500'))
+const MAX_CALLS = Number(arg('max-calls', '400'))
+/** Reserved from the shared Xero call count before the first request (see scripts/lib/xero-script-budget.ts); null until then, and no request is sent without it. */
+let budget: ScriptXeroBudget | null = null
+
 const STEPS = new Set((arg('steps', '1,2,3,4,5')!).split(',').map((s) => s.trim()))
 
 type Token = { accessToken: string; refreshToken?: string; tenantId: string; tenantName: string; expiresAt?: number }
@@ -261,6 +265,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 async function xero<T>(token: Token, method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   if (callCount >= MAX_CALLS) throw new Error(`API call ceiling (${MAX_CALLS}) reached`)
+  if (budget === null) throw new Error('BUG: a Xero request was attempted before the shared call count was reserved')
+  await budget.beforeRequest()
   if (method !== 'GET' && !APPLY) throw new Error(`BUG: attempted ${method} ${path} without --apply`)
 
   const wait = MIN_CALL_INTERVAL_MS - (Date.now() - lastCallAt)
@@ -343,6 +349,7 @@ async function main() {
 
   // Plan on the read-only token; only mint a write token when actually applying.
   const token: Token = APPLY ? await getWriteToken() : readToken
+  budget = await reserveScriptXeroBudget(token.tenantId, MAX_CALLS)
 
   const org = await xero<{ Organisations?: Array<{ Name: string }> }>(token, 'GET', 'Organisation')
   // Distinguish "could not ask" from "asked and got the wrong org". Both must stop the run, but
@@ -475,4 +482,11 @@ async function main() {
   if (!APPLY) console.log('\nRe-run with --apply to perform these changes.')
 }
 
-main().catch((e) => { console.error(`\nFAILED: ${e.message}`); process.exit(1) })
+main().then(
+  () => budget?.finish(),
+  async (e) => {
+    console.error(`\nFAILED: ${e.message}`)
+    await budget?.finish()
+    process.exit(1)
+  },
+)

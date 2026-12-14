@@ -416,13 +416,20 @@ check_env_file() {
   local name bad stream
   bad="$(env_nonascii_lead_line)" || true
   [ -z "$bad" ] || die "$IMS_ENV_FILE line ${bad} starts with a non-ASCII or control character (for example a non-breaking space). docker --env-file trims such characters from the start of a line but this deploy cannot read them reliably; remove them."
-  # Capture the stream ONCE and grep a here-string: `env_stream | grep -q` would let grep exit early, sed die of SIGPIPE on a large file,
-  # and under pipefail the pipeline would read as "not found" (the gate failing open).
-  stream="$(env_stream)"
+  # Capture the stream ONCE and match it in bash itself (`[[ =~ ]]` on the variable): no pipe (grep -q exiting early would SIGPIPE sed and,
+  # under pipefail, read as "not found") and no here-string either (a here-string larger than the pipe buffer is written to a temp file, and
+  # when bash cannot create one the herestring fails and `if grep` read that as "not found": the gate failing open). A failure to capture,
+  # or a regex error (rc 2), is a REFUSAL, never a pass.
+  stream="$(env_stream)" || die "$IMS_ENV_FILE could not be read for the connector-release-variable check; nothing was checked, so the deploy is refused."
+  local nl=$'\n' rc LC_ALL=C
   for name in "${RELEASE_VARS[@]}"; do
-    if LC_ALL=C grep -Eq "${ENV_LEAD_WS}${name}=" <<<"$stream"; then
-      die "$IMS_ENV_FILE sets ${name}, which can release a connector to write. Remove it: connectors are released only by the first-load plan's writer switch, not by this deploy."
-    fi
+    rc=0
+    [[ "${nl}${stream}" =~ ${nl}[[:space:]]*${name}= ]] || rc=$?
+    case "$rc" in
+      0) die "$IMS_ENV_FILE sets ${name}, which can release a connector to write. Remove it: connectors are released only by the first-load plan's writer switch, not by this deploy." ;;
+      1) ;;
+      *) die "$IMS_ENV_FILE could not be checked for ${name} (the match failed, rc=${rc}); the deploy is refused rather than assuming it is absent." ;;
+    esac
   done
   [ -n "$(env_value DATABASE_URL)" ] || die "$IMS_ENV_FILE does not set DATABASE_URL"
   check_database_url_schema
