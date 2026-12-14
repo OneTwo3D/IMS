@@ -316,10 +316,12 @@ test('L1 (low fixes): adopting a parked AMBIGUOUS_CREATE link points the placeho
   assert.match(healed[0]!.queryText, /M-ADOPT-N/)
 })
 
-test('L2 (low fixes): recording a created id for an order with no placeholder task never queues on the order lock', { skip }, async (t) => {
+test('L2 (low fixes): recording a created id for an order that is not hand-linked never queues on the order lock', { skip }, async (t) => {
   const w = await world()
   const s = await seed(w, `la2-${randomUUID().slice(0, 8)}`, { state: 'SYNCED', externalOrderId: 'M-NOTASK', pushedAt: new Date() })
   t.after(() => cleanup(w, s.orderId))
+  // An ordinary (not hand-linked) order: the pre-check is "is this order hand-linked", so it must not queue on the lock.
+  await w.db.shoppingOrderLink.updateMany({ where: { orderId: s.orderId }, data: { handLinked: false } })
   let release!: () => void
   const held = new Promise<void>((resolve) => { release = resolve })
   let locked!: () => void
@@ -369,4 +371,72 @@ test('L4 (low fixes): a link-time "not verified" hold of an order already in the
   assert.match(raised[0]!.queryText, /Check the order in WooCommerce first/)
   assert.equal(await w.hand.raiseTaskForStandingUnverifiedHold(s.orderId), false, 'a second call raises nothing')
   assert.equal((await tasks(w, s.orderId)).length, 1)
+})
+
+test('L1 (lows2): the heal waits for a raiser that is mid-transaction under the order lock, then points the placeholder task it committed at the real id', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `lh1-${randomUUID().slice(0, 8)}`, { state: 'PENDING_CREATE', lastAttemptAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  const ops = await import('../../lib/domain/wms/operator-tasks.ts')
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const lockTaken = new Promise<void>((resolve) => { locked = resolve })
+  // The raiser: took the order lock, read "id unknown", and is still writing the placeholder task (not committed).
+  const raiser = w.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${s.orderId} FOR UPDATE`
+    locked()
+    await held
+    await ops.raiseWmsOperatorTask(tx as never, {
+      connector: 'mintsoft', orderId: s.orderId, externalOrderId: s.orderId, reason: 'HAND_LINKED_WC_CANCEL', queryText: 'placeholder',
+      dedupeBasis: `race:${Date.now()}`,
+      payload: { orderNumber: null, externalOrderNumber: null, handLinked: { kind: 'cancelled', wcOrderId: s.externalOrderId, fingerprint: '["cancelled","cancelled"]', warehouseIdUnknown: true } },
+    })
+  }, { timeout: 30_000 })
+  await lockTaken
+  // The sweep commits the real id while the raiser is still open, then runs the heal: its pre-check sees NO task yet.
+  await w.db.wmsOrderPushLink.update({ where: { orderId: s.orderId }, data: { state: 'SYNCED', externalOrderId: 'M-RACE', externalOrderNumber: 'M-RACE-N', pushedAt: new Date() } })
+  let healDone = false
+  const heal = w.hand.healHandLinkedWarehouseIdTasks(s.orderId).then(() => { healDone = true })
+  await sleep(500)
+  assert.equal(healDone, false, 'the heal queued on the order lock instead of returning on an empty pre-check')
+  release()
+  await raiser
+  await heal
+  const after = await tasks(w, s.orderId)
+  assert.equal(after.length, 1)
+  assert.equal(after[0]!.externalOrderId, 'M-RACE', 'the placeholder committed by the raiser was healed')
+})
+
+test('L2 (lows2): a read error after a committed bind (the order lookup) does not fail the bind: it still reports bound, and the link stays bound', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `lh2-${randomUUID().slice(0, 8)}`, { state: 'AMBIGUOUS_CREATE', lastAttemptAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  const link = await w.db.wmsOrderPushLink.findUniqueOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+  const port = w.sweep.createPrismaWmsOrderPushPort()
+  const original = w.db.wmsOrderPushLink.findUnique
+  let failNext = false
+  const errors: unknown[][] = []
+  const realError = console.error
+  console.error = (...args: unknown[]) => { errors.push(args) }
+  // Fail only the post-bind order lookup (a select of just orderId by id), never the bind's own reads.
+  ;(w.db.wmsOrderPushLink as { findUnique: unknown }).findUnique = (args: { select?: Record<string, boolean> }) => {
+    if (failNext && args.select && Object.keys(args.select).length === 1 && args.select.orderId) { failNext = false; return Promise.reject(new Error('pool timeout')) }
+    return (original as (a: unknown) => unknown).call(w.db.wmsOrderPushLink, args)
+  }
+  try {
+    const bindPromise = (async () => {
+      failNext = true
+      return port.bindAdoptedCreate!({ linkId: link.id, connector: 'mintsoft', externalOrderId: 'M-RO', externalOrderNumber: 'M-RO-N', items: null, at: new Date() })
+    })()
+    const bind = await bindPromise
+    assert.equal(bind.bound, true, 'a committed bind is reported as committed')
+  } finally {
+    console.error = realError
+    ;(w.db.wmsOrderPushLink as { findUnique: unknown }).findUnique = original
+  }
+  assert.ok(errors.some((e) => /could not look up link/.test(String(e[0]))), 'the lookup failure is logged')
+  const row = await w.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id }, select: { state: true, externalOrderId: true } })
+  assert.equal(row.state, 'PENDING_VERIFY')
+  assert.equal(row.externalOrderId, 'M-RO')
 })

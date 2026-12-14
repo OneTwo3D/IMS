@@ -371,7 +371,7 @@ test('the senders and the sweep read the switch fresh, never the memo (source gu
 
 type SweepRow = {
   id: string; referenceId: string; payload: Record<string, unknown>; status: string; processingStartedAt: Date | null
-  remoteAttemptedAt: Date | null; retryCount: number; attemptRevision: number; externalTransactionId: string | null; abandonedBeforeRemoteCall?: boolean; errorMessage?: string
+  remoteAttemptedAt: Date | null; retryCount: number; attemptRevision: number; externalTransactionId: string | null; abandonedBeforeRemoteCall?: boolean; errorMessage?: string; attemptedInvoiceNumber?: string | null
 }
 /** A where evaluator for the keys the sweep uses, so a where that is wrong or missing changes what the double returns / updates. */
 function matches(row: Record<string, unknown>, where: Record<string, unknown>): boolean {
@@ -474,7 +474,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
 
 const CLAIM_PAST_GATES_SENTINEL = 'the processor got past every claim-boundary gate to its granted-scope read'
 
-async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; remoteAttemptedAt?: Date | null; retryCount?: number }) {
+async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; remoteAttemptedAt?: Date | null; retryCount?: number; attemptedInvoiceNumber?: string | null }) {
   const { db } = await import('@/lib/db')
   const { processClaimedEntry } = await import('@/lib/connectors/xero/sync-processor')
   const target = db as unknown as { setting: Record<string, unknown>; accountingSyncLog: Record<string, unknown>; accountingToken: unknown; $transaction: unknown }
@@ -487,7 +487,7 @@ async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; r
       return { value: opts.switchValue === 'on' ? 'true' : 'false' }
     },
   }
-  target.accountingSyncLog = { findUnique: async () => ({ remoteAttemptedAt: opts.remoteAttemptedAt ?? null, retryCount: opts.retryCount ?? 0 }) }
+  target.accountingSyncLog = { findUnique: async () => ({ remoteAttemptedAt: opts.remoteAttemptedAt ?? null, retryCount: opts.retryCount ?? 0, attemptedInvoiceNumber: opts.attemptedInvoiceNumber ?? null }) }
   target.$transaction = async (fn: (client: unknown) => Promise<unknown>) => fn({
     accountingSyncLog: { updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => { claimWheres.push(where); claimData.push(data); return { count: 1 } } },
   })
@@ -517,7 +517,7 @@ test('CLAIM BOUNDARY, switch OFF, never attempted: the claimed draft is retired 
 })
 
 test('CLAIM BOUNDARY, switch OFF, an earlier attempt (stamp or spent retry): the sentence warns of a stray Xero DRAFT', async () => {
-  for (const attempt of [{ remoteAttemptedAt: new Date() }, { retryCount: 2 }]) {
+  for (const attempt of [{ remoteAttemptedAt: new Date() }, { retryCount: 2 }, { attemptedInvoiceNumber: 'IMS-12345' }]) {
     const { result, claimData } = await claimBoundary({ switchValue: 'off', ...attempt })
     assert.deepEqual(result, { success: true, skipped: true })
     assert.match(String(claimData[0].errorMessage), /stray DRAFT/, JSON.stringify(attempt))
@@ -623,6 +623,7 @@ test('SWEEP: each attempt-state key of the compare-and-set fences on its own (a 
     { name: 'attemptRevision only', row: { status: 'PENDING' }, move: { attemptRevision: 1 } },
     { name: 'remoteAttemptedAt only', row: { status: 'PENDING' }, move: { remoteAttemptedAt: new Date() } },
     { name: 'retryCount only', row: { status: 'PENDING' }, move: { retryCount: 1 } },
+    { name: 'attemptedInvoiceNumber only (the number was stamped after the read)', row: { status: 'PENDING' }, move: { attemptedInvoiceNumber: 'IMS-12345' } },
     { name: 'processingStartedAt only (a stale claim renewed / re-claimed after the read)', row: { status: 'PROCESSING', processingStartedAt: staleAt }, move: { processingStartedAt: new Date(staleAt.getTime() + 1_000) } },
   ]
   for (const c of cases) {
@@ -675,4 +676,29 @@ test('the in-transaction switch read share-locks the setting row BEFORE it reads
   const retire = readFileSync('lib/connectors/xero/parallel-draft-retirement.ts', 'utf8')
   const txStart = retire.indexOf('db.$transaction(async (tx) => {')
   assert.ok(txStart > 0 && retire.indexOf('isParallelDraftInvoiceEnabledLocked)(tx)') > txStart && retire.indexOf('isParallelDraftInvoiceEnabledLocked)(tx)') < retire.indexOf('tx.accountingSyncLog.updateMany'), 'the locked read precedes the cancel write inside the transaction')
+})
+
+test('SWEEP: a stamped draft row whose retryCount was reset to 0 (operator Retry / follow-up revival) is retired as POSSIBLY sent, never marked abandonedBeforeRemoteCall', async () => {
+  const real = realPayload()
+  // As production leaves it: the row posted IMS-12345, lost the response and failed; Retry / the follow-up revival put it back to PENDING with retryCount 0.
+  // The stamp stays; remoteAttemptedAt is never written for a SALES_INVOICE row.
+  const rows: SweepRow[] = [
+    { ...sweepBase, id: 'revived', referenceId: 'order-1', payload: draftOf(real), status: 'PENDING', attemptedInvoiceNumber: 'IMS-12345', retryCount: 0, attemptRevision: 2 },
+    { ...sweepBase, id: 'never-sent', referenceId: 'order-2', payload: draftOf(real), status: 'PENDING', attemptedInvoiceNumber: null },
+    { ...sweepBase, id: 'blank-stamp', referenceId: 'order-3', payload: draftOf(real), status: 'PENDING', attemptedInvoiceNumber: '  ' },
+  ]
+  await withSweepDouble(rows, async (f) => {
+    const result = await f.run({ switchOn: async () => false })
+    assert.deepEqual(result, { skipped: 'none', retired: 3 })
+    assert.equal(rows[0].status, 'CANCELLED')
+    assert.equal(rows[0].abandonedBeforeRemoteCall, undefined, 'a stamped row is never marked "proven never posted"')
+    assert.match(String(rows[0].errorMessage), /stray DRAFT/)
+    for (const r of rows.slice(1)) {
+      assert.equal(r.abandonedBeforeRemoteCall, true, `${r.id}: no stamp, nothing was sent`)
+      assert.doesNotMatch(String(r.errorMessage), /stray DRAFT/)
+    }
+  })
+  // and the revived row's draft still counts for the order's next draft row (the ownership proof reads the row the way the sweep leaves it)
+  const left = collectOwnDraftAttemptedNumbers([{ attemptedInvoiceNumber: 'IMS-12345', payload: draftOf(real), remoteAttemptedAt: null, retryCount: 0, status: 'CANCELLED', abandonedBeforeRemoteCall: undefined }])
+  assert.deepEqual(left, ['IMS-12345'])
 })

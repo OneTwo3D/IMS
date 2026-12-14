@@ -265,12 +265,16 @@ export async function resurfaceHandLinkedHoldAfterLinkWrite(tx: HandLinkedRowTx,
  * real id. A no-op for an order with no such task.
  */
 export async function healHandLinkedWarehouseIdTasks(orderId: string): Promise<void> {
-  // Cheap unlocked pre-check: nearly every order has no placeholder task, and those must not queue on the order lock (a stall of up to the transaction timeout).
-  const waiting = await db.wmsOperatorTask.findFirst({
-    where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', status: 'OPEN', externalOrderId: orderId, payload: { path: ['handLinked', 'warehouseIdUnknown'], equals: true } },
-    select: { id: true },
-  })
-  if (!waiting) return
+  // Cheap unlocked pre-check: nearly every order is not hand-linked, and those must not queue on the order lock (a stall of up to the transaction timeout).
+  // The check must NOT be "a placeholder task exists": the raiser (writeHandLinkedStatusRowOutcome) may be mid-transaction under the order lock, writing a placeholder
+  // task that is not committed yet, and this pre-check would then miss it. What is already committed before ANY raise is the hand-link itself (a task is only ever
+  // raised for a hand-linked storefront order), so that is what is tested; the locked transaction below then waits for a raiser in flight and sees its committed task.
+  const candidate = await db.shoppingOrderLink.findFirst({ where: { orderId, handLinked: true }, select: { id: true } })
+    ?? await db.wmsOperatorTask.findFirst({
+      where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', status: 'OPEN', externalOrderId: orderId, payload: { path: ['handLinked', 'warehouseIdUnknown'], equals: true } },
+      select: { id: true },
+    })
+  if (!candidate) return
   await db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${orderId} FOR UPDATE`
     const inWarehouse = await readInWarehouse(orderId, tx)

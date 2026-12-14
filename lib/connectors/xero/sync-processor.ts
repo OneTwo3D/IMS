@@ -4394,8 +4394,8 @@ async function parallelDraftSwitchNow(): Promise<boolean> {
 
 /** Was this sync row attempted before: a remote attempt stamp, or a spent retry (a retry spends the count whether or not the stamp survived)? Read before the retirement write. */
 async function draftRowWasAttempted(entryId: string): Promise<boolean> {
-  const before = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true, retryCount: true } })
-  return before?.remoteAttemptedAt != null || (before?.retryCount ?? 0) > 0
+  const before = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true, retryCount: true, attemptedInvoiceNumber: true } })
+  return before?.remoteAttemptedAt != null || (before?.retryCount ?? 0) > 0 || (before?.attemptedInvoiceNumber?.trim() ?? '') !== ''
 }
 
 /** The switch NOW, or null when it cannot be read (the claim boundary hands a stamped draft back on null: an unreadable switch is not an OFF switch). */
