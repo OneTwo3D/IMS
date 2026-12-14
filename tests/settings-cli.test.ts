@@ -11,17 +11,25 @@ import { REFUND_RETURNS_IN_TRANSIT_SETTING } from '../lib/domain/sales/return-ex
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '../lib/domain/accounting/coupon-discount-shape'
 import { SENSITIVE_SETTING_KEYS } from '../lib/settings-store'
 
-type Row = { value: string }
-function fakeDb(initial: Record<string, string> = {}, opts: { failAudit?: boolean } = {}) {
-  const settings = new Map<string, Row>(Object.entries(initial).map(([k, v]) => [k, { value: v }]))
+type Row = { value: string; v?: number }
+/** `raw`: the fake answers the version-stamp queries like Postgres does (`xmin` of the row = a counter bumped by every write; the database name and oid). */
+function fakeDb(initial: Record<string, string> = {}, opts: { failAudit?: boolean; raw?: { oid: string } } = {}) {
+  let version = 0
+  const settings = new Map<string, Row>(Object.entries(initial).map(([k, v]) => [k, { value: v, v: ++version }]))
   const audits: Array<{ data: Record<string, unknown> }> = []
   let transactions = 0
   const make = (s: Map<string, Row>, a: typeof audits) => ({
     setting: {
       findUnique: async ({ where }: { where: { key: string } }) => s.get(where.key) ?? null,
-      upsert: async ({ where, create, update }: { where: { key: string }; create: Row; update: Row }) => { s.set(where.key, s.has(where.key) ? update : create) },
+      upsert: async ({ where, create, update }: { where: { key: string }; create: Row; update: Row }) => { s.set(where.key, { ...(s.has(where.key) ? update : create), v: ++version }) },
       deleteMany: async ({ where }: { where: { key: string } }) => { s.delete(where.key) },
     },
+    ...(opts.raw ? {
+      $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        if (strings.join('').includes('xmin')) { const r = s.get(String(values[0])); return r ? [{ v: String(r.v) }] : [] }
+        return [{ name: 'ims', oid: opts.raw!.oid }]
+      },
+    } : {}),
     activityLog: {
       create: async (args: { data: Record<string, unknown> }) => { if (opts.failAudit) throw new Error('audit down'); a.push(args) },
       findFirst: async () => {
@@ -33,6 +41,8 @@ function fakeDb(initial: Record<string, string> = {}, opts: { failAudit?: boolea
   const live = make(settings, audits)
   return {
     settings, audits, get transactions() { return transactions },
+    /** A write that bypasses the command (SQL, a restore): the stored value changes and so does the row's version. */
+    sqlSet(key: string, value: string) { settings.set(key, { value, v: ++version }) },
     db: {
       ...live,
       $transaction: async <T,>(fn: (tx: ReturnType<typeof make>) => Promise<T>) => {
@@ -777,3 +787,69 @@ async function couponSwitchRules() {
   assert.equal(off.code, 0, off.err)
   assert.equal(ok.settings.get(COUPON_DISCOUNT_ENABLED_AT_KEY), undefined)
 }
+
+const FX_MAPPED = { xero_sync_enabled: 'true', xero_realised_fx_gain_loss_account: '499', xero_purchase_price_variance_account: '510' }
+const FX_GET = ['--key', 'purchase_event_fx_rates_enabled']
+
+test('purchase FX audit row is tied to the stored value: SQL flip to false and back, or any later write, warns until re-asserted (MUTATION: drop the settingVersion compare => red)', async () => {
+  const { purchaseEventFxOnWithoutAudit } = await import('../lib/domain/purchasing/purchase-event-fx-settings')
+  const f = fakeDb({ ...FX_MAPPED }, { raw: { oid: '16401' } })
+  assert.equal((await run('set', FX_ON, f)).code, 0)
+  const meta = f.audits[0]!.data.metadata as Record<string, unknown>
+  assert.equal(typeof meta.settingVersion, 'string'); assert.equal(meta.installation, 'ims:16401')
+  assert.equal(await purchaseEventFxOnWithoutAudit(f.db as never), false, 'verified: no warning')
+  assert.doesNotMatch((await run('get', FX_GET, f)).out, /WARNING/)
+  // Turned off and on again by SQL: the stored true was never checked, though the newest audit row still says true.
+  f.sqlSet('purchase_event_fx_rates_enabled', 'false')
+  f.sqlSet('purchase_event_fx_rates_enabled', 'true')
+  assert.equal(await purchaseEventFxOnWithoutAudit(f.db as never), true)
+  assert.match((await run('get', FX_GET, f)).out, /WARNING: .*no settings:set audit entry verified this stored value/)
+  // Re-asserting through the command runs the checks again and ties a new audit row to the current row: warning clears.
+  const again = await run('set', FX_ON, f)
+  assert.equal(again.code, 0, again.err)
+  assert.equal(f.audits.length, 2)
+  assert.equal(await purchaseEventFxOnWithoutAudit(f.db as never), false)
+  // Re-asserted over the same true by SQL (same value): still a new version, still warns.
+  f.sqlSet('purchase_event_fx_rates_enabled', 'true')
+  assert.equal(await purchaseEventFxOnWithoutAudit(f.db as never), true)
+})
+
+test('purchase FX audit row from another installation (a restore of a stage or demo backup) does not verify this one (MUTATION: drop the installation compare => red)', async () => {
+  const { purchaseEventFxOnWithoutAudit } = await import('../lib/domain/purchasing/purchase-event-fx-settings')
+  const f = fakeDb({ ...FX_MAPPED }, { raw: { oid: '16401' } })
+  assert.equal((await run('set', FX_ON, f)).code, 0)
+  assert.equal(await purchaseEventFxOnWithoutAudit(f.db as never), false)
+  // The restore brought the setting row AND its audit row (same version, as the restored backup had them), into a database with another oid.
+  const row = f.settings.get('purchase_event_fx_rates_enabled')!
+  const restored = fakeDb({ ...FX_MAPPED }, { raw: { oid: '99999' } })
+  restored.settings.set('purchase_event_fx_rates_enabled', { ...row })
+  restored.audits.push(...f.audits)
+  assert.equal(await purchaseEventFxOnWithoutAudit(restored.db as never), true, 'audit row names another database')
+  // An audit row written before the stamp existed cannot be tied to anything: warns.
+  const legacy = fakeDb({ ...FX_MAPPED, purchase_event_fx_rates_enabled: 'true' }, { raw: { oid: '16401' } })
+  legacy.audits.push({ data: { metadata: { by: 'jan', newValue: 'true', via: 'settings:set' } } })
+  assert.equal(await purchaseEventFxOnWithoutAudit(legacy.db as never), true)
+})
+
+test('writeSwitch: the re-assertion audit row needs the command to have run the bill-writer check, and runs the in-transaction check first', async () => {
+  const { writeSwitch } = await import('../lib/domain/settings/system-switches')
+  const def = findSwitch('purchase_event_fx_rates_enabled')!
+  const base = { def, value: 'true', by: 'jan', reason: 'x', adminConfirmed: true }
+  // A caller that did not run the check: nothing is recorded (an audit row would say "the turn-on checks passed").
+  const unchecked = fakeDb({ ...FX_MAPPED, purchase_event_fx_rates_enabled: 'true' })
+  const r1 = await writeSwitch(unchecked.db as never, base)
+  assert.deepEqual(r1, { ok: true, changed: false, oldValue: 'true', newValue: 'true' })
+  assert.equal(unchecked.audits.length, 0)
+  // With the flag it is recorded.
+  const checked = fakeDb({ ...FX_MAPPED, purchase_event_fx_rates_enabled: 'true' })
+  const r2 = await writeSwitch(checked.db as never, { ...base, turnOnChecksPassed: true })
+  assert.equal(r2.ok && r2.audited, true)
+  assert.equal(checked.audits.length, 1)
+  // The in-transaction check is run on the re-assertion too, and a refusal writes nothing.
+  let calls = 0
+  const refused = fakeDb({ ...FX_MAPPED, purchase_event_fx_rates_enabled: 'true' })
+  const r3 = await writeSwitch(refused.db as never, { ...base, turnOnChecksPassed: true, turnOnTxCheck: async () => { calls += 1; return 'tx check refused' } })
+  assert.equal(calls, 1)
+  assert.deepEqual(r3, { ok: false, error: 'tx check refused' })
+  assert.equal(refused.audits.length, 0)
+})

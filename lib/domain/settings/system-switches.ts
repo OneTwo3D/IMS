@@ -445,6 +445,28 @@ export async function readSwitch(client: AuditReadClient, def: SwitchDefinition)
   }
 }
 
+/** A client that can run a raw query (a Prisma client or transaction). Optional on the clients here: a fake without it yields no stamp. */
+type RawQueryClient = { $queryRaw?: (query: TemplateStringsArray, ...values: unknown[]) => Promise<unknown> }
+
+/**
+ * WHICH ROW, ON WHICH DATABASE, A TURN-ON CHECK WAS RUN AGAINST (the purchase FX switch's audit rows).
+ *
+ * `row` is the Postgres `xmin` of the stored setting row: the id of the transaction that last wrote it. ANY later write of that row (a settings screen, a
+ * database edit by SQL, a flip to false and back, a restore) gives it another xmin, so an audit row stamped with the xmin of the row as it was when the checks
+ * passed is only still true of THAT stored value. `database` is the database name plus its oid (a restore into a new database gets a new oid; a different
+ * installation has another name or oid), so an audit row carried over in a restore from a stage or demo install does not match the target.
+ * A physical copy of the very same cluster keeps both; that is the same installation, and the help page still says to re-assert after any restore.
+ * Both are null when the client cannot run a raw query (a test fake): then nothing is stamped and nothing can be compared.
+ */
+export type SwitchVersionStamp = { database: string | null; row: string | null }
+
+export async function readSwitchVersionStamp(client: RawQueryClient, key: string): Promise<SwitchVersionStamp> {
+  if (typeof client.$queryRaw !== 'function') return { database: null, row: null }
+  const db = (await client.$queryRaw`SELECT current_database()::text AS name, (SELECT oid::text FROM pg_database WHERE datname = current_database()) AS oid`) as Array<{ name: string; oid: string }>
+  const row = (await client.$queryRaw`SELECT xmin::text AS v FROM settings WHERE key = ${key}`) as Array<{ v: string }>
+  return { database: db[0] ? `${db[0].name}:${db[0].oid}` : null, row: row[0]?.v ?? null }
+}
+
 export type SwitchWriteInput = {
   def: SwitchDefinition
   value: string
@@ -456,9 +478,15 @@ export type SwitchWriteInput = {
    * transaction, only when the switch changes to ON; a refusal aborts the write.
    */
   turnOnTxCheck?: (tx: unknown) => Promise<string | null>
+  /**
+   * The purchase FX switch only: set by the command once the bill-writer check (which reads the installation env file, so only the command can run it) has
+   * PASSED. Without it, re-writing a stored `true` records nothing: the audit row of a re-assertion says the turn-on checks passed, so it is never written
+   * by a caller that did not run them.
+   */
+  turnOnChecksPassed?: boolean
 }
 
-type TxClient = ReadClient & {
+type TxClient = RawQueryClient & ReadClient & {
   setting: ReadClient['setting'] & { upsert(args: Record<string, unknown>): Promise<unknown>; deleteMany(args: Record<string, unknown>): Promise<unknown> }
   activityLog: { create(args: Record<string, unknown>): Promise<unknown> }
 }
@@ -473,6 +501,12 @@ export type SwitchWriteResult =
 
 class SwitchRefused extends Error {}
 
+/** The audit metadata that ties a purchase FX audit row to the stored row and database it was written for (see `SwitchVersionStamp`); empty for any other switch or when nothing can be stamped. */
+function versionMetadata(def: SwitchDefinition, stamp: SwitchVersionStamp | null): Record<string, string> {
+  if (def.turnOnInterlock !== 'purchase-fx-bill-writer' || !stamp) return {}
+  return { ...(stamp.database ? { installation: stamp.database } : {}), ...(stamp.row ? { settingVersion: stamp.row } : {}) }
+}
+
 /**
  * Upsert the settings row, write the audit entry and read the value back, all in ONE transaction. The audit write is the durable
  * logActivityInTransaction (it does not swallow failure), so a failed audit aborts the upsert; a read-back that differs from what was written
@@ -480,7 +514,7 @@ class SwitchRefused extends Error {}
  * An unchanged value writes nothing, not even an audit row (except the re-assertion of a stored `true` of the purchase FX switch, which is audited).
  */
 export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteInput): Promise<SwitchWriteResult> {
-  const { def, value, by, reason, adminConfirmed, turnOnTxCheck } = input
+  const { def, value, by, reason, adminConfirmed, turnOnTxCheck, turnOnChecksPassed } = input
   if (def.adminOnly && !adminConfirmed) return { ok: false, error: adminRefusal(def) }
   try {
     return await client.$transaction(async (tx) => {
@@ -490,8 +524,14 @@ export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteI
       const oldValue = before?.value ?? null
       if (oldValue === value) {
         // A `true` of this switch can be in force without ever having gone through the command (a restore, an edit before the release): a passing re-assertion
-        // (the command has run the checks) is recorded, so the audit trail shows who verified it and when. Other unchanged writes stay silent.
-        if (def.turnOnInterlock === 'purchase-fx-bill-writer' && isOn(def, value)) {
+        // (the command has run the checks: `turnOnChecksPassed`) is recorded, so the audit trail shows who verified it and when. Other unchanged writes stay silent.
+        // The in-transaction check runs here too, before the audit row, exactly as for a change to ON.
+        if (def.turnOnInterlock === 'purchase-fx-bill-writer' && isOn(def, value) && turnOnChecksPassed) {
+          if (turnOnTxCheck) {
+            const interlock = await turnOnTxCheck(tx)
+            if (interlock) throw new SwitchRefused(interlock)
+          }
+          const stamp = await readSwitchVersionStamp(tx, def.key)
           await logActivityInTransaction(tx as never, {
             userId: null,
             entityType: 'SETTING',
@@ -500,7 +540,7 @@ export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteI
             tag: 'settings',
             description: `System switch ${def.key} re-asserted as ${value} by ${by} (already ${value}; the turn-on checks passed): ${reason}`,
             ...(def.adminOnly ? { level: 'WARNING' as const } : {}),
-            metadata: { by, reason, oldValue, newValue: value, via: 'settings:set', reassertion: true, ...(def.adminOnly ? { adminAuthorityAssumed: true } : {}) },
+            metadata: { by, reason, oldValue, newValue: value, via: 'settings:set', reassertion: true, ...versionMetadata(def, stamp), ...(def.adminOnly ? { adminAuthorityAssumed: true } : {}) },
           })
           return { ok: true, changed: false, audited: true, oldValue, newValue: value } as const
         }
@@ -518,6 +558,7 @@ export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteI
         // Turned OFF: the stamp goes with it, so a later switch-on by a direct write (SQL, a restore) has no stale instant to anchor the guards.
         await tx.setting.deleteMany({ where: { key: def.stampOnKey } })
       }
+      const stamp = def.turnOnInterlock === 'purchase-fx-bill-writer' ? await readSwitchVersionStamp(tx, def.key) : null
       await logActivityInTransaction(tx as never, {
         userId: null,
         entityType: 'SETTING',
@@ -526,7 +567,7 @@ export async function writeSwitch(client: SwitchWriteClient, input: SwitchWriteI
         tag: 'settings',
         description: `System switch ${def.key} changed from ${oldValue ?? `(unset, default ${def.defaultValue})`} to ${value} by ${by}: ${reason}`,
         ...(def.adminOnly ? { level: 'WARNING' as const } : {}),
-        metadata: { by, reason, oldValue, newValue: value, via: 'settings:set', ...(def.adminOnly ? { adminAuthorityAssumed: true } : {}) },
+        metadata: { by, reason, oldValue, newValue: value, via: 'settings:set', ...versionMetadata(def, stamp), ...(def.adminOnly ? { adminAuthorityAssumed: true } : {}) },
       })
       const after = await tx.setting.findUnique({ where: { key: def.key } })
       if (after?.value !== value) throw new Error(`Read-back of ${def.key} did not match what was written; nothing was committed.`)
