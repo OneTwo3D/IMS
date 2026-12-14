@@ -113,27 +113,78 @@ const COVERAGE_TEXT: Record<RemovalClearCoverage, string> = {
 }
 
 /**
- * The GROSS amount (tax included, in the order's currency) that the live WooCommerce refunds of an order created since `since` returned. A refund states its gross when the source gave it
- * (`statedGrossForeign`); a legacy refund (no totals basis) is stored gross; any other is stored NET and is grossed up at the order's own tax ratio. Soft-deleted refunds do not count.
+ * The GROSS amount (tax included, in the order's currency) that the live WooCommerce refunds of an order created since `since` returned. It is a figure that may only UNDERSTATE (never overstate), because
+ * overstating is what tells an operator "do NOT credit it by hand" while money is still owed:
+ *  - a refund states its gross when the source gave it (`statedGrossForeign`): used as it stands;
+ *  - a legacy refund (no totals basis) or one stamped 'GROSS' is stored gross: used as it stands, never grossed up again;
+ *  - a refund stamped 'NET' is grossed up LINE BY LINE from the VAT of its own lines (the VAT the source stated it returned on the line, else the sales line's own stored net and tax), never at the
+ *    order's average ratio (wrong on a mixed-rate order). A line, or part of the header total not covered by its lines, that cannot be placed counts at its NET figure, which can only understate;
+ *  - a refund of any other basis is counted at its stored figure.
+ * Soft-deleted refunds do not count.
  */
 export async function sumWcRefundsGrossSince(tx: Prisma.TransactionClient, orderId: string, since: Date): Promise<Decimal> {
-  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { currency: true, totalForeign: true, taxForeign: true } })
+  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { currency: true } })
   if (!order) return toDecimal(0)
   const refunds = await tx.salesOrderRefund.findMany({
     where: { orderId, externalRefundId: { not: null }, createdAt: { gte: since }, deletedAt: null },
-    select: { totalForeign: true, totalsBasis: true, statedGrossForeign: true },
+    select: {
+      totalForeign: true, totalsBasis: true, statedGrossForeign: true,
+      lines: { select: { totalForeign: true, chargedTaxForeign: true, salesOrderLine: { select: { totalForeign: true, taxForeign: true } } } },
+    },
   })
-  const orderGross = toDecimal(order.totalForeign)
-  const orderNet = orderGross.minus(toDecimal(order.taxForeign))
   let sum = toDecimal(0)
   for (const r of refunds) {
     let gross: Decimal
     if (r.statedGrossForeign != null) gross = toDecimal(r.statedGrossForeign)
-    else if (r.totalsBasis == null || compareDecimal(orderNet, 0) <= 0) gross = toDecimal(r.totalForeign)
-    else gross = toDecimal(r.totalForeign).mul(orderGross).div(orderNet)
+    else if (r.totalsBasis === 'NET') gross = netRefundAsGross(r)
+    else gross = toDecimal(r.totalForeign)
     sum = sum.plus(roundMoney(gross, order.currency))
   }
   return sum
+}
+
+/** A NET refund's gross, built per line; whatever cannot be placed is counted at its net (an understatement, so the hand-credit warning is the one that fires). */
+function netRefundAsGross(r: { totalForeign: DecimalInput; lines: Array<{ totalForeign: DecimalInput; chargedTaxForeign: DecimalInput | null; salesOrderLine: { totalForeign: DecimalInput; taxForeign: DecimalInput } | null }> }): Decimal {
+  const header = toDecimal(r.totalForeign)
+  let linesNet = toDecimal(0)
+  let tax = toDecimal(0)
+  for (const l of r.lines) {
+    const net = toDecimal(l.totalForeign)
+    linesNet = linesNet.plus(net)
+    if (l.chargedTaxForeign != null) {
+      const t = toDecimal(l.chargedTaxForeign)
+      if (compareDecimal(t, 0) >= 0 && compareDecimal(net, 0) > 0) tax = tax.plus(t)
+      continue
+    }
+    const sl = l.salesOrderLine
+    if (!sl) continue
+    const slNet = toDecimal(sl.totalForeign)
+    const slTax = toDecimal(sl.taxForeign)
+    // Placeable only against a positive stored net, a non-negative stored tax and a credit that is a share (0 to 100%) of that net; otherwise it adds no tax (counted at net).
+    if (compareDecimal(slNet, 0) <= 0 || compareDecimal(slTax, 0) < 0 || compareDecimal(net, 0) <= 0 || compareDecimal(net, slNet.mul('1.0001')) > 0) continue
+    tax = tax.plus(net.mul(slTax).div(slNet))
+  }
+  // The lines must account for the header total; if they do not, the header is not proved by them and the whole refund counts at its net.
+  if (compareDecimal(linesNet.minus(header).abs(), '0.01') > 0) return header
+  return header.plus(tax)
+}
+
+/**
+ * ONE refund, ONE use. A WooCommerce refund counted as covering a removal cannot also be set against the rest of the payment: of the window's refunded gross `refunded`, the part up to the removal `removal`
+ * belongs to the removal, and only the excess is left for the remainder of the reversed payment.
+ */
+export function splitWcRefundAgainstRemoval(refunded: DecimalInput, removal: DecimalInput, currency: string): { againstRemoval: Decimal; leftForRest: Decimal } {
+  const r = roundMoney(refunded, currency)
+  const m = roundMoney(removal, currency)
+  const against = compareDecimal(r, m) < 0 ? r : m
+  const left = r.minus(against)
+  return { againstRemoval: against, leftForRest: compareDecimal(left, 0) > 0 ? left : toDecimal(0) }
+}
+
+/** The one-use sentence: how much of the window's WooCommerce refund(s) this removal consumed, so the reversal alert's "verify the refund covers the reversal" is not applied to the same money again. */
+export function wcSplitText(refunded: DecimalInput | undefined, removal: DecimalInput, currency: string): string {
+  const { againstRemoval, leftForRest } = splitWcRefundAgainstRemoval(refunded ?? 0, removal, currency)
+  return ` ${againstRemoval.toString()} ${currency} of the WooCommerce refund(s) is set against this removal and is NOT available against the rest of the reversed payment: only ${leftForRest.toString()} ${currency} of the refund(s) is left for it.`
 }
 
 /** Whole minor units of `amount` in `currency`. */
@@ -283,7 +334,8 @@ export async function appendShortfallCleared(
     if (coverage && uncovered === null) {
       const message = withLedgerCheck(
         `The recorded payment shortfall of order ${ref} is cleared by a full reversal that raised no chargeback credit note of its own: ${COVERAGE_TEXT[coverage]}. The removal(s) of it (${parts}) are part of that and need NO credit of their own. `
-        + 'Do NOT credit them by hand: that would be a second credit.',
+        + 'Do NOT credit them by hand: that would be a second credit.'
+        + (coverage === 'wc-refund' ? wcSplitText(wcRefundedForeign, finalised.reduce((acc, f) => acc.plus(toDecimal(f.amount)), toDecimal(0)), order.currency) : ''),
       )
       await persistClearedReport(tx, orderId, {
         level: 'INFO', action: 'payment_removal_withdrawn_covered_by_reversal', description: message,

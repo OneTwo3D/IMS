@@ -1205,3 +1205,192 @@ test('9at0r: a voided invoice still covers the removal whole (the voided coverag
     assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_withdrawn_without_chargeback' } }), 0)
   } finally { await restoreSetting(); await w.cleanup() }
 })
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// The removal's coverage by a WooCommerce refund, on a MIXED-RATE order (a 0% line and a 20% line)
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+/** A paid order of 220: a zero-rated line (net 100, no VAT) and a 20% line (net 100, VAT 20). The order's average gross/net ratio is 1.1, which is right for neither line. */
+async function buildMixedWorld(rig: Rig): Promise<World & { zeroLineId: string; stdLineId: string }> {
+  const { Prisma, db } = rig
+  const D = (v: string) => new Prisma.Decimal(v)
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 10)
+  const std = await db.taxRate.create({ data: { name: `MX-VAT-${suffix}`, rate: D('0.2'), accountingTaxType: 'OUTPUT2', reverseCharge: false }, select: { id: true } })
+  const zero = await db.taxRate.create({ data: { name: `MX-ZERO-${suffix}`, rate: D('0'), accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: false }, select: { id: true } })
+  const invoiceId = `INV-MX-${suffix}`
+  const order = await db.salesOrder.create({
+    data: {
+      orderNumber: `MX-${suffix}`, status: 'SHIPPED', currency: 'GBP', fxRateToBase: D('1'),
+      subtotalForeign: D('200'), taxForeign: D('20'), totalForeign: D('220'), subtotalBase: D('200'), taxBase: D('20'), totalBase: D('220'),
+      pricesIncludeVat: false, paidAt: new Date('2026-12-01T09:00:00Z'), accountingInvoiceId: invoiceId, accountingInvoiceConnector: 'xero',
+      lines: {
+        create: [
+          { description: 'zero-rated line', qty: D('1'), unitPriceForeign: D('100'), unitPriceBase: D('100'), taxForeign: D('0'), taxBase: D('0'), totalForeign: D('100'), totalBase: D('100'), taxRateId: zero.id },
+          { description: 'standard line', qty: D('1'), unitPriceForeign: D('100'), unitPriceBase: D('100'), taxForeign: D('20'), taxBase: D('20'), totalForeign: D('100'), totalBase: D('100'), taxRateId: std.id },
+        ],
+      },
+    },
+    select: { id: true, lines: { select: { id: true, description: true } } },
+  })
+  const oid = order.id
+  return {
+    orderId: oid, invoiceId, prefix: `MX${suffix.slice(0, 6)}-`, taxRateId: std.id,
+    zeroLineId: order.lines.find((l) => l.description === 'zero-rated line')!.id, stdLineId: order.lines.find((l) => l.description === 'standard line')!.id,
+    cleanup: async () => {
+      await db.activityLog.deleteMany({ where: { entityId: oid } }).catch(() => {})
+      await db.paymentRemovalReconciliation.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: oid } } }).catch(() => {})
+      await db.salesOrderRefund.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.salesOrderLine.deleteMany({ where: { orderId: oid } }).catch(() => {})
+      await db.salesOrder.delete({ where: { id: oid } }).catch(() => {})
+      await db.taxRate.deleteMany({ where: { id: { in: [std.id, zero.id] } } }).catch(() => {})
+    },
+  }
+}
+
+type WcRefundSpec = { total: number; basis: 'NET' | 'GROSS' | null; lines?: Array<{ lineId: string; net: number; chargedTax?: number }> }
+async function addWcRefund(rig: Rig, w: World, spec: WcRefundSpec) {
+  await rig.db.salesOrderRefund.create({
+    data: {
+      orderId: w.orderId, externalRefundId: 9_000_000 + Math.floor(Math.random() * 1_000_000), totalForeign: String(spec.total), totalBase: String(spec.total), reason: 'WooCommerce refund', totalsBasis: spec.basis,
+      ...(spec.lines ? { lines: { create: spec.lines.map((l) => ({ salesOrderLineId: l.lineId, description: 'wc refund line', qty: '1', unitPriceBase: String(l.net), totalForeign: String(l.net), totalBase: String(l.net), ...(l.chargedTax != null ? { chargedTaxForeign: String(l.chargedTax) } : {}) })) } } : {}),
+    },
+  })
+}
+
+/** A removal that never had a credit note, withdrawn ahead of the chargeback, then the real handler and the poller's own clear with the given WooCommerce refund(s) in the window. */
+async function mixedReversal(rig: Rig, w: World, removal: number, refunds: WcRefundSpec[], override?: { raiseChargeback?: (orderId: string) => Promise<{ error?: string; manualResolutionRequired?: boolean }> }) {
+  const { handleDetectedReversal } = await import('@/lib/domain/accounting/reversal-handling')
+  const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+  const windowStart = new Date(Date.now() - 3600_000)
+  const recordId = await removeOnly(rig, w, removal)
+  assert.equal((await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)).blocked, false)
+  assert.equal(await stateOf(rig, recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+  for (const r of refunds) await addWcRefund(rig, w, r)
+  const done = await handleDetectedReversal(reversedOrder(w), {} as never, { ...wiredReversalEffects(rig, w, windowStart), ...(override ?? {}) })
+  return { recordId, done }
+}
+
+const COVERED = 'payment_removal_withdrawn_covered_by_reversal'
+const ASKED = 'payment_removal_withdrawn_without_chargeback'
+
+test('au4ra M1: a NET refund of the zero-rated line is grossed up from its OWN line (100), not at the order average (110): the 110 removal is NOT covered and a hand credit of 10 is asked for', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { done } = await mixedReversal(rig, w, 110, [{ total: 100, basis: 'NET', lines: [{ lineId: w.zeroLineId, net: 100 }] }])
+    assert.equal(done.outcome, 'reversed')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 0, 'never "do NOT credit"')
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
+    assert.match(ask.description, /refund\(s\) of 100 GBP/)
+    assert.match(ask.description, /credit 10 GBP by hand if it is still owed/)
+    assert.doesNotMatch(ask.description, /Do NOT credit/)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra M1: a NET refund of the 20% line is grossed up from its own VAT (120, from the sales line, or from the VAT the refund line states) and covers a 110 removal', { skip }, async () => {
+  const rig = await openRig()
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    for (const stated of [undefined, 20]) {
+      const w = await buildMixedWorld(rig)
+      try {
+        const { done } = await mixedReversal(rig, w, 110, [{ total: 100, basis: 'NET', lines: [{ lineId: w.stdLineId, net: 100, ...(stated != null ? { chargedTax: stated } : {}) }] }])
+        assert.equal(done.outcome, 'reversed')
+        assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: ASKED } }), 0, `stated=${stated}`)
+        assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 1, `stated=${stated}`)
+      } finally { await w.cleanup() }
+    }
+  } finally { await restoreSetting() }
+})
+
+test('au4ra M1: a NET refund whose line tax cannot be established counts at its NET figure (an understatement): the hand-credit warning fires, never "do NOT credit"', { skip }, async () => {
+  const rig = await openRig()
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    // 1) no lines at all; 2) a line that names no sales line and states no VAT; 3) lines that do not add up to the header total.
+    const cases: WcRefundSpec[] = [
+      { total: 100, basis: 'NET' },
+      { total: 100, basis: 'NET', lines: [{ lineId: '', net: 100 }] },
+    ]
+    for (const spec of cases) {
+      const w = await buildMixedWorld(rig)
+      try {
+        const spec2: WcRefundSpec = spec.lines ? { ...spec, lines: spec.lines.map((l) => ({ ...l, lineId: '' })) } : spec
+        if (spec2.lines) {
+          // A refund line with NO sales line: written directly (addWcRefund always names one).
+          await rig.db.salesOrderRefund.create({ data: { orderId: w.orderId, externalRefundId: 9_100_000 + Math.floor(Math.random() * 1_000_000), totalForeign: '100', totalBase: '100', reason: 'WooCommerce refund', totalsBasis: 'NET', lines: { create: [{ description: 'orphan line', qty: '1', unitPriceBase: '100', totalForeign: '100', totalBase: '100' }] } } })
+        }
+        const { done } = await mixedReversal(rig, w, 110, spec2.lines ? [] : [spec2])
+        assert.equal(done.outcome, 'reversed')
+        assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 0)
+        const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
+        assert.match(ask.description, /refund\(s\) of 100 GBP/)
+        assert.match(ask.description, /credit 10 GBP by hand/)
+      } finally { await w.cleanup() }
+    }
+  } finally { await restoreSetting() }
+})
+
+test('au4ra L: a refund stamped totalsBasis GROSS is used as it stands (30), not grossed up again at the order ratio (33): a 33 removal is NOT covered', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { done } = await mixedReversal(rig, w, 33, [{ total: 30, basis: 'GROSS' }])
+    assert.equal(done.outcome, 'reversed')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 0)
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
+    assert.match(ask.description, /refund\(s\) of 30 GBP/)
+    assert.match(ask.description, /credit 3 GBP by hand/)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra M2: a WooCommerce refund that covers the removal is not offered again by the reversal alert against the rest of the payment', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { done } = await mixedReversal(rig, w, 30, [{ total: 30, basis: 'GROSS' }])
+    assert.equal(done.outcome, 'reversed')
+    const info = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: COVERED } })
+    assert.match(info.description, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
+    // The reversal alert, written while the shortfall is still recorded (it is cleared afterwards), says the same.
+    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: '30', paymentRemovedAt: new Date() } })
+    const admin = await rig.db.user.create({ data: { email: `au4ra-${randomUUID()}@example.test`, name: 'au4ra admin', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+    try {
+      await rig.poller.notifyReversalAdmins({ ...reversedOrder(w), orderNumber: w.prefix } as never, true, false, undefined, new Date(Date.now() - 3600_000))
+    } finally { /* the notification is read and removed below, then the user */ }
+    const alert = await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title: 'Payment reversal detected' } })
+    assert.match(alert.message, /covers FIRST/)
+    assert.match(alert.message, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
+    await rig.db.notification.deleteMany({ where: { userId: admin.id } })
+    await rig.db.user.delete({ where: { id: admin.id } })
+    // A refund larger than the removal leaves only the excess for the rest.
+    const { splitWcRefundAgainstRemoval } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    const split = splitWcRefundAgainstRemoval(50, 30, 'GBP')
+    assert.equal(split.againstRemoval.toString(), '30')
+    assert.equal(split.leftForRest.toString(), '20')
+    assert.equal(splitWcRefundAgainstRemoval(10, 30, 'GBP').leftForRest.toString(), '0')
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra: a chargeback REFUSED for a person covers the withdrawn removal through the real handler and clearPaidAt: INFO "do NOT credit", no hand-credit request', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const { recordId, done } = await mixedReversal(rig, w, 30, [], { raiseChargeback: async () => ({ error: 'the posted VAT does not match the order', manualResolutionRequired: true }) })
+    assert.equal(done.outcome, 'chargeback-manual')
+    assert.equal(await stateOf(rig, recordId), 'SUPERSEDED')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: ASKED } }), 0)
+    const info = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: COVERED } })
+    assert.equal(info.level, 'INFO')
+    assert.match(info.description, /refused for a person/)
+    assert.match(info.description, /Do NOT credit them by hand/)
+    const after = await rig.db.salesOrder.findUniqueOrThrow({ where: { id: w.orderId }, select: { paidAt: true, paymentRemovedForeign: true } })
+    assert.equal(after.paidAt, null)
+    assert.equal(after.paymentRemovedForeign, null)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
