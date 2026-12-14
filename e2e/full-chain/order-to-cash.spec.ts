@@ -22,7 +22,7 @@ import {
   refundWcOrder, updateWcOrder, wcCreds, type WcCreds,
 } from './harness/wc.ts'
 import {
-  accountingInvariants, allocateAndShip, createAndSendPo, createLandedCostPo, drainLandedCostOutboxNow, openSalesOrder,
+  accountingInvariants, allocateAndShip, storefrontShipFromWarehouseId, createAndSendPo, createLandedCostPo, drainLandedCostOutboxNow, openSalesOrder,
   processPendingXeroSyncViaUi, receiveGoods, recordSalesPaymentViaUi, runDailyBatch, runInboxDrain,
   runPaymentPoll, runWcOrderReconcile, setPostingMode,
 } from './harness/ims.ts'
@@ -1783,7 +1783,8 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     //    the whole case depends on revaluing the layer those shipped units came from.
     await createInventoryProduct(page, { sku, name: `${runTag(runId)} OC24`, price: unitPrice })
     const { poId, poReference } = await createAndSendPo(page, { sku, qty: String(qty), unitCost: goodsUnitCost.toFixed(2) })
-    await receiveGoods(page, { expectStatus: 'Received' })
+    // Receive into the warehouse the imported order will ship from, not the DEFAULT one.
+    await receiveGoods(page, { expectStatus: 'Received', warehouseId: await storefrontShipFromWarehouseId() })
 
     const product = await createWcProduct(creds, runId, { label: 'OC24', price: unitPrice, taxClass: 'zero-rate' })
     const order = await createWcOrder(creds, runId, { lines: [{ productId: product.id, quantity: qty }] })
