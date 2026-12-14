@@ -56,7 +56,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -132,7 +132,7 @@ export async function clearPaidAtForDetectedReversal(
 // admins — status is never auto-reverted, so the alert is the only prompt to review a
 // shipped-but-reversed order. Fires even when a recent WC refund covered the revenue
 // side (wcHandled), since that refund may only partially explain a full payment removal.
-async function notifyReversalAdmins(
+export async function notifyReversalAdmins(
   order: DetectedReversalOrder,
   wcHandled: boolean,
   // The reversal was proved by the payment's IDENTITY while the invoice still carries a payment, so
@@ -142,8 +142,19 @@ async function notifyReversalAdmins(
   // The alert has to say so on the FIRST failure — this is the only thing that will tell anyone the
   // credit note is outstanding, since no further poll can raise it.
   chargebackManualReason?: string,
+  // The poll window's start: the same window the WooCommerce refund was recognised in, so the removal's share of it can be named.
+  windowStart?: Date,
 ): Promise<void> {
   const ref = order.orderNumber ?? order.externalOrderNumber ?? order.id
+  // One refund, one use: a WooCommerce refund that covers a recorded payment removal is counted against the removal (its own report), so this alert must not offer the same money against the rest of the payment.
+  let removalSplit = ''
+  if (wcHandled && !chargebackManualReason && windowStart) {
+    const row = await db.salesOrder.findUnique({ where: { id: order.id }, select: { paymentRemovedForeign: true, currency: true } })
+    if (row?.paymentRemovedForeign != null && Number(row.paymentRemovedForeign) > 0) {
+      const refunded = await sumWcRefundsGrossSince(db as unknown as Parameters<typeof sumWcRefundsGrossSince>[0], order.id, windowStart)
+      removalSplit = ` The order also records a payment removal of ${row.paymentRemovedForeign.toString()} ${row.currency}.${wcSplitText(refunded, row.paymentRemovedForeign.toString(), row.currency)}`
+    }
+  }
   // o3d-w00 (Codex r10 #1): this alert is written BEFORE paidAt is cleared, because clearing it is what
   // takes the order out of the next poll's window and would strand a failed alert forever. So it says
   // what is true as it is written — and how the reader can tell the run did not finish.
@@ -153,7 +164,7 @@ async function notifyReversalAdmins(
   const message = withLedgerCheck((chargebackManualReason
     ? `Payment for order ${ref} is no longer present in Xero (status: ${order.status}). ${paidAtClause}, but the revenue unwind was REFUSED and NO credit note has been raised: ${chargebackManualReason} Raise the credit note manually, or fix the tax mapping and re-run the payment poller.`
     : wcHandled
-      ? `Payment for order ${ref} is no longer present in Xero (status: ${order.status}). A WooCommerce refund in this window already reversed revenue (no duplicate credit note raised) and ${paidAtClause} — verify the refund fully covers the reversal and whether the order status should revert.`
+      ? `Payment for order ${ref} is no longer present in Xero (status: ${order.status}). A WooCommerce refund in this window already reversed revenue (no duplicate credit note raised) and ${paidAtClause} — verify the refund fully covers the reversal and whether the order status should revert.${removalSplit}`
       : `Payment for order ${ref} is no longer present in Xero (status: ${order.status}). ${paidAtClause} and revenue unwound where applicable — review whether the order status should revert.`)
     + (registeredPaymentGone
       ? ` The payment IMS registered is gone from the invoice but ANOTHER payment (or an amount Xero did not state) remains, so revenue was NOT unwound automatically — decide the credit note by hand.`
@@ -1906,7 +1917,7 @@ async function processDeltaChunk(
           // still possible.
           clearPaidAt: (orderId, clearCtx) => clearPaidAtForDetectedReversal(orderId, clearCtx, windowStart),
           notifyNeedsAttention: (o, { wcHandled, chargebackManualReason }) =>
-            notifyReversalAdmins(o, wcHandled, registeredPaymentGone, chargebackManualReason),
+            notifyReversalAdmins(o, wcHandled, registeredPaymentGone, chargebackManualReason, windowStart),
           logReversalDetected: (o, { wcHandled, chargebackManualReason }) => logActivity({
             entityType: 'SALES_ORDER',
             entityId: o.id,

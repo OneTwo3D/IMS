@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { describeShortfallCleared, handCreditWarning } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { describeShortfallCleared, handCreditWarning, splitWcRefundAgainstRemoval, wcSplitText } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import type { RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { toDecimal } from '@/lib/domain/math/decimal'
 
@@ -34,4 +34,11 @@ test('L7: on a full reversal the hand-credit warning does not say money came bac
 test('L5: the remainder is reported with the amount that is still missing', () => {
   const text = handCreditWarning('SO-1', 'GBP', [{ recordId: 'r1', amount: '12.5', state: 'remainder' }])
   assert.match(text, /12\.5 GBP, the part still missing/)
+})
+
+test('a WooCommerce refund is used once: the removal takes its part and only the excess is left for the rest of the payment', () => {
+  assert.deepEqual([splitWcRefundAgainstRemoval(50, 30, 'GBP').againstRemoval.toString(), splitWcRefundAgainstRemoval(50, 30, 'GBP').leftForRest.toString()], ['30', '20'])
+  assert.deepEqual([splitWcRefundAgainstRemoval(10, 30, 'GBP').againstRemoval.toString(), splitWcRefundAgainstRemoval(10, 30, 'GBP').leftForRest.toString()], ['10', '0'])
+  assert.match(wcSplitText(50, 30, 'GBP'), /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 20 GBP/)
+  assert.match(wcSplitText(undefined, 30, 'GBP'), /only 0 GBP/)
 })
