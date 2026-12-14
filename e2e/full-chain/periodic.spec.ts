@@ -54,6 +54,8 @@ import {
   dailyBatchBoundary, dailyBatchDoc, deleteUnjournaledShipmentBaseline, postedDailyBatchJournalIds,
   registerRetiredPostedDocuments,
 } from './harness/batch-fixture.ts'
+import { xeroTrialBalanceRef } from '../../lib/connectors/xero/account-balance-refs.ts'
+import { XERO_TRIAL_BALANCE_PARSER_VERSION } from '../../lib/domain/accounting/snapshot-provenance.ts'
 import { runAllCleanups } from './harness/cleanup.ts'
 import { assertE2eDatabase } from './harness/db-guard.ts'
 import { withoutX04DriftEntries, X04_TAX_RATE_ID_PREFIX } from './harness/x04-drift-snapshot.ts'
@@ -1364,8 +1366,8 @@ async function deleteSetting(key: string): Promise<void> {
  * as a "used" marker so it is not reused within the same rolling window; a new UTC day frees a fresh
  * date automatically. Throws (→ the test fails loudly) if all seven are exhausted in one window.
  *
- * Returns the chosen dateIso and a cleanup that removes only the two snapshot rows it seeded (tagged by
- * sourcePayloadRef); it also clears any STALE seeded snapshots up front so findLatest resolves to this
+ * Returns the chosen dateIso and a cleanup that removes only the two snapshot rows it seeded (matched by
+ * their synthetic externalAccountId; the ref is the real Xero one); it also clears any STALE seeded snapshots up front so findLatest resolves to this
  * run's closing date rather than a crashed run's leftover.
  */
 async function seedTransitReconciliationResidue(
@@ -1387,7 +1389,7 @@ async function seedTransitReconciliationResidue(
   try {
     // Clear stale seeded snapshots first, so findLatestAccountBalanceSnapshot resolves 632 to THIS run's
     // closing date and not a crashed run's leftover at a later date.
-    await db.query(`delete from accounting_account_balance_snapshots where "sourcePayloadRef" = $1`, [TAG])
+    await db.query(`delete from accounting_account_balance_snapshots where connector = 'xero' and "externalAccountId" = $1`, [externalAccountId])
 
     // Pick a fresh, never-posted closing date in [today−6 … today] (all satisfy the coverage watermark).
     // A date counts as USED if it carries EITHER a DAILY_BATCH_TRANSIT_RECONCILIATION accounting_event OR a
@@ -1435,16 +1437,23 @@ async function seedTransitReconciliationResidue(
     const subledgerSum = Math.round(Number(s.rows[0]?.sum ?? 0) * 100) / 100
     const closingAmount = Math.round((subledgerSum - residue) * 100) / 100
 
+    // Provenance the reconciliation requires of a stored balance (storedBalanceProvenance): the Xero Trial
+    // Balance parser version AND the 'reported' ref for THIS row's date. Anything else degrades the sweep to
+    // gl_balance_unproven. Seeded rows are found again by their id prefix (TAG), not by the ref.
     const insert = async (balanceDate: Date, amountBase: number) =>
       db.query(
         `insert into accounting_account_balance_snapshots
            (id, connector, "externalAccountId", "accountCode", "accountName", "balanceDate", currency,
             "amountForeign", "amountBase", "sourcePayloadRef", "parserVersion", "fetchedAt", "createdAt", "updatedAt")
-         values ($1, 'xero', $2, $3, 'Stock in Transit (e2e)', $4, 'GBP', $5, $5, $6, 2, now(), now(), now())
+         values ($1, 'xero', $2, $3, 'Stock in Transit (e2e)', $4, 'GBP', $5, $5, $6, $7, now(), now(), now())
          on conflict (connector, "externalAccountId", "balanceDate", currency)
            do update set "amountBase" = excluded."amountBase", "amountForeign" = excluded."amountForeign",
-                         "sourcePayloadRef" = excluded."sourcePayloadRef", "fetchedAt" = now()`,
-        [`${TAG}-${randomUUID()}`, externalAccountId, transitAccount, balanceDate, amountBase, TAG],
+                         "sourcePayloadRef" = excluded."sourcePayloadRef", "parserVersion" = excluded."parserVersion",
+                         "fetchedAt" = now()`,
+        [
+          `${TAG}-${randomUUID()}`, externalAccountId, transitAccount, balanceDate, amountBase,
+          xeroTrialBalanceRef(isoOf(balanceDate), 'reported'), XERO_TRIAL_BALANCE_PARSER_VERSION,
+        ],
       )
     await insert(openingDate, 0)
     await insert(closingDate, closingAmount)
@@ -1458,7 +1467,7 @@ async function seedTransitReconciliationResidue(
       const c = new Client({ connectionString: process.env.DATABASE_URL })
       await c.connect()
       try {
-        await c.query(`delete from accounting_account_balance_snapshots where "sourcePayloadRef" = $1`, [TAG])
+        await c.query(`delete from accounting_account_balance_snapshots where connector = 'xero' and "externalAccountId" = $1`, [externalAccountId])
       } finally {
         await c.end()
       }
