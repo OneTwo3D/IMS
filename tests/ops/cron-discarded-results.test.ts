@@ -29,6 +29,7 @@ const JUSTIFIED: Record<string, string> = {
   uploadBackupArtifactsToTarget: 'its failures THROW (BackupArtifactUploadError) and the backup route catches them into `uploadError`; the success value only carries `orphanCleanupAttempted: false`',
   autoAllocateOrder: 'best-effort allocation after a payment advanced an order: the reallocation sweep re-attempts unallocated orders every run, and its own failures are in that route\'s result',
   queueRefundStockCorrections: 'in the WooCommerce webhook handler (a delivery, not a cron run; the open obligation is retried by the reconcile cron, which now folds this call\'s `failed` count into its result)',
+  appendShortfallCleared: 'withdraws the removal credit notes for a cleared shortfall and reports a blocked or partly covered outcome ITSELF (an ERROR activity and admin notifications written in the same transaction), and the blocked note is retried by the poll sweep (retryStrandedRemovalWithdrawals); the caller has nothing further to do with the result',
   syncWcRefund: 'in the WooCommerce refund webhook handler: a delivery answered to the store, retried by the inbox and by the reconcile; not a cron result',
 }
 

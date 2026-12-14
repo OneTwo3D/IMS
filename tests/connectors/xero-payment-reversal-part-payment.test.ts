@@ -1884,9 +1884,9 @@ test('o3d-hqvrp.395: with the setting off nothing is raised', async () => {
 test('o3d-hqvrp.395: the report of a restoration says what was withdrawn, and raises an ERROR for a credit note that could not be', async () => {
   reset()
   const { reportRemovalWithdrawals } = await import('@/lib/connectors/xero/payment-poller')
-  await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [{ recordId: 'r1', refundId: 'refund-1' }], partlyRestored: [], blocked: [], uncreditedResolved: [], leftover: 0 as never })
+  await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [{ recordId: 'r1', refundId: 'refund-1' }], partlyRestored: [], blocked: [], uncreditedResolved: [], handCredits: [], leftover: 0 as never })
   assert.equal(state.activity.some((a) => a.action === 'payment_removal_credit_note_withdrawn' && a.level === 'WARNING'), true)
   assert.equal(state.activity.some((a) => a.level === 'ERROR'), false)
-  await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [], partlyRestored: [], blocked: [{ recordId: 'r2', refundId: 'refund-2', reasons: ['already sent'] }], uncreditedResolved: [], leftover: 0 as never })
+  await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [], partlyRestored: [], blocked: [{ recordId: 'r2', refundId: 'refund-2', reasons: ['already sent'] }], uncreditedResolved: [], handCredits: [], leftover: 0 as never })
   assert.equal(state.activity.some((a) => a.action === 'payment_removal_credit_note_withdraw_blocked' && a.level === 'ERROR'), true)
 })

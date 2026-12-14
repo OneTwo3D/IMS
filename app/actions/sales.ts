@@ -21,7 +21,7 @@ import { db } from '@/lib/db'
 import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import { allocateBackordersForRefundReturn } from '@/lib/fulfillment/return-backorder-allocation'
 import { getSettingValue } from '@/lib/settings-store'
-import { shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
+import { liveRemovalCreditNotes, shortfallFreeForNewRemovalCredit } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { REMOVAL_LEDGER_ACTION_SUPERSEDED, PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_MANUAL, partialRemovalCreditReason, planRemovalCreditNoteLines } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
 import { fullReversalOrderTotal } from '@/lib/domain/accounting/invoice-order-total'
 import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
@@ -4482,6 +4482,11 @@ export async function raiseChargebackForReversedOrder(
   // manual handling; the common chargeback case (payment reversal, no prior refund) is
   // fully covered.
   if (order.refunds.length > 0) {
+    // A live REMOVAL credit note is a prior refund too. The payment poller withdraws it before it asks for the chargeback (so this is not reached for it); a caller that did not says so.
+    const liveRemoval = await liveRemovalCreditNotes(db, orderId)
+    if (liveRemoval.length > 0 && liveRemoval.length === order.refunds.length) {
+      return { raised: false, error: 'the order carries a live removal credit note: withdraw it (delete its refund) first, then raise the chargeback for the whole order', manualResolutionRequired: true }
+    }
     await logActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,
