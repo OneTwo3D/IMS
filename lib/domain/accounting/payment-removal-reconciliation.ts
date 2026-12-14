@@ -100,31 +100,42 @@ type ClearedReport = { level: 'WARNING' | 'ERROR'; action: string; description: 
 export function describeShortfallCleared(ref: string, currency: string, shortfall: DecimalInput, w: RestorationWithdrawals): ClearedReport | null {
   if (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0) return null
   const shadowed = w.withdrawn.filter((x) => x.shadow).length
-  const parts: string[] = [`The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`]
-  if (shadowed > 0) parts.push(`${shadowed} of them were only ever recorded in IMS (the Xero producer hold kept them from being sent): check Xero for a copy somebody posted by hand and reverse it if the money is back.`)
-  if (w.uncreditedResolved.length > 0) parts.push(`${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: none will be raised.`)
-  if (w.partlyRestored.length > 0) parts.push(`${w.partlyRestored.length} removal(s) were only partly covered: ${w.partlyRestored.map((p) => `${p.missing} ${currency}`).join(' + ')} is still missing and must be credited by hand if it is owed.`)
-  if (w.blocked.length > 0) parts.push(`${w.blocked.length} removal credit note(s) COULD NOT be withdrawn (${w.blocked.map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')}): cancel or void each in the accounting system by hand, and do not release the outbound write hold until that is done.`)
+  const blockedText = w.blocked.length === 0 ? '' : blockedWithdrawalText(w, currency)
+  const partlyText = w.partlyRestored.length === 0 ? '' : `${w.partlyRestored.length} removal(s) were only partly covered: ${w.partlyRestored.map((p) => `${p.missing} ${currency}`).join(' + ')} is still missing and must be credited by hand if it is owed.`
+  const handText = w.handCredits.length === 0 ? '' : handCreditWarning(ref, currency, w.handCredits)
+  const description = withLedgerCheck(
+    `The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`
+    + (shadowed > 0 ? ` ${shadowed} of them were only ever recorded in IMS (the Xero producer hold kept them from being sent): check Xero for a copy somebody posted by hand and reverse it if the money is back.` : '')
+    + (w.uncreditedResolved.length > 0 ? ` ${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: none will be raised.` : '')
+    + (partlyText ? ` ${partlyText}` : '')
+    + (blockedText ? ` ${blockedText}` : '')
+    + (handText ? ` ${handText}` : ''),
+  )
   const alerts: Array<{ title: string; message: string }> = []
-  if (w.blocked.length > 0) alerts.push({ title: 'A removal credit note could not be withdrawn', message: withLedgerCheck(parts.join(' ')) })
-  if (w.partlyRestored.length > 0) alerts.push({ title: 'A removed payment was only partly covered', message: withLedgerCheck(parts.join(' ')) })
-  if (w.handCredits.length > 0) {
-    const handMessage = handCreditWarning(ref, currency, w.handCredits)
-    parts.push(handMessage)
-    alerts.push({ title: 'A hand credit for a removed payment may now be wrong', message: withLedgerCheck(handMessage) })
-  }
+  if (blockedText) alerts.push({ title: 'A removal credit note could not be withdrawn', message: description })
+  if (partlyText) alerts.push({ title: 'A removed payment was only partly covered', message: description })
+  if (handText) alerts.push({ title: 'A hand credit for a removed payment may now be wrong', message: handText })
   return {
     level: w.blocked.length > 0 ? 'ERROR' : 'WARNING',
     action: w.blocked.length > 0 ? 'payment_removal_credit_note_withdraw_blocked' : 'payment_removal_credit_note_withdrawn',
-    description: withLedgerCheck(parts.join(' ')),
+    description,
     alerts,
   }
 }
 
+function blockedWithdrawalText(w: RestorationWithdrawals, currency: string): string {
+  void currency
+  return withLedgerCheck(
+    `${w.blocked.length} removal credit note(s) COULD NOT be withdrawn (${w.blocked.map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')}): cancel or void each in the accounting system by hand, and do not release the outbound write hold until that is done.`,
+  )
+}
+
 /** Hand credits are unprotected when money comes back: say which removals were left to a person and that their credit may now be for money that was received. */
 export function handCreditWarning(ref: string, currency: string, handCredits: RestorationWithdrawals['handCredits']): string {
-  return `Money came back on order ${ref} for removal(s) that IMS left to a person to credit by hand (${handCredits.map((h) => `${h.amount} ${currency}${h.state === 'remainder' ? ', the part still missing after an earlier partial restoration' : ''}`).join('; ')}). `
-    + 'If a credit note or write-off was raised in the accounting system for them, it may now be for money that was received: check it and reverse or reduce it.'
+  return withLedgerCheck(
+    `Money came back on order ${ref} for removal(s) that IMS left to a person to credit by hand (${handCredits.map((h) => `${h.amount} ${currency}${h.state === 'remainder' ? ', the part still missing after an earlier partial restoration' : ''}`).join('; ')}). `
+    + 'If a credit note or write-off was raised in the accounting system for them, it may now be for money that was received: check it and reverse or reduce it.',
+  )
 }
 
 async function persistClearedReport(tx: Prisma.TransactionClient, orderId: string, report: ClearedReport): Promise<void> {

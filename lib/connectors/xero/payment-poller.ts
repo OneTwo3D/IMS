@@ -949,7 +949,7 @@ export async function reportRemovalWithdrawals(orderId: string, ref: string, res
       await alertAdmins({ title: 'A removed payment came back only in part', message, actionUrl: `/sales/${orderId}` })
     }
     if (w.handCredits.length > 0) {
-      const message = withLedgerCheck(handCreditWarning(ref, currency, w.handCredits))
+      const message = handCreditWarning(ref, currency, w.handCredits)
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: 'payment_removal_hand_credit_superseded', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
       await alertAdmins({ title: 'A hand credit for a removed payment may now be wrong', message, actionUrl: `/sales/${orderId}` })
     }
@@ -1733,7 +1733,7 @@ async function processDeltaChunk(
             const prior = await withdrawRemovalCreditNotesBeforeChargeback(orderId)
             if (prior.blocked) {
               const reasons = (prior.withdrawals?.blocked ?? []).map((b) => `${b.refundId ? `refund ${b.refundId}: ` : ''}${b.reasons.join(' ')}`).join(' | ')
-              return { raised: false, manualResolutionRequired: true, error: `the removal credit note raised for order ${reversalRef} could not be withdrawn (${reasons}), so no chargeback was raised: it may already be in the ledger. Cancel or void it by hand, then credit the whole order once (the order total, no prior refunds counted).` }
+              return { raised: false, manualResolutionRequired: true, error: withLedgerCheck(`the removal credit note raised for order ${reversalRef} could not be withdrawn (${reasons}), so no chargeback was raised: it may already be in the ledger. Cancel or void it by hand, then credit the whole order once (the order total, no prior refunds counted).`) }
             }
             const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
             return raiseChargebackForReversedOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
