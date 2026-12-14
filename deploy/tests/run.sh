@@ -843,14 +843,9 @@ t_cron_render_heartbeat_flag_accepts_the_same_set_as_the_app_and_refuses_the_res
   log_lacks '--heartbeat'
 }
 
-# Behavioural, not textual: run the real heartbeats_flag over a probe table. Each row is <raw>|<expected on|off|refuse>. The same table is
-# run through parseHeartbeatFlag by tests/ops/cron-heartbeats-shell-parity.test.ts, so the two parsers cannot drift apart unseen.
-HB_PROBES=(
-  '1|on' 'true|on' 'TRUE|on' 'Yes|on' ' yes |on' $'\tY\x65s\t|on'
-  '0|off' 'false|off' 'No|off' '|off' '   |off'
-  'y|refuse' 'on|refuse' 'enabled|refuse' 'ture|refuse' '2|refuse' '1 0|refuse' 'off|refuse'
-  $'\xc2\xa01|refuse' $'1\xc2\xa0|refuse' $'\xef\xbb\xbf1|refuse'
-)
+# Behavioural, not textual: run the real heartbeats_flag over the probe table in deploy/tests/hb-probes.txt (<raw>|<on|off|refuse>, with
+# \t and \xHH escapes). tests/ops/cron-heartbeats-followups.test.ts reads the SAME file and runs every row through parseHeartbeatFlag
+# too, so the two parsers cannot drift apart unseen.
 t_the_flag_values_lib_sh_accepts_are_the_ones_the_app_parser_accepts() {
   local ts="$BIN/../../lib/ops/cron-heartbeats.ts" on off row raw want got
   # the probe table covers every value the app declares
@@ -860,11 +855,14 @@ t_the_flag_values_lib_sh_accepts_are_the_ones_the_app_parser_accepts() {
   eq "$off" "0falseno" "app 'off' set"
   # shellcheck source=../bin/lib.sh
   . "$BIN/lib.sh"
-  for row in "${HB_PROBES[@]}"; do
-    raw="${row%|*}"; want="${row##*|}"
+  local n=0
+  while IFS= read -r row; do
+    case "$row" in '#'*|'') continue ;; esac
+    raw="$(printf '%b' "${row%|*}")"; want="${row##*|}"; n=$((n + 1))
     got="$(heartbeats_flag "$raw")" || got=refuse
     eq "$got" "$want" "heartbeats_flag for $(printf '%q' "$raw")"
-  done
+  done < "$BIN/../tests/hb-probes.txt"
+  [ "$n" -ge 20 ] || fail "the probe table has only $n rows"
 }
 
 t_env_value_reads_the_env_file_the_way_docker_does() {
@@ -879,6 +877,25 @@ t_env_value_reads_the_env_file_the_way_docker_does() {
   eq "$(env_value IMS_OTHER)" "" "a longer name is not a match"
   eq "$(env_value IMS_DUP)" "b=c" "the last line wins; the value keeps later '='"
   eq "$(env_value IMS_EMPTY)" "" "an empty value"
+}
+
+t_env_value_and_the_release_gate_read_crlf_nbsp_and_bom_the_way_docker_does() {
+  # shellcheck source=../bin/lib.sh
+  . "$BIN/lib.sh"
+  chmod 600 "$IMS_ENV_FILE" 2>/dev/null || true
+  printf 'IMS_A=one\r\nDATABASE_URL=postgresql://u:p@h/d\r\n\xc2\xa0IMS_NB=nbsp\r\n' > "$IMS_ENV_FILE"
+  eq "$(env_value IMS_A)" one "CRLF: the \\r is not part of the value"
+  eq "$(env_value DATABASE_URL)" "postgresql://u:p@h/d" "CRLF: DATABASE_URL carries no \\r"
+  eq "$(env_value IMS_NB)" nbsp "an NBSP-indented line is a setting (docker trims unicode.IsSpace)"
+  printf '\xef\xbb\xbfWC_WRITES_LIVE_FROM=2026-01-01T00:00:00Z\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\n' > "$IMS_ENV_FILE"
+  rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
+  grep -q 'WC_WRITES_LIVE_FROM, which can release' "$T/out" || fail "a release variable on a BOM-prefixed first line must be refused (rc=$rc): $(cat "$T/out")"
+  printf 'PRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\n\xc2\xa0MINTSOFT_WRITE_ALLOWED=1\n' > "$IMS_ENV_FILE"
+  rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
+  grep -q 'MINTSOFT_WRITE_ALLOWED, which can release' "$T/out" || fail "an NBSP-indented release variable must be refused: $(cat "$T/out")"
+  printf 'PRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\nDATABASE_URL=postgresql://u:p@h/d\nXERO_WRITE_ALLOWED_TENANT=t\r\n' > "$IMS_ENV_FILE"
+  rc=0; ( check_env_file ) > "$T/out" 2>&1 || rc=$?
+  grep -q 'XERO_WRITE_ALLOWED_TENANT, which can release' "$T/out" || fail "a CRLF release variable must be refused: $(cat "$T/out")"
 }
 
 t_an_indented_heartbeat_flag_in_the_env_file_turns_heartbeats_on_for_the_host_too() {

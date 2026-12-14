@@ -49,8 +49,8 @@ Environment=BACKUP_DIR=/var/lib/onetwoinventory/backups
 # systemd applies EnvironmentFile= AFTER Environment=, so the `Environment=IMS_INSTANCE_ROLE=` above is only a default: a
 # `IMS_INSTANCE_ROLE=` line in the .env (a copied production .env, or one made from .env.example) silently wins and this instance
 # would read as the wrong role. This check sees the EFFECTIVE value (the same environment the app gets) and refuses to start unless
-# it is exactly `stage`; fix or remove the role line in the .env and restart. `$$` is systemd's escape for a literal `$`.
-ExecStartPre=/bin/sh -c 'test "$${IMS_INSTANCE_ROLE:-}" = stage || { echo "refusing to start: this unit is the stage instance but IMS_INSTANCE_ROLE is [$${IMS_INSTANCE_ROLE:-}], set by the .env, which overrides the unit. Fix or remove the IMS_INSTANCE_ROLE line in the .env." >&2; exit 1; }'
+# it is `stage` (compared case-insensitively, as the application lowercases the role); fix or remove the role line in the .env and restart. `$$` is systemd's escape for a literal `$`.
+ExecStartPre=/bin/sh -c 'case "$$(printf %s "$${IMS_INSTANCE_ROLE:-}" | tr A-Z a-z)" in stage) ;; *) echo "refusing to start: this unit is the stage instance but IMS_INSTANCE_ROLE is [$${IMS_INSTANCE_ROLE:-}], set by the .env, which overrides the unit. Fix or remove the IMS_INSTANCE_ROLE line in the .env." >&2; exit 1 ;; esac'
 ExecStartPre=/usr/bin/test -d /opt/ims/onetwo3d-ims/.next
 ExecStart=/usr/bin/npm run start -- --hostname 0.0.0.0 --port 3000
 

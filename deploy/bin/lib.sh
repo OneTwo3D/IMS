@@ -328,11 +328,16 @@ wait_front_maintenance() { # <timeout-s>
 }
 
 # --- the env file ---------------------------------------------------------------------------------------------------------------
+# env_stream: the env file as docker --env-file sees it. Go's bufio.ScanLines drops a trailing \r (CRLF files), and a UTF-8 BOM at the
+# start of the file is dropped, so both are removed here; every reader of the file below goes through this one stream.
+env_stream() { LC_ALL=C sed '1s/^\xEF\xBB\xBF//;s/\r$//' "$IMS_ENV_FILE"; }
+# Docker trims LEADING whitespace per unicode.IsSpace, which includes NBSP (U+00A0); the C-locale [[:space:]] does not, so NBSP is added.
+ENV_LEAD_WS=$'^([[:space:]]|\xc2\xa0)*'
 env_value() { # <NAME> -> the value of the LAST NAME=value line (docker --env-file semantics: literal text after the first '=')
-  # Docker trims leading whitespace from every line and drops a UTF-8 BOM at the start of the file, so `  NAME=1` and a BOM before the
-  # first line's NAME are variables to the container; match them here too or the host and the app read different settings.
+  # `  NAME=1`, an NBSP-indented line, a BOM before the first line's NAME and a CRLF line ending are all handled by docker, so by env_stream
+  # and ENV_LEAD_WS here too, or the host and the app read different settings.
   local line
-  line="$(LC_ALL=C sed '1s/^\xEF\xBB\xBF//' "$IMS_ENV_FILE" | LC_ALL=C grep -E "^[[:space:]]*$1=" | tail -n1 || true)"
+  line="$(env_stream | LC_ALL=C grep -E "${ENV_LEAD_WS}$1=" | tail -n1 || true)"
   printf '%s\n' "${line#*=}"
 }
 
@@ -401,7 +406,7 @@ check_env_file() {
   esac
   local name
   for name in "${RELEASE_VARS[@]}"; do
-    if LC_ALL=C grep -Eq "^[[:space:]]*${name}=" "$IMS_ENV_FILE"; then
+    if env_stream | LC_ALL=C grep -Eq "${ENV_LEAD_WS}${name}="; then
       die "$IMS_ENV_FILE sets ${name}, which can release a connector to write. Remove it: connectors are released only by the first-load plan's writer switch, not by this deploy."
     fi
   done
