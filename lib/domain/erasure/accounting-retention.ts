@@ -1,20 +1,18 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { computeAccountingRetainUntil, type ErasureRetention } from './erasure-record'
 
-/** Order statuses that mean a storefront order was fulfilled, so the incumbent invoicing plugin (Xeroom) will have invoiced it. */
-const FULFILLED_STATUSES = ['SHIPPED', 'COMPLETED', 'DELIVERED'] as const
-
-type PostedClient = Pick<Prisma.TransactionClient, 'salesOrder' | 'salesOrderRefund' | 'shoppingOrderLink' | 'incumbentWriterEvidence'>
+type PostedClient = Pick<Prisma.TransactionClient, 'salesOrder' | 'salesOrderRefund' | 'shoppingOrderLink'>
 
 /**
- * WHICH OF THE SUBJECT'S ORDERS AND REFUNDS WERE POSTED TO THE LEDGER BY ANYONE, read inside the erasure transaction (IMS only: nothing is read from or written to Xero).
+ * WHICH OF THE SUBJECT'S ORDERS AND REFUNDS WERE (OR MAY HAVE BEEN) POSTED TO THE LEDGER BY ANYONE, read inside the erasure transaction (IMS only: nothing is read from or written to Xero).
  *
- * Before the switchover the Xeroom plugin, not IMS, posts storefront orders to Xero, so IMS can hold no invoice id while Xero holds the person's invoices. An order counts as posted when
+ * Before the switchover the Xeroom plugin, not IMS, posts storefront orders to Xero, so IMS can hold no invoice id even though Xero holds the person's invoices. An erasure must never say
+ * "not applicable" for an order Xeroom may have invoiced, and IMS holds no proof that a linked order was never invoiced (Xeroom's trigger is configurable, the evidence marker is best-effort and
+ * absent for older orders, and a cancelled or unpaid order may still have been invoiced and then voided, which Xero keeps). So an order counts as posted when
  *   1. it carries an IMS accounting invoice id, or
- *   2. the storefront import recorded a Xeroom marker for its WooCommerce order (incumbent_writer_evidence kind XEROOM_MARKER: Xeroom marks every order it invoices), or
- *   3. (conservative fallback, the marker is best-effort and was not kept for older orders) it is a linked WooCommerce order that is paid or fulfilled and not cancelled.
- * A refund counts when it carries an IMS credit note id, or when its order counts as posted by rule 2 or 3 (Xeroom raises the credit note for it).
- * Soft-deleted refunds are included on purpose (erasure): a posted credit note is still a ledger document.
+ *   2. it is linked to a WooCommerce storefront order, whatever its status or payment state.
+ * A refund counts when it carries an IMS credit note id, or when its order counts under rule 2 (Xeroom raises the credit note). Soft-deleted refunds are included on purpose (erasure).
+ * KNOWN LIMIT: storefront orders IMS never imported (placed before the import cut-off) are invisible here.
  */
 export async function postedLedgerDocumentsInTx(
   tx: PostedClient,
@@ -24,36 +22,38 @@ export async function postedLedgerDocumentsInTx(
   const [orders, links] = await Promise.all([
     tx.salesOrder.findMany({
       where: { id: { in: orderIds } },
-      select: { id: true, accountingInvoiceId: true, status: true, paidAt: true, invoicedAt: true, createdAt: true },
+      select: { id: true, accountingInvoiceId: true, paidAt: true, invoicedAt: true, shippedAt: true, cancelledAt: true, createdAt: true },
     }),
-    tx.shoppingOrderLink.findMany({ where: { connector: 'woocommerce', orderId: { in: orderIds } }, select: { orderId: true, externalOrderId: true } }),
+    tx.shoppingOrderLink.findMany({ where: { connector: 'woocommerce', orderId: { in: orderIds } }, select: { orderId: true } }),
   ])
-  const marked = links.length > 0
-    ? new Set((await tx.incumbentWriterEvidence.findMany({ where: { connector: 'woocommerce', kind: 'XEROOM_MARKER', externalOrderId: { in: links.map((l) => l.externalOrderId) } }, select: { externalOrderId: true } })).map((e) => e.externalOrderId))
-    : new Set<string>()
-  const linkedWoo = new Map(links.map((l) => [l.orderId, l.externalOrderId]))
-  const externallyPosted = new Set<string>()
+  const linked = new Set(links.map((l) => l.orderId))
   const posted: Array<{ id: string; date: Date }> = []
   for (const o of orders) {
-    const woo = linkedWoo.get(o.id)
-    const byMarker = woo !== undefined && marked.has(woo)
-    const byFallback = woo !== undefined && o.status !== 'CANCELLED' && (o.paidAt !== null || (FULFILLED_STATUSES as readonly string[]).includes(o.status))
-    if (byMarker || byFallback) externallyPosted.add(o.id)
-    if (o.accountingInvoiceId !== null || byMarker || byFallback) posted.push({ id: o.id, date: o.invoicedAt ?? o.paidAt ?? o.createdAt })
+    if (o.accountingInvoiceId === null && !linked.has(o.id)) continue
+    // The LATEST date the order's ledger document can carry (Xeroom may date it at payment, shipment or cancellation); being late is the safe side.
+    const dates = [o.invoicedAt, o.paidAt, o.shippedAt, o.cancelledAt, o.createdAt].filter((d): d is Date => d instanceof Date)
+    posted.push({ id: o.id, date: new Date(Math.max(...dates.map((d) => d.getTime()))) })
   }
   // soft-delete exception (erasure): includes soft-deleted refunds on purpose, a posted credit note is still a ledger document.
   const refunds = await tx.salesOrderRefund.findMany({
-    where: { id: { in: refundIds }, OR: [{ accountingCreditNoteId: { not: null } }, { orderId: { in: [...externallyPosted] } }] },
+    where: { id: { in: refundIds }, OR: [{ accountingCreditNoteId: { not: null } }, { orderId: { in: [...linked] } }] },
     select: { refundedAt: true },
   })
   return { orders: posted, refunds: refunds.map((r) => ({ date: r.refundedAt })) }
+}
+
+/** The calendar day of an instant in the ledger's zone (Europe/London), as a UTC-midnight Date, so 31 March 23:30 UTC (1 April BST) falls in the later financial year. */
+function ledgerDay(d: Date): Date {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d)
+  const n = (t: string) => Number(parts.find((p) => p.type === t)!.value)
+  return new Date(Date.UTC(n('year'), n('month') - 1, n('day')))
 }
 
 /**
  * THE DELETE-BY DATE OF THE LEDGER'S COPY, read inside the erasure transaction (IMS only: nothing is read from or written to Xero).
  *
  * Owner ruling 2026-12-12: Xero keeps the contact and documents for six years (UK GDPR Art 17(3)(b)). The six years run from the end of the financial year that holds
- * the LATEST document of the subject posted to Xero by anyone (see postedLedgerDocumentsInTx: an IMS invoice id, or the Xeroom plugin's posting as IMS can see it), so the date is taken from:
+ * the LATEST document of the subject posted to Xero by anyone (see postedLedgerDocumentsInTx: an IMS invoice id, or any linked storefront order, which Xeroom may have posted), so the date is taken from:
  *   - the subject's posted orders (the invoice date, else the paid date, else the order's creation date), and
  *   - the subject's posted refunds (the refund date),
  * and, when the ledger holds only a contact (no document), the erasure date itself. The financial-year end ("MM-DD") is the one the account-balance snapshots recorded
@@ -71,5 +71,5 @@ export async function accountingRetentionInTx(
   ])
   const dates = [...docs.orders.map((o) => o.date), ...docs.refunds.map((r) => r.date)]
   const latest = dates.length > 0 ? new Date(Math.max(...dates.map((d) => d.getTime()))) : erasedAt
-  return { accounting: computeAccountingRetainUntil({ documentDate: latest, financialYearEnd: snapshot?.financialYearEnd ?? null }) }
+  return { accounting: computeAccountingRetainUntil({ documentDate: ledgerDay(latest), financialYearEnd: snapshot?.financialYearEnd ?? null }) }
 }

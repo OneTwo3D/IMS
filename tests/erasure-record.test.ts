@@ -132,55 +132,73 @@ test('the records page labels every verdict the writer can produce, and the help
 
 import { accountingRetentionInTx, postedLedgerDocumentsInTx } from '../lib/domain/erasure/accounting-retention.ts'
 
-type MockOrder = { id?: string; accountingInvoiceId?: string | null; status?: string; paidAt?: Date | null; invoicedAt?: Date | null; createdAt: Date }
-const mkLedger = (opts: { orders: MockOrder[]; refunds?: Array<{ refundedAt: Date }>; fy?: string | null; links?: Array<{ orderId: string; externalOrderId: string }>; marked?: string[] }) => ({
-  salesOrder: { findMany: async () => opts.orders.map((o, i) => ({ id: `o${i}`, accountingInvoiceId: null, status: 'PROCESSING', paidAt: null, invoicedAt: null, ...o })) },
-  salesOrderRefund: { findMany: async () => opts.refunds ?? [] },
-  shoppingOrderLink: { findMany: async () => opts.links ?? [] },
-  incumbentWriterEvidence: { findMany: async () => (opts.marked ?? []).map((externalOrderId) => ({ externalOrderId })) },
+type MockOrder = { id: string; accountingInvoiceId?: string | null; status?: string; paidAt?: Date | null; invoicedAt?: Date | null; shippedAt?: Date | null; cancelledAt?: Date | null; createdAt: Date }
+type MockRefund = { id: string; orderId: string; accountingCreditNoteId?: string | null; refundedAt: Date }
+type MockLink = { orderId: string; connector: string; externalOrderId: string }
+// The mocks APPLY the where clauses the code sends (ids, connector, the refund OR), so a wrong filter fails a test rather than passing on a fixed fixture.
+const mkLedger = (opts: { orders: MockOrder[]; refunds?: MockRefund[]; fy?: string | null; links?: MockLink[] }) => ({
+  salesOrder: { findMany: async (a: { where: { id: { in: string[] } } }) => opts.orders.filter((o) => a.where.id.in.includes(o.id)).map((o) => ({ accountingInvoiceId: null, paidAt: null, invoicedAt: null, shippedAt: null, cancelledAt: null, ...o })) },
+  salesOrderRefund: {
+    findMany: async (a: { where: { id: { in: string[] }; OR: Array<{ accountingCreditNoteId?: unknown; orderId?: { in: string[] } }> } }) =>
+      (opts.refunds ?? []).filter((r) => a.where.id.in.includes(r.id) && a.where.OR.some((c) => (c.accountingCreditNoteId !== undefined && (r.accountingCreditNoteId ?? null) !== null) || (c.orderId !== undefined && c.orderId.in.includes(r.orderId)))),
+  },
+  shoppingOrderLink: { findMany: async (a: { where: { connector: string; orderId: { in: string[] } } }) => (opts.links ?? []).filter((l) => l.connector === a.where.connector && a.where.orderId.in.includes(l.orderId)) },
   accountingAccountBalanceSnapshot: { findFirst: async () => (opts.fy ? { financialYearEnd: opts.fy } : null) },
 }) as never
+const woo = (orderId: string): MockLink => ({ orderId, connector: 'woocommerce', externalOrderId: `wc-${orderId}` })
+const D = (iso: string) => new Date(iso)
 
 test('the delete-by date follows the LATEST posted document and the stored year end; a contact-only ledger falls back to the erasure date', async () => {
-  const erasedAt = new Date('2026-12-12T00:00:00Z')
-  // invoicedAt wins over createdAt; the later refund beats the earlier invoice.
-  const a = await accountingRetentionInTx(mkLedger({ orders: [{ accountingInvoiceId: 'inv', invoicedAt: new Date('2025-01-10T00:00:00Z'), createdAt: new Date('2020-01-01T00:00:00Z') }], refunds: [{ refundedAt: new Date('2026-05-02T00:00:00Z') }], fy: '03-31' }), ['o'], ['r'], erasedAt)
+  const erasedAt = D('2026-12-12T00:00:00Z')
+  const a = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', accountingInvoiceId: 'inv', invoicedAt: D('2025-01-10T00:00:00Z'), createdAt: D('2020-01-01T00:00:00Z') }], refunds: [{ id: 'r', orderId: 'o', accountingCreditNoteId: 'cn', refundedAt: D('2026-05-02T00:00:00Z') }], fy: '03-31' }), ['o'], ['r'], erasedAt)
   assert.deepEqual(a.accounting, { retainUntil: '2033-03-31', basis: 'financial-year-end' })
-  // createdAt is used when there is no invoice date; no stored year end -> document date.
-  const b = await accountingRetentionInTx(mkLedger({ orders: [{ accountingInvoiceId: 'inv', createdAt: new Date('2024-07-04T00:00:00Z') }] }), ['o'], [], erasedAt)
+  const b = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', accountingInvoiceId: 'inv', createdAt: D('2024-07-04T00:00:00Z') }] }), ['o'], [], erasedAt)
   assert.deepEqual(b.accounting, { retainUntil: '2030-07-04', basis: 'document-date' })
-  // contact only
   const c = await accountingRetentionInTx(mkLedger({ orders: [], fy: '03-31' }), ['o'], [], erasedAt)
   assert.deepEqual(c.accounting, { retainUntil: '2033-03-31', basis: 'financial-year-end' })
 })
 
-test('an order Xeroom posted (marker evidence, no IMS invoice id) counts as posted and dates the retention from its paid/created date', async () => {
-  const erasedAt = new Date('2026-12-12T00:00:00Z')
-  const ledger = mkLedger({ orders: [{ createdAt: new Date('2023-02-01T00:00:00Z'), paidAt: new Date('2023-02-03T00:00:00Z') }], links: [{ orderId: 'o0', externalOrderId: '555' }], marked: ['555'], fy: '03-31' })
-  const docs = await postedLedgerDocumentsInTx(ledger, ['o0'], [])
-  assert.equal(docs.orders.length, 1)
-  const r = await accountingRetentionInTx(ledger, ['o0'], [], erasedAt)
-  assert.deepEqual(r.accounting, { retainUntil: '2029-03-31', basis: 'financial-year-end' })
+test('EVERY linked WooCommerce order counts as posted, whatever its status or payment state, because Xeroom may have invoiced it', async () => {
+  const created = D('2024-01-01T00:00:00Z')
+  const posted = async (o: Partial<MockOrder>, links: MockLink[] = [woo('o')]) => (await postedLedgerDocumentsInTx(mkLedger({ orders: [{ id: 'o', createdAt: created, ...o }], links }), ['o'], [])).orders.length
+  assert.equal(await posted({ paidAt: created }), 1)
+  assert.equal(await posted({ status: 'COMPLETED' }), 1)
+  assert.equal(await posted({ status: 'ON_HOLD' }), 1)
+  assert.equal(await posted({ status: 'PENDING_PAYMENT' }), 1)
+  assert.equal(await posted({ status: 'CANCELLED' }), 1, 'cancelled and unpaid')
+  assert.equal(await posted({ status: 'CANCELLED', paidAt: created, cancelledAt: created }), 1, 'paid then cancelled')
+  // not linked to the storefront, no IMS id: not posted. A link under another connector does not count. An IMS invoice id alone counts.
+  assert.equal(await posted({}, []), 0)
+  assert.equal(await posted({}, [{ orderId: 'o', connector: 'shopify', externalOrderId: '1' }]), 0)
+  assert.equal(await posted({ accountingInvoiceId: 'x' }, []), 1)
+  // an order that is not one of the subject's is never read
+  assert.equal((await postedLedgerDocumentsInTx(mkLedger({ orders: [{ id: 'other', createdAt: created }], links: [woo('other')] }), ['o'], [])).orders.length, 0)
 })
 
-test('with no marker, a linked paid or fulfilled Woo order counts as posted (conservative); unpaid, cancelled or unlinked orders do not', async () => {
-  const link = [{ orderId: 'o0', externalOrderId: '1' }]
-  const posted = async (o: MockOrder, links = link) => (await postedLedgerDocumentsInTx(mkLedger({ orders: [o], links }), ['o0'], [])).orders.length
-  const created = new Date('2024-01-01T00:00:00Z')
-  assert.equal(await posted({ createdAt: created, paidAt: created }), 1)
-  assert.equal(await posted({ createdAt: created, status: 'COMPLETED' }), 1)
-  assert.equal(await posted({ createdAt: created, status: 'PROCESSING' }), 0)
-  assert.equal(await posted({ createdAt: created, status: 'CANCELLED', paidAt: created }), 0)
-  assert.equal(await posted({ createdAt: created, status: 'COMPLETED' }, []), 0)
-  // an IMS invoice id alone still counts
-  assert.equal(await posted({ createdAt: created, accountingInvoiceId: 'x' }, []), 1)
+test('a refund counts when it has a credit note id or its order is a linked storefront order; a refund of an unlinked, unposted order or outside the subject does not', async () => {
+  const created = D('2022-01-01T00:00:00Z')
+  const ledger = mkLedger({
+    orders: [{ id: 'w', createdAt: created, status: 'CANCELLED', paidAt: created }, { id: 'm', createdAt: created }],
+    links: [woo('w')],
+    refunds: [{ id: 'r1', orderId: 'w', refundedAt: D('2025-06-01T00:00:00Z') }, { id: 'r2', orderId: 'm', refundedAt: D('2026-01-01T00:00:00Z') }, { id: 'r3', orderId: 'm', accountingCreditNoteId: 'cn', refundedAt: D('2024-01-01T00:00:00Z') }, { id: 'rX', orderId: 'w', refundedAt: D('2026-02-01T00:00:00Z') }],
+  })
+  const docs = await postedLedgerDocumentsInTx(ledger, ['w', 'm'], ['r1', 'r2', 'r3'])
+  assert.deepEqual(docs.refunds.map((r) => r.date.toISOString()).sort(), ['2024-01-01T00:00:00.000Z', '2025-06-01T00:00:00.000Z'])
 })
 
-test('a refund counts as a posted document and sets the retention date when its order was posted by Xeroom', async () => {
-  const erasedAt = new Date('2026-12-12T00:00:00Z')
-  const ledger = mkLedger({ orders: [{ createdAt: new Date('2022-01-01T00:00:00Z'), status: 'COMPLETED' }], links: [{ orderId: 'o0', externalOrderId: '9' }], refunds: [{ refundedAt: new Date('2025-06-01T00:00:00Z') }], fy: '03-31' })
-  const docs = await postedLedgerDocumentsInTx(ledger, ['o0'], ['r1'])
-  assert.equal(docs.refunds.length, 1)
-  const r = await accountingRetentionInTx(ledger, ['o0'], ['r1'], erasedAt)
-  assert.deepEqual(r.accounting, { retainUntil: '2032-03-31', basis: 'financial-year-end' })
+test('the retention date uses the LATEST of the order\'s dates, and the day in Europe/London', async () => {
+  const erasedAt = D('2026-12-12T00:00:00Z')
+  // Paid 30 March, cancelled 2 April: the cancellation (FY 2027) decides, not the payment.
+  const late = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', createdAt: D('2026-03-29T10:00:00Z'), paidAt: D('2026-03-30T10:00:00Z'), cancelledAt: D('2026-04-02T10:00:00Z') }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)
+  assert.deepEqual(late.accounting, { retainUntil: '2033-03-31', basis: 'financial-year-end' })
+  // Shipped later than paid.
+  const shipped = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', createdAt: D('2026-03-29T10:00:00Z'), paidAt: D('2026-03-30T10:00:00Z'), shippedAt: D('2026-04-03T10:00:00Z') }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)
+  assert.equal(shipped.accounting?.retainUntil, '2033-03-31')
+  // 31 March 23:30 UTC is 1 April 00:30 BST: financial year 2027. 31 March 12:00 UTC (13:00 BST) stays in 2026. In winter UTC is local.
+  const bst = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', createdAt: D('2026-03-31T23:30:00Z') }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)
+  assert.equal(bst.accounting?.retainUntil, '2033-03-31')
+  const noon = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', createdAt: D('2026-03-31T12:00:00Z') }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)
+  assert.equal(noon.accounting?.retainUntil, '2032-03-31')
+  const winter = await accountingRetentionInTx(mkLedger({ orders: [{ id: 'o', createdAt: D('2026-01-10T23:30:00Z') }], links: [woo('o')], fy: '03-31' }), ['o'], [], erasedAt)
+  assert.equal(winter.accounting?.retainUntil, '2032-03-31')
 })
