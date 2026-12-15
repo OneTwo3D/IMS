@@ -43,23 +43,22 @@ test('emailChangeRefusedByOpenErasure: unchanged stays false without the CRM loc
   assert.equal(await emailChangeRefusedByOpenErasure(other.tx, 'c1', 'b@x.test'), false)
 })
 
-test('wooAccountEmails: a blank account email is refused (redaction looks the same); the billing email counts only with proof the API user sees emails', async () => {
+test('wooAccountEmails: a blank, null or missing account email is always refused, never replaced by the billing email', async () => {
   const { wooAccountEmails, emailHash } = await import('@/lib/domain/erasure/spared-identity')
   const run = (data: unknown) => wooAccountEmails(new Map([['5', 'rec']]), new Map(), async () => ({ data }))
-  // a REDACTED email ("" while billing has an address) is not "an account with no email": a privacy filter looks exactly like this, so it is refused (fail closed) unless another account of the same read proves the API user sees emails
-  for (const data of [{ email: '', billing: { email: 'person@x.test' } }, { email: '  ', billing: { email: 'person@x.test' } }, { billing: { email: 'person@x.test' } }]) {
+  // a blank, null or missing email is ALWAYS refused, whatever the billing email says
+  for (const data of [{ email: '', billing: { email: 'person@x.test' } }, { email: '  ', billing: { email: 'person@x.test' } }, { email: null, billing: { email: 'person@x.test' } }]) {
     const r = await run(data)
     assert.equal(r.ok, false)
-    assert.equal(!r.ok && r.reason, 'no-identity')
+    assert.equal(!r.ok && r.reason, 'no-identity', JSON.stringify(data))
   }
-  // with proof (another account shows its real email), the blank-email account is identified by its billing email IN ADDITION
-  const two = await wooAccountEmails(new Map([['5', 'rec'], ['6', 'rec2']]), new Map(), async (path) => ({ data: path.endsWith('/6') ? { email: 'real@x.test' } : { email: '', billing: { email: 'Person@x.test' } } }))
-  assert.equal(two.ok && two.emails.size, 2)
-  assert.equal(two.ok && two.emails.get(emailHash('person@x.test')!), 'rec')
-  assert.equal(two.ok && two.emails.get(emailHash('real@x.test')!), 'rec2')
-  // the proof must come from a REAL account email: two blanked accounts prove nothing
-  const blanked = await wooAccountEmails(new Map([['5', 'rec'], ['6', 'rec2']]), new Map(), async () => ({ data: { email: '', billing: { email: 'person@x.test' } } }))
-  assert.equal(!blanked.ok && blanked.reason, 'no-identity')
+  const missing = await run({ billing: { email: 'person@x.test' } })
+  assert.equal(!missing.ok && missing.reason, 'unreadable')
+  // the mixed case: one account shows a real email, another is blanked with a billing address set. No proof from the first excuses the second.
+  const mixed = await wooAccountEmails(new Map([['6', 'rec'], ['42', 'rec']]), new Map(), async (path) => ({ data: path.endsWith('/6') ? { email: 'real@x.test' } : { email: '', billing: { email: 'x-billing@x.test' } } }))
+  assert.equal(!mixed.ok && mixed.reason, 'no-identity')
+  assert.equal(!mixed.ok && mixed.recordId, 'rec')
+  void emailHash
   // neither email: nobody can say whose account it is, so the send is refused with its own reason (never "holds nothing")
   for (const data of [{ email: '', billing: { email: '' } }, { email: '' }, { email: '', billing: {} }, { email: ' ', billing: null }]) {
     const r = await run(data)
@@ -207,7 +206,15 @@ test('wooAccountEmails: the 30 s budget is ONE clock for the whole pass over the
       return clock > 30_000 ? { data: null, error: 'WC API error: 503 late' } : { data: { email: `x${reads}@x.test` } }
     })
     assert.equal(r.ok, false, 'the pass stopped once the shared budget was spent')
+    assert.equal(!r.ok && r.reason, 'budget', 'running out because of the number of accounts is not an outage')
     assert.equal(reads, 3, 'the fourth account was never read')
+    // a healthy shop (1 s a read) with more accounts than fit in the budget: refused as "too many", never as "unavailable"
+    clock = 0
+    reads = 0
+    const many = new Map<string, string>(Array.from({ length: 40 }, (_, i) => [String(i + 1), 'rec'] as [string, string]))
+    const big = await wooAccountEmails(many, new Map(), async () => { reads += 1; clock += 1_000; return { data: { email: `a${reads}@x.test` } } })
+    assert.equal(!big.ok && big.reason, 'budget')
+    assert.ok(reads <= 31, 'stopped at the budget')
   } finally {
     Object.assign(wooReadRetry, original)
   }

@@ -425,7 +425,7 @@ test('step: only a 404 with the WooCommerce invalid-id code means the customer i
     spared42()
     state.wooReply = reply
     const r = await runStep(['c1'])
-    assert.match(r.error ?? '', /could not be read|cannot read/)
+    assert.match(r.error ?? '', /could not be read|cannot read|cannot identify/)
     assert.equal(state.fetchCalls.length, 0, 'nothing sent')
   }
   // an account with neither an account email nor a billing email cannot be identified: refused, and the text says so (not "the connection")
@@ -557,4 +557,25 @@ test('step: a replayed request is not counted as erased by this click, and a sec
   state.fetchResult = () => Response.json({ code: 'x' }, { status: 500 })
   const second = await step.run(['c2'], 'req1', 1)
   assert.doesNotMatch(second ?? '', /made the storefront erase|already erased 1 earlier/)
+})
+
+test('step: too many storefront accounts for one pass is refused with its own text (retry will not help), not as an outage', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = Array.from({ length: 3 }, (_, i) => ({ customerId: 'spared', externalCustomerId: String(40 + i) }))
+  spareReq(['spared'])
+  const { wooReadRetry } = await import('@/lib/domain/erasure/spared-identity')
+  const original = { ...wooReadRetry }
+  let clock = 0
+  wooReadRetry.now = () => clock
+  state.wooReply = () => { clock += 20_000; return { data: { email: `a${clock}@shop.test` } } }
+  try {
+    const r = await runStep(['c1'])
+    assert.match(r.error ?? '', /more storefront accounts than IMS can read in the time allowed/)
+    assert.match(r.error ?? '', /Retrying gives the same answer/)
+    assert.doesNotMatch(r.error ?? '', /safe to retry|tried \d+ times/)
+    assert.equal(state.fetchCalls.length, 0)
+  } finally {
+    Object.assign(wooReadRetry, original)
+  }
 })

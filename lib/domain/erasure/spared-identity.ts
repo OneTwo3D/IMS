@@ -69,7 +69,7 @@ export async function protectedIdentities(spared: string[], held: string[], save
 /** Why the shop could not tell whom a storefront customer id belongs to. `unavailable`: a rate limit, server error, timeout or transport failure that persisted (`attempts` reads were made; a retry later may work).
  * `refused`: a definite 4xx answer (not retried; `status`), which only a change of the API user or route fixes. `unreadable`: an answer without a usable email field. `no-identity`: the account has neither an account
  * email nor a billing email (or a privacy filter hides both), so nobody can say whose it is. */
-export type WooReadFailure = { ok: false; reason: 'unavailable' | 'refused' | 'unreadable' | 'no-identity'; recordId: string; attempts: number; status?: number }
+export type WooReadFailure = { ok: false; reason: 'unavailable' | 'refused' | 'unreadable' | 'no-identity' | 'budget'; recordId: string; attempts: number; status?: number }
 export type WooAccountEmails = { ok: true; emails: Map<string, string> } | WooReadFailure
 export type WooCustomerReader = (path: string, signal?: AbortSignal) => Promise<{ data: unknown; error?: string; retryAfterMs?: number }>
 
@@ -129,48 +129,39 @@ const stringField = (obj: unknown, key: string): string | undefined => {
  * IMS record (READ ONLY: GET /customers/<id>, never a write). IMS never rewrites its own email when the person changes the address in "My account", and the storefront erases the WordPress
  * user that owns the email it is sent, so this is the address the storefront will really match. Only a 404 with the WooCommerce "invalid id" code means the customer is gone (holds nothing);
  * ANY other failure (other 404, 5xx, transport error) or an answer without a string `email` returns `ok: false` with the reason, and the caller refuses the send (fail closed).
- * An account whose `email` is empty is identified by its billing email (WordPress allows a user with no email; WooCommerce copies the billing one onto it); an account with NEITHER (or one a privacy filter blanks)
- * is `no-identity`, never "holds nothing".
+ * An account whose `email` is blank, null or missing is ALWAYS refused (blank or null: `no-identity`; missing or not text: `unreadable`), whatever other accounts return and whatever its billing email says: a privacy filter that
+ * redacts some accounts looks exactly like an account with no email, and the storefront erases by the account email, so no other field can stand in for it. A billing email is never used in place of the account email.
+ * One pass has ONE time budget; running out of it after reads that succeeded is `budget` (too many accounts to check in time: a retry gives the same answer), not an outage.
  * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
 export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {})): Promise<WooAccountEmails> {
   // ONE clock for the whole pass over the accounts: `totalBudgetMs` is the most this call spends on the shop, however many accounts it reads
   const started = wooReadRetry.now()
   const emails = new Map<string, string>()
-  let proven = false
-  const pendingBilling: Array<{ recordId: string; hash: string; attempts: number }> = []
+  let answered = 0
   for (const [wooId, recordId] of wooIds) {
     if (!/^[1-9][0-9]{0,18}$/.test(wooId)) continue
     if (!cache.has(wooId)) {
+      const spent = () => answered > 0 && wooReadRetry.now() - started >= wooReadRetry.totalBudgetMs
+      // earlier accounts answered and the shared clock is already out: this is the number of accounts, not an outage
+      if (spent()) return { ok: false, reason: 'budget', recordId, attempts: 0 }
       const result = await readWithRetry(read, `/customers/${wooId}`, started)
       if (result.error) {
-        if (isWooCustomerGone(result.error)) { cache.set(wooId, null); continue }
+        if (isWooCustomerGone(result.error)) { cache.set(wooId, null); answered += 1; continue }
+        if (spent()) return { ok: false, reason: 'budget', recordId, attempts: result.attempts }
         const status = statusOf(result.error)
         const definite = status !== undefined && status !== 429 && status < 500
         return { ok: false, reason: definite ? 'refused' : 'unavailable', recordId, attempts: result.attempts, ...(definite ? { status } : {}) }
       }
       const email = stringField(result.data, 'email')
-      const billing = result.data && typeof result.data === 'object' ? (result.data as { billing?: unknown }).billing : undefined
-      const billingEmail = stringField(billing, 'email')
-      if (email !== undefined && email.trim() !== '') {
-        proven = true
-        cache.set(wooId, emailHash(email))
-      } else if (billingEmail !== undefined && billingEmail.trim() !== '') {
-        // No account email but a billing one. A privacy filter that blanks `email` and leaves `billing` looks exactly like this, and trusting the billing address then would protect the wrong address (the storefront erases by the
-        // account email). So the billing address is used ONLY after another account of this read showed a real email (proof the API user sees emails), and then as an addition, never instead of a refusal; see below.
-        pendingBilling.push({ recordId, hash: emailHash(billingEmail)!, attempts: result.attempts })
-        continue
-      } else {
-        // Neither email (or the field is missing or not text): nobody can say whose account it is.
-        return { ok: false, reason: email === undefined && billingEmail === undefined ? 'unreadable' : 'no-identity', recordId, attempts: result.attempts }
-      }
+      const nullEmail = !!result.data && typeof result.data === 'object' && !Array.isArray(result.data) && (result.data as Record<string, unknown>).email === null
+      if (email === undefined && !nullEmail) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
+      if (email === undefined || email.trim() === '') return { ok: false, reason: 'no-identity', recordId, attempts: result.attempts }
+      cache.set(wooId, emailHash(email))
+      answered += 1
     }
     const h = cache.get(wooId)
     if (h && !emails.has(h)) emails.set(h, recordId)
-  }
-  if (pendingBilling.length > 0) {
-    if (!proven) return { ok: false, reason: 'no-identity', recordId: pendingBilling[0]!.recordId, attempts: pendingBilling[0]!.attempts }
-    for (const p of pendingBilling) if (!emails.has(p.hash)) emails.set(p.hash, p.recordId)
   }
   return { ok: true, emails }
 }
