@@ -330,10 +330,11 @@ async function recordNotice(kind: 'grew' | 'listed-live' | 'listed-live-cap' | '
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_MEMBERS_GREW_ACTION, description: 'Records of the person joined after the erasure was requested and were erased with it (counts only).', metadata: { requestId, count }, userId, resolveUser: false })
     } else if (kind === 'listed-live') {
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'INFO', action: ERASURE_MEMBERS_LISTED_LIVE_ACTION, description: 'Records already on the erasure request were still live when the last record was reached (another run had not erased them yet) and were erased first (counts only).', metadata: { requestId, count }, userId, resolveUser: false })
-    } else if (kind === 'listed-live-cap') {
-      await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_RESYNC_INCOMPLETE_ACTION, description: 'A person erasure could not be completed: records already on the request were still live after repeated rounds (another run had not erased them). The request stays open.', metadata: { requestId, count }, userId, resolveUser: false })
     } else {
-      await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_RESYNC_INCOMPLETE_ACTION, description: 'A person erasure could not be completed: records of the person kept appearing or the cluster is too large to re-check. The request stays open.', metadata: { requestId, count }, userId, resolveUser: false })
+      const description = kind === 'listed-live-cap'
+        ? 'A person erasure could not be completed: records already on the request were still live after repeated rounds (another run had not erased them). The request stays open.'
+        : 'A person erasure could not be completed: records of the person kept appearing or the cluster is too large to re-check. The request stays open.'
+      await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_RESYNC_INCOMPLETE_ACTION, description, metadata: { requestId, count }, userId, resolveUser: false })
     }
   } catch (e) {
     console.error('cluster erasure notice: could not record', e instanceof Error ? e.constructor.name : typeof e)
