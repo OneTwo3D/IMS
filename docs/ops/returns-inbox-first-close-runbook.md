@@ -20,7 +20,7 @@ WHERE "externalReturnId" = '<return id>' AND connector = 'mintsoft';
 -- Anything that blocks the fix. Expect 0 rows.
 SELECT 'refund' AS kind, r.id, r."createdAt" AS at
 FROM wms_returns_inbox i JOIN sales_order_refunds r ON r."orderId" = i."orderId"
-WHERE i.id = '<row id>' AND r."deletedAt" IS NULL AND r."createdAt" >= i.first_closed_at
+WHERE i.id = '<row id>' AND r.deleted_at IS NULL AND r."createdAt" >= i.first_closed_at
 UNION ALL
 SELECT 'return document', e.id, e.created_at
 FROM wms_returns_inbox i JOIN return_expectations e ON e.order_id = i."orderId"
@@ -37,7 +37,7 @@ If any row comes back, stop and leave the row alone: the refund stays unproven a
 
 ## 2. Guarded update (check and clear in one statement)
 
-The same test is repeated inside the UPDATE, so a refund made between step 1 and step 2 is still caught. Zero rows updated means the row changed or something now blocks it: repeat step 1.
+The same test is repeated inside the UPDATE, so a refund committed between step 1 and step 2 is still caught. A refund still being saved at that exact moment is not visible to the UPDATE, so always run step 3 afterwards. Zero rows updated means the row changed or something now blocks it: repeat step 1.
 
 ```sql
 UPDATE wms_returns_inbox i
@@ -45,7 +45,7 @@ SET first_closed_at = NULL
 WHERE i.id = '<row id>'
   AND i.connector = 'mintsoft'
   AND i.first_closed_at = '<first_closed_at from the check>'
-  AND NOT EXISTS (SELECT 1 FROM sales_order_refunds r WHERE r."orderId" = i."orderId" AND r."deletedAt" IS NULL AND r."createdAt" >= i.first_closed_at)
+  AND NOT EXISTS (SELECT 1 FROM sales_order_refunds r WHERE r."orderId" = i."orderId" AND r.deleted_at IS NULL AND r."createdAt" >= i.first_closed_at)
   AND NOT EXISTS (SELECT 1 FROM return_expectations e WHERE e.order_id = i."orderId" AND e.created_at >= i.first_closed_at)
   AND NOT EXISTS (
     SELECT 1 FROM sales_order_refunds r JOIN stock_movements m ON m.type = 'RETURN_INBOUND' AND m."referenceType" = 'SalesOrderRefund' AND m."referenceId" = r.id
@@ -53,3 +53,12 @@ WHERE i.id = '<row id>'
 ```
 
 One row updated means done. After this the next Replaced or Refunded only close stamps a fresh first close.
+
+## 3. Re-check after the update
+
+Wait a few seconds, then run the step 1 check again with the old `first_closed_at` value in place of `i.first_closed_at`. If any row comes back, a refund was saved while the update ran: put the old value back straight away:
+
+```sql
+UPDATE wms_returns_inbox SET first_closed_at = '<first_closed_at from the check>'
+WHERE id = '<row id>' AND first_closed_at IS NULL;
+```
