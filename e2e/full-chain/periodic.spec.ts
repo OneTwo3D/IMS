@@ -78,9 +78,9 @@ test.describe.serial('@full-chain @wc @xero periodic', () => {
   // row stays PENDING. That is most tests here, so the map is armed per test by this hook rather than edited
   // into each one; smoke and procure-to-pay post no paid sales invoice and are not armed. The map exists only so
   // the payment can be ENQUEUED: afterEach cancels any INVOICE_PAYMENT still PENDING (it would otherwise post in
-  // a later test's drain, untracked), tracks what did sync, and restores the map. Tests that exercise the map
-  // itself (OC-09/15/21/22) arm their own and restore to this baseline. The Xero teardown also deletes payments
-  // found on tracked invoices, as a backstop.
+  // a later test's drain, untracked), tracks what did sync, and restores the map. No test here arms its own
+  // map (that is only done in order-to-cash). The Xero teardown also deletes payments found on tracked invoices,
+  // as a backstop.
   let baselinePaymentMap: ArmedPaymentMap | undefined
   test.beforeEach(async () => {
     baselinePaymentMap = await armPaymentAccountMap(buildPaymentAccountMap([DEFAULT_E2E_PAYMENT_METHOD]))
@@ -90,7 +90,7 @@ test.describe.serial('@full-chain @wc @xero periodic', () => {
     baselinePaymentMap = undefined
     if (!armed) return
     try {
-      await cancelPendingInvoicePayments(armed.armedAt)
+      await cancelPendingInvoicePayments()
       await trackSyncedXeroDocumentsSince(armed.armedAt, 'payment-map baseline', { settleTimeoutMs: 10_000 })
     } finally {
       await armed.restore()

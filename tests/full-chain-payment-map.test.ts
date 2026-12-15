@@ -64,7 +64,7 @@ test('payment map: every DB helper refuses a non-e2e database', async () => {
   const saved = process.env.DATABASE_URL
   try {
     process.env.DATABASE_URL = 'postgres://u:p@h/onetwo3d_ims_dev'
-    await assert.rejects(cancelPendingInvoicePayments('2026-01-01T00:00:00Z'), /ABORT/)
+    await assert.rejects(cancelPendingInvoicePayments(), /ABORT/)
     await assert.rejects(clearPaymentAccountMap(), /ABORT/)
   } finally {
     if (saved === undefined) delete process.env.DATABASE_URL

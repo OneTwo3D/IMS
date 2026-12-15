@@ -16,6 +16,7 @@
  */
 import { expect, test } from '@playwright/test'
 import { currentRunId } from './harness/global-setup.ts'
+import { assertE2eDatabase } from './harness/db-guard.ts'
 import { runTag, taggedSku } from './harness/tag.ts'
 import { armPaymentAccountMap, buildPaymentAccountMap, DEFAULT_E2E_PAYMENT_METHOD, cancelPendingInvoicePayments, clearPaymentAccountMap, LIVE_INVOICE_STATUSES, type ArmedPaymentMap } from './harness/payment-map.ts'
 import {
@@ -66,7 +67,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     baselinePaymentMap = undefined
     if (!armed) return
     try {
-      await cancelPendingInvoicePayments(armed.armedAt)
+      await cancelPendingInvoicePayments()
       await trackSyncedXeroDocumentsSince(armed.armedAt, 'payment-map baseline', { settleTimeoutMs: 10_000 })
     } finally {
       await armed.restore()
@@ -76,6 +77,11 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
   test.afterAll(async () => {
     // A timeout or hard abort can skip the hooks above; the map must never outlive this describe. Delete, never restore.
     await clearPaymentAccountMap().catch(() => {})
+    // A default-return-warehouse change a timed-out or aborted test never restored (OC-07/08/24).
+    if (returnWarehouseLeftBehind) {
+      const left = returnWarehouseLeftBehind
+      await setDefaultReturnWarehouse(left.code, false, left.prior).catch(() => {})
+    }
     // Leave the rig disarmed regardless of outcome; Xero documents are voided by the
     // global teardown via the trackDocument registry.
     await setPostingMode({ sync: false, dailyBatch: false }).catch(() => {})
@@ -1805,6 +1811,14 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     registerRetiredPostedDocuments(baseline, 'OC-24')
     await setPostingMode({ sync: true, dailyBatch: true })
 
+    // A refund restocks (and so queues the COGS_REVERSAL) only when a default return warehouse exists: without
+    // one refund-sync passes no returnWarehouseId, stockReturned=false and the reversal is 0 — by design. The
+    // goods are received into and shipped from the storefront ship-from warehouse, so return them there.
+    // Restored in the outer finally (and by afterAll if this test aborts).
+    const shipFromWarehouseId = await storefrontShipFromWarehouseId()
+    const shipFromWarehouseCode = await warehouseCodeById(shipFromWarehouseId)
+    const priorReturnWh = await setDefaultReturnWarehouse(shipFromWarehouseCode, true)
+
     // OC-21/22 do the same: IMS queues a SALES_INVOICE only when invoice_trigger is on_paid/on_shipped, and the rig
     // leaves it manual, so without this externalIdFor(SALES_INVOICE) below times out. Restored in finally.
     const priorTrigger = await readSetting(INVOICE_TRIGGER_KEY)
@@ -1818,7 +1832,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       await createInventoryProduct(page, { sku, name: `${runTag(runId)} OC24`, price: unitPrice })
       const { poId, poReference } = await createAndSendPo(page, { sku, qty: String(qty), unitCost: goodsUnitCost.toFixed(2) })
       // Receive into the warehouse the imported order will ship from, not the DEFAULT one.
-      await receiveGoods(page, { expectStatus: 'Received', warehouseId: await storefrontShipFromWarehouseId() })
+      await receiveGoods(page, { expectStatus: 'Received', warehouseId: shipFromWarehouseId })
 
       const product = await createWcProduct(creds, runId, { label: 'OC24', price: unitPrice, taxClass: 'zero-rate' })
       const order = await createWcOrder(creds, runId, { lines: [{ productId: product.id, quantity: qty }] })
@@ -1880,6 +1894,11 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         await processPendingXeroSyncViaUi(page)
         await trackSyncedXeroDocumentsSince(runStartedAt, 'OC-24')
 
+        // The restock itself, asserted first so a missing return warehouse fails HERE, clearly, instead of as a
+        // timeout hunting for a journal that was correctly never queued (as OC-08 does).
+        const returnMovements = await returnInboundMovementsFor('SalesOrderRefund', refundId, shipFromWarehouseId)
+        expect(returnMovements.length, 'one refund delivery -> exactly one RETURN_INBOUND movement (is a default return warehouse set?)').toBe(1)
+
         // 5. THE POINT, read back out of Xero: the reversal is for the POSTED basis (£10), not the
         //    revalued layer cost (£20). Reversing at the revalued cost would hand the refunded unit its
         //    share of freight back out of COGS — money that belongs to the units actually sold.
@@ -1914,6 +1933,9 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       }
     } finally {
       await trackSyncedXeroDocumentsSince(runStartedAt, 'OC-24')
+      await setDefaultReturnWarehouse(shipFromWarehouseCode, false, priorReturnWh).catch((e) => {
+        console.warn(`[OC-24] default-return-warehouse restore failed (afterAll retries): ${e instanceof Error ? e.message : e}`)
+      })
       if (priorTrigger == null) await clearSetting(INVOICE_TRIGGER_KEY)
       else await writeSetting(INVOICE_TRIGGER_KEY, priorTrigger)
     }
@@ -1942,9 +1964,9 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
 
     await setPostingMode({ sync: true, dailyBatch: false })
 
-    // Per-test, restored in finally — a PERSISTENT map would make every other paid GBP order register a
-    // payment too, and their teardown (which voids the invoice) would then fail: Xero refuses to void an
-    // invoice that carries a payment.
+    // Arms this test's own map on top of the describe's baseline and restores to the baseline in finally
+    // (compare-and-set). The payment this test registers is tracked below so teardown deletes it before
+    // voiding the invoice.
     const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     // The Add Payment button lives in the Invoice panel, which only renders once the order has a LOCAL
     // invoice number. The rig leaves invoice_trigger unset (manual), so arm it for the run.
@@ -3086,6 +3108,23 @@ async function returnInboundMovementsFor(
   }
 }
 
+/** Set while a test holds the default-return-warehouse flag; afterAll restores it if the test never did. */
+let returnWarehouseLeftBehind: { code: string; prior: string | null } | null = null
+
+/** The code of a warehouse by id. */
+async function warehouseCodeById(id: string): Promise<string> {
+  const { Client } = await import('pg')
+  const db = new Client({ connectionString: process.env.DATABASE_URL })
+  await db.connect()
+  try {
+    const r = await db.query<{ code: string }>(`select code from warehouses where id = $1`, [id])
+    if (!r.rows[0]) throw new Error(`warehouseCodeById: no warehouse ${id}`)
+    return r.rows[0].code
+  } finally {
+    await db.end()
+  }
+}
+
 /**
  * Set (or clear) the default-return-warehouse flag used by the Woo refund restock path.
  *
@@ -3096,6 +3135,7 @@ async function returnInboundMovementsFor(
  * pre-existing configuration the rig depended on.
  */
 async function setDefaultReturnWarehouse(code: string, on: boolean, restoreCode?: string | null): Promise<string | null> {
+  assertE2eDatabase('setDefaultReturnWarehouse')
   const { Client } = await import('pg')
   const db = new Client({ connectionString: process.env.DATABASE_URL })
   await db.connect()
@@ -3104,6 +3144,9 @@ async function setDefaultReturnWarehouse(code: string, on: boolean, restoreCode?
       `select code from warehouses where "defaultReturnWarehouse" = true limit 1`,
     )
     const priorCode = prior.rows[0]?.code ?? null
+    // Remember what to put back so afterAll can undo a change a timed-out or aborted test never restored.
+    if (on) returnWarehouseLeftBehind ??= { code, prior: priorCode }
+    else returnWarehouseLeftBehind = null
     if (on) {
       // Make exactly `code` the default return warehouse — clear any other holder first so findFirst is
       // deterministic.

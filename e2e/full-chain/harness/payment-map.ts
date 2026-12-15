@@ -151,12 +151,14 @@ export async function clearPaymentAccountMap(): Promise<void> {
 }
 
 /**
- * CANCEL every INVOICE_PAYMENT row still PENDING that was created since `sinceIso`. A test that is not about
+ * CANCEL every INVOICE_PAYMENT row still PENDING on the e2e database (no creation-time bound: the rig's queue is
+ * exclusive to the rig, and a payment enqueued by an earlier test must not survive into a later test's drain).
+ * PROCESSING rows are left alone: they are in flight and may already be at Xero. A test that is not about
  * payments needs the payment only to be ENQUEUED (so the SALES_INVOICE row can reach SYNCED); left PENDING it
- * would post during a LATER test's drain, after the map is gone and untracked, stranding a paid invoice in the
- * shared Demo org. The row's own error text is preserved. Returns the number cancelled.
+ * would post during a LATER test's drain, untracked, stranding a paid invoice in the shared Demo org. The row's
+ * own error text is preserved. Returns the number cancelled.
  */
-export async function cancelPendingInvoicePayments(sinceIso: string): Promise<number> {
+export async function cancelPendingInvoicePayments(): Promise<number> {
   assertE2eDatabase('cancelPendingInvoicePayments')
   return await withDb(async (db) => {
     const r = await db.query(
@@ -165,9 +167,7 @@ export async function cancelPendingInvoicePayments(sinceIso: string): Promise<nu
               "errorMessage" = 'Abandoned by the full-chain e2e payment-map hook (CANCELLED, not FAILED).'
                 || case when "errorMessage" is null or "errorMessage" = '' then ''
                         else ' PRIOR ERROR (preserved): ' || "errorMessage" end
-        where connector = 'xero' and type = 'INVOICE_PAYMENT' and status = 'PENDING'
-          and "createdAt" > $1::timestamptz`,
-      [sinceIso],
+        where connector = 'xero' and type = 'INVOICE_PAYMENT' and status = 'PENDING'`,
     )
     return r.rowCount ?? 0
   })

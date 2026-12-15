@@ -131,10 +131,14 @@ A paid Woo order carries a payment registration, and the Xero SALES_INVOICE foll
 
 - Every order it creates carries the payment method `bacs` unless a test pins another.
 - The order-to-cash and periodic specs arm `{"bacs:*": "090"}` (Demo Business Bank Account) in `beforeEach` (`harness/payment-map.ts`). Almost every test there creates a paid order and waits for a SYNCED invoice, so it is armed per describe rather than edited into each test; smoke and procure-to-pay are not armed. Tests that exercise the map (OC-09/15/21/22) arm their own and restore to that baseline.
-- `afterEach` cancels any INVOICE_PAYMENT row still PENDING since the arm time (the map exists only so the payment can be enqueued; left PENDING it would post in a later test's drain, untracked), tracks every document the test synced, then restores. The restore is compare-and-set: it only writes back while the row still holds what that arm wrote, so a late `finally` from a timed-out test cannot re-arm the map.
+- `afterEach` cancels every INVOICE_PAYMENT row still PENDING on the e2e database (PROCESSING rows are left alone) (the map exists only so the payment can be enqueued; left PENDING it would post in a later test's drain, untracked), tracks every document the test synced, then restores. The restore is compare-and-set: it only writes back while the row still holds what that arm wrote, so a late `finally` from a timed-out test cannot re-arm the map.
 - Because a payment can post in the SAME drain as the invoice, paid-order specs accept `AUTHORISED` or `PAID` for the sales invoice right after posting (`LIVE_INVOICE_STATUSES`); DRAFT, VOIDED and DELETED still fail. Credit notes are unaffected.
 - Backstops: both describes delete the map row in `afterAll`, and global teardown deletes it too (only when `DATABASE_URL` names exactly `onetwo3d_ims_e2e`); the Xero teardown also finds payments on every tracked invoice and deletes them before voiding (only payments on invoices this run tracked).
 - The setting is never touched unless `DATABASE_URL` names exactly `onetwo3d_ims_e2e`.
+
+### Default return warehouse for refund specs
+
+A Woo refund restocks, and so queues a COGS_REVERSAL, only when a default return warehouse exists; without one the refund carries no return warehouse and the reversal is zero, by design. OC-07, OC-08 and OC-24 therefore set the flag on the warehouse the goods were shipped from and restore the previous holder in their `finally`; the order-to-cash `afterAll` restores it if a test aborted first. The helper runs only against `onetwo3d_ims_e2e` (exact-name guard).
 
 ### Batch-cron rate limit — required for running >1 batch test per invocation (o3d-lgo.13)
 
