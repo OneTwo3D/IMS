@@ -5,6 +5,7 @@ import { KEPT_UNRECORDED_POSTED_DOCUMENT_ACTIONS } from '@/lib/domain/accounting
 import { WC_REFUND_PARK_RECOVERED_ACTION } from '@/lib/domain/sales/refund-park-recovery'
 import { ERASURE_RETAINED_ACTIONS } from '@/lib/domain/erasure/erasure-record'
 import { REMOVAL_HELD_FOR_CHARGEBACK_ACTION } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { PENDING_CHARGEBACK_RESOLUTION_ACTIONS } from '@/lib/domain/accounting/chargeback-hold-clock'
 import {
   WITHHELD_CLOSED_ACTIONS,
   WITHHELD_MARKER_ACTIONS,
@@ -102,6 +103,9 @@ const RETAINED_ACTIONS = [
   // The chargeback-hold stamp, live or backfilled (backdated INFO): the stall clock reads it, so ageing it out would silently
   // undo the backfill and move the clock back to the estimate.
   REMOVAL_HELD_FOR_CHARGEBACK_ACTION,
+  // The resolution records the clock compares a stamp with (a stamp counts only if it is later than the latest of them): kept with the
+  // stamp, or an aged-out resolution lets an old stamp restart the clock of a later hold. Spread from the one place they are named.
+  ...PENDING_CHARGEBACK_RESOLUTION_ACTIONS,
 ]
 
 /**

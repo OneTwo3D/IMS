@@ -24,6 +24,7 @@ test('the hold stamp is exempt from activity-log retention at every level, in th
   // MUTATION ROUTE: remove REMOVAL_HELD_FOR_CHARGEBACK_ACTION from RETAINED_ACTIONS in lib/activity-log-cleanup.ts and this fails.
   const { purgeExpiredActivityLogs } = await import('@/lib/activity-log-cleanup')
   const { REMOVAL_HELD_FOR_CHARGEBACK_ACTION } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+  const { PENDING_CHARGEBACK_RESOLUTION_ACTIONS } = await import('@/lib/domain/accounting/chargeback-hold-clock')
   calls.length = 0
   await purgeExpiredActivityLogs()
   assert.ok(calls.length > 0, 'the cleanup must have issued its DELETE')
@@ -33,5 +34,7 @@ test('the hold stamp is exempt from activity-log retention at every level, in th
     const exempt = call.values.find((v): v is string[] => Array.isArray(v))
     assert.ok(exempt, 'the retained-action list must reach the statement')
     assert.ok(exempt.includes(REMOVAL_HELD_FOR_CHARGEBACK_ACTION), `hold stamp must be exempt (had: ${exempt.join(', ')})`)
+    // The stamp only counts when it is later than the latest resolution record: if the resolutions aged out while the stamp stayed, an old stamp would restart a later hold's clock.
+    for (const resolution of PENDING_CHARGEBACK_RESOLUTION_ACTIONS) assert.ok(exempt.includes(resolution), `resolution record ${resolution} must be exempt with the stamp`)
   }
 })

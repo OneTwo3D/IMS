@@ -4,7 +4,7 @@
  * A removal held ahead of a full reversal's chargeback is stamped (activity `payment_removal_held_for_chargeback`) in the transaction that holds it, and that stamp starts the 72-hour stall clock. A hold made
  * between the deploys that introduced the hold and the stamp has no stamp (and, when the removal had no credit note, no withdrawal report either). Its clock then falls back to the waiting removal's own creation
  * time, which can alert early, and a later stamped hold on the same order moves it. This stamps those holds once, at the earliest held removal's creation time (the best evidence there is), and marks the
- * stamp as backfilled, so the alert says "held since at least <date>".
+ * stamp as backfilled, so the alert says "held since no earlier than <date>".
  *
  * Usage:
  *   tsx scripts/backfill-chargeback-hold-stamps.ts [--dry-run] [--apply] [--allow-production]
