@@ -70,13 +70,13 @@ export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number
   const limitSource = options.limit !== undefined || process.env[XERO_SHARED_DAY_BUDGET_ENV] ? 'from the environment' : `default; ${XERO_SHARED_DAY_BUDGET_ENV} is not set in this shell`
   log(`Shared Xero call count: reserving ${maxCalls} calls in database ${options.open === undefined ? describeDatabaseTarget(process.env.DATABASE_URL) : '(injected)'} against a day budget of ${limit} (${limitSource}). It must be the database and budget the services use.`)
   // Reporting only: the bucket the hold sits in and its `used`, so an operator has a number to look at later. Never throws, never blocks a request.
-  const logHold = (bucketStart: string, tenant: string) => {
+  const logHold = (bucketStart: string, tenant: string, heldCount: number) => {
     void (async () => {
       try {
         const c = await open()
         try {
           const rows = await c.client.query(`SELECT "used" FROM "xero_api_call_budget" WHERE "tenant_id" = $1 AND "bucket_start" = $2`, [tenant, bucketStart])
-          log(`Xero reservation held in bucket ${bucketStart}: used = ${String(rows.rows[0]?.used)} in that bucket right after this run reserved or moved ${maxCalls} calls into it (other processes keep adding to it).`)
+          log(`Xero reservation held in bucket ${bucketStart}: used = ${String(rows.rows[0]?.used)} in that bucket right after this run reserved or moved ${heldCount} calls into it (other processes keep adding to it).`)
         } finally { await c.close().catch(() => undefined) }
       } catch { /* reporting only */ }
     })()
@@ -89,7 +89,7 @@ export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number
     if (confirmed) return
     const r = budget.releasing()
     console.error(r !== null
-      ? `WARNING: the unused part of the Xero reservation may NOT have been given back (the release may have committed without the reply being read). If unsure, do NOT run the UPDATE: an over-count only blocks calls until the hour leaves the window (about 25 hours), but running it after a committed release gives the slots back twice. To look (read only; compare with the "held in bucket" line printed at start-up, remembering other processes keep adding to it): SELECT used FROM xero_api_call_budget WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}'; Only if you are sure it was not given back: UPDATE xero_api_call_budget SET used = GREATEST(used - ${r.count}, 0) WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}';`
+      ? `WARNING: the unused part of the Xero reservation may NOT have been given back (the release may have committed without the reply being read). If unsure, do NOT run the UPDATE: an over-count only blocks calls until the hour leaves the window (about 25 hours), but running it after a committed release gives the slots back twice. To look (read only; compare with the LAST "held in bucket" line printed for this bucket (a move into a new hour prints a new line), remembering other processes keep adding to it): SELECT used FROM xero_api_call_budget WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}'; Only if you are sure it was not given back: UPDATE xero_api_call_budget SET used = GREATEST(used - ${r.count}, 0) WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}';`
       : `WARNING: a reservation of up to ${maxCalls} Xero calls for tenant ${tenantId} may still be counted (not given back). Find its bucket with: SELECT bucket_start, used FROM xero_api_call_budget WHERE tenant_id = '${tenantId}' ORDER BY bucket_start DESC LIMIT 3; and lower the newest by the calls that were not sent.`)
   }
   const finish = (): Promise<void> => {

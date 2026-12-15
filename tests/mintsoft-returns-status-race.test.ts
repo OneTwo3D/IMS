@@ -28,17 +28,21 @@ mock.module('@/lib/activity-log', {
   },
 })
 
-type Row = { id: string; connector: string; externalReturnId: string; status: string }
+type Row = { id: string; connector: string; externalReturnId: string; status: string; resolvedAt?: Date | null; firstClosedAt?: Date | null }
 let row: Row
 let restockLandsBeforeWrite = false
+const transactionOptions: unknown[] = []
 const db = {
   wmsReturnsInbox: {
     findFirst: async () => ({ ...row }),
     // Honours the status predicate the way Postgres does after waiting on the restock's row lock.
-    updateMany: async (args: { where: { id: string; status?: { not: string } }; data: Record<string, unknown> }) => {
+    updateMany: async (args: { where: { id: string; status?: { not: string }; firstClosedAt?: null }; data: Record<string, unknown> }) => {
       if (restockLandsBeforeWrite) row.status = 'RESTOCKED'
       if (args.where.status && row.status === args.where.status.not) return { count: 0 }
-      Object.assign(row, { status: args.data.status })
+      // The first-close stamp: only when the row has none yet (a null guard), like Postgres evaluates it.
+      if (args.where.firstClosedAt === null && row.firstClosedAt != null) return { count: 0 }
+      // Applies only the keys in data, so a stamp that carries just firstClosedAt leaves the status alone.
+      Object.assign(row, args.data)
       return { count: 1 }
     },
     // The old unconditional write.
@@ -50,7 +54,10 @@ const db = {
   },
 }
 // The action writes the status and the first-close stamp in one transaction; the fake runs the callback against itself.
-;(db as unknown as { $transaction: unknown }).$transaction = async (fn: (tx: unknown) => unknown) => fn(db)
+;(db as unknown as { $transaction: unknown }).$transaction = async (fn: (tx: unknown) => unknown, options?: unknown) => {
+  transactionOptions.push(options)
+  return fn(db)
+}
 mock.module('@/lib/db', { namedExports: { db } })
 
 const ID = 'ckabcdefghijklmnopqrstuv0'
@@ -74,4 +81,73 @@ test('without a race the status change still lands', async () => {
   const result = await updateMintsoftReturnInboxStatus(ID, 'DISMISSED')
   assert.equal(result.success, true)
   assert.equal(row.status, 'DISMISSED')
+})
+
+test('a close status stamps the first close inside the transaction, and the first close wins', async () => {
+  const { updateMintsoftReturnInboxStatus } = await import('@/app/actions/mintsoft-sync')
+  row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
+  restockLandsBeforeWrite = false
+  transactionOptions.length = 0
+  const first = await updateMintsoftReturnInboxStatus(ID, 'REPLACED')
+  assert.equal(first.success, true)
+  assert.equal(row.status, 'REPLACED', 'the stamp must not wipe the status')
+  const stampedAt = row.firstClosedAt
+  assert.ok(stampedAt instanceof Date, 'a close stamps firstClosedAt')
+  assert.deepEqual(transactionOptions, [{ maxWait: 5000, timeout: 15000 }])
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const second = await updateMintsoftReturnInboxStatus(ID, 'REFUNDED_ONLY')
+  assert.equal(second.success, true)
+  assert.equal(row.status, 'REFUNDED_ONLY')
+  assert.equal(row.firstClosedAt, stampedAt, 'a later close keeps the first close time')
+})
+
+test('the stamp runs inside the transaction, not after it', async () => {
+  const { updateMintsoftReturnInboxStatus } = await import('@/app/actions/mintsoft-sync')
+  row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
+  restockLandsBeforeWrite = false
+  let inside = false
+  let stampedInside = false
+  const original = (db as unknown as { $transaction: (fn: (tx: unknown) => unknown, options?: unknown) => unknown }).$transaction
+  ;(db as unknown as { $transaction: unknown }).$transaction = async (fn: (tx: unknown) => unknown, options?: unknown) => {
+    inside = true
+    try { return await original(fn, options) } finally { stampedInside = row.firstClosedAt != null; inside = false }
+  }
+  try {
+    await updateMintsoftReturnInboxStatus(ID, 'REFUNDED_ONLY')
+  } finally {
+    ;(db as unknown as { $transaction: unknown }).$transaction = original
+  }
+  assert.equal(inside, false)
+  assert.equal(stampedInside, true, 'firstClosedAt is already set when the transaction ends')
+})
+
+test('a non-close status stamps nothing, and a restock that wins stamps nothing', async () => {
+  const { updateMintsoftReturnInboxStatus } = await import('@/app/actions/mintsoft-sync')
+  row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
+  restockLandsBeforeWrite = false
+  await updateMintsoftReturnInboxStatus(ID, 'DISMISSED')
+  assert.equal(row.firstClosedAt, null)
+  row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
+  restockLandsBeforeWrite = true
+  const lost = await updateMintsoftReturnInboxStatus(ID, 'REPLACED')
+  assert.equal(lost.success, false)
+  assert.equal(row.firstClosedAt, null)
+})
+
+test('a transaction timeout returns the friendly result, not a throw', async () => {
+  const { updateMintsoftReturnInboxStatus } = await import('@/app/actions/mintsoft-sync')
+  const { Prisma } = await import('@/app/generated/prisma/client')
+  row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
+  restockLandsBeforeWrite = false
+  const original = (db as unknown as { $transaction: (fn: (tx: unknown) => unknown, options?: unknown) => unknown }).$transaction
+  ;(db as unknown as { $transaction: unknown }).$transaction = async () => {
+    throw new Prisma.PrismaClientKnownRequestError('Transaction already closed', { code: 'P2028', clientVersion: 'test' })
+  }
+  try {
+    const result = await updateMintsoftReturnInboxStatus(ID, 'REPLACED')
+    assert.equal(result.success, false)
+    assert.match(result.error ?? '', /database was busy/)
+  } finally {
+    ;(db as unknown as { $transaction: unknown }).$transaction = original
+  }
 })
