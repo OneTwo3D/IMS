@@ -1044,7 +1044,7 @@ test('r2 MED2: a restoration is not recorded past a removal that still waits for
     assert.equal(await stateOf(rig, r1.recordId), 'WITHDRAWN_FOR_CHARGEBACK')
 
     // The wait is bounded and visible: past the limit ONE activity and ONE admin alert say so, and a later poll does not repeat them.
-    await rig.db.activityLog.updateMany({ where: { entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn' }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    await rig.db.activityLog.updateMany({ where: { entityId: w.orderId, action: { in: ['payment_removal_credit_note_withdrawn', 'payment_removal_held_for_chargeback'] } }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
     await rig.poller.reportStalledPendingChargebacks()
     await rig.poller.reportStalledPendingChargebacks()
     assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } }), 1)
@@ -1467,25 +1467,89 @@ async function withdrawnRemoval(rig: Rig, w: World, amount: number): Promise<str
   return recordId
 }
 
-test('au4ra r2 L: the reversal alert and the removal report split against ONE figure: the removals withdrawn ahead of the chargeback (30), not the whole recorded shortfall (50)', { skip }, async () => {
+test('au4ra r2 L: mixed state (30 withdrawn ahead of the chargeback, 20 recorded later and still waiting): the alert splits the refund against the WHOLE removal (50), the report against what it finalises (30), and the alert says the report is authoritative', { skip }, async () => {
   const rig = await openRig()
   const w = await buildMixedWorld(rig)
   const restoreSetting = await enableRemovalCredit(rig)
   try {
     const windowStart = new Date(Date.now() - 3600_000)
     await withdrawnRemoval(rig, w, 30)
-    // A removal recorded AFTER the withdrawal waits for an operator: it is part of the shortfall (50) but not of what the clear finalises.
+    // A removal recorded AFTER the withdrawal waits for an operator: it is part of the shortfall (50) and the clear withdraws it too, so the refund is set against all of it.
     await removeOnly(rig, w, 20)
     await addWcRefund(rig, w, { total: 30, basis: 'GROSS' })
     const alert = await reversalAlertText(rig, w, windowStart)
-    assert.match(alert, /records a payment removal of 30 GBP/)
-    assert.doesNotMatch(alert, /50 GBP/, 'the recorded shortfall is not the figure the removal report uses')
-    const sentence = /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/
-    assert.match(alert, sentence)
+    assert.match(alert, /records a payment removal of 50 GBP/)
+    assert.doesNotMatch(alert, /removal of 30 GBP/, 'not only the withdrawn part')
+    assert.match(alert, /30 GBP of the WooCommerce refund\(s\) is set against this removal \(it covers only part of the removal\) and is NOT available against the rest of the reversed payment: only 0 GBP/)
+    assert.match(alert, /If a removal report for this order follows, its figures are authoritative\./)
     await rig.poller.clearPaidAtForDetectedReversal(w.orderId, { wcHandled: true, invoiceVoided: false }, windowStart)
     const report = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: COVERED } })
-    assert.match(report.description, sentence, 'the report names the same split')
+    assert.match(report.description, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/, 'the report finalises the withdrawn 30 and names its own split')
   } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('o3d aka44 L1: invoiceVoided reaches the alert through the real wiring (handleDetectedReversal -> the poller notifier -> notifyReversalAdmins): a VOIDED invoice with a WooCommerce refund names no split; the same without the flag does', { skip }, async () => {
+  const rig = await openRig()
+  const { handleDetectedReversal } = await import('@/lib/domain/accounting/reversal-handling')
+  const admin = await rig.db.user.create({ data: { email: `aka44-${randomUUID()}@example.test`, name: 'aka44 admin', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  const run = async (invoiceVoided: boolean) => {
+    const w = await buildMixedWorld(rig)
+    try {
+      const windowStart = new Date(Date.now() - 3600_000)
+      await removeOnly(rig, w, 30)
+      await addWcRefund(rig, w, { total: 100, basis: 'GROSS' })
+      await rig.db.notification.deleteMany({ where: { userId: admin.id } })
+      const effects = { ...wiredReversalEffects(rig, w, windowStart), notifyNeedsAttention: rig.poller.reversalNotifier(false, windowStart) }
+      const out = await handleDetectedReversal({ ...reversedOrder(w), orderNumber: w.prefix } as never, { invoiceVoided }, effects as never)
+      assert.equal(out.outcome, 'reversed')
+      return (await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title: 'Payment reversal detected' } })).message
+    } finally { await w.cleanup() }
+  }
+  try {
+    assert.doesNotMatch(await run(true), /payment removal of/)
+    assert.match(await run(false), /records a payment removal of 30 GBP/)
+  } finally { await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }) }
+})
+
+test('o3d r09ht: a removal that never had a credit note, held ahead of a chargeback, starts the stall clock at the HOLD (not an older unrelated report), and is alerted once', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  const admin = await rig.db.user.create({ data: { email: `r09ht-${randomUUID()}@example.test`, name: 'r09ht admin', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  try {
+    // An OLD, unrelated withdrawal report on the order must not start the clock for a hold made just now.
+    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING', description: 'an earlier restoration report', createdAt: new Date(Date.now() - 200 * 3600 * 1000) } })
+    const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    const recordId = await removeOnly(rig, w, 30)
+    assert.equal((await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)).blocked, false)
+    assert.equal(await stateOf(rig, recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_held_for_chargeback' } }), 1, 'the hold of a never-noted removal is stamped')
+    const title = 'A removal is waiting too long for its chargeback'
+    const stalled = () => rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } })
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 0, 'a fresh hold is not stalled, whatever older rows say')
+    // 80 hours later the hold is alerted exactly once.
+    await rig.db.activityLog.updateMany({ where: { entityId: w.orderId, action: 'payment_removal_held_for_chargeback' }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    await rig.poller.reportStalledPendingChargebacks()
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 1)
+    const alert = await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title, message: { contains: await refOf(rig, w) } } })
+    assert.doesNotMatch(alert.message, /credit note of order .* was withdrawn/, 'the wording does not claim a note was withdrawn')
+  } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
+})
+
+test('o3d r09ht: the hand-credit sweep repeats a never-credited remainder whose first report failed even after the setting was turned OFF', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  try {
+    const { recordId } = await removeAndCredit(rig, w, 30)
+    // A remainder created while the setting was on: no credit note (refundId null), tracked through missingForeign, report not yet landed.
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { ledgerAction: 'MANUAL_CREDIT_NOTE', refundId: null, missingForeign: '10' } })
+    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: null, paymentRemovedAt: null } })
+    await rig.poller.retryPartialRemovalCreditNotes() // the setting is off in this test
+    assert.ok((await rig.db.paymentRemovalReconciliation.findUniqueOrThrow({ where: { id: recordId } })).handCreditReportedAt, 'the warning was reported although the setting is off')
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_hand_credit_superseded' } }), 1)
+  } finally { await w.cleanup() }
 })
 
 test('au4ra r2 L: the refunded gross is read UNDER the order lock: a refund soft-deleted while the clear waits for the lock no longer covers the removal', { skip }, async () => {
