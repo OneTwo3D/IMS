@@ -65,7 +65,7 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     },
     orderBy: { createdAt: 'asc' },
     take: SWEEP_BATCH,
-    select: { id: true, referenceId: true, payload: true, status: true, processingStartedAt: true, remoteAttemptedAt: true, retryCount: true, attemptRevision: true, attemptedInvoiceNumber: true },
+    select: { id: true, referenceId: true, payload: true, status: true, processingStartedAt: true, remoteAttemptedAt: true, retryCount: true, attemptRevision: true, attemptedInvoiceNumber: true, abandonedBeforeRemoteCall: true },
   })
   const drafts = candidates.filter((row) => isParallelDraftSyncRow(row))
   if (drafts.length === 0) return { skipped: 'none', retired: 0 }
@@ -80,8 +80,8 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     if (onNow) break
     const stale = row.status === 'PROCESSING'
     // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
-    // A STAMPED row (attemptedInvoiceNumber) was set to post: its retryCount may have been reset to 0 by an operator Retry or a follow-up revival, so the stamp counts too.
-    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0 || (row.attemptedInvoiceNumber?.trim() ?? '') !== ''
+    // A STAMPED row (attemptedInvoiceNumber) was set to post: its retryCount may have been reset to 0 by an operator Retry or a follow-up revival, so the stamp counts too (unless the row was proven unsent: abandonedBeforeRemoteCall, as in collectOwnDraftAttemptedNumbers).
+    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0 || ((row.attemptedInvoiceNumber?.trim() ?? '') !== '' && row.abandonedBeforeRemoteCall !== true)
     let flippedOn = false
     const done = await db.$transaction(async (tx) => {
       // The authoritative read: inside this transaction, the setting row share-locked. An ON here, or a read that fails, cancels nothing and stops the sweep.

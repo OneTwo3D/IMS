@@ -18,6 +18,8 @@ let liveThrows = false
 let failHold = false
 let raiseThrows = false
 let raiseCalls = 0
+let healCalls: string[] = []
+let healThrows = false
 
 const tx = {
   shoppingSyncLog: {
@@ -42,6 +44,7 @@ mock.module('@/lib/connectors/woocommerce/sync/hand-link', {
     },
     readInWarehouse: async () => null,
     raiseTaskForStandingUnverifiedHold: async () => { raiseCalls += 1; if (raiseThrows) throw new Error('lock wait'); return false },
+    healHandLinkedWarehouseIdTasks: async (orderId: string) => { healCalls.push(orderId); if (healThrows) throw new Error('lock wait') },
     writeHandLinkedStatusRow: async (_tx: unknown, input: Record<string, unknown>) => { if (failHold) throw new Error('write failed'); calls.push('hold.write'); held.push(input); return true },
     surfaceHandLinkedWooStatusChange: async (o: Record<string, unknown>) => { surfaced.push(o); return o.status === 'cancelled' || o.status === 'pending-wdraw' },
     clearUnverifiedHandLinkedStatusRow: async (orderId: string) => { cleared.push(orderId) },
@@ -51,7 +54,7 @@ mock.module('@/lib/connectors/woocommerce/sync/withdrawal', { namedExports: { re
 mock.module('@/lib/domain/sales/wc-sync-row-families', { namedExports: { WC_ADMISSION_REFUSAL_QUEUE_MARKER: 'x' } })
 
 function reset(over: { tombstones?: number; payloadStatus?: string; live?: { status: string } | null; liveThrows?: boolean } = {}) {
-  raiseThrows = false; raiseCalls = 0
+  raiseThrows = false; raiseCalls = 0; healCalls = []; healThrows = false
   calls.length = 0; held.length = 0; surfaced.length = 0; cleared.length = 0; logged.length = 0
   tombstones = over.tombstones ?? 0; recordedPayloadStatus = over.payloadStatus ?? 'processing'; live = over.live ?? null; liveThrows = over.liveThrows ?? false
 }
@@ -117,4 +120,26 @@ test('a live read that throws AND a check-it task raise that throws: both failur
   assert.match(String(errors[0][0]), /could not refine the link-time hold from the live WooCommerce status/)
   assert.match(String(errors[1][0]), /could not raise the check-it task/)
   assert.doesNotMatch(String(errors[1][0]), /live WooCommerce status/)
+})
+
+test('after the link commits the warehouse-id heal runs once for the linked order, so a task raised inside the link transaction does not keep the "id not yet known" wording', async () => {
+  reset({ payloadStatus: 'cancelled', live: null })
+  assert.equal((await link()).success, true)
+  assert.deepEqual(healCalls, ['so-hand'])
+  assert.ok(calls.includes('hold.write'), 'the heal follows the link transaction')
+})
+
+test('a heal that throws is logged under its own label and never fails the committed link', async () => {
+  reset({ payloadStatus: 'cancelled' })
+  healThrows = true
+  const errors: unknown[][] = []
+  const spy = mock.method(console, 'error', (...args: unknown[]) => { errors.push(args) })
+  try {
+    assert.equal((await link()).success, true)
+  } finally {
+    spy.mock.restore()
+  }
+  assert.equal(healCalls.length, 1)
+  assert.equal(errors.length, 1)
+  assert.match(String(errors[0][0]), /could not point the link-time warehouse task/)
 })

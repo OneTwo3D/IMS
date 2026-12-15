@@ -781,7 +781,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
       // "not verified" row; an unreadable order leaves the hold standing for an operator. Best effort by design: the hold is already in place.
       try {
         const { readLiveWcOrder } = await import('./withdrawal')
-        const { surfaceHandLinkedWooStatusChange, clearUnverifiedHandLinkedStatusRow, raiseTaskForStandingUnverifiedHold } = await import('./hand-link')
+        const { surfaceHandLinkedWooStatusChange, clearUnverifiedHandLinkedStatusRow, raiseTaskForStandingUnverifiedHold, healHandLinkedWarehouseIdTasks } = await import('./hand-link')
         const errName = (e: unknown) => (e instanceof Error ? e.constructor.name : typeof e)
         try {
           const live = await readLiveWcOrder(outcome.externalOrderId)
@@ -799,6 +799,14 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
           await raiseTaskForStandingUnverifiedHold(outcome.orderId)
         } catch (raiseError) {
           console.error('wc_hand_link: could not raise the check-it task for the standing "not verified" hold; check the order in WooCommerce', { externalOrderId: outcome.externalOrderId, error: errName(raiseError) })
+        }
+        // The link transaction itself may have raised a task (a recorded cancel or withdrawal on an order whose warehouse create is in flight) naming the order
+        // reference because the warehouse id was not yet known. The push sweep's own heal can miss it (its unlocked pre-check sees neither the uncommitted link nor
+        // the uncommitted task), so the heal runs once more now that both are committed. A no-op for an order with no such task; its own failure is logged apart.
+        try {
+          await healHandLinkedWarehouseIdTasks(outcome.orderId)
+        } catch (healError) {
+          console.error('wc_hand_link: could not point the link-time warehouse task at the recorded warehouse id; search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: errName(healError) })
         }
       } catch (surfaceError) {
         console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })

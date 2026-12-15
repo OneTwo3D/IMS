@@ -406,6 +406,8 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     { ...base, id: 'draft-stale', referenceId: 'order-5', payload: draftOf(real), status: 'PROCESSING', processingStartedAt: hoursAgo(2) },
     { ...base, id: 'draft-posted', referenceId: 'order-6', payload: draftOf(real), status: 'PENDING', externalTransactionId: 'doc-9' },
     { ...base, id: 'draft-moved', referenceId: 'order-7', payload: draftOf(real), status: 'PENDING' },
+    // a stamp that was proven unsent (abandonedBeforeRemoteCall) is not an attempt: worded and closed like a never-attempted row
+    { ...base, id: 'draft-unsent-stamped', referenceId: 'order-8', payload: draftOf(real), status: 'PENDING', attemptedInvoiceNumber: 'IMS-1', abandonedBeforeRemoteCall: true },
   ]
   const wheres: Array<Record<string, unknown>> = []
   const jobs: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }> = []
@@ -439,7 +441,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => { throw new Error('settings unreadable') } }), { skipped: 'switch-on', retired: 0 }, 'an unreadable switch retires nothing')
 
     const result = await sweep.retireStrandedParallelDrafts({ switchOn: async () => false, switchOnInTx: async () => false })
-    assert.deepEqual(result, { skipped: 'none', retired: 3 }, 'fresh, tried and the STALE processing draft; the moved row is skipped')
+    assert.deepEqual(result, { skipped: 'none', retired: 4 }, 'fresh, tried, the STALE processing draft and the proven-unsent stamped one; the moved row is skipped')
     for (const id of ['draft-fresh', 'draft-tried', 'draft-stale']) assert.equal(rowOf(id).status, 'CANCELLED', id)
     assert.equal(rowOf('draft-fresh').abandonedBeforeRemoteCall, true)
     assert.match(String(rowOf('draft-fresh').errorMessage), /comparison draft only/)
@@ -454,7 +456,9 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     // the row attempted in between is NOT stamped never-sent and stays queued (its outbox job is not touched)
     assert.equal(rowOf('draft-moved').status, 'PENDING')
     assert.equal(rowOf('draft-moved').abandonedBeforeRemoteCall, undefined)
-    assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED', 'SUCCEEDED'])
+    assert.equal(rowOf('draft-unsent-stamped').status, 'CANCELLED')
+    assert.doesNotMatch(String(rowOf('draft-unsent-stamped').errorMessage), /stray DRAFT/)
+    assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED', 'SUCCEEDED', 'SHADOWED'])
     assert.ok((jobs[2].where.status as { in: string[] }).in.includes('PROCESSING'), 'the stale row\'s job may still read PROCESSING')
     assert.ok(!(jobs[0].where.status as { in: string[] }).in.includes('PROCESSING'))
 
@@ -474,7 +478,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
 
 const CLAIM_PAST_GATES_SENTINEL = 'the processor got past every claim-boundary gate to its granted-scope read'
 
-async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; remoteAttemptedAt?: Date | null; retryCount?: number; attemptedInvoiceNumber?: string | null }) {
+async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; remoteAttemptedAt?: Date | null; retryCount?: number; attemptedInvoiceNumber?: string | null; abandonedBeforeRemoteCall?: boolean }) {
   const { db } = await import('@/lib/db')
   const { processClaimedEntry } = await import('@/lib/connectors/xero/sync-processor')
   const target = db as unknown as { setting: Record<string, unknown>; accountingSyncLog: Record<string, unknown>; accountingToken: unknown; $transaction: unknown }
@@ -487,7 +491,7 @@ async function claimBoundary(opts: { switchValue: 'on' | 'off' | 'unreadable'; r
       return { value: opts.switchValue === 'on' ? 'true' : 'false' }
     },
   }
-  target.accountingSyncLog = { findUnique: async () => ({ remoteAttemptedAt: opts.remoteAttemptedAt ?? null, retryCount: opts.retryCount ?? 0, attemptedInvoiceNumber: opts.attemptedInvoiceNumber ?? null }) }
+  target.accountingSyncLog = { findUnique: async () => ({ remoteAttemptedAt: opts.remoteAttemptedAt ?? null, retryCount: opts.retryCount ?? 0, attemptedInvoiceNumber: opts.attemptedInvoiceNumber ?? null, abandonedBeforeRemoteCall: opts.abandonedBeforeRemoteCall ?? false }) }
   target.$transaction = async (fn: (client: unknown) => Promise<unknown>) => fn({
     accountingSyncLog: { updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => { claimWheres.push(where); claimData.push(data); return { count: 1 } } },
   })
@@ -522,6 +526,11 @@ test('CLAIM BOUNDARY, switch OFF, an earlier attempt (stamp or spent retry): the
     assert.deepEqual(result, { success: true, skipped: true })
     assert.match(String(claimData[0].errorMessage), /stray DRAFT/, JSON.stringify(attempt))
   }
+})
+
+test('CLAIM BOUNDARY, switch OFF, a stamp on a row proven unsent (abandonedBeforeRemoteCall) is not an earlier attempt', async () => {
+  const { claimData } = await claimBoundary({ switchValue: 'off', attemptedInvoiceNumber: 'IMS-12345', abandonedBeforeRemoteCall: true })
+  assert.doesNotMatch(String(claimData[0].errorMessage), /stray DRAFT/)
 })
 
 test('CLAIM BOUNDARY, switch UNREADABLE: the draft is handed back (producer-held, nothing retired), never cancelled as "switched off"', async () => {

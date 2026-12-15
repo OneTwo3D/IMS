@@ -5181,7 +5181,18 @@ async function healHandLinkedTasksAfterLinkIdRecorded(linkId: string, externalOr
     const link = await db.wmsOrderPushLink.findUnique({ where: { id: linkId }, select: { orderId: true } })
     if (link) await healHandLinkedTasksAfterIdRecorded(link.orderId, externalOrderId)
   } catch (error) {
-    console.error(`[wms-order-push] could not look up link ${linkId} to point its hand-linked warehouse task at the recorded warehouse id: ${scrubWmsError(error, 'read failed')}`)
+    const reason = scrubWmsError(error, 'read failed')
+    console.error(`[wms-order-push] could not look up link ${linkId} to point its hand-linked warehouse task at the recorded warehouse id: ${reason}`)
+    // Visible to the operator too (the order is unknown here, so the entry is system-level), matching the inner heal path.
+    try {
+      const { logActivity } = await import('@/lib/activity-log')
+      await logActivity({
+        entityType: 'SYSTEM', entityId: linkId, action: 'wms_hand_linked_task_heal_failed', tag: 'sync', level: 'WARNING',
+        description: `A hand-linked order's warehouse task may not have been pointed at the warehouse order id that was just recorded: the order could not be looked up (${reason}). If the task still says the warehouse id is not yet known, search the warehouse system by the order reference.`,
+        metadata: { linkId, externalOrderId },
+        resolveUser: false,
+      })
+    } catch { /* the activity log is best effort too */ }
   }
 }
 
