@@ -1125,7 +1125,10 @@ export async function reportStalledPendingChargebacks(now: Date = new Date(), li
       })
       for (const row of rows) {
         const resolved = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: { in: PENDING_CHARGEBACK_RESOLUTION_ACTIONS } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
-        const since = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, ...(resolved ? { createdAt: { gt: resolved.createdAt } } : {}) }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
+        const afterResolved = resolved ? { createdAt: { gt: resolved.createdAt } } : {}
+        // A hold made before the stamp existed has none: its withdrawal report is the start time then (a legacy fallback, used only when no stamp follows the latest resolution).
+        const since = (await db.activityLog.findFirst({ where: { entityId: row.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, ...afterResolved }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }))
+          ?? (await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_credit_note_withdrawn', ...afterResolved }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }))
         if (!since || now.getTime() - since.createdAt.getTime() < PENDING_CHARGEBACK_STALL_MS) continue
         const already = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', createdAt: { gte: since.createdAt } }, select: { id: true } })
         if (already) continue

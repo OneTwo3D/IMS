@@ -1680,3 +1680,36 @@ test('o3d r09ht: the stall clock runs from the EARLIEST unresolved hold (a later
     assert.equal(await stalled(), 1)
   } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
 })
+
+test('o3d r09ht r2 M: a WooCommerce refund between the withdrawn part (30) and the whole shortfall (50) is reported as PARTLY covering: no "do NOT credit", the 10 left is named for a hand credit', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const windowStart = new Date(Date.now() - 3600_000)
+    await withdrawnRemoval(rig, w, 30)
+    await removeOnly(rig, w, 20)
+    await addWcRefund(rig, w, { total: 40, basis: 'GROSS' })
+    await rig.poller.clearPaidAtForDetectedReversal(w.orderId, { wcHandled: true, invoiceVoided: false }, windowStart)
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 0, 'not reported as covered')
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
+    assert.match(ask.description, /refund\(s\) of 40 GBP/)
+    assert.match(ask.description, /credit 10 GBP by hand if it is still owed/)
+    assert.doesNotMatch(ask.description, /Do NOT credit/)
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('o3d r09ht r2 L: a hold made before the stamp existed (only the withdrawal report) is still reported after 72 hours', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  const admin = await rig.db.user.create({ data: { email: `r09ht-l-${randomUUID()}@example.test`, name: 'r09ht l', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  try {
+    const { recordId } = await removeAndCredit(rig, w, 30)
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { ledgerAction: 'WITHDRAWN_FOR_CHARGEBACK' } })
+    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING', description: 'withdrawn ahead of the chargeback (before the hold stamp existed)', createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_held_for_chargeback' } }), 0)
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } }), 1)
+  } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
+})

@@ -330,7 +330,8 @@ export async function appendShortfallCleared(
     let uncovered: string | null = null
     let wcPartText = ''
     if (coverage === 'wc-refund') {
-      const owed = finalised.reduce((acc, f) => acc.plus(toDecimal(f.amount)), toDecimal(0))
+      // Measured against the whole recorded shortfall, the figure the split text and the reversal alert use (it includes the finalised removals), so a refund between the two is reported as partly covering.
+      const owed = toDecimal(shortfall)
       const refunded = toDecimal(wcRefundedForeign ?? 0)
       const gap = minorUnitsOf(owed, order.currency).minus(minorUnitsOf(refunded, order.currency))
       if (compareDecimal(gap, 1) > 0) {
