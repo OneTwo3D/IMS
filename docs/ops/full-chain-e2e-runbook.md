@@ -127,14 +127,14 @@ through the cut-over step in `docs/woocommerce-live-runbook.md` (and unsets it o
 
 ### Payment-account map for paid orders
 
-A paid Woo order carries a payment registration, and the Xero SALES_INVOICE follow-up REFUSES the INVOICE_PAYMENT (`payment_account_unmapped`, "no payment account map is configured") when `accounting_payment_account_map` resolves no bank account for the order's method and currency. The invoice is in Xero but its sync row stays PENDING, so `externalIdFor(SALES_INVOICE)` times out. The harness therefore:
+A paid Woo order carries a payment registration, and the Xero SALES_INVOICE follow-up REFUSES the INVOICE_PAYMENT (`payment_account_unmapped`, "no payment account map is configured") when `accounting_payment_account_map` resolves no bank account for the order's method and currency. The invoice is in Xero but its sync row stays PENDING, so `externalIdFor(SALES_INVOICE)` times out. What the harness does:
 
-- gives every order it creates the payment method `bacs` (unless a test pins another);
-- arms `{"bacs:*": "090"}` (Demo Business Bank Account) before every test of the order-to-cash and periodic specs (`harness/payment-map.ts`, `armPaymentAccountMap`), and restores the previous value, or deletes the row, after every test even when it failed. Tests that exercise the map itself (OC-09/15/21/22) arm their own and restore to that baseline;
-- tracks every document the test synced, including the INVOICE_PAYMENT, so teardown deletes payments before voiding invoices (Xero refuses to void an invoice that carries a payment);
-- refuses to touch the setting unless `DATABASE_URL` names exactly `onetwo3d_ims_e2e`.
-
-A paid order now settles its invoice in the ledger, so a credit note raised by a later refund is raised against a PAID invoice.
+- Every order it creates carries the payment method `bacs` unless a test pins another.
+- The order-to-cash and periodic specs arm `{"bacs:*": "090"}` (Demo Business Bank Account) in `beforeEach` (`harness/payment-map.ts`). Almost every test there creates a paid order and waits for a SYNCED invoice, so it is armed per describe rather than edited into each test; smoke and procure-to-pay are not armed. Tests that exercise the map (OC-09/15/21/22) arm their own and restore to that baseline.
+- `afterEach` cancels any INVOICE_PAYMENT row still PENDING since the arm time (the map exists only so the payment can be enqueued; left PENDING it would post in a later test's drain, untracked), tracks every document the test synced, then restores. The restore is compare-and-set: it only writes back while the row still holds what that arm wrote, so a late `finally` from a timed-out test cannot re-arm the map.
+- Because a payment can post in the SAME drain as the invoice, paid-order specs accept `AUTHORISED` or `PAID` for the sales invoice right after posting (`LIVE_INVOICE_STATUSES`); DRAFT, VOIDED and DELETED still fail. Credit notes are unaffected.
+- Backstops: both describes delete the map row in `afterAll`, and global teardown deletes it too (only when `DATABASE_URL` names exactly `onetwo3d_ims_e2e`); the Xero teardown also finds payments on every tracked invoice and deletes them before voiding (only payments on invoices this run tracked).
+- The setting is never touched unless `DATABASE_URL` names exactly `onetwo3d_ims_e2e`.
 
 ### Batch-cron rate limit — required for running >1 batch test per invocation (o3d-lgo.13)
 
