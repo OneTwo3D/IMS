@@ -53,6 +53,8 @@ export async function importWcTaxRates(): Promise<ImportWcTaxResult> {
   // Fetch all tax rates (paginated). Capped at 20 pages as a safety measure: a store that ignores
   // `page` must not be asked for ever, now that the header cannot end the walk.
   const rates: WcTaxRate[] = []
+  // When the list was fetched: what an import's refresh proves about the store is only as recent as this (stamped as last_seen_in_store_at).
+  const fetchedAt = new Date()
   let page = 1
   let ended = false
   while (page <= 20) {
@@ -160,7 +162,7 @@ export async function importWcTaxRates(): Promise<ImportWcTaxResult> {
           const fact = final === null ? null : { ...final, rate: final.rate.toString() }
           if (fact === null || !isSalesUsable(fact) || fact.accountingTaxType === null || !rateMatchesStoreRate(fact, wcIdentity)) return { kind: 'unfit' as const }
         }
-        const written = await upsertStorefrontTaxMapping(tx, key, fieldsFor(mappedTaxRateId), current === null ? 'absent' : { taxRateId: current.taxRateId })
+        const written = await upsertStorefrontTaxMapping(tx, key, fieldsFor(mappedTaxRateId), current === null ? 'absent' : { taxRateId: current.taxRateId }, fetchedAt)
         // The guard makes the write conditional on the row as it was READ: a mapping another writer re-pointed or created meanwhile is not overwritten, one removed meanwhile is not re-created.
         if (!written.applied) {
           if (createdId !== null) throw new ImportWriteNotApplied()
@@ -189,7 +191,7 @@ export async function importWcTaxRates(): Promise<ImportWcTaxResult> {
         await db.$transaction(async (tx) => {
           await lockStorefrontMappingWrites(tx)
           const current = await tx.shoppingTaxRateMapping.findUnique({ where: { connector_externalTaxRateId: key }, select: { taxRateId: true } })
-          if (current !== null) await upsertStorefrontTaxMapping(tx, key, fieldsFor(current.taxRateId), { taxRateId: current.taxRateId })
+          if (current !== null) await upsertStorefrontTaxMapping(tx, key, fieldsFor(current.taxRateId), { taxRateId: current.taxRateId }, fetchedAt)
         })
       }
       continue

@@ -409,3 +409,29 @@ test('GATE INPUT: a writer-deleted row stays accepted after a re-point (updatedA
     }
   })
 })
+
+// [mutation: the importer stamps now() again instead of the fetch time -> a stale import un-accepts a writer-deleted row for good]
+test('GATE INPUT: an import whose store list was FETCHED before the writer DELETE does not un-accept the row, even though it writes after the delete; the import stamps its fetch time', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const { readStorefrontTaxMappingInput, assessStorefrontTaxMappings } = await import('../../lib/tax/storefront-mapping-readiness.ts')
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    await r.db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: r.ids[0]!, externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', taxRateId: a.id } })
+    const fetched = new Date(Date.now() - 60_000)
+    const rec = await r.db.wooTaxRateWrite.create({ data: { planDigest: 'e'.repeat(64), kind: 'DELETE', changeKey: `delete:${r.ids[0]}`, wooTaxRateId: r.ids[0]!, imsTaxRateId: a.id, status: 'APPLIED', storeIdentity: STORE, change: {} } })
+    const mine = async () => assessStorefrontTaxMappings(await readStorefrontTaxMappingInput(r.db, STORE)).findings.filter((f) => f.externalTaxRateId === r.ids[0])
+    try {
+      const key = { connector: 'woocommerce', externalTaxRateId: r.ids[0]! }
+      const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: null, taxRateId: a.id }
+      assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }, fetched))).applied, true)
+      const seen = (await r.db.$queryRaw<Array<{ at: Date }>>`SELECT last_seen_in_store_at AS at FROM shopping_tax_rate_mappings WHERE "externalTaxRateId" = ${r.ids[0]!}`)[0]!.at
+      assert.equal(seen.getTime(), fetched.getTime(), 'the fetch time is stamped, not the write time')
+      assert.deepEqual(await mine(), [], 'accepted: the list predates the delete')
+      // a list fetched AFTER the delete is proof
+      const later = new Date(rec.createdAt.getTime() + 5_000)
+      await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }, later))
+      assert.ok((await mine()).some((f) => f.code === 'MAPPING_NOT_ADOPTED'))
+    } finally {
+      await r.db.wooTaxRateWrite.delete({ where: { id: rec.id } })
+    }
+  })
+})

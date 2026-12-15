@@ -65,7 +65,7 @@ const oldCol = (c: string) => Prisma.sql`${T}.${Prisma.raw(c)}`
 const newCol = (c: string) => Prisma.sql`EXCLUDED.${Prisma.raw(c)}`
 
 /** The guarded overwrite: ONE conditional UPDATE of the row as it was read (it still names `guard.taxRateId`); no row = no result row. */
-function guardedUpdateSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, guard: { taxRateId: string }): Prisma.Sql {
+function guardedUpdateSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, guard: { taxRateId: string }, seen: Prisma.Sql): Prisma.Sql {
   // The incoming value of each compared column, as a typed parameter (the UPDATE has no EXCLUDED row).
   const incoming = (c: string): Prisma.Sql => {
     switch (c) {
@@ -80,17 +80,17 @@ function guardedUpdateSql(key: { connector: string; externalTaxRateId: string },
   return Prisma.sql`
     UPDATE ${T} SET
       "externalName" = ${fields.externalName}, "externalCountry" = ${fields.externalCountry}, "externalRatePct" = ${fields.externalRatePct}::numeric, "externalClass" = ${fields.externalClass},
-      "taxRateId" = ${fields.taxRateId}, "updatedAt" = now(), last_seen_in_store_at = now(),
+      "taxRateId" = ${fields.taxRateId}, "updatedAt" = now(), last_seen_in_store_at = ${seen},
       store_identity = CASE WHEN ${sameMeaning(oldCol, incoming)} THEN store_identity ELSE NULL END
     WHERE connector = ${key.connector} AND "externalTaxRateId" = ${key.externalTaxRateId} AND "taxRateId" = ${guard.taxRateId}
     RETURNING false AS created`
 }
 
 /** The upsert: INSERT, and on a conflict either DO NOTHING (`absent`: a row that appeared meanwhile is not touched) or overwrite it. */
-function insertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, absent: boolean): Prisma.Sql {
+function insertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, absent: boolean, seen: Prisma.Sql): Prisma.Sql {
   return Prisma.sql`
     INSERT INTO ${T} (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "externalClass", "taxRateId", "createdAt", "updatedAt", last_seen_in_store_at)
-    VALUES (gen_random_uuid()::text, ${key.connector}, ${key.externalTaxRateId}, ${fields.externalName}, ${fields.externalCountry}, ${fields.externalRatePct}::numeric, ${fields.externalClass}, ${fields.taxRateId}, now(), now(), now())
+    VALUES (gen_random_uuid()::text, ${key.connector}, ${key.externalTaxRateId}, ${fields.externalName}, ${fields.externalCountry}, ${fields.externalRatePct}::numeric, ${fields.externalClass}, ${fields.taxRateId}, now(), now(), ${seen})
     ON CONFLICT (connector, "externalTaxRateId") ${absent ? Prisma.sql`DO NOTHING` : Prisma.sql`DO UPDATE SET
       "externalName" = EXCLUDED."externalName",
       "externalCountry" = EXCLUDED."externalCountry",
@@ -98,9 +98,14 @@ function insertSql(key: { connector: string; externalTaxRateId: string }, fields
       "externalClass" = EXCLUDED."externalClass",
       "taxRateId" = EXCLUDED."taxRateId",
       "updatedAt" = now(),
-      last_seen_in_store_at = now(),
+      last_seen_in_store_at = ${seen},
       store_identity = CASE WHEN ${sameMeaning(oldCol, newCol)} THEN ${T}.store_identity ELSE NULL END`}
     RETURNING (xmax = 0) AS created`
+}
+
+function upsertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, guard: { taxRateId: string } | 'absent' | undefined, seenInStoreAt: Date | undefined): Prisma.Sql {
+  const seen = seenInStoreAt === undefined ? Prisma.sql`now()` : Prisma.sql`(${seenInStoreAt.toISOString()}::timestamptz AT TIME ZONE 'UTC')`
+  return guard !== undefined && guard !== 'absent' ? guardedUpdateSql(key, fields, guard, seen) : insertSql(key, fields, guard === 'absent', seen)
 }
 
 /**
@@ -121,9 +126,11 @@ export async function upsertStorefrontTaxMapping(
    * TAX RATE ROW LOCK ORDER): this is where its one mapping row lock is taken.
    */
   guard?: { taxRateId: string } | 'absent',
+  /** When the store's rate list this write rests on was FETCHED (the importer passes it): stamped as last_seen_in_store_at instead of the write time, so an import whose list predates a writer DELETE cannot look like proof that the id is back. */
+  seenInStoreAt?: Date,
 ): Promise<{ created: boolean; applied: boolean }> {
   await lockStorefrontMappingWrites(tx)
-  const rows = await tx.$queryRaw<Array<{ created: boolean }>>(guard !== undefined && guard !== 'absent' ? guardedUpdateSql(key, fields, guard) : insertSql(key, fields, guard === 'absent'))
+  const rows = await tx.$queryRaw<Array<{ created: boolean }>>(upsertSql(key, fields, guard, seenInStoreAt))
   return { created: rows[0]?.created === true, applied: rows.length === 1 }
 }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
@@ -681,14 +682,33 @@ test('THE UK ZERO-RATED RATE has one counterpart PER COUNTRY: 30 EU 0% store rat
     mappings: store.map((w) => ({ externalTaxRateId: w.id, externalName: w.name, externalCountry: w.country, externalRatePct: w.rate, storeIdentity: STORE, taxRateId: 'rZero' })),
   })
   assert.deepEqual(gate.findings, [])
-  // two store rates of the SAME country are still duplicates of each other
+  // several 0% store rates of ONE country are not duplicates either (they differ in class, region, priority): the UK zero-rated rate is a declared sharing
   const dupe = woo('200', { name: 'Zero Rated (0%)', country: 'DE', rate: '0.0000', class: 'zero-rate', shipping: false })
   input.woo.push(dupe)
   input.mappings.push(mapOf(dupe, 'rZero'))
-  const q = plan(input)
-  assert.deepEqual(q.changes.filter((c) => c.kind === 'DELETE').map((c) => c.kind === 'DELETE' ? c.wooId : ''), ['200'])
+  assert.deepEqual(plan(input).changes.filter((c) => c.kind === 'DELETE'), [])
   // a zero rate that is NOT the UK zero-rated rate (Exempt) keeps the one-counterpart rule and its country
   const exempt = { ...zeroRate, accountingTaxType: 'EXEMPTOUTPUT' }
   const r = plan({ ...input, rates: [exempt] })
   assert.ok(r.changes.some((c) => c.kind === 'DELETE'))
+})
+
+// [mutation: the isUkZeroRatedRate early return removed from compareToDesired / the sharing branch removed from planWooTaxRates -> class UPDATEs and DUPLICATE_COUNTERPART deletes of 182 and 223]
+test('THE UK ZERO-RATED RATE on the REAL store shape (lib/tax/eu-vat-seed.json: both classes, CI VAT, Taxes & Duties): only NAME updates, never a class change or a DELETE, whatever the IMS taxCategory', () => {
+  const seed = (JSON.parse(readFileSync(new URL('../../lib/tax/eu-vat-seed.json', import.meta.url), 'utf8')) as { rates: Array<{ wooId: number; country: string; ratePercent: string; wooName: string; wooClass: string; accountingTaxType: string | null }> }).rates
+  const zeros = seed.filter((r) => r.accountingTaxType === 'ZERORATEDOUTPUT' && Number(r.ratePercent) === 0)
+  assert.ok(zeros.length >= 30 && zeros.some((r) => r.wooClass === 'standard' && r.wooId === 223) && zeros.some((r) => r.wooId === 182) && zeros.some((r) => r.wooClass === 'zero-rate'))
+  for (const taxCategory of ['STANDARD', 'ZERO']) {
+    const zeroRate = ims('rZero', { name: 'Zero Rated (0%)', rate: '0.0000', countryCode: 'gb', accountingTaxType: 'ZERORATEDOUTPUT', reportingCategory: null, taxCategory })
+    const store = zeros.map((r) => woo(String(r.wooId), { name: r.wooName, country: r.country, rate: '0.0000', class: r.wooClass, shipping: false }))
+    const p = plan({ woo: store, rates: [zeroRate], mappings: store.map((w) => mapOf(w, 'rZero')) })
+    assert.deepEqual(p.changes.filter((c) => c.kind !== 'UPDATE'), [], `${taxCategory}: no DELETE / CREATE: ${kinds(p).join(', ')}`)
+    for (const c of p.changes) assert.deepEqual(c.kind === 'UPDATE' ? c.fields.map((f) => f.field) : [], ['name'], `${taxCategory}: only the name changes (${c.key})`)
+    assert.ok(p.changes.length > 0, 'the names differ ("Zero Rate", "CI VAT", "Taxes & Duties", "Zero Rated VAT")')
+    // 223 CI VAT and 182 Taxes & Duties are renamed, not deleted, and stay in the standard class
+    for (const id of ['223', '182', '139']) {
+      const c = p.changes.find((x) => x.kind === 'UPDATE' && x.wooId === id)
+      assert.ok(c !== undefined && c.kind === 'UPDATE' && c.after.class === 'standard', `${taxCategory}: ${id} keeps class standard`)
+    }
+  }
 })
