@@ -406,7 +406,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     { ...base, id: 'draft-stale', referenceId: 'order-5', payload: draftOf(real), status: 'PROCESSING', processingStartedAt: hoursAgo(2) },
     { ...base, id: 'draft-posted', referenceId: 'order-6', payload: draftOf(real), status: 'PENDING', externalTransactionId: 'doc-9' },
     { ...base, id: 'draft-moved', referenceId: 'order-7', payload: draftOf(real), status: 'PENDING' },
-    // a stamp that was proven unsent (abandonedBeforeRemoteCall) is not an attempt: worded and closed like a never-attempted row
+    // a stamped claimable row carrying a stale abandonedBeforeRemoteCall flag (never produced today: the flag only sits on CANCELLED rows) is still an attempt: possibly sent, never recorded as unsent
     { ...base, id: 'draft-unsent-stamped', referenceId: 'order-8', payload: draftOf(real), status: 'PENDING', attemptedInvoiceNumber: 'IMS-1', abandonedBeforeRemoteCall: true },
   ]
   const wheres: Array<Record<string, unknown>> = []
@@ -441,7 +441,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     assert.deepEqual(await sweep.retireStrandedParallelDrafts({ switchOn: async () => { throw new Error('settings unreadable') } }), { skipped: 'switch-on', retired: 0 }, 'an unreadable switch retires nothing')
 
     const result = await sweep.retireStrandedParallelDrafts({ switchOn: async () => false, switchOnInTx: async () => false })
-    assert.deepEqual(result, { skipped: 'none', retired: 4 }, 'fresh, tried, the STALE processing draft and the proven-unsent stamped one; the moved row is skipped')
+    assert.deepEqual(result, { skipped: 'none', retired: 4 }, 'fresh, tried, the STALE processing draft and the stamped one; the moved row is skipped')
     for (const id of ['draft-fresh', 'draft-tried', 'draft-stale']) assert.equal(rowOf(id).status, 'CANCELLED', id)
     assert.equal(rowOf('draft-fresh').abandonedBeforeRemoteCall, true)
     assert.match(String(rowOf('draft-fresh').errorMessage), /comparison draft only/)
@@ -457,8 +457,9 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     assert.equal(rowOf('draft-moved').status, 'PENDING')
     assert.equal(rowOf('draft-moved').abandonedBeforeRemoteCall, undefined)
     assert.equal(rowOf('draft-unsent-stamped').status, 'CANCELLED')
-    assert.doesNotMatch(String(rowOf('draft-unsent-stamped').errorMessage), /stray DRAFT/)
-    assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED', 'SUCCEEDED', 'SHADOWED'])
+    assert.match(String(rowOf('draft-unsent-stamped').errorMessage), /stray DRAFT/, 'a stamped row with a stale unsent flag is worded as possibly sent')
+    assert.equal(rowOf('draft-unsent-stamped').abandonedBeforeRemoteCall, true, 'the stale flag is left as it was, not re-stamped')
+    assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'])
     assert.ok((jobs[2].where.status as { in: string[] }).in.includes('PROCESSING'), 'the stale row\'s job may still read PROCESSING')
     assert.ok(!(jobs[0].where.status as { in: string[] }).in.includes('PROCESSING'))
 
@@ -528,9 +529,9 @@ test('CLAIM BOUNDARY, switch OFF, an earlier attempt (stamp or spent retry): the
   }
 })
 
-test('CLAIM BOUNDARY, switch OFF, a stamp on a row proven unsent (abandonedBeforeRemoteCall) is not an earlier attempt', async () => {
+test('CLAIM BOUNDARY, switch OFF, a stamped claimed row is an earlier attempt even with a stale abandonedBeforeRemoteCall flag (the flag only belongs on CANCELLED rows: a possibly-sent draft is never recorded as unsent)', async () => {
   const { claimData } = await claimBoundary({ switchValue: 'off', attemptedInvoiceNumber: 'IMS-12345', abandonedBeforeRemoteCall: true })
-  assert.doesNotMatch(String(claimData[0].errorMessage), /stray DRAFT/)
+  assert.match(String(claimData[0].errorMessage), /stray DRAFT/)
 })
 
 test('CLAIM BOUNDARY, switch UNREADABLE: the draft is handed back (producer-held, nothing retired), never cancelled as "switched off"', async () => {

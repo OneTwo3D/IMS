@@ -80,8 +80,8 @@ export async function retireStrandedParallelDrafts(options: { now?: () => number
     if (onNow) break
     const stale = row.status === 'PROCESSING'
     // A stale PROCESSING row was being posted when its worker died: it is always worded as possibly sent.
-    // A STAMPED row (attemptedInvoiceNumber) was set to post: its retryCount may have been reset to 0 by an operator Retry or a follow-up revival, so the stamp counts too (unless the row was proven unsent: abandonedBeforeRemoteCall, as in collectOwnDraftAttemptedNumbers).
-    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0 || ((row.attemptedInvoiceNumber?.trim() ?? '') !== '' && row.abandonedBeforeRemoteCall !== true)
+    // A STAMPED row (attemptedInvoiceNumber) was set to post: its retryCount may have been reset to 0 by an operator Retry or a follow-up revival, so the stamp counts too. abandonedBeforeRemoteCall is deliberately NOT a carve-out here: it only ever sits on a terminal CANCELLED row (every writer sets both together) and this sweep reads only PENDING / PROCESSING rows, so a flag on a claimable row would mean a revival left it behind, and a possibly-sent draft must then read as attempted, never as unsent.
+    const attempted = stale || row.remoteAttemptedAt != null || (row.retryCount ?? 0) > 0 || (row.attemptedInvoiceNumber?.trim() ?? '') !== ''
     let flippedOn = false
     const done = await db.$transaction(async (tx) => {
       // The authoritative read: inside this transaction, the setting row share-locked. An ON here, or a read that fails, cancels nothing and stops the sweep.

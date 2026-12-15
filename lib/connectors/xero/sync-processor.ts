@@ -4396,10 +4396,14 @@ async function parallelDraftSwitchNow(): Promise<boolean> {
   try { return await isParallelDraftInvoiceEnabled() } catch { return false }
 }
 
-/** Was this sync row attempted before: a remote attempt stamp, or a spent retry (a retry spends the count whether or not the stamp survived)? Read before the retirement write. */
+/**
+ * Was this sync row attempted before: a remote attempt stamp, a spent retry (a retry spends the count whether or not the stamp survived), or an attempted invoice number?
+ * Read before the retirement write. abandonedBeforeRemoteCall is NOT consulted: it only sits on a terminal CANCELLED row and this row is claimed, so a flag here would be a
+ * stale leftover of a revival, and a possibly-sent draft must never be recorded as unsent.
+ */
 async function draftRowWasAttempted(entryId: string): Promise<boolean> {
-  const before = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true, retryCount: true, attemptedInvoiceNumber: true, abandonedBeforeRemoteCall: true } })
-  return before?.remoteAttemptedAt != null || (before?.retryCount ?? 0) > 0 || ((before?.attemptedInvoiceNumber?.trim() ?? '') !== '' && before?.abandonedBeforeRemoteCall !== true)
+  const before = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true, retryCount: true, attemptedInvoiceNumber: true } })
+  return before?.remoteAttemptedAt != null || (before?.retryCount ?? 0) > 0 || (before?.attemptedInvoiceNumber?.trim() ?? '') !== ''
 }
 
 /** The switch NOW, or null when it cannot be read (the claim boundary hands a stamped draft back on null: an unreadable switch is not an OFF switch). */
