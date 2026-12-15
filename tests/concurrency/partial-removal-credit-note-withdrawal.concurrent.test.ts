@@ -1375,7 +1375,7 @@ test('au4ra M2: a WooCommerce refund that covers the removal is not offered agai
       await withdrawnRemoval(rig, w2, 30)
       await addWcRefund(rig, w2, { total: 30, basis: 'GROSS' })
       const alert = await reversalAlertText(rig, w2, windowStart)
-      assert.match(alert, /payment removal withdrawn ahead of this reversal of 30 GBP/)
+      assert.match(alert, /records a payment removal of 30 GBP/)
       assert.match(alert, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
     } finally { await w2.cleanup() }
     // A refund larger than the removal leaves only the excess for the rest.
@@ -1478,7 +1478,7 @@ test('au4ra r2 L: the reversal alert and the removal report split against ONE fi
     await removeOnly(rig, w, 20)
     await addWcRefund(rig, w, { total: 30, basis: 'GROSS' })
     const alert = await reversalAlertText(rig, w, windowStart)
-    assert.match(alert, /payment removal withdrawn ahead of this reversal of 30 GBP/)
+    assert.match(alert, /records a payment removal of 30 GBP/)
     assert.doesNotMatch(alert, /50 GBP/, 'the recorded shortfall is not the figure the removal report uses')
     const sentence = /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/
     assert.match(alert, sentence)
@@ -1505,7 +1505,8 @@ test('au4ra r2 L: the refunded gross is read UNDER the order lock: a refund soft
       // Wait until the clear is parked on the order lock, then delete the refund and release.
       let parked = false
       for (let i = 0; i < 100 && !parked; i++) {
-        const rows = await tx.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`
+        // The waiter must be blocked by THIS transaction's backend (pg_blocking_pids), not any lock waiter in the database.
+        const rows = await tx.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`
         parked = Number(rows[0]?.n ?? 0) > 0
         if (!parked) await new Promise((r) => setTimeout(r, 50))
       }
@@ -1517,4 +1518,26 @@ test('au4ra r2 L: the refunded gross is read UNDER the order lock: a refund soft
     const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
     assert.match(ask.description, /credit 30 GBP by hand/)
   } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra r3 M: a WooCommerce refund covered the reversal so no removal was withdrawn ahead of a chargeback: the alert still splits the refund against the recorded removal (30 of 100, 70 left); no split when the invoice is voided or a chargeback exists', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  try {
+    const windowStart = new Date(Date.now() - 3600_000)
+    await removeOnly(rig, w, 30) // stays OPERATOR_DECISION: wcHandled raises no chargeback, so nothing withdraws it ahead of one
+    await addWcRefund(rig, w, { total: 100, basis: 'GROSS' })
+    const alert = await reversalAlertText(rig, w, windowStart)
+    assert.match(alert, /records a payment removal of 30 GBP/)
+    assert.match(alert, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 70 GBP/)
+    // The clear's own gates: a voided invoice is covered by the void, not the refund.
+    const admin = await rig.db.user.create({ data: { email: `au4ra-${randomUUID()}@example.test`, name: 'au4ra admin', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+    try {
+      await rig.poller.notifyReversalAdmins({ ...reversedOrder(w), orderNumber: w.prefix } as never, true, false, undefined, windowStart, true)
+      assert.doesNotMatch((await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title: 'Payment reversal detected' } })).message, /payment removal of/)
+    } finally { await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }) }
+    // A chargeback refund credits the whole order: no removal report exists, so no split.
+    await rig.db.salesOrderRefund.create({ data: { orderId: w.orderId, chargeback: true, totalForeign: '120', totalBase: '120', reason: 'Payment reversed (chargeback)' } })
+    assert.doesNotMatch(await reversalAlertText(rig, w, windowStart), /payment removal of/)
+  } finally { await w.cleanup() }
 })

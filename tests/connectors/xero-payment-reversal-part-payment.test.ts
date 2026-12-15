@@ -1913,6 +1913,6 @@ test('the reversal alert gets the poll window: a WooCommerce refund in it is spl
 
   const alert = state.notifications.find((n) => n.title === 'Payment reversal detected')
   assert.ok(alert, 'the reversal was alerted')
-  assert.match(alert.message ?? '', /payment removal withdrawn ahead of this reversal of 30 GBP/)
+  assert.match(alert.message ?? '', /records a payment removal of 30 GBP/)
   assert.match(alert.message ?? '', /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
 })

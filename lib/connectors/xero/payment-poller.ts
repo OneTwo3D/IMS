@@ -56,7 +56,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, removalsAwaitingChargebackTotal, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, removalForRefundSplit, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -146,19 +146,20 @@ export async function notifyReversalAdmins(
   chargebackManualReason?: string,
   // The poll window's start: the same window the WooCommerce refund was recognised in, so the removal's share of it can be named.
   windowStart?: Date,
+  // The invoice is VOIDED: the clear then reports 'voided' coverage, not a WooCommerce refund, so no split is named.
+  invoiceVoided = false,
 ): Promise<void> {
   const ref = order.orderNumber ?? order.externalOrderNumber ?? order.id
   // One refund, one use: a WooCommerce refund that covers a recorded payment removal is counted against the removal (its own report), so this alert must not offer the same money against the rest of the payment.
   let removalSplit = ''
-  if (wcHandled && !chargebackManualReason && windowStart) {
-    // The SAME figure the removal report splits against (the removals withdrawn ahead of the chargeback, which the clear finalises), read with the refunds under the order lock, so the alert and the report cannot name different amounts.
+  if (wcHandled && !chargebackManualReason && !invoiceVoided && windowStart) {
+    // The figure and gates the clear uses (removalForRefundSplit), read with the refunds under the order lock. Best effort: the alert is its own transaction ahead of the clear's, so the removal report stays authoritative.
     removalSplit = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, order.id)
-      const row = await tx.salesOrder.findUnique({ where: { id: order.id }, select: { currency: true } })
-      const removal = await removalsAwaitingChargebackTotal(tx, order.id)
-      if (!row || Number(removal) <= 0) return ''
+      const basis = await removalForRefundSplit(tx, order.id)
+      if (!basis) return ''
       const refunded = await sumWcRefundsGrossSince(tx, order.id, windowStart)
-      return ` The order also records a payment removal withdrawn ahead of this reversal of ${removal.toString()} ${row.currency}.${wcSplitText(refunded, removal.toString(), row.currency)}`
+      return ` The order also records a payment removal of ${basis.removal.toString()} ${basis.currency}.${wcSplitText(refunded, basis.removal.toString(), basis.currency)}`
     })
   }
   // o3d-w00 (Codex r10 #1): this alert is written BEFORE paidAt is cleared, because clearing it is what
@@ -1922,8 +1923,8 @@ async function processDeltaChunk(
           // every future poll — the alert and the audit entry are landed first, while re-detection is
           // still possible.
           clearPaidAt: (orderId, clearCtx) => clearPaidAtForDetectedReversal(orderId, clearCtx, windowStart),
-          notifyNeedsAttention: (o, { wcHandled, chargebackManualReason }) =>
-            notifyReversalAdmins(o, wcHandled, registeredPaymentGone, chargebackManualReason, windowStart),
+          notifyNeedsAttention: (o, { wcHandled, chargebackManualReason, invoiceVoided }) =>
+            notifyReversalAdmins(o, wcHandled, registeredPaymentGone, chargebackManualReason, windowStart, invoiceVoided === true),
           logReversalDetected: (o, { wcHandled, chargebackManualReason }) => logActivity({
             entityType: 'SALES_ORDER',
             entityId: o.id,
