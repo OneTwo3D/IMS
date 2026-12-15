@@ -146,7 +146,7 @@ export async function markStoreCreditAllocationHandledAction(refusedActionId: st
       action: 'xero_store_credit_allocation_marked_handled',
       tag: 'accounting',
       userId: session.user.id,
-      description: 'Marked the lost store-credit allocation row handled: the credit note(s) were checked in the ledger.',
+      description: 'A person marked the lost store-credit allocation row handled.',
       metadata: { refusedActionId, at: now.toISOString() },
     })
     revalidatePath('/sync/exceptions')
