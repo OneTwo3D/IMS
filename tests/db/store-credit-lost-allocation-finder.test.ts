@@ -124,7 +124,7 @@ async function lostWorld(prefix: string) {
   return { ...w, run, order, mk, cleanup, mine, row, recordStoreCreditOutcomeFallback, resolveObsoleteRefusedActions }
 }
 
-test('[db] the watchdog never auto-closes a lost-allocation row on a shipped order; other store-credit rows still close', { skip }, async (t) => {
+test('[db] the watchdog never auto-closes a lost or failed store-credit allocation row on a shipped order; other store-credit rows still close', { skip }, async (t) => {
   const w = await lostWorld('so-ship')
   t.after(w.cleanup)
   await w.db.salesOrder.create({ data: { id: w.order, orderNumber: `IMSTEST-${w.order}`, status: 'SHIPPED', currency: 'GBP', subtotalForeign: 1, totalForeign: 1, subtotalBase: 1, totalBase: 1, customerEmail: 'x@example.test', billingAddress: {}, shippingAddress: {} } })
@@ -133,7 +133,10 @@ test('[db] the watchdog never auto-closes a lost-allocation row on a shipped ord
   await w.db.refusedAction.create({ data: { entityType: 'SALES_ORDER', entityId: w.order, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail: 'failed' } })
   await w.resolveObsoleteRefusedActions(w.db)
   assert.equal((await w.row('SC_ALLOCATION_UNRECORDED')).resolvedAt, null, 'the lost-allocation row stays open on a shipped order')
-  assert.notEqual((await w.row('SC_ALLOCATION_FAILED')).resolvedAt, null, 'the other gates keep the existing behaviour')
+  assert.equal((await w.row('SC_ALLOCATION_FAILED')).resolvedAt, null, 'a failed allocation (apply the credit note in Xero) is kept until handled, like the lost one')
+  await w.db.refusedAction.create({ data: { entityType: 'SALES_ORDER', entityId: w.order, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_CREDIT_NOTE_NOT_ALLOCATABLE', permanence: 'PERMANENT', severity: 'MEDIUM', detail: 'fallback' } })
+  await w.resolveObsoleteRefusedActions(w.db)
+  assert.notEqual((await w.row('SC_CREDIT_NOTE_NOT_ALLOCATABLE')).resolvedAt, null, 'the other gates keep the existing behaviour')
 })
 
 test('[db] the outcome fallback never overwrites or downgrades an open lost-allocation row, and keeps earlier invoices of its own record', { skip }, async (t) => {

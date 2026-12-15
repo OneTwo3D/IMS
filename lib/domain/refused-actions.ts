@@ -53,6 +53,18 @@ export const REFUSED_ACTIONS = {
 } as const
 export type RefusedActionName = keyof typeof REFUSED_ACTIONS
 
+/** The store-credit gates an operator closes with Mark handled: the credit note may still be unapplied in the ledger, and only a person can check. */
+export const STORE_CREDIT_MARK_HANDLED_GATES = ['SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_FAILED'] as const
+export function isStoreCreditMarkHandledRow(row: { action: string; gate: string }): boolean {
+  return row.action === 'XERO_STORE_CREDIT_SETTLEMENT' && (STORE_CREDIT_MARK_HANDLED_GATES as readonly string[]).includes(row.gate)
+}
+/** Where an operator opens these rows: reachable with sales.refund (Admin, Manager, Finance), unlike Sync > Exceptions (sync). */
+export const STORE_CREDIT_WARNINGS_URL = '/sales/store-credit-warnings'
+/** Who an alert for this row goes to: Finance acts on store-credit warnings, so it is told as well as the admins. */
+export function refusedActionAlertRoles(row: { action: string; gate: string }): Array<'ADMIN' | 'FINANCE'> {
+  return isStoreCreditMarkHandledRow(row) ? ['ADMIN', 'FINANCE'] : ['ADMIN']
+}
+
 /** What a refusal's entity is. */
 export const REFUSED_ACTION_ENTITY_SALES_ORDER = 'SALES_ORDER'
 /** The entity of an ASN cancel request: the wms_asn_maps row id. */
@@ -202,8 +214,9 @@ export async function resolveRefusedActions(
  * Close the open sales-order refusals whose order no longer needs the action: it was cancelled, fully refunded, despatched or completed, or deleted.
  * One statement, so it is cheap to run every pass. (A refusal against an order still in flight stays open until it succeeds or the order ends.)
  *
- * EXCEPT a lost store-credit allocation (SC_ALLOCATION_UNRECORDED, HIGH: the raiser's row): the order's shipping state says nothing about whether a Xero credit note was applied, so that
- * row closes only when an operator marks it handled (markStoreCreditAllocationHandledAction). A LOW row on that gate (an older "applied, no action needed" note) still closes with the order.
+ * EXCEPT a store-credit allocation that is lost (SC_ALLOCATION_UNRECORDED, HIGH: the raiser's row) or failed after the invoice posted (SC_ALLOCATION_FAILED, HIGH): the order's shipping state
+ * says nothing about whether a Xero credit note was applied, so those rows close only when an operator marks them handled (markStoreCreditAllocationHandledAction). A LOW row on the
+ * UNRECORDED gate (an older "applied, no action needed" note) still closes with the order.
  */
 export async function resolveObsoleteRefusedActions(client: RawClient, now: Date = new Date()): Promise<number> {
   const at = now.toISOString()
@@ -212,7 +225,7 @@ export async function resolveObsoleteRefusedActions(client: RawClient, now: Date
        SET resolved_at = ${at}::timestamptz AT TIME ZONE 'UTC', resolution = 'NO_LONGER_NEEDED'
      WHERE r.resolved_at IS NULL
        AND r.entity_type = ${REFUSED_ACTION_ENTITY_SALES_ORDER}
-       AND NOT (r.action = 'XERO_STORE_CREDIT_SETTLEMENT' AND r.gate = 'SC_ALLOCATION_UNRECORDED' AND r.severity::text = 'HIGH')
+       AND NOT (r.action = 'XERO_STORE_CREDIT_SETTLEMENT' AND r.gate IN ('SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_FAILED') AND r.severity::text = 'HIGH')
        AND NOT EXISTS (
          SELECT 1 FROM sales_orders o
           WHERE o.id = r.entity_id
@@ -268,6 +281,13 @@ export function describeRefusedActionAlert(row: EscalationRow, now: Date): { tit
       message: `The dispatch of transfer ${refusedActionSubject(row)} was cancelled in IMS and its warehouse ASN was closed here, but the warehouse has not been asked to cancel it (${age} ago). IMS cannot cancel an ASN in the warehouse system. Open the transfer, or Sync > Exceptions to copy the request, raise it with the warehouse, then press Done.`,
     }
   }
+  if (isStoreCreditMarkHandledRow(row)) {
+    return {
+      title: `${refusedActionLabel(row.action)}`,
+      actionUrl: STORE_CREDIT_WARNINGS_URL,
+      message: `${refusedActionLabel(row.action)} for order ${refusedActionSubject(row)}: raised ${row.attempts} time${row.attempts === 1 ? '' : 's'} over ${age}. ${standing}${row.detail ? ` ${row.detail}` : ''} Open Sales > Store-credit warnings to see it and mark it handled.`,
+    }
+  }
   return {
     title: `${refusedActionLabel(row.action)}`,
     actionUrl: '/sync/exceptions',
@@ -287,7 +307,7 @@ export type EscalationResult = { alerts: number; deliveryFailures: number; abort
  */
 export async function escalateAgedRefusedActions(
   client: EscalationClient,
-  notifyAdmins: (tx: Pick<Prisma.TransactionClient, 'user' | 'notification'>, title: string, message: string, actionUrl: string) => Promise<void>,
+  notifyAdmins: (tx: Pick<Prisma.TransactionClient, 'user' | 'notification'>, title: string, message: string, actionUrl: string, roles?: Array<'ADMIN' | 'FINANCE'>) => Promise<void>,
   now: Date = new Date(),
   isNoRecipients: (error: unknown) => boolean = () => false,
 ): Promise<EscalationResult> {
@@ -310,7 +330,7 @@ export async function escalateAgedRefusedActions(
       const claimed = await client.$transaction(async (tx) => {
         const stamped = await tx.refusedAction.updateMany({ where: { id: row.id, resolvedAt: null, alertedAt: null }, data: { alertedAt: now } })
         if (stamped.count === 0) return false
-        await notifyAdmins(tx, title, message, actionUrl)
+        await notifyAdmins(tx, title, message, actionUrl, refusedActionAlertRoles(row))
         return true
       })
       if (claimed) alerts += 1

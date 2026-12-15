@@ -7,7 +7,7 @@ import { markStoreCreditAllocationHandledAction, type MarkStoreCreditAllocationH
 import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 
 /** Mark handled on a lost store-credit allocation row, once the credit note was checked (and applied if needed) in the ledger. */
-export function StoreCreditHandledAction({ id }: { id: string }) {
+export function StoreCreditHandledAction({ id, version }: { id: string; version: string }) {
   const router = useRouter()
   const { promptReauth, stepUpDialog } = useStepUpReauth()
   const [isPending, startTransition] = useTransition()
@@ -16,8 +16,8 @@ export function StoreCreditHandledAction({ id }: { id: string }) {
   function handled() {
     setError('')
     startTransition(async () => {
-      let result: MarkStoreCreditAllocationHandledResult = await markStoreCreditAllocationHandledAction(id)
-      if (isFreshAuthFailure(result) && (await promptReauth())) result = await markStoreCreditAllocationHandledAction(id)
+      let result: MarkStoreCreditAllocationHandledResult = await markStoreCreditAllocationHandledAction(id, version)
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await markStoreCreditAllocationHandledAction(id, version)
       if (isFreshAuthFailure(result)) return setError('A fresh sign-in is needed to mark this handled.')
       if (!('success' in result) || result.success !== true) return setError(('error' in result && result.error) || 'The row was not marked handled.')
       router.refresh()

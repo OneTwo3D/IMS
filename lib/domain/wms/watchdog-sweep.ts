@@ -133,8 +133,9 @@ export async function notifyActiveAdmins(
   title: string,
   message: string,
   actionUrl = '/sync',
+  roles: Array<'ADMIN' | 'FINANCE'> = ['ADMIN'],
 ): Promise<void> {
-  const admins = await tx.user.findMany({ where: { role: 'ADMIN', active: true }, select: { id: true } })
+  const admins = await tx.user.findMany({ where: { role: { in: roles }, active: true }, select: { id: true } })
   if (admins.length === 0) throw new NoActiveAdminsError('no active ADMIN users to notify')
   await tx.notification.createMany({
     data: admins.map((admin) => ({

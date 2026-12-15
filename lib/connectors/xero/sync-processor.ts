@@ -428,7 +428,7 @@ export async function recordStoreCreditOutcomeFallback(orderId: string, invoiceN
  * posting was booked on the issued-credit liability (813) instead (a marked No-VAT line, already on the invoice); an allocation that failed AFTER posting leaves the invoice at the
  * full value with the note still open. Each is an ERROR / WARNING on the order and a Sync > Exceptions row (one per order and gate). Nothing is reversed. Fixed wording, no personal data.
  */
-async function reportStoreCreditSettlement(
+export async function reportStoreCreditSettlement(
   orderId: string,
   invoiceNumber: string,
   settlement: Extract<Awaited<ReturnType<typeof prepareStoreCreditSettlement>>, { ok: true }>,
@@ -445,9 +445,11 @@ async function reportStoreCreditSettlement(
     if (failed.length > 0) {
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying credit note(s) to it did not go through: `
         + failed.map((o) => `${o.creditNoteNumber} (${o.amount.toFixed(2)}): ${o.error ?? 'failed'}`).join('; ')
-        + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice.')
+        + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice. Once it is applied (or nothing is owed), press Mark handled on this row (Sync > Exceptions, or Sales > Store-credit warnings).')
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
-      await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail })
+      await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail,
+        // One row per order: a later failed invoice is appended (an earlier one must stay on the row until a person has handled it) and alerts again.
+        appendDetailUnlessContains: `Sales invoice ${invoiceNumber} posted at the full value`, reAlert: true })
     }
   } catch (error) {
     // Never fail a posted document (a retry would post it again). The unsettled credit stays visible as the invoice's amount due in the ledger.

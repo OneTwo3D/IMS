@@ -19,7 +19,7 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
       <div>
         <h2 className="text-sm font-semibold">{`Refused or stalled actions (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
-          IMS tried to do each of these and a check said no, so nothing was changed. The age shows how long it has stood. Rows close themselves when the action later succeeds or the order no longer needs it; a lost store-credit allocation closes only when you press Mark handled.
+          IMS tried to do each of these and a check said no, so nothing was changed. The age shows how long it has stood. Rows close themselves when the action later succeeds or the order no longer needs it; a store-credit allocation warning closes only when you press Mark handled (Finance finds them under Sales, Store-credit warnings).
           Low impact rows (a note, a VAT number, a price) change nothing the warehouse does and never raise an alert.
         </p>
       </div>
@@ -36,7 +36,7 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
               <div className="text-xs text-muted-foreground">{`${SEVERITY_LABEL[row.severity]} · ${row.permanence === 'PERMANENT' ? 'will not succeed on its own' : 'IMS is retrying'}`}</div>
             </div>
             {row.queryText ? <AsnCancelRequestActions id={row.id} queryText={row.queryText} /> : row.detail && <p className="text-xs text-muted-foreground">{row.detail}</p>}
-            {row.canMarkHandled && <StoreCreditHandledAction id={row.id} />}
+            {row.canMarkHandled && <StoreCreditHandledAction id={row.id} version={row.version} />}
             {row.wantedLines && <p className="text-xs">{`IMS wanted the order to hold: ${row.wantedLines}`}</p>}
             <p className="text-xs text-muted-foreground">
               {`First seen ${row.firstSeenAt.slice(0, 16).replace('T', ' ')} UTC, last seen ${row.lastSeenAt.slice(0, 16).replace('T', ' ')} UTC, seen ${row.attempts} time${row.attempts === 1 ? '' : 's'}.${row.alerted ? ' An alert was raised.' : ''}`}
