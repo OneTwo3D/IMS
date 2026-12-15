@@ -26,7 +26,7 @@ import {
 /** The activity entry the raiser writes against the order when it flags an allocation: it names the invoice, so the next run knows THAT allocation was already flagged (the Exceptions row is one per order and gate, and is overwritten by the next flag). */
 export const STORE_CREDIT_ALLOCATION_FLAGGED_ACTION = 'xero_store_credit_allocation_flagged'
 /** The Exceptions gates that record what became of ONE invoice's allocation. The held-invoice gate is about an order whose invoice was never posted, so it says nothing about any allocation and is not one of them. */
-const ALLOCATION_OUTCOME_GATES = ['SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_FAILED', 'SC_CREDIT_NOTE_NOT_ALLOCATABLE']
+const ALLOCATION_OUTCOME_GATES = ['SC_ALLOCATION_UNRECORDED', 'SC_ALLOCATION_RECORD_UNWRITTEN', 'SC_ALLOCATION_FAILED', 'SC_CREDIT_NOTE_NOT_ALLOCATABLE']
 const ALLOCATION_OUTCOME_ACTIONS = [STORE_CREDIT_ALLOCATED_ACTION, STORE_CREDIT_FALLBACK_ACTION, STORE_CREDIT_ALLOCATION_FAILED_ACTION, STORE_CREDIT_ALLOCATION_FLAGGED_ACTION]
 
 /** Does this free text name this invoice the way every writer of these records does ("Sales invoice <number>" then ":" or a space)? A bare number elsewhere in the text (an amount, an account code) never matches. */
@@ -38,6 +38,20 @@ function namesInvoice(text: string | null | undefined, invoiceNumber: string): b
 
 const FLAGGED_ROW_HEADING = 'Lost store-credit allocations on this order: '
 const EARLIER_NOTE = ' Earlier note on this row: '
+const SEEN_NOTE = 'Already handled earlier, nothing to do for them here: '
+/** What the raiser keeps on the row's intent (structured, never parsed back from the text): the invoices still unhandled, and the ones an earlier handled episode already covered. */
+type RowEvidence = { lost: Array<{ number: string; refundIds: number[] }>; seen: string[] }
+function readEvidence(intent: unknown): RowEvidence | null {
+  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) return null
+  const { lost, seen } = intent as { lost?: unknown; seen?: unknown }
+  if (!Array.isArray(lost) && !Array.isArray(seen)) return null
+  const out: RowEvidence = { lost: [], seen: [] }
+  for (const l of Array.isArray(lost) ? lost : []) {
+    if (l && typeof l === 'object' && typeof (l as { number?: unknown }).number === 'string' && Array.isArray((l as { refundIds?: unknown }).refundIds)) out.lost.push({ number: (l as { number: string }).number, refundIds: (l as { refundIds: unknown[] }).refundIds.filter((x): x is number => typeof x === 'number') })
+  }
+  for (const n of Array.isArray(seen) ? seen : []) if (typeof n === 'string') out.seen.push(n)
+  return out
+}
 const creditNotes = (refundIds: number[]) => refundIds.map((r) => `SC-${r}`).join(', ')
 
 export type LostAllocation = { orderId: string; invoiceNumber: string; refundIds: number[] }
@@ -87,9 +101,13 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
   const byOrder = new Map<string, LostAllocation[]>()
   for (const l of lost) byOrder.set(l.orderId, [...(byOrder.get(l.orderId) ?? []), l])
   for (const [orderId, found] of byOrder) {
-    const open = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', resolvedAt: null }, select: { detail: true, firstSeenAt: true } })
+    const prior = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED' }, select: { detail: true, intent: true, firstSeenAt: true, resolvedAt: true } })
+    const open = prior && prior.resolvedAt === null ? prior : null
     const all = new Map<string, number[]>()
+    const seen = new Set<string>()
     let note = ''
+    const evidence = readEvidence(prior?.intent)
+    for (const n of evidence?.seen ?? []) seen.add(n)
     if (open) {
       // Invoices flagged earlier in THIS episode (the row is still open, so nobody has handled them).
       const earlier = await client.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FLAGGED_ACTION, createdAt: { gte: open.firstSeenAt } }, select: { description: true } })
@@ -97,16 +115,34 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
         const m = /^Sales invoice (.+?): no record of applying credit note\(s\) /.exec(e.description)
         if (m) all.set(m[1], [...new Set([...(e.description.match(/SC-(\d+)/g) ?? []).map((x) => Number(x.slice(3)))])])
       }
+      // The row's own structured list too: an invoice on it whose flagged entry could not be written is still unhandled. (A row from before the list existed: read its listing sentences, with the same any-characters rule as namesInvoice.)
       const detail = open.detail ?? ''
+      if (evidence) {
+        for (const l of evidence.lost) if (!all.has(l.number)) all.set(l.number, l.refundIds)
+      } else {
+        for (const m of (detail.includes(EARLIER_NOTE) ? detail.slice(0, detail.indexOf(EARLIER_NOTE)) : detail).matchAll(/Sales invoice (.+?) is posted, but nothing records what became of applying the credit note\(s\) ([^)]*?) to it/g)) {
+          if (!all.has(m[1])) all.set(m[1], [...new Set([...(m[2].match(/SC-(\d+)/g) ?? []).map((x) => Number(x.slice(3)))])])
+        }
+      }
       const carried = detail.includes(EARLIER_NOTE) ? detail.slice(detail.indexOf(EARLIER_NOTE) + EARLIER_NOTE.length) : (detail.startsWith(FLAGGED_ROW_HEADING) || detail.includes(`${FLAGGED_ROW_HEADING}`) ? '' : detail)
       if (carried) note = `${EARLIER_NOTE}${carried}`
+    } else if (prior) {
+      // A handled row: what it covered is HANDLED. Those invoices go under "already handled, nothing to do" on the new row (never relisted with an instruction or alerted), and stay named so the finder does not raise them again.
+      for (const l of evidence?.lost ?? []) seen.add(l.number)
+      if (!evidence) for (const m of (prior.detail ?? '').matchAll(/Sales invoice (.+?)(?: is posted, but|: )/g)) seen.add(m[1])
     }
+    for (const n of all.keys()) seen.delete(n)
+    for (const l of found) seen.delete(l.invoiceNumber)
+    if (!open && seen.size > 0) note = `${EARLIER_NOTE}${SEEN_NOTE}${[...seen].map((n) => `Sales invoice ${n}: already handled.`).join(' ')}`
     for (const l of found) all.set(l.invoiceNumber, l.refundIds)
     const lines = [...all].map(([number, refundIds]) => `Sales invoice ${number} is posted, but nothing records what became of applying the credit note(s) ${creditNotes(refundIds)} to it (the worker probably stopped between the post and the allocation).`)
     await recordRefusedAction(client, {
       entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'HIGH',
+      // A newly lost invoice on an already-alerted open row alerts again: an operator working from the first alert must see it.
+      reAlert: open !== null,
+      intent: { lost: [...all].map(([number, refundIds]) => ({ number, refundIds })), seen: [...seen] },
       detail: withLedgerCheck(`${FLAGGED_ROW_HEADING}${lines.join(' ')} `
-        + `For each invoice named: check in Xero whether the credit was applied to it; if not, apply the credit note(s) named for it to that invoice by hand, then mark this row handled. If an invoice was posted by hand with the credit booked on a liability line, do nothing for it but mark this row handled: applying the note as well would settle it twice.${note}`),
+        + `For each invoice named: check in Xero whether the credit was applied to it; if not, apply the credit note(s) named for it to that invoice by hand, then press Mark handled on this row (Sync > Exceptions). If an invoice was posted by hand with the credit booked on a liability line, do nothing for it but press Mark handled: applying the note as well would settle it twice.${note}`),
     })
     // Remember each allocation flagged (the next run reads these; the row's own text also names them). Best effort.
     for (const l of found) {

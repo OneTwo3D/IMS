@@ -39,6 +39,8 @@ export type RefusedActionRow = {
   firstSeenAt: string
   lastSeenAt: string
   alerted: boolean
+  /** A lost store-credit allocation row: an operator closes it with Mark handled once the credit note was applied in the ledger (or nothing is owed). */
+  canMarkHandled: boolean
 }
 export type RefusedActionPage = { rows: RefusedActionRow[]; total: number; shown: number }
 
@@ -81,6 +83,7 @@ export async function listRefusedActions(): Promise<RefusedActionPage> {
     firstSeenAt: row.firstSeenAt.toISOString(),
     lastSeenAt: row.lastSeenAt.toISOString(),
     alerted: row.alertedAt !== null,
+    canMarkHandled: row.action === 'XERO_STORE_CREDIT_SETTLEMENT' && row.gate === 'SC_ALLOCATION_UNRECORDED',
   }))
   return { rows, total, shown: rows.length }
 }
@@ -111,6 +114,41 @@ export async function confirmAsnCancelRequestAction(refusedActionId: string): Pr
         metadata: { asnMapId: row.entityId, refusedActionId },
       })
     }
+    revalidatePath('/sync/exceptions')
+    return { success: true }
+  } catch (error) {
+    const freshAuthFailure = freshAuthFailureResult(error)
+    if (freshAuthFailure) return freshAuthFailure
+    throw error
+  }
+}
+
+export type MarkStoreCreditAllocationHandledResult = { success: boolean; error?: string } | FreshAuthFailureResult
+
+/**
+ * Mark a lost store-credit allocation row (XERO_STORE_CREDIT_SETTLEMENT / SC_ALLOCATION_UNRECORDED) handled: the operator checked in the ledger and applied the credit note by hand,
+ * or found nothing owed. Admin, Manager and Finance (sales.refund) with a fresh sign-in. Closes the row as OPERATOR_CONFIRMED and logs who and when on the order. IMS never applies the
+ * credit note itself. The invoices the row named are then recorded as handled: a later lost invoice on the order reopens the row naming only that one.
+ */
+export async function markStoreCreditAllocationHandledAction(refusedActionId: string): Promise<MarkStoreCreditAllocationHandledResult> {
+  try {
+    const session = await requireFreshPermission('sales.refund')
+    if (typeof refusedActionId !== 'string' || refusedActionId === '') return { success: false, error: 'No row was named.' }
+    const row = await db.refusedAction.findUnique({ where: { id: refusedActionId }, select: { entityType: true, entityId: true, action: true, gate: true, resolvedAt: true } })
+    if (!row || row.action !== 'XERO_STORE_CREDIT_SETTLEMENT' || row.gate !== 'SC_ALLOCATION_UNRECORDED') return { success: false, error: 'That is not a lost store-credit allocation row.' }
+    if (row.resolvedAt) return { success: false, error: 'That row was already marked handled.' }
+    const now = new Date()
+    const { count } = await db.refusedAction.updateMany({ where: { id: refusedActionId, resolvedAt: null }, data: { resolvedAt: now, resolution: 'OPERATOR_CONFIRMED' } })
+    if (count === 0) return { success: false, error: 'That row was already marked handled.' }
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: row.entityId,
+      action: 'xero_store_credit_allocation_marked_handled',
+      tag: 'accounting',
+      userId: session.user.id,
+      description: 'A person marked the lost store-credit allocation row handled.',
+      metadata: { refusedActionId, at: now.toISOString() },
+    })
     revalidatePath('/sync/exceptions')
     return { success: true }
   } catch (error) {
