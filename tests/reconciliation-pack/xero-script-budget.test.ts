@@ -29,7 +29,9 @@ function rig(options: { used?: number; failOn?: RegExp; openFails?: boolean } = 
   const open = async () => { if (options.openFails) throw new Error('down'); return { client, close: async () => undefined } }
   return { open, statements, used: () => used }
 }
-const quiet = { log: () => undefined, handleInterrupts: false, limit: 950 }
+/** Mid-hour of BUCKET, whatever the real time: the hold is never inside the early-move window, so these tests cannot fail in the last minutes of an hour. */
+const midHour = () => new Date(Date.parse(`${BUCKET}Z`) + 30 * 60_000)
+const quiet = { log: () => undefined, handleInterrupts: false, limit: 950, now: midHour }
 
 test('refusals send nothing and reserve nothing: bad ceiling, missing DATABASE_URL, unreachable database, unreadable count, short room', async () => {
   await assert.rejects(reserveScriptXeroBudget(TENANT, 0, quiet), /--max-calls must be a whole number/)
@@ -68,7 +70,7 @@ test('the start-up line names the database host and name and the day budget, nev
   assert.equal(describeDatabaseTarget('postgresql://user:secret@db.example:5433/ims_prod?sslmode=require'), 'db.example:5433/ims_prod')
   assert.ok(!describeDatabaseTarget('postgresql://user:secret@db.example/ims').includes('secret'))
   const lines: string[] = []
-  await reserveScriptXeroBudget(TENANT, 3, { open: rig().open, log: (l) => lines.push(l), handleInterrupts: false, limit: 700 })
+  await reserveScriptXeroBudget(TENANT, 3, { open: rig().open, log: (l) => lines.push(l), handleInterrupts: false, limit: 700, now: midHour })
   assert.match(lines.join('\n'), /reserving 3 calls .* day budget of 700/)
   await new Promise((r) => setTimeout(r, 20))
   assert.match(lines.join('\n'), /Xero reservation held in bucket \S+: used = /, 'the bucket and its used are logged after reserving')

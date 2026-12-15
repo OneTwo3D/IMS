@@ -38,6 +38,8 @@ export type ScriptBudgetOptions = {
   /** Install the interrupt handlers (default true). */
   handleInterrupts?: boolean
   limit?: number
+  /** The clock that decides when to move the hold into the next hour (default: the real clock; a test pins it). */
+  now?: () => Date
 }
 
 async function openOnDatabaseUrl() {
@@ -79,7 +81,7 @@ export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number
       } catch { /* reporting only */ }
     })()
   }
-  const budget = createXeroRunBudget(maxCalls, { open, limit, onHold: logHold })
+  const budget = createXeroRunBudget(maxCalls, { open, limit, onHold: logHold, ...(options.now ? { now: options.now } : {}) })
   let stopped = false
   let confirmed = false
   let finishing: Promise<void> | null = null
