@@ -1134,7 +1134,9 @@ export async function reportStalledPendingChargebacks(now: Date = new Date(), li
           where: { entityId: row.orderId, action: 'payment_removal_credit_note_withdrawn', description: { contains: WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE }, createdAt: { gte: waiting.createdAt, ...(resolved ? { gt: resolved.createdAt } : {}) } },
           orderBy: { createdAt: 'asc' }, select: { createdAt: true },
         }) : null
-        const since = stamp && legacy ? (legacy.createdAt < stamp.createdAt ? legacy : stamp) : (stamp ?? legacy)
+        // A hold with neither a stamp nor a matching report (made before the stamp existed, over removals that had no credit note, so no withdrawal report was written) still has a clock: the waiting removal's own
+        // timestamp, the earliest moment it can have been held. Only reached where no stamp or report exists, so a stamped hold never takes it.
+        const since = stamp && legacy ? (legacy.createdAt < stamp.createdAt ? legacy : stamp) : (stamp ?? legacy ?? waiting)
         if (!since || now.getTime() - since.createdAt.getTime() < PENDING_CHARGEBACK_STALL_MS) continue
         const already = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', createdAt: { gte: since.createdAt } }, select: { id: true } })
         if (already) continue
