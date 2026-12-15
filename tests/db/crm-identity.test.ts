@@ -585,6 +585,51 @@ test('beforeMembers (the storefront step) sees exactly the members to erase befo
   assert.equal(await live(a) || await live(b), false)
 })
 
+test('COMPLETE is stamped only when every saved member is erased: a member another run appended and left live is erased first, never left behind under a COMPLETE request', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  const a = await customer('a', `cmp.${RUN}@example.test`)
+  const c = await customer('c', `cmp.${RUN}+c@example.test`)
+  // d is a record ANOTHER run appended to the saved list (and has not erased yet): written straight to the request while this run is between its head member and the final phase
+  const d = await customer('d', `cmp-other.${RUN}@example.test`)
+  const request = await db.customerClusterErasure.create({ data: { requestedCustomerId: a, memberIds: [c, a], requestedByUserId: userId } })
+  let appended = false
+  const result = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId }, {
+    eraseCustomer: eraseCustomerPersonalData,
+    beforeMember: async (memberId) => {
+      if (memberId !== c || appended) return
+      appended = true
+      await db.customerClusterErasure.update({ where: { id: request.id }, data: { memberIds: [d, c, a] } })
+    },
+  })
+  assert.equal(result.success, true, JSON.stringify(result))
+  for (const id of [a, c, d]) assert.ok((await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt, 'every saved member is erased by the time the request is COMPLETE')
+  assert.equal((await db.customerClusterErasure.findUniqueOrThrow({ where: { id: request.id } })).status, 'COMPLETE')
+})
+
+test('a refusal of the storefront step on the mid-run (extras) call reaches the operator as the step wrote it: no second "resumes it" prefix and no "N of M" count', { skip }, async (t) => {
+  const { RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  const a = await customer('a', `mid.${RUN}@example.test`)
+  const c = await customer('c', `mid.${RUN}+c@example.test`)
+  let calls = 0
+  const result = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a, c].sort(), beforeMembers: async (_ids, _request, erasedSoFar) => {
+    calls += 1
+    return calls === 1 ? null : `STEP TEXT after ${erasedSoFar} erased`
+  } }, {
+    eraseCustomer: eraseCustomerPersonalData,
+    // an alias of the same mailbox joins while the head member is being erased
+    beforeMember: async (memberId) => { if (memberId === c && calls === 1) await customer('e', `mid.${RUN}+e@example.test`) },
+  })
+  assert.equal(calls, 2, 'the extras call happened')
+  assert.equal(result.success, false)
+  assert.equal((result as { error: string }).error, 'STEP TEXT after 1 erased')
+})
+
 test('a record SPARED by an open erasure (excluded) is never asked about or erased by another click: the resume leaves it out and its own Anonymise is refused', { skip }, async (t) => {
   const { db, RUN, customer, cleanup } = await setup()
   t.after(cleanup)

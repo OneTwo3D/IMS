@@ -31,6 +31,12 @@ export const ERASURE_FAILURE_ACTION = 'gdpr_erasure_failed'
  * no storefront account or orders (local only). Ids, outcomes and counts only: no name, email or address. Retained like the erasure record itself.
  */
 export const STOREFRONT_ERASURE_REQUEST_ACTION = 'gdpr_storefront_erasure_requested'
+/**
+ * What the storefront step says when it stops because the request is no longer open. The cluster erasure passes these two through unchanged (no "stays open, click again to resume" prefix):
+ * a CANCELLED request is not resumed (a new click starts a new request), and a COMPLETE one has nothing left to do.
+ */
+export const STOREFRONT_STOP_CANCELLED = 'This erasure request was cancelled while the storefront step was running. No further storefront request was sent; records already erased stay erased. Clicking Anonymise again would start a NEW request over the whole person.'
+export const STOREFRONT_STOP_COMPLETE = 'This erasure request was completed by another click while the storefront step was running. Nothing more is to be erased; no further storefront request was sent.'
 
 /** Actions the activity-log cleanup must never age out. Spread, do not retype. */
 export const ERASURE_RETAINED_ACTIONS: readonly string[] = [ERASURE_RECORD_ACTION, STOREFRONT_ERASURE_REQUEST_ACTION]

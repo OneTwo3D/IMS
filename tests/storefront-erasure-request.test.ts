@@ -259,6 +259,7 @@ test('step: a refusal on a mid-run call does not claim nothing was erased (the c
   const refusal = await step.run(['c9'], 'req1', 1)
   assert.match(refusal!, /no usable email/)
   assert.ok(!/Nothing was erased/.test(refusal!))
+  assert.match(refusal!, /stays open and clicking Anonymise again resumes it/)
   state.customers = [{ id: 'c3', email: 'z@z.co', _count: { shoppingLinks: 0 } }]
   assert.equal(await step.run(['c3'], 'req1', 1), null)
   assert.equal(step.summary.mode, 'storefront', 'a later local-only call does not downgrade the mode')
@@ -270,9 +271,27 @@ test('step: a send failure on a mid-run call says earlier records were already e
   state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }]
   state.fetchResult = () => Response.json({}, { status: 500 })
   const r = await runStep(['c1'], 2)
-  assert.match(r.error!, /already erased in IMS and at the storefront/)
+  assert.match(r.error!, /already erased in IMS \(and, where they had a storefront account or orders, at the storefront\)/)
   assert.match(r.error!, /resumes it/)
   assert.ok(!/Nothing was erased/.test(r.error!))
+})
+
+test('step: a request COMPLETED by another click is reported as completed, not cancelled, and audited as such; a cancel says a new click starts a NEW request', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }]
+  state.request = { status: 'COMPLETE', memberIds: ['c1'], excludedMemberIds: [] }
+  const done = await runStep(['c1'])
+  assert.match(done.error!, /completed by another click/)
+  assert.doesNotMatch(done.error!, /cancelled/)
+  assert.ok(state.logged.some((l) => (l.metadata as { outcome: string }).outcome === 'stopped-completed'))
+  assert.ok(!state.logged.some((l) => (l.metadata as { outcome: string }).outcome === 'stopped-cancelled'))
+  assert.equal(state.fetchCalls.length, 0)
+  reset()
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }]
+  state.request = { status: 'CANCELLED', memberIds: ['c1'], excludedMemberIds: [] }
+  const cancelled = await runStep(['c1'])
+  assert.match(cancelled.error!, /NEW request/)
+  assert.doesNotMatch(cancelled.error!, /resumes it/)
 })
 
 const spareReq = (spared: string[], keys: Record<string, unknown> = {}) => { state.request = { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: spared, memberIdentityKeys: keys } }
@@ -481,7 +500,7 @@ test('step: a refusal after this click already sent storefront requests on a RES
   let posts = 0
   state.fetchResult = () => (posts++ === 0 ? Response.json({ request_id: 41, status: 'completed', replayed: false }, { status: 200 }) : Response.json({ code: 'x' }, { status: 500 }))
   const failed = await runStep(['c1', 'c2'])
-  assert.match(failed.error ?? '', /already erased in IMS and at the storefront, and this click made the storefront erase 1 more record that IMS has not erased yet/)
+  assert.match(failed.error ?? '', /already erased in IMS \(and, where they had a storefront account or orders, at the storefront\), and this click made the storefront erase 1 more record that IMS has not erased yet/)
 })
 
 test('step: the account email is read for EVERY storefront customer id of the spared record, including ids only its orders carry', async () => {
