@@ -809,11 +809,11 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
           console.error('wc_hand_link: could not point the link-time warehouse task at the recorded warehouse id; search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: errName(healError) })
         }
       } catch (surfaceError) {
-        // Only a module that failed to load reaches here (every step above logs its own failure). The warehouse-id heal never ran either, so say so under its own label:
-        // a same-status redelivery or the push sweep's heal covers it later.
+        // Only a module that failed to load reaches here (every step above logs its own failure). The live-status refine, the check-it task and the warehouse-id heal
+        // all never ran. The push sweep's heal is NOT a backstop here (it already ran and missed, and runs once per id record): only a redelivery of the same status heals it.
         const surfaceErrorName = surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError
-        console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
-        console.error('wc_hand_link: the link-time warehouse-id heal was SKIPPED because a module failed to load; if the warehouse task says the warehouse id is not yet known, search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
+        console.error('wc_hand_link: link-time follow-ups SKIPPED because a module failed to load (live-status refine, check-it task for a standing "not verified" hold, warehouse-id heal); the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
+        console.error('wc_hand_link: the check-it task and the link-time warehouse-id heal were SKIPPED because a module failed to load; check the order in WooCommerce, and if the warehouse task says the warehouse id is not yet known, search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
       }
       await logActivity({
         userId: input.userId,

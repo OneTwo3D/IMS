@@ -408,6 +408,50 @@ test('L1 (lows2): the heal waits for a raiser that is mid-transaction under the 
   assert.equal(after[0]!.externalOrderId, 'M-RACE', 'the placeholder committed by the raiser was healed')
 })
 
+test('L1b (lows2): freshlyLinked: a committed placeholder task is healed to the recorded warehouse id', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `lf1-${randomUUID().slice(0, 8)}`, { state: 'SYNCED', externalOrderId: 'M-FRESH', externalOrderNumber: 'M-FRESH-N', pushedAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  const ops = await import('../../lib/domain/wms/operator-tasks.ts')
+  await w.db.$transaction(async (tx) => {
+    await ops.raiseWmsOperatorTask(tx as never, {
+      connector: 'mintsoft', orderId: s.orderId, externalOrderId: s.orderId, reason: 'HAND_LINKED_WC_CANCEL', queryText: 'placeholder',
+      dedupeBasis: `fresh:${Date.now()}`,
+      payload: { orderNumber: null, externalOrderNumber: null, handLinked: { kind: 'cancelled', wcOrderId: s.externalOrderId, fingerprint: '["cancelled","cancelled"]', warehouseIdUnknown: true } },
+    })
+  })
+  await w.hand.healHandLinkedWarehouseIdTasks(s.orderId, { freshlyLinked: true })
+  const after = await tasks(w, s.orderId)
+  assert.equal(after.length, 1)
+  assert.equal(after[0]!.externalOrderId, 'M-FRESH', 'the placeholder was pointed at the recorded warehouse id')
+})
+
+test('L1c (lows2): freshlyLinked: with no open placeholder task the heal is a no-op and never takes the order lock', { skip }, async (t) => {
+  const w = await world()
+  const s = await seed(w, `lf2-${randomUUID().slice(0, 8)}`, { state: 'SYNCED', externalOrderId: 'M-FRESH2', externalOrderNumber: 'M-FRESH2-N', pushedAt: new Date() })
+  t.after(() => cleanup(w, s.orderId))
+  // handLinked stays TRUE: the default path would queue on the lock; the freshlyLinked path asks only for the task.
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const lockTaken = new Promise<void>((resolve) => { locked = resolve })
+  const holder = w.db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${s.orderId} FOR UPDATE`
+    locked()
+    await held
+  }, { timeout: 30_000 })
+  await lockTaken
+  try {
+    const started = Date.now()
+    await w.hand.healHandLinkedWarehouseIdTasks(s.orderId, { freshlyLinked: true })
+    assert.ok(Date.now() - started < 2_000, 'returned without waiting for the lock')
+    assert.equal((await tasks(w, s.orderId)).length, 0)
+  } finally {
+    release()
+    await holder
+  }
+})
+
 test('L2 (lows2): a read error after a committed bind (the order lookup) does not fail the bind: it still reports bound, and the link stays bound', { skip }, async (t) => {
   const w = await world()
   const s = await seed(w, `lh2-${randomUUID().slice(0, 8)}`, { state: 'AMBIGUOUS_CREATE', lastAttemptAt: new Date() })

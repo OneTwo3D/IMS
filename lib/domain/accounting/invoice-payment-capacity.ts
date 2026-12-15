@@ -808,14 +808,14 @@ export async function guardInvoicePaymentCapacity(
  */
 export async function retireOverSettlingInvoicePayment(
   client: Pick<Prisma.TransactionClient, 'accountingSyncLog'>,
-  params: { entryId: string; claim: HeldClaim; reason: string },
+  params: { entryId: string; claim: HeldClaim; reason: string; /** The row was (possibly) sent: a stale abandonedBeforeRemoteCall left by a revival must not stand as proof it never was. */ clearAbandonedFlag?: boolean },
 ): Promise<boolean> {
   const retired = await client.accountingSyncLog.updateMany({
     where: {
       ...heldClaimWhere(params.entryId, params.claim),
       externalTransactionId: null,
     },
-    data: { status: 'CANCELLED', errorMessage: params.reason, processingStartedAt: null },
+    data: { status: 'CANCELLED', errorMessage: params.reason, processingStartedAt: null, ...(params.clearAbandonedFlag ? { abandonedBeforeRemoteCall: false } : {}) },
   })
   return retired.count > 0
 }
