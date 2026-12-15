@@ -76,6 +76,22 @@ export function nextFirstClosedAt(status: string, previous: Date | null | undefi
   return previous ?? ((RESOLVED_WITHOUT_RESTOCK as readonly string[]).includes(status) ? now : null)
 }
 
+/**
+ * Stamps `firstClosedAt` for a status edit, atomically and at most once: the `firstClosedAt: null` guard is evaluated by Postgres on the row's latest committed
+ * version (after waiting on a concurrent edit's row lock), so two edits made at the same moment cannot overwrite each other's first close; the first writer wins.
+ * Call it in the same transaction as the status write. A status that is not a close (see nextFirstClosedAt) stamps nothing.
+ */
+export async function stampFirstClose(
+  tx: { wmsReturnsInbox: { updateMany: (args: { where: { id: string; firstClosedAt: null }; data: { firstClosedAt: Date } }) => Promise<{ count: number }> } },
+  id: string,
+  status: string,
+  now: Date,
+): Promise<boolean> {
+  if (nextFirstClosedAt(status, null, now) == null) return false
+  const stamped = await tx.wmsReturnsInbox.updateMany({ where: { id, firstClosedAt: null }, data: { firstClosedAt: now } })
+  return stamped.count > 0
+}
+
 const OPEN_STATUSES = ['IN_TRANSIT', 'PARTIALLY_RECEIVED', 'PARTIALLY_WRITTEN_OFF'] as const
 
 export const ledgerKey = (orderId: string, productId: string) => `${orderId}\u0000${productId}`

@@ -13,7 +13,7 @@ import { z } from 'zod'
 import { readReceiptAccounting } from '@/lib/domain/sales/return-expectation-receipt'
 import { ReturnExpectationError } from '@/lib/domain/sales/return-expectation'
 import { restockWmsReturnInboxTx, UnsellableAtThreePlRefusal, type WmsReturnRestockActivityMetadata } from '@/lib/domain/inventory/wms-return-restock'
-import { nextFirstClosedAt } from '@/lib/domain/inventory/return-parcel-ledger'
+import { stampFirstClose } from '@/lib/domain/inventory/return-parcel-ledger'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
@@ -5859,7 +5859,6 @@ export async function updateMintsoftReturnInboxStatus(
       id: true,
       externalReturnId: true,
       status: true,
-      firstClosedAt: true,
     },
   })
   if (!item) {
@@ -5876,17 +5875,21 @@ export async function updateMintsoftReturnInboxStatus(
   // Compare-and-set: a restock that committed after the read above left the row RESTOCKED, and an
   // unconditional update by id would overwrite that and let a second restock through. Postgres re-checks
   // this predicate after waiting on the restock's row lock, so the loser matches nothing.
-  const written = await db.wmsReturnsInbox.updateMany({
-    where: { id: item.id, connector: 'mintsoft', status: { not: 'RESTOCKED' } },
-    data: {
-      status: parsedStatus.data,
-      resolvedAt: isResolvedStatus ? new Date() : null,
-      // The parcel ledger's fence reads the FIRST Replaced / Refunded only close, never cleared (a re-close or a trip through New must not move the row past a refund made in between).
-      firstClosedAt: nextFirstClosedAt(parsedStatus.data, item.firstClosedAt, new Date()),
-      resolutionNote: !isResolvedStatus
-        ? null
-        : `Marked ${parsedStatus.data.toLowerCase().replace(/_/g, ' ')} from Mintsoft sync dashboard`,
-    },
+  const now = new Date()
+  const written = await db.$transaction(async (tx) => {
+    const result = await tx.wmsReturnsInbox.updateMany({
+      where: { id: item.id, connector: 'mintsoft', status: { not: 'RESTOCKED' } },
+      data: {
+        status: parsedStatus.data,
+        resolvedAt: isResolvedStatus ? now : null,
+        resolutionNote: !isResolvedStatus
+          ? null
+          : `Marked ${parsedStatus.data.toLowerCase().replace(/_/g, ' ')} from Mintsoft sync dashboard`,
+      },
+    })
+    // The parcel ledger's fence reads the FIRST Replaced / Refunded only close, never cleared (a re-close or a trip through New must not move the row past a refund made in between). Stamped here, in the same transaction, with a null guard evaluated against the latest committed row, so two edits at the same moment cannot overwrite each other's first close.
+    if (result.count > 0) await stampFirstClose(tx, item.id, parsedStatus.data, now)
+    return result
   })
   if (written.count === 0) {
     return { success: false, error: 'This Mintsoft return has already been restocked.' }
