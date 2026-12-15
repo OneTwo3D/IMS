@@ -1,2 +1,0 @@
-### Allocation PUT proof follow-ups (Xero sync)
-- Xero supplier credit note allocation: the record that the allocation request was about to be sent is now written only while IMS still holds the row's claim (no request is sent otherwise), rows already retrying with the "Allocation not confirmed" mark get the record by a one-time update, the help page also describes the refused-then-entered-by-hand case, and tests now cover the record against a real database and every fence call in the sync processor.

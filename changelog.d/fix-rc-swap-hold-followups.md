@@ -1,5 +1,0 @@
-### Reverse-charge swap: holds on zero-rated routes, the release sweep and the save message (accounting)
-- A held invoice on the EU B2B or scheme zero-rated route is no longer moved to the reverse-charge sales tax type (and then stranded as "order changed") when its reverse-charge rate's own type is the zero-rated type; only ordinary-route lines are re-typed.
-- The scheduled invoice-number release no longer posts an already-treated ordinary-route hold that carries a reverse-charge line on the wrong code: if the reverse-charge sales tax type differs from the one the hold was parked with (or it was parked with none), the hold stays pending with a note to re-import the order.
-- Saving a reverse-charge sales tax type the stored Xero tax list cannot confirm yet (list missing, stale, or the code newer than the hourly refresh) now says the list is not up to date and to retry, instead of advising another code. Only that field is refused; other settings in the same save are stored.
-- Tests: treated B2B hold across a swap change; sweep on a legacy treated reverse-charge hold; stale-list save refusal.

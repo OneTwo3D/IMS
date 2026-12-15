@@ -14,6 +14,28 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '5.17.0',
+    date: '2026-12-15',
+    title: 'New app shell and design foundation, Xero parallel draft invoices (switched off), returns and refund proof hardening, erasure through WooCommerce, and a shared Xero call budget',
+    summary: 'Release with 26 additive migrations and no required operator actions. A new top bar with status pills and search, a collapsible sidebar and a shared colour and status design foundation; IMS draft sales invoices beside Xeroom and a partial-payment-removal credit note (both built, switched off); only physically returned units now count as returned, one return parcel proves one refund; Anonymise can ask the shop to run its own erasure (built, switched off); a Xero daily call budget shared by every IMS process; and many accounting, tax-mapping, deployment and test-rig fixes.',
+    userMessage: 'IMS 5.17 has a new top bar with status pills and search, a collapsible sidebar, and HS Code Review now lives on the Products page. Returns are stricter: a refund no longer counts as proof that goods came back, and one logged return parcel proves only one refund; finance can write off a return that never arrived. Customer erasure records are fuller and Anonymise can ask the shop to run its own erasure (built, switched off). IMS draft invoices beside Xeroom and the credit note for a partly removed Xero payment are built, switched off. Several migrations run on deploy; there is nothing you must do.',
+    userHighlights: [
+      'New top bar with status pills and search, a collapsible sidebar, and a shared colour and status design foundation.',
+      'HS Code Review moves from the sidebar to the Products page.',
+      'Returns in transit: only physically returned units count as returned, a logged return parcel proves one refund, and finance can write off a return that never arrived.',
+      'Erasure: records count orders posted to Xero by Xeroom, held-back and spared records are checked against every storefront account, and Anonymise can ask WooCommerce to erase (switched off).',
+      'Xero: IMS draft sales invoices beside Xeroom and a credit note for a partly removed payment are built, switched off; the daily call budget is shared by every IMS process.',
+      'Customer search handles percent and underscore literally and is faster; search errors are shown.',
+    ],
+    technicalHighlights: [
+      '26 additive migrations, including four concurrent customer trigram indexes with a validation migration, outbound_shadow_writes.compacted_at, xero_api_call_budget and accounting_journal_confirmations.',
+      'New setting XERO_DAY_CALL_BUDGET (default 950); xero_partial_payment_removal_credit_note_enabled and the Woo erasure setting default off.',
+      'Optional one-off: npm run wc:hand-linked-warehouse-state:backfill (dry run, then apply); one storefront tax-rate import after deploy.',
+      'An instance that does not declare IMS_INSTANCE_ROLE fails closed; cron heartbeat configuration is parsed one way; the readiness snapshot moves to /var/lib/ims-readiness.',
+      'Outbound shadow records are compacted six months after a destination goes live.',
+    ],
+  },
+  {
     version: '5.16.0',
     date: '2026-12-12',
     title: 'Allocated Inventory is reconciled to an expected level, erasure records the Xero copy as kept by law, and several accounting and deployment fixes',

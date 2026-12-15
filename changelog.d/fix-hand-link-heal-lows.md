@@ -1,5 +1,0 @@
-### Hand-linked warehouse-id task heal: link-time race, lookup-failure warning, retirement wording (sales, accounting)
-- Linking a hand-made order to a refused WooCommerce order now also points any warehouse task raised inside the link transaction at the recorded warehouse id, once the link has committed. Before, a create in flight while the link was written could leave that task saying the warehouse id was not yet known until the same status was delivered again.
-- When the push sweep records a warehouse id but cannot look up the order afterwards, it now writes a warning to the activity log (system entries) as well as the console, so the unhealed task is visible to an operator.
-- A parallel-draft Xero invoice row that carries an invoice-number stamp but was proven never sent is no longer worded as "a stray DRAFT may exist in Xero", and its outbox job is shadowed rather than marked succeeded, like a row that was never attempted.
-- Docs: none — corrects the timing of an internal task update, an activity-log warning and the wording of an internal retirement message; no operator screen or workflow changes.

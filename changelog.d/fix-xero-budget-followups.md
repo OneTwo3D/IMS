@@ -1,7 +1,0 @@
-### Xero shared call budget: follow-ups from review (xero)
-- The EU VAT shadow report's Xero reads and the organisation read made when Xero is connected now spend a call from the shared Xero day budget like every other call (a spent or unreadable count refuses the call, nothing is sent; at connect it asks you to try again). The reconciliation pack command stays off the shared count because it is read-only toward the database; the docs say so.
-- A call held by the outbound-write kill switch is refused before any call is counted (tested). The connection check is still asked once, as the last step before sending, so a call it refuses is counted and then given back.
-- Giving a counted call back now returns exactly the hour it was taken from (previously the newest hour, which could be a different one when the hour changed in between).
-- If the shared count cannot be read during a retry after Xero's own `429`, the call now reports that real `429` instead of an unexplained failure; waiting for the count's database lock now gives up after 5 seconds instead of hanging.
-- Documented that every IMS process must carry the same `XERO_DAY_CALL_BUDGET`.
-- Tests: retry spends a second call, a refusal on a retry is not marked as unsent, release on the egress and deadline refusals and the exact hour, no count taken when a local limit or the kill switch refuses first, plus database tests for the exact-hour release, the lock timeout and the direct-read reservation.
