@@ -72,7 +72,14 @@ export async function upsertStorefrontTaxMapping(
   tx: StorefrontMappingClient,
   key: { connector: string; externalTaxRateId: string },
   fields: StorefrontMappingFields,
-): Promise<{ created: boolean }> {
+  /**
+   * THE GUARD OF A WRITER THAT DECIDED FROM A ROW IT READ EARLIER: `{ taxRateId }` writes only if the existing row still names that IMS rate; `'absent'` only if there is no row. Otherwise the
+   * conflict branch updates nothing and the answer is `applied: false` (no row lock is taken: the condition is evaluated against the row's latest committed version in the statement itself).
+   * Without a guard the write is unconditional, as before.
+   */
+  guard?: { taxRateId: string } | 'absent',
+): Promise<{ created: boolean; applied: boolean }> {
+  const only = guard === undefined ? Prisma.empty : guard === 'absent' ? Prisma.sql`WHERE false` : Prisma.sql`WHERE ${T}."taxRateId" = ${guard.taxRateId}`
   await lockStorefrontMappingWrites(tx)
   const rows = await tx.$queryRaw<Array<{ created: boolean }>>(Prisma.sql`
     INSERT INTO ${T} (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "externalClass", "taxRateId", "createdAt", "updatedAt")
@@ -85,8 +92,9 @@ export async function upsertStorefrontTaxMapping(
       "taxRateId" = EXCLUDED."taxRateId",
       "updatedAt" = now(),
       store_identity = CASE WHEN ${sameMeaning(oldCol, newCol)} THEN ${T}.store_identity ELSE NULL END
+    ${only}
     RETURNING (xmax = 0) AS created`)
-  return { created: rows[0]?.created === true }
+  return { created: rows[0]?.created === true, applied: rows.length === 1 }
 }
 
 /** Re-points the existing mapping row at another IMS rate. The row keeps its stamp only if it is the same IMS rate; otherwise the stamp is cleared by this same statement. No such row is an error. */

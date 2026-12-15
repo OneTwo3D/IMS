@@ -128,10 +128,10 @@ test('THE HELPER (lib/tax/storefront-mapping-write.ts): an upsert or a re-point 
     const key = { connector: 'woocommerce', externalTaxRateId: r.ids[1]! }
     const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: 'standard', taxRateId: a.id }
     const stampOf = async () => (await rowOf(r, r.ids[1]!))?.storeIdentity
-    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: true })
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: true, applied: true })
     assert.equal(await stampOf(), null, 'a created row is unstamped')
     await stamp(r, r.ids[1]!)
-    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: false })
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: false, applied: true })
     assert.equal(await stampOf(), STORE, 'an upsert that changes nothing keeps the stamp')
     await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, { ...fields, externalName: `  ${r.tag.toLowerCase()}   a `, externalCountry: 'uk', externalRatePct: '20', externalClass: '' }))
     assert.equal(await stampOf(), STORE, 'the same rate by R13\'s comparisons keeps it')
@@ -262,5 +262,36 @@ test('IMPORT never maps a store rate to an inactive IMS rate: an ACTIVE namesake
     assert.match(third.errors[0]!, new RegExp(`${r.ids[1]}.*not mapped`))
     assert.equal(await rowOf(r, r.ids[1]!), before, 'the refused rate wrote no row')
     assert.ok(dead.id)
+  })
+})
+
+test('IMPORT: one name, two percentages / countries, never share one IMS rate (a first load with "VAT" 20% GB and "VAT" 19% DE)', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    wcRates = [wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000', { country: 'GB' }), wcRate(Number(r.ids[1]), `${r.tag} VAT`, '19.0000', { country: 'DE' })]
+    const result = await r.importWcTaxRates()
+    const gb = await rowOf(r, r.ids[0]!)
+    const de = await rowOf(r, r.ids[1]!)
+    assert.notEqual(gb?.taxRateId, de?.taxRateId, 'two rates')
+    const deRate = await r.db.taxRate.findUniqueOrThrow({ where: { id: de!.taxRateId } })
+    assert.equal(Number(deRate.rate), 0.19)
+    assert.equal(deRate.countryCode, 'DE')
+    assert.equal(result.mappedRates, 2)
+    assert.deepEqual(result.errors, [])
+  })
+})
+
+test('IMPORT: a mapping another writer re-pointed after the import read it is NOT overwritten (the write is conditional on the row as read), and the helper reports applied:false', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH' } })
+    const b = await r.db.taxRate.create({ data: { name: `${r.tag} B`, rate: '0.2000', usedFor: 'BOTH' } })
+    const key = { connector: 'woocommerce', externalTaxRateId: r.ids[1]! }
+    const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: 'standard', taxRateId: a.id }
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, 'absent')), { created: true, applied: true })
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, 'absent')), { created: false, applied: false }, 'a row that appeared meanwhile is not overwritten')
+    await r.db.shoppingTaxRateMapping.update({ where: { connector_externalTaxRateId: { connector: 'woocommerce', externalTaxRateId: r.ids[1]! } }, data: { taxRateId: b.id } })
+    const stale = await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }))
+    assert.equal(stale.applied, false)
+    assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, b.id, 'the other writer\'s value stands')
+    assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, { ...fields, taxRateId: a.id }, { taxRateId: b.id }))).applied, true)
   })
 })

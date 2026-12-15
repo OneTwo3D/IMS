@@ -158,23 +158,6 @@ test('a mapping to a replaced rate may be re-pointed at its own replacement (com
   assert.equal(plan('other').refusal, 'NOT_A_DUPLICATE')
 })
 
-test('DROP: an unadopted mapping can be dropped with a digest and one log row; an adopted one and an unknown one are refused', async () => {
-  const maps = [{ externalTaxRateId: '112', externalName: 'a', taxRateId: 'old', storeIdentity: null }, { externalTaxRateId: '150', externalName: 'b', taxRateId: 'zold', storeIdentity: 'https://s' }]
-  const refused = planStorefrontMappingRepoint([{ externalTaxRateId: '150', targetTaxRateId: null }, { externalTaxRateId: '999', targetTaxRateId: null }], maps, RATES)
-  assert.deepEqual(refused.rows.map((r) => r.refusal), ['DROP_ADOPTED', 'NO_SUCH_MAPPING'])
-  assert.deepEqual(parseRepointChoices(['drop:112']), [{ externalTaxRateId: '112', targetTaxRateId: null }])
-  const f = fakeDb(maps as never)
-  const deleted: string[] = []
-  ;(f.db.shoppingTaxRateMapping as unknown as { delete: (a: { where: { connector_externalTaxRateId: { externalTaxRateId: string } } }) => Promise<unknown> }).delete = async (a) => { deleted.push(a.where.connector_externalTaxRateId.externalTaxRateId); return {} }
-  const choices = [{ externalTaxRateId: '112', targetTaxRateId: null }]
-  const plan = await previewStorefrontMappingRepoint(f.db as never, choices)
-  assert.equal((await applyStorefrontMappingRepoint(f.db as never, choices, 'f'.repeat(64))).outcome, 'REFUSED')
-  assert.deepEqual(deleted, [])
-  assert.equal((await applyStorefrontMappingRepoint(f.db as never, choices, plan.digest)).outcome, 'APPLIED')
-  assert.deepEqual(deleted, ['112'])
-  assert.deepEqual(f.rows.map((r) => r.action), ['storefront_tax_mapping_dropped'])
-})
-
 // [mutation: the FOR UPDATE row lock removed -> the lock-mappings expectation fails; the digest holds each row's CURRENT rate, so a row another writer moved after the preview refuses]
 test('a mapping another writer re-pointed after the preview makes the digest stale: nothing is written', async () => {
   const f = fakeDb()

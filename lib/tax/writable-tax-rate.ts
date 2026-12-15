@@ -23,8 +23,9 @@
  * TAX RATE ROW LOCK ORDER (the one place it is written down; tests/tax/tax-rate-lock-order-census.test.ts pins it). Every transaction that takes row locks on more than one tax_rates row takes
  * them in ONE statement, `... WHERE id = ANY(...) ORDER BY id FOR <mode>`, i.e. ascending id, and never one row after another in a later statement:
  *   - order writers (createSalesOrder, cloneSalesOrder, the WooCommerce order import): lockOrderNamedTaxRate = line rates + the active named rate, FOR SHARE, then the line resolution;
- *   - resolveWritableTaxRateIds / shareLockOrderTaxRates: the ids they rely on, FOR SHARE (a replaced-rate chain's later hops are locked after, in hop order; a replacement is a newer row that
- *     the re-key creates and that no other locker can hold until that commit);
+ *   - resolveWritableTaxRateIds / shareLockOrderTaxRates: the ids they rely on, FOR SHARE (a replaced-rate chain's later hops are locked after, in hop order; a replacement is a newer row, and a
+ *     hop to it can wait on a locker that already holds it, such as the storefront re-point's ordered FOR SHARE of its targets; the cycle that could form is aborted by Postgres and both sides roll
+ *     back whole, so it costs a retry, not consistency);
  *   - the tax import (lib/tax/purchase-tax-import.ts): every row a write will replace, narrow or deactivate, FOR UPDATE, up front;
  *   - the re-key apply: every active rate, FOR NO KEY UPDATE, up front (already id order);
  *   - lockTaxRateForEdit: ONE row (a single-row lock cannot form a cycle with an ordered locker).

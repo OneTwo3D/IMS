@@ -887,7 +887,8 @@ export async function updateShoppingTaxRateMapping(
   // The shared mapping-write lock FIRST, before the rate row is locked by the resolution below (one global order: mapping lock, then rate rows).
   await lockStorefrontMappingWrites(tx)
   const writableTaxRateId = (await resolveWritableTaxRateId(tx, taxRateId)) ?? taxRateId
-  const before = await tx.shoppingTaxRateMapping.findUnique({ where: { connector_externalTaxRateId: { connector: 'woocommerce', externalTaxRateId } }, select: { taxRateId: true } })
+  // The row is read FOR UPDATE, after the rate lock (the order the storefront re-point uses), so the 'from' the audit row records is the value this write replaces, not one a concurrent re-point is about to change.
+  const before = (await tx.$queryRaw<Array<{ taxRateId: string }>>`SELECT "taxRateId" FROM shopping_tax_rate_mappings WHERE connector = 'woocommerce' AND "externalTaxRateId" = ${externalTaxRateId} FOR UPDATE`)[0] ?? null
   // Re-pointing a mapped rate at another IMS rate ends any ownership stamp on the row (lib/tax/storefront-mapping-write.ts); re-mapping to the same rate keeps it.
   await repointStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId }, writableTaxRateId)
   // The audit row commits with the change (the transactional logger throws, which rolls the change back); a re-map to the same rate changes nothing and logs nothing.

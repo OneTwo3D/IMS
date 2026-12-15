@@ -1,12 +1,11 @@
 /**
- * THE OPERATOR STEP THAT RE-POINTS (OR DROPS) STOREFRONT TAX-RATE MAPPINGS (npm run tax:mapping-repoint).
+ * THE OPERATOR STEP THAT RE-POINTS STOREFRONT TAX-RATE MAPPINGS (npm run tax:mapping-repoint).
  *
  * A mapping row names the IMS rate a WooCommerce rate id resolves to. When it names an inactive or re-key-replaced rate (lib/tax/storefront-mapping-readiness.ts lists them), the operator picks, per
- * WooCommerce rate, the ACTIVE IMS rate it should map to; this applies that choice. THE OWNER DECIDES THE TARGETS: nothing here chooses one. A mapping whose store rate no longer exists (the
- * adoption can never reach it) is DROPPED instead (`--drop <woo id>`), and only while it is unadopted.
+ * WooCommerce rate, the ACTIVE IMS rate it should map to; this applies that choice. THE OWNER DECIDES THE TARGETS: nothing here chooses one.
  *
  *   planStorefrontMappingRepoint   PURE. The choices and a snapshot -> one row per choice, each either OK or REFUSED with a closed code, and a digest of what the operator saw.
- *   applyStorefrontMappingRepoint  WRITES, and only for the digest of the plan the operator saw. One transaction: the Xero tax-code lock, the mapping write lock, every target rate row locked in ONE
+ *   applyStorefrontMappingRepoint  WRITES, and only for the digest of the plan the operator saw. One transaction: the Xero tax-code lock, the mapping write lock, every target rate row locked FOR SHARE in ONE
  *                                  statement in id order, the chosen mapping rows locked FOR UPDATE (so a concurrent mapper or import write of the same row waits and is then seen), the plan re-made from
  *                                  what is locked and compared with the digest (the digest covers each row's CURRENT rate, so a row changed meanwhile refuses), then every row re-pointed through
  *                                  repointStorefrontTaxMapping (which clears the ownership stamp) or deleted, and ONE ActivityLog row per mapping in the same transaction. All or nothing.
@@ -34,12 +33,10 @@ export const REPOINT_REFUSALS = {
   NOT_A_DUPLICATE: 'the target IMS rate is not a true duplicate of the rate the mapping names now (the differing field is named in the plan line), so the tax an invoice posts would change',
   DUPLICATE_CHOICE: 'the store rate id is chosen more than once',
   ALREADY_THERE: 'the mapping already names this rate (nothing to change)',
-  DROP_ADOPTED: 'the mapping is adopted (a live store rate vouched for it); only an unadopted mapping can be dropped',
 } as const
 export type RepointRefusal = keyof typeof REPOINT_REFUSALS
 
-/** `targetTaxRateId: null` = drop the mapping. */
-export type RepointChoice = { externalTaxRateId: string; targetTaxRateId: string | null }
+export type RepointChoice = { externalTaxRateId: string; targetTaxRateId: string }
 export type RepointRate = MappingRateFact
 export type RepointMapping = { externalTaxRateId: string; externalName: string; taxRateId: string; storeIdentity?: string | null }
 export type RepointRow = {
@@ -47,8 +44,7 @@ export type RepointRow = {
   externalName: string | null
   fromTaxRateId: string | null
   fromName: string | null
-  /** null = the mapping is dropped. */
-  toTaxRateId: string | null
+  toTaxRateId: string
   toName: string | null
   xeroTaxType: string | null
   /** The first field that differs from the rate the mapping names now, when refused as NOT_A_DUPLICATE. */
@@ -58,15 +54,13 @@ export type RepointRow = {
 export type RepointPlan = { rows: RepointRow[]; digest: string; applicable: number; refused: number }
 
 const ID = '[0-9A-Za-z_-]+'
-/** `<woo id>=<ims rate id>` (re-point) and `drop:<woo id>` (drop) -> typed; null on a malformed one. */
+/** `<woo id>=<ims rate id>` -> typed; null on a malformed one. */
 export function parseRepointChoices(args: readonly string[]): RepointChoice[] | null {
   const out: RepointChoice[] = []
   for (const arg of args) {
     const m = new RegExp(`^(${ID})=(${ID})$`).exec(arg)
-    const d = new RegExp(`^drop:(${ID})$`).exec(arg)
-    if (m !== null) out.push({ externalTaxRateId: m[1]!, targetTaxRateId: m[2]! })
-    else if (d !== null) out.push({ externalTaxRateId: d[1]!, targetTaxRateId: null })
-    else return null
+    if (m === null) return null
+    out.push({ externalTaxRateId: m[1]!, targetTaxRateId: m[2]! })
   }
   return out
 }
@@ -78,12 +72,11 @@ export function planStorefrontMappingRepoint(choices: readonly RepointChoice[], 
   const rows: RepointRow[] = choices.map((choice) => {
     const mapping = mappingBy.get(choice.externalTaxRateId) ?? null
     const from = mapping === null ? null : rateBy.get(mapping.taxRateId) ?? null
-    const to = choice.targetTaxRateId === null ? null : rateBy.get(choice.targetTaxRateId) ?? null
+    const to = rateBy.get(choice.targetTaxRateId) ?? null
     let refusal: RepointRefusal | null = null
     let differs: string | null = null
     if (seen.has(choice.externalTaxRateId)) refusal = 'DUPLICATE_CHOICE'
     else if (mapping === null) refusal = 'NO_SUCH_MAPPING'
-    else if (choice.targetTaxRateId === null) { if (mapping.storeIdentity != null) refusal = 'DROP_ADOPTED' }
     else if (to === null) refusal = 'TARGET_MISSING'
     else if (to.replacedById !== null) refusal = 'TARGET_REPLACED'
     else if (!to.active) refusal = 'TARGET_INACTIVE'
@@ -106,7 +99,7 @@ export function planStorefrontMappingRepoint(choices: readonly RepointChoice[], 
 }
 
 type Tx = {
-  shoppingTaxRateMapping: { findMany(args: { where: { connector: string } }): Promise<RepointMapping[]>; delete(args: { where: { connector_externalTaxRateId: { connector: string; externalTaxRateId: string } } }): Promise<unknown> }
+  shoppingTaxRateMapping: { findMany(args: { where: { connector: string } }): Promise<RepointMapping[]> }
   taxRate: { findMany(args: { select: Record<string, true> }): Promise<Array<Omit<RepointRate, 'rate'> & { rate?: { toString(): string } | string }>> }
   $executeRaw: unknown
   $queryRaw(query: Prisma.Sql): Promise<unknown>
@@ -147,8 +140,9 @@ export async function applyStorefrontMappingRepoint(db: RepointDb, choices: read
     // documented multi-row order in lib/tax/writable-tax-rate.ts), then the chosen mapping rows.
     await lockTaxCodeWrites(tx)
     await lockStorefrontMappingWrites(tx as never)
-    const targets = [...new Set(choices.flatMap((c) => (c.targetTaxRateId === null ? [] : [c.targetTaxRateId])))]
-    if (targets.length > 0) await tx.$queryRaw(Prisma.sql`SELECT id FROM tax_rates WHERE id = ANY(${targets}::text[]) ORDER BY id FOR NO KEY UPDATE`)
+    const targets = [...new Set(choices.map((c) => c.targetTaxRateId))]
+    // FOR SHARE: enough to keep every target from being deactivated, replaced or recoded under the plan, and it neither queues behind nor blocks the order writers' own FOR SHARE.
+    await tx.$queryRaw(Prisma.sql`SELECT id FROM tax_rates WHERE id = ANY(${targets}::text[]) ORDER BY id FOR SHARE`)
     // The shared mapping lock does not exclude another mapping writer (the Sync-page mapper, an import): the row lock does. Its UPDATE waits for this commit, or has committed before the snapshot below.
     await tx.$queryRaw(Prisma.sql`SELECT id FROM shopping_tax_rate_mappings WHERE connector = 'woocommerce' AND "externalTaxRateId" = ANY(${choices.map((c) => c.externalTaxRateId)}::text[]) ORDER BY id FOR UPDATE`)
     const { mappings, rates } = await snapshot(tx)
@@ -157,15 +151,12 @@ export async function applyStorefrontMappingRepoint(db: RepointDb, choices: read
     if (plan.digest !== confirm) return { outcome: 'REFUSED' as const, code: 'DIGEST_MISMATCH' as const, plan }
     for (const row of plan.rows) {
       const key = { connector: 'woocommerce', externalTaxRateId: row.externalTaxRateId }
-      if (row.toTaxRateId === null) await tx.shoppingTaxRateMapping.delete({ where: { connector_externalTaxRateId: key } })
-      else await repointStorefrontTaxMapping(tx as never, key, row.toTaxRateId)
+      await repointStorefrontTaxMapping(tx as never, key, row.toTaxRateId)
       await (tx.activityLog as { create(args: { data: Record<string, unknown> }): Promise<unknown> }).create({
         data: {
           userId: null, entityType: 'SETTING', entityId: null, tag: 'sync', level: 'INFO',
-          action: row.toTaxRateId === null ? 'storefront_tax_mapping_dropped' : 'storefront_tax_mapping_repointed',
-          description: row.toTaxRateId === null
-            ? `WooCommerce tax rate ${row.externalTaxRateId} (${row.externalName ?? ''}): unadopted mapping to IMS rate "${row.fromName ?? ''}" dropped (the store rate no longer exists)`
-            : `WooCommerce tax rate ${row.externalTaxRateId} (${row.externalName ?? ''}) re-pointed from IMS rate "${row.fromName ?? ''}" to active rate "${row.toName ?? ''}" (Xero tax type ${row.xeroTaxType ?? ''}); ownership stamp cleared, adopt again`,
+          action: 'storefront_tax_mapping_repointed',
+          description: `WooCommerce tax rate ${row.externalTaxRateId} (${row.externalName ?? ''}) re-pointed from IMS rate "${row.fromName ?? ''}" to active rate "${row.toName ?? ''}" (Xero tax type ${row.xeroTaxType ?? ''}); ownership stamp cleared, adopt again`,
           metadata: { externalTaxRateId: row.externalTaxRateId, fromTaxRateId: row.fromTaxRateId, toTaxRateId: row.toTaxRateId, xeroTaxType: row.xeroTaxType, planDigest: plan.digest, operator },
         },
       })

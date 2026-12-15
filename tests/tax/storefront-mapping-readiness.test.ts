@@ -76,11 +76,13 @@ test('the reader maps the database rows (Decimal to text) and only asks for the 
   const client = {
     shoppingTaxRateMapping: { findMany: async (args: unknown) => { asked = args; return [{ externalTaxRateId: '9', externalName: 'n', externalCountry: 'GB', externalRatePct: { toString: () => '20' }, storeIdentity: null, taxRateId: 'a' }] } },
     taxRate: { findMany: async () => [rate('a', 'A')] },
+    wooTaxRateWrite: { findMany: async () => [{ kind: 'CREATE', wooTaxRateId: '7' }, { kind: 'DELETE', wooTaxRateId: '7' }, { kind: 'UPDATE', wooTaxRateId: '8' }, { kind: 'DELETE', wooTaxRateId: '8' }, { kind: 'CREATE', wooTaxRateId: '8' }] },
   }
   const got = await readStorefrontTaxMappingInput(client, STORE)
   assert.deepEqual(asked, { where: { connector: 'woocommerce' } })
   assert.equal(got.mappings[0]!.externalRatePct, '20')
   assert.equal(got.storeIdentity, STORE)
+  assert.deepEqual(got.writerDeleted, ['7'], 'only a rate whose LATEST applied record is a DELETE')
 })
 
 test('the catalogue requires the check at P1 and P2, lists it at P0, and every finding code has words', () => {
@@ -106,9 +108,9 @@ test('a replaced rate\'s candidates are judged at the END of its chain, so the r
   assert.deepEqual(f.candidates, ['New [new]'])
 })
 
-test('the fail text names the drop remedy for rows adoption cannot reach', () => {
+test('the fail text names the remedy for rows adoption cannot reach (writer-kept accepted, otherwise delete on Sync after checking)', () => {
   const r = storefrontMappingCheckResult(input([map('1', 'gone', { storeIdentity: null })], []))
-  assert.ok(r.kind === 'fail' && /--drop/.test(r.reasons[0]!))
+  assert.ok(r.kind === 'fail' && /Sync > Tax Rates/.test(r.reasons[0]!) && /DELETE record/.test(r.reasons[0]!))
 })
 
 test('differingRateField names the first differing field; pickImportTarget applies the import filter', () => {
@@ -127,4 +129,21 @@ test('the store identity is read from wc_url alone, normalised as the adoption d
   assert.equal(storeIdentityFromUrl('  '), null)
   assert.equal(storeIdentityFromUrl('https://Shop.Example.com/'), 'https://shop.example.com')
   assert.throws(() => storeIdentityFromUrl('not a url'))
+})
+
+test('a row the Woo tax writer kept when it deleted the store rate (unadopted, latest applied record DELETE) is accepted; the same row without the record, or adopted-looking drift, is not', () => {
+  const rates = [rate('old', 'Old', { active: false })]
+  const kept = map('9', 'old', { storeIdentity: null })
+  assert.deepEqual(codes({ ...input([kept], rates), writerDeleted: ['9'] }), [])
+  assert.ok(codes(input([kept], rates)).length > 0)
+  assert.deepEqual(codes({ ...input([map('9', 'old', { storeIdentity: null })], rates), writerDeleted: ['10'] }).length > 0, true)
+})
+
+test('a mapping whose recorded store percentage or country disagrees with its IMS rate is a finding (UK = GB, a global IMS rate matches any country, compound rates are exempt)', () => {
+  const r20 = rate('r20', 'VAT 20', { rate: '0.2000', countryCode: 'GB' })
+  assert.deepEqual(codes(input([map('1', 'r20', { externalRatePct: '19.0000', externalCountry: 'DE' })], [r20])), ['1:IMS_RATE_DIFFERS_FROM_STORE_RATE'])
+  assert.deepEqual(codes(input([map('1', 'r20', { externalRatePct: '20.0000', externalCountry: 'DE' })], [r20])), ['1:IMS_RATE_DIFFERS_FROM_STORE_RATE'], 'country')
+  assert.deepEqual(codes(input([map('1', 'r20', { externalRatePct: '20.0000', externalCountry: 'UK' })], [r20])), [])
+  assert.deepEqual(codes(input([map('1', 'g', { externalRatePct: '20.0000', externalCountry: 'DE' })], [rate('g', 'G', { rate: '0.2000', countryCode: null })])), [])
+  assert.deepEqual(codes(input([map('1', 'c', { externalRatePct: '19.0000' })], [rate('c', 'C', { rate: '0.2000', isCompound: true })])), [])
 })
