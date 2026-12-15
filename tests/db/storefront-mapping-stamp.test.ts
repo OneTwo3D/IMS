@@ -245,7 +245,7 @@ test('IMPORT never maps a store rate to an inactive IMS rate: an ACTIVE namesake
     assert.equal(bad.errors.length, 1)
 
     // 2. a rate a re-key replaced: the mapping follows the replacement.
-    const replacement = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', active: true } })
+    const replacement = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
     await r.db.taxRate.create({ data: { name: `${r.tag} Rekeyed`, rate: '0.2000', usedFor: 'BOTH', active: false, replacedById: replacement.id } })
     wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Rekeyed`, '20.0000')]
     await r.importWcTaxRates()
@@ -293,5 +293,145 @@ test('IMPORT: a mapping another writer re-pointed after the import read it is NO
     assert.equal(stale.applied, false)
     assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, b.id, 'the other writer\'s value stands')
     assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, { ...fields, taxRateId: a.id }, { taxRateId: b.id }))).applied, true)
+  })
+})
+
+// [mutation: the guarded write back to INSERT ... ON CONFLICT -> the removed row is re-created and applied:true]
+test('IMPORT: a mapping REMOVED after the import read it is NOT re-created by the guarded write (a conditional UPDATE), and the stamp rule still holds for the guarded overwrite', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH' } })
+    const b = await r.db.taxRate.create({ data: { name: `${r.tag} B`, rate: '0.2000', usedFor: 'BOTH' } })
+    const key = { connector: 'woocommerce', externalTaxRateId: r.ids[1]! }
+    const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: 'standard', taxRateId: a.id }
+    const gone = await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }))
+    assert.deepEqual(gone, { created: false, applied: false })
+    assert.equal(await rowOf(r, r.ids[1]!), null, 'no row was created')
+    await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, 'absent'))
+    await stamp(r, r.ids[1]!)
+    // unchanged meaning keeps the stamp; a changed percentage ends it, in the same write
+    assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }))).applied, true)
+    assert.equal((await rowOf(r, r.ids[1]!))?.storeIdentity, STORE)
+    assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, { ...fields, externalRatePct: '19.0000', externalCountry: null }, { taxRateId: a.id }))).applied, true)
+    const after = await rowOf(r, r.ids[1]!)
+    assert.equal(after?.storeIdentity, null)
+    assert.equal(after?.externalCountry, null)
+    assert.equal(after?.taxRateId, a.id)
+    void b
+  })
+})
+
+// [mutation: the zero-rate country exemption removed -> a Germany 0% store rate is not mapped to the UK zero rate and a new rate is created]
+test('IMPORT: a 0% store rate of another country is mapped to the existing UK zero rate (no new rate); a 20% store rate of another country is NOT mapped to the UK 20% rate', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const zero = await r.db.taxRate.create({ data: { name: `${r.tag} Zero`, rate: '0.0000', countryCode: 'gb', usedFor: 'BOTH', accountingTaxType: 'ZERORATEDOUTPUT' } })
+    await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', countryCode: 'GB', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    wcRates = [wcRate(Number(r.ids[0]), `${r.tag} Zero`, '0.0000', { country: 'DE' }), wcRate(Number(r.ids[1]), `${r.tag} VAT`, '20.0000', { country: 'FR' })]
+    const result = await r.importWcTaxRates()
+    assert.equal((await rowOf(r, r.ids[0]!))?.taxRateId, zero.id)
+    assert.equal(result.importedRates, 1, 'only the FR 20% got a new rate')
+    const fr = await rowOf(r, r.ids[1]!)
+    assert.notEqual(fr?.taxRateId, undefined)
+    const frRate = await r.db.taxRate.findUniqueOrThrow({ where: { id: fr!.taxRateId } })
+    assert.equal(frRate.countryCode, 'FR')
+  })
+})
+
+// [mutation: the retired-namesake fallback back to retired[0] regardless of identity, or the final-rate check removed -> a DE 19% store rate is mapped to a 20% GB rate]
+test('IMPORT: when every namesake is retired the fallback only considers a namesake that fits the store rate, and the replacement it resolves to is validated', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const gbRepl = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', countryCode: 'GB', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    // (a) the only retired namesake is 20% GB (replaced): it does not fit a DE 19% store rate, so it is not even a candidate
+    await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', countryCode: 'GB', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2', active: false, replacedById: gbRepl.id } })
+    wcRates = [wcRate(Number(r.ids[0]), `${r.tag} VAT`, '19.0000', { country: 'DE' })]
+    const a = await r.importWcTaxRates()
+    assert.equal(await rowOf(r, r.ids[0]!), null)
+    assert.equal(a.errors.length, 1)
+    // (b) a fitting retired namesake (DE 19%) whose replacement is a 20% GB rate: the resolved rate is validated and refused
+    await r.db.taxRate.create({ data: { name: `${r.tag} Mixed`, rate: '0.1900', countryCode: 'DE', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2', active: false, replacedById: gbRepl.id } })
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Mixed`, '19.0000', { country: 'DE' })]
+    const b = await r.importWcTaxRates()
+    assert.equal(await rowOf(r, r.ids[1]!), null, 'not mapped to the 20% GB replacement')
+    assert.equal(b.errors.length, 1)
+    assert.match(b.errors[0]!, /replacement of the retired IMS rate/)
+  })
+})
+
+// [mutation: the throw of ImportWriteNotApplied dropped (the 'changed' outcome returned and the transaction committed) -> the created rate stays as a codeless orphan]
+test('IMPORT: a mapping that appears between the import\'s read and its write is not overwritten AND the IMS rate the import created for it is rolled back (no orphan)', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const other = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    const name = `${r.tag} Fresh`
+    // A trigger stands in for the other writer: the moment the import creates its rate, a mapping row for the same store rate id exists (in this transaction, standing in for a committed one), so the guarded INSERT ... DO NOTHING does not land.
+    const fn = `zz_${r.tag.toLowerCase()}_fn`
+    await r.db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shopping_tax_rate_mappings (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "taxRateId", "createdAt", "updatedAt") VALUES (gen_random_uuid()::text, 'woocommerce', '${r.ids[0]}', 'someone else', 'GB', 20, '${other.id}', now(), now()); RETURN NEW; END $f$`)
+    await r.db.$executeRawUnsafe(`CREATE TRIGGER ${fn} AFTER INSERT ON tax_rates FOR EACH ROW WHEN (NEW.name = '${name}') EXECUTE FUNCTION ${fn}()`)
+    try {
+      wcRates = [wcRate(Number(r.ids[0]), name, '20.0000')]
+      const result = await r.importWcTaxRates()
+      assert.equal(result.mappedRates, 0)
+      assert.equal(result.importedRates, 0)
+      assert.equal(result.reusedRates, 0)
+      assert.match(result.errors[0] ?? '', /changed by someone else/)
+      assert.equal(await rowOf(r, r.ids[0]!), null, 'the whole transaction (rate, stand-in row) rolled back')
+      assert.equal(await r.db.taxRate.count({ where: { name } }), 0, 'no orphan rate was left behind')
+    } finally {
+      await r.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn} ON tax_rates`)
+      await r.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`)
+    }
+  })
+})
+
+// [mutation: the import refresh stops setting last_seen_in_store_at, or a re-point starts setting it]
+test('GATE INPUT: a writer-deleted row stays accepted after a re-point (updatedAt moves, last_seen does not) and is listed once an import refreshes it from the store', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const { readStorefrontTaxMappingInput, assessStorefrontTaxMappings } = await import('../../lib/tax/storefront-mapping-readiness.ts')
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    const b = await r.db.taxRate.create({ data: { name: `${r.tag} B`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    await r.db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: r.ids[0]!, externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', taxRateId: a.id } })
+    const rec = await r.db.wooTaxRateWrite.create({ data: { planDigest: 'f'.repeat(64), kind: 'DELETE', changeKey: `delete:${r.ids[0]}`, wooTaxRateId: r.ids[0]!, imsTaxRateId: a.id, status: 'APPLIED', storeIdentity: STORE, change: {} } })
+    const mine = async () => assessStorefrontTaxMappings(await readStorefrontTaxMappingInput(r.db, STORE)).findings.filter((f) => f.externalTaxRateId === r.ids[0])
+    try {
+      assert.deepEqual(await mine(), [], 'the writer-kept row is accepted')
+      // a re-key / re-point style write long after the delete
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await r.db.$transaction((tx) => r.helper.repointStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: r.ids[0]! }, b.id))
+      assert.deepEqual(await mine(), [], 'a re-point is not evidence that the store has the id again')
+      // an import refresh from the store IS
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      wcRates = [wcRate(Number(r.ids[0]), `${r.tag} A`, '20.0000')]
+      await r.importWcTaxRates()
+      const row = await rowOf(r, r.ids[0]!)
+      assert.ok(row !== null)
+      assert.ok(((await r.db.$queryRaw<Array<{ ok: boolean }>>`SELECT last_seen_in_store_at > ${rec.createdAt} AS ok FROM shopping_tax_rate_mappings WHERE id = ${row.id}`)[0]?.ok) === true, 'the import refresh stamped last_seen_in_store_at')
+      assert.ok((await mine()).some((f) => f.code === 'MAPPING_NOT_ADOPTED'))
+    } finally {
+      await r.db.wooTaxRateWrite.delete({ where: { id: rec.id } })
+    }
+  })
+})
+
+// [mutation: the importer stamps now() again instead of the fetch time -> a stale import un-accepts a writer-deleted row for good]
+test('GATE INPUT: an import whose store list was FETCHED before the writer DELETE does not un-accept the row, even though it writes after the delete; the import stamps its fetch time', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const { readStorefrontTaxMappingInput, assessStorefrontTaxMappings } = await import('../../lib/tax/storefront-mapping-readiness.ts')
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    await r.db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: r.ids[0]!, externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', taxRateId: a.id } })
+    const fetched = new Date(Date.now() - 60_000)
+    const rec = await r.db.wooTaxRateWrite.create({ data: { planDigest: 'e'.repeat(64), kind: 'DELETE', changeKey: `delete:${r.ids[0]}`, wooTaxRateId: r.ids[0]!, imsTaxRateId: a.id, status: 'APPLIED', storeIdentity: STORE, change: {} } })
+    const mine = async () => assessStorefrontTaxMappings(await readStorefrontTaxMappingInput(r.db, STORE)).findings.filter((f) => f.externalTaxRateId === r.ids[0])
+    try {
+      const key = { connector: 'woocommerce', externalTaxRateId: r.ids[0]! }
+      const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: null, taxRateId: a.id }
+      assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }, fetched))).applied, true)
+      const seen = (await r.db.$queryRaw<Array<{ at: Date }>>`SELECT last_seen_in_store_at AS at FROM shopping_tax_rate_mappings WHERE "externalTaxRateId" = ${r.ids[0]!}`)[0]!.at
+      assert.equal(seen.getTime(), fetched.getTime(), 'the fetch time is stamped, not the write time')
+      assert.deepEqual(await mine(), [], 'accepted: the list predates the delete')
+      // a list fetched AFTER the delete is proof
+      const later = new Date(rec.createdAt.getTime() + 5_000)
+      await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }, later))
+      assert.ok((await mine()).some((f) => f.code === 'MAPPING_NOT_ADOPTED'))
+    } finally {
+      await r.db.wooTaxRateWrite.delete({ where: { id: rec.id } })
+    }
   })
 })

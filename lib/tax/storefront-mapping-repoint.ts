@@ -8,7 +8,7 @@
  *   applyStorefrontMappingRepoint  WRITES, and only for the digest of the plan the operator saw. One transaction: the Xero tax-code lock, the mapping write lock, every target rate row locked FOR SHARE in ONE
  *                                  statement in id order, the chosen mapping rows locked FOR UPDATE (so a concurrent mapper or import write of the same row waits and is then seen), the plan re-made from
  *                                  what is locked and compared with the digest (the digest covers each row's CURRENT rate, so a row changed meanwhile refuses), then every row re-pointed through
- *                                  repointStorefrontTaxMapping (which clears the ownership stamp) or deleted, and ONE ActivityLog row per mapping in the same transaction. All or nothing.
+ *                                  repointStorefrontTaxMapping (which clears the ownership stamp), and ONE ActivityLog row per mapping in the same transaction. All or nothing.
  *
  * A RE-POINT IS A SWAP OF A TRUE DUPLICATE. The target must be active, not replaced, sales-capable, and equal to the rate the mapping names now (or, when that rate was replaced by a re-key, to the END
  * of its replacement chain, so a mapping can be re-pointed at its own replacement) in Xero tax type, percentage, country (both global counts), reporting category, scheme posting type and compound

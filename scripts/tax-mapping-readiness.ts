@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * STOREFRONT TAX-MAPPING READINESS (npm run tax:mapping-readiness): lists every WooCommerce tax-rate mapping that is unadopted or names an inactive / re-key-replaced IMS rate (the same check the
+ * STOREFRONT TAX-MAPPING READINESS (npm run tax:mapping-readiness): lists every WooCommerce tax-rate mapping that is unadopted, names an inactive, re-key-replaced, missing, purchase-only, reverse-charge or Xero-type-less IMS rate, or names an IMS rate whose percentage (or, for a non-zero rate, country) differs from the store rate it records (the same check the
  * readiness gate runs; lib/tax/storefront-mapping-readiness.ts). Read only. Exit 0 = every mapping usable, 1 = the list is not empty, 3 = could not run.
  */
 import { lstatSync } from 'node:fs'
