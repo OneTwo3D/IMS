@@ -15,14 +15,13 @@ const refund = { code: 'a', gross: '10', origin: 'refund', refundId: 7 }
 function fakeClient(rows: Array<{ referenceId: string; payload: unknown; settlementBasis?: string | null; storeCreditAllocationPendingAt?: Date | null }>, recorded: Set<string>, seen: Set<string> = new Set()) {
   const entriesFor = (set: Set<string>, orderId: string, key: 'description' | 'detail') => [...set].filter((e) => e === orderId || e.startsWith(`${orderId}|`)).map((e) => ({ [key]: e === orderId ? 'Sales invoice INV-1: done' : e.slice(orderId.length + 1) }))
   const asked: unknown[] = []
-  return {
-    asked,
-    client: {
+  const client = {
       accountingSyncLog: { findMany: async (args: unknown) => { asked.push(args); return rows.map((r) => ({ settlementBasis: null, storeCreditAllocationPendingAt: null, ...r })) } },
       refusedAction: { findFirst: async () => null, findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(seen, where.entityId, 'detail') },
       activityLog: { findMany: async ({ where }: { where: { entityId: string } }) => entriesFor(recorded, where.entityId, 'description'), create: async () => ({}) },
-    } as never,
-  }
+      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(client),
+    } as never
+  return { asked, client }
 }
 
 test('a posted credit invoice with a refund credit and no allocation record is found; one with a record, or with no refund credit, is not', async () => {
@@ -44,7 +43,7 @@ test('it raises one HIGH Exceptions row per lost order and writes nothing else',
   const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
   const raised: unknown[] = []
   const { client } = fakeClient([{ referenceId: 'lost', payload: plan([refund]) }], new Set())
-  ;(client as { $queryRaw: unknown }).$queryRaw = async (_strings: unknown, ...values: unknown[]) => { raised.push(values); return [{ id: 'r1', attempts: 1 }] }
+  ;(client as { $queryRaw: unknown }).$queryRaw = async (_strings: unknown, ...values: unknown[]) => { if (String(_strings).includes('FOR UPDATE')) return []; raised.push(values); return [{ id: 'r1', attempts: 1 }] }
   const lost = await raiseLostStoreCreditAllocations(client)
   assert.equal(lost.length, 1)
   assert.equal(raised.length, 1)
@@ -92,7 +91,7 @@ test('the raiser writes a flagged-allocation entry naming the invoice, so a seco
   const { client } = fakeClient([{ referenceId: 'lost', payload: plan([refund]) }], new Set())
   const created: Array<{ data: { action: string; description: string; entityId: string } }> = []
   ;(client as unknown as { activityLog: { create: unknown } }).activityLog.create = async (args: never) => { created.push(args); return {} }
-  ;(client as { $queryRaw: unknown }).$queryRaw = async () => [{ id: 'r1', attempts: 1 }]
+  ;(client as { $queryRaw: unknown }).$queryRaw = async (s: unknown) => (String(s).includes('FOR UPDATE') ? [] : [{ id: 'r1', attempts: 1 }])
   await raiseLostStoreCreditAllocations(client)
   assert.equal(created.length, 1)
   assert.equal(created[0].data.action, 'xero_store_credit_allocation_flagged')
@@ -119,7 +118,7 @@ test('a later flag on an order with an open row lists every unhandled invoice, a
     c.refusedAction.findFirst = async () => open
     c.activityLog.findMany = async ({ where }: { where: { action?: unknown } }) => (typeof where.action === 'string' ? flagged.map((description) => ({ description })) : [])
     const raised: unknown[][] = []
-    ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...v: unknown[]) => { raised.push(v); return [{ id: 'r', attempts: 1 }] }
+    ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...v: unknown[]) => { if (String(_s).includes('FOR UPDATE')) return []; raised.push(v); return [{ id: 'r', attempts: 1 }] }
     return { client, raised }
   }
   const text = (raised: unknown[][]) => raised[0].map(String).join('|')
@@ -143,7 +142,7 @@ test('the raised row tells the operator the same remedy as the other refusals: d
   const { raiseLostStoreCreditAllocations } = await import('@/lib/connectors/xero/store-credit-settlement-sweep')
   const raised: unknown[] = []
   const { client } = fakeClient([{ referenceId: 'lost', payload: plan([refund]), settlementBasis: 'OPERATOR_ASSERTION', storeCreditAllocationPendingAt: new Date() }], new Set())
-  ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...values: unknown[]) => { raised.push(values); return [{ id: 'r1', attempts: 1 }] }
+  ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...values: unknown[]) => { if (String(_s).includes('FOR UPDATE')) return []; raised.push(values); return [{ id: 'r1', attempts: 1 }] }
   await raiseLostStoreCreditAllocations(client)
   const text = (raised[0] as unknown[]).map(String).join('|')
   assert.match(text, /by hand, then press Mark handled on this row/)

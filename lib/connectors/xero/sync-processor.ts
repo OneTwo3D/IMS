@@ -445,7 +445,7 @@ async function reportStoreCreditSettlement(
     if (failed.length > 0) {
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying credit note(s) to it did not go through: `
         + failed.map((o) => `${o.creditNoteNumber} (${o.amount.toFixed(2)}): ${o.error ?? 'failed'}`).join('; ')
-        + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice.')
+        + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice. Once it is applied (or nothing is owed), press Mark handled on this row (Sync > Exceptions, or Sales > Store-credit warnings).')
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail })
     }

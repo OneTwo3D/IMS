@@ -52,6 +52,13 @@ function readEvidence(intent: unknown): RowEvidence | null {
   for (const n of Array.isArray(seen) ? seen : []) if (typeof n === 'string') out.seen.push(n)
   return out
 }
+/** The note an earlier row carried (the text after its "Earlier note" marker, or the whole text of a row this raiser did not write), without the "already handled" listing (that one is rebuilt from the structured list). */
+function carriedNoteOf(detail: string): string {
+  const text = detail.includes(EARLIER_NOTE) ? detail.slice(detail.indexOf(EARLIER_NOTE) + EARLIER_NOTE.length) : (detail.includes(FLAGGED_ROW_HEADING) ? '' : detail)
+  const at = text.indexOf(SEEN_NOTE)
+  // A row from before the structured list: its listing sentences are the invoices themselves (read separately), not a note.
+  return (at >= 0 ? text.slice(0, at) : text).replace(/Sales invoice .+? is posted, but nothing records what became of applying the credit note\(s\) [^)]*?\)? ?to it(?: \([^)]*\))?\./g, '').trim()
+}
 const creditNotes = (refundIds: number[]) => refundIds.map((r) => `SC-${r}`).join(', ')
 
 export type LostAllocation = { orderId: string; invoiceNumber: string; refundIds: number[] }
@@ -101,16 +108,20 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
   const byOrder = new Map<string, LostAllocation[]>()
   for (const l of lost) byOrder.set(l.orderId, [...(byOrder.get(l.orderId) ?? []), l])
   for (const [orderId, found] of byOrder) {
-    const prior = await client.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED' }, select: { detail: true, intent: true, firstSeenAt: true, resolvedAt: true } })
+    // The read of the row and its upsert are one transaction holding the row's lock: an operator pressing Mark handled in between waits for it (and then finds the row changed), or committed before it (and this run reads the row as handled).
+    await client.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM refused_actions WHERE entity_type = ${REFUSED_ACTION_ENTITY_SALES_ORDER} AND entity_id = ${orderId} AND action = 'XERO_STORE_CREDIT_SETTLEMENT' AND gate = 'SC_ALLOCATION_UNRECORDED' FOR UPDATE`
+    const prior = await tx.refusedAction.findFirst({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED' }, select: { detail: true, intent: true, firstSeenAt: true, resolvedAt: true } })
     const open = prior && prior.resolvedAt === null ? prior : null
     const all = new Map<string, number[]>()
     const seen = new Set<string>()
     let note = ''
+    let carried = ''
     const evidence = readEvidence(prior?.intent)
     for (const n of evidence?.seen ?? []) seen.add(n)
     if (open) {
       // Invoices flagged earlier in THIS episode (the row is still open, so nobody has handled them).
-      const earlier = await client.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FLAGGED_ACTION, createdAt: { gte: open.firstSeenAt } }, select: { description: true } })
+      const earlier = await tx.activityLog.findMany({ where: { entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FLAGGED_ACTION, createdAt: { gte: open.firstSeenAt } }, select: { description: true } })
       for (const e of earlier) {
         const m = /^Sales invoice (.+?): no record of applying credit note\(s\) /.exec(e.description)
         if (m) all.set(m[1], [...new Set([...(e.description.match(/SC-(\d+)/g) ?? []).map((x) => Number(x.slice(3)))])])
@@ -124,25 +135,27 @@ export async function raiseLostStoreCreditAllocations(client: typeof db = db): P
           if (!all.has(m[1])) all.set(m[1], [...new Set([...(m[2].match(/SC-(\d+)/g) ?? []).map((x) => Number(x.slice(3)))])])
         }
       }
-      const carried = detail.includes(EARLIER_NOTE) ? detail.slice(detail.indexOf(EARLIER_NOTE) + EARLIER_NOTE.length) : (detail.startsWith(FLAGGED_ROW_HEADING) || detail.includes(`${FLAGGED_ROW_HEADING}`) ? '' : detail)
-      if (carried) note = `${EARLIER_NOTE}${carried}`
+      carried = carriedNoteOf(detail)
     } else if (prior) {
       // A handled row: what it covered is HANDLED. Those invoices go under "already handled, nothing to do" on the new row (never relisted with an instruction or alerted), and stay named so the finder does not raise them again.
       for (const l of evidence?.lost ?? []) seen.add(l.number)
       if (!evidence) for (const m of (prior.detail ?? '').matchAll(/Sales invoice (.+?)(?: is posted, but|: )/g)) seen.add(m[1])
+      // A note the handled row carried (an invoice named only there, such as an older "applied, the record could not be written" line) is evidence too: keep it on the reopened row.
+      carried = carriedNoteOf(prior.detail ?? '')
     }
     for (const n of all.keys()) seen.delete(n)
     for (const l of found) seen.delete(l.invoiceNumber)
-    if (!open && seen.size > 0) note = `${EARLIER_NOTE}${SEEN_NOTE}${[...seen].map((n) => `Sales invoice ${n}: already handled.`).join(' ')}`
+    if (seen.size > 0 || carried) note = `${EARLIER_NOTE}${carried}${carried && seen.size > 0 ? ' ' : ''}${seen.size > 0 ? `${SEEN_NOTE}${[...seen].map((n) => `Sales invoice ${n}: already handled.`).join(' ')}` : ''}`
     for (const l of found) all.set(l.invoiceNumber, l.refundIds)
     const lines = [...all].map(([number, refundIds]) => `Sales invoice ${number} is posted, but nothing records what became of applying the credit note(s) ${creditNotes(refundIds)} to it (the worker probably stopped between the post and the allocation).`)
-    await recordRefusedAction(client, {
+    await recordRefusedAction(tx, {
       entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'HIGH',
       // A newly lost invoice on an already-alerted open row alerts again: an operator working from the first alert must see it.
       reAlert: open !== null,
       intent: { lost: [...all].map(([number, refundIds]) => ({ number, refundIds })), seen: [...seen] },
       detail: withLedgerCheck(`${FLAGGED_ROW_HEADING}${lines.join(' ')} `
-        + `For each invoice named: check in Xero whether the credit was applied to it; if not, apply the credit note(s) named for it to that invoice by hand, then press Mark handled on this row (Sync > Exceptions). If an invoice was posted by hand with the credit booked on a liability line, do nothing for it but press Mark handled: applying the note as well would settle it twice.${note}`),
+        + `For each invoice named: check in Xero whether the credit was applied to it; if not, apply the credit note(s) named for it to that invoice by hand, then press Mark handled on this row (Sync > Exceptions, or Sales > Store-credit warnings). If an invoice was posted by hand with the credit booked on a liability line, do nothing for it but press Mark handled: applying the note as well would settle it twice.${note}`),
+    })
     })
     // Remember each allocation flagged (the next run reads these; the row's own text also names them). Best effort.
     for (const l of found) {

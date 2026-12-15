@@ -1,12 +1,12 @@
 'use server'
 
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { revalidatePath } from 'next/cache'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { resolveAsnCancelRequest } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
-import { refusedActionLabel, refusedActionSubject, type RefusedActionPermanence, type RefusedActionSeverity } from '@/lib/domain/refused-actions'
+import { isStoreCreditMarkHandledRow, STORE_CREDIT_MARK_HANDLED_GATES, refusedActionLabel, refusedActionSubject, type RefusedActionPermanence, type RefusedActionSeverity } from '@/lib/domain/refused-actions'
 
 /**
  * SYNC > EXCEPTIONS: ACTIONS A GATE REFUSED OR STALLED.
@@ -41,6 +41,8 @@ export type RefusedActionRow = {
   alerted: boolean
   /** A lost store-credit allocation row: an operator closes it with Mark handled once the credit note was applied in the ledger (or nothing is owed). */
   canMarkHandled: boolean
+  /** What the page showed (attempts and last-seen time): Mark handled closes the row only while it still holds this, so a warning raised since the page loaded is never closed unseen. */
+  version: string
 }
 export type RefusedActionPage = { rows: RefusedActionRow[]; total: number; shown: number }
 
@@ -58,15 +60,11 @@ function wantedLinesOf(intent: unknown): string | null {
   return parts.length > 0 ? parts.join(', ') : null
 }
 
-/** Open (unresolved) refusals, most serious first, then oldest first. */
-export async function listRefusedActions(): Promise<RefusedActionPage> {
-  await requirePermission('sync')
-  const where = { resolvedAt: null }
-  const [total, found] = await Promise.all([
-    db.refusedAction.count({ where }),
-    db.refusedAction.findMany({ where, orderBy: [{ severity: 'desc' }, { firstSeenAt: 'asc' }, { id: 'asc' }], take: REFUSED_ACTION_PAGE_SIZE }),
-  ])
-  const rows = found.map((row): RefusedActionRow => ({
+type RefusedActionDbRow = Awaited<ReturnType<typeof db.refusedAction.findMany>>[number]
+const versionOf = (row: { attempts: number; lastSeenAt: Date }) => `${row.attempts}@${row.lastSeenAt.toISOString()}`
+
+function toRefusedActionRow(row: RefusedActionDbRow): RefusedActionRow {
+  return {
     id: row.id,
     orderId: row.entityType === 'SALES_ORDER' ? row.entityId : null,
     entityType: row.entityType,
@@ -83,8 +81,35 @@ export async function listRefusedActions(): Promise<RefusedActionPage> {
     firstSeenAt: row.firstSeenAt.toISOString(),
     lastSeenAt: row.lastSeenAt.toISOString(),
     alerted: row.alertedAt !== null,
-    canMarkHandled: row.action === 'XERO_STORE_CREDIT_SETTLEMENT' && row.gate === 'SC_ALLOCATION_UNRECORDED',
-  }))
+    canMarkHandled: isStoreCreditMarkHandledRow(row),
+    version: versionOf(row),
+  }
+}
+
+/** Open (unresolved) refusals, most serious first, then oldest first. */
+export async function listRefusedActions(): Promise<RefusedActionPage> {
+  await requirePermission('sync')
+  const where = { resolvedAt: null }
+  const [total, found] = await Promise.all([
+    db.refusedAction.count({ where }),
+    db.refusedAction.findMany({ where, orderBy: [{ severity: 'desc' }, { firstSeenAt: 'asc' }, { id: 'asc' }], take: REFUSED_ACTION_PAGE_SIZE }),
+  ])
+  const rows = found.map(toRefusedActionRow)
+  return { rows, total, shown: rows.length }
+}
+
+/**
+ * Open store-credit warnings (a credit note that may still be unapplied in the ledger), for the people who act on them. Needs sales.refund (Admin, Manager, Finance), NOT sync: Finance
+ * cannot open Sync > Exceptions, so these rows are also listed on Sales > Store-credit warnings.
+ */
+export async function listStoreCreditWarnings(): Promise<RefusedActionPage> {
+  await requirePermission('sales.refund')
+  const where = { resolvedAt: null, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: { in: [...STORE_CREDIT_MARK_HANDLED_GATES] } }
+  const [total, found] = await Promise.all([
+    db.refusedAction.count({ where }),
+    db.refusedAction.findMany({ where, orderBy: [{ firstSeenAt: 'asc' }, { id: 'asc' }], take: REFUSED_ACTION_PAGE_SIZE }),
+  ])
+  const rows = found.map(toRefusedActionRow)
   return { rows, total, shown: rows.length }
 }
 
@@ -126,30 +151,43 @@ export async function confirmAsnCancelRequestAction(refusedActionId: string): Pr
 export type MarkStoreCreditAllocationHandledResult = { success: boolean; error?: string } | FreshAuthFailureResult
 
 /**
- * Mark a lost store-credit allocation row (XERO_STORE_CREDIT_SETTLEMENT / SC_ALLOCATION_UNRECORDED) handled: the operator checked in the ledger and applied the credit note by hand,
- * or found nothing owed. Admin, Manager and Finance (sales.refund) with a fresh sign-in. Closes the row as OPERATOR_CONFIRMED and logs who and when on the order. IMS never applies the
- * credit note itself. The invoices the row named are then recorded as handled: a later lost invoice on the order reopens the row naming only that one.
+ * Mark a store-credit allocation warning (XERO_STORE_CREDIT_SETTLEMENT, gate SC_ALLOCATION_UNRECORDED or SC_ALLOCATION_FAILED) handled: the operator checked in the ledger and applied the credit
+ * note by hand, or found nothing owed. Admin, Manager and Finance (sales.refund) with a fresh sign-in. Closes the row as OPERATOR_CONFIRMED and writes who and when on the order, in the same
+ * transaction as the close (no audit entry, no close). IMS never applies the credit note itself. `expectedVersion` is the row's version when the page loaded: the row closes only while it still
+ * holds that, so a warning raised since (a further lost invoice) is never closed unseen. The invoices the row named are then recorded as handled: a later lost invoice reopens the row naming only that one.
  */
-export async function markStoreCreditAllocationHandledAction(refusedActionId: string): Promise<MarkStoreCreditAllocationHandledResult> {
+export async function markStoreCreditAllocationHandledAction(refusedActionId: string, expectedVersion: string): Promise<MarkStoreCreditAllocationHandledResult> {
   try {
     const session = await requireFreshPermission('sales.refund')
     if (typeof refusedActionId !== 'string' || refusedActionId === '') return { success: false, error: 'No row was named.' }
+    const expected = typeof expectedVersion === 'string' ? /^(\d+)@(.+)$/.exec(expectedVersion) : null
+    const expectedAt = expected ? new Date(expected[2]) : null
+    if (!expected || !expectedAt || Number.isNaN(expectedAt.getTime())) return { success: false, error: 'This warning changed: reload the page and check it again.' }
     const row = await db.refusedAction.findUnique({ where: { id: refusedActionId }, select: { entityType: true, entityId: true, action: true, gate: true, resolvedAt: true } })
-    if (!row || row.action !== 'XERO_STORE_CREDIT_SETTLEMENT' || row.gate !== 'SC_ALLOCATION_UNRECORDED') return { success: false, error: 'That is not a lost store-credit allocation row.' }
+    if (!row || !isStoreCreditMarkHandledRow(row)) return { success: false, error: 'That is not a store-credit allocation warning.' }
     if (row.resolvedAt) return { success: false, error: 'That row was already marked handled.' }
     const now = new Date()
-    const { count } = await db.refusedAction.updateMany({ where: { id: refusedActionId, resolvedAt: null }, data: { resolvedAt: now, resolution: 'OPERATOR_CONFIRMED' } })
-    if (count === 0) return { success: false, error: 'That row was already marked handled.' }
-    await logActivity({
-      entityType: 'SALES_ORDER',
-      entityId: row.entityId,
-      action: 'xero_store_credit_allocation_marked_handled',
-      tag: 'accounting',
-      userId: session.user.id,
-      description: 'A person marked the lost store-credit allocation row handled.',
-      metadata: { refusedActionId, at: now.toISOString() },
+    const outcome = await db.$transaction(async (tx) => {
+      const { count } = await tx.refusedAction.updateMany({ where: { id: refusedActionId, resolvedAt: null, attempts: Number(expected[1]), lastSeenAt: expectedAt }, data: { resolvedAt: now, resolution: 'OPERATOR_CONFIRMED' } })
+      if (count === 0) return 'changed' as const
+      // Inside the close: a failed audit write throws and rolls the close back.
+      await logActivityInTransaction(tx, {
+        entityType: 'SALES_ORDER',
+        entityId: row.entityId,
+        action: 'xero_store_credit_allocation_marked_handled',
+        tag: 'accounting',
+        userId: session.user.id,
+        description: 'A person marked the store-credit allocation warning handled.',
+        metadata: { refusedActionId, gate: row.gate, at: now.toISOString() },
+      })
+      return 'closed' as const
     })
+    if (outcome === 'changed') {
+      const again = await db.refusedAction.findUnique({ where: { id: refusedActionId }, select: { resolvedAt: true } })
+      return { success: false, error: again?.resolvedAt ? 'That row was already marked handled.' : 'This warning changed since the page loaded: reload the page and check it again.' }
+    }
     revalidatePath('/sync/exceptions')
+    revalidatePath('/sales/store-credit-warnings')
     return { success: true }
   } catch (error) {
     const freshAuthFailure = freshAuthFailureResult(error)

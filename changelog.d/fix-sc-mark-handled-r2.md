@@ -1,0 +1,6 @@
+### Store-credit allocation warnings: Finance access, stale-page safety, audit (Xero)
+- Finance can now see and act on store-credit allocation warnings: a new **Sales > Store-credit warnings** page lists them for anyone who can refund (Admin, Manager, Finance), with the same **Mark handled** button. The high-severity alert for these warnings now also goes to active Finance users and opens that page.
+- **Mark handled** closes the row only if it still holds what the page showed. If the nightly check added another invoice after the page loaded, the button refuses and asks for a reload instead of closing the new invoice unseen.
+- Who marked it handled and when is now written in the same step as the close; if that record cannot be written, the row stays open.
+- A failed allocation after the invoice posted (`SC_ALLOCATION_FAILED`, "apply the credit note in Xero") is no longer closed automatically because the order shipped; it stays until someone presses Mark handled.
+- The nightly check now reads and writes the lost-allocation row under the row's lock, so Mark handled pressed at the same moment can no longer reopen the row listing the invoice just handled. A reopened row also keeps an older note that evidenced an invoice, so that invoice is not raised again as lost.

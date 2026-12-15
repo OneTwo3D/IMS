@@ -39,6 +39,8 @@ const SALES_CHILDREN = [
   { href: '/sales/contacts', label: 'Customers' },
 ]
 
+const STORE_CREDIT_WARNINGS_CHILD = { href: '/sales/store-credit-warnings', label: 'Store-credit warnings' }
+
 function getSettingsChildren(accountingIntegrationEnabled: boolean) {
   return [
     { href: '/settings/company', label: 'Company' },
@@ -116,7 +118,7 @@ export function Sidebar({
         <NavGroup label="Purchases" icon={ShoppingCart} items={PURCHASES_CHILDREN} onNavigate={onNavigate} />
       )}
       {can('sales') && (
-        <NavGroup label="Sales" icon={TrendingUp} items={SALES_CHILDREN} onNavigate={onNavigate} />
+        <NavGroup label="Sales" icon={TrendingUp} items={can('sales.refund') ? [...SALES_CHILDREN, STORE_CREDIT_WARNINGS_CHILD] : SALES_CHILDREN} onNavigate={onNavigate} />
       )}
       {/* Show Analytics whenever at least one scoped analytics/report link is visible. */}
       {showAnalyticsGroup && (
