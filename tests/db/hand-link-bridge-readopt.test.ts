@@ -436,6 +436,11 @@ test('L2 (lows2): a read error after a committed bind (the order lookup) does no
     ;(w.db.wmsOrderPushLink as { findUnique: unknown }).findUnique = original
   }
   assert.ok(errors.some((e) => /could not look up link/.test(String(e[0]))), 'the lookup failure is logged')
+  t.after(() => w.db.activityLog.deleteMany({ where: { entityId: link.id, action: 'wms_hand_linked_task_heal_failed' } }))
+  const warned = await w.db.activityLog.findMany({ where: { entityId: link.id, action: 'wms_hand_linked_task_heal_failed' }, select: { level: true, entityType: true } })
+  assert.equal(warned.length, 1, 'the operator sees a WARNING activity entry, not only the console line')
+  assert.equal(warned[0]!.level, 'WARNING')
+  assert.equal(warned[0]!.entityType, 'SYSTEM')
   const row = await w.db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id }, select: { state: true, externalOrderId: true } })
   assert.equal(row.state, 'PENDING_VERIFY')
   assert.equal(row.externalOrderId, 'M-RO')
