@@ -5,7 +5,7 @@ import { DocumentNumberingPanel } from '@/components/settings/document-numbering
 import type { DocumentNumberingOverview } from '@/app/actions/document-numbering'
 import { SalesQuoteEmailSetting } from '@/components/settings/sales-quote-email'
 import { PoApprovalThresholdSetting } from '@/components/settings/po-approval-threshold'
-import { useState, useTransition, useRef } from 'react'
+import { useState, useTransition, useRef, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   Building2, Palette, Hash, Mail, FileText, Upload, Loader2, Check, Trash2, Camera, Eye,
@@ -72,21 +72,37 @@ const TEMPLATE_LABELS: Record<string, string> = {
   manufacturing_order: 'Manufacturing Order',
 }
 
-// All IANA timezones the runtime supports (modern browsers + Node 18+).
+// The full IANA list comes from the runtime (Intl.supportedValuesOf), which differs between the server's ICU and the browser's.
+// Rendering it during hydration made the server and client <option> lists differ, so the list is read after mount; until then
+// (and on the server) only a runtime-independent fallback plus the saved zone is rendered.
 const _intl = Intl as typeof Intl & { supportedValuesOf?: (key: 'timeZone') => string[] }
-const SUPPORTED_TIMEZONES: string[] = _intl.supportedValuesOf
-  ? _intl.supportedValuesOf('timeZone')
-  : ['Europe/London', 'UTC']
+const FALLBACK_TIMEZONES: string[] = ['Europe/London', 'UTC']
+
+function useTimezones(current: string): string[] {
+  const [all, setAll] = useState<string[] | null>(null)
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- client-only value read after mount so hydration markup matches
+    setAll(_intl.supportedValuesOf ? _intl.supportedValuesOf('timeZone') : FALLBACK_TIMEZONES)
+  }, [])
+  const list = all ?? FALLBACK_TIMEZONES
+  return current && !list.includes(current) ? [current, ...list] : list
+}
 
 export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, documentNumbering, email, branding, templates, shoppingConnectors, currencies, testEmailDefault, purchaseOrderEmailEnabled, poApprovalThreshold, baseCurrency, salesQuoteEmailEnabled }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
+  const [now, setNow] = useState<Date | null>(null)
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the clock is read after mount so the server and client markup match
+    setNow(new Date())
+  }, [])
   const [isEmailPending, startEmailTransition] = useTransition()
   const [tab, setTab] = useState<Tab>('company')
   const [saved, setSaved] = useState<string | null>(null)
 
   // --- Company details state ---
   const [co, setCo] = useState(org)
+  const timezones = useTimezones(co.timezone)
   const [logoUrl, setLogoUrl] = useState(org.logoUrl)
   const [docLogoUrl, setDocLogoUrl] = useState(org.documentLogoUrl)
   const [uploading, setUploading] = useState(false)
@@ -242,7 +258,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
             onChange={(e) => setCo((p) => ({ ...p, timezone: e.target.value }))}
             className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
           >
-            {SUPPORTED_TIMEZONES.map((tz) => (
+            {timezones.map((tz) => (
               <option key={tz} value={tz}>{tz}</option>
             ))}
           </select>
@@ -495,8 +511,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">Core Documents</h3>
           <div className="space-y-1 overflow-x-auto">
             {(() => {
-              const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-              const year = new Date().getFullYear()
+              const ymd = now ? now.toISOString().slice(0, 10).replace(/-/g, '') : 'YYYYMMDD'
+              const year = now ? now.getFullYear() : 'YYYY'
               const rows: {
                 label: string
                 key: 'so_prefix' | 'po_prefix' | 'inv_prefix' | 'cn_prefix'

@@ -7,7 +7,8 @@ import { createTtlCache } from '@/lib/domain/needs-attention/ttl-cache'
  *
  * Sources (all existing, all cheap, shared across users for 60 s):
  *   needs action = the dashboard's "Needs attention" total (sync exception inbox, failed accounting rows, paused
- *                  receipts, stock discrepancies), already filtered to what the role may act on;
+ *                  receipts, stock discrepancies), already filtered to what the role may act on. It links to the dashboard, whose Needs attention card lists exactly
+ *                  these categories (not the exception inbox, which holds only the first of them);
  *   warnings     = sales orders that are On Hold or Pending Payment (something is blocking them);
  *   in progress  = sales orders being processed, allocated, picked or packed.
  * A pill the role has no permission to act on is null and is not drawn.
@@ -50,7 +51,7 @@ export async function getShellStatusSummary(
     canSales ? orderCounts.get().catch(() => null) : Promise.resolve(null),
   ])
   return {
-    needsAction: needs === null ? null : { count: needs, href: hasPermission(role, 'sync') ? '/sync/exceptions' : '/dashboard' },
+    needsAction: needs === null ? null : { count: needs, href: '/dashboard' },
     warnings: orders ? { count: orders.warnings, href: ordersHref(WARNING_STATUSES) } : null,
     inProgress: orders ? { count: orders.inProgress, href: ordersHref(IN_PROGRESS_STATUSES) } : null,
   }

@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search } from 'lucide-react'
 import type { SearchGroup } from '@/lib/shell/global-search'
+import { deriveSearchView, type SearchSettled } from '@/lib/shell/search-view'
 import { ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
 // Same 3-character floor the order lists and the search API enforce.
@@ -20,30 +21,28 @@ export function GlobalSearch() {
   const boxRef = useRef<HTMLFormElement>(null)
   const listId = useId()
   const [query, setQuery] = useState('')
-  const [groups, setGroups] = useState<SearchGroup[]>([])
-  const [loading, setLoading] = useState(false)
+  const [settled, setSettled] = useState<SearchSettled | null>(null)
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(-1)
 
-  const flat = useMemo(() => groups.flatMap((g) => g.hits), [groups])
   const q = query.trim()
-  const searchable = q.length >= MIN_CHARS
+  // Results count only while they answer the query in the box; `loading` is derived, so it cannot stick.
+  const { searchable, groups, loading } = deriveSearchView(q, MIN_CHARS, settled)
+  const flat = useMemo(() => groups.flatMap((g) => g.hits), [groups])
 
   useEffect(() => {
     if (!searchable) return
     const controller = new AbortController()
     const timer = setTimeout(async () => {
-      setLoading(true)
       try {
         const res = await fetch(`/api/shell/search?q=${encodeURIComponent(q)}`, { signal: controller.signal, cache: 'no-store' })
         if (!res.ok) throw new Error('search failed')
         const data = (await res.json()) as { groups: SearchGroup[] }
-        setGroups(data.groups)
+        if (controller.signal.aborted) return
+        setSettled({ q, groups: data.groups })
         setActive(-1)
       } catch (error) {
-        if ((error as Error).name !== 'AbortError') setGroups([])
-      } finally {
-        if (!controller.signal.aborted) setLoading(false)
+        if ((error as Error).name !== 'AbortError') setSettled({ q, groups: [] })
       }
     }, 250)
     return () => {
@@ -78,7 +77,7 @@ export function GlobalSearch() {
   function go(href: string) {
     setOpen(false)
     setQuery('')
-    setGroups([])
+    setSettled(null)
     inputRef.current?.blur()
     router.push(href)
   }
@@ -137,6 +136,7 @@ export function GlobalSearch() {
         value={query}
         onChange={(e) => {
           setQuery(e.target.value)
+          setActive(-1)
           setOpen(true)
         }}
         onFocus={() => setOpen(true)}
