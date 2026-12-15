@@ -14,6 +14,7 @@
 import { Client } from 'pg'
 import { guardedExternalFetch } from '../../../lib/security/guarded-external-fetch'
 import { runTag, taggedInvoiceNumber, taggedSku } from './tag.ts'
+import { DEFAULT_E2E_PAYMENT_METHOD } from './payment-map.ts'
 
 /** The meta key IMS reads the accounting invoice number from (lib/connectors/woocommerce/sync/invoice-number.ts). */
 export const WCPDF_INVOICE_NUMBER_META_KEY = '_wcpdf_invoice_number'
@@ -126,8 +127,10 @@ export async function createWcOrder(
       status: opts.status ?? 'processing',
       currency,
       set_paid: opts.setPaid ?? true,
-      payment_method: opts.paymentMethod,
-      payment_method_title: opts.paymentMethod ? opts.paymentMethod.toUpperCase() : undefined,
+      // A fixed default method so the payment-account map (harness/payment-map.ts) resolves a bank account for
+      // every paid order; a test that needs another method pins it.
+      payment_method: opts.paymentMethod ?? DEFAULT_E2E_PAYMENT_METHOD,
+      payment_method_title: (opts.paymentMethod ?? DEFAULT_E2E_PAYMENT_METHOD).toUpperCase(),
       customer_note: opts.customerNote ?? runTag(runId),
       billing: {
         first_name: 'E2E', last_name: runTag(runId), email: `e2e+${runId}@example.invalid`,

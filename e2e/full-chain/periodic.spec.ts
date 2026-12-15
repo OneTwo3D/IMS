@@ -34,6 +34,7 @@
 import { expect, test } from '@playwright/test'
 import { currentRunId } from './harness/global-setup.ts'
 import { runTag, taggedSku } from './harness/tag.ts'
+import { armPaymentAccountMap, buildPaymentAccountMap, DEFAULT_E2E_PAYMENT_METHOD, cancelPendingInvoicePayments, clearPaymentAccountMap, LIVE_INVOICE_STATUSES, type ArmedPaymentMap } from './harness/payment-map.ts'
 import { awaitWebhookDelivery, cleanupWc, createWcOrder, createWcProduct, wcCreds, type WcCreds } from './harness/wc.ts'
 import {
   addManufacturingCostLine, allocateAndShip, applyStockWriteOff, completeProduction, createAndSendPo,
@@ -52,7 +53,7 @@ import {
 } from './harness/xero.ts'
 import {
   dailyBatchBoundary, dailyBatchDoc, deleteUnjournaledShipmentBaseline, postedDailyBatchJournalIds,
-  registerRetiredPostedDocuments,
+  registerRetiredPostedDocuments, trackSyncedXeroDocumentsSince,
 } from './harness/batch-fixture.ts'
 import { xeroTrialBalanceRef } from '../../lib/connectors/xero/account-balance-refs.ts'
 import { XERO_TRIAL_BALANCE_PARSER_VERSION } from '../../lib/domain/accounting/snapshot-provenance.ts'
@@ -72,7 +73,33 @@ test.describe.serial('@full-chain @wc @xero periodic', () => {
     creds = await wcCreds()
   })
 
+  // DESIGN: every test of this spec that creates a PAID order and waits for a SYNCED SALES_INVOICE needs a
+  // payment-account map, or the follow-up INVOICE_PAYMENT is refused (payment_account_unmapped) and the invoice
+  // row stays PENDING. That is most tests here, so the map is armed per test by this hook rather than edited
+  // into each one; smoke and procure-to-pay post no paid sales invoice and are not armed. The map exists only so
+  // the payment can be ENQUEUED: afterEach cancels any INVOICE_PAYMENT still PENDING (it would otherwise post in
+  // a later test's drain, untracked), tracks what did sync, and restores the map. Tests that exercise the map
+  // itself (OC-09/15/21/22) arm their own and restore to this baseline. The Xero teardown also deletes payments
+  // found on tracked invoices, as a backstop.
+  let baselinePaymentMap: ArmedPaymentMap | undefined
+  test.beforeEach(async () => {
+    baselinePaymentMap = await armPaymentAccountMap(buildPaymentAccountMap([DEFAULT_E2E_PAYMENT_METHOD]))
+  })
+  test.afterEach(async () => {
+    const armed = baselinePaymentMap
+    baselinePaymentMap = undefined
+    if (!armed) return
+    try {
+      await cancelPendingInvoicePayments(armed.armedAt)
+      await trackSyncedXeroDocumentsSince(armed.armedAt, 'payment-map baseline', { settleTimeoutMs: 10_000 })
+    } finally {
+      await armed.restore()
+    }
+  })
+
   test.afterAll(async () => {
+    // A timeout or hard abort can skip the hooks above; the map must never outlive this describe. Delete, never restore.
+    await clearPaymentAccountMap().catch(() => {})
     // Leave the rig disarmed regardless of outcome; the Xero documents this run posted are
     // voided by global teardown via the trackDocument registry.
     await setPostingMode({ sync: false, dailyBatch: false }).catch(() => {})
@@ -126,7 +153,7 @@ test.describe.serial('@full-chain @wc @xero periodic', () => {
     await processPendingXeroSyncViaUi(page)
     const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
     trackDocument('Invoices', invoiceId, `X-01 invoice ${runTag(runId)}`)
-    expect((await getInvoice(invoiceId)).Status).toBe('AUTHORISED')
+    expect(LIVE_INVOICE_STATUSES).toContain((await getInvoice(invoiceId)).Status)
 
     // 6. Run the batch. A1 -> A2 -> B run sequentially in this one call, so the markers each
     //    group sets chain into the next. The counts are the tie-out that ONLY this order was

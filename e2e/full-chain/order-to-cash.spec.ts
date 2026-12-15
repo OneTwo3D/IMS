@@ -17,6 +17,7 @@
 import { expect, test } from '@playwright/test'
 import { currentRunId } from './harness/global-setup.ts'
 import { runTag, taggedSku } from './harness/tag.ts'
+import { armPaymentAccountMap, buildPaymentAccountMap, DEFAULT_E2E_PAYMENT_METHOD, cancelPendingInvoicePayments, clearPaymentAccountMap, LIVE_INVOICE_STATUSES, type ArmedPaymentMap } from './harness/payment-map.ts'
 import {
   awaitWebhookDelivery, cancelWcOrder, cleanupWc, createWcOrder, createWcProduct, getWcOrder, nudgeWpCron,
   refundWcOrder, updateWcOrder, wcCreds, type WcCreds,
@@ -48,7 +49,33 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     creds = await wcCreds()
   })
 
+  // DESIGN: every test of this spec that creates a PAID order and waits for a SYNCED SALES_INVOICE needs a
+  // payment-account map, or the follow-up INVOICE_PAYMENT is refused (payment_account_unmapped) and the invoice
+  // row stays PENDING. That is most tests here, so the map is armed per test by this hook rather than edited
+  // into each one; smoke and procure-to-pay post no paid sales invoice and are not armed. The map exists only so
+  // the payment can be ENQUEUED: afterEach cancels any INVOICE_PAYMENT still PENDING (it would otherwise post in
+  // a later test's drain, untracked), tracks what did sync, and restores the map. Tests that exercise the map
+  // itself (OC-09/15/21/22) arm their own and restore to this baseline. The Xero teardown also deletes payments
+  // found on tracked invoices, as a backstop.
+  let baselinePaymentMap: ArmedPaymentMap | undefined
+  test.beforeEach(async () => {
+    baselinePaymentMap = await armPaymentAccountMap(buildPaymentAccountMap([DEFAULT_E2E_PAYMENT_METHOD]))
+  })
+  test.afterEach(async () => {
+    const armed = baselinePaymentMap
+    baselinePaymentMap = undefined
+    if (!armed) return
+    try {
+      await cancelPendingInvoicePayments(armed.armedAt)
+      await trackSyncedXeroDocumentsSince(armed.armedAt, 'payment-map baseline', { settleTimeoutMs: 10_000 })
+    } finally {
+      await armed.restore()
+    }
+  })
+
   test.afterAll(async () => {
+    // A timeout or hard abort can skip the hooks above; the map must never outlive this describe. Delete, never restore.
+    await clearPaymentAccountMap().catch(() => {})
     // Leave the rig disarmed regardless of outcome; Xero documents are voided by the
     // global teardown via the trackDocument registry.
     await setPostingMode({ sync: false, dailyBatch: false }).catch(() => {})
@@ -110,7 +137,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     // AUTHORISED, not merely "not DELETED" — that accepts DRAFT and VOIDED, neither of which is
     // revenue anyone can collect. A regression that silently drafted every invoice would have
     // satisfied every line and total assertion below while the ledger stayed empty.
-    expect(invoice.Status).toBe('AUTHORISED')
+    expect(LIVE_INVOICE_STATUSES, 'posted live (a same-drain payment may already have settled it)').toContain(invoice.Status)
     expect(invoice.CurrencyCode).toBe('GBP')
 
     // The line must carry the configured sales account — the class of bug a sync-log
@@ -359,7 +386,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
 
     const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
     trackDocument('Invoices', invoiceId, `OC-04 invoice ${runTag(runId)}`)
-    expect((await getInvoice(invoiceId)).Status).toBe('AUTHORISED')
+    expect(LIVE_INVOICE_STATUSES).toContain((await getInvoice(invoiceId)).Status)
     expect(await orderStatus(imported.salesOrderId), 'the whole order shipped before we try to cancel it').toBe('SHIPPED')
 
     // Cancel in Woo. The order.updated webhook drives syncWcOrderStatus, which attempts the CANCELLED
@@ -378,7 +405,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       // reverted to any other state)...
       expect(await orderStatus(imported.salesOrderId)).toBe('SHIPPED')
       // ...and the receivable is untouched — still AUTHORISED, not VOIDED, on the ledger.
-      expect((await getInvoice(invoiceId)).Status).toBe('AUTHORISED')
+      expect(LIVE_INVOICE_STATUSES).toContain((await getInvoice(invoiceId)).Status)
 
       // ...and the refusal is ACKNOWLEDGED, not retried: a stable business rule will refuse the identical
       // payload every time, so the cancellation's order.updated event settles PROCESSED instead of
@@ -439,7 +466,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
       const invoice = await getInvoice(invoiceId)
       expect(invoice.Type).toBe('ACCREC')
-      expect(invoice.Status).toBe('AUTHORISED')
+      expect(LIVE_INVOICE_STATUSES, 'posted live (a same-drain payment may already have settled it)').toContain(invoice.Status)
       const salesAccount = await settingValue('xero_sales_account')
       const line = expectLine(invoice.LineItems, { accountCode: salesAccount, lineAmount: fullGoods })
       expect(line.Quantity, 'the line carries the full ORDERED quantity, not the shipped quantity').toBe(orderedQty)
@@ -720,7 +747,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     trackDocument('Invoices', invoiceId, `OC-11 invoice ${runTag(runId)}`)
     const invoice = await getInvoice(invoiceId)
     expect(invoice.Type).toBe('ACCREC')
-    expect(invoice.Status).toBe('AUTHORISED')
+    expect(LIVE_INVOICE_STATUSES, 'posted live (a same-drain payment may already have settled it)').toContain(invoice.Status)
     expect(invoice.CurrencyCode).toBe('GBP')
 
     const salesAccount = await settingValue('xero_sales_account')
@@ -853,7 +880,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
       const invoice = await getInvoice(invoiceId)
       expect(invoice.Type).toBe('ACCREC')
-      expect(invoice.Status).toBe('AUTHORISED')
+      expect(LIVE_INVOICE_STATUSES, 'posted live (a same-drain payment may already have settled it)').toContain(invoice.Status)
 
       // Ground truth from WooCommerce's own tax computation (matched by SKU): standard line taxed, zero not.
       const wcOrder = await getWcOrder(creds, order.id)
@@ -962,7 +989,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
         const invoice = await getInvoice(invoiceId)
         expect(invoice.Type).toBe('ACCREC')
-        expect(invoice.Status).toBe('AUTHORISED') // see OC-01: "not DELETED" would accept a DRAFT
+        expect(LIVE_INVOICE_STATUSES, 'posted live, not a DRAFT').toContain(invoice.Status)
         expect(invoice.CurrencyCode, 'Xero recorded the invoice in EUR, not the base currency').toBe('EUR')
         // THE RATE actually crossed into Xero, not just the currency label. IMS stamps CurrencyRate =
         // fxRateToBase (lib/connectors/xero/fx.ts) precisely so Xero does NOT substitute its own daily XE
@@ -1054,7 +1081,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       await processPendingXeroSyncViaUi(page)
       invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
       trackDocument('Invoices', invoiceId, `OC-08 invoice ${runTag(runId)}`)
-      expect((await getInvoice(invoiceId)).Status).toBe('AUTHORISED')
+      expect(LIVE_INVOICE_STATUSES).toContain((await getInvoice(invoiceId)).Status)
 
       // 6. Run the batch — A1 -> A2 -> B in one call. groupB === 1 proves ONLY this shipment was journaled.
       //    Capture the DB clock boundary first so the read-back is scoped to THIS run's journals.
@@ -1266,7 +1293,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
       await processPendingXeroSyncViaUi(page)
       invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
       trackDocument('Invoices', invoiceId, `OC-12 invoice ${runTag(runId)}`)
-      expect((await getInvoice(invoiceId)).Status).toBe('AUTHORISED')
+      expect(LIVE_INVOICE_STATUSES).toContain((await getInvoice(invoiceId)).Status)
 
       // 6. Run the batch. groupB === 1 proves only this shipment was journaled.
       batchBoundary = await dailyBatchBoundary()
@@ -1570,11 +1597,10 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
 
     await setPostingMode({ sync: true, dailyBatch: false })
 
-    // Configure the payment map PER-TEST and restore it in finally. A PERSISTENT map would make EVERY other
-    // paid GBP order (OC-01/05/06/…) register a payment too, and their teardown — which voids the invoice —
-    // would then fail, because Xero refuses to void an invoice that has a payment. Isolation is mandatory.
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({ [`${method}:*`]: bankCode }))
+    // The describe's beforeEach already arms a baseline map; this test arms its own (same value) so it states
+    // exactly what it depends on, and restores to the baseline in finally. Unlike the baseline tests it keeps its
+    // payment: it asserts the invoice reaches PAID and tracks the payment itself.
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     let imported: { salesOrderId: string } | undefined
     try {
       await createInventoryProduct(page, { sku, name: `${runTag(runId)} OC15`, price: unitPrice })
@@ -1630,8 +1656,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         if (posted) trackDocument('Invoices', posted, `OC-15 invoice ${runTag(runId)}`)
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
     }
   })
 
@@ -1656,8 +1681,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     const method = 'bacs'
     const bankCode = '090'
 
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({ [`${method}:*`]: bankCode }))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     let imported: { salesOrderId: string } | undefined
     let priorPolling: string | null = null
     try {
@@ -1746,8 +1770,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         }
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
       if (priorPolling == null) await clearSetting(POLLING_KEY)
       else await writeSetting(POLLING_KEY, priorPolling)
     }
@@ -1922,8 +1945,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     // Per-test, restored in finally — a PERSISTENT map would make every other paid GBP order register a
     // payment too, and their teardown (which voids the invoice) would then fail: Xero refuses to void an
     // invoice that carries a payment.
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({ [`${method}:*`]: bankCode }))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     // The Add Payment button lives in the Invoice panel, which only renders once the order has a LOCAL
     // invoice number. The rig leaves invoice_trigger unset (manual), so arm it for the run.
     const priorTrigger = await readSetting(INVOICE_TRIGGER_KEY)
@@ -1984,8 +2006,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         if (posted) trackDocument('Invoices', posted, `OC-21 invoice ${runTag(runId)}`)
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
       if (priorTrigger == null) await clearSetting(INVOICE_TRIGGER_KEY)
       else await writeSetting(INVOICE_TRIGGER_KEY, priorTrigger)
     }
@@ -2010,8 +2031,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
 
     // No mapping for this method AT ALL — cleared for the test and restored after, so the absence is the
     // fixture rather than an accident of rig state.
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({}))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({}))
     const priorTrigger = await readSetting(INVOICE_TRIGGER_KEY)
     await writeSetting(INVOICE_TRIGGER_KEY, 'on_shipped')
     let imported: { salesOrderId: string } | undefined
@@ -2070,8 +2090,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         if (posted) trackDocument('Invoices', posted, `OC-22 invoice ${runTag(runId)}`)
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
       if (priorTrigger == null) await clearSetting(INVOICE_TRIGGER_KEY)
       else await writeSetting(INVOICE_TRIGGER_KEY, priorTrigger)
     }
@@ -2365,7 +2384,6 @@ async function creditNoteExternalIdsFor(salesOrderId: string): Promise<string[]>
   }
 }
 
-const PAYMENT_MAP_KEY = 'accounting_payment_account_map'
 /** Off between runs so nothing reaches the shared Demo ledger by accident; OC-09 arms it for its poll. */
 const POLLING_KEY = 'xero_payment_polling_enabled'
 /** Unset on the rig (invoices are numbered manually); OC-21/22 arm it so the Invoice panel renders; OC-24 arms it so the SALES_INVOICE is queued. */

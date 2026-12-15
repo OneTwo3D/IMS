@@ -17,6 +17,7 @@ import { guardedExternalFetch } from '../../../lib/security/guarded-external-fet
 import { Client } from 'pg'
 import { xeroGet, xeroPost } from '../../../lib/connectors/xero/api.ts'
 import { getAccessToken } from '../../../lib/connectors/xero/auth.ts'
+import { paymentsOnTrackedInvoices } from './payment-map.ts'
 
 const XERO_BASE_URL = 'https://api.xero.com/api.xro/2.0'
 
@@ -539,6 +540,27 @@ export async function voidTrackedDocuments(): Promise<{ voided: number; failed: 
         // remaining credit notes, bills, journals and POs below.
         failed.push(`CreditNotes/${cn.id} (${cn.label}): could not remove allocation ${a.AllocationID}: ${del.error ?? del.status}`)
       }
+    }
+  }
+
+  // BACKSTOP: a payment that posted in a later test's drain was never tracked, and Xero refuses to void an
+  // invoice that carries one. Find the payments on invoices WE tracked and delete them first. Same
+  // pair-ownership guard as the allocations above: only payments settling a tracked invoice are touched.
+  const trackedInvoiceList = [...trackedInvoiceIds]
+  for (let i = 0; i < trackedInvoiceList.length; i += 40) {
+    const chunk = trackedInvoiceList.slice(i, i + 40)
+    const res = await xeroGet<{ Invoices?: Array<{ InvoiceID?: string; Payments?: Array<{ PaymentID?: string }> }> }>(
+      `Invoices?IDs=${chunk.join(',')}`,
+    )
+    if (!res.ok) {
+      failed.push(`Invoices (payment backstop): could not read ${chunk.length} tracked invoice(s): ${res.error ?? 'unknown error'}`)
+      continue
+    }
+    const known = new Set((byKind.get('Payments') ?? []).map((t) => t.id.toLowerCase()))
+    for (const found of paymentsOnTrackedInvoices(res.data?.Invoices ?? [], trackedInvoiceIds, known)) {
+      const list = byKind.get('Payments') ?? []
+      list.push({ kind: 'Payments', id: found.paymentId, label: `untracked payment on tracked invoice ${found.invoiceId}` })
+      byKind.set('Payments', list)
     }
   }
 

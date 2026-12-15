@@ -10,6 +10,7 @@
 import { Client } from 'pg'
 import { holdsQuiesceLock, release } from './quiesce.ts'
 import { voidTrackedDocuments, findStragglers } from './xero.ts'
+import { databaseNameFromUrl, E2E_DATABASE_NAME } from './db-guard.ts'
 
 /**
  * Cancel any sync log this run left queued, so preflight does not wedge the next one.
@@ -51,6 +52,12 @@ async function cancelPendingQueue(): Promise<string[]> {
     // abort or a test timeout skips; a leftover on_shipped would make every later shipped order queue an untracked
     // SALES_INVOICE. Delete the row (never restore a captured value: it may be that leftover).
     await db.query(`delete from settings where key = 'invoice_trigger'`)
+    // The payment-account map is armed per test and removed by the hooks; a hard abort or a timeout race can leave
+    // it behind, and the leftover would perpetuate itself (the next run captures it as the "prior" value). Delete,
+    // never restore. Behind the exact-name e2e allowlist, not the stage denylist above.
+    if (databaseNameFromUrl(url) === E2E_DATABASE_NAME) {
+      await db.query(`delete from settings where key = 'accounting_payment_account_map'`)
+    }
 
     // A row left queued with retryCount > 0 FAILED at least once. That is a real signal,
     // not housekeeping — surface it rather than letting the run finish quietly clean.
