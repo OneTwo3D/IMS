@@ -56,6 +56,8 @@ export function createXeroRunBudget(
     now?: () => Date
     /** Opens a connection of its own for moving the held remainder into a later hour. Absent = the hold is never moved (a test of the reservation alone). */
     open?: () => Promise<{ client: SharedBudgetConnection; close: () => Promise<void> }>
+    /** Called (best effort, never awaited, errors ignored) with the bucket the hold sits in right after the reservation and after each move. */
+    onHold?: (bucketStart: string, tenantId: string) => void
   } = {},
 ): XeroRunBudget {
   let sent = 0
@@ -81,7 +83,7 @@ export function createXeroRunBudget(
                 try { moved = await moveSharedXeroHeldCallsOnConnection(connection.client, reserved.tenantId, reserved.slot, remaining) } finally { await connection.close().catch(() => undefined) }
               } catch { moved = null }
               if (moved === null) return false
-              if (held !== null) held = { ...held, slot: moved }
+              if (held !== null) { held = { ...held, slot: moved }; try { options.onHold?.(moved.bucketStart, held.tenantId) } catch { /* reporting only */ } }
               return true
             })()
             moving = move.then(() => undefined)
@@ -95,7 +97,7 @@ export function createXeroRunBudget(
     },
     async reserve(client, tenantId) {
       const result = await reserveSharedXeroCallsOnConnection(client, tenantId, cap, options)
-      if (result.ok) { held = { tenantId, slot: result.slot, count: result.count }; return null }
+      if (result.ok) { held = { tenantId, slot: result.slot, count: result.count }; try { options.onHold?.(result.slot.bucketStart, tenantId) } catch { /* reporting only */ } return null }
       if (result.reason === 'budget-unavailable') {
         return `Xero reads refused: the shared Xero daily call count could not be read or reserved from, so the room for this run's ${cap} calls is unknown. No Xero request was made.`
       }

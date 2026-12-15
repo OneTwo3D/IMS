@@ -70,6 +70,8 @@ test('the start-up line names the database host and name and the day budget, nev
   const lines: string[] = []
   await reserveScriptXeroBudget(TENANT, 3, { open: rig().open, log: (l) => lines.push(l), handleInterrupts: false, limit: 700 })
   assert.match(lines.join('\n'), /reserving 3 calls .* day budget of 700/)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.match(lines.join('\n'), /Xero reservation held in bucket \S+: used = /, 'the bucket and its used are logged after reserving')
 })
 
 const child = path.resolve('tests/reconciliation-pack/fixtures/xero-script-budget-child.ts')
@@ -117,7 +119,7 @@ test('once the give-back has started, beforeRequest throws so nothing more is se
   const orig = console.error
   console.error = (...a: unknown[]) => { seen.push(a.join(' ')) }
   try { await b2.finish() } finally { console.error = orig }
-  assert.match(seen.join('\n'), /may NOT have been given back.*CHECK FIRST.*SELECT used FROM xero_api_call_budget.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
+  assert.match(seen.join('\n'), /may NOT have been given back.*do NOT run the UPDATE.*SELECT used FROM xero_api_call_budget.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
   const ok = rig()
   const b3 = await reserveScriptXeroBudget(TENANT, 10, { ...quiet, open: ok.open })
   const seen3: string[] = []
