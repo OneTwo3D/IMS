@@ -380,13 +380,13 @@ function registrationText(verdict: RegisteredPaymentVerdict, reason: WithheldAmo
  * A notification with no recipient is not a signal, so an installation with no active admin gets one
  * BROADCAST notification (userId null is visible to all users) rather than silently nothing.
  */
-async function alertAdmins(params: { title: string; message: string; actionUrl: string }): Promise<boolean> {
+async function alertAdmins(params: { title: string; message: string; actionUrl: string }, requireAll = true): Promise<boolean> {
   const admins = await db.user.findMany({ where: { role: 'ADMIN', active: true }, select: { id: true } })
   const targets: Array<string | null> = admins.length > 0 ? admins.map((a) => a.id) : [null]
   const landed = await Promise.all(
     targets.map((userId) => notifyPersisted({ userId, type: 'warning', ...params })),
   )
-  return landed.every(Boolean)
+  return requireAll ? landed.every(Boolean) : landed.some(Boolean)
 }
 
 /**
@@ -1105,13 +1105,13 @@ export async function reportUnreportedHandCredits(limit = 20): Promise<void> {
 /** How long a removal may wait for its full reversal's chargeback before the wait is reported to the admins (the chargeback is normally raised within a day: a deferred shipment journals daily). */
 export const PENDING_CHARGEBACK_STALL_MS = 72 * 60 * 60 * 1000
 
-/** The activity rows that stamp the moment a removal was put on hold ahead of a full reversal's chargeback: the withdrawal of a credit note, and the hold of a removal that never had one. The latest of them starts the stall clock. */
-export const PENDING_CHARGEBACK_HOLD_ACTIONS = ['payment_removal_credit_note_withdrawn', REMOVAL_HELD_FOR_CHARGEBACK_ACTION]
+/** The activity rows that END a hold ahead of a chargeback (put back, released, or the reversal completed with its report): holds before the latest of them are resolved and do not count for the stall clock. */
+const PENDING_CHARGEBACK_RESOLUTION_ACTIONS = ['payment_removal_withdrawal_reopened', 'payment_removal_withdrawal_released', 'payment_removal_withdrawn_covered_by_reversal', 'payment_removal_withdrawn_without_chargeback']
 
 /**
  * A removal that waits for a chargeback BLOCKS every removal credit note of its order (raise action and retry sweep alike), so a wait that never ends would block silently. This reports it: once an order has had
- * a removal waiting for longer than PENDING_CHARGEBACK_STALL_MS (measured from the latest hold ahead of the chargeback, PENDING_CHARGEBACK_HOLD_ACTIONS, which is logged on the order whether or not the removal had a
- * credit note), one WARNING activity and one admin alert say so, deduplicated per hold. The admin alert is raised FIRST and the activity row (the dedupe marker) only after it landed, so an alert that failed
+ * a removal waiting for longer than PENDING_CHARGEBACK_STALL_MS (measured from the EARLIEST unresolved hold ahead of the chargeback, the REMOVAL_HELD_FOR_CHARGEBACK_ACTION stamp logged on the order whether or not the removal had a
+ * credit note; a later hold does not postpone the report of an earlier one), one WARNING activity and one admin alert say so, deduplicated per hold. The admin alert is raised FIRST and the activity row (the dedupe marker) only after it landed, so an alert that failed
  * is raised again next poll instead of being lost behind its own marker. Orders already reported are paged past (bounded), so they cannot hold the only slots. Never throws; the wait itself is not
  * ended by this (the reopen, the chargeback or the clear end it).
  */
@@ -1124,13 +1124,15 @@ export async function reportStalledPendingChargebacks(now: Date = new Date(), li
         distinct: ['orderId'], orderBy: { orderId: 'asc' }, skip: page * limit, take: limit,
       })
       for (const row of rows) {
-        const since = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: { in: PENDING_CHARGEBACK_HOLD_ACTIONS } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
+        const resolved = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: { in: PENDING_CHARGEBACK_RESOLUTION_ACTIONS } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
+        const since = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, ...(resolved ? { createdAt: { gt: resolved.createdAt } } : {}) }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
         if (!since || now.getTime() - since.createdAt.getTime() < PENDING_CHARGEBACK_STALL_MS) continue
         const already = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', createdAt: { gte: since.createdAt } }, select: { id: true } })
         if (already) continue
         const ref = row.order.orderNumber ?? row.order.externalOrderNumber ?? row.orderId
         const message = withLedgerCheck(`A removal of order ${ref} was held ahead of a full reversal's chargeback (any removal credit note it had was withdrawn) more than ${Math.round(PENDING_CHARGEBACK_STALL_MS / 3600000)} hours ago and the chargeback has still not been raised, so no removal credit note can be raised for this order meanwhile. Check why the chargeback is not raised (an unjournaled shipment, a refused credit note, a payment that is held again) and deal with it; do not credit the removal by hand while the chargeback is still expected.`)
-        if (!(await alertAdmins({ title: 'A removal is waiting too long for its chargeback', message, actionUrl: `/sales/${row.orderId}` }))) continue
+        // The marker is written once at least ONE admin was notified: a single failing recipient must not re-alert everyone every poll; nobody notified means retry next poll.
+        if (!(await alertAdmins({ title: 'A removal is waiting too long for its chargeback', message, actionUrl: `/sales/${row.orderId}` }, false))) continue
         await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })
       }
       if (rows.length < limit) break

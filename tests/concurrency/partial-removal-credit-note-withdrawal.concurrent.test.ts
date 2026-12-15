@@ -1467,7 +1467,7 @@ async function withdrawnRemoval(rig: Rig, w: World, amount: number): Promise<str
   return recordId
 }
 
-test('au4ra r2 L: mixed state (30 withdrawn ahead of the chargeback, 20 recorded later and still waiting): the alert splits the refund against the WHOLE removal (50), the report against what it finalises (30), and the alert says the report is authoritative', { skip }, async () => {
+test('au4ra r2 L: mixed state (30 withdrawn ahead of the chargeback, 20 recorded later and still waiting, WooCommerce refund 100): the alert and the removal report split against the SAME whole removal (50, 50 left) and the alert says the report is authoritative', { skip }, async () => {
   const rig = await openRig()
   const w = await buildMixedWorld(rig)
   const restoreSetting = await enableRemovalCredit(rig)
@@ -1476,15 +1476,16 @@ test('au4ra r2 L: mixed state (30 withdrawn ahead of the chargeback, 20 recorded
     await withdrawnRemoval(rig, w, 30)
     // A removal recorded AFTER the withdrawal waits for an operator: it is part of the shortfall (50) and the clear withdraws it too, so the refund is set against all of it.
     await removeOnly(rig, w, 20)
-    await addWcRefund(rig, w, { total: 30, basis: 'GROSS' })
+    await addWcRefund(rig, w, { total: 100, basis: 'GROSS' })
     const alert = await reversalAlertText(rig, w, windowStart)
     assert.match(alert, /records a payment removal of 50 GBP/)
     assert.doesNotMatch(alert, /removal of 30 GBP/, 'not only the withdrawn part')
-    assert.match(alert, /30 GBP of the WooCommerce refund\(s\) is set against this removal \(it covers only part of the removal\) and is NOT available against the rest of the reversed payment: only 0 GBP/)
+    const sentence = /50 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 50 GBP of the refund\(s\) is left for it\./
+    assert.match(alert, sentence)
     assert.match(alert, /If a removal report for this order follows, its figures are authoritative\./)
     await rig.poller.clearPaidAtForDetectedReversal(w.orderId, { wcHandled: true, invoiceVoided: false }, windowStart)
     const report = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: COVERED } })
-    assert.match(report.description, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/, 'the report finalises the withdrawn 30 and names its own split')
+    assert.match(report.description, sentence, 'the report names the same split as the alert')
   } finally { await restoreSetting(); await w.cleanup() }
 })
 
@@ -1604,4 +1605,78 @@ test('au4ra r3 M: a WooCommerce refund covered the reversal so no removal was wi
     await rig.db.salesOrderRefund.create({ data: { orderId: w.orderId, chargeback: true, totalForeign: '120', totalBase: '120', reason: 'Payment reversed (chargeback)' } })
     assert.doesNotMatch(await reversalAlertText(rig, w, windowStart), /payment removal of/)
   } finally { await w.cleanup() }
+})
+
+/** Makes every insert of a notification with this title fail for the given users ('all' = every user), until dropped. Scratch database only. */
+async function failNotificationsFor(rig: Rig, title: string, userIds: string[] | 'all') {
+  const cond = userIds === 'all' ? 'true' : `NEW."userId" IN (${userIds.map((i) => `'${i}'`).join(',')})`
+  await rig.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION r09ht_fail_notif() RETURNS trigger AS $$ BEGIN IF NEW.title = '${title}' AND ${cond} THEN RAISE EXCEPTION 'r09ht: notification refused'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`)
+  await rig.db.$executeRawUnsafe('DROP TRIGGER IF EXISTS r09ht_fail_notif ON notifications')
+  await rig.db.$executeRawUnsafe('CREATE TRIGGER r09ht_fail_notif BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION r09ht_fail_notif()')
+  return async () => { await rig.db.$executeRawUnsafe('DROP TRIGGER IF EXISTS r09ht_fail_notif ON notifications') }
+}
+
+const STALL_TITLE = 'A removal is waiting too long for its chargeback'
+
+test('o3d r09ht: stall alert is raised BEFORE its marker (nobody notified: no marker, retried next poll) and one failing admin does not re-alert the others every poll', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  const mk = (n: string) => rig.db.user.create({ data: { email: `r09ht-${n}-${randomUUID()}@example.test`, name: `r09ht ${n}`, passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  const [a, b] = [await mk('a'), await mk('b')]
+  let drop: (() => Promise<void>) | undefined
+  try {
+    const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    await removeOnly(rig, w, 30)
+    await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)
+    await rig.db.activityLog.updateMany({ where: { entityId: w.orderId, action: 'payment_removal_held_for_chargeback' }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    const stalled = () => rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } })
+    const got = (id: string) => rig.db.notification.count({ where: { userId: id, title: STALL_TITLE } })
+    // Nobody can be notified: no marker is written (a marker written first would end the retries).
+    drop = await failNotificationsFor(rig, STALL_TITLE, 'all')
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 0, 'no marker while no admin was notified')
+    // One admin refuses: the other was notified, so the marker is written and the next polls do not alert anyone again.
+    drop = await failNotificationsFor(rig, STALL_TITLE, [b.id])
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 1)
+    const before = await got(a.id)
+    assert.equal(before > 0, true)
+    await rig.poller.reportStalledPendingChargebacks()
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await got(a.id), before, 'the notified admin is not alerted again')
+    assert.equal(await stalled(), 1)
+  } finally {
+    await drop?.()
+    await restoreSetting()
+    for (const u of [a, b]) { await rig.db.notification.deleteMany({ where: { userId: u.id } }); await rig.db.user.delete({ where: { id: u.id } }) }
+    await w.cleanup()
+  }
+})
+
+test('o3d r09ht: the stall clock runs from the EARLIEST unresolved hold (a later hold does not postpone it) and a hold before a resolution is not counted', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  const admin = await rig.db.user.create({ data: { email: `r09ht-e-${randomUUID()}@example.test`, name: 'r09ht e', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  try {
+    const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+    await removeOnly(rig, w, 30)
+    await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)
+    await removeOnly(rig, w, 20)
+    await withdrawRemovalCreditNotesBeforeChargeback(w.orderId) // a second, fresh hold
+    const holds = await rig.db.activityLog.findMany({ where: { entityId: w.orderId, action: 'payment_removal_held_for_chargeback' }, orderBy: { createdAt: 'asc' }, select: { id: true } })
+    assert.equal(holds.length, 2)
+    await rig.db.activityLog.update({ where: { id: holds[0]!.id }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    // A resolution NEWER than the old hold ends it: only the fresh hold counts, which is not stalled.
+    const resolution = await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_withdrawal_reopened', tag: 'accounting', level: 'INFO', description: 'put back', createdAt: new Date(Date.now() - 20 * 3600 * 1000) } })
+    await rig.db.activityLog.update({ where: { id: holds[1]!.id }, data: { createdAt: new Date(Date.now() - 10 * 3600 * 1000) } })
+    const stalled = () => rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } })
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 0, 'the resolved old hold and the fresh one are not stalled')
+    // Without the resolution the old hold is unresolved and is reported although a later hold is fresh.
+    await rig.db.activityLog.delete({ where: { id: resolution.id } })
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 1)
+  } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
 })

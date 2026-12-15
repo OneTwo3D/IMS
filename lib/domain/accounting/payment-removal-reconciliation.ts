@@ -342,7 +342,7 @@ export async function appendShortfallCleared(
       const message = withLedgerCheck(
         `The recorded payment shortfall of order ${ref} is cleared by a full reversal that raised no chargeback credit note of its own: ${COVERAGE_TEXT[coverage]}. The removal(s) of it (${parts}) are part of that and need NO credit of their own. `
         + 'Do NOT credit them by hand: that would be a second credit.'
-        + (coverage === 'wc-refund' ? wcSplitText(wcRefundedForeign, finalised.reduce((acc, f) => acc.plus(toDecimal(f.amount)), toDecimal(0)), order.currency) : ''),
+        + (coverage === 'wc-refund' ? wcSplitText(wcRefundedForeign, shortfall, order.currency) : ''),
       )
       await persistClearedReport(tx, orderId, {
         level: 'INFO', action: 'payment_removal_withdrawn_covered_by_reversal', description: message,
@@ -410,12 +410,14 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
       // FAIL CLOSED: a settings read that fails holds the removals too (the held state is inert while the setting is off, and the reopen and the finalise already handle it), instead of skipping the hold on a
       // read error and letting the retry sweep raise a fresh note on an order whose payment is fully reversed.
       let holdWaiting = true
+      let heldCount = 0
       try { holdWaiting = (await getSettingValue(PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY)) === 'true' } catch { holdWaiting = true }
       if (holdWaiting) {
         const held = await tx.paymentRemovalReconciliation.updateMany({ where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: 'OPERATOR_DECISION' }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK } })
-        // The hold of a removal that never had a credit note writes no withdrawal report, so it is stamped here: the stall alert measures from the latest hold, never from an older unrelated report.
-        if (held.count > 0) await tx.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, tag: 'accounting', level: 'INFO', description: `${held.count} removal(s) of order ${order.orderNumber ?? order.externalOrderNumber ?? orderId} that never had a credit note were held while the full reversal's chargeback is pending.` } })
+        heldCount = held.count
       }
+      // Every hold (a credit note withdrawn, or a removal that never had one) is stamped, and ONLY this stamp starts the stall clock: a restoration's withdrawal report is not a hold, so an older unrelated report cannot start it.
+      if (heldCount > 0 || w.withdrawn.length > 0) await tx.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, tag: 'accounting', level: 'INFO', description: `${heldCount + w.withdrawn.length} removal(s) of order ${order.orderNumber ?? order.externalOrderNumber ?? orderId} held while the full reversal's chargeback is pending.` } })
       const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, w, 'pre-chargeback')
       if (report) await persistClearedReport(tx, orderId, report)
       return w
@@ -427,7 +429,7 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
   }
 }
 
-/** The activity action stamped when removals that never had a credit note are held ahead of a full reversal's chargeback (the stall clock starts from it). */
+/** The activity action stamped each time removals are held ahead of a full reversal's chargeback (a credit note withdrawn, or a removal that never had one). The stall clock starts from it. */
 export const REMOVAL_HELD_FOR_CHARGEBACK_ACTION = 'payment_removal_held_for_chargeback'
 
 /** The total of the removals waiting for their chargeback (WITHDRAWN_FOR_CHARGEBACK): exactly the set `finalizeRemovalsWithdrawnForChargeback` finalises. Call under the order lock. */
