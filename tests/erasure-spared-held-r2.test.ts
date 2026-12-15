@@ -46,12 +46,20 @@ test('emailChangeRefusedByOpenErasure: unchanged stays false without the CRM loc
 test('wooAccountEmails: an empty email is unreadable unless the billing email is empty or absent too', async () => {
   const { wooAccountEmails } = await import('@/lib/domain/erasure/spared-identity')
   const run = (data: unknown) => wooAccountEmails(new Map([['5', 'rec']]), new Map(), async () => ({ data }))
-  assert.deepEqual(await run({ email: '', billing: { email: 'person@x.test' } }), { ok: false })
-  assert.deepEqual(await run({ email: '  ', billing: { email: 'person@x.test' } }), { ok: false })
-  const emptyBoth = await run({ email: '', billing: { email: '' } })
-  assert.equal(emptyBoth.ok, true)
-  const absent = await run({ email: '' })
-  assert.equal(absent.ok, true)
+  // an account with no email of its own is identified by its billing email (it used to refuse every erasure, forever)
+  const viaBilling = await run({ email: '', billing: { email: 'person@x.test' } })
+  assert.equal(viaBilling.ok && viaBilling.emails.size, 1)
+  const spaced = await run({ email: '  ', billing: { email: 'Person@x.test' } })
+  assert.deepEqual(spaced.ok && [...spaced.emails.keys()], viaBilling.ok ? [...viaBilling.emails.keys()] : [], 'same hash as the plain address')
+  // neither email: nobody can say whose account it is, so the send is refused with its own reason (never "holds nothing")
+  for (const data of [{ email: '', billing: { email: '' } }, { email: '' }, { email: '', billing: {} }, { email: ' ', billing: null }]) {
+    const r = await run(data)
+    assert.equal(r.ok, false)
+    assert.equal(!r.ok && r.reason, 'no-identity')
+    assert.equal(!r.ok && r.recordId, 'rec')
+  }
+  const wrong = await run({ id: 5 })
+  assert.equal(!wrong.ok && wrong.reason, 'unreadable')
   const real = await run({ email: 'a@x.test', billing: { email: '' } })
   assert.equal(real.ok && real.emails.size, 1)
 })
@@ -87,18 +95,21 @@ test('wooAccountEmails retries a 429, a 5xx and a thrown error, honours Retry-Af
     assert.deepEqual(waits.splice(0), [500, 1000])
     // three failures in a row: refused after exactly 3 reads
     s = script([{ error: 'WC API error: 503 down' }])
-    assert.deepEqual(await wooAccountEmails(ids(), new Map(), s.read), { ok: false })
+    const down = await wooAccountEmails(ids(), new Map(), s.read)
+    assert.deepEqual(down, { ok: false, reason: 'unavailable', recordId: 'rec', attempts: 3 })
     assert.equal(s.count(), 3)
     waits.length = 0
     // a Retry-After beyond the cap ends the retries (never retried early)
     s = script([{ error: 'WC API error: 429 slow', retryAfterMs: 60_000 }, ok])
-    assert.deepEqual(await wooAccountEmails(ids(), new Map(), s.read), { ok: false })
+    assert.equal((await wooAccountEmails(ids(), new Map(), s.read)).ok, false)
     assert.equal(s.count(), 1)
     assert.deepEqual(waits, [])
     // a definite 401, a 403 and a non-gone 404 are not retried
     for (const error of ['WC API error: 401 woocommerce_rest_cannot_view: no', 'WC API error: 403 forbidden', 'WC API error: 404 rest_no_route: x']) {
       s = script([{ error }, ok])
-      assert.deepEqual(await wooAccountEmails(ids(), new Map(), s.read), { ok: false })
+      const refused = await wooAccountEmails(ids(), new Map(), s.read)
+      assert.equal(!refused.ok && refused.reason, 'refused')
+      assert.equal(!refused.ok && refused.attempts, 1)
       assert.equal(s.count(), 1, error)
     }
     // the gone answer is final too
@@ -134,4 +145,39 @@ test('findPreversionHeldRequests: counts only PENDING requests whose held-back r
   } as never
   const report = await findPreversionHeldRequests(client)
   assert.deepEqual(report, { pending: 4, flagged: [{ requestId: 'r-old', heldWithoutKey: 1 }, { requestId: 'r-mixed', heldWithoutKey: 1 }] })
+})
+
+test('wooAccountEmails: a thrown timeout is retried once at most, and the whole read stops at the total time budget', async () => {
+  const { wooAccountEmails, wooReadRetry } = await import('@/lib/domain/erasure/spared-identity')
+  const original = { ...wooReadRetry }
+  const waits: number[] = []
+  wooReadRetry.sleep = async (ms: number) => { waits.push(ms) }
+  try {
+    const ids = () => new Map([['9', 'rec']])
+    // a hanging shop: every try throws. The old policy tried 3 times (3 x the 120 s request timeout); now 2 tries, then the refusal.
+    let tries = 0
+    const hang = await wooAccountEmails(ids(), new Map(), async () => { tries += 1; throw new Error('The operation was aborted due to timeout') })
+    assert.equal(tries, 2)
+    assert.deepEqual(hang, { ok: false, reason: 'unavailable', recordId: 'rec', attempts: 2 })
+    // every try is given a signal no longer than the per-try cap
+    const signals: Array<AbortSignal | undefined> = []
+    await wooAccountEmails(ids(), new Map(), async (_path, signal) => { signals.push(signal); return { data: null, error: 'WC API error: 503 down' } })
+    assert.equal(signals.length, 3)
+    assert.ok(signals.every((x) => x instanceof AbortSignal))
+    // a clock that runs out: after the budget no further retry starts, whatever the attempts left
+    let clock = 0
+    wooReadRetry.now = () => clock
+    tries = 0
+    const slow = await wooAccountEmails(ids(), new Map(), async () => { tries += 1; clock += 31_000; return { data: null, error: 'WC API error: 503 down' } })
+    assert.equal(tries, 1, 'the first try used the whole budget')
+    assert.equal(!slow.ok && slow.reason, 'unavailable')
+    // a wait that would cross the budget is not taken
+    clock = 0
+    waits.length = 0
+    tries = 0
+    await wooAccountEmails(ids(), new Map(), async () => { tries += 1; clock += 12_000; return { data: null, error: 'WC API error: 429 slow', retryAfterMs: 9_000 } })
+    assert.deepEqual([tries, waits], [2, [9000]], 'try 2 ends at 24 s; the next 9 s wait would pass 30 s')
+  } finally {
+    Object.assign(wooReadRetry, original)
+  }
 })
