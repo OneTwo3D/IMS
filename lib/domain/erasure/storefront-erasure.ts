@@ -59,7 +59,9 @@ async function sharedIdentityRefusal(midRun: boolean, memberId: string, hit: Col
   return `The record ${member} of this person shares an email address (ignoring capitals) or a storefront customer with the record ${other}, which ${kind}. The storefront finds people by email and by customer id, so asking it to erase the first record would also erase the other record's storefront account and orders, and IMS would then mirror that erasure. Nothing was sent to the storefront for it${midRun ? '; records of this person already erased stay erased' : ' and nothing was erased'}. Changing an address in IMS does not help, because the storefront keeps its own copy. To go on: exclude ${member} from this erasure request (Exclude, in the erasure dialog; the request can then be resumed with Anonymise), then erase it by hand in WP admin (Tools > Erase Personal Data) if it is part of this person; or cancel the erasure request. The customer the request was made for cannot be excluded: cancel instead.`
 }
 
-const wooReadRefusal = (midRun: boolean) => `The storefront account of a record that was spared (excluded) from this erasure, or held back from it, could not be read from the shop, so IMS cannot check that erasing this person leaves that record alone. Nothing was sent to the storefront for it${midRun ? '; records of this person already erased stay erased' : ' and nothing was erased'}. Check the WooCommerce connection (Sync > WooCommerce) and click Anonymise again; it is safe to retry.`
+/** What was already erased when the shop could not be read: nothing, records erased in IMS (and at the storefront), or records erased ONLY at the storefront (IMS has not erased them yet and mirrors them on its next sync). */
+type EarlierErasure = 'none' | 'ims' | 'storefront'
+const wooReadRefusal = (earlier: EarlierErasure) => `The storefront account of a record that was spared (excluded) from this erasure, or held back from it, could not be read from the shop (it was tried 3 times), so IMS cannot check that erasing this person leaves that record alone. Nothing more was sent to the storefront for it${earlier === 'ims' ? '; records of this person already erased in IMS stay erased' : earlier === 'storefront' ? '; the storefront already erased earlier records of this person (IMS mirrors them on its next storefront sync) and IMS has not erased anything yet' : ' and nothing was erased'}. Check the WooCommerce connection (Sync > WooCommerce) and click Anonymise again; it is safe to retry.`
 
 function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }>): string {
   switch (outcome.status) {
@@ -119,7 +121,7 @@ export function createStorefrontErasureStep(userId: string | null) {
     // READ-ONLY look at the shop: the CURRENT account email of every storefront customer id of those records, from links and from orders (IMS never learns when a person changes it). Only when something is to be sent.
     const toSend = members.some((m) => !sparedIds.includes(m.id) && !held.includes(m.id) && (m._count.shoppingLinks > 0 || hasOrders.has(m.id)))
     const protectedNow = toSend ? await withAccountEmails(protectedBase) : protectedBase
-    if (!protectedNow) return wooReadRefusal(midRun)
+    if (!protectedNow) return wooReadRefusal(midRun ? 'ims' : summary.requestIds.length > 0 ? 'storefront' : 'none')
     for (const m of members) {
       if (sparedIds.includes(m.id) || held.includes(m.id)) continue
       const hit = await collisionFor(m.id, m.email, protectedNow)
@@ -155,7 +157,7 @@ export function createStorefrontErasureStep(userId: string | null) {
       const latestSpared = latest?.excludedMemberIds ?? live.excludedMemberIds
       const latestKeys = latest?.memberIdentityKeys ?? request?.memberIdentityKeys
       const latestSet = await withAccountEmails(await protectedIdentities(latestSpared, [...new Set([...held, ...savedHeldIds(latestKeys)])], latestKeys))
-      if (!latestSet) return wooReadRefusal(summary.requestIds.length > 0 || midRun)
+      if (!latestSet) return wooReadRefusal(midRun ? 'ims' : summary.requestIds.length > 0 ? 'storefront' : 'none')
       const hit = await collisionFor(m.id, email, latestSet)
       if (hit) {
         await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)

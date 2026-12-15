@@ -850,3 +850,40 @@ test('WooCommerce drift stays visible after an IMS line edit: the edit itself ra
   assert.equal(await rows(b.id), 1, 'a WooCommerce line change after an address-only IMS edit is reported')
 })
 
+
+test('an order cannot be moved off, or onto, a customer that is a member, spared or held-back record of an OPEN person erasure; after the request is cancelled the move works', SKIP, async (t) => {
+  const w = await seedWorld()
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { db } = await import('@/lib/db')
+  const a = await db.customer.create({ data: { firstName: 'Erasure', lastName: `Member ${w.tag}`, email: `member-${w.tag}@example.invalid` }, select: { id: true } })
+  const b = await db.customer.create({ data: { firstName: 'Other', lastName: `Person ${w.tag}`, email: `other-${w.tag}@example.invalid` }, select: { id: true } })
+  const held = await db.customer.create({ data: { firstName: 'Held', lastName: `Back ${w.tag}`, email: `held-${w.tag}@example.invalid` }, select: { id: true } })
+  let requestId = ''
+  t.after(async () => {
+    await w.teardown()
+    if (requestId) await db.customerClusterErasure.deleteMany({ where: { id: requestId } })
+    await db.customer.deleteMany({ where: { id: { in: [a.id, b.id, held.id] } } })
+  })
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 1 }], { customerId: a.id })
+  const request = await db.customerClusterErasure.create({ data: { requestedCustomerId: a.id, memberIds: [a.id], memberIdentityKeys: { [`heldEmail:${held.id}`]: 'x' } } })
+  requestId = request.id
+  const before = await snapshot(id)
+  const off = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 1 }], { customerId: b.id }) as never, await versionOf(id))
+  assert.equal(off.success, false)
+  assert.match(String(off.error), /part of an open person erasure request/)
+  assert.equal(await snapshot(id), before, 'nothing changed')
+  // a record HELD BACK is the new customer: refused too
+  await db.customerClusterErasure.update({ where: { id: requestId }, data: { memberIds: [b.id] } })
+  const onto = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 1 }], { customerId: held.id }) as never, await versionOf(id))
+  assert.equal(onto.success, false)
+  assert.match(String(onto.error), /part of an open person erasure request/)
+  // an edit that keeps the customer is not affected
+  await db.customerClusterErasure.update({ where: { id: requestId }, data: { memberIds: [a.id] } })
+  const same = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: a.id }) as never, await versionOf(id))
+  assert.equal(same.success, true, same.error)
+  // closed request: the move works
+  await db.customerClusterErasure.update({ where: { id: requestId }, data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledByUserId: 'test-user' } })
+  const moved = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: b.id }) as never, await versionOf(id))
+  assert.equal(moved.success, true, moved.error)
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { customerId: true } })).customerId, b.id)
+})

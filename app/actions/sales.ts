@@ -193,6 +193,7 @@ import { readSingleXeroDocument } from '@/lib/connectors/xero/single-document'
 import { isPaymentStatusMismatch } from '@/lib/domain/sales/o2c-guards'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { paymentNotesForOrder } from '@/lib/domain/erasure/order-state'
+import { erasureInFlight } from '@/lib/domain/erasure/cluster-erasure-control'
 import {
   allocateSalesOrder,
   NO_REFUND_CLOSE_ORDER_SELECT,
@@ -1702,8 +1703,11 @@ export type UpdateSalesOrderOptions = {
 export type UpdateSalesOrderResult = { success: boolean; order?: SoRow; error?: string; postCommitWarnings?: string[] }
 
 /** What an edit reads about the order under its row lock, to decide whether (and how) the edit may proceed. One definition for the full edit and the address-and-notes edit. */
+const ORDER_CUSTOMER_ERASURE_OPEN_ERROR = 'The customer of this order cannot be changed now: the old or the new customer is part of an open person erasure request (a member of it, or spared or held back from it), and the storefront step relies on which orders belong to which record. Finish or cancel the erasure request first. Nothing was changed.'
+
 const EDIT_GUARD_SELECT = {
   id: true,
+  customerId: true,
   status: true,
   isQuote: true,
   quoteValidUntil: true,
@@ -1879,6 +1883,8 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       await lockOrderNamedTaxRate(tx, input.taxRateName, { lineRateIds: lineData.map((l) => l.taxRateId), allowMissing: prepared.orderDefaultRate === null })
       await resolveLinesTaxRates(tx, lineData)
       await lockCustomerForOrderLink(tx, input.customerId)
+      // Moving the order OFF or ONTO a customer that is a member of, spared by, or held back from an open person erasure would change what the storefront step protects (an order-only storefront id and the order's email are part of it).
+      if ((current.customerId ?? null) !== (input.customerId || null) && await erasureInFlight(tx, [current.customerId ?? '', input.customerId ?? ''])) return { error: ORDER_CUSTOMER_ERASURE_OPEN_ERROR } as const
 
       // RELEASE FIRST (a confirmed order only): the reservations and the draft shipments drawn from them point at the lines about to be replaced. The deallocation helper refuses a shipment that is already picked or packed.
       const allocationsBefore = current._count.allocations

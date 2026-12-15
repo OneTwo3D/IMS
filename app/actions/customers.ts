@@ -9,7 +9,7 @@ import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-e
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
-import { emailChangeRefusedByOpenErasure, EMAIL_EDIT_REFUSED_ERROR } from '@/lib/domain/erasure/cluster-erasure-control'
+import { emailChangeRefusedByOpenErasure, EMAIL_EDIT_REFUSED_ERROR, CONTACT_CHANGED_ERROR } from '@/lib/domain/erasure/cluster-erasure-control'
 import { createStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
 import {
@@ -323,7 +323,9 @@ export async function updateCustomer(id: string, input: Partial<CustomerInput> &
       // An email CHANGE is refused while an open person erasure covers, spared or held back this record: the storefront step compares the emails it sends with those of the spared and
       // held records, so the addresses must not move under it. Only a real change (new vs stored, trimmed, ignoring capitals) is looked at, and only then is the CRM identity lock taken.
       if (input.email !== undefined) {
-        if (await emailChangeRefusedByOpenErasure(tx, id, input.email)) return 'erasure-open' as const
+        const verdict = await emailChangeRefusedByOpenErasure(tx, id, input.email)
+        if (verdict === 'refused') return 'erasure-open' as const
+        if (verdict === 'changed') return 'contact-changed' as const
       }
       const result = await tx.customer.updateMany({
       where: { id, gdprAnonymisedAt: null },
@@ -346,6 +348,7 @@ export async function updateCustomer(id: string, input: Partial<CustomerInput> &
       return result
     }, { maxWait: 10_000, timeout: 30_000 })
     if (written === 'erasure-open') return { success: false, error: EMAIL_EDIT_REFUSED_ERROR }
+    if (written === 'contact-changed') return { success: false, error: CONTACT_CHANGED_ERROR }
     if (written.count === 0) {
       const exists = await db.customer.findUnique({ where: { id }, select: { gdprAnonymisedAt: true } })
       return { success: false, error: exists?.gdprAnonymisedAt ? ANONYMISED_CUSTOMER_REFUSAL : 'Customer not found' }
@@ -486,18 +489,19 @@ async function importContactsCsvInner(formData: FormData): Promise<CsvImportActi
           }
           // A refused email change drops ONLY the email: the other details of the row (phone, name, address, notes) are still saved, and the row reports the refusal.
           const written = await db.$transaction(async (tx) => {
-            const refused = !!email && await emailChangeRefusedByOpenErasure(tx, existing.id, email, { lock: !preview })
+            const verdict = email ? await emailChangeRefusedByOpenErasure(tx, existing.id, email, { lock: !preview }) : false
+            const refused = verdict !== false
             const { email: _email, ...rest } = data
             void _email
             const result = preview ? { count: 1 } : await tx.customer.updateMany({ where: { id: existing.id, gdprAnonymisedAt: null }, data: refused ? rest : data })
-            return { count: result.count, refused }
+            return { count: result.count, refused, changed: verdict === 'changed' }
           }, { maxWait: 10_000, timeout: 30_000 })
           if (written.count === 0) {
             errors.push(`Row ${lineNum}: ${ANONYMISED_CUSTOMER_REFUSAL}`)
             skipped++
             continue
           }
-          if (written.refused) errors.push(`Row ${lineNum}: ${EMAIL_EDIT_REFUSED_ERROR} ${preview ? 'The other details of this row would be saved.' : 'The other details of this row were saved.'}`)
+          if (written.refused) errors.push(`Row ${lineNum}: ${written.changed ? CONTACT_CHANGED_ERROR.replace(' Nothing was changed.', '') : EMAIL_EDIT_REFUSED_ERROR} ${preview ? 'The other details of this row would be saved.' : 'The other details of this row were saved.'}`)
           updated++
         } else {
           if (!preview) {
