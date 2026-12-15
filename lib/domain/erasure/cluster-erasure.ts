@@ -33,11 +33,11 @@ import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
 import { eraseCustomerPersonalData } from './erase-personal-data'
 import { emailHash, HELD_EMAIL_PREFIX, savedHeldIds } from './spared-identity'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
-import { EMPTY_WAREHOUSE_SUMMARY, ERASURE_FAILURE_ACTION, ERASURE_FAILURE_DESCRIPTION, type ErasureTrigger, type ErasureWarehouseSummary } from './erasure-record'
+import { EMPTY_WAREHOUSE_SUMMARY, ERASURE_FAILURE_ACTION, ERASURE_FAILURE_DESCRIPTION, STOREFRONT_STOP_COMPLETE, type ErasureTrigger, type ErasureWarehouseSummary } from './erasure-record'
 
 export type EraseClusterResult =
-  | { success: true; requestId: string; erasedCustomerIds: string[]; warehouse: ErasureWarehouseSummary; heldBackCustomerIds?: string[] }
-  | { success: false; error: string; erasedCustomerIds: string[]; heldBackCustomerIds?: string[] }
+  | { success: true; requestId: string; erasedCustomerIds: string[]; warehouse: ErasureWarehouseSummary; heldBackCustomerIds?: string[]; heldBackIncomplete?: true }
+  | { success: false; error: string; erasedCustomerIds: string[]; heldBackCustomerIds?: string[]; heldBackIncomplete?: true }
 
 export const CLUSTER_CHANGED_ERROR = 'The merged records of this person changed since this page was opened. Nothing was erased; reload the page and check the list again.'
 
@@ -68,6 +68,7 @@ type Plan = { ok: true; requestId: string; members: string[] } | { ok: false; er
 
 /** Operator notice (activity log, WARNING) when the request cannot be completed because the cluster keeps growing or is too large to re-resolve. */
 export const ERASURE_MEMBERS_GREW_ACTION = 'customer_erasure_members_grew'
+export const ERASURE_MEMBERS_LISTED_LIVE_ACTION = 'customer_erasure_members_listed_live'
 export const ERASURE_RESYNC_INCOMPLETE_ACTION = 'customer_erasure_resync_incomplete'
 /** Operator notice (activity log, WARNING): a record that reached the person only through the SAME MAILBOX as a spared (excluded) record was held back, not erased. */
 export const ERASURE_HELD_BACK_ACTION = 'customer_erasure_held_back'
@@ -102,7 +103,10 @@ const savedDigests = (value: unknown): Record<string, string> => {
  * Members are only ever added here, never removed; an operator-excluded member is never added back. Returns the ids appended (in erasure order) and whether the walk was
  * cut short by MAX_CLUSTER_MEMBERS.
  */
-async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys: unknown }, held: Set<string>, userId: string | null): Promise<{ added: string[]; truncated: boolean }> {
+/** The held-back ids of a run. `incomplete` is set when a reporting walk was cut short by MAX_CLUSTER_MEMBERS, so the list may miss records reachable only through a held one. */
+type HeldSet = Set<string> & { incomplete?: boolean }
+
+async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys: unknown }, held: HeldSet, userId: string | null): Promise<{ added: string[]; truncated: boolean }> {
   const known = new Set(request.memberIds)
   const excluded = new Set(request.excludedMemberIds)
   const saved = savedDigests(request.memberIdentityKeys)
@@ -146,6 +150,7 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
     if (avoid.size > excluded.size) {
       // A too-large reporting walk does NOT set `truncated`: it only decides what is reported as held, and must never stop the request from completing (the members are found by the walk above).
       const open = await clusterForErasure(tx, id, excluded)
+      if (open.truncated) held.incomplete = true
       for (const m of open.order) if (!known.has(m) && !excluded.has(m)) reachedThroughHeld.add(m)
     }
   }
@@ -183,7 +188,7 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
   return { added, truncated }
 }
 
-async function planErasure(customerId: string, options: Options, held: Set<string>): Promise<Plan> {
+async function planErasure(customerId: string, options: Options, held: HeldSet): Promise<Plan> {
   return db.$transaction(async (tx): Promise<Plan> => {
     await lockCrmIdentity(tx)
     const open = await tx.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { has: customerId } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
@@ -213,7 +218,8 @@ const MAX_RESYNC_ROUNDS = 5
 
 type FinalPhase =
   | { kind: 'complete'; last: Awaited<ReturnType<EraseCustomerFn>> | null }
-  | { kind: 'extra'; extra: string[] }
+  /** `joined`: records that joined the person after the request was saved; otherwise records already on the saved list that are still live. */
+  | { kind: 'extra'; extra: string[]; joined: boolean }
   | { kind: 'failed'; error: string }
   | { kind: 'stop'; reason: 'truncated' | 'cancelled' | 'complete' }
 
@@ -280,7 +286,7 @@ async function eraseMemberGuarded(requestId: string, memberId: string, options: 
  * COMPLETE in the same transaction: the erasure of the last member and the COMPLETE stamp commit together or not at all. The re-resolve has to happen while a member is
  * still live. A cancelled request is reported as cancelled, not as success.
  */
-async function finalPhase(requestId: string, finalId: string, options: Options, eraseCustomer: EraseCustomerFn, held: Set<string>): Promise<FinalPhase> {
+async function finalPhase(requestId: string, finalId: string, options: Options, eraseCustomer: EraseCustomerFn, held: HeldSet): Promise<FinalPhase> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       let finish: () => Promise<void> = async () => {}
@@ -292,12 +298,12 @@ async function finalPhase(requestId: string, finalId: string, options: Options, 
         if (request.status !== 'PENDING') return { kind: 'stop', reason: 'cancelled' }
         const grown = await appendNewMembers(tx, request, held, options.userId)
         if (grown.truncated) return { kind: 'stop', reason: 'truncated' }
-        if (grown.added.length > 0) return { kind: 'extra', extra: grown.added }
+        if (grown.added.length > 0) return { kind: 'extra', extra: grown.added, joined: true }
         if (!request.memberIds.includes(finalId) || request.excludedMemberIds.includes(finalId)) return { kind: 'failed', error: 'The request changed while it was running' }
         // COMPLETE is stamped only when EVERY saved member is erased (the excluded ones apart, and the last one, erased below in this transaction). A member another run appended and
         // has not erased yet, or one this run skipped, is still live: it is returned to be erased first, never left behind under a COMPLETE request.
         const stillLive = await tx.customer.findMany({ where: { id: { in: request.memberIds.filter((id) => id !== finalId && !request.excludedMemberIds.includes(id)) }, gdprAnonymisedAt: null }, select: { id: true } })
-        if (stillLive.length > 0) return { kind: 'extra', extra: stillLive.map((r) => r.id).sort() }
+        if (stillLive.length > 0) return { kind: 'extra', extra: stillLive.map((r) => r.id).sort(), joined: false }
         let last: Awaited<ReturnType<EraseCustomerFn>> | null = null
         const row = await tx.customer.findUnique({ where: { id: finalId }, select: { gdprAnonymisedAt: true } })
         if (row && !row.gdprAnonymisedAt) {
@@ -318,10 +324,12 @@ async function finalPhase(requestId: string, finalId: string, options: Options, 
   }
 }
 
-async function recordNotice(kind: 'grew' | 'incomplete', customerId: string, requestId: string, count: number, userId: string | null): Promise<void> {
+async function recordNotice(kind: 'grew' | 'listed-live' | 'incomplete', customerId: string, requestId: string, count: number, userId: string | null): Promise<void> {
   try {
     if (kind === 'grew') {
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_MEMBERS_GREW_ACTION, description: 'Records of the person joined after the erasure was requested and were erased with it (counts only).', metadata: { requestId, count }, userId, resolveUser: false })
+    } else if (kind === 'listed-live') {
+      await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'INFO', action: ERASURE_MEMBERS_LISTED_LIVE_ACTION, description: 'Records already on the erasure request were still live when the last record was reached (another run had not erased them yet) and were erased first (counts only).', metadata: { requestId, count }, userId, resolveUser: false })
     } else {
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_RESYNC_INCOMPLETE_ACTION, description: 'A person erasure could not be completed: records of the person kept appearing or the cluster is too large to re-check. The request stays open.', metadata: { requestId, count }, userId, resolveUser: false })
     }
@@ -343,14 +351,13 @@ export async function eraseCustomerClusterPersonalData(
   options: Options,
   deps: ClusterErasureDeps = { eraseCustomer: eraseCustomerPersonalData },
 ): Promise<EraseClusterResult> {
-  const held = new Set<string>()
+  const held: HeldSet = new Set<string>()
   const result = await eraseClusterRun(customerId, options, deps, held)
-  if (held.size === 0) return result
-  const heldBackCustomerIds = [...held].sort()
-  return { ...result, heldBackCustomerIds }
+  if (held.size === 0 && !held.incomplete) return result
+  return { ...result, ...(held.size > 0 ? { heldBackCustomerIds: [...held].sort() } : {}), ...(held.incomplete ? { heldBackIncomplete: true as const } : {}) }
 }
 
-async function eraseClusterRun(customerId: string, options: Options, deps: ClusterErasureDeps, held: Set<string>): Promise<EraseClusterResult> {
+async function eraseClusterRun(customerId: string, options: Options, deps: ClusterErasureDeps, held: HeldSet): Promise<EraseClusterResult> {
   const plan = await planErasure(customerId, options, held)
   if (!plan.ok) return { success: false, error: plan.error, erasedCustomerIds: [] }
   const finalId = plan.members[plan.members.length - 1]!
@@ -364,12 +371,17 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
   }
   if (options.beforeMembers) {
     const refusal = await options.beforeMembers(plan.members, plan.requestId, 0, [...held])
+    // Another click completed the request while the storefront step ran: nothing is left to do, which is a success (as in the final phase), not an error.
+    if (refusal === STOREFRONT_STOP_COMPLETE) return { success: true, requestId: plan.requestId, erasedCustomerIds: erased, warehouse }
     if (refusal) return { success: false, error: refusal, erasedCustomerIds: [] }
   }
   const head = await eraseMembers(plan.requestId, plan.members.slice(0, -1), options, deps)
   if (!head.success) return head
   absorb(head)
-  for (let round = 0; ; round += 1) {
+  // Rounds that found records which JOINED the person, and rounds that only found listed records another run had not erased yet, are bounded separately: the second kind is not growth.
+  let joinedRounds = 0
+  let listedRounds = 0
+  for (;;) {
     const phase = await finalPhase(plan.requestId, finalId, options, deps.eraseCustomer, held)
     if (phase.kind === 'failed') return { success: false, error: `${erased.length} of ${plan.members.length} customer records were erased before this one failed: ${phase.error}. Run the erasure again to finish.`, erasedCustomerIds: erased }
     if (phase.kind === 'complete') {
@@ -382,14 +394,17 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     }
     if (phase.kind === 'stop' && phase.reason === 'complete') return { success: true, requestId: requestId || plan.requestId, erasedCustomerIds: erased, warehouse }
     if (phase.kind === 'stop' && phase.reason === 'cancelled') return { success: false, error: ERASURE_CANCELLED_DURING_RUN_ERROR, erasedCustomerIds: erased }
-    if (phase.kind === 'stop' || round >= MAX_RESYNC_ROUNDS) {
+    if (phase.kind === 'stop' || (phase.joined ? joinedRounds : listedRounds) >= MAX_RESYNC_ROUNDS) {
       await recordNotice('incomplete', customerId, plan.requestId, erased.length, options.userId)
       return { success: false, error: ERASURE_RESYNC_INCOMPLETE_ERROR, erasedCustomerIds: erased }
     }
-    await recordNotice('grew', customerId, plan.requestId, phase.extra.length, options.userId)
+    if (phase.joined) joinedRounds += 1
+    else listedRounds += 1
+    await recordNotice(phase.joined ? 'grew' : 'listed-live', customerId, plan.requestId, phase.extra.length, options.userId)
     if (options.beforeMembers) {
       const refusal = await options.beforeMembers(phase.extra, plan.requestId, erased.length, [...held])
       // The step's own text already says what was erased earlier and whether the request resumes (it is told the count), so it is passed through whole: a prefix repeated it, and for a cancel it was wrong.
+      if (refusal === STOREFRONT_STOP_COMPLETE) return { success: true, requestId: requestId || plan.requestId, erasedCustomerIds: erased, warehouse }
       if (refusal) return { success: false, error: refusal, erasedCustomerIds: erased }
     }
     const next = await eraseMembers(plan.requestId, phase.extra, options, deps)

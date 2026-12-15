@@ -184,7 +184,7 @@ export function createStorefrontErasureStep(userId: string | null) {
       const fresh = await db.customer.findUnique({ where: { id: m.id }, select: { email: true, gdprAnonymisedAt: true } })
       if (!fresh || fresh.gdprAnonymisedAt) continue
       const email = (fresh.email ?? '').trim()
-      if (!email || isPlaceholderEmail(email)) return 'A record of this person lost its email address while the storefront step was running, so the storefront cannot be asked to erase it. This request stays open; fix the record or cancel the request.'
+      if (!email || isPlaceholderEmail(email)) return `A record of this person lost its email address while the storefront step was running, so the storefront cannot be asked to erase it.${midRun ? ' Records of this person were already erased by an earlier click or earlier in this one;' : ''} This request stays open; fix the record or cancel the request.`
       const latest = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true, memberIdentityKeys: true } })
       const latestSpared = latest?.excludedMemberIds ?? live.excludedMemberIds
       const latestKeys = latest?.memberIdentityKeys ?? request?.memberIdentityKeys

@@ -215,6 +215,19 @@ test('step: a linked record with no usable email refuses BEFORE any request is s
   assert.equal(state.fetchCalls.length, 0)
 })
 
+test('step: the mid-run "lost its email" refusal says records were already erased; a first call does not', async () => {
+  for (const erasedSoFar of [1, 0]) {
+    reset()
+    // the email is there when the members are read first, and gone when it is re-read just before the send
+    let reads = 0
+    state.customers = [{ id: 'c1', get email() { reads += 1; return reads <= 2 ? 'a@b.co' : null }, _count: { shoppingLinks: 1 } } as never]
+    const r = await runStep(['c1'], erasedSoFar)
+    assert.match(r.error!, /lost its email/, JSON.stringify(r))
+    assert.equal(/already erased/.test(r.error!), erasedSoFar > 0)
+    assert.match(r.error!, /stays open/)
+  }
+})
+
 test('step: a failure after an earlier record completed says the earlier one was erased at the storefront', async () => {
   reset()
   state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]

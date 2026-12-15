@@ -607,6 +607,19 @@ test('COMPLETE is stamped only when every saved member is erased: a member anoth
   assert.equal(result.success, true, JSON.stringify(result))
   for (const id of [a, c, d]) assert.ok((await db.customer.findUniqueOrThrow({ where: { id }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt, 'every saved member is erased by the time the request is COMPLETE')
   assert.equal((await db.customerClusterErasure.findUniqueOrThrow({ where: { id: request.id } })).status, 'COMPLETE')
+  // d was already on the list, so it did not "join after the request": no 'grew' notice, its own honest one instead
+  assert.equal(await db.activityLog.count({ where: { entityId: a, action: 'customer_erasure_members_grew' } }), 0)
+  assert.equal(await db.activityLog.count({ where: { entityId: a, action: 'customer_erasure_members_listed_live' } }), 1)
+})
+
+test('a storefront step stopped because another click COMPLETED the request is a success, before and between members', { skip }, async (t) => {
+  const { RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { STOREFRONT_STOP_COMPLETE } = await import('@/lib/domain/erasure/erasure-record')
+  const a = await customer('a', `stopc.${RUN}@example.test`)
+  const result = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a], beforeMembers: async () => STOREFRONT_STOP_COMPLETE })
+  assert.equal(result.success, true, JSON.stringify(result))
 })
 
 test('a refusal of the storefront step on the mid-run (extras) call reaches the operator as the step wrote it: no second "resumes it" prefix and no "N of M" count', { skip }, async (t) => {
