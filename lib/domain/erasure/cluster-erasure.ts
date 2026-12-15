@@ -144,8 +144,8 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
     for (const m of cluster.order) if (!known.has(m) && !avoid.has(m)) found.add(m)
     // The same walk with ONLY the spared records as walls: whatever it reaches beyond the first is reachable only through a held-back record. That is reported (held), never dropped.
     if (avoid.size > excluded.size) {
+      // A too-large reporting walk does NOT set `truncated`: it only decides what is reported as held, and must never stop the request from completing (the members are found by the walk above).
       const open = await clusterForErasure(tx, id, excluded)
-      truncated = truncated || open.truncated
       for (const m of open.order) if (!known.has(m) && !excluded.has(m)) reachedThroughHeld.add(m)
     }
   }
@@ -294,6 +294,10 @@ async function finalPhase(requestId: string, finalId: string, options: Options, 
         if (grown.truncated) return { kind: 'stop', reason: 'truncated' }
         if (grown.added.length > 0) return { kind: 'extra', extra: grown.added }
         if (!request.memberIds.includes(finalId) || request.excludedMemberIds.includes(finalId)) return { kind: 'failed', error: 'The request changed while it was running' }
+        // COMPLETE is stamped only when EVERY saved member is erased (the excluded ones apart, and the last one, erased below in this transaction). A member another run appended and
+        // has not erased yet, or one this run skipped, is still live: it is returned to be erased first, never left behind under a COMPLETE request.
+        const stillLive = await tx.customer.findMany({ where: { id: { in: request.memberIds.filter((id) => id !== finalId && !request.excludedMemberIds.includes(id)) }, gdprAnonymisedAt: null }, select: { id: true } })
+        if (stillLive.length > 0) return { kind: 'extra', extra: stillLive.map((r) => r.id).sort() }
         let last: Awaited<ReturnType<EraseCustomerFn>> | null = null
         const row = await tx.customer.findUnique({ where: { id: finalId }, select: { gdprAnonymisedAt: true } })
         if (row && !row.gdprAnonymisedAt) {
@@ -385,7 +389,8 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     await recordNotice('grew', customerId, plan.requestId, phase.extra.length, options.userId)
     if (options.beforeMembers) {
       const refusal = await options.beforeMembers(phase.extra, plan.requestId, erased.length, [...held])
-      if (refusal) return { success: false, error: `${erased.length} of ${plan.members.length} records of this person were already erased in IMS (and at the storefront) before this stopped. The request stays open and clicking Anonymise again resumes it. ${refusal}`, erasedCustomerIds: erased }
+      // The step's own text already says what was erased earlier and whether the request resumes (it is told the count), so it is passed through whole: a prefix repeated it, and for a cancel it was wrong.
+      if (refusal) return { success: false, error: refusal, erasedCustomerIds: erased }
     }
     const next = await eraseMembers(plan.requestId, phase.extra, options, deps)
     if (!next.success) return { ...next, erasedCustomerIds: [...erased, ...next.erasedCustomerIds] }

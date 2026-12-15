@@ -14,7 +14,7 @@
  */
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { STOREFRONT_ERASURE_REQUEST_ACTION } from './erasure-record'
+import { STOREFRONT_ERASURE_REQUEST_ACTION, STOREFRONT_STOP_CANCELLED, STOREFRONT_STOP_COMPLETE } from './erasure-record'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
 import { collisionFor, protectedIdentities, savedHeldIds, wooAccountEmails, type Collision, type ProtectedIdentities, type WooReadFailure } from './spared-identity'
@@ -22,7 +22,7 @@ import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome }
 
 const CONNECTOR = 'woocommerce'
 
-type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled' | 'refused-shared-identity'; collidesWith?: string; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
+type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled' | 'stopped-completed' | 'refused-shared-identity'; collidesWith?: string; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
 
 async function audit(a: Audit, userId: string | null): Promise<void> {
   await logActivity({
@@ -139,7 +139,7 @@ export function createStorefrontErasureStep(userId: string | null) {
       const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
       const email = (m.email ?? '').trim()
       if (linked && (!email || isPlaceholderEmail(email))) {
-        return `A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it.${midRun ? '' : ' Nothing was erased.'} That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.`
+        return `A record of this person has a storefront account or orders but no usable email address in IMS, so the storefront cannot be asked to erase it.${midRun ? ' Records of this person were already erased by an earlier click; this request stays open and clicking Anonymise again resumes it once this is fixed.' : ' Nothing was erased.'} That person has to be erased by hand in WP admin (Tools > Erase Personal Data), or the record fixed first.`
       }
     }
 
@@ -171,8 +171,10 @@ export function createStorefrontErasureStep(userId: string | null) {
       // Re-read the request just before each send: a manager may have cancelled it, or spared this record, while the earlier requests were running.
       const live = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { status: true, memberIds: true, excludedMemberIds: true } })
       if (!live || live.status !== 'PENDING') {
-        await audit({ memberId: m.id, outcome: 'stopped-cancelled' }, userId)
-        return 'This erasure request was cancelled while the storefront step was running. No further storefront request was sent; records already erased stay erased.'
+        // COMPLETE means another click finished the request (nobody cancelled it): say that, and audit it as such.
+        const completed = live?.status === 'COMPLETE'
+        await audit({ memberId: m.id, outcome: completed ? 'stopped-completed' : 'stopped-cancelled' }, userId)
+        return completed ? STOREFRONT_STOP_COMPLETE : STOREFRONT_STOP_CANCELLED
       }
       if (live.excludedMemberIds.includes(m.id) || !live.memberIds.includes(m.id)) {
         await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
@@ -210,7 +212,7 @@ export function createStorefrontErasureStep(userId: string | null) {
       const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
       const kept = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
       const tail = midRun
-        ? ` Earlier records of this person were already erased in IMS and at the storefront${earlier > 0 ? `, and this click made the storefront erase ${earlier} more record${earlier === 1 ? '' : 's'} that IMS has not erased yet (IMS mirrors ${earlier === 1 ? 'it' : 'them'} on its next storefront sync)` : ''}; this request stays open and clicking Anonymise again resumes it.${kept}`
+        ? ` Earlier records of this person were already erased in IMS (and, where they had a storefront account or orders, at the storefront)${earlier > 0 ? `, and this click made the storefront erase ${earlier} more record${earlier === 1 ? '' : 's'} that IMS has not erased yet (IMS mirrors ${earlier === 1 ? 'it' : 'them'} on its next storefront sync)` : ''}; this request stays open and clicking Anonymise again resumes it.${kept}`
         : earlier > 0
         ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.`
         : mayHavePartlyErased
