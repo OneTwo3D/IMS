@@ -945,8 +945,11 @@ test('an order edit that changes the email waits for an erasure that holds the C
     requestId = created.id
   }, { maxWait: 10_000, timeout: 30_000 })
   await lockedIn
-  // the edit starts while the lock is held: it reads the open requests only after the planning transaction committed
-  const edit = updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 1 }], { customerId: held.id, customerEmail: `race-${w.tag}@example.invalid` }) as never, await versionOf(id))
+  // an edit that moves neither the customer nor the email takes no CRM lock: it finishes while the lock is held (it used to wait for it, because every edit took the lock)
+  const plain = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: held.id, customerEmail: `guest-race-${w.tag}@example.invalid` }) as never, await versionOf(id))
+  assert.equal(plain.success, true, plain.error)
+  // the email edit starts while the lock is held: it reads the open requests only after the planning transaction committed
+  const edit = updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: held.id, customerEmail: `race-${w.tag}@example.invalid` }) as never, await versionOf(id))
   void edit.finally(() => { emailSettled = true })
   await new Promise((resolve) => setTimeout(resolve, 800))
   assert.equal(emailSettled, false, 'the email edit is waiting for the CRM lock')

@@ -43,14 +43,23 @@ test('emailChangeRefusedByOpenErasure: unchanged stays false without the CRM loc
   assert.equal(await emailChangeRefusedByOpenErasure(other.tx, 'c1', 'b@x.test'), false)
 })
 
-test('wooAccountEmails: an empty email is unreadable unless the billing email is empty or absent too', async () => {
-  const { wooAccountEmails } = await import('@/lib/domain/erasure/spared-identity')
+test('wooAccountEmails: a blank account email is refused (redaction looks the same); the billing email counts only with proof the API user sees emails', async () => {
+  const { wooAccountEmails, emailHash } = await import('@/lib/domain/erasure/spared-identity')
   const run = (data: unknown) => wooAccountEmails(new Map([['5', 'rec']]), new Map(), async () => ({ data }))
-  // an account with no email of its own is identified by its billing email (it used to refuse every erasure, forever)
-  const viaBilling = await run({ email: '', billing: { email: 'person@x.test' } })
-  assert.equal(viaBilling.ok && viaBilling.emails.size, 1)
-  const spaced = await run({ email: '  ', billing: { email: 'Person@x.test' } })
-  assert.deepEqual(spaced.ok && [...spaced.emails.keys()], viaBilling.ok ? [...viaBilling.emails.keys()] : [], 'same hash as the plain address')
+  // a REDACTED email ("" while billing has an address) is not "an account with no email": a privacy filter looks exactly like this, so it is refused (fail closed) unless another account of the same read proves the API user sees emails
+  for (const data of [{ email: '', billing: { email: 'person@x.test' } }, { email: '  ', billing: { email: 'person@x.test' } }, { billing: { email: 'person@x.test' } }]) {
+    const r = await run(data)
+    assert.equal(r.ok, false)
+    assert.equal(!r.ok && r.reason, 'no-identity')
+  }
+  // with proof (another account shows its real email), the blank-email account is identified by its billing email IN ADDITION
+  const two = await wooAccountEmails(new Map([['5', 'rec'], ['6', 'rec2']]), new Map(), async (path) => ({ data: path.endsWith('/6') ? { email: 'real@x.test' } : { email: '', billing: { email: 'Person@x.test' } } }))
+  assert.equal(two.ok && two.emails.size, 2)
+  assert.equal(two.ok && two.emails.get(emailHash('person@x.test')!), 'rec')
+  assert.equal(two.ok && two.emails.get(emailHash('real@x.test')!), 'rec2')
+  // the proof must come from a REAL account email: two blanked accounts prove nothing
+  const blanked = await wooAccountEmails(new Map([['5', 'rec'], ['6', 'rec2']]), new Map(), async () => ({ data: { email: '', billing: { email: 'person@x.test' } } }))
+  assert.equal(!blanked.ok && blanked.reason, 'no-identity')
   // neither email: nobody can say whose account it is, so the send is refused with its own reason (never "holds nothing")
   for (const data of [{ email: '', billing: { email: '' } }, { email: '' }, { email: '', billing: {} }, { email: ' ', billing: null }]) {
     const r = await run(data)
@@ -58,10 +67,10 @@ test('wooAccountEmails: an empty email is unreadable unless the billing email is
     assert.equal(!r.ok && r.reason, 'no-identity')
     assert.equal(!r.ok && r.recordId, 'rec')
   }
-  const wrong = await run({ id: 5 })
-  assert.equal(!wrong.ok && wrong.reason, 'unreadable')
   const real = await run({ email: 'a@x.test', billing: { email: '' } })
   assert.equal(real.ok && real.emails.size, 1)
+  const wrong = await run({ id: 5 })
+  assert.equal(!wrong.ok && wrong.reason, 'unreadable')
 })
 
 test('isWooCustomerGone is anchored to the exact WooCommerce error prefix', async () => {
@@ -177,6 +186,28 @@ test('wooAccountEmails: a thrown timeout is retried once at most, and the whole 
     tries = 0
     await wooAccountEmails(ids(), new Map(), async () => { tries += 1; clock += 12_000; return { data: null, error: 'WC API error: 429 slow', retryAfterMs: 9_000 } })
     assert.deepEqual([tries, waits], [2, [9000]], 'try 2 ends at 24 s; the next 9 s wait would pass 30 s')
+  } finally {
+    Object.assign(wooReadRetry, original)
+  }
+})
+
+test('wooAccountEmails: the 30 s budget is ONE clock for the whole pass over the accounts, not one per account', async () => {
+  const { wooAccountEmails, wooReadRetry } = await import('@/lib/domain/erasure/spared-identity')
+  const original = { ...wooReadRetry }
+  wooReadRetry.sleep = async () => {}
+  try {
+    let clock = 0
+    wooReadRetry.now = () => clock
+    let reads = 0
+    // every account answers, but takes 12 s: the third read starts after 24 s, gets 6 s, and the pass ends over budget
+    const r = await wooAccountEmails(new Map([['1', 'a'], ['2', 'b'], ['3', 'c'], ['4', 'd']]), new Map(), async (_p, signal) => {
+      reads += 1
+      assert.ok(signal instanceof AbortSignal)
+      clock += 12_000
+      return clock > 30_000 ? { data: null, error: 'WC API error: 503 late' } : { data: { email: `x${reads}@x.test` } }
+    })
+    assert.equal(r.ok, false, 'the pass stopped once the shared budget was spent')
+    assert.equal(reads, 3, 'the fourth account was never read')
   } finally {
     Object.assign(wooReadRetry, original)
   }

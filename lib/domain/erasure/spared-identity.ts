@@ -78,7 +78,7 @@ export type WooCustomerReader = (path: string, signal?: AbortSignal) => Promise<
 const isTransientWooReadError = (error: string): boolean => /^WC API error: 429\b/.test(error) || /^WC API error: 5\d\d\b/.test(error) || !/^WC API error: \d{3}\b/.test(error)
 
 /**
- * Retry policy of the per-send shop reads (mutable so a test can set the waits to 0). `attempts` counts the first try. `totalBudgetMs` caps ALL the time one read may take, retries and waits included (the read runs
+ * Retry policy of the per-send shop reads (mutable so a test can set the waits to 0). `attempts` counts the first try. `totalBudgetMs` caps ALL the time one pass over the accounts (one call of wooAccountEmails: every account, retries and waits included) may take, retries and waits included (the read runs
  * inside the operator's web request); `attemptTimeoutMs` caps a single try; a try that threw (a timeout or a transport error) is retried at most `maxThrownRetries` times, because a hanging shop does not recover in a second.
  */
 export const wooReadRetry = { attempts: 3, backoffMs: 500, retryAfterCapMs: 10_000, totalBudgetMs: 30_000, attemptTimeoutMs: 15_000, maxThrownRetries: 1, now: () => Date.now(), sleep: (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }) }
@@ -86,8 +86,7 @@ export const wooReadRetry = { attempts: 3, backoffMs: 500, retryAfterCapMs: 10_0
 type ReadOutcome = { data: unknown; error?: string; attempts: number }
 
 /** One read with retries on a transient failure: backs off 0.5 s, 1 s, honours the shop's Retry-After up to a cap (a longer one ends the retries and the caller refuses). A thrown error counts as a transient failure but is retried once at most; the whole read stops at the total budget. */
-async function readWithRetry(read: WooCustomerReader, path: string): Promise<ReadOutcome> {
-  const started = wooReadRetry.now()
+async function readWithRetry(read: WooCustomerReader, path: string, started: number): Promise<ReadOutcome> {
   let wait = wooReadRetry.backoffMs
   let thrown = 0
   let last: ReadOutcome = { data: null, error: 'not read', attempts: 0 }
@@ -135,11 +134,15 @@ const stringField = (obj: unknown, key: string): string | undefined => {
  * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
 export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {})): Promise<WooAccountEmails> {
+  // ONE clock for the whole pass over the accounts: `totalBudgetMs` is the most this call spends on the shop, however many accounts it reads
+  const started = wooReadRetry.now()
   const emails = new Map<string, string>()
+  let proven = false
+  const pendingBilling: Array<{ recordId: string; hash: string; attempts: number }> = []
   for (const [wooId, recordId] of wooIds) {
     if (!/^[1-9][0-9]{0,18}$/.test(wooId)) continue
     if (!cache.has(wooId)) {
-      const result = await readWithRetry(read, `/customers/${wooId}`)
+      const result = await readWithRetry(read, `/customers/${wooId}`, started)
       if (result.error) {
         if (isWooCustomerGone(result.error)) { cache.set(wooId, null); continue }
         const status = statusOf(result.error)
@@ -147,15 +150,27 @@ export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<s
         return { ok: false, reason: definite ? 'refused' : 'unavailable', recordId, attempts: result.attempts, ...(definite ? { status } : {}) }
       }
       const email = stringField(result.data, 'email')
-      if (email === undefined) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
       const billing = result.data && typeof result.data === 'object' ? (result.data as { billing?: unknown }).billing : undefined
       const billingEmail = stringField(billing, 'email')
-      const identity = email.trim() !== '' ? email : (billingEmail ?? '')
-      if (identity.trim() === '') return { ok: false, reason: 'no-identity', recordId, attempts: result.attempts }
-      cache.set(wooId, emailHash(identity))
+      if (email !== undefined && email.trim() !== '') {
+        proven = true
+        cache.set(wooId, emailHash(email))
+      } else if (billingEmail !== undefined && billingEmail.trim() !== '') {
+        // No account email but a billing one. A privacy filter that blanks `email` and leaves `billing` looks exactly like this, and trusting the billing address then would protect the wrong address (the storefront erases by the
+        // account email). So the billing address is used ONLY after another account of this read showed a real email (proof the API user sees emails), and then as an addition, never instead of a refusal; see below.
+        pendingBilling.push({ recordId, hash: emailHash(billingEmail)!, attempts: result.attempts })
+        continue
+      } else {
+        // Neither email (or the field is missing or not text): nobody can say whose account it is.
+        return { ok: false, reason: email === undefined && billingEmail === undefined ? 'unreadable' : 'no-identity', recordId, attempts: result.attempts }
+      }
     }
     const h = cache.get(wooId)
     if (h && !emails.has(h)) emails.set(h, recordId)
+  }
+  if (pendingBilling.length > 0) {
+    if (!proven) return { ok: false, reason: 'no-identity', recordId: pendingBilling[0]!.recordId, attempts: pendingBilling[0]!.attempts }
+    for (const p of pendingBilling) if (!emails.has(p.hash)) emails.set(p.hash, p.recordId)
   }
   return { ok: true, emails }
 }

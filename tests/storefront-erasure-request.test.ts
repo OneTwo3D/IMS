@@ -431,24 +431,19 @@ test('step: only a 404 with the WooCommerce invalid-id code means the customer i
   // an account with neither an account email nor a billing email cannot be identified: refused, and the text says so (not "the connection")
   reset()
   spared42()
-  state.wooReply = () => ({ data: { email: '' } })
+  state.wooReply = () => ({ data: { email: '', billing: { email: '' } } })
   const none = await runStep(['c1'])
   assert.match(none.error ?? '', /cannot identify the storefront account/)
   assert.match(none.error ?? '', /Retrying will not help/)
   assert.doesNotMatch(none.error ?? '', /safe to retry|tried \d times|WooCommerce connection/)
   assert.equal(state.fetchCalls.length, 0)
-  // an empty account email with a billing email: the billing email identifies the account, no refusal
+  // an empty (possibly redacted) account email with a billing email is refused too: the billing address is not proof of whose account it is
   reset()
   spared42()
   state.wooReply = () => ({ data: { email: '', billing: { email: 'account@shop.test' } } })
-  assert.equal((await runStep(['c1'])).error, null)
-  // ... and a member that shares THAT billing email is refused as a shared identity
-  reset()
-  state.customers = [{ id: 'c1', email: 'Account@Shop.test', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
-  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '42' }]
-  spareReq(['spared'])
-  state.wooReply = () => ({ data: { email: '', billing: { email: 'account@shop.test' } } })
-  assert.match((await runStep(['c1'])).error ?? '', /shares an email address/)
+  const redacted = await runStep(['c1'])
+  assert.match(redacted.error ?? '', /cannot identify the storefront account/)
+  assert.equal(state.fetchCalls.length, 0)
 })
 
 test('step: the read refusal says what is true for each cause (outage retried, definite refusal, unreadable answer)', async () => {
@@ -542,4 +537,24 @@ test('step: a transient shop read failure (429) is retried and the send proceeds
   assert.match(down.error ?? '', /tried 3 times/)
   assert.match(down.error ?? '', /the storefront already erased 1 earlier record of this person during this click \(IMS mirrors it/)
   assert.doesNotMatch(down.error ?? '', /already erased stay erased \(in IMS\)/)
+})
+
+test('step: a replayed request is not counted as erased by this click, and a second call of the same click counts only its own requests', async () => {
+  reset()
+  state.erasedBefore = 1
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }]
+  let posts = 0
+  state.fetchResult = () => (posts++ === 0 ? Response.json({ request_id: 41, status: 'completed', replayed: true }, { status: 200 }) : Response.json({ code: 'x' }, { status: 500 }))
+  const failed = await runStep(['c1', 'c2'])
+  assert.doesNotMatch(failed.error ?? '', /made the storefront erase/, 'a replay was erased by an earlier click')
+  // two calls on one step (plan members, then the extra round): the first call's request does not show up in the second call's refusal
+  reset()
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }]
+  const m = await import('@/lib/domain/erasure/storefront-erasure')
+  const step = m.createStorefrontErasureStep('u1')
+  assert.equal(await step.run(['c1'], 'req1', 0), null)
+  state.erasedBefore = 1
+  state.fetchResult = () => Response.json({ code: 'x' }, { status: 500 })
+  const second = await step.run(['c2'], 'req1', 1)
+  assert.doesNotMatch(second ?? '', /made the storefront erase|already erased 1 earlier/)
 })

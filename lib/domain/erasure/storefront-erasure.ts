@@ -123,6 +123,8 @@ export function createStorefrontErasureStep(userId: string | null) {
     const request = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { memberIds: true, excludedMemberIds: true, memberIdentityKeys: true } })
     const erasedBefore = await db.customer.count({ where: { id: { in: [...new Set([...memberIds, ...(request?.memberIds ?? [])])] }, gdprAnonymisedAt: { not: null } } })
     const midRun = erasedSoFar > 0 || erasedBefore > 0
+    // Requests THIS call made the storefront run now (a replayed one was completed earlier and is not counted). IMS erases the members of an earlier call before the next call, so only this call's count can still be "not erased in IMS yet".
+    let sentNow = 0
     const members = await db.customer.findMany({
       where: { id: { in: memberIds }, gdprAnonymisedAt: null },
       select: { id: true, email: true, _count: { select: { shoppingLinks: { where: { connector: CONNECTOR } } } } },
@@ -147,13 +149,13 @@ export function createStorefrontErasureStep(userId: string | null) {
     // READ-ONLY look at the shop: the CURRENT account email of every storefront customer id of those records, from links and from orders (IMS never learns when a person changes it). Only when something is to be sent.
     const toSend = members.some((m) => !sparedIds.includes(m.id) && !held.includes(m.id) && (m._count.shoppingLinks > 0 || hasOrders.has(m.id)))
     const protectedNow = toSend ? await withAccountEmails(protectedBase) : protectedBase
-    if (isFailure(protectedNow)) return wooReadRefusal(earlierErasure(midRun, summary.requestIds.length), protectedNow)
+    if (isFailure(protectedNow)) return wooReadRefusal(earlierErasure(midRun, sentNow), protectedNow)
     for (const m of members) {
       if (sparedIds.includes(m.id) || held.includes(m.id)) continue
       const hit = await collisionFor(m.id, m.email, protectedNow)
       if (hit) {
         await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
-        return sharedIdentityRefusal(earlierErasure(midRun, summary.requestIds.length), m.id, hit, sparedIds)
+        return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, hit, sparedIds)
       }
     }
 
@@ -183,11 +185,11 @@ export function createStorefrontErasureStep(userId: string | null) {
       const latestSpared = latest?.excludedMemberIds ?? live.excludedMemberIds
       const latestKeys = latest?.memberIdentityKeys ?? request?.memberIdentityKeys
       const latestSet = await withAccountEmails(await protectedIdentities(latestSpared, [...new Set([...held, ...savedHeldIds(latestKeys)])], latestKeys))
-      if (isFailure(latestSet)) return wooReadRefusal(earlierErasure(midRun, summary.requestIds.length), latestSet)
+      if (isFailure(latestSet)) return wooReadRefusal(earlierErasure(midRun, sentNow), latestSet)
       const hit = await collisionFor(m.id, email, latestSet)
       if (hit) {
         await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
-        return sharedIdentityRefusal(earlierErasure(midRun, summary.requestIds.length), m.id, hit, latestSpared)
+        return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, hit, latestSpared)
       }
       asked += 1
       // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.
@@ -195,13 +197,14 @@ export function createStorefrontErasureStep(userId: string | null) {
       const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure(email)
       if (outcome.status === 'completed') {
         summary.requestIds.push(outcome.requestId)
+        if (!outcome.replayed) sentNow += 1
         if (outcome.replayed) summary.replayed += 1
         for (const name of outcome.retained) if (!summary.retained.includes(name)) summary.retained.push(name)
         await audit({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed, retained: outcome.retained }, userId)
         continue
       }
       await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
-      const earlier = summary.requestIds.length
+      const earlier = sentNow
       const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
       const kept = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
       const tail = midRun

@@ -1841,7 +1841,8 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
 
     // WHETHER THIS EDIT MOVES THE ORDER'S CUSTOMER OR EMAIL decides whether it must see an open person erasure. It is read here, before any lock, because the shared CRM identity lock has to be taken BEFORE the order lock
     // (the erasure takes CRM -> customer row -> orders; taking the CRM lock after the order lock would invert that). The transaction re-checks the answer under the order lock and asks the operator to reload when it changed.
-    const identityMoveBefore = orderIdentityMoves(preRead, input)
+    const movesBefore = orderIdentityMoves(preRead, input)
+    const identityMoveBefore = movesBefore.customer || movesBefore.email
 
     let allocationResult: Awaited<ReturnType<typeof allocateSalesOrder>> | null = null
     let invoiceUpdateOutcome: { queued: boolean; reason?: string } | null = null
