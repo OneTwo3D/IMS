@@ -420,7 +420,7 @@ export async function recordStoreCreditOutcomeFallback(orderId: string, invoiceN
     const line = outcome === 'failed'
       ? withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying its credit note(s) did not go through, and the record of that could not be written. Check the invoice in the ledger and apply the credit note by hand if it is still open.`)
       : outcome === 'fallback'
-        ? `Sales invoice ${invoiceNumber}: store credit was booked on the issued-credit liability (813) instead of being applied to the invoice, but the record of that could not be written. Check the credit note(s) in the ledger: they stay open and are netted by the monthly liability true-up, or apply them by hand.`
+        ? withLedgerCheck(`Sales invoice ${invoiceNumber}: store credit was booked on the issued-credit liability (813) instead of being applied to the invoice, but the record of that could not be written. Check the credit note(s) in the ledger: they stay open and are netted by the monthly liability true-up, or apply them by hand.`)
         : `Sales invoice ${invoiceNumber}: the credit note was applied, but the record of it could not be written. No action is needed beyond checking the invoice is settled in the ledger.`
     const marker = outcome === 'failed' ? `Sales invoice ${invoiceNumber} posted at the full value` : `Sales invoice ${invoiceNumber}: `
     await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_RECORD_UNWRITTEN', permanence: 'PERMANENT', severity: 'LOW', detail: line, appendDetailUnlessContains: marker })
