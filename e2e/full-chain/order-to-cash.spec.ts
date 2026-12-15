@@ -17,6 +17,7 @@
 import { expect, test } from '@playwright/test'
 import { currentRunId } from './harness/global-setup.ts'
 import { runTag, taggedSku } from './harness/tag.ts'
+import { armPaymentAccountMap, buildPaymentAccountMap, DEFAULT_E2E_PAYMENT_METHOD, type ArmedPaymentMap } from './harness/payment-map.ts'
 import {
   awaitWebhookDelivery, cancelWcOrder, cleanupWc, createWcOrder, createWcProduct, getWcOrder, nudgeWpCron,
   refundWcOrder, updateWcOrder, wcCreds, type WcCreds,
@@ -46,6 +47,25 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
   test.beforeAll(async () => {
     runId = currentRunId()
     creds = await wcCreds()
+  })
+
+  // EVERY paid order needs a payment-account map or its SALES_INVOICE follow-up INVOICE_PAYMENT is refused
+  // (payment_account_unmapped) and the invoice row stays PENDING. Armed per test and restored afterwards, even
+  // when the test failed; the payments it registers are tracked so teardown deletes them before voiding the
+  // invoices. Tests that exercise the map itself (OC-09/15/21/22) arm their own inside and restore to this one.
+  let baselinePaymentMap: ArmedPaymentMap | undefined
+  test.beforeEach(async () => {
+    baselinePaymentMap = await armPaymentAccountMap(buildPaymentAccountMap([DEFAULT_E2E_PAYMENT_METHOD]))
+  })
+  test.afterEach(async () => {
+    const armed = baselinePaymentMap
+    baselinePaymentMap = undefined
+    if (!armed) return
+    try {
+      await trackSyncedXeroDocumentsSince(armed.armedAt, 'payment-map baseline')
+    } finally {
+      await armed.restore()
+    }
   })
 
   test.afterAll(async () => {
@@ -1573,8 +1593,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     // Configure the payment map PER-TEST and restore it in finally. A PERSISTENT map would make EVERY other
     // paid GBP order (OC-01/05/06/…) register a payment too, and their teardown — which voids the invoice —
     // would then fail, because Xero refuses to void an invoice that has a payment. Isolation is mandatory.
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({ [`${method}:*`]: bankCode }))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     let imported: { salesOrderId: string } | undefined
     try {
       await createInventoryProduct(page, { sku, name: `${runTag(runId)} OC15`, price: unitPrice })
@@ -1630,8 +1649,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         if (posted) trackDocument('Invoices', posted, `OC-15 invoice ${runTag(runId)}`)
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
     }
   })
 
@@ -1656,8 +1674,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     const method = 'bacs'
     const bankCode = '090'
 
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({ [`${method}:*`]: bankCode }))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     let imported: { salesOrderId: string } | undefined
     let priorPolling: string | null = null
     try {
@@ -1746,8 +1763,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         }
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
       if (priorPolling == null) await clearSetting(POLLING_KEY)
       else await writeSetting(POLLING_KEY, priorPolling)
     }
@@ -1922,8 +1938,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     // Per-test, restored in finally — a PERSISTENT map would make every other paid GBP order register a
     // payment too, and their teardown (which voids the invoice) would then fail: Xero refuses to void an
     // invoice that carries a payment.
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({ [`${method}:*`]: bankCode }))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({ [`${method}:*`]: bankCode }))
     // The Add Payment button lives in the Invoice panel, which only renders once the order has a LOCAL
     // invoice number. The rig leaves invoice_trigger unset (manual), so arm it for the run.
     const priorTrigger = await readSetting(INVOICE_TRIGGER_KEY)
@@ -1984,8 +1999,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         if (posted) trackDocument('Invoices', posted, `OC-21 invoice ${runTag(runId)}`)
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
       if (priorTrigger == null) await clearSetting(INVOICE_TRIGGER_KEY)
       else await writeSetting(INVOICE_TRIGGER_KEY, priorTrigger)
     }
@@ -2010,8 +2024,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
 
     // No mapping for this method AT ALL — cleared for the test and restored after, so the absence is the
     // fixture rather than an accident of rig state.
-    const priorMap = await readSetting(PAYMENT_MAP_KEY)
-    await writeSetting(PAYMENT_MAP_KEY, JSON.stringify({}))
+    const paymentMap = await armPaymentAccountMap(JSON.stringify({}))
     const priorTrigger = await readSetting(INVOICE_TRIGGER_KEY)
     await writeSetting(INVOICE_TRIGGER_KEY, 'on_shipped')
     let imported: { salesOrderId: string } | undefined
@@ -2070,8 +2083,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
         if (posted) trackDocument('Invoices', posted, `OC-22 invoice ${runTag(runId)}`)
       }
     } finally {
-      if (priorMap == null) await clearSetting(PAYMENT_MAP_KEY)
-      else await writeSetting(PAYMENT_MAP_KEY, priorMap)
+      await paymentMap.restore()
       if (priorTrigger == null) await clearSetting(INVOICE_TRIGGER_KEY)
       else await writeSetting(INVOICE_TRIGGER_KEY, priorTrigger)
     }
@@ -2365,7 +2377,6 @@ async function creditNoteExternalIdsFor(salesOrderId: string): Promise<string[]>
   }
 }
 
-const PAYMENT_MAP_KEY = 'accounting_payment_account_map'
 /** Off between runs so nothing reaches the shared Demo ledger by accident; OC-09 arms it for its poll. */
 const POLLING_KEY = 'xero_payment_polling_enabled'
 /** Unset on the rig (invoices are numbered manually); OC-21/22 arm it so the Invoice panel renders; OC-24 arms it so the SALES_INVOICE is queued. */

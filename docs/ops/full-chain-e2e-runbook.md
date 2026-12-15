@@ -125,6 +125,17 @@ through the cut-over step in `docs/woocommerce-live-runbook.md` (and unsets it o
 - **Invoice number.** IMS never invents a WooCommerce order's accounting invoice number: it reads the PDF Invoices plugin's `_wcpdf_invoice_number` and HOLDS the sales invoice (`sales_invoice_number_unavailable`) when it is absent. A REST-created order has none, so `createWcOrder` sets the meta itself to a unique, test-prefixed value, `E2E-FC-<runId>-INV<nonce>` (nonce = pid + time + random, never a per-process counter: Playwright replaces the worker after a failed test and a counter would reissue a number Xero already holds). The orders are still deleted by id at teardown, so the numbers never outlive the run. The product guard is unchanged.
 - **Mapped tax rates must be active.** The importer also holds the sales invoice (`wc_invoice_tax_does_not_reconcile`) of an order that moved money under a WooCommerce rate mapped to an INACTIVE IMS rate (e.g. `Zero Rated VAT`). Preflight now fails and names every inactive mapped rate. `provision-xero-demo.ts` (full provision, e2e database only, exact-name guard) refuses a full provision on any database but the e2e one before its first write, activates each inactive mapped rate whose `accounting_tax_type` is an ACTIVE type in the live Demo org, and warns about any it cannot activate (no or stale type, or replaced by a re-key: re-point the mapping): those need a tax type chosen by hand. `--remap-only` never activates anything.
 
+### Payment-account map for paid orders
+
+A paid Woo order carries a payment registration, and the Xero SALES_INVOICE follow-up REFUSES the INVOICE_PAYMENT (`payment_account_unmapped`, "no payment account map is configured") when `accounting_payment_account_map` resolves no bank account for the order's method and currency. The invoice is in Xero but its sync row stays PENDING, so `externalIdFor(SALES_INVOICE)` times out. The harness therefore:
+
+- gives every order it creates the payment method `bacs` (unless a test pins another);
+- arms `{"bacs:*": "090"}` (Demo Business Bank Account) before every test of the order-to-cash and periodic specs (`harness/payment-map.ts`, `armPaymentAccountMap`), and restores the previous value, or deletes the row, after every test even when it failed. Tests that exercise the map itself (OC-09/15/21/22) arm their own and restore to that baseline;
+- tracks every document the test synced, including the INVOICE_PAYMENT, so teardown deletes payments before voiding invoices (Xero refuses to void an invoice that carries a payment);
+- refuses to touch the setting unless `DATABASE_URL` names exactly `onetwo3d_ims_e2e`.
+
+A paid order now settles its invoice in the ledger, so a credit note raised by a later refund is raised against a PAID invoice.
+
 ### Batch-cron rate limit — required for running >1 batch test per invocation (o3d-lgo.13)
 
 `accounting-daily-batch` is rate-limited to **3 per 24h per IP** (derived from its daily schedule: a job whose cadence is an hour or

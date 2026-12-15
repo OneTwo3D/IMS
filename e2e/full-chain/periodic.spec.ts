@@ -34,6 +34,7 @@
 import { expect, test } from '@playwright/test'
 import { currentRunId } from './harness/global-setup.ts'
 import { runTag, taggedSku } from './harness/tag.ts'
+import { armPaymentAccountMap, buildPaymentAccountMap, DEFAULT_E2E_PAYMENT_METHOD, type ArmedPaymentMap } from './harness/payment-map.ts'
 import { awaitWebhookDelivery, cleanupWc, createWcOrder, createWcProduct, wcCreds, type WcCreds } from './harness/wc.ts'
 import {
   addManufacturingCostLine, allocateAndShip, applyStockWriteOff, completeProduction, createAndSendPo,
@@ -52,7 +53,7 @@ import {
 } from './harness/xero.ts'
 import {
   dailyBatchBoundary, dailyBatchDoc, deleteUnjournaledShipmentBaseline, postedDailyBatchJournalIds,
-  registerRetiredPostedDocuments,
+  registerRetiredPostedDocuments, trackSyncedXeroDocumentsSince,
 } from './harness/batch-fixture.ts'
 import { xeroTrialBalanceRef } from '../../lib/connectors/xero/account-balance-refs.ts'
 import { XERO_TRIAL_BALANCE_PARSER_VERSION } from '../../lib/domain/accounting/snapshot-provenance.ts'
@@ -70,6 +71,25 @@ test.describe.serial('@full-chain @wc @xero periodic', () => {
   test.beforeAll(async () => {
     runId = currentRunId()
     creds = await wcCreds()
+  })
+
+  // EVERY paid order needs a payment-account map or its SALES_INVOICE follow-up INVOICE_PAYMENT is refused
+  // (payment_account_unmapped) and the invoice row stays PENDING. Armed per test and restored afterwards, even
+  // when the test failed; the payments it registers are tracked so teardown deletes them before voiding the
+  // invoices. Tests that exercise the map itself (order-to-cash OC-09/15/21/22) arm their own inside and restore to this one.
+  let baselinePaymentMap: ArmedPaymentMap | undefined
+  test.beforeEach(async () => {
+    baselinePaymentMap = await armPaymentAccountMap(buildPaymentAccountMap([DEFAULT_E2E_PAYMENT_METHOD]))
+  })
+  test.afterEach(async () => {
+    const armed = baselinePaymentMap
+    baselinePaymentMap = undefined
+    if (!armed) return
+    try {
+      await trackSyncedXeroDocumentsSince(armed.armedAt, 'payment-map baseline')
+    } finally {
+      await armed.restore()
+    }
   })
 
   test.afterAll(async () => {
