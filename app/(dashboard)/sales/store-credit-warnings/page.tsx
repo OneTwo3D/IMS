@@ -2,6 +2,7 @@ import type { Metadata } from 'next'
 import Link from 'next/link'
 import { Card } from '@/components/ui/card'
 import { listStoreCreditWarnings } from '@/app/actions/refused-actions'
+import { formatDateTime } from '@/lib/format-datetime'
 import { StoreCreditHandledAction } from '../../sync/exceptions/store-credit-handled-action'
 
 export const metadata: Metadata = { title: 'Store-credit warnings' }
@@ -16,7 +17,6 @@ export default async function StoreCreditWarningsPage() {
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="text-lg font-semibold">Store-credit warnings</h1>
         <p className="text-sm text-muted-foreground">
           A store-credit invoice whose credit note may not have been applied in Xero. IMS never applies it for you: check the invoice in Xero, apply the credit note named for it if it is not applied, then press Mark handled.
         </p>
@@ -34,7 +34,7 @@ export default async function StoreCreditWarningsPage() {
               {row.detail && <p className="text-xs text-muted-foreground">{row.detail}</p>}
               <StoreCreditHandledAction id={row.id} version={row.version} />
               <p className="text-xs text-muted-foreground">
-                {`First seen ${row.firstSeenAt.slice(0, 16).replace('T', ' ')} UTC, last seen ${row.lastSeenAt.slice(0, 16).replace('T', ' ')} UTC.${row.alerted ? ' An alert was raised.' : ''}`}
+                {`First seen ${formatDateTime(row.firstSeenAt)}, last seen ${formatDateTime(row.lastSeenAt)}.${row.alerted ? ' An alert was raised.' : ''}`}
               </p>
             </div>
           ))}

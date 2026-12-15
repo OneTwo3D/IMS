@@ -223,7 +223,15 @@ test('[db] a failed allocation row (apply the credit note in Xero) survives the 
   t.after(w.cleanup)
   const { resolveObsoleteRefusedActions } = await import('../../lib/domain/refused-actions')
   const created = await w.db.refusedAction.create({ data: { entityType: 'SALES_ORDER', entityId: w.order, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail: 'failed' } })
-  await resolveObsoleteRefusedActions(w.db) // no active order of that id exists, the state in which the old code closed it
+  // No active order of that id exists, the state in which the old code closed it. The sweep acts on every open row in the database, so it runs in a transaction that is rolled back: nothing of other tests' rows is touched.
+  const rollback = new Error('rollback')
+  let stillOpen: boolean | null = null
+  await w.db.$transaction(async (tx) => {
+    await resolveObsoleteRefusedActions(tx)
+    stillOpen = (await tx.refusedAction.findUniqueOrThrow({ where: { id: created.id }, select: { resolvedAt: true } })).resolvedAt === null
+    throw rollback
+  }).catch((e) => { if (e !== rollback) throw e })
+  assert.equal(stillOpen, true)
   assert.equal((await w.row('SC_ALLOCATION_FAILED')).resolvedAt, null)
   assert.ok((await w.actions.listStoreCreditWarnings()).rows.some((r) => r.id === created.id))
   assert.deepEqual(await w.actions.markStoreCreditAllocationHandledAction(created.id, await w.version('SC_ALLOCATION_FAILED')), { success: true })
@@ -242,11 +250,40 @@ test('[db] the alert for these warnings reaches active Finance users as well as 
   t.after(async () => { await w.db.refusedAction.deleteMany({ where: { entityId: other } }).catch(() => {}) })
   const admin = await w.db.user.create({ data: { email: `adm-${w.run}@example.test`, name: 'A', role: 'ADMIN', active: true, passwordHash: 'x' } })
   t.after(async () => { await w.db.notification.deleteMany({ where: { userId: admin.id } }).catch(() => {}); await w.db.user.delete({ where: { id: admin.id } }).catch(() => {}) })
-  await escalateAgedRefusedActions(w.db as never, notifyActiveAdmins as never, new Date(), () => false)
+  // Scoped to this test's two rows: the escalation otherwise alerts on (and stamps) every due row in the shared database.
+  const scoped = Object.create(w.db, { refusedAction: { value: { ...w.db.refusedAction, findMany: (args: { where: object }) => w.db.refusedAction.findMany({ ...args, where: { ...args.where, entityId: { in: [w.order, other] } } } as never) } } })
+  const result = await escalateAgedRefusedActions(scoped as never, notifyActiveAdmins as never, new Date(), () => false)
+  assert.equal(result.alerts, 2)
   const finance = await w.db.notification.findMany({ where: { userId: w.user.id } })
   assert.equal(finance.length, 1, 'Finance gets the store-credit alert only')
   assert.equal(finance[0].actionUrl, '/sales/store-credit-warnings')
   const adminNotes = await w.db.notification.findMany({ where: { userId: admin.id } })
   assert.ok(adminNotes.some((n) => n.actionUrl === '/sales/store-credit-warnings'), 'admins get it too')
   assert.ok(adminNotes.some((n) => n.actionUrl === '/sync/exceptions'), 'the other alert goes to admins')
+})
+
+test('[db] a second failed allocation on the same order is appended to the row (both invoices named) and alerts again; a Mark handled from the page that showed only the first is refused', { skip }, async (t) => {
+  const w = await world('so-twofail')
+  t.after(w.cleanup)
+  const { reportStoreCreditSettlement } = await import('../../lib/connectors/xero/sync-processor')
+  const A = `INV-${w.run}-A`, B = `INV-${w.run}-B`
+  const settlement = { ok: true, fallbacks: [] } as never
+  const failed = (n: string) => [{ creditNoteNumber: `SC-${n}`, amount: 5, ok: false, error: 'rejected' }]
+  await reportStoreCreditSettlement(w.order, A, settlement, failed('1'))
+  const id = (await w.row('SC_ALLOCATION_FAILED')).id
+  const pageVersion = await w.version('SC_ALLOCATION_FAILED')
+  await w.db.refusedAction.update({ where: { id }, data: { alertedAt: new Date() } })
+  await new Promise((r) => setTimeout(r, 20))
+  await reportStoreCreditSettlement(w.order, B, settlement, failed('2'))
+  const row = await w.row('SC_ALLOCATION_FAILED')
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice ${A} posted`), 'the first failed invoice is still named')
+  assert.match(row.detail ?? '', new RegExp(`Sales invoice ${B} posted`))
+  assert.equal(row.alertedAt, null, 'the second failure alerts again')
+  // The same invoice failing again does not duplicate its text.
+  await reportStoreCreditSettlement(w.order, B, settlement, failed('2'))
+  assert.equal(((await w.row('SC_ALLOCATION_FAILED')).detail ?? '').split(`Sales invoice ${B} posted`).length - 1, 1)
+  const stale = await w.actions.markStoreCreditAllocationHandledAction(id, pageVersion)
+  assert.equal(stale.success, false, 'the page that showed only A cannot close the row')
+  assert.equal((await w.row('SC_ALLOCATION_FAILED')).resolvedAt, null)
+  assert.deepEqual(await w.actions.markStoreCreditAllocationHandledAction(id, await w.version('SC_ALLOCATION_FAILED')), { success: true })
 })
