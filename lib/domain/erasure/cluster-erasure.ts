@@ -324,12 +324,14 @@ async function finalPhase(requestId: string, finalId: string, options: Options, 
   }
 }
 
-async function recordNotice(kind: 'grew' | 'listed-live' | 'incomplete', customerId: string, requestId: string, count: number, userId: string | null): Promise<void> {
+async function recordNotice(kind: 'grew' | 'listed-live' | 'listed-live-cap' | 'incomplete', customerId: string, requestId: string, count: number, userId: string | null): Promise<void> {
   try {
     if (kind === 'grew') {
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_MEMBERS_GREW_ACTION, description: 'Records of the person joined after the erasure was requested and were erased with it (counts only).', metadata: { requestId, count }, userId, resolveUser: false })
     } else if (kind === 'listed-live') {
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'INFO', action: ERASURE_MEMBERS_LISTED_LIVE_ACTION, description: 'Records already on the erasure request were still live when the last record was reached (another run had not erased them yet) and were erased first (counts only).', metadata: { requestId, count }, userId, resolveUser: false })
+    } else if (kind === 'listed-live-cap') {
+      await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_RESYNC_INCOMPLETE_ACTION, description: 'A person erasure could not be completed: records already on the request were still live after repeated rounds (another run had not erased them). The request stays open.', metadata: { requestId, count }, userId, resolveUser: false })
     } else {
       await logActivity({ entityType: 'CUSTOMER', entityId: customerId, tag: 'sales', level: 'WARNING', action: ERASURE_RESYNC_INCOMPLETE_ACTION, description: 'A person erasure could not be completed: records of the person kept appearing or the cluster is too large to re-check. The request stays open.', metadata: { requestId, count }, userId, resolveUser: false })
     }
@@ -339,6 +341,14 @@ async function recordNotice(kind: 'grew' | 'listed-live' | 'incomplete', custome
 }
 
 export const ERASURE_RESYNC_INCOMPLETE_ERROR = 'The erasure of the listed records is done, but more records of this person keep appearing (or the merged person is too large to re-check). The request stays open; run the erasure again, or cancel it.'
+
+export const ERASURE_LISTED_LIVE_CAP_ERROR = 'The erasure of the records this run could erase is done, but records already on the request are still live: another run that is erasing the same request has not finished them. The request stays open; wait for that run to finish, then run the erasure again, or cancel it.'
+
+/** A stop-complete from the storefront step is trusted only when the request itself says COMPLETE (the step's text alone is not proof that the erasure finished). */
+async function requestIsComplete(requestId: string): Promise<boolean> {
+  const row = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { status: true } })
+  return row?.status === 'COMPLETE'
+}
 
 export type ClusterErasureDeps = {
   eraseCustomer: EraseCustomerFn
@@ -372,7 +382,7 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
   if (options.beforeMembers) {
     const refusal = await options.beforeMembers(plan.members, plan.requestId, 0, [...held])
     // Another click completed the request while the storefront step ran: nothing is left to do, which is a success (as in the final phase), not an error.
-    if (refusal === STOREFRONT_STOP_COMPLETE) return { success: true, requestId: plan.requestId, erasedCustomerIds: erased, warehouse }
+    if (refusal === STOREFRONT_STOP_COMPLETE && (await requestIsComplete(plan.requestId))) return { success: true, requestId: plan.requestId, erasedCustomerIds: erased, warehouse }
     if (refusal) return { success: false, error: refusal, erasedCustomerIds: [] }
   }
   const head = await eraseMembers(plan.requestId, plan.members.slice(0, -1), options, deps)
@@ -395,8 +405,10 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     if (phase.kind === 'stop' && phase.reason === 'complete') return { success: true, requestId: requestId || plan.requestId, erasedCustomerIds: erased, warehouse }
     if (phase.kind === 'stop' && phase.reason === 'cancelled') return { success: false, error: ERASURE_CANCELLED_DURING_RUN_ERROR, erasedCustomerIds: erased }
     if (phase.kind === 'stop' || (phase.joined ? joinedRounds : listedRounds) >= MAX_RESYNC_ROUNDS) {
-      await recordNotice('incomplete', customerId, plan.requestId, erased.length, options.userId)
-      return { success: false, error: ERASURE_RESYNC_INCOMPLETE_ERROR, erasedCustomerIds: erased }
+      // The cap hit by rounds that only found listed records another run had not erased is not growth: it gets its own notice and error.
+      const listedOnly = phase.kind === 'extra' && !phase.joined
+      await recordNotice(listedOnly ? 'listed-live-cap' : 'incomplete', customerId, plan.requestId, erased.length, options.userId)
+      return { success: false, error: listedOnly ? ERASURE_LISTED_LIVE_CAP_ERROR : ERASURE_RESYNC_INCOMPLETE_ERROR, erasedCustomerIds: erased }
     }
     if (phase.joined) joinedRounds += 1
     else listedRounds += 1
@@ -404,7 +416,7 @@ async function eraseClusterRun(customerId: string, options: Options, deps: Clust
     if (options.beforeMembers) {
       const refusal = await options.beforeMembers(phase.extra, plan.requestId, erased.length, [...held])
       // The step's own text already says what was erased earlier and whether the request resumes (it is told the count), so it is passed through whole: a prefix repeated it, and for a cancel it was wrong.
-      if (refusal === STOREFRONT_STOP_COMPLETE) return { success: true, requestId: requestId || plan.requestId, erasedCustomerIds: erased, warehouse }
+      if (refusal === STOREFRONT_STOP_COMPLETE && (await requestIsComplete(plan.requestId))) return { success: true, requestId: requestId || plan.requestId, erasedCustomerIds: erased, warehouse }
       if (refusal) return { success: false, error: refusal, erasedCustomerIds: erased }
     }
     const next = await eraseMembers(plan.requestId, phase.extra, options, deps)

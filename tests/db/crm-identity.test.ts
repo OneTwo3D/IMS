@@ -612,14 +612,45 @@ test('COMPLETE is stamped only when every saved member is erased: a member anoth
   assert.equal(await db.activityLog.count({ where: { entityId: a, action: 'customer_erasure_members_listed_live' } }), 1)
 })
 
-test('a storefront step stopped because another click COMPLETED the request is a success, before and between members', { skip }, async (t) => {
-  const { RUN, customer, cleanup } = await setup()
+test('a storefront stop-complete is a success only when the request really is COMPLETE: before members and between rounds, and a PENDING request is never reported as done', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
   t.after(cleanup)
   const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
   const { STOREFRONT_STOP_COMPLETE } = await import('@/lib/domain/erasure/erasure-record')
+  // before members: the step saw COMPLETE (set for real) -> success, the request is COMPLETE
   const a = await customer('a', `stopc.${RUN}@example.test`)
-  const result = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a], beforeMembers: async () => STOREFRONT_STOP_COMPLETE })
-  assert.equal(result.success, true, JSON.stringify(result))
+  const done = await eraseCustomerClusterPersonalData(a, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [a], beforeMembers: async (_ids, requestId) => {
+    await db.customerClusterErasure.update({ where: { id: requestId }, data: { status: 'COMPLETE', completedAt: new Date() } })
+    return STOREFRONT_STOP_COMPLETE
+  } })
+  assert.equal(done.success, true, JSON.stringify(done))
+  // before members, request still PENDING: the sentinel text alone is not enough -> the old error, record still live
+  const b = await customer('b', `stopp.${RUN}@example.test`)
+  const pending = await eraseCustomerClusterPersonalData(b, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [b], beforeMembers: async () => STOREFRONT_STOP_COMPLETE })
+  assert.equal(pending.success, false, JSON.stringify(pending))
+  assert.equal((pending as { error: string }).error, STOREFRONT_STOP_COMPLETE)
+  assert.equal((await db.customer.findUniqueOrThrow({ where: { id: b }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt, null)
+  assert.equal((await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: b } } })).status, 'PENDING')
+  // between rounds: an alias joins while the head member is erased, the extras call returns the sentinel
+  for (const complete of [true, false]) {
+    const tag = complete ? 'betc' : 'betp'
+    const x = await customer(`${tag}1`, `stop${tag}.${RUN}@example.test`)
+    const y = await customer(`${tag}2`, `stop${tag}.${RUN}+y@example.test`)
+    let calls = 0
+    const result = await eraseCustomerClusterPersonalData(x, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [x, y].sort(), beforeMembers: async (_ids, requestId) => {
+      calls += 1
+      if (calls === 1) return null
+      if (complete) await db.customerClusterErasure.update({ where: { id: requestId }, data: { status: 'COMPLETE', completedAt: new Date() } })
+      return STOREFRONT_STOP_COMPLETE
+    } }, {
+      eraseCustomer: eraseCustomerPersonalData,
+      beforeMember: async (memberId) => { if (calls === 1 && memberId === y) await customer(`${tag}e`, `stop${tag}.${RUN}+e@example.test`) },
+    })
+    assert.equal(calls, 2, `the extras call happened: ${JSON.stringify(result)}`)
+    assert.equal(result.success, complete, JSON.stringify(result))
+    if (!complete) assert.equal((result as { error: string }).error, STOREFRONT_STOP_COMPLETE)
+  }
 })
 
 test('a refusal of the storefront step on the mid-run (extras) call reaches the operator as the step wrote it: no second "resumes it" prefix and no "N of M" count', { skip }, async (t) => {
