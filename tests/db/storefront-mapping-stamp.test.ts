@@ -215,3 +215,35 @@ test('PURE: the stamp is kept only for the same IMS rate and the same name, coun
     assert.equal(helper.mappingKeepsStamp(base, { ...base, ...over }), false, JSON.stringify(over))
   }
 })
+
+test('IMPORT never maps a store rate to an inactive IMS rate: an ACTIVE namesake wins over a retired one; a re-key replacement is followed; with only an inactive one the row is NOT written and the rate is reported', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    // 1. an inactive and an active rate share the name: the mapping goes to the active one, whichever is older.
+    const retired = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: false } })
+    const active = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: true } })
+    wcRates = [wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000')]
+    const first = await r.importWcTaxRates()
+    assert.equal((await rowOf(r, r.ids[0]!))?.taxRateId, active.id, 'mapped to the active namesake')
+    assert.notEqual((await rowOf(r, r.ids[0]!))?.taxRateId, retired.id)
+    assert.equal(first.mappedRates, 1)
+    assert.deepEqual(first.errors, [])
+
+    // 2. a rate a re-key replaced: the mapping follows the replacement.
+    const replacement = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', active: true } })
+    await r.db.taxRate.create({ data: { name: `${r.tag} Rekeyed`, rate: '0.2000', usedFor: 'BOTH', active: false, replacedById: replacement.id } })
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Rekeyed`, '20.0000')]
+    await r.importWcTaxRates()
+    assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, replacement.id, 'mapped to the replacement')
+
+    // 3. only an inactive rate with no replacement: nothing is written, the rate is reported, an older row is left as it is.
+    const dead = await r.db.taxRate.create({ data: { name: `${r.tag} Dead`, rate: '0.0000', usedFor: 'BOTH', active: false } })
+    const before = await rowOf(r, r.ids[1]!)
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Dead`, '0.0000'), wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000')]
+    const third = await r.importWcTaxRates()
+    assert.equal(third.mappedRates, 1, 'the usable rate is still mapped')
+    assert.equal(third.errors.length, 1)
+    assert.match(third.errors[0]!, new RegExp(`${r.ids[1]}.*not mapped`))
+    assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, before?.taxRateId, 'the refused rate left its row untouched')
+    assert.notEqual((await rowOf(r, r.ids[1]!))?.taxRateId, dead.id)
+  })
+})

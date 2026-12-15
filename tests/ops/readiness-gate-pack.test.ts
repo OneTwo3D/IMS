@@ -285,6 +285,7 @@ function gateDeps(over: Partial<GateDeps> = {}): GateDeps {
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
     readNewestPackReport: () => ({ record: packRecord('P1') }),
     readSystemIdentifier: async () => APPLY_SYSTEM_ID,
+    readStorefrontTaxMappings: async () => ({ storeIdentity: 'https://shop.example', mappings: [], rates: [] }),
     readNewestRehearsal: () => ({ digest: { ok: true }, parsed: greenRehearsal(), location: '/r' }),
     env: { PATH: '/usr/bin', DATABASE_URL: 'postgresql://u:p@127.0.0.1:5432/db' },
     repoRoot: process.cwd(),
@@ -328,7 +329,7 @@ test('collected: a pack reader that throws, or a system identifier that cannot b
   assert.ok(!JSON.stringify(throwsId.results).includes('hunter2'), 'nothing the database said reaches the text')
   const emptyId = await collectGateResults(OPTIONS, gateDeps({ readSystemIdentifier: async () => '' }))
   assert.equal(emptyId.results['pack-R3']!.kind, 'unreadable')
-  assert.equal(Object.keys(throwsId.results).length, 23, 'every slot still has a result')
+  assert.equal(Object.keys(throwsId.results).length, 24, 'every slot still has a result')
 })
 
 test('collected, P2: an item the pack reports as failing blocks, one it could not prove blocks, and a pass the report supports does not', async () => {

@@ -41,6 +41,7 @@ function deps(overrides: Partial<GateDeps> = {}): GateDeps {
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
     readNewestPackReport: () => ({ record: packRecord('P0') }),
     readSystemIdentifier: async () => APPLY_SYSTEM_ID,
+    readStorefrontTaxMappings: async () => ({ storeIdentity: 'https://shop.example', mappings: [], rates: [] }),
     readNewestRehearsal: () => ({ digest: { ok: true }, parsed: greenRehearsal(), location: '/r' }),
     env: URL_ENV,
     repoRoot: ROOT,

@@ -72,7 +72,7 @@ const WRITERS: Array<[string, RegExp, string, number]> = [
   ['app/actions/suppliers.ts', /resolveWritableTaxRateId\(tx, input\.taxRateId, \{ keep/, 'supplier update, in the writing transaction', 1],
   ['app/actions/suppliers.ts', /resolveWritableTaxRateId\(tx, taxRateId\)/, 'supplier CSV / first-load import (update and create), in the writing transaction', 2],
   ['app/actions/wc-sync.ts', /resolveWritableTaxRateId\(tx, taxRateId\)/, 'storefront mapping update, in its transaction', 1],
-  ['lib/connectors/woocommerce/sync/taxes.ts', /resolveWritableTaxRateId\(tx, imsTaxRateId, \{ lenient: true \}\)/, 'storefront rate import, in the upsert transaction', 1],
+  ['lib/connectors/woocommerce/sync/taxes.ts', /resolveWritableTaxRateId\(tx, imsTaxRateId\)/, 'storefront rate import, in the upsert transaction (NOT lenient: a mapping is never made to an inactive rate)', 1],
   ['lib/connectors/woocommerce/sync/order-import.ts', /resolveLinesTaxRates\(tx, lineData, \{ lenient: true \}\)/, 'WooCommerce order import, in its transaction', 1],
   ['lib/domain/sales/refund-service.ts', /await shareLockOrderTaxRates\(tx, input\.orderId\)/, 'refund snapshot: the rate rows are share-locked before the identity is read, to commit', 1],
 ]

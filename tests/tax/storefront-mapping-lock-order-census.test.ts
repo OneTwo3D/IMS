@@ -23,6 +23,7 @@ export const ORDERED: ReadonlyArray<{ file: string; from: string; span: number }
   { file: 'lib/tax/tax-rekey.ts', from: 'export async function runTaxRekey', span: 4200 },
   { file: 'lib/tax/purchase-tax-import.ts', from: 'export async function writePurchaseTaxImport', span: 2600 },
   { file: 'lib/tax/eu-vat-preflight.ts', from: 'export async function applyEuVatSeed', span: 9000 },
+  { file: 'lib/tax/storefront-mapping-repoint.ts', from: 'export async function applyStorefrontMappingRepoint', span: 1800 },
 ]
 
 export function orderViolation(source: string, from: string, span: number): string | null {

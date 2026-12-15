@@ -889,6 +889,15 @@ export async function updateShoppingTaxRateMapping(
   const writableTaxRateId = (await resolveWritableTaxRateId(tx, taxRateId)) ?? taxRateId
   // Re-pointing a mapped rate at another IMS rate ends any ownership stamp on the row (lib/tax/storefront-mapping-write.ts); re-mapping to the same rate keeps it.
   await repointStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId }, writableTaxRateId)
+  return writableTaxRateId
+  }).then(async (writableTaxRateId) => {
+    await logActivity({
+      entityType: 'SETTING',
+      tag: 'sync',
+      action: 'storefront_tax_mapping_repointed',
+      description: `WooCommerce tax rate ${externalTaxRateId} mapped to IMS tax rate ${writableTaxRateId} from the mapper`,
+      metadata: { externalTaxRateId, taxRateId: writableTaxRateId },
+    })
   })
   revalidatePath('/sync')
   return { success: true }

@@ -37,6 +37,7 @@ export const WRITERS: Readonly<Record<string, Declaration>> = {
   'scripts/commerce-accounting-e2e-fixture.ts': { rule: 'creates-only', why: 'e2e fixtures create mappings' },
   'app/actions/reset.ts': { rule: 'removes-only', why: 'the factory reset empties the table' },
   'lib/connectors/woocommerce/tax-rate-writer.ts': { rule: 'stamps', why: 'the IMS tax-rate writer and its adoption step set the stamp by design' },
+  'lib/tax/storefront-mapping-repoint.ts': { rule: 'helper', why: 'the operator re-point (npm run tax:mapping-repoint) goes through repointStorefrontTaxMapping, which clears the stamp' },
   'lib/tax/storefront-mapping-write.ts': { rule: 'impl', why: 'the helper that decides whether a stamp survives a write' },
 }
 

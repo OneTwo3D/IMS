@@ -68,6 +68,8 @@
     "crm:backfill-order-customer-id": "tsx scripts/crm-backfill-order-customer-id.ts",
     "vat:diff": "tsx scripts/vat-difference-report.ts",
     "tax:rekey": "tsx scripts/tax-rekey.ts",
+    "tax:mapping-readiness": "tsx scripts/tax-mapping-readiness.ts",
+    "tax:mapping-repoint": "tsx scripts/tax-mapping-repoint.ts",
     "eu-vat:preflight": "tsx scripts/eu-vat-preflight.ts",
     "eu-vat:seed": "tsx scripts/eu-vat-seed.ts",
     "eu-vat:shadow": "tsx scripts/eu-vat-shadow-report.ts",

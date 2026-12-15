@@ -156,6 +156,7 @@ export type FixedCheckId =
   | 'outbound-status'
   | 'first-install-rehearsal'
   | 'first-load-apply'
+  | 'storefront-tax-mappings'
   | 'reconciliation-completeness'
   | 'read-sync-liveness'
 
@@ -234,6 +235,16 @@ export const CHECK_CATALOGUE: readonly CheckDefinition[] = [
       P0: `The database holds exactly one first-load run record and it is VERIFIED. A published apply report (a Markdown and JSON pair, read once from a directory only root or the running account can write) names the same run id and load digest and the same cluster system identifier, finished within ${APPLY_REPORT_MAX_AGE_DAYS} days, ended OK with every step loaded, every verification passed, the row accounting balanced, a restore point read back, and every rail and apply-time check passed or not applicable.`,
       P1: 'Listed. The first load was decided at P0; the result is shown and does not decide the verdict here.',
       P2: 'Listed. The first load was decided at P0; the result is shown and does not decide the verdict here.',
+    },
+  },
+  {
+    id: 'storefront-tax-mappings',
+    title: 'Every storefront tax-rate mapping is adopted and names an active IMS rate',
+    requirement: { P0: 'listed-only', P1: 'required', P2: 'required' },
+    expectation: {
+      P0: 'Listed. The mappings are made by the first load and adopted afterwards; the result is shown and does not decide the verdict here.',
+      P1: 'Every WooCommerce tax-rate mapping carries the store identity of the store configured now (it was adopted) and names an IMS rate that is active and not replaced by a tax re-key. Each unusable mapping is listed with the active rates of the same Xero tax type. An unadopted or inactive-rate mapping holds every invoice taxed through it.',
+      P2: 'Every WooCommerce tax-rate mapping carries the store identity of the store configured now (it was adopted) and names an IMS rate that is active and not replaced by a tax re-key. Each unusable mapping is listed with the active rates of the same Xero tax type. An unadopted or inactive-rate mapping holds every invoice taxed through it.',
     },
   },
   {
