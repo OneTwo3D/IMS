@@ -1699,6 +1699,8 @@ test('o3d r09ht r2 M: a WooCommerce refund between the withdrawn part (30) and t
   } finally { await restoreSetting(); await w.cleanup() }
 })
 
+const LEGACY_HOLD_REPORT = "The payment of order X was reversed in the ledger in full, so the removal credit note(s) raised for its recorded shortfall (30 GBP) were withdrawn AHEAD of the chargeback that credits the whole order once: 1 withdrawn."
+
 test('o3d r09ht r2 L: a hold made before the stamp existed (only the withdrawal report) is still reported after 72 hours', { skip }, async () => {
   const rig = await openRig()
   const w = await buildWorld(rig)
@@ -1707,9 +1709,32 @@ test('o3d r09ht r2 L: a hold made before the stamp existed (only the withdrawal 
   try {
     const { recordId } = await removeAndCredit(rig, w, 30)
     await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { ledgerAction: 'WITHDRAWN_FOR_CHARGEBACK' } })
-    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING', description: 'withdrawn ahead of the chargeback (before the hold stamp existed)', createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { createdAt: new Date(Date.now() - 90 * 3600 * 1000) } })
+    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING', description: LEGACY_HOLD_REPORT, createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
     assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_held_for_chargeback' } }), 0)
     await rig.poller.reportStalledPendingChargebacks()
     assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } }), 1)
+    // A stamped hold that follows the legacy one (the same wait, still unresolved) is not alerted a second time.
+    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_held_for_chargeback', tag: 'accounting', level: 'INFO', description: 'held', createdAt: new Date(Date.now() - 75 * 3600 * 1000) } })
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } }), 1, 'one alert for the wait')
+  } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
+})
+
+test('the legacy stall-clock fallback ignores a restoration report that is not part of the current hold (before the waiting removal, or not worded as a withdrawal ahead of a chargeback)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  const admin = await rig.db.user.create({ data: { email: `legacy-ign-${randomUUID()}@example.test`, name: 'legacy ign', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  try {
+    const { recordId } = await removeAndCredit(rig, w, 30)
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { ledgerAction: 'WITHDRAWN_FOR_CHARGEBACK' } })
+    const stalled = () => rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } })
+    // Older than the waiting removal, with the hold wording: belongs to an earlier episode.
+    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING', description: LEGACY_HOLD_REPORT, createdAt: new Date(Date.now() - 200 * 3600 * 1000) } })
+    // After the waiting removal but an ordinary restoration report.
+    await rig.db.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: w.orderId, action: 'payment_removal_credit_note_withdrawn', tag: 'accounting', level: 'WARNING', description: 'The payment removed from order X is back in the ledger (10 GBP restored).', createdAt: new Date(Date.now() - 100 * 3600 * 1000) } })
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 0, 'no report of this hold: no clock')
   } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
 })

@@ -1,0 +1,5 @@
+### Store-credit failure record, chargeback stall clock and removal wording (Xero)
+- A failed store-credit allocation whose failure entry could not be written now also writes the never-reset unwritten-record row (`SC_ALLOCATION_RECORD_UNWRITTEN`), so reopening a handled failed-allocation row no longer loses the only trace of an earlier invoice and the nightly check no longer raises it as a lost allocation.
+- The 72-hour "removal waiting too long for its chargeback" clock now starts only from a report that belongs to the current hold: for a hold made before holds were stamped, a withdrawal report worded as ahead of the chargeback, made after the waiting removal was recorded and after the latest resolution. An older restoration report no longer starts it early, and a stamped hold that follows such a report is not alerted a second time (the clock runs from the earliest of the two).
+- The withdrawn-removal coverage check compares a WooCommerce refund with the whole recorded shortfall (not only the withdrawn removals), and the "credit by hand" warning now names the whole recorded shortfall as well as the part not credited.
+- Docs: help-docs/xero-sync.md updated.
