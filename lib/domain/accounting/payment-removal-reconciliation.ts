@@ -352,7 +352,7 @@ export async function appendShortfallCleared(
     } else {
       const message = withLedgerCheck(
         uncovered !== null
-          ? `The recorded payment shortfall of order ${ref} is cleared, but no chargeback credit note exists for the full reversal that its removal(s) were withdrawn ahead of. ${wcPartText}${parts}: ${uncovered} ${order.currency} of it is NOT credited by anything. `
+          ? `The recorded payment shortfall of order ${ref} is cleared, but no chargeback credit note exists for the full reversal that its removal(s) were withdrawn ahead of. ${wcPartText}The whole recorded shortfall was ${shortfall.toString()} ${order.currency} (${parts} of it): ${uncovered} ${order.currency} of the shortfall is NOT credited by anything. `
             + `IMS did not credit that money: credit ${uncovered} ${order.currency} by hand if it is still owed.`
           : `The recorded payment shortfall of order ${ref} is cleared, but no chargeback credit note exists for the full reversal that its removal(s) were withdrawn ahead of, and no other credit covers them. ${parts} ${finalised.length === 1 ? 'is' : 'are'} therefore NOT credited by anything: `
             + 'IMS did not credit that money. Credit it by hand if it is still owed.',
