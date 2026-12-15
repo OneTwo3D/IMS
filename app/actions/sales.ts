@@ -193,9 +193,8 @@ import { readSingleXeroDocument } from '@/lib/connectors/xero/single-document'
 import { isPaymentStatusMismatch } from '@/lib/domain/sales/o2c-guards'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { paymentNotesForOrder } from '@/lib/domain/erasure/order-state'
-import { erasureInFlight } from '@/lib/domain/erasure/cluster-erasure-control'
+import { erasureInFlight, lockCrmForErasureRead } from '@/lib/domain/erasure/cluster-erasure-control'
 import { emailKey } from '@/lib/domain/erasure/spared-identity'
-import { lockCrmIdentityShared } from '@/lib/domain/crm/identity-lock'
 import {
   allocateSalesOrder,
   NO_REFUND_CLOSE_ORDER_SELECT,
@@ -1854,7 +1853,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       invoiceUpdateOutcome = null
       // Shared mode: it only conflicts with the exclusive holders (erasure of a member, merge, unmerge, exclude, cancel), so the check below reads the open requests as they are committed, and an erasure that plans after
       // this edit commits finds the edited order. Taken before the order lock and the customer row lock (CRM -> order -> customer, the order the erasure uses).
-      if (identityMoveBefore) await lockCrmIdentityShared(tx)
+      if (identityMoveBefore) await lockCrmForErasureRead(tx)
       await lockSalesOrder(tx, id)
       const current = await tx.salesOrder.findUnique({ where: { id }, select: EDIT_GUARD_SELECT })
       if (!current) return { error: 'Order not found' } as const
