@@ -492,18 +492,19 @@ async function eraseUnderLocksInTx(
   // customer; the new identity belongs to a new record. Only when the customer itself is erased: a customer who keeps other live
   // orders keeps its link.
   // The storefront customer ids are read BEFORE the links are deleted: they find the same person's raw deliveries for orders IMS never imported.
-  const storefrontCustomerIds = eraseCustomer && customerId
-    ? [before?.externalCustomerId, ...(await tx.shoppingCustomerLink.findMany({ where: { customerId }, select: { externalCustomerId: true } })).map((l) => l.externalCustomerId)]
-    : []
+  // ONE read of the customer's links, with the connector, feeding two lists that differ ON PURPOSE: the raw-payload scrub takes every link (any connector), while the accounting verdict takes only
+  // the WooCommerce ones (hasStorefrontHistory validates each id as a strict positive-integer string, so the raw string is passed, never coerced with Number()).
+  const links = eraseCustomer && customerId ? await tx.shoppingCustomerLink.findMany({ where: { customerId }, select: { externalCustomerId: true, connector: true } }) : []
+  const storefrontCustomerIds = eraseCustomer && customerId ? [before?.externalCustomerId, ...links.map((l) => l.externalCustomerId)] : []
   // The storefront-account signal for the accounting verdict (read before the links go): the customer row's id, its WooCommerce links, and the erased orders' own storefront customer ids (the only
-  // source for an order-only erasure, where the customer stays live and its own ids are not read).
-  const storefrontSignalIds: Array<number | null> = [
+  // source for an order-only erasure, where the customer stays live and its own ids are not read). Orders imported before the order column existed carry no id and give no signal.
+  const storefrontSignalIds: Array<number | string | null> = [
     ...(eraseCustomer ? [before?.externalCustomerId ?? null] : []),
-    ...(eraseCustomer && customerId ? (await tx.shoppingCustomerLink.findMany({ where: { customerId, connector: 'woocommerce' }, select: { externalCustomerId: true } })).map((l) => Number(l.externalCustomerId)) : []),
+    ...links.filter((l) => l.connector === 'woocommerce').map((l) => l.externalCustomerId),
     ...orderStorefrontIds,
   ]
   const storefrontHistory = hasStorefrontHistory(storefrontSignalIds)
-  const links = eraseCustomer && customerId ? await tx.shoppingCustomerLink.deleteMany({ where: { customerId } }) : { count: 0 }
+  const linksDeleted = eraseCustomer && customerId ? await tx.shoppingCustomerLink.deleteMany({ where: { customerId } }) : { count: 0 }
   const tokens = collectIdentityTokens({
     customer: before as unknown as Record<string, unknown> | null,
     orders: orderRows as unknown as Array<Record<string, unknown>>,
@@ -533,13 +534,14 @@ async function eraseUnderLocksInTx(
     || (await tx.accountingSyncLog.count({ where: { OR: [{ referenceType: 'SalesOrder', referenceId: { in: orderIds } }, { referenceType: 'SalesOrderRefund', referenceId: { in: refundRows.map((r) => r.id) } }] } })) > 0
     // A document posted by ANYONE counts: an IMS invoice id or credit note id, or an order the Xeroom plugin posted to Xero (see postedLedgerDocumentsInTx). A retained credit note id
     // outlives the sync-log purge: a retained id alone means the ledger still holds the document and its contact.
-    // A customer with a storefront customer id may hold storefront orders IMS never imported (pre-cut-off) that Xeroom posted: conservative, never "not applicable" (see hasStorefrontHistory).
+    // A storefront customer id on the customer row, its WooCommerce links or an erased order may mean storefront orders IMS never imported (pre-cut-off) or refused that Xeroom posted:
+    // conservative, never "not applicable", and it also dates the retention from the erasure date at the latest (see hasStorefrontHistory, accountingRetentionInTx).
     || storefrontHistory
     || await (async () => { const d = await postedLedgerDocumentsInTx(tx, orderIds, refundRows.map((r) => r.id)); return d.orders.length > 0 || d.refunds.length > 0 })()
   const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces })
   // HOW LONG THE LEDGER KEEPS IT: six years from the end of the financial year of the latest Xero-posted document (see erasure-record.ts). Read under the same locks.
   const retention = accountingTraces ? await accountingRetentionInTx(tx, orderIds, refundRows.map((r) => r.id), erasedAt, storefrontHistory) : undefined
-  const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: links.count, activityRowsScrubbed, linkedFreeTextScrubbed, ...rawCounts, ...derivedCounts, ...orderCounts }
+  const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: linksDeleted.count, activityRowsScrubbed, linkedFreeTextScrubbed, ...rawCounts, ...derivedCounts, ...orderCounts }
   const record = {
     tag: 'sales',
     description: ERASURE_RECORD_DESCRIPTION,
