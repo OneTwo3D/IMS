@@ -4406,7 +4406,7 @@ async function parallelDraftSwitchNow(): Promise<boolean> {
 /**
  * Was this sync row attempted before: a remote attempt stamp, a spent retry (a retry spends the count whether or not the stamp survived), or an attempted invoice number?
  * Read before the retirement write. abandonedBeforeRemoteCall is NOT consulted: it only sits on a terminal CANCELLED row and this row is claimed, so a flag here would be a
- * stale leftover of a revival, and a possibly-sent draft must never be recorded as unsent.
+ * stale leftover of a revival, and a possibly-sent draft must never be recorded as unsent: the retirement clears the flag when this says attempted.
  */
 async function draftRowWasAttempted(entryId: string): Promise<boolean> {
   const before = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { remoteAttemptedAt: true, retryCount: true, attemptedInvoiceNumber: true } })
@@ -7831,7 +7831,7 @@ export async function processClaimedEntry(
     // Worded like the sweep: a row attempted before (a stamp, or a spent retry) may have left a DRAFT in Xero.
     const attempted = await draftRowWasAttempted(entryId)
     const switchOffReason = attempted ? DRAFT_SWITCH_OFF_REASON_ATTEMPTED : DRAFT_SWITCH_OFF_REASON
-    const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId, claim: lease, reason: switchOffReason }))
+    const retired = await db.$transaction((tx) => retireOverSettlingInvoicePayment(tx, { entryId, claim: lease, reason: switchOffReason, clearAbandonedFlag: attempted }))
     await logActivity({
       entityType: 'SYSTEM',
       action: 'xero_parallel_draft_retired_switch_off',

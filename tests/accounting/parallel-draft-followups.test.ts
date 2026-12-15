@@ -447,7 +447,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     assert.match(String(rowOf('draft-fresh').errorMessage), /comparison draft only/)
     assert.doesNotMatch(String(rowOf('draft-fresh').errorMessage), /stray DRAFT/)
     for (const id of ['draft-tried', 'draft-stale']) {
-      assert.equal(rowOf(id).abandonedBeforeRemoteCall, undefined, `${id}: an attempted / claimed row is not stamped as never sent`)
+      assert.notEqual(rowOf(id).abandonedBeforeRemoteCall, true, `${id}: an attempted / claimed row is not stamped as never sent`)
       assert.match(String(rowOf(id).errorMessage), /stray DRAFT/, id)
     }
     // untouched: a real invoice row, a live (fresh) claim, a row that already has a document id
@@ -458,7 +458,7 @@ test('with the switch OFF the sweep retires PENDING drafts and STALE PROCESSING 
     assert.equal(rowOf('draft-moved').abandonedBeforeRemoteCall, undefined)
     assert.equal(rowOf('draft-unsent-stamped').status, 'CANCELLED')
     assert.match(String(rowOf('draft-unsent-stamped').errorMessage), /stray DRAFT/, 'a stamped row with a stale unsent flag is worded as possibly sent')
-    assert.equal(rowOf('draft-unsent-stamped').abandonedBeforeRemoteCall, true, 'the stale flag is left as it was, not re-stamped')
+    assert.equal(rowOf('draft-unsent-stamped').abandonedBeforeRemoteCall, false, 'the stale flag is cleared: the row is not recorded as proven unsent')
     assert.deepEqual(jobs.map((j) => j.data.status), ['SHADOWED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'])
     assert.ok((jobs[2].where.status as { in: string[] }).in.includes('PROCESSING'), 'the stale row\'s job may still read PROCESSING')
     assert.ok(!(jobs[0].where.status as { in: string[] }).in.includes('PROCESSING'))
@@ -701,7 +701,7 @@ test('SWEEP: a stamped draft row whose retryCount was reset to 0 (operator Retry
     const result = await f.run({ switchOn: async () => false })
     assert.deepEqual(result, { skipped: 'none', retired: 3 })
     assert.equal(rows[0].status, 'CANCELLED')
-    assert.equal(rows[0].abandonedBeforeRemoteCall, undefined, 'a stamped row is never marked "proven never posted"')
+    assert.notEqual(rows[0].abandonedBeforeRemoteCall, true, 'a stamped row is never marked "proven never posted"')
     assert.match(String(rows[0].errorMessage), /stray DRAFT/)
     for (const r of rows.slice(1)) {
       assert.equal(r.abandonedBeforeRemoteCall, true, `${r.id}: no stamp, nothing was sent`)
