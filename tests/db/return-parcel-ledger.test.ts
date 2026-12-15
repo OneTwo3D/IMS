@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { config } from 'dotenv'
@@ -9,7 +10,7 @@ import { createReturnExpectationTx } from '../../lib/domain/sales/return-expecta
 import { receiveReturnAgainstExpectationsTx } from '../../lib/domain/sales/return-expectation-receipt'
 import { findRestockedInboxesToAdopt } from '../../lib/domain/sales/return-restock-cost'
 import { restockWmsReturnInboxTx } from '../../lib/domain/inventory/wms-return-restock'
-import { bookingKey, loadReturnParcelLedger, nextFirstClosedAt } from '../../lib/domain/inventory/return-parcel-ledger'
+import { bookingKey, loadReturnParcelLedger, nextFirstClosedAt, stampFirstClose } from '../../lib/domain/inventory/return-parcel-ledger'
 import { listReturnsInTransit, writeOffReturnExpectationTx } from '../../lib/domain/sales/return-expectation-writeoff'
 
 /**
@@ -1200,4 +1201,65 @@ test('[db] PROPERTY (interleaved): restocks and dismissals between claimant crea
   }
   // Seed 533 is the committed example of a partly adopted row (a refund adopted some units of a restocked arrival, the rest stay pinned to a document): if a change to the operation mix stops it getting there, the bound above is no longer exercised on that path.
   assert.ok(partlyAdoptedSeen.has(533), 'seed 533 must reach a partly adopted row (units remaining after an adoption)')
+})
+
+// ---- first-close lows (concurrent edits, backfill correction) -------------------------------------------------------------------------------------
+
+test('[db] stampFirstClose: the first close wins, a second edit never moves it, and a non-close stamps nothing', { skip }, async () => {
+  await withRollback(async (tx) => {
+    const row = await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `RPL-${randomUUID()}` }, select: { id: true } })
+    assert.equal(await stampFirstClose(tx, row.id, 'INSPECT', day(2)), false, 'Inspect is not a close')
+    assert.equal(await stampFirstClose(tx, row.id, 'REPLACED', day(3)), true)
+    assert.equal(await stampFirstClose(tx, row.id, 'REFUNDED_ONLY', day(10)), false, 'a re-close does not move it')
+    assert.equal((await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id: row.id }, select: { firstClosedAt: true } })).firstClosedAt?.getTime(), day(3).getTime())
+  })
+})
+
+test('[db] stampFirstClose under real concurrency: two edits at the same moment, the earlier stamp survives whichever commits last', { skip }, async () => {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  const { db } = await import('../../lib/db')
+  const row = await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `RPL-CONC-${randomUUID()}` }, select: { id: true } })
+  try {
+    for (let round = 0; round < 5; round++) {
+      await db.wmsReturnsInbox.update({ where: { id: row.id }, data: { firstClosedAt: null, status: 'NEW' } })
+      const edit = (status: 'REPLACED' | 'REFUNDED_ONLY', at: Date) => db.$transaction(async (tx) => {
+        const written = await tx.wmsReturnsInbox.updateMany({ where: { id: row.id, status: { not: 'RESTOCKED' } }, data: { status, resolvedAt: at } })
+        if (written.count > 0) await stampFirstClose(tx, row.id, status, at)
+      })
+      await Promise.all([edit('REPLACED', day(3)), edit('REFUNDED_ONLY', day(10))])
+      const after = await db.wmsReturnsInbox.findUniqueOrThrow({ where: { id: row.id }, select: { firstClosedAt: true, resolvedAt: true, status: true } })
+      assert.ok(after.firstClosedAt, 'a first close was recorded')
+      // The transaction that wrote the row first stamped it; the other found it set. Its stamp is the one of whichever edit's status write came first, never a later overwrite.
+      assert.ok([day(3).getTime(), day(10).getTime()].includes(after.firstClosedAt.getTime()))
+      const second = after.status === 'REPLACED' ? day(3) : day(10)
+      const first = second.getTime() === day(3).getTime() ? day(10) : day(3)
+      assert.equal(after.firstClosedAt.getTime(), first.getTime(), 'the first writer stamped, the last writer did not overwrite')
+    }
+  } finally {
+    await db.wmsReturnsInbox.delete({ where: { id: row.id } })
+  }
+})
+
+test('[db] backfill correction migration: a re-closed row takes the earliest close in the activity log, never later, rows without a log are untouched', { skip }, async () => {
+  const sql = readFileSync('prisma/migrations/20261215110000_wms_returns_inbox_first_closed_at_from_log/migration.sql', 'utf8')
+  await withRollback(async (tx) => {
+    const mk = (status: string, firstClosedAt: Date | null) => tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `RPL-${randomUUID()}`, status, resolvedAt: firstClosedAt, firstClosedAt }, select: { id: true } }) as Promise<{ id: string }>
+    const log = (id: string, nextStatus: string, at: Date) => tx.activityLog.create({ data: { entityType: 'SYNC', entityId: id, tag: 'sync', action: 'mintsoft_return_inbox_updated', description: 'x', metadata: { nextStatus }, createdAt: at } })
+    const reclosed = await mk('REFUNDED_ONLY', day(10)) // backfilled from the LAST status change
+    await log(reclosed.id, 'INSPECT', day(1))
+    await log(reclosed.id, 'REPLACED', day(3))
+    await log(reclosed.id, 'REFUNDED_ONLY', day(10))
+    const noLog = await mk('REPLACED', day(10))
+    const logLater = await mk('REPLACED', day(3)) // already earlier than its log entry: never moved later
+    await log(logLater.id, 'REPLACED', day(5))
+    const backToNew = await mk('NEW', day(10)) // not a close any more: untouched
+    await log(backToNew.id, 'REPLACED', day(3))
+    await tx.$executeRawUnsafe(sql)
+    const at = async (id: string) => (await tx.wmsReturnsInbox.findUniqueOrThrow({ where: { id }, select: { firstClosedAt: true } })).firstClosedAt?.getTime()
+    assert.equal(await at(reclosed.id), day(3).getTime())
+    assert.equal(await at(noLog.id), day(10).getTime())
+    assert.equal(await at(logLater.id), day(3).getTime())
+    assert.equal(await at(backToNew.id), day(10).getTime())
+  })
 })

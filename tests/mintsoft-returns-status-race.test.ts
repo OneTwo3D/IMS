@@ -49,6 +49,8 @@ const db = {
     },
   },
 }
+// The action writes the status and the first-close stamp in one transaction; the fake runs the callback against itself.
+;(db as unknown as { $transaction: unknown }).$transaction = async (fn: (tx: unknown) => unknown) => fn(db)
 mock.module('@/lib/db', { namedExports: { db } })
 
 const ID = 'ckabcdefghijklmnopqrstuv0'
