@@ -2033,6 +2033,10 @@ model Customer {
   shoppingLinks   ShoppingCustomerLink[]
 
   @@unique([accountingContactId, accountingContactProvenance])
+  @@index([firstName(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_first_name_trgm_idx")
+  @@index([lastName(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_last_name_trgm_idx")
+  @@index([company(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_company_trgm_idx")
+  @@index([email(ops: raw("gin_trgm_ops"))], type: Gin, map: "customers_email_trgm_idx")
   @@map("customers")
 }
 

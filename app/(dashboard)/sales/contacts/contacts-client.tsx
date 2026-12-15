@@ -296,9 +296,9 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
 // Main Component
 // ---------------------------------------------------------------------------
 
-type Props = { initialCustomers: CustomerRow[] }
+type Props = { initialCustomers: CustomerRow[]; initialSearch?: string }
 
-export function ContactsClient({ initialCustomers }: Props) {
+export function ContactsClient({ initialCustomers, initialSearch = '' }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string | null) => (iso ? formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
@@ -307,7 +307,7 @@ export function ContactsClient({ initialCustomers }: Props) {
   const [isPending, startTransition] = useTransition()
   const [editing, setEditing] = useState<CustomerRow | null | undefined>(undefined)
   const [gdprTarget, setGdprTarget] = useState<CustomerRow | undefined>(undefined)
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(initialSearch)
 
   // Column visibility (lazy init from localStorage)
   const [visible, setVisible] = useState<Record<ColKey, boolean>>(() => {

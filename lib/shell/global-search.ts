@@ -19,10 +19,15 @@ export function normaliseQuery(raw: string): string {
   return normaliseListQuery(raw.replace(/\s+/g, ' ')).slice(0, 80)
 }
 
+/** Escape the LIKE wildcards (and the escape character) so user input is matched literally by Prisma's `contains`. */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (c) => `\\${c}`)
+}
+
 export async function globalSearch(role: string, rawQuery: string): Promise<SearchGroup[]> {
   const q = normaliseQuery(rawQuery)
   if (q.length < GLOBAL_SEARCH_MIN_CHARS) return []
-  const contains = { contains: q, mode: 'insensitive' as const }
+  const contains = { contains: escapeLikePattern(q), mode: 'insensitive' as const }
   const enc = encodeURIComponent(q)
   const groups: SearchGroup[] = []
 
@@ -80,7 +85,7 @@ export async function globalSearch(role: string, rawQuery: string): Promise<Sear
   }
   if (customers.length) {
     groups.push({
-      key: 'customers', title: 'Customers', moreHref: '/sales/contacts',
+      key: 'customers', title: 'Customers', moreHref: `/sales/contacts?search=${enc}`,
       hits: customers.map((c) => ({
         id: c.id,
         label: `${c.firstName} ${c.lastName}`.trim() || c.company || c.email || 'Customer',

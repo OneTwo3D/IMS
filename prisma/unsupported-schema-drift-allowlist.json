@@ -31,6 +31,16 @@
       "reason": "PR #105 adds db-native pg_trgm GIN indexes on products.sku/name for inventory-ledger product contains search; Prisma cannot represent the operator class."
     },
     {
+      "headerIncludes": "Changed the `customers` table",
+      "detailIncludes": [
+        "Removed index on columns (firstName)",
+        "Removed index on columns (lastName)",
+        "Removed index on columns (company)",
+        "Removed index on columns (email)"
+      ],
+      "reason": "Db-native pg_trgm GIN indexes on customers.firstName/lastName/company/email for the top-bar customer search; Prisma cannot represent the operator class."
+    },
+    {
       "headerIncludes": "Changed the `stock_movements` table",
       "detailIncludes": [
         "Removed index on columns (referenceType)",
