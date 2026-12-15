@@ -135,7 +135,7 @@ test('a later flag on an order with an open row lists every unhandled invoice, a
   const c = mk({ detail: 'Sales invoice INV-1 is posted, but nothing records what became of applying the credit note(s) SC-1 to it (x).', firstSeenAt: new Date('2026-12-01'), resolvedAt: new Date('2026-12-02') }, [])
   await raiseLostStoreCreditAllocations(c.client)
   assert.match(text(c.raised), /Sales invoice INV-2 is posted[^|]*SC-7/)
-  assert.match(text(c.raised), /Earlier note on this row: [^|]*Sales invoice INV-1: seen earlier/)
+  assert.match(text(c.raised), /Earlier note on this row: [^|]*Sales invoice INV-1: already handled/)
   assert.doesNotMatch(text(c.raised), /INV-1 is posted/, 'a handled invoice is named as seen, not re-listed as lost')
 })
 
@@ -146,7 +146,7 @@ test('the raised row tells the operator the same remedy as the other refusals: d
   ;(client as { $queryRaw: unknown }).$queryRaw = async (_s: unknown, ...values: unknown[]) => { raised.push(values); return [{ id: 'r1', attempts: 1 }] }
   await raiseLostStoreCreditAllocations(client)
   const text = (raised[0] as unknown[]).map(String).join('|')
-  assert.match(text, /by hand, then mark this row handled/)
+  assert.match(text, /by hand, then press Mark handled on this row/)
 })
 
 test('the finding is READ ONLY: it touches nothing but reads, and the report itself never raises rows', async () => {

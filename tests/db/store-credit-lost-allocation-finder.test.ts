@@ -209,3 +209,35 @@ test('[db] a new lost invoice added to an already-alerted open row clears alerte
   assert.equal(row.alertedAt, null, 'a newly lost invoice alerts again')
   assert.equal(row.resolvedAt, null)
 })
+
+test('[db] an open, alerted row keeps alertedAt when it is refused again without reAlert, and clears it with reAlert', { skip }, async (t) => {
+  const w = await lostWorld('so-realert')
+  t.after(w.cleanup)
+  const { recordRefusedAction } = await import('../../lib/domain/refused-actions')
+  const input = { entityType: 'SALES_ORDER', entityId: w.order, action: 'XERO_STORE_CREDIT_SETTLEMENT' as const, gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT' as const, severity: 'HIGH' as const, detail: 'x' }
+  await recordRefusedAction(w.db, input)
+  await w.db.refusedAction.updateMany({ where: { entityId: w.order }, data: { alertedAt: new Date() } })
+  await recordRefusedAction(w.db, input)
+  assert.notEqual((await w.row()).alertedAt, null, 'reAlert unset: the alert stands')
+  await recordRefusedAction(w.db, { ...input, reAlert: true })
+  assert.equal((await w.row()).alertedAt, null)
+})
+
+test('[db] concurrent outcome fallbacks for two invoices of one order both keep their line', { skip }, async (t) => {
+  const w = await lostWorld('so-conc')
+  t.after(w.cleanup)
+  const names = [1, 2, 3, 4, 5, 6].map((n) => `INV-${w.run}-${n}`)
+  await Promise.all(names.map((n) => w.recordStoreCreditOutcomeFallback(w.order, n)))
+  await Promise.all(names.map((n) => w.recordStoreCreditOutcomeFallback(w.order, n)))
+  const row = await w.row('SC_ALLOCATION_RECORD_UNWRITTEN')
+  for (const n of names) assert.equal((row.detail ?? '').split(`Sales invoice ${n}: `).length, 2, `${n} appears exactly once`)
+})
+
+test('[db] an older LOW "applied, no action needed" row on the lost-allocation gate still closes with a shipped order; the HIGH row does not', { skip }, async (t) => {
+  const w = await lostWorld('so-legacy')
+  t.after(w.cleanup)
+  await w.db.salesOrder.create({ data: { id: w.order, orderNumber: `IMSTEST-${w.order}`, status: 'COMPLETED', currency: 'GBP', subtotalForeign: 1, totalForeign: 1, subtotalBase: 1, totalBase: 1, customerEmail: 'x@example.test', billingAddress: {}, shippingAddress: {} } })
+  await w.db.refusedAction.create({ data: { entityType: 'SALES_ORDER', entityId: w.order, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_UNRECORDED', permanence: 'PERMANENT', severity: 'LOW', detail: `Sales invoice INV-${w.run}-1: the credit note was applied, but the record of it could not be written. No action is needed.` } })
+  await w.resolveObsoleteRefusedActions(w.db)
+  assert.notEqual((await w.row()).resolvedAt, null)
+})

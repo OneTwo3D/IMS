@@ -132,6 +132,8 @@ export type RefusedActionInput = {
   detail?: string | null
   /** An OPEN row that gained new evidence (for example one more lost invoice) clears alertedAt, so the escalation alerts it again. Default: an open row keeps its alertedAt. */
   reAlert?: boolean
+  /** On a conflict, keep the stored detail and append this input's detail to it (one atomic statement, so concurrent writers never lose a line), unless the stored text already contains this marker. */
+  appendDetailUnlessContains?: string
   now?: Date
 }
 
@@ -163,7 +165,10 @@ export async function recordRefusedAction(client: RawClient, input: RefusedActio
       permanence = EXCLUDED.permanence,
       severity = EXCLUDED.severity,
       intent = EXCLUDED.intent,
-      detail = EXCLUDED.detail,
+      detail = CASE
+        WHEN ${input.appendDetailUnlessContains ?? null}::text IS NOT NULL AND refused_actions.detail IS NOT NULL
+          THEN CASE WHEN position(${input.appendDetailUnlessContains ?? null}::text IN refused_actions.detail) > 0 THEN refused_actions.detail ELSE refused_actions.detail || ' ' || EXCLUDED.detail END
+        ELSE EXCLUDED.detail END,
       attempts = CASE WHEN refused_actions.resolved_at IS NULL THEN refused_actions.attempts + 1 ELSE 1 END,
       first_seen_at = CASE WHEN refused_actions.resolved_at IS NULL THEN refused_actions.first_seen_at ELSE EXCLUDED.first_seen_at END,
       last_seen_at = GREATEST(refused_actions.last_seen_at, EXCLUDED.last_seen_at),
@@ -197,8 +202,8 @@ export async function resolveRefusedActions(
  * Close the open sales-order refusals whose order no longer needs the action: it was cancelled, fully refunded, despatched or completed, or deleted.
  * One statement, so it is cheap to run every pass. (A refusal against an order still in flight stays open until it succeeds or the order ends.)
  *
- * EXCEPT a lost store-credit allocation (SC_ALLOCATION_UNRECORDED): the order's shipping state says nothing about whether a Xero credit note was applied, so that row closes only
- * when an operator marks it handled (or the allocation is recorded), never because the order shipped.
+ * EXCEPT a lost store-credit allocation (SC_ALLOCATION_UNRECORDED, HIGH: the raiser's row): the order's shipping state says nothing about whether a Xero credit note was applied, so that
+ * row closes only when an operator marks it handled (markStoreCreditAllocationHandledAction). A LOW row on that gate (an older "applied, no action needed" note) still closes with the order.
  */
 export async function resolveObsoleteRefusedActions(client: RawClient, now: Date = new Date()): Promise<number> {
   const at = now.toISOString()
@@ -207,7 +212,7 @@ export async function resolveObsoleteRefusedActions(client: RawClient, now: Date
        SET resolved_at = ${at}::timestamptz AT TIME ZONE 'UTC', resolution = 'NO_LONGER_NEEDED'
      WHERE r.resolved_at IS NULL
        AND r.entity_type = ${REFUSED_ACTION_ENTITY_SALES_ORDER}
-       AND NOT (r.action = 'XERO_STORE_CREDIT_SETTLEMENT' AND r.gate = 'SC_ALLOCATION_UNRECORDED')
+       AND NOT (r.action = 'XERO_STORE_CREDIT_SETTLEMENT' AND r.gate = 'SC_ALLOCATION_UNRECORDED' AND r.severity::text = 'HIGH')
        AND NOT EXISTS (
          SELECT 1 FROM sales_orders o
           WHERE o.id = r.entity_id
