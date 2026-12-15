@@ -4,6 +4,7 @@ import { DIRECT_CREATE_PENDING_ACTION } from '@/lib/fulfillment/pre-fulfilment-r
 import { KEPT_UNRECORDED_POSTED_DOCUMENT_ACTIONS } from '@/lib/domain/accounting/unrecorded-posted-document'
 import { WC_REFUND_PARK_RECOVERED_ACTION } from '@/lib/domain/sales/refund-park-recovery'
 import { ERASURE_RETAINED_ACTIONS } from '@/lib/domain/erasure/erasure-record'
+import { REMOVAL_HELD_FOR_CHARGEBACK_ACTION } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import {
   WITHHELD_CLOSED_ACTIONS,
   WITHHELD_MARKER_ACTIONS,
@@ -98,6 +99,9 @@ const RETAINED_ACTIONS = [
   // erasure happened. It carries no name, so retaining it keeps nothing that was erased. Spread from the one
   // place the action is named, never retyped (see the factory-reset warning above).
   ...ERASURE_RETAINED_ACTIONS,
+  // The chargeback-hold stamp, live or backfilled (backdated INFO): the stall clock reads it, so ageing it out would silently
+  // undo the backfill and move the clock back to the estimate.
+  REMOVAL_HELD_FOR_CHARGEBACK_ACTION,
 ]
 
 /**
