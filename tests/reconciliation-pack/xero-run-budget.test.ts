@@ -199,3 +199,23 @@ test('CLOCK SKEW AT THE HOUR EDGE: the hold is moved early, so a request the dat
   await port.get('Organisation', {})
   assert.deepEqual(Object.fromEntries(r.buckets), { '2026-12-13T10:00:00.000000': 1, '2026-12-13T11:00:00.000000': 3 }, 'the second request and the remainder sit in the database current hour')
 })
+
+test('a give-back that starts while the hold is being moved waits for the move and reports the bucket the hold ended up in', async () => {
+  const clock = { t: Date.UTC(2026, 11, 13, 10, 59) }
+  const r = bucketRig(clock)
+  let openGate: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => { openGate = resolve })
+  const slowOpen = async () => { await gate; return r.open() }
+  const budget = createXeroRunBudget(4, { now: () => new Date(clock.t), open: slowOpen })
+  await budget.reserve(r.client, TENANT)
+  const port = budget.capPort({ async get() { return { ok: true, status: 200, body: {} } } })
+  clock.t = Date.UTC(2026, 11, 13, 11, 0, 1)
+  const request = port.get('Organisation', {}) // the move is now waiting on its connection
+  const release = budget.releaseUnused(r.open)
+  openGate()
+  await request
+  const report = await release
+  assert.equal(report?.bucketStart, '2026-12-13T11:00:00.000000', 'the NEW bucket is named, not the old one')
+  assert.equal(report?.count, 3)
+  assert.deepEqual(Object.fromEntries(r.buckets), { '2026-12-13T10:00:00.000000': 0, '2026-12-13T11:00:00.000000': 1 })
+})

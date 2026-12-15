@@ -23,7 +23,7 @@
  * (/root/.xero-audit-token.json), so it needs no consent of its own.
  */
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
+import { reserveScriptXeroBudget, type ScriptXeroBudget, interruptInProgressExitCode } from './lib/xero-script-budget.ts'
 
 const XERO_API_BASE = 'https://api.xero.com/api.xro/2.0'
 
@@ -266,6 +266,6 @@ main().then(
   async (e) => {
     console.error(`\nFAILED: ${e.message}`)
     await budget?.finish()
-    process.exit(1)
+    process.exit(interruptInProgressExitCode() ?? 1)
   },
 )

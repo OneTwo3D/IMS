@@ -22,7 +22,7 @@ const open = async () => {
 }
 
 async function main() {
-  const budget = await reserveScriptXeroBudget('tenant-1', 50, { open, limit: 950, log: () => undefined })
+  const budget = await reserveScriptXeroBudget('tenant-1', 50, { open, limit: 950, log: () => undefined, now: () => new Date(Date.parse(`${BUCKET}Z`) + 30 * 60_000) })
   for (let i = 0; i < 3; i += 1) await budget.beforeRequest()
   if (mode === 'ask') {
     // the prompt path of remove-xero-live-e2e-footprint: not a terminal and no flag -> refuse; a terminal -> ask once

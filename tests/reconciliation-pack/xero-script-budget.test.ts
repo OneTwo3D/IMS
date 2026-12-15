@@ -29,7 +29,9 @@ function rig(options: { used?: number; failOn?: RegExp; openFails?: boolean } = 
   const open = async () => { if (options.openFails) throw new Error('down'); return { client, close: async () => undefined } }
   return { open, statements, used: () => used }
 }
-const quiet = { log: () => undefined, handleInterrupts: false, limit: 950 }
+/** Mid-hour of BUCKET, whatever the real time: the hold is never inside the early-move window, so these tests cannot fail in the last minutes of an hour. */
+const midHour = () => new Date(Date.parse(`${BUCKET}Z`) + 30 * 60_000)
+const quiet = { log: () => undefined, handleInterrupts: false, limit: 950, now: midHour }
 
 test('refusals send nothing and reserve nothing: bad ceiling, missing DATABASE_URL, unreachable database, unreadable count, short room', async () => {
   await assert.rejects(reserveScriptXeroBudget(TENANT, 0, quiet), /--max-calls must be a whole number/)
@@ -68,8 +70,10 @@ test('the start-up line names the database host and name and the day budget, nev
   assert.equal(describeDatabaseTarget('postgresql://user:secret@db.example:5433/ims_prod?sslmode=require'), 'db.example:5433/ims_prod')
   assert.ok(!describeDatabaseTarget('postgresql://user:secret@db.example/ims').includes('secret'))
   const lines: string[] = []
-  await reserveScriptXeroBudget(TENANT, 3, { open: rig().open, log: (l) => lines.push(l), handleInterrupts: false, limit: 700 })
+  await reserveScriptXeroBudget(TENANT, 3, { open: rig().open, log: (l) => lines.push(l), handleInterrupts: false, limit: 700, now: midHour })
   assert.match(lines.join('\n'), /reserving 3 calls .* day budget of 700/)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.match(lines.join('\n'), /Xero reservation held in bucket \S+: used = /, 'the bucket and its used are logged after reserving')
 })
 
 const child = path.resolve('tests/reconciliation-pack/fixtures/xero-script-budget-child.ts')
@@ -117,7 +121,7 @@ test('once the give-back has started, beforeRequest throws so nothing more is se
   const orig = console.error
   console.error = (...a: unknown[]) => { seen.push(a.join(' ')) }
   try { await b2.finish() } finally { console.error = orig }
-  assert.match(seen.join('\n'), /NOT confirmed given back.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
+  assert.match(seen.join('\n'), /may NOT have been given back.*do NOT run the UPDATE.*SELECT used FROM xero_api_call_budget.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
   const ok = rig()
   const b3 = await reserveScriptXeroBudget(TENANT, 10, { ...quiet, open: ok.open })
   const seen3: string[] = []
@@ -145,14 +149,17 @@ async function runAsk(opts: { tty: boolean; input?: string | null; send?: string
     proc.stdout!.on('data', (d) => { out += String(d) })
     proc.stderr!.on('data', (d) => { out += String(d) })
     const exited = new Promise<number | null>((resolve) => proc.on('exit', (c) => resolve(c)))
-    if (opts.tty) {
-      await new Promise<void>((resolve) => { const t = setInterval(() => { if (out.includes('READY')) { clearInterval(t); resolve() } }, 20) })
-      proc.stdin!.write(opts.send ?? '\x03')
-    }
+    // armed from the start: a child that never prints READY (tsx fails, BSD script(1), no pty) is killed, not waited for forever
     const timeout = setTimeout(() => proc.kill('SIGKILL'), 20_000)
-    const code = await exited
-    clearTimeout(timeout)
-    return { code, out, log: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+    try {
+      if (opts.tty) {
+        const ready = await new Promise<boolean>((resolve) => { const t = setInterval(() => { if (out.includes('READY') && out.includes('Type partial: ')) { clearInterval(t); resolve(true) } }, 20); void exited.then(() => { clearInterval(t); resolve(false) }) })
+        assert.ok(ready, `the child exited or was killed before READY: ${out}`)
+        proc.stdin!.write(opts.send ?? '\x03')
+      }
+      const code = await exited
+      return { code, out, log: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+    } finally { clearTimeout(timeout) }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
