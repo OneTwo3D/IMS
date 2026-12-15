@@ -23,6 +23,7 @@ import { Client } from 'pg'
 import { xeroGet } from '../../../lib/connectors/xero/api.ts'
 import { parseXeroReleaseWitness, xeroPinAbsenceVerdict } from '../../../lib/connectors/xero/tenant-guard.ts'
 import { checkBuildFreshness } from './build-freshness.ts'
+import { inactiveMappedRateProblem } from './mapped-tax-rates.ts'
 
 const REQUIRED_TENANT = 'Demo Company (UK)'
 
@@ -281,6 +282,17 @@ export async function preflight(): Promise<PreflightReport> {
           `org, so any rate whose name Xero does not know needs a tax type chosen by hand.`,
       )
     }
+
+    // --- every storefront-mapped rate is ACTIVE
+    // The importer holds the sales invoice of an order that moved money under a mapped-but-inactive
+    // rate (wc_invoice_tax_does_not_reconcile), so the full-chain invoice never posts. Name the rates.
+    const inactiveMapped = await db.query<{ name: string }>(
+      `select distinct name from tax_rates
+        where not active and id in (select "taxRateId" from shopping_tax_rate_mappings)
+        order by name`,
+    )
+    const inactiveProblem = inactiveMappedRateProblem(inactiveMapped.rows.map((r) => r.name))
+    if (inactiveProblem) problems.push(inactiveProblem)
 
     // --- a usable default tax rate exists (o3d-6ec)
     // fallbackDefaultTaxRate (field-mapping.ts:293) queries { isDefault: true, active: true }

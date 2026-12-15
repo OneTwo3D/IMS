@@ -27,6 +27,30 @@ export function runTag(runId: string): string {
   return `${TAG_PREFIX}-${runId}`
 }
 
+/**
+ * A fresh nonce for one invoice number: process id + time + randomness, all base 36.
+ *
+ * NOT a per-process counter. The runId is shared by the whole run but Playwright replaces its worker
+ * after a failed test, so a counter would restart and reissue a number the Demo ledger already holds
+ * (often VOIDED), which IMS refuses (NUMBER_HELD_BY_VOIDED_DOCUMENT).
+ */
+export function newInvoiceNonce(): string {
+  const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0')
+  return `${process.pid.toString(36)}${Date.now().toString(36)}${rand}`
+}
+
+/**
+ * A tagged, unique invoice number for a harness-created Woo order: E2E-FC-<runId>-INV<nonce>.
+ *
+ * The IMS never invents an accounting invoice number (it reads the PDF plugin's `_wcpdf_invoice_number`)
+ * and HOLDS the sales invoice when there is none, so a REST-created order needs one. Roughly 40 characters,
+ * far under Xero's 255.
+ */
+export function taggedInvoiceNumber(runId: string, nonce: string = newInvoiceNonce()): string {
+  if (!/^[0-9a-z]{6,40}$/i.test(nonce)) throw new Error(`taggedInvoiceNumber: bad nonce '${nonce}'`)
+  return `${runTag(runId)}-INV${nonce}`
+}
+
 /** A tagged, unique-per-call SKU. */
 export function taggedSku(runId: string, label: string): string {
   return `${TAG_PREFIX}-${runId}-${label}`.toUpperCase().slice(0, 60)

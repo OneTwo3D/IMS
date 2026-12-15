@@ -39,7 +39,7 @@ test('CENSUS: every path that can activate a rate or change its code refuses a r
   assert.match(settings, /await lockTaxRateForEdit\(tx, id, input\)/, 'the tax rate editor locks the row and refuses a replaced one')
   assert.equal((settings.match(/updateMany\(\{ where: \{ id: (?:entry|rate)\.id, replacedById: null \}/g) ?? []).length, 1, 'the link-by-name code writer skips replaced rows (the generate-missing writer is retired and writes no code)')
   const demo = readFileSync('scripts/provision-xero-demo.ts', 'utf8')
-  assert.equal((demo.match(/replaced_by_id is null/g) ?? []).length, 2, 'the demo provisioning remaps skip replaced rows')
+  assert.equal((demo.match(/replaced_by_id is null/g) ?? []).length, 3, 'the demo provisioning remaps and the mapped-rate activation skip replaced rows')
   assert.match(readFileSync('scripts/copy-tax-rates.ts', 'utf8'), /where tax_rates\.replaced_by_id is null/, 'the copy script never overwrites a replaced row')
   assert.match(readFileSync('lib/tax/writable-tax-rate.ts', 'utf8'), /r\.active && r\.replacedById === null/, 'writers never use a replaced row as it stands, active or not')
   assert.match(readFileSync('lib/tax/retired-tax-code-guard.ts', 'utf8'), /row\.active && row\.replacedById === null && row\.accountingTaxType === o\.code/, 'the enqueue guard admits a retired code only for a bound rate that is active, not replaced and carries it')

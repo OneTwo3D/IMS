@@ -120,6 +120,11 @@ and gets a new tenant id then; update the variable (and restart) when it does. T
 stage's environment. Production sets its own real tenant, with the live tenant id and never the Demo id, only at go-live
 through the cut-over step in `docs/woocommerce-live-runbook.md` (and unsets it on rollback).
 
+### Invoice number and mapped tax rates on the rig
+
+- **Invoice number.** IMS never invents a WooCommerce order's accounting invoice number: it reads the PDF Invoices plugin's `_wcpdf_invoice_number` and HOLDS the sales invoice (`sales_invoice_number_unavailable`) when it is absent. A REST-created order has none, so `createWcOrder` sets the meta itself to a unique, test-prefixed value, `E2E-FC-<runId>-INV<nonce>` (nonce = pid + time + random, never a per-process counter: Playwright replaces the worker after a failed test and a counter would reissue a number Xero already holds). The orders are still deleted by id at teardown, so the numbers never outlive the run. The product guard is unchanged.
+- **Mapped tax rates must be active.** The importer also holds the sales invoice (`wc_invoice_tax_does_not_reconcile`) of an order that moved money under a WooCommerce rate mapped to an INACTIVE IMS rate (e.g. `Zero Rated VAT`). Preflight now fails and names every inactive mapped rate. `provision-xero-demo.ts` (full provision, e2e database only, exact-name guard) refuses a full provision on any database but the e2e one before its first write, activates each inactive mapped rate whose `accounting_tax_type` is an ACTIVE type in the live Demo org, and warns about any it cannot activate (no or stale type, or replaced by a re-key: re-point the mapping): those need a tax type chosen by hand. `--remap-only` never activates anything.
+
 ### Batch-cron rate limit — required for running >1 batch test per invocation (o3d-lgo.13)
 
 `accounting-daily-batch` is rate-limited to **3 per 24h per IP** (derived from its daily schedule: a job whose cadence is an hour or
