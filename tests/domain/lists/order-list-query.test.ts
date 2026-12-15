@@ -163,3 +163,11 @@ test('PO list address keeps sort and page, and drops the sort when none is chose
   assert.equal(orderListHref('/purchase-orders', { ...base, sort: 'total', dir: 'desc' }), '/purchase-orders?q=V1&sort=total&dir=desc&page=3')
   assert.equal(orderListHref('/purchase-orders', EMPTY_ORDER_LIST_URL_STATE), '/purchase-orders')
 })
+
+test('list search matches % and _ literally', () => {
+  const so = JSON.stringify(buildSalesOrderListWhere({ q: '50%_x' }))
+  assert.ok(so.includes('50\\\\%\\\\_x'))
+  assert.ok(!so.includes('"contains":"50%_x"'))
+  const po = JSON.stringify(buildPurchaseOrderListWhere({ q: '50%_x' }))
+  assert.ok(po.includes('50\\\\%\\\\_x'))
+})

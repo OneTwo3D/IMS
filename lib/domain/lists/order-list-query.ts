@@ -71,7 +71,11 @@ export function buildListPage(page: number, pageSize: number, total: number): Li
 }
 
 const eq = (value: string) => ({ equals: value, mode: 'insensitive' as const })
-const ci = (value: string) => ({ contains: value, mode: 'insensitive' as const })
+/** Escape the LIKE wildcards (and the escape character) so user input is matched literally by Prisma's `contains`. */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (c) => `\\${c}`)
+}
+const ci = (value: string) => ({ contains: escapeLikePattern(value), mode: 'insensitive' as const })
 
 export type SoListFilter = {
   q?: string

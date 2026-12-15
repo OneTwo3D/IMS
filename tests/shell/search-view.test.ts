@@ -40,3 +40,16 @@ test('contacts ?search= is trimmed, collapsed, capped and tolerates arrays or no
   assert.equal(normaliseContactsSearchParam(undefined), '')
   assert.equal(normaliseContactsSearchParam('x'.repeat(200)).length, 80)
 })
+
+test('a rate-limited or failed answer is an error for its query, never an empty result', async () => {
+  const { deriveSearchView, settleFromResponse } = await import('../../lib/shell/search-view.ts')
+  const busy = settleFromResponse('abc', 429, null)
+  assert.deepEqual(busy, { q: 'abc', groups: [], error: 'busy' })
+  assert.equal(settleFromResponse('abc', 500, null).error, 'failed')
+  assert.equal(settleFromResponse('abc', 200, null).error, 'failed')
+  assert.equal(settleFromResponse('abc', 200, []).error, undefined)
+  assert.equal(deriveSearchView('abc', 3, busy).error, 'busy')
+  // The error answers only the query it was for.
+  assert.equal(deriveSearchView('abcd', 3, busy).error, null)
+  assert.equal(deriveSearchView('abcd', 3, busy).loading, true)
+})

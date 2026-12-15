@@ -913,6 +913,7 @@ The repo now enforces six rules:
 - CONCURRENTLY indexes and INVALID builds
   Also `20261121130000_wc_completion_refusal_open_index` (validated by `20261121131000_wc_completion_refusal_open_index_validate`; the repair steps are at the top of that validate migration).
   Also `20261129120000_transit_subledger_source_ref_idx` (validated by `20261129121000_transit_subledger_source_ref_idx_validate`; the repair steps are at the top of that validate migration).
+  Also `20261215100000`-`20261215103000` (the four `customers_*_trgm_idx` trigram builds, one per file; already pushed, not edited), validated together by `20261215104000_customers_trgm_idx_validate`, which fails the deploy naming any missing or INVALID index. The full repair, including `npx prisma migrate resolve --rolled-back <migration>`, is at the top of that validate migration (the in-file comments of the four build migrations are shorter and omit the resolve step): `DROP INDEX CONCURRENTLY IF EXISTS "<index>";`, rebuild by hand or let the build migration re-run, `migrate resolve --rolled-back <the failed migration>`, `migrate deploy`.
   The CRM indexes are built with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` (migrations `20261119131100`, `140200`-`140400`; already pushed, not edited). An interrupted build leaves an INVALID index that `IF NOT EXISTS` then skips. Two guards follow: `20261119140500_crm_indexes_validate` (original) and `20261119141200_crm_invalid_indexes_drop` + rebuilds `141300`-`141600` + `20261119141700_crm_indexes_validate_v2` (drops an INVALID leftover, rebuilds, then asserts; `customers_identity_key_idx` is no longer checked and a later cleanup migration should drop it). Check by hand: `SELECT indexrelid::regclass, indisvalid FROM pg_index WHERE NOT indisvalid;`.
   Exact repair, by which migration failed (Prisma records a failed migration as FAILED and refuses every later `migrate deploy` with P3009 until it is resolved; `migrate resolve --rolled-back` is accepted ONLY for a migration in the failed state, so it names the migration that FAILED):
   1. An index build migration failed itself (interrupted): `psql "$DATABASE_URL" -c 'DROP INDEX CONCURRENTLY IF EXISTS "<index>";'`, `npx prisma migrate resolve --rolled-back <that build migration>`, `npx prisma migrate deploy`.
@@ -923,6 +924,8 @@ The repo now enforces six rules:
 ## Auth Rate Limiting
 
 TOTP verification and setup, step-up, password reset, passkey and supplier quote throttling use the shared rate-limit backend in `lib/security/rate-limit.ts`. Password sign-in is throttled separately by `lib/auth/login-throttle.ts`: per-account failure counters kept in the `one_time_tokens` table (so they are shared by every process and survive a restart), with no cooldown for the first 5 failures, then 1 s doubling to a 15 minute cap.
+
+The top-bar search route (`/api/shell/search`) uses the same backend with a soft cap of 120 requests per 60 s per user, allowed all at once (a sliding window, not a smoothed rate). With the default in-memory backend the window is per process, so the effective cap is 120 times the number of Node processes (for example during a blue/green overlap), and a backend error lets the request through (fail-open). It is a cost guard, not a hard limit.
 
 Local and single-process installs default to the in-memory backend:
 

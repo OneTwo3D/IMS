@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { hasPermission } from '@/lib/permissions'
-import { normaliseListQuery, ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
+import { escapeLikePattern, normaliseListQuery, ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
 /**
  * Minimal read-only navigation search behind the top-bar search field: orders, products, customers and purchase
@@ -19,10 +19,8 @@ export function normaliseQuery(raw: string): string {
   return normaliseListQuery(raw.replace(/\s+/g, ' ')).slice(0, 80)
 }
 
-/** Escape the LIKE wildcards (and the escape character) so user input is matched literally by Prisma's `contains`. */
-export function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, (c) => `\\${c}`)
-}
+/** Re-exported from the order-list query so the top bar and the list pages share one escape. */
+export { escapeLikePattern }
 
 export async function globalSearch(role: string, rawQuery: string): Promise<SearchGroup[]> {
   const q = normaliseQuery(rawQuery)
