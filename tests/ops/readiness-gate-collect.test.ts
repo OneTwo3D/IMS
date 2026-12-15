@@ -71,7 +71,7 @@ function deps(overrides: Partial<GateDeps> = {}, scripts: Record<string, string>
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
     readNewestPackReport: () => ({ record: packRecord('P0') }),
     readSystemIdentifier: async () => APPLY_SYSTEM_ID,
-    readStorefrontTaxMappings: async () => ({ storeIdentity: 'https://shop.example', mappings: [], rates: [] }),
+    readStorefrontTaxMappings: async () => ({ storeIdentity: null, mappings: [], rates: [] }),
     readNewestRehearsal: () => ({ digest: { ok: true }, parsed: greenRehearsal(), location: '/r/readiness-report.json' }),
     env: { PATH: '/usr/bin', HOME: '/home/x', DATABASE_URL: 'postgresql://u:p@127.0.0.1:5432/db', SMTP_PASSWORD: 'secret', WC_WRITEBACK_ALLOWED_ORIGIN: 'https://shop.example', MINTSOFT_API_KEY: 'k', NODE_OPTIONS: '--require /evil.js', IMS_CONCURRENCY_SCRATCH_DB: 'x' },
     repoRoot: ROOT,

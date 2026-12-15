@@ -219,14 +219,30 @@ test('PURE: the stamp is kept only for the same IMS rate and the same name, coun
 test('IMPORT never maps a store rate to an inactive IMS rate: an ACTIVE namesake wins over a retired one; a re-key replacement is followed; with only an inactive one the row is NOT written and the rate is reported', SKIP, async (t) => {
   await withRun(t, async (r) => {
     // 1. an inactive and an active rate share the name: the mapping goes to the active one, whichever is older.
-    const retired = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: false } })
-    const active = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: true } })
+    const retired = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: false, accountingTaxType: 'OUTPUT2' } })
+    const active = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
     wcRates = [wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000')]
     const first = await r.importWcTaxRates()
     assert.equal((await rowOf(r, r.ids[0]!))?.taxRateId, active.id, 'mapped to the active namesake')
     assert.notEqual((await rowOf(r, r.ids[0]!))?.taxRateId, retired.id)
     assert.equal(first.mappedRates, 1)
     assert.deepEqual(first.errors, [])
+
+    // 1b. an existing mapping is NEVER moved by an import: re-point it by hand to another active duplicate, import again, and it stays.
+    const hand = await r.db.taxRate.create({ data: { name: `${r.tag} Hand`, rate: '0.2000', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
+    await r.db.shoppingTaxRateMapping.update({ where: { connector_externalTaxRateId: { connector: 'woocommerce', externalTaxRateId: r.ids[0]! } }, data: { taxRateId: hand.id, storeIdentity: STORE } })
+    await r.importWcTaxRates()
+    const kept = await rowOf(r, r.ids[0]!)
+    assert.equal(kept?.taxRateId, hand.id, 'the operator\'s re-point survives an import')
+    assert.equal(kept?.storeIdentity, STORE, 'and so does its adoption (nothing about the store rate changed)')
+
+    // 1c. a NEW store rate is not mapped to an unsuitable namesake: purchase-only, another percentage, no Xero type.
+    await r.db.taxRate.create({ data: { name: `${r.tag} Bad`, rate: '0.2000', usedFor: 'PURCHASE', active: true, accountingTaxType: 'OUTPUT2' } })
+    await r.db.taxRate.create({ data: { name: `${r.tag} Bad`, rate: '0.0500', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Bad`, '20.0000')]
+    const bad = await r.importWcTaxRates()
+    assert.equal(await rowOf(r, r.ids[1]!), null)
+    assert.equal(bad.errors.length, 1)
 
     // 2. a rate a re-key replaced: the mapping follows the replacement.
     const replacement = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', active: true } })
@@ -237,13 +253,14 @@ test('IMPORT never maps a store rate to an inactive IMS rate: an ACTIVE namesake
 
     // 3. only an inactive rate with no replacement: nothing is written, the rate is reported, an older row is left as it is.
     const dead = await r.db.taxRate.create({ data: { name: `${r.tag} Dead`, rate: '0.0000', usedFor: 'BOTH', active: false } })
-    const before = await rowOf(r, r.ids[1]!)
+    await r.db.shoppingTaxRateMapping.deleteMany({ where: { externalTaxRateId: r.ids[1]! } })
+    const before = null
     wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Dead`, '0.0000'), wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000')]
     const third = await r.importWcTaxRates()
-    assert.equal(third.mappedRates, 1, 'the usable rate is still mapped')
+    assert.equal(third.mappedRates, 1, 'the existing mapping (kept) is counted')
     assert.equal(third.errors.length, 1)
     assert.match(third.errors[0]!, new RegExp(`${r.ids[1]}.*not mapped`))
-    assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, before?.taxRateId, 'the refused rate left its row untouched')
-    assert.notEqual((await rowOf(r, r.ids[1]!))?.taxRateId, dead.id)
+    assert.equal(await rowOf(r, r.ids[1]!), before, 'the refused rate wrote no row')
+    assert.ok(dead.id)
   })
 })

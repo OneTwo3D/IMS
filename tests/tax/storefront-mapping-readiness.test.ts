@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { CHECK_CATALOGUE } from '../../lib/ops/readiness-gate-constants.ts'
+import { storeIdentityFromUrl } from '../../lib/tax/storefront-mapping-readiness-read.ts'
 import {
   STOREFRONT_MAPPING_FINDINGS,
+  differingRateField,
+  pickImportTarget,
   assessStorefrontTaxMappings,
   readStorefrontTaxMappingInput,
   storefrontMappingCheckResult,
@@ -25,7 +28,7 @@ const codes = (i: StorefrontMappingInput) => assessStorefrontTaxMappings(i).find
 // [mutation: the storeIdentity === null arm removed -> the unadopted arms go green]
 test('an adopted mapping to an active rate is fine; no mapping at all is a pass', () => {
   assert.deepEqual(codes(input([map('1', 'a')], [rate('a', 'UK VAT')])), [])
-  const none = storefrontMappingCheckResult(input([], []))
+  const none = storefrontMappingCheckResult(input([], [], null))
   assert.equal(none.kind, 'pass')
 })
 
@@ -84,4 +87,44 @@ test('the catalogue requires the check at P1 and P2, lists it at P0, and every f
   const def = CHECK_CATALOGUE.find((d) => d.id === 'storefront-tax-mappings')!
   assert.deepEqual(def.requirement, { P0: 'listed-only', P1: 'required', P2: 'required' })
   for (const code of Object.keys(STOREFRONT_MAPPING_FINDINGS)) assert.ok(STOREFRONT_MAPPING_FINDINGS[code as keyof typeof STOREFRONT_MAPPING_FINDINGS].length > 10)
+})
+
+test('active rates invoices cannot post on are findings: purchase-only, reverse charge, no Xero type', () => {
+  const rates = [rate('p', 'P', { usedFor: 'PURCHASE' }), rate('rc', 'RC', { reverseCharge: true }), rate('n', 'N', { accountingTaxType: null }), rate('ok', 'OK')]
+  assert.deepEqual(codes(input([map('1', 'p'), map('2', 'rc'), map('3', 'n'), map('4', 'ok')], rates)), ['1:IMS_RATE_NOT_FOR_SALES', '2:IMS_RATE_NOT_FOR_SALES', '3:IMS_RATE_NO_TAX_TYPE'])
+})
+
+test('a configured store with NO mappings fails; no store and no mappings passes', () => {
+  assert.deepEqual(codes(input([], [])), ['-:STORE_HAS_NO_MAPPINGS'])
+  assert.equal(storefrontMappingCheckResult(input([], [])).kind, 'fail')
+  assert.equal(storefrontMappingCheckResult(input([], [], null)).kind, 'pass')
+})
+
+test('a replaced rate\'s candidates are judged at the END of its chain, so the replacement is offered', () => {
+  const rates = [rate('old', 'Old', { active: false, replacedById: 'new', accountingTaxType: 'TAX005' }), rate('new', 'New', { accountingTaxType: 'TAX031' }), rate('x', 'X', { accountingTaxType: 'TAX005' })]
+  const f = assessStorefrontTaxMappings(input([map('1', 'old')], rates)).findings.find((x) => x.code === 'IMS_RATE_REPLACED')!
+  assert.deepEqual(f.candidates, ['New [new]'])
+})
+
+test('the fail text names the drop remedy for rows adoption cannot reach', () => {
+  const r = storefrontMappingCheckResult(input([map('1', 'gone', { storeIdentity: null })], []))
+  assert.ok(r.kind === 'fail' && /--drop/.test(r.reasons[0]!))
+})
+
+test('differingRateField names the first differing field; pickImportTarget applies the import filter', () => {
+  const a = rate('a', 'A', { rate: '0.2000', countryCode: null })
+  assert.equal(differingRateField(a, rate('b', 'B', { rate: '0.2000', countryCode: null })), null)
+  assert.equal(differingRateField(a, rate('b', 'B', { rate: '0.1000', countryCode: null })), 'percentage')
+  assert.equal(differingRateField(a, rate('b', 'B', { accountingTaxType: 'X' })), 'Xero tax type')
+  const wc = { ratePct: 20, country: 'GB' }
+  const list = [rate('inactive', 'V', { rate: '0.2000', active: false }), rate('purch', 'V', { rate: '0.2000', usedFor: 'PURCHASE' }), rate('rc', 'V', { rate: '0.2000', reverseCharge: true }), rate('notype', 'V', { rate: '0.2000', accountingTaxType: null }), rate('pct', 'V', { rate: '0.0500' }), rate('ie', 'V', { rate: '0.2000', countryCode: 'IE' }), rate('good', 'V', { rate: '0.2000', countryCode: 'GB' })]
+  assert.equal(pickImportTarget(list, wc)?.id, 'good')
+  assert.equal(pickImportTarget(list.slice(0, 6), wc), null)
+})
+
+test('the store identity is read from wc_url alone, normalised as the adoption does; an invalid URL throws (unreadable), none is null', () => {
+  assert.equal(storeIdentityFromUrl(undefined), null)
+  assert.equal(storeIdentityFromUrl('  '), null)
+  assert.equal(storeIdentityFromUrl('https://Shop.Example.com/'), 'https://shop.example.com')
+  assert.throws(() => storeIdentityFromUrl('not a url'))
 })

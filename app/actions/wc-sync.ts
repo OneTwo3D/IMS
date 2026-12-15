@@ -7,7 +7,7 @@ import { resolveWritableTaxRateId } from '@/lib/tax/writable-tax-rate'
 import { lockStorefrontMappingWrites, repointStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import { decryptSettingValue } from '@/lib/security/encrypted-settings'
 import { isMaskedSecret, shouldFreshGateSecretWrite } from '@/lib/security/secret-mask'
@@ -881,23 +881,26 @@ export async function updateShoppingTaxRateMapping(
   externalTaxRateId: string,
   taxRateId: string,
 ): Promise<{ success: boolean }> {
-  await requireSyncPermission()
+  const session = await requireSyncPermission()
   // A rate a tax re-key retired follows its replacement; a plainly inactive one is refused (lib/tax/writable-tax-rate.ts).
   await db.$transaction(async (tx) => {
   // The shared mapping-write lock FIRST, before the rate row is locked by the resolution below (one global order: mapping lock, then rate rows).
   await lockStorefrontMappingWrites(tx)
   const writableTaxRateId = (await resolveWritableTaxRateId(tx, taxRateId)) ?? taxRateId
+  const before = await tx.shoppingTaxRateMapping.findUnique({ where: { connector_externalTaxRateId: { connector: 'woocommerce', externalTaxRateId } }, select: { taxRateId: true } })
   // Re-pointing a mapped rate at another IMS rate ends any ownership stamp on the row (lib/tax/storefront-mapping-write.ts); re-mapping to the same rate keeps it.
   await repointStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId }, writableTaxRateId)
-  return writableTaxRateId
-  }).then(async (writableTaxRateId) => {
-    await logActivity({
+  // The audit row commits with the change (the transactional logger throws, which rolls the change back); a re-map to the same rate changes nothing and logs nothing.
+  if (before !== null && before.taxRateId !== writableTaxRateId) {
+    await logActivityInTransaction(tx, {
+      userId: (session as { user?: { id?: string | null } } | null | undefined)?.user?.id ?? null,
       entityType: 'SETTING',
       tag: 'sync',
       action: 'storefront_tax_mapping_repointed',
-      description: `WooCommerce tax rate ${externalTaxRateId} mapped to IMS tax rate ${writableTaxRateId} from the mapper`,
-      metadata: { externalTaxRateId, taxRateId: writableTaxRateId },
+      description: `WooCommerce tax rate ${externalTaxRateId} re-pointed from the mapper; the mapping is unadopted until the adoption step`,
+      metadata: { externalTaxRateId, fromTaxRateId: before.taxRateId, toTaxRateId: writableTaxRateId, via: 'sync-mapper' },
     })
+  }
   })
   revalidatePath('/sync')
   return { success: true }

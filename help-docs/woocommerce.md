@@ -633,10 +633,11 @@ The manual push runs against the **saved** setting: ticking "Push stock levels t
 The **Tax Rates** tab maps WooCommerce tax rates to One Two Inventory tax rates. This ensures imported orders have the correct tax treatment.
 
 1. Click **Import from WooCommerce** to fetch all tax rates from your WC store
-2. The system automatically creates matching IMS tax rates or links to existing ones by name
+2. The system creates a matching IMS tax rate when no rate has the name, or links a new store rate to the oldest ACTIVE IMS rate of that name with the same percentage and country. A mapping that already exists is never moved by the import (an inactive rate behind it, or a namesake that does not fit, is listed in the import's errors instead)
 3. Review the mapping table — each row shows the WC rate name, ID, country, percentage, and the linked IMS tax rate
 4. Use the dropdown to change the target IMS tax rate if needed
 5. Delete mappings that are no longer relevant
+6. Changing the dropdown is recorded in the activity log. A changed mapping is no longer adopted: an administrator adopts it again (`npm run woo:tax-plan -- --adopt`) before the readiness check passes. The go-live readiness check lists every mapping that is not adopted or names an inactive, replaced or unusable IMS rate; `npm run tax:mapping-repoint` fixes them in bulk (see the installation guide)
 
 ### Tax fallback policy
 

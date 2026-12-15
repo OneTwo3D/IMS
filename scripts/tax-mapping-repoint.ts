@@ -7,6 +7,7 @@
  * owner; an argument that looks like a credential is refused. Exit codes: see lib/tax/storefront-mapping-repoint-cli.ts.
  */
 import { lstatSync } from 'node:fs'
+import { hostname, userInfo } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -43,7 +44,7 @@ export async function runTaxMappingRepointCli(argv: readonly string[]): Promise<
       out(args.json ? JSON.stringify(plan, null, 2) : renderRepointPlan(plan))
       return plan.refused === 0 ? 0 : 1
     }
-    const result = await lib.applyStorefrontMappingRepoint(handle, args.choices, args.confirm!)
+    const result = await lib.applyStorefrontMappingRepoint(handle, args.choices, args.confirm!, { osUser: userInfo().username, host: hostname() })
     out(args.json ? JSON.stringify(result, null, 2) : renderRepointApply(result))
     return result.outcome === 'APPLIED' ? 0 : 2
   } catch {

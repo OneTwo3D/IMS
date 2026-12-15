@@ -285,7 +285,7 @@ function gateDeps(over: Partial<GateDeps> = {}): GateDeps {
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
     readNewestPackReport: () => ({ record: packRecord('P1') }),
     readSystemIdentifier: async () => APPLY_SYSTEM_ID,
-    readStorefrontTaxMappings: async () => ({ storeIdentity: 'https://shop.example', mappings: [], rates: [] }),
+    readStorefrontTaxMappings: async () => ({ storeIdentity: null, mappings: [], rates: [] }),
     readNewestRehearsal: () => ({ digest: { ok: true }, parsed: greenRehearsal(), location: '/r' }),
     env: { PATH: '/usr/bin', DATABASE_URL: 'postgresql://u:p@127.0.0.1:5432/db' },
     repoRoot: process.cwd(),
