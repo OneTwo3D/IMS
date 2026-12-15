@@ -48,6 +48,7 @@ import {
   defaultReadOutbound,
   defaultReadReconciliation,
   defaultReadSystemIdentifier,
+  defaultReadStorefrontTaxMappings,
   defaultRunInvariant,
   readApplyReports,
   readNewestRehearsal,
@@ -173,6 +174,7 @@ function defaultDeps(env: Record<string, string | undefined>, snapshotFile: stri
     readApplyReports,
     readNewestPackReport,
     readSystemIdentifier: defaultReadSystemIdentifier,
+    readStorefrontTaxMappings: defaultReadStorefrontTaxMappings,
     env,
     repoRoot: REPO_ROOT,
   }

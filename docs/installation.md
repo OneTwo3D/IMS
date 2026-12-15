@@ -1693,6 +1693,7 @@ What each phase requires. Every row is collected on every run; a required check 
 | Outbound writes are in the state this phase expects | required | required | required |
 | Latest first-install rehearsal is present, GREEN and fresh | required | required | required |
 | The first load was applied, verified, and its published report is intact and about this database | required | listed only | listed only |
+| Every storefront tax-rate mapping is adopted and names an active IMS rate | listed only | required | required |
 | Accounting reconciliation is proven complete | required | required | required |
 | Read-sync streams are fresh | optional until present | optional until present | optional until present |
 | R1: Stock on hand, IMS against Mintsoft, per SKU per warehouse | listed only | listed only | required |
@@ -1848,6 +1849,22 @@ the preflight reads the stored copy of Xero's list (exit 2 if it is missing, sta
 already names and nothing else; it creates no rate and edits no mapping or setting. Exit codes: preflight 0 ready (advisories listed), 1 an error finding, 2 refused, 3 internal; seed 0 nothing to do or applied, 1 a dry
 run that lists work, 2 refused, 3 internal. Before the Sales Invoices sync type is enabled the preflight must report no error. Set the three EU account mappings (Settings, Xero accounts) to the declared codes and
 the rounding account to 860.
+
+### Storefront tax-rate mappings: adopted, and naming active rates
+
+Every WooCommerce tax rate reaches its IMS rate through a mapping row. A mapping that names an **inactive** (or re-key-replaced) IMS rate puts that rate on every order taxed through it, and the sales invoice is held by the `wc_invoice_tax_does_not_reconcile` guard; a mapping that was never **adopted** (no store identity) is shown as `MAPPING_NOT_ADOPTED` by the hourly tax-rate drift alert and is treated as foreign by the tax-rate writer. The readiness gate therefore carries the check *Every storefront tax-rate mapping is adopted and names an active IMS rate* (required at P1 and P2, listed at P0), and the same list is available on its own:
+
+```
+npm run tax:mapping-readiness                              # read only: every unusable mapping, with the active rates of the same Xero tax type
+npm run tax:mapping-repoint -- --map <woo rate id>=<IMS tax rate id> [--map ...]               # DRY RUN: the plan and its digest (the default)
+npm run tax:mapping-repoint -- --map <woo rate id>=<IMS tax rate id> --apply --confirm <digest>  # write exactly that plan
+npm run woo:tax-plan -- --adopt                            # preview the adoption (stamps the re-pointed rows against the live store rate; sends nothing)
+npm run woo:tax-plan -- --adopt --apply --confirm <digest>
+```
+
+The owner chooses the target for each WooCommerce rate; the check only lists the candidates. The check fails on a mapping with no store identity, adopted by another store, naming a missing, inactive or re-key-replaced rate, naming an active rate that is purchase-only, reverse charge (not expected on a storefront mapping; confirm with finance) or has no Xero tax type, recording a store percentage or country that disagrees with the IMS rate (UK equals GB; a global IMS rate matches any country), and on a configured store with no mapping at all or with the API key or secret missing (the store then cannot be identified; presence is checked without decrypting) (a store rate with no row is not seen here: `woo:tax-plan` lists it; the gate makes no WooCommerce call and reads only the `wc_url` setting, never the consumer key or secret). The re-point swaps a **true duplicate**: the target must be active, not replaced, sales-capable and equal to the rate the mapping names now (or, if a re-key replaced that rate, to the end of its replacement chain, so a mapping can be re-pointed at its own replacement) in Xero tax type, percentage, country (both global counts), reporting category, scheme posting type and compound flag; the first differing field is named in the refusal. It runs in one transaction under the Xero tax-code lock and the storefront mapping lock, locks every target rate row in one statement and the chosen mapping rows `FOR UPDATE`, re-reads everything and compares the digest (which covers each row's current rate), and writes one `storefront_tax_mapping_repointed` activity-log row per mapping, recording the operating-system user and host. A mapping row the Woo tax writer kept when it deleted a store rate (an applied DELETE record for the configured store, still the latest record for that rate) stays unadopted by design and is accepted by the check. Any other unadopted row whose store rate no longer exists can never be adopted: confirm in WooCommerce that the rate is gone and that no order used it, then delete the mapping on Sync > Tax Rates (there is deliberately no bulk drop). A re-pointed mapping is unadopted until `woo:tax-plan -- --adopt` stamps it. Exit codes: readiness 0 every mapping usable, 1 findings, 3 internal; re-point 0 dry run clean or applied, 1 a dry run with refused choices, 2 apply refused, 3 internal.
+
+"Import tax rates from the store" (Sync, Tax mapping) never moves a mapping that exists: it refreshes the stored copy of the store rate (which ends an adoption that no longer holds), follows a rate a re-key replaced to its replacement, and reports a mapping whose rate is inactive. A store rate with no mapping is mapped to the oldest active, sales-capable IMS rate of the same name with the same percentage, a global or matching country and a Xero tax type, or gets a new rate when no rate of the name has that percentage and country (so "VAT" 20% GB and "VAT" 19% DE get two rates); a rate whose same-percentage namesake is unsuitable is reported in the import's errors and left unmapped. The import's write is conditional on the mapping as it read it: one changed by someone else meanwhile is left as they set it and reported.
 
 ## Reconciliation pack
 

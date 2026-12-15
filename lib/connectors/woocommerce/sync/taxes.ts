@@ -9,8 +9,9 @@
  * WooCommerce order line items actually reference (line.taxes[].id).
  */
 
-import { resolveWritableTaxRateId } from '@/lib/tax/writable-tax-rate'
+import { resolveWritableTaxRateId, TaxRateNotUsableError } from '@/lib/tax/writable-tax-rate'
 import { lockStorefrontMappingWrites, upsertStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
+import { pickImportTarget, rateMatchesStoreRate } from '@/lib/tax/storefront-mapping-readiness'
 import { db } from '@/lib/db'
 import { wcFetch } from '../api'
 
@@ -79,61 +80,91 @@ export async function importWcTaxRates(): Promise<ImportWcTaxResult> {
   let reusedRates = 0
   let mappedRates = 0
 
-  // Walk every WC rate, ensure a matching IMS TaxRate exists (deduped by name),
-  // then upsert the ShoppingTaxRateMapping row.
+  // Walk every WC rate. A mapping that EXISTS is never moved by the import: an operator's re-point or adoption must survive a click on "Import". Its snapshot of the store rate is refreshed (which ends
+  // an ownership stamp that no longer holds, lib/tax/storefront-mapping-write.ts); it follows its rate to the replacement when a re-key replaced it; anything else is reported. A store rate with NO
+  // mapping is mapped to the oldest ACTIVE, sales-capable IMS rate of the name with the same percentage and a global or matching country and a Xero tax type, or to a new rate when no rate has the name.
   const nameToImsId = new Map<string, string>()
 
   for (const wcRate of rates) {
     const name = rateDisplayName(wcRate)
-
-    // 1. Ensure IMS TaxRate exists for this name.
-    let imsTaxRateId = nameToImsId.get(name)
-    if (!imsTaxRateId) {
-      const existing = await db.taxRate.findFirst({ where: { name }, select: { id: true } })
-      if (existing) {
-        // (A same-named row a tax re-key retired is resolved to its replacement where the mapping is written, in that write's transaction.)
-        imsTaxRateId = existing.id
-        reusedRates++
-      } else {
-        const ratePct = parseFloat(wcRate.rate) || 0
-        const rateDecimal = ratePct / 100
-        const created = await db.taxRate.create({
-          data: {
-            name,
-            rate: rateDecimal.toFixed(4),
-            type: 'VAT',
-            usedFor: 'BOTH',
-            countryCode: wcRate.country || null,
-            active: true,
-            isDefault: false,
-          },
-          select: { id: true },
-        })
-        imsTaxRateId = created.id
-        importedRates++
-      }
-      nameToImsId.set(name, imsTaxRateId)
-    }
-
-    // 2. Upsert the WC rate id → IMS tax rate mapping.
     const ratePct = parseFloat(wcRate.rate) || 0
-    // Resolved in the write's transaction under the row share lock (lib/tax/writable-tax-rate.ts), so a re-key apply cannot commit between the resolution and the upsert.
-    await db.$transaction(async (tx) => {
-    // The shared mapping-write lock FIRST, before the rate row is locked by the resolution below: the one global order is mapping lock, then rate rows (tests/tax/storefront-mapping-lock-order-census.test.ts).
-    await lockStorefrontMappingWrites(tx)
-    const mappedTaxRateId = (await resolveWritableTaxRateId(tx, imsTaxRateId, { lenient: true })) ?? imsTaxRateId
-    // The ownership stamp of a row survives this write only if the row still means what it was stamped for (same IMS rate, same name, country, percent and class);
-    // a new row is born unstamped (lib/tax/storefront-mapping-write.ts).
-    const fields = {
+    const key = { connector: 'woocommerce', externalTaxRateId: String(wcRate.id) }
+    const fieldsFor = (taxRateId: string) => ({
       externalName: name,
       externalCountry: wcRate.country || null,
       externalRatePct: ratePct.toFixed(4),
       externalClass: wcRate.class || null,
-      taxRateId: mappedTaxRateId,
-    }
-    await upsertStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: String(wcRate.id) }, fields)
+      taxRateId,
     })
-    mappedRates++
+    const existingBefore = await db.shoppingTaxRateMapping.findUnique({ where: { connector_externalTaxRateId: key }, select: { id: true } })
+
+    // 1. For a NEW mapping, find or create the IMS TaxRate.
+    let imsTaxRateId: string | undefined
+    if (existingBefore === null) {
+      // Store rates of one name, percentage and country share one IMS rate within a run (the owner's one-IMS-rate-per-Xero-rate ruling); a rate of another percentage or country never reuses it.
+      const cacheKey = `${name}|${ratePct}|${(wcRate.country || '').trim().toUpperCase()}`
+      imsTaxRateId = nameToImsId.get(cacheKey)
+      if (!imsTaxRateId) {
+        const namesakes = (await db.taxRate.findMany({ where: { name }, orderBy: { createdAt: 'asc' } })).map((r) => ({ ...r, rate: r.rate.toString() }))
+        const wcIdentity = { ratePct, country: wcRate.country || null }
+        const sameIdentity = namesakes.filter((r) => rateMatchesStoreRate(r, wcIdentity))
+        // Create when no rate of the name has this percentage and country (a first load with "VAT" 20% GB and "VAT" 19% DE gets two rates); a namesake that does have them but is unsuitable is reported below.
+        if (namesakes.length === 0 || (sameIdentity.length === 0 && namesakes.some((r) => r.active && r.replacedById === null))) {
+          const created = await db.taxRate.create({
+            data: { name, rate: (ratePct / 100).toFixed(4), type: 'VAT', usedFor: 'BOTH', countryCode: wcRate.country || null, active: true, isDefault: false },
+            select: { id: true },
+          })
+          imsTaxRateId = created.id
+          importedRates++
+        } else {
+          // (A same-named row a tax re-key retired is resolved to its replacement where the mapping is written, in that write's transaction.)
+          // Retired namesakes: one a re-key replaced is preferred (it resolves to its replacement) over one that was only switched off.
+          const retired = namesakes.filter((r) => !r.active || r.replacedById !== null).sort((a, b) => Number(b.replacedById !== null) - Number(a.replacedById !== null))
+          const pick = pickImportTarget(namesakes, { ratePct, country: wcRate.country || null }) ?? (namesakes.every((r) => !r.active || r.replacedById !== null) ? retired[0] ?? null : null)
+          if (pick === null) {
+            errors.push(`WooCommerce rate ${wcRate.id} "${name}": not mapped, no ACTIVE sales-capable IMS rate of that name has ${ratePct}% and a matching country and a Xero tax type; fix the IMS rate or map it by hand`)
+            continue
+          }
+          imsTaxRateId = pick.id
+          reusedRates++
+        }
+        nameToImsId.set(cacheKey, imsTaxRateId)
+      }
+    }
+
+    // 2. Write the mapping, resolved in the write's transaction under the row share lock (lib/tax/writable-tax-rate.ts), so a re-key apply cannot commit between the resolution and the upsert.
+    try {
+      const outcome = await db.$transaction(async (tx) => {
+        // The shared mapping-write lock FIRST, before the rate row is locked by the resolution below: the one global order is mapping lock, then rate rows (tests/tax/storefront-mapping-lock-order-census.test.ts).
+        await lockStorefrontMappingWrites(tx)
+        const current = await tx.shoppingTaxRateMapping.findUnique({ where: { connector_externalTaxRateId: key }, select: { taxRateId: true } })
+        const base = current?.taxRateId ?? imsTaxRateId
+        if (base === undefined) return 'skipped' as const
+        // NOT lenient: an inbound order must not be lost over a deactivated rate, but a MAPPING is configuration, and one made to an inactive rate holds every invoice taxed through it.
+        const mappedTaxRateId = (await resolveWritableTaxRateId(tx, base)) ?? base
+        const written = await upsertStorefrontTaxMapping(tx, key, fieldsFor(mappedTaxRateId), current === null ? 'absent' : { taxRateId: current.taxRateId })
+        // The guard makes the write conditional on the row as it was READ: a mapping another writer re-pointed, created or removed meanwhile is not overwritten.
+        return written.applied ? 'mapped' as const : 'changed' as const
+      })
+      if (outcome === 'mapped') mappedRates++
+      else if (outcome === 'skipped') errors.push(`WooCommerce rate ${wcRate.id} "${name}": not mapped, its mapping was removed while the import ran; run the import again`)
+      else errors.push(`WooCommerce rate ${wcRate.id} "${name}": not written, its mapping was changed by someone else while the import ran (left as that writer set it); run the import again if it is still wrong`)
+    } catch (error) {
+      if (!(error instanceof TaxRateNotUsableError)) throw error
+      const why = error.code === 'TAX_RATE_REPLACEMENT_MISSING'
+        ? 'its IMS rate was replaced by a re-key but the replacement is missing or inactive'
+        : 'its IMS rate is inactive and was not replaced by a re-key'
+      errors.push(`WooCommerce rate ${wcRate.id} "${name}": ${existingBefore === null ? 'not mapped' : 'kept on its current rate'}, ${why}; activate or create an active IMS rate, then run npm run tax:mapping-repoint`)
+      if (existingBefore !== null) {
+        // Refresh only the snapshot of the store rate (the mapping keeps its IMS rate), so a stamp that no longer holds ends.
+        await db.$transaction(async (tx) => {
+          await lockStorefrontMappingWrites(tx)
+          const current = await tx.shoppingTaxRateMapping.findUnique({ where: { connector_externalTaxRateId: key }, select: { taxRateId: true } })
+          if (current !== null) await upsertStorefrontTaxMapping(tx, key, fieldsFor(current.taxRateId), { taxRateId: current.taxRateId })
+        })
+      }
+      continue
+    }
   }
 
   return { importedRates, reusedRates, mappedRates, errors }

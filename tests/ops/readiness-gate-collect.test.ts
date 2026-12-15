@@ -71,6 +71,7 @@ function deps(overrides: Partial<GateDeps> = {}, scripts: Record<string, string>
     readApplyReports: () => ({ reports: [{ parsed: greenApplyReport(), markdownDigestOk: true }], unparseable: 0 }),
     readNewestPackReport: () => ({ record: packRecord('P0') }),
     readSystemIdentifier: async () => APPLY_SYSTEM_ID,
+    readStorefrontTaxMappings: async () => ({ storeIdentity: null, mappings: [], rates: [] }),
     readNewestRehearsal: () => ({ digest: { ok: true }, parsed: greenRehearsal(), location: '/r/readiness-report.json' }),
     env: { PATH: '/usr/bin', HOME: '/home/x', DATABASE_URL: 'postgresql://u:p@127.0.0.1:5432/db', SMTP_PASSWORD: 'secret', WC_WRITEBACK_ALLOWED_ORIGIN: 'https://shop.example', MINTSOFT_API_KEY: 'k', NODE_OPTIONS: '--require /evil.js', IMS_CONCURRENCY_SCRATCH_DB: 'x' },
     repoRoot: ROOT,
@@ -87,7 +88,7 @@ test('with healthy dependencies the collection yields a GO on this tree (the con
   assert.equal(verdict.verdict, 'GO', verdict.blockingReasons.join('; '))
   assert.deepEqual(d.spawned.map((spec) => spec.script), [...SCHEMA_STATE_SCRIPTS], 'only the read-only schema scripts are spawned when there is no read-sync script')
   assert.equal(d.spawned.some((spec) => spec.script === 'validate:db' || /generate/.test(spec.script)), false, 'validate:db and any generate script are never run')
-  assert.equal(Object.keys(results).length, 23)
+  assert.equal(Object.keys(results).length, 24)
 })
 
 test('every dependency that throws, rejects or returns garbage becomes NO-GO, never a pass [mutation: unreadable treated as empty]', async () => {
@@ -119,6 +120,22 @@ test('every dependency that throws, rejects or returns garbage becomes NO-GO, ne
     assert.notEqual(results[id]!.kind, 'pass', label)
   }
   console.log(`precondition: ${cases.length} failing dependencies examined`)
+})
+
+test('storefront tax mappings: required at P1 and P2 (unadopted, inactive-rate and unreadable all block), listed only at P0', async () => {
+  const bad = async () => ({ storeIdentity: 'https://shop.example', mappings: [{ externalTaxRateId: '112', externalName: 'UK VAT', externalCountry: 'GB', externalRatePct: '20', storeIdentity: null, taxRateId: 'old' }], rates: [{ id: 'old', name: 'UK Standard Rate (20%)', active: false, replacedById: null, accountingTaxType: 'OUTPUT2', usedFor: 'BOTH', reverseCharge: false }] })
+  const boom = async () => { throw new Error('connection refused') }
+  for (const [label, override, kind] of [['unadopted + inactive', bad, 'fail'], ['unreadable', boom, 'unreadable']] as const) {
+    const { results } = await collectGateResults(OPTIONS, deps({ readStorefrontTaxMappings: override }))
+    assert.equal(results['storefront-tax-mappings']!.kind, kind, label)
+    const p1 = decideVerdict({ phase: 'P1', results, acceptances: NO_ACCEPTANCES, now: NOW })
+    assert.ok(p1.blockingReasons.some((reason) => reason.startsWith('storefront-tax-mappings:')), `${label}: blocks P1`)
+    const p2 = decideVerdict({ phase: 'P2', results, acceptances: NO_ACCEPTANCES, now: NOW })
+    assert.ok(p2.blockingReasons.some((reason) => reason.startsWith('storefront-tax-mappings:')), `${label}: blocks P2`)
+    const p0 = decideVerdict({ phase: 'P0', results, acceptances: NO_ACCEPTANCES, now: NOW })
+    // A failed list is shown only at P0; a check that could not be read blocks in every phase (the gate's rule for an unreadable result).
+    assert.equal(p0.blockingReasons.some((reason) => reason.startsWith('storefront-tax-mappings:')), kind === 'unreadable', `${label}: P0`)
+  }
 })
 
 test('an unreadable invariant report also makes R3, R4 and R15 unreadable (they are read from it)', async () => {

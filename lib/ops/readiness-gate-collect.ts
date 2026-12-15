@@ -23,6 +23,7 @@
  * that touch the database named by DATABASE_URL.
  */
 
+import { storefrontMappingCheckResult, type StorefrontMappingInput } from '@/lib/tax/storefront-mapping-readiness'
 import { spawn } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
@@ -103,6 +104,8 @@ export type GateDeps = {
   readNewestPackReport: (dir: string) => PackReportRead
   /** The database's cluster system identifier. Throws when it cannot be read. */
   readSystemIdentifier: () => Promise<string>
+  /** The storefront tax-rate mappings, the IMS rates they name and the store identity configured now (a read; never calls WooCommerce). Throws when they cannot be read. */
+  readStorefrontTaxMappings: () => Promise<StorefrontMappingInput>
   /** The environment of this process, read only by name. */
   env: Record<string, string | undefined>
   repoRoot: string
@@ -532,6 +535,9 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     return assessApplyReport(evidence, now)
   })
 
+  // 4c. Storefront tax-rate mappings: adopted by the configured store, naming active IMS rates.
+  results['storefront-tax-mappings'] = await guarded('the storefront tax-rate mappings', async () => storefrontMappingCheckResult(await deps.readStorefrontTaxMappings()))
+
   // 5. Reconciliation completeness.
   results['reconciliation-completeness'] = await guarded('the reconciliation completeness proof', async () => assessReconciliationReadiness(await deps.readReconciliation(now)))
 
@@ -621,6 +627,12 @@ export async function defaultReadSystemIdentifier(): Promise<string> {
   const { db } = await import('@/lib/db')
   const ids = await db.$queryRaw<Array<{ sid: string }>>`SELECT system_identifier::text AS sid FROM pg_control_system()`
   return ids[0]?.sid ?? ''
+}
+
+export async function defaultReadStorefrontTaxMappings(): Promise<StorefrontMappingInput> {
+  // The reader lives with the tax code (it reads the configured store URL from the settings and makes no request); the gate source itself imports no connector.
+  const { readConfiguredStorefrontTaxMappings } = await import('@/lib/tax/storefront-mapping-readiness-read')
+  return readConfiguredStorefrontTaxMappings()
 }
 
 export async function defaultReadApplyRun(): Promise<{ systemId: string; runs: ApplyRunRow[] }> {

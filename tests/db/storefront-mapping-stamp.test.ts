@@ -128,10 +128,10 @@ test('THE HELPER (lib/tax/storefront-mapping-write.ts): an upsert or a re-point 
     const key = { connector: 'woocommerce', externalTaxRateId: r.ids[1]! }
     const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: 'standard', taxRateId: a.id }
     const stampOf = async () => (await rowOf(r, r.ids[1]!))?.storeIdentity
-    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: true })
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: true, applied: true })
     assert.equal(await stampOf(), null, 'a created row is unstamped')
     await stamp(r, r.ids[1]!)
-    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: false })
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields)), { created: false, applied: true })
     assert.equal(await stampOf(), STORE, 'an upsert that changes nothing keeps the stamp')
     await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, { ...fields, externalName: `  ${r.tag.toLowerCase()}   a `, externalCountry: 'uk', externalRatePct: '20', externalClass: '' }))
     assert.equal(await stampOf(), STORE, 'the same rate by R13\'s comparisons keeps it')
@@ -214,4 +214,84 @@ test('PURE: the stamp is kept only for the same IMS rate and the same name, coun
   for (const over of [{ taxRateId: 'r2' }, { externalName: 'GB VAT 2' }, { externalCountry: 'IE' }, { externalRatePct: '20.0001' }, { externalClass: 'zero-rate' }]) {
     assert.equal(helper.mappingKeepsStamp(base, { ...base, ...over }), false, JSON.stringify(over))
   }
+})
+
+test('IMPORT never maps a store rate to an inactive IMS rate: an ACTIVE namesake wins over a retired one; a re-key replacement is followed; with only an inactive one the row is NOT written and the rate is reported', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    // 1. an inactive and an active rate share the name: the mapping goes to the active one, whichever is older.
+    const retired = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: false, accountingTaxType: 'OUTPUT2' } })
+    const active = await r.db.taxRate.create({ data: { name: `${r.tag} VAT`, rate: '0.2000', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
+    wcRates = [wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000')]
+    const first = await r.importWcTaxRates()
+    assert.equal((await rowOf(r, r.ids[0]!))?.taxRateId, active.id, 'mapped to the active namesake')
+    assert.notEqual((await rowOf(r, r.ids[0]!))?.taxRateId, retired.id)
+    assert.equal(first.mappedRates, 1)
+    assert.deepEqual(first.errors, [])
+
+    // 1b. an existing mapping is NEVER moved by an import: re-point it by hand to another active duplicate, import again, and it stays.
+    const hand = await r.db.taxRate.create({ data: { name: `${r.tag} Hand`, rate: '0.2000', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
+    await r.db.shoppingTaxRateMapping.update({ where: { connector_externalTaxRateId: { connector: 'woocommerce', externalTaxRateId: r.ids[0]! } }, data: { taxRateId: hand.id, storeIdentity: STORE } })
+    await r.importWcTaxRates()
+    const kept = await rowOf(r, r.ids[0]!)
+    assert.equal(kept?.taxRateId, hand.id, 'the operator\'s re-point survives an import')
+    assert.equal(kept?.storeIdentity, STORE, 'and so does its adoption (nothing about the store rate changed)')
+
+    // 1c. a NEW store rate is not mapped to an unsuitable namesake: purchase-only, another percentage, no Xero type.
+    await r.db.taxRate.create({ data: { name: `${r.tag} Bad`, rate: '0.2000', usedFor: 'PURCHASE', active: true, accountingTaxType: 'OUTPUT2' } })
+    await r.db.taxRate.create({ data: { name: `${r.tag} Bad`, rate: '0.0500', usedFor: 'BOTH', active: true, accountingTaxType: 'OUTPUT2' } })
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Bad`, '20.0000')]
+    const bad = await r.importWcTaxRates()
+    assert.equal(await rowOf(r, r.ids[1]!), null)
+    assert.equal(bad.errors.length, 1)
+
+    // 2. a rate a re-key replaced: the mapping follows the replacement.
+    const replacement = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', active: true } })
+    await r.db.taxRate.create({ data: { name: `${r.tag} Rekeyed`, rate: '0.2000', usedFor: 'BOTH', active: false, replacedById: replacement.id } })
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Rekeyed`, '20.0000')]
+    await r.importWcTaxRates()
+    assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, replacement.id, 'mapped to the replacement')
+
+    // 3. only an inactive rate with no replacement: nothing is written, the rate is reported, an older row is left as it is.
+    const dead = await r.db.taxRate.create({ data: { name: `${r.tag} Dead`, rate: '0.0000', usedFor: 'BOTH', active: false } })
+    await r.db.shoppingTaxRateMapping.deleteMany({ where: { externalTaxRateId: r.ids[1]! } })
+    const before = null
+    wcRates = [wcRate(Number(r.ids[1]), `${r.tag} Dead`, '0.0000'), wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000')]
+    const third = await r.importWcTaxRates()
+    assert.equal(third.mappedRates, 1, 'the existing mapping (kept) is counted')
+    assert.equal(third.errors.length, 1)
+    assert.match(third.errors[0]!, new RegExp(`${r.ids[1]}.*not mapped`))
+    assert.equal(await rowOf(r, r.ids[1]!), before, 'the refused rate wrote no row')
+    assert.ok(dead.id)
+  })
+})
+
+test('IMPORT: one name, two percentages / countries, never share one IMS rate (a first load with "VAT" 20% GB and "VAT" 19% DE)', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    wcRates = [wcRate(Number(r.ids[0]), `${r.tag} VAT`, '20.0000', { country: 'GB' }), wcRate(Number(r.ids[1]), `${r.tag} VAT`, '19.0000', { country: 'DE' })]
+    const result = await r.importWcTaxRates()
+    const gb = await rowOf(r, r.ids[0]!)
+    const de = await rowOf(r, r.ids[1]!)
+    assert.notEqual(gb?.taxRateId, de?.taxRateId, 'two rates')
+    const deRate = await r.db.taxRate.findUniqueOrThrow({ where: { id: de!.taxRateId } })
+    assert.equal(Number(deRate.rate), 0.19)
+    assert.equal(deRate.countryCode, 'DE')
+    assert.equal(result.mappedRates, 2)
+    assert.deepEqual(result.errors, [])
+  })
+})
+
+test('IMPORT: a mapping another writer re-pointed after the import read it is NOT overwritten (the write is conditional on the row as read), and the helper reports applied:false', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH' } })
+    const b = await r.db.taxRate.create({ data: { name: `${r.tag} B`, rate: '0.2000', usedFor: 'BOTH' } })
+    const key = { connector: 'woocommerce', externalTaxRateId: r.ids[1]! }
+    const fields = { externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', externalClass: 'standard', taxRateId: a.id }
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, 'absent')), { created: true, applied: true })
+    assert.deepEqual(await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, 'absent')), { created: false, applied: false }, 'a row that appeared meanwhile is not overwritten')
+    await r.db.shoppingTaxRateMapping.update({ where: { connector_externalTaxRateId: { connector: 'woocommerce', externalTaxRateId: r.ids[1]! } }, data: { taxRateId: b.id } })
+    const stale = await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, fields, { taxRateId: a.id }))
+    assert.equal(stale.applied, false)
+    assert.equal((await rowOf(r, r.ids[1]!))?.taxRateId, b.id, 'the other writer\'s value stands')
+    assert.equal((await r.db.$transaction((tx) => r.helper.upsertStorefrontTaxMapping(tx, key, { ...fields, taxRateId: a.id }, { taxRateId: b.id }))).applied, true)
+  })
 })
