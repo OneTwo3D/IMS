@@ -8,7 +8,7 @@
  * unstamped. (Without this an owner who replaces WooCommerce rate 10 by another and imports would get a still-stamped row with a fresh snapshot, and the planner could delete rate 10.)
  *
  * THE DECISION IS MADE BY THE DATABASE, IN THE WRITE ITSELF, never from a row read earlier: the upsert is ONE `INSERT ... ON CONFLICT DO UPDATE` whose `store_identity` is
- * `CASE WHEN <the row as it is when the update runs still means what it was stamped for> THEN <its stamp> ELSE NULL END`, and the re-point is one `UPDATE` with the same shape. PostgreSQL locks
+ * `CASE WHEN <the row as it is when the update runs still means what it was stamped for> THEN <its stamp> ELSE NULL END`, and the re-point (and the guarded overwrite of a row read earlier) is one `UPDATE` with the same shape. PostgreSQL locks
  * the row at the conflict and evaluates the CASE against its latest committed version, so a row another transaction creates and adopts (or re-points) first is judged as that transaction left it.
  * The CASE guards the stamp against every writer (it needs nothing from them); the shared apply lock (lockStorefrontMappingWrites) is a second, separate thing: it keeps writers out of a
  * RUNNING APPLY, whose send cannot be undone, and the census requires every writer to take it. The absent row needs no special case (a created row is unstamped; a row that appears meanwhile hits the conflict branch and is judged by the CASE).
@@ -64,6 +64,44 @@ function sameMeaning(old: (c: string) => Prisma.Sql, incoming: (c: string) => Pr
 const oldCol = (c: string) => Prisma.sql`${T}.${Prisma.raw(c)}`
 const newCol = (c: string) => Prisma.sql`EXCLUDED.${Prisma.raw(c)}`
 
+/** The guarded overwrite: ONE conditional UPDATE of the row as it was read (it still names `guard.taxRateId`); no row = no result row. */
+function guardedUpdateSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, guard: { taxRateId: string }): Prisma.Sql {
+  // The incoming value of each compared column, as a typed parameter (the UPDATE has no EXCLUDED row).
+  const incoming = (c: string): Prisma.Sql => {
+    switch (c) {
+      case '"taxRateId"': return Prisma.sql`${fields.taxRateId}::text`
+      case '"externalName"': return Prisma.sql`${fields.externalName}::text`
+      case '"externalCountry"': return Prisma.sql`${fields.externalCountry}::text`
+      case '"externalRatePct"': return Prisma.sql`${fields.externalRatePct}::numeric`
+      case '"externalClass"': return Prisma.sql`${fields.externalClass}::text`
+      default: throw new Error(`unexpected mapping column ${c}`)
+    }
+  }
+  return Prisma.sql`
+    UPDATE ${T} SET
+      "externalName" = ${fields.externalName}, "externalCountry" = ${fields.externalCountry}, "externalRatePct" = ${fields.externalRatePct}::numeric, "externalClass" = ${fields.externalClass},
+      "taxRateId" = ${fields.taxRateId}, "updatedAt" = now(),
+      store_identity = CASE WHEN ${sameMeaning(oldCol, incoming)} THEN store_identity ELSE NULL END
+    WHERE connector = ${key.connector} AND "externalTaxRateId" = ${key.externalTaxRateId} AND "taxRateId" = ${guard.taxRateId}
+    RETURNING false AS created`
+}
+
+/** The upsert: INSERT, and on a conflict either DO NOTHING (`absent`: a row that appeared meanwhile is not touched) or overwrite it. */
+function insertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, absent: boolean): Prisma.Sql {
+  return Prisma.sql`
+    INSERT INTO ${T} (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "externalClass", "taxRateId", "createdAt", "updatedAt")
+    VALUES (gen_random_uuid()::text, ${key.connector}, ${key.externalTaxRateId}, ${fields.externalName}, ${fields.externalCountry}, ${fields.externalRatePct}::numeric, ${fields.externalClass}, ${fields.taxRateId}, now(), now())
+    ON CONFLICT (connector, "externalTaxRateId") ${absent ? Prisma.sql`DO NOTHING` : Prisma.sql`DO UPDATE SET
+      "externalName" = EXCLUDED."externalName",
+      "externalCountry" = EXCLUDED."externalCountry",
+      "externalRatePct" = EXCLUDED."externalRatePct",
+      "externalClass" = EXCLUDED."externalClass",
+      "taxRateId" = EXCLUDED."taxRateId",
+      "updatedAt" = now(),
+      store_identity = CASE WHEN ${sameMeaning(oldCol, newCol)} THEN ${T}.store_identity ELSE NULL END`}
+    RETURNING (xmax = 0) AS created`
+}
+
 /**
  * Creates the mapping row of (connector, externalTaxRateId) from `fields`, or overwrites it. A created row is unstamped. An existing row keeps its stamp only if the overwrite changes nothing
  * of what it was stamped for; otherwise the stamp is cleared by this same statement.
@@ -73,27 +111,17 @@ export async function upsertStorefrontTaxMapping(
   key: { connector: string; externalTaxRateId: string },
   fields: StorefrontMappingFields,
   /**
-   * THE GUARD OF A WRITER THAT DECIDED FROM A ROW IT READ EARLIER: `{ taxRateId }` writes only if the existing row still names that IMS rate; `'absent'` only if there is no row. Otherwise the
-   * conflict branch updates nothing and the answer is `applied: false` (no row lock is taken: the condition is evaluated against the row's latest committed version in the statement itself).
+   * THE GUARD OF A WRITER THAT DECIDED FROM A ROW IT READ EARLIER: `{ taxRateId }` writes only if the existing row still names that IMS rate (a plain conditional UPDATE: no such row, or a row that
+   * names another rate, is `applied: false`, so a row removed meanwhile is NOT re-created); `'absent'` only if there is no row (an INSERT ... ON CONFLICT DO NOTHING). Otherwise nothing is written.
    * Without a guard the write is unconditional, as before.
+   * LOCKS: a guarded UPDATE takes the row lock of the row it finds (FOR UPDATE strength, to the caller's commit) and re-checks its condition against the committed version; an unguarded upsert that
+   * hits a conflicting row locks it the same way, even when a DO UPDATE condition is false. The caller must have taken every tax_rates row lock it needs BEFORE calling (lib/tax/writable-tax-rate.ts,
+   * TAX RATE ROW LOCK ORDER): this is where its one mapping row lock is taken.
    */
   guard?: { taxRateId: string } | 'absent',
 ): Promise<{ created: boolean; applied: boolean }> {
-  const only = guard === undefined ? Prisma.empty : guard === 'absent' ? Prisma.sql`WHERE false` : Prisma.sql`WHERE ${T}."taxRateId" = ${guard.taxRateId}`
   await lockStorefrontMappingWrites(tx)
-  const rows = await tx.$queryRaw<Array<{ created: boolean }>>(Prisma.sql`
-    INSERT INTO ${T} (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "externalClass", "taxRateId", "createdAt", "updatedAt")
-    VALUES (gen_random_uuid()::text, ${key.connector}, ${key.externalTaxRateId}, ${fields.externalName}, ${fields.externalCountry}, ${fields.externalRatePct}::numeric, ${fields.externalClass}, ${fields.taxRateId}, now(), now())
-    ON CONFLICT (connector, "externalTaxRateId") DO UPDATE SET
-      "externalName" = EXCLUDED."externalName",
-      "externalCountry" = EXCLUDED."externalCountry",
-      "externalRatePct" = EXCLUDED."externalRatePct",
-      "externalClass" = EXCLUDED."externalClass",
-      "taxRateId" = EXCLUDED."taxRateId",
-      "updatedAt" = now(),
-      store_identity = CASE WHEN ${sameMeaning(oldCol, newCol)} THEN ${T}.store_identity ELSE NULL END
-    ${only}
-    RETURNING (xmax = 0) AS created`)
+  const rows = await tx.$queryRaw<Array<{ created: boolean }>>(guard !== undefined && guard !== 'absent' ? guardedUpdateSql(key, fields, guard) : insertSql(key, fields, guard === 'absent'))
   return { created: rows[0]?.created === true, applied: rows.length === 1 }
 }
 
