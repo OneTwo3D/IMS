@@ -14,6 +14,8 @@ export type MappedRateRow = {
   name: string
   active: boolean
   accountingTaxType: string | null
+  /** Set when a re-key replaced this rate; such a rate is never switched on. */
+  replacedById?: string | null
 }
 
 /** Problem line for preflight: names every inactive mapped rate, or null when there are none. */
@@ -44,6 +46,10 @@ export function planMappedRateActivation(rows: MappedRateRow[], liveActiveTaxTyp
   const plan: ActivationPlan = { activate: [], blocked: [] }
   for (const rate of rows) {
     if (rate.active) continue
+    if (rate.replacedById) {
+      plan.blocked.push({ rate, reason: `replaced by ${rate.replacedById}; re-point the storefront mapping at the replacement rate` })
+      continue
+    }
     const type = rate.accountingTaxType?.trim() ?? ''
     if (!type) {
       plan.blocked.push({ rate, reason: 'no accounting_tax_type (run --remap-only, or choose one by hand)' })

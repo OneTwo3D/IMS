@@ -18,8 +18,6 @@ import { runTag, taggedInvoiceNumber, taggedSku } from './tag.ts'
 /** The meta key IMS reads the accounting invoice number from (lib/connectors/woocommerce/sync/invoice-number.ts). */
 export const WCPDF_INVOICE_NUMBER_META_KEY = '_wcpdf_invoice_number'
 
-// Per-process sequence so every order this run creates gets its own number.
-let invoiceSeq = 0
 
 export type WcCreds = { url: string; key: string; secret: string; webhookSecret: string }
 
@@ -145,7 +143,7 @@ export async function createWcOrder(
       // IMS does not mint an invoice number for a Woo order; without this meta it HOLDS the sales invoice
       // (sales_invoice_number_unavailable). The PDF Invoices plugin would assign it on a real store.
       // The order is still deleted by id in cleanupWc, so the number never outlives the run.
-      meta_data: [{ key: WCPDF_INVOICE_NUMBER_META_KEY, value: taggedInvoiceNumber(runId, ++invoiceSeq) }],
+      meta_data: [{ key: WCPDF_INVOICE_NUMBER_META_KEY, value: taggedInvoiceNumber(runId) }],
     }),
   })
   createdOrders.push(created.id)

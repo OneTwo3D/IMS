@@ -547,21 +547,21 @@ async function remapTaxTypes(db: Client, resolved: Map<string, string>) {
  * stage, never production - and only after remapTaxTypes, so the types are current.
  */
 async function activateMappedTaxRates(db: Client) {
-  assertE2eDatabase('activateMappedTaxRates')
+  assertE2eDatabase('activateMappedTaxRates') // belt and braces: guardTenant already checked before any write
   const live = await xeroGet<{ TaxRates: XeroTaxRate[] }>('TaxRates')
   if (!live.ok) throw new Error(`Could not read TaxRates: ${live.error}`)
   const liveTypes = new Set((live.data?.TaxRates ?? []).filter((r) => r.Status === 'ACTIVE').map((r) => r.TaxType))
-  const rows = (await db.query<{ id: string; name: string; active: boolean; accounting_tax_type: string | null }>(
-    `select id, name, active, accounting_tax_type from tax_rates
-      where not active and replaced_by_id is null
+  const rows = (await db.query<{ id: string; name: string; active: boolean; accounting_tax_type: string | null; replaced_by_id: string | null }>(
+    `select id, name, active, accounting_tax_type, replaced_by_id from tax_rates
+      where not active
         and id in (select "taxRateId" from shopping_tax_rate_mappings)
       order by name`,
-  )).rows.map((r) => ({ id: r.id, name: r.name, active: r.active, accountingTaxType: r.accounting_tax_type }))
+  )).rows.map((r) => ({ id: r.id, name: r.name, active: r.active, accountingTaxType: r.accounting_tax_type, replacedById: r.replaced_by_id }))
   const plan = planMappedRateActivation(rows, liveTypes)
   for (const b of plan.blocked) console.warn(`  ! mapped tax rate "${b.rate.name}" stays INACTIVE: ${b.reason}`)
   for (const r of plan.activate) {
-    log(`activating mapped tax rate "${r.name}" (${r.accountingTaxType})`)
-    if (!DRY_RUN) await db.query(`update tax_rates set active = true, "updatedAt" = now() where id = $1`, [r.id])
+    log(`${DRY_RUN ? 'would activate' : 'activating'} mapped tax rate "${r.name}" (${r.accountingTaxType})`)
+    if (!DRY_RUN) await db.query(`update tax_rates set active = true, "updatedAt" = now() where id = $1 and replaced_by_id is null`, [r.id])
   }
   log(`mapped tax rates: ${plan.activate.length} activated, ${plan.blocked.length} blocked`)
 }
@@ -587,6 +587,8 @@ async function main() {
       await clearTenantPin(db)
       return
     }
+    // A full provision writes to Xero and the database: refuse any database but the e2e one BEFORE the first write.
+    if (!REMAP_ONLY) assertE2eDatabase('provision-xero-demo (full provision)')
     const baseCurrency = await guardTenant(db)
     if (REMAP_ONLY) {
       await remapOnly(db)
@@ -607,13 +609,9 @@ async function main() {
       log(`synced ${chart.synced} account(s) into the local chart-of-accounts cache${chart.errors.length ? ` (${chart.errors.length} error(s))` : ''}`)
     }
     const resolved = await ensureTaxRates(t)
-    if (!DRY_RUN) {
-      await remapTaxTypes(db, resolved)
-      await activateMappedTaxRates(db)
-      await applySettings(db, t)
-    } else {
-      await applySettings(db, t)
-    }
+    if (!DRY_RUN) await remapTaxTypes(db, resolved)
+    await activateMappedTaxRates(db) // reports only under --dry-run
+    await applySettings(db, t)
 
     console.log(`\n--- summary ---`)
     console.log(`created: ${created.length}`)
