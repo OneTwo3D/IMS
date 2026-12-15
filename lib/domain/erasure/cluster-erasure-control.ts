@@ -87,23 +87,41 @@ export async function excludeClusterErasureMember(requestId: string, memberId: s
 
 export const EMAIL_EDIT_REFUSED_ERROR = 'The email address of this contact cannot be changed now: the contact is part of an open person erasure request, was spared (excluded) from one, or was held back from one, and the storefront step compares email addresses. Other details can still be saved. Finish or cancel the erasure request first.'
 
+export const CONTACT_CHANGED_ERROR = 'This contact was changed by someone else while you were saving. Reload it and save again. Nothing was changed.'
+export const CSV_CONTACT_CHANGED_NOTE = 'The email of this contact was changed by someone else while the import ran, so it was not written; import the row again.'
+
+/** The ids that are a member of, spared by, or held back from a PENDING person erasure, out of `ids`: true when ANY of them is. Used by merge, unmerge and the order customer change. */
+export async function erasureInFlight(tx: Prisma.TransactionClient, ids: string[]): Promise<boolean> {
+  const clean = ids.filter((id) => id !== '')
+  if (clean.length === 0) return false
+  // An EXCLUDED record of an open erasure counts too: it is spared, and a record merged into it would be reached through it by the resume.
+  if ((await tx.customerClusterErasure.count({ where: { status: 'PENDING', OR: [{ memberIds: { hasSome: clean } }, { excludedMemberIds: { hasSome: clean } }] } })) > 0) return true
+  // A record HELD BACK from an open erasure (saved on the request) counts too: moving its links or orders would take its storefront ids out of the check.
+  const pending = await tx.customerClusterErasure.findMany({ where: { status: 'PENDING' }, select: { memberIdentityKeys: true } })
+  return pending.some((r) => savedHeldIds(r.memberIdentityKeys).some((id) => clean.includes(id)))
+}
+
 /**
- * True when `customerId` is a member of, was spared by, or was HELD BACK from a PENDING person erasure AND `newEmail` really differs from its stored email (trimmed, compared ignoring
- * capitals): the email must not move meanwhile, because the storefront step compares the emails it sends with those of the spared and held records. A save that leaves the email as it
- * is (the contact dialog always sends it) is never refused, and takes no lock. Only an actual change takes the exclusive CRM identity lock (`lock: false` is for a read-only preview).
+ * `'refused'` when `customerId` is a member of, was spared by, or was HELD BACK from a PENDING person erasure AND `newEmail` really differs from its stored email (trimmed, compared ignoring
+ * capitals): the email must not move meanwhile, because the storefront step compares the emails it sends with those of the spared and held records. `'changed'` when the stored email moved
+ * between the caller's read and the row lock (a concurrent save): the caller must reload and save again, never write over it. `false` otherwise. A save that leaves the email as it
+ * is (the contact dialog always sends it) is never refused, and takes no CRM lock. Only an actual change takes the exclusive CRM identity lock (`lock: false` is for a read-only preview).
  */
-export async function emailChangeRefusedByOpenErasure(tx: Prisma.TransactionClient, customerId: string, newEmail: string | null | undefined, options: { lock?: boolean } = {}): Promise<boolean> {
+export async function emailChangeRefusedByOpenErasure(tx: Prisma.TransactionClient, customerId: string, newEmail: string | null | undefined, options: { lock?: boolean } = {}): Promise<false | 'refused' | 'changed'> {
   if (newEmail === undefined) return false
-  let row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+  const row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
   if (!row) return false
   if (emailKey(row.email) === emailKey(newEmail)) {
     if (options.lock === false) return false
-    // Unchanged as read: lock the row and read it again, so a concurrent change that committed in between is seen (the caller's write then cannot silently put the old value back). No CRM lock is requested after this, so it cannot deadlock with an erasure.
+    // Unchanged as read: lock the row and read it again, so a concurrent change that committed in between is seen (the caller's write then cannot silently put the old value back).
+    // LOCK ORDER: every other writer takes the CRM lock BEFORE a customer row (the erasure of a member, a contact save that changes the email), so the CRM lock is NEVER requested while this row lock
+    // is held. A changed re-read is therefore returned as a conflict ('changed': reload and save again) instead of going on to the CRM lock below.
     await tx.$queryRaw`SELECT id FROM customers WHERE id = ${customerId} FOR UPDATE`
-    row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
-    if (!row || emailKey(row.email) === emailKey(newEmail)) return false
+    const again = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+    if (!again) return false
+    return emailKey(again.email) === emailKey(newEmail) ? false : 'changed'
   }
   if (options.lock !== false) await lockCrmIdentity(tx)
   const pending = await tx.customerClusterErasure.findMany({ where: { status: 'PENDING' }, select: { memberIds: true, excludedMemberIds: true, memberIdentityKeys: true } })
-  return pending.some((r) => r.memberIds.includes(customerId) || r.excludedMemberIds.includes(customerId) || savedHeldIds(r.memberIdentityKeys).includes(customerId))
+  return pending.some((r) => r.memberIds.includes(customerId) || r.excludedMemberIds.includes(customerId) || savedHeldIds(r.memberIdentityKeys).includes(customerId)) ? 'refused' : false
 }

@@ -61,6 +61,8 @@ mock.module('@/lib/db', {
 
 const requestWooErasure = (email: string) => import('@/lib/connectors/woocommerce/erasure-request').then((m) => m.requestWooErasure(email))
 async function runStep(ids: string[], erasedSoFar = 0) {
+  // no real waiting between the retries of a shop read
+  ;(await import('@/lib/domain/erasure/spared-identity')).wooReadRetry.backoffMs = 0
   const m = await import('@/lib/domain/erasure/storefront-erasure')
   const step = m.createStorefrontErasureStep('u1')
   const error = await step.run(ids, 'req1', erasedSoFar)
@@ -463,4 +465,26 @@ test('step: the "earlier clicks erased records" wording counts the whole request
   const r = await runStep(['c1'])
   assert.match(r.error ?? '', /already erased stay erased/)
   assert.doesNotMatch(r.error ?? '', /nothing was erased/)
+})
+
+test('step: a transient shop read failure (429) is retried and the send proceeds; the refusal after exhausted retries says what the storefront already erased', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'other@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '12' }]
+  spareReq(['spared'])
+  let n = 0
+  state.wooReply = () => (n++ < 2 ? { data: null, error: 'WC API error: 429 slow down' } : { data: { email: 'account@shop.test' } })
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.ok(state.wooReads.length >= 3)
+  // a shop that stays down: refused; the wording must not claim IMS erased records the storefront alone erased
+  reset()
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'other@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '12' }]
+  spareReq(['spared'])
+  let reads = 0
+  state.wooReply = () => (reads++ < 2 ? { data: { email: 'account@shop.test' } } : { data: null, error: 'WC API error: 503 down' })
+  const down = await runStep(['c1', 'c2'])
+  assert.match(down.error ?? '', /tried 3 times/)
+  assert.match(down.error ?? '', /already erased earlier records of this person \(IMS mirrors them/)
+  assert.doesNotMatch(down.error ?? '', /already erased in IMS/)
 })

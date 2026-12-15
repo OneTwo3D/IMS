@@ -67,10 +67,44 @@ export async function protectedIdentities(spared: string[], held: string[], save
 }
 
 export type WooAccountEmails = { ok: true; emails: Map<string, string> } | { ok: false }
-export type WooCustomerReader = (path: string) => Promise<{ data: unknown; error?: string }>
+export type WooCustomerReader = (path: string) => Promise<{ data: unknown; error?: string; retryAfterMs?: number }>
+
+/** (The 429 test is the same one as `isWcRateLimited` of the order-page walk; that module sits in a connector folder this layer may not import.)
+ * A read that failed for a reason a second try can cure: 429, 5xx, a timeout or transport error (anything that is not a definite WooCommerce 4xx answer). A 404, 401 or 403 is never retried. */
+const isTransientWooReadError = (error: string): boolean => /^WC API error: 429\b/.test(error) || /^WC API error: 5\d\d\b/.test(error) || !/^WC API error: \d{3}\b/.test(error)
+
+/** Retry policy of the per-send shop reads (mutable so a test can set the waits to 0). `attempts` counts the first try. */
+export const wooReadRetry = { attempts: 3, backoffMs: 500, retryAfterCapMs: 10_000, sleep: (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }) }
+
+/** One read with 2 retries on a transient failure: backs off 0.5 s, 1 s, honours the shop's Retry-After up to a cap (a longer one ends the retries and the caller refuses). A thrown error counts as a transient failure. */
+async function readWithRetry(read: WooCustomerReader, path: string): Promise<{ data: unknown; error?: string }> {
+  let wait = wooReadRetry.backoffMs
+  let last: { data: unknown; error?: string } = { data: null, error: 'not read' }
+  for (let attempt = 1; attempt <= wooReadRetry.attempts; attempt += 1) {
+    let retryAfterMs: number | undefined
+    try {
+      const r = await read(path)
+      if (!r.error) return r
+      last = r
+      retryAfterMs = r.retryAfterMs
+      if (!isTransientWooReadError(r.error)) return r
+    } catch {
+      last = { data: null, error: 'transport error' }
+    }
+    if (attempt === wooReadRetry.attempts) break
+    if (retryAfterMs !== undefined) {
+      if (retryAfterMs > wooReadRetry.retryAfterCapMs) break
+      await wooReadRetry.sleep(retryAfterMs)
+    } else {
+      await wooReadRetry.sleep(wait)
+      wait *= 2
+    }
+  }
+  return last
+}
 
 /** WooCommerce's answer for "there is no customer with this id": HTTP 404 AND the body code `woocommerce_rest_invalid_id` (wcFetch builds `WC API error: <status> <code>: <message>`). Any other 404 (no route, WAF, wrong base path) is NOT this. */
-export const isWooCustomerGone = (error: string): boolean => /^WC API error: 404 /.test(error) && error.includes('woocommerce_rest_invalid_id')
+export const isWooCustomerGone = (error: string): boolean => /^WC API error: 404 woocommerce_rest_invalid_id(?::|\s*$)/.test(error)
 
 /**
  * The CURRENT WooCommerce account email of EVERY storefront customer id of the spared and held records (`wooIds`: links AND the customer ids carried by their orders), as hashes mapped to the
@@ -84,18 +118,19 @@ export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<s
   for (const [wooId, recordId] of wooIds) {
     if (!/^[1-9][0-9]{0,18}$/.test(wooId)) continue
     if (!cache.has(wooId)) {
-      let result: { data: unknown; error?: string }
-      try {
-        result = await read(`/customers/${wooId}`)
-      } catch {
-        return { ok: false }
-      }
+      const result = await readWithRetry(read, `/customers/${wooId}`)
       if (result.error) {
         if (isWooCustomerGone(result.error)) { cache.set(wooId, null); continue }
         return { ok: false }
       }
       const email = result.data && typeof result.data === 'object' && !Array.isArray(result.data) ? (result.data as { email?: unknown }).email : undefined
       if (typeof email !== 'string') return { ok: false }
+      // An empty email is "unreadable" unless the account's billing email is empty too: a privacy filter that redacts customer emails answers "" for every account, and that must not read as "holds nothing".
+      if (email.trim() === '') {
+        const billing = (result.data as { billing?: unknown }).billing
+        const billingEmail = billing && typeof billing === 'object' && !Array.isArray(billing) ? (billing as { email?: unknown }).email : undefined
+        if (!(billingEmail === undefined || billingEmail === null || (typeof billingEmail === 'string' && billingEmail.trim() === ''))) return { ok: false }
+      }
       cache.set(wooId, emailHash(email))
     }
     const h = cache.get(wooId)

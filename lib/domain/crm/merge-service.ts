@@ -5,7 +5,7 @@
  * or the warehouse. The authorisation (MANAGER or ADMIN for an operator merge or unmerge) is enforced by the server action that calls this
  * (app/actions/customer-identity.ts); this module takes the already-authorised user id.
  */
-import { savedHeldIds } from '@/lib/domain/erasure/spared-identity'
+import { erasureInFlight } from '@/lib/domain/erasure/cluster-erasure-control'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
@@ -24,14 +24,6 @@ const ordered = (a: string, b: string): [string, string] => (a < b ? [a, b] : [b
 
 /** Merge and unmerge refuse a customer whose whole-person erasure is in flight (customer_cluster_erasures PENDING): its saved member list must not go stale. */
 export const ERASURE_IN_PROGRESS_ERROR = 'An erasure of this person is in progress. Finish it (run the erasure again) before merging or separating these customers.'
-
-async function erasureInFlight(tx: Prisma.TransactionClient, ids: string[]): Promise<boolean> {
-  // An EXCLUDED record of an open erasure counts too: it is spared, and a record merged into it would be reached through it by the resume.
-  if ((await tx.customerClusterErasure.count({ where: { status: 'PENDING', OR: [{ memberIds: { hasSome: ids } }, { excludedMemberIds: { hasSome: ids } }] } })) > 0) return true
-  // A record HELD BACK from an open erasure (saved on the request) counts too: moving its links or orders would take its storefront ids out of the check.
-  const pending = await tx.customerClusterErasure.findMany({ where: { status: 'PENDING' }, select: { memberIdentityKeys: true } })
-  return pending.some((r) => savedHeldIds(r.memberIdentityKeys).some((id) => ids.includes(id)))
-}
 
 async function lockPair(tx: Prisma.TransactionClient, a: string, b: string): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(${CRM_AUTO_MERGE_AUDIT_LOCK_NAMESPACE}::int, hashtext(${pairKey(a, b)})::int)`
