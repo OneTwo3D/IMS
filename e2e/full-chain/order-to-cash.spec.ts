@@ -34,7 +34,7 @@ import {
 } from './harness/xero.ts'
 import {
   dailyBatchBoundary, dailyBatchDoc, deleteUnjournaledShipmentBaseline, postedDailyBatchJournalIds,
-  registerRetiredPostedDocuments,
+  registerRetiredPostedDocuments, trackSyncedXeroDocumentsSince,
 } from './harness/batch-fixture.ts'
 
 const WAREHOUSE_CODE = 'CBG'
@@ -52,6 +52,9 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     // Leave the rig disarmed regardless of outcome; Xero documents are voided by the
     // global teardown via the trackDocument registry.
     await setPostingMode({ sync: false, dailyBatch: false }).catch(() => {})
+    // OC-21/22/24 arm invoice_trigger and restore it in their own finally, which a hard abort or a test timeout skips (and a
+    // later spec would then "restore" the leftover). The rig baseline is unset (manual): reset to THAT, never to a captured value.
+    await clearSetting(INVOICE_TRIGGER_KEY).catch(() => {})
     if (creds && runId) await cleanupWc(creds, runId)
   })
 
@@ -1779,102 +1782,117 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     registerRetiredPostedDocuments(baseline, 'OC-24')
     await setPostingMode({ sync: true, dailyBatch: true })
 
-    // 1. Stock from a REAL PO receipt, not a stock adjustment: a landed cost attaches to a goods PO, and
-    //    the whole case depends on revaluing the layer those shipped units came from.
-    await createInventoryProduct(page, { sku, name: `${runTag(runId)} OC24`, price: unitPrice })
-    const { poId, poReference } = await createAndSendPo(page, { sku, qty: String(qty), unitCost: goodsUnitCost.toFixed(2) })
-    // Receive into the warehouse the imported order will ship from, not the DEFAULT one.
-    await receiveGoods(page, { expectStatus: 'Received', warehouseId: await storefrontShipFromWarehouseId() })
-
-    const product = await createWcProduct(creds, runId, { label: 'OC24', price: unitPrice, taxClass: 'zero-rate' })
-    const order = await createWcOrder(creds, runId, { lines: [{ productId: product.id, quantity: qty }] })
-    const imported = await awaitWebhookDelivery(order.id, { creds, timeoutMs: 600_000 })
-    await awaitWebhookEventProcessed(order.id, creds, { requireAllProcessed: true })
-
-    await openSalesOrder(page, imported.salesOrderId)
-    await allocateAndShip(page, { tracking: `${runTag(runId)}-OC24` })
-
-    const batchBoundary = await dailyBatchBoundary()
+    // OC-21/22 do the same: IMS queues a SALES_INVOICE only when invoice_trigger is on_paid/on_shipped, and the rig
+    // leaves it manual, so without this externalIdFor(SALES_INVOICE) below times out. Restored in finally.
+    const priorTrigger = await readSetting(INVOICE_TRIGGER_KEY)
+    await writeSetting(INVOICE_TRIGGER_KEY, 'on_shipped')
+    // Anything the sync log records from here on is registered for teardown even if the spec aborts before its own
+    // trackDocument calls (a STOCK_RECEIPT journal was stranded in the Demo ledger that way).
+    const runStartedAt = await dailyBatchBoundary() // the DATABASE's now(), not this runner's clock
     try {
-      await processPendingXeroSyncViaUi(page)
-      const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
-      trackDocument('Invoices', invoiceId, `OC-24 invoice ${runTag(runId)}`)
+      // 1. Stock from a REAL PO receipt, not a stock adjustment: a landed cost attaches to a goods PO, and
+      //    the whole case depends on revaluing the layer those shipped units came from.
+      await createInventoryProduct(page, { sku, name: `${runTag(runId)} OC24`, price: unitPrice })
+      const { poId, poReference } = await createAndSendPo(page, { sku, qty: String(qty), unitCost: goodsUnitCost.toFixed(2) })
+      // Receive into the warehouse the imported order will ship from, not the DEFAULT one.
+      await receiveGoods(page, { expectStatus: 'Received', warehouseId: await storefrontShipFromWarehouseId() })
 
-      // 2. Journal the dispatch. This writes the CogsEntry rows at £10 — the immutable posted basis the
-      //    reversal must later read, and the branch selector for a VALUED return (OC-08's precondition).
-      let batch: { groupB: number; errors: string[] }
+      const product = await createWcProduct(creds, runId, { label: 'OC24', price: unitPrice, taxClass: 'zero-rate' })
+      const order = await createWcOrder(creds, runId, { lines: [{ productId: product.id, quantity: qty }] })
+      const imported = await awaitWebhookDelivery(order.id, { creds, timeoutMs: 600_000 })
+      await awaitWebhookEventProcessed(order.id, creds, { requireAllProcessed: true })
+
+      await openSalesOrder(page, imported.salesOrderId)
+      await allocateAndShip(page, { tracking: `${runTag(runId)}-OC24` })
+
+      const batchBoundary = await dailyBatchBoundary()
       try {
-        batch = (await runDailyBatch(page)) as unknown as typeof batch
-      } catch (e) {
-        if (/HTTP 429|rate.?limit/i.test(String(e))) {
-          console.warn('[OC-24] SKIPPED — accounting-daily-batch hourly quota already consumed this invocation (o3d-lgo.13). The posted basis only exists once the dispatch is journaled, so there is nothing to assert without the batch. Re-run OC-24 in its own invocation.')
-          test.skip(true, 'accounting-daily-batch hourly quota already consumed this invocation (o3d-lgo.13); run OC-24 in its own invocation.')
+        await processPendingXeroSyncViaUi(page)
+        await trackSyncedXeroDocumentsSince(runStartedAt, 'OC-24')
+        const invoiceId = await externalIdFor({ type: 'SALES_INVOICE', referenceId: imported.salesOrderId })
+        trackDocument('Invoices', invoiceId, `OC-24 invoice ${runTag(runId)}`)
+
+        // 2. Journal the dispatch. This writes the CogsEntry rows at £10 — the immutable posted basis the
+        //    reversal must later read, and the branch selector for a VALUED return (OC-08's precondition).
+        let batch: { groupB: number; errors: string[] }
+        try {
+          batch = (await runDailyBatch(page)) as unknown as typeof batch
+        } catch (e) {
+          if (/HTTP 429|rate.?limit/i.test(String(e))) {
+            console.warn('[OC-24] SKIPPED — accounting-daily-batch hourly quota already consumed this invocation (o3d-lgo.13). The posted basis only exists once the dispatch is journaled, so there is nothing to assert without the batch. Re-run OC-24 in its own invocation.')
+            test.skip(true, 'accounting-daily-batch hourly quota already consumed this invocation (o3d-lgo.13); run OC-24 in its own invocation.')
+          }
+          throw e
         }
-        throw e
+        expect(batch.errors, `daily batch reported errors: ${batch.errors.join('; ')}`).toEqual([])
+        for (const posted of await postedDailyBatchJournalIds(batchBoundary)) {
+          trackDocument('ManualJournals', posted.externalId, `OC-24 ${posted.type} ${runTag(runId)}`)
+        }
+        expect(await shipmentJournalDateSet(imported.salesOrderId), 'the dispatch must be journaled before the refund').toBe(true)
+
+        const productId = await productIdBySku(sku)
+        const postedUnitCost = await postedCogsUnitCostFor(imported.salesOrderId)
+        expect(postedUnitCost, 'the dispatch posted COGS at the goods cost').toBeCloseTo(goodsUnitCost, 2)
+
+        // 3. THE REVALUATION, retrospectively and AFTER dispatch: a freight bill linked to the goods PO.
+        //    This rewrites the cost layer — and, deliberately, the shipment snapshot with it.
+        await createLandedCostPo(page, { goodsPoReference: poReference, amount: freightTotal.toFixed(2), description: 'OC-24 freight' })
+        await drainLandedCostOutboxNow(new Date(Date.now() - 60_000).toISOString())
+        const revaluedLayerCost = await latestCostLayerUnitCostFor(productId)
+        expect(
+          revaluedLayerCost,
+          'the landed cost must actually move the layer, or this test cannot tell the two bases apart',
+        ).toBeGreaterThan(postedUnitCost + 0.005)
+
+        // 4. Refund one unit WITH restock, so the valued return + COGS_REVERSAL branch runs.
+        const wcOrder = await getWcOrder(creds, order.id)
+        const lineId = wcOrder.line_items?.[0]?.id
+        const refundAmount = (Number(unitPrice) * refundQty).toFixed(2)
+        await refundWcOrder(creds, order.id, {
+          amount: refundAmount,
+          reason: `${runTag(runId)} OC-24 post-revaluation return`,
+          lineItems: [{ id: lineId!, quantity: refundQty, refund_total: refundAmount }],
+        })
+        refundId = await awaitRefund(imported.salesOrderId)
+        await processPendingXeroSyncViaUi(page)
+        await trackSyncedXeroDocumentsSince(runStartedAt, 'OC-24')
+
+        // 5. THE POINT, read back out of Xero: the reversal is for the POSTED basis (£10), not the
+        //    revalued layer cost (£20). Reversing at the revalued cost would hand the refunded unit its
+        //    share of freight back out of COGS — money that belongs to the units actually sold.
+        const reversalId = await externalIdFor({ type: 'COGS_REVERSAL', referenceId: refundId })
+        trackDocument('ManualJournals', reversalId, `OC-24 COGS reversal ${runTag(runId)}`)
+        const reversal = await getManualJournal(reversalId)
+        expect(reversal.Status).toBe('POSTED')
+        expectBalanced(reversal)
+        const expectedReversal = postedUnitCost * refundQty
+        expectJournalLine(reversal.JournalLines, { accountCode: await settingValueOc('xero_inventory_account'), debit: expectedReversal })
+        expectJournalLine(reversal.JournalLines, { accountCode: await settingValueOc('xero_cogs_account'), credit: expectedReversal })
+
+        // 6. And the returned stock re-enters at a basis that keeps the books reconciled. Asserted as the
+        //    PROPERTY the gate actually names — no new inventory GL-vs-subledger mismatch — rather than by
+        //    predicting which row the restock writes. Measured on the rig 2026-07-26: the return re-enters
+        //    the EXISTING layer rather than recreating one, so an assertion shaped around "the new return
+        //    layer" tests the implementation's current shape and fails the moment it changes, while saying
+        //    nothing about whether the ledger still ties out.
+        const inventoryInvariants = await accountingInvariants(page)
+        expect(
+          inventoryInvariants.findings.find((f) => f.code === 'inventory_gl_subledger_mismatch'),
+          'the valued return must leave inventory GL still equal to the cost-layer subledger',
+        ).toBeFalsy()
+      } finally {
+        const cn = refundId ? await externalIdFor({ type: 'CREDIT_NOTE', referenceId: refundId }).catch(() => null) : null
+        if (cn) trackDocument('CreditNotes', cn, `OC-24 credit note ${runTag(runId)}`)
+        const billIds = await billIdsForPoOc(poId).catch((): string[] => [])
+        for (const b of billIds) {
+          const ext = await externalIdFor({ type: 'PURCHASE_INVOICE', referenceId: b }).catch(() => null)
+          if (ext) trackDocument('Invoices', ext, `OC-24 bill ${runTag(runId)}`)
+        }
       }
-      expect(batch.errors, `daily batch reported errors: ${batch.errors.join('; ')}`).toEqual([])
-      for (const posted of await postedDailyBatchJournalIds(batchBoundary)) {
-        trackDocument('ManualJournals', posted.externalId, `OC-24 ${posted.type} ${runTag(runId)}`)
-      }
-      expect(await shipmentJournalDateSet(imported.salesOrderId), 'the dispatch must be journaled before the refund').toBe(true)
-
-      const productId = await productIdBySku(sku)
-      const postedUnitCost = await postedCogsUnitCostFor(imported.salesOrderId)
-      expect(postedUnitCost, 'the dispatch posted COGS at the goods cost').toBeCloseTo(goodsUnitCost, 2)
-
-      // 3. THE REVALUATION, retrospectively and AFTER dispatch: a freight bill linked to the goods PO.
-      //    This rewrites the cost layer — and, deliberately, the shipment snapshot with it.
-      await createLandedCostPo(page, { goodsPoReference: poReference, amount: freightTotal.toFixed(2), description: 'OC-24 freight' })
-      await drainLandedCostOutboxNow(new Date(Date.now() - 60_000).toISOString())
-      const revaluedLayerCost = await latestCostLayerUnitCostFor(productId)
-      expect(
-        revaluedLayerCost,
-        'the landed cost must actually move the layer, or this test cannot tell the two bases apart',
-      ).toBeGreaterThan(postedUnitCost + 0.005)
-
-      // 4. Refund one unit WITH restock, so the valued return + COGS_REVERSAL branch runs.
-      const wcOrder = await getWcOrder(creds, order.id)
-      const lineId = wcOrder.line_items?.[0]?.id
-      const refundAmount = (Number(unitPrice) * refundQty).toFixed(2)
-      await refundWcOrder(creds, order.id, {
-        amount: refundAmount,
-        reason: `${runTag(runId)} OC-24 post-revaluation return`,
-        lineItems: [{ id: lineId!, quantity: refundQty, refund_total: refundAmount }],
-      })
-      refundId = await awaitRefund(imported.salesOrderId)
-      await processPendingXeroSyncViaUi(page)
-
-      // 5. THE POINT, read back out of Xero: the reversal is for the POSTED basis (£10), not the
-      //    revalued layer cost (£20). Reversing at the revalued cost would hand the refunded unit its
-      //    share of freight back out of COGS — money that belongs to the units actually sold.
-      const reversalId = await externalIdFor({ type: 'COGS_REVERSAL', referenceId: refundId })
-      trackDocument('ManualJournals', reversalId, `OC-24 COGS reversal ${runTag(runId)}`)
-      const reversal = await getManualJournal(reversalId)
-      expect(reversal.Status).toBe('POSTED')
-      expectBalanced(reversal)
-      const expectedReversal = postedUnitCost * refundQty
-      expectJournalLine(reversal.JournalLines, { accountCode: await settingValueOc('xero_inventory_account'), debit: expectedReversal })
-      expectJournalLine(reversal.JournalLines, { accountCode: await settingValueOc('xero_cogs_account'), credit: expectedReversal })
-
-      // 6. And the returned stock re-enters at a basis that keeps the books reconciled. Asserted as the
-      //    PROPERTY the gate actually names — no new inventory GL-vs-subledger mismatch — rather than by
-      //    predicting which row the restock writes. Measured on the rig 2026-07-26: the return re-enters
-      //    the EXISTING layer rather than recreating one, so an assertion shaped around "the new return
-      //    layer" tests the implementation's current shape and fails the moment it changes, while saying
-      //    nothing about whether the ledger still ties out.
-      const inventoryInvariants = await accountingInvariants(page)
-      expect(
-        inventoryInvariants.findings.find((f) => f.code === 'inventory_gl_subledger_mismatch'),
-        'the valued return must leave inventory GL still equal to the cost-layer subledger',
-      ).toBeFalsy()
     } finally {
-      const cn = refundId ? await externalIdFor({ type: 'CREDIT_NOTE', referenceId: refundId }).catch(() => null) : null
-      if (cn) trackDocument('CreditNotes', cn, `OC-24 credit note ${runTag(runId)}`)
-      const billIds = await billIdsForPoOc(poId).catch((): string[] => [])
-      for (const b of billIds) {
-        const ext = await externalIdFor({ type: 'PURCHASE_INVOICE', referenceId: b }).catch(() => null)
-        if (ext) trackDocument('Invoices', ext, `OC-24 bill ${runTag(runId)}`)
-      }
+      await trackSyncedXeroDocumentsSince(runStartedAt, 'OC-24')
+      if (priorTrigger == null) await clearSetting(INVOICE_TRIGGER_KEY)
+      else await writeSetting(INVOICE_TRIGGER_KEY, priorTrigger)
     }
   })
 
@@ -2350,7 +2368,7 @@ async function creditNoteExternalIdsFor(salesOrderId: string): Promise<string[]>
 const PAYMENT_MAP_KEY = 'accounting_payment_account_map'
 /** Off between runs so nothing reaches the shared Demo ledger by accident; OC-09 arms it for its poll. */
 const POLLING_KEY = 'xero_payment_polling_enabled'
-/** Unset on the rig (invoices are numbered manually); OC-21/22 arm it so the Invoice panel renders. */
+/** Unset on the rig (invoices are numbered manually); OC-21/22 arm it so the Invoice panel renders; OC-24 arms it so the SALES_INVOICE is queued. */
 const INVOICE_TRIGGER_KEY = 'invoice_trigger'
 
 /** Every activity-log action recorded against a sales order — the durable record of a silent refusal. */

@@ -520,6 +520,9 @@ export function xeroDocKindForSyncType(type: string): XeroDocKind | null {
       return 'CreditNotes'
     case 'INVOICE_PAYMENT':
     case 'BILL_PAYMENT':
+    // A refund cash-out against a credit note: the externalId it records is the PAYMENT it posted (an allocate-only
+    // settlement records none, so nothing is registered for it).
+    case 'CREDIT_NOTE_ALLOCATION':
       return 'Payments'
     case 'COGS_JOURNAL':
     case 'COGS_REVERSAL':
@@ -538,6 +541,9 @@ export function xeroDocKindForSyncType(type: string): XeroDocKind | null {
     case 'DAILY_BATCH_INVENTORY_RECONCILIATION':
     case 'DAILY_BATCH_COGS_RECONCILIATION':
     case 'DAILY_BATCH_TRANSIT_RECONCILIATION':
+    case 'DAILY_BATCH_GRIR_RECLASS':
+    case 'ALLOCATION_REVERSAL':
+    case 'PURCHASE_FX_VARIANCE':
       return 'ManualJournals'
     // Ride on a document registered elsewhere (or write nothing voidable): nothing separate to void.
     case 'BILL_ATTACHMENT':
@@ -550,6 +556,92 @@ export function xeroDocKindForSyncType(type: string): XeroDocKind | null {
     default:
       console.warn(`[batch-baseline] no Xero document kind mapped for sync type ${type} — cannot register it for teardown; add it to xeroDocKindForSyncType.`)
       return null
+  }
+}
+
+/**
+ * Register, for teardown, EVERY Xero document this run's sync log recorded since `createdAfter` (a DATABASE timestamp, see
+ * dailyBatchBoundary), whatever its sync type or status (a row carrying an externalTransactionId is a real document even if
+ * its status write-back lagged).
+ *
+ * Call it as soon as something may have posted (after each sync drain) AND in a `finally`, so a spec that aborts between a
+ * post and its own trackDocument call still lets teardown void the document instead of leaving it in the shared Demo
+ * ledger (a STOCK_RECEIPT journal was stranded that way).
+ *
+ * It SETTLES first, like postedDailyBatchJournalIds: it waits (bounded, `settleTimeoutMs`, default 30 s) until no Xero row
+ * created since `createdAfter` is PENDING/PROCESSING, because the abort paths this exists for are exactly those where the
+ * drain is still running on the server and a document's id lands moments after an immediate read. It retries the connection
+ * and the reads, warns loudly when it cannot settle or read, and never throws (it runs in cleanup paths). trackDocument
+ * dedupes, so calling it repeatedly is free.
+ */
+export async function trackSyncedXeroDocumentsSince(
+  createdAfter: string,
+  label: string,
+  opts: { settleTimeoutMs?: number } = {},
+): Promise<void> {
+  const warn = (why: string) =>
+    console.warn(`[track-synced] ${why} for Xero documents created after ${createdAfter} — a posted document may be left in the shared ledger; check the Xero sync logs.`)
+  const db = new Client({ connectionString: process.env.DATABASE_URL })
+  let connected = false
+  for (let attempt = 0; attempt < 3 && !connected; attempt++) {
+    try {
+      await db.connect()
+      connected = true
+    } catch {
+      await new Promise((res) => setTimeout(res, 1_000))
+    }
+  }
+  if (!connected) {
+    warn('could not connect to the database')
+    return
+  }
+  try {
+    const deadline = Date.now() + (opts.settleTimeoutMs ?? 30_000)
+    let settled = false
+    for (;;) {
+      let inFlight = -1
+      try {
+        const r = await db.query<{ n: number }>(
+          `select count(*)::int as n from accounting_sync_logs
+            where connector = 'xero' and "createdAt" > $1::timestamptz and status in ('PENDING', 'PROCESSING')`,
+          [createdAfter],
+        )
+        inFlight = r.rows[0]?.n ?? 0
+      } catch {
+        // transient — fall through to the deadline check and retry
+      }
+      if (inFlight === 0) {
+        settled = true
+        break
+      }
+      if (Date.now() >= deadline) break
+      await new Promise((res) => setTimeout(res, 2_000))
+    }
+    if (!settled) warn('the sync queue did not settle within the deadline (rows still in flight)')
+
+    let rows: Array<{ type: string; externalTransactionId: string }> | null = null
+    for (let attempt = 0; attempt < 3 && rows === null; attempt++) {
+      try {
+        const r = await db.query<{ type: string; externalTransactionId: string }>(
+          `select type::text as type, "externalTransactionId" from accounting_sync_logs
+            where connector = 'xero' and "externalTransactionId" is not null and "createdAt" > $1::timestamptz`,
+          [createdAfter],
+        )
+        rows = r.rows
+      } catch {
+        await new Promise((res) => setTimeout(res, 1_000))
+      }
+    }
+    if (rows === null) {
+      warn('could not read the sync log')
+      return
+    }
+    for (const row of rows) {
+      const kind = xeroDocKindForSyncType(row.type)
+      if (kind) trackDocument(kind, row.externalTransactionId, `${label} ${row.type}`)
+    }
+  } finally {
+    await db.end().catch(() => undefined)
   }
 }
 
