@@ -1726,6 +1726,25 @@ test('o3d r09ht r2 L: a hold made before the stamp existed (only the withdrawal 
   } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
 })
 
+test('a hold made before the stamp existed over removals with no credit note (no stamp, no report) is still reported once its removal has waited 72 hours, and not before', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  const admin = await rig.db.user.create({ data: { email: `nostamp-${randomUUID()}@example.test`, name: 'nostamp', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  try {
+    const recordId = await removeOnly(rig, w, 30)
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { ledgerAction: 'WITHDRAWN_FOR_CHARGEBACK' } })
+    const stalled = () => rig.db.activityLog.count({ where: { entityId: w.orderId, action: 'payment_removal_pending_chargeback_stalled' } })
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: { in: ['payment_removal_held_for_chargeback', 'payment_removal_credit_note_withdrawn'] } } }), 0, 'neither stamp nor report')
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 0, 'a fresh wait is not alerted')
+    await rig.db.paymentRemovalReconciliation.update({ where: { id: recordId }, data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) } })
+    await rig.poller.reportStalledPendingChargebacks()
+    await rig.poller.reportStalledPendingChargebacks()
+    assert.equal(await stalled(), 1, 'alerted once')
+  } finally { await restoreSetting(); await rig.db.notification.deleteMany({ where: { userId: admin.id } }); await rig.db.user.delete({ where: { id: admin.id } }); await w.cleanup() }
+})
+
 test('the legacy stall-clock fallback ignores a restoration report that is not part of the current hold (before the waiting removal, or not worded as a withdrawal ahead of a chargeback)', { skip }, async () => {
   const rig = await openRig()
   const w = await buildWorld(rig)
