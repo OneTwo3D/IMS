@@ -211,6 +211,9 @@ export type ShortfallClearContext =
   /** The withdrawal made AHEAD of a full reversal's chargeback: the shortfall is not cleared yet (the chargeback and the clear follow, and the chargeback may still fail). */
   | 'pre-chargeback'
 
+/** The words of the report that a removal was withdrawn ahead of a chargeback: the writer's template and the stall clock's legacy-report query both use it. */
+export const WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE = 'AHEAD of the chargeback'
+
 export function describeShortfallCleared(ref: string, currency: string, shortfall: DecimalInput, w: RestorationWithdrawals, context: ShortfallClearContext = 'cleared'): ClearedReport | null {
   if (w.withdrawn.length === 0 && w.partlyRestored.length === 0 && w.blocked.length === 0 && w.uncreditedResolved.length === 0 && w.handCredits.length === 0) return null
   const shadowed = w.withdrawn.filter((x) => x.shadow).length
@@ -219,7 +222,7 @@ export function describeShortfallCleared(ref: string, currency: string, shortfal
   const handText = w.handCredits.length === 0 ? '' : handCreditWarning(ref, currency, w.handCredits, context === 'full-reversal' ? 'full-reversal' : 'cleared')
   const description = withLedgerCheck(
     (context === 'pre-chargeback'
-      ? `The payment of order ${ref} was reversed in the ledger in full, so the removal credit note(s) raised for its recorded shortfall (${toDecimal(shortfall).toString()} ${currency}) were withdrawn AHEAD of the chargeback that credits the whole order once: ${w.withdrawn.length} withdrawn. The recorded shortfall stays until the reversal completes. The removal(s) wait in a state of their own (nothing raises a new credit note for them while the reversal is pending); if the payment comes back in part instead of being reversed, they are put back and reported again.`
+      ? `The payment of order ${ref} was reversed in the ledger in full, so the removal credit note(s) raised for its recorded shortfall (${toDecimal(shortfall).toString()} ${currency}) were withdrawn ${WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE} that credits the whole order once: ${w.withdrawn.length} withdrawn. The recorded shortfall stays until the reversal completes. The removal(s) wait in a state of their own (nothing raises a new credit note for them while the reversal is pending); if the payment comes back in part instead of being reversed, they are put back and reported again.`
       : `The recorded payment shortfall of order ${ref} (${toDecimal(shortfall).toString()} ${currency}) is cleared (the order is no longer paid), so the removal credit note raised for it was handled: ${w.withdrawn.length} withdrawn.`)
     + (shadowed > 0 ? ` ${shadowed} of them were only ever recorded in IMS (the Xero producer hold kept them from being sent): check Xero for a copy somebody posted by hand and reverse it if the money is back.` : '')
     + (w.uncreditedResolved.length > 0 ? ` ${w.uncreditedResolved.length} removal(s) that had no credit note yet were resolved: none will be raised.` : '')

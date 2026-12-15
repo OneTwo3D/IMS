@@ -318,3 +318,20 @@ test('[db] a failed allocation whose failure entry could not be written is kept 
   await reportStoreCreditSettlement(ok.order, `INV-${ok.run}-A`, settlement, failed('1'))
   assert.equal(await ok.db.refusedAction.count({ where: { entityId: ok.order, gate: 'SC_ALLOCATION_RECORD_UNWRITTEN' } }), 0)
 })
+
+test('[db] when the failed-allocation row itself cannot be written, no stand-in hides the invoice: the nightly check still raises it', { skip }, async (t) => {
+  const w = await world('so-highfail')
+  t.after(w.cleanup)
+  const { reportStoreCreditSettlement } = await import('../../lib/connectors/xero/sync-processor')
+  const { STORE_CREDIT_ALLOCATION_FAILED_ACTION } = await import('../../lib/domain/accounting/store-credit-settlement')
+  const A = `INV-${w.run}-A`
+  await w.mk(A, 1)
+  const fn = `refuse_high_${w.run}`
+  await w.db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF TG_TABLE_NAME = 'activity_logs' THEN IF NEW.action = '${STORE_CREDIT_ALLOCATION_FAILED_ACTION}' AND NEW.description LIKE '%Sales invoice ${A} %' THEN RAISE EXCEPTION 'refused'; END IF; ELSIF NEW.gate = 'SC_ALLOCATION_FAILED' AND NEW.entity_id = '${w.order}' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $f$`)
+  await w.db.$executeRawUnsafe(`CREATE TRIGGER ${fn}_a BEFORE INSERT ON activity_logs FOR EACH ROW EXECUTE FUNCTION ${fn}()`)
+  await w.db.$executeRawUnsafe(`CREATE TRIGGER ${fn}_r BEFORE INSERT OR UPDATE ON refused_actions FOR EACH ROW EXECUTE FUNCTION ${fn}()`)
+  t.after(async () => { await w.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn}_a ON activity_logs`); await w.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn}_r ON refused_actions`); await w.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`) })
+  await reportStoreCreditSettlement(w.order, A, { ok: true, fallbacks: [] } as never, [{ creditNoteNumber: 'SC-1', amount: 5, ok: false, error: 'rejected' }])
+  assert.equal(await w.db.refusedAction.count({ where: { entityId: w.order } }), 0, 'nothing was written, so nothing hides the invoice')
+  assert.deepEqual(w.mine(await w.sweep.raiseLostStoreCreditAllocations(w.db)), [A], 'the nightly check raises it')
+})

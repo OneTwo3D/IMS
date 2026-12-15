@@ -56,7 +56,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, REMOVAL_HELD_FOR_CHARGEBACK_ACTION, recordPaymentRemoval, removalForRefundSplit, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, REMOVAL_HELD_FOR_CHARGEBACK_ACTION, WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE, recordPaymentRemoval, removalForRefundSplit, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -1125,14 +1125,13 @@ export async function reportStalledPendingChargebacks(now: Date = new Date(), li
       })
       for (const row of rows) {
         const resolved = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: { in: PENDING_CHARGEBACK_RESOLUTION_ACTIONS } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
-        const afterResolved = resolved ? { createdAt: { gt: resolved.createdAt } } : {}
         // A hold made before the stamp existed has none: its withdrawal report is the start time then (a legacy fallback). Only a report that BELONGS to the current unresolved hold counts: made after the latest
         // resolution, after the removal now waiting was recorded, and worded as the withdrawal ahead of a chargeback (a restoration's report of an older removal is not a hold). The clock starts at the EARLIEST of the
         // stamp and that report, so a stamped hold that follows a legacy one neither postpones the clock nor alerts the same wait a second time.
-        const stamp = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, ...afterResolved }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
         const waiting = await db.paymentRemovalReconciliation.findFirst({ where: { orderId: row.orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
+        const stamp = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, createdAt: { ...(waiting ? { gte: waiting.createdAt } : {}), ...(resolved ? { gt: resolved.createdAt } : {}) } }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
         const legacy = waiting ? await db.activityLog.findFirst({
-          where: { entityId: row.orderId, action: 'payment_removal_credit_note_withdrawn', description: { contains: 'AHEAD of the chargeback' }, createdAt: { gte: waiting.createdAt, ...(resolved ? { gt: resolved.createdAt } : {}) } },
+          where: { entityId: row.orderId, action: 'payment_removal_credit_note_withdrawn', description: { contains: WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE }, createdAt: { gte: waiting.createdAt, ...(resolved ? { gt: resolved.createdAt } : {}) } },
           orderBy: { createdAt: 'asc' }, select: { createdAt: true },
         }) : null
         const since = stamp && legacy ? (legacy.createdAt < stamp.createdAt ? legacy : stamp) : (stamp ?? legacy)
