@@ -11,7 +11,7 @@
  */
 import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
-import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
+import { lockCrmIdentity, lockCrmIdentityShared } from '@/lib/domain/crm/identity-lock'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { emailHash, emailKey, savedHeldIds, SPARED_EMAIL_PREFIX } from './spared-identity'
 
@@ -89,6 +89,9 @@ export const EMAIL_EDIT_REFUSED_ERROR = 'The email address of this contact canno
 
 export const CONTACT_CHANGED_ERROR = 'This contact was changed by someone else while you were saving. Reload it and save again. Nothing was changed.'
 export const CSV_CONTACT_CHANGED_NOTE = 'The email of this contact was changed by someone else while the import ran, so it was not written; import the row again.'
+
+/** The SHARED CRM identity lock for a writer that is about to read the open erasure requests (an order edit that moves the order's customer or email). Take it BEFORE any order or customer row lock. */
+export const lockCrmForErasureRead = (tx: Pick<Prisma.TransactionClient, '$executeRaw'>): Promise<void> => lockCrmIdentityShared(tx)
 
 /** The ids that are a member of, spared by, or held back from a PENDING person erasure, out of `ids`: true when ANY of them is. Used by merge, unmerge and the order customer change. */
 export async function erasureInFlight(tx: Prisma.TransactionClient, ids: string[]): Promise<boolean> {

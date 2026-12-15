@@ -425,13 +425,63 @@ test('step: only a 404 with the WooCommerce invalid-id code means the customer i
     spared42()
     state.wooReply = reply
     const r = await runStep(['c1'])
-    assert.match(r.error ?? '', /could not be read from the shop/)
+    assert.match(r.error ?? '', /could not be read|cannot read|cannot identify/)
     assert.equal(state.fetchCalls.length, 0, 'nothing sent')
   }
+  // an account with neither an account email nor a billing email cannot be identified: refused, and the text says so (not "the connection")
   reset()
   spared42()
-  state.wooReply = () => ({ data: { email: '' } })
-  assert.equal((await runStep(['c1'])).error, null, 'an empty account email is a readable answer')
+  state.wooReply = () => ({ data: { email: '', billing: { email: '' } } })
+  const none = await runStep(['c1'])
+  assert.match(none.error ?? '', /cannot identify the storefront account/)
+  assert.match(none.error ?? '', /Retrying will not help/)
+  assert.doesNotMatch(none.error ?? '', /safe to retry|tried \d times|WooCommerce connection/)
+  assert.equal(state.fetchCalls.length, 0)
+  // an empty (possibly redacted) account email with a billing email is refused too: the billing address is not proof of whose account it is
+  reset()
+  spared42()
+  state.wooReply = () => ({ data: { email: '', billing: { email: 'account@shop.test' } } })
+  const redacted = await runStep(['c1'])
+  assert.match(redacted.error ?? '', /cannot identify the storefront account/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('step: the read refusal says what is true for each cause (outage retried, definite refusal, unreadable answer)', async () => {
+  const cases: Array<[() => { data: unknown; error?: string }, RegExp, RegExp]> = [
+    [() => ({ data: null, error: 'WC API error: 503 down' }), /tried 3 times/, /safe to retry/],
+    [() => ({ data: null, error: 'WC API error: 403 forbidden' }), /HTTP 403, which a retry will not change/, /API user can read customers/],
+    [() => ({ data: { id: 42 } }), /form IMS cannot read/, /retry will not change/],
+  ]
+  for (const [reply, a, b] of cases) {
+    reset()
+    spared42()
+    state.wooReply = reply
+    const r = await runStep(['c1'])
+    assert.match(r.error ?? '', a)
+    assert.match(r.error ?? '', b)
+    if (!/tried 3 times/.test(r.error ?? '')) assert.doesNotMatch(r.error ?? '', /tried 3 times|safe to retry/)
+  }
+})
+
+test('step: a refusal after this click already sent storefront requests on a RESUMED request reports both the IMS part and the storefront part', async () => {
+  reset()
+  state.erasedBefore = 1
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'other@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'spared', externalCustomerId: '12' }]
+  spareReq(['spared'])
+  let reads = 0
+  state.wooReply = () => (reads++ < 2 ? { data: { email: 'account@shop.test' } } : { data: null, error: 'WC API error: 503 down' })
+  const r = await runStep(['c1', 'c2'])
+  assert.match(r.error ?? '', /already erased stay erased \(in IMS\)/)
+  assert.match(r.error ?? '', /the storefront already erased 1 earlier record of this person during this click/)
+  // the failed-request tail says it too
+  reset()
+  state.erasedBefore = 1
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }]
+  let posts = 0
+  state.fetchResult = () => (posts++ === 0 ? Response.json({ request_id: 41, status: 'completed', replayed: false }, { status: 200 }) : Response.json({ code: 'x' }, { status: 500 }))
+  const failed = await runStep(['c1', 'c2'])
+  assert.match(failed.error ?? '', /already erased in IMS and at the storefront, and this click made the storefront erase 1 more record that IMS has not erased yet/)
 })
 
 test('step: the account email is read for EVERY storefront customer id of the spared record, including ids only its orders carry', async () => {
@@ -485,6 +535,47 @@ test('step: a transient shop read failure (429) is retried and the send proceeds
   state.wooReply = () => (reads++ < 2 ? { data: { email: 'account@shop.test' } } : { data: null, error: 'WC API error: 503 down' })
   const down = await runStep(['c1', 'c2'])
   assert.match(down.error ?? '', /tried 3 times/)
-  assert.match(down.error ?? '', /already erased earlier records of this person \(IMS mirrors them/)
-  assert.doesNotMatch(down.error ?? '', /already erased in IMS/)
+  assert.match(down.error ?? '', /the storefront already erased 1 earlier record of this person during this click \(IMS mirrors it/)
+  assert.doesNotMatch(down.error ?? '', /already erased stay erased \(in IMS\)/)
+})
+
+test('step: a replayed request is not counted as erased by this click, and a second call of the same click counts only its own requests', async () => {
+  reset()
+  state.erasedBefore = 1
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }]
+  let posts = 0
+  state.fetchResult = () => (posts++ === 0 ? Response.json({ request_id: 41, status: 'completed', replayed: true }, { status: 200 }) : Response.json({ code: 'x' }, { status: 500 }))
+  const failed = await runStep(['c1', 'c2'])
+  assert.doesNotMatch(failed.error ?? '', /made the storefront erase/, 'a replay was erased by an earlier click')
+  // two calls on one step (plan members, then the extra round): the first call's request does not show up in the second call's refusal
+  reset()
+  state.customers = [{ id: 'c1', email: 'jane@example.com', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'joe@example.com', _count: { shoppingLinks: 1 } }]
+  const m = await import('@/lib/domain/erasure/storefront-erasure')
+  const step = m.createStorefrontErasureStep('u1')
+  assert.equal(await step.run(['c1'], 'req1', 0), null)
+  state.erasedBefore = 1
+  state.fetchResult = () => Response.json({ code: 'x' }, { status: 500 })
+  const second = await step.run(['c2'], 'req1', 1)
+  assert.doesNotMatch(second ?? '', /made the storefront erase|already erased 1 earlier/)
+})
+
+test('step: too many storefront accounts for one pass is refused with its own text (retry will not help), not as an outage', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'office@example.com', _count: { shoppingLinks: 1 } }, { id: 'spared', email: 'old@x.test', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = Array.from({ length: 3 }, (_, i) => ({ customerId: 'spared', externalCustomerId: String(40 + i) }))
+  spareReq(['spared'])
+  const { wooReadRetry } = await import('@/lib/domain/erasure/spared-identity')
+  const original = { ...wooReadRetry }
+  let clock = 0
+  wooReadRetry.now = () => clock
+  state.wooReply = () => { clock += 20_000; return { data: { email: `a${clock}@shop.test` } } }
+  try {
+    const r = await runStep(['c1'])
+    assert.match(r.error ?? '', /more storefront accounts than IMS can read in the time allowed/)
+    assert.match(r.error ?? '', /Retrying gives the same answer/)
+    assert.doesNotMatch(r.error ?? '', /safe to retry|tried \d+ times/)
+    assert.equal(state.fetchCalls.length, 0)
+  } finally {
+    Object.assign(wooReadRetry, original)
+  }
 })

@@ -887,3 +887,76 @@ test('an order cannot be moved off, or onto, a customer that is a member, spared
   assert.equal(moved.success, true, moved.error)
   assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { customerId: true } })).customerId, b.id)
 })
+
+test('the email of an order of a member, spared or held-back record of an OPEN person erasure cannot be edited; the other fields can; after the request is cancelled the email changes', SKIP, async (t) => {
+  const w = await seedWorld()
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { db } = await import('@/lib/db')
+  const held = await db.customer.create({ data: { firstName: 'Held', lastName: `Mail ${w.tag}`, email: `held-mail-${w.tag}@example.invalid` }, select: { id: true } })
+  const member = await db.customer.create({ data: { firstName: 'Member', lastName: `Mail ${w.tag}`, email: `member-mail-${w.tag}@example.invalid` }, select: { id: true } })
+  let requestId = ''
+  t.after(async () => {
+    await w.teardown()
+    if (requestId) await db.customerClusterErasure.deleteMany({ where: { id: requestId } })
+    await db.customer.deleteMany({ where: { id: { in: [held.id, member.id] } } })
+  })
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 1 }], { customerId: held.id, customerEmail: `guest-${w.tag}@example.invalid` })
+  const request = await db.customerClusterErasure.create({ data: { requestedCustomerId: member.id, memberIds: [member.id], memberIdentityKeys: { [`heldEmail:${held.id}`]: 'x' } } })
+  requestId = request.id
+  const before = await snapshot(id)
+  const refused = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 1 }], { customerId: held.id, customerEmail: `moved-${w.tag}@example.invalid` }) as never, await versionOf(id))
+  assert.equal(refused.success, false)
+  assert.match(String(refused.error), /email address of this order cannot be changed/)
+  assert.equal(await snapshot(id), before, 'nothing changed')
+  // the same email in other capitals / with spaces is not a change; other fields still save
+  const same = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: held.id, customerEmail: ` GUEST-${w.tag}@example.invalid ` }) as never, await versionOf(id))
+  assert.equal(same.success, true, same.error)
+  await db.customerClusterErasure.update({ where: { id: requestId }, data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledByUserId: 'test-user' } })
+  const moved = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: held.id, customerEmail: `moved-${w.tag}@example.invalid` }) as never, await versionOf(id))
+  assert.equal(moved.success, true, moved.error)
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { customerEmail: true } })).customerEmail, `moved-${w.tag}@example.invalid`)
+})
+
+test('an order edit that changes the email waits for an erasure that holds the CRM lock, then sees the request it created and refuses (no unlocked read of the open requests)', SKIP, async (t) => {
+  const w = await seedWorld()
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { db } = await import('@/lib/db')
+  const { lockCrmIdentity } = await import('@/lib/domain/crm/identity-lock')
+  const held = await db.customer.create({ data: { firstName: 'Held', lastName: `Race ${w.tag}`, email: `held-race-${w.tag}@example.invalid` }, select: { id: true } })
+  const member = await db.customer.create({ data: { firstName: 'Member', lastName: `Race ${w.tag}`, email: `member-race-${w.tag}@example.invalid` }, select: { id: true } })
+  let requestId = ''
+  t.after(async () => {
+    await w.teardown()
+    if (requestId) await db.customerClusterErasure.deleteMany({ where: { id: requestId } })
+    await db.customer.deleteMany({ where: { id: { in: [held.id, member.id] } } })
+  })
+  const id = await createConfirmed(w, [{ p: 'p1', qty: 1 }], { customerId: held.id, customerEmail: `guest-race-${w.tag}@example.invalid` })
+  let emailSettled = false
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const lockedIn = new Promise<void>((resolve) => { locked = resolve })
+  // the erasure's planning transaction: the exclusive CRM lock, then the request that holds the record back is created, then commit
+  const planning = db.$transaction(async (tx) => {
+    await lockCrmIdentity(tx)
+    locked()
+    await gate
+    const created = await tx.customerClusterErasure.create({ data: { requestedCustomerId: member.id, memberIds: [member.id], memberIdentityKeys: { [`heldEmail:${held.id}`]: 'x' } }, select: { id: true } })
+    requestId = created.id
+  }, { maxWait: 10_000, timeout: 30_000 })
+  await lockedIn
+  // an edit that moves neither the customer nor the email takes no CRM lock: it finishes while the lock is held (it used to wait for it, because every edit took the lock)
+  const plain = await updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: held.id, customerEmail: `guest-race-${w.tag}@example.invalid` }) as never, await versionOf(id))
+  assert.equal(plain.success, true, plain.error)
+  // the email edit starts while the lock is held: it reads the open requests only after the planning transaction committed
+  const edit = updateSalesOrder(id, inputFor(w, [{ p: 'p1', qty: 2 }], { customerId: held.id, customerEmail: `race-${w.tag}@example.invalid` }) as never, await versionOf(id))
+  void edit.finally(() => { emailSettled = true })
+  await new Promise((resolve) => setTimeout(resolve, 800))
+  assert.equal(emailSettled, false, 'the email edit is waiting for the CRM lock')
+  release()
+  await planning
+  const result = await edit
+  assert.equal(result.success, false, 'it ran after the request committed, saw it and refused')
+  assert.match(String(result.error), /email address of this order cannot be changed/)
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id }, select: { customerEmail: true } })).customerEmail, `guest-race-${w.tag}@example.invalid`)
+})

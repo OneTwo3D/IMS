@@ -193,7 +193,8 @@ import { readSingleXeroDocument } from '@/lib/connectors/xero/single-document'
 import { isPaymentStatusMismatch } from '@/lib/domain/sales/o2c-guards'
 import { CustomerAnonymisedError, lockCustomerForOrderLink } from '@/lib/domain/erasure/customer-link'
 import { paymentNotesForOrder } from '@/lib/domain/erasure/order-state'
-import { erasureInFlight } from '@/lib/domain/erasure/cluster-erasure-control'
+import { erasureInFlight, lockCrmForErasureRead } from '@/lib/domain/erasure/cluster-erasure-control'
+import { emailKey } from '@/lib/domain/erasure/spared-identity'
 import {
   allocateSalesOrder,
   NO_REFUND_CLOSE_ORDER_SELECT,
@@ -1705,9 +1706,17 @@ export type UpdateSalesOrderResult = { success: boolean; order?: SoRow; error?: 
 /** What an edit reads about the order under its row lock, to decide whether (and how) the edit may proceed. One definition for the full edit and the address-and-notes edit. */
 const ORDER_CUSTOMER_ERASURE_OPEN_ERROR = 'The customer of this order cannot be changed now: the old or the new customer is part of an open person erasure request (a member of it, or spared or held back from it), and the storefront step relies on which orders belong to which record. Finish or cancel the erasure request first. Nothing was changed.'
 
+const ORDER_EMAIL_ERASURE_OPEN_ERROR = 'The email address of this order cannot be changed now: its customer is part of an open person erasure request (a member of it, or spared or held back from it), and the storefront step compares the order\'s email with the addresses it must not erase. Changing it in IMS would not change it in the shop. Other details can still be saved. Finish or cancel the erasure request first. Nothing was changed.'
+
+/** Whether an edit moves the order to another customer, or changes its email (compared trimmed and ignoring capitals), against what the order holds now. */
+function orderIdentityMoves(held: { customerId: string | null; customerEmail: string | null }, input: { customerId?: string | null; customerEmail?: string | null }): { customer: boolean; email: boolean } {
+  return { customer: (held.customerId ?? null) !== (input.customerId || null), email: emailKey(held.customerEmail) !== emailKey(input.customerEmail || null) }
+}
+
 const EDIT_GUARD_SELECT = {
   id: true,
   customerId: true,
+  customerEmail: true,
   status: true,
   isQuote: true,
   quoteValidUntil: true,
@@ -1807,7 +1816,7 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
     if (inputError) return { success: false, error: inputError }
 
     // The status decides which rate prices the edit: read it here only to choose (the order is re-read under its lock below, and a status that moved since makes the edit stale there).
-    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true } })
+    const preRead = await db.salesOrder.findUnique({ where: { id }, select: { status: true, currency: true, fxRateToBase: true, customerId: true, customerEmail: true } })
     if (!preRead) return { success: false, error: 'Order not found' }
     const confirmedEdit = preRead.status !== 'DRAFT'
     if (confirmedEdit) {
@@ -1830,6 +1839,11 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       wmsGateOrderId = gate.externalOrderId
     }
 
+    // WHETHER THIS EDIT MOVES THE ORDER'S CUSTOMER OR EMAIL decides whether it must see an open person erasure. It is read here, before any lock, because the shared CRM identity lock has to be taken BEFORE the order lock
+    // (the erasure takes CRM -> customer row -> orders; taking the CRM lock after the order lock would invert that). The transaction re-checks the answer under the order lock and asks the operator to reload when it changed.
+    const movesBefore = orderIdentityMoves(preRead, input)
+    const identityMoveBefore = movesBefore.customer || movesBefore.email
+
     let allocationResult: Awaited<ReturnType<typeof allocateSalesOrder>> | null = null
     let invoiceUpdateOutcome: { queued: boolean; reason?: string } | null = null
     // The products whose reservations the edit released: their freed stock is owed to the storefront even when the edit removed the product (the re-reservation below no longer sees it).
@@ -1838,9 +1852,14 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       allocationResult = null
       releasedProductIds = []
       invoiceUpdateOutcome = null
+      // Shared mode: it only conflicts with the exclusive holders (erasure of a member, merge, unmerge, exclude, cancel), so the check below reads the open requests as they are committed, and an erasure that plans after
+      // this edit commits finds the edited order. Taken before the order lock and the customer row lock (CRM -> order -> customer, the order the erasure uses).
+      if (identityMoveBefore) await lockCrmForErasureRead(tx)
       await lockSalesOrder(tx, id)
       const current = await tx.salesOrder.findUnique({ where: { id }, select: EDIT_GUARD_SELECT })
       if (!current) return { error: 'Order not found' } as const
+      const identityMove = orderIdentityMoves(current, input)
+      if ((identityMove.customer || identityMove.email) && !identityMoveBefore) return { error: 'This order was changed by someone else since you opened it. Close this form and reload the order before editing again.' } as const
       const isDraft = current.status === 'DRAFT'
       // The status moved between the unlocked read that chose the pricing and this lock: the edit was priced for the other kind of order.
       if (isDraft === confirmedEdit) return { error: 'This order was changed by someone else since you opened it. Close this form and reload the order before editing again.' } as const
@@ -1884,7 +1903,9 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
       await resolveLinesTaxRates(tx, lineData)
       await lockCustomerForOrderLink(tx, input.customerId)
       // Moving the order OFF or ONTO a customer that is a member of, spared by, or held back from an open person erasure would change what the storefront step protects (an order-only storefront id and the order's email are part of it).
-      if ((current.customerId ?? null) !== (input.customerId || null) && await erasureInFlight(tx, [current.customerId ?? '', input.customerId ?? ''])) return { error: ORDER_CUSTOMER_ERASURE_OPEN_ERROR } as const
+      if (identityMove.customer && await erasureInFlight(tx, [current.customerId ?? '', input.customerId ?? ''])) return { error: ORDER_CUSTOMER_ERASURE_OPEN_ERROR } as const
+      // The order's own email is part of the protected set of a spared or held-back record (the shop keeps the old billing email), so it cannot move while that record's request is open either.
+      if (identityMove.email && await erasureInFlight(tx, [current.customerId ?? ''])) return { error: ORDER_EMAIL_ERASURE_OPEN_ERROR } as const
 
       // RELEASE FIRST (a confirmed order only): the reservations and the draft shipments drawn from them point at the lines about to be replaced. The deallocation helper refuses a shipment that is already picked or packed.
       const allocationsBefore = current._count.allocations

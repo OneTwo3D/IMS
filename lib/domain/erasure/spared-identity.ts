@@ -66,39 +66,50 @@ export async function protectedIdentities(spared: string[], held: string[], save
   return out
 }
 
-export type WooAccountEmails = { ok: true; emails: Map<string, string> } | { ok: false }
-export type WooCustomerReader = (path: string) => Promise<{ data: unknown; error?: string; retryAfterMs?: number }>
+/** Why the shop could not tell whom a storefront customer id belongs to. `unavailable`: a rate limit, server error, timeout or transport failure that persisted (`attempts` reads were made; a retry later may work).
+ * `refused`: a definite 4xx answer (not retried; `status`), which only a change of the API user or route fixes. `unreadable`: an answer without a usable email field. `no-identity`: the account has neither an account
+ * email nor a billing email (or a privacy filter hides both), so nobody can say whose it is. */
+export type WooReadFailure = { ok: false; reason: 'unavailable' | 'refused' | 'unreadable' | 'no-identity' | 'budget'; recordId: string; attempts: number; status?: number }
+export type WooAccountEmails = { ok: true; emails: Map<string, string> } | WooReadFailure
+export type WooCustomerReader = (path: string, signal?: AbortSignal) => Promise<{ data: unknown; error?: string; retryAfterMs?: number }>
 
 /** (The 429 test is the same one as `isWcRateLimited` of the order-page walk; that module sits in a connector folder this layer may not import.)
  * A read that failed for a reason a second try can cure: 429, 5xx, a timeout or transport error (anything that is not a definite WooCommerce 4xx answer). A 404, 401 or 403 is never retried. */
 const isTransientWooReadError = (error: string): boolean => /^WC API error: 429\b/.test(error) || /^WC API error: 5\d\d\b/.test(error) || !/^WC API error: \d{3}\b/.test(error)
 
-/** Retry policy of the per-send shop reads (mutable so a test can set the waits to 0). `attempts` counts the first try. */
-export const wooReadRetry = { attempts: 3, backoffMs: 500, retryAfterCapMs: 10_000, sleep: (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }) }
+/**
+ * Retry policy of the per-send shop reads (mutable so a test can set the waits to 0). `attempts` counts the first try. `totalBudgetMs` caps ALL the time one pass over the accounts (one call of wooAccountEmails: every account, retries and waits included) may take, retries and waits included (the read runs
+ * inside the operator's web request); `attemptTimeoutMs` caps a single try; a try that threw (a timeout or a transport error) is retried at most `maxThrownRetries` times, because a hanging shop does not recover in a second.
+ */
+export const wooReadRetry = { attempts: 3, backoffMs: 500, retryAfterCapMs: 10_000, totalBudgetMs: 30_000, attemptTimeoutMs: 15_000, maxThrownRetries: 1, now: () => Date.now(), sleep: (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }) }
 
-/** One read with 2 retries on a transient failure: backs off 0.5 s, 1 s, honours the shop's Retry-After up to a cap (a longer one ends the retries and the caller refuses). A thrown error counts as a transient failure. */
-async function readWithRetry(read: WooCustomerReader, path: string): Promise<{ data: unknown; error?: string }> {
+type ReadOutcome = { data: unknown; error?: string; attempts: number }
+
+/** One read with retries on a transient failure: backs off 0.5 s, 1 s, honours the shop's Retry-After up to a cap (a longer one ends the retries and the caller refuses). A thrown error counts as a transient failure but is retried once at most; the whole read stops at the total budget. */
+async function readWithRetry(read: WooCustomerReader, path: string, started: number): Promise<ReadOutcome> {
   let wait = wooReadRetry.backoffMs
-  let last: { data: unknown; error?: string } = { data: null, error: 'not read' }
+  let thrown = 0
+  let last: ReadOutcome = { data: null, error: 'not read', attempts: 0 }
   for (let attempt = 1; attempt <= wooReadRetry.attempts; attempt += 1) {
     let retryAfterMs: number | undefined
+    const remaining = wooReadRetry.totalBudgetMs - (wooReadRetry.now() - started)
     try {
-      const r = await read(path)
-      if (!r.error) return r
-      last = r
+      const r = await read(path, AbortSignal.timeout(Math.max(1, Math.min(wooReadRetry.attemptTimeoutMs, remaining))))
+      if (!r.error) return { ...r, attempts: attempt }
+      last = { data: r.data, error: r.error, attempts: attempt }
       retryAfterMs = r.retryAfterMs
-      if (!isTransientWooReadError(r.error)) return r
+      if (!isTransientWooReadError(r.error)) return last
     } catch {
-      last = { data: null, error: 'transport error' }
+      last = { data: null, error: 'transport error', attempts: attempt }
+      thrown += 1
+      if (thrown > wooReadRetry.maxThrownRetries) break
     }
     if (attempt === wooReadRetry.attempts) break
-    if (retryAfterMs !== undefined) {
-      if (retryAfterMs > wooReadRetry.retryAfterCapMs) break
-      await wooReadRetry.sleep(retryAfterMs)
-    } else {
-      await wooReadRetry.sleep(wait)
-      wait *= 2
-    }
+    const pause = retryAfterMs !== undefined ? retryAfterMs : wait
+    if (retryAfterMs !== undefined && retryAfterMs > wooReadRetry.retryAfterCapMs) break
+    if (wooReadRetry.now() - started + pause >= wooReadRetry.totalBudgetMs) break
+    await wooReadRetry.sleep(pause)
+    if (retryAfterMs === undefined) wait *= 2
   }
   return last
 }
@@ -106,32 +117,48 @@ async function readWithRetry(read: WooCustomerReader, path: string): Promise<{ d
 /** WooCommerce's answer for "there is no customer with this id": HTTP 404 AND the body code `woocommerce_rest_invalid_id` (wcFetch builds `WC API error: <status> <code>: <message>`). Any other 404 (no route, WAF, wrong base path) is NOT this. */
 export const isWooCustomerGone = (error: string): boolean => /^WC API error: 404 woocommerce_rest_invalid_id(?::|\s*$)/.test(error)
 
+const statusOf = (error: string): number | undefined => { const m = /^WC API error: (\d{3})\b/.exec(error); return m ? Number(m[1]) : undefined }
+const stringField = (obj: unknown, key: string): string | undefined => {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined
+  const v = (obj as Record<string, unknown>)[key]
+  return typeof v === 'string' ? v : undefined
+}
+
 /**
  * The CURRENT WooCommerce account email of EVERY storefront customer id of the spared and held records (`wooIds`: links AND the customer ids carried by their orders), as hashes mapped to the
  * IMS record (READ ONLY: GET /customers/<id>, never a write). IMS never rewrites its own email when the person changes the address in "My account", and the storefront erases the WordPress
  * user that owns the email it is sent, so this is the address the storefront will really match. Only a 404 with the WooCommerce "invalid id" code means the customer is gone (holds nothing);
- * ANY other failure (other 404, 5xx, transport error) or an answer without a string `email` returns `ok: false` and the caller refuses the send (fail closed).
+ * ANY other failure (other 404, 5xx, transport error) or an answer without a string `email` returns `ok: false` with the reason, and the caller refuses the send (fail closed).
+ * An account whose `email` is blank, null or missing is ALWAYS refused (blank or null: `no-identity`; missing or not text: `unreadable`), whatever other accounts return and whatever its billing email says: a privacy filter that
+ * redacts some accounts looks exactly like an account with no email, and the storefront erases by the account email, so no other field can stand in for it. A billing email is never used in place of the account email.
+ * One pass has ONE time budget; running out of it after reads that succeeded is `budget` (too many accounts to check in time: a retry gives the same answer), not an outage.
  * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
-export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path) => wcFetch(path)): Promise<WooAccountEmails> {
+export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {})): Promise<WooAccountEmails> {
+  // ONE clock for the whole pass over the accounts: `totalBudgetMs` is the most this call spends on the shop, however many accounts it reads
+  const started = wooReadRetry.now()
   const emails = new Map<string, string>()
+  let answered = 0
   for (const [wooId, recordId] of wooIds) {
     if (!/^[1-9][0-9]{0,18}$/.test(wooId)) continue
     if (!cache.has(wooId)) {
-      const result = await readWithRetry(read, `/customers/${wooId}`)
+      const spent = () => answered > 0 && wooReadRetry.now() - started >= wooReadRetry.totalBudgetMs
+      // earlier accounts answered and the shared clock is already out: this is the number of accounts, not an outage
+      if (spent()) return { ok: false, reason: 'budget', recordId, attempts: 0 }
+      const result = await readWithRetry(read, `/customers/${wooId}`, started)
       if (result.error) {
-        if (isWooCustomerGone(result.error)) { cache.set(wooId, null); continue }
-        return { ok: false }
+        if (isWooCustomerGone(result.error)) { cache.set(wooId, null); answered += 1; continue }
+        if (spent()) return { ok: false, reason: 'budget', recordId, attempts: result.attempts }
+        const status = statusOf(result.error)
+        const definite = status !== undefined && status !== 429 && status < 500
+        return { ok: false, reason: definite ? 'refused' : 'unavailable', recordId, attempts: result.attempts, ...(definite ? { status } : {}) }
       }
-      const email = result.data && typeof result.data === 'object' && !Array.isArray(result.data) ? (result.data as { email?: unknown }).email : undefined
-      if (typeof email !== 'string') return { ok: false }
-      // An empty email is "unreadable" unless the account's billing email is empty too: a privacy filter that redacts customer emails answers "" for every account, and that must not read as "holds nothing".
-      if (email.trim() === '') {
-        const billing = (result.data as { billing?: unknown }).billing
-        const billingEmail = billing && typeof billing === 'object' && !Array.isArray(billing) ? (billing as { email?: unknown }).email : undefined
-        if (!(billingEmail === undefined || billingEmail === null || (typeof billingEmail === 'string' && billingEmail.trim() === ''))) return { ok: false }
-      }
+      const email = stringField(result.data, 'email')
+      const nullEmail = !!result.data && typeof result.data === 'object' && !Array.isArray(result.data) && (result.data as Record<string, unknown>).email === null
+      if (email === undefined && !nullEmail) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
+      if (email === undefined || email.trim() === '') return { ok: false, reason: 'no-identity', recordId, attempts: result.attempts }
       cache.set(wooId, emailHash(email))
+      answered += 1
     }
     const h = cache.get(wooId)
     if (h && !emails.has(h)) emails.set(h, recordId)
