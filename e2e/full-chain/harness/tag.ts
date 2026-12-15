@@ -27,6 +27,19 @@ export function runTag(runId: string): string {
   return `${TAG_PREFIX}-${runId}`
 }
 
+/**
+ * A tagged, unique invoice number for a harness-created Woo order: E2E-FC-<runId>-INV<n>.
+ *
+ * The IMS never invents an accounting invoice number (it reads the PDF plugin's
+ * `_wcpdf_invoice_number`) and HOLDS the sales invoice when there is none, so a REST-created
+ * order needs one. It must be unique per order (the Xero create is an upsert on InvoiceNumber) and
+ * obviously synthetic. `n` is a positive integer sequence within the run.
+ */
+export function taggedInvoiceNumber(runId: string, n: number): string {
+  if (!Number.isInteger(n) || n < 1) throw new Error(`taggedInvoiceNumber: n must be a positive integer, got ${n}`)
+  return `${runTag(runId)}-INV${n}`
+}
+
 /** A tagged, unique-per-call SKU. */
 export function taggedSku(runId: string, label: string): string {
   return `${TAG_PREFIX}-${runId}-${label}`.toUpperCase().slice(0, 60)

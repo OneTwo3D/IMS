@@ -80,6 +80,8 @@ import { syncChartOfAccounts } from '../lib/connectors/xero/accounts.ts'
 import { xeroReportTaxType } from '../lib/connectors/xero/tax-rate-report-type.ts'
 import { serializeXeroReleaseWitness } from '../lib/connectors/xero/tenant-guard.ts'
 import { establishXeroPinRaw } from '../lib/connectors/xero/raw-pin-establishment.ts'
+import { assertE2eDatabase } from '../e2e/full-chain/harness/db-guard.ts'
+import { planMappedRateActivation } from '../e2e/full-chain/harness/mapped-tax-rates.ts'
 
 const REQUIRED_TENANT = 'Demo Company (UK)'
 const TEMPLATE_PATH = new URL('./xero-demo-template.json', import.meta.url).pathname
@@ -537,6 +539,33 @@ async function remapTaxTypes(db: Client, resolved: Map<string, string>) {
   log(`tax type remap: ${changed} row(s) updated`)
 }
 
+/**
+ * Switch ON every IMS tax rate a WooCommerce tax rate is mapped to, when it carries a tax type the
+ * live org reports ACTIVE. An inactive mapped rate makes the importer hold the sales invoice of any
+ * order that moved money under it (wc_invoice_tax_does_not_reconcile); the product guard stays as it
+ * is and the rig is what gets fixed. Runs only against the e2e database (exact-name guard) - never
+ * stage, never production - and only after remapTaxTypes, so the types are current.
+ */
+async function activateMappedTaxRates(db: Client) {
+  assertE2eDatabase('activateMappedTaxRates')
+  const live = await xeroGet<{ TaxRates: XeroTaxRate[] }>('TaxRates')
+  if (!live.ok) throw new Error(`Could not read TaxRates: ${live.error}`)
+  const liveTypes = new Set((live.data?.TaxRates ?? []).filter((r) => r.Status === 'ACTIVE').map((r) => r.TaxType))
+  const rows = (await db.query<{ id: string; name: string; active: boolean; accounting_tax_type: string | null }>(
+    `select id, name, active, accounting_tax_type from tax_rates
+      where not active and replaced_by_id is null
+        and id in (select "taxRateId" from shopping_tax_rate_mappings)
+      order by name`,
+  )).rows.map((r) => ({ id: r.id, name: r.name, active: r.active, accountingTaxType: r.accounting_tax_type }))
+  const plan = planMappedRateActivation(rows, liveTypes)
+  for (const b of plan.blocked) console.warn(`  ! mapped tax rate "${b.rate.name}" stays INACTIVE: ${b.reason}`)
+  for (const r of plan.activate) {
+    log(`activating mapped tax rate "${r.name}" (${r.accountingTaxType})`)
+    if (!DRY_RUN) await db.query(`update tax_rates set active = true, "updatedAt" = now() where id = $1`, [r.id])
+  }
+  log(`mapped tax rates: ${plan.activate.length} activated, ${plan.blocked.length} blocked`)
+}
+
 async function applySettings(db: Client, t: Template) {
   for (const [key, value] of Object.entries(t.settingAccountMap)) {
     if (DRY_RUN) { log(`would set ${key}=${value}`); continue }
@@ -580,6 +609,7 @@ async function main() {
     const resolved = await ensureTaxRates(t)
     if (!DRY_RUN) {
       await remapTaxTypes(db, resolved)
+      await activateMappedTaxRates(db)
       await applySettings(db, t)
     } else {
       await applySettings(db, t)
