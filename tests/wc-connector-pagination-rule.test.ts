@@ -51,10 +51,9 @@ const db = {
 
 const mockDb = {
   taxRate: {
-    findFirst: async ({ where }: { where: { name: string } }) =>
-      db.taxRates.find((row) => row.name === where.name) ?? null,
-    // The mapping write resolves its rate id inside a transaction (lib/tax/writable-tax-rate.ts): no row is retired in these tests.
-    findMany: async () => [] as Row[],
+    // The import looks up the same-named rates (all of them, oldest first) before it creates one; the mapping write resolves its rate id inside a transaction (lib/tax/writable-tax-rate.ts): no row is retired in these tests.
+    findMany: async (args?: { where?: { name?: string } }) =>
+      args?.where?.name === undefined ? [] as Row[] : db.taxRates.filter((row) => row.name === args.where!.name).map((row) => ({ rate: '0', ...row })),
     create: async ({ data }: { data: Row }) => {
       const row = { id: `tr-${db.taxRates.length + 1}`, ...data }
       db.taxRates.push(row)
@@ -62,6 +61,8 @@ const mockDb = {
     },
   },
   shoppingTaxRateMapping: {
+    // No mapping exists yet in these tests (the import maps a store rate that has none).
+    findUnique: async () => null,
     upsert: async ({ create }: { create: Row }) => {
       db.mappings.push(create)
       return create
