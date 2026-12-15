@@ -20,6 +20,7 @@ let raiseThrows = false
 let raiseCalls = 0
 let healCalls: string[] = []
 let healThrows = false
+let healOptions: Array<Record<string, unknown> | undefined> = []
 
 const tx = {
   shoppingSyncLog: {
@@ -34,7 +35,7 @@ const tx = {
   },
 }
 const logged: Array<{ description: string }> = []
-mock.module('@/lib/db', { namedExports: { db: { $transaction: async (fn: (t: typeof tx) => unknown) => fn(tx), ...tx } } })
+mock.module('@/lib/db', { namedExports: { db: { $transaction: async (fn: (t: typeof tx) => unknown) => { const result = await fn(tx); calls.push('tx.commit'); return result }, ...tx } } })
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (e: { description: string }) => { logged.push(e) } } })
 mock.module('@/lib/connectors/woocommerce/sync/hand-link', {
   namedExports: {
@@ -44,7 +45,7 @@ mock.module('@/lib/connectors/woocommerce/sync/hand-link', {
     },
     readInWarehouse: async () => null,
     raiseTaskForStandingUnverifiedHold: async () => { raiseCalls += 1; if (raiseThrows) throw new Error('lock wait'); return false },
-    healHandLinkedWarehouseIdTasks: async (orderId: string) => { healCalls.push(orderId); if (healThrows) throw new Error('lock wait') },
+    healHandLinkedWarehouseIdTasks: async (orderId: string, opts?: Record<string, unknown>) => { healCalls.push(orderId); healOptions.push(opts); calls.push('heal'); if (healThrows) throw new Error('lock wait') },
     writeHandLinkedStatusRow: async (_tx: unknown, input: Record<string, unknown>) => { if (failHold) throw new Error('write failed'); calls.push('hold.write'); held.push(input); return true },
     surfaceHandLinkedWooStatusChange: async (o: Record<string, unknown>) => { surfaced.push(o); return o.status === 'cancelled' || o.status === 'pending-wdraw' },
     clearUnverifiedHandLinkedStatusRow: async (orderId: string) => { cleared.push(orderId) },
@@ -54,7 +55,7 @@ mock.module('@/lib/connectors/woocommerce/sync/withdrawal', { namedExports: { re
 mock.module('@/lib/domain/sales/wc-sync-row-families', { namedExports: { WC_ADMISSION_REFUSAL_QUEUE_MARKER: 'x' } })
 
 function reset(over: { tombstones?: number; payloadStatus?: string; live?: { status: string } | null; liveThrows?: boolean } = {}) {
-  raiseThrows = false; raiseCalls = 0; healCalls = []; healThrows = false
+  raiseThrows = false; raiseCalls = 0; healCalls = []; healOptions = []; healThrows = false
   calls.length = 0; held.length = 0; surfaced.length = 0; cleared.length = 0; logged.length = 0
   tombstones = over.tombstones ?? 0; recordedPayloadStatus = over.payloadStatus ?? 'processing'; live = over.live ?? null; liveThrows = over.liveThrows ?? false
 }
@@ -64,7 +65,7 @@ test('linking deletes the withdrawal tombstone with the link and writes the HOLD
   reset({ tombstones: 1 })
   const result = await link()
   assert.equal(result.success, true)
-  assert.deepEqual(calls, ['link.create handLinked=true', 'tombstone.delete 920', 'hold.write', 'row.resolve'])
+  assert.deepEqual(calls, ['link.create handLinked=true', 'tombstone.delete 920', 'hold.write', 'row.resolve', 'tx.commit', 'heal'])
   assert.equal(held[0].kind, 'withdrawal')
   assert.equal(held[0].status, 'pending-wdraw')
   assert.match(logged[0].description, /withdrawal or cancellation.*before the link/)
@@ -126,7 +127,9 @@ test('after the link commits the warehouse-id heal runs once for the linked orde
   reset({ payloadStatus: 'cancelled', live: null })
   assert.equal((await link()).success, true)
   assert.deepEqual(healCalls, ['so-hand'])
-  assert.ok(calls.includes('hold.write'), 'the heal follows the link transaction')
+  assert.deepEqual(healOptions, [{ freshlyLinked: true }], 'the link is committed: the heal skips the redundant hand-link pre-check and its order lock')
+  assert.ok(calls.indexOf('tx.commit') > calls.indexOf('hold.write'), 'the hold is written inside the link transaction')
+  assert.ok(calls.indexOf('heal') > calls.indexOf('tx.commit'), 'the heal runs only after the link transaction committed')
 })
 
 test('a heal that throws is logged under its own label and never fails the committed link', async () => {

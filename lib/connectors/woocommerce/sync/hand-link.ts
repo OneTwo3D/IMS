@@ -264,12 +264,15 @@ export async function resurfaceHandLinkedHoldAfterLinkWrite(tx: HandLinkedRowTx,
  * undo a recorded create, so it is best effort and the caller ignores an error). Under the order lock it points any task raised while the id was unknown at the
  * real id. A no-op for an order with no such task.
  */
-export async function healHandLinkedWarehouseIdTasks(orderId: string): Promise<void> {
+export async function healHandLinkedWarehouseIdTasks(orderId: string, options: { freshlyLinked?: boolean } = {}): Promise<void> {
   // Cheap unlocked pre-check: nearly every order is not hand-linked, and those must not queue on the order lock (a stall of up to the transaction timeout).
   // The check must NOT be "a placeholder task exists": the raiser (writeHandLinkedStatusRowOutcome) may be mid-transaction under the order lock, writing a placeholder
   // task that is not committed yet, and this pre-check would then miss it. What is already committed before ANY raise is the hand-link itself (a task is only ever
   // raised for a hand-linked storefront order), so that is what is tested; the locked transaction below then waits for a raiser in flight and sees its committed task.
-  const candidate = await db.shoppingOrderLink.findFirst({ where: { orderId, handLinked: true }, select: { id: true } })
+  // freshlyLinked: the caller is the hand-link action, AFTER its link transaction committed. The link is then certainly there, so testing for it proves nothing and
+  // would queue every link on the order lock; the committed task is the real question. That pre-check is sound here (unlike in the push sweep): every task the link
+  // transaction raised is committed together with the link.
+  const candidate = (options.freshlyLinked ? null : await db.shoppingOrderLink.findFirst({ where: { orderId, handLinked: true }, select: { id: true } }))
     ?? await db.wmsOperatorTask.findFirst({
       where: { orderId, reason: 'HAND_LINKED_WC_CANCEL', status: 'OPEN', externalOrderId: orderId, payload: { path: ['handLinked', 'warehouseIdUnknown'], equals: true } },
       select: { id: true },

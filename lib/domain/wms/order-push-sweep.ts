@@ -5164,13 +5164,16 @@ async function healHandLinkedTasksAfterIdRecorded(orderId: string, externalOrder
     const reason = scrubWmsError(error, 'write failed')
     console.error(`[wms-order-push] could not point the hand-linked warehouse task of ${orderId} at the recorded warehouse id: ${reason}`)
     // Visible to the operator, not console only: the task is still raised (it names the order reference to search by), only its warehouse id was not updated.
-    const { logActivity } = await import('@/lib/activity-log')
-    await logActivity({
-      entityType: 'SALES_ORDER', entityId: orderId, action: 'wms_hand_linked_task_heal_failed', tag: 'sync', level: 'WARNING',
-      description: `The warehouse task for this hand-linked order could not be pointed at the warehouse order id that was just recorded (${reason}). The task is still open: search the warehouse system by the order reference.`,
-      metadata: { externalOrderId },
-      resolveUser: false,
-    }).catch(() => undefined)
+    // The activity write is guarded as a whole (module load included): a failure here must not reach the caller's "could not look up link" handler, which would name the wrong cause.
+    try {
+      const { logActivity } = await import('@/lib/activity-log')
+      await logActivity({
+        entityType: 'SALES_ORDER', entityId: orderId, action: 'wms_hand_linked_task_heal_failed', tag: 'sync', level: 'WARNING',
+        description: `The warehouse task for this hand-linked order could not be pointed at the warehouse order id that was just recorded (${reason}). The task is still open: search the warehouse system by the order reference.`,
+        metadata: { externalOrderId },
+        resolveUser: false,
+      })
+    } catch { /* the activity log is best effort too: the console line above already names the failure */ }
   }
 }
 

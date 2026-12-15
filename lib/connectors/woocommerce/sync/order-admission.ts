@@ -804,12 +804,16 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         // reference because the warehouse id was not yet known. The push sweep's own heal can miss it (its unlocked pre-check sees neither the uncommitted link nor
         // the uncommitted task), so the heal runs once more now that both are committed. A no-op for an order with no such task; its own failure is logged apart.
         try {
-          await healHandLinkedWarehouseIdTasks(outcome.orderId)
+          await healHandLinkedWarehouseIdTasks(outcome.orderId, { freshlyLinked: true })
         } catch (healError) {
           console.error('wc_hand_link: could not point the link-time warehouse task at the recorded warehouse id; search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: errName(healError) })
         }
       } catch (surfaceError) {
-        console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError })
+        // Only a module that failed to load reaches here (every step above logs its own failure). The warehouse-id heal never ran either, so say so under its own label:
+        // a same-status redelivery or the push sweep's heal covers it later.
+        const surfaceErrorName = surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError
+        console.error('wc_hand_link: could not refine the link-time hold from the live WooCommerce status; the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
+        console.error('wc_hand_link: the link-time warehouse-id heal was SKIPPED because a module failed to load; if the warehouse task says the warehouse id is not yet known, search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
       }
       await logActivity({
         userId: input.userId,
