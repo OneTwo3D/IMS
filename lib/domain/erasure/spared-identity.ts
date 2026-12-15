@@ -67,8 +67,8 @@ export async function protectedIdentities(spared: string[], held: string[], save
 }
 
 /** Why the shop could not tell whom a storefront customer id belongs to. `unavailable`: a rate limit, server error, timeout or transport failure that persisted (`attempts` reads were made; a retry later may work).
- * `refused`: a definite 4xx answer (not retried; `status`), which only a change of the API user or route fixes. `unreadable`: an answer without a usable email field. `no-identity`: the account has neither an account
- * email nor a billing email (or a privacy filter hides both), so nobody can say whose it is. */
+ * `refused`: a definite 4xx answer (not retried; `status`), which only a change of the API user or route fixes. `unreadable`: an answer without a usable email field. `no-identity`: the account email is blank or hidden
+ * (a privacy filter looks the same), so nobody can say whose it is; a billing email is never used in its place. */
 export type WooReadFailure = { ok: false; reason: 'unavailable' | 'refused' | 'unreadable' | 'no-identity' | 'budget'; recordId: string; attempts: number; status?: number }
 export type WooAccountEmails = { ok: true; emails: Map<string, string> } | WooReadFailure
 export type WooCustomerReader = (path: string, signal?: AbortSignal) => Promise<{ data: unknown; error?: string; retryAfterMs?: number }>
@@ -131,7 +131,7 @@ const stringField = (obj: unknown, key: string): string | undefined => {
  * ANY other failure (other 404, 5xx, transport error) or an answer without a string `email` returns `ok: false` with the reason, and the caller refuses the send (fail closed).
  * An account whose `email` is blank, null or missing is ALWAYS refused (blank or null: `no-identity`; missing or not text: `unreadable`), whatever other accounts return and whatever its billing email says: a privacy filter that
  * redacts some accounts looks exactly like an account with no email, and the storefront erases by the account email, so no other field can stand in for it. A billing email is never used in place of the account email.
- * One pass has ONE time budget; running out of it after reads that succeeded is `budget` (too many accounts to check in time: a retry gives the same answer), not an outage.
+ * One pass has ONE time budget; running out of it after reads that succeeded is `budget` (too many accounts to check in time: a retry gives the same answer) ONLY when the read that failed started with less than a full try's time left; a read that had a full try and still failed or hung is an outage (`unavailable`), because a retry after the outage would succeed.
  * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
 export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {})): Promise<WooAccountEmails> {
@@ -145,10 +145,12 @@ export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<s
       const spent = () => answered > 0 && wooReadRetry.now() - started >= wooReadRetry.totalBudgetMs
       // earlier accounts answered and the shared clock is already out: this is the number of accounts, not an outage
       if (spent()) return { ok: false, reason: 'budget', recordId, attempts: 0 }
+      // a read whose FIRST try was given less than a full try's time was cut short by the shared clock (the number of accounts); one that got a full try and still failed or hung is the shop's fault
+      const cutShort = wooReadRetry.totalBudgetMs - (wooReadRetry.now() - started) < wooReadRetry.attemptTimeoutMs
       const result = await readWithRetry(read, `/customers/${wooId}`, started)
       if (result.error) {
         if (isWooCustomerGone(result.error)) { cache.set(wooId, null); answered += 1; continue }
-        if (spent()) return { ok: false, reason: 'budget', recordId, attempts: result.attempts }
+        if (cutShort && spent()) return { ok: false, reason: 'budget', recordId, attempts: result.attempts }
         const status = statusOf(result.error)
         const definite = status !== undefined && status !== 429 && status < 500
         return { ok: false, reason: definite ? 'refused' : 'unavailable', recordId, attempts: result.attempts, ...(definite ? { status } : {}) }

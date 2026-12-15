@@ -219,3 +219,25 @@ test('wooAccountEmails: the 30 s budget is ONE clock for the whole pass over the
     Object.assign(wooReadRetry, original)
   }
 })
+
+test('wooAccountEmails: a shop that answers one read and then hangs past the clock is an outage (unavailable), not "too many accounts"', async () => {
+  const { wooAccountEmails, wooReadRetry } = await import('@/lib/domain/erasure/spared-identity')
+  const original = { ...wooReadRetry }
+  wooReadRetry.sleep = async () => {}
+  try {
+    let clock = 0
+    wooReadRetry.now = () => clock
+    let reads = 0
+    // account 1 answers in 1 s; account 2 starts with 29 s left (a full try), hangs for 15 s, is retried, hangs again and the clock is past 30 s
+    const r = await wooAccountEmails(new Map([['1', 'a'], ['2', 'b']]), new Map(), async () => {
+      reads += 1
+      if (reads === 1) { clock += 1_000; return { data: { email: 'a@x.test' } } }
+      clock += 15_000
+      throw new Error('The operation was aborted due to timeout')
+    })
+    assert.equal(r.ok, false)
+    assert.equal(!r.ok && r.reason, 'unavailable', 'a hang after a good read is an outage a retry can cure')
+  } finally {
+    Object.assign(wooReadRetry, original)
+  }
+})

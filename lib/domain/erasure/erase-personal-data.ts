@@ -498,9 +498,18 @@ async function eraseUnderLocksInTx(
   const storefrontCustomerIds = eraseCustomer && customerId ? [before?.externalCustomerId, ...links.map((l) => l.externalCustomerId)] : []
   // The storefront-account signal for the accounting verdict (read before the links go): the customer row's id, its WooCommerce links, and the erased orders' own storefront customer ids (the only
   // source for an order-only erasure, where the customer stays live and its own ids are not read). Orders imported before the order column existed carry no id and give no signal.
+  // An order-only erasure of an order that carries no storefront id (a legacy order) also reads the LIVE customer's own row id and WooCommerce links, for this signal only (never for the scrub, and nothing of
+  // the customer is erased): the customer is known to the storefront, so the delete-by date is floored at the erasure date like a newer order. This only ever adds a signal, so the date can only get later.
+  const liveCustomerSignal = !eraseCustomer && customerId && orderStorefrontIds.some((id) => id == null)
+    ? await Promise.all([
+      tx.customer.findUnique({ where: { id: customerId }, select: { externalCustomerId: true } }),
+      tx.shoppingCustomerLink.findMany({ where: { customerId, connector: 'woocommerce' }, select: { externalCustomerId: true } }),
+    ])
+    : null
   const storefrontSignalIds: Array<number | string | null> = [
     ...(eraseCustomer ? [before?.externalCustomerId ?? null] : []),
     ...links.filter((l) => l.connector === 'woocommerce').map((l) => l.externalCustomerId),
+    ...(liveCustomerSignal ? [liveCustomerSignal[0]?.externalCustomerId ?? null, ...liveCustomerSignal[1].map((l) => l.externalCustomerId)] : []),
     ...orderStorefrontIds,
   ]
   const storefrontHistory = hasStorefrontHistory(storefrontSignalIds)
