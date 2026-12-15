@@ -4,7 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search } from 'lucide-react'
 import type { SearchGroup } from '@/lib/shell/global-search'
-import { deriveSearchView, type SearchSettled } from '@/lib/shell/search-view'
+import { deriveSearchView, settleFromResponse, type SearchSettled } from '@/lib/shell/search-view'
 import { ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
 // Same 3-character floor the order lists and the search API enforce.
@@ -24,10 +24,12 @@ export function GlobalSearch() {
   const [settled, setSettled] = useState<SearchSettled | null>(null)
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(-1)
+  // Bumped when the user edits the box after a failed answer, so the same query is fetched again (errors are never reused).
+  const [attempt, setAttempt] = useState(0)
 
   const q = query.trim()
   // Results count only while they answer the query in the box; `loading` is derived, so it cannot stick.
-  const { searchable, groups, loading } = deriveSearchView(q, MIN_CHARS, settled)
+  const { searchable, groups, loading, error } = deriveSearchView(q, MIN_CHARS, settled)
   const flat = useMemo(() => groups.flatMap((g) => g.hits), [groups])
 
   useEffect(() => {
@@ -36,20 +38,20 @@ export function GlobalSearch() {
     const timer = setTimeout(async () => {
       try {
         const res = await fetch(`/api/shell/search?q=${encodeURIComponent(q)}`, { signal: controller.signal, cache: 'no-store' })
-        if (!res.ok) throw new Error('search failed')
-        const data = (await res.json()) as { groups: SearchGroup[] }
+        // A 429 or server error is an error state, not "no results"; it is refetched on the next edit, never reused.
+        const data = res.ok ? ((await res.json()) as { groups: SearchGroup[] }) : null
         if (controller.signal.aborted) return
-        setSettled({ q, groups: data.groups })
+        setSettled(settleFromResponse(q, res.status, data ? data.groups : null))
         setActive(-1)
-      } catch (error) {
-        if ((error as Error).name !== 'AbortError') setSettled({ q, groups: [] })
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') setSettled({ q, groups: [], error: 'failed' })
       }
     }, 250)
     return () => {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [q, searchable])
+  }, [q, searchable, attempt])
 
   // "/" focuses the search unless the user is typing somewhere.
   useEffect(() => {
@@ -105,7 +107,8 @@ export function GlobalSearch() {
 
   const panelOpen = open && q.length > 0
   const showPanel = panelOpen && searchable && groups.length > 0
-  const empty = searchable && !loading && groups.length === 0
+  const empty = searchable && !loading && !error && groups.length === 0
+  const errorText = error === 'busy' ? 'Search is busy. Wait a moment and try again.' : 'Search is unavailable. Try again.'
   // Index of each group's first option within the flat list (for aria-activedescendant).
   const offsets = groups.map((_, gi) => groups.slice(0, gi).reduce((n, g) => n + g.hits.length, 0))
 
@@ -136,6 +139,7 @@ export function GlobalSearch() {
         value={query}
         onChange={(e) => {
           setQuery(e.target.value)
+          if (error) setAttempt((n) => n + 1)
           setActive(-1)
           setOpen(true)
         }}
@@ -150,7 +154,7 @@ export function GlobalSearch() {
         /
       </kbd>
       <div role="status" aria-live="polite" className="sr-only">
-        {searchable && !loading ? (flat.length ? `${flat.length} results` : 'No results') : ''}
+        {searchable && !loading ? (error ? errorText : flat.length ? `${flat.length} results` : 'No results') : ''}
       </div>
       <div
         hidden={!panelOpen}
@@ -158,6 +162,11 @@ export function GlobalSearch() {
       >
         {!searchable && <p className="px-3 py-2 text-muted-foreground">Type at least {MIN_CHARS} characters to search.</p>}
         {searchable && loading && groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">Searching…</p>}
+        {searchable && error && (
+          <p role="alert" className="px-3 py-2 font-semibold text-destructive">
+            {errorText}
+          </p>
+        )}
         {empty && <p className="px-3 py-2 text-muted-foreground">No orders, products or customers match “{q}”.</p>}
         <div id={listId} role="listbox" aria-label="Search results" hidden={groups.length === 0 || !searchable}>
           {groups.map((group, gi) => (
