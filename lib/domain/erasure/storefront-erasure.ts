@@ -86,7 +86,7 @@ async function wooReadRefusal(earlier: EarlierErasure, failure: WooReadFailure):
     case 'budget':
       return `${lead} could not be checked: this person's spared and held-back records carry more storefront accounts than IMS can read in the time allowed for one check (${record} was the next to read). Retrying gives the same answer, so IMS cannot check that erasing this person leaves that record alone. ${tail} Check those storefront accounts by hand in WP admin (Users) and erase this person there (Tools > Erase Personal Data), then cancel the request.`
     case 'no-identity':
-      return `IMS cannot identify the storefront account of the record ${record}, which was spared (excluded) from this erasure or held back from it: the shop returns no account email and no billing email for it (the account has none, or a privacy plugin hides them), so IMS cannot check that erasing this person leaves it alone. Retrying will not help. ${tail} Check that account by hand in WP admin (Users): give it an email, or make sure the API user sees customer emails unredacted; or erase this person by hand there (Tools > Erase Personal Data) and cancel the request.`
+      return `IMS cannot identify the storefront account of the record ${record}, which was spared (excluded) from this erasure or held back from it: the shop returns no account email for it (blank or hidden by a privacy plugin; a billing email is not used in its place), so IMS cannot check that erasing this person leaves it alone. Retrying will not help. ${tail} Check that account by hand in WP admin (Users): give it an email, or make sure the API user sees customer emails unredacted; or erase this person by hand there (Tools > Erase Personal Data) and cancel the request.`
   }
 }
 

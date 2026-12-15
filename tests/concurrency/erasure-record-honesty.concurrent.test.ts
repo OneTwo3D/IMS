@@ -451,3 +451,70 @@ test('[erasure record] a customer with a storefront id is retained-legal-obligat
   assert.equal(ko.systems.accounting, 'retained-legal-obligation')
   assert.ok(Number(ko.retention!.accounting!.retainUntil.slice(0, 4)) >= year + 6, `order-only erasure dated from the erasure date, got ${JSON.stringify(ko.retention)}`)
 })
+
+test('[erasure record] the storefront signal from a customer\'s WooCommerce LINK alone counts; a non-WooCommerce link does not; an order-only erasure of a legacy order reads the live customer', { skip }, async (t) => {
+  const db = await loadDb()
+  const { eraseCustomerPersonalData, eraseOrderPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  const uniq = () => String(Math.floor(Math.random() * 1_000_000_000) + 1_000_000)
+  const mkCustomer = (extra: Record<string, unknown> = {}) => db.customer.create({ data: { firstName: 'Zebediah', lastName: 'Quillfeather', email: `lk.${randomUUID().slice(0, 8)}@example.test`, ...extra } })
+  const created: string[] = []
+  const mkOrder = async (customerId: string, extra: Record<string, unknown> = {}) => { const o = await db.salesOrder.create({ data: { orderNumber: `LKH-${randomUUID().slice(0, 8)}`, status: 'PROCESSING', currency: 'GBP', customerId, customerName: NAME, subtotalForeign: 1, totalForeign: 1, subtotalBase: 1, totalBase: 1, ...extra } as never }); created.push(o.id); return o }
+  const old = new Date('2025-01-10T10:00:00Z')
+  const wooOrderLink = (orderId: string) => db.shoppingOrderLink.create({ data: { orderId, connector: 'woocommerce', externalOrderId: uniq() } })
+  // (a) no id on the row, only a WooCommerce link, an old Woo-linked order: the link is the signal
+  const linkOnly = await mkCustomer()
+  await db.shoppingCustomerLink.create({ data: { customerId: linkOnly.id, connector: 'woocommerce', externalCustomerId: uniq() } })
+  const linkOnlyOrder = await mkOrder(linkOnly.id, { createdAt: old })
+  await wooOrderLink(linkOnlyOrder.id)
+  // (b) only a link of ANOTHER connector, an old order with no Woo link: no signal and no ledger trace
+  const otherLink = await mkCustomer()
+  await db.shoppingCustomerLink.create({ data: { customerId: otherLink.id, connector: 'other-shop', externalCustomerId: uniq() } })
+  await mkOrder(otherLink.id, { createdAt: old })
+  // (c) order-only erasure of a legacy order (no order-level id), the live customer has a WooCommerce link: dated from the erasure date
+  const liveLink = await mkCustomer()
+  await db.shoppingCustomerLink.create({ data: { customerId: liveLink.id, connector: 'woocommerce', externalCustomerId: uniq() } })
+  const liveLinkOrder = await mkOrder(liveLink.id, { createdAt: old })
+  await wooOrderLink(liveLinkOrder.id)
+  await mkOrder(liveLink.id)
+  // (d) same, but the live customer's only link is another connector's: still dated from the order (today's behaviour)
+  const liveOther = await mkCustomer()
+  await db.shoppingCustomerLink.create({ data: { customerId: liveOther.id, connector: 'other-shop', externalCustomerId: uniq() } })
+  const liveOtherOrder = await mkOrder(liveOther.id, { createdAt: old })
+  await wooOrderLink(liveOtherOrder.id)
+  await mkOrder(liveOther.id)
+  // (e) order-only erasure of a legacy order, the live customer carries its OWN storefront id on the row and no link at all
+  const liveRow = await mkCustomer({ externalCustomerId: Number(uniq()) })
+  const liveRowOrder = await mkOrder(liveRow.id, { createdAt: old })
+  await wooOrderLink(liveRowOrder.id)
+  await mkOrder(liveRow.id)
+  const custs = [linkOnly.id, otherLink.id, liveLink.id, liveOther.id, liveRow.id]
+  t.after(async () => {
+    // by the ids recorded at creation: an order-only erasure sets the order's customerId to null, so a lookup by customer would miss it
+    const orders = created
+    await db.shoppingOrderLink.deleteMany({ where: { orderId: { in: orders } } })
+    await db.activityLog.deleteMany({ where: { entityId: { in: [...orders, ...custs] } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: orders } } })
+    await db.customer.deleteMany({ where: { id: { in: custs } } })
+  })
+  const year = new Date().getUTCFullYear()
+  type Rec = { systems: Record<string, string>; retention?: { accounting?: { retainUntil: string } } }
+  const rec = async (entityType: 'CUSTOMER' | 'SALES_ORDER', entityId: string) => (await db.activityLog.findFirstOrThrow({ where: { entityType, entityId, action: 'gdpr_erasure_recorded' } })).metadata as Rec
+  const until = (r: Rec) => Number(r.retention!.accounting!.retainUntil.slice(0, 4))
+  for (const c of [linkOnly, otherLink]) assert.equal((await eraseCustomerPersonalData(c.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const a = await rec('CUSTOMER', linkOnly.id)
+  assert.equal(a.systems.accounting, 'retained-legal-obligation')
+  assert.ok(until(a) >= year + 6, `a WooCommerce link alone dates from the erasure date, got ${JSON.stringify(a.retention)}`)
+  assert.equal((await rec('CUSTOMER', otherLink.id)).systems.accounting, 'not-applicable', 'a non-WooCommerce link is not a storefront signal')
+  assert.equal((await eraseOrderPersonalData(liveLinkOrder.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  assert.equal((await eraseOrderPersonalData(liveOtherOrder.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const c = await rec('SALES_ORDER', liveLinkOrder.id)
+  assert.equal(c.systems.accounting, 'retained-legal-obligation')
+  assert.ok(until(c) >= year + 6, `legacy order, live customer with a WooCommerce link: floored at the erasure date, got ${JSON.stringify(c.retention)}`)
+  assert.equal((await eraseOrderPersonalData(liveRowOrder.id, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const e = await rec('SALES_ORDER', liveRowOrder.id)
+  assert.equal(e.systems.accounting, 'retained-legal-obligation')
+  assert.ok(until(e) >= year + 6, `legacy order, live customer with its own storefront id on the row: floored at the erasure date, got ${JSON.stringify(e.retention)}`)
+  const d = await rec('SALES_ORDER', liveOtherOrder.id)
+  assert.equal(d.systems.accounting, 'retained-legal-obligation')
+  assert.ok(until(d) < year + 6, `a non-WooCommerce link does not floor the date; dated from the 2025 order, got ${JSON.stringify(d.retention)}`)
+})
