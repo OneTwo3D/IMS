@@ -87,6 +87,8 @@ export type ClearContext = ReversalContext & { invoiceVoided: boolean }
 
 export type ReversalContext = {
   wcHandled: boolean
+  /** The invoice is VOIDED: the removal is then covered by that, not by a WooCommerce refund, so the alert names no refund split. */
+  invoiceVoided?: boolean
   chargebackManualReason?: string
 }
 
@@ -208,7 +210,7 @@ export async function handleDetectedReversal(
   // not happened, because neither is written after one.
   // -----------------------------------------------------------------------------------------------
   const failures: string[] = []
-  const ctx: ReversalContext = { wcHandled, chargebackManualReason }
+  const ctx: ReversalContext = { wcHandled, chargebackManualReason, invoiceVoided: opts.invoiceVoided }
   // Always surface for manual review — a WC-handled reversal is flagged too (it may
   // only partially explain the removal), just with WC context.
   try {

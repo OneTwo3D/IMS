@@ -58,6 +58,8 @@ const state = {
   settingsMap: {} as Record<string, string>,
   /** The removal records the retry reads (REMOVED, no credit note, OPERATOR_DECISION), with the order they sit on. */
   removalRecords: [] as Row[],
+  /** WooCommerce refunds on the order (externalRefundId set): what the poller's window query and the refunded-gross sum read. */
+  wcRefunds: [] as Row[],
   /** The order in which the cursor write and the credit-note action happened. */
   removalEvents: [] as string[],
   raiseCalls: [] as Array<{ orderId: string; recordId: string }>,
@@ -147,6 +149,7 @@ function reset(): void {
   state.settingUpserts = []
   state.settingsMap = {}
   state.removalRecords = []
+  state.wcRefunds = []
   state.removalEvents = []
   state.raiseCalls = []
   state.raiseResult = { raised: false, reason: 'the credit note was refused: Cannot refund a cancelled order — manual credit note required' }
@@ -431,13 +434,17 @@ const dbDouble: Record<string, unknown> = {
       return { count }
     },
   },
-  salesOrderRefund: { findFirst: async () => null },
+  salesOrderRefund: {
+    // The poller's window query (a WooCommerce refund in the window) is the only findFirst that names an externalRefundId; the chargeback lookup finds nothing.
+    findFirst: async ({ where }: { where: Row }) => (where.externalRefundId !== undefined && state.wcRefunds.length > 0 ? { id: state.wcRefunds[0]!.id } : null),
+    findMany: async ({ where }: { where: { createdAt?: { gte?: Date } } }) => state.wcRefunds.filter((r) => !where.createdAt?.gte || (r.createdAt as Date) >= where.createdAt.gte),
+  },
   // o3d-cdhl: clearing paidAt also appends the shortfall history inside one transaction; no shortfall exists in these fixtures.
   $transaction: async (fn: (tx: unknown) => unknown) => fn(dbDouble),
   salesOrderPaidEvent: { create: async () => ({}) },
   salesOrder: {
     // The removal credit note's free-shortfall read: the recorded shortfall of the order a removal record belongs to.
-    findUnique: async ({ where }: { where: { id: string } }) => { const rec = state.removalRecords.find((r) => r.orderId === where.id); return rec ? { paymentRemovedForeign: (rec.order as { paymentRemovedForeign?: unknown }).paymentRemovedForeign ?? null } : null },
+    findUnique: async ({ where }: { where: { id: string } }) => { const rec = state.removalRecords.find((r) => r.orderId === where.id); return rec ? { paymentRemovedForeign: (rec.order as { paymentRemovedForeign?: unknown }).paymentRemovedForeign ?? null, currency: 'GBP' } : null },
     findMany: async ({ where }: { where: Row }) => state.salesOrders.filter((r) => rowMatches(r, where)),
     updateMany: async () => ({ count: 0 }),
     update: async ({ where, data }: { where: { id: unknown }; data: Row }) => {
@@ -1893,4 +1900,19 @@ test('o3d-hqvrp.395: the report of a restoration says what was withdrawn, and ra
   assert.equal(state.activity.some((a) => a.level === 'ERROR'), false)
   await reportRemovalWithdrawals('so_1', 'SO-0001', '30', 'GBP', { withdrawn: [], partlyRestored: [], blocked: [{ recordId: 'r2', refundId: 'refund-2', reasons: ['already sent'] }], uncreditedResolved: [], handCredits: [], leftover: 0 as never })
   assert.equal(state.activity.some((a) => a.action === 'payment_removal_credit_note_withdraw_blocked' && a.level === 'ERROR'), true)
+})
+
+test('the reversal alert gets the poll window: a WooCommerce refund in it is split against the withdrawn removal, through the poller\'s own wiring', async () => {
+  reset()
+  state.invoices = [{ InvoiceID: 'XS1', Type: 'ACCREC', Status: 'AUTHORISED', AmountPaid: 0, AmountDue: 100 }]
+  state.salesOrders = [paidOrderRow()]
+  state.removalRecords = [removalRecord({ orderId: 'so_1', ledgerAction: 'WITHDRAWN_FOR_CHARGEBACK', order: { id: 'so_1', orderNumber: 'SO-0001', externalOrderNumber: null, paymentRemovedForeign: '30' } })]
+  state.wcRefunds = [{ id: 'wc_1', createdAt: new Date(), externalRefundId: 9001, totalForeign: '30', totalsBasis: 'GROSS', lines: [] }]
+
+  await poll()
+
+  const alert = state.notifications.find((n) => n.title === 'Payment reversal detected')
+  assert.ok(alert, 'the reversal was alerted')
+  assert.match(alert.message ?? '', /records a payment removal of 30 GBP/)
+  assert.match(alert.message ?? '', /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
 })

@@ -425,6 +425,28 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
   }
 }
 
+/** The total of the removals waiting for their chargeback (WITHDRAWN_FOR_CHARGEBACK): exactly the set `finalizeRemovalsWithdrawnForChargeback` finalises, so the reversal alert and the removal report split against one figure. Call under the order lock. */
+export async function removalsAwaitingChargebackTotal(tx: Prisma.TransactionClient, orderId: string): Promise<Decimal> {
+  const records = await tx.paymentRemovalReconciliation.findMany({ where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, select: { amountForeign: true } })
+  return records.reduce((acc, r) => acc.plus(toDecimal(r.amountForeign)), toDecimal(0))
+}
+
+/**
+ * THE REMOVAL A WOOCOMMERCE REFUND IS SPLIT AGAINST, for the reversal alert (call under the order lock). The gates are the clear's own (`appendShortfallCleared`): a recorded shortfall, and no chargeback refund
+ * (a chargeback credits the whole order, so no removal report is written). The figure is the removals already withdrawn ahead of the chargeback when there are any (exactly what the clear finalises and reports),
+ * else the recorded shortfall: with a refund covering the reversal no chargeback is raised, so the removal is still waiting or carries a live credit note, and the clear withdraws it. Best effort: the alert and the
+ * clear are separate transactions, so a refund or removal change between them can still make the report differ; the report is authoritative.
+ */
+export async function removalForRefundSplit(tx: Prisma.TransactionClient, orderId: string): Promise<{ removal: Decimal; currency: string } | null> {
+  const order = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { paymentRemovedForeign: true, currency: true } })
+  if (!order || order.paymentRemovedForeign == null) return null
+  const shortfall = toDecimal(order.paymentRemovedForeign)
+  if (compareDecimal(shortfall, 0) <= 0) return null
+  if (await tx.salesOrderRefund.findFirst({ where: { orderId, chargeback: true, deletedAt: null }, select: { id: true } })) return null
+  const awaiting = await removalsAwaitingChargebackTotal(tx, orderId)
+  return { removal: compareDecimal(awaiting, 0) > 0 ? awaiting : shortfall, currency: order.currency }
+}
+
 /**
  * A removal withdrawn ahead of a chargeback becomes final once the reversal is complete or the shortfall is gone: one that had a credit note becomes WITHDRAWN, one that never got a note (held while the reversal was
  * pending) is SUPERSEDED (nothing is left to credit it for). Returns the records finalised, so a caller can report them. Under the order lock, inside the caller's transaction.
