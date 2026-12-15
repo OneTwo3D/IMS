@@ -1,10 +1,11 @@
 'use client'
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Search } from 'lucide-react'
 import type { SearchGroup } from '@/lib/shell/global-search'
-import { deriveSearchView, searchErrorView, settleFromResponse, type SearchSettled } from '@/lib/shell/search-view'
+import { autoRetryDelayMs, deriveSearchView, searchErrorView, settleFromResponse, type SearchSettled } from '@/lib/shell/search-view'
 import { ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
 // Same 3-character floor the order lists and the search API enforce.
@@ -54,18 +55,20 @@ export function GlobalSearch() {
     }
   }, [q, searchable, attempt])
 
-  // A rate-limited answer retries itself once its Retry-After has passed (at most twice per query, so it never polls forever).
+  // A rate-limited answer retries itself once its Retry-After has passed (at most MAX_AUTO_RETRIES per query, so it never polls forever).
+  // `settled` is a dependency: every new busy answer is a new object, so the next retry is scheduled even when Retry-After is unchanged.
   const autoRetries = useRef({ q: '', n: 0 })
   useEffect(() => {
     if (error !== 'busy') return
     if (autoRetries.current.q !== q) autoRetries.current = { q, n: 0 }
-    if (autoRetries.current.n >= 2) return
+    const delay = autoRetryDelayMs(autoRetries.current.n, retryAfterSeconds)
+    if (delay === null) return
     const timer = setTimeout(() => {
       autoRetries.current.n += 1
       setAttempt((n) => n + 1)
-    }, (retryAfterSeconds ?? 5) * 1000)
+    }, delay)
     return () => clearTimeout(timer)
-  }, [error, q, retryAfterSeconds])
+  }, [error, q, retryAfterSeconds, settled])
 
   // "/" focuses the search unless the user is typing somewhere.
   useEffect(() => {
@@ -184,6 +187,11 @@ export function GlobalSearch() {
         {searchable && error && (
           <div className={`flex flex-wrap items-center gap-3 rounded-lg px-3 py-2 font-semibold ${errorView?.tone === 'warning' ? 'bg-warning-soft text-warning-ink' : 'text-destructive'}`}>
             <p>{errorText}</p>
+            {errorView?.signIn && (
+              <Link href="/login" className="min-h-11 inline-flex items-center rounded-lg border-2 border-current px-3 text-sm font-semibold">
+                Sign in
+              </Link>
+            )}
             {errorView?.canRetry && (
               <button
                 type="button"

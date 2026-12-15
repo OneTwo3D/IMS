@@ -32,8 +32,16 @@ export function settleFromResponse(q: string, status: number, groups: SearchGrou
  * a busy answer in amber (attention, not yet an error; docs/ui-guidelines.md), and only the errors a retry can fix offer one
  * (an expired session needs a new sign-in).
  */
-export function searchErrorView(error: SearchError): { text: string; tone: 'warning' | 'danger'; canRetry: boolean } {
+export function searchErrorView(error: SearchError): { text: string; tone: 'warning' | 'danger'; canRetry: boolean; signIn?: boolean } {
   if (error === 'busy') return { text: 'Search is busy. Wait a moment and try again.', tone: 'warning', canRetry: true }
-  if (error === 'expired') return { text: 'Your session has expired. Sign in again to search.', tone: 'danger', canRetry: false }
+  if (error === 'expired') return { text: "You're signed out or need to finish signing in. Sign in to search.", tone: 'danger', canRetry: false, signIn: true }
   return { text: 'Search is unavailable. Try again.', tone: 'danger', canRetry: true }
+}
+
+/** At most this many automatic retries of a rate-limited search per query. */
+export const MAX_AUTO_RETRIES = 2
+
+/** The wait before the next automatic retry of a busy answer (its Retry-After, else 5 s), or null once `done` retries have been made. */
+export function autoRetryDelayMs(done: number, retryAfterSeconds: number | undefined): number | null {
+  return done >= MAX_AUTO_RETRIES ? null : (retryAfterSeconds ?? 5) * 1000
 }
