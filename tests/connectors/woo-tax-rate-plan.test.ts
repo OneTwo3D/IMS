@@ -5,6 +5,7 @@ import {
   ADOPTION_REASONS, DELETE_REASONS, WOO_TAX_BLOCKER_CODES, WOO_TAX_FINDING_CODES, identityOfMapping, identityOfWoo, normaliseStoreIdentity, ownedWooIdsFromRecords, planAdoption, planWooTaxRates, revalidateWooTaxChange, sameRateIdentity,
   type WooTaxChange, type WooTaxMappingRow, type WooTaxPlan, type WooTaxPlanInput,
 } from '../../lib/connectors/woocommerce/tax-rate-plan.ts'
+import { assessStorefrontTaxMappings } from '../../lib/tax/storefront-mapping-readiness.ts'
 import { compareVatSetIdentity } from '../../lib/reconciliation-pack/vat-set-identity.ts'
 import type { WooTaxRateDetail } from '../../lib/reconciliation-pack/woo-source.ts'
 import { OTHER_STORE, STORE, consistent, ims, mapOf, woo } from '../helpers/woo-tax-fakes.ts'
@@ -663,4 +664,31 @@ test('RECHECK CREATE: the IMS rate must still be in scope with the same desired 
   assert.equal(recheck(createWorld(), 'create:rFR', (w) => { w.rates = w.rates.map((r) => (r.id === 'rFR' ? { ...r, rate: '0.2500' } : r)) }), 'IMS_RATE_CHANGED')
   assert.equal(recheck(createWorld(), 'create:rFR', (w) => { w.rates = w.rates.filter((r) => r.id !== 'rFR') }), 'IMS_RATE_CHANGED')
   assert.equal(recheck(createWorld(), 'create:rFR', (w) => { w.mappings = [...w.mappings, { externalTaxRateId: '77', taxRateId: 'rFR', externalName: 'FR VAT', externalCountry: 'FR', externalRatePct: '20.0000', externalClass: 'standard', storeIdentity: null }] }), 'MAPPING_APPEARED')
+})
+
+// [mutation: the isUkZeroRatedRate exemption removed from compareToDesired / the per-country grouping removed -> 29 DUPLICATE_COUNTERPART deletes and a country UPDATE]
+test('THE UK ZERO-RATED RATE has one counterpart PER COUNTRY: 30 EU 0% store rates mapped to it plan no DELETE and no country UPDATE, and the readiness gate passes them', () => {
+  const zeroRate = ims('rZero', { name: 'Zero Rated (0%)', rate: '0.0000', countryCode: 'gb', accountingTaxType: 'ZERORATEDOUTPUT', reportingCategory: 'DOMESTIC', taxCategory: 'ZERO' })
+  const countries = ['AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU', 'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK', 'SI', 'ES', 'SE', 'MC', 'IM', 'CH']
+  const store = countries.map((c, n) => woo(String(100 + n), { name: 'Zero Rated (0%)', country: c, rate: '0.0000', class: 'zero-rate', shipping: false }))
+  const input: Input = { woo: store, rates: [zeroRate], mappings: store.map((w) => mapOf(w, 'rZero')) }
+  const p = plan(input)
+  assert.deepEqual(p.changes.filter((c) => c.kind === 'DELETE' || (c.kind === 'UPDATE' && c.fields.some((f) => f.field === 'country'))), [], kinds(p).join(', '))
+  assert.equal(store.length, 30)
+  // the gate says the same about the same mappings
+  const gate = assessStorefrontTaxMappings({
+    storeIdentity: STORE, rates: [{ ...zeroRate, replacedById: null, countryCode: 'gb' }],
+    mappings: store.map((w) => ({ externalTaxRateId: w.id, externalName: w.name, externalCountry: w.country, externalRatePct: w.rate, storeIdentity: STORE, taxRateId: 'rZero' })),
+  })
+  assert.deepEqual(gate.findings, [])
+  // two store rates of the SAME country are still duplicates of each other
+  const dupe = woo('200', { name: 'Zero Rated (0%)', country: 'DE', rate: '0.0000', class: 'zero-rate', shipping: false })
+  input.woo.push(dupe)
+  input.mappings.push(mapOf(dupe, 'rZero'))
+  const q = plan(input)
+  assert.deepEqual(q.changes.filter((c) => c.kind === 'DELETE').map((c) => c.kind === 'DELETE' ? c.wooId : ''), ['200'])
+  // a zero rate that is NOT the UK zero-rated rate (Exempt) keeps the one-counterpart rule and its country
+  const exempt = { ...zeroRate, accountingTaxType: 'EXEMPTOUTPUT' }
+  const r = plan({ ...input, rates: [exempt] })
+  assert.ok(r.changes.some((c) => c.kind === 'DELETE'))
 })

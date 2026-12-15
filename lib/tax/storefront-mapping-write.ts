@@ -80,7 +80,7 @@ function guardedUpdateSql(key: { connector: string; externalTaxRateId: string },
   return Prisma.sql`
     UPDATE ${T} SET
       "externalName" = ${fields.externalName}, "externalCountry" = ${fields.externalCountry}, "externalRatePct" = ${fields.externalRatePct}::numeric, "externalClass" = ${fields.externalClass},
-      "taxRateId" = ${fields.taxRateId}, "updatedAt" = now(),
+      "taxRateId" = ${fields.taxRateId}, "updatedAt" = now(), last_seen_in_store_at = now(),
       store_identity = CASE WHEN ${sameMeaning(oldCol, incoming)} THEN store_identity ELSE NULL END
     WHERE connector = ${key.connector} AND "externalTaxRateId" = ${key.externalTaxRateId} AND "taxRateId" = ${guard.taxRateId}
     RETURNING false AS created`
@@ -89,8 +89,8 @@ function guardedUpdateSql(key: { connector: string; externalTaxRateId: string },
 /** The upsert: INSERT, and on a conflict either DO NOTHING (`absent`: a row that appeared meanwhile is not touched) or overwrite it. */
 function insertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, absent: boolean): Prisma.Sql {
   return Prisma.sql`
-    INSERT INTO ${T} (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "externalClass", "taxRateId", "createdAt", "updatedAt")
-    VALUES (gen_random_uuid()::text, ${key.connector}, ${key.externalTaxRateId}, ${fields.externalName}, ${fields.externalCountry}, ${fields.externalRatePct}::numeric, ${fields.externalClass}, ${fields.taxRateId}, now(), now())
+    INSERT INTO ${T} (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "externalClass", "taxRateId", "createdAt", "updatedAt", last_seen_in_store_at)
+    VALUES (gen_random_uuid()::text, ${key.connector}, ${key.externalTaxRateId}, ${fields.externalName}, ${fields.externalCountry}, ${fields.externalRatePct}::numeric, ${fields.externalClass}, ${fields.taxRateId}, now(), now(), now())
     ON CONFLICT (connector, "externalTaxRateId") ${absent ? Prisma.sql`DO NOTHING` : Prisma.sql`DO UPDATE SET
       "externalName" = EXCLUDED."externalName",
       "externalCountry" = EXCLUDED."externalCountry",
@@ -98,12 +98,14 @@ function insertSql(key: { connector: string; externalTaxRateId: string }, fields
       "externalClass" = EXCLUDED."externalClass",
       "taxRateId" = EXCLUDED."taxRateId",
       "updatedAt" = now(),
+      last_seen_in_store_at = now(),
       store_identity = CASE WHEN ${sameMeaning(oldCol, newCol)} THEN ${T}.store_identity ELSE NULL END`}
     RETURNING (xmax = 0) AS created`
 }
 
 /**
- * Creates the mapping row of (connector, externalTaxRateId) from `fields`, or overwrites it. A created row is unstamped. An existing row keeps its stamp only if the overwrite changes nothing
+ * Creates the mapping row of (connector, externalTaxRateId) from `fields`, or overwrites it. It is the WooCommerce import's write of a rate it just READ from the store, so it also stamps
+ * `last_seen_in_store_at` (the readiness check's evidence that a store id the tax writer deleted is back); the re-point and every other writer leave that column alone. A created row is unstamped. An existing row keeps its stamp only if the overwrite changes nothing
  * of what it was stamped for; otherwise the stamp is cleared by this same statement.
  */
 export async function upsertStorefrontTaxMapping(

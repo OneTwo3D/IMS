@@ -14,8 +14,10 @@
  * It never writes, and never chooses a target: which active rate a WooCommerce rate should map to is the owner's call (lib/tax/storefront-mapping-repoint.ts applies a swap to a true duplicate; a
  * DIFFERS finding is cleared on the Sync page tax-rate mapper, then `npm run woo:tax-plan -- --adopt`).
  *
- * THE STORE-RATE COMPARISON (rateMatchesStoreRate): the percentage must match. The country must match only when the IMS rate is NON-ZERO (a blank store country, or a global IMS rate, also matches): a UK
- * seller zero-rates exports and EU B2B supplies under its own UK zero rate, so a WooCommerce 0% rate of any country maps correctly to the one UK "Zero Rated (0%)" rate.
+ * THE STORE-RATE COMPARISON (storeRateMismatch, the ONE predicate of the gate, the import and the Woo tax writer's plan): the percentage must match. A UK seller zero-rates exports and EU B2B supplies
+ * under its own UK zero rate, so a WooCommerce 0% rate of ANY country maps correctly to the UK zero-RATED rate (isUkZeroRatedRate: 0%, country GB or global, Xero type ZERORATEDOUTPUT); any number of
+ * store rates of different countries may share it, and the writer keeps each one's own country. Every other rate follows the country rule: the IMS rate is global or has the store rate's country;
+ * a store rate with NO country matches only a global or GB IMS rate (the seller's own country), never a foreign one.
  */
 import type { CheckResult } from '@/lib/ops/readiness-gate'
 
@@ -28,7 +30,7 @@ export const STOREFRONT_MAPPING_FINDINGS = {
   IMS_RATE_REPLACED: 'the mapping names an IMS rate a tax re-key replaced',
   IMS_RATE_NOT_FOR_SALES: 'the mapping names an active IMS rate that is outside the storefront scope (purchase-only, or reverse charge: reverse-charge rates are not expected on a storefront mapping; confirm with finance)',
   IMS_RATE_DIFFERS_FROM_STORE_RATE: 'the percentage the mapping records for the store rate is not that of the IMS rate it names, so invoices taxed through it will not reconcile',
-  IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE: "the country the mapping records for the store rate is not the country of the (non-zero) IMS rate it names: the percentage agrees, so the tax amount does, but the order is attributed to the IMS rate's country (country / OSS reporting)",
+  IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE: "the country the mapping records for the store rate is not the country of the IMS rate it names (a 0% store rate of another country fits only the UK zero-rated rate: GB or global, Xero type ZERORATEDOUTPUT): the percentage agrees, so the tax amount does, but the order is attributed to the IMS rate's country or treatment (country / OSS reporting, VAT return boxes)",
   IMS_RATE_NO_TAX_TYPE: 'the mapping names an active IMS rate with no Xero tax type, so a sales invoice on it is refused (missing tax code)',
   STORE_HAS_NO_MAPPINGS: 'a WooCommerce store is configured but no tax-rate mapping exists, so every order tax line is unmapped (import the store rates, then adopt)',
 } as const
@@ -41,15 +43,16 @@ export type MappingRateFact = {
 }
 export type MappingFact = {
   externalTaxRateId: string; externalName: string; externalCountry: string | null; externalRatePct: string; storeIdentity: string | null; taxRateId: string
-  /** ISO time the mapping row was last written (the reader always sets it). Absent = unknown, and a writer-deleted row is then accepted. */
-  updatedAt?: string
+  /** ISO time an import last refreshed the row from the live store (only the import sets it). null / absent = never, which is no evidence the store has a deleted id again. */
+  lastSeenInStoreAt?: string | null
 }
 export type StorefrontMappingInput = {
   /** The normalised URL of the store configured now; null = none usable. */
   storeIdentity: string | null
   /**
    * Store rates whose LATEST applied record by the Woo tax writer for the configured store is a DELETE (`deletedAt`: when that record was made): the writer keeps their mapping rows (unadopted) for
-   * historic orders, and they are fine, UNLESS the row was written after the delete (an import refresh of a rate the store has since given that id again: see WRITER_DELETE_GRACE_MS).
+   * historic orders, and they are fine, UNLESS an import refreshed the row from the live store AFTER the delete (`lastSeenInStoreAt`): the store has that id again. A re-key, a re-point or a hand
+   * change of the row is not such evidence.
    */
   writerDeleted?: readonly { externalTaxRateId: string; deletedAt: string }[]
   mappings: readonly MappingFact[]
@@ -64,17 +67,13 @@ export type StorefrontMappingFinding = {
   imsRate: string | null
   /**
    * Active, sales-capable, not replaced IMS rates a human may pick from; never chosen for the operator. `candidateKind` says which: 'duplicates' = true duplicates of the rate the mapping names now
-   * (what tax:mapping-repoint accepts), 'matching' = rates that match the STORE rate (percentage and the country rule) and have a Xero tax type (for the DIFFERS findings).
+   * (what tax:mapping-repoint accepts), 'matching' = rates that match the STORE rate (percentage and the country rule) and have a Xero tax type (the DIFFERS findings), 'both' = either (the
+   * inactive / replaced / not-for-sales / untyped findings: a duplicate is a re-point, a matching rate of another country is a mapper change).
    */
   candidates: string[]
-  candidateKind: 'duplicates' | 'matching'
+  candidateKind: 'duplicates' | 'matching' | 'both'
 }
 
-/**
- * A mapping row written within this long after the writer's DELETE record is still the writer's own unstamping write (the record is stamped by the database at the transaction's start, the row
- * by the client a moment later), not an import refresh. Any later write to the row is a refresh of a store rate that is live again.
- */
-export const WRITER_DELETE_GRACE_MS = 30_000
 
 export const isSalesUsable = (r: MappingRateFact): boolean => r.active && r.replacedById === null && !r.reverseCharge && (r.usedFor === 'BOTH' || r.usedFor === 'SALES')
 
@@ -106,25 +105,28 @@ export function differingRateField(reference: MappingRateFact, to: MappingRateFa
   return null
 }
 
-/**
- * Whether an IMS rate fits a store rate: the same percentage, and (only when the IMS rate is NON-ZERO) a country that is global, the store rate's, or the store rate has none. A zero IMS rate matches
- * a zero store rate of ANY country: a UK seller zero-rates exports and EU B2B supplies under its own UK zero rate.
- */
+/** The UK zero-rated rate a 0% store rate of any country may map to (exports and EU B2B are zero-rated under the seller's own UK rate): 0%, country GB or global, Xero type ZERORATEDOUTPUT (not Exempt / No VAT). */
+export function isUkZeroRatedRate(r: { rate?: string; countryCode?: string | null; accountingTaxType: string | null }): boolean {
+  return r.rate !== undefined && Math.abs(Number(r.rate)) < 0.000001 && (ctry(r.countryCode) === '' || ctry(r.countryCode) === 'GB') && (r.accountingTaxType ?? '').trim() === 'ZERORATEDOUTPUT'
+}
+
+/** Whether an IMS rate fits a store rate: storeRateMismatch is null. */
 export function rateMatchesStoreRate(r: MappingRateFact, wc: { ratePct: number; country: string | null }): boolean {
   return storeRateMismatch(r, wc) === null
 }
 
-/** What keeps an IMS rate from fitting a store rate: its percentage, or (a non-zero rate only) its country. null = it fits. */
+/** What keeps an IMS rate from fitting a store rate: its percentage, or its country (never for the UK zero-rated rate against a 0% store rate). null = it fits. */
 export function storeRateMismatch(r: MappingRateFact, wc: { ratePct: number; country: string | null }): 'percentage' | 'country' | null {
   const pct = Number(r.rate ?? NaN) * 100
   if (!(Math.abs(pct - wc.ratePct) < 0.0001)) return 'percentage'
-  if (Math.abs(pct) < 0.0001) return null
+  if (isUkZeroRatedRate(r)) return null
   const store = ctry(wc.country)
-  return store === '' || ctry(r.countryCode) === '' || ctry(r.countryCode) === store ? null : 'country'
+  const ims = ctry(r.countryCode)
+  if (store === '') return ims === '' || ims === 'GB' ? null : 'country'
+  return ims === '' || ims === store ? null : 'country'
 }
 
 /** The IMS rate an IMPORT may map a NEW store rate to: active, sales-usable, with a Xero tax type, matching the store rate (rateMatchesStoreRate). The oldest wins; none = null. */
-
 export function pickImportTarget(namesakes: readonly MappingRateFact[], wc: { ratePct: number; country: string | null }): MappingRateFact | null {
   return namesakes.filter((r) => isSalesUsable(r) && r.accountingTaxType !== null && rateMatchesStoreRate(r, wc))[0] ?? null
 }
@@ -141,7 +143,7 @@ export function assessStorefrontTaxMappings(input: StorefrontMappingInput): { fi
     // A row the Woo tax writer kept when it deleted the store rate (history for old orders): unadopted by design, never a finding. Not when the row was written AFTER the delete: an import refresh
     // means the store has that id again (a restored database, a reset auto-increment) and the row now stands for a live rate.
     const deletedAt = writerDeleted.get(m.externalTaxRateId)
-    if (m.storeIdentity === null && deletedAt !== undefined && (m.updatedAt === undefined || Date.parse(m.updatedAt) <= deletedAt + WRITER_DELETE_GRACE_MS)) continue
+    if (m.storeIdentity === null && deletedAt !== undefined && !(m.lastSeenInStoreAt != null && Date.parse(m.lastSeenInStoreAt) > deletedAt)) continue
     const rate = byId.get(m.taxRateId) ?? null
     // A replaced rate's duplicates are judged against the END of its chain (the live code a re-key gave it), so the replacement itself is a candidate.
     const reference = rate === null ? null : endOfReplacementChain(rate, byId) ?? rate
@@ -152,7 +154,9 @@ export function assessStorefrontTaxMappings(input: StorefrontMappingInput): { fi
     const matching = input.rates.filter((r) => r.id !== rate?.id && isSalesUsable(r) && r.accountingTaxType !== null && r.accountingTaxType.trim() !== '' && rateMatchesStoreRate(r, store)).map((r) => `${r.name} [${r.id}]`).sort()
     const add = (code: StorefrontMappingFindingCode): void => {
       const differs = code === 'IMS_RATE_DIFFERS_FROM_STORE_RATE' || code === 'IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE'
-      findings.push({ code, externalTaxRateId: m.externalTaxRateId, externalName: m.externalName, imsRate: rate === null ? null : `${rate.name} [${rate.id}]`, candidates: differs ? matching : duplicates, candidateKind: differs ? 'matching' : 'duplicates' })
+      const both = [...new Set([...duplicates, ...matching])].sort()
+      const kind = differs ? 'matching' : rate === null || code.startsWith('MAPPING_') || code === 'STORE_NOT_IDENTIFIED' ? 'duplicates' : 'both'
+      findings.push({ code, externalTaxRateId: m.externalTaxRateId, externalName: m.externalName, imsRate: rate === null ? null : `${rate.name} [${rate.id}]`, candidates: kind === 'matching' ? matching : kind === 'both' ? both : duplicates, candidateKind: kind })
     }
     if (input.storeIdentity === null) add('STORE_NOT_IDENTIFIED')
     else if (m.storeIdentity === null) add('MAPPING_NOT_ADOPTED')
@@ -174,7 +178,9 @@ export function assessStorefrontTaxMappings(input: StorefrontMappingInput): { fi
 /** One line per finding, the whole list (never a top-N). */
 export function renderStorefrontMappingFinding(f: StorefrontMappingFinding): string {
   const target = f.imsRate === null ? '' : ` -> ${f.imsRate}`
-  const what = f.candidateKind === 'matching' ? 'active rates matching the store rate: same percentage and country rule, with a Xero tax type' : 'active duplicates: same Xero tax type, percentage, country, category'
+  const what = f.candidateKind === 'matching' ? 'active rates matching the store rate: same percentage and country rule, with a Xero tax type'
+    : f.candidateKind === 'both' ? 'active duplicates of the mapped rate, or rates matching the store rate (same percentage and country rule, with a Xero tax type)'
+    : 'active duplicates: same Xero tax type, percentage, country, category'
   const hint = f.candidates.length > 0 ? ` (${what}: ${f.candidates.join('; ')})` : ''
   return `Woo rate ${f.externalTaxRateId} "${f.externalName}"${target}: ${STOREFRONT_MAPPING_FINDINGS[f.code]}${hint}`
 }
@@ -188,7 +194,7 @@ export function storefrontMappingCheckResult(input: StorefrontMappingInput): Che
   return {
     kind: 'fail',
     reasons: [
-      `${rows.size} of ${mappingCount} storefront tax-rate mapping(s) are not usable. Fix: npm run tax:mapping-repoint (--map <woo id>=<IMS rate id> to an active duplicate), then npm run woo:tax-plan -- --adopt. A finding that the IMS rate differs from the store rate (percentage or country) cannot be cleared by tax:mapping-repoint, which only swaps true duplicates: re-map the row to a listed matching rate on the Sync page tax-rate mapper (Sync > Tax Rates), then npm run woo:tax-plan -- --adopt. An unadopted row for a store rate that no longer exists can never be adopted: if the Woo tax writer deleted it (an applied DELETE record) it is accepted here; otherwise confirm in WooCommerce that the rate is gone and that no order uses it, then delete the mapping on Sync > Tax Rates. A store rate that has no mapping row at all is not seen here: woo:tax-plan lists it`,
+      `${rows.size} of ${mappingCount} storefront tax-rate mapping(s) are not usable. Fix: npm run tax:mapping-repoint (--map <woo id>=<IMS rate id> to an active duplicate), then npm run woo:tax-plan -- --adopt. A finding that the IMS rate differs from the store rate (percentage or country), and a target that is not a duplicate of the mapped rate (a 0% store rate of another country re-mapped to the UK zero-rated rate), cannot be cleared by tax:mapping-repoint, which only swaps true duplicates: re-map the row to a listed matching rate on the Sync page tax-rate mapper (Sync > Tax Rates), then npm run woo:tax-plan -- --adopt. An unadopted row for a store rate that no longer exists can never be adopted: if the Woo tax writer deleted it (an applied DELETE record) it is accepted here; otherwise confirm in WooCommerce that the rate is gone, and delete the mapping on Sync > Tax Rates ONLY if no imported order carries that rate id (orders on it resolve their tax through this row; if some do, ask finance, do not delete it). A writer-deleted row an import has since refreshed from the store is listed too: the store has that id again, so adopt it. A store rate that has no mapping row at all is not seen here: woo:tax-plan lists it`,
       ...findings.map(renderStorefrontMappingFinding),
     ],
     detail: { mappings: mappingCount, rowsAffected: rows.size, findings: findings.length },
@@ -196,7 +202,7 @@ export function storefrontMappingCheckResult(input: StorefrontMappingInput): Che
 }
 
 type ReadClient = {
-  shoppingTaxRateMapping: { findMany(args: { where: { connector: string } }): Promise<Array<{ externalTaxRateId: string; externalName: string; externalCountry: string | null; externalRatePct: { toString(): string }; storeIdentity: string | null; taxRateId: string; updatedAt?: Date }>> }
+  shoppingTaxRateMapping: { findMany(args: { where: { connector: string } }): Promise<Array<{ externalTaxRateId: string; externalName: string; externalCountry: string | null; externalRatePct: { toString(): string }; storeIdentity: string | null; taxRateId: string; lastSeenInStoreAt?: Date | null }>> }
   taxRate: { findMany(args: { select: Record<string, true> }): Promise<Array<Omit<MappingRateFact, 'rate'> & { rate?: { toString(): string } }>> }
   wooTaxRateWrite: { findMany(args: { where: { storeIdentity: string; status: string; kind: { in: string[] } }; orderBy: { createdAt: 'asc' }; select: { kind: true; wooTaxRateId: true; createdAt: true } }): Promise<Array<{ kind: string; wooTaxRateId: string | null; createdAt: Date }>> }
 }
@@ -214,7 +220,7 @@ export async function readStorefrontTaxMappingInput(client: unknown, storeIdenti
   return {
     storeIdentity,
     writerDeleted: [...last].filter(([, v]) => v.kind === 'DELETE').map(([id, v]) => ({ externalTaxRateId: id, deletedAt: v.at.toISOString() })),
-    mappings: mappings.map((m) => ({ externalTaxRateId: m.externalTaxRateId, externalName: m.externalName, externalCountry: m.externalCountry, externalRatePct: m.externalRatePct.toString(), storeIdentity: m.storeIdentity, taxRateId: m.taxRateId, updatedAt: m.updatedAt?.toISOString() })),
+    mappings: mappings.map((m) => ({ externalTaxRateId: m.externalTaxRateId, externalName: m.externalName, externalCountry: m.externalCountry, externalRatePct: m.externalRatePct.toString(), storeIdentity: m.storeIdentity, taxRateId: m.taxRateId, lastSeenInStoreAt: m.lastSeenInStoreAt?.toISOString() ?? null })),
     rates: rates.map((r) => ({ ...r, rate: r.rate === undefined ? undefined : r.rate.toString() })),
   }
 }

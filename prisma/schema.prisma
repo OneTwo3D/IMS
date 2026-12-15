@@ -4618,6 +4618,8 @@ model ShoppingTaxRateMapping {
   /// such a row does not count as ownership for the tax-rate writer until the operator's adoption step stamps it.
   storeIdentity     String?  @map("store_identity")
   taxRateId         String
+  /// Set ONLY by an import refresh from the live store (lib/tax/storefront-mapping-write.ts upsertStorefrontTaxMapping): evidence the store still has (or again has) this rate id. NULL = never.
+  lastSeenInStoreAt DateTime? @map("last_seen_in_store_at")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 

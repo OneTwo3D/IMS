@@ -7,6 +7,7 @@ import {
   STOREFRONT_MAPPING_FINDINGS,
   differingRateField,
   pickImportTarget,
+  isUkZeroRatedRate,
   rateMatchesStoreRate,
   renderStorefrontMappingFinding,
   assessStorefrontTaxMappings,
@@ -76,7 +77,7 @@ test('a fully good set passes with the count', () => {
 test('the reader maps the database rows (Decimal to text) and only asks for the woocommerce connector', async () => {
   let asked: unknown = null
   const client = {
-    shoppingTaxRateMapping: { findMany: async (args: unknown) => { asked = args; return [{ externalTaxRateId: '9', externalName: 'n', externalCountry: 'GB', externalRatePct: { toString: () => '20' }, storeIdentity: null, taxRateId: 'a', updatedAt: new Date('2026-12-02T10:00:01Z') }] } },
+    shoppingTaxRateMapping: { findMany: async (args: unknown) => { asked = args; return [{ externalTaxRateId: '9', externalName: 'n', externalCountry: 'GB', externalRatePct: { toString: () => '20' }, storeIdentity: null, taxRateId: 'a', lastSeenInStoreAt: new Date('2026-12-05T10:00:01Z') }] } },
     taxRate: { findMany: async () => [rate('a', 'A')] },
     wooTaxRateWrite: { findMany: async () => [{ kind: 'CREATE', wooTaxRateId: '7', createdAt: new Date('2026-12-01T10:00:00Z') }, { kind: 'DELETE', wooTaxRateId: '7', createdAt: new Date('2026-12-02T10:00:00Z') }, { kind: 'UPDATE', wooTaxRateId: '8', createdAt: new Date('2026-12-01T10:00:00Z') }, { kind: 'DELETE', wooTaxRateId: '8', createdAt: new Date('2026-12-02T10:00:00Z') }, { kind: 'CREATE', wooTaxRateId: '8', createdAt: new Date('2026-12-03T10:00:00Z') }] },
   }
@@ -85,7 +86,7 @@ test('the reader maps the database rows (Decimal to text) and only asks for the 
   assert.equal(got.mappings[0]!.externalRatePct, '20')
   assert.equal(got.storeIdentity, STORE)
   assert.deepEqual(got.writerDeleted, [{ externalTaxRateId: '7', deletedAt: '2026-12-02T10:00:00.000Z' }], 'only a rate whose LATEST applied record is a DELETE, with the time of that record')
-  assert.equal(got.mappings[0]!.updatedAt, '2026-12-02T10:00:01.000Z')
+  assert.equal(got.mappings[0]!.lastSeenInStoreAt, '2026-12-05T10:00:01.000Z')
 })
 
 test('the catalogue requires the check at P1 and P2, lists it at P0, and every finding code has words', () => {
@@ -143,13 +144,15 @@ test('a row the Woo tax writer kept when it deleted the store rate (unadopted, l
   assert.deepEqual(codes({ ...input([map('9', 'old', { storeIdentity: null })], rates), writerDeleted: deleted('10') }).length > 0, true)
 })
 
-// [mutation: the updatedAt comparison dropped -> the refreshed live row is accepted again]
-test('a writer-deleted row written AFTER the delete record (an import refresh of a store rate that is live again) is listed; the writer\'s own unstamping write a moment after the record is not', () => {
+// [mutation: lastSeenInStoreAt ignored (or updatedAt used again) -> the refreshed live row is accepted, or a re-pointed kept row becomes a permanent failure]
+test('a writer-deleted row an import REFRESHED from the store after the delete (the id is back) is listed; a row only re-pointed / re-keyed later (never refreshed) stays accepted', () => {
   const rates = [rate('old', 'Old', { active: false })]
-  const deletedAt = '2026-12-02T10:00:00.000Z'
-  const writerDeleted = [{ externalTaxRateId: '9', deletedAt }]
-  assert.deepEqual(codes({ ...input([map('9', 'old', { storeIdentity: null, updatedAt: '2026-12-02T10:00:00.400Z' })], rates), writerDeleted }), [], 'the writer\'s own write')
-  assert.deepEqual(codes({ ...input([map('9', 'old', { storeIdentity: null, updatedAt: '2026-12-05T09:00:00.000Z' })], rates), writerDeleted }), ['9:MAPPING_NOT_ADOPTED', '9:IMS_RATE_INACTIVE'], 'refreshed later')
+  const writerDeleted = [{ externalTaxRateId: '9', deletedAt: '2026-12-02T10:00:00.000Z' }]
+  const kept = (over: Partial<MappingFact>) => map('9', 'old', { storeIdentity: null, ...over })
+  assert.deepEqual(codes({ ...input([kept({})], rates), writerDeleted }), [], 'never refreshed (a re-key bumps only updatedAt)')
+  assert.deepEqual(codes({ ...input([kept({ lastSeenInStoreAt: null })], rates), writerDeleted }), [])
+  assert.deepEqual(codes({ ...input([kept({ lastSeenInStoreAt: '2026-12-01T09:00:00.000Z' })], rates), writerDeleted }), [], 'seen BEFORE the delete')
+  assert.deepEqual(codes({ ...input([kept({ lastSeenInStoreAt: '2026-12-05T09:00:00.000Z' })], rates), writerDeleted }), ['9:MAPPING_NOT_ADOPTED', '9:IMS_RATE_INACTIVE'], 'refreshed from the store after the delete')
 })
 
 test('a mapping whose recorded store percentage or country disagrees with its IMS rate is a finding (UK = GB, a global IMS rate matches any country, compound rates are exempt)', () => {
@@ -169,6 +172,7 @@ test('a 0% store rate of ANY country matches the UK zero rate; a blank store cou
   assert.deepEqual(codes(input([map('1', 'z', { externalCountry: null, externalRatePct: '0.0000' }), map('2', 'z', { externalCountry: '', externalRatePct: '0.0000' })], [zeroGb])), [])
   // a blank store country also matches a non-zero country-specific IMS rate
   assert.deepEqual(codes(input([map('1', 'r20', { externalCountry: null })], [rate('r20', 'VAT', { rate: '0.2000', countryCode: 'GB' })])), [])
+  assert.deepEqual(codes(input([map('1', 'g', { externalCountry: null })], [rate('g', 'VAT', { rate: '0.2000', countryCode: null })])), [])
   assert.equal(rateMatchesStoreRate(zeroGb, { ratePct: 0, country: 'DE' }), true)
   assert.equal(rateMatchesStoreRate(zeroGb, { ratePct: 5, country: 'GB' }), false, 'a zero IMS rate never fits a non-zero store rate')
   assert.equal(rateMatchesStoreRate(rate('r20', 'VAT', { rate: '0.2000', countryCode: 'GB' }), { ratePct: 20, country: 'FR' }), false)
@@ -204,7 +208,45 @@ test('candidates of a DIFFERS finding are the active rates that MATCH THE STORE 
   assert.match(renderStorefrontMappingFinding(f), /active rates matching the store rate/)
   const result = storefrontMappingCheckResult(i)
   assert.ok(result.kind === 'fail' && /Sync page tax-rate mapper/.test(result.reasons[0]!) && /cannot be cleared by tax:mapping-repoint/.test(result.reasons[0]!) && /woo:tax-plan -- --adopt/.test(result.reasons[0]!))
-  // other findings keep the duplicates
+  // other findings list duplicates of the mapped rate and matching rates
   const dup = assessStorefrontTaxMappings(input([map('2', 'old')], [rate('old', 'Old', { active: false }), rate('new', 'New')])).findings[0]!
-  assert.equal(dup.candidateKind, 'duplicates')
+  assert.equal(dup.candidateKind, 'both')
+})
+
+// [mutation: the blank-country arm back to "matches anything" -> a country-less 20% store rate mapped to AT/FR 20% passes]
+test('a store rate with NO country and a non-zero percentage fits only a global or GB IMS rate, never a foreign one', () => {
+  const at20 = rate('at20', 'AT VAT', { rate: '0.2000', countryCode: 'AT' })
+  assert.deepEqual(codes(input([map('1', 'at20', { externalCountry: null })], [at20])), ['1:IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE'])
+  assert.deepEqual(codes(input([map('1', 'at20', { externalCountry: '' })], [at20])), ['1:IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE'])
+  assert.equal(rateMatchesStoreRate(rate('uk', 'UK', { rate: '0.2000', countryCode: 'UK' }), { ratePct: 20, country: null }), true)
+})
+
+// [mutation: any 0% IMS rate accepted for any store country again -> Exempt / No VAT / DE 0% pass for a FR 0% store rate]
+test('a 0% store rate of another country fits ONLY the UK zero-RATED rate (GB or global, ZERORATEDOUTPUT): not Exempt, No VAT, an untyped one or a foreign-country zero rate', () => {
+  const ok = (over: Partial<MappingRateFact>) => codes(input([map('1', 'z', { externalCountry: 'FR', externalRatePct: '0.0000' })], [rate('z', 'Z', { rate: '0.0000', countryCode: 'GB', accountingTaxType: 'ZERORATEDOUTPUT', ...over })]))
+  assert.deepEqual(ok({}), [])
+  assert.deepEqual(ok({ countryCode: null }), [])
+  assert.deepEqual(ok({ accountingTaxType: 'EXEMPTOUTPUT' }), ['1:IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE'])
+  assert.deepEqual(ok({ accountingTaxType: 'NONE' }), ['1:IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE'])
+  assert.deepEqual(ok({ countryCode: 'DE' }), ['1:IMS_RATE_COUNTRY_DIFFERS_FROM_STORE_RATE'])
+  assert.equal(isUkZeroRatedRate({ rate: '0.0000', countryCode: 'UK', accountingTaxType: 'ZERORATEDOUTPUT' }), true)
+  assert.equal(isUkZeroRatedRate({ rate: '0.0500', countryCode: 'GB', accountingTaxType: 'ZERORATEDOUTPUT' }), false)
+  // a DE 0% IMS rate still fits a DE 0% store rate (the ordinary country rule)
+  assert.deepEqual(codes(input([map('1', 'z', { externalCountry: 'DE', externalRatePct: '0.0000' })], [rate('z', 'Z', { rate: '0.0000', countryCode: 'DE', accountingTaxType: 'EXEMPTOUTPUT' })])), [])
+})
+
+test('inactive / replaced findings on a cross-country 0% row list the UK zero rate as a candidate and the remedy names the Sync mapper', () => {
+  const zero = rate('zero', 'Zero Rated (0%)', { rate: '0.0000', countryCode: 'GB', accountingTaxType: 'ZERORATEDOUTPUT' })
+  const de0 = rate('de0', 'DE 0%', { rate: '0.0000', countryCode: 'DE', accountingTaxType: 'ZERORATEDOUTPUT', active: false })
+  const i = input([map('1', 'de0', { externalCountry: 'DE', externalRatePct: '0.0000' })], [zero, de0])
+  const f = assessStorefrontTaxMappings(i).findings.find((x) => x.code === 'IMS_RATE_INACTIVE')!
+  assert.deepEqual(f.candidates, ['Zero Rated (0%) [zero]'])
+  assert.equal(f.candidateKind, 'both')
+  const r = storefrontMappingCheckResult(i)
+  assert.ok(r.kind === 'fail' && /Sync page tax-rate mapper/.test(r.reasons[0]!) && /0% store rate of another country/.test(r.reasons[0]!))
+})
+
+test('the remedy does not tell the operator to delete a history row old orders depend on', () => {
+  const r = storefrontMappingCheckResult(input([map('1', 'gone', { storeIdentity: null })], []))
+  assert.ok(r.kind === 'fail' && /ONLY if no imported order carries that rate id/.test(r.reasons[0]!))
 })

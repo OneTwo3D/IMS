@@ -30,7 +30,7 @@
  * THE CHANGES (a closed set, each with before and after values)
  *   CREATE           an in-scope IMS rate has no counterpart in the store (no mapping, or only mappings to rates the store no longer has).
  *   UPDATE           the counterpart differs in name, percent, country, state (region), class, compound or shipping. Only the fields that differ are sent.
- *   DELETE           an owned rate maps to an IMS rate that is out of scope (inactive, purchase-only, reverse charge), or is an extra counterpart of an in-scope rate (R13: one Woo rate each).
+ *   DELETE           an owned rate maps to an IMS rate that is out of scope (inactive, purchase-only, reverse charge), or is an extra counterpart of an in-scope rate (R13: one Woo rate each; the UK zero-rated rate has one per country, and keeps each store rate's own country).
  *                    A duplicate DELETE names its KEEPER (the counterpart that stays) and records the keeper's full live fields (state, postcode, city, compound, shipping, class, name, percent,
  *                    country); both are in the digest, and the writer compares them again immediately before the send (KEEPER_CHANGED).
  *
@@ -61,6 +61,7 @@ import { knownWcTaxClassCategory } from '@/lib/connectors/woocommerce/sync/tax-c
 import type { TaxComponentRateRow, TaxRateRow } from '@/lib/reconciliation-pack/ims-readers'
 import type { WooTaxRateDetail } from '@/lib/reconciliation-pack/woo-source'
 import { imsPercent, normaliseClass } from '@/lib/reconciliation-pack/vat-set-identity'
+import { isUkZeroRatedRate } from '@/lib/tax/storefront-mapping-readiness'
 import { comparableName, nameRegion, regionToken } from '@/lib/tax/tax-country'
 import { normaliseCountryCode } from '@/lib/tax/tax-country'
 
@@ -297,7 +298,8 @@ function compareToDesired(woo: WooTaxRateDetail, rate: TaxRateRow, desired: Desi
   const wooPercent = exact(woo.rate)
   if (wooPercent === null || !wooPercent.eq(desired.percent)) set('rate', want.rate)
   const wooCountry = normaliseCountryCode(woo.country)
-  if (wooCountry !== want.country) {
+  // THE UK ZERO-RATED RATE KEEPS EACH STORE RATE'S OWN COUNTRY: a 0% store rate of any country maps to it (the readiness gate's rule, storeRateMismatch), so its country is never changed to the IMS rate's.
+  if (wooCountry !== want.country && !isUkZeroRatedRate(rate)) {
     if (want.country === '') findings.push({ code: 'COUNTRY_NOT_RECORDED', wooId: woo.id, imsRateId: rate.id })
     else set('country', want.country)
   }
@@ -473,16 +475,24 @@ export function planWooTaxRates(input: WooTaxPlanInput): WooTaxPlan {
       continue
     }
     // The keeper is the counterpart nearest the desired state (fewest differences), then the lowest id; the others are extra counterparts.
-    const compared = counters.map((woo) => ({ woo, ...compareToDesired(woo, rate, desired) }))
-    const keeper = [...compared].sort((a, b) => a.fields.length - b.fields.length || idOrder(a.woo.id, b.woo.id))[0]!
-    for (const entry of compared) {
-      if (entry.woo.id !== keeper.woo.id) {
-        changes.push({ kind: 'DELETE', key: `delete:${entry.woo.id}`, wooId: entry.woo.id, imsRateId: rate.id, imsRateName: rate.name, reason: 'DUPLICATE_COUNTERPART', before: fieldsOfWoo(entry.woo), keeper: { wooId: keeper.woo.id, fields: keeperFieldsOfWoo(keeper.woo) } })
-      }
+    // (The UK zero-rated rate has one counterpart PER COUNTRY: store rates of different countries are not duplicates of each other, so each country is judged on its own.)
+    const groups = new Map<string, WooTaxRateDetail[]>()
+    for (const woo of counters) {
+      const group = isUkZeroRatedRate(rate) ? normaliseCountryCode(woo.country) : ''
+      groups.set(group, [...(groups.get(group) ?? []), woo])
     }
-    findings.push(...keeper.findings)
-    if (keeper.fields.length > 0) {
-      changes.push({ kind: 'UPDATE', key: `update:${keeper.woo.id}`, wooId: keeper.woo.id, imsRateId: rate.id, imsRateName: rate.name, fields: keeper.fields, after: keeper.after })
+    for (const group of [...groups.keys()].sort()) {
+      const compared = groups.get(group)!.map((woo) => ({ woo, ...compareToDesired(woo, rate, desired) }))
+      const keeper = [...compared].sort((a, b) => a.fields.length - b.fields.length || idOrder(a.woo.id, b.woo.id))[0]!
+      for (const entry of compared) {
+        if (entry.woo.id !== keeper.woo.id) {
+          changes.push({ kind: 'DELETE', key: `delete:${entry.woo.id}`, wooId: entry.woo.id, imsRateId: rate.id, imsRateName: rate.name, reason: 'DUPLICATE_COUNTERPART', before: fieldsOfWoo(entry.woo), keeper: { wooId: keeper.woo.id, fields: keeperFieldsOfWoo(keeper.woo) } })
+        }
+      }
+      findings.push(...keeper.findings)
+      if (keeper.fields.length > 0) {
+        changes.push({ kind: 'UPDATE', key: `update:${keeper.woo.id}`, wooId: keeper.woo.id, imsRateId: rate.id, imsRateName: rate.name, fields: keeper.fields, after: keeper.after })
+      }
     }
   }
 

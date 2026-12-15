@@ -355,3 +355,57 @@ test('IMPORT: when every namesake is retired the fallback only considers a names
     assert.match(b.errors[0]!, /replacement of the retired IMS rate/)
   })
 })
+
+// [mutation: the throw of ImportWriteNotApplied dropped (the 'changed' outcome returned and the transaction committed) -> the created rate stays as a codeless orphan]
+test('IMPORT: a mapping that appears between the import\'s read and its write is not overwritten AND the IMS rate the import created for it is rolled back (no orphan)', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const other = await r.db.taxRate.create({ data: { name: `${r.tag} Other`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    const name = `${r.tag} Fresh`
+    // A trigger stands in for the other writer: the moment the import creates its rate, a mapping row for the same store rate id exists (in this transaction, standing in for a committed one), so the guarded INSERT ... DO NOTHING does not land.
+    const fn = `zz_${r.tag.toLowerCase()}_fn`
+    await r.db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN INSERT INTO shopping_tax_rate_mappings (id, connector, "externalTaxRateId", "externalName", "externalCountry", "externalRatePct", "taxRateId", "createdAt", "updatedAt") VALUES (gen_random_uuid()::text, 'woocommerce', '${r.ids[0]}', 'someone else', 'GB', 20, '${other.id}', now(), now()); RETURN NEW; END $f$`)
+    await r.db.$executeRawUnsafe(`CREATE TRIGGER ${fn} AFTER INSERT ON tax_rates FOR EACH ROW WHEN (NEW.name = '${name}') EXECUTE FUNCTION ${fn}()`)
+    try {
+      wcRates = [wcRate(Number(r.ids[0]), name, '20.0000')]
+      const result = await r.importWcTaxRates()
+      assert.equal(result.mappedRates, 0)
+      assert.equal(result.importedRates, 0)
+      assert.equal(result.reusedRates, 0)
+      assert.match(result.errors[0] ?? '', /changed by someone else/)
+      assert.equal(await rowOf(r, r.ids[0]!), null, 'the whole transaction (rate, stand-in row) rolled back')
+      assert.equal(await r.db.taxRate.count({ where: { name } }), 0, 'no orphan rate was left behind')
+    } finally {
+      await r.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn} ON tax_rates`)
+      await r.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`)
+    }
+  })
+})
+
+// [mutation: the import refresh stops setting last_seen_in_store_at, or a re-point starts setting it]
+test('GATE INPUT: a writer-deleted row stays accepted after a re-point (updatedAt moves, last_seen does not) and is listed once an import refreshes it from the store', SKIP, async (t) => {
+  await withRun(t, async (r) => {
+    const { readStorefrontTaxMappingInput, assessStorefrontTaxMappings } = await import('../../lib/tax/storefront-mapping-readiness.ts')
+    const a = await r.db.taxRate.create({ data: { name: `${r.tag} A`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    const b = await r.db.taxRate.create({ data: { name: `${r.tag} B`, rate: '0.2000', usedFor: 'BOTH', accountingTaxType: 'OUTPUT2' } })
+    await r.db.shoppingTaxRateMapping.create({ data: { connector: 'woocommerce', externalTaxRateId: r.ids[0]!, externalName: `${r.tag} A`, externalCountry: 'GB', externalRatePct: '20.0000', taxRateId: a.id } })
+    const rec = await r.db.wooTaxRateWrite.create({ data: { planDigest: 'f'.repeat(64), kind: 'DELETE', changeKey: `delete:${r.ids[0]}`, wooTaxRateId: r.ids[0]!, imsTaxRateId: a.id, status: 'APPLIED', storeIdentity: STORE, change: {} } })
+    const mine = async () => assessStorefrontTaxMappings(await readStorefrontTaxMappingInput(r.db, STORE)).findings.filter((f) => f.externalTaxRateId === r.ids[0])
+    try {
+      assert.deepEqual(await mine(), [], 'the writer-kept row is accepted')
+      // a re-key / re-point style write long after the delete
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await r.db.$transaction((tx) => r.helper.repointStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: r.ids[0]! }, b.id))
+      assert.deepEqual(await mine(), [], 'a re-point is not evidence that the store has the id again')
+      // an import refresh from the store IS
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      wcRates = [wcRate(Number(r.ids[0]), `${r.tag} A`, '20.0000')]
+      await r.importWcTaxRates()
+      const row = await rowOf(r, r.ids[0]!)
+      assert.ok(row !== null)
+      assert.ok(((await r.db.$queryRaw<Array<{ ok: boolean }>>`SELECT last_seen_in_store_at > ${rec.createdAt} AS ok FROM shopping_tax_rate_mappings WHERE id = ${row.id}`)[0]?.ok) === true, 'the import refresh stamped last_seen_in_store_at')
+      assert.ok((await mine()).some((f) => f.code === 'MAPPING_NOT_ADOPTED'))
+    } finally {
+      await r.db.wooTaxRateWrite.delete({ where: { id: rec.id } })
+    }
+  })
+})

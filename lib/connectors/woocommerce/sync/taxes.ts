@@ -130,7 +130,6 @@ export async function importWcTaxRates(): Promise<ImportWcTaxResult> {
           }
           target = { kind: 'reuse', id: pick.id, finalCheck: active === null }
           nameToImsId.set(cacheKey, { id: pick.id, finalCheck: active === null })
-          reusedRates++
         }
       }
     }
@@ -171,6 +170,7 @@ export async function importWcTaxRates(): Promise<ImportWcTaxResult> {
       }).catch((error: unknown) => (error instanceof ImportWriteNotApplied ? { kind: 'changed' as const } : Promise.reject(error)))
       if (outcome.kind === 'mapped') {
         mappedRates++
+        if (outcome.createdId === null && target !== undefined && target.kind === 'reuse') reusedRates++
         if (outcome.createdId !== null) {
           importedRates++
           nameToImsId.set(cacheKey, { id: outcome.createdId, finalCheck: false })
