@@ -5876,7 +5876,9 @@ export async function updateMintsoftReturnInboxStatus(
   // unconditional update by id would overwrite that and let a second restock through. Postgres re-checks
   // this predicate after waiting on the restock's row lock, so the loser matches nothing.
   const now = new Date()
-  const written = await db.$transaction(async (tx) => {
+  let written: { count: number }
+  try {
+    written = await db.$transaction(async (tx) => {
     const result = await tx.wmsReturnsInbox.updateMany({
       where: { id: item.id, connector: 'mintsoft', status: { not: 'RESTOCKED' } },
       data: {
@@ -5890,7 +5892,14 @@ export async function updateMintsoftReturnInboxStatus(
     // The parcel ledger's fence reads the FIRST Replaced / Refunded only close, never cleared (a re-close or a trip through New must not move the row past a refund made in between). Stamped here, in the same transaction, with a null guard evaluated against the latest committed row, so two edits at the same moment cannot overwrite each other's first close.
     if (result.count > 0) await stampFirstClose(tx, item.id, parsedStatus.data, now)
     return result
-  })
+    }, { maxWait: 5000, timeout: 15000 })
+  } catch (error) {
+    // A lock wait on a concurrent restock, or a busy pool, can outlast the transaction limits. It rolled back, so nothing changed: say so and let the operator retry.
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2028' || error.code === 'P2034')) {
+      return { success: false, error: 'The return could not be updated because the database was busy. Nothing was changed; try again.' }
+    }
+    throw error
+  }
   if (written.count === 0) {
     return { success: false, error: 'This Mintsoft return has already been restocked.' }
   }
