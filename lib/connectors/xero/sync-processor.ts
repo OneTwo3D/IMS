@@ -449,7 +449,7 @@ export async function reportStoreCreditSettlement(
       await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail,
         // One row per order: a later failed invoice is appended (an earlier one must stay on the row until a person has handled it) and alerts again.
-        appendDetailUnlessContains: `Sales invoice ${invoiceNumber} posted at the full value`, reAlert: true })
+        appendDetailUnlessContains: `Sales invoice ${invoiceNumber} posted at the full value`, resetDetailOnReopen: true, reAlert: true })
     }
   } catch (error) {
     // Never fail a posted document (a retry would post it again). The unsettled credit stays visible as the invoice's amount due in the ledger.

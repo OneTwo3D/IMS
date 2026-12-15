@@ -171,3 +171,10 @@ test('list search matches % and _ literally', () => {
   const po = JSON.stringify(buildPurchaseOrderListWhere({ q: '50%_x' }))
   assert.ok(po.includes('50\\\\%\\\\_x'))
 })
+
+test('list search matches a backslash literally', () => {
+  const so = JSON.stringify(buildSalesOrderListWhere({ q: 'a\\b' }))
+  assert.ok(so.includes('a\\\\\\\\b'), 'the backslash is doubled in the LIKE pattern (then JSON-escaped)')
+  const po = JSON.stringify(buildPurchaseOrderListWhere({ q: 'a\\b' }))
+  assert.ok(po.includes('a\\\\\\\\b'))
+})

@@ -3,6 +3,7 @@ import Link from 'next/link'
 import { Card } from '@/components/ui/card'
 import { listStoreCreditWarnings } from '@/app/actions/refused-actions'
 import { formatDateTime } from '@/lib/format-datetime'
+import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { StoreCreditHandledAction } from '../../sync/exceptions/store-credit-handled-action'
 
 export const metadata: Metadata = { title: 'Store-credit warnings' }
@@ -14,6 +15,8 @@ export const dynamic = 'force-dynamic'
  */
 export default async function StoreCreditWarningsPage() {
   const { rows, total, shown } = await listStoreCreditWarnings()
+  const tz = await getDisplayTimeZone()
+  const when = (value: string | number | Date) => `${formatDateTime(value, undefined, tz)} (${tz})`
   return (
     <div className="space-y-4">
       <div>
@@ -34,7 +37,7 @@ export default async function StoreCreditWarningsPage() {
               {row.detail && <p className="text-xs text-muted-foreground">{row.detail}</p>}
               <StoreCreditHandledAction id={row.id} version={row.version} />
               <p className="text-xs text-muted-foreground">
-                {`First seen ${formatDateTime(row.firstSeenAt)}, last seen ${formatDateTime(row.lastSeenAt)}.${row.alerted ? ' An alert was raised.' : ''}`}
+                {`First seen ${when(row.firstSeenAt)}, last seen ${when(row.lastSeenAt)}.${row.alerted ? ' An alert was raised.' : ''}`}
               </p>
             </div>
           ))}

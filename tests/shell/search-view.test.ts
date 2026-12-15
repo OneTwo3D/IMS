@@ -53,3 +53,33 @@ test('a rate-limited or failed answer is an error for its query, never an empty 
   assert.equal(deriveSearchView('abcd', 3, busy).error, null)
   assert.equal(deriveSearchView('abcd', 3, busy).loading, true)
 })
+
+test('a 401 is an expired session, not a retryable failure; a 429 carries its Retry-After (capped)', async () => {
+  const { settleFromResponse, searchErrorView } = await import('../../lib/shell/search-view.ts')
+  assert.equal(settleFromResponse('abc', 401, null).error, 'expired')
+  assert.equal(settleFromResponse('abc', 429, null, '7').retryAfterSeconds, 7)
+  assert.equal(settleFromResponse('abc', 429, null, '9999').retryAfterSeconds, 60)
+  assert.equal(settleFromResponse('abc', 429, null, 'soon').retryAfterSeconds, undefined)
+  assert.equal(settleFromResponse('abc', 429, null).retryAfterSeconds, undefined)
+  const expired = searchErrorView('expired')
+  assert.match(expired.text, /signed out or need to finish signing in/)
+  assert.equal(expired.canRetry, false)
+  assert.equal(expired.signIn, true)
+})
+
+test('the error view: busy is amber with a retry, failed is red with a retry, and the texts differ', async () => {
+  const { searchErrorView } = await import('../../lib/shell/search-view.ts')
+  const busy = searchErrorView('busy')
+  assert.deepEqual([busy.tone, busy.canRetry], ['warning', true])
+  assert.match(busy.text, /busy/)
+  const failed = searchErrorView('failed')
+  assert.deepEqual([failed.tone, failed.canRetry], ['danger', true])
+  assert.notEqual(busy.text, failed.text)
+})
+
+test('automatic retries of a busy answer: exactly two per query, with the Retry-After wait or 5 s', async () => {
+  const { autoRetryDelayMs } = await import('../../lib/shell/search-view.ts')
+  assert.equal(autoRetryDelayMs(0, 7), 7000)
+  assert.equal(autoRetryDelayMs(1, undefined), 5000)
+  assert.equal(autoRetryDelayMs(2, 7), null)
+})

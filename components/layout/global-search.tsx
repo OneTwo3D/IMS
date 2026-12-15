@@ -1,10 +1,11 @@
 'use client'
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Search } from 'lucide-react'
 import type { SearchGroup } from '@/lib/shell/global-search'
-import { deriveSearchView, settleFromResponse, type SearchSettled } from '@/lib/shell/search-view'
+import { autoRetryDelayMs, deriveSearchView, searchErrorView, settleFromResponse, type SearchSettled } from '@/lib/shell/search-view'
 import { ORDER_LIST_MIN_SUBSTRING_LENGTH } from '@/lib/domain/lists/order-list-query'
 
 // Same 3-character floor the order lists and the search API enforce.
@@ -30,6 +31,7 @@ export function GlobalSearch() {
   const q = query.trim()
   // Results count only while they answer the query in the box; `loading` is derived, so it cannot stick.
   const { searchable, groups, loading, error } = deriveSearchView(q, MIN_CHARS, settled)
+  const retryAfterSeconds = settled?.q === q ? settled.retryAfterSeconds : undefined
   const flat = useMemo(() => groups.flatMap((g) => g.hits), [groups])
 
   useEffect(() => {
@@ -41,7 +43,7 @@ export function GlobalSearch() {
         // A 429 or server error is an error state, not "no results"; it is refetched on the next edit, never reused.
         const data = res.ok ? ((await res.json()) as { groups: SearchGroup[] }) : null
         if (controller.signal.aborted) return
-        setSettled(settleFromResponse(q, res.status, data ? data.groups : null))
+        setSettled(settleFromResponse(q, res.status, data ? data.groups : null, res.headers.get('Retry-After')))
         setActive(-1)
       } catch (err) {
         if ((err as Error).name !== 'AbortError') setSettled({ q, groups: [], error: 'failed' })
@@ -52,6 +54,21 @@ export function GlobalSearch() {
       controller.abort()
     }
   }, [q, searchable, attempt])
+
+  // A rate-limited answer retries itself once its Retry-After has passed (at most MAX_AUTO_RETRIES per query, so it never polls forever).
+  // `settled` is a dependency: every new busy answer is a new object, so the next retry is scheduled even when Retry-After is unchanged.
+  const autoRetries = useRef({ q: '', n: 0 })
+  useEffect(() => {
+    if (error !== 'busy') return
+    if (autoRetries.current.q !== q) autoRetries.current = { q, n: 0 }
+    const delay = autoRetryDelayMs(autoRetries.current.n, retryAfterSeconds)
+    if (delay === null) return
+    const timer = setTimeout(() => {
+      autoRetries.current.n += 1
+      setAttempt((n) => n + 1)
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [error, q, retryAfterSeconds, settled])
 
   // "/" focuses the search unless the user is typing somewhere.
   useEffect(() => {
@@ -100,6 +117,10 @@ export function GlobalSearch() {
     } else if (e.key === 'Enter') {
       e.preventDefault()
       if (!searchable) return
+      if (error) {
+        if (searchErrorView(error).canRetry) setAttempt((n) => n + 1)
+        return
+      }
       if (active >= 0 && flat[active]) go(flat[active].href)
       else if (groups[0]) go(groups[0].moreHref)
     }
@@ -108,7 +129,8 @@ export function GlobalSearch() {
   const panelOpen = open && q.length > 0
   const showPanel = panelOpen && searchable && groups.length > 0
   const empty = searchable && !loading && !error && groups.length === 0
-  const errorText = error === 'busy' ? 'Search is busy. Wait a moment and try again.' : 'Search is unavailable. Try again.'
+  const errorView = error ? searchErrorView(error) : null
+  const errorText = errorView?.text ?? ''
   // Index of each group's first option within the flat list (for aria-activedescendant).
   const offsets = groups.map((_, gi) => groups.slice(0, gi).reduce((n, g) => n + g.hits.length, 0))
 
@@ -163,9 +185,24 @@ export function GlobalSearch() {
         {!searchable && <p className="px-3 py-2 text-muted-foreground">Type at least {MIN_CHARS} characters to search.</p>}
         {searchable && loading && groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">Searching…</p>}
         {searchable && error && (
-          <p role="alert" className="px-3 py-2 font-semibold text-destructive">
-            {errorText}
-          </p>
+          <div className={`flex flex-wrap items-center gap-3 rounded-lg px-3 py-2 font-semibold ${errorView?.tone === 'warning' ? 'bg-warning-soft text-warning-ink' : 'text-destructive'}`}>
+            <p>{errorText}</p>
+            {errorView?.signIn && (
+              <Link href="/login" className="min-h-11 inline-flex items-center rounded-lg border-2 border-current px-3 text-sm font-semibold">
+                Sign in
+              </Link>
+            )}
+            {errorView?.canRetry && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setAttempt((n) => n + 1)}
+                className="min-h-11 rounded-lg border-2 border-current px-3 text-sm font-semibold"
+              >
+                Try again
+              </button>
+            )}
+          </div>
         )}
         {empty && <p className="px-3 py-2 text-muted-foreground">No orders, products or customers match “{q}”.</p>}
         <div id={listId} role="listbox" aria-label="Search results" hidden={groups.length === 0 || !searchable}>

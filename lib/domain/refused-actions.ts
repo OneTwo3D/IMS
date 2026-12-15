@@ -146,6 +146,8 @@ export type RefusedActionInput = {
   reAlert?: boolean
   /** On a conflict, keep the stored detail and append this input's detail to it (one atomic statement, so concurrent writers never lose a line), unless the stored text already contains this marker. */
   appendDetailUnlessContains?: string
+  /** With appendDetailUnlessContains: a RESOLVED row refused again starts fresh detail instead of appending. Only for a row whose text is a list of invoices to handle (SC_ALLOCATION_FAILED); a row whose text is evidence for another check keeps it. */
+  resetDetailOnReopen?: boolean
   now?: Date
 }
 
@@ -178,7 +180,7 @@ export async function recordRefusedAction(client: RawClient, input: RefusedActio
       severity = EXCLUDED.severity,
       intent = EXCLUDED.intent,
       detail = CASE
-        WHEN ${input.appendDetailUnlessContains ?? null}::text IS NOT NULL AND refused_actions.detail IS NOT NULL
+        WHEN ${input.appendDetailUnlessContains ?? null}::text IS NOT NULL AND refused_actions.detail IS NOT NULL AND NOT (${input.resetDetailOnReopen === true} AND refused_actions.resolved_at IS NOT NULL)
           THEN CASE WHEN position(${input.appendDetailUnlessContains ?? null}::text IN refused_actions.detail) > 0 THEN refused_actions.detail ELSE refused_actions.detail || ' ' || EXCLUDED.detail END
         ELSE EXCLUDED.detail END,
       attempts = CASE WHEN refused_actions.resolved_at IS NULL THEN refused_actions.attempts + 1 ELSE 1 END,
