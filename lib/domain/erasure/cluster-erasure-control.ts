@@ -94,8 +94,15 @@ export const EMAIL_EDIT_REFUSED_ERROR = 'The email address of this contact canno
  */
 export async function emailChangeRefusedByOpenErasure(tx: Prisma.TransactionClient, customerId: string, newEmail: string | null | undefined, options: { lock?: boolean } = {}): Promise<boolean> {
   if (newEmail === undefined) return false
-  const row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
-  if (!row || emailKey(row.email) === emailKey(newEmail)) return false
+  let row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+  if (!row) return false
+  if (emailKey(row.email) === emailKey(newEmail)) {
+    if (options.lock === false) return false
+    // Unchanged as read: lock the row and read it again, so a concurrent change that committed in between is seen (the caller's write then cannot silently put the old value back). No CRM lock is requested after this, so it cannot deadlock with an erasure.
+    await tx.$queryRaw`SELECT id FROM customers WHERE id = ${customerId} FOR UPDATE`
+    row = await tx.customer.findUnique({ where: { id: customerId }, select: { email: true } })
+    if (!row || emailKey(row.email) === emailKey(newEmail)) return false
+  }
   if (options.lock !== false) await lockCrmIdentity(tx)
   const pending = await tx.customerClusterErasure.findMany({ where: { status: 'PENDING' }, select: { memberIds: true, excludedMemberIds: true, memberIdentityKeys: true } })
   return pending.some((r) => r.memberIds.includes(customerId) || r.excludedMemberIds.includes(customerId) || savedHeldIds(r.memberIdentityKeys).includes(customerId))

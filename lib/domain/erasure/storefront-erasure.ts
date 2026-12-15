@@ -78,12 +78,10 @@ function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }
 export function createStorefrontErasureStep(userId: string | null) {
   const summary = { mode: 'off' as 'off' | 'local-only' | 'storefront', requestIds: [] as number[], replayed: 0, retained: [] as string[] }
 
-  /** The current storefront account emails already read in this click, so a re-check before each send does not ask the shop again. */
-  const wooEmailCache = new Map<string, string | null>()
-
+  /** Reads the CURRENT account email of every storefront customer id of the spared and held records (links and orders) from the shop. No cache across calls: every send re-reads. */
   async function withAccountEmails(set: ProtectedIdentities): Promise<ProtectedIdentities | null> {
-    if (set.linked.size === 0) return set
-    const read = await wooAccountEmails(set.linked, wooEmailCache)
+    if (set.wooIds.size === 0) return set
+    const read = await wooAccountEmails(set.wooIds, new Map())
     if (!read.ok) return null
     for (const [h, id] of read.emails) if (!set.emails.has(h)) set.emails.set(h, id)
     return set
@@ -93,8 +91,9 @@ export function createStorefrontErasureStep(userId: string | null) {
     if (!(await isWooErasureRequestEnabled())) return null
     // Only ever upgrade the mode across calls: a later local-only call must not hide the storefront note or the retained warning.
     if (summary.mode === 'off') summary.mode = 'local-only'
-    // Records of this request erased by EARLIER clicks count too: this click's own counter starts at 0 on a resume.
-    const erasedBefore = await db.customer.count({ where: { id: { in: memberIds }, gdprAnonymisedAt: { not: null } } })
+    // Records of this request erased by EARLIER clicks count too: this click's own counter starts at 0 on a resume, and the ids passed in may be only the records found mid-run, so count over the whole request.
+    const request = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { memberIds: true, excludedMemberIds: true, memberIdentityKeys: true } })
+    const erasedBefore = await db.customer.count({ where: { id: { in: [...new Set([...memberIds, ...(request?.memberIds ?? [])])] }, gdprAnonymisedAt: { not: null } } })
     const midRun = erasedSoFar > 0 || erasedBefore > 0
     const members = await db.customer.findMany({
       where: { id: { in: memberIds }, gdprAnonymisedAt: null },
@@ -113,12 +112,11 @@ export function createStorefrontErasureStep(userId: string | null) {
     }
 
     // Everything the storefront holds for the spared and held-back records: refuse before the first request leaves when a member shares an address or a storefront customer with it.
-    const request = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true, memberIdentityKeys: true } })
     const sparedIds = request?.excludedMemberIds ?? []
     // the records held back by this click and by earlier ones (saved on the request)
     const held = [...new Set([...heldNow, ...savedHeldIds(request?.memberIdentityKeys)])]
     const protectedBase = await protectedIdentities(sparedIds, held, request?.memberIdentityKeys)
-    // READ-ONLY look at the shop: the CURRENT account email of each linked storefront customer of those records (IMS never learns when a person changes it). Only when something is to be sent.
+    // READ-ONLY look at the shop: the CURRENT account email of every storefront customer id of those records, from links and from orders (IMS never learns when a person changes it). Only when something is to be sent.
     const toSend = members.some((m) => !sparedIds.includes(m.id) && !held.includes(m.id) && (m._count.shoppingLinks > 0 || hasOrders.has(m.id)))
     const protectedNow = toSend ? await withAccountEmails(protectedBase) : protectedBase
     if (!protectedNow) return wooReadRefusal(midRun)

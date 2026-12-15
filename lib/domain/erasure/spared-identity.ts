@@ -32,13 +32,13 @@ export function savedHeldIds(saved: unknown): string[] {
   return Object.keys(saved as Record<string, unknown>).filter((k) => k.startsWith(HELD_EMAIL_PREFIX)).map((k) => k.slice(HELD_EMAIL_PREFIX.length))
 }
 
-/** `wooIds`: every storefront customer id of the records (links and orders). `linked`: only the ids of a storefront account LINK (the ones whose account email is read from the shop). */
-export type ProtectedIdentities = { emails: Map<string, string>; wooIds: Map<string, string>; linked: Map<string, string> }
+/** `wooIds`: every storefront customer id of the records (links and orders); the account email of each is read from the shop. */
+export type ProtectedIdentities = { emails: Map<string, string>; wooIds: Map<string, string> }
 export type Collision = { kind: 'email' | 'storefront-customer'; recordId: string }
 
 /** The protected set of the given spared and held records. `saved` is the request's memberIdentityKeys. */
 export async function protectedIdentities(spared: string[], held: string[], saved: unknown): Promise<ProtectedIdentities> {
-  const out: ProtectedIdentities = { emails: new Map(), wooIds: new Map(), linked: new Map() }
+  const out: ProtectedIdentities = { emails: new Map(), wooIds: new Map() }
   // held records persisted on the request stay protected on every later click, whatever this click recomputed
   const heldAll = [...new Set([...held, ...savedHeldIds(saved)])]
   if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
@@ -62,22 +62,26 @@ export async function protectedIdentities(spared: string[], held: string[], save
     addEmail(o.customerEmail, o.customerId)
     if (o.externalCustomerId) out.wooIds.set(String(o.externalCustomerId), o.customerId)
   }
-  for (const l of links) { out.wooIds.set(String(l.externalCustomerId), l.customerId); out.linked.set(String(l.externalCustomerId), l.customerId) }
+  for (const l of links) out.wooIds.set(String(l.externalCustomerId), l.customerId)
   return out
 }
 
 export type WooAccountEmails = { ok: true; emails: Map<string, string> } | { ok: false }
 export type WooCustomerReader = (path: string) => Promise<{ data: unknown; error?: string }>
 
+/** WooCommerce's answer for "there is no customer with this id": HTTP 404 AND the body code `woocommerce_rest_invalid_id` (wcFetch builds `WC API error: <status> <code>: <message>`). Any other 404 (no route, WAF, wrong base path) is NOT this. */
+export const isWooCustomerGone = (error: string): boolean => /^WC API error: 404 /.test(error) && error.includes('woocommerce_rest_invalid_id')
+
 /**
- * The CURRENT WooCommerce account email of every linked storefront customer of the spared and held records, as hashes mapped to the IMS record (READ ONLY: GET /customers/<id>, never a write).
- * IMS never rewrites its own email when the person changes the address in "My account", and the storefront erases the WordPress user that owns the email it is sent, so this is the address
- * the storefront will really match. A customer the shop no longer has (404) holds nothing; ANY other failure returns `ok: false` and the caller refuses the send (fail closed).
- * `cache` keeps the answers for the rest of one click.
+ * The CURRENT WooCommerce account email of EVERY storefront customer id of the spared and held records (`wooIds`: links AND the customer ids carried by their orders), as hashes mapped to the
+ * IMS record (READ ONLY: GET /customers/<id>, never a write). IMS never rewrites its own email when the person changes the address in "My account", and the storefront erases the WordPress
+ * user that owns the email it is sent, so this is the address the storefront will really match. Only a 404 with the WooCommerce "invalid id" code means the customer is gone (holds nothing);
+ * ANY other failure (other 404, 5xx, transport error) or an answer without a string `email` returns `ok: false` and the caller refuses the send (fail closed).
+ * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
-export async function wooAccountEmails(linked: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path) => wcFetch(path)): Promise<WooAccountEmails> {
+export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path) => wcFetch(path)): Promise<WooAccountEmails> {
   const emails = new Map<string, string>()
-  for (const [wooId, recordId] of linked) {
+  for (const [wooId, recordId] of wooIds) {
     if (!/^[1-9][0-9]{0,18}$/.test(wooId)) continue
     if (!cache.has(wooId)) {
       let result: { data: unknown; error?: string }
@@ -87,11 +91,12 @@ export async function wooAccountEmails(linked: Map<string, string>, cache: Map<s
         return { ok: false }
       }
       if (result.error) {
-        if (/\b404\b/.test(result.error)) { cache.set(wooId, null); continue }
+        if (isWooCustomerGone(result.error)) { cache.set(wooId, null); continue }
         return { ok: false }
       }
-      const email = result.data && typeof result.data === 'object' ? (result.data as { email?: unknown }).email : undefined
-      cache.set(wooId, typeof email === 'string' ? emailHash(email) : null)
+      const email = result.data && typeof result.data === 'object' && !Array.isArray(result.data) ? (result.data as { email?: unknown }).email : undefined
+      if (typeof email !== 'string') return { ok: false }
+      cache.set(wooId, emailHash(email))
     }
     const h = cache.get(wooId)
     if (h && !emails.has(h)) emails.set(h, recordId)

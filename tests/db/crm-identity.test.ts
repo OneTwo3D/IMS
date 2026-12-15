@@ -751,6 +751,11 @@ test('STOREFRONT guard against the real data: an order billing email at the shop
   const edit = await updateCustomer(h3, { email: `reseller.${RUN}@example.test` })
   assert.equal(edit.success, false)
   assert.match(edit.error ?? '', /held back/)
+  // a HELD record of an open request is walled off from merge and unmerge like a member or a spared record
+  const { mergeCustomers: mergeHeld, ERASURE_IN_PROGRESS_ERROR: IN_PROGRESS } = await import('@/lib/domain/crm/merge-service')
+  const outsider = await customer('outsider', `outsider.${RUN}@example.test`)
+  assert.equal((await mergeHeld(h3, outsider, userId) as { error?: string }).error, IN_PROGRESS)
+  assert.equal((await mergeHeld(outsider, h3, userId) as { error?: string }).error, IN_PROGRESS)
   assert.equal((await updateCustomer(h3, { email: ` held.${RUN}@EXAMPLE.test `, phone: '0123' })).success, true, 'an unchanged email (normalised) with another detail saves')
   // even when the email IS moved behind IMS's back, the saved hash keeps protecting it on the next click
   await db.customer.update({ where: { id: h3 }, data: { email: `moved3.${RUN}@example.test` } })
@@ -850,6 +855,7 @@ test('a record reachable ONLY through a held-back record is reported held, not d
   const imported = await importContactsCsv(csv(`${a},new.${RUN}@example.test,0999`))
   assert.match(JSON.stringify(imported), /open person erasure request/)
   assert.equal((await db.customer.findUniqueOrThrow({ where: { id: a }, select: { email: true } })).email?.trim().toLowerCase(), `open.${RUN}@example.test`)
+  assert.equal((await db.customer.findUniqueOrThrow({ where: { id: a }, select: { phone: true } })).phone, '0999', 'the refused email does not stop the rest of the row from saving')
   const importedSame = await importContactsCsv(csv(`${a},OPEN.${RUN}@example.test,0888`))
   assert.doesNotMatch(JSON.stringify(importedSame), /open person erasure request/)
   assert.equal((await db.customer.findUniqueOrThrow({ where: { id: a }, select: { phone: true } })).phone, '0888')

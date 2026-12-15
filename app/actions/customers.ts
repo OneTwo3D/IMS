@@ -484,20 +484,20 @@ async function importContactsCsvInner(formData: FormData): Promise<CsvImportActi
             ...(shippingAddress ? { shippingAddress } : {}),
             ...(r.notes?.trim() ? { notes: r.notes.trim() } : {}),
           }
+          // A refused email change drops ONLY the email: the other details of the row (phone, name, address, notes) are still saved, and the row reports the refusal.
           const written = await db.$transaction(async (tx) => {
-            if (email && await emailChangeRefusedByOpenErasure(tx, existing.id, email, { lock: !preview })) return 'erasure-open' as const
-            return preview ? { count: 1 } : tx.customer.updateMany({ where: { id: existing.id, gdprAnonymisedAt: null }, data })
+            const refused = !!email && await emailChangeRefusedByOpenErasure(tx, existing.id, email, { lock: !preview })
+            const { email: _email, ...rest } = data
+            void _email
+            const result = preview ? { count: 1 } : await tx.customer.updateMany({ where: { id: existing.id, gdprAnonymisedAt: null }, data: refused ? rest : data })
+            return { count: result.count, refused }
           }, { maxWait: 10_000, timeout: 30_000 })
-          if (written === 'erasure-open') {
-            errors.push(`Row ${lineNum}: ${EMAIL_EDIT_REFUSED_ERROR}`)
-            skipped++
-            continue
-          }
           if (written.count === 0) {
             errors.push(`Row ${lineNum}: ${ANONYMISED_CUSTOMER_REFUSAL}`)
             skipped++
             continue
           }
+          if (written.refused) errors.push(`Row ${lineNum}: ${EMAIL_EDIT_REFUSED_ERROR} ${preview ? 'The other details of this row would be saved.' : 'The other details of this row were saved.'}`)
           updated++
         } else {
           if (!preview) {
