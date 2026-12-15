@@ -287,3 +287,51 @@ test('[db] a second failed allocation on the same order is appended to the row (
   assert.equal((await w.row('SC_ALLOCATION_FAILED')).resolvedAt, null)
   assert.deepEqual(await w.actions.markStoreCreditAllocationHandledAction(id, await w.version('SC_ALLOCATION_FAILED')), { success: true })
 })
+
+test('[db] a failed allocation whose failure entry could not be written is kept on the unwritten-record row, so reopening the handled failed row does not make the nightly check raise it as lost', { skip }, async (t) => {
+  const w = await world('so-unwritten')
+  t.after(w.cleanup)
+  const { reportStoreCreditSettlement } = await import('../../lib/connectors/xero/sync-processor')
+  const { STORE_CREDIT_ALLOCATION_FAILED_ACTION } = await import('../../lib/domain/accounting/store-credit-settlement')
+  const A = `INV-${w.run}-A`, B = `INV-${w.run}-B`
+  await w.mk(A, 1)
+  await w.mk(B, 2)
+  const settlement = { ok: true, fallbacks: [] } as never
+  const failed = (n: string) => [{ creditNoteNumber: `SC-${n}`, amount: 5, ok: false, error: 'rejected' }]
+  // A's failure entry cannot be written (a trigger refuses exactly that row, on this scratch database); B's can.
+  const fn = `refuse_failed_entry_${w.run}`
+  await w.db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF NEW.action = '${STORE_CREDIT_ALLOCATION_FAILED_ACTION}' AND NEW.description LIKE '%Sales invoice ${A} %' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $f$`)
+  await w.db.$executeRawUnsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON activity_logs FOR EACH ROW EXECUTE FUNCTION ${fn}()`)
+  t.after(async () => { await w.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn} ON activity_logs`); await w.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`) })
+  await reportStoreCreditSettlement(w.order, A, settlement, failed('1'))
+  assert.match((await w.row('SC_ALLOCATION_RECORD_UNWRITTEN')).detail ?? '', new RegExp(`Sales invoice ${A} posted`), 'the unwritten record names the failed invoice')
+  const id = (await w.row('SC_ALLOCATION_FAILED')).id
+  assert.deepEqual(await w.actions.markStoreCreditAllocationHandledAction(id, await w.version('SC_ALLOCATION_FAILED')), { success: true })
+  // B fails later: the handled failed row is reopened with fresh detail, losing A's text.
+  await reportStoreCreditSettlement(w.order, B, settlement, failed('2'))
+  assert.doesNotMatch((await w.row('SC_ALLOCATION_FAILED')).detail ?? '', new RegExp(`Sales invoice ${A} posted`))
+  assert.deepEqual(w.mine(await w.sweep.raiseLostStoreCreditAllocations(w.db)), [], 'A is not raised as lost')
+  assert.equal(await w.db.refusedAction.count({ where: { entityId: w.order, gate: 'SC_ALLOCATION_UNRECORDED' } }), 0)
+  // When every write works there is no unwritten-record row.
+  const ok = await world('so-written')
+  t.after(ok.cleanup)
+  await reportStoreCreditSettlement(ok.order, `INV-${ok.run}-A`, settlement, failed('1'))
+  assert.equal(await ok.db.refusedAction.count({ where: { entityId: ok.order, gate: 'SC_ALLOCATION_RECORD_UNWRITTEN' } }), 0)
+})
+
+test('[db] when the failed-allocation row itself cannot be written, no stand-in hides the invoice: the nightly check still raises it', { skip }, async (t) => {
+  const w = await world('so-highfail')
+  t.after(w.cleanup)
+  const { reportStoreCreditSettlement } = await import('../../lib/connectors/xero/sync-processor')
+  const { STORE_CREDIT_ALLOCATION_FAILED_ACTION } = await import('../../lib/domain/accounting/store-credit-settlement')
+  const A = `INV-${w.run}-A`
+  await w.mk(A, 1)
+  const fn = `refuse_high_${w.run}`
+  await w.db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF TG_TABLE_NAME = 'activity_logs' THEN IF NEW.action = '${STORE_CREDIT_ALLOCATION_FAILED_ACTION}' AND NEW.description LIKE '%Sales invoice ${A} %' THEN RAISE EXCEPTION 'refused'; END IF; ELSIF NEW.gate = 'SC_ALLOCATION_FAILED' AND NEW.entity_id = '${w.order}' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $f$`)
+  await w.db.$executeRawUnsafe(`CREATE TRIGGER ${fn}_a BEFORE INSERT ON activity_logs FOR EACH ROW EXECUTE FUNCTION ${fn}()`)
+  await w.db.$executeRawUnsafe(`CREATE TRIGGER ${fn}_r BEFORE INSERT OR UPDATE ON refused_actions FOR EACH ROW EXECUTE FUNCTION ${fn}()`)
+  t.after(async () => { await w.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn}_a ON activity_logs`); await w.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn}_r ON refused_actions`); await w.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`) })
+  await reportStoreCreditSettlement(w.order, A, { ok: true, fallbacks: [] } as never, [{ creditNoteNumber: 'SC-1', amount: 5, ok: false, error: 'rejected' }])
+  assert.equal(await w.db.refusedAction.count({ where: { entityId: w.order } }), 0, 'nothing was written, so nothing hides the invoice')
+  assert.deepEqual(w.mine(await w.sweep.raiseLostStoreCreditAllocations(w.db)), [A], 'the nightly check raises it')
+})

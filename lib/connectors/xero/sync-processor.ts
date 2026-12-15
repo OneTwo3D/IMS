@@ -412,12 +412,16 @@ async function prepareStoreCreditForPost(input: {
 }
 
 /** The activity entry that evidences an allocation could not be written: say so on the Exceptions inbox instead, so the nightly check (which reads the entries) neither misses a real problem nor raises a false one. */
-export async function recordStoreCreditOutcomeFallback(orderId: string, invoiceNumber: string): Promise<void> {
+export async function recordStoreCreditOutcomeFallback(orderId: string, invoiceNumber: string, outcome: 'applied' | 'failed' = 'applied'): Promise<void> {
   try {
     // Its OWN gate: the lost-allocation row (SC_ALLOCATION_UNRECORDED) is the nightly check's, and a LOW "no action needed" text must never replace its HIGH evidence for another invoice.
     // Within this gate an earlier invoice's text is kept and this one is appended, so the nightly check still sees that earlier allocation as applied.
-    const line = `Sales invoice ${invoiceNumber}: the credit note was applied, but the record of it could not be written. No action is needed beyond checking the invoice is settled in the ledger.`
-    await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_RECORD_UNWRITTEN', permanence: 'PERMANENT', severity: 'LOW', detail: line, appendDetailUnlessContains: `Sales invoice ${invoiceNumber}: ` })
+    // A FAILED allocation whose failure entry could not be written is named here too: the failed-allocation row is reset when it is reopened after being handled, so this row (never reset) is the lasting record that the invoice was seen.
+    const line = outcome === 'failed'
+      ? withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying its credit note(s) did not go through, and the record of that could not be written. Check the invoice in the ledger and apply the credit note by hand if it is still open.`)
+      : `Sales invoice ${invoiceNumber}: the credit note was applied, but the record of it could not be written. No action is needed beyond checking the invoice is settled in the ledger.`
+    const marker = outcome === 'failed' ? `Sales invoice ${invoiceNumber} posted at the full value` : `Sales invoice ${invoiceNumber}: `
+    await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_RECORD_UNWRITTEN', permanence: 'PERMANENT', severity: 'LOW', detail: line, appendDetailUnlessContains: marker })
   } catch (error) {
     console.error('store-credit outcome record could not be written', orderId, error instanceof Error ? error.message : String(error))
   }
@@ -446,10 +450,13 @@ export async function reportStoreCreditSettlement(
       const detail = withLedgerCheck(`Sales invoice ${invoiceNumber} posted at the full value, but applying credit note(s) to it did not go through: `
         + failed.map((o) => `${o.creditNoteNumber} (${o.amount.toFixed(2)}): ${o.error ?? 'failed'}`).join('; ')
         + '. The invoice is unsettled by that credit until a person applies the credit note in the ledger; nothing was applied twice. Once it is applied (or nothing is owed), press Mark handled on this row (Sync > Exceptions, or Sales > Store-credit warnings).')
-      await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
+      const failureRecorded = await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: orderId, action: STORE_CREDIT_ALLOCATION_FAILED_ACTION, tag: 'accounting', level: 'ERROR', description: detail, resolveUser: false })
       await recordRefusedAction(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_FAILED', permanence: 'PERMANENT', severity: 'HIGH', detail,
         // One row per order: a later failed invoice is appended (an earlier one must stay on the row until a person has handled it) and alerts again.
         appendDetailUnlessContains: `Sales invoice ${invoiceNumber} posted at the full value`, resetDetailOnReopen: true, reAlert: true })
+      // The failure entry is what the nightly check reads to know this invoice was seen; if it is lost, the never-reset unwritten-record row stands in for it. Written only AFTER the HIGH row landed: if that write throws, no
+      // stand-in exists to hide the invoice from the nightly check, which then raises it.
+      if (!failureRecorded) await recordStoreCreditOutcomeFallback(orderId, invoiceNumber, 'failed')
     }
   } catch (error) {
     // Never fail a posted document (a retry would post it again). The unsettled credit stays visible as the invoice's amount due in the ledger.
