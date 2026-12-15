@@ -1,38 +1,55 @@
 # Returns inbox: correcting a mistaken first close
 
-A Mintsoft returns inbox row remembers when it was first closed as **Replaced** or **Refunded only** (`wms_returns_inbox.first_closed_at`). The app never clears it, and re-closing does not move it. If an operator closed the wrong parcel by mistake, the only remedy is a data fix by an administrator, and it is safe only when no refund was booked for that order and product between the first close and now. Otherwise clearing the time would let the row prove a refund it did not exist for.
+A Mintsoft returns inbox row remembers when it was first closed as **Replaced** or **Refunded only** (`wms_returns_inbox.first_closed_at`). The app never clears it, and re-closing does not move it. If an operator closed the wrong parcel by mistake, the only remedy is a data fix by an administrator. It is possible only when the mistake is caught **before any refund** was made for that order. Once a refund exists after the first close, the hold is permanent by design: clearing the time would let the row prove a refund it did not exist for.
 
-Do this on the database the services use. Use the row id shown for the return (or find it by `external_return_id`).
+Do this on the database the services use. Find the row id by `"externalReturnId"` (quoted, the column has no snake_case name).
+
+The check is deliberately wider than the parcel ledger's own inputs, so it can only refuse too much, never too little. It looks at the whole order, not one product, so kit refunds (booked by component), refund lines without a product, and return documents are all covered. Any one of these, created at or after the first close, blocks the fix:
+
+- a refund of the order that is not deleted;
+- a return document (return expectation) of the order;
+- a `RETURN_INBOUND` stock movement booked against any refund of the order.
 
 ## 1. Read-only check
-
-Look at the row and the refunds made since the first close. Both queries must be run, and the second must return no rows.
 
 ```sql
 SELECT id, "externalReturnId", status, first_closed_at, "resolvedAt", "orderId", "productId"
 FROM wms_returns_inbox
-WHERE id = '<row id>' AND connector = 'mintsoft';
+WHERE "externalReturnId" = '<return id>' AND connector = 'mintsoft';
 
--- Refunds of the same order and product created at or after the first close. Expect 0 rows.
-SELECT r.id, r."createdAt"
+-- Anything that blocks the fix. Expect 0 rows.
+SELECT 'refund' AS kind, r.id, r."createdAt" AS at
+FROM wms_returns_inbox i JOIN sales_order_refunds r ON r."orderId" = i."orderId"
+WHERE i.id = '<row id>' AND r."deletedAt" IS NULL AND r."createdAt" >= i.first_closed_at
+UNION ALL
+SELECT 'return document', e.id, e.created_at
+FROM wms_returns_inbox i JOIN return_expectations e ON e.order_id = i."orderId"
+WHERE i.id = '<row id>' AND e.created_at >= i.first_closed_at
+UNION ALL
+SELECT 'stock movement', m.id, m."createdAt"
 FROM wms_returns_inbox i
 JOIN sales_order_refunds r ON r."orderId" = i."orderId"
-JOIN sales_order_refund_lines l ON l."refundId" = r.id AND l."productId" = i."productId"
-WHERE i.id = '<row id>' AND r."createdAt" >= i.first_closed_at;
+JOIN stock_movements m ON m.type = 'RETURN_INBOUND' AND m."referenceType" = 'SalesOrderRefund' AND m."referenceId" = r.id
+WHERE i.id = '<row id>' AND m."createdAt" >= i.first_closed_at;
 ```
 
-If any refund row comes back, stop: the refund stays unproven by design and its unit stays held. Do not change the row. The table and column names follow `prisma/schema.prisma` (`WmsReturnsInbox`, `SalesOrderRefund`, `SalesOrderRefundLine`); if a release renames any, adapt the check before running it.
+If any row comes back, stop and leave the row alone: the refund stays unproven and its unit stays held.
 
-## 2. Guarded update
+## 2. Guarded update (check and clear in one statement)
 
-Only after the check returned no refunds. The guard repeats the first-close value you saw, so a row that changed in the meantime is left alone.
+The same test is repeated inside the UPDATE, so a refund made between step 1 and step 2 is still caught. Zero rows updated means the row changed or something now blocks it: repeat step 1.
 
 ```sql
-UPDATE wms_returns_inbox
+UPDATE wms_returns_inbox i
 SET first_closed_at = NULL
-WHERE id = '<row id>'
-  AND connector = 'mintsoft'
-  AND first_closed_at = '<first_closed_at from the check>';
+WHERE i.id = '<row id>'
+  AND i.connector = 'mintsoft'
+  AND i.first_closed_at = '<first_closed_at from the check>'
+  AND NOT EXISTS (SELECT 1 FROM sales_order_refunds r WHERE r."orderId" = i."orderId" AND r."deletedAt" IS NULL AND r."createdAt" >= i.first_closed_at)
+  AND NOT EXISTS (SELECT 1 FROM return_expectations e WHERE e.order_id = i."orderId" AND e.created_at >= i.first_closed_at)
+  AND NOT EXISTS (
+    SELECT 1 FROM sales_order_refunds r JOIN stock_movements m ON m.type = 'RETURN_INBOUND' AND m."referenceType" = 'SalesOrderRefund' AND m."referenceId" = r.id
+    WHERE r."orderId" = i."orderId" AND m."createdAt" >= i.first_closed_at);
 ```
 
-One row updated means done. Zero rows means the row changed since the check: repeat from step 1. After this the next Replaced or Refunded only close stamps a fresh first close.
+One row updated means done. After this the next Replaced or Refunded only close stamps a fresh first close.

@@ -134,19 +134,37 @@ test('a non-close status stamps nothing, and a restock that wins stamps nothing'
   assert.equal(row.firstClosedAt, null)
 })
 
-test('a transaction timeout returns the friendly result, not a throw', async () => {
+for (const code of ['P2028', 'P2034']) {
+  test(`a transaction ${code} returns the friendly result, not a throw`, async () => {
+    const { updateMintsoftReturnInboxStatus } = await import('@/app/actions/mintsoft-sync')
+    const { Prisma } = await import('@/app/generated/prisma/client')
+    row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
+    restockLandsBeforeWrite = false
+    const original = (db as unknown as { $transaction: unknown }).$transaction
+    ;(db as unknown as { $transaction: unknown }).$transaction = async () => {
+      throw new Prisma.PrismaClientKnownRequestError('transaction failed', { code, clientVersion: 'test' })
+    }
+    try {
+      const result = await updateMintsoftReturnInboxStatus(ID, 'REPLACED')
+      assert.equal(result.success, false)
+      assert.match(result.error ?? '', /database was busy/)
+    } finally {
+      ;(db as unknown as { $transaction: unknown }).$transaction = original
+    }
+  })
+}
+
+test('any other database error is still thrown', async () => {
   const { updateMintsoftReturnInboxStatus } = await import('@/app/actions/mintsoft-sync')
   const { Prisma } = await import('@/app/generated/prisma/client')
   row = { id: ID, connector: 'mintsoft', externalReturnId: 'R1', status: 'PENDING', firstClosedAt: null }
   restockLandsBeforeWrite = false
-  const original = (db as unknown as { $transaction: (fn: (tx: unknown) => unknown, options?: unknown) => unknown }).$transaction
+  const original = (db as unknown as { $transaction: unknown }).$transaction
   ;(db as unknown as { $transaction: unknown }).$transaction = async () => {
-    throw new Prisma.PrismaClientKnownRequestError('Transaction already closed', { code: 'P2028', clientVersion: 'test' })
+    throw new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'test' })
   }
   try {
-    const result = await updateMintsoftReturnInboxStatus(ID, 'REPLACED')
-    assert.equal(result.success, false)
-    assert.match(result.error ?? '', /database was busy/)
+    await assert.rejects(() => updateMintsoftReturnInboxStatus(ID, 'REPLACED'), { code: 'P2002' })
   } finally {
     ;(db as unknown as { $transaction: unknown }).$transaction = original
   }
