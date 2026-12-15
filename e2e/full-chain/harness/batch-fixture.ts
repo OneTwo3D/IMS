@@ -554,6 +554,35 @@ export function xeroDocKindForSyncType(type: string): XeroDocKind | null {
 }
 
 /**
+ * Register, for teardown, EVERY Xero document this run's sync log recorded since `createdAfter`, whatever its sync
+ * type or status (a row carrying an externalTransactionId is a real document even if its status write-back lagged).
+ *
+ * Call it as soon as something may have posted (after each sync drain) AND in a `finally`, so a spec that aborts
+ * between a post and its own trackDocument call still lets teardown void the document instead of leaving it in the
+ * shared Demo ledger (a STOCK_RECEIPT journal was stranded that way). Best-effort: it never throws, because it runs
+ * in cleanup paths; a read failure warns. trackDocument dedupes, so calling it repeatedly is free.
+ */
+export async function trackSyncedXeroDocumentsSince(createdAfter: string, label: string): Promise<void> {
+  const db = new Client({ connectionString: process.env.DATABASE_URL })
+  try {
+    await db.connect()
+    const r = await db.query<{ type: string; externalTransactionId: string }>(
+      `select type::text as type, "externalTransactionId" from accounting_sync_logs
+        where connector = 'xero' and "externalTransactionId" is not null and "createdAt" > $1::timestamptz`,
+      [createdAfter],
+    )
+    for (const row of r.rows) {
+      const kind = xeroDocKindForSyncType(row.type)
+      if (kind) trackDocument(kind, row.externalTransactionId, `${label} ${row.type}`)
+    }
+  } catch (e) {
+    console.warn(`[track-synced] could not read the sync log for documents created after ${createdAfter} (${String(e).slice(0, 120)}) — a posted document may be left in the shared ledger; check the Xero sync logs.`)
+  } finally {
+    await db.end().catch(() => undefined)
+  }
+}
+
+/**
  * Register every already-posted document the baseline retired, so teardown VOIDS it out of the shared Demo
  * ledger instead of leaving it live and invisible (o3d-lgo.16). Safe to call unconditionally — the common
  * case is an empty list, and trackDocument dedupes.

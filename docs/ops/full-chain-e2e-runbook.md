@@ -108,6 +108,16 @@ quiesce release logs `FAILED TO RELEASE THE QUIESCE LOCK` on every run (stage se
 the stage webhooks stay disabled until `npm run e2e:full-chain:restore` is run with the variable set).
 Set it in the rig `.env` only; never in stage's.
 
+The rig `.env` must also set `XERO_WRITE_ALLOWED_TENANT=ba579eb3-335b-4960-a99b-fb14279d5460` (the **Demo Company (UK)**
+tenant id; exactly one tenant id). This is the outbound-write guard for Xero: without it every Xero write on the rig is
+HELD (nothing is posted, and a spec waiting on a document, e.g. `externalIdFor(SALES_INVOICE)`, times out). It is a second,
+independent control next to `XERO_REQUIRE_DEMO_ORG` / `XERO_BLOCKED_TENANT_IDS` (above): those decide which organisation the
+rig may connect to; this one is the only tenant Xero writes may go to. **Restart the rig after setting or changing it**
+(`systemctl restart ims-e2e-dev.service`): the variable is read at process start, so a running rig keeps holding writes.
+Check with `npm run outbound:status` run with the rig's environment. The Xero Demo company is re-created about every 28 days
+and gets a new tenant id then; update the variable (and restart) when it does. Never set it in stage's or production's
+environment (it is the live-write grant there).
+
 ### Batch-cron rate limit — required for running >1 batch test per invocation (o3d-lgo.13)
 
 `accounting-daily-batch` is rate-limited to **3 per 24h per IP** (derived from its daily schedule: a job whose cadence is an hour or
