@@ -47,6 +47,11 @@ async function cancelPendingQueue(): Promise<string[]> {
     )
     if (r.rowCount) console.log(`[full-chain] cancelled ${r.rowCount} leftover queued sync log(s)`)
 
+    // Rig baseline for invoice_trigger is UNSET (manual). OC-21/22/24 arm it and restore in their own finally, which a hard
+    // abort or a test timeout skips; a leftover on_shipped would make every later shipped order queue an untracked
+    // SALES_INVOICE. Delete the row (never restore a captured value: it may be that leftover).
+    await db.query(`delete from settings where key = 'invoice_trigger'`)
+
     // A row left queued with retryCount > 0 FAILED at least once. That is a real signal,
     // not housekeeping — surface it rather than letting the run finish quietly clean.
     for (const row of r.rows.filter((x) => x.retryCount > 0)) {

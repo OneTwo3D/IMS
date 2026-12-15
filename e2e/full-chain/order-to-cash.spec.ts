@@ -52,6 +52,9 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     // Leave the rig disarmed regardless of outcome; Xero documents are voided by the
     // global teardown via the trackDocument registry.
     await setPostingMode({ sync: false, dailyBatch: false }).catch(() => {})
+    // OC-21/22/24 arm invoice_trigger and restore it in their own finally, which a hard abort or a test timeout skips (and a
+    // later spec would then "restore" the leftover). The rig baseline is unset (manual): reset to THAT, never to a captured value.
+    await clearSetting(INVOICE_TRIGGER_KEY).catch(() => {})
     if (creds && runId) await cleanupWc(creds, runId)
   })
 
@@ -1785,7 +1788,7 @@ test.describe.serial('@full-chain @wc @xero order to cash', () => {
     await writeSetting(INVOICE_TRIGGER_KEY, 'on_shipped')
     // Anything the sync log records from here on is registered for teardown even if the spec aborts before its own
     // trackDocument calls (a STOCK_RECEIPT journal was stranded in the Demo ledger that way).
-    const runStartedAt = new Date().toISOString()
+    const runStartedAt = await dailyBatchBoundary() // the DATABASE's now(), not this runner's clock
     try {
       // 1. Stock from a REAL PO receipt, not a stock adjustment: a landed cost attaches to a goods PO, and
       //    the whole case depends on revaluing the layer those shipped units came from.
