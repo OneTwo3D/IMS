@@ -68,3 +68,21 @@ test('[db] fallback evidence does not hide an unconfirmed allocation; failure ev
   await act(mixedLost, STORE_CREDIT_ALLOCATION_FAILED_ACTION, `Sales invoice ${a} posted at the full value, but applying credit note(s) to it did not go through.`)
   assert.deepEqual((await findLostStoreCreditAllocations(db)).filter((l) => l.orderId === mixedLost), [])
 })
+
+test('[db] an unwritten-record row whose failed line follows a fallback line for the same invoice counts as failure evidence', { skip }, async (t) => {
+  const { db, findLostStoreCreditAllocations } = await load()
+  const run = randomUUID().slice(0, 8)
+  const both = `so-mix-both-${run}`
+  const ids: string[] = []
+  t.after(async () => {
+    await db.refusedAction.deleteMany({ where: { entityId: both } }).catch(() => {})
+    await db.accountingSyncLog.deleteMany({ where: { id: { in: ids } } }).catch(() => {})
+  })
+  const number = `INV-${run}-both`
+  const row = await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'SALES_INVOICE', status: 'SYNCED', referenceType: 'SalesOrder', referenceId: both, payload: payloadFor(number, 1), storeCreditAllocationPendingAt: new Date() } as never, select: { id: true } })
+  ids.push(row.id)
+  const fallback = `Sales invoice ${number}: store credit was booked on the issued-credit liability (813) instead of being applied to the invoice, but the record of that could not be written.`
+  const failed = `Sales invoice ${number} posted at the full value, but applying credit note(s) to it did not go through, and the record of that could not be written.`
+  await db.refusedAction.create({ data: { entityType: 'SALES_ORDER', entityId: both, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: 'SC_ALLOCATION_RECORD_UNWRITTEN', permanence: 'PERMANENT', severity: 'LOW', detail: `${fallback}\n${failed}` } })
+  assert.deepEqual((await findLostStoreCreditAllocations(db)).filter((l) => l.orderId === both), [], 'the failed line after the fallback line is read')
+})

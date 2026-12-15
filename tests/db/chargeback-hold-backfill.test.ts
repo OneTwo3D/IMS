@@ -5,7 +5,7 @@ import { config } from 'dotenv'
 
 /**
  * THE ONE-OFF BACKFILL OF LEGACY CHARGEBACK HOLD STAMPS, AGAINST A REAL POSTGRES. A hold made before holds were stamped (no stamp, no withdrawal report) is stamped once at its removal's creation time, marked
- * as backfilled; modern stamped holds and legacy holds with a report are not touched; a re-run writes nothing; a later stamped hold does not move the clock; and the stall alert says "since at least".
+ * as backfilled; modern stamped holds and legacy holds with a report are not touched; a re-run writes nothing; a later stamped hold does not move the clock; and the stall alert says "since no earlier than".
  * Gated on RUN_DB_RETENTION_TESTS (npm run test:db). Every row is removed by recorded id.
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
@@ -25,7 +25,7 @@ async function load() {
   return { db, ...clock, poller }
 }
 
-test('[db] legacy holds are stamped once, marked backfilled, never moved by a later stamp; the alert says "since at least"', { skip }, async (t) => {
+test('[db] legacy holds are stamped once, marked backfilled, never moved by a later stamp; the alert says "since no earlier than"', { skip }, async (t) => {
   const { db, planChargebackHoldBackfill, applyChargebackHoldBackfill, readChargebackHoldClock, poller } = await load()
   const run = randomUUID().slice(0, 8)
   const orderIds: string[] = []
@@ -79,13 +79,13 @@ test('[db] legacy holds are stamped once, marked backfilled, never moved by a la
   assert.equal(after?.estimated, true)
   assert.equal((await readChargebackHoldClock(db, modern))?.estimated, false)
 
-  // The alert for the estimated clock says "since at least"; the exact one keeps the 72-hour wording.
+  // The alert for the estimated clock says "since no earlier than"; the exact one keeps the 72-hour wording.
   const admin = await db.user.create({ data: { email: `hold-${run}@example.test`, name: 'hold admin', passwordHash: 'x', role: 'ADMIN', active: true }, select: { id: true } })
   userIds.push(admin.id)
   await poller.reportStalledPendingChargebacks(now, 500)
   const alerts = await db.notification.findMany({ where: { userId: admin.id, title: 'A removal is waiting too long for its chargeback' }, select: { message: true } })
   const forOrder = (n: string) => alerts.filter((a) => a.message.includes(`IMSTEST-${n}-${run}`)).map((a) => a.message)
   assert.equal(forOrder('legacy').length, 1)
-  assert.match(forOrder('legacy')[0], /since at least \d{4}-\d{2}-\d{2}/)
+  assert.match(forOrder('legacy')[0], /since no earlier than \d{4}-\d{2}-\d{2}/)
   assert.doesNotMatch(forOrder('legacy')[0], /more than 72 hours ago/)
 })

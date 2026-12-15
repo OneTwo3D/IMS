@@ -44,23 +44,26 @@ const ACTION_OUTCOME: Record<string, AllocationOutcome> = {
   [STORE_CREDIT_ALLOCATION_FAILED_ACTION]: 'failed',
   [STORE_CREDIT_ALLOCATION_FLAGGED_ACTION]: 'flagged',
 }
-/** The text of the line a record carries for this invoice (from its "Sales invoice <number>" to the next invoice line or the end). */
-function lineFor(text: string, invoiceNumber: string): string {
+/** The text of EVERY line a record carries for this invoice (each from its "Sales invoice <number>" to the next invoice line or the end): an invoice can have a fallback line and a failed line in one record. */
+function linesFor(text: string, invoiceNumber: string): string[] {
   const escaped = invoiceNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const start = new RegExp(`Sales invoice ${escaped}(?=[: ])`).exec(text)
-  if (!start) return ''
-  const rest = text.slice(start.index + 1)
-  const next = rest.search(/Sales invoice /)
-  return next < 0 ? text.slice(start.index) : text.slice(start.index, start.index + 1 + next)
+  const re = new RegExp(`Sales invoice ${escaped}(?=[: ])`, 'g')
+  const out: string[] = []
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const rest = text.slice(m.index + 1)
+    const next = rest.search(/Sales invoice /)
+    out.push(next < 0 ? text.slice(m.index) : text.slice(m.index, m.index + 1 + next))
+  }
+  return out
 }
 function outcomeOfRefusedRow(gate: string, detail: string | null, invoiceNumber: string): AllocationOutcome {
   if (gate === 'SC_ALLOCATION_FAILED') return 'failed'
   if (gate === 'SC_CREDIT_NOTE_NOT_ALLOCATABLE') return 'fallback'
   if (gate === 'SC_ALLOCATION_UNRECORDED') return 'flagged'
   // The unwritten-record row carries one line per invoice and outcome (see recordStoreCreditOutcomeFallback).
-  const line = lineFor(detail ?? '', invoiceNumber)
-  if (/posted at the full value/.test(line)) return 'failed'
-  if (/issued-credit liability \(813\)/.test(line)) return 'fallback'
+  const lines = linesFor(detail ?? '', invoiceNumber)
+  if (lines.some((l) => /posted at the full value/.test(l))) return 'failed'
+  if (lines.some((l) => /issued-credit liability \(813\)/.test(l))) return 'fallback'
   return 'applied'
 }
 

@@ -7,9 +7,9 @@ import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
  * THE STALL CLOCK OF A REMOVAL HELD AHEAD OF A CHARGEBACK: when the earliest unresolved hold of an order began.
  *
  * Every hold writes a REMOVAL_HELD_FOR_CHARGEBACK_ACTION stamp in the transaction that makes it, and that stamp starts the clock. A hold made before the stamp existed has none: its withdrawal report is the start
- * time then (when it had a credit note), and with neither, the waiting removal's own creation time, the earliest moment it can have been held. That last fallback is an ESTIMATE ("held since at least"): the
+ * time then (when it had a credit note), and with neither, the waiting removal's own creation time, the earliest moment it can have been held. That last fallback is an ESTIMATE ("held since no earlier than"): the
  * removal can have been recorded long before it was held. The one-off backfill (scripts/backfill-chargeback-hold-stamps.ts) stamps those holds, marked with BACKFILLED_HOLD_MARKER, so the clock no longer
- * depends on the fallback and a later stamped hold cannot move it; a backfilled stamp is still an estimate and the alert says "since at least".
+ * depends on the fallback and a later stamped hold cannot move it; a backfilled stamp is still an estimate and the alert says "since no earlier than".
  */
 
 export const PENDING_CHARGEBACK_RESOLUTION_ACTIONS = ['payment_removal_withdrawal_reopened', 'payment_removal_withdrawal_released', 'payment_removal_withdrawn_covered_by_reversal', 'payment_removal_withdrawn_without_chargeback']
@@ -82,7 +82,7 @@ export async function applyChargebackHoldBackfill(client: Pick<Prisma.Transactio
       const clock = await readChargebackHoldClock(tx, item.orderId)
       if (clock?.source !== 'removal-record') return false
       const at = await stampTimeFor(tx, item.orderId, clock.since)
-      await tx.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: item.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, tag: 'accounting', level: 'INFO', createdAt: at, description: `A removal of order ${item.orderNumber} is held while the full reversal's chargeback is pending, since at least ${at.toISOString().slice(0, 10)}. ${BACKFILLED_HOLD_MARKER}` } })
+      await tx.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: item.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, tag: 'accounting', level: 'INFO', createdAt: at, description: `A removal of order ${item.orderNumber} is held while the full reversal's chargeback is pending, since no earlier than ${at.toISOString().slice(0, 10)} (the exact time of the hold was not recorded). ${BACKFILLED_HOLD_MARKER}` } })
       return true
     })
     if (did) stamped.push(item.orderId)
