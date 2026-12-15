@@ -330,7 +330,8 @@ export async function appendShortfallCleared(
     let uncovered: string | null = null
     let wcPartText = ''
     if (coverage === 'wc-refund') {
-      const owed = finalised.reduce((acc, f) => acc.plus(toDecimal(f.amount)), toDecimal(0))
+      // Measured against the whole recorded shortfall, the figure the split text and the reversal alert use (it includes the finalised removals), so a refund between the two is reported as partly covering.
+      const owed = toDecimal(shortfall)
       const refunded = toDecimal(wcRefundedForeign ?? 0)
       const gap = minorUnitsOf(owed, order.currency).minus(minorUnitsOf(refunded, order.currency))
       if (compareDecimal(gap, 1) > 0) {
@@ -342,7 +343,7 @@ export async function appendShortfallCleared(
       const message = withLedgerCheck(
         `The recorded payment shortfall of order ${ref} is cleared by a full reversal that raised no chargeback credit note of its own: ${COVERAGE_TEXT[coverage]}. The removal(s) of it (${parts}) are part of that and need NO credit of their own. `
         + 'Do NOT credit them by hand: that would be a second credit.'
-        + (coverage === 'wc-refund' ? wcSplitText(wcRefundedForeign, finalised.reduce((acc, f) => acc.plus(toDecimal(f.amount)), toDecimal(0)), order.currency) : ''),
+        + (coverage === 'wc-refund' ? wcSplitText(wcRefundedForeign, shortfall, order.currency) : ''),
       )
       await persistClearedReport(tx, orderId, {
         level: 'INFO', action: 'payment_removal_withdrawn_covered_by_reversal', description: message,
@@ -410,10 +411,14 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
       // FAIL CLOSED: a settings read that fails holds the removals too (the held state is inert while the setting is off, and the reopen and the finalise already handle it), instead of skipping the hold on a
       // read error and letting the retry sweep raise a fresh note on an order whose payment is fully reversed.
       let holdWaiting = true
+      let heldCount = 0
       try { holdWaiting = (await getSettingValue(PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY)) === 'true' } catch { holdWaiting = true }
       if (holdWaiting) {
-        await tx.paymentRemovalReconciliation.updateMany({ where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: 'OPERATOR_DECISION' }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK } })
+        const held = await tx.paymentRemovalReconciliation.updateMany({ where: { orderId, kind: 'REMOVED', refundId: null, ledgerAction: 'OPERATOR_DECISION' }, data: { ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK } })
+        heldCount = held.count
       }
+      // Every hold (a credit note withdrawn, or a removal that never had one) is stamped, and ONLY this stamp starts the stall clock: a restoration's withdrawal report is not a hold, so an older unrelated report cannot start it.
+      if (heldCount > 0 || w.withdrawn.length > 0) await tx.activityLog.create({ data: { entityType: 'SALES_ORDER', entityId: orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, tag: 'accounting', level: 'INFO', description: `${heldCount + w.withdrawn.length} removal(s) of order ${order.orderNumber ?? order.externalOrderNumber ?? orderId} held while the full reversal's chargeback is pending.` } })
       const report = describeShortfallCleared(order.orderNumber ?? order.externalOrderNumber ?? orderId, order.currency, shortfall, w, 'pre-chargeback')
       if (report) await persistClearedReport(tx, orderId, report)
       return w
@@ -425,7 +430,10 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
   }
 }
 
-/** The total of the removals waiting for their chargeback (WITHDRAWN_FOR_CHARGEBACK): exactly the set `finalizeRemovalsWithdrawnForChargeback` finalises, so the reversal alert and the removal report split against one figure. Call under the order lock. */
+/** The activity action stamped each time removals are held ahead of a full reversal's chargeback (a credit note withdrawn, or a removal that never had one). The stall clock starts from it. */
+export const REMOVAL_HELD_FOR_CHARGEBACK_ACTION = 'payment_removal_held_for_chargeback'
+
+/** The total of the removals waiting for their chargeback (WITHDRAWN_FOR_CHARGEBACK): exactly the set `finalizeRemovalsWithdrawnForChargeback` finalises. Call under the order lock. */
 export async function removalsAwaitingChargebackTotal(tx: Prisma.TransactionClient, orderId: string): Promise<Decimal> {
   const records = await tx.paymentRemovalReconciliation.findMany({ where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, select: { amountForeign: true } })
   return records.reduce((acc, r) => acc.plus(toDecimal(r.amountForeign)), toDecimal(0))
@@ -433,8 +441,8 @@ export async function removalsAwaitingChargebackTotal(tx: Prisma.TransactionClie
 
 /**
  * THE REMOVAL A WOOCOMMERCE REFUND IS SPLIT AGAINST, for the reversal alert (call under the order lock). The gates are the clear's own (`appendShortfallCleared`): a recorded shortfall, and no chargeback refund
- * (a chargeback credits the whole order, so no removal report is written). The figure is the removals already withdrawn ahead of the chargeback when there are any (exactly what the clear finalises and reports),
- * else the recorded shortfall: with a refund covering the reversal no chargeback is raised, so the removal is still waiting or carries a live credit note, and the clear withdraws it. Best effort: the alert and the
+ * (a chargeback credits the whole order, so no removal report is written). The figure is the whole recorded shortfall (the removals withdrawn ahead of the chargeback plus any removal waiting or carrying a live credit note
+ * that the clear then withdraws), so a mixed state does not under-state the removal. Best effort: the alert and the
  * clear are separate transactions, so a refund or removal change between them can still make the report differ; the report is authoritative.
  */
 export async function removalForRefundSplit(tx: Prisma.TransactionClient, orderId: string): Promise<{ removal: Decimal; currency: string } | null> {
@@ -443,8 +451,10 @@ export async function removalForRefundSplit(tx: Prisma.TransactionClient, orderI
   const shortfall = toDecimal(order.paymentRemovedForeign)
   if (compareDecimal(shortfall, 0) <= 0) return null
   if (await tx.salesOrderRefund.findFirst({ where: { orderId, chargeback: true, deletedAt: null }, select: { id: true } })) return null
+  // The WHOLE recorded removal: the shortfall includes the removals withdrawn ahead of a chargeback, so a removal recorded after that withdrawal (still waiting, or carrying a live note) is counted against the refund too.
+  // The larger of the two guards a record the shortfall no longer holds.
   const awaiting = await removalsAwaitingChargebackTotal(tx, orderId)
-  return { removal: compareDecimal(awaiting, 0) > 0 ? awaiting : shortfall, currency: order.currency }
+  return { removal: compareDecimal(awaiting, shortfall) > 0 ? awaiting : shortfall, currency: order.currency }
 }
 
 /**
