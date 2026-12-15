@@ -117,7 +117,7 @@ test('once the give-back has started, beforeRequest throws so nothing more is se
   const orig = console.error
   console.error = (...a: unknown[]) => { seen.push(a.join(' ')) }
   try { await b2.finish() } finally { console.error = orig }
-  assert.match(seen.join('\n'), /NOT confirmed given back.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
+  assert.match(seen.join('\n'), /may NOT have been given back.*CHECK FIRST.*SELECT used FROM xero_api_call_budget.*SET used = GREATEST\(used - 10, 0\) WHERE tenant_id = 'tenant-1' AND bucket_start = '/)
   const ok = rig()
   const b3 = await reserveScriptXeroBudget(TENANT, 10, { ...quiet, open: ok.open })
   const seen3: string[] = []
@@ -145,14 +145,17 @@ async function runAsk(opts: { tty: boolean; input?: string | null; send?: string
     proc.stdout!.on('data', (d) => { out += String(d) })
     proc.stderr!.on('data', (d) => { out += String(d) })
     const exited = new Promise<number | null>((resolve) => proc.on('exit', (c) => resolve(c)))
-    if (opts.tty) {
-      await new Promise<void>((resolve) => { const t = setInterval(() => { if (out.includes('READY')) { clearInterval(t); resolve() } }, 20) })
-      proc.stdin!.write(opts.send ?? '\x03')
-    }
+    // armed from the start: a child that never prints READY (tsx fails, BSD script(1), no pty) is killed, not waited for forever
     const timeout = setTimeout(() => proc.kill('SIGKILL'), 20_000)
-    const code = await exited
-    clearTimeout(timeout)
-    return { code, out, log: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+    try {
+      if (opts.tty) {
+        const ready = await new Promise<boolean>((resolve) => { const t = setInterval(() => { if (out.includes('READY') && out.includes('Type partial: ')) { clearInterval(t); resolve(true) } }, 20); void exited.then(() => { clearInterval(t); resolve(false) }) })
+        assert.ok(ready, `the child exited or was killed before READY: ${out}`)
+        proc.stdin!.write(opts.send ?? '\x03')
+      }
+      const code = await exited
+      return { code, out, log: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+    } finally { clearTimeout(timeout) }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 

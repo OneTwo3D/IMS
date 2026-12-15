@@ -48,7 +48,7 @@
  * XERO_AUDIT_CLIENT_ID / XERO_AUDIT_CLIENT_SECRET override them.
  */
 import { Client } from 'pg'
-import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
+import { reserveScriptXeroBudget, type ScriptXeroBudget, interruptInProgressExitCode } from './lib/xero-script-budget.ts'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { createDecipheriv, randomBytes } from 'node:crypto'
@@ -1035,6 +1035,6 @@ main().then(
   async (e) => {
     console.error(`\nFAILED: ${e.message}`)
     await budget?.finish()
-    process.exit(1)
+    process.exit(interruptInProgressExitCode() ?? 1)
   },
 )

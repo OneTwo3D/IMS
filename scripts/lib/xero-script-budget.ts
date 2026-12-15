@@ -10,7 +10,7 @@
  * remainder into the current hour), and `finish()` gives back what was not sent.
  *
  * AN INTERRUPTED RUN GIVES BACK TOO: SIGINT, SIGTERM and SIGHUP, an uncaught exception and an unhandled rejection each run `finish()` once and
- * then exit non-zero (130, 143, 129 or 1). The handlers are installed before the reservation is made. A second signal while that is in progress,
+ * then exit non-zero (130, 143, 129 or 1; a script's own failure handler exits with the signal's code when an interrupt is in progress). The handlers are installed before the reservation is made. A second signal while that is in progress,
  * or the 15 s limit, exits at once and prints a warning with the by-hand SQL filled in. Once the give-back has started `beforeRequest()` throws, so
  * nothing more is sent. SIGKILL cannot be caught: its reservation stays counted until its hour leaves the window (about 25 hours); to give it back
  * by hand run, on the database named in the start-up line:
@@ -75,7 +75,7 @@ export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number
     if (confirmed) return
     const r = budget.releasing()
     console.error(r !== null
-      ? `WARNING: the unused part of the Xero reservation was NOT confirmed given back. To give it back by hand: UPDATE xero_api_call_budget SET used = GREATEST(used - ${r.count}, 0) WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}';`
+      ? `WARNING: the unused part of the Xero reservation may NOT have been given back (the release may have committed without the reply being read). CHECK FIRST, and only run the UPDATE if the count is still too high. Check (read only): SELECT used FROM xero_api_call_budget WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}'; compare it with the value the services' count had before this run reserved (this run held ${r.count} of it). If, and only if, it is still too high, give it back by hand: UPDATE xero_api_call_budget SET used = GREATEST(used - ${r.count}, 0) WHERE tenant_id = '${r.tenantId}' AND bucket_start = '${r.bucketStart}'; Running it after the release already committed would give the slots back twice.`
       : `WARNING: a reservation of up to ${maxCalls} Xero calls for tenant ${tenantId} may still be counted (not given back). Find its bucket with: SELECT bucket_start, used FROM xero_api_call_budget WHERE tenant_id = '${tenantId}' ORDER BY bucket_start DESC LIMIT 3; and lower the newest by the calls that were not sent.`)
   }
   const finish = (): Promise<void> => {
@@ -124,6 +124,9 @@ export async function reserveScriptXeroBudget(tenantId: string, maxCalls: number
 }
 
 let installed = false
+let interruptExitCode: number | null = null
+/** The exit code an interrupt in progress will use (130, 143, 129 or 1), or null when none is. A script's own failure handler uses it so it does not exit 1 over a signal. */
+export function interruptInProgressExitCode(): number | null { return interruptExitCode }
 function installInterruptHandlers(): void {
   if (installed) return
   installed = true
@@ -135,6 +138,7 @@ function installInterruptHandlers(): void {
       return
     }
     exiting = true
+    interruptExitCode = code
     shared.stopping = true
     console.error(`\n${why}: giving back the unused part of the Xero reservation before exiting.`)
     const timer = setTimeout(() => { shared.warn?.(); process.exit(code) }, 15_000)

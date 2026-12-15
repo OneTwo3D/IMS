@@ -60,6 +60,8 @@ export function createXeroRunBudget(
 ): XeroRunBudget {
   let sent = 0
   let held: { tenantId: string; slot: SharedBudgetSlot; count: number } | null = null
+  /** A hold move in flight: a give-back waits for it so it reads the bucket the hold ends up in. */
+  let moving: Promise<void> | null = null
   let releasing: { tenantId: string; bucketStart: string; count: number } | null = null
   return {
     cap,
@@ -71,13 +73,20 @@ export function createXeroRunBudget(
           // (this request included) moves into the current hour first. If it cannot be moved, nothing more is sent.
           if (held !== null && options.open !== undefined && (options.now ?? (() => new Date()))().getTime() >= bucketHourMs(held.slot.bucketStart) + HOUR_MS - XERO_HOLD_MOVE_EARLY_MS) {
             const remaining = cap - sent
-            let moved: SharedBudgetSlot | null = null
-            try {
-              const connection = await options.open()
-              try { moved = await moveSharedXeroHeldCallsOnConnection(connection.client, held.tenantId, held.slot, remaining) } finally { await connection.close().catch(() => undefined) }
-            } catch { moved = null }
-            if (moved === null) return { ok: false }
-            held = { ...held, slot: moved }
+            const reserved = held
+            const move = (async (): Promise<boolean> => {
+              let moved: SharedBudgetSlot | null = null
+              try {
+                const connection = await options.open!()
+                try { moved = await moveSharedXeroHeldCallsOnConnection(connection.client, reserved.tenantId, reserved.slot, remaining) } finally { await connection.close().catch(() => undefined) }
+              } catch { moved = null }
+              if (moved === null) return false
+              if (held !== null) held = { ...held, slot: moved }
+              return true
+            })()
+            moving = move.then(() => undefined)
+            const movedOk = await move
+            if (!movedOk) return { ok: false }
           }
           sent += 1
           return await inner.get(resource, params)
@@ -94,6 +103,7 @@ export function createXeroRunBudget(
     },
     releasing: () => releasing,
     async releaseUnused(open) {
+      if (moving !== null) await moving.catch(() => undefined)
       const reservation = held
       if (reservation === null) return null
       held = null

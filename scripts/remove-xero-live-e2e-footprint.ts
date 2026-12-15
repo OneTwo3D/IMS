@@ -45,7 +45,7 @@ import { createDecipheriv, randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { Client } from 'pg'
 import { askOnce } from './lib/ask-once.ts'
-import { reserveScriptXeroBudget, type ScriptXeroBudget } from './lib/xero-script-budget.ts'
+import { reserveScriptXeroBudget, type ScriptXeroBudget, interruptInProgressExitCode } from './lib/xero-script-budget.ts'
 import { guardedExternalFetch } from '@/lib/security/guarded-external-fetch'
 
 const XERO_AUTHORIZE_URL = 'https://login.xero.com/identity/connect/authorize'
@@ -516,6 +516,6 @@ main().then(
     console.error(`\nFAILED: ${e.message}`)
     if (APPLY && (Object.entries(stats).some(([k, v]) => k !== 'skipped' && v > 0) || failures.length > 0)) { printSummary(true); console.error('Some writes may have been made before the failure. Re-run to finish: it re-reads Xero and skips documents that are already voided.') }
     await budget?.finish()
-    process.exit(1)
+    process.exit(interruptInProgressExitCode() ?? 1)
   },
 )
