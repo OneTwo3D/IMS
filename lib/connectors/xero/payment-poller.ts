@@ -34,6 +34,7 @@ import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 import { db } from '@/lib/db'
 import { getSettingValue } from '@/lib/settings-store'
 import { PARTIAL_REMOVAL_CREDIT_NOTE_ENABLED_AT_KEY, PARTIAL_REMOVAL_CREDIT_NOTE_SETTING_KEY, REMOVAL_LEDGER_ACTION_BACKLOG, REMOVAL_LEDGER_ACTION_MANUAL, REMOVAL_LEDGER_ACTION_SUPERSEDED, REMOVAL_CREDIT_NOTE_MAX_TRANSIENT_ATTEMPTS } from '@/lib/domain/accounting/partial-payment-removal-credit-note'
+import { readChargebackHoldClock } from '@/lib/domain/accounting/chargeback-hold-clock'
 import { liveRemovalCreditNotes, markHandCreditsReported, orderHasRemovalPendingChargeback, REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK, shortfallFreeForNewRemovalCredit, strandedRemovalCreditNoteExcess, strandedRemovalOrderIds, withdrawRemovalCreditNotesForRestoration, type RestorationWithdrawals } from '@/lib/domain/accounting/removal-credit-note-lifecycle'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { compareDecimal, ledgerAmountEpsilon, toDecimal as toDecimalSafe, type DecimalInput } from '@/lib/domain/math/decimal'
@@ -56,7 +57,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, REMOVAL_HELD_FOR_CHARGEBACK_ACTION, WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE, recordPaymentRemoval, removalForRefundSplit, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, removalForRefundSplit, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -1105,8 +1106,6 @@ export async function reportUnreportedHandCredits(limit = 20): Promise<void> {
 /** How long a removal may wait for its full reversal's chargeback before the wait is reported to the admins (the chargeback is normally raised within a day: a deferred shipment journals daily). */
 export const PENDING_CHARGEBACK_STALL_MS = 72 * 60 * 60 * 1000
 
-/** The activity rows that END a hold ahead of a chargeback (put back, released, or the reversal completed with its report): holds before the latest of them are resolved and do not count for the stall clock. */
-const PENDING_CHARGEBACK_RESOLUTION_ACTIONS = ['payment_removal_withdrawal_reopened', 'payment_removal_withdrawal_released', 'payment_removal_withdrawn_covered_by_reversal', 'payment_removal_withdrawn_without_chargeback']
 
 /**
  * A removal that waits for a chargeback BLOCKS every removal credit note of its order (raise action and retry sweep alike), so a wait that never ends would block silently. This reports it: once an order has had
@@ -1124,24 +1123,16 @@ export async function reportStalledPendingChargebacks(now: Date = new Date(), li
         distinct: ['orderId'], orderBy: { orderId: 'asc' }, skip: page * limit, take: limit,
       })
       for (const row of rows) {
-        const resolved = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: { in: PENDING_CHARGEBACK_RESOLUTION_ACTIONS } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } })
-        // A hold made before the stamp existed has none: its withdrawal report is the start time then (a legacy fallback). Only a report that BELONGS to the current unresolved hold counts: made after the latest
-        // resolution, after the removal now waiting was recorded, and worded as the withdrawal ahead of a chargeback (a restoration's report of an older removal is not a hold). The clock starts at the EARLIEST of the
-        // stamp and that report, so a stamped hold that follows a legacy one neither postpones the clock nor alerts the same wait a second time.
-        const waiting = await db.paymentRemovalReconciliation.findFirst({ where: { orderId: row.orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
-        const stamp = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: REMOVAL_HELD_FOR_CHARGEBACK_ACTION, createdAt: { ...(waiting ? { gte: waiting.createdAt } : {}), ...(resolved ? { gt: resolved.createdAt } : {}) } }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } })
-        const legacy = waiting ? await db.activityLog.findFirst({
-          where: { entityId: row.orderId, action: 'payment_removal_credit_note_withdrawn', description: { contains: WITHDRAWN_AHEAD_OF_CHARGEBACK_PHRASE }, createdAt: { gte: waiting.createdAt, ...(resolved ? { gt: resolved.createdAt } : {}) } },
-          orderBy: { createdAt: 'asc' }, select: { createdAt: true },
-        }) : null
-        // A hold with neither a stamp nor a matching report (made before the stamp existed, over removals that had no credit note, so no withdrawal report was written) still has a clock: the waiting removal's own
-        // timestamp, the earliest moment it can have been held. Only reached where no stamp or report exists, so a stamped hold never takes it.
-        const since = stamp && legacy ? (legacy.createdAt < stamp.createdAt ? legacy : stamp) : (stamp ?? legacy ?? waiting)
-        if (!since || now.getTime() - since.createdAt.getTime() < PENDING_CHARGEBACK_STALL_MS) continue
+        // The clock (see readChargebackHoldClock): the hold's stamp, or for a legacy hold its withdrawal report, or the waiting removal's own creation time as an estimate.
+        const clock = await readChargebackHoldClock(db, row.orderId)
+        const since = clock ? { createdAt: clock.since } : null
+        if (!clock || !since || now.getTime() - since.createdAt.getTime() < PENDING_CHARGEBACK_STALL_MS) continue
         const already = await db.activityLog.findFirst({ where: { entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', createdAt: { gte: since.createdAt } }, select: { id: true } })
         if (already) continue
         const ref = row.order.orderNumber ?? row.order.externalOrderNumber ?? row.orderId
-        const message = withLedgerCheck(`A removal of order ${ref} was held ahead of a full reversal's chargeback (any removal credit note it had was withdrawn) more than ${Math.round(PENDING_CHARGEBACK_STALL_MS / 3600000)} hours ago and the chargeback has still not been raised, so no removal credit note can be raised for this order meanwhile. Check why the chargeback is not raised (an unjournaled shipment, a refused credit note, a payment that is held again) and deal with it; do not credit the removal by hand while the chargeback is still expected.`)
+        // An estimated clock (a legacy hold whose time was never recorded) says so: the hold can be later than the date, never earlier.
+        const when = clock.estimated ? `has been held ahead of a full reversal's chargeback (any removal credit note it had was withdrawn) since at least ${since.createdAt.toISOString().slice(0, 10)} (the exact time of the hold was not recorded, so it may be later)` : `was held ahead of a full reversal's chargeback (any removal credit note it had was withdrawn) more than ${Math.round(PENDING_CHARGEBACK_STALL_MS / 3600000)} hours ago`
+        const message = withLedgerCheck(`A removal of order ${ref} ${when} and the chargeback has still not been raised, so no removal credit note can be raised for this order meanwhile. Check why the chargeback is not raised (an unjournaled shipment, a refused credit note, a payment that is held again) and deal with it; do not credit the removal by hand while the chargeback is still expected.`)
         // The marker is written once at least ONE admin was notified: a single failing recipient must not re-alert everyone every poll; nobody notified means retry next poll.
         if (!(await alertAdmins({ title: 'A removal is waiting too long for its chargeback', message, actionUrl: `/sales/${row.orderId}` }, false))) continue
         await logActivityPersisted({ entityType: 'SALES_ORDER', entityId: row.orderId, action: 'payment_removal_pending_chargeback_stalled', tag: 'accounting', level: 'WARNING', description: message, resolveUser: false })

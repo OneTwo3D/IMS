@@ -36,6 +36,34 @@ function namesInvoice(text: string | null | undefined, invoiceNumber: string): b
   return new RegExp(`Sales invoice ${escaped}(?=[: ])`).test(text)
 }
 
+/** What one record says became of ONE invoice's allocation. Only a "fallback" is conditional evidence (see findLostStoreCreditAllocations). */
+type AllocationOutcome = 'applied' | 'fallback' | 'failed' | 'flagged'
+const ACTION_OUTCOME: Record<string, AllocationOutcome> = {
+  [STORE_CREDIT_ALLOCATED_ACTION]: 'applied',
+  [STORE_CREDIT_FALLBACK_ACTION]: 'fallback',
+  [STORE_CREDIT_ALLOCATION_FAILED_ACTION]: 'failed',
+  [STORE_CREDIT_ALLOCATION_FLAGGED_ACTION]: 'flagged',
+}
+/** The text of the line a record carries for this invoice (from its "Sales invoice <number>" to the next invoice line or the end). */
+function lineFor(text: string, invoiceNumber: string): string {
+  const escaped = invoiceNumber.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const start = new RegExp(`Sales invoice ${escaped}(?=[: ])`).exec(text)
+  if (!start) return ''
+  const rest = text.slice(start.index + 1)
+  const next = rest.search(/Sales invoice /)
+  return next < 0 ? text.slice(start.index) : text.slice(start.index, start.index + 1 + next)
+}
+function outcomeOfRefusedRow(gate: string, detail: string | null, invoiceNumber: string): AllocationOutcome {
+  if (gate === 'SC_ALLOCATION_FAILED') return 'failed'
+  if (gate === 'SC_CREDIT_NOTE_NOT_ALLOCATABLE') return 'fallback'
+  if (gate === 'SC_ALLOCATION_UNRECORDED') return 'flagged'
+  // The unwritten-record row carries one line per invoice and outcome (see recordStoreCreditOutcomeFallback).
+  const line = lineFor(detail ?? '', invoiceNumber)
+  if (/posted at the full value/.test(line)) return 'failed'
+  if (/issued-credit liability \(813\)/.test(line)) return 'fallback'
+  return 'applied'
+}
+
 const FLAGGED_ROW_HEADING = 'Lost store-credit allocations on this order: '
 const EARLIER_NOTE = ' Earlier note on this row: '
 const SEEN_NOTE = 'Already handled earlier, nothing to do for them here: '
@@ -86,13 +114,17 @@ export async function findLostStoreCreditAllocations(client: Pick<typeof db, 'ac
     // Each allocation is judged on its OWN evidence, keyed on its invoice number: an earlier invoice of the same order that was settled, flagged, or resolved on the Exceptions inbox says nothing about
     // this one. An allocation that already has an outcome entry or an Exceptions row naming its invoice (resolved or not) was seen: never raise (or reopen) it again.
     const invoiceNumber = String((payload as { invoiceNumber?: unknown }).invoiceNumber ?? '')
-    const seenRows = await client.refusedAction.findMany({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: row.referenceId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: { in: ALLOCATION_OUTCOME_GATES } }, select: { detail: true } })
-    if (seenRows.length > 0 && (invoiceNumber === '' || seenRows.some((r) => namesInvoice(r.detail, invoiceNumber)))) continue
+    // Evidence is matched PER OUTCOME. While the allocation-pending marker is still set the allocation was NOT confirmed, so a record that the invoice fell back to the 813 line says nothing about the
+    // credit note whose allocation failed: an invoice with both a fallback and a failed allocation, whose failure record could not be written, is still raised.
+    const unconfirmed = row.storeCreditAllocationPendingAt !== null
+    const proves = (outcome: AllocationOutcome) => !(unconfirmed && outcome === 'fallback')
+    const seenRows = await client.refusedAction.findMany({ where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: row.referenceId, action: 'XERO_STORE_CREDIT_SETTLEMENT', gate: { in: ALLOCATION_OUTCOME_GATES } }, select: { detail: true, gate: true } })
+    if (seenRows.length > 0 && (invoiceNumber === '' || seenRows.some((r) => namesInvoice(r.detail, invoiceNumber) && proves(outcomeOfRefusedRow(r.gate, r.detail, invoiceNumber))))) continue
     const recorded = await client.activityLog.findMany({
       where: { entityType: 'SALES_ORDER', entityId: row.referenceId, action: { in: ALLOCATION_OUTCOME_ACTIONS } },
-      select: { description: true },
+      select: { description: true, action: true },
     })
-    if (recorded.length > 0 && (invoiceNumber === '' || recorded.some((r) => namesInvoice(r.description, invoiceNumber)))) continue
+    if (recorded.length > 0 && (invoiceNumber === '' || recorded.some((r) => namesInvoice(r.description, invoiceNumber) && proves(ACTION_OUTCOME[r.action] ?? 'applied')))) continue
     lost.push({ orderId: row.referenceId, invoiceNumber, refundIds })
   }
   return lost
