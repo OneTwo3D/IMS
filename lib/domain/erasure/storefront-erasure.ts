@@ -63,10 +63,14 @@ async function sharedIdentityRefusal(earlier: EarlierErasure, memberId: string, 
 type EarlierErasure = { ims: boolean; storefront: number }
 const earlierErasure = (midRun: boolean, storefront: number): EarlierErasure => ({ ims: midRun, storefront })
 const nothingSent = (e: EarlierErasure): string => (e.ims || e.storefront > 0 ? 'Nothing more was sent' : 'Nothing was sent')
-function earlierClause(e: EarlierErasure): string {
+function earlierParts(e: EarlierErasure): string[] {
   const parts: string[] = []
   if (e.ims) parts.push('records of this person already erased stay erased (in IMS)')
   if (e.storefront > 0) parts.push(`the storefront already erased ${e.storefront} earlier record${e.storefront === 1 ? '' : 's'} of this person during this click (IMS mirrors ${e.storefront === 1 ? 'it' : 'them'} on its next storefront sync)`)
+  return parts
+}
+function earlierClause(e: EarlierErasure): string {
+  const parts = earlierParts(e)
   if (parts.length === 0) return ' and nothing was erased'
   return `; ${parts.join(', and ')}${e.ims ? '' : ' and IMS has not erased anything yet'}`
 }
@@ -174,6 +178,8 @@ export function createStorefrontErasureStep(userId: string | null) {
         // COMPLETE means another click finished the request (nobody cancelled it): say that, and audit it as such.
         const completed = live?.status === 'COMPLETE'
         await audit({ memberId: m.id, outcome: completed ? 'stopped-completed' : 'stopped-cancelled' }, userId)
+        // Keep this click's own storefront results (request ids, retained items) for the operator's note, even though the run stops here.
+        if (asked > 0) summary.mode = 'storefront'
         return completed ? STOREFRONT_STOP_COMPLETE : STOREFRONT_STOP_CANCELLED
       }
       if (live.excludedMemberIds.includes(m.id) || !live.memberIds.includes(m.id)) {
@@ -184,7 +190,11 @@ export function createStorefrontErasureStep(userId: string | null) {
       const fresh = await db.customer.findUnique({ where: { id: m.id }, select: { email: true, gdprAnonymisedAt: true } })
       if (!fresh || fresh.gdprAnonymisedAt) continue
       const email = (fresh.email ?? '').trim()
-      if (!email || isPlaceholderEmail(email)) return `A record of this person lost its email address while the storefront step was running, so the storefront cannot be asked to erase it.${midRun ? ' Records of this person were already erased by an earlier click or earlier in this one;' : ''} This request stays open; fix the record or cancel the request.`
+      if (!email || isPlaceholderEmail(email)) {
+        const parts = earlierParts(earlierErasure(midRun, sentNow))
+        const earlierSentence = parts.length > 0 ? ` ${parts.join(', and ').replace(/^./, (c) => c.toUpperCase())}.` : ''
+        return `A record of this person lost its email address while the storefront step was running, so the storefront cannot be asked to erase it.${earlierSentence} This request stays open; fix the record or cancel the request.`
+      }
       const latest = await db.customerClusterErasure.findUnique({ where: { id: requestId }, select: { excludedMemberIds: true, memberIdentityKeys: true } })
       const latestSpared = latest?.excludedMemberIds ?? live.excludedMemberIds
       const latestKeys = latest?.memberIdentityKeys ?? request?.memberIdentityKeys

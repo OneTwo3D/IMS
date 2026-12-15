@@ -307,6 +307,37 @@ test('step: a request COMPLETED by another click is reported as completed, not c
   assert.doesNotMatch(cancelled.error!, /resumes it/)
 })
 
+test('step: a stop-complete after this click sent a request still keeps the storefront summary for the dialog', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'a@b.co', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'c@d.co', _count: { shoppingLinks: 1 } }]
+  state.request = { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: [] }
+  // another click completes the request while the first storefront request is running
+  state.fetchResult = () => { state.request = { status: 'COMPLETE', memberIds: ['c1', 'c2'], excludedMemberIds: [] }; return Response.json({ request_id: 41, status: 'completed', erasers: [{ id: 'woocommerce-order-data', name: 'WooCommerce Order Data', items_retained: true }] }, { status: 200 }) }
+  const r = await runStep(['c1', 'c2'])
+  assert.match(r.error!, /completed by another click/)
+  assert.equal(r.summary.mode, 'storefront')
+  assert.deepEqual(r.summary.requestIds, [41])
+  assert.deepEqual(r.summary.retained, ['WooCommerce Order Data'])
+})
+
+test('step: the "lost its email" refusal reuses the earlier-erasure wording, including storefront erasures this call already made, with no ";" before a capital', async () => {
+  for (const [erasedSoFar, sent, wantIms] of [[0, true, false], [1, false, true], [1, true, true], [0, false, false]] as const) {
+    reset()
+    let reads = 0
+    state.customers = [
+      { id: 'c1', email: 'a@b.co', _count: { shoppingLinks: sent ? 1 : 0 } },
+      { id: 'c2', get email() { reads += 1; return reads <= 2 ? 'c@d.co' : null }, _count: { shoppingLinks: 1 } } as never,
+    ]
+    state.request = { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: [] }
+    const r = await runStep(['c1', 'c2'], erasedSoFar)
+    assert.match(r.error!, /lost its email/, JSON.stringify(r))
+    assert.equal(/stay erased \(in IMS\)/.test(r.error!), wantIms)
+    assert.equal(/the storefront already erased 1 earlier record/i.test(r.error!), sent)
+    assert.doesNotMatch(r.error!, /;\s+[A-Z]/)
+    assert.match(r.error!, /This request stays open/)
+  }
+})
+
 const spareReq = (spared: string[], keys: Record<string, unknown> = {}) => { state.request = { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: spared, memberIdentityKeys: keys } }
 const hashOf = (e: string) => createHash('sha256').update(e.trim().toLowerCase(), 'utf8').digest('hex')
 
