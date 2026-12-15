@@ -1347,6 +1347,18 @@ test('au4ra L: a refund stamped totalsBasis GROSS is used as it stands (30), not
   } finally { await restoreSetting(); await w.cleanup() }
 })
 
+/** The reversal alert for the order as an admin would receive it (the real notifyReversalAdmins, the notification read back and removed). */
+async function reversalAlertText(rig: Rig, w: World, windowStart: Date): Promise<string> {
+  const admin = await rig.db.user.create({ data: { email: `au4ra-${randomUUID()}@example.test`, name: 'au4ra admin', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+  try {
+    await rig.poller.notifyReversalAdmins({ ...reversedOrder(w), orderNumber: w.prefix } as never, true, false, undefined, windowStart)
+    return (await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title: 'Payment reversal detected' } })).message
+  } finally {
+    await rig.db.notification.deleteMany({ where: { userId: admin.id } })
+    await rig.db.user.delete({ where: { id: admin.id } })
+  }
+}
+
 test('au4ra M2: a WooCommerce refund that covers the removal is not offered again by the reversal alert against the rest of the payment', { skip }, async () => {
   const rig = await openRig()
   const w = await buildMixedWorld(rig)
@@ -1356,17 +1368,16 @@ test('au4ra M2: a WooCommerce refund that covers the removal is not offered agai
     assert.equal(done.outcome, 'reversed')
     const info = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: COVERED } })
     assert.match(info.description, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
-    // The reversal alert, written while the shortfall is still recorded (it is cleared afterwards), says the same.
-    await rig.db.salesOrder.update({ where: { id: w.orderId }, data: { paymentRemovedForeign: '30', paymentRemovedAt: new Date() } })
-    const admin = await rig.db.user.create({ data: { email: `au4ra-${randomUUID()}@example.test`, name: 'au4ra admin', passwordHash: 'x', role: 'ADMIN' }, select: { id: true } })
+    // The reversal alert (written before the clear, while the removal is still withdrawn-for-chargeback) says the same.
+    const w2 = await buildMixedWorld(rig)
     try {
-      await rig.poller.notifyReversalAdmins({ ...reversedOrder(w), orderNumber: w.prefix } as never, true, false, undefined, new Date(Date.now() - 3600_000))
-    } finally { /* the notification is read and removed below, then the user */ }
-    const alert = await rig.db.notification.findFirstOrThrow({ where: { userId: admin.id, title: 'Payment reversal detected' } })
-    assert.match(alert.message, /records a payment removal of 30 GBP/)
-    assert.match(alert.message, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
-    await rig.db.notification.deleteMany({ where: { userId: admin.id } })
-    await rig.db.user.delete({ where: { id: admin.id } })
+      const windowStart = new Date(Date.now() - 3600_000)
+      await withdrawnRemoval(rig, w2, 30)
+      await addWcRefund(rig, w2, { total: 30, basis: 'GROSS' })
+      const alert = await reversalAlertText(rig, w2, windowStart)
+      assert.match(alert, /payment removal withdrawn ahead of this reversal of 30 GBP/)
+      assert.match(alert, /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/)
+    } finally { await w2.cleanup() }
     // A refund larger than the removal leaves only the excess for the rest.
     const { splitWcRefundAgainstRemoval } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
     const split = splitWcRefundAgainstRemoval(50, 30, 'GBP')
@@ -1444,5 +1455,66 @@ test('au4ra r1 L: two refunds in one window add up (a NET zero-rated 100 and a G
   const w = await buildMixedWorld(rig)
   try {
     await expectWc(rig, w, 120, [{ total: 100, basis: 'NET', lines: [{ lineId: w.zeroLineId, net: 100 }] }, { total: 12, basis: 'GROSS' }], { counted: 112, owed: 8 })
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+/** A removal recorded and withdrawn ahead of the chargeback (the state the reversal alert and the clear both read). */
+async function withdrawnRemoval(rig: Rig, w: World, amount: number): Promise<string> {
+  const { withdrawRemovalCreditNotesBeforeChargeback } = await import('@/lib/domain/accounting/payment-removal-reconciliation')
+  const recordId = await removeOnly(rig, w, amount)
+  assert.equal((await withdrawRemovalCreditNotesBeforeChargeback(w.orderId)).blocked, false)
+  assert.equal(await stateOf(rig, recordId), 'WITHDRAWN_FOR_CHARGEBACK')
+  return recordId
+}
+
+test('au4ra r2 L: the reversal alert and the removal report split against ONE figure: the removals withdrawn ahead of the chargeback (30), not the whole recorded shortfall (50)', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const windowStart = new Date(Date.now() - 3600_000)
+    await withdrawnRemoval(rig, w, 30)
+    // A removal recorded AFTER the withdrawal waits for an operator: it is part of the shortfall (50) but not of what the clear finalises.
+    await removeOnly(rig, w, 20)
+    await addWcRefund(rig, w, { total: 30, basis: 'GROSS' })
+    const alert = await reversalAlertText(rig, w, windowStart)
+    assert.match(alert, /payment removal withdrawn ahead of this reversal of 30 GBP/)
+    assert.doesNotMatch(alert, /50 GBP/, 'the recorded shortfall is not the figure the removal report uses')
+    const sentence = /30 GBP of the WooCommerce refund\(s\) is set against this removal and is NOT available against the rest of the reversed payment: only 0 GBP/
+    assert.match(alert, sentence)
+    await rig.poller.clearPaidAtForDetectedReversal(w.orderId, { wcHandled: true, invoiceVoided: false }, windowStart)
+    const report = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: COVERED } })
+    assert.match(report.description, sentence, 'the report names the same split')
+  } finally { await restoreSetting(); await w.cleanup() }
+})
+
+test('au4ra r2 L: the refunded gross is read UNDER the order lock: a refund soft-deleted while the clear waits for the lock no longer covers the removal', { skip }, async () => {
+  const rig = await openRig()
+  const w = await buildMixedWorld(rig)
+  const restoreSetting = await enableRemovalCredit(rig)
+  try {
+    const windowStart = new Date(Date.now() - 3600_000)
+    await withdrawnRemoval(rig, w, 30)
+    await addWcRefund(rig, w, { total: 30, basis: 'GROSS' })
+    const refund = await rig.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: w.orderId, externalRefundId: { not: null } }, select: { id: true } })
+    const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+    let clearing: Promise<void> | undefined
+    await rig.db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, w.orderId)
+      clearing = rig.poller.clearPaidAtForDetectedReversal(w.orderId, { wcHandled: true, invoiceVoided: false }, windowStart)
+      // Wait until the clear is parked on the order lock, then delete the refund and release.
+      let parked = false
+      for (let i = 0; i < 100 && !parked; i++) {
+        const rows = await tx.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`
+        parked = Number(rows[0]?.n ?? 0) > 0
+        if (!parked) await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.ok(parked, 'the clear is waiting for the order lock')
+      await tx.salesOrderRefund.update({ where: { id: refund.id }, data: { deletedAt: new Date() } })
+    })
+    await clearing
+    assert.equal(await rig.db.activityLog.count({ where: { entityId: w.orderId, action: COVERED } }), 0, 'a deleted refund covers nothing: never "do NOT credit"')
+    const ask = await rig.db.activityLog.findFirstOrThrow({ where: { entityId: w.orderId, action: ASKED } })
+    assert.match(ask.description, /credit 30 GBP by hand/)
   } finally { await restoreSetting(); await w.cleanup() }
 })

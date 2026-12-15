@@ -425,6 +425,12 @@ export async function withdrawRemovalCreditNotesBeforeChargeback(
   }
 }
 
+/** The total of the removals waiting for their chargeback (WITHDRAWN_FOR_CHARGEBACK): exactly the set `finalizeRemovalsWithdrawnForChargeback` finalises, so the reversal alert and the removal report split against one figure. Call under the order lock. */
+export async function removalsAwaitingChargebackTotal(tx: Prisma.TransactionClient, orderId: string): Promise<Decimal> {
+  const records = await tx.paymentRemovalReconciliation.findMany({ where: { orderId, kind: 'REMOVED', ledgerAction: REMOVAL_LEDGER_ACTION_WITHDRAWN_FOR_CHARGEBACK }, select: { amountForeign: true } })
+  return records.reduce((acc, r) => acc.plus(toDecimal(r.amountForeign)), toDecimal(0))
+}
+
 /**
  * A removal withdrawn ahead of a chargeback becomes final once the reversal is complete or the shortfall is gone: one that had a credit note becomes WITHDRAWN, one that never got a note (held while the reversal was
  * pending) is SUPERSEDED (nothing is left to credit it for). Returns the records finalised, so a caller can report them. Under the order lock, inside the caller's transaction.

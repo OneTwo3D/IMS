@@ -56,7 +56,7 @@ import {
   type PartialRemovalMeasurement,
   type RegisteredReceipt,
 } from '@/lib/domain/accounting/partial-payment-removal'
-import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
+import { appendShortfallCleared, handCreditWarning, recordPaymentRemoval, removalsAwaitingChargebackTotal, reopenRemovalsPendingChargeback, sumWcRefundsGrossSince, wcSplitText, withdrawRemovalCreditNotesBeforeChargeback } from '@/lib/domain/accounting/payment-removal-reconciliation'
 import { loadInvoicePaymentSyncRows } from '@/lib/domain/accounting/invoice-payment-enqueue'
 import { ledgerStanding, LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import {
@@ -115,6 +115,8 @@ export async function clearPaidAtForDetectedReversal(
       // Then the removal needs no credit of its own and the report says NOT to credit it by hand; a partial WooCommerce refund leaves the remainder to a hand credit. Without any of these (the ledger still holds another payment) a hand credit may be owed.
       const coverage = clearCtx.invoiceVoided ? 'voided' as const : clearCtx.wcHandled ? 'wc-refund' as const : clearCtx.chargebackManualReason ? 'chargeback-refused' as const : undefined
       // A WooCommerce refund covers the removal only as far as its refunded gross reaches it: the amount is read here, in the same transaction, and a smaller refund leaves the remainder to a hand credit.
+      // Read UNDER the order lock (the one refund writers and deleters take): a refund soft-deleted before the lock is granted must not still count.
+      await lockSalesOrder(tx, orderId)
       const wcRefunded = coverage === 'wc-refund' ? await sumWcRefundsGrossSince(tx, orderId, windowStart) : undefined
       await appendShortfallCleared(tx, orderId, new Date(), 'full-reversal', coverage, wcRefunded)
       await lockSalesOrder(tx, orderId) // the same order lock every paidAt writer takes, so previousPaidAt is what the column held at the clear
@@ -149,11 +151,15 @@ export async function notifyReversalAdmins(
   // One refund, one use: a WooCommerce refund that covers a recorded payment removal is counted against the removal (its own report), so this alert must not offer the same money against the rest of the payment.
   let removalSplit = ''
   if (wcHandled && !chargebackManualReason && windowStart) {
-    const row = await db.salesOrder.findUnique({ where: { id: order.id }, select: { paymentRemovedForeign: true, currency: true } })
-    if (row?.paymentRemovedForeign != null && Number(row.paymentRemovedForeign) > 0) {
-      const refunded = await sumWcRefundsGrossSince(db as unknown as Parameters<typeof sumWcRefundsGrossSince>[0], order.id, windowStart)
-      removalSplit = ` The order also records a payment removal of ${row.paymentRemovedForeign.toString()} ${row.currency}.${wcSplitText(refunded, row.paymentRemovedForeign.toString(), row.currency)}`
-    }
+    // The SAME figure the removal report splits against (the removals withdrawn ahead of the chargeback, which the clear finalises), read with the refunds under the order lock, so the alert and the report cannot name different amounts.
+    removalSplit = await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, order.id)
+      const row = await tx.salesOrder.findUnique({ where: { id: order.id }, select: { currency: true } })
+      const removal = await removalsAwaitingChargebackTotal(tx, order.id)
+      if (!row || Number(removal) <= 0) return ''
+      const refunded = await sumWcRefundsGrossSince(tx, order.id, windowStart)
+      return ` The order also records a payment removal withdrawn ahead of this reversal of ${removal.toString()} ${row.currency}.${wcSplitText(refunded, removal.toString(), row.currency)}`
+    })
   }
   // o3d-w00 (Codex r10 #1): this alert is written BEFORE paidAt is cleared, because clearing it is what
   // takes the order out of the next poll's window and would strand a failed alert forever. So it says
