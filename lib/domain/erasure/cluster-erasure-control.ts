@@ -88,6 +88,7 @@ export async function excludeClusterErasureMember(requestId: string, memberId: s
 export const EMAIL_EDIT_REFUSED_ERROR = 'The email address of this contact cannot be changed now: the contact is part of an open person erasure request, was spared (excluded) from one, or was held back from one, and the storefront step compares email addresses. Other details can still be saved. Finish or cancel the erasure request first.'
 
 export const CONTACT_CHANGED_ERROR = 'This contact was changed by someone else while you were saving. Reload it and save again. Nothing was changed.'
+export const CSV_CONTACT_CHANGED_NOTE = 'The email of this contact was changed by someone else while the import ran, so it was not written; import the row again.'
 
 /** The ids that are a member of, spared by, or held back from a PENDING person erasure, out of `ids`: true when ANY of them is. Used by merge, unmerge and the order customer change. */
 export async function erasureInFlight(tx: Prisma.TransactionClient, ids: string[]): Promise<boolean> {

@@ -10,7 +10,6 @@
 import { createHash } from 'node:crypto'
 import { db } from '@/lib/db'
 import { wcFetch } from '@/lib/connectors/woocommerce/api'
-import { isWcRateLimited } from '@/lib/connectors/mintsoft/legacy-bridge-import/wc-read'
 
 /** memberIdentityKeys entry written when a record is spared: `${SPARED_EMAIL_PREFIX}<customerId>` -> sha256 of its trimmed, lower-cased IMS email at that time. */
 export const SPARED_EMAIL_PREFIX = 'sparedEmail:'
@@ -70,8 +69,9 @@ export async function protectedIdentities(spared: string[], held: string[], save
 export type WooAccountEmails = { ok: true; emails: Map<string, string> } | { ok: false }
 export type WooCustomerReader = (path: string) => Promise<{ data: unknown; error?: string; retryAfterMs?: number }>
 
-/** A read that failed for a reason a second try can cure: 429, 5xx, a timeout or transport error (anything that is not a definite WooCommerce 4xx answer). A 404, 401 or 403 is never retried. */
-const isTransientWooReadError = (error: string): boolean => isWcRateLimited(error) || /^WC API error: 5\d\d\b/.test(error) || !/^WC API error: \d{3}\b/.test(error)
+/** (The 429 test is the same one as `isWcRateLimited` of the order-page walk; that module sits in a connector folder this layer may not import.)
+ * A read that failed for a reason a second try can cure: 429, 5xx, a timeout or transport error (anything that is not a definite WooCommerce 4xx answer). A 404, 401 or 403 is never retried. */
+const isTransientWooReadError = (error: string): boolean => /^WC API error: 429\b/.test(error) || /^WC API error: 5\d\d\b/.test(error) || !/^WC API error: \d{3}\b/.test(error)
 
 /** Retry policy of the per-send shop reads (mutable so a test can set the waits to 0). `attempts` counts the first try. */
 export const wooReadRetry = { attempts: 3, backoffMs: 500, retryAfterCapMs: 10_000, sleep: (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }) }

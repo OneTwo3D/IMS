@@ -9,7 +9,7 @@ import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-e
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
-import { emailChangeRefusedByOpenErasure, EMAIL_EDIT_REFUSED_ERROR, CONTACT_CHANGED_ERROR } from '@/lib/domain/erasure/cluster-erasure-control'
+import { emailChangeRefusedByOpenErasure, EMAIL_EDIT_REFUSED_ERROR, CONTACT_CHANGED_ERROR, CSV_CONTACT_CHANGED_NOTE } from '@/lib/domain/erasure/cluster-erasure-control'
 import { createStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
 import {
@@ -501,7 +501,7 @@ async function importContactsCsvInner(formData: FormData): Promise<CsvImportActi
             skipped++
             continue
           }
-          if (written.refused) errors.push(`Row ${lineNum}: ${written.changed ? CONTACT_CHANGED_ERROR.replace(' Nothing was changed.', '') : EMAIL_EDIT_REFUSED_ERROR} ${preview ? 'The other details of this row would be saved.' : 'The other details of this row were saved.'}`)
+          if (written.refused) errors.push(`Row ${lineNum}: ${written.changed ? CSV_CONTACT_CHANGED_NOTE : EMAIL_EDIT_REFUSED_ERROR} ${preview ? 'The other details of this row would be saved.' : 'The other details of this row were saved.'}`)
           updated++
         } else {
           if (!preview) {
