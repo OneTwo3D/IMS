@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { ingestDataset, parseColumnMap } from '../../lib/first-load/ingest.ts'
-import { parseDiscountInput } from '../../lib/domain/purchasing/line-totals.ts'
+import { parseDiscountInput } from '../../lib/domain/purchasing/parse-discount.ts'
 import { dispositionCodes, ds, precondition, product, rowsOf, run } from './helpers.ts'
 
 const NATIVE = path.join(process.cwd(), 'tests', 'first-load', 'fixtures', 'qoblex-native')

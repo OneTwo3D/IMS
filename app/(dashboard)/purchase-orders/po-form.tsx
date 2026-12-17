@@ -19,7 +19,7 @@ import { createPurchaseOrder, updatePurchaseOrder, getSupplierLastPrices, type P
 import { createSupplier, type SupplierRow } from '@/app/actions/suppliers'
 import { previewPoLineMargins, type PoMarginPreview } from '@/app/actions/purchase-order-margin'
 import { updateProductListPrice } from '@/app/actions/product-list-price'
-import { parseDiscountInput as parseDiscount } from '@/lib/domain/purchasing/line-totals'
+import { parseDiscountInput as parseDiscount } from '@/lib/domain/purchasing/parse-discount'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import type { ProductRow } from '@/app/actions/products'
 import type { CurrencyRow } from '@/app/actions/currencies'

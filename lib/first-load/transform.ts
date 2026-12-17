@@ -39,7 +39,7 @@ import {
 } from './spec'
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { isPurchasableProductStatus } from '@/lib/products/lifecycle'
-import { parseDiscountInput } from '@/lib/domain/purchasing/line-totals'
+import { parseDiscountInput } from '@/lib/domain/purchasing/parse-discount'
 import { joinVariantParents, type CatalogueView } from './variant-parents'
 import { planSkuRenames, type SkuRenameItem } from './sku-renames'
 import { boundProblems, type ProductStatusBinding, type VariantParentsBinding } from './snapshot'
