@@ -26,8 +26,8 @@ import type { ApplyPorts, VerificationItem } from '../orchestrate'
 import type { PreparedRun } from '../prepared'
 import { classifyStep } from '../residual'
 import {
-  HELD_IDS_CAP, accountingItem, censusItems, chainItem, compareMigrations, expectedWrittenTables, fileStockPairs, item, openingMovementsItem, parseBaseline, purchaseOrdersItem, stockTotalsItem,
-  type Baseline, type Reading, type StoredLayer, type StoredMovement, type VerificationId,
+  HELD_IDS_CAP, TOLERATED_SETTING_INSERTS, accountingItem, censusItems, chainItem, compareMigrations, expectedWrittenTables, fileStockPairs, item, openingMovementsItem, parseBaseline, purchaseOrdersItem, stockTotalsItem,
+  type Baseline, type Reading, type SettingsProbe, type StoredLayer, type StoredMovement, type VerificationId,
 } from '../verify-core'
 import { loadFacts, setFactOnce } from './journal'
 import { observeStep } from './observe'
@@ -74,6 +74,17 @@ export async function digestTables(names: readonly string[]): Promise<Record<str
   return out
 }
 
+/** The settings probe: the content of every settings row but the tolerated keys, and the state of each tolerated row (see TOLERATED_SETTING_INSERTS). */
+export async function readSettingsProbe(): Promise<SettingsProbe> {
+  const keys = Object.keys(TOLERATED_SETTING_INSERTS)
+  const others = await db.$queryRaw<Array<{ d: string }>>`select md5(coalesce(string_agg(x, E'\n' order by x), '')) as d from (select r::text as x from settings r where r.key <> all(${keys}::text[])) s`
+  const rows = await db.$queryRaw<Array<{ key: string; value: string; digest: string }>>`select r.key as key, r.value as value, md5(r::text) as digest from settings r where r.key = any(${keys}::text[])`
+  if (others.length !== 1) throw new Error('the settings were not digested')
+  const out: SettingsProbe['rows'] = Object.fromEntries(keys.map((k) => [k, null]))
+  for (const row of rows) out[row.key] = { value: row.value, digest: row.digest }
+  return { others: others[0].d, rows: out }
+}
+
 export async function readNow(): Promise<Reading> {
   const names = await tableNames()
   const written = expectedWrittenTables()
@@ -83,6 +94,7 @@ export async function readNow(): Promise<Reading> {
     // Every table the runner does NOT write is compared by content; the runner's own tables are compared record by record by the other items.
     digests: await digestTables(names.filter((n) => !written.has(n))),
     heldIds: held.length > HELD_IDS_CAP ? null : held.map((h) => h.id).sort(),
+    settingsProbe: await readSettingsProbe(),
   }
 }
 

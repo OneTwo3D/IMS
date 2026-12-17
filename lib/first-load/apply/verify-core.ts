@@ -127,6 +127,67 @@ export interface Baseline {
   digests: Record<string, string>
   /** The ids of the activity-log rows that record a refused outbound write; null when there were more than HELD_IDS_CAP (then nothing can be proved and the item fails). */
   heldIds: string[] | null
+  /** The settings probe (see TOLERATED_SETTING_INSERTS). Absent in a baseline recorded by an earlier build: then no settings change is tolerated. */
+  settingsProbe?: SettingsProbe
+}
+
+/**
+ * THE ONE SETTINGS CHANGE A LOAD MAY MAKE. `settings` is CONFIG_ALLOWED, so any change of its content is "unexpected". But the application's own selection lock
+ * (lib/integration-plugin-selection-lock.ts: lockIntegrationPluginSelection / lockAccountingMappingSelection, taken by the importers' posting paths) MATERIALISES
+ * these four rows when they are absent, with `INSERT ... ON CONFLICT DO NOTHING`: the two plugin switches as 'false' (what an absent row already means) and the two
+ * account-mapping rows as '' (what the account readers fall back to). A fresh install has none of them, so the load inserts them.
+ * The tolerance is exactly this: the key was ABSENT at the baseline, and is now absent or present with exactly this value. A row that existed at the baseline must be
+ * byte-identical (an update, even to the same value, is a change); every other settings row must be unchanged; any other key is unexpected.
+ */
+export const TOLERATED_SETTING_INSERTS: Readonly<Record<string, string>> = {
+  plugin_mintsoft_enabled: 'false',
+  plugin_xero_enabled: 'false',
+  xero_inventory_account: '',
+  xero_transit_account: '',
+}
+
+export interface SettingsProbe {
+  /** md5 over the sorted text of every settings row EXCEPT the tolerated keys. */
+  others: string
+  /** Per tolerated key: null when the row is absent, else its value and an md5 of the whole row (so an update to the same value is seen). */
+  rows: Record<string, { value: string; digest: string } | null>
+}
+
+function parseSettingsProbe(raw: unknown): SettingsProbe | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.others !== 'string' || !/^[0-9a-f]{32}$/.test(r.others)) return null
+  if (typeof r.rows !== 'object' || r.rows === null || Array.isArray(r.rows)) return null
+  const given = r.rows as Record<string, unknown>
+  const keys = Object.keys(TOLERATED_SETTING_INSERTS)
+  if (Object.keys(given).length !== keys.length) return null
+  const rows: SettingsProbe['rows'] = {}
+  for (const k of keys) {
+    const v = given[k]
+    if (v === null) { rows[k] = null; continue }
+    if (typeof v !== 'object' || v === undefined || Array.isArray(v)) return null
+    const o = v as Record<string, unknown>
+    if (typeof o.value !== 'string' || o.value.length > 1000 || typeof o.digest !== 'string' || !/^[0-9a-f]{32}$/.test(o.digest)) return null
+    rows[k] = { value: o.value, digest: o.digest }
+  }
+  return { others: r.others, rows }
+}
+
+/** True when the settings table changed ONLY by the tolerated inserts. Both readings must carry a probe; otherwise nothing is tolerated. */
+export function settingsChangeTolerated(baseline: Baseline, now: Reading): boolean {
+  const before = baseline.settingsProbe
+  const after = now.settingsProbe
+  if (before === undefined || after === undefined) return false
+  if (before.others !== after.others) return false
+  for (const [key, expected] of Object.entries(TOLERATED_SETTING_INSERTS)) {
+    const b = before.rows[key]
+    const a = after.rows[key]
+    if (b === undefined || a === undefined) return false
+    if (b === null) {
+      if (a !== null && a.value !== expected) return false
+    } else if (a === null || a.digest !== b.digest) return false
+  }
+  return true
 }
 
 export function parseBaseline(raw: unknown): Baseline | null {
@@ -151,7 +212,13 @@ export function parseBaseline(raw: unknown): Baseline | null {
     if (!Array.isArray(r.heldIds) || r.heldIds.length > HELD_IDS_CAP || r.heldIds.some((x) => typeof x !== 'string')) return null
     heldIds = [...(r.heldIds as string[])].sort()
   }
-  return { tables, digests, heldIds }
+  const out: Baseline = { tables, digests, heldIds }
+  if (r.settingsProbe !== undefined) {
+    const probe = parseSettingsProbe(r.settingsProbe)
+    if (probe === null) return null
+    out.settingsProbe = probe
+  }
+  return out
 }
 
 export type Reading = Baseline
@@ -179,7 +246,9 @@ export function censusItems(baseline: Baseline | null, now: Reading): Verificati
     ]
   }
   const allowed = expectedWrittenTables()
-  const changed = [...new Set([...changedTables(baseline, now), ...changedContent(baseline, now)])].sort()
+  const rawChanged = [...new Set([...changedTables(baseline, now), ...changedContent(baseline, now)])].sort()
+  // `settings` is excused only when its whole change is the tolerated inserts (the probe proves every other row unchanged).
+  const changed = rawChanged.filter((name) => name !== 'settings' || !settingsChangeTolerated(baseline, now))
   const unexpected = changed.filter((name) => !allowed.has(name))
   const queueChanged = QUEUE_TABLES.filter((name) => baseline.tables[name] !== now.tables[name] || baseline.digests[name] !== now.digests[name] || baseline.digests[name] === undefined)
   // The refused outbound writes by ID: the same count with another row is a different set.
