@@ -109,15 +109,17 @@ test('the census reaches every writer of SalesOrder.taxRateName and each non-exe
   for (const file of Object.keys(EXEMPT_FILES)) assert.ok(writers.some((s) => s.file === file), `${file} is exempt but no longer writes taxRateName: remove the entry`)
 })
 
-test('the raw-SQL writers of the column are exactly the exempt rate-editor refresh, whose only caller holds the edited rate\'s row lock first', () => {
+test('the raw-SQL writers of the column are exactly the exempt rate-editor refresh, whose only callers (the editor and the operator switch-on) hold the edited rate\'s row lock first', () => {
   const sources = allSources()
   assert.deepEqual(rawNameWriterFiles(sources), Object.keys(EXEMPT_RAW).sort())
   const callers = sources.filter(([file, source]) => file !== 'lib/tax/document-tax-snapshot-refresh.ts' && /refreshMutableDocumentTaxSnapshotsForRate\s*\(/.test(source))
-  assert.deepEqual(callers.map(([file]) => file), ['app/actions/settings.ts'])
-  const code = blankNonCode(callers[0]![1])
-  const lockAt = code.indexOf('lockTaxRateForEdit(tx')
-  const refreshAt = code.indexOf('refreshMutableDocumentTaxSnapshotsForRate(tx')
-  assert.ok(lockAt !== -1 && refreshAt !== -1 && lockAt < refreshAt, 'the editor locks the edited rate before it refreshes the headers')
+  assert.deepEqual(callers.map(([file]) => file).sort(), ['app/actions/settings.ts', 'lib/tax/set-tax-rate-active.ts'])
+  for (const [file, source] of callers) {
+    const code = blankNonCode(source)
+    const lockAt = code.indexOf('lockTaxRateForEdit(tx')
+    const refreshAt = code.indexOf('refreshMutableDocumentTaxSnapshotsForRate(tx')
+    assert.ok(lockAt !== -1 && refreshAt !== -1 && lockAt < refreshAt, `${file} locks the edited rate before it refreshes the headers`)
+  }
 })
 
 test('lockOrderNamedTaxRate locks the line rates and the ACTIVE named rate in ONE statement, in id order, FOR SHARE, and a missing active rate is an error unless allowed', async () => {
