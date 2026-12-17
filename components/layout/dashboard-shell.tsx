@@ -87,7 +87,11 @@ export function DashboardShell({
       >
         Skip to content
       </a>
-      <div className="flex h-screen overflow-hidden">
+      {/* `relative` makes the shell the containing block for absolutely positioned descendants (sr-only inputs and
+          labels, skip links). Without it they are placed against the initial containing block at their static
+          position inside <main>'s scrolled content, which stretches the *document* past the viewport so the whole
+          shell scrolls away. overflow-hidden then clips anything that still escapes. */}
+      <div className="relative flex h-screen overflow-hidden">
         {/* Desktop sidebar. Hidden completely (display:none, so no rail and not focusable) when toggled off:
             the html[data-sidebar=collapsed] rule is in app/globals.css. */}
         <div className="app-sidebar-slot hidden md:flex">
@@ -116,7 +120,7 @@ export function DashboardShell({
             statusSummary={statusSummary}
             showSearch={!isSupplier}
           />
-          <main id="main-content" tabIndex={-1} className="flex-1 overflow-auto p-3 sm:p-4 md:p-6">
+          <main id="main-content" tabIndex={-1} className="relative flex-1 overflow-auto p-3 sm:p-4 md:p-6">
             {children}
           </main>
         </div>
