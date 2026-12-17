@@ -31,7 +31,7 @@ Scope of this tool and what is still open:
 
 ```bash
 # 1. Read Qoblex through its API (read-only; needs QOBLEX_API_KEY, see "Qoblex snapshot command") into a NEW directory, with the IMS-side lists the manifest needs
-npm run first-load:qoblex-snapshot -- --out path/to/qoblex-snapshot --ims-tax-rates path/to/ims-tax-rates.csv --ims-fx-rates path/to/ims-fx-rates.csv
+npm run first-load:qoblex-snapshot -- --out path/to/qoblex-snapshot --ims-tax-rates path/to/ims-tax-rates.csv --ims-fx-rates path/to/ims-fx-rates.csv --sku-exclusions ops/first-load/sku-exclusions.csv
 # 2. Validate what it wrote (the snapshot's manifest is a first-load run manifest; add the WooCommerce inputs to it as the sections below describe)
 npm run first-load:prepare -- --manifest path/to/qoblex-snapshot/first-load.manifest.json --dry-run
 # Without the API (the fallback): download the four exports by hand and write the manifest yourself, as in "The run manifest"
@@ -306,6 +306,10 @@ The explicit, owner-accepted exclusion list. Always a canonical file.
 | --- | --- | --- |
 | `sku` | yes | A SKU listed here is deliberately not loaded and is exempt from the coverage check. |
 | `reason` | yes | Written reason. An exclusion without one is refused. |
+
+The owner's recorded exclusions live in `ops/first-load/sku-exclusions.csv` (owner rulings 2026-12-15 and 2026-12-17): the eight WooCommerce draft parents left out of the first load (four whose Qoblex product is archived, four POD parents with archived non-inventory variants), the 18 WooCommerce variations of the four archived parents and the 31 variations of the four POD parents, seven WooCommerce-only draft products that are not in Qoblex, and six legacy zero-stock Qoblex variants (`AV261-1-01..06`, duplicates of the `958523271-0N` bundles, so no rename). The coverage inputs list variation SKUs one by one, so a parent row alone does not cover them. **This list is for `first-load:prepare` only.** The reconciliation pack's R14 uses `ops/reconciliation-sku-exclusions.json`, a different format with a 90-day expiry: do not pass this CSV to the pack.
+
+To put it in force, either generate the run with `npm run first-load:qoblex-snapshot -- --out <dir> --sku-exclusions ops/first-load/sku-exclusions.csv ...` (the file is copied into the run and listed in the generated manifest, so the manifest works unchanged), or add `{ "dataset": "sku-exclusions", "file": "<path>" }` to a hand-written manifest. A manifest generated without the flag does not carry the ruling. The run holds a copy of the list as it was at snapshot time: re-snapshot (or replace the copied `sku-exclusions.csv` in the run directory) whenever the repo list changes. A dataset may be listed twice, but a second exclusion file that names a SKU with a different reason is rejected as `CONFLICTING_EXCLUSION`, so keep one file. `tests/first-load/owner-sku-exclusions.test.ts` and the `--sku-exclusions` test in `tests/first-load/qoblex-api.test.ts` keep the file well formed and in force.
 
 ### Dataset: non-stock-skus
 
@@ -638,7 +642,7 @@ How each fact the export states is read, and what is a decision for the owner:
 
 ```bash
 set -a; . /path/to/.env; set +a      # QOBLEX_API_KEY (and QOBLEX_API_URL) from the environment; never on the command line
-npm run first-load:qoblex-snapshot -- --out path/to/new-dir --ims-tax-rates path/to/ims-tax-rates.csv --ims-fx-rates path/to/ims-fx-rates.csv
+npm run first-load:qoblex-snapshot -- --out path/to/new-dir --ims-tax-rates path/to/ims-tax-rates.csv --ims-fx-rates path/to/ims-fx-rates.csv --sku-exclusions ops/first-load/sku-exclusions.csv
 npm run first-load:qoblex-snapshot -- --verify path/to/new-dir
 npm run first-load:qoblex-snapshot -- --help
 ```
@@ -660,7 +664,7 @@ An unknown or empty key stops the run before the first request. **Keep Qoblex qu
 | `contacts.csv` | The suppliers. |
 | `maps/*.map.json` | The four column maps (the CSV path's own). |
 | `first-load.manifest.json` | A `first-load:prepare` run manifest naming the files above (and the IMS-side lists, when given), with the same datasets, maps and order as the CSV fixture manifest. Add the WooCommerce inputs to it as described elsewhere on this page. |
-| `ims-tax-rates.csv`, `ims-fx-rates.csv`, `non-stock-skus.csv` | Copies of the lists given with `--ims-tax-rates`, `--ims-fx-rates` and `--non-stock-skus` (IMS-side facts and owner decisions the API does not carry), each listed in the manifest; only when given. `non-stock-skus` is the canonical owner list (header `sku,reason`, see "Dataset: non-stock-skus"): a SKU on it, such as a licence fee, loads as NON_INVENTORY instead of being refused as an Unknown product type. |
+| `ims-tax-rates.csv`, `ims-fx-rates.csv`, `non-stock-skus.csv`, `sku-exclusions.csv` | Copies of the lists given with `--ims-tax-rates`, `--ims-fx-rates`, `--non-stock-skus` and `--sku-exclusions` (IMS-side facts and owner decisions the API does not carry), each listed in the manifest; only when given. `non-stock-skus` is the canonical owner list (header `sku,reason`, see "Dataset: non-stock-skus"): a SKU on it, such as a licence fee, loads as NON_INVENTORY instead of being refused as an Unknown product type. |
 | `qoblex-snapshot.json` | The run's provenance: `source` (`qoblex-api`), the origin, `pulledAt`, the number of requests (all GET), the record count and page count per endpoint, the rows written per file, what was left out and why, `crossChecks` (including the SKUs of products with no product type) and the SHA-256 and size of every other file. `--verify <dir>` recomputes them offline. |
 
 The directory must not exist or must be empty, is created with mode 700 and its files mode 600. It holds supplier contact details: keep it out of git and off shared storage.

@@ -783,6 +783,24 @@ test('--non-stock-skus: the owner\'s decision list is copied into the run and na
   assert.ok(!result.stdout.includes('UNLISTED_ROW_KIND'))
 })
 
+test('--sku-exclusions: the repo owner list is copied into the run and named in the manifest; a second file with a different reason for the same SKU is CONFLICTING_EXCLUSION', async () => {
+  const list = path.resolve('ops/first-load/sku-exclusions.csv')
+  const dir = fresh('exclusions-run')
+  assert.equal((await snapshotCli(['--out', dir, ...imsArgs(), '--sku-exclusions', list], loadPull())).code, 0)
+  const manifest = JSON.parse(readFileSync(path.join(dir, MANIFEST_FILE), 'utf8'))
+  assert.ok(manifest.inputs.some((i: { dataset: string; file: string }) => i.dataset === 'sku-exclusions' && i.file === 'sku-exclusions.csv'))
+  assert.equal(readFileSync(path.join(dir, 'sku-exclusions.csv'), 'utf8'), readFileSync(list, 'utf8'), 'the copy is byte-identical')
+  const ok = await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])
+  assert.ok(ok.stdout.includes('| sku-exclusions | EMITTED | EXCLUSION_REGISTERED | 70 |'), 'all 70 rows registered')
+  assert.ok(!ok.stdout.includes('CONFLICTING_EXCLUSION'))
+  // a second exclusion file naming one of the SKUs with another reason is refused
+  writeFileSync(path.join(dir, 'second-exclusions.csv'), 'sku,reason\n425415627,"a different reason for the same SKU"\n')
+  manifest.inputs.push({ dataset: 'sku-exclusions', file: 'second-exclusions.csv' })
+  writeFileSync(path.join(dir, 'second.manifest.json'), JSON.stringify(manifest))
+  const conflict = await prepare(path.join(dir, 'second.manifest.json'), ['--dry-run'])
+  assert.ok(conflict.stdout.includes('CONFLICTING_EXCLUSION'))
+})
+
 test('a fully received line is set aside whatever its SKU or price, and counted by what it would have been refused for; an open line keeps every check', async () => {
   const run = async (edit: (text: string) => string) => {
     const dir = equivalentCsvDir()
