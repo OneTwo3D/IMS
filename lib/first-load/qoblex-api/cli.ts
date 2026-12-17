@@ -51,7 +51,7 @@ class CredentialsError extends Error {}
 
 export function usageText(): string {
   return [
-    'Usage: first-load-qoblex-snapshot --out <dir> [--as-of YYYY-MM-DD] [--ims-tax-rates <csv>] [--ims-fx-rates <csv>] [--zero-cost-skus <file>] [--non-stock-skus <csv>] [--allow-origin <origin>] [--max-purchase-tax-rate <fraction>]',
+    'Usage: first-load-qoblex-snapshot --out <dir> [--as-of YYYY-MM-DD] [--ims-tax-rates <csv>] [--ims-fx-rates <csv>] [--zero-cost-skus <file>] [--non-stock-skus <csv>] [--sku-exclusions <csv>] [--allow-origin <origin>] [--max-purchase-tax-rate <fraction>]',
     '       first-load-qoblex-snapshot --verify <dir>',
     '',
     'Reads Qoblex through its public API (GET requests only) and writes, into a new directory: stock-on-hand.csv, bundles.csv, incoming-stock.csv and contacts.csv (the native export layouts),',
@@ -62,6 +62,7 @@ export function usageText(): string {
     '  --ims-tax-rates <csv>   an ims-tax-rates canonical file to copy into the run and list in the manifest (IMS side; the API does not carry it)',
     '  --ims-fx-rates <csv>    an ims-fx-rates canonical file to copy into the run and list in the manifest (IMS side)',
     '  --non-stock-skus <csv>  a non-stock-skus canonical file (header sku,reason) the owner decided on, e.g. a licence fee; copied into the run and listed in the manifest, so those SKUs load as NON_INVENTORY instead of being refused as Unknown',
+    '  --sku-exclusions <csv>  the owner-accepted sku-exclusions canonical file (header sku,reason; e.g. ops/first-load/sku-exclusions.csv); copied into the run and listed in the manifest, so the exclusions are in force when the generated manifest is used unchanged',
     '  --zero-cost-skus <file> SKUs (one per line, # comments) the owner CONFIRMED may load at a cost of zero. Without it a product with stock and no cost gets a blank cost, which the reader refuses (MISSING_UNIT_COST); only listed SKUs are written 0, and the provenance lists them',
     '  --max-purchase-tax-rate <fraction>  the manifest\'s maxPurchaseTaxRate (default 0.25)',
     `  --allow-origin <origin> an API origin other than ${DEFAULT_QOBLEX_ORIGIN} the key may be sent to; repeatable`,
@@ -83,6 +84,7 @@ interface Args {
   imsFxRates: string | null
   zeroCostSkus: string | null
   nonStockSkus: string | null
+  skuExclusions: string | null
   maxPurchaseTaxRate: string
   allowOrigins: string[]
   verify: string | null
@@ -90,7 +92,7 @@ interface Args {
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { out: null, asOf: null, imsTaxRates: null, imsFxRates: null, zeroCostSkus: null, nonStockSkus: null, maxPurchaseTaxRate: '0.25', allowOrigins: [], verify: null, help: false }
+  const args: Args = { out: null, asOf: null, imsTaxRates: null, imsFxRates: null, zeroCostSkus: null, nonStockSkus: null, skuExclusions: null, maxPurchaseTaxRate: '0.25', allowOrigins: [], verify: null, help: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     const value = () => {
@@ -104,6 +106,7 @@ function parseArgs(argv: string[]): Args {
     else if (arg === '--ims-tax-rates') args.imsTaxRates = value()
     else if (arg === '--ims-fx-rates') args.imsFxRates = value()
     else if (arg === '--non-stock-skus') args.nonStockSkus = value()
+    else if (arg === '--sku-exclusions') args.skuExclusions = value()
     else if (arg === '--zero-cost-skus') args.zeroCostSkus = value()
     else if (arg === '--max-purchase-tax-rate') args.maxPurchaseTaxRate = value()
     else if (arg === '--allow-origin') args.allowOrigins.push(value())
@@ -112,7 +115,7 @@ function parseArgs(argv: string[]): Args {
   }
   if (args.help) return args
   if (args.verify !== null) {
-    if (args.out !== null || args.asOf !== null || args.imsTaxRates !== null || args.imsFxRates !== null || args.zeroCostSkus !== null || args.nonStockSkus !== null || args.allowOrigins.length > 0) throw new UsageError('--verify reads one directory and takes no other option')
+    if (args.out !== null || args.asOf !== null || args.imsTaxRates !== null || args.imsFxRates !== null || args.zeroCostSkus !== null || args.nonStockSkus !== null || args.skuExclusions !== null || args.allowOrigins.length > 0) throw new UsageError('--verify reads one directory and takes no other option')
     return args
   }
   if (args.out === null) throw new UsageError('--out <dir> is required')
@@ -247,7 +250,7 @@ export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> 
 export interface SnapshotFiles { files: Array<{ name: string; text: string }>; provenance: Record<string, unknown>; manifest: Record<string, unknown> }
 
 /** Pure: the files of a snapshot (everything but the directory handling), so a test can compare them without a filesystem. */
-export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointRecord[]; pulledAt: string; asOf: string; origin: string; requests: number; maxPurchaseTaxRate: string; deletedVariantsNotListed?: number; zeroCostSkus?: ReadonlySet<string>; zeroCostSkusFileSha256?: string | null; imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus'; name: string; text: string }> }): SnapshotFiles {
+export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointRecord[]; pulledAt: string; asOf: string; origin: string; requests: number; maxPurchaseTaxRate: string; deletedVariantsNotListed?: number; zeroCostSkus?: ReadonlySet<string>; zeroCostSkusFileSha256?: string | null; imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'; name: string; text: string }> }): SnapshotFiles {
   const native = renderNative(input.pull, { zeroCostSkus: input.zeroCostSkus })
   const files: Array<{ name: string; text: string }> = []
   for (const entry of Object.values(QOBLEX_NATIVE_MAP_FILES)) files.push({ name: entry.file, text: entry.text })
@@ -333,7 +336,7 @@ function runVerify(dir: string, io: CliIo): number {
   return QOBLEX_SNAPSHOT_EXIT_CODES.OK
 }
 
-function readImsFile(file: string, dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus'): { dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus'; name: string; text: string } {
+function readImsFile(file: string, dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'): { dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'; name: string; text: string } {
   let stat
   try { stat = lstatSync(file) } catch (error) { throw new UsageError(`cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`) }
   if (!stat.isFile()) throw new UsageError(`${file} is not a regular file`)
@@ -360,7 +363,7 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
   const env = deps.env ?? process.env
   const now = deps.now ?? (() => Date.now())
   const out = path.resolve(args.out!)
-  let imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus'; name: string; text: string }>
+  let imsFiles: Array<{ dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'; name: string; text: string }>
   let zeroCostSkus = new Set<string>()
   let zeroCostSha: string | null = null
   let baseUrl: string
@@ -370,6 +373,7 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
       ...(args.imsTaxRates !== null ? [readImsFile(args.imsTaxRates, 'ims-tax-rates')] : []),
       ...(args.imsFxRates !== null ? [readImsFile(args.imsFxRates, 'ims-fx-rates')] : []),
       ...(args.nonStockSkus !== null ? [readImsFile(args.nonStockSkus, 'non-stock-skus')] : []),
+      ...(args.skuExclusions !== null ? [readImsFile(args.skuExclusions, 'sku-exclusions')] : []),
     ]
     if (args.zeroCostSkus !== null) {
       let raw: string
