@@ -14,7 +14,7 @@ import {
   type QoblexTransport,
 } from '../../lib/first-load/qoblex-api/client.ts'
 import { MANIFEST_FILE, NATIVE_FILE_NAMES, assertVariantsComplete, assertOpenOrdersHaveLines, crossChecks, changedDuringPull, PROVENANCE_FILE, QOBLEX_SNAPSHOT_EXIT_CODE_TABLE, QOBLEX_SNAPSHOT_EXIT_CODES, runQoblexSnapshotCli } from '../../lib/first-load/qoblex-api/cli.ts'
-import { QOBLEX_BUNDLES_MAP, QOBLEX_CONTACTS_MAP, QOBLEX_INCOMING_STOCK_MAP, QOBLEX_STOCK_ON_HAND_MAP } from '../../lib/first-load/qoblex-api/native-maps.ts'
+import { QOBLEX_API_INCOMING_STOCK_MAP, QOBLEX_BUNDLES_MAP, QOBLEX_CONTACTS_MAP, QOBLEX_INCOMING_STOCK_MAP, QOBLEX_STOCK_ON_HAND_MAP } from '../../lib/first-load/qoblex-api/native-maps.ts'
 import {
   businessTypeText, buildContacts, buildIncomingStock, buildStockOnHand, costText, decimalText, weightText, exportDateText, costCell, incomingRefusals, lineStillOpen, incomingStatusText, productStateText, renderNative, type QoblexPull,
 } from '../../lib/first-load/qoblex-api/native.ts'
@@ -309,12 +309,67 @@ test('product state and purchase order status are the export\'s closed-list valu
 // The native files
 // ---------------------------------------------------------------------------------------------------------------------
 
-test('the four maps the snapshot writes are byte for byte the maps the CSV path is tested with', () => {
+test('the stock, bundles and contacts maps the snapshot writes are byte for byte the maps the CSV path is tested with', () => {
   const same = (text: string, name: string) => assert.equal(text, readFileSync(path.join(NATIVE, 'maps', name), 'utf8'), name)
   same(QOBLEX_STOCK_ON_HAND_MAP, 'qoblex-stock-on-hand.map.json')
   same(QOBLEX_BUNDLES_MAP, 'qoblex-bundles.map.json')
-  same(QOBLEX_INCOMING_STOCK_MAP, 'qoblex-incoming-stock.map.json')
   same(QOBLEX_CONTACTS_MAP, 'qoblex-contacts.map.json')
+})
+
+test('the incoming-stock map the snapshot writes is the hand-export map plus the `Ship To` column: the extra expected header, the destination read from it with its value map, instead of the MIL1 constant', () => {
+  type Dataset = { expectedHeaders: string[]; columns: Record<string, string>; constants?: Record<string, string>; valueMaps: Record<string, Record<string, string>> }
+  const dataset = (text: string) => (JSON.parse(text) as { datasets: Record<string, Dataset> }).datasets['purchase-order-lines']
+  const hand = dataset(QOBLEX_INCOMING_STOCK_MAP)
+  const api = dataset(QOBLEX_API_INCOMING_STOCK_MAP)
+  assert.deepEqual(api.expectedHeaders, [...hand.expectedHeaders, 'Ship To'])
+  assert.equal(api.columns.destinationWarehouseCode, 'Ship To')
+  assert.deepEqual(api.valueMaps.destinationWarehouseCode, { '1 MIL1': 'MIL1', '3 Restock': 'RESTOCK', '': '' })
+  assert.equal(api.constants, undefined)
+  assert.deepEqual(hand.constants, { destinationWarehouseCode: 'MIL1' })
+  const apiColumns = { ...api.columns }
+  delete apiColumns.destinationWarehouseCode
+  assert.deepEqual(apiColumns, hand.columns)
+  const apiValueMaps = { ...api.valueMaps }
+  delete apiValueMaps.destinationWarehouseCode
+  assert.deepEqual(apiValueMaps, hand.valueMaps)
+  assert.equal(readFileSync(path.join(NATIVE, 'maps', 'qoblex-incoming-stock.map.json'), 'utf8'), QOBLEX_INCOMING_STOCK_MAP)
+})
+
+test('incoming stock: an order with nothing outstanding is set aside by the reader whatever its location (blank Ship To is not UNMAPPED_VALUE); an outstanding order with no or an unknown location is refused; a Restock order with nothing outstanding is set aside', async () => {
+  const receiveAll = (o: QoblexPull['purchaseOrders'][number]) => { for (const l of o.line_items ?? []) l.received_quantity = l.quantity }
+  // (a) fully received, received into Cambridge (neither MIL1 nor Restock): the cell is blank and the lines are FULLY_RECEIVED, not refused
+  const a = loadPull()
+  receiveAll(a.purchaseOrders[0])
+  a.purchaseOrders[0].shipping_location_id = 19195
+  const rowsA = parseCsvStrict(buildIncomingStock(a).text.slice(1)).rows
+  assert.deepEqual(rowsA.filter((r) => r.cells[5] === 'PO900').map((r) => [r.cells[6], r.cells[13]]), [['Approved', ''], ['Approved', '']])
+  const dirA = fresh('fully-received-cambridge')
+  assert.equal((await snapshotCli(['--out', dirA, ...imsArgs()], a)).code, 0)
+  const outA = (await prepare(path.join(dirA, MANIFEST_FILE), ['--dry-run'])).stdout
+  assert.ok(outA.includes('| purchase-order-lines | EXCLUDED | FULLY_RECEIVED'), outA)
+  assert.ok(!outA.includes('| purchase-order-lines | REJECTED | UNMAPPED_VALUE'), outA)
+  // (b) outstanding, but no receiving location or one that is not listed: refused by status (and the cell is blank)
+  for (const shipTo of [null, 99999]) {
+    const b = loadPull()
+    b.purchaseOrders[0].shipping_location_id = shipTo as number
+    const rowsB = parseCsvStrict(buildIncomingStock(b).text.slice(1)).rows.filter((r) => r.cells[5] === 'PO900')
+    assert.deepEqual(rowsB.map((r) => [r.cells[6], r.cells[13]]), [['Open/Refused:ShipToNotMilOrRestock', ''], ['Open/Refused:ShipToNotMilOrRestock', '']], String(shipTo))
+    const dirB = fresh('no-location')
+    assert.equal((await snapshotCli(['--out', dirB, ...imsArgs()], b)).code, 0)
+    const outB = (await prepare(path.join(dirB, MANIFEST_FILE), ['--dry-run'])).stdout
+    assert.ok(outB.includes('| purchase-order-lines | REJECTED |'), outB)
+  }
+  // (c) received into Restock with nothing outstanding: the cell is the Restock name and the lines are set aside, not refused
+  const c = loadPull()
+  receiveAll(c.purchaseOrders[0])
+  c.purchaseOrders[0].shipping_location_id = 20273
+  const rowsC = parseCsvStrict(buildIncomingStock(c).text.slice(1)).rows.filter((r) => r.cells[5] === 'PO900')
+  assert.deepEqual(rowsC.map((r) => [r.cells[6], r.cells[13]]), [['Approved', '3 Restock'], ['Approved', '3 Restock']])
+  const dirC = fresh('fully-received-restock')
+  assert.equal((await snapshotCli(['--out', dirC, ...imsArgs()], c)).code, 0)
+  const outC = (await prepare(path.join(dirC, MANIFEST_FILE), ['--dry-run'])).stdout
+  assert.ok(outC.includes('| purchase-order-lines | EXCLUDED | FULLY_RECEIVED'), outC)
+  assert.ok(!outC.includes('| purchase-order-lines | REJECTED | UNMAPPED_VALUE'), outC)
 })
 
 test('the stock report carries the pinned header, the label row, one block per warehouse location, and the variant\'s total', () => {

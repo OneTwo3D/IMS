@@ -356,3 +356,65 @@ export const QOBLEX_NATIVE_PO_COLUMN_MAP = `{
   }
 }
 `
+
+/**
+ * The same incoming-report map for the file the first-load API SNAPSHOT renders (lib/first-load/qoblex-api): that file carries a trailing `Ship To` column
+ * (the order's receiving location) that the hand-downloaded export does not, and the snapshot writes this map next to it. It is accepted by digest exactly as
+ * the hand-export map is, and pinned by a test byte for byte to the snapshot's own map. The pack has no use for the column: R7 and R8 never read the warehouse of
+ * an order (a destination other than MIL1 or Restock is refused by the file's status before it ever reaches the map).
+ */
+export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
+  "formatVersion": 1,
+  "source": "qoblex",
+  "datasets": {
+    "purchase-order-lines": {
+      "expectedHeaders": [
+        "Product variant",
+        "SKU",
+        "Created on",
+        "Received on",
+        "Due On",
+        "Purchase Order",
+        "Status",
+        "Ordered Quantity",
+        "Received Quantity",
+        "Price",
+        "Discount (%)",
+        "Supplier",
+        "Supplier Reference",
+        "Ship To"
+      ],
+      "columns": {
+        "orderKey": "Purchase Order",
+        "supplierName": "Supplier",
+        "status": "Status",
+        "sku": "SKU",
+        "qtyOrdered": "Ordered Quantity",
+        "qtyReceived": "Received Quantity",
+        "unitCostForeign": "Price",
+        "lineDiscountPercent": "Discount (%)",
+        "supplierRef": "Supplier Reference",
+        "createdOn": "Created on",
+        "expectedDelivery": "Due On",
+        "destinationWarehouseCode": "Ship To"
+      },
+      "dateFormats": {
+        "createdOn": "ddd, MMM D YYYY",
+        "expectedDelivery": "ddd, MMM D YYYY"
+      },
+      "valueMaps": {
+        "status": {
+          "Approved": "OPEN",
+          "PartiallyReceived": "OPEN",
+          "Closed": "CLOSED"
+        },
+        "destinationWarehouseCode": {
+          "1 MIL1": "MIL1",
+          "3 Restock": "RESTOCK",
+          "": ""
+        }
+      }
+    }
+  }
+}
+`
