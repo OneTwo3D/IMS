@@ -30,7 +30,7 @@
  * THE CHANGES (a closed set, each with before and after values)
  *   CREATE           an in-scope IMS rate has no counterpart in the store (no mapping, or only mappings to rates the store no longer has).
  *   UPDATE           the counterpart differs in name, percent, country, state (region), class, compound or shipping. Only the fields that differ are sent.
- *   DELETE           an owned rate maps to an IMS rate that is out of scope (inactive, purchase-only, reverse charge), or is an extra counterpart of an in-scope rate (R13: one Woo rate each).
+ *   DELETE           an owned rate maps to an IMS rate that is out of scope (inactive, purchase-only, reverse charge), or is an extra counterpart of an in-scope rate (R13: one Woo rate each; the UK zero-rated rate is a declared sharing of many store rates: never deleted as a duplicate, only renamed).
  *                    A duplicate DELETE names its KEEPER (the counterpart that stays) and records the keeper's full live fields (state, postcode, city, compound, shipping, class, name, percent,
  *                    country); both are in the digest, and the writer compares them again immediately before the send (KEEPER_CHANGED).
  *
@@ -61,6 +61,7 @@ import { knownWcTaxClassCategory } from '@/lib/connectors/woocommerce/sync/tax-c
 import type { TaxComponentRateRow, TaxRateRow } from '@/lib/reconciliation-pack/ims-readers'
 import type { WooTaxRateDetail } from '@/lib/reconciliation-pack/woo-source'
 import { imsPercent, normaliseClass } from '@/lib/reconciliation-pack/vat-set-identity'
+import { isUkZeroRatedRate } from '@/lib/tax/storefront-mapping-readiness'
 import { comparableName, nameRegion, regionToken } from '@/lib/tax/tax-country'
 import { normaliseCountryCode } from '@/lib/tax/tax-country'
 
@@ -294,6 +295,9 @@ function compareToDesired(woo: WooTaxRateDetail, rate: TaxRateRow, desired: Desi
     after[field] = value
   }
   if (comparableName(woo.name) !== comparableName(want.name)) set('name', want.name)
+  // THE UK ZERO-RATED RATE IS A DECLARED SHARING (lib/tax/eu-vat-seed.json: the store's 0% rates, in several classes and countries, are all this one Xero rate): its store counterparts are NOT duplicates and
+  // differ in country, class, region and priority on purpose. The writer aligns the NAME and nothing else: never the class (a standard-class order could be taxed at 0%), never the country.
+  if (isUkZeroRatedRate(rate)) return { fields, after, findings }
   const wooPercent = exact(woo.rate)
   if (wooPercent === null || !wooPercent.eq(desired.percent)) set('rate', want.rate)
   const wooCountry = normaliseCountryCode(woo.country)
@@ -454,6 +458,14 @@ export function planWooTaxRates(input: WooTaxPlanInput): WooTaxPlan {
     const desired = desiredOf(rate, input.componentRates)
     if (desired === null) { findings.push({ code: 'IMS_PERCENT_UNREADABLE', imsRateId: rate.id }); continue }
     const counters = [...(countersByIms.get(rate.id) ?? [])].sort((a, b) => idOrder(a.id, b.id))
+    if (counters.length > 0 && isUkZeroRatedRate(rate)) {
+      // No keeper and no DUPLICATE_COUNTERPART delete: every counterpart stays, and only a differing name is changed.
+      for (const woo of counters) {
+        const one = compareToDesired(woo, rate, desired)
+        if (one.fields.length > 0) changes.push({ kind: 'UPDATE', key: `update:${woo.id}`, wooId: woo.id, imsRateId: rate.id, imsRateName: rate.name, fields: one.fields, after: one.after })
+      }
+      continue
+    }
     if (counters.length === 0 && frozenIms.has(rate.id)) continue
     if (counters.length === 0) {
       // The twin check: an UNMAPPED store rate (the owner's, or one this writer created and lost the mapping of) of the identity this CREATE would give.

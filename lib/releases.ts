@@ -14,6 +14,31 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '6.0.0',
+    date: '2026-12-17',
+    title: 'New app shell and design foundation, Xero parallel draft invoices (switched off), returns and refund proof hardening, erasure through WooCommerce, and a shared Xero call budget',
+    summary: 'Breaking release (two operator actions after deploy) with 26 additive migrations. A new top bar with status pills and search, a collapsible sidebar and a shared colour and status design foundation; IMS draft sales invoices beside Xeroom and a partial-payment-removal credit note (both built, switched off); only physically returned units now count as returned, one return parcel proves one refund; Anonymise can ask the shop to run its own erasure (built, switched off); a Xero daily call budget shared by every IMS process; and many accounting, tax-mapping, deployment and test-rig fixes.',
+    userMessage: 'IMS 6.0 has a new top bar with status pills and search, a collapsible sidebar, and HS Code Review now lives on the Products page. Returns are stricter: a refund no longer counts as proof that goods came back, and one logged return parcel proves only one refund; finance can write off a return that never arrived. Customer erasure records are fuller and Anonymise can ask the shop to run its own erasure (built, switched off). IMS draft invoices beside Xeroom and the credit note for a partly removed Xero payment are built, switched off. Several migrations run on deploy. After the deploy, an administrator runs one WooCommerce tax-rate import and one backfill command (steps below).',
+    userHighlights: [
+      'New top bar with status pills and search, a collapsible sidebar, and a shared colour and status design foundation.',
+      'HS Code Review moves from the sidebar to the Products page.',
+      'Returns in transit: only physically returned units count as returned, a logged return parcel proves one refund, and finance can write off a return that never arrived.',
+      'Erasure: records count orders posted to Xero by Xeroom, held-back and spared records are checked against every storefront account, and Anonymise can ask WooCommerce to erase (switched off).',
+      'Xero: IMS draft sales invoices beside Xeroom and a credit note for a partly removed payment are built, switched off; the daily call budget is shared by every IMS process.',
+      'Customer search handles percent and underscore literally and is faster; search errors are shown.',
+    ],
+    technicalHighlights: [
+      '26 additive migrations, including four concurrent customer trigram indexes with a validation migration, outbound_shadow_writes.compacted_at, xero_api_call_budget and accounting_journal_confirmations.',
+      'New setting XERO_DAY_CALL_BUDGET (default 950); xero_partial_payment_removal_credit_note_enabled and the Woo erasure setting default off.',
+      'An instance that does not declare IMS_INSTANCE_ROLE fails closed; cron heartbeat configuration is parsed one way; the readiness snapshot moves to /var/lib/ims-readiness.',
+      'Outbound shadow records are compacted six months after a destination goes live.',
+    ],
+    operatorActions: [
+      'After the deploy, run one WooCommerce tax-rate import (Sync > WooCommerce) before you trust the storefront tax-mapping readiness gate. The gate now records when each mapping was last seen in the live store, and until an import has run a mapping removed by hand cannot be told from one still in the store.',
+      'After the deploy, run npm run wc:hand-linked-warehouse-state:backfill once: dry run first (-- --dry-run), then apply (-- --apply). It raises the missing stop-it-in-the-warehouse tasks for hand-linked orders that WooCommerce cancelled or withdrew and records the warehouse state on them. It never calls the warehouse or WooCommerce, and a second run changes nothing.',
+    ],
+  },
+  {
     version: '5.16.0',
     date: '2026-12-12',
     title: 'Allocated Inventory is reconciled to an expected level, erasure records the Xero copy as kept by law, and several accounting and deployment fixes',

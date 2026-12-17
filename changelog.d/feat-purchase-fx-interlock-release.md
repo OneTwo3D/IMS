@@ -1,5 +1,0 @@
-### Per-event purchase FX: the built-in interlock is released (purchasing, Xero)
-- The interlock that kept `purchase_event_fx_rates_enabled` from being turned on is released. The switch is **still off by default** and nothing changes until an admin turns it on with `npm run settings:set`, which still refuses unless the Realised FX and Purchase Price Variance accounts are mapped (with Xero sync on) and IMS is the bill writer (`--env-file`).
-- Re-running `settings:set --value true` over an already stored `true` now repeats the bill-writer check (a `true` written around the command reads as on now that the interlock is released).
-- The demo-tenant probe passed on 2026-12-12 (Xero Demo Company UK): the split bill (stock 2.00 + 0.40 VAT, variance 0.01 + 0.00 VAT) was held exactly as sent, SubTotal 2.01, TotalTax 0.40, Total 2.41. The result is recorded in the Xero sync help page.
-- Tests: the interlock and read tests now pin the released state, the remaining turn-on checks and the default-off switch.

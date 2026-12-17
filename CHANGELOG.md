@@ -10,6 +10,800 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 6.0.0 - 2026-12-17
+
+### Operator actions (breaking)
+
+- **After deploying, run one WooCommerce tax-rate import before you trust the storefront tax-mapping readiness gate.** The gate now records when each mapping was last seen in the live store (new column `last_seen_in_store_at`, set only by the import). Until one import has run, a mapping that was removed by hand cannot be told apart from one that is still in the store, so the gate can read wrongly. Run the import from Sync > WooCommerce, then check the readiness gate.
+- **After deploying, run `npm run wc:hand-linked-warehouse-state:backfill` once: dry run first (`-- --dry-run`), then apply (`-- --apply`).** It lists the open hand-linked orders that WooCommerce cancelled or withdrew and that may already be in the warehouse, and with apply it raises the missing "stop it in the warehouse system" operator tasks and records the warehouse state on those orders. It never calls the warehouse or WooCommerce, and a second run changes nothing.
+
+### Cron heartbeat configuration is parsed one way and refused when wrong (ops)
+- `IMS_CRON_HEARTBEATS` accepts `1`/`true`/`yes` (on) and `0`/`false`/`no`/empty (off) in both the app and `deploy/bin/lib.sh`; any other value refuses the crontab write with a clear error instead of being read as off.
+- An invalid `IMS_CRON_HEARTBEATS_PREFIX` while heartbeats are on is a configuration error: the in-app writer and the host cron install refuse, instead of installing plain unwrapped lines.
+- `render-managed-crontab --print-heartbeat-checks` falls back to `IMS_CRON_HEARTBEATS_PREFIX` from the environment when `--heartbeat-prefix` is not given, so a custom prefix produces the checks the jobs ping.
+
+Docs: deploy/README.md (heartbeats section) updated.
+
+### Unmark a refused posting that was marked handled by mistake (exception inbox)
+- New **Unmark** button on the "Refused postings resolved in the last 30 days" list of Sync > Exceptions, for rows marked as handled. After a confirmation it clears the suppression and reopens the refusal, under the same per-posting lock the mark takes, and logs who reversed it. Same permission as marking.
+- The reopened posting goes back to **taken for hand posting** by the person who unmarked it, so IMS keeps standing back: it will not queue or post it (no duplicate in Xero if the mark was right) unless that person marks it handled again or presses **Release**. If the posting IS in the ledger, leave it marked.
+- Cancelled sync entries stay cancelled (owner ruling; a cancellation is never revived). After a Release IMS queues the posting again only where the document is saved or re-driven again; otherwise post it by hand and mark it handled again. Unmarking a row that is not marked is refused with a clear message.
+- Tests: concurrency tier (mark, unmark, re-raise, race on the lock) and the mark-handled unit suite.
+
+### A refund quantity is no longer treated as proof that goods came back (returns, allocation)
+- One rule, `lib/domain/inventory/physical-return-proof.ts`: a refunded unit counts as physically returned only when it is booked into a quarantine warehouse, booked into the restock warehouse, or a Fulfillable (Mintsoft) return is logged for it. A refund quantity or restock flag alone never is.
+- The restock warehouse is any warehouse whose type is Restock (Settings > Warehouses); a warehouse merely named "Restock" but typed Standard does not count. No setting. The first load declares the Qoblex Restock warehouse (code `RESTOCK`) with type Restock and verifies it.
+- After a refund books returned units into stock (returns in transit OFF), backorders are now offered those units only when the return is proven; an unproven product is skipped and the order's activity shows `refund_return_allocation_held`. With returns in transit ON nothing changes: a refund books no stock.
+- Help docs: Sales, "What proves a refunded unit is physically back".
+
+### Tests: bundle and bill-of-materials variations join their WooCommerce parent (first load)
+- New `tests/first-load/variant-parents-bundles.test.ts` pins that a variable product whose Qoblex variants are all bundles or bills of materials (Linneoflon FEP 2525727071-01..-05, a StealthMax kit family whose variation SKUs have a different number stem from the WooCommerce parent, a mixed kit/BOM family) is loaded as KIT/BOM variations under the WooCommerce VARIABLE parent with its components, that simple variants still join, and that the bundle of an archived Qoblex product is the one case reported as `WOO_PARENT_WITHOUT_QOBLEX_VARIANT`.
+
+Docs: none — tests only, no behaviour change.
+
+### HS Code Review moves from the sidebar to the Products page (inventory)
+- The **HS Code Review** entry is gone from the sidebar, and **Inventory** is now a plain link to Products. The queue is reached from a new **HS codes to review (N)** button in the Products page header (desktop buttons and the mobile actions menu), where N is the number of pending proposals. It is shown for users who can edit products, including when N is 0.
+- The review page has a **← Products** link at the top. On mobile the CSV menu is now called **More** and also holds the new button.
+- Tests: button gating and label unit tests; the sidebar-children test is removed with the helper.
+
+### An instance that does not declare IMS_INSTANCE_ROLE now fails closed (ops, Xero)
+
+- **UPGRADE NOTE: every instance must set `IMS_INSTANCE_ROLE` in its env file before upgrading to this release.** Production hosts set `IMS_INSTANCE_ROLE=production`; stage, development and the e2e rig set `stage`, `development` or `e2e`. A container deploy (`deploy.sh`, `rollback.sh`) refuses to start a release whose `ims.env` lacks it or names an unknown role, and any other instance without it is treated as non-production.
+- **Non-production instances also need a Xero tenant control:** one of `XERO_ALLOWED_TENANT_IDS`, `XERO_BLOCKED_TENANT_IDS` or `XERO_REQUIRE_DEMO_ORG=true`, otherwise the instance refuses to connect to Xero or use a stored token.
+- **`npm run preflight:production` is production-only.** Its `instance-role` check passes only for `IMS_INSTANCE_ROLE=production` and fails on any other role by design; run it on production hosts only.
+- **On container installs check the role first:** `grep IMS_INSTANCE_ROLE /etc/ims/ims.env` must print the role for that instance.
+- `INSTANCE_ROLE_DECLARATION_REQUIRED` is now `true`: an undeclared instance is treated as non-production.
+- The production preflight `instance-role` check now FAILS when `IMS_INSTANCE_ROLE` is absent (it only warned before).
+- The Xero tenant guard decides "non-production" from the instance declaration (`instanceIsNonProduction` with a required declaration) instead of reading `NODE_ENV`/`E2E_TEST_MODE` itself, so an undeclared production-shaped copy must name a tenant control. The refusal text now names `IMS_INSTANCE_ROLE=production`.
+- `deploy/host/ims.env.template`, `.env.example`, the stage/e2e systemd units, the Playwright config and the CI preflight/e2e jobs declare the role.
+
+Docs: `docs/installation.md` environment table and `deploy/README.md` updated.
+
+### Supplier credit note allocation: an applied-but-unconfirmed allocation now completes on retry (Xero sync)
+- If Xero applied the allocation of a supplier credit note to its bill but its answer did not confirm it, the retry used to be refused by the duplicate check (it saw the applied allocation as an earlier attempt), so the row could end Failed although the bill was fully allocated. The retry now reads the credit note back from Xero before that check; when it shows the bill allocated the requested amount on the allocation date, the row completes with no second request.
+- It applies only to a row whose last failure was the "Allocation not confirmed" outcome (a request was sent), only when no other sync row for the same credit note and bill may have reached Xero (attempted, synced or still queued), and only while the row's claim is still held. A first attempt the duplicate check refused (for example an allocation recorded outside IMS) is still refused on retry; anything else is judged as before.
+- Allocation dates are read in the offset Xero writes them in, and allocations Xero marks deleted are not counted.
+- Tests: the exported proof wiring the processor uses, driven through the real duplicate check with a mocked Xero whose credit note changes when the allocation is applied (retry completes with one request; a refused first attempt, a second row for the same credit note and bill, a lost claim, no/short/differently dated allocation are not completion), and the captured response shape.
+
+### Xero parallel phase: IMS draft sales invoices beside Xeroom (switch off by default)
+- New admin system switch `xero_parallel_draft_sales_invoices_enabled` (off by default; set with `npm run settings:set`, ADMIN) and prefix setting `xero_parallel_draft_invoice_prefix` (`IMS-`, `IMS/` or `IMS_`; default `IMS-`). While Xeroom still owns the sales invoice, IMS can now post its own sales invoice to Xero as a DRAFT under an IMS-prefixed number (`IMS-12345` beside Xeroom's `12345`), for comparison. Off, nothing changes.
+- Always a draft, whatever the Sales Invoices setting says; never authorised. It posts no payment, no PDF, no e-mail and no invoice note, is not linked to the order and does not change the order's Invoicing state. It needs the Xero outbound write permission to be set, and only covers orders raised after the switch went on.
+- The number check is unchanged: it asks Xero about the prefixed number, so it never meets Xeroom's plain number and still refuses a plain-number collision.
+- Cut-over: turn the switch off and delete the leftover drafts in Xero by hand (IMS does not delete or void them).
+- Help: Draft invoices beside Xeroom in the Xero sync help. Tests: parallel-draft unit suite (draft forced, prefix, switch off = today, fence, no follow-up or link).
+- Fix round: the draft marker survives data retention; a draft no longer blocks cancellation, edits or the invoice-number read, is never the invoice a chargeback reverses, drops payment and store-credit data, and is retired (not parked) when the EU VAT regime settings change.
+- Fix round 2: a draft of a store-credit order is no longer refused by the store-credit guard (and never tells anyone to post an invoice by hand); IMS keeps writing the durable shadow record of the real invoice beside each draft, so the order-delete guard and the number check still know Xeroom may have invoiced the order after the draft row is gone; a draft is no longer copied into the accounting event log; a retried draft whose `IMS-` number is already in Xero (a lost response) adopts that draft, any other holder is refused with draft wording that never suggests linking it to the order; a draft being posted no longer blocks a cancellation; the invoice-basis deferral and the coupon-discount backfill read ignore drafts.
+
+### Per-event purchase FX: the built-in interlock is released (purchasing, Xero)
+- The interlock that kept `purchase_event_fx_rates_enabled` from being turned on is released. The switch is **still off by default** and nothing changes until an admin turns it on with `npm run settings:set`, which still refuses unless the Realised FX and Purchase Price Variance accounts are mapped (with Xero sync on) and IMS is the bill writer (`--env-file`).
+- Re-running `settings:set --value true` over an already stored `true` now repeats the bill-writer check (a `true` written around the command reads as on now that the interlock is released).
+- The demo-tenant probe passed on 2026-12-12 (Xero Demo Company UK): the split bill (stock 2.00 + 0.40 VAT, variance 0.01 + 0.00 VAT) was held exactly as sent, SubTotal 2.01, TotalTax 0.40, Total 2.41. The result is recorded in the Xero sync help page.
+- Tests: the interlock and read tests now pin the released state, the remaining turn-on checks and the default-off switch.
+
+### Returns in transit: operator write-off, 30-day alert and panel (refund in transit)
+- New **Stock Control > Returns in transit** list of refunded goods whose parcel has not arrived: order, return, SKU, units in transit, value at cost, age in days, with filters (text, minimum age, overdue only, proven-back).
+- New operator **write-off** of units that never come back: permission-checked (stock adjust and refund), confirmation and a required reason, partial quantities allowed, idempotent per confirmation. Posts DR Cost of goods sold / CR Stock in Transit at the in-transit cost through the ordinary accounting enqueue (the outbound writer hold decides live or shadow) with the matching Stock in Transit and Cost of goods sold sub-ledger rows (the COGS reconciliation stays clean) and an audit record.
+- Owner rule: a return is proven only by units booked into quarantine or a warehouse of type Restock (by type only, never by name or code), or a logged Fulfillable (Mintsoft) return that is not dismissed. A logged return proves the units of the return document that owns it, shared out the way the restock shares a parcel out (a parcel logged before the refund still proves that refund; not one already booked in earlier, already used by an older return, restocked at once by another refund or adopted); bookings are read the way production writes them (the returns-inbox restock). A refund quantity alone never proves a return. This is the same shared rule as the one that keeps unproven refunded units from backorders. Proven units are left out of "in transit" and a write-off of them is refused.
+- New warning `return_in_transit_overdue` (nightly invariant check, notifies admins) for a return still in transit after 30 days (setting `return_in_transit_alert_days`).
+- Migration: one column and one table, additive. The closing arrival or write-off makes up what the other left unjournalled, each unit's value going to its own account (arrived: Inventory, written off: COGS). A write-off is refused while the inventory adjustment journal is switched off, and a write-off that would close the document is refused while that journal is held. A closing restock that cannot post the written-off units' cost keeps them open in the Stock in Transit sub-ledger and raises an exception-inbox item. New refusal kind `return_writeoff_journal` so a failed write-off journal can be marked handled.
+
+### WooCommerce import holds a reverse-charge order when the swap tax type is empty (accounting)
+- A WooCommerce-imported order with a reverse-charge line is no longer queued with that line on its taxable code when the reverse-charge sales tax type is empty (the reconciliation models the line at 0%, so Xero would have added VAT). While the Sales Invoices switch is on, the invoice is held instead: nothing is sent, no payment is registered, and the order's activity log names the field to set and says to re-import the order.
+- The setting is now editable: Sync, Xero, Accounts tab, new "Reverse-charge tax types" card, fields "Reverse-charge sales tax type" and "Reverse-charge purchase tax type" (dropdowns of the Xero tax codes, saved with Save Settings). Until now no screen could set it.
+- Once the sales tax type is set, re-importing the order rebuilds a held invoice's tax codes from the settings and releases it on the swapped code instead of reading it as an order change. This holds for every untreated hold: one parked because the setting was empty, while the Sales Invoices switch was off, with a tax total that did not reconcile, or before this change. A real rate change while the hold waited is still caught.
+- An order that also carries store credit is not settled while the swap is empty only when the swap would actually hold it (Sales Invoices switch on and its invoice would post on a reverse-charge line's taxable code): a parked credit invoice cannot be released, so it is withheld like any unsettled credit order (IMS refuses it at posting) and the log names the setting. An EU B2B or scheme order, whose route does not need the swap, is settled and posted as before.
+- Setting or changing the reverse-charge sales tax type never turns a held invoice into an order change. A held invoice that was already treated is re-typed the same way: a hold with no reverse-charge line ignores the setting, and one with reverse-charge lines is released on the new type. If the setting is cleared while an invoice waits (a Xero rebind clears it), the invoice stays pending until a valid one is set. A reverse-charge flag that flipped on a rate while a treated invoice waited is still an order change; an untreated hold keeps no record of the flag, so it is released as a fresh import would build it.
+- Saving the reverse-charge sales tax type is refused unless the stored Xero tax list shows it as an active, zero-rated revenue code; the dropdown lists only zero-rated codes.
+- Orders the EU VAT treatment posts on its zero-rated type (scheme and B2B routes) are not held. Behaviour with the swap set is unchanged. Not covered: an import with no accounting connector queues no invoice at all.
+- The activity log entry that says the invoice is held is now written only after the hold is saved.
+- Tests: concurrency tier (hold when empty, numbered and unnumbered, EU-treatment exemption, release after setting, unchanged when set; release of a hold parked with the switch off, a not-totalling hold and a hold without the marker; a numbered hold released by a later re-import with the payment registered once; settled store credit, withheld store credit asserted, DE B2B with settled credit still settled; treated holds with and without a reverse-charge line released after the swap is set, changed or cleared; saving a taxable swap code refused).
+
+### WooCommerce store-credit import: EUR orders, null coupon types, manual-import list (sync)
+- Multi-currency orders: a `smart_coupons_contribution` recorded in the base currency no longer refuses the order when it matches the coupon line's base-currency figures (`discount_amount_base_currency` + `discount_amount_tax_base_currency`, within one minor unit). The exact reconcile against the order total is unchanged and still proves the credit in the order currency.
+- A `coupon_info` record with a null or blank type (loyalty-points vouchers and similar) is "no type recorded", not unreadable. Without store-credit evidence it no longer refuses the whole order; the allocation check decides. A malformed record still refuses.
+- Orders refused by the exact store-credit reconcile (tolerance unchanged) are listed for MANUAL import: Sync > Exceptions shows "Needs manual import" with the difference and tolerance, and the first-load progress card and completion message list each order with its number, reason and difference.
+- Tests: unit tests for the three cases and in-memory import/first-load tests for the manual-import record and report. Help docs updated (WooCommerce).
+- Safe manual path: on a "Needs manual import" row, **Link hand-made order** shows the WooCommerce order (number, currency, total, customer) next to your sales order, and links them only when the currency matches, the totals are within 0.01 and the customer emails agree (when both are known). It needs the sync permission and the sales-order write permission, plus a fresh sign-in. The link is stored in a dedicated column (`shopping_order_links.handLinked`, additive migration) that no import rewrites.
+- A hand-linked order is handled entirely outside import: webhooks, the 15-minute drain, the poll, the initial import, the pending-FX replay, refund sweeps, receipts, status and withdrawal changes, store-credit review, "edited in WooCommerce" exceptions, address/notes overwrites and invoice-number capture all skip it (one console info line per skip), and IMS writes nothing back to the storefront order (status, tracking, invoice note, invoice document). Record refunds and payments by hand in IMS. A hand-linked order gets an IMS-minted invoice number like any hand-made order.
+- The base-currency comparison applies only when the order currency differs from the shop base currency (the size heuristic is gone), so base-currency orders keep the exact 0.0025 rule.
+- Hand-linked orders (review round 4): a hand-linked order is no longer read as an imported WooCommerce order. One shared rule (`imported-woo-link`: a woocommerce link that was not joined by hand) now decides the VAT basis, the discount weighting in reports, the order-tax-is-sum-of-components rule for refunds and the Xeroom invoice-number reading (invoiced revenue, invoicing state, FX revaluation), so a hand-made order with VAT-inclusive prices keeps its gross basis on the invoice, credit notes, order page and clone. Linking removes a withdrawal tombstone recorded for the refused WooCommerce order before the link, and the warehouse push ignores such a tombstone for a hand-linked order. A WooCommerce cancellation or withdrawal arriving after the link is listed under Sync > Exceptions (with an activity warning) instead of being applied or silently skipped. The partial-shipment push no longer writes to a hand-linked order's WooCommerce order.
+
+### Reverse-charge swap: holds on zero-rated routes, the release sweep and the save message (accounting)
+- A held invoice on the EU B2B or scheme zero-rated route is no longer moved to the reverse-charge sales tax type (and then stranded as "order changed") when its reverse-charge rate's own type is the zero-rated type; only ordinary-route lines are re-typed.
+- The scheduled invoice-number release no longer posts an already-treated ordinary-route hold that carries a reverse-charge line on the wrong code: if the reverse-charge sales tax type differs from the one the hold was parked with (or it was parked with none), the hold stays pending with a note to re-import the order.
+- Saving a reverse-charge sales tax type the stored Xero tax list cannot confirm yet (list missing, stale, or the code newer than the hourly refresh) now says the list is not up to date and to retry, instead of advising another code. Only that field is refused; other settings in the same save are stored.
+- Tests: treated B2B hold across a swap change; sweep on a legacy treated reverse-charge hold; stale-list save refusal.
+
+### Hold out unearned revenue that rests on an unconfirmed operator-asserted journal
+- A refund whose unearned revenue reversal depends on an earlier UNEARNED_REV_REVERSAL that an operator settled as posted (typed document id, never read from Xero) now **parks** that reversal instead of counting the journal: the rest of the refund proceeds, the refund records what it would have reversed, and a warning plus the critical accounting finding `sales_order_refund_unearned_reversal_parked` say so.
+- New **Confirm in Xero** button on those rows (Sync page; needs the Sync permission and a recently re-verified session). The operator enters the unearned revenue amount the journal debits in Xero; it must equal the queued figure (a mismatch is refused without revealing IMS's figure and is logged as a warning with the user and the typed amount). Confirming releases every parked reversal on the order once (re-capped against the open balance at that moment, queued as its own journal) and is idempotent. The release sizes the figure, queues the journal and clears the park in one transaction under the order lock, so a concurrent refund or daily batch cannot reverse the same unearned revenue twice; a retry reuses a release journal already queued under its key.
+- The daily-batch deferred-revenue true-up and its preview hold out an order whose figure rests on an unconfirmed asserted reversal (nothing journaled or stamped for it that run, warning names the rows) and resume on the first run after the confirmation.
+- Migration (expand-only): new table `accounting_journal_confirmations`, new nullable column `sales_order_refunds.unearned_reversal_parked_amount` with a partial index on it.
+- Tests: real-database concurrency tests (confirm vs refund staging, confirm vs daily batch), refund staging (parked / unchanged / confirmed), confirm and release (once, capped, mismatch refused, second asserted journal, refused enqueue then retry), daily batch and preview hold-out and resume, standing finding.
+
+### Xero day call budget is shared by every IMS process (xero)
+- The Xero transport's daily call counter (950 a day, below Xero's 1,000 per organisation per rolling 24 hours) used to live in each process's memory, so the two copies of IMS that run side by side during a blue/green deploy, plus any command-line or scheduled process, could together pass Xero's limit. Every Xero HTTP attempt (a retry included) now first spends one call from a count kept in the database, so the total across processes cannot exceed the limit.
+- The window is Xero's rolling 24 hours, kept as per-UTC-hour counts (new table `xero_api_call_budget`, expand-only migration) and read as the hours still inside the window; it can hold back up to an hour longer than Xero, never shorter. A refusal is a deferral exactly like the in-process cap (nothing sent, no retry spent, offered again when the oldest hour leaves); if the count cannot be read the call is refused, not sent. A call refused after it was counted (for example by the connection check) gives its slot back.
+- New setting `XERO_DAY_CALL_BUDGET` (default 950, whole number 1 to 100,000); the in-process counter is kept as a second guard and uses the same number. The minute limit (55) stays per process, because exceeding it costs a short, already handled `429`. Counts older than 72 hours are deleted by the daily data-retention job.
+- Tests: a database test with two independent clients hammering one organisation (the total granted equals the limit exactly), the rolling window, release and purge; transport tests for the refusal, the unreadable count and the slot being given back.
+
+### Finance can write off a return that never arrived (stock control)
+- New permission `returns.write_off`, held by Admin, Manager and Finance. The Returns in transit write-off now needs it instead of stock-adjust plus refund; Admin and Manager keep the ability they had.
+- Finance sees **Stock Control > Returns in transit** in the sidebar and can read the list and write off. Finance still cannot make any other stock adjustment.
+
+### Go-live gate: the rehearsal report is bound to the serving container's release and configuration (operations)
+- The runtime image now carries the commit it was built from (`/app/RELEASE_SHA`, build argument `IMS_RELEASE_SHA`, passed by the image workflow; the container smoke test asserts it is a 40-hex sha).
+- New root-owned helper `deploy/bin/readiness-snapshot.mjs` (installed by host-bootstrap.sh next to deploy.sh, no imports from the repository) finds the serving blue/green slot the way deploy.sh does (nginx `X-IMS-Slot` must agree with `deploy/current`, loopback front URL only), reads the container's release sha, `.next/BUILD_ID` and 15 listed non-secret environment keys, and writes a root-owned JSON snapshot. Root never runs code from the ims-writable checkout.
+- `npm run readiness:gate` and the rehearsal run as `ims` and only read that snapshot (accepted only if root owns it, nobody else can write it, and it is under 30 minutes old). The gate requires the container's release sha to equal the commit the rehearsal ran on, and the container's environment digest to equal the snapshot digest the rehearsal recorded (a freshness binding: the rehearsal steps still run with their fixed throwaway configuration). Mismatches name the differing keys, never values. There is no checkout fallback. The gate refuses to run as root; git run as root runs as the checkout owner, never with `safe.directory`. nginx hides any upstream `X-IMS-Slot`.
+- Rehearsal report format 3 records the configuration digest and its source; old reports must be re-run. The gate only trusts rehearsal reports written by root or the `ims` account (`IMS_REHEARSAL_TRUSTED_ACCOUNTS`) and refuses hard-linked report files. Signing reports is documented as the next step.
+- Docs: docs/installation.md (How it feeds the go/no-go gate), deploy/README.md.
+
+### Hand-linked orders: a Woo withdrawal no longer keeps the order from the warehouse (sales)
+- A hand-made order linked to a refused WooCommerce order is no longer kept from the warehouse forever by a withdrawal recorded before the link. A cancellation or withdrawal (before or after the link) raises an exception row and HOLDS the order from the warehouse push until an operator marks it handled; the order page shows a badge. Raised at link time when WooCommerce already reports one.
+- Sync > Exceptions has its own section, "Hand-linked orders — cancelled or withdrawn in WooCommerce", with a **Mark handled** action (sync permission) that releases the hold and keeps the row as resolved (who and when); the same status is not raised again.
+- The reconciliation pack's VAT check (R12) keeps hand-linked orders in its WooCommerce currency reader so a non-GBP hand-linked order stays comparable.
+- The withdrawal dispatch sweep counts a surfaced hand-linked order separately from applied withdrawals.
+- The ledger invoice-PDF fetch, TrackShip refire, tracking reconcile, and EU VAT shadow check skip hand-linked orders.
+- Retiring the pending-FX retry row of a hand-linked order is no longer counted as a failure.
+- Fail closed: a cancellation or withdrawal on a hand-linked order that cannot be recorded makes the WooCommerce delivery retry instead of being acknowledged; the link writes its hold in the link transaction ("not verified" when the status cannot be proved); the warehouse push re-reads WooCommerce for hand-linked orders too, and the claim re-checks the row under the order lock.
+- An order already in the warehouse raises an operator task and the badge says to stop it in the warehouse system (IMS never cancels it). Mark handled needs the sales-process permission as well; a later cancel after an intervening status is held again.
+- A data migration moves the open hand-linked status rows written by the first release into the new family.
+
+### Xero parallel-phase draft invoices: follow-ups before the switch is turned on
+- Every refusal of a draft at the invoice-number check now carries draft wording (a comparison draft only: nothing to link to the order, nothing to create by hand, cancel the row). This includes the number Xero cannot be asked about (a comma in the WooCommerce number), which used to say "post it by hand and link the document", the voided and several-holder cases, and the unreachable-Xero case.
+- A draft is updated in place only with proof that the document is this order's own draft (one an earlier or retired draft row of the order created, or, for a lost response, one this row attempted that carries the order's reference). A hand-made `IMS-` draft or another order's draft is refused. A second draft row of the same order (after a regime-change retirement) now updates the first draft instead of being refused for ever.
+- The draft's durable shadow record now has the same digest as the shadow written with the switch off, so an order is not counted twice; if it cannot be written the draft is not queued and the plain shadow is recorded instead.
+- The coupon-discount correction no longer counts a queued draft as the order's invoice job.
+- Queued drafts are retired (Cancelled, nothing sent, one warning) when the switch is turned off, instead of being left stranded; the accounting sync cron does this.
+- With the switch off an invoice enqueue no longer reads the setting every time (short memo); delivery boundaries still read it fresh.
+- Tests: wording on every refusal, ownership proof, second draft row, digest equality, evidence-failure fallback, coupon count, retirement sweep, memo.
+
+### Unmark of a "handled" refused posting: safer, and no false promise
+- **Unmark no longer promises an automatic re-queue.** After a Release IMS only queues the posting again where the document is saved or re-driven again; otherwise post it by hand and mark it handled again. The dialog, toast and help page now say so.
+- **Unmark is refused where it cannot be undone safely.** For postings IMS retries on its own, and for those the nightly stock-in-transit clearing, FX revaluation, bill proposals or the order delete guard read, the handled answer has already been acted on, so the button explains why it cannot reopen the posting. Only one-shot manual postings nothing else reads can be unmarked after a suppression.
+- **Unmark is refused when IMS queued or posted the same posting after the mark** (a later bill edit or payment), which would otherwise invite a second hand posting or a duplicate bill payment. A queued row that may already have been sent also refuses it; a queued row nothing has picked up is cancelled, as when taking a posting for hand posting.
+- **The reversal is audited in the same transaction** (with your user id, the posting key and when it was marked) and the reopened row keeps a trace: it shows "Previously marked handled by X (reference ...); unmarked ...". Reopening also moves the row's last-refused time to now. A missing row now gets an unmark-specific message.
+- Migration: four nullable columns on the posting refusals table (no backfill).
+
+### Returns in transit: only physically proven units count as returned (returns, refunds, costing)
+- With returns in transit ON, demand netting, the pre-shipped read, the refund-remainder task, the external-fulfilment shortfall and the cost layer's returned quantity no longer read a refund's return warehouse as "the goods came back": for an in-transit refund only units proven back (quarantine or Restock-type booking, or a logged Fulfillable return) count. With the switch OFF the readers are unchanged, but the quantity-aware backorder release below applies to restock-at-once refunds, which exist only with it OFF.
+- A logged Fulfillable return now proves only the units it names: one logged unit no longer proves every later refunded unit of that product on the order; a later refund is held from backorder allocation until enough logged units cover it.
+- Write-off proof: a restock-at-once refund no longer takes the parcel logged for a later in-transit refund (panel, write-off refusal and arrival agree), and a returns inbox row resolved as Replaced, Refunded only or Inspect before the return document existed no longer proves it.
+- Help docs: Sales, "What proves a refunded unit is physically back".
+
+### Parallel-phase draft invoices: erased-contact gate and retirement fixes (accounting)
+- An erased or anonymised order's draft invoice no longer records the customer's name or e-mail in its shadow record: the real-invoice payload goes through the same erasure gate as the sync row, so the shadow count matches the switch-off one and the fallback shadow row never carries the contact.
+- A draft claimed while the draft switch cannot be read is handed back and retried instead of being cancelled as "switched off". A draft retired at the claim after an earlier attempt now says a stray Xero draft may exist.
+- The switch-off sweep now fences on the attempt state it read (a row attempted in between is no longer marked "never sent") and also retires drafts left PROCESSING by a dead worker, with the stray-draft wording.
+- Tests: the sweep and claim-boundary tests now drive real behaviour (where-honouring doubles, the claim path, an erased order, sibling document ownership).
+
+### Unmark of a handled posting: no clock decides it, and follow-ups
+- **Unmark no longer compares clocks.** The mark now records which accounting sync rows existed when it was made, and the unmark treats any row not in that set as having come after it. A payment that began before the mark and waited for it to finish could previously be read as old history (inviting a duplicate hand payment) or be cancelled for good (a lost payment).
+- **Unmark never cancels a queued row.** Any queued or in-flight row on the posting refuses the unmark and is named; so is any later row that may have reached the ledger (cancelled without proof it was never sent, or settled as not posted by an operator).
+- **A "Unmark" that can never work is greyed out** with the reason beside it, instead of failing after the confirmation.
+- **Deleting a refund also closes the "post the reclass by hand" item an unmark reopened**, unless a person has since taken it for hand posting.
+- Migration: one nullable column on the posting refusals table (no backfill; a mark made before it fails closed).
+
+### Returns in transit: proof is counted per component, per shipped unit, once (returns, costing)
+- Cost layer returned quantity for an in-transit refund: a kit refund now counts through its components (it never counted before), a partly shipped line counts all its shipped units back (3 of 3, not 1.8) and its unshipped allocation entries count in full instead of being scaled, and one proven unit is counted once across the refund's cost layers instead of once per layer.
+- Backorder release of a refund's return: earlier kit refunds now use up the logged return in component units, so one logged component return no longer proves every later kit refund; units an earlier refund never booked back (for example unshipped cancellations) no longer use up the log.
+- Refund accounting retry: the retry's backorder release now uses the same quantity-aware proof as the original refund.
+- Help docs: Sales, "How many units a logged return proves".
+
+### Audited "verified in ledger" action for refund reversals that had no resolving route
+- A refund whose Allocated Inventory reversal was withheld because a journal it depends on was settled as posted by an operator (typed document id) can now be resolved. The existing **Confirm in Xero** button on the Sync page now works on every journal row of that kind (the A2 and Group B daily batch journals, Allocated Inventory, COGS and unearned revenue reversals). The operator opens the journal in Xero and enters the amount it carries; IMS refuses a figure that does not equal what it queued (without revealing it), records who, when, the amount and the document number, and counts the journal as checked in the ledger on the record (a new settlement basis `OPERATOR_CONFIRMED`, read as a ledger fact but shown as "checked in ledger").
+- A **full** refund withheld on such a journal is then released: IMS reverses the order's whole open Allocated Inventory debit (proved, capped by relief already recorded, raised once) and clears the finding. A partial refund is not released by IMS (the order's own later close, cancel, full refund or unwind takes it). The withheld-refund finding and note now say this instead of saying no action exists.
+- A refund's earlier reversal stuck unfinished on a **retired** connector (not the active connector and its sync switch off) gets the same button in the stranded entries list, with the document number to be entered; once confirmed the refund's accounting discharges and its relief is kept. The discharge refusal no longer promises that settling the row by hand clears it.
+- Safety: the confirmation is bound to the entry as shown (stale entries are refused and the write is a compare-and-swap), is idempotent (no second record, no second credit), refuses non-journal types, and needs the Sync permission with a freshly verified session.
+- Migration (expand-only): four columns on `accounting_journal_confirmations` (`kind`, `document_number`, `prior_status`, `prior_settlement_basis`).
+- Tests: confirm / re-confirm / stale / mismatch / retired-connector / slot collision, the release of a withheld full refund (once, refused, partial left alone), the truth table row for the new basis, and the retired-connector discharge.
+- Review round 1: the release is scoped to the orders of the journal just confirmed and needs every journal of the order to read confirmed (an unconfirmed trim or earlier-refund reversal keeps it withheld); a repeat confirmation releases nothing; the unearned revenue reversal confirmation takes the journal's total debit and all validations run before anything is committed; a PROCESSING entry needs a stale claim; the retired-connector test is repeated inside the transaction; the audit row is always kind LEDGER_VERIFIED.
+- Review round 2: the release gate also covers the Group B shipment-relief journals named by the order's shipments and every A2 pass; it is re-run automatically on each accounting sync run for every withheld full refund (no 50-order cap) and by a per-order Retry release action (Sync permission, fresh sign-in, activity log); an upgraded audit row records the new amount, person and time (the earlier confirmation stays in the activity log); only notes withheld on an assertion are cleared.
+
+### Cron heartbeat and instance-role follow-ups (ops)
+- **Instance role on the systemd units:** `ims-stage`, `ims-stage-dev` and `ims-e2e-dev` now refuse to start when the effective `IMS_INSTANCE_ROLE` is not their own. systemd loads the `.env` after the unit's `Environment=`, so a copied production `.env` used to make stage read as production. **Check on stage and e2e:** `grep IMS_INSTANCE_ROLE <app dir>/.env` must print nothing or the instance's own role; re-install the unit (`scripts/install-stage-service.sh`) to pick up the check.
+- `.env.example` ships `IMS_INSTANCE_ROLE` commented out (it no longer makes a copied file read as production), and `scripts/install.sh` keeps the role already in `.env` on a re-run instead of writing `production` over it (an unknown role is refused).
+- The Xero tenant guard no longer passes `requireDeclaration` itself (one constant decides), `readInstanceIdentity().isProduction` follows that constant for an undeclared instance, and the stale rollout comments are corrected.
+- **Host scripts read `ims.env` like docker does:** an indented `IMS_CRON_HEARTBEATS=1` (or any indented setting) and a BOM at the start of the file are honoured, so the host crontab and the app containers no longer disagree; a release switch hidden behind leading whitespace is refused too. The refusal for a bad `IMS_CRON_HEARTBEATS` quotes the value.
+- Heartbeat flag and prefix are trimmed of ASCII whitespace only in the app, matching the host scripts (a non-breaking space or BOM is a bad value in both). The "crontab was NOT written" wording is added by the writers only, so read-only scheduler status no longer says it.
+- `render-managed-crontab` validates `IMS_CRON_HEARTBEATS_PREFIX` only when heartbeats are used; the deploy README's manual install and check-listing commands are corrected.
+
+### Credit-note allocation retry proof made durable; HS Code Review button follow-ups (Xero sync, inventory)
+- A supplier credit note allocation whose request Xero applied but did not confirm now completes on retry even if an earlier retry failed for an unrelated reason (a rate limit while reading the credit note back). The retry proof used to depend on the row's last error text; it now depends on a record written just before the request is sent (new nullable column `accounting_sync_logs.allocationPutSentAt`, no backfill: older rows keep the old duplicate-check behaviour).
+- When the claim is lost or the lease has expired just as the proof succeeds, the row is handed back with the claim fence's own result instead of being failed by a second duplicate check.
+- Tests: a rate-limited second attempt does not switch the proof off; the record is written before the request and a record that cannot be written sends nothing; the processor's own argument mapping and the fence result pass-through; the proof's claim fence is a named, awaited entry in the structural fence test.
+- HS Code Review: rejecting a proposal now refreshes the Products page count; a failing count no longer breaks the Products page (the page renders without the button count); the sidebar highlights Products on the HS review page.
+
+### Earlier in-transit refunds now use up the logged return (inventory)
+- A refund that went in transit books no stock itself, so a parcel logged for it could prove a **later restock-at-once refund** of another unit once the returns-in-transit switch was turned off, and that stock was offered to backorders without a second parcel. The proof now counts an earlier in-transit refund's return document (its units, in component units, less those written off) as using up the logged returns, so the later refund is held until a parcel of its own is logged.
+- Tests: a database case for an in-transit refund followed by a restock-at-once refund (held, then proven once enough parcels are logged or the document is written off), and the accounting-retry test now runs the real `retryRefundAccounting` and asserts the quantities and refund id it hands to the proof.
+- Known limit: a refund that was held stays held until it is judged again; logging a later return does not re-offer it to backorders by itself.
+
+### Withheld refund release: every relief journal must be confirmed, quieter re-checks (accounting)
+- A fully refunded order's Allocated Inventory credit is no longer raised while a Group B relief journal the order's shipments name is cancelled, failed or only asserted. Before, such a journal sat outside the check and its recorded relief was netted at face value, leaving money stranded in Allocated Inventory.
+- The refund's note now lists every reason it is withheld, not only the first.
+- The scheduled re-check logs a refused reversal only when the reason changes (it used to add an identical error row per order every 5 minutes). Retry release and confirmation still log immediately.
+- One order whose release throws no longer stops the others in the re-check; the failure is reported in the sync run's errors with the order id.
+- Tests: real-database test of a cron re-check racing Retry release (one reversal, right amount), the cancelled Group B case and the repeated-refusal logging; unit tests for failure isolation.
+
+### One logged return parcel can no longer prove two refunds (sales)
+- A return in transit aimed at a quarantine or Restock warehouse now holds its logged parcels like any other in-transit return, because its arrival can be restocked into an ordinary warehouse. Only a refund that restocked at once into such a warehouse proves itself.
+- A parcel logged after a later return document existed belongs to that document: a retry of an earlier refund's accounting can no longer use it.
+- A returns inbox row adopted by a refund is no longer available as proof for another refund.
+- A fully received return document stops holding later refunds once its restocked inbox row is erased.
+- The proof reader now requires the return document reader, so an in-transit return can never silently claim nothing.
+- Tests: real-database cases for each path (quarantine-aimed return, kit return, later-document fence, adopted row, erased received row).
+- Documented (no code change): a landed-cost or manufacturing revaluation difference on a refunded unit still in transit and not yet proven back stays in cost of goods sold; the arrival restocks at the document's cost.
+
+### Xero shared call budget: follow-ups from review (xero)
+- The EU VAT shadow report's Xero reads and the organisation read made when Xero is connected now spend a call from the shared Xero day budget like every other call (a spent or unreadable count refuses the call, nothing is sent; at connect it asks you to try again). The reconciliation pack command stays off the shared count because it is read-only toward the database; the docs say so.
+- A call held by the outbound-write kill switch is refused before any call is counted (tested). The connection check is still asked once, as the last step before sending, so a call it refuses is counted and then given back.
+- Giving a counted call back now returns exactly the hour it was taken from (previously the newest hour, which could be a different one when the hour changed in between).
+- If the shared count cannot be read during a retry after Xero's own `429`, the call now reports that real `429` instead of an unexplained failure; waiting for the count's database lock now gives up after 5 seconds instead of hanging.
+- Documented that every IMS process must carry the same `XERO_DAY_CALL_BUDGET`.
+- Tests: retry spends a second call, a refusal on a retry is not marked as unsent, release on the egress and deadline refusals and the exact hour, no count taken when a local limit or the kill switch refuses first, plus database tests for the exact-hour release, the lock timeout and the direct-read reservation.
+
+### Hand-linked orders: the warehouse check moves under the order lock; own task heading; backfill (sales)
+- Whether a hand-linked order that WooCommerce cancelled or withdrew is already in the warehouse is now decided inside the transaction, after the order lock. Every push state except "never sent" (no link, queued and never dispatched, nothing-sent validation failure, cancelled or held before any create) counts as possibly in the warehouse, so a create in flight, a dead-lettered or ambiguous create also raises the operator task. A same-status redelivery that finds the order has since reached the warehouse raises the task, once.
+- The task has its own reason and heading, "Cancelled in WooCommerce after it was sent to the warehouse: stop it in the warehouse system", instead of the misleading "Cancel not honoured by the warehouse". It does not name the warehouse vendor. (Additive enum migration.)
+- A later WooCommerce delivery with an ordinary status clears a "WooCommerce status not verified" hold (a real cancel or withdrawal row is left for an operator).
+- Post-deploy step (once, idempotent): `npm run wc:hand-linked-warehouse-state:backfill -- --dry-run` lists the open hand-linked rows moved by the earlier data migration whose order may be in the warehouse; run it with `--apply` to raise the missing operator tasks and record the warehouse state on the rows. It never calls the warehouse or WooCommerce, and a second run does nothing.
+- Docs: help-docs/woocommerce.md (Orders that need a manual import).
+
+### One claim model for logged return parcels: a parcel proves one refund, whichever reader asks (sales)
+- The backorder release, the Returns in transit panel and write-off, and the arrival of a parcel (restock from the returns inbox) now read ONE shared sharing-out of the logged parcels per order and product. Parcels are shared to claimants oldest first: every refund that restocked at once (whatever warehouse) and every return document's open and received units. A refund is proven only by the parcels shared to it, or by its own booking into a quarantine or Restock-type warehouse.
+- A restock-at-once refund booked into quarantine or a Restock warehouse still uses up its own logged parcel, so that parcel no longer proves a second refund booked into an ordinary warehouse (possible with the returns-in-transit switch off).
+- Restocking a parcel no longer clears a return document that the parcel proves another refund for: the arrival clears only the document units the parcel was shared to.
+- The backorder release for a refund is judged under the order lock, the same lock the restock holds.
+- A logged return row with no quantity proves nothing (the backorder release used to count it as one unit).
+- Help: a restocked returns inbox row cannot be dismissed; only erasure (which removes every row of the order) releases a received document's claim.
+- Tests: real-database cases for every sequence the reviews found (both switch states and switched over mid-order, kits, partial receipts, write-offs, erasure, adopted rows), a property test over random orderings asserting no parcel unit is counted twice and the three readers agree, a pure ledger test, and an in-memory double that honours every where clause.
+
+### Hand-linked orders: the legacy-bridge adoption raises the warehouse task; follow-ups from review (sales)
+- A hand-linked order that WooCommerce cancelled or withdrew while it had no push link, and whose Mintsoft order the legacy-bridge import then adopted, now raises the "stop it in the warehouse system" operator task at the adoption, in the same transaction and under the same order lock, with the real warehouse order id. Before, the order was live in the warehouse with only a "held" row and no task.
+- A "WooCommerce status not verified" hold is cleared only on proof: the explicit live read, or an ordinary-status delivery that is newer than the hold, taken under the order lock. Stale or undated deliveries, and the statuses refunded, failed and trash, no longer clear it. Clearing it writes an activity entry.
+- A task raised while the warehouse create is still in flight no longer presents the IMS order id as the warehouse order: it says the id was not yet known and to search by the order reference, and it is pointed at the real warehouse order once IMS records it (on the next delivery of the same status, the adoption, or the backfill).
+- The one-off backfill (`wc:hand-linked-warehouse-state:backfill`) counts only the tasks it really raised, lists "not verified" rows that are in the warehouse as needing a manual check, and keeps each row's arrival time.
+- Rollback note: before rolling back to a release that predates the `HAND_LINKED_WC_CANCEL` task reason, re-label any such rows or the older release fails to read them: `UPDATE wms_operator_tasks SET reason = 'CANCEL_NOTICE' WHERE reason = 'HAND_LINKED_WC_CANCEL';`
+- Docs: help-docs/woocommerce.md (Orders that need a manual import).
+
+### Refund release of Allocated Inventory: Group B relief that cannot post, retention, and the operator exit (sync)
+- A fully refunded order whose Group B relief journal is **proven not posted** is now released at £0 relief for that shipment: the whole open A2 amount is credited instead of the refund staying withheld for ever.
+- A named Group B relief journal that retention has **deleted**, is a shadow, or is cancelled without proof now **keeps the refund withheld** (it was read as settled before, so the relief was netted at face value and the money stranded). A journal an operator closed as not posted (the pre-cut-off exit) is treated the same way, because that is a word and not proof. The refusal no longer promises an automatic release for these: an administrator decides, **one answer per journal**, with the new **Resolve relief** action (Company settings permission, fresh session, note). The decision is stored against the journal (new table `accounting_relief_decisions`), applied by the scheduled re-check too, a contradicting second decision is refused, and a decision a later ledger fact contradicts is raised as an error.
+- The scheduled re-check now logs a "not queued" and an "accounts not configured" refusal once instead of every 5 minutes, an order that fails is tried once per pass, and **Retry release** reports a failed release as a failure (logged at error, plain message) instead of a success.
+- Tests: real-database arms for proven-not-posted, asserted-not-posted, shadow, deleted-row, the operator decision (and its refusal on a confirmed journal), varying refusal text and per-order failure isolation.
+
+### Hand-linked orders: follow-ups to the bridge-adoption task (woocommerce)
+- When the legacy bridge adopts a Mintsoft order for a hand-linked order whose hold says "WooCommerce status not verified", the row is now rewritten to "in the warehouse, status not verified" and a check-it task is raised with the real Mintsoft id (in the same transaction as the link). Before, the row kept saying the order was held from the warehouse while it was live there.
+- A hold you had already marked handled while the order was not in the warehouse now raises the task too when the bridge adopts the order (the task says so); it is raised once.
+- A bridge link in state CANCELLED no longer raises a stop-it-in-the-warehouse task (the warehouse order is already cancelled). A dead-lettered link raises a task that says to search the warehouse system by the order reference.
+- A task raised while the warehouse order id was unknown is now pointed at the real id as soon as the push sweep records it (it used to wait for a same-status redelivery from WooCommerce).
+- A re-surfaced row that has to be replaced keeps its original arrival time.
+
+### Go-live gate: follow-up hardening from the final review (operations)
+- The gate no longer trusts the deployment snapshot alone: as `ims` it re-reads `deploy/current` and the loopback `X-IMS-Slot` header and refuses ("the deployment changed since the snapshot") unless both still name the snapshot's slot and release; an unreadable one refuses too. The snapshot's maximum age is now 10 minutes (was 30).
+- New `--database-url-file <file>` for the gate: root writes the single line `DATABASE_URL=<value>` into a 0600 file owned by `ims`, so the credential is never typed on a command line. A file readable or writable by group or others, a symlink, extra content, or a `DATABASE_URL` also set in the environment is refused.
+- The snapshot now lives in `/var/lib/ims-readiness/` (root-owned, not sticky, created by host-bootstrap) instead of `/var/tmp`, with a random temporary name, so `ims` cannot block it. The helper must run under a root-owned `node` (`/usr/bin/node ...`); host-bootstrap verifies one exists and the helper refuses any other.
+- git run as root in a root-owned checkout now also requires `.git/config` to be root-owned and not group/other writable, and runs with `core.fsmonitor` off and hooks disabled.
+- Wording: the gate runs as `ims`, not root; the configuration mismatch message and the first-load docs no longer claim the rehearsal ran with the deployed configuration or is bound to `BUILD_ID`.
+
+### Xero shared call budget: review follow-ups (xero)
+- `eu-vat:shadow --live-read` now keeps `XERO_DAY_CALL_BUDGET` in its environment, so it enforces the same daily limit as every other process (it always used 950 before).
+- Connecting Xero while IMS's shared daily call count is spent or unreadable now says so: "the daily Xero call limit is used up, try again after <time> UTC" (or that the count could not be read), instead of blaming the organisation's base currency or the demo check. Still nothing is connected.
+- A retry that cannot read the shared count after a real Xero `429` now hands back a rate-limit answer the queue always defers (no retry is spent). The wait it carries is at least 30 seconds, not the slept `Retry-After`.
+- `reconcile:pack --vendor-reads-only` now RESERVES its run's worst case from the shared Xero daily count before its first Xero request (40 for R12 plus 150 for R16: 190 when both are selected; only the selected Xero items count), refuses with a plain message and sends nothing when those calls are not left or the count cannot be read, caps its Xero port at the reserved number for the whole run, and gives back what it did not use. It writes only the shared call count.
+- Slots given back after a refusal before sending are now awaited, so a short command does not exit before the release lands (except on a bounded call that holds database locks and is out of time, which does not wait for it).
+- The EU VAT shadow no-write test now names the one write it allows (the shared count); its headers no longer say nothing can write. The docs list every command that does not spend from the shared count.
+
+- `reconcile:pack` keeps its Xero reservation in the hour each request is actually sent in: when the hour changes mid-run, the not-yet-sent remainder moves into the current hour first (under the same lock), and the unused part is released from where it then sits. The release of a refused attempt's slot is also no longer awaited for any bounded caller. The pack documentation no longer says the command writes nothing to the database.
+
+### Return parcels stay with the refund they proved (returns)
+- A return document's received units are now **pinned to the parcel whose restock cleared them** (new `wms_returns_inbox.cleared_lines`), so a later restock can no longer take back a parcel that already proved a released refund. Rows restocked before this change fall back to a deterministic earliest-first assignment.
+- Open (not yet received) document units are never assigned to a parcel that is already restocked, so a document can no longer get stuck In transit with no way to receive or write it off.
+- Restocking a returns-inbox parcel is refused ("already booked back by a refund") only when the parcel is the one an earlier restock-at-once refund booked back; open return documents no longer count as cover.
+- Tests: pure ledger cases, real-database M1 and M2 sequences, an interleaved restock/dismissal property test, and the netting.
+- A parcel that belongs to a refund which already booked its unit into stock (even one the ledger could not match to a parcel because a later return document fences it) is no longer booked into stock a second time; adoption of an already restocked arrival now skips the parcel pinned to a return document.
+- The cover for a refund's own parcel is now used up exactly once: legacy and adopted rows no longer count as plain restocks, and after the operator closes a refused parcel as Refunded only, a later genuine parcel is booked normally.
+
+### A partly removed Xero payment is booked as a credit note, and a payment that comes back withdraws it (accounting)
+- New setting `xero_partial_payment_removal_credit_note_enabled` (off by default). With it on, when Xero stops holding part of an order's payment IMS raises a credit note for the removed amount through the ordinary refund path, behind the outbound write hold: the amount is shared pro rata over the lines and shipping, an order discount is mirrored from the order's own stored discount as a negative line, VAT follows each line's rate and deferred revenue is unwound the same way. Only removals detected after the setting was turned on are credited; older ones are listed once in an operator report.
+- A payment that comes back before the credit note is released (part-restored or the invoice reads PAID again) withdraws the removal as a unit in the same transaction that records the restoration: the unsent credit note, its revenue-unwind journals and the IMS refund go together. If any part is already being sent or sent, nothing is changed and an ERROR plus an admin alert says so. A restoration that covers only part of a removal withdraws it too and leaves the missing part to you.
+- A withdrawn, deleted or cancelled removal credit note no longer blocks later refunds. While one is live, another refund is refused until you confirm in the refund dialog that it is not the removed money (the order total less every refund is still the limit). A WooCommerce refund in that situation is parked on the sync exceptions page instead of being settled; recording it there confirms it.
+- Removals the order's shortfall no longer covers are marked superseded with one warning, and a removal that fails repeatedly is handed to a person after five polls, so neither can starve newer removals.
+- Tests: real-database tests for the PAID-again withdrawal, the all-or-nothing block, the live-state refund guard and the two-removal sequence; planner and poller unit tests.
+- Review round 2: a removal credit note is treated as standing from its record, so under the Xero producer hold (where it is only a shadow) a returning payment still withdraws the IMS refund and later refunds are still held back; a withdrawal that loses a race rolls back completely; a removal that never got its credit note is resolved when its money returns, and the same missing money can never be credited twice; shortfall-clearing actions withdraw too; discount-per-rate, posted-discount and gross checks send risky orders to manual handling; a partly restored removal raises an admin alert with the amount to credit by hand.
+
+### Readiness gate: follow-ups from the review of #1449 (ops)
+- **Host upgrade step (production container host):** re-run `deploy/bin/host-bootstrap.sh` as root to pick this up. It now installs the `nodejs` package best-effort (`apt-get update` then install; a failure only warns; a root-owned `/usr/bin/node`, needed only by `readiness-snapshot.mjs`) and creates `/var/lib/ims-readiness` (root-owned, mode 0755, not sticky) for the readiness snapshot. The bootstrap checks `/usr/bin/node` (the interpreter the helper names). A `node` that is missing or not root's no longer aborts the bootstrap: it logs a warning and only the snapshot helper is unusable, so the deploy scripts, nginx and cron are always (re)installed.
+- The documented `DATABASE_URL` file recipe no longer has root open a path in an `ims`-writable directory (a symlink swap there could make root overwrite a root file). Root now only reads `/etc/ims/ims.env` and pipes the line to `ims`: `grep -m1 '^DATABASE_URL=' /etc/ims/ims.env | runuser -u ims -- sh -c 'umask 077; cat > ~/readiness-db.env'`. Same wording in the installation guide, the gate usage text and `lib/ops/database-url-file.ts`.
+- `deploy/bin/readiness-snapshot.mjs` now starts with `#!/usr/bin/node`. Its runtime interpreter check only catches an honest misconfiguration (it runs inside the interpreter it judges, so a tampered binary skips it); the real guard is invoking a root-owned node, and the docs say so.
+- The gate re-confirms the SAME deployment snapshot against `deploy/current` and the loopback `X-IMS-Slot` once more just before the verdict, so a deploy during a long gate run no longer yields a GO for a release that is no longer serving. A change or a failed read becomes NO-GO on the rehearsal check (tested).
+
+### Resolve relief releases a refund withheld only on a Group B relief journal (accounting)
+- A full refund whose only blocker is an unknown Group B relief journal (cancelled without proof, shadow, asserted not posted, or no longer on record) is now selected by Resolve relief, the exit release and the scheduled re-check, under the same gate as the other withheld refunds (every journal confirmed, proven not posted or decided; never twice; no over-credit path). Before, the dialog said "No refund was withheld on it" and the refund stayed withheld for good.
+- The refusal text for that case carries a stable marker so selection no longer depends on the word "operator".
+- A decision taken when no refund is withheld now writes a journal-level activity-log row, and the dialog says so.
+- The contradicted-decision error now says whether any order was actually released on the decision (no over-credit claim when nothing was released) and also fires when a document id is typed against a journal decided NOT_POSTED.
+- Stale comments claiming an asserted not-posted journal is zeroed by itself corrected.
+- Only refund notes whose every reason the release re-checks are released; a note that also carries relief on another connector/account, no journal, an over-large share or an unproved earlier refund stays withheld and untouched. Every Group B reason is kept (one per shipment), and an expired shadow journal is releasable once decided.
+- A used POSTED decision is recorded in the release row, so its later contradiction is an error naming the released orders; a contradicted decision is no longer applied; the decision and its journal-level log row are written in one transaction.
+
+### Unmark handled: follow-ups from review (accounting, refunds)
+
+- A refund delete and an unmark of its reclass task now take the same posting-key lock, and the unmark refuses when the refund is already deleted, so a deleted refund's "post the reclass by hand" task is never reopened, whichever order they commit in.
+- A successful unmark now names the rows the mark saw that were cancelled without proof, or settled as not posted, in its message and activity entry, so the operator checks the ledger before posting again.
+- Tests: the unmark-versus-claim DB test reaches the live-row refusal and fails if a cancel is reintroduced (plus a deterministic case); the refund-delete test drives the real claim, mark and unmark, with an unmark-after-delete case, a race, and a deterministic interleaving.
+- Tidy: removed a detached comment block in the exception inbox actions.
+
+### Removal credit note follow-ups: full reversals credit once, honest shadow wording, blocked withdrawals retried (accounting)
+Applies only with `xero_partial_payment_removal_credit_note_enabled` on (off by default and unchanged).
+- A full reversal on an order with a live removal credit note now withdraws the note first, then raises the chargeback for the whole order, so exactly one credit results. Before, the chargeback was skipped over the note and the clear then withdrew it, crediting nothing.
+- Under the Xero producer hold the removal credit note is only recorded in IMS: the removal alert says it is not sent and must be credited or written off by hand in Xero, and the withdrawal report says a shadow note was never sent and to check Xero for a hand-posted copy.
+- The "paid in full with a credit" warning names IMS's own unsent removal credit note and says to delete that refund before the outbound write hold is released, or the customer is credited twice.
+- The clear on a full reversal now reads the outstanding removals under the order lock and checks every compare-and-swap count; a blocked withdrawal is retried every poll, and Mark Paid off / delete payment raise the admin alert in the same transaction.
+- A removal handed to a person, or the remainder of a partly restored one, now warns when its money comes back (a hand credit may be for money received).
+- The credit note gross check no longer skips an order with a rate-less line (taken as zero-rated) and puts rounding on the largest line, refusing beyond a penny. The full-reversal report is written once, with the order number and sensible wording.
+- Tests: real-database tests for the reversal order, the retry, hand credits and the warning wording; unit tests for the gross check.
+
+### Resolve relief release follow-ups (accounting)
+- A refund's note now keeps every prior-refund and order-level reversal reason (one per refund or reversal), not only the last. A reversal cancelled without proof is no longer hidden by a later operator-settled one, so the release refuses and leaves the note untouched.
+- Notes written before the end-of-reasons marker are judged conservatively: more than one reason, or anything after the first reason other than the standard figures and remedy text, makes the note not releasable. An operator-only legacy note still releases.
+- A reason counts as operator-settled only when it carries the exact wording IMS writes (not the word "operator" anywhere), and a multi-attempt reason only when every attempt it lists is the operator-settled one.
+- The release clears only the blocking reasons; the assumed-relief and cap findings after them stay on the note.
+- A Group B journal that was unproved at staging and later confirms is re-checked (credits the account, covers the recorded share, current connector and account) before its relief is netted; a failed check keeps the refund withheld.
+- A POSTED decision is no longer reported as an under-credit error when the release zeroed the journal because IMS proved it never posted.
+- Not done: releasing an earlier refund's unproved reversal by an administrator decision (Resolve relief covers Group B relief journals only); noted in the help doc.
+
+### Allocation PUT proof follow-ups (Xero sync)
+- Xero supplier credit note allocation: the record that the allocation request was about to be sent is now written only while IMS still holds the row's claim (no request is sent otherwise), rows already retrying with the "Allocation not confirmed" mark get the record by a one-time update, the help page also describes the refused-then-entered-by-hand case, and tests now cover the record against a real database and every fence call in the sync processor.
+
+### Parallel-phase draft invoices: a stray draft no longer blocks the order, and the off-switch sweep is safer (accounting)
+- A draft row that was cancelled or retired after a post that may have landed (a worker that died mid-post, or an attempted row retired when the switch was turned off) can leave an `IMS-` draft in Xero with no recorded document id. The order's next draft row now recognises it: a DRAFT holder whose number matches an attempted number of one of this order's own draft rows AND whose Reference equals the order's reference is updated in place, instead of being refused for ever. Anything else (another order, a hand-made draft, a document past DRAFT, no matching Reference) is still refused.
+- The sweep that retires queued drafts when the switch is off now re-reads the switch before each row, so turning it back on part-way through a batch no longer cancels the rows not yet reached with a "switched off" message. A switch that cannot be read stops the sweep.
+- Tests: the new ownership route and its refusals, the per-row switch read, each attempt-state key of the retirement compare-and-set fenced on its own (including a renewed claim), and a claim-boundary control that asserts the specific path instead of any error.
+
+- Confirming an asserted unearned-revenue reversal journal: a refund whose release cannot finish (lock wait, connection error, unexpected error) now stays parked, the other parked refunds are still released and the confirmation is kept. Each failure is written to the activity log (warning for transient errors, error otherwise, also on a repeat confirmation) and both confirmation actions tell the operator "N refund(s) still parked - confirm again".
+
+### Per-event purchase FX switch: follow-ups (settings, readiness)
+- `settings:set --value true` over a stored `true` that is refused now says the switch is currently ON and that `--value false` turns it off; a re-assertion whose checks pass writes an audit entry. One recovery rule across the command, code comments and the help page.
+- `settings:get` and the Xero sync readiness panel warn when the switch is ON with no `settings:set` entry that turned it on (a value stored before the release or written around the command). The help page gains a pre-deploy `settings:get` step and states that the demo-tenant probe was a hand-built post, pinned to IMS's builder by a new EUR 1.17 tie-case test.
+
+### Reverse-charge hold release sweep gaps (Xero sync)
+- The scheduled number-release check now decides whether a held invoice needs the reverse-charge sales tax type from the rates its goods lines actually resolved to (WooCommerce rate, product category or order default), not only from mapped WooCommerce rates. A hold whose reverse-charge rate came from the category or the order default is no longer released on its taxable code.
+- A reverse-charge rate that is only on the shipping or on a no-tax line no longer makes the check ask for the setting.
+- The check also honours the reverse-charge flag recorded when the hold was parked, on lines resolved from a WooCommerce rate (category and order-default lines record no flag, so only their current flag is seen): a rate un-flagged or re-keyed while the hold waited, a rate that can no longer be read, a reverse-charge line whose base type is NONE, or a binding without line rates keeps the hold pending for a re-import (fail closed).
+- Saving a refused reverse-charge sales tax type now says to connect Xero when no organisation is connected, and says the stored list is for a different organisation (wait for the hourly refresh or reconnect the intended one) when it belongs to another one, instead of "refreshes hourly".
+
+### Return parcel cover: closing a refused parcel and adopted rows (review lows of the parcel pinning)
+- A parcel refused because an earlier refund already booked its unit back now stops being refused once the operator closes it as **Replaced** as well as **Refunded only** (each stands for the unit once). **Inspect** (still open) and **Dismissed** (no proof) do not, so the next parcel is still refused: stock is never booked twice.
+- A partly covered restocked row that a later refund adopts keeps counting the units it covered, so a later genuine parcel is no longer refused for them.
+- Tests: close-status cases, the adopted partly covered row, and the interleaved property now scopes its stock allowance to the step that causes it (a ratchet, no running allowance) and can close a random parcel as Refunded only or Replaced.
+
+### Deploy tooling: instance-role and env-file reading fixes (operations)
+- The stage and e2e systemd role gates now compare the role case-insensitively, as the application does, so `Stage` is no longer refused by the unit while the app accepts it.
+- The container deploy's env-file reader (`deploy/bin/lib.sh`) now reads CRLF files and a BOM-prefixed first line the way `docker --env-file` does, including in the connector-release-variable check and for `DATABASE_URL`; a line led by an NBSP (or any other non-ASCII or control character) is refused, because the host cannot read it the way docker does.
+- The bare-metal `scripts/install.sh`, `scripts/update.sh` and `scripts/deploy.sh` are marked retired (production deploys only as containers).
+- Tests: the heartbeat-flag probe table is now one shared file read by both the shell and TypeScript suites; new CRLF/NBSP (refused)/BOM cases.
+
+### Partial payment removal credit note: review follow-ups (Xero)
+- The gross check prices a line with no tax rate at the order default rate (the code its credit note line posts at) instead of 0%, so rounding is no longer moved onto the wrong line. The feature is still off by default (`xero_partial_payment_removal_credit_note_enabled`).
+- A removal withdrawn ahead of a full reversal's chargeback is put back (waiting for a credit note, with an admin alert) if the chargeback fails, so a payment restored in the meantime cannot leave it uncredited and unreported.
+- The retry sweep for stranded withdrawals selects only stranded orders in SQL, oldest first, in bounded batches; a note that stays blocked is reported once, not every day.
+- The hand-credit warning for a partly restored removal names the part really still missing (new nullable columns on `payment_removal_reconciliations`) and is not repeated. Wording fixes: the pre-chargeback report no longer says the shortfall is cleared, a full-reversal clear no longer says money came back, and a retried withdrawal says it is a retry.
+- Tests: new unit tests for the wording and the unknown-rate check, and concurrency tests for the put-back, the stranded selection, report-once and the remainder.
+
+### Return parcel cover: a Replaced row no longer stands for a refund's unit
+- Closing a parcel as **Replaced** no longer lets a later parcel past the "already booked back by a refund" refusal: a Replaced row is not tied to a refund (it usually closes an unrelated exchange), so counting it could book one physical unit twice. Only **Refunded only** closes that refusal; the refusal text says so.
+- Test: the interleaved parcel property counts supply per unit (a partly adopted row no longer drops out whole), and its committed seeds now include 533.
+
+### Hand-linked warehouse tasks and unearned-hold release: review follow-ups (warehouse, accounting)
+- A hand-linked order's warehouse task raised while the create was in flight is now also pointed at the real warehouse id when the sweep adopts a parked (AMBIGUOUS_CREATE) create; a failed update is logged as a warning in the order's activity instead of the console only.
+- Recording a created warehouse id no longer queues on the order lock for orders that have no such task (cheap unlocked check first).
+- A handled hold whose row predates the in-warehouse marker now raises the task when the legacy bridge adopts the order.
+- A link-time "WooCommerce status not verified" hold of an order that is already in the warehouse now raises the check-it task (after the live status read), once.
+- Confirming an asserted unearned revenue reversal: the "still parked" notice now lists each refund with its own reason and only retryable ones say to confirm again; refunds held by another unconfirmed journal name it; already-released refunds are not listed.
+- The lock/connection failure classifier now recognises the real Prisma 7 + driver-adapter error shapes (SQLSTATE under the driver-adapter cause, P1008, P2037, pool acquisition timeout).
+- The audit entry of a repeat confirmation whose release fails again names the failures instead of saying nothing was waiting.
+
+### Per-event purchase FX: the verification audit entry is tied to the stored value (purchasing, Xero)
+- The advisory WARNING (`settings:get`, the Xero readiness screen) for `purchase_event_fx_rates_enabled` no longer accepts any newest `settings:set` entry ending in `true`. The command now stamps the audit entry with the stored row's version and the database it ran against; the warning shows when the stored value was changed since (SQL, a flip to false and back, a restore) or the entry came from another database (a restore of a test or demo backup), or predates the stamp. Re-assert with `settings:set --value true --env-file ...` to clear it. It stays advisory; the per-bill hold check is unchanged.
+- The "turn-on checks passed" re-assertion audit entry is now written only when the caller says the bill-writer check passed (the command does), and the in-transaction turn-on check runs on that path too.
+- The Xero sync help page's pre-deploy step no longer treats a restored installation with a `settings:set` audit entry as fine: it must re-assert or turn the switch off.
+- Tests: SQL flip, later write, restored audit row from another database, an unstamped older entry, and the re-assertion rules.
+
+### Partial payment removal credit note: review follow-ups on the chargeback hand-off (xero)
+- A removal credit note withdrawn ahead of a full reversal's chargeback now waits in its own state (`WITHDRAWN_FOR_CHARGEBACK`) instead of being put back whenever the chargeback does not finish. A deferred chargeback (shipment not journaled yet), one still pending accounting, or one created with a staging warning no longer raises a fresh removal credit note on a fully reversed order, no longer loops create/withdraw/alert every poll, and no longer tells you to raise the credit by hand on an order already charged back. The completed reversal finalises it.
+- The removal is put back as waiting for a credit note only where the original gap shows up: the ledger holds money against the invoice again (part payment, or paid again), the shortfall is still recorded and no chargeback exists. A restoration in the same poll resolves it like any waiting removal.
+- The gross check of a removal credit note prices every line, the shipping and the discount at the rate of the tax code the credit note posts under (posted code, else the line's code, else the order default's), not at the current rate; a code that cannot be priced to one rate skips the check.
+- The retry of blocked withdrawals sorts orders whose notes were all already reported blocked after the ones not yet reported, so a note blocked for good cannot starve a fresh one. The hand-credit report is marked as made only after it is written. A retry that only partly covers a live note says so in retry wording.
+- Behind the setting `xero_partial_payment_removal_credit_note_enabled` (off by default, unchanged).
+- Tests: end-to-end `handleDetectedReversal` cases for a deferred chargeback, an existing chargeback (pending accounting) and the genuine transient failure with a restored payment; ordering, report-marking and retry-wording cases.
+
+### Xero parallel drafts and supplier credit note allocation: review follow-ups (accounting)
+
+- The sweep that retires queued comparison drafts when the draft switch is turned off now reads the switch again inside each retirement, with the setting row locked, so turning the switch on at that instant no longer cancels one draft.
+- An existing draft under the order's `IMS-` number is adopted by the order's next draft row only when a sibling draft row's post may have reached Xero (it was retried, has a stale Processing claim, or reached the invoice-number stamp, taken just before the final checks and the send, and was not retired as never sent). A draft made by hand with the order's reference is overwritten only in the narrow case where such a sibling was refused by the final check or failed before sending; the sweep no longer marks a stamped draft row as never sent.
+- The record written just before a supplier credit note allocation request is now refused, and nothing is sent, when the row's lease has already run out during the preparation reads.
+- Help docs: the supplier credit note allocation note now says that only rows whose latest error still carried "Allocation not confirmed" were given the record by the one-time update.
+- Tests: the claim-before-remote-write census now covers the remote helper calls anywhere in the sync processor, checks the store-credit fence by structure rather than by name and count, and rejects aliased fence calls.
+
+### Partial payment removal credit note: round 3 hardening (xero)
+- While an order's full reversal is pending (the chargeback is deferred, being accounted or failed), no removal credit note is raised for ANY removal of that order, including ones still waiting for their note; the raise step and the retry sweep both hold them. The setting stays off by default and nothing changes while it is off.
+- A failed put-back of a withdrawn removal now holds that order's measurement for the poll, so the later restoration is not recorded past it and the hand-credit alert is not lost.
+- A removal withdrawn ahead of a chargeback that is never raised (payment-identity reversal with a new payment, Mark Unpaid, deleted payment) is now reported: IMS withdrew the credit note and credited nothing in its place.
+- Only a proven reading (a stated non-zero paid amount) puts a withdrawn removal back; unstated or undecided readings no longer cause put-back and raise/withdraw churn.
+- A failed hand-credit report reaches the poll result and is repeated by the next poll (also on the paid-again path).
+- A put-back removal only partly covered by a restoration is tracked as a hand-handled removal with the missing amount (not simply superseded). The owner ruling is unchanged: the whole note is withdrawn, no smaller note is raised, and an admin alert asks for a hand credit of the remainder.
+- When the VAT gross check of a removal credit note cannot be run (a code that cannot be priced) an INFO activity says so, naming the line and code. Help text corrected for Xeroom-posted invoices.
+- Tests: new real-database cases for each item.
+
+### Return proof: only "Refunded only" proves a refunded unit that came back
+- Owner rule: of the returns-inbox rows an operator closes without restocking, only **Refunded only** proves that a refunded unit came back. A row closed as **Replaced** or **Inspect** no longer stands for a restock-at-once refund's booking when no return document fences it (it used to take the booking, so the refund's real parcel was booked into stock a second time). The refund's own parcel is now the proof.
+- The "already booked back by a refund" refusal now lists the earlier Replaced and Inspect rows of that order and product, and says to re-close the one that was the refunded unit as **Refunded only** (marking the current parcel instead left a real unit unstocked).
+- Test: the interleaved parcel property bounds supply by what the readers can use (a partly adopted row supplies only its pinned receipts) and asserts that seed 533 reaches a partly adopted row.
+- The same rule now holds for return documents: a Replaced or Inspect row never proves a document's open unit (the panel, write-off refusal, returned-units proof and demand netting all read the ledger). Restocking an Inspect or Replaced row itself still clears its own document, so a document's real parcel is never refused because an unrelated row sat ahead of it.
+- A returns-inbox row now remembers when it was first closed as Replaced or Refunded only (new column `first_closed_at`, backfilled from the existing resolve time of those rows, never cleared). The parcel ledger's fence reads it, so re-closing a row, or moving it back to New and closing it again, cannot move it past a refund made in between; a row marked Inspect, Quarantined or Dismissed first is closed from its Refunded only close. An Inspect row is no longer fenced at all.
+- The refusal hint is now conditional: marking the current parcel Refunded only is the safe default; re-closing an earlier row is offered only for rows the fence allows, with a warning never to do it for a genuine exchange.
+
+### Hand-linked hold, parallel draft and FX switch review follow-ups (WMS, Xero, WooCommerce)
+- A hand-linked order's warehouse task is now pointed at the real warehouse id even when the task was being raised at the very moment the id was recorded: the quick pre-check no longer looks for the task (which may not be committed yet) but for the order being hand-linked, so the locked heal waits for a raise in flight and then sees it.
+- A read error after a warehouse order was adopted (or a link updated) no longer makes the committed change look failed: the follow-up lookup is part of the best-effort heal, so the adoption is counted and its audit entry is written.
+- When linking a hand-made order and both the live WooCommerce read and the check-it task fail, both failures are now logged, each under its own message.
+- The sweep that retires queued comparison drafts no longer marks a draft row that carries an invoice-number stamp as "never sent" when its retry count was reset to 0 (operator Retry, follow-up revival): it is retired as possibly sent and its draft is still adopted by the order's next draft row. The claim-time retirement treats the stamp the same way.
+- Help docs: the reverse-charge hold wording now says the flag recorded at hold time exists only for lines resolved from a WooCommerce rate; the parallel draft ownership text no longer claims a hand-made draft can never be overwritten (a sibling row refused by the final check or failed before sending still counts); the per-event purchase FX switch text says a logical restore is detected but a physical copy of the database cluster is not, and lists the one-off warning causes (table-rewriting migration, `pg_upgrade` before PostgreSQL 15, dump and restore, a no-op update of the row).
+
+### Xero shared call budget and release-gate lows (operations)
+- The three Xero operator scripts (`audit-xero-live-e2e-footprint`, `remove-xero-live-e2e-footprint`, `audit-xero-live-contamination`) now reserve their `--max-calls` ceiling from the shared Xero daily call count before their first request, give back what they did not send, and refuse (sending nothing) when `DATABASE_URL` is missing, the count cannot be read or the room is short. The default ceiling of `remove-xero-live-e2e-footprint` is now 400 (it was 1500, more than the whole day budget) and of `audit-xero-live-e2e-footprint` 80 (it sends at most 77). An interrupted script (SIGINT, SIGTERM, SIGHUP, uncaught error) gives its unused reservation back before exiting non-zero. Each prints the database (host and name) and day budget it reserves in; `remove-...` checks its planned writes against the reservation and asks before a partial run, and prints what it wrote when it fails. The question needs a terminal (or `--allow-partial`) and Ctrl-C or end of input at it gives the reservation back; the interrupt handlers are installed before the reservation is made, a give-back reports whether it was confirmed (with the by-hand SQL when not), and no request is sent once it has started.
+- `reconcile:pack`'s held Xero reservation is now moved into the next hour a little before the hour ends, and the database clock picks the bucket, so a few seconds of clock difference can no longer leave calls counted in the wrong hour.
+- The container deploy's connector-release-variable check no longer reads the env file through a here-string: a stream too large for a pipe could fail to get a temp file and pass the check. It now matches in bash itself and refuses on any read or match error. New test with an unwritable temp area.
+- Correction to the earlier instance-role entry: lines whose leading whitespace includes a non-breaking space (or any non-ASCII or control character) are refused by the deploy, not read the way docker reads them.
+
+### Partial payment removal credit note: round 4 review fixes (xero)
+- The "withdrawn without chargeback" alert no longer invites a double credit. It asks for a hand credit only when money is genuinely still owed back. When a refused chargeback, a VOIDED invoice or a WooCommerce refund covers the reversal, an informational alert says NOT to credit the removal by hand. Removals that never had a credit note are worded separately.
+- An order whose payment is reported as part held by a ledger that did not list its payments is now treated as holding money, so a withdrawn removal is put back. A restoration is not recorded past a removal still waiting for its chargeback, and a waiting removal the shortfall can no longer hold is released and reported instead of blocking the order for ever. A removal waiting more than 72 hours for its chargeback raises a visible admin alert.
+- The pre-chargeback hold fails closed: an unreadable credit note setting holds the waiting removals.
+- The remainder tracking of a never-credited, partly restored removal and its hand-credit sweep now apply only while the setting is on (the setting stays off by default, nothing stored changes).
+- The "gross check skipped" INFO row is written once the credit note exists and says so, naming the refund.
+- The hand-credit sweep raises one admin alert per order, repeats only the half that did not land, and pages through all unreported removals. Help text states that its failures are console-logged only.
+- Tests: new real-database cases for each item.
+
+### Anonymise asks the storefront to erase through WooCommerce's own erasure request (erasure)
+
+- New setting (Sync > WooCommerce, default off): **Anonymise** on a contact that has a storefront account or orders first asks the shop, through the o3d-privacy plugin's `erasure-api` endpoint, to run a WordPress erasure request (confirmed on the operator's say-so, no email to the customer). One erasure path: WooCommerce's erasers, the plugin's cross-system erasure and IMS's existing storefront-anonymisation detection do the rest.
+- IMS erases locally only after every storefront request completed; a held, timed-out or failed call erases nothing, shows a clear status and can be retried safely (the endpoint is idempotent). Request id and outcome are kept on a retained audit row; contacts with no storefront account or orders are erased locally only, and that is recorded.
+- Write to the shop goes through the producer seam (new ownership-map operation `woocommerce.erasure-request`) and the egress barrier: stage never writes to live.
+
+### Full-chain e2e harness no longer crashes at import (e2e)
+- `playwright.full-chain.config.ts` marks `lib/**/*.mjs` as `build.external`, so Playwright's shared transform cache can no longer serve a tsx-built CJS copy of `database-url-schema.mjs` to a worker's ESM loader (`does not provide an export named 'pgConnectionConfig'`). No production code changed.
+- Runbook: the rig `.env` needs `WC_WRITEBACK_ALLOWED_ORIGIN=https://stage.onetwo3d.co.uk` so the quiesce release can restore stage webhooks; added the import-crash gotcha.
+
+Docs: docs/ops/full-chain-e2e-runbook.md updated.
+
+### Outbound shadow records are compacted 6 months after a destination's writes go live (data retention)
+- The nightly data-retention job now **compacts** rows of `outbound_shadow_writes` (the record of what IMS would have written while its outside writes were held off). Rows are never deleted: the order-delete guard, refund relief, the double-post guard and the warehouse lookup keep reading them. A compacted row keeps every field those readers use and loses only the extra summary detail.
+- The 6 months count from the first night the destination's writes are observed open (the producer's own egress verdict, including the owner's confirmation that the old writer stopped). The stamp is removed if the destination goes back to held, so a re-grant starts the 6 months again. Batches of 1,000.
+- New nullable column `outbound_shadow_writes.compacted_at` (additive migration).
+- Help: Settings > Data Retention explains this and gives a query to count the rows.
+- Tests: cut-off, egress and batching unit tests; a DB test proving every reader answers identically for original and compacted rows.
+
+### Erasure record counts orders posted to Xero by Xeroom (accounting retention)
+- The GDPR erasure record now says accounting is *Kept by law* (six years) whenever the person has an order with an IMS invoice id, or any order linked to a WooCommerce order (whatever its status or payment state, since the Xeroom plugin may have invoiced it before the switchover), or a refund of such an order.
+- The delete-by date runs from the latest date on those orders (invoice, paid, shipped, cancelled, creation) and refunds, taken as the UK calendar day, to the financial-year end plus six years. Nothing is read from or written to Xero. Known limit: storefront orders never imported into IMS are not seen.
+- Tests: link/status matrix, refund filter, latest-date and Europe/London dating, and a database test of the verdict through the erasure.
+
+### A partial WooCommerce refund no longer hides an uncredited removal (removal-wc-refund-coverage)
+
+- A removal credit note withdrawn ahead of a chargeback counts as covered by a WooCommerce refund only when the refund(s) in the poll window return at least the withdrawn amount (tax included, compared in minor units of the order currency). A smaller refund covers its own part: the report states the refunded amount and the uncovered remainder and asks for a hand credit of that remainder if it is still owed, instead of telling the operator not to credit by hand. The credit-note setting stays off by default.
+
+### Design foundation: colour tokens, one status map, accessibility checks (ui)
+- New theme tokens in `app/globals.css` (light and dark) for the approved "Clear & calm" look: semantic status colours (needs action, warning, OK, in progress, neutral) and eight category hues. A global 3 px focus ring, 16 px base text, 1.5 line height, reduced-motion support and a `.num` class for tabular, right-aligned figures.
+- One central status map (`lib/ui/status.ts`) and shared `StatusBadge`, `ToneBadge`, `CategoryBadge` and `StatusPill` components: every status is colour plus icon plus word. The private status colour maps of sales orders (list, detail, customer page), purchase orders (list, detail, supplier portal), transfers, stock counts, manufacturing orders, shipments, supplier products and the dashboard recent-orders list now use it. Status words on those screens are unchanged except that raw codes on the dashboard and manufacturing/supplier screens now read as plain words.
+- `docs/ui-guidelines.md` documents the rules (WCAG 2.2 AA, status-at-a-glance, readability).
+- Checks: a contrast test over every token pair fails CI below AA; `eslint-plugin-jsx-a11y` recommended rules run in lint with existing violations in a committed baseline (`eslint-a11y-baseline.mjs`, shrink only); an axe smoke (`e2e/accessibility.spec.ts`) over dashboard, products, sales orders, purchase orders, integrations and settings.
+- Tests: `tests/ui/design-tokens-contrast.test.ts`, `tests/ui/status-map.test.ts`.
+
+### Outbound shadow record compaction: follow-ups from review (settings)
+- The compaction now keeps the summary keys listed in one constant (`SHADOW_SUMMARY_KEPT_KEYS`), and a new guard test scans every reader of the shadow table and fails if one filters on a key that compaction clears.
+- A compaction failure is logged as a warning in the activity log and no longer skips the rest of the nightly cleanup. When a destination's 6-month count is cleared (rollback, lost grant, missing confirmation or enforcement switched off) a warning says so once, so a permanent stop is visible.
+- New partial index on not-yet-compacted shadow rows (additive migration); the confirmation reader is shared with the producer path.
+- Help (Settings): a rollback is only noticed if it spans a nightly run.
+- Tests: WooCommerce and Mintsoft open paths, one step live and another held, re-recording work onto a compacted row; the database test no longer touches rows outside its own probe rows.
+
+Fix: full-chain e2e harness drift. The transit reconciliation seed now writes the Xero Trial Balance parser version and reference the stored-balance provenance check requires, and `createWcOrder` pins the order currency to GBP by default and fails fast if Woo creates it in another currency.
+
+### Anonymise: a spared record joined by the email rule is protected too (erasure)
+
+- A record excluded from an erasure request is now also protected when it joined the person through the shared-mailbox rule: a later alias of its mailbox (same address, capital letters or `+tag`) is held back, neither erased in IMS nor sent to the storefront, with an audit row and a note in the Anonymise result.
+- The storefront step refuses, before sending anything, when a member to be erased has the same email address (ignoring capitals) as a spared record, because the storefront would erase the spared person's account as well.
+- The storefront guard now protects everything IMS knows of a spared or held-back record, not just its current IMS email: the address it had when it was spared, the customer email on its orders and its storefront customer ids. A refusal no longer suggests editing an address (that does not help); it says to cancel the request or resolve the identity by hand. Editing the email of a record of an open erasure request is refused.
+- Records reachable only through a held-back record are reported and audited, and the held-back audit row is written inside the planning/final transaction.
+
+### Removal coverage by a WooCommerce refund is counted per line and used once (accounting)
+- The report on a withdrawn payment removal no longer overstates how much a WooCommerce refund covered. A refund stored net is now grossed up line by line from its own VAT (the VAT stated on the refund line, else the sales line's own net and tax), not at the order's average tax ratio, so a refund of a zero-rated line on a mixed-rate order is no longer counted as if it carried VAT. Where a line's tax cannot be established the refund counts at its net figure, so the hand-credit warning fires rather than "do NOT credit it by hand". A refund stamped as gross is no longer grossed up a second time.
+- One WooCommerce refund is used once. The part that covers a withdrawn removal is named in both the removal report and the "Payment reversal detected" alert, and the alert says only the rest of the refund is left against the remainder of the reversed payment.
+
+### New app shell: top bar with status pills and search, collapsible sidebar (ui)
+- A new top bar: sidebar button, status pills (Needs action / Warnings / In progress, each colour + icon + number + word, linking to the filtered list), a global search field (press `/`; sales orders, products, customers, purchase orders; read-only), notifications, theme switch and user menu. The pills use the dashboard's Needs attention total and counts of On Hold / Pending Payment and in-process sales orders; a pill is hidden when the role cannot act on it.
+- The sidebar can be hidden completely (the page then uses the full width) and the choice is remembered in the browser; there is no icon rail any more. On a phone the same button opens the menu as a drawer. The sidebar is restyled to the new design (larger text, tinted active item with a bar, labelled landmarks, `aria-current`).
+- Skip link, notification button name now includes the unread count, and small accessibility fixes found by the new axe check (labels on the company settings form, dashboard period selectors, icon-only links and buttons on the sales order, product and order lists). The Notifications button selector in two e2e specs now matches the new name.
+- Docs: help-docs/getting-started.md (Navigation).
+- Tests: e2e/app-shell.spec.ts; the axe smoke now runs without any baselined rule.
+- Review round: status pills are grey at 0 and coloured only above 0 (and the red Needs action pill no longer shows for roles that cannot act on it); global search needs 3 characters (server and client, like the order lists) and finds archived orders like the list search; On Hold can be seen and cleared in the sales list status filter; unique ids for the repeated numbering and payment-terms inputs in company settings; unique sidebar id for the phone drawer; the sidebar stays hidden on pages that re-hydrate; the empty-state Add one link on Products is underlined. Status map: Shipped is now a state (blue) tone, Invoiced green, and Partially received / Partially returned are spelled out.
+
+### Full-chain e2e harness drift, allocate button and transit seed (tests)
+- The harness allocate step also accepts a plain "Allocate" button, so orders reach ALLOCATED again.
+- The transit reconciliation seed writes the balance snapshot with the chart real account 632 id and the connected Xero tenant, and its cleanup deletes only the rows it seeded.
+
+Docs: none — test-harness only change, no product behaviour or documented feature affected.
+
+### Erasure accounting record (erasure)
+
+- The delete-by date now also considers the storefront-updated, fulfilled-outside-IMS and payment-removed dates (this can run later than the real Xero document, the safe side).
+- A customer erasure where the customer or any erased order carries a storefront customer id is recorded as kept by law, dated from the later of the latest posted document and the erasure date, since WooCommerce orders IMS never imported or refused may be in Xero. Single-order erasures use the orders' own storefront customer id only.
+
+### Full-chain e2e: OC-24 receives stock where the order ships from (tests)
+- The refund cost-basis spec (OC-24) receives its PO into the warehouse IMS assigns to imported WooCommerce orders (resolved from the DB), not the default warehouse.
+- The allocate step no longer treats the per-line "Allocate" link as the allocate button, and fails fast with the page message when no allocation results.
+
+Docs: none — test-harness only change, no product behaviour or documented feature affected.
+
+### Erasure: held-back records, shop account emails and the shared-identity refusal (erasure)
+
+- Records held back from a person erasure are saved on the request like spared ones, so they stay protected on every click; their email cannot be changed while the request is open.
+- Before the storefront step sends anything, IMS reads (GET only) the current account email of each linked storefront customer of the spared and held records and treats it as protected; if the shop cannot be read, the step is refused.
+- The shared-identity refusal names both records by id and name, says that excluding the record being erased lets the resume continue, and no longer says nothing was erased when earlier clicks already erased records.
+- Saving a contact only refuses an actual email change (other details save, and the global CRM lock is taken only for an email change); the CSV contact import applies the same refusal.
+
+### Shadow record compaction: review follow-ups (outbound shadow)
+
+- The nightly compaction report now counts the rows compacted by batches that ran before a failure and says "stopped after N row(s)", instead of implying nothing was compacted.
+- The "compaction stopped for this destination" warning is no longer a one-shot best-effort log line: its notice is kept until the warning has been written, is raised again every night until then, and a failed write marks the nightly cleanup as failed. The `no_operations` state gets its own wording.
+- A new migration builds the uncompacted-rows index with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` (plus a validity check), so a database that has not built it yet does not block shadow recording (the earlier plain-index migration is now a no-op so this one does the build).
+- Tests: the summary-key guard now parses TypeScript (a variable, shorthand, spread or computed `summaryEquals`, row summary reads) and reads SQL in every file with aliases, quotes, casts and the jsonb functions; the retention DB test refuses any database that is not the stamped, declared scratch database, and restores every live-since and notice setting. CI stamps its service database for that tier.
+
+### Erasure: spared and held-back records are checked fail-closed against every storefront account (erasure)
+
+- The shop account email is now read for every storefront customer id of a spared or held-back record, including ids that only its orders carry, and again immediately before each send (no stale answer across sends).
+- Only a 404 carrying WooCommerce's "invalid id" code counts as "customer gone". Any other 404, a server error, a network error or an answer without an email refuses the send.
+- A refused resume message no longer says "nothing was erased" when earlier clicks erased records of the request.
+- A CSV row whose email change is refused (open erasure) still saves its other columns and reports the refusal. The stored email is compared with the row locked, so a concurrent change cannot be overwritten unchecked.
+- Merge and unmerge are refused for held-back records of an open erasure request, like members and spared records.
+
+### Outbound shadow index: concurrent build
+
+- The earlier migration for the uncompacted-rows index on the outbound shadow table (not yet in any release) is now a no-op, so the `CREATE INDEX CONCURRENTLY` migration after it really builds the index and shadow recording is not blocked by a SHARE lock during deploy. Databases that already ran the plain build keep the valid index; the concurrent migration is a no-op there.
+
+Docs: none — an unreleased migration body changes from a plain index build to a no-op; no operator-visible behaviour or setting changes.
+
+### Person erasure: spared and held-back records, review fixes (erasure)
+
+- A contact save that races another save of the same contact now answers "reload and save again" instead of waiting on the CRM lock while holding the contact row (no deadlock with an erasure).
+- An account the shop answers with an empty email is unreadable (the storefront step refuses) unless its billing email is empty too; the shop reads are retried 3 times (rate limits and server errors, Retry-After up to 10 s) and the refusal says accurately what was already erased.
+- Edit order refuses to move an order off or onto a record that belongs to an open person erasure request (member, spared or held back).
+- The "not found" answer of the shop is matched on the exact WooCommerce error prefix.
+- New read-only pre-deploy check `scripts/erasure-preversion-held-check.ts` (open requests with held-back rows but no saved hash); see the Erasure help page.
+
+### Store-credit lost-allocation row can no longer be lost (Xero)
+- The WMS watchdog no longer auto-closes a lost store-credit allocation row (`SC_ALLOCATION_UNRECORDED`) because the order shipped, completed or was refunded. It closes only when an operator marks it handled.
+- The "credit note applied, record could not be written" note now has its own low-severity row (`SC_ALLOCATION_RECORD_UNWRITTEN`) and appends per invoice, so it never overwrites or downgrades an open lost-allocation row.
+- A handled lost-allocation row keeps naming the invoices it covered when it is reopened, and an open row keeps an invoice whose flagged entry was not written, so an allocation already seen is not raised again as lost.
+- A new lost invoice added to a row that already alerted clears the alert stamp, so the new invoice alerts. Behaviour with `xero_store_credit_settlement_enabled` off is otherwise unchanged.
+- New **Mark handled** button (Admin, Manager, Finance; fresh sign-in; logged with who and when) on a lost-allocation row on Sync > Exceptions, the only way to close it. A reopened row lists only invoices not yet handled; handled ones appear as "already handled". The row keeps its invoice list as structured evidence instead of parsing text, and the fallback note is appended in one atomic statement. Older low-severity rows on that gate still close with the order.
+
+### App shell review fixes (search, status pills, company settings)
+- **Needs action** pill now opens the dashboard (its Needs attention card lists everything the pill counts), not the exception inbox. It still turns grey at 0. The help text is updated.
+- **Search**: results from an earlier query are hidden and cannot be opened while a new query is debounced or loading, and the "Searching..." state can no longer stick when the query drops below 3 characters. The help text now says three characters.
+- **Customers search**: `%` and `_` typed in the search box are matched literally; four trigram indexes (first name, last name, company, e-mail) are built CONCURRENTLY, one migration each; the search API is limited to 120 requests a minute per user.
+- **Customers list** opens pre-filtered when reached from the top-bar search ("see all" and Enter keep your query via `?search=`).
+- **Company settings**: the time-zone list and the numbering preview date are read after the page loads, which removes the hydration mismatch.
+- Tests: search view state, LIKE escaping, "see all" link, `?search=` parsing, status pill link.
+
+### Customer search indexes validated, search errors shown (search)
+- New migration `20261215104000_customers_trgm_idx_validate` fails the deploy if any of the four customer trigram indexes is missing or INVALID, and holds the full repair steps.
+- The top-bar search now says when it is busy (rate limit) or unavailable instead of "No results", and does not reuse an error for the same query.
+- The sales and purchase order list search treats `%` and `_` literally, like the top-bar search.
+- Removed an unneeded schema drift allowlist entry for the customer trigram indexes.
+
+Docs: none — internal migration, a comment fix and an error message in the existing top-bar search; the concurrent-index list in docs/development.md is updated.
+
+### Store-credit allocation warnings: Finance access, stale-page safety, audit (Xero)
+- Finance can now see and act on store-credit allocation warnings: a new **Sales > Store-credit warnings** page lists them for anyone who can refund (Admin, Manager, Finance), with the same **Mark handled** button. The high-severity alert for these warnings now also goes to active Finance users and opens that page.
+- **Mark handled** closes the row only if it still holds what the page showed. If the nightly check added another invoice after the page loaded, the button refuses and asks for a reload instead of closing the new invoice unseen.
+- Who marked it handled and when is now written in the same step as the close; if that record cannot be written, the row stays open.
+- A failed allocation after the invoice posted (`SC_ALLOCATION_FAILED`, "apply the credit note in Xero") is no longer closed automatically because the order shipped; it stays until someone presses Mark handled.
+- The nightly check now reads and writes the lost-allocation row under the row's lock, so Mark handled pressed at the same moment can no longer reopen the row listing the invoice just handled. A reopened row also keeps an older note that evidenced an invoice, so that invoice is not raised again as lost.
+
+### Payment reversal alert and removal report now agree on the WooCommerce refund split (accounting)
+- The refunded total that decides whether a WooCommerce refund covers a payment removal is now read after the order lock is taken, so a refund deleted in between no longer counts.
+- The "Payment reversal detected" alert now splits the refund against the same figure as the removal report (the removals withdrawn ahead of the chargeback) (or the recorded shortfall when none was withdrawn, with the clear's own gates), read under the same lock. The alert is best effort: it is written before the clear, so the removal report stays authoritative.
+- Tests: DB-backed tests for the lock order and the shared figure; a poller test that the poll window reaches the alert.
+
+Docs: help-docs/xero-sync.md (when the Payment reversal detected alert names the refund split, and that the removal report is authoritative).
+
+### Store-credit warning detail, time zone, and search error state (sync, search)
+- A store-credit allocation warning that was marked handled and then reopened starts with fresh detail, so invoices already handled are not listed again.
+- The Store-credit warnings page shows dates in the organisation time zone and names the zone.
+- The top-bar search error is announced once, a busy answer is amber, "Try again" is a button (also Enter, and automatically after the Retry-After wait), and a 401 says you are signed out or need to finish signing in, with a Sign in link.
+- docs/development.md: the index repair line says re-running the build migration applies only when the build migration itself failed.
+
+Docs: none — a detail-text fix on a warning row, a date format on one page, and an error message in the top-bar search; the repair line in docs/development.md is corrected.
+
+### Erasure: spared and held-back records, review round 3 (erasure)
+
+- Edit order can no longer change the **email of an order** whose customer is a member of, spared by, or held back from an open person erasure (it would drop the address from what the storefront step protects while the shop keeps the old one). The order's customer-change check and this one now take the shared CRM identity lock (only when the edit changes the customer or the email) before the order lock, so an erasure being planned at the same moment is always seen.
+- An account whose email comes back blank, null or missing is always refused with its own message ("IMS cannot identify the storefront account ... check it by hand"), not a connection message; a billing email is never used in its place (a privacy plugin that blanks some accounts looks the same). A check with more storefront accounts than fit in its time budget says so instead of "safe to retry".
+- The refusal wording now follows the cause: outage ("tried N times", safe to retry), a definite shop refusal (HTTP code, retry will not help) or an unreadable answer. "Tried 3 times" is only said when it happened.
+- Shop reads are capped at 30 s per pass over the accounts (one shared clock) and a timeout is retried once at most (was up to about 6 minutes per account).
+- When earlier clicks erased records in IMS and this click also made the storefront erase more, the refusal and failure message report both.
+
+### Removal credit note and alert follow-ups (accounting)
+- The *Payment reversal detected* alert and the removal report now split a WooCommerce refund against the WHOLE recorded removal. When one removal was withdrawn ahead of a chargeback and a later one is still waiting, the split used to count only the withdrawn part and overstated what was left for the rest of the payment. The alert also says that, if a removal report follows, its figures are authoritative.
+- The stalled-chargeback alert now also covers removals that never had a credit note (every hold is stamped on the order, and the 72 hours are counted from the earliest unresolved hold, not from an unrelated report). Its wording no longer claims a note was withdrawn when none existed. The alert is raised before its marker is written, and the marker once at least one admin was notified, so an alert nobody received is repeated without one failing recipient flooding the rest, and orders already reported no longer hold the sweep's slots.
+- The repeat of a failed hand-credit warning for a never-credited remainder no longer depends on the credit-note setting still being on.
+- Tests: the wiring of the voided-invoice flag from the poller to the alert, the stall clock for a never-noted hold, and the sweep with the setting off.
+- Docs: help-docs/xero-sync.md.
+
+### Xero shared call budget: interrupt and give-back follow-ups (xero)
+- When the give-back of a script's unused Xero reservation could not be confirmed, the warning now says that if unsure the operator should NOT run the printed `UPDATE` (an over-count only blocks calls until the hour rolls over; a release that had already committed would be given back twice), and shows a read-only `SELECT`. The scripts now print the bucket they hold their calls in, and its `used`, right after reserving and after each hourly move.
+- An interrupt that lands while `reconcile:pack` or an operator script is moving its held calls into the next hour now waits for the move, so the give-back and its message name the bucket the hold actually sits in.
+- The three operator Xero scripts now exit 130 (Ctrl-C), 143 (terminate) or 129 (hang-up) after an interrupt, not 1, even when the run was stopped by its own refusal.
+- The terminal prompt test now arms its kill timer from the start and fails, rather than hangs, when the child never reaches the prompt.
+
+Docs: help-docs/xero-sync.md (what the give-back warning says and the exit codes).
+
+### Return proof: first-close time is written atomically and the backfill is corrected (returns)
+- The first Replaced / Refunded only close of a returns-inbox row is now stamped in the same transaction as the status change, with a guard that only fills an empty value. Two operators changing the same row at the same moment can no longer overwrite the first close with the later one.
+- A new data migration corrects rows that were closed more than once before the first-close column existed: their first-close time is taken from the earliest close in the activity log instead of the last status change. It only ever moves the time earlier, and leaves rows without a log entry alone.
+- Documented: a mistaken first Replaced or Refunded only close cannot be undone by re-closing (the row stays fenced, the refund stays unproven, never a double booking); ask an administrator.
+- Tests: db tests for the stamp guard (including two real concurrent transactions) and for the correction migration.
+- Docs: help-docs/sales.md (returns inbox, wrong first close)
+
+### Hand-linked warehouse-id task heal: link-time race, lookup-failure warning, retirement wording (sales, accounting)
+- Linking a hand-made order to a refused WooCommerce order now also points any warehouse task raised inside the link transaction at the recorded warehouse id, once the link has committed. Before, a create in flight while the link was written could leave that task saying the warehouse id was not yet known until the same status was delivered again.
+- When the push sweep records a warehouse id but cannot look up the order afterwards, it now writes a warning to the activity log (system entries) as well as the console, so the unhealed task is visible to an operator.
+- A parallel-draft Xero invoice row that carries an invoice-number stamp but was proven never sent is no longer worded as "a stray DRAFT may exist in Xero", and its outbox job is shadowed rather than marked succeeded, like a row that was never attempted.
+- Docs: none — corrects the timing of an internal task update, an activity-log warning and the wording of an internal retirement message; no operator screen or workflow changes.
+
+### Erasure retention: follow-ups (erasure)
+
+- The storefront customer ids on a customer's links are now checked as the exact text (a positive whole number) instead of being converted to a number first, so values such as `1e3` or `0x1F` no longer count as a storefront id.
+- The customer's links are read once and feed both the raw-payload scrub (every link) and the accounting verdict (WooCommerce links only), so the two cannot drift apart.
+- Tests: a customer with no storefront id and no link whose order carries one is kept by law and dated from the erasure date; the single-order case now also checks the delete-by date.
+- Docs: help-docs/erasure.md updated (orders imported before the storefront customer id was stored may not carry one).
+
+### Store-credit failure record, chargeback stall clock and removal wording (Xero)
+- A failed store-credit allocation whose failure entry could not be written now also writes the never-reset unwritten-record row (`SC_ALLOCATION_RECORD_UNWRITTEN`), so reopening a handled failed-allocation row no longer loses the only trace of an earlier invoice and the nightly check no longer raises it as a lost allocation.
+- The 72-hour "removal waiting too long for its chargeback" clock now starts only from a report that belongs to the current hold: for a hold made before holds were stamped, a withdrawal report worded as ahead of the chargeback, made after the waiting removal was recorded and after the latest resolution. An older restoration report no longer starts it early, and a stamped hold that follows such a report is not alerted a second time (the clock runs from the earliest of the two).
+- The withdrawn-removal coverage check compares a WooCommerce refund with the whole recorded shortfall (not only the withdrawn removals), and the "credit by hand" warning now names the whole recorded shortfall as well as the part not credited.
+- Docs: help-docs/xero-sync.md updated.
+- The unwritten-record row for a failed allocation is written only after the failed-allocation row landed, so a failed write of that row can no longer hide the invoice from the nightly check. The stamped stall clock is also limited to the current hold, so a new hold on an order whose earlier hold ended through its chargeback is not alerted on its first sweep.
+
+### Hand-link warehouse-task heal follow-ups (sync)
+- The draft-retirement sweep and the claim-boundary wording no longer treat a stamped draft as "never sent" because of an `abandonedBeforeRemoteCall` flag: that flag only ever sits on a cancelled row, so a flag on a claimable row would be a leftover and a possibly-sent draft is now always worded as possibly sent.
+- Linking a hand-made order to WooCommerce logs a distinct line when the warehouse-task heal is skipped because a module failed to load, and the heal no longer takes the order lock for every link: it only locks when a task still saying the warehouse id is not yet known is actually open.
+- A failed activity-log write while pointing a hand-linked warehouse task at its recorded warehouse id no longer produces a misleading "could not look up link" warning.
+- Tests: the heal is asserted to run after the link transaction commits; the retirement sweep now covers a stamped row with a stale unsent flag.
+Docs: none — internal sync hardening with no operator-visible screen or workflow change
+
+### Returns inbox first close: runbook, test and transaction limits (sales, integrations)
+- The returns inbox help now says a mistaken first close cannot be undone in the app and needs a data fix by an administrator; the steps (a read-only check that no refund was made since, then a guarded update) are in a new ops runbook.
+- Changing a returns inbox status that runs into a busy database now answers "the database was busy, nothing was changed, try again" instead of failing with an error; the edit's transaction has the same limits as its neighbours.
+- The Xero call-budget "held in bucket" line now prints the number of calls actually moved into the new hour (only the unsent ones), and the give-back warning points at the last such line for that bucket.
+- Tests: the real status action with a close status now proves the first close is stamped inside the transaction.
+
+### Store-credit and chargeback warnings no longer miss two rare cases (xero-sync)
+
+- A removal held ahead of a chargeback before holds were time-stamped, over removals that had no credit note, now still raises the "waiting too long for its chargeback" alert once it has waited 72 hours.
+- When an invoice booked on the issued-credit liability (813) has its activity entry lost, a lasting note on the order's unwritten-record warning now stands in for it, so the nightly check no longer raises that invoice as a lost allocation after a later invoice replaces the warning.
+
+Docs: none — both fixes make existing alerts and warnings fire in cases they missed; their wording and the documented behaviour are unchanged.
+
+### Erasure follow-ups: storefront read refusals and order-only retention dating (erasure)
+
+- The storefront erasure step now says "outage, retry later" when the shop answers one account and then hangs or fails past the 30 second clock; "too many accounts to check in time" is only reported when the failed read was started with less than a full try's time left.
+- The "cannot identify the storefront account" text and its documentation now say what is true: the account email is blank or hidden (a billing email is never used in its place).
+- Erasing a single legacy order (imported before the storefront customer id was stored on orders) of a customer who stays live now also reads that customer's own storefront id and WooCommerce links for the retention check, so the delete-by date is floored at the erasure date. It can only get later than before, never earlier.
+- Tests: a customer whose only signal is a WooCommerce link counts, a non-WooCommerce link does not; a hang after one good read is an outage.
+- Docs: help-docs/erasure.md updated (order-only erasure of legacy orders).
+
+### Hand-link heal follow-ups (accounting, WooCommerce)
+
+- A parallel draft retired as possibly sent now also clears a stale "never sent" flag, so its ledger standing agrees with its message.
+- The link-time module-load failure log names every skipped follow-up (including the check-it task) and no longer claims the push sweep heals it.
+- DB tests cover the freshly-linked warehouse-id heal.
+
+Docs: none — internal accounting and log wording; no user-facing behaviour change.
+
+### Anonymise: honest stop messages, request marked finished only when every record is erased (erasure)
+
+- A storefront step stopped by a request that another click had already completed is now reported as completed (and audited as such), not as cancelled. A cancel says that a further click starts a new request, not a resume.
+- A refusal on the mid-run call no longer repeats "stays open, resumes it" or shows an "N of M" count that could exceed M, and no longer claims earlier records were erased at the storefront when they were local-only. A mid-run "no usable email" refusal says the request stays open.
+- A person erasure is stamped COMPLETE only after checking that every saved record (excluded ones apart) is erased; a record left live by a concurrent run is erased first.
+- The walk that only reports held-back records no longer stops a request from completing when a held record sits in a cluster of more than 200 records.
+
+Docs: help-docs/erasure.md (what the stop messages mean and when a request is marked finished).
+
+### Legacy chargeback holds get a stamped clock, and the nightly store-credit check matches evidence per outcome (accounting)
+
+- The stall alert for a removal held ahead of a chargeback now says "held since at least <date>" when the hold time was never recorded (a hold made before holds were stamped, with no withdrawal report), instead of claiming it was held more than 72 hours ago. A new one-off, `scripts/backfill-chargeback-hold-stamps.ts` (dry run by default, `--apply` to write, idempotent), stamps those legacy holds at their removal's creation time, marked as backfilled, so a later stamped hold can no longer move or double their alert.
+- The nightly lost store-credit allocation check no longer treats a record that an invoice fell back to the 813 line as proof that its allocation was handled while the allocation is still unconfirmed. An invoice with both a fallback and a failed allocation whose failure record could not be written is now raised.
+
+Docs: help-docs/xero-sync.md; docs/ops/chargeback-hold-stamp-backfill.md
+
+### Erasure: honest notices for listed-live records, mid-run refusals and incomplete held-back lists (erasure)
+
+- A saved-list record that is still live when the last member is reached is now audited as such (own notice) and no longer counts as a record that joined after the request, nor uses up a growth round.
+- The storefront step's "lost its email" refusal now says earlier records were already erased when they were.
+- When the held-back reporting walk is cut short (very large person), the dialog says the held-back list may be incomplete.
+- A storefront step stopped because another click completed the request is a success, as in the final phase.
+
+Docs: help-docs/erasure.md updated.
+
+### Full-chain e2e: OC-24 arms invoice_trigger and registers posted Xero documents early (e2e)
+
+- OC-24 now sets `invoice_trigger` to `on_shipped` for the run (as OC-21/OC-22 do) and restores the previous value in `finally`; on the rig, where the trigger is manual, IMS never queued the SALES_INVOICE and the spec timed out.
+- New harness helper `trackSyncedXeroDocumentsSince` registers every Xero document the sync log recorded since a start time for teardown. OC-24 calls it after each sync drain and in `finally`, so a spec that aborts before its own `trackDocument` calls no longer strands a journal (a STOCK_RECEIPT journal was left unvoided in the Demo ledger).
+- Runbook: documents `XERO_WRITE_ALLOWED_TENANT` (the Demo Company (UK) tenant id) next to `WC_WRITEBACK_ALLOWED_ORIGIN`, and that the rig needs a restart after setting it.
+- Review round: the full-chain tier resets `invoice_trigger` to the rig baseline (row deleted) in the order-to-cash `afterAll` and in global teardown, so a hard abort or test timeout in OC-21/22/24 cannot leave the rig armed. `trackSyncedXeroDocumentsSince` now waits for the Xero sync queue to settle (bounded) and retries its connection and reads; its start time is the database `now()`. `xeroDocKindForSyncType` maps `ALLOCATION_REVERSAL`, `DAILY_BATCH_GRIR_RECLASS` and `PURCHASE_FX_VARIANCE` (journals) and `CREDIT_NOTE_ALLOCATION` (a refund cash-out payment). The runbook states the rig `.env` path and how the rig's Demo tenant differs from production's go-live grant.
+
+Docs: docs/ops/full-chain-e2e-runbook.md
+
+### Chargeback hold alert wording, store-credit check, hold stamp retention (accounting)
+
+- The stalled-chargeback alert for a legacy hold whose time was never recorded now says the hold began "no earlier than" the date, and that the wait may be shorter than 72 hours, instead of "since at least".
+- The nightly lost store-credit allocation check reads every line an unwritten-record row carries for an invoice, so a failed-allocation line after a fallback line counts.
+- The chargeback hold stamp (live or backfilled) is exempt from activity-log retention, so the sweep no longer undoes the backfill.
+
+Docs: updated help-docs/xero-sync.md for the alert wording.
+
+### Erasure follow-ups: stop-complete note, status check, clearer refusals (erasure)
+
+- A click that ends because another click completed the erasure now keeps this click's storefront summary (request numbers and any retained items), so the dialog still shows it.
+- That "completed by another click" success is only returned after the request is re-read and is really marked complete; otherwise the earlier error stays.
+- The "lost its email address" refusal now says which records were already erased in IMS and at the storefront by this click, in properly punctuated sentences.
+- Hitting the limit of rounds for records already on the request (another run has not erased them yet) has its own message instead of "more records keep appearing".
+
+Docs: help-docs/erasure.md updated (stop-complete check, retained-items note, listed-record message).
+
+### Full-chain e2e rig: invoice number and mapped tax rates (e2e)
+
+- The harness now sets a unique, test-prefixed `_wcpdf_invoice_number` meta on every Woo order it creates, so IMS no longer holds the sales invoice for a missing invoice number.
+- Preflight fails, naming the rates, when an IMS tax rate that a WooCommerce rate is mapped to is inactive; `provision-xero-demo.ts` activates such rates when they carry a live Demo tax type (e2e database only). Product posting guards are unchanged.
+
+Docs: docs/ops/full-chain-e2e-runbook.md
+
+### Full-chain e2e rig: payment-account map for paid orders (e2e)
+
+- Paid Woo orders created by the harness got their INVOICE_PAYMENT refused (`payment_account_unmapped`), leaving the sales invoice row PENDING and timing out OC-24 and every other spec that waits for a SYNCED invoice. The harness now gives its orders the `bacs` method and arms a per-test `accounting_payment_account_map` (shared helper, compare-and-set restore, e2e database only). Pending payments are cancelled after each test, the map is deleted in afterAll and global teardown, and teardown deletes payments found on tracked invoices. Paid-order specs accept an AUTHORISED or PAID invoice right after posting.
+
+Docs: docs/ops/full-chain-e2e-runbook.md
+
+### Storefront tax-rate mappings: go-live check, operator re-point, no mapping to an inactive rate (tax)
+
+- The readiness gate has a new check, *Every storefront tax-rate mapping is adopted and names an active IMS rate* (required at P1 and P2, listed at P0). It reads only the `wc_url` setting (no credentials, no WooCommerce call). It fails with the whole list of mappings that carry no store identity, belong to another store, or name an inactive, replaced, missing, purchase-only, reverse-charge or Xero-code-less IMS rate, on a mapping whose recorded store percentage or country disagrees with its IMS rate, and on a configured store with no mapping (or without the API key and secret), each with the active rates of the same Xero tax type. `npm run tax:mapping-readiness` prints the same list on its own.
+- `npm run tax:mapping-repoint` re-points chosen mappings at active rates (dry run by default; `--apply --confirm <digest>` writes the plan it printed), refuses any target that is not a true duplicate (Xero type, percentage, country, reporting category, scheme posting type, compound flag), follows a replaced rate to its replacement, locks the rate and mapping rows, and logs one activity-log row per mapping with the operating-system user; refused rows for a store rate that no longer exists are not dropped by the tool: the gate accepts the rows the Woo tax writer kept when it deleted a store rate, and any other stale row is deleted on Sync > Tax Rates after checking WooCommerce. The mapper on the Sync page now logs its re-points in the same transaction.
+- Importing tax rates from the store no longer moves an existing mapping and never maps to an inactive or unsuitable IMS rate: a new store rate goes to a suitable active namesake, a re-key replacement is followed, and anything else is reported.
+
+Docs: docs/installation.md, "Storefront tax-rate mappings: adopted, and naming active rates" and the readiness gate table.
+
+### Full-chain e2e: OC-24 arms a default return warehouse (e2e)
+
+- OC-24 never set a default return warehouse, so its refund did not restock and correctly queued no COGS reversal. It now sets one (the storefront ship-from warehouse), asserts exactly one RETURN_INBOUND movement before looking for the reversal, and restores the flag in its finally and, for an aborted run, in the describe's afterAll. The default-return-warehouse helper is now behind the exact-name e2e database guard.
+- The payment-map hook cancels every PENDING INVOICE_PAYMENT row on the e2e database, not only those since the arm time. Stale comments corrected.
+
+Docs: docs/ops/full-chain-e2e-runbook.md
+
+### Storefront tax-mapping gate accepts zero rates across countries, and importer hardening (tax)
+- The readiness check compares a store rate with its IMS rate by percentage, and by country only for a non-zero IMS rate: a WooCommerce 0% rate of any country now maps correctly to the UK "Zero Rated (0%)" rate. A blank store country matches. A country difference on a non-zero rate has its own finding wording (country / OSS attribution), apart from a percentage difference.
+- For those findings the candidates are the active rates that match the store rate, and the remedy names the Sync page tax-rate mapper followed by `woo:tax-plan -- --adopt` (`tax:mapping-repoint` only swaps true duplicates).
+- Only the UK zero-rated rate (0%, GB or global, ZERORATEDOUTPUT) takes 0% store rates of other countries; a store rate with no country matches only a global or GB IMS rate. The Woo tax writer plan follows the same rule (the VAT set-identity report keeps its seed-declared sharing rule): the rate is a declared sharing of many store rates, so the plan never deletes one as a duplicate and never changes a class or country, only the name.
+- A writer-deleted mapping row is accepted unless an import refreshed it from the live store after the delete (new column `last_seen_in_store_at`, set only by the import, to the time its store list was fetched; run one tax-rate import after deploying); a re-key or re-point no longer turns it into a failure. The remedy no longer tells the operator to delete a row old orders depend on.
+- Inactive / replaced findings also list matching rates; `reusedRates` counts only mapped rows.
+- The import's guarded write is a conditional UPDATE (a mapping removed meanwhile is not re-created); a rate the import creates is created in the same transaction and no longer left orphaned. The retired-namesake fallback filters by the same percentage and country rule and validates the rate it resolves to.
+- Help docs, installation guide, comments and usage texts aligned.
+
+Docs: updated help-docs/woocommerce.md (Tax Rates) and docs/installation.md.
+
 ## 5.16.0 - 2026-12-12
 
 Operator actions: none. Two additive migrations (`email_outbox_dispatch_key`, `allocated_level_reconciliation`) apply on deploy.

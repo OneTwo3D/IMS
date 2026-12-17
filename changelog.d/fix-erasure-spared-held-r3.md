@@ -1,7 +1,0 @@
-### Erasure: spared and held-back records, review round 3 (erasure)
-
-- Edit order can no longer change the **email of an order** whose customer is a member of, spared by, or held back from an open person erasure (it would drop the address from what the storefront step protects while the shop keeps the old one). The order's customer-change check and this one now take the shared CRM identity lock (only when the edit changes the customer or the email) before the order lock, so an erasure being planned at the same moment is always seen.
-- An account whose email comes back blank, null or missing is always refused with its own message ("IMS cannot identify the storefront account ... check it by hand"), not a connection message; a billing email is never used in its place (a privacy plugin that blanks some accounts looks the same). A check with more storefront accounts than fit in its time budget says so instead of "safe to retry".
-- The refusal wording now follows the cause: outage ("tried N times", safe to retry), a definite shop refusal (HTTP code, retry will not help) or an unreadable answer. "Tried 3 times" is only said when it happened.
-- Shop reads are capped at 30 s per pass over the accounts (one shared clock) and a timeout is retried once at most (was up to about 6 minutes per account).
-- When earlier clicks erased records in IMS and this click also made the storefront erase more, the refusal and failure message report both.

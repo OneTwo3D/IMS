@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
   ADOPTION_REASONS, DELETE_REASONS, WOO_TAX_BLOCKER_CODES, WOO_TAX_FINDING_CODES, identityOfMapping, identityOfWoo, normaliseStoreIdentity, ownedWooIdsFromRecords, planAdoption, planWooTaxRates, revalidateWooTaxChange, sameRateIdentity,
   type WooTaxChange, type WooTaxMappingRow, type WooTaxPlan, type WooTaxPlanInput,
 } from '../../lib/connectors/woocommerce/tax-rate-plan.ts'
+import { assessStorefrontTaxMappings } from '../../lib/tax/storefront-mapping-readiness.ts'
 import { compareVatSetIdentity } from '../../lib/reconciliation-pack/vat-set-identity.ts'
 import type { WooTaxRateDetail } from '../../lib/reconciliation-pack/woo-source.ts'
 import { OTHER_STORE, STORE, consistent, ims, mapOf, woo } from '../helpers/woo-tax-fakes.ts'
@@ -663,4 +665,50 @@ test('RECHECK CREATE: the IMS rate must still be in scope with the same desired 
   assert.equal(recheck(createWorld(), 'create:rFR', (w) => { w.rates = w.rates.map((r) => (r.id === 'rFR' ? { ...r, rate: '0.2500' } : r)) }), 'IMS_RATE_CHANGED')
   assert.equal(recheck(createWorld(), 'create:rFR', (w) => { w.rates = w.rates.filter((r) => r.id !== 'rFR') }), 'IMS_RATE_CHANGED')
   assert.equal(recheck(createWorld(), 'create:rFR', (w) => { w.mappings = [...w.mappings, { externalTaxRateId: '77', taxRateId: 'rFR', externalName: 'FR VAT', externalCountry: 'FR', externalRatePct: '20.0000', externalClass: 'standard', storeIdentity: null }] }), 'MAPPING_APPEARED')
+})
+
+// [mutation: the isUkZeroRatedRate exemption removed from compareToDesired / the per-country grouping removed -> 29 DUPLICATE_COUNTERPART deletes and a country UPDATE]
+test('THE UK ZERO-RATED RATE has one counterpart PER COUNTRY: 30 EU 0% store rates mapped to it plan no DELETE and no country UPDATE, and the readiness gate passes them', () => {
+  const zeroRate = ims('rZero', { name: 'Zero Rated (0%)', rate: '0.0000', countryCode: 'gb', accountingTaxType: 'ZERORATEDOUTPUT', reportingCategory: 'DOMESTIC', taxCategory: 'ZERO' })
+  const countries = ['AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU', 'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK', 'SI', 'ES', 'SE', 'MC', 'IM', 'CH']
+  const store = countries.map((c, n) => woo(String(100 + n), { name: 'Zero Rated (0%)', country: c, rate: '0.0000', class: 'zero-rate', shipping: false }))
+  const input: Input = { woo: store, rates: [zeroRate], mappings: store.map((w) => mapOf(w, 'rZero')) }
+  const p = plan(input)
+  assert.deepEqual(p.changes.filter((c) => c.kind === 'DELETE' || (c.kind === 'UPDATE' && c.fields.some((f) => f.field === 'country'))), [], kinds(p).join(', '))
+  assert.equal(store.length, 30)
+  // the gate says the same about the same mappings
+  const gate = assessStorefrontTaxMappings({
+    storeIdentity: STORE, rates: [{ ...zeroRate, replacedById: null, countryCode: 'gb' }],
+    mappings: store.map((w) => ({ externalTaxRateId: w.id, externalName: w.name, externalCountry: w.country, externalRatePct: w.rate, storeIdentity: STORE, taxRateId: 'rZero' })),
+  })
+  assert.deepEqual(gate.findings, [])
+  // several 0% store rates of ONE country are not duplicates either (they differ in class, region, priority): the UK zero-rated rate is a declared sharing
+  const dupe = woo('200', { name: 'Zero Rated (0%)', country: 'DE', rate: '0.0000', class: 'zero-rate', shipping: false })
+  input.woo.push(dupe)
+  input.mappings.push(mapOf(dupe, 'rZero'))
+  assert.deepEqual(plan(input).changes.filter((c) => c.kind === 'DELETE'), [])
+  // a zero rate that is NOT the UK zero-rated rate (Exempt) keeps the one-counterpart rule and its country
+  const exempt = { ...zeroRate, accountingTaxType: 'EXEMPTOUTPUT' }
+  const r = plan({ ...input, rates: [exempt] })
+  assert.ok(r.changes.some((c) => c.kind === 'DELETE'))
+})
+
+// [mutation: the isUkZeroRatedRate early return removed from compareToDesired / the sharing branch removed from planWooTaxRates -> class UPDATEs and DUPLICATE_COUNTERPART deletes of 182 and 223]
+test('THE UK ZERO-RATED RATE on the REAL store shape (lib/tax/eu-vat-seed.json: both classes, CI VAT, Taxes & Duties): only NAME updates, never a class change or a DELETE, whatever the IMS taxCategory', () => {
+  const seed = (JSON.parse(readFileSync(new URL('../../lib/tax/eu-vat-seed.json', import.meta.url), 'utf8')) as { rates: Array<{ wooId: number; country: string; ratePercent: string; wooName: string; wooClass: string; accountingTaxType: string | null }> }).rates
+  const zeros = seed.filter((r) => r.accountingTaxType === 'ZERORATEDOUTPUT' && Number(r.ratePercent) === 0)
+  assert.ok(zeros.length >= 30 && zeros.some((r) => r.wooClass === 'standard' && r.wooId === 223) && zeros.some((r) => r.wooId === 182) && zeros.some((r) => r.wooClass === 'zero-rate'))
+  for (const taxCategory of ['STANDARD', 'ZERO']) {
+    const zeroRate = ims('rZero', { name: 'Zero Rated (0%)', rate: '0.0000', countryCode: 'gb', accountingTaxType: 'ZERORATEDOUTPUT', reportingCategory: null, taxCategory })
+    const store = zeros.map((r) => woo(String(r.wooId), { name: r.wooName, country: r.country, rate: '0.0000', class: r.wooClass, shipping: false }))
+    const p = plan({ woo: store, rates: [zeroRate], mappings: store.map((w) => mapOf(w, 'rZero')) })
+    assert.deepEqual(p.changes.filter((c) => c.kind !== 'UPDATE'), [], `${taxCategory}: no DELETE / CREATE: ${kinds(p).join(', ')}`)
+    for (const c of p.changes) assert.deepEqual(c.kind === 'UPDATE' ? c.fields.map((f) => f.field) : [], ['name'], `${taxCategory}: only the name changes (${c.key})`)
+    assert.ok(p.changes.length > 0, 'the names differ ("Zero Rate", "CI VAT", "Taxes & Duties", "Zero Rated VAT")')
+    // 223 CI VAT and 182 Taxes & Duties are renamed, not deleted, and stay in the standard class
+    for (const id of ['223', '182', '139']) {
+      const c = p.changes.find((x) => x.kind === 'UPDATE' && x.wooId === id)
+      assert.ok(c !== undefined && c.kind === 'UPDATE' && c.after.class === 'standard', `${taxCategory}: ${id} keeps class standard`)
+    }
+  }
 })
