@@ -731,3 +731,22 @@ test('switch off is identical: no condition, any warehouse, and a quarantine-typ
   const saved = await updateWarehouse(w.qar.id, { code: w.qar.code, name: 'qc quarantine', type: 'QUARANTINE', country: 'GB', availableForSale: true, availableForPurchaseOrders: false, syncToStore: true, isDefault: false, defaultReturnWarehouse: false, active: true })
   assert.equal(saved.success, true, saved.error)
 })
+
+test('a refund booked into quarantine is physical-return proof when a person made it, and is HELD when the storefront sync made it (automaticBooking)', SKIP, async (t) => {
+  const w = await seedWorld({ orders: 2 })
+  t.after(() => w.teardown())
+  const { db, sales } = await loadDeps()
+  const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+  await setSwitch(false)
+  const held = (orderId: string) => db.activityLog.count({ where: { entityId: orderId, action: 'refund_return_allocation_held' } })
+
+  const manual = returnLine(w, 0)
+  const byPerson = await sales.createRefund(manual.orderId, manual.lines, 'qc manual return', w.qar.id)
+  assert.equal(byPerson.success, true, byPerson.error)
+  assert.equal(await held(manual.orderId), 0, 'a person booking into quarantine proves the return (rule a)')
+
+  const sync = returnLine(w, 1)
+  const bySync = await sales.createRefund(sync.orderId, sync.lines, 'WooCommerce refund', w.qar.id, { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: 990_000 + Math.floor(Math.random() * 9_000) })
+  assert.equal(bySync.success, true, bySync.error)
+  assert.equal(await held(sync.orderId), 1, 'the storefront sync booking into quarantine is a refund quantity alone: held, not proof')
+})

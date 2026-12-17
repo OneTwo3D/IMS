@@ -2858,6 +2858,15 @@ fence_db_connections() {
   esac
 }
 
+# The words for a refused default-return-warehouse check: exit 1 is a FINDING (several flagged), anything else is "could not read" and says nothing about the flags.
+default_return_warehouse_refusal() {
+  if [[ "$1" -eq 1 ]]; then
+    echo "More than one warehouse is flagged as the default return warehouse (named above). Fix it on the running build (Settings > Warehouses), then re-run. If an earlier run of this deploy already stopped the predecessor and left the fence up, release the fence as that run printed and start the old unit first: the flag is fixed in the app."
+  else
+    echo "The default return warehouse flags could not be READ (exit ${1}, reason above), so it is not known whether more than one is flagged. Fix the connection and re-run; this is not a finding about the warehouses."
+  fi
+}
+
 # Preflight for the fence, asked while the predecessor is still up and the schema has
 # not moved. The database can only answer some of the reasons a fence is impossible (a
 # superuser application role, a CONNECT that arrives through role membership), but the
@@ -4519,6 +4528,20 @@ if ! $SKIP_MIGRATE; then
   # stopped, and removing a drop-in changes no running process's environment.
   $DRY_RUN || remove_db_identity_snapshot
   require_fenceable_database
+  # Several warehouses flagged as the default return warehouse make migration 20261215150000 abort AFTER the stop and the
+  # fence, with the app (the only place the flag can be fixed) down. Asked HERE, read-only, while the predecessor serves.
+  info "Checking that at most one warehouse is flagged as the default return warehouse..."
+  if $DRY_RUN; then
+    echo -e "${YELLOW}[DRY]${RESET}   would run: node scripts/check-default-return-warehouse.mjs  (as ${APP_USER})"
+  else
+    # as_app_user_db, like every other database step here: a re-run that adopted a fence a failed run left standing holds CONNECT revoked from the application
+    # role, and only the migration login survives it. Status captured, pin first, failure propagated after it (o3d-secops r34, Codex HIGH 2).
+    default_return_rc=0
+    as_app_user_db node scripts/check-default-return-warehouse.mjs || default_return_rc=$?
+    pin_migration_window "The default return warehouse check"
+    [[ "$default_return_rc" -eq 0 ]] || die "$(default_return_warehouse_refusal "$default_return_rc")"
+    ok "At most one default return warehouse is flagged."
+  fi
 elif ! $RESTART_ONLY; then
   # o3d-1izw, carried over from the pre-cutover deploy.sh. --skip-migrate applies nothing and
   # validates nothing, which is how a build reaches an environment whose database does not have

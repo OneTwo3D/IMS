@@ -1239,6 +1239,9 @@ const DATABASE_EXECUTION_PATHS: Record<string,
   // the module above does. Runs only on `deploy.sh --skip-migrate`, the delivery path that applies
   // and validates nothing.
   'scripts/check-wms-push-state-enum.mjs': 'names-the-tools-only',
+  // A read-only deploy preflight, like the gate above: it opens its own `pg` client (deploy.sh asks it in the validate phase, before anything is stopped) and
+  // issues ONE constant SELECT of the codes of the warehouses flagged as the default return warehouse. It writes nothing; it names `prisma migrate` only in its advice.
+  'scripts/check-default-return-warehouse.mjs': 'names-the-tools-only',
   'scripts/deploy.sh': 'migration-runner',
   'scripts/install.sh': 'migration-runner',
   'scripts/prisma-dev-db.sh': 'migration-runner',

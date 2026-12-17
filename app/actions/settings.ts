@@ -35,6 +35,7 @@ import {
   type MissingTaxRatePreviewResult,
 } from '@/lib/tax/generate-missing-tax-rates'
 import { xeroReportTaxType, XERO_REPORT_TAX_TYPES } from '@/lib/connectors/xero/tax-rate-report-type'
+import { clearOtherDefaultReturnWarehouses, isDefaultReturnWarehouseViolation, DEFAULT_RETURN_WAREHOUSE_RACE_MESSAGE, NO_DEFAULT_RETURN_WAREHOUSE_WARNING } from '@/lib/domain/inventory/default-return-warehouse'
 import { isQuarantineWarehouseType, listQuarantineWarehouseIssues, loadQuarantineBlockers, quarantineLeaveRefusal, quarantineTypeChangeRefusal, quarantineWarehouseSettingsRefusal, readReturnConditionCheckEnabled, type QuarantineWarehouseIssue } from '@/lib/domain/inventory/quarantine-warehouse'
 import {
   effectiveTaxRateFromComponents,
@@ -1478,7 +1479,7 @@ export type WarehouseInput = z.infer<typeof warehouseSchema>
 export async function createWarehouse(
   input: WarehouseInput
 ): Promise<{ success: boolean; item?: WarehouseRow; error?: string; warning?: string }> {
-  await requirePermission('settings.company')
+  const session = await requirePermission('settings.company')
   const parsed = warehouseSchema.safeParse(input)
   if (!parsed.success) {
     return { success: false, error: Object.values(parsed.error.flatten().fieldErrors).flat()[0] ?? 'Validation failed' }
@@ -1516,8 +1517,9 @@ export async function createWarehouse(
       if (data.isDefault) {
         await tx.warehouse.updateMany({ where: { isDefault: true }, data: { isDefault: false } })
       }
+      // Exactly one default return warehouse: the others are cleared in this transaction, with an activity log row naming who did it.
       if (data.defaultReturnWarehouse) {
-        await tx.warehouse.updateMany({ where: { defaultReturnWarehouse: true }, data: { defaultReturnWarehouse: false } })
+        await clearOtherDefaultReturnWarehouses(tx, { keepId: null, keepCode: data.code, userId: session.user.id, source: 'settings.createWarehouse' })
       }
 
       return tx.warehouse.create({
@@ -1555,6 +1557,7 @@ export async function createWarehouse(
     // The unique index, not the pre-read, is what decides this under concurrency — and reporting it
     // as a raw Prisma error would tell the operator nothing they can act on.
     if (uniqueViolationTargetsField(e, 'code')) return { success: false, error: `Warehouse code "${data.code}" already exists.` }
+    if (isDefaultReturnWarehouseViolation(e)) return { success: false, error: DEFAULT_RETURN_WAREHOUSE_RACE_MESSAGE }
     return { success: false, error: String(e) }
   }
 }
@@ -1566,7 +1569,7 @@ export async function updateWarehouse(
   id: string,
   input: WarehouseInput
 ): Promise<{ success: boolean; item?: WarehouseRow; error?: string; warning?: string }> {
-  await requirePermission('settings.company')
+  const session = await requirePermission('settings.company')
   const parsed = warehouseSchema.safeParse(input)
   if (!parsed.success) {
     return { success: false, error: Object.values(parsed.error.flatten().fieldErrors).flat()[0] ?? 'Validation failed' }
@@ -1586,6 +1589,7 @@ export async function updateWarehouse(
     const dup = await db.warehouse.findUnique({ where: { code: data.code } })
     if (dup && dup.id !== id) return { success: false, error: `Warehouse code "${data.code}" already exists.` }
 
+    let leftWithoutDefaultReturn = false
     const item = await db.$transaction(async (tx) => {
       // THE TYPE CHANGE across the QUARANTINE boundary. An ordinary save (name, flags, address, the same type) takes no lock beyond what it
       // took before: the current type is only READ. Only a save that moves the warehouse into or out of QUARANTINE locks the row, with FOR NO
@@ -1598,7 +1602,8 @@ export async function updateWarehouse(
       //  - Out of QUARANTINE (switch on): refused while it holds stock, which would otherwise become sellable without a decision.
       // A sellable flag on a quarantine warehouse needs no lock: it is refused from the request alone, before this transaction.
       const crossesQuarantine = (type: string | undefined): boolean => type != null && isQuarantineWarehouseType(type) !== isQuarantineWarehouseType(data.type)
-      const before = await tx.warehouse.findUnique({ where: { id }, select: { type: true } })
+      const before = await tx.warehouse.findUnique({ where: { id }, select: { type: true, defaultReturnWarehouse: true, active: true } })
+      const beforeFlags = before
       if (crossesQuarantine(before?.type)) {
         await tx.$queryRaw`SELECT id FROM warehouses WHERE id = ${id} FOR NO KEY UPDATE`
         const current = await tx.warehouse.findUnique({ where: { id }, select: { type: true } })
@@ -1616,8 +1621,15 @@ export async function updateWarehouse(
       if (data.isDefault) {
         await tx.warehouse.updateMany({ where: { isDefault: true, id: { not: id } }, data: { isDefault: false } })
       }
+      // Exactly one default return warehouse: the others are cleared in this transaction, with an activity log row naming who did it.
       if (data.defaultReturnWarehouse) {
-        await tx.warehouse.updateMany({ where: { defaultReturnWarehouse: true, id: { not: id } }, data: { defaultReturnWarehouse: false } })
+        await clearOtherDefaultReturnWarehouses(tx, { keepId: id, keepCode: data.code, userId: session.user.id, source: 'settings.updateWarehouse' })
+      }
+
+      // Unticking the flag or deactivating the default return warehouse leaves nobody to restock a refund into: say so at save time.
+      if (beforeFlags?.defaultReturnWarehouse && beforeFlags.active && !(data.defaultReturnWarehouse && data.active)) {
+        const stillOne = await tx.warehouse.count({ where: { id: { not: id }, defaultReturnWarehouse: true, active: true } })
+        if (stillOne === 0) leftWithoutDefaultReturn = true
       }
 
       return tx.warehouse.update({
@@ -1646,15 +1658,20 @@ export async function updateWarehouse(
     })
     const postCommit = await runPostCommit(async () => {
       await logActivity({ entityType: 'SETTING', entityId: id, tag: 'settings', action: 'updated', description: `Updated warehouse: ${data.code} — ${data.name}` })
+      if (leftWithoutDefaultReturn) {
+        await logActivity({ entityType: 'SETTING', entityId: id, tag: 'settings', action: 'default_return_warehouse_none', level: 'WARNING', description: `Warehouse ${data.code} was the default return warehouse and no longer is (unticked or deactivated): no active default return warehouse is set, so a refund with returned quantities restocks nothing and reverses no cost of goods sold.` })
+      }
       revalidatePath('/settings', 'layout')
     }, 'Failed to record the warehouse change')
-    if (postCommit.status === 'failed') return { success: true, item, warning: postCommit.error }
-    return { success: true, item }
+    const noDefaultWarning = leftWithoutDefaultReturn ? NO_DEFAULT_RETURN_WAREHOUSE_WARNING : undefined
+    if (postCommit.status === 'failed') return { success: true, item, warning: [postCommit.error, noDefaultWarning].filter(Boolean).join(' ') }
+    return noDefaultWarning ? { success: true, item, warning: noDefaultWarning } : { success: true, item }
   } catch (e) {
     unstable_rethrow(e)
     if (e instanceof WarehouseSettingsRefusal) return { success: false, error: e.message }
     await logActivity({ entityType: 'SETTING', entityId: id, tag: 'settings', action: 'updated', level: 'ERROR', description: `Failed to update warehouse: ${data.code}` })
     if (uniqueViolationTargetsField(e, 'code')) return { success: false, error: `Warehouse code "${data.code}" already exists.` }
+    if (isDefaultReturnWarehouseViolation(e)) return { success: false, error: DEFAULT_RETURN_WAREHOUSE_RACE_MESSAGE }
     return { success: false, error: String(e) }
   }
 }

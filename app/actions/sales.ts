@@ -4365,6 +4365,7 @@ export async function createRefund(
         quantities: refundResult.returnedRows.reduce((acc, row) => acc.set(row.productId, (acc.get(row.productId) ?? 0) + Number(row.qty)), new Map<string, number>()),
         refundId: refundResult.createdRefund.id,
         referenceLabel: `customer return on order ${refundResult.refundOrderRef}`,
+        automaticBooking: options?.externalRefundId != null,
       })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')
@@ -5069,7 +5070,7 @@ export async function retryRefundAccounting(
 
     if (result.returnedRows.length > 0) {
       const uniqueReturnedIds = [...new Set(result.returnedRows.map((row) => row.productId))]
-      const retriedRefund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { returnWarehouseId: true } })
+      const retriedRefund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { returnWarehouseId: true, externalRefundId: true } })
       await allocateBackordersForRefundReturn({
         orderId: result.orderId,
         orderRef: result.refundOrderRef,
@@ -5078,6 +5079,7 @@ export async function retryRefundAccounting(
         quantities: result.returnedRows.reduce((acc, row) => acc.set(row.productId, (acc.get(row.productId) ?? 0) + Number(row.qty)), new Map<string, number>()),
         refundId,
         referenceLabel: `customer return accounting retry on order ${result.refundOrderRef}`,
+        automaticBooking: retriedRefund?.externalRefundId != null,
       })
       try {
         await enqueueStockSync(uniqueReturnedIds, 'IMS_CHANGE')

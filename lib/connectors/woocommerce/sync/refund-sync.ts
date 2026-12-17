@@ -15,6 +15,7 @@ import { isExternalRefundIdUniqueConflict } from '@/lib/domain/sales/refund-idem
 import { REFUND_TOTAL_EPSILON } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { FULL_REFUND_RATIO } from '@/lib/domain/sales/refund-thresholds'
+import { raiseWmsOperatorTask } from '@/lib/domain/wms/operator-tasks'
 import { findOpenShopRefunds, shopRefundParkMessage } from '@/lib/domain/sales/shop-refund-tasks'
 import { activeRefundParkWhere, WC_REFUND_PARK_RECORD_KIND } from '@/lib/domain/sales/refund-park-recovery'
 // o3d-w00 (Codex r7 #3): shared with the exception inbox's hand-recording path — see refund-line-link.
@@ -45,6 +46,53 @@ export async function resolveReturnReasonId(
     select: { id: true },
   })
   return match?.id ?? null
+}
+
+/** What the `refund_synced` activity says about stock: what actually happened, not what the sync hoped for. */
+export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean): string {
+  if (!hasQtyRefund) return '(monetary only)'
+  return hasReturnWarehouse
+    ? '(with returned quantity; shipped units were restocked into the default return warehouse, units not yet shipped are not restocked)'
+    : '(with returned quantity; NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed)'
+}
+
+/**
+ * A refund with returned quantities found no active default return warehouse: warn on the order's activity and raise ONE operator task per
+ * refund (the refund is already recorded, so a failure to record the warning never turns the sync into a failure).
+ */
+export async function recordRefundWithoutReturnWarehouse(input: {
+  client: Pick<Prisma.TransactionClient, 'wmsOperatorTask'>
+  writeActivity: typeof logActivity
+  orderId: string
+  orderNumber: string | null
+  externalOrderId: number
+  wcRefundId: number
+  amount: string
+}): Promise<void> {
+  const label = `WooCommerce refund ${input.wcRefundId} on order #${input.orderNumber ?? input.externalOrderId}`
+  try {
+    await input.writeActivity({
+      entityType: 'SALES_ORDER',
+      entityId: input.orderId,
+      action: 'refund_synced_no_return_warehouse',
+      tag: 'sync',
+      level: 'WARNING',
+      description: `${label} returned units, but no active default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the default return warehouse in Settings > Warehouses, then deal with the returned units (a stock adjustment adds the stock but does not reverse the shipped cost of goods sold, which needs a manual cost correction). Only units that had already shipped are affected.`,
+      metadata: { externalRefundId: input.wcRefundId, amount: input.amount },
+      resolveUser: false,
+    })
+    await raiseWmsOperatorTask(input.client, {
+      connector: 'woocommerce',
+      orderId: input.orderId,
+      externalOrderId: String(input.externalOrderId),
+      reason: 'REFUND_NO_RETURN_WAREHOUSE',
+      queryText: `${label} refunded returned units, but IMS has no active default return warehouse, so it restocked nothing and reversed no shipped cost of goods sold. Set the default return warehouse in Settings > Warehouses, then, if the goods really came back, add them with a stock adjustment into that warehouse. A stock adjustment does NOT reverse the shipped cost of goods sold: that needs a separate cost correction in the accounts, and IMS cannot restock this refund after the fact. Only units that had already shipped are affected; if none had shipped, nothing is owed.`,
+      payload: { orderNumber: input.orderNumber },
+      dedupeBasis: `refund-no-return-warehouse:${input.wcRefundId}`,
+    })
+  } catch (error) {
+    console.error('refund sync: could not record the no-return-warehouse warning', error)
+  }
 }
 
 export type WcRefundSyncDependencies = {
@@ -1896,14 +1944,19 @@ export async function syncWcRefund(
         resolveUser: false,
       })
     }
+    // A refund with returned quantities and NO active default return warehouse restocked nothing and reversed no shipped COGS (refund-service
+    // does both only with a warehouse). Say so on the order and raise ONE task per refund, so a person books the units in by hand.
+    if (hasQtyRefund && returnWarehouseId === undefined) {
+      await recordRefundWithoutReturnWarehouse({ client, writeActivity, orderId: so.id, orderNumber: so.externalOrderNumber, externalOrderId, wcRefundId: wcRefund.id, amount: refundAmountForeign.toFixed(2) })
+    }
     await writeActivity({
       entityType: 'SALES_ORDER',
       entityId: so.id,
       action: 'refund_synced',
       tag: 'sync',
       level: 'INFO',
-      description: `Synced WC refund for order #${so.externalOrderNumber} — ${refundAmountForeign.toFixed(2)} ${hasQtyRefund ? '(with returned quantity; only shipped units are restocked)' : '(monetary only)'}`,
-      metadata: { externalRefundId: wcRefund.id, amount: refundAmountForeign, hasQtyRefund },
+      description: `Synced WC refund for order #${so.externalOrderNumber} — ${refundAmountForeign.toFixed(2)} ${refundSyncedNote(hasQtyRefund, returnWarehouseId !== undefined)}`,
+      metadata: { externalRefundId: wcRefund.id, amount: refundAmountForeign, hasQtyRefund, returnWarehouseResolved: returnWarehouseId !== undefined },
       resolveUser: false,
     })
 

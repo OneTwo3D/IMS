@@ -703,6 +703,7 @@ model Warehouse {
   postcode              String?
   country               String        @default("GB")
   isDefault             Boolean       @default(false)
+  /// At most one warehouse carries this: a partial unique index in the database (warehouses_default_return_warehouse_key, WHERE the flag is true) that Prisma cannot represent. Set it only through the settings page or scripts/set-default-return-warehouse.ts, which clear the others in the same transaction.
   defaultReturnWarehouse Boolean      @default(false)
   active                Boolean       @default(true)
   createdAt             DateTime      @default(now())
@@ -5093,6 +5094,8 @@ enum WmsOperatorTaskReason {
   REFUND_DELETE_VOID_STUCK
   /// A hand-linked order (linked by an operator, handled outside import) was cancelled or withdrawn in WooCommerce after it may already have reached the warehouse: IMS cancelled nothing, a person stops it in the warehouse system.
   HAND_LINKED_WC_CANCEL
+  /// A WooCommerce refund with returned quantities found no active default return warehouse: IMS restocked nothing and reversed no shipped COGS, a person books the units in by hand. Not a warehouse query: raised with connector 'woocommerce'.
+  REFUND_NO_RETURN_WAREHOUSE
 }
 
 enum WmsOperatorTaskStatus {

@@ -92,6 +92,8 @@ async function seedManualFxOrderUiScenario() {
 }
 
 async function ensureDefaultWarehouse() {
+  // At most one warehouse may carry the default-return flag (partial unique index): clear any other holder before DEFAULT takes it.
+  await db.warehouse.updateMany({ where: { defaultReturnWarehouse: true, code: { not: 'DEFAULT' } }, data: { defaultReturnWarehouse: false } })
   return db.warehouse.upsert({
     where: { code: 'DEFAULT' },
     update: {

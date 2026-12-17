@@ -212,7 +212,7 @@ async function baseCurrencyNotLocked(problems: string[]): Promise<void> {
 }
 
 async function warehouses(prepared: PreparedRun, problems: string[]): Promise<void> {
-  const rows = await db.warehouse.findMany({ select: { code: true, type: true, availableForSale: true, syncToStore: true, active: true } })
+  const rows = await db.warehouse.findMany({ select: { code: true, type: true, availableForSale: true, syncToStore: true, active: true, defaultReturnWarehouse: true } })
   const declared = Object.entries(prepared.manifest.expectWarehouses).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   declared.forEach(([code, profile], index) => {
     const at = `warehouse ${index + 1} of ${declared.length} in expectWarehouses`
@@ -225,6 +225,7 @@ async function warehouses(prepared: PreparedRun, problems: string[]): Promise<vo
       if (w.type !== profile.type) problems.push(`${at}: its type is not the declared one`)
       if (w.availableForSale !== profile.availableForSale) problems.push(`${at}: its availableForSale is not the declared one`)
       if (w.syncToStore !== profile.syncToStore) problems.push(`${at}: its syncToStore is not the declared one`)
+      if (profile.defaultReturnWarehouse !== undefined && w.defaultReturnWarehouse !== profile.defaultReturnWarehouse) problems.push(`${at}: its default return warehouse flag is not the declared one`)
     }
   })
 }

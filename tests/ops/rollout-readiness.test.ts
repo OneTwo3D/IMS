@@ -573,3 +573,37 @@ test('[o3d-65f4b] "no invariant run found" (no run, shape unknown) stays a warni
   const report = await collectRolloutReadiness(createAdapters({ adminHealth: health }))
   assert.equal(report.status, 'warning')
 })
+
+test('rollout readiness: exactly one active default return warehouse of a return type is silent; zero, several or an unreadable read block; a wrong type warns', async () => {
+  const run = (defaultReturnWarehouse: RolloutReadinessAdapters['defaultReturnWarehouse']) => collectRolloutReadiness({ ...createAdapters(), defaultReturnWarehouse })
+  const wh = (code: string, type = 'QUARANTINE', active = true) => ({ id: code, code, type, active })
+  const { evaluateDefaultReturnWarehouse } = await import('../../lib/domain/inventory/default-return-warehouse.ts')
+
+  const good = await run(async () => evaluateDefaultReturnWarehouse([wh('RES', 'RESTOCK')]))
+  assert.equal(good.status, 'ready')
+  // The quarantine default (the owner's choice) cannot coexist with the condition-check switch: a warning whether the switch is off or on.
+  const quarantineOff = await run(async () => evaluateDefaultReturnWarehouse([wh('QAR')], { conditionCheckEnabled: false }))
+  assert.deepEqual(quarantineOff.warnings.map((f) => f.id), ['default-return-warehouse:condition-check-conflict'])
+  assert.match(quarantineOff.warnings[0]!.message, /cannot be turned on/)
+  const quarantineOn = await run(async () => evaluateDefaultReturnWarehouse([wh('QAR')], { conditionCheckEnabled: true }))
+  assert.match(quarantineOn.warnings[0]!.message, /is ON/)
+
+  const none = await run(async () => evaluateDefaultReturnWarehouse([]))
+  assert.equal(none.status, 'blocked')
+  assert.deepEqual(none.blockers.map((f) => f.id), ['default-return-warehouse:none'])
+  assert.match(none.blockers[0]!.message, /restocks nothing and reverses no cost of goods sold/)
+
+  const several = await run(async () => evaluateDefaultReturnWarehouse([wh('DEFAULT', 'STANDARD'), wh('QAR')]))
+  assert.deepEqual(several.blockers.map((f) => f.id), ['default-return-warehouse:multiple'])
+  assert.match(several.blockers[0]!.message, /DEFAULT, QAR/)
+
+  const wrongType = await run(async () => evaluateDefaultReturnWarehouse([wh('DEFAULT', 'STANDARD')]))
+  assert.equal(wrongType.status, 'warning')
+  assert.deepEqual(wrongType.warnings.map((f) => f.id), ['default-return-warehouse:type'])
+
+  const unreadable = await run(async () => { throw new Error('db down') })
+  assert.deepEqual(unreadable.blockers.map((f) => f.id), ['default-return-warehouse:unreadable'])
+
+  const absent = await collectRolloutReadiness(createAdapters())
+  assert.deepEqual(absent.blockers, [], 'an adapter set without the check judges nothing')
+})

@@ -178,6 +178,8 @@ function makeOrder(input: {
 
 function makeDependencies(options: {
   alwaysMissExistingRefund?: boolean
+  /** No active default return warehouse is configured: the warehouse lookup finds nothing. */
+  noReturnWarehouse?: boolean
   refuseWithQuarantine?: boolean
   order?: Partial<OrderDouble>
   /** Configured return reasons the db double knows about; absent = the double has no returnReason delegate at all. */
@@ -189,6 +191,7 @@ function makeDependencies(options: {
 } = {}) {
   const refunds: Array<{ id: string; externalRefundId: number; orderId: string }> = []
   const syncLogs: unknown[] = []
+  const raisedTasks: Array<Record<string, unknown>> = []
   const activityLogs: unknown[] = []
   // o3d-w00 (Codex r7 #1): chargedTaxForeign is the VAT WooCommerce STATED on each refunded line, and
   // it is the only thing this sync now contributes to the posted-VAT fence — a capture that dropped it
@@ -315,7 +318,10 @@ function makeDependencies(options: {
         },
       },
       // zvec.19: the open-task match reads these before anything else; with no open task it stops there and the import runs as it always did.
-      wmsOperatorTask: { async findMany() { return options.openTasks ?? [] } },
+      wmsOperatorTask: {
+        async findMany() { return options.openTasks ?? [] },
+        async createMany(args: { data: Array<Record<string, unknown>> }) { raisedTasks.push(...args.data); return { count: args.data.length } },
+      },
       salesOrderRefund: {
         async findMany() { return options.earlierRefunds ?? [] },
         async findFirst(args: { where?: { externalRefundId?: number } }) {
@@ -325,7 +331,7 @@ function makeDependencies(options: {
       },
       warehouse: {
         async findFirst() {
-          return { id: 'return-wh' }
+          return options.noReturnWarehouse ? null : { id: 'return-wh' }
         },
       },
       ...(options.returnReasons ? {
@@ -371,6 +377,7 @@ function makeDependencies(options: {
     refunds,
     syncLogs,
     activityLogs,
+    raisedTasks,
     createRefundLines,
     createRefundOptionsSeen,
     get orderSelect() {
@@ -397,6 +404,34 @@ test('syncWcRefund treats repeated WooCommerce refund delivery as already proces
   assert.equal(state.syncLogs.length, 1)
   assert.equal(state.activityLogs.length, 1)
   assert.equal(state.createRefundCalls, 1)
+})
+
+test('a refund with quantities and NO return warehouse still applies, but warns, raises ONE task, and says nothing was restocked (not "only shipped units are restocked")', async () => {
+  const state = makeDependencies({ noReturnWarehouse: true })
+  assert.deepEqual(await syncWcRefund(1001, makeRefund(), state.dependencies), { outcome: 'applied' })
+  const actions = (state.activityLogs as Array<{ action: string; level: string; description: string }>)
+  assert.deepEqual(actions.map((a) => a.action), ['refund_synced_no_return_warehouse', 'refund_synced'])
+  assert.equal(actions[0]!.level, 'WARNING')
+  assert.match(actions[1]!.description, /NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed/)
+  assert.doesNotMatch(actions[1]!.description, /only shipped units are restocked/)
+  assert.equal(state.raisedTasks.length, 1)
+  assert.equal(state.raisedTasks[0]!.reason, 'REFUND_NO_RETURN_WAREHOUSE')
+  assert.equal(state.createRefundOptionsSeen.length, 1)
+})
+
+test('with a return warehouse the same refund raises no task and the activity says the shipped units were restocked into it', async () => {
+  const state = makeDependencies()
+  await syncWcRefund(1001, makeRefund(), state.dependencies)
+  assert.equal(state.raisedTasks.length, 0)
+  const actions = (state.activityLogs as Array<{ action: string; description: string }>)
+  assert.deepEqual(actions.map((a) => a.action), ['refund_synced'])
+  assert.match(actions[0]!.description, /shipped units were restocked into the default return warehouse/)
+})
+
+test('a monetary-only refund with no return warehouse is not a warning: no quantities, nothing to restock', async () => {
+  const state = makeDependencies({ noReturnWarehouse: true })
+  await syncWcRefund(1001, makeRefund({ id: 7100, line_items: [] }), state.dependencies)
+  assert.equal(state.raisedTasks.length, 0)
 })
 
 test('syncWcRefund reconciles a VAT line refund on the gross basis (amount includes tax)', async () => {

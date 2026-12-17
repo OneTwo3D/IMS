@@ -90,6 +90,12 @@ test('manifest: control parses; every malformed manifest is refused with its rea
     assert.match((error as ApplyManifestError).message, pattern, label)
   }
   assert.throws(() => parseApplyManifest('{not json'), /not valid JSON/)
+  // The default return warehouse: optional, a boolean, and at most one of the manifest's warehouses may declare it.
+  const withFlag = (main: unknown, over: unknown) => ({ expectWarehouses: { 'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: false, defaultReturnWarehouse: main }, 'ZQSENT-OVER': { type: 'QUARANTINE', availableForSale: false, syncToStore: false, defaultReturnWarehouse: over } } })
+  assert.equal(parseApplyManifest(manifestText(withFlag(false, true))).expectWarehouses['ZQSENT-OVER']?.defaultReturnWarehouse, true)
+  assert.equal(parseApplyManifest(manifestText()).expectWarehouses['ZQSENT-OVER']?.defaultReturnWarehouse, undefined, 'absent stays absent (existing digests are unchanged)')
+  assert.throws(() => parseApplyManifest(manifestText(withFlag(true, true))), /defaultReturnWarehouse on more than one warehouse/)
+  assert.throws(() => parseApplyManifest(manifestText(withFlag('yes', false))), /defaultReturnWarehouse must be true or false/)
   // All reasons at once, not the first.
   assert.ok((() => { try { parseApplyManifest(manifestText({ surprise: 1, runId: '!', formatVersion: 3 })) } catch (e) { return (e as ApplyManifestError).problems.length >= 3 } return false })())
 })

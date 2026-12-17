@@ -17,6 +17,11 @@ export interface WarehouseProfile {
   type: (typeof WAREHOUSE_TYPES)[number]
   availableForSale: boolean
   syncToStore: boolean
+  /**
+   * Optional. `true`: this is THE default return warehouse (the one returns are booked into; at most one warehouse of the manifest may say so) and the rail
+   * requires it to carry the flag (the database allows at most one flagged warehouse). `false`: the rail requires it NOT to carry the flag. Absent: the flag is not checked.
+   */
+  defaultReturnWarehouse?: boolean
 }
 
 export interface ApplyWooSnapshot {
@@ -161,10 +166,13 @@ export function parseApplyManifest(text: string): ApplyManifest {
         const { type, availableForSale, syncToStore } = profile
         if (typeof type !== 'string' || !(WAREHOUSE_TYPES as readonly string[]).includes(type)) { fail(`apply manifest ${at}.type must be one of ${WAREHOUSE_TYPES.join(', ')}`); continue }
         if (typeof availableForSale !== 'boolean' || typeof syncToStore !== 'boolean') { fail(`apply manifest ${at}: availableForSale and syncToStore must both be true or false (nothing is defaulted)`); continue }
-        expectWarehouses[upper] = { type: type as WarehouseProfile['type'], availableForSale, syncToStore }
+        const declaredDefaultReturn = (profile as Record<string, unknown>).defaultReturnWarehouse
+        if (declaredDefaultReturn !== undefined && typeof declaredDefaultReturn !== 'boolean') { fail(`apply manifest ${at}.defaultReturnWarehouse must be true or false when given`); continue }
+        expectWarehouses[upper] = { type: type as WarehouseProfile['type'], availableForSale, syncToStore, ...(declaredDefaultReturn === undefined ? {} : { defaultReturnWarehouse: declaredDefaultReturn }) }
       }
     }
   }
+  if (Object.values(expectWarehouses).filter((profile) => profile.defaultReturnWarehouse === true).length > 1) fail('apply manifest expectWarehouses declares defaultReturnWarehouse on more than one warehouse: there is exactly one default return warehouse')
   const needsWarehouses = usesStock || usesPurchaseOrders
   if (needsWarehouses && Object.keys(expectWarehouses).length === 0) fail('apply manifest expectWarehouses is required when opening-stock or purchase-orders is a step: the profile of every warehouse is asserted, never assumed')
   if (!needsWarehouses && Object.keys(expectWarehouses).length > 0) fail('apply manifest expectWarehouses is given but no step uses a warehouse: an assertion nothing checks')
