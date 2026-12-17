@@ -1,1 +1,0 @@
-Fix: full-chain e2e harness drift. The transit reconciliation seed now writes the Xero Trial Balance parser version and reference the stored-balance provenance check requires, and `createWcOrder` pins the order currency to GBP by default and fails fast if Woo creates it in another currency.

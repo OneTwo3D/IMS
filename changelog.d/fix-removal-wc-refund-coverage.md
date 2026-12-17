@@ -1,3 +1,0 @@
-### A partial WooCommerce refund no longer hides an uncredited removal (removal-wc-refund-coverage)
-
-- A removal credit note withdrawn ahead of a chargeback counts as covered by a WooCommerce refund only when the refund(s) in the poll window return at least the withdrawn amount (tax included, compared in minor units of the order currency). A smaller refund covers its own part: the report states the refunded amount and the uncovered remainder and asks for a hand credit of that remainder if it is still owed, instead of telling the operator not to credit by hand. The credit-note setting stays off by default.
