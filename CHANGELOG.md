@@ -10,6 +10,53 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 8.0.0 - 2026-12-17
+
+### Operator actions (breaking)
+
+- **After the deploy, open Integrations > Mintsoft and set "Returns go to" to RXT2 on the MIL1 binding** (one warehouse binding each on stage and production). Until it is set, Mintsoft returns keep being staged and restocked in the binding's own warehouse, as before. Returns already staged and waiting move to RXT2 when the returns sync re-reads them; any older waiting return is restocked into RXT2 by choosing it in the restock dialog. Manual returns keep going to the default return warehouse (QAR). RXT2 must stay out of any Mintsoft binding. On stage there is no MIL1 binding yet, so this step waits until one is created.
+- The deploy runs 1 additive migration (`20261217120000_wms_binding_returns_warehouse`, nullable `external_wms_bindings.returnsWarehouseId`); no other action for a normal deploy.
+- First-load operators: the Qoblex locations now map to the IMS warehouse codes MIL1 / CBG / RES / QAR / RXT2, so `expectWarehouses` in a first-load manifest must declare the Restock warehouse as `RES` (type RESTOCK) and the quarantine one as `QAR` (type QUARANTINE). Nothing changes for an install that does not run the first load.
+
+### App shell no longer scrolls away on long pages (layout)
+- A hidden file input (sales order attachments) and other sr-only elements were positioned against the page instead of the scrolling area, stretching the document past the window so the sidebar and header scrolled up and a grey band showed below. The shell and main area are now containing blocks.
+
+Docs: none — layout bug fix restoring the intended fixed app shell; no documented behaviour changes.
+
+### First-load exclusions for eight draft Woo parents (first load)
+
+- New `ops/first-load/sku-exclusions.csv` records the owner's 2026-12-15 ruling: the eight WooCommerce draft parents without loadable Qoblex variants (four with an archived Qoblex product, four POD parents) are left out of the first load, with their 49 WooCommerce variations (18 of the archived parents, 31 of the POD parents), seven WooCommerce-only draft products and the six legacy `AV261-1-0N` variants (70 rows). With it in the manifest the dry run reports 0 `WOO_PARENT_WITHOUT_QOBLEX_VARIANT`. No renderer change; the untracked-variant rule stays. The list is for `first-load:prepare` only; the reconciliation pack keeps its own `ops/reconciliation-sku-exclusions.json`.
+- `first-load:qoblex-snapshot --sku-exclusions <csv>` copies an exclusion list into the run and lists it in the generated manifest (like `--non-stock-skus`), so the generated manifest carries the ruling unchanged.
+- Tests: `tests/first-load/owner-sku-exclusions.test.ts` and a `--sku-exclusions` case in `tests/first-load/qoblex-api.test.ts`.
+
+Docs: docs/first-load-input-spec.md (sku-exclusions section, snapshot command).
+
+### First load takes each open PO's destination from Qoblex (first load)
+
+- The API-rendered incoming-stock file carries a `Ship To` column; an open PO received into `1 MIL1` loads into MIL1 and one received into `3 Restock` into RESTOCK. Any other receiving location is still refused (`ShipToNotMilOrRestock`, `UNMAPPED_VALUE`). The hand-export map keeps the constant MIL1.
+- The reconciliation pack accepts the snapshot's incoming-stock map as well as the hand-export one (by digest) and ignores `Ship To`, so the snapshot's files still read in the pack.
+
+Docs: docs/first-load-input-spec.md (incoming stock), docs/installation.md (reconciliation pack incoming report).
+
+### First load: IMS warehouse codes and discounted PO lines (first load)
+
+- The Qoblex locations now map to the codes the real installs use: `1 MIL1` is `MIL1`, `2 Cambridge Warehouse` is `CBG`, `3 Restock` is `RES`, `4 Quarantaine Cambridge` is `QAR`, `5 RXT2` is `RXT2` (they were `CAMBRIDGE`, `RESTOCK`, `QUARANTINE-CAMBRIDGE`). Changed in the hand-export native maps, the API incoming-stock map (the open-PO destination is `MIL1` or `RES`; the `Ship To` refusal is unchanged), the reconciliation pack's pinned copy, the fixtures and the docs. The `RESTOCK` warehouse TYPE is untouched; declare the Restock warehouse as `RES` with `type: RESTOCK` and the quarantine one as `QAR` with `type: QUARANTINE` in `expectWarehouses`.
+- Open PO lines with a Qoblex line discount are no longer refused (`PO_LINE_DISCOUNT_NOT_SUPPORTED` is retired; Qoblex gives a percentage only, which IMS holds). The prepared purchase-orders file keeps the gross price in `unitCostForeign` and adds `lineDiscountStr` (`15%`) and `lineDiscountForeign` (the amount: the percentage of the outstanding quantity times the price, rounded half-up to 4 places, by the purchase-order form's own rule, now the shared `parseDiscountInput`), so the importer stores the net unit cost. The order value range check uses the discounted net. The apply fingerprint, the read-back and the stored-amount verification already compared both discount cells; the synthetic apply fixture now carries a discounted line through the real importer.
+- Reconciliation pack R7 now applies the line's `Discount (%)` to the report's price (net compared with IMS's stored net cost) instead of being inconclusive for such a line; R8 is unaffected.
+- Tests: `tests/first-load/line-discount-guard.test.ts` (carried lines, the POQ498 case), `tests/first-load/apply-fingerprint.test.ts`, `tests/reconciliation-pack/purchase-order-items.test.ts` (net comparison, rounding, foreign order), the native and API fixtures (a 20% line on PO901).
+
+Docs: docs/first-load-input-spec.md (warehouse codes, line discount), docs/first-load-apply.md (expectWarehouses codes), docs/installation.md (R7 line discount, codes).
+
+### Mintsoft returns can be booked into their own returns warehouse (Mintsoft)
+
+- Each Mintsoft warehouse binding has a new **Returns go to** setting (Integrations > Mintsoft). Empty (the default) keeps today's behaviour: returns are staged and restocked in the binding's warehouse. A chosen warehouse becomes the inbox row's warehouse and the restock dialog's default, so the restock posts stock and the cost-of-goods reversal there. Restocked returns keep their warehouse; stock sync, align-down and dispatch are untouched.
+- The warehouse must be active, must not be another active binding's main warehouse, and (with the return condition check on) must not be a quarantine warehouse; the server refuses the same choices. The 3PL write-off advice and the quarantine blocker census follow the returns warehouse too.
+- New nullable column `external_wms_bindings.returnsWarehouseId` (expand-only migration).
+
+Operator actions: after deploy, open Integrations > Mintsoft and set **Returns go to** to RXT2 on the MIL1 binding. Returns already staged and waiting are moved to RXT2 when the returns sync re-reads them; any older waiting return is restocked into RXT2 by choosing it in the restock dialog. Manual returns keep going to the default return warehouse (QAR). RXT2 must stay out of any Mintsoft binding.
+
+Docs: help-docs/warehouse.md (Returns go to, per binding).
+
 ## 7.0.0 - 2026-12-17
 
 ### Operator actions (breaking)
