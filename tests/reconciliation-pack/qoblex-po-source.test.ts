@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import test, { afterEach } from 'node:test'
 
-import { QOBLEX_NATIVE_PO_COLUMN_MAP } from '../../lib/reconciliation-pack/qoblex-native-map.ts'
+import { QOBLEX_API_INCOMING_STOCK_MAP } from '../../lib/first-load/qoblex-api/native-maps.ts'
+import { buildIncomingStock, type QoblexPull } from '../../lib/first-load/qoblex-api/native.ts'
+import { QOBLEX_NATIVE_PO_API_COLUMN_MAP, QOBLEX_NATIVE_PO_COLUMN_MAP } from '../../lib/reconciliation-pack/qoblex-native-map.ts'
 import { parseQoblexManifest, readQoblexExport } from '../../lib/reconciliation-pack/qoblex-source.ts'
 import { ASOF, DEFAULT_INCOMING, DEFAULT_PRODUCTS, DEFAULT_STOCK, INCOMING_HEADERS, incomingCsv, sha256, writeExport } from './qoblex-fixtures.ts'
 import { NOW, cleanup } from './helpers.ts'
@@ -184,4 +186,16 @@ test('the first load\'s sku-renames are applied to the incoming part too (the in
   assert.ok(r.ok)
   assert.ok(r.value.purchaseOrders.ok, JSON.stringify(r.value.purchaseOrders))
   assert.deepEqual(r.value.purchaseOrders.ok && r.value.purchaseOrders.value.lines.map((l) => l.sku), ['SKU-1', 'NEW-2', 'NEW-3'])
+})
+
+// [mutation: the snapshot gains a column or changes a map the pack's copy does not follow]
+test('the pack reads the API snapshot\'s incoming-stock file with the snapshot\'s own map: its pinned API copy is that map byte for byte', () => {
+  const pull = JSON.parse(readFileSync(path.join(nativeDir, '..', 'qoblex-api', 'pull.json'), 'utf8')) as QoblexPull
+  const file = buildIncomingStock(pull)
+  const r = read(writeExport(bases, { purchaseOrders: { csv: file.text, map: QOBLEX_API_INCOMING_STOCK_MAP } }))
+  assert.ok(r.ok && r.value.purchaseOrders.ok, JSON.stringify(r.ok ? r.value.purchaseOrders : r))
+  assert.ok(r.value.purchaseOrders.ok && r.value.purchaseOrders.value.lines.length > 0)
+  assert.equal(QOBLEX_NATIVE_PO_API_COLUMN_MAP, QOBLEX_API_INCOMING_STOCK_MAP, 'the pack\'s API copy is the snapshot\'s map byte for byte')
+  // the hand-export map still refuses the API file (the extra header), and neither is accepted for the other layout
+  assert.equal(poReason(writeExport(bases, { purchaseOrders: { csv: file.text } })), 'SOURCE_UNREADABLE')
 })

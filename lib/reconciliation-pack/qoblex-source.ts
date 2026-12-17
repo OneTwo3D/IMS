@@ -53,7 +53,7 @@ import { planSkuRenames, type SkuRenamePlan } from '@/lib/first-load/sku-renames
 import { parseCsvStrict } from '@/lib/first-load/csv'
 import { PRODUCT_TYPES } from '@/lib/first-load/spec'
 import { idToken, parseSku } from '@/lib/first-load/validate'
-import { QOBLEX_NATIVE_COLUMN_MAP, QOBLEX_NATIVE_PO_COLUMN_MAP } from '@/lib/reconciliation-pack/qoblex-native-map'
+import { QOBLEX_NATIVE_COLUMN_MAP, QOBLEX_NATIVE_PO_API_COLUMN_MAP, QOBLEX_NATIVE_PO_COLUMN_MAP } from '@/lib/reconciliation-pack/qoblex-native-map'
 import { DuplicateMemberError, parseJsonNoDuplicates } from '@/lib/ops/strict-json'
 import { checkAncestors, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
 import { parseDecimalStrict } from '@/lib/reconciliation-pack/compare'
@@ -136,6 +136,7 @@ const DAY_MS = 86_400_000
 
 const NATIVE_MAP_SHA256 = createHash('sha256').update(QOBLEX_NATIVE_COLUMN_MAP).digest('hex')
 const NATIVE_PO_MAP_SHA256 = createHash('sha256').update(QOBLEX_NATIVE_PO_COLUMN_MAP).digest('hex')
+const NATIVE_PO_API_MAP_SHA256 = createHash('sha256').update(QOBLEX_NATIVE_PO_API_COLUMN_MAP).digest('hex')
 
 type Reference = { file: string; sha256: string }
 type PartSpec = { file: string; sha256: string; columnMap: Reference | null }
@@ -353,9 +354,15 @@ function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spe
     // The column map is operator input and must not decide what is compared (rename, replace, fix or skip a value): only the repository's own
     // native map is accepted, by the digest of the bytes read, and it is the pack's own copy that is parsed (qoblex-native-map.ts).
     const mapBytes = files.read(spec.columnMap)
-    const wantDigest = dataset === 'purchase-order-lines' ? NATIVE_PO_MAP_SHA256 : NATIVE_MAP_SHA256
-    if (createHash('sha256').update(mapBytes).digest('hex') !== wantDigest) return bad('COLUMN_MAP_NOT_NATIVE')
-    mapping = parseColumnMap(dataset === 'purchase-order-lines' ? QOBLEX_NATIVE_PO_COLUMN_MAP : QOBLEX_NATIVE_COLUMN_MAP, 'native').datasets[dataset] ?? null
+    const digest = createHash('sha256').update(mapBytes).digest('hex')
+    // The incoming report has two native layouts: the hand export, and the API snapshot's (one more column, `Ship To`, which the pack ignores).
+    let pinned = QOBLEX_NATIVE_COLUMN_MAP
+    if (dataset === 'purchase-order-lines') {
+      if (digest === NATIVE_PO_MAP_SHA256) pinned = QOBLEX_NATIVE_PO_COLUMN_MAP
+      else if (digest === NATIVE_PO_API_MAP_SHA256) pinned = QOBLEX_NATIVE_PO_API_COLUMN_MAP
+      else return bad('COLUMN_MAP_NOT_NATIVE')
+    } else if (digest !== NATIVE_MAP_SHA256) return bad('COLUMN_MAP_NOT_NATIVE')
+    mapping = parseColumnMap(pinned, 'native').datasets[dataset] ?? null
     if (mapping === null) return bad()
   }
   const out = ingestDataset(dataset, bytes, spec.file, mapping)
