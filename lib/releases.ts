@@ -31,6 +31,7 @@ export const RELEASES: AppRelease[] = [
     ],
     operatorActions: [
       'After the deploy, open Integrations > Mintsoft and set Returns go to = RXT2 on the MIL1 binding (stage and production). Returns already staged and waiting move to RXT2 when the returns sync re-reads them; older waiting returns are restocked into RXT2 by choosing it in the restock dialog. Manual returns keep going to the default return warehouse (QAR). RXT2 must stay out of any Mintsoft binding. A stage with no MIL1 binding defers this step until one is created.',
+      'The deploy runs 1 additive migration (20261217120000_wms_binding_returns_warehouse, nullable external_wms_bindings.returnsWarehouseId); no other action for a normal deploy.',
       'First-load operators only: expectWarehouses must declare the Restock warehouse as RES (type RESTOCK) and the quarantine warehouse as QAR (type QUARANTINE), matching the new Qoblex location codes. No action for an install that does not run the first load.',
     ],
   },
