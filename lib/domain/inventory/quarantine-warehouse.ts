@@ -331,7 +331,7 @@ export async function quarantineSwitchOnRefusal(
 ): Promise<string | null> {
   const issues = await listQuarantineWarehouseIssues(client)
   if (issues.length === 0) return null
-  return `return_condition_check_enabled cannot be turned on while a quarantine warehouse still looks sellable: ${issues.map((i) => `${i.code} (${i.problems.join('; ')})`).join(' | ')}. Fix them (Inventory Settings, Warehouses; release or move the work) and try again. Nothing was written.`
+  return `return_condition_check_enabled cannot be turned on while a quarantine warehouse still looks sellable: ${issues.map((i) => `${i.code} (${i.problems.join('; ')})`).join(' | ')}. Fix them (Inventory Settings, Warehouses; release or move the work) and try again. If one of them is the default return warehouse, the switch and that choice conflict: refunded goods then land in quarantine with no condition asked, which this switch exists to prevent. Either keep the switch off, or make a non-quarantine (Restock) warehouse the default return warehouse first. Nothing was written.`
 }
 
 export { wmsUnsellableRefundRefusal, wmsUnsellableReturnRefusal, wmsUnsellableWriteOffAdvice, type WmsStockMode, type WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'

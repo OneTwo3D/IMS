@@ -2102,6 +2102,24 @@ describe('the first-load apply runner, database side', { timeout: 30 * 60 * 1000
         }
       })
 
+      it('the default return warehouse: a declared flag must match the database, and no other warehouse may carry it', async () => {
+        const declared = loadOk(preparedFiles(prepareSynthetic()), { restorePointDir: '/restore', expectWarehouses: { ...WAREHOUSES, 'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false, defaultReturnWarehouse: true } } })
+        const check = () => evaluateRails(declared, { phase: 'recheck', resuming: true, step: 'opening-stock' })
+        const before = await m.db.warehouse.findMany({ where: { defaultReturnWarehouse: true }, select: { id: true } })
+        await m.db.warehouse.updateMany({ where: { defaultReturnWarehouse: true }, data: { defaultReturnWarehouse: false } })
+        try {
+          assert.match((await check()).join(';'), /warehouse 2 of 2 in expectWarehouses: its default return warehouse flag is not the declared one/, 'declared, but not flagged')
+          await m.db.warehouse.update({ where: { code: 'ZQSENT-OVER' }, data: { defaultReturnWarehouse: true } })
+          assert.deepEqual(await check(), [], 'control: exactly the declared warehouse is flagged')
+          // The index makes a second flagged warehouse impossible, so the count arm is shown on the declared-false side: flagged while declared false.
+          const flaggedWhileDeclaredFalse = loadOk(preparedFiles(prepareSynthetic()), { restorePointDir: '/restore', expectWarehouses: { ...WAREHOUSES, 'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false, defaultReturnWarehouse: false } } })
+          assert.match((await evaluateRails(flaggedWhileDeclaredFalse, { phase: 'recheck', resuming: true, step: 'opening-stock' })).join(';'), /its default return warehouse flag is not the declared one/)
+        } finally {
+          await m.db.warehouse.updateMany({ where: { defaultReturnWarehouse: true }, data: { defaultReturnWarehouse: false } })
+          await m.db.warehouse.updateMany({ where: { id: { in: before.map((w) => w.id) } }, data: { defaultReturnWarehouse: true } })
+        }
+      })
+
       it('a SKU the manifest forbids is refused if the database already holds it, in any case', async () => {
         // Mutation named: drop the forbiddenSkus call -> the ruled-out product is silently built on and this arm is red.
         const forbidding = loadOk(preparedFiles(prepareSynthetic()), { restorePointDir: '/restore', forbidSkus: ['ZQSENT-GHOST'] })

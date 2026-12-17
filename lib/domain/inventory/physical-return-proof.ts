@@ -9,6 +9,7 @@
  *   (b) it is booked into the RESTOCK warehouse (the warehouse the owner calls "restock"), OR
  *   (c) a Fulfillable (warehouse system) return is logged for it (a returns-inbox row, from any warehouse-system connector, for that order and product).
  *
+ * A booking made AUTOMATICALLY by the storefront refund sync into the default return warehouse is a bare refund quantity, not (a) or (b): `automaticBooking` judges it as booked nowhere.
  * Anything else (a booking into any other warehouse, a bare refund quantity) is NOT proven, and unproven units
  * stay in transit / unavailable: they must not be handed to backorders.
  *
@@ -116,6 +117,12 @@ export async function splitReturnedProductsByProof(
     quantities: ReadonlyMap<string, DecimalInput>
     /** The refund being judged: it takes its place among the order's claimants in the ledger. */
     refundId: string
+    /**
+     * The booking was made AUTOMATICALLY by a storefront refund sync (the refund quantity alone put the units into the default return warehouse). A refund quantity is
+     * never proof of a physical return (owner rule, "Refund quantity is not proof"): such a booking is judged as booked NOWHERE, whatever that warehouse's type, so only
+     * a logged Fulfillable return (rule c) can prove it. A deliberate booking by an operator into a quarantine or Restock warehouse still proves (rules a, b).
+     */
+    automaticBooking?: boolean
   },
 ): Promise<ReturnedProductsByProof> {
   const productIds = [...new Set(params.productIds.filter(Boolean))]
@@ -125,7 +132,7 @@ export async function splitReturnedProductsByProof(
   const warehouse = params.warehouseId
     ? await client.warehouse.findUnique({ where: { id: params.warehouseId }, select: { code: true, name: true, type: true } })
     : null
-  const bookingBasis = warehouse ? warehouseBookingProofBasis(warehouse) : null
+  const bookingBasis = warehouse && !params.automaticBooking ? warehouseBookingProofBasis(warehouse) : null
   let wmsLogged = new Set<string>()
   if (!bookingBasis) {
     const assigned = await loggedWmsReturnUnitsAvailable(client, { orderId: params.orderId, productIds, refundId: params.refundId, quantities: params.quantities })

@@ -192,3 +192,15 @@ test('a row ADOPTED by a refund is that refund\'s parcel: it is never available 
   const client = proofClient({ inbox: [{ orderId: 'o', productId: 'p', qty: 1, adopted: true, status: 'RESTOCKED' }], refunds: [{ id: 'r3', orderId: 'o', createdAt: d(3), returnWarehouseId: std.id }], movements: [{ referenceId: 'r3', productId: 'p', qty: 1, toWarehouseId: std.id }], warehouses: [std] })
   assert.deepEqual((await judge(client, 'r3', 1)).unproven, ['p'])
 })
+
+test('a storefront refund sync booking into the default return warehouse is NOT proof, whatever its type; a person booking into it, or a logged return, still is', async () => {
+  const restock = { id: 'W-RES', code: 'RES', name: 'Restock', type: 'RESTOCK' }
+  const client = proofClient({ inbox: [], refunds: [{ id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: qua.id }], movements: [{ referenceId: 'r1', productId: 'p', qty: 1, toWarehouseId: qua.id }], warehouses: [std, qua, restock] })
+  const auto = (warehouseId: string) => splitReturnedProductsByProof(client as never, { orderId: 'o', warehouseId, productIds: ['p'], quantities: new Map([['p', 1]]), refundId: 'r1', automaticBooking: true })
+  assert.deepEqual((await auto(qua.id)).unproven, ['p'], 'refund sync into quarantine: a refund quantity is not proof')
+  assert.deepEqual((await auto(restock.id)).unproven, ['p'], 'nor into a Restock warehouse: the booking was automatic')
+  assert.equal((await judge(client, 'r1', 1, 'p', qua.id)).proven.get('p'), 'quarantine_booking', 'an operator booking into quarantine still proves (rule a)')
+  assert.equal((await judge(client, 'r1', 1, 'p', restock.id)).proven.get('p'), 'restock_warehouse_booking', 'a separate booking into Restock proves (rule b)')
+  const logged = proofClient({ inbox: [{ orderId: 'o', productId: 'p', qty: 1 }], refunds: [{ id: 'r1', orderId: 'o', createdAt: d(1), returnWarehouseId: qua.id }], movements: [{ referenceId: 'r1', productId: 'p', qty: 1, toWarehouseId: qua.id }], warehouses: [std, qua, restock] })
+  assert.equal((await splitReturnedProductsByProof(logged as never, { orderId: 'o', warehouseId: qua.id, productIds: ['p'], quantities: new Map([['p', 1]]), refundId: 'r1', automaticBooking: true })).proven.get('p'), 'wms_return_logged')
+})

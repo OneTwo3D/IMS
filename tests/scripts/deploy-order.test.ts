@@ -14803,6 +14803,7 @@ const CONSUMER_LABELS: ReadonlyArray<[RegExp, string]> = [
   [/db-encoding-check/, 'db-encoding-check.mjs'],
   [/npm run build/, 'npm run build'],
   [/check-wms-push-state-enum/, 'check-wms-push-state-enum.mjs'],
+  [/check-default-return-warehouse/, 'check-default-return-warehouse.mjs'],
   [/check-db-writers/, 'check-db-writers.mjs'],
   [/pg_dump/, 'pg_dump'],
   [/prisma migrate deploy/, 'prisma migrate deploy'],
@@ -14867,7 +14868,7 @@ for (const [name, lines, expectedConsumers, expectedClassified] of [
     'mechanism:release_db_connections',
   ]],
   ['deploy.sh', DEPLOY_LINES, [
-    'npm run build', 'check-wms-push-state-enum.mjs',
+    'npm run build', 'check-default-return-warehouse.mjs', 'check-wms-push-state-enum.mjs',
     'check-db-writers.mjs', 'prisma migrate deploy', 'check-prisma-drift.mjs',
     'check-app-db-object-access.mjs', 'run-migration-verifications.mjs',
   ], [
@@ -14877,6 +14878,7 @@ for (const [name, lines, expectedConsumers, expectedClassified] of [
     'mechanism:adopt_db_connections',
     'mechanism:release_db_connections',
     'consumer:npm run build', 'placement:pin "The build"',
+    'consumer:check-default-return-warehouse.mjs', 'placement:pin "The default return warehouse check"',
     'consumer:check-wms-push-state-enum.mjs', 'placement:pin "The WMS push-state vocabulary check"',
     'mechanism:fence_db_connections',
     'consumer:check-db-writers.mjs', 'placement:pin "The drain probe"',

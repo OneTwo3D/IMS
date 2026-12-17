@@ -24,6 +24,8 @@ export async function allocateBackordersForRefundReturn(params: {
   quantities: ReadonlyMap<string, number | string>
   refundId: string
   referenceLabel: string
+  /** The refund came from the storefront sync: its booking into the default return warehouse is automatic and is not proof by itself (physical-return-proof.ts). */
+  automaticBooking?: boolean
 }): Promise<{ allocatedFor: string[]; held: string[] }> {
   const outcome = { allocatedFor: [] as string[], held: [] as string[] }
   try {
@@ -31,7 +33,7 @@ export async function allocateBackordersForRefundReturn(params: {
     // read the parcel ledger half-way through each other's write.
     const split = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, params.orderId)
-      return splitReturnedProductsByProof(tx, { orderId: params.orderId, warehouseId: params.warehouseId, productIds: params.productIds, quantities: params.quantities, refundId: params.refundId })
+      return splitReturnedProductsByProof(tx, { orderId: params.orderId, warehouseId: params.warehouseId, productIds: params.productIds, quantities: params.quantities, refundId: params.refundId, automaticBooking: params.automaticBooking })
     })
     outcome.held = split.unproven
     outcome.allocatedFor = [...split.proven.keys()]
@@ -42,7 +44,7 @@ export async function allocateBackordersForRefundReturn(params: {
         action: 'refund_return_allocation_held',
         tag: 'stock',
         level: 'WARNING',
-        description: `${split.unproven.length} refunded product(s) on order ${params.orderRef} were not offered to backorders: a refund alone does not prove the goods are back. They count once booked into quarantine or the restock warehouse, or once a Fulfillable return is logged.`,
+        description: `${split.unproven.length} refunded product(s) on order ${params.orderRef} were not offered to backorders: a refund alone does not prove the goods are back. They count once booked into quarantine or the restock warehouse by a person, or once a Fulfillable return is logged (a storefront refund's automatic booking into the default return warehouse is not proof).`,
         metadata: { orderId: params.orderId, productIds: split.unproven, warehouseId: params.warehouseId },
       })
     }

@@ -301,7 +301,7 @@ test.describe.serial('@external @wc @xero WooCommerce bundle refund to Xero', ()
           country, "isDefault", "defaultReturnWarehouse", active, "createdAt", "updatedAt"
         ) values (
           ${sqlString(tempWarehouseId)}, ${sqlString(tempWarehouseCode)}, ${sqlString(`WC Bundle Test ${suffix}`)}, 'STANDARD', true, true,
-          'GB', true, true, true, now(), now()
+          'GB', true, false, true, now(), now()
         )
         on conflict (id) do update
         set code = excluded.code,
@@ -309,7 +309,7 @@ test.describe.serial('@external @wc @xero WooCommerce bundle refund to Xero', ()
             "availableForSale" = true,
             "syncToStore" = true,
             "isDefault" = true,
-            "defaultReturnWarehouse" = true,
+            "defaultReturnWarehouse" = false,
             active = true,
             "updatedAt" = now();
       `)
@@ -690,6 +690,8 @@ test.describe.serial('@external @wc @xero WooCommerce bundle refund to Xero', ()
             "updatedAt" = now()
         where id = ${sqlString(baseProductId)};
       `)
+      // At most one warehouse may carry the default-return flag (partial unique index): clear it everywhere, then restore the original holder.
+      psql(`update warehouses set "defaultReturnWarehouse" = false where "defaultReturnWarehouse";`)
       for (const [warehouseId, syncToStore, isDefault, defaultReturnWarehouse] of warehouseStates) {
         psql(`
           update warehouses

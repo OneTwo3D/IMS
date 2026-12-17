@@ -15,6 +15,7 @@ import {
   type PreflightStatus,
 } from '@/lib/ops/production-preflight'
 import { getWmsDespatchDateReadiness, type WmsDespatchDateStatus } from '@/lib/domain/wms/despatch-flags'
+import { checkDefaultReturnWarehouse, type DefaultReturnWarehouseVerdict } from '@/lib/domain/inventory/default-return-warehouse'
 import {
   evaluateReconciliationProof,
   mergeTiedNewestRuns,
@@ -139,6 +140,11 @@ export type RolloutReadinessAdapters = {
    * is off, the switch does not take effect (see lib/domain/wms/despatch-flags.ts), and the report says so.
    */
   despatchDateStatus?: () => Promise<WmsDespatchDateStatus>
+  /**
+   * The default return warehouse: exactly one active warehouse flagged, ideally QUARANTINE or RESTOCK. Optional: absent, nothing is judged.
+   * Without one, a refund with returned quantities restocks nothing and reverses no shipped cost of goods sold.
+   */
+  defaultReturnWarehouse?: () => Promise<DefaultReturnWarehouseVerdict>
 }
 
 export type CollectRolloutReadinessOptions = {
@@ -160,6 +166,26 @@ export function createDefaultRolloutReadinessAdapters(): RolloutReadinessAdapter
     collectAdminHealth: () => collectAdminHealth(),
     accountingReconciliationSnapshot: () => getAccountingReconciliationSnapshot(),
     despatchDateStatus: () => getWmsDespatchDateReadiness(),
+    defaultReturnWarehouse: () => checkDefaultReturnWarehouse(db),
+  }
+}
+
+/** Exactly one active default return warehouse is a blocker when zero or several (or the one is inactive); a type other than QUARANTINE or RESTOCK is a warning. Exported for its test. */
+export function classifyDefaultReturnWarehouse(verdict: DefaultReturnWarehouseVerdict): RolloutReadinessFinding[] {
+  const source = 'default-return-warehouse'
+  switch (verdict.status) {
+    case 'none':
+      return [{ id: 'default-return-warehouse:none', severity: 'blocker', source, message: verdict.message }]
+    case 'multiple':
+      return [{ id: 'default-return-warehouse:multiple', severity: 'blocker', source, message: verdict.message, details: { codes: verdict.codes } }]
+    case 'inactive':
+      return [{ id: 'default-return-warehouse:inactive', severity: 'blocker', source, message: verdict.message, details: { code: verdict.code } }]
+    case 'ok':
+      return [
+        ...(verdict.sellableMessage ? [{ id: 'default-return-warehouse:sellable', severity: 'blocker' as const, source, message: verdict.sellableMessage, details: { code: verdict.warehouse.code, availableForSale: verdict.warehouse.availableForSale ?? false, syncToStore: verdict.warehouse.syncToStore ?? false } }] : []),
+        ...(verdict.typeWarning ? [{ id: 'default-return-warehouse:type', severity: 'warning' as const, source, message: verdict.typeWarning, details: { code: verdict.warehouse.code, type: verdict.warehouse.type } }] : []),
+        ...(verdict.conflictWarning ? [{ id: 'default-return-warehouse:condition-check-conflict', severity: 'warning' as const, source, message: verdict.conflictWarning, details: { code: verdict.warehouse.code } }] : []),
+      ]
   }
 }
 
@@ -233,11 +259,12 @@ export async function collectRolloutReadiness(
   const timeoutMs = options.timeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_READINESS_CACHE_TTL_MS
   const staleAfter = new Date(now.getTime() + cacheTtlMs).toISOString()
-  const [preflightResult, adminHealthResult, reconciliation, despatchDateResult] = await Promise.all([
+  const [preflightResult, adminHealthResult, reconciliation, despatchDateResult, returnWarehouseResult] = await Promise.all([
     settleReadinessAdapter('production-preflight', adapters.runPreflight(), timeoutMs),
     settleReadinessAdapter('admin-health', adapters.collectAdminHealth(), timeoutMs),
     collectAccountingReconciliationReadiness(adapters, now, timeoutMs),
     adapters.despatchDateStatus ? settleReadinessAdapter('wms-despatch-date', adapters.despatchDateStatus(), timeoutMs) : Promise.resolve(null),
+    adapters.defaultReturnWarehouse ? settleReadinessAdapter('default-return-warehouse', adapters.defaultReturnWarehouse(), timeoutMs) : Promise.resolve(null),
   ])
 
   const blockers: RolloutReadinessFinding[] = []
@@ -256,6 +283,13 @@ export async function collectRolloutReadiness(
   if (despatchDateResult) {
     if (despatchDateResult.ok) warnings.push(...classifyDespatchDatePrerequisite(despatchDateResult.value))
     else warnings.push({ id: 'wms-despatch-date:unreadable', severity: 'warning', source: 'wms-despatch-date', message: 'The despatch-date switch and the inventory snapshot job could not be read, so their prerequisite was not checked.' })
+  }
+  if (returnWarehouseResult) {
+    if (returnWarehouseResult.ok) {
+      for (const finding of classifyDefaultReturnWarehouse(returnWarehouseResult.value)) (finding.severity === 'blocker' ? blockers : warnings).push(finding)
+    } else {
+      blockers.push({ id: 'default-return-warehouse:unreadable', severity: 'blocker', source: 'default-return-warehouse', message: 'The default return warehouse could not be read, so it was not checked (a go-live needs exactly one active default return warehouse).' })
+    }
   }
   const latestAccountingReconciliationRun = reconciliation.latest
   const accountingReconciliationProof = reconciliation.proof

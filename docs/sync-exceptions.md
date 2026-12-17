@@ -45,7 +45,7 @@ parts of the order the money came off and how much of each, in **GROSS (tax-incl
   carry no refundable value (a fully discounted item, a free gift, a line credited on an earlier
   refund), the automatic route restocks those units regardless, and a returned unit is a physical fact
   rather than an opinion about value. Such a line is added to the refund at **zero value**, so nothing
-  is credited for it. If no active default return warehouse is configured, the recording is **refused**
+  is credited for it. (The automatic sync of a refund with returned quantities does not refuse in that case: it records the refund, restocks nothing and reverses no shipped cost of goods sold, and says so with a WARNING on the order and an operator task, `REFUND_NO_RETURN_WAREHOUSE`; the order's `refund_synced` line names what happened.) If no active default return warehouse is configured, the manual recording is **refused**
   rather than crediting the money and dropping the units — set one in Settings → Warehouses and record
   the row again. A monetary-only park states no quantities and still records as money alone. Quantities
   on lines IMS cannot match to a product are recorded in the activity-log metadata
