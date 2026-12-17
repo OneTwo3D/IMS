@@ -885,6 +885,30 @@ test('--sku-exclusions: the repo owner list is copied into the run and named in 
   assert.ok(conflict.stdout.includes('CONFLICTING_EXCLUSION'))
 })
 
+test('--sku-exclusions is validated when the snapshot is taken: a malformed list is refused before anything is written, and a repeated flag is refused', async () => {
+  const write = (name: string, text: string) => { const file = path.join(fresh(name), 'list.csv'); mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); return file }
+  const bad: Array<[string, string, RegExp]> = [
+    ['wrong header', 'code,why\nA1,"x reason"\n', /header sku,reason/],
+    ['no reason', 'sku,reason\nA1,\n', /needs a written reason/],
+    ['bad sku', 'sku,reason\n#A1,"a reason"\n', /starts with "#"/],
+    ['one sku, two reasons', 'sku,reason\nA1,"first"\nA1,"second"\n', /different reasons/],
+    ['short row', 'sku,reason\nA1\n', /expected 2 cells|not a readable CSV/],
+  ]
+  for (const [name, text, pattern] of bad) {
+    const dir = fresh(`excl-bad-${name.replace(/ /g, '-')}`)
+    const result = await snapshotCli(['--out', dir, ...imsArgs(), '--sku-exclusions', write(`excl-src-${name.replace(/ /g, '-')}`, text)], loadPull())
+    assert.notEqual(result.code, 0, name)
+    assert.match(result.stderr, pattern, name)
+    assert.ok(!existsSync(path.join(dir, MANIFEST_FILE)), `${name}: nothing was written`)
+  }
+  // an exact duplicate row is fine (prepare reports DUPLICATE_EXCLUSION); a good list is accepted
+  assert.equal((await snapshotCli(['--out', fresh('excl-good'), ...imsArgs(), '--sku-exclusions', write('excl-src-good', 'sku,reason\nA1,"a reason"\nA1,"a reason"\n')], loadPull())).code, 0)
+  const list = write('excl-src-once', 'sku,reason\nA1,"a reason"\n')
+  const twice = await snapshotCli(['--out', fresh('excl-twice'), ...imsArgs(), '--sku-exclusions', list, '--sku-exclusions', list], loadPull())
+  assert.notEqual(twice.code, 0)
+  assert.match(twice.stderr, /--sku-exclusions may be given only once/)
+})
+
 test('a fully received line is set aside whatever its SKU or price, and counted by what it would have been refused for; an open line keeps every check', async () => {
   const run = async (edit: (text: string) => string) => {
     const dir = equivalentCsvDir()

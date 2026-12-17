@@ -568,3 +568,8 @@ export const APPLY_TIME_CHECKS: ReadonlyArray<{ id: string; area: string; check:
   { id: 'barcode-free', area: 'products', check: 'No barcode in the products file is already used by a product that exists in IMS.' },
   { id: 'product-parent-exists', area: 'products', check: 'A VARIANT\'s, KIT\'s or BOM\'s parent is in an earlier or the same file (proved here) or already in IMS.' },
 ]
+
+/** The identity of a purchase-order line in the zero-cost acceptance: the order key as the purchase-orders file states it, a bar, the SKU, both upper case and trimmed. */
+export function zeroCostPoLineKey(orderKey: string, sku: string): string {
+  return `${orderKey.trim().toUpperCase()}|${sku.trim().toUpperCase()}`
+}

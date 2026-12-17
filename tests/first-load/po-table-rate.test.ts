@@ -120,3 +120,19 @@ test('the CSV importer refuses a stated rate that is not exactly the table rate 
   const preview = await importPurchaseOrdersCsv(form(csv('1.31'), 'preview'))
   assert.match(JSON.stringify(preview), /always the table rate/, 'the dry run refuses it too')
 })
+
+// [mutation: the importer resolves the destination code without the "Available in purchase orders" check]
+test('the CSV importer refuses a destination warehouse whose "Available in purchase orders" flag is off, and still loads one whose flag is on', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const wh = await s.db.warehouse.create({ data: { code: 'PTR-NOPO', name: 'PTR no PO', type: 'STANDARD', availableForPurchaseOrders: false }, select: { id: true } })
+  const file = (code: string) => new File([`orderKey,supplierName,currency,destinationWarehouseCode,sku,qty,unitCostForeign\r\nCSV-WH-${++seq},PTR Supplier,EUR,${code},PTR-1,1,2\r\n`], 'po.csv')
+  const refused = await importPurchaseOrdersCsv(form(file('PTR-NOPO')))
+  assert.match(JSON.stringify(refused.errors ?? refused), /not available for purchase orders/)
+  assert.equal((refused as { created?: number }).created ?? 0, 0)
+  assert.equal(await s.db.purchaseOrder.findUnique({ where: { reference: `CSV-WH-${seq}` }, select: { id: true } }), null, 'no order was created')
+  const dry = await importPurchaseOrdersCsv(form(file('PTR-NOPO'), 'preview'))
+  assert.match(JSON.stringify(dry), /not available for purchase orders/, 'the dry run refuses it too')
+  await s.db.warehouse.update({ where: { id: wh.id }, data: { availableForPurchaseOrders: true } })
+  const ok = await importPurchaseOrdersCsv(form(file('PTR-NOPO')))
+  assert.equal((ok as { created?: number }).created, 1, JSON.stringify(ok))
+})

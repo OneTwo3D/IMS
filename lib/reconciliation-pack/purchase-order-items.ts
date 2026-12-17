@@ -43,6 +43,7 @@
  * input is inconclusive with a closed reason; nothing is converted or guessed. The module never throws.
  */
 
+import { percentDiscountOfTotal } from '@/lib/domain/purchasing/parse-discount'
 import { Prisma } from '@/app/generated/prisma/client'
 import { compareItem, decimalText, outcomeOfComparison, parseDecimalStrict, type CompareResult, type SideRow } from '@/lib/reconciliation-pack/compare'
 import { QOBLEX_BASE_CURRENCY, QOBLEX_PO_NUMBER_RE, R7_FX_MAX_RATE_AGE_DAYS, itemApplicability, type PackReasonCode, type PackSourceCode } from '@/lib/reconciliation-pack/constants'
@@ -89,7 +90,7 @@ function fromComparison(id: PoItemId, result: CompareResult): ItemInput {
 // One side each, as { identity -> figures }. Built before anything is compared; a malformed input ends here.
 // ---------------------------------------------------------------------------------------------
 
-export type Order = { key: KeyPart[]; token: string; currency: string; createdAt: string; value: Dec; lines: Map<string, { sku: string; outstanding: Dec }>; native: boolean; /** No first-load provenance: listed, never judged, never matched to the export. */ outOfScope: boolean; discount: Dec }
+export type Order = { key: KeyPart[]; token: string; currency: string; createdAt: string; value: Dec; lines: Map<string, { sku: string; outstanding: Dec; /** The quantity the line is STORED at (IMS: the load-time quantity; the report side: its own outstanding). */ qty: Dec }>; native: boolean; /** No first-load provenance: listed, never judged, never matched to the export. */ outOfScope: boolean; discount: Dec }
 type Side = { ok: true; orders: Map<string, Order> } | { ok: false; reason: PackReasonCode }
 
 const dec = (text: string): Dec | null => parseDecimalStrict(text)
@@ -111,7 +112,7 @@ export function imsSide(orders: readonly PoRow[], prefix: string, scope?: Readon
     const discount = dec(po.discount)
     if (discount === null) return { ok: false, reason: 'BAD_VALUE' }
     let value = new Dec(0)
-    const lines = new Map<string, { sku: string; outstanding: Dec }>()
+    const lines = new Map<string, { sku: string; outstanding: Dec; qty: Dec }>()
     for (const line of po.lines) {
       const qty = dec(line.qty)
       const received = dec(line.qtyReceived)
@@ -120,7 +121,7 @@ export function imsSide(orders: readonly PoRow[], prefix: string, scope?: Readon
       const outstanding = qty.minus(received)
       if (outstanding.isNegative()) return { ok: false, reason: 'BAD_VALUE' }
       if (lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
-      lines.set(line.sku, { sku: line.sku, outstanding })
+      lines.set(line.sku, { sku: line.sku, outstanding, qty })
       value = value.plus(outstanding.mul(cost))
     }
     out.set(token, { key, token, currency: po.currency, createdAt: po.createdAt, value: round6(value), lines, native: !explained, outOfScope, discount })
@@ -160,18 +161,19 @@ export function rateAt(currency: string, createdAt: string, rows: readonly FxRat
 }
 
 /**
- * The NET unit price of an open line of the report: its Price less the line's Discount (%), by the rule the first load wrote the discount with (the purchase-order form's
- * own: the discount is the percentage of qty x price rounded half-up to 4 decimal places, over the OUTSTANDING quantity the line was loaded at, and the stored unit cost
- * is the line's value after it divided by that quantity, UNROUNDED: IMS's unitCostBase is that figure converted and rounded once, as qoblexSide does). A blank or zero discount leaves the price as it is.
- * Null when the discount is not a plain decimal (the report reader refuses such a line first).
+ * The NET unit price of a line of the report: its Price less the line's Discount (%), by the rule the first load wrote the discount with, which is the purchase-order form's
+ * own and is ONE shared function (`percentDiscountOfTotal`, lib/domain/purchasing/parse-discount.ts): the percentage of the FLOAT product qty x price, rounded to 4 decimal
+ * places by Math.round(x * 10000) / 10000. `loadedQty` is the quantity the discount was spread over, the one IMS stored the line at (the first load loads the outstanding
+ * quantity at that time); the stored unit cost is the line's value after the discount divided by it, UNROUNDED (IMS's unitCostBase is that figure converted and rounded once,
+ * as qoblexSide does). A blank or zero discount leaves the price as it is, exactly. Null when the discount is not a plain decimal (the report reader refuses such a line first).
  */
-export function netUnitPrice(price: Dec, outstanding: Dec, lineDiscountPercent: string): Dec | null {
+export function netUnitPrice(price: Dec, loadedQty: Dec, lineDiscountPercent: string): Dec | null {
   const pct = dec(lineDiscountPercent === '' ? '0' : lineDiscountPercent)
   if (pct === null) return null
-  if (pct.isZero() || !outstanding.gt(0)) return price
-  const lineTotal = outstanding.mul(price)
-  const discount = lineTotal.mul(pct).div(100).toDecimalPlaces(4, Dec.ROUND_HALF_UP)
-  return lineTotal.minus(discount).div(outstanding)
+  if (pct.isZero() || !loadedQty.gt(0)) return price
+  const lineTotal = loadedQty.mul(price)
+  const discount = new Dec(percentDiscountOfTotal(loadedQty.toNumber() * price.toNumber(), pct.toNumber()).toFixed(4))
+  return lineTotal.minus(discount).div(loadedQty)
 }
 
 /**
@@ -192,7 +194,10 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
     if (outstanding.isZero()) continue
     const token = `order-ref\u0001${line.orderKey}`
     const booked = context.mine.get(token)
-    let unit = netUnitPrice(price, outstanding, line.lineDiscountPercent)
+    // The discount was spread over the quantity the line was LOADED at (IMS stores that quantity and fixes the unit cost with it), not over what is outstanding now, so a
+    // part-receipt does not move the net unit: the stored quantity of the matched IMS line is the divisor (its own outstanding when no IMS line matches).
+    const storedQty = booked?.lines.get(line.sku)?.qty
+    let unit = netUnitPrice(price, storedQty !== undefined && storedQty.gt(0) ? storedQty : outstanding, line.lineDiscountPercent)
     if (unit === null) return { ok: false, reason: 'BAD_VALUE' }
     let currency = ''
     if (booked !== undefined) {
@@ -211,9 +216,9 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
     }
     // a booked base-currency order is stored at six decimals (unitCostBase), so the net unit is rounded the same way before it is multiplied
     if (booked !== undefined && booked.currency === QOBLEX_BASE_CURRENCY) unit = round6(unit)
-    const have = out.get(token) ?? { key: [{ kind: 'order-ref', raw: line.orderKey }] as KeyPart[], token, currency, createdAt: booked?.createdAt ?? '', value: new Dec(0), lines: new Map<string, { sku: string; outstanding: Dec }>(), native: false, outOfScope: false, discount: new Dec(0) }
+    const have = out.get(token) ?? { key: [{ kind: 'order-ref', raw: line.orderKey }] as KeyPart[], token, currency, createdAt: booked?.createdAt ?? '', value: new Dec(0), lines: new Map<string, { sku: string; outstanding: Dec; qty: Dec }>(), native: false, outOfScope: false, discount: new Dec(0) }
     if (have.lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
-    have.lines.set(line.sku, { sku: line.sku, outstanding })
+    have.lines.set(line.sku, { sku: line.sku, outstanding, qty: outstanding })
     have.value = round6(have.value.plus(outstanding.mul(unit)))
     out.set(token, have)
   }

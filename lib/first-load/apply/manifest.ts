@@ -7,6 +7,7 @@
  * assertion nobody checked. Every problem is collected, so one run shows the whole list.
  */
 import path from 'node:path'
+import { zeroCostPoLineKey } from '../spec'
 import { normaliseStoreOrigin, parseVisibilityAttestation, type VisibilityAttestation } from '../snapshot'
 import {
   APPLY_MANIFEST_KEYS, APPLY_STEP_IDS, APPLY_WOO_SNAPSHOT_KEYS, RUN_ID_PATTERN, STEP_PREREQUISITES, SUPPORTED_BASE_CURRENCY, WAREHOUSE_PROFILE_KEYS, WAREHOUSE_TYPES,
@@ -22,6 +23,8 @@ export interface WarehouseProfile {
    * requires it to carry the flag (the database allows at most one flagged warehouse). `false`: the rail requires it NOT to carry the flag. Absent: the flag is not checked.
    */
   defaultReturnWarehouse?: boolean
+  /** Optional. The "Available in purchase orders" flag the rail requires the warehouse to carry (true or false). Absent: not checked. A warehouse a purchase order loads into must declare true. */
+  availableForPurchaseOrders?: boolean
 }
 
 export interface ApplyWooSnapshot {
@@ -44,6 +47,8 @@ export interface ApplyManifest {
   expectWarehouses: Record<string, WarehouseProfile>
   /** Normalised "UPPERSKU@UPPERWAREHOUSE", sorted, unique. */
   acceptZeroCost: string[]
+  /** The purchase-order lines ("ORDERKEY|SKU", the file's order key) whose zero net cost (a 100% discount) the operator accepts. Must EQUAL the zero-cost lines of the file. */
+  acceptZeroCostPoLines: string[]
   /** Normalised UPPER-CASE SKUs that must appear in NO prepared file (for example products the owner ruled out). */
   forbidSkus: string[]
   /** Location only: not part of the digest. */
@@ -100,6 +105,18 @@ export function normaliseZeroCostEntry(raw: string): string | null {
   if (sku === '' || warehouse === '' || !CODE_PATTERN.test(warehouse)) return null
   return `${sku.toUpperCase()}@${warehouse.toUpperCase()}`
 }
+
+/** "ORDERKEY|SKU": the order key is everything before the LAST "|" (the key is the file's, prefix included), the SKU after it. Null when it has no usable form. */
+export function normaliseZeroCostPoLineEntry(raw: string): string | null {
+  const bar = raw.lastIndexOf('|')
+  if (bar <= 0 || bar === raw.length - 1) return null
+  const orderKey = raw.slice(0, bar).trim()
+  const sku = raw.slice(bar + 1).trim()
+  if (orderKey === '' || sku === '') return null
+  return zeroCostPoLineKey(orderKey, sku)
+}
+
+export { zeroCostPoLineKey }
 
 export function zeroCostKey(sku: string, warehouseCode: string): string {
   return `${sku.trim().toUpperCase()}@${warehouseCode.trim().toUpperCase()}`
@@ -168,7 +185,9 @@ export function parseApplyManifest(text: string): ApplyManifest {
         if (typeof availableForSale !== 'boolean' || typeof syncToStore !== 'boolean') { fail(`apply manifest ${at}: availableForSale and syncToStore must both be true or false (nothing is defaulted)`); continue }
         const declaredDefaultReturn = (profile as Record<string, unknown>).defaultReturnWarehouse
         if (declaredDefaultReturn !== undefined && typeof declaredDefaultReturn !== 'boolean') { fail(`apply manifest ${at}.defaultReturnWarehouse must be true or false when given`); continue }
-        expectWarehouses[upper] = { type: type as WarehouseProfile['type'], availableForSale, syncToStore, ...(declaredDefaultReturn === undefined ? {} : { defaultReturnWarehouse: declaredDefaultReturn }) }
+        const declaredForPo = (profile as Record<string, unknown>).availableForPurchaseOrders
+        if (declaredForPo !== undefined && typeof declaredForPo !== 'boolean') { fail(`apply manifest ${at}.availableForPurchaseOrders must be true or false when given`); continue }
+        expectWarehouses[upper] = { type: type as WarehouseProfile['type'], availableForSale, syncToStore, ...(declaredDefaultReturn === undefined ? {} : { defaultReturnWarehouse: declaredDefaultReturn }), ...(declaredForPo === undefined ? {} : { availableForPurchaseOrders: declaredForPo }) }
       }
     }
   }
@@ -191,6 +210,21 @@ export function parseApplyManifest(text: string): ApplyManifest {
     }
   }
   if (!usesStock && acceptZeroCost.length > 0) fail('apply manifest acceptZeroCost is given but opening-stock is not a step')
+
+  const acceptZeroCostPoLines: string[] = []
+  if (raw.acceptZeroCostPoLines !== undefined) {
+    if (!Array.isArray(raw.acceptZeroCostPoLines)) fail('apply manifest acceptZeroCostPoLines must be a list of "ORDERKEY|SKU"')
+    else {
+      for (const [entryIndex, entry] of raw.acceptZeroCostPoLines.entries()) {
+        const normalised = typeof entry === 'string' ? normaliseZeroCostPoLineEntry(entry) : null
+        if (normalised === null) fail(`apply manifest acceptZeroCostPoLines entry ${entryIndex + 1} is not "ORDERKEY|SKU"`)
+        else if (acceptZeroCostPoLines.includes(normalised)) fail(`apply manifest acceptZeroCostPoLines entry ${entryIndex + 1} lists a line twice`)
+        else acceptZeroCostPoLines.push(normalised)
+      }
+      acceptZeroCostPoLines.sort()
+    }
+  }
+  if (!usesPurchaseOrders && acceptZeroCostPoLines.length > 0) fail('apply manifest acceptZeroCostPoLines is given but purchase-orders is not a step')
 
   const forbidSkus: string[] = []
   if (raw.forbidSkus !== undefined) {
@@ -249,6 +283,7 @@ export function parseApplyManifest(text: string): ApplyManifest {
     steps,
     expectWarehouses,
     acceptZeroCost,
+    acceptZeroCostPoLines,
     forbidSkus,
     restorePointDir: restorePointDir as string,
     wooSnapshot,
@@ -264,6 +299,7 @@ export function digestableManifest(manifest: ApplyManifest): unknown {
     steps: manifest.steps,
     expectWarehouses: manifest.expectWarehouses,
     acceptZeroCost: manifest.acceptZeroCost,
+    acceptZeroCostPoLines: manifest.acceptZeroCostPoLines,
     forbidSkus: manifest.forbidSkus,
     stockExtractedAt: manifest.stockExtractedAt,
     wooSnapshot: manifest.wooSnapshot === null ? null : { origin: manifest.wooSnapshot.origin, visibilityChecked: manifest.wooSnapshot.visibilityChecked },
