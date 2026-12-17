@@ -367,12 +367,12 @@ test('incoming stock: every line of an open regular order is written (the reader
   assert.deepEqual(file.excluded, { closedOrder: 1, draftOrder: 1 })
 })
 
-test('incoming stock: facts of an open order the report cannot see (tax inclusive, a currency that is not the supplier\'s, an order discount, not shipped to MIL1) make its status one the reader refuses', () => {
+test('incoming stock: facts of an open order the report cannot see (tax inclusive, a currency that is not the supplier\'s, an order discount, not shipped to MIL1 or Restock) make its status one the reader refuses', () => {
   const cases: Array<[string, (o: QoblexPull['purchaseOrders'][number]) => void]> = [
     ['TaxInclusive', (o) => { o.is_tax_inclusive = true }],
     ['CurrencyNotSupplierCurrency', (o) => { o.currency = 'GBP' }],
     ['OrderDiscount', (o) => { o.total_discount = 12.5 }],
-    ['NotShippedToMIL1', (o) => { o.shipping_location_id = 19195 }],
+    ['ShipToNotMilOrRestock', (o) => { o.shipping_location_id = 19195 }],
   ]
   for (const [reason, change] of cases) {
     const pull = loadPull()
@@ -391,6 +391,36 @@ test('incoming stock: facts of an open order the report cannot see (tax inclusiv
   done.purchaseOrders[1].line_items![0].received_quantity = 10
   done.purchaseOrders[1].shipping_location_id = 19195
   assert.equal(parseCsvStrict(buildIncomingStock(done).text.slice(1)).rows[2].cells[6], 'PartiallyReceived')
+})
+
+test('incoming stock: the destination is the order\'s own location: MIL1 and Restock load into MIL1 and RESTOCK, any other warehouse is refused', async () => {
+  const pull = loadPull()
+  const restock = pull.locations.find((l) => l.name.trim() === '3 Restock')
+  assert.ok(restock, 'the fixture has a Restock warehouse')
+  pull.purchaseOrders[0].shipping_location_id = restock.id
+  const parsed = parseCsvStrict(buildIncomingStock(pull).text.slice(1))
+  assert.deepEqual(parsed.rows.map((r) => [r.cells[5], r.cells[6], r.cells[13]]), [['PO900', 'Approved', '3 Restock'], ['PO900', 'Approved', '3 Restock'], ['PO901', 'PartiallyReceived', '1 MIL1'], ['PO901', 'PartiallyReceived', '1 MIL1']])
+  assert.deepEqual(incomingRefusals(pull.purchaseOrders[0], pull, 19301, restock.id), [])
+  assert.deepEqual(incomingRefusals(pull.purchaseOrders[0], pull, 19301, null), ['ShipToNotMilOrRestock'], 'Restock is only accepted when it exists')
+  const other = loadPull()
+  other.purchaseOrders[0].shipping_location_id = 19195
+  assert.equal(parseCsvStrict(buildIncomingStock(other).text.slice(1)).rows[0].cells[6], 'Open/Refused:ShipToNotMilOrRestock')
+})
+
+test('a PO received into Restock loads into RESTOCK through the generated map; a PO to another warehouse is refused (UNMAPPED_VALUE)', async () => {
+  const pull = loadPull()
+  pull.purchaseOrders[0].shipping_location_id = 20273
+  const dir = fresh('restock-run')
+  assert.equal((await snapshotCli(['--out', dir, ...imsArgs()], pull)).code, 0)
+  const ok = await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])
+  assert.ok(ok.stdout.includes('RESTOCK'), 'the report names the RESTOCK warehouse code')
+  assert.ok(!ok.stdout.includes('| purchase-order-lines | REJECTED | UNMAPPED_VALUE |'))
+  const other = loadPull()
+  other.purchaseOrders[0].shipping_location_id = 19195
+  const dir2 = fresh('cambridge-run')
+  assert.equal((await snapshotCli(['--out', dir2, ...imsArgs()], other)).code, 0)
+  const bad = await prepare(path.join(dir2, MANIFEST_FILE), ['--dry-run'])
+  assert.ok(bad.stdout.includes('| purchase-order-lines | REJECTED | UNMAPPED_VALUE | 2 |'))
 })
 
 test('incoming stock: a line\'s SKU is found through the variants when the order carries only the variant id; a discount and a foreign status reach the map unchanged', () => {

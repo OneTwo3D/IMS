@@ -306,7 +306,10 @@ export function incomingStatusText(order: ApiPurchaseOrder): string {
 }
 
 /** Facts of an order the Incoming report (and so the reader) cannot see and that would load it wrongly. Each becomes a status the status list refuses. */
-export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milLocationId: number | null): string[] {
+/** The warehouses an open order may be received into, by Qoblex location name (the destination is set when the order is entered): the label is what the map turns into the IMS code. */
+export const INCOMING_SHIP_TO_LABELS = ['1 MIL1', '3 Restock'] as const
+
+export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milLocationId: number | null, restockLocationId: number | null = null): string[] {
   const reasons: string[] = []
   if (order.is_tax_inclusive === true) reasons.push('TaxInclusive')
   const supplier = pull.suppliers.find((s) => s.id === order.supplier?.id)
@@ -314,7 +317,9 @@ export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milL
   const lineDiscount = (order.line_items ?? []).reduce((sum, l) => sum + (l.quantity ?? 0) * (l.price ?? 0) * ((l.discount ?? 0) / 100), 0)
   // each line's discount may be rounded by Qoblex to the cent: the tolerance is a cent plus half a cent per line
   if (order.total_discount !== null && order.total_discount !== undefined && Math.abs(order.total_discount - lineDiscount) > 0.01 + 0.005 * (order.line_items ?? []).length) reasons.push('OrderDiscount')
-  if (milLocationId === null || order.shipping_location_id !== milLocationId) reasons.push('NotShippedToMIL1')
+  // an order is received into MIL1 or RESTOCK, whichever was set when it was entered; any other (or no) destination is a refusal
+  const shipTo = order.shipping_location_id
+  if (shipTo === null || shipTo === undefined || (shipTo !== milLocationId && shipTo !== restockLocationId)) reasons.push('ShipToNotMilOrRestock')
   return reasons
 }
 
@@ -328,9 +333,11 @@ export function lineStillOpen(line: ApiPurchaseOrderLine): boolean {
 }
 
 export function buildIncomingStock(pull: QoblexPull): NativeFile {
-  const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference']
+  const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference', 'Ship To']
   const skuByVariant = new Map(pull.variants.map((v) => [v.id, text(v.sku)]))
   const mil = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '1 MIL1')
+  const restock = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '3 Restock')
+  const locationName = new Map(pull.locations.map((l) => [l.id, l.name.trim()]))
   const rows: string[][] = []
   const excluded: Record<string, number> = {}
   const count = (reason: string) => { excluded[reason] = (excluded[reason] ?? 0) + 1 }
@@ -343,15 +350,18 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
     if (order.status === 'Open' && lines.length === 0) count('openOrderWithoutLines')
     // A line whose quantity is unknown (null) is judged as still open, so the order is checked and the reader refuses the line (BAD_QTY).
     const outstanding = lines.some((l) => lineStillOpen(l))
-    const refusals = outstanding ? incomingRefusals(order, pull, mil?.id ?? null) : []
+    const refusals = outstanding ? incomingRefusals(order, pull, mil?.id ?? null, restock?.id ?? null) : []
     const status = refusals.length > 0 ? `Open/Refused:${refusals.join('+')}` : incomingStatusText(order)
+    // the Ship To cell is the location's name when it is one the map knows; an order that is refused for its destination keeps the real name (so the map refuses it too), one with nothing outstanding is set aside by the reader and needs none
+    const shipToName = order.shipping_location_id === null || order.shipping_location_id === undefined ? '' : locationName.get(order.shipping_location_id) ?? ''
+    const shipTo = (INCOMING_SHIP_TO_LABELS as readonly string[]).includes(shipToName) || outstanding ? shipToName : ''
     for (const line of lines) {
       const variantId = line.product_variant?.id ?? null
       const sku = text(line.product_variant?.sku) || (variantId === null ? '' : skuByVariant.get(variantId) ?? '')
       // Every line of an open order is written, fully received ones too: the reader sets those aside and reports them.
       rows.push([
         text(line.name), sku, exportDateText(order.created_at), '', exportDateText(order.due_date), text(order.number), status,
-        decimalText(line.quantity), decimalText(line.received_quantity), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference),
+        decimalText(line.quantity), decimalText(line.received_quantity), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference), shipTo,
       ])
     }
   }

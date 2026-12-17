@@ -367,6 +367,67 @@ export const QOBLEX_INCOMING_STOCK_MAP = `{
 }
 `
 
+/**
+ * The map for the incoming-stock file RENDERED FROM THE API. It differs from the hand-export map above in one way: the API knows each order's receiving location, so the file carries a
+ * trailing `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RESTOCK) instead of the constant MIL1. A hand-downloaded export has no such
+ * column and keeps the constant map; the reconciliation pack's copy is that one.
+ */
+export const QOBLEX_API_INCOMING_STOCK_MAP = `{
+  "formatVersion": 1,
+  "source": "qoblex",
+  "datasets": {
+    "purchase-order-lines": {
+      "expectedHeaders": [
+        "Product variant",
+        "SKU",
+        "Created on",
+        "Received on",
+        "Due On",
+        "Purchase Order",
+        "Status",
+        "Ordered Quantity",
+        "Received Quantity",
+        "Price",
+        "Discount (%)",
+        "Supplier",
+        "Supplier Reference",
+        "Ship To"
+      ],
+      "columns": {
+        "orderKey": "Purchase Order",
+        "supplierName": "Supplier",
+        "status": "Status",
+        "sku": "SKU",
+        "qtyOrdered": "Ordered Quantity",
+        "qtyReceived": "Received Quantity",
+        "unitCostForeign": "Price",
+        "lineDiscountPercent": "Discount (%)",
+        "supplierRef": "Supplier Reference",
+        "createdOn": "Created on",
+        "expectedDelivery": "Due On",
+        "destinationWarehouseCode": "Ship To"
+      },
+      "dateFormats": {
+        "createdOn": "ddd, MMM D YYYY",
+        "expectedDelivery": "ddd, MMM D YYYY"
+      },
+      "valueMaps": {
+        "status": {
+          "Approved": "OPEN",
+          "PartiallyReceived": "OPEN",
+          "Closed": "CLOSED"
+        },
+        "destinationWarehouseCode": {
+          "1 MIL1": "MIL1",
+          "3 Restock": "RESTOCK",
+          "": ""
+        }
+      }
+    }
+  }
+}
+`
+
 export const QOBLEX_CONTACTS_MAP = `{
   "formatVersion": 1,
   "source": "qoblex",
@@ -451,6 +512,6 @@ export const QOBLEX_CONTACTS_MAP = `{
 export const QOBLEX_NATIVE_MAP_FILES = {
   'stock-on-hand': { file: 'maps/qoblex-stock-on-hand.map.json', text: QOBLEX_STOCK_ON_HAND_MAP },
   bundles: { file: 'maps/qoblex-bundles.map.json', text: QOBLEX_BUNDLES_MAP },
-  'incoming-stock': { file: 'maps/qoblex-incoming-stock.map.json', text: QOBLEX_INCOMING_STOCK_MAP },
+  'incoming-stock': { file: 'maps/qoblex-incoming-stock.map.json', text: QOBLEX_API_INCOMING_STOCK_MAP },
   contacts: { file: 'maps/qoblex-contacts.map.json', text: QOBLEX_CONTACTS_MAP },
 } as const
