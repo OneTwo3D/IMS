@@ -728,6 +728,7 @@ model Warehouse {
   orderAllocations      OrderAllocation[]
   shipments             Shipment[]
   wmsBindings           ExternalWmsBinding[]
+  wmsReturnsBindings    ExternalWmsBinding[]   @relation("ExternalWmsBindingReturnsWarehouse")
   wmsAsnMaps            WmsAsnMap[]            @relation("WmsAsnMapWarehouse")
   wmsSyncJobs           WmsSyncJob[]           @relation("WmsSyncJobWarehouse")
   wmsStockSnapshots     WmsStockSnapshot[]     @relation("WmsStockSnapshotWarehouse")
@@ -5559,6 +5560,9 @@ model ExternalWmsBinding {
   /// Align-down only auto-applies while this is set; deleting the reason nulls it
   /// and align-down falls back to manual discrepancies.
   alignDownReasonId    String?
+  /// Where returns polled for this binding are staged and (by default) restocked. Null = the binding's own warehouse. Only the returns
+  /// inbox reads it (inbox row warehouse, restock default, 3PL write-off route); stock sync, align-down and dispatch never do.
+  returnsWarehouseId   String?
   lastStockSyncAt      DateTime?
   lastStockSyncStatus  WmsSyncJobStatus?
   /// q66in.4.6: last sync that completed its checks (SUCCEEDED/PARTIAL) — the
@@ -5571,10 +5575,12 @@ model ExternalWmsBinding {
   connection           WmsConnection          @relation(fields: [connectionId], references: [id], onDelete: Cascade)
   warehouse            Warehouse              @relation(fields: [warehouseId], references: [id])
   alignDownReason      AdjustmentReason?      @relation("ExternalWmsBindingAlignDownReason", fields: [alignDownReasonId], references: [id], onDelete: SetNull)
+  returnsWarehouse     Warehouse?             @relation("ExternalWmsBindingReturnsWarehouse", fields: [returnsWarehouseId], references: [id], onDelete: SetNull)
 
   @@unique([connector, warehouseId])
   @@unique([connector, externalWarehouseId])
   @@index([warehouseId])
+  @@index([returnsWarehouseId])
   @@map("external_wms_bindings")
 }
 

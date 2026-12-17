@@ -67,7 +67,8 @@ const db: Record<string, unknown> = {
     updateMany: async () => ({ count: 0 }),
   },
   externalWmsBinding: {
-    findFirst: async () => existingBindingRow,
+    // The returns-warehouse validation probes for ANOTHER active binding on a warehouse (where.warehouseId); there is none in this double.
+    findFirst: async ({ where }: { where?: { warehouseId?: string } } = {}) => (where?.warehouseId ? null : existingBindingRow),
     update: async ({ data }: { data: Record<string, unknown> }) => {
       // The handover's last-sync stamps are recorded apart from the save's own write.
       if ('lastStockSyncStatus' in data) { handoverStamps.push(data); return { id: 'bind-1' } }
@@ -92,6 +93,7 @@ const db: Record<string, unknown> = {
     findFirst: async () => runningSyncJob,
     create: async ({ data }: { data: Record<string, unknown> }) => { handoverJobs.push(data); return { id: 'handover-1' } },
   },
+  warehouse: { findUnique: async () => ({ active: true, type: 'STANDARD' }) },
   wmsAsnLineMap: { findMany: async () => [] },
   wmsStockSnapshot: { count: async () => 0 },
   wmsStockDiscrepancy: { count: async () => 0 },
@@ -698,4 +700,23 @@ test('a refused save leaves no handover: stale compare-and-set, and a live sync'
   assert.equal(live.success, false)
   assert.match(live.error ?? '', /stock sync is running/)
   assert.deepEqual([handoverJobs.length, handoverStamps.length, bindingUpdates.length], [0, 0, 0], 'live sync: no handover job, no stamps, no write')
+})
+
+test('a binding save audits the returns warehouse it moved, and an omitted value leaves it unchanged', async () => {
+  const { saveMintsoftBinding } = await loadActions()
+  const base = { id: 'bind-1', warehouseId: 'wh-1', externalWarehouseId: '7', active: true, stockSyncMode: 'NOTIFICATION_ONLY', stockMasterSystem: 'IMS', bundleSyncDirection: 'DISABLED', returnsMode: 'DISABLED', syncFrequencyMinutes: 60, reportRecipients: ['ops@example.test'] } as const
+  reset()
+  existingBindingRow = { ...BASE_BINDING, returnsWarehouseId: null }
+  assert.equal((await saveMintsoftBinding({ ...base, returnsWarehouseId: 'wh-rxt2' })).success, true)
+  const entry = logs.find((log) => log.action === 'mintsoft_binding_updated')
+  assert.deepEqual(entry?.metadata?.changed, ['returnsWarehouseId'])
+  assert.deepEqual(entry?.metadata?.after, { returnsWarehouseId: 'wh-rxt2' })
+  assert.equal(existingBindingRow?.returnsWarehouseId, 'wh-rxt2')
+
+  // A whole-binding save that does not send the field (the align-down handler) must not clear it.
+  assert.equal((await saveMintsoftBinding({ ...base, syncFrequencyMinutes: 30 })).success, true)
+  assert.equal(existingBindingRow?.returnsWarehouseId, 'wh-rxt2')
+  // An explicit null puts returns back on the binding warehouse.
+  assert.equal((await saveMintsoftBinding({ ...base, syncFrequencyMinutes: 30, returnsWarehouseId: null })).success, true)
+  assert.equal(existingBindingRow?.returnsWarehouseId, null)
 })

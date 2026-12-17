@@ -389,6 +389,7 @@ export function MintsoftClient({ data, configured }: Props) {
         discrepancyThresholds: binding.discrepancyThresholds ?? undefined,
         reportRecipients: binding.reportRecipients,
         alignDownReasonId: nextReasonId || null,
+        returnsWarehouseId: binding.returnsWarehouseId,
       })
 
       if (!result.success) {
@@ -397,6 +398,34 @@ export function MintsoftClient({ data, configured }: Props) {
       }
 
       flashSaved(nextReasonId ? 'Align-down reason saved — downward corrections enabled' : 'Align-down reason cleared — downward corrections manual')
+      router.refresh()
+    })
+  }
+
+  // saveMintsoftBinding replaces the whole binding, so send the row's current values alongside the new returns warehouse ('' = the binding's own).
+  function handleChangeReturnsWarehouse(binding: MintsoftBindingRow, nextWarehouseId: string) {
+    setError('')
+    startTransition(async () => {
+      const result = await saveMintsoftBinding({
+        id: binding.id,
+        warehouseId: binding.warehouseId,
+        externalWarehouseId: binding.externalWarehouseId,
+        active: binding.active,
+        stockSyncMode: binding.stockSyncMode as 'DISABLED' | 'NOTIFICATION_ONLY' | 'ALIGN_TO_WMS',
+        stockMasterSystem: binding.stockMasterSystem as 'IMS' | 'WMS',
+        bundleSyncDirection: binding.bundleSyncDirection as 'DISABLED' | 'IMS_TO_WMS' | 'WMS_TO_IMS',
+        returnsMode: binding.returnsMode as 'DISABLED' | 'POLL' | 'WEBHOOK',
+        syncFrequencyMinutes: binding.syncFrequencyMinutes,
+        discrepancyThresholds: binding.discrepancyThresholds ?? undefined,
+        reportRecipients: binding.reportRecipients,
+        alignDownReasonId: binding.alignDownReasonId,
+        returnsWarehouseId: nextWarehouseId || null,
+      })
+      if (!result.success) {
+        setError(result.error ?? 'Failed to update the returns warehouse')
+        return
+      }
+      flashSaved(nextWarehouseId ? 'Returns warehouse saved' : 'Returns now go to the binding warehouse')
       router.refresh()
     })
   }
@@ -678,6 +707,7 @@ export function MintsoftClient({ data, configured }: Props) {
             <TableRow>
               <TableHead>Warehouse</TableHead>
               <TableHead>Mintsoft Warehouse</TableHead>
+              <TableHead>Returns go to</TableHead>
               <TableHead>Mode</TableHead>
               <TableHead>Thresholds</TableHead>
               <TableHead>Recipients</TableHead>
@@ -689,7 +719,7 @@ export function MintsoftClient({ data, configured }: Props) {
           <TableBody>
             {data.bindings.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="py-6 text-center text-muted-foreground">
+                <TableCell colSpan={9} className="py-6 text-center text-muted-foreground">
                   No Mintsoft warehouse bindings yet.
                 </TableCell>
               </TableRow>
@@ -701,6 +731,27 @@ export function MintsoftClient({ data, configured }: Props) {
                     <div className="text-xs text-muted-foreground">{binding.warehouseName}</div>
                   </TableCell>
                   <TableCell className="font-mono text-xs">{binding.externalWarehouseId}</TableCell>
+                  <TableCell>
+                    <Select
+                      className="h-7 w-44 text-xs"
+                      aria-label={`Returns go to, for ${binding.warehouseCode}`}
+                      value={binding.returnsWarehouseId ?? ''}
+                      disabled={isPending || !binding.active}
+                      onChange={(event) => handleChangeReturnsWarehouse(binding, event.target.value)}
+                    >
+                      <option value="">Same as binding warehouse</option>
+                      {data.warehouses
+                        .filter((warehouse) => warehouse.active || warehouse.id === binding.returnsWarehouseId)
+                        .filter((warehouse) => !data.returnConditionCheckEnabled || warehouse.type !== 'QUARANTINE')
+                        .filter((warehouse) => warehouse.id === binding.warehouseId || !data.bindings.some((other) => other.active && other.id !== binding.id && other.warehouseId === warehouse.id))
+                        .map((warehouse) => (
+                          <option key={warehouse.id} value={warehouse.id}>
+                            {warehouse.code} · {warehouse.name}
+                          </option>
+                        ))}
+                    </Select>
+                    <p className="mt-1 max-w-44 text-[11px] text-muted-foreground">Where polled Mintsoft returns are staged and restocked.</p>
+                  </TableCell>
                   <TableCell>
                     <div className="text-sm">{binding.stockSyncMode}</div>
                     <div className="text-xs text-muted-foreground">
