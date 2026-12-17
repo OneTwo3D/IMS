@@ -14,6 +14,11 @@
  * of its replacement chain, so a mapping can be re-pointed at its own replacement) in Xero tax type, percentage, country (both global counts), reporting category, scheme posting type and compound
  * flag: the order import reads every one of them from the mapped rate. The first field that differs is named in the refusal.
  *
+ * OPT-IN `acceptCategoryDifference` (--accept-category-difference) widens "true duplicate" by exactly two differences, each listed per row, covered by the digest and named in the activity-log row:
+ *   (a) the source's reporting category is NULL and the target's is DOMESTIC;
+ *   (b) the source has no country and the target is GB (a case-only difference in the country code is already equal).
+ * Everything else still matches exactly (Xero tax type, percentage, scheme posting type, compound flag, target active), and a source or target reporting category of IOSS, VOEC or OSS is never accepted.
+ *
  * A re-pointed row is UNADOPTED afterwards: run `npm run woo:tax-plan -- --adopt` to stamp it against the live store rate (that step reads WooCommerce and sends nothing).
  * Dry run is the default of the command; the library never writes unless `apply` is passed with the digest.
  */
@@ -49,9 +54,36 @@ export type RepointRow = {
   xeroTaxType: string | null
   /** The first field that differs from the rate the mapping names now, when refused as NOT_A_DUPLICATE. */
   differs: string | null
+  /** With the opt-in: the differences from an exact duplicate this row was accepted with (empty for an exact duplicate). */
+  accepted: string[]
   refusal: RepointRefusal | null
 }
-export type RepointPlan = { rows: RepointRow[]; digest: string; applicable: number; refused: number }
+export type RepointPlan = { rows: RepointRow[]; digest: string; applicable: number; refused: number; acceptCategoryDifference: boolean }
+export type RepointOptions = { acceptCategoryDifference?: boolean }
+
+/** Reporting categories that feed the IOSS / VOEC / OSS scheme checks (lib/connectors/xero/scheme-posting-drift.ts): never a tolerated difference. */
+const SCHEME_CATEGORIES = new Set(['IOSS', 'VOEC', 'OSS'])
+const cat = (v: string | null | undefined): string => (v ?? '').trim().toUpperCase()
+const country = (v: string | null | undefined): string => (v ?? '').trim().toUpperCase()
+
+/**
+ * The differences the opt-in accepts between `reference` (the rate the mapping names now, at the end of its chain) and `to`: null when the pair differs in anything else (then it is refused as before),
+ * else the list (possibly empty, for an exact duplicate).
+ */
+export function acceptableRateDifferences(reference: RepointRate, to: RepointRate): string[] | null {
+  if (SCHEME_CATEGORIES.has(cat(reference.reportingCategory)) || SCHEME_CATEGORIES.has(cat(to.reportingCategory))) return differingRateField(reference, to) === null ? [] : null
+  const accepted: string[] = []
+  let adjusted: RepointRate = reference
+  if (cat(reference.reportingCategory) === '' && cat(to.reportingCategory) === 'DOMESTIC') {
+    accepted.push('reporting category NULL -> DOMESTIC')
+    adjusted = { ...adjusted, reportingCategory: to.reportingCategory }
+  }
+  if (country(reference.countryCode) === '' && country(to.countryCode) === 'GB') {
+    accepted.push('country none -> GB')
+    adjusted = { ...adjusted, countryCode: to.countryCode }
+  }
+  return differingRateField(adjusted, to) === null ? accepted : null
+}
 
 const ID = '[0-9A-Za-z_-]+'
 /** `<woo id>=<ims rate id>` -> typed; null on a malformed one. */
@@ -65,7 +97,8 @@ export function parseRepointChoices(args: readonly string[]): RepointChoice[] | 
   return out
 }
 
-export function planStorefrontMappingRepoint(choices: readonly RepointChoice[], mappings: readonly RepointMapping[], rates: readonly RepointRate[]): RepointPlan {
+export function planStorefrontMappingRepoint(choices: readonly RepointChoice[], mappings: readonly RepointMapping[], rates: readonly RepointRate[], options: RepointOptions = {}): RepointPlan {
+  const acceptCategoryDifference = options.acceptCategoryDifference === true
   const mappingBy = new Map(mappings.map((m) => [m.externalTaxRateId, m] as const))
   const rateBy = new Map(rates.map((r) => [r.id, r] as const))
   const seen = new Set<string>()
@@ -75,6 +108,7 @@ export function planStorefrontMappingRepoint(choices: readonly RepointChoice[], 
     const to = rateBy.get(choice.targetTaxRateId) ?? null
     let refusal: RepointRefusal | null = null
     let differs: string | null = null
+    let accepted: string[] = []
     if (seen.has(choice.externalTaxRateId)) refusal = 'DUPLICATE_CHOICE'
     else if (mapping === null) refusal = 'NO_SUCH_MAPPING'
     else if (to === null) refusal = 'TARGET_MISSING'
@@ -85,17 +119,24 @@ export function planStorefrontMappingRepoint(choices: readonly RepointChoice[], 
     else {
       const reference = from === null ? null : endOfReplacementChain(from, rateBy) ?? from
       differs = reference === null ? 'Xero tax type' : differingRateField(reference, to)
+      if (differs !== null && acceptCategoryDifference && reference !== null) {
+        const tolerated = acceptableRateDifferences(reference, to)
+        if (tolerated !== null) { accepted = tolerated; differs = null }
+      }
       if (differs !== null) refusal = 'NOT_A_DUPLICATE'
     }
     seen.add(choice.externalTaxRateId)
     return {
       externalTaxRateId: choice.externalTaxRateId, externalName: mapping?.externalName ?? null,
       fromTaxRateId: mapping?.taxRateId ?? null, fromName: from?.name ?? null,
-      toTaxRateId: choice.targetTaxRateId, toName: to?.name ?? null, xeroTaxType: to?.accountingTaxType ?? null, differs, refusal,
+      toTaxRateId: choice.targetTaxRateId, toName: to?.name ?? null, xeroTaxType: to?.accountingTaxType ?? null, differs, accepted, refusal,
     }
   })
-  const digest = createHash('sha256').update(JSON.stringify(rows.map((r) => [r.externalTaxRateId, r.fromTaxRateId, r.toTaxRateId, r.refusal, r.differs]))).digest('hex')
-  return { rows, digest, applicable: rows.filter((r) => r.refusal === null).length, refused: rows.filter((r) => r.refusal !== null).length }
+  // Without the flag the digest input is exactly what it was before the flag existed; with it, the flag and every accepted difference are covered.
+  const base = rows.map((r) => [r.externalTaxRateId, r.fromTaxRateId, r.toTaxRateId, r.refusal, r.differs])
+  const digestInput = acceptCategoryDifference ? { acceptCategoryDifference, rows: rows.map((r, i) => [...base[i]!, r.accepted]) } : base
+  const digest = createHash('sha256').update(JSON.stringify(digestInput)).digest('hex')
+  return { rows, digest, applicable: rows.filter((r) => r.refusal === null).length, refused: rows.filter((r) => r.refusal !== null).length, acceptCategoryDifference }
 }
 
 type Tx = {
@@ -119,9 +160,9 @@ async function snapshot(client: Pick<Tx, 'shoppingTaxRateMapping' | 'taxRate'>):
 }
 
 /** Read-only: the plan for the choices. */
-export async function previewStorefrontMappingRepoint(db: RepointDb, choices: readonly RepointChoice[]): Promise<RepointPlan> {
+export async function previewStorefrontMappingRepoint(db: RepointDb, choices: readonly RepointChoice[], options: RepointOptions = {}): Promise<RepointPlan> {
   const { mappings, rates } = await snapshot(db)
-  return planStorefrontMappingRepoint(choices, mappings, rates)
+  return planStorefrontMappingRepoint(choices, mappings, rates, options)
 }
 
 export type RepointApplyResult =
@@ -132,8 +173,8 @@ export type RepointApplyResult =
 export type RepointOperator = { osUser: string; host: string } | null
 
 /** Writes the plan whose digest the operator passed, or nothing. Any refused row refuses the whole run. */
-export async function applyStorefrontMappingRepoint(db: RepointDb, choices: readonly RepointChoice[], confirm: string, operator: RepointOperator = null): Promise<RepointApplyResult> {
-  if (choices.length === 0) return { outcome: 'REFUSED', code: 'NOTHING_CHOSEN', plan: planStorefrontMappingRepoint([], [], []) }
+export async function applyStorefrontMappingRepoint(db: RepointDb, choices: readonly RepointChoice[], confirm: string, operator: RepointOperator = null, options: RepointOptions = {}): Promise<RepointApplyResult> {
+  if (choices.length === 0) return { outcome: 'REFUSED', code: 'NOTHING_CHOSEN', plan: planStorefrontMappingRepoint([], [], [], options) }
   return db.$transaction(async (txNever) => {
     const tx = txNever as unknown as Tx
     // THE ORDER (tests/tax/storefront-mapping-lock-order-census.test.ts): the Xero tax-code lock, the mapping write lock, then the rate rows (every target in ONE statement, ascending id: the
@@ -146,7 +187,7 @@ export async function applyStorefrontMappingRepoint(db: RepointDb, choices: read
     // The shared mapping lock does not exclude another mapping writer (the Sync-page mapper, an import): the row lock does. Its UPDATE waits for this commit, or has committed before the snapshot below.
     await tx.$queryRaw(Prisma.sql`SELECT id FROM shopping_tax_rate_mappings WHERE connector = 'woocommerce' AND "externalTaxRateId" = ANY(${choices.map((c) => c.externalTaxRateId)}::text[]) ORDER BY id FOR UPDATE`)
     const { mappings, rates } = await snapshot(tx)
-    const plan = planStorefrontMappingRepoint(choices, mappings, rates)
+    const plan = planStorefrontMappingRepoint(choices, mappings, rates, options)
     if (plan.refused > 0) return { outcome: 'REFUSED' as const, code: 'PLAN_HAS_REFUSALS' as const, plan }
     if (plan.digest !== confirm) return { outcome: 'REFUSED' as const, code: 'DIGEST_MISMATCH' as const, plan }
     for (const row of plan.rows) {
@@ -156,8 +197,8 @@ export async function applyStorefrontMappingRepoint(db: RepointDb, choices: read
         data: {
           userId: null, entityType: 'SETTING', entityId: null, tag: 'sync', level: 'INFO',
           action: 'storefront_tax_mapping_repointed',
-          description: `WooCommerce tax rate ${row.externalTaxRateId} (${row.externalName ?? ''}) re-pointed from IMS rate "${row.fromName ?? ''}" to active rate "${row.toName ?? ''}" (Xero tax type ${row.xeroTaxType ?? ''}); ownership stamp cleared, adopt again`,
-          metadata: { externalTaxRateId: row.externalTaxRateId, fromTaxRateId: row.fromTaxRateId, toTaxRateId: row.toTaxRateId, xeroTaxType: row.xeroTaxType, planDigest: plan.digest, operator },
+          description: `WooCommerce tax rate ${row.externalTaxRateId} (${row.externalName ?? ''}) re-pointed from IMS rate "${row.fromName ?? ''}" to active rate "${row.toName ?? ''}" (Xero tax type ${row.xeroTaxType ?? ''}); ownership stamp cleared, adopt again${row.accepted.length > 0 ? `; accepted difference from an exact duplicate (--accept-category-difference): ${row.accepted.join('; ')}` : ''}`,
+          metadata: { externalTaxRateId: row.externalTaxRateId, fromTaxRateId: row.fromTaxRateId, toTaxRateId: row.toTaxRateId, xeroTaxType: row.xeroTaxType, planDigest: plan.digest, operator, acceptCategoryDifference: plan.acceptCategoryDifference, acceptedDifferences: row.accepted },
         },
       })
     }
