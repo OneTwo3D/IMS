@@ -39,6 +39,7 @@ import {
 } from './spec'
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { isPurchasableProductStatus } from '@/lib/products/lifecycle'
+import { parseDiscountInput } from '@/lib/domain/purchasing/parse-discount'
 import { joinVariantParents, type CatalogueView } from './variant-parents'
 import { planSkuRenames, type SkuRenameItem } from './sku-renames'
 import { boundProblems, type ProductStatusBinding, type VariantParentsBinding } from './snapshot'
@@ -2077,7 +2078,12 @@ function loadPurchaseOrders(run: Run): void {
     taxRateName: string
     taxRateValue: string
     qty: Dec
+    /** The price as the export states it (before the line discount). */
     unitCost: Dec
+    /** The line discount percent as written ("15" for 15%), '' when the line has none. */
+    discountPercent: string
+    /** The amount the discount takes off the line (qty x unitCost x percent, the purchase-order form's own rule), a non-negative Dec; 0 without a discount. */
+    discountAmount: Dec
     ordered: Dec
   }
   // The same purchase order line twice would DOUBLE the outstanding quantity. A line is identified by order, SKU and (when the export
@@ -2203,17 +2209,20 @@ function loadPurchaseOrders(run: Run): void {
     }
     // Nothing-outstanding lines (fully or over received) were set aside above, before the SKU and cost checks, so a line that reaches here has a quantity still to receive.
     const outstanding = ordered.value.sub(received.value)
-    // THE LINE DISCOUNT IS NEVER APPLIED (owner ruling 2026-10-26). The export's per-line Discount (%) would have to reduce the unit price; the load takes the price
-    // as written, so an OPEN line that carries a discount would import the GROSS price as its unit cost and overstate the order's value, landed cost and stock value
-    // (and the reconciliation would compare gross with gross). The line is refused instead. Only a line that is actually imported (open, quantity outstanding) is
-    // judged: a received or closed line is not loaded, so its discount changes nothing. A blank discount is 0.
+    // THE LINE DISCOUNT IS CARRIED INTO IMS (owner ruling 2026-12-17; it replaces the 2026-10-26 refusal). The export's per-line Discount (%) is a percentage of the
+    // line's value at the stated price. The purchase-orders file keeps the GROSS price in unitCostForeign and carries the discount beside it as lineDiscountStr ("15%") and
+    // lineDiscountForeign (the amount, computed by the purchase-order form's own rule over the OUTSTANDING quantity, which is the quantity the line is loaded at), exactly the
+    // two cells the importer reads and createPurchaseOrder turns into the net unit cost. Only a line that is actually imported (open, quantity outstanding) is judged:
+    // a received or closed line is not loaded, so its discount changes nothing. A blank discount is 0. A value that is not a number from 0 to 100 is BAD_DISCOUNT.
+    let discountPercent = ''
+    let discountAmount = new D(0)
     if (v.lineDiscountPercent.trim() !== '') {
       const discount = parseDecimal(v.lineDiscountPercent, 'lineDiscountPercent', { maxIntDigits: 3, maxDp: 6 })
       if (!discount.ok) { reject('BAD_DISCOUNT', discount.reason); continue }
       if (discount.value.gt(100)) { reject('BAD_DISCOUNT', `lineDiscountPercent ${JSON.stringify(v.lineDiscountPercent)} is above 100`); continue }
       if (!discount.value.isZero()) {
-        reject('PO_LINE_DISCOUNT_NOT_SUPPORTED', `order ${v.orderKey} line ${sku.sku} is open (${fmt(outstanding)} outstanding) and carries a ${fmt(discount.value)}% line discount, which this load does not apply: it would import the gross price ${fmt(cost.value)} as the unit cost. Resolve the line in the source (receive it, close it, or re-price it to the net price) and re-export`)
-        continue
+        discountPercent = fmt(discount.value)
+        discountAmount = new D(parseDiscountInput(`${discountPercent}%`, Number(outstanding.mul(cost.value).toFixed())).toFixed(4))
       }
     }
 
@@ -2263,7 +2272,7 @@ function loadPurchaseOrders(run: Run): void {
     candidates.push({
       row, orderKey: v.orderKey, sku: res.sku, key: sku.key, supplierName: inFile.name, currency, fxText, createdOn: fxCreatedOn, warehouse,
       pricesIncludeVat: vat, supplierRef: v.supplierRef, expectedDelivery: v.expectedDelivery, notes: v.notes,
-      taxRateName: v.taxRateName, taxRateValue, qty: outstanding, unitCost: cost.value, ordered: ordered.value,
+      taxRateName: v.taxRateName, taxRateValue, qty: outstanding, unitCost: cost.value, discountPercent, discountAmount, ordered: ordered.value,
     })
   }
   run.poOrdersNothingOutstanding = [...fullyReceivedOrders.values()].filter((t) => t.open === 0 && t.closed > 0).length
@@ -2278,26 +2287,28 @@ function loadPurchaseOrders(run: Run): void {
     }
     const fx = new D(list[0].fxText)
     const taxRate = new D(config.maxPurchaseTaxRate ?? '0')
-    const subtotalForeign = sum(list.map((l) => l.qty.mul(l.unitCost)))
+    // the order's value is the DISCOUNTED net: what the importer stores (quantity x price less the line discount)
+    const subtotalForeign = sum(list.map((l) => l.qty.mul(l.unitCost).sub(l.discountAmount)))
     const grossForeign = subtotalForeign.mul(new D(1).add(taxRate))
     const grossBase = grossForeign.div(fx)
     if (
       exceedsIntDigits(grossForeign, NUMERIC_LIMITS.orderValue.maxIntDigits)
       || exceedsIntDigits(grossBase, NUMERIC_LIMITS.orderValue.maxIntDigits)
-      || list.some((l) => exceedsIntDigits(l.unitCost.div(fx), NUMERIC_LIMITS.unitCostBaseColumn.maxIntDigits))
+      || list.some((l) => exceedsIntDigits(l.unitCost.div(fx), NUMERIC_LIMITS.unitCostBaseColumn.maxIntDigits)) // the gross price is the larger figure, so judging it covers the net unit cost
     ) {
       for (const l of list) run.add('purchase-order-lines', l.row.line, `${orderKey}/${l.sku}`, 'REJECTED', 'ORDER_VALUE_OUT_OF_RANGE', `the order's value (${fmt(grossForeign)} foreign, ${fmt(grossBase)} base, at the declared worst-case tax rate ${config.maxPurchaseTaxRate}) or a base unit cost is beyond what the purchase order columns can hold (14 integer digits for totals, 12 for a unit cost)`)
       continue
     }
     for (const l of list) run.add('purchase-order-lines', l.row.line, `${orderKey}/${l.sku}`, 'EMITTED', 'PO_LINE', 'outstanding quantity is in the purchase-orders import file')
     for (const l of list) if (l.warehouse) run.warehouses.add(l.warehouse)
-    const ordered = [...list].sort((a, b) => cmp(a.key, b.key) || cmp(fmt(a.qty), fmt(b.qty)) || cmp(a.unitCost.toFixed(), b.unitCost.toFixed()))
+    const ordered = [...list].sort((a, b) => cmp(a.key, b.key) || cmp(fmt(a.qty), fmt(b.qty)) || cmp(a.unitCost.toFixed(), b.unitCost.toFixed()) || cmp(a.discountAmount.toFixed(), b.discountAmount.toFixed()))
     run.poOutputs.push({
       key: orderKey,
       rows: ordered.map((l) => {
         const cells: Record<string, string> = {
           orderKey: `${prefix}${orderKey}`, supplierName: l.supplierName, currency: l.currency, fxRateToBase: l.fxText,
           destinationWarehouseCode: l.warehouse, sku: l.sku, qty: fmt(l.qty), unitCostForeign: fmt(l.unitCost),
+          lineDiscountForeign: l.discountPercent === '' ? '' : fmt(l.discountAmount), lineDiscountStr: l.discountPercent === '' ? '' : `${l.discountPercent}%`,
           taxRateName: l.taxRateName, taxRateValue: l.taxRateValue, pricesIncludeVat: l.pricesIncludeVat,
           supplierRef: l.supplierRef, expectedDelivery: l.expectedDelivery, notes: l.notes, createdOn: l.createdOn,
         }

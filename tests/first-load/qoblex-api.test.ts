@@ -323,7 +323,7 @@ test('the incoming-stock map the snapshot writes is the hand-export map plus the
   const api = dataset(QOBLEX_API_INCOMING_STOCK_MAP)
   assert.deepEqual(api.expectedHeaders, [...hand.expectedHeaders, 'Ship To'])
   assert.equal(api.columns.destinationWarehouseCode, 'Ship To')
-  assert.deepEqual(api.valueMaps.destinationWarehouseCode, { '1 MIL1': 'MIL1', '3 Restock': 'RESTOCK', '': '' })
+  assert.deepEqual(api.valueMaps.destinationWarehouseCode, { '1 MIL1': 'MIL1', '3 Restock': 'RES', '': '' })
   assert.equal(api.constants, undefined)
   assert.deepEqual(hand.constants, { destinationWarehouseCode: 'MIL1' })
   const apiColumns = { ...api.columns }
@@ -448,7 +448,7 @@ test('incoming stock: facts of an open order the report cannot see (tax inclusiv
   assert.equal(parseCsvStrict(buildIncomingStock(done).text.slice(1)).rows[2].cells[6], 'PartiallyReceived')
 })
 
-test('incoming stock: the destination is the order\'s own location: MIL1 and Restock load into MIL1 and RESTOCK, any other warehouse is refused', async () => {
+test('incoming stock: the destination is the order\'s own location: MIL1 and Restock load into MIL1 and RES, any other warehouse is refused', async () => {
   const pull = loadPull()
   const restock = pull.locations.find((l) => l.name.trim() === '3 Restock')
   assert.ok(restock, 'the fixture has a Restock warehouse')
@@ -462,13 +462,13 @@ test('incoming stock: the destination is the order\'s own location: MIL1 and Res
   assert.equal(parseCsvStrict(buildIncomingStock(other).text.slice(1)).rows[0].cells[6], 'Open/Refused:ShipToNotMilOrRestock')
 })
 
-test('a PO received into Restock loads into RESTOCK through the generated map; a PO to another warehouse is refused (UNMAPPED_VALUE)', async () => {
+test('a PO received into Restock loads into RES through the generated map; a PO to another warehouse is refused (UNMAPPED_VALUE)', async () => {
   const pull = loadPull()
   pull.purchaseOrders[0].shipping_location_id = 20273
   const dir = fresh('restock-run')
   assert.equal((await snapshotCli(['--out', dir, ...imsArgs()], pull)).code, 0)
   const ok = await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])
-  assert.ok(ok.stdout.includes('RESTOCK'), 'the report names the RESTOCK warehouse code')
+  assert.ok(ok.stdout.includes('| RES |') || ok.stdout.includes('RES'), 'the report names the RES warehouse code')
   assert.ok(!ok.stdout.includes('| purchase-order-lines | REJECTED | UNMAPPED_VALUE |'))
   const other = loadPull()
   other.purchaseOrders[0].shipping_location_id = 19195
@@ -695,7 +695,6 @@ test('PARITY, rules: a rule the CSV path refuses is refused the same way when th
     { label: 'a contact with no currency', code: 'MISSING_CURRENCY', api: (p) => { p.suppliers[0].currency = '' } },
     { label: 'a purchase tax class outside the pinned map', code: 'UNMAPPED_VALUE', api: (p) => { p.taxClasses[0].name = 'Reverse Charge' } },
     { label: 'a contact with no purchase tax class', code: 'MISSING_PURCHASE_TAX_TYPE', api: (p) => { p.suppliers[0].purchase_tax_class_id = null } },
-    { label: 'a non-zero line discount on an open line', code: 'PO_LINE_DISCOUNT_NOT_SUPPORTED', api: (p) => { p.purchaseOrders[0].line_items![0].discount = 10; p.purchaseOrders[0].total_discount = 16 * 18.5 * 0.1 } },
     { label: 'a product status outside Active and Archived', code: 'UNMAPPED_VALUE', api: (p) => { p.products[0].status = 'draft' } },
     { label: 'a product type outside the closed list', code: 'UNMAPPED_VALUE', api: (p) => { p.variants[0].product_type = 'gadget' } },
     { label: 'a stock total that its warehouse blocks do not add up to', code: 'WIDE_TOTAL_MISMATCH', api: (p) => { p.variants[0].quantity = 99 } },

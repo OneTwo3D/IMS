@@ -19,6 +19,7 @@ import { createPurchaseOrder, updatePurchaseOrder, getSupplierLastPrices, type P
 import { createSupplier, type SupplierRow } from '@/app/actions/suppliers'
 import { previewPoLineMargins, type PoMarginPreview } from '@/app/actions/purchase-order-margin'
 import { updateProductListPrice } from '@/app/actions/product-list-price'
+import { parseDiscountInput as parseDiscount } from '@/lib/domain/purchasing/parse-discount'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import type { ProductRow } from '@/app/actions/products'
 import type { CurrencyRow } from '@/app/actions/currencies'
@@ -200,18 +201,6 @@ type AdditionalCost = {
 
 function makeKey() {
   return Math.random().toString(36).slice(2)
-}
-
-/** Parse a discount string: "10%" → percentage of lineTotal, "5" → absolute amount. */
-function parseDiscount(input: string, lineTotal: number): number {
-  const s = input.trim()
-  if (!s) return 0
-  if (s.endsWith('%')) {
-    const pct = parseFloat(s.slice(0, -1))
-    return isNaN(pct) ? 0 : Math.round((lineTotal * pct / 100) * 10000) / 10000
-  }
-  const abs = parseFloat(s)
-  return isNaN(abs) ? 0 : abs
 }
 
 /** A price string without trailing zeros, for the edit box: "10.500000" becomes "10.5". */

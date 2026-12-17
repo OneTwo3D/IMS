@@ -36,7 +36,7 @@ function ims(fixture: Fixture = {}) {
       balances: [],
     },
     products: skus.map((sku) => ({ id: pid(sku), sku, type: 'SIMPLE', active: true, lifecycleStatus: 'ACTIVE', parentId: null })),
-    warehouses: (fixture.warehouses ?? ['MIL1', 'CAMBRIDGE', 'RXT2']).map((code) => ({ id: wid(code), code, active: !(fixture.inactive ?? []).includes(code) })),
+    warehouses: (fixture.warehouses ?? ['MIL1', 'CBG', 'RXT2']).map((code) => ({ id: wid(code), code, active: !(fixture.inactive ?? []).includes(code) })),
     wmsBindings: (fixture.bindings ?? ['RXT2']).map((code) => ({ connector: 'x', warehouseId: wid(code), warehouseCode: code, externalWarehouseId: '1', active: true, stockSyncMode: 'NOTIFICATION_ONLY', alignmentConfirmed: false })),
   }
   const port = async (options: ImsReadOptions): Promise<ImsRead> => {
@@ -62,11 +62,11 @@ const run2 = (id: 'R2' | 'R5', stock: ReturnType<typeof lot>[], fixture: Fixture
 // ---- R2 -----------------------------------------------------------------------------------------
 
 test('R2 passes when the non-3PL positions agree exactly, naming both sources; a 3PL location in the file is set aside', async () => {
-  const { item, port } = await run2('R2', [lot('SKU-1', 'MIL1', '10'), lot('SKU-2', 'CAMBRIDGE', '4'), lot('SKU-3', 'RXT2', '7')], { snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '10' }, { sku: 'SKU-2', code: 'CAMBRIDGE', qty: '4' }] })
+  const { item, port } = await run2('R2', [lot('SKU-1', 'MIL1', '10'), lot('SKU-2', 'CBG', '4'), lot('SKU-3', 'RXT2', '7')], { snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '10' }, { sku: 'SKU-2', code: 'CBG', qty: '4' }] })
   assert.equal(item.outcome, 'pass')
   assert.deepEqual(item.proof, { kind: 'compared' })
   assert.deepEqual(item.sources, [...getPackItem('R2').sources])
-  assert.deepEqual(keys(item, 'bothEqual'), ['SKU-1|MIL1', 'SKU-2|CAMBRIDGE'])
+  assert.deepEqual(keys(item, 'bothEqual'), ['SKU-1|MIL1', 'SKU-2|CBG'])
   // the snapshot is asked for the cycle date, and for nothing else the item does not use
   assert.equal(port.calls.length, 1)
   assert.equal(port.calls[0]!.asOf, ASOF)
@@ -75,13 +75,13 @@ test('R2 passes when the non-3PL positions agree exactly, naming both sources; a
 
 // [mutation: comparison by total instead of by identity / the warehouse dropped from the key]
 test('R2 IDENTITY SWAP: the same quantities in the other warehouse, or under the other SKU, are two findings, never equal', async () => {
-  const stock = [lot('SKU-1', 'MIL1', '10'), lot('SKU-2', 'CAMBRIDGE', '4')]
-  const swappedWarehouse = await run2('R2', stock, { snaps: [{ sku: 'SKU-1', code: 'CAMBRIDGE', qty: '10' }, { sku: 'SKU-2', code: 'MIL1', qty: '4' }] })
+  const stock = [lot('SKU-1', 'MIL1', '10'), lot('SKU-2', 'CBG', '4')]
+  const swappedWarehouse = await run2('R2', stock, { snaps: [{ sku: 'SKU-1', code: 'CBG', qty: '10' }, { sku: 'SKU-2', code: 'MIL1', qty: '4' }] })
   assert.equal(swappedWarehouse.item.outcome, 'fail')
   assert.deepEqual(swappedWarehouse.item.reasons, ['DIFFERENCES'])
-  assert.deepEqual(keys(swappedWarehouse.item, 'onlyIms'), ['SKU-1|CAMBRIDGE', 'SKU-2|MIL1'])
-  assert.deepEqual(keys(swappedWarehouse.item, 'onlyVendor'), ['SKU-1|MIL1', 'SKU-2|CAMBRIDGE'])
-  const swappedSku = await run2('R2', stock, { snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '4' }, { sku: 'SKU-2', code: 'CAMBRIDGE', qty: '10' }] })
+  assert.deepEqual(keys(swappedWarehouse.item, 'onlyIms'), ['SKU-1|CBG', 'SKU-2|MIL1'])
+  assert.deepEqual(keys(swappedWarehouse.item, 'onlyVendor'), ['SKU-1|MIL1', 'SKU-2|CBG'])
+  const swappedSku = await run2('R2', stock, { snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '4' }, { sku: 'SKU-2', code: 'CBG', qty: '10' }] })
   assert.equal(swappedSku.item.outcome, 'fail')
   assert.equal(keys(swappedSku.item, 'bothDiffer').length, 2)
 })
@@ -127,7 +127,7 @@ test('R2: everything zero on both sides passes only on the snapshot run row; wit
 test('R2 location mapping fails closed: a declared non-3PL location IMS does not hold, or holds as a 3PL\'s, is NO_POPULATION_RECORD; so is a manifest with no non-3PL location', async () => {
   const stock = [lot('SKU-1', 'MIL1', '10')]
   const snaps = [{ sku: 'SKU-1', code: 'MIL1', qty: '10' }]
-  const unknown = await run2('R2', stock, { snaps, warehouses: ['CAMBRIDGE'] })
+  const unknown = await run2('R2', stock, { snaps, warehouses: ['CBG'] })
   assert.deepEqual([unknown.item.outcome, unknown.item.reasons], ['inconclusive', ['NO_POPULATION_RECORD']])
   const bound = await run2('R2', stock, { snaps, bindings: ['MIL1'] })
   assert.deepEqual([bound.item.outcome, bound.item.reasons], ['inconclusive', ['NO_POPULATION_RECORD']])
@@ -150,29 +150,29 @@ test('R2 snapshot problems: a product or warehouse the snapshot names that IMS d
 
 // [mutation: the equality of the manifest's codes with IMS's eligible set removed / the active filter / the bound filter]
 test('THE POPULATION IS IMS\'S: an eligible warehouse the manifest and export leave out cannot be hidden (R2 and R5 are NO_POPULATION_RECORD); all eligible listed passes; inactive and bound ones are correctly out', async () => {
-  const stock = [lot('SKU-1', 'MIL1', '10', '2.5'), lot('SKU-2', 'CAMBRIDGE', '4', '10')]
-  const snaps: Snap[] = [{ sku: 'SKU-1', code: 'MIL1', qty: '10', value: '25' }, { sku: 'SKU-2', code: 'CAMBRIDGE', qty: '4', value: '40' }]
+  const stock = [lot('SKU-1', 'MIL1', '10', '2.5'), lot('SKU-2', 'CBG', '4', '10')]
+  const snaps: Snap[] = [{ sku: 'SKU-1', code: 'MIL1', qty: '10', value: '25' }, { sku: 'SKU-2', code: 'CBG', qty: '4', value: '40' }]
   // an unbound, active IMS warehouse that holds stock which would differ, omitted from the manifest and the export
   const hidden: Snap[] = [...snaps, { sku: 'SKU-9', code: 'MIL2', qty: '99', value: '990' }]
   for (const id of ['R2', 'R5'] as const) {
-    const out = await run2(id, stock, { snaps: hidden, warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2', 'MIL2'], skus: ['SKU-1', 'SKU-2', 'SKU-9'] })
+    const out = await run2(id, stock, { snaps: hidden, warehouses: ['MIL1', 'CBG', 'RXT2', 'MIL2'], skus: ['SKU-1', 'SKU-2', 'SKU-9'] })
     assert.deepEqual([out.item.outcome, out.item.reasons], ['inconclusive', ['NO_POPULATION_RECORD']], id)
     // all eligible listed (the stock file and manifest now name it too, with matching stock): decided
-    const listed = await run2(id, [...stock, lot('SKU-9', 'MIL2', '99', '10')], { snaps: hidden, warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2', 'MIL2'], skus: ['SKU-1', 'SKU-2', 'SKU-9'] }, [...LOCATIONS, { code: 'MIL2', company: 'ACME', threePl: false }])
+    const listed = await run2(id, [...stock, lot('SKU-9', 'MIL2', '99', '10')], { snaps: hidden, warehouses: ['MIL1', 'CBG', 'RXT2', 'MIL2'], skus: ['SKU-1', 'SKU-2', 'SKU-9'] }, [...LOCATIONS, { code: 'MIL2', company: 'ACME', threePl: false }])
     assert.equal(listed.item.outcome, 'pass', `${id} ${JSON.stringify(listed.item.reasons)}`)
     // and with the omitted warehouse's stock different, it fails by identity instead of being skipped
-    const differs = await run2(id, [...stock, lot('SKU-9', 'MIL2', '98', '10')], { snaps: hidden, warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2', 'MIL2'], skus: ['SKU-1', 'SKU-2', 'SKU-9'] }, [...LOCATIONS, { code: 'MIL2', company: 'ACME', threePl: false }])
+    const differs = await run2(id, [...stock, lot('SKU-9', 'MIL2', '98', '10')], { snaps: hidden, warehouses: ['MIL1', 'CBG', 'RXT2', 'MIL2'], skus: ['SKU-1', 'SKU-2', 'SKU-9'] }, [...LOCATIONS, { code: 'MIL2', company: 'ACME', threePl: false }])
     assert.equal(differs.item.outcome, 'fail', id)
     // an eligible warehouse the manifest calls 3PL is left out of the comparison all the same: refused
-    const wrongFlag = await run2(id, stock, { snaps, warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2'], bindings: [] })
+    const wrongFlag = await run2(id, stock, { snaps, warehouses: ['MIL1', 'CBG', 'RXT2'], bindings: [] })
     assert.deepEqual([wrongFlag.item.outcome, wrongFlag.item.reasons], ['inconclusive', ['NO_POPULATION_RECORD']], `${id}: RXT2 is unbound and active in IMS but the manifest calls it 3PL`)
     // an INACTIVE unbound warehouse is out while it holds nothing; with stock it is never skipped
-    const quiet = await run2(id, stock, { snaps: [...snaps, { sku: 'SKU-8', code: 'OLD1', qty: '0', value: '0' }], warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2', 'OLD1'], inactive: ['OLD1'], skus: ['SKU-1', 'SKU-2', 'SKU-8'] })
+    const quiet = await run2(id, stock, { snaps: [...snaps, { sku: 'SKU-8', code: 'OLD1', qty: '0', value: '0' }], warehouses: ['MIL1', 'CBG', 'RXT2', 'OLD1'], inactive: ['OLD1'], skus: ['SKU-1', 'SKU-2', 'SKU-8'] })
     assert.equal(quiet.item.outcome, 'pass', `${id} ${JSON.stringify(quiet.item.reasons)}`)
-    const holding = await run2(id, stock, { snaps: [...snaps, { sku: 'SKU-8', code: 'OLD1', qty: '5', value: '50' }], warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2', 'OLD1'], inactive: ['OLD1'], skus: ['SKU-1', 'SKU-2', 'SKU-8'] })
+    const holding = await run2(id, stock, { snaps: [...snaps, { sku: 'SKU-8', code: 'OLD1', qty: '5', value: '50' }], warehouses: ['MIL1', 'CBG', 'RXT2', 'OLD1'], inactive: ['OLD1'], skus: ['SKU-1', 'SKU-2', 'SKU-8'] })
     assert.deepEqual([holding.item.outcome, holding.item.reasons], ['inconclusive', ['NO_POPULATION_RECORD']], `${id}: stock in an inactive warehouse`)
     // an inactive warehouse listed as a non-3PL location is not eligible: refused, not compared
-    const listedInactive = await run2(id, stock, { snaps, warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2'], inactive: ['CAMBRIDGE'] })
+    const listedInactive = await run2(id, stock, { snaps, warehouses: ['MIL1', 'CBG', 'RXT2'], inactive: ['CBG'] })
     assert.deepEqual([listedInactive.item.outcome, listedInactive.item.reasons], ['inconclusive', ['NO_POPULATION_RECORD']], id)
     // a bound warehouse is out: stock there is not compared
     const bound = await run2(id, stock, { snaps: [...snaps, { sku: 'SKU-7', code: 'RXT2', qty: '77', value: '770' }], skus: ['SKU-1', 'SKU-2', 'SKU-7'] })
@@ -182,8 +182,8 @@ test('THE POPULATION IS IMS\'S: an eligible warehouse the manifest and export le
 
 // [mutation: a snapshot row of an unknown warehouse skipped]
 test('snapshot stock in a warehouse IMS does not hold at all is SNAPSHOT_UNAVAILABLE, never skipped', async () => {
-  const stock = [lot('SKU-1', 'MIL1', '10', '2.5'), lot('SKU-2', 'CAMBRIDGE', '4', '10')]
-  const out = await run2('R2', stock, { snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '10', value: '25' }, { sku: 'SKU-2', code: 'CAMBRIDGE', qty: '4', value: '40' }, { sku: 'SKU-1', code: 'GHOST', qty: '3', value: '3' }], warehouses: ['MIL1', 'CAMBRIDGE', 'RXT2'] })
+  const stock = [lot('SKU-1', 'MIL1', '10', '2.5'), lot('SKU-2', 'CBG', '4', '10')]
+  const out = await run2('R2', stock, { snaps: [{ sku: 'SKU-1', code: 'MIL1', qty: '10', value: '25' }, { sku: 'SKU-2', code: 'CBG', qty: '4', value: '40' }, { sku: 'SKU-1', code: 'GHOST', qty: '3', value: '3' }], warehouses: ['MIL1', 'CBG', 'RXT2'] })
   assert.deepEqual([out.item.outcome, out.item.reasons], ['inconclusive', ['SNAPSHOT_UNAVAILABLE']])
 })
 
@@ -211,11 +211,11 @@ const snapV = (sku: string, code: string, value: string, over: Partial<Snap> = {
 const r5 = (stock: Parameters<typeof run2>[1], snaps: Snap[], locations?: readonly QoblexLocation[], fixture: Fixture = {}) => run2('R5', stock, { snaps, ...(locations ? { warehouses: locations.map((l) => l.code), bindings: locations.filter((l) => l.threePl).map((l) => l.code) } : {}), ...fixture }, locations)
 
 test('R5 passes when each warehouse and each company agrees, and names both sources', async () => {
-  // SKU-1 qty 10 x 2.5 = 25 in MIL1; SKU-2 qty 4 x 10 = 40 in CAMBRIDGE; one company holds both
-  const { item } = await r5([lot('SKU-1', 'MIL1', '10', '2.5'), lot('SKU-2', 'CAMBRIDGE', '4', '10'), lot('SKU-3', 'RXT2', '7', '1')], [snapV('SKU-1', 'MIL1', '25'), snapV('SKU-2', 'CAMBRIDGE', '40')])
+  // SKU-1 qty 10 x 2.5 = 25 in MIL1; SKU-2 qty 4 x 10 = 40 in CBG; one company holds both
+  const { item } = await r5([lot('SKU-1', 'MIL1', '10', '2.5'), lot('SKU-2', 'CBG', '4', '10'), lot('SKU-3', 'RXT2', '7', '1')], [snapV('SKU-1', 'MIL1', '25'), snapV('SKU-2', 'CBG', '40')])
   assert.equal(item.outcome, 'pass')
   assert.deepEqual(item.sources, [...getPackItem('R5').sources])
-  assert.deepEqual(keys(item, 'bothEqual'), ['COMPANY|ACME', 'CAMBRIDGE', 'MIL1'].sort())
+  assert.deepEqual(keys(item, 'bothEqual'), ['COMPANY|ACME', 'CBG', 'MIL1'].sort())
   assert.deepEqual(keys(item, 'outOfPopulation'), [])
 })
 
@@ -266,24 +266,24 @@ test('R5 lists every (SKU, warehouse) differing by MORE than 0.5% of the larger,
 
 // [mutation: the company total dropped / computed from the wrong warehouses / the warehouse identity dropped]
 test('R5 judges every warehouse AND every company: offsetting warehouse differences net out at the company but the warehouses still fail; a swap of two warehouses\' values fails', async () => {
-  const stock = [lot('SKU-1', 'MIL1', '1', '500'), lot('SKU-2', 'CAMBRIDGE', '1', '700')]
-  const offsetting = await r5(stock, [snapV('SKU-1', 'MIL1', '700'), snapV('SKU-2', 'CAMBRIDGE', '500')])
+  const stock = [lot('SKU-1', 'MIL1', '1', '500'), lot('SKU-2', 'CBG', '1', '700')]
+  const offsetting = await r5(stock, [snapV('SKU-1', 'MIL1', '700'), snapV('SKU-2', 'CBG', '500')])
   assert.equal(offsetting.item.outcome, 'fail')
-  assert.deepEqual(keys(offsetting.item, 'bothDiffer'), ['CAMBRIDGE', 'MIL1'])
+  assert.deepEqual(keys(offsetting.item, 'bothDiffer'), ['CBG', 'MIL1'])
   assert.deepEqual(keys(offsetting.item, 'bothEqual'), ['COMPANY|ACME'], 'the company total agrees: the swap is only visible per warehouse')
-  const twoCompanies: QoblexLocation[] = [{ code: 'MIL1', company: 'ACME', threePl: false }, { code: 'CAMBRIDGE', company: 'BETA', threePl: false }]
-  const split = await r5(stock, [snapV('SKU-1', 'MIL1', '700'), snapV('SKU-2', 'CAMBRIDGE', '500')], twoCompanies)
-  assert.deepEqual(keys(split.item, 'bothDiffer'), ['CAMBRIDGE', 'COMPANY|ACME', 'COMPANY|BETA', 'MIL1'])
+  const twoCompanies: QoblexLocation[] = [{ code: 'MIL1', company: 'ACME', threePl: false }, { code: 'CBG', company: 'BETA', threePl: false }]
+  const split = await r5(stock, [snapV('SKU-1', 'MIL1', '700'), snapV('SKU-2', 'CBG', '500')], twoCompanies)
+  assert.deepEqual(keys(split.item, 'bothDiffer'), ['CBG', 'COMPANY|ACME', 'COMPANY|BETA', 'MIL1'])
   // a warehouse's own totals sum its lots; a company's sum its warehouses'
-  const sums = await r5([lot('SKU-1', 'MIL1', '2', '10'), lot('SKU-2', 'MIL1', '1', '5'), lot('SKU-3', 'CAMBRIDGE', '1', '3')], [snapV('SKU-1', 'MIL1', '20'), snapV('SKU-2', 'MIL1', '5'), snapV('SKU-3', 'CAMBRIDGE', '3')])
+  const sums = await r5([lot('SKU-1', 'MIL1', '2', '10'), lot('SKU-2', 'MIL1', '1', '5'), lot('SKU-3', 'CBG', '1', '3')], [snapV('SKU-1', 'MIL1', '20'), snapV('SKU-2', 'MIL1', '5'), snapV('SKU-3', 'CBG', '3')])
   assert.equal(sums.item.outcome, 'pass')
-  assert.deepEqual(sums.item.entries!.bothEqual!.map((e) => [e.key, e.ims, e.vendor]).sort(), [['CAMBRIDGE', '3', '3'], ['COMPANY|ACME', '28', '28'], ['MIL1', '25', '25']])
+  assert.deepEqual(sums.item.entries!.bothEqual!.map((e) => [e.key, e.ims, e.vendor]).sort(), [['CBG', '3', '3'], ['COMPANY|ACME', '28', '28'], ['MIL1', '25', '25']])
 })
 
 test('R5 sets a 3PL location aside on both sides; a warehouse with no stock is a zero total on both sides, not a missing identity', async () => {
   const { item } = await r5([lot('SKU-1', 'MIL1', '1', '10'), lot('SKU-3', 'RXT2', '1', '999')], [snapV('SKU-1', 'MIL1', '10'), snapV('SKU-3', 'RXT2', '999')])
   assert.equal(item.outcome, 'pass')
-  assert.deepEqual(item.entries!.bothEqual!.map((e) => [e.key, e.ims, e.vendor]).sort(), [['CAMBRIDGE', '0', '0'], ['COMPANY|ACME', '10', '10'], ['MIL1', '10', '10']])
+  assert.deepEqual(item.entries!.bothEqual!.map((e) => [e.key, e.ims, e.vendor]).sort(), [['CBG', '0', '0'], ['COMPANY|ACME', '10', '10'], ['MIL1', '10', '10']])
 })
 
 // [mutation: the currency / rate / cost / reliability checks removed]

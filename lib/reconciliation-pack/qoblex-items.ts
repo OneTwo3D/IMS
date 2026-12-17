@@ -103,7 +103,7 @@ export async function readImsPositions(readIms: (options: ImsReadOptions) => Pro
 
   // THE POPULATION COMES FROM IMS, NOT FROM THE FILE. The eligible set is every ACTIVE IMS warehouse that has NO WMS binding of any connector
   // and any state (a bound warehouse is a 3PL's: IMS holds no feed for its stock, F8). Every warehouse TYPE is eligible (STANDARD, QUARANTINE and
-  // RESTOCK): the native Qoblex map reports all three kinds of location (MIL1, RESTOCK and QUARANTINE-CAMBRIDGE beside CAMBRIDGE), and the
+  // RESTOCK): the native Qoblex map reports all three kinds of location (MIL1, RES and QAR beside CBG), and the
   // location labels map to IMS warehouse codes (qoblex-native-map.ts). The manifest's non-3PL codes must EQUAL that set exactly: an eligible
   // warehouse the manifest leaves out would hide whatever it holds, and a code that is not eligible (unknown, inactive, bound) is not compared.
   const boundIds = new Set(bindingList.map((b) => b.warehouseId))

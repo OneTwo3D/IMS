@@ -159,15 +159,19 @@ export function rateAt(currency: string, createdAt: string, rows: readonly FxRat
   return new Dec([...rates][0]!)
 }
 
-/** True when a line of the report still has a quantity outstanding and carries a non-zero per-line discount (blank is 0; a malformed one was refused when the report was read). */
-export function hasOpenDiscountedLine(lines: readonly QoblexPoLine[]): boolean {
-  return lines.some((line) => {
-    const ordered = dec(line.qtyOrdered)
-    const received = dec(line.qtyReceived)
-    const discount = dec(line.lineDiscountPercent === '' ? '0' : line.lineDiscountPercent)
-    if (ordered === null || received === null || discount === null) return false
-    return ordered.minus(received).gt(0) && !discount.isZero()
-  })
+/**
+ * The NET unit price of an open line of the report: its Price less the line's Discount (%), by the rule the first load wrote the discount with (the purchase-order form's
+ * own: the discount is the percentage of qty x price rounded half-up to 4 decimal places, over the OUTSTANDING quantity the line was loaded at, and the stored unit cost
+ * is the line's value after it divided by that quantity, UNROUNDED: IMS's unitCostBase is that figure converted and rounded once, as qoblexSide does). A blank or zero discount leaves the price as it is.
+ * Null when the discount is not a plain decimal (the report reader refuses such a line first).
+ */
+export function netUnitPrice(price: Dec, outstanding: Dec, lineDiscountPercent: string): Dec | null {
+  const pct = dec(lineDiscountPercent === '' ? '0' : lineDiscountPercent)
+  if (pct === null) return null
+  if (pct.isZero() || !outstanding.gt(0)) return price
+  const lineTotal = outstanding.mul(price)
+  const discount = lineTotal.mul(pct).div(100).toDecimalPlaces(4, Dec.ROUND_HALF_UP)
+  return lineTotal.minus(discount).div(outstanding)
 }
 
 /**
@@ -188,7 +192,8 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
     if (outstanding.isZero()) continue
     const token = `order-ref\u0001${line.orderKey}`
     const booked = context.mine.get(token)
-    let unit = price
+    let unit = netUnitPrice(price, outstanding, line.lineDiscountPercent)
+    if (unit === null) return { ok: false, reason: 'BAD_VALUE' }
     let currency = ''
     if (booked !== undefined) {
       currency = booked.currency
@@ -202,8 +207,10 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
         rate = found
         rates.set(token, rate)
       }
-      if (booked.currency !== QOBLEX_BASE_CURRENCY) unit = round6(price.div(rate))
+      if (booked.currency !== QOBLEX_BASE_CURRENCY) unit = round6(unit.div(rate))
     }
+    // a booked base-currency order is stored at six decimals (unitCostBase), so the net unit is rounded the same way before it is multiplied
+    if (booked !== undefined && booked.currency === QOBLEX_BASE_CURRENCY) unit = round6(unit)
     const have = out.get(token) ?? { key: [{ kind: 'order-ref', raw: line.orderKey }] as KeyPart[], token, currency, createdAt: booked?.createdAt ?? '', value: new Dec(0), lines: new Map<string, { sku: string; outstanding: Dec }>(), native: false, outOfScope: false, discount: new Dec(0) }
     if (have.lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
     have.lines.set(line.sku, { sku: line.sku, outstanding })
@@ -306,10 +313,7 @@ export async function runPoItem(id: PoItemId, context: PoItemContext): Promise<I
       if (!fx.ok) return inconclusive(id, SOURCES, fx.reason)
       fxRates = fx.value
     }
-    // A per-line discount on an open Qoblex line: the report's Price is the GROSS price and the pack does not apply the discount, so R7 would compare a gross price with
-    // IMS's cost. The first-load tool refuses such a line, so no IMS order can carry the same figure; R7 is inconclusive with the closed code for a value one side
-    // carries and the other cannot (VALUE_SHAPE_MISMATCH) rather than ever comparing gross against gross. R8 compares quantities and is unaffected.
-    if (id === 'R7' && hasOpenDiscountedLine(lines)) return inconclusive(id, SOURCES, 'VALUE_SHAPE_MISMATCH')
+    // A per-line discount on an open Qoblex line is applied on this side (netUnitPrice), as the first load applied it, so IMS's net cost is compared with the report's net price.
     const theirs = qoblexSide(lines, { mine: mine.orders, fxRates })
     if (!theirs.ok) return inconclusive(id, SOURCES, theirs.reason)
 

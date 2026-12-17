@@ -28,7 +28,7 @@ export function productsCsv(rows: readonly ProductRow[]): string {
 
 export const LOCATIONS: QoblexLocation[] = [
   { code: 'MIL1', company: 'ACME', threePl: false },
-  { code: 'CAMBRIDGE', company: 'ACME', threePl: false },
+  { code: 'CBG', company: 'ACME', threePl: false },
   { code: 'RXT2', company: 'ACME', threePl: true },
 ]
 
@@ -49,7 +49,7 @@ export type ExportOptions = {
 
 export const DEFAULT_STOCK = stockCsv([
   { sku: 'SKU-1', location: 'MIL1', qty: '10', unitCost: '2.5' },
-  { sku: 'SKU-2', location: 'CAMBRIDGE', qty: '4', unitCost: '10' },
+  { sku: 'SKU-2', location: 'CBG', qty: '4', unitCost: '10' },
   { sku: 'SKU-3', location: 'RXT2', qty: '7', unitCost: '1' },
 ])
 export const DEFAULT_PRODUCTS = productsCsv([{ sku: 'SKU-1' }, { sku: 'SKU-2' }, { sku: 'SKU-3' }])

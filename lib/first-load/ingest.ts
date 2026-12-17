@@ -931,7 +931,7 @@ export function ingestDataset(dataset: DatasetName, bytes: Uint8Array, file: str
     const at = totalIndex.get('qty') ?? ghostQtyIndex
     return at !== undefined && at >= 0 ? clean(cells[at]) : '(not read)'
   }
-  // A ghost is zero only when the total AND every warehouse cell say so: a total of 0 over MIL1 +5 / CAMBRIDGE -5 is stock the export shows.
+  // A ghost is zero only when the total AND every warehouse cell say so: a total of 0 over MIL1 +5 / CBG -5 is stock the export shows.
   const ghostCells = (cells: string[]): { text: string; zero: boolean } => {
     const parts: string[] = []
     let zero = true

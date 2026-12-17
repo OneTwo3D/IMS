@@ -41,8 +41,8 @@
  *                                               non-inventory item has none; the first-load tool refuses opening stock for both). Those rows are counted
  *                                               by the ingest (rowsSkipped), not read as lots, and the counts are listed (R14 qoblex-rows-skipped). A row of ANY other kind is refused by the ingest
  *                                               (UNLISTED_ROW_KIND), never dropped. State: the same keep/skip lists as the products (Deleted skipped).
- *             wide (blocks, label -> warehouse code, totals, uniqueBy sku)  the warehouse labels map to the fixed codes MIL1, CAMBRIDGE, RESTOCK,
- *                                               QUARANTINE-CAMBRIDGE, RXT2; the quantity of each block must add up to the report's all-warehouses
+ *             wide (blocks, label -> warehouse code, totals, uniqueBy sku)  the warehouse labels map to the fixed codes MIL1, CBG, RES,
+ *                                               QAR, RXT2; the quantity of each block must add up to the report's all-warehouses
  *                                               total or the row is refused, and a repeated SKU refuses every row carrying it.
  * LIMIT: the labels kit, bom and non-inventory are the ones R14 needs but NO real export read so far carries them (the real stock-on-hand report
  * has only simple, variable and Unknown types and only the Active state): they are mapped so that the day an export carries them R14 classifies them, and
@@ -253,9 +253,9 @@ export const QOBLEX_NATIVE_COLUMN_MAP = `{
         "blockStart": "after-label",
         "warehouses": {
           "1 MIL1": "MIL1",
-          "2 Cambridge Warehouse": "CAMBRIDGE",
-          "3 Restock": "RESTOCK",
-          "4 Quarantaine Cambridge": "QUARANTINE-CAMBRIDGE",
+          "2 Cambridge Warehouse": "CBG",
+          "3 Restock": "RES",
+          "4 Quarantaine Cambridge": "QAR",
           "5 RXT2": "RXT2"
         },
         "blockColumns": {
@@ -291,8 +291,8 @@ export const QOBLEX_NATIVE_COLUMN_MAP = `{
  *
  * EVERY TRANSFORM IN IT, and why none can change a compared value:
  *   columns orderKey/supplierName/status/sku/qtyOrdered/qtyReceived/unitCostForeign/lineDiscountPercent/supplierRef/createdOn/expectedDelivery  header renames only.
- *                                              (lineDiscountPercent, the per-line Discount (%), is READ but never applied: the first-load tool refuses an open line that has a
- *                                              non-zero one, and R7 is inconclusive on such a line, so a gross price is never compared with a gross price.)
+ *                                              (lineDiscountPercent, the per-line Discount (%), is READ here and carried into IMS by the first-load tool (the net unit cost is the
+ *                                              gross price less the discount); R7 applies the same discount to the report's price (netUnitPrice), so net is compared with net.)
  *   constants.destinationWarehouseCode MIL1   the report has no destination column; the pack never reads the warehouse of an order.
  *   (no currency column: the report has NO currency or rate, and neither the pack nor the pinned map carries a supplier-to-currency or currency-to-rate table.
  *   The currency of an order is the one IMS RECORDED on the purchase order, and its rate is the central fx_rates row (purchase-order-items.ts).)
@@ -410,7 +410,7 @@ export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
         },
         "destinationWarehouseCode": {
           "1 MIL1": "MIL1",
-          "3 Restock": "RESTOCK",
+          "3 Restock": "RES",
           "": ""
         }
       }

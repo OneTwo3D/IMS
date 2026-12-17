@@ -1360,7 +1360,7 @@
      "quantity": 10,
      "received_quantity": 4,
      "price": 0.4,
-     "discount": 0,
+     "discount": 20,
      "eta": null,
      "is_fully_received": false
     },
@@ -1380,7 +1380,7 @@
    ],
    "currency": "EUR",
    "is_tax_inclusive": false,
-   "total_discount": 0,
+   "total_discount": 0.8,
    "shipping_location_id": 19301,
    "last_updated_at": "2026-10-01T10:00:00Z"
   },

@@ -215,7 +215,7 @@ test('the native column map is read once and parsed by the first-load ingest; a 
   const map = readFileSync(path.join(nativeDir, 'maps/qoblex-stock-on-hand.map.json'), 'utf8')
   const dir = writeExport(bases, {
     stock: clean, products: null,
-    locations: ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' })),
+    locations: ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' })),
     extra: { 'map.json': map, 'stock.csv': clean },
     patch: (m) => {
       m.stock = { file: 'stock.csv', sha256: sha256(clean), columnMap: { file: 'map.json', sha256: sha256(map) } }
@@ -231,7 +231,7 @@ test('the native column map is read once and parsed by the first-load ingest; a 
   // not a qoblex map
   const wrong = map.replace('"source": "qoblex"', '"source": "wms"')
   assert.notEqual(wrong, map)
-  const bad = writeExport(bases, { stock: clean, products: null, locations: ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: false })), extra: { 'map.json': wrong, 'stock.csv': clean }, patch: (m) => { m.stock = { file: 'stock.csv', sha256: sha256(clean), columnMap: { file: 'map.json', sha256: sha256(wrong) } } } })
+  const bad = writeExport(bases, { stock: clean, products: null, locations: ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: false })), extra: { 'map.json': wrong, 'stock.csv': clean }, patch: (m) => { m.stock = { file: 'stock.csv', sha256: sha256(clean), columnMap: { file: 'map.json', sha256: sha256(wrong) } } } })
   assert.equal(partReason(read(bad), 'stock'), 'COLUMN_MAP_NOT_NATIVE')
 })
 
@@ -243,7 +243,7 @@ test('THE NATIVE MAP COVERS THE TYPES AND STATES R14 NEEDS: kit, bom, non-invent
   const template = clean.find((line) => line.includes('"SYN-1001"'))!
   const map = readFileSync(path.join(nativeDir, 'maps/qoblex-stock-on-hand.map.json'), 'utf8')
   const row = (sku: string, type: string, state: string) => template.replace('"SYN-1001"', `"${sku}"`).replace('"Active","Unknown","simple"', `"${state}","Unknown","${type}"`)
-  const locations = ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
+  const locations = ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
   const exportOf = (extra: string[]) => {
     const csv = [...clean.filter((line) => line !== ''), ...extra, ''].join('\r\n')
     return read(writeExport(bases, {
@@ -288,7 +288,7 @@ test('a column map cannot change what is compared: ONLY the repository\'s native
   const clean = readFileSync(path.join(nativeDir, 'stock-on-hand.csv'), 'utf8').split('\r\n').filter((line) => !/^"[^"]*","SYN-[0-9A-Z-]*","[^"]*","[^"]*","[^"]*","[Uu]nknown"/.test(line)).join('\r\n')
   const nativeText = readFileSync(path.join(nativeDir, 'maps/qoblex-stock-on-hand.map.json'), 'utf8')
   const original = JSON.parse(nativeText) as { datasets: Record<string, Record<string, unknown>> }
-  const locations = ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
+  const locations = ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
   const exportWithText = (map: string | null) => read(writeExport(bases, { stock: clean, products: null, locations, extra: { 'map.json': map ?? '', 'stock.csv': clean }, patch: (man) => {
     const ref = { file: 'stock.csv', sha256: sha256(clean), ...(map === null ? {} : { columnMap: { file: 'map.json', sha256: sha256(map) } }) }
     man.stock = ref; man.products = ref
@@ -348,7 +348,7 @@ test('a SKU or warehouse code the ingest would trim or normalise is IDENTITY_NOT
   const nativeDir = path.join(process.cwd(), 'tests/first-load/fixtures/qoblex-native')
   const nativeText = readFileSync(path.join(nativeDir, 'maps/qoblex-stock-on-hand.map.json'), 'utf8')
   const clean = readFileSync(path.join(nativeDir, 'stock-on-hand.csv'), 'utf8').split('\r\n').filter((line) => !/^"[^"]*","SYN-[0-9A-Z-]*","[^"]*","[^"]*","[^"]*","[Uu]nknown"/.test(line)).join('\r\n')
-  const locations = ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
+  const locations = ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
   const native = (csv: string) => read(writeExport(bases, { stock: csv, products: null, locations, extra: { 'map.json': nativeText, 'stock.csv': csv }, patch: (man) => {
     const ref = { file: 'stock.csv', sha256: sha256(csv), columnMap: { file: 'map.json', sha256: sha256(nativeText) } }
     man.stock = ref; man.products = ref

@@ -71,13 +71,13 @@ test('wide blocks: one record per source row and warehouse block, quantity from 
     widgetA.map((row) => [row.values.warehouseCode, row.values.qty, row.values.unitCost, row.values.currency, row.line]),
     [
       ['MIL1', '10.000000', '1.5', 'GBP', 3.01],
-      ['CAMBRIDGE', '0.000000', '1.5', 'GBP', 3.02],
-      ['RESTOCK', '5.000000', '1.5', 'GBP', 3.03],
-      ['QUARANTINE-CAMBRIDGE', '0.000000', '1.5', 'GBP', 3.04],
+      ['CBG', '0.000000', '1.5', 'GBP', 3.02],
+      ['RES', '5.000000', '1.5', 'GBP', 3.03],
+      ['QAR', '0.000000', '1.5', 'GBP', 3.04],
       ['RXT2', '0.000000', '1.5', 'GBP', 3.05],
     ],
   )
-  const quarantined = result.rows.find((row) => row.values.sku === 'SYN-1002' && row.values.warehouseCode === 'QUARANTINE-CAMBRIDGE')
+  const quarantined = result.rows.find((row) => row.values.sku === 'SYN-1002' && row.values.warehouseCode === 'QAR')
   assert.equal(quarantined?.values.qty, '3.000000', 'the label with a trailing space still names its block')
   assert.equal(new Set(result.rows.map((row) => row.line)).size + result.rejected.length, result.recordsRead, 'every record has its own line number')
 })
@@ -332,18 +332,19 @@ test('a clean extract: one opening-stock row per SKU and warehouse at the moving
   const stock = readFileSync(path.join(out, '03-opening-stock-001-of-001.csv'), 'utf8').split('\r\n').filter(Boolean).slice(1).map((line) => line.split(',').slice(0, 4).join(','))
   assert.deepEqual(stock, [
     'SYN-1001,MIL1,10,1.500000',
-    'SYN-1001,RESTOCK,5,1.500000',
-    'SYN-1002,QUARANTINE-CAMBRIDGE,3,2.250000',
+    'SYN-1001,RES,5,1.500000',
+    'SYN-1002,QAR,3,2.250000',
     'SYN-3001,MIL1,100,0.500000',
     'SYN-3002,MIL1,200,0.250000',
     'SYN-5001,MIL1,12,4.000000',
     'SYN-8001,MIL1,9,0.000000',
   ])
-  const po = readFileSync(path.join(out, '05-purchase-orders-001-of-001.csv'), 'utf8').split('\r\n').filter(Boolean).slice(1).map((line) => line.split(',').slice(0, 8).join(','))
+  const po = readFileSync(path.join(out, '05-purchase-orders-001-of-001.csv'), 'utf8').split('\r\n').filter(Boolean).slice(1).map((line) => line.split(',').slice(0, 10).join(','))
   assert.deepEqual(po, [
-    'QBX-PO900,Supplier Alpha,USD,1.25,MIL1,SYN-1001,16,18.5',
-    'QBX-PO900,Supplier Alpha,USD,1.25,MIL1,SYN-1002,20,7.93',
-    'QBX-PO901,Supplier Gamma,EUR,1.15,MIL1,SYN-3001,6,0.4',
+    'QBX-PO900,Supplier Alpha,USD,1.25,MIL1,SYN-1001,16,18.5,,',
+    'QBX-PO900,Supplier Alpha,USD,1.25,MIL1,SYN-1002,20,7.93,,',
+    // the fixture's PO901 line carries a 20% discount: the gross price, the amount over the 6 outstanding (6 x 0.4 x 20%) and the percentage text
+    'QBX-PO901,Supplier Gamma,EUR,1.15,MIL1,SYN-3001,6,0.4,0.48,20%',
   ])
   const products = readFileSync(path.join(out, '02-products-001-of-001.csv'), 'utf8')
   assert.match(products, /SYN-4001,[^\r]*,KIT,/, 'the bundle is a KIT')

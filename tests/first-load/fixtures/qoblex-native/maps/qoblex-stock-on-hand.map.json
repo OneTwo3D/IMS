@@ -201,9 +201,9 @@
         "blockStart": "after-label",
         "warehouses": {
           "1 MIL1": "MIL1",
-          "2 Cambridge Warehouse": "CAMBRIDGE",
-          "3 Restock": "RESTOCK",
-          "4 Quarantaine Cambridge": "QUARANTINE-CAMBRIDGE",
+          "2 Cambridge Warehouse": "CBG",
+          "3 Restock": "RES",
+          "4 Quarantaine Cambridge": "QAR",
           "5 RXT2": "RXT2"
         },
         "blockColumns": {

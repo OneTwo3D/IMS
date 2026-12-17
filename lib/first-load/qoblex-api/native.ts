@@ -3,7 +3,7 @@
  * `first-load:prepare` already reads through the maps in tests/first-load/fixtures/qoblex-native/maps/.
  *
  * WHY NATIVE FILES AND NOT CANONICAL DATASETS. Every closed-list rule and refusal of the CSV path lives in those maps and in the transforms behind them
- * (Product Type and State closed lists, Deleted skipped, the open-order status list, the non-zero line discount refusal, MISSING_CURRENCY, the pinned
+ * (Product Type and State closed lists, Deleted skipped, the open-order status list, MISSING_CURRENCY, the pinned
  * purchase tax class map, a Retail contact refused, the warehouse label to code map, zero and blank cost, the wide-block total reconciliation). Rendering the API
  * into the SAME files means the API path and the CSV path cannot apply different rules: the rule is applied once, by the one reader, to both. This module
  * only translates what the API calls a fact into what the export called it; it decides nothing the export did not already decide, and where the API
@@ -317,7 +317,7 @@ export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milL
   const lineDiscount = (order.line_items ?? []).reduce((sum, l) => sum + (l.quantity ?? 0) * (l.price ?? 0) * ((l.discount ?? 0) / 100), 0)
   // each line's discount may be rounded by Qoblex to the cent: the tolerance is a cent plus half a cent per line
   if (order.total_discount !== null && order.total_discount !== undefined && Math.abs(order.total_discount - lineDiscount) > 0.01 + 0.005 * (order.line_items ?? []).length) reasons.push('OrderDiscount')
-  // an order is received into MIL1 or RESTOCK, whichever was set when it was entered; any other (or no) destination is a refusal
+  // an order is received into MIL1 or RES (Restock), whichever was set when it was entered; any other (or no) destination is a refusal
   const shipTo = order.shipping_location_id
   if (shipTo === null || shipTo === undefined || (shipTo !== milLocationId && shipTo !== restockLocationId)) reasons.push('ShipToNotMilOrRestock')
   return reasons

@@ -207,9 +207,9 @@ export const QOBLEX_STOCK_ON_HAND_MAP = `{
         "blockStart": "after-label",
         "warehouses": {
           "1 MIL1": "MIL1",
-          "2 Cambridge Warehouse": "CAMBRIDGE",
-          "3 Restock": "RESTOCK",
-          "4 Quarantaine Cambridge": "QUARANTINE-CAMBRIDGE",
+          "2 Cambridge Warehouse": "CBG",
+          "3 Restock": "RES",
+          "4 Quarantaine Cambridge": "QAR",
           "5 RXT2": "RXT2"
         },
         "blockColumns": {
@@ -369,7 +369,7 @@ export const QOBLEX_INCOMING_STOCK_MAP = `{
 
 /**
  * The map for the incoming-stock file RENDERED FROM THE API. It differs from the hand-export map above in one way: the API knows each order's receiving location, so the file carries a
- * trailing `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RESTOCK) instead of the constant MIL1. A hand-downloaded export has no such
+ * trailing `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RES) instead of the constant MIL1. A hand-downloaded export has no such
  * column and keeps the constant map; the reconciliation pack's copy is that one.
  */
 export const QOBLEX_API_INCOMING_STOCK_MAP = `{
@@ -419,7 +419,7 @@ export const QOBLEX_API_INCOMING_STOCK_MAP = `{
         },
         "destinationWarehouseCode": {
           "1 MIL1": "MIL1",
-          "3 Restock": "RESTOCK",
+          "3 Restock": "RES",
           "": ""
         }
       }

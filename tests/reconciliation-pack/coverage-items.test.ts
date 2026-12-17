@@ -228,7 +228,7 @@ test('R14 needs the export to agree with itself: a stocked SKU missing from the 
   const folded = await runCoverageItem(ctx({ ims: ['A'], woo: [[1, 'A']], qoblex: [qobProduct('A')], mintsoft: ['A'], stock: [lot('a', 'MIL1', '1')] }))
   assert.deepEqual(folded.reasons, ['EXPORT_INCONSISTENT'])
   // consistent: every stocked SKU is listed
-  const ok = await runCoverageItem(ctx({ ims: ['A'], woo: [[1, 'A']], qoblex: [qobProduct('A')], mintsoft: ['A'], stock: [lot('A', 'MIL1', '1'), lot('A', 'CAMBRIDGE', '2')] }))
+  const ok = await runCoverageItem(ctx({ ims: ['A'], woo: [[1, 'A']], qoblex: [qobProduct('A')], mintsoft: ['A'], stock: [lot('A', 'MIL1', '1'), lot('A', 'CBG', '2')] }))
   assert.equal(ok.outcome, 'pass', JSON.stringify(ok.reasons))
   // no stock part to cross-check the list against
   const noStock = await runCoverageItem(ctx({ ims: ['A'], woo: [[1, 'A']], qoblex: [qobProduct('A')], mintsoft: ['A'], stock: 'fail' }))
