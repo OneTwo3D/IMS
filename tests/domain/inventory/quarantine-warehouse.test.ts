@@ -11,6 +11,7 @@ import {
   loadQuarantineQtyByProduct,
   parseReturnCondition,
   quarantineWarehouseSettingsRefusal,
+  refundReturnsToWmsWarehouse,
   readReturnConditionCheckEnabled,
   RETURN_CONDITION_CHECK_SETTING_KEY,
   RETURN_CONDITION_MISSING_REFUSAL,
@@ -118,7 +119,7 @@ test('Mintsoft returns inbox: on, an unsellable unit is always refused (quaranti
   assert.match(wmsReturnRestockRefusal({ enabled: true, condition: 'SELLABLE', warehouse: QAR }) ?? '', /quarantine warehouse/)
   assert.equal(wmsReturnRestockRefusal({ enabled: true, condition: null, warehouse: MAIN }), RETURN_CONDITION_MISSING_REFUSAL)
   assert.match(wmsUnsellableReturnRefusal({ mode: 'UNKNOWN' }), /at the 3PL/)
-  assert.match(wmsUnsellableReturnRefusal({ mode: 'UNKNOWN' }), /Restock it as Sellable into the bound warehouse/)
+  assert.match(wmsUnsellableReturnRefusal({ mode: 'UNKNOWN' }), /Restock it as Sellable into the warehouse this return is staged in/)
 })
 
 test('type change into quarantine: refused while any sellable work remains, and each is named', () => {
@@ -142,4 +143,16 @@ test('a quarantine warehouse may not be the default return warehouse nor take pu
   assert.match(quarantineWarehouseSettingsRefusal({ ...base, defaultReturnWarehouse: true }) ?? '', /Default return warehouse/)
   assert.match(quarantineWarehouseSettingsRefusal({ ...base, availableForPurchaseOrders: true }) ?? '', /Available in purchase orders/)
   assert.equal(quarantineWarehouseSettingsRefusal({ ...base, enabled: false, defaultReturnWarehouse: true, availableForPurchaseOrders: true }), null)
+})
+
+test('refund readers follow the binding\'s returns warehouse: units shipped from MIL1 point at RXT2', async () => {
+  const client = (bindings: Array<{ warehouseId: string; returnsWarehouseId: string | null; returnsWarehouse: { code: string } | null }>) => ({
+    shipment: { findMany: async () => [{ warehouseId: 'mil1' }, { warehouseId: 'mil1' }] },
+    externalWmsBinding: { findMany: async () => bindings },
+    wmsOrderPushLink: { findFirst: async () => null },
+  }) as never
+  const redirected = await refundReturnsToWmsWarehouse(client([{ warehouseId: 'mil1', returnsWarehouseId: 'rxt2', returnsWarehouse: { code: 'RXT2' } }]), { orderId: 'o1', lineIds: null })
+  assert.deepEqual(redirected, { warehouseIds: ['rxt2'], returnsWarehouseCodes: ['RXT2'] })
+  const plain = await refundReturnsToWmsWarehouse(client([{ warehouseId: 'mil1', returnsWarehouseId: null, returnsWarehouse: null }]), { orderId: 'o1', lineIds: null })
+  assert.deepEqual(plain, { warehouseIds: ['mil1'], returnsWarehouseCodes: [] })
 })

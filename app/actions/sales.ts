@@ -4013,7 +4013,7 @@ export async function createRefund(
         const refundedLines = lines.filter((line) => line.qty > 0)
         const lineIds = refundedLines.every((line) => line.lineId) ? refundedLines.map((line) => line.lineId as string) : null
         const atThreePl = await refundReturnsToWmsWarehouse(db, { orderId, lineIds })
-        if (atThreePl) return { success: false, error: wmsUnsellableRefundRefusal(await loadWmsWriteOffRoute(db, atThreePl.warehouseIds)) }
+        if (atThreePl) return { success: false, error: wmsUnsellableRefundRefusal(await loadWmsWriteOffRoute(db, atThreePl.warehouseIds), atThreePl.returnsWarehouseCodes) }
       }
     }
     let returnReasonId: string | null = null

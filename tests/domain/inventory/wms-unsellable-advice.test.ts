@@ -142,8 +142,16 @@ test('both refusals carry the route\'s advice after restocking as Sellable', () 
     const refund = wmsUnsellableRefundRefusal(route)
     assert.ok(inbox.includes(wmsUnsellableWriteOffAdvice(route)))
     assert.ok(refund.includes(wmsUnsellableWriteOffAdvice(route)))
-    assert.match(inbox, /Restock it as Sellable into the bound warehouse/)
+    assert.match(inbox, /Restock it as Sellable into the warehouse this return is staged in/)
     assert.match(refund, /Record the refund as Sellable/)
     assert.match(inbox, /Nothing was recorded\.$/)
   }
+})
+
+test('the refund refusal names the binding\'s returns warehouse when units come back there', () => {
+  const plain = wmsUnsellableRefundRefusal({ mode: 'IMS_MASTER' })
+  assert.match(plain, /Record the refund as Sellable into that warehouse/)
+  const redirected = wmsUnsellableRefundRefusal({ mode: 'IMS_MASTER' }, ['RXT2'])
+  assert.match(redirected, /Record the refund as Sellable into the binding's returns warehouse \(RXT2\)/)
+  assert.ok(redirected.includes(wmsUnsellableWriteOffAdvice({ mode: 'IMS_MASTER' })))
 })

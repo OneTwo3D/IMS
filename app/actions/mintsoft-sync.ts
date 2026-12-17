@@ -1,6 +1,6 @@
 'use server'
 
-import { validateWmsReturnsWarehouse } from '@/lib/domain/inventory/wms-returns-warehouse'
+import { isAnotherBindingsReturnsWarehouse, validateWmsReturnsWarehouse, WMS_BINDING_IS_RETURNS_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/wms-returns-warehouse'
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
@@ -390,6 +390,9 @@ export type MintsoftWarehouseOption = {
   active: boolean
   /** STANDARD, QUARANTINE or RESTOCK. With return_condition_check_enabled on, a QUARANTINE warehouse takes unsellable returns. */
   type: string
+  /** A returns warehouse must be neither for sale nor synced to the store (the Returns go to list hides those). */
+  availableForSale: boolean
+  syncToStore: boolean
 }
 
 export type MintsoftExternalWarehouseOption = {
@@ -526,7 +529,7 @@ export type MintsoftBindingInput = {
   }
   reportRecipients?: string[]
   alignDownReasonId?: string | null
-  /** Where returns go; null = the binding's own warehouse. Omitted on an update = unchanged. */
+  /** Where returns go; null = the binding's own warehouse. Omitted = not part of this save (neither validated nor written). */
   returnsWarehouseId?: string | null
 }
 
@@ -1505,6 +1508,8 @@ export async function getMintsoftDashboardData(): Promise<MintsoftDashboardData>
         name: true,
         active: true,
         type: true,
+        availableForSale: true,
+        syncToStore: true,
       },
     }),
     db.externalWmsBinding.findMany({
@@ -2494,18 +2499,23 @@ export async function saveMintsoftBinding(
     }
   }
 
-  // Omitted on an update = unchanged (the align-down handler and other whole-binding saves do not send it); null clears it.
-  const currentReturnsWarehouseId = data.id
-    ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true } }))?.returnsWarehouseId ?? null
-    : null
-  const returnsWarehouseId: string | null = data.returnsWarehouseId === undefined ? currentReturnsWarehouseId : data.returnsWarehouseId
-  if (returnsWarehouseId) {
+  // Omitted = the returns warehouse is not part of this save: it is neither validated nor written (the align-down reason handler and the other
+  // saves that are not about it leave it out, so a stale value from an open page can never overwrite it). null clears it.
+  const returnsWarehouseChange = data.returnsWarehouseId !== undefined
+  if (data.returnsWarehouseId) {
+    const current = data.id
+      ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true } }))?.returnsWarehouseId ?? null
+      : null
     const refusal = await validateWmsReturnsWarehouse(db, {
-      returnsWarehouseId,
+      returnsWarehouseId: data.returnsWarehouseId,
       bindingId: data.id ?? null,
-      unchanged: returnsWarehouseId === currentReturnsWarehouseId,
+      unchanged: data.returnsWarehouseId === current,
     })
     if (refusal) return { success: false, error: refusal }
+  }
+  // The other direction: an active binding's main warehouse cannot be another binding's returns warehouse (saving, and re-activating an inactive binding).
+  if ((data.active ?? true) && await isAnotherBindingsReturnsWarehouse(db, data.warehouseId, data.id ?? null)) {
+    return { success: false, error: WMS_BINDING_IS_RETURNS_WAREHOUSE_REFUSAL }
   }
 
   const connectionId = await ensureMintsoftConnectionId()
@@ -2524,7 +2534,7 @@ export async function saveMintsoftBinding(
     syncFrequencyMinutes: Math.max(1, Math.trunc(data.syncFrequencyMinutes ?? 60)),
     reportRecipients,
     alignDownReasonId: nextStockSyncMode === 'ALIGN_TO_WMS' ? alignDownReasonId : null,
-    returnsWarehouseId,
+    ...(returnsWarehouseChange ? { returnsWarehouseId: data.returnsWarehouseId ?? null } : {}),
     ...(discrepancyThresholds
       ? { discrepancyThresholds }
       : { discrepancyThresholds: Prisma.JsonNull }),
@@ -2664,7 +2674,8 @@ export async function saveMintsoftBinding(
     // no record of what it moved FROM, which is the only thing an incident needs from this entry.
     const bindingDiff = diffConfigSnapshots(
       auditedBindingSnapshot(existingBindingForAudit),
-      auditedBindingSnapshot(bindingData) ?? {},
+      // An omitted returns warehouse is not written, so the after image keeps the row's own value.
+      auditedBindingSnapshot({ ...bindingData, returnsWarehouseId: returnsWarehouseChange ? (data.returnsWarehouseId ?? null) : (existingBindingForAudit?.returnsWarehouseId ?? null) }) ?? {},
     )
     await logActivity({
       entityType: 'SYNC',
