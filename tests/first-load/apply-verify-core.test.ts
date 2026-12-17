@@ -331,6 +331,28 @@ test('write-census: a baseline or reading without the settings probe tolerates n
   assert.equal(censusSettings({ others: D32('1'), rows: probeRows() }, undefined).result, 'fail')
 })
 
+test('write-census: a baseline whose recorded tolerated map differs from the verify-time map tolerates nothing', () => {
+  const before: P = { others: D32('1'), rows: probeRows() }
+  const after: P = { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) }
+  const run = (nowTolerated: Record<string, string>) => {
+    const now: Baseline = { tables: tables({ settings: 8 }), digests: digests({ settings: D32('f') }), heldIds: [], settingsProbe: { ...full(after), tolerated: nowTolerated } }
+    return byId(censusItems(withProbe(baseline(), before), now))['write-census']
+  }
+  // Control: the same maps pass.
+  assert.equal(run(TOL).result, 'pass')
+  const extra = run({ ...TOL, plugin_new_enabled: 'false' })
+  assert.equal(extra.result, 'fail')
+  assert.match(extra.actual, /settings/)
+  const otherValue = run({ ...TOL, plugin_xero_enabled: 'true' })
+  assert.equal(otherValue.result, 'fail')
+  assert.match(otherValue.actual, /settings/)
+})
+
+test('parseBaseline: an empty tolerated map drops the probe', () => {
+  const p = parseBaseline({ ...baseline(), settingsProbe: { others: D32('1'), tolerated: {}, rows: {} } })
+  assert.deepEqual(p, baseline())
+})
+
 test('parseBaseline: the settings probe is strict when present, optional when absent', () => {
   const good = withProbe(baseline(), { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) })
   assert.deepEqual(parseBaseline(JSON.parse(JSON.stringify(good))), good)

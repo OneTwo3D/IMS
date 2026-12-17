@@ -15,7 +15,7 @@
  * database's and the application's) and from the order of timestamps; a count needs neither. What a count cannot see is a row deleted and another inserted in the same load, which
  * needs the application running and writing during it; the application is stopped for a load (docs/first-load-apply.md), and the quiesce rail checks nobody else is connected.
  */
-import { db } from '@/lib/db'
+import { db, DB_POOL_ACQUISITION_TIMEOUT_MS } from '@/lib/db'
 import { INTEGRATION_PLUGIN_KEYS_IN_LOCK_ORDER } from '@/lib/integration-plugin-keys'
 import { ACCOUNTING_MAPPING_SETTING_KEYS, accountingMappingSettingKeys } from '@/lib/integration-plugin-selection-lock'
 import { getBaseCurrencyCode, isBaseCurrencyLocked } from '@/lib/base-currency'
@@ -103,19 +103,20 @@ export async function readSettingsProbe(c: Reader = db): Promise<SettingsProbe> 
 
 export async function readNow(): Promise<Reading> {
   const written = expectedWrittenTables()
-  const held = await db.activityLog.findMany({ where: { action: OUTBOUND_HELD_ACTION }, select: { id: true }, take: HELD_IDS_CAP + 1 })
-  // The counts, the content digests and the settings probe are read inside ONE read-only REPEATABLE READ transaction: one snapshot, so a concurrent write cannot make them disagree.
-  const read = await db.$transaction(async (tx) => {
+  // The counts, the content digests, the refused-write ids and the settings probe are read inside ONE read-only REPEATABLE READ transaction: one snapshot, so a concurrent write cannot make them disagree.
+  // The census counts and digests every table, so on a real-sized database it needs far more than Prisma's 5 s default.
+  return db.$transaction(async (tx) => {
     await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
     const names = await tableNames(tx)
+    const held = await tx.activityLog.findMany({ where: { action: OUTBOUND_HELD_ACTION }, select: { id: true }, take: HELD_IDS_CAP + 1 })
     return {
       tables: await countAllTables(names, tx),
       // Every table the runner does NOT write is compared by content; the runner's own tables are compared record by record by the other items.
       digests: await digestTables(names.filter((n) => !written.has(n)), tx),
+      heldIds: held.length > HELD_IDS_CAP ? null : held.map((h) => h.id).sort(),
       settingsProbe: await readSettingsProbe(tx),
     }
-  }, { isolationLevel: 'RepeatableRead' })
-  return { ...read, heldIds: held.length > HELD_IDS_CAP ? null : held.map((h) => h.id).sort() }
+  }, { isolationLevel: 'RepeatableRead', timeout: 120_000, maxWait: DB_POOL_ACQUISITION_TIMEOUT_MS + 1_000 })
 }
 
 /** Record the starting state once. Returns true when this call recorded it. The ports call it at the start of every step, after the rails passed. */
