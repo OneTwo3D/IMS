@@ -11,21 +11,35 @@ import { dispositionCodes, ds, findingCodes, precondition, product, rowsOf, run 
 const parsed = parseCsvStrict(readFileSync(new URL('../../ops/first-load/sku-exclusions.csv', import.meta.url), 'utf8'))
 const rows = parsed.rows.map((r) => ({ sku: r.cells[0], reason: r.cells[1] }))
 
-test('owner exclusion file: header, one row per SKU, a reason on each, the eight ruled-out parents and their 18 variations', (t) => {
+const PARENTS = ['14216122063', '26777122123', '27942122044', '425415627', '466725759', '47835122109', '54589120284', '8377219']
+const ARCHIVED_PARENTS = ['425415627', '466725759', '8377219', '54589120284']
+const POD_PARENTS = ['14216122063', '26777122123', '27942122044', '47835122109']
+const SHOP_ONLY = ['22771122402-01', '3861623673', '4418610682', '56836120285', '646759424', '7662137-1', '8628823642']
+const LEGACY = ['AV261-1-01', 'AV261-1-02', 'AV261-1-03', 'AV261-1-04', 'AV261-1-05', 'AV261-1-06']
+
+test('owner exclusion file: header, one row per SKU, a reason on each, and exactly the decided groups', (t) => {
   precondition(t, 'rows read', rows.length)
   assert.deepEqual(parsed.header, ['sku', 'reason'])
   const skus = rows.map((r) => r.sku ?? '')
   assert.equal(new Set(skus).size, skus.length, 'one row per SKU')
-  const parents = ['14216122063', '26777122123', '27942122044', '425415627', '466725759', '47835122109', '54589120284', '8377219']
-  assert.deepEqual(skus.filter((s) => parents.includes(s)).sort(), parents.slice().sort())
-  assert.equal(skus.length, parents.length + 18, 'the 18 variations of the four archived parents')
-  // every variation row belongs to one of the four archived parents: by its stem, except StealthMax (56836120284-NN is a variation of 54589120284)
-  const archivedParents = ['425415627', '466725759', '8377219', '54589120284']
-  for (const sku of skus.filter((s) => !parents.includes(s))) {
-    const stem = sku.split('-')[0]!
-    assert.ok(archivedParents.includes(stem === '56836120284' ? '54589120284' : stem), `${sku} belongs to one of the four archived parents`)
-  }
   for (const r of rows) assert.ok((r.reason ?? '').trim().length >= 15, `${r.sku} needs a written reason`)
+  assert.deepEqual(skus.filter((s) => PARENTS.includes(s)).sort(), PARENTS.slice().sort(), 'the eight draft parents')
+  assert.deepEqual(SHOP_ONLY.filter((s) => skus.includes(s)), SHOP_ONLY, 'the seven shop-only SKUs')
+  assert.deepEqual(LEGACY.filter((s) => skus.includes(s)), LEGACY, 'the six legacy duplicates')
+  assert.ok(!skus.includes('2298245018'), 'ERCF Easy Board is NOT excluded: the owner creates it in Qoblex')
+  const variations = skus.filter((s) => !PARENTS.includes(s) && !SHOP_ONLY.includes(s) && !LEGACY.includes(s))
+  // every other row is a variation of one of the eight parents: by stem for the archived ones (StealthMax 56836120284-NN belongs to 54589120284), by the POD prefix for the POD ones
+  const archivedVariations = variations.filter((s) => /^\d+-\d+$/.test(s))
+  assert.equal(archivedVariations.length, 18, 'the 18 variations of the four archived parents')
+  for (const sku of archivedVariations) {
+    const stem = sku.split('-')[0]!
+    assert.ok(ARCHIVED_PARENTS.includes(stem === '56836120284' ? '54589120284' : stem), `${sku} belongs to one of the four archived parents`)
+  }
+  const podVariations = variations.filter((s) => !archivedVariations.includes(s))
+  assert.equal(podVariations.length, 31, 'the 31 variations of the four POD parents')
+  assert.ok(podVariations.every((s) => /^64F3[0-9A-F]+_/.test(s)), 'POD variation SKUs')
+  assert.equal(skus.length, PARENTS.length + SHOP_ONLY.length + LEGACY.length + 18 + 31)
+  assert.ok(POD_PARENTS.every((p) => skus.includes(p)))
 })
 
 test('owner exclusion file: an excluded Woo-only parent is not reported and not loaded', (t) => {
