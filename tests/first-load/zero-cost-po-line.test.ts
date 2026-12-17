@@ -20,7 +20,7 @@ function withZeroCostLine() {
   // the synthetic run plus one order whose only line is discounted 100%
   datasets['purchase-order-lines'] = ds('purchase-order-lines', [
     ...base.rows.map((row) => ({ ...row.values })),
-    { orderKey: 'ZQSENT-PO-5003', supplierName: 'ZQSENT Timber Co', destinationWarehouseCode: 'ZQSENT-MAIN', sku: 'ZQSENT-OAK-BOARD', qtyOrdered: '4', qtyReceived: '1', unitCostForeign: '4.25', lineDiscountPercent: '100' },
+    { orderKey: 'ZQSENT-PO-5003', supplierName: 'ZQSENT Timber Co', destinationWarehouseCode: 'ZQSENT-MAIN', sku: 'ZQSENT-OAK-BOARD', qtyOrdered: '4', qtyReceived: '1', unitCostForeign: '4.25', lineDiscountPercent: '100' }, // gitleaks:allow (synthetic test row)
   ])
   return preparedFiles(prepareSynthetic(datasets))
 }
