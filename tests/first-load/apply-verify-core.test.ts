@@ -6,7 +6,7 @@ import { tablesOfKind } from '../../lib/first-load/apply/table-classes.ts'
 import type { StepResult } from '../../lib/first-load/apply/orchestrate.ts'
 import {
   HELD_IDS_CAP, QUEUE_TABLES, VERIFICATION_IDS, VERIFICATION_MEANING, accountingItem, censusItems, chainItem, changedContent, changedTables, compareMigrations, expectedWrittenTables, fileStockPairs, migrationsHash,
-  openingMovementsItem, parseBaseline, purchaseOrdersItem, stockTotalsItem, TOLERATED_SETTING_INSERTS, type Baseline, type MigrationRow, type SettingsProbe, type StoredLayer, type StoredMovement,
+  openingMovementsItem, parseBaseline, purchaseOrdersItem, stockTotalsItem, type Baseline, type MigrationRow, type SettingsProbe, type StoredLayer, type StoredMovement,
 } from '../../lib/first-load/apply/verify-core.ts'
 import { loadOk, prepareSynthetic, preparedFiles, SENTINEL } from './apply-helpers.ts'
 import { precondition } from './helpers.ts'
@@ -277,23 +277,22 @@ test('the id list is closed, unique, and every id has a meaning', () => {
 // The tolerated settings inserts (the four rows the application's selection lock materialises)
 // ---------------------------------------------------------------------------
 
-const KEYS = Object.keys(TOLERATED_SETTING_INSERTS)
+const TOL: Record<string, string> = { plugin_woocommerce_enabled: 'false', plugin_xero_enabled: 'false', xero_inventory_account: '', xero_transit_account: '' }
+const KEYS = Object.keys(TOL)
+type P = Omit<SettingsProbe, 'tolerated'>
+const full = (p: P): SettingsProbe => ({ ...p, tolerated: TOL })
 const probeRows = (over: Record<string, { value: string; digest: string } | null> = {}): SettingsProbe['rows'] => ({ ...Object.fromEntries(KEYS.map((k) => [k, null])), ...over })
-const withProbe = (b: Baseline, probe: SettingsProbe): Baseline => ({ ...b, settingsProbe: probe })
-const censusSettings = (before: SettingsProbe | undefined, after: SettingsProbe | undefined, countAfter = 8) => {
+const withProbe = (b: Baseline, probe: P): Baseline => ({ ...b, settingsProbe: full(probe) })
+const censusSettings = (before: P | undefined, after: P | undefined, countAfter = 8) => {
   const base: Baseline = before === undefined ? baseline() : withProbe(baseline(), before)
   const now: Baseline = { tables: tables({ settings: countAfter }), digests: digests({ settings: D32('f') }), heldIds: [] }
-  if (after !== undefined) now.settingsProbe = after
+  if (after !== undefined) now.settingsProbe = full(after)
   return byId(censusItems(base, now))['write-census']
 }
 
-test('the tolerated settings are exactly the four rows, with the values the selection lock writes', () => {
-  assert.deepEqual(TOLERATED_SETTING_INSERTS, { plugin_mintsoft_enabled: 'false', plugin_xero_enabled: 'false', xero_inventory_account: '', xero_transit_account: '' })
-})
-
 test('write-census: the four settings rows ABSENT at the baseline and inserted by the load pass', () => {
-  const before: SettingsProbe = { others: D32('1'), rows: probeRows() }
-  const inserted: SettingsProbe = { others: D32('1'), rows: probeRows({ plugin_mintsoft_enabled: { value: 'false', digest: D32('2') }, plugin_xero_enabled: { value: 'false', digest: D32('3') }, xero_inventory_account: { value: '', digest: D32('4') }, xero_transit_account: { value: '', digest: D32('5') } }) }
+  const before: P = { others: D32('1'), rows: probeRows() }
+  const inserted: P = { others: D32('1'), rows: probeRows(Object.fromEntries(KEYS.map((k) => [k, { value: TOL[k], digest: D32('2') }]))) }
   const r = censusSettings(before, inserted)
   assert.equal(r.result, 'pass')
   // Only some of them inserted is also fine; none is the unchanged case.
@@ -302,14 +301,14 @@ test('write-census: the four settings rows ABSENT at the baseline and inserted b
 })
 
 test('write-census: an inserted tolerated row with ANOTHER value fails', () => {
-  const before: SettingsProbe = { others: D32('1'), rows: probeRows() }
+  const before: P = { others: D32('1'), rows: probeRows() }
   const r = censusSettings(before, { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'true', digest: D32('3') } }) })
   assert.equal(r.result, 'fail')
   assert.match(r.actual, /1 unexpected: settings/)
 })
 
 test('write-census: a tolerated row that EXISTED at the baseline and changed fails (value, or the row itself)', () => {
-  const before: SettingsProbe = { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) }
+  const before: P = { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) }
   const changedValue = censusSettings(before, { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'true', digest: D32('9') } }) }, 4)
   assert.equal(changedValue.result, 'fail')
   const sameValueUpdated = censusSettings(before, { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('9') } }) }, 4)
@@ -319,7 +318,7 @@ test('write-census: a tolerated row that EXISTED at the baseline and changed fai
 })
 
 test('write-census: any OTHER settings key inserted, changed or removed fails, even beside the tolerated inserts', () => {
-  const before: SettingsProbe = { others: D32('1'), rows: probeRows() }
+  const before: P = { others: D32('1'), rows: probeRows() }
   const r = censusSettings(before, { others: D32('7'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) })
   assert.equal(r.result, 'fail')
   assert.match(r.actual, /settings/)
@@ -327,7 +326,7 @@ test('write-census: any OTHER settings key inserted, changed or removed fails, e
 })
 
 test('write-census: a baseline or reading without the settings probe tolerates nothing (an earlier build, or a lost probe)', () => {
-  const probe: SettingsProbe = { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) }
+  const probe: P = { others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 'false', digest: D32('3') } }) }
   assert.equal(censusSettings(undefined, probe).result, 'fail')
   assert.equal(censusSettings({ others: D32('1'), rows: probeRows() }, undefined).result, 'fail')
 })
@@ -337,8 +336,8 @@ test('parseBaseline: the settings probe is strict when present, optional when ab
   assert.deepEqual(parseBaseline(JSON.parse(JSON.stringify(good))), good)
   assert.deepEqual(parseBaseline(baseline()), baseline())
   const bad = (probe: unknown) => parseBaseline({ ...baseline(), settingsProbe: probe })
-  assert.equal(bad({ others: 'x', rows: probeRows() }), null)
-  assert.equal(bad({ others: D32('1'), rows: { plugin_xero_enabled: null } }), null)
-  assert.equal(bad({ others: D32('1'), rows: probeRows({ plugin_xero_enabled: { value: 1 as unknown as string, digest: D32('3') } }) }), null)
-  assert.equal(bad(null), null)
+  // A malformed probe is dropped (nothing tolerated); the rest of the baseline survives.
+  for (const p of [{ others: 'x', rows: probeRows() }, { others: D32('1'), tolerated: TOL, rows: { plugin_xero_enabled: null } }, { others: D32('1'), tolerated: TOL, rows: probeRows({ plugin_xero_enabled: { value: 1 as unknown as string, digest: D32('3') } }) }, null]) {
+    assert.deepEqual(bad(p), baseline())
+  }
 })

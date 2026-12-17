@@ -134,19 +134,16 @@ export interface Baseline {
 /**
  * THE ONE SETTINGS CHANGE A LOAD MAY MAKE. `settings` is CONFIG_ALLOWED, so any change of its content is "unexpected". But the application's own selection lock
  * (lib/integration-plugin-selection-lock.ts: lockIntegrationPluginSelection / lockAccountingMappingSelection, taken by the importers' posting paths) MATERIALISES
- * these four rows when they are absent, with `INSERT ... ON CONFLICT DO NOTHING`: the two plugin switches as 'false' (what an absent row already means) and the two
- * account-mapping rows as '' (what the account readers fall back to). A fresh install has none of them, so the load inserts them.
- * The tolerance is exactly this: the key was ABSENT at the baseline, and is now absent or present with exactly this value. A row that existed at the baseline must be
- * byte-identical (an update, even to the same value, is a change); every other settings row must be unchanged; any other key is unexpected.
+ * rows when they are absent, with `INSERT ... ON CONFLICT DO NOTHING`: every integration plugin switch as 'false' (what an absent row already means) and every
+ * accounting connector's account-mapping rows as '' (what the account readers fall back to). A fresh install has none of them, so the load inserts them.
+ * The tolerated set (key to the value the lock writes) is DERIVED from the lock's own lists by the database side (db/verify.ts, `toleratedSettingInserts`) and recorded in the
+ * probe, so a new connector cannot reintroduce the failure and this core names no connector. The tolerance is exactly this: the key was ABSENT at the baseline, and is
+ * now absent or present with exactly this value. A row that existed at the baseline must be byte-identical (an update, even to the same value, is a change); every other
+ * settings row must be unchanged; any other key is unexpected.
  */
-export const TOLERATED_SETTING_INSERTS: Readonly<Record<string, string>> = {
-  plugin_mintsoft_enabled: 'false',
-  plugin_xero_enabled: 'false',
-  xero_inventory_account: '',
-  xero_transit_account: '',
-}
-
 export interface SettingsProbe {
+  /** The tolerated keys and the value the application's lock inserts for each. */
+  tolerated: Record<string, string>
   /** md5 over the sorted text of every settings row EXCEPT the tolerated keys. */
   others: string
   /** Per tolerated key: null when the row is absent, else its value and an md5 of the whole row (so an update to the same value is seen). */
@@ -157,10 +154,16 @@ function parseSettingsProbe(raw: unknown): SettingsProbe | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
   if (typeof r.others !== 'string' || !/^[0-9a-f]{32}$/.test(r.others)) return null
+  if (typeof r.tolerated !== 'object' || r.tolerated === null || Array.isArray(r.tolerated)) return null
   if (typeof r.rows !== 'object' || r.rows === null || Array.isArray(r.rows)) return null
+  const tolerated: Record<string, string> = {}
+  for (const [k, v] of Object.entries(r.tolerated as Record<string, unknown>)) {
+    if (k.length > 200 || typeof v !== 'string' || v.length > 1000) return null
+    tolerated[k] = v
+  }
   const given = r.rows as Record<string, unknown>
-  const keys = Object.keys(TOLERATED_SETTING_INSERTS)
-  if (Object.keys(given).length !== keys.length) return null
+  const keys = Object.keys(tolerated)
+  if (keys.length === 0 || Object.keys(given).length !== keys.length) return null
   const rows: SettingsProbe['rows'] = {}
   for (const k of keys) {
     const v = given[k]
@@ -170,7 +173,7 @@ function parseSettingsProbe(raw: unknown): SettingsProbe | null {
     if (typeof o.value !== 'string' || o.value.length > 1000 || typeof o.digest !== 'string' || !/^[0-9a-f]{32}$/.test(o.digest)) return null
     rows[k] = { value: o.value, digest: o.digest }
   }
-  return { others: r.others, rows }
+  return { others: r.others, tolerated, rows }
 }
 
 /** True when the settings table changed ONLY by the tolerated inserts. Both readings must carry a probe; otherwise nothing is tolerated. */
@@ -179,7 +182,9 @@ export function settingsChangeTolerated(baseline: Baseline, now: Reading): boole
   const after = now.settingsProbe
   if (before === undefined || after === undefined) return false
   if (before.others !== after.others) return false
-  for (const [key, expected] of Object.entries(TOLERATED_SETTING_INSERTS)) {
+  // The tolerated set is the one recorded at the baseline; a reading that disagrees about it is not comparable.
+  if (JSON.stringify(Object.entries(before.tolerated).sort()) !== JSON.stringify(Object.entries(after.tolerated).sort())) return false
+  for (const [key, expected] of Object.entries(before.tolerated)) {
     const b = before.rows[key]
     const a = after.rows[key]
     if (b === undefined || a === undefined) return false
@@ -214,9 +219,9 @@ export function parseBaseline(raw: unknown): Baseline | null {
   }
   const out: Baseline = { tables, digests, heldIds }
   if (r.settingsProbe !== undefined) {
+    // A malformed probe is dropped, not fatal: the rest of the baseline stands and nothing in `settings` is then tolerated.
     const probe = parseSettingsProbe(r.settingsProbe)
-    if (probe === null) return null
-    out.settingsProbe = probe
+    if (probe !== null) out.settingsProbe = probe
   }
   return out
 }
