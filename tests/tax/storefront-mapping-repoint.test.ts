@@ -168,3 +168,110 @@ test('a mapping another writer re-pointed after the preview makes the digest sta
   assert.equal(result.outcome, 'REFUSED')
   assert.equal(f.rows.length, 0)
 })
+
+// ---- --accept-category-difference -------------------------------------------------------------------------------------------------------------------------------------------------
+const FLAG: { acceptCategoryDifference?: boolean } = { acceptCategoryDifference: true }
+const OWNER_RATES = [
+  rate('uk-old', 'UK Standard Rate (20%)', { active: false, rate: '0.2000', countryCode: 'GB', reportingCategory: null }),
+  rate('uk-new', 'UK VAT', { rate: '0.2000', countryCode: 'gb', reportingCategory: 'DOMESTIC' }),
+  rate('z-old', 'Zero Rate', { active: false, accountingTaxType: 'ZERORATEDOUTPUT', rate: '0.0000', countryCode: null, reportingCategory: null }),
+  rate('z-new', 'Zero Rated (0%)', { accountingTaxType: 'ZERORATEDOUTPUT', rate: '0.0000', countryCode: 'gb', reportingCategory: 'DOMESTIC' }),
+]
+const OWNER_MAPS: RepointMapping[] = [{ externalTaxRateId: '112', externalName: 'UK VAT', taxRateId: 'uk-old' }, { externalTaxRateId: '139', externalName: 'Zero Rate', taxRateId: 'z-old' }]
+const planOf = (c: Array<[string, string]>, rates: RepointRate[], maps = OWNER_MAPS, options: { acceptCategoryDifference?: boolean } = FLAG) =>
+  planStorefrontMappingRepoint(c.map(([a, b]) => ({ externalTaxRateId: a, targetTaxRateId: b })), maps, rates, options)
+
+// [mutation: the flag ignored -> the first expectation fails; the tolerance applied without the flag -> the refused-without-flag expectation fails]
+test('without the flag a NULL category / no-country source is refused as before; with it both owner re-points are accepted and every difference is listed', () => {
+  const choices: Array<[string, string]> = [['112', 'uk-new'], ['139', 'z-new']]
+  const without = planOf(choices, OWNER_RATES, OWNER_MAPS, {})
+  assert.deepEqual(without.rows.map((r) => [r.refusal, r.differs]), [['NOT_A_DUPLICATE', 'reporting category'], ['NOT_A_DUPLICATE', 'country']])
+  assert.equal(without.acceptCategoryDifference, false)
+  const withFlag = planOf(choices, OWNER_RATES)
+  assert.deepEqual(withFlag.rows.map((r) => r.refusal), [null, null])
+  assert.deepEqual(withFlag.rows[0]!.accepted, ['reporting category NULL -> DOMESTIC'])
+  assert.deepEqual(withFlag.rows[1]!.accepted, ['reporting category NULL -> DOMESTIC', 'country none -> GB'])
+  assert.equal(withFlag.applicable, 2)
+})
+
+test('an exact duplicate lists no accepted difference, with or without the flag', () => {
+  const rates = [rate('a', 'A', { reportingCategory: 'DOMESTIC', countryCode: 'GB', active: false }), rate('b', 'B', { reportingCategory: 'domestic', countryCode: 'gb' })]
+  const maps = [{ externalTaxRateId: '1', externalName: 'x', taxRateId: 'a' }]
+  assert.deepEqual(planOf([['1', 'b']], rates, maps).rows[0]!.accepted, [])
+  assert.equal(planOf([['1', 'b']], rates, maps, {}).rows[0]!.refusal, null)
+})
+
+// [mutation: the scheme-category guard removed -> the IOSS / VOEC / OSS expectations fail]
+test('with the flag a source or target of IOSS, VOEC or OSS is never accepted', () => {
+  for (const scheme of ['IOSS', 'VOEC', 'OSS', 'ioss']) {
+    const asTarget = OWNER_RATES.map((r) => (r.id === 'uk-new' ? { ...r, reportingCategory: scheme } : r))
+    assert.equal(planOf([['112', 'uk-new']], asTarget).rows[0]!.refusal, 'NOT_A_DUPLICATE', `target ${scheme}`)
+    const asSource = OWNER_RATES.map((r) => (r.id === 'uk-old' ? { ...r, reportingCategory: scheme } : r))
+    assert.equal(planOf([['112', 'uk-new']], asSource).rows[0]!.refusal, 'NOT_A_DUPLICATE', `source ${scheme}`)
+  }
+})
+
+test('with the flag everything else still has to match: rate, Xero tax type, scheme posting type, compound flag, an active target, and no other country', () => {
+  const t = (over: Partial<RepointRate>, id = 'uk-new') => planOf([['112', id]], OWNER_RATES.map((r) => (r.id === id ? { ...r, ...over } : r))).rows[0]!
+  assert.deepEqual([t({ rate: '0.0500' }).refusal, t({ rate: '0.0500' }).differs], ['NOT_A_DUPLICATE', 'percentage'])
+  assert.deepEqual([t({ accountingTaxType: 'OUTPUT' }).refusal, t({ accountingTaxType: 'OUTPUT' }).differs], ['NOT_A_DUPLICATE', 'Xero tax type'])
+  assert.equal(t({ schemePostingTaxType: 'X' }).refusal, 'NOT_A_DUPLICATE')
+  assert.equal(t({ isCompound: true }).refusal, 'NOT_A_DUPLICATE')
+  assert.equal(t({ active: false }).refusal, 'TARGET_INACTIVE')
+  assert.equal(t({ countryCode: 'IE' }).refusal, 'NOT_A_DUPLICATE', 'a target in another country')
+  // a source WITH a country and a different target country is not tolerated either; and no-country -> a non-GB target is not
+  const withCountry = OWNER_RATES.map((r) => (r.id === 'z-old' ? { ...r, countryCode: 'IE' } : r))
+  assert.equal(planOf([['139', 'z-new']], withCountry).rows[0]!.refusal, 'NOT_A_DUPLICATE')
+  const toIe = OWNER_RATES.map((r) => (r.id === 'z-new' ? { ...r, countryCode: 'IE' } : r))
+  assert.equal(planOf([['139', 'z-new']], toIe).rows[0]!.refusal, 'NOT_A_DUPLICATE')
+  // a NULL -> something other than DOMESTIC is not tolerated
+  assert.equal(t({ reportingCategory: 'EC_SALES' }).refusal, 'NOT_A_DUPLICATE')
+  // DOMESTIC -> NULL (the wrong direction) is not tolerated
+  const reverse = OWNER_RATES.map((r) => (r.id === 'uk-old' ? { ...r, reportingCategory: 'DOMESTIC' } : r.id === 'uk-new' ? { ...r, reportingCategory: null } : r))
+  assert.equal(planOf([['112', 'uk-new']], reverse).rows[0]!.refusal, 'NOT_A_DUPLICATE')
+})
+
+// [mutation: the flag or the accepted differences left out of the digest -> the digest expectations fail]
+test('the digest covers the flag and the accepted differences', () => {
+  const choices: Array<[string, string]> = [['112', 'uk-new']]
+  const exact = [rate('a', 'A', { active: false }), rate('b', 'B')]
+  const exactMaps = [{ externalTaxRateId: '1', externalName: 'x', taxRateId: 'a' }]
+  assert.notEqual(planOf([['1', 'b']], exact, exactMaps).digest, planOf([['1', 'b']], exact, exactMaps, {}).digest, 'the flag alone changes the digest, even with nothing accepted')
+  assert.equal(planOf([['1', 'b']], exact, exactMaps, {}).digest, planStorefrontMappingRepoint([{ externalTaxRateId: '1', targetTaxRateId: 'b' }], exactMaps, exact).digest, 'without the flag the digest is unchanged')
+  const a = planOf(choices, OWNER_RATES).digest
+  const noCategory = OWNER_RATES.map((r) => (r.id === 'uk-old' ? { ...r, reportingCategory: 'DOMESTIC' } : r))
+  assert.notEqual(a, planOf(choices, noCategory).digest, 'a plan with a different accepted-difference list has a different digest')
+})
+
+test('applying a flagged plan needs the flagged digest and logs the accepted difference on every row', async () => {
+  const mk = () => fakeDb(OWNER_MAPS, OWNER_RATES)
+  const choices = [{ externalTaxRateId: '112', targetTaxRateId: 'uk-new' }, { externalTaxRateId: '139', targetTaxRateId: 'z-new' }]
+  const f = mk()
+  const flagged = await previewStorefrontMappingRepoint(f.db as never, choices, FLAG)
+  const unflagged = await previewStorefrontMappingRepoint(f.db as never, choices)
+  assert.equal(unflagged.applicable, 0)
+  // refused without the flag, even with the flagged digest
+  const refused = await applyStorefrontMappingRepoint(f.db as never, choices, flagged.digest)
+  assert.equal(refused.outcome, 'REFUSED')
+  assert.equal(f.rows.length, 0)
+  // a flagged apply with a digest from a different flag state is a mismatch
+  const exactDigest = planOf([['112', 'uk-new']], OWNER_RATES, OWNER_MAPS, {}).digest
+  const mismatch = await applyStorefrontMappingRepoint(f.db as never, choices.slice(0, 1), exactDigest, null, FLAG)
+  assert.equal(mismatch.outcome, 'REFUSED')
+  const done = await applyStorefrontMappingRepoint(f.db as never, choices, flagged.digest, { osUser: 'ops', host: 'h' }, FLAG)
+  assert.equal(done.outcome, 'APPLIED')
+  assert.deepEqual(f.state.map((s) => s.taxRateId), ['uk-new', 'z-new'])
+  assert.equal(f.rows.length, 2)
+  assert.match(String(f.rows[0]!.description), /accepted difference.*reporting category NULL -> DOMESTIC/)
+  assert.match(String(f.rows[1]!.description), /reporting category NULL -> DOMESTIC; country none -> GB/)
+  assert.deepEqual((f.rows[1]!.metadata as { acceptedDifferences: string[] }).acceptedDifferences, ['reporting category NULL -> DOMESTIC', 'country none -> GB'])
+  assert.equal((f.rows[0]!.metadata as { acceptCategoryDifference: boolean }).acceptCategoryDifference, true)
+})
+
+test('the flag parses; it is optional; a repeat is refused', () => {
+  const a = parseRepointArgs(['--map', '112=abc', '--accept-category-difference'])
+  assert.ok(!('code' in a) && a.acceptCategoryDifference === true)
+  const b = parseRepointArgs(['--map', '112=abc'])
+  assert.ok(!('code' in b) && b.acceptCategoryDifference === false)
+  assert.deepEqual(parseRepointArgs(['--map', '112=abc', '--accept-category-difference', '--accept-category-difference']), { code: 'BAD_ARGUMENTS' })
+})

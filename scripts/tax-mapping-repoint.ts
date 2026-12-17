@@ -40,11 +40,11 @@ export async function runTaxMappingRepointCli(argv: readonly string[]): Promise<
     disconnect = () => db.$disconnect()
     const handle = db as unknown as Parameters<typeof lib.previewStorefrontMappingRepoint>[0]
     if (!args.apply) {
-      const plan = await lib.previewStorefrontMappingRepoint(handle, args.choices)
+      const plan = await lib.previewStorefrontMappingRepoint(handle, args.choices, { acceptCategoryDifference: args.acceptCategoryDifference })
       out(args.json ? JSON.stringify(plan, null, 2) : renderRepointPlan(plan))
       return plan.refused === 0 ? 0 : 1
     }
-    const result = await lib.applyStorefrontMappingRepoint(handle, args.choices, args.confirm!, { osUser: userInfo().username, host: hostname() })
+    const result = await lib.applyStorefrontMappingRepoint(handle, args.choices, args.confirm!, { osUser: userInfo().username, host: hostname() }, { acceptCategoryDifference: args.acceptCategoryDifference })
     out(args.json ? JSON.stringify(result, null, 2) : renderRepointApply(result))
     return result.outcome === 'APPLIED' ? 0 : 2
   } catch {
