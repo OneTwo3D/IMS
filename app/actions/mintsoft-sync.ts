@@ -1,5 +1,6 @@
 'use server'
 
+import { validateWmsReturnsWarehouse } from '@/lib/domain/inventory/wms-returns-warehouse'
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
@@ -152,6 +153,13 @@ type MintsoftBindingSelect = {
   reportRecipients: true
   alignmentConfirmedAt: true
   alignDownReasonId: true
+  returnsWarehouseId: true
+  returnsWarehouse: {
+    select: {
+      code: true
+      name: true
+    }
+  }
   alignDownReason: {
     select: {
       name: true
@@ -189,6 +197,8 @@ const mintsoftBindingSelect = {
   reportRecipients: true,
   alignmentConfirmedAt: true,
   alignDownReasonId: true,
+  returnsWarehouseId: true,
+  returnsWarehouse: { select: { code: true, name: true } },
   alignDownReason: {
     select: {
       name: true,
@@ -366,6 +376,9 @@ export type MintsoftBindingRow = {
   alignmentDryRunReady: boolean
   alignDownReasonId: string | null
   alignDownReasonName: string | null
+  /** Where this binding's returns are staged and restocked by default; null = the binding's own warehouse. */
+  returnsWarehouseId: string | null
+  returnsWarehouseCode: string | null
   lastStockSyncAt: string | null
   lastStockSyncStatus: string | null
 }
@@ -513,6 +526,8 @@ export type MintsoftBindingInput = {
   }
   reportRecipients?: string[]
   alignDownReasonId?: string | null
+  /** Where returns go; null = the binding's own warehouse. Omitted on an update = unchanged. */
+  returnsWarehouseId?: string | null
 }
 
 /**
@@ -702,6 +717,7 @@ const MintsoftBindingInputSchema = z.object({
   }).optional(),
   reportRecipients: z.array(z.string().email('Report recipients must be valid email addresses.')).optional(),
   alignDownReasonId: z.string().min(1).nullable().optional(),
+  returnsWarehouseId: z.string().min(1).nullable().optional(),
 })
 
 const MintsoftBindingDeleteSchema = z.string().min(1, 'Binding ID is required.')
@@ -792,6 +808,8 @@ function mapMintsoftBinding(row: {
   alignmentConfirmedAt: Date | null
   alignDownReasonId: string | null
   alignDownReason: { name: string } | null
+  returnsWarehouseId: string | null
+  returnsWarehouse: { code: string } | null
   lastStockSyncAt: Date | null
   lastStockSyncStatus: string | null
   warehouse: {
@@ -822,6 +840,8 @@ function mapMintsoftBinding(row: {
     alignmentDryRunReady: options?.alignmentDryRunReady ?? false,
     alignDownReasonId: row.alignDownReasonId,
     alignDownReasonName: row.alignDownReason?.name ?? null,
+    returnsWarehouseId: row.returnsWarehouseId,
+    returnsWarehouseCode: row.returnsWarehouse?.code ?? null,
     lastStockSyncAt: row.lastStockSyncAt?.toISOString() ?? null,
     lastStockSyncStatus: row.lastStockSyncStatus,
   }
@@ -2393,6 +2413,7 @@ type MintsoftAuditedBinding = {
   discrepancyThresholds: unknown
   reportRecipients: string[]
   alignDownReasonId: string | null
+  returnsWarehouseId: string | null
 }
 
 function auditedBindingSnapshot(binding: MintsoftAuditedBinding | null): ConfigSnapshot | null {
@@ -2410,6 +2431,7 @@ function auditedBindingSnapshot(binding: MintsoftAuditedBinding | null): ConfigS
     discrepancyThresholds: binding.discrepancyThresholds === Prisma.JsonNull ? null : binding.discrepancyThresholds ?? null,
     reportRecipients: [...binding.reportRecipients].sort(),
     alignDownReasonId: binding.alignDownReasonId,
+    returnsWarehouseId: binding.returnsWarehouseId,
   }
 }
 
@@ -2472,6 +2494,20 @@ export async function saveMintsoftBinding(
     }
   }
 
+  // Omitted on an update = unchanged (the align-down handler and other whole-binding saves do not send it); null clears it.
+  const currentReturnsWarehouseId = data.id
+    ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true } }))?.returnsWarehouseId ?? null
+    : null
+  const returnsWarehouseId: string | null = data.returnsWarehouseId === undefined ? currentReturnsWarehouseId : data.returnsWarehouseId
+  if (returnsWarehouseId) {
+    const refusal = await validateWmsReturnsWarehouse(db, {
+      returnsWarehouseId,
+      bindingId: data.id ?? null,
+      unchanged: returnsWarehouseId === currentReturnsWarehouseId,
+    })
+    if (refusal) return { success: false, error: refusal }
+  }
+
   const connectionId = await ensureMintsoftConnectionId()
   const reportRecipients = Array.from(new Set((data.reportRecipients ?? []).map((recipient) => recipient.trim().toLowerCase()).filter(Boolean)))
   const discrepancyThresholds = sanitizeMintsoftThresholds(data.discrepancyThresholds)
@@ -2488,6 +2524,7 @@ export async function saveMintsoftBinding(
     syncFrequencyMinutes: Math.max(1, Math.trunc(data.syncFrequencyMinutes ?? 60)),
     reportRecipients,
     alignDownReasonId: nextStockSyncMode === 'ALIGN_TO_WMS' ? alignDownReasonId : null,
+    returnsWarehouseId,
     ...(discrepancyThresholds
       ? { discrepancyThresholds }
       : { discrepancyThresholds: Prisma.JsonNull }),
@@ -2521,6 +2558,7 @@ export async function saveMintsoftBinding(
           discrepancyThresholds: true,
           reportRecipients: true,
           alignDownReasonId: true,
+          returnsWarehouseId: true,
         },
       })
       if (!existingBinding) {

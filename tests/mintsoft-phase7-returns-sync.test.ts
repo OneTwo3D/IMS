@@ -50,6 +50,7 @@ test('selectMintsoftReturnBinding prefers an explicit warehouse match and otherw
       id: 'b-1',
       externalWarehouseId: '301',
       warehouseId: 'w-1',
+      returnsWarehouseId: null,
       returnsMode: 'POLL',
       active: true,
       connection: { active: true },
@@ -59,6 +60,7 @@ test('selectMintsoftReturnBinding prefers an explicit warehouse match and otherw
       id: 'b-2',
       externalWarehouseId: '302',
       warehouseId: 'w-2',
+      returnsWarehouseId: null,
       returnsMode: 'POLL',
       active: true,
       connection: { active: true },
@@ -118,6 +120,19 @@ test('resolveMintsoftReturnWarehouseId preserves a restock destination on later 
     }),
     'source-wh',
   )
+})
+
+test('resolveBindingReturnsWarehouseId: the returns warehouse wins, null falls back to the binding warehouse, no binding is null', () => {
+  assert.equal(returnsSync.resolveBindingReturnsWarehouseId({ warehouseId: 'mil1', returnsWarehouseId: 'rxt2' }), 'rxt2')
+  assert.equal(returnsSync.resolveBindingReturnsWarehouseId({ warehouseId: 'mil1', returnsWarehouseId: null }), 'mil1')
+  assert.equal(returnsSync.resolveBindingReturnsWarehouseId({ warehouseId: 'mil1' }), 'mil1')
+  assert.equal(returnsSync.resolveBindingReturnsWarehouseId(null), null)
+})
+
+test('a configured returns warehouse is what the inbox row gets, and a RESTOCKED row still keeps the warehouse it was restocked into', () => {
+  const effective = returnsSync.resolveBindingReturnsWarehouseId({ warehouseId: 'mil1', returnsWarehouseId: 'rxt2' })
+  assert.equal(returnsSync.resolveMintsoftReturnWarehouseId({ existingStatus: 'NEW', existingWarehouseId: 'mil1', bindingWarehouseId: effective }), 'rxt2')
+  assert.equal(returnsSync.resolveMintsoftReturnWarehouseId({ existingStatus: 'RESTOCKED', existingWarehouseId: 'mil1', bindingWarehouseId: effective }), 'mil1')
 })
 
 test('resolveMintsoftReturnsNextCursor replays the same overlap window when a failed record has no stable timestamp', () => {

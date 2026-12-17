@@ -131,7 +131,7 @@ export async function loadWmsWriteOffRoute(
 ): Promise<WmsWriteOffRoute> {
   const ids = [...new Set(warehouseIds.filter((id): id is string => Boolean(id)))]
   if (ids.length === 0) return { mode: 'UNKNOWN' }
-  const bindings = await client.externalWmsBinding.findMany({ where: { warehouseId: { in: ids } }, select: WRITE_OFF_ROUTE_BINDING_SELECT }) as WriteOffRouteBinding[]
+  const bindings = await client.externalWmsBinding.findMany({ where: { OR: [{ warehouseId: { in: ids } }, { returnsWarehouseId: { in: ids } }] }, select: WRITE_OFF_ROUTE_BINDING_SELECT }) as WriteOffRouteBinding[]
   if (bindings.length === 0) return { mode: 'UNKNOWN' }
   const context = await loadWriteOffRouteContext(client, bindings.map((b) => b.connector))
   return combineWmsWriteOffRoutes(bindings.map((b) => routeForBinding(b, context)))
@@ -143,13 +143,15 @@ export async function loadWmsWriteOffRoute(
  */
 export async function writeOffRoutesByWarehouseCode(
   client: Pick<Prisma.TransactionClient, 'setting'>,
-  bindings: ReadonlyArray<WriteOffRouteBinding & { warehouse: { code: string } }>,
+  bindings: ReadonlyArray<WriteOffRouteBinding & { warehouse: { code: string }; returnsWarehouse?: { code: string } | null }>,
   enabledConnectors: readonly string[],
 ): Promise<Record<string, WmsWriteOffRoute>> {
-  const codes = [...new Set(bindings.map((b) => b.warehouse.code))]
+  // A binding's returns arrive at its returns warehouse when one is set, so that warehouse's code reads the binding's route too.
+  const codesOf = (b: { warehouse: { code: string }; returnsWarehouse?: { code: string } | null }) => [b.warehouse.code, ...(b.returnsWarehouse ? [b.returnsWarehouse.code] : [])]
+  const codes = [...new Set(bindings.flatMap(codesOf))]
   try {
     const context = await loadWriteOffRouteContext(client, bindings.map((b) => b.connector), { enabledConnectors })
-    return Object.fromEntries(codes.map((code) => [code, combineWmsWriteOffRoutes(bindings.filter((b) => b.warehouse.code === code).map((b) => routeForBinding(b, context)))]))
+    return Object.fromEntries(codes.map((code) => [code, combineWmsWriteOffRoutes(bindings.filter((b) => codesOf(b).includes(code)).map((b) => routeForBinding(b, context)))]))
   } catch {
     return Object.fromEntries(codes.map((code) => [code, { mode: 'UNKNOWN' as const }]))
   }

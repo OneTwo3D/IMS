@@ -256,7 +256,7 @@ export async function loadQuarantineBlockers(
   options: { inboundTransfers?: boolean } = { inboundTransfers: true },
 ): Promise<QuarantineBlockers> {
   const [wmsBindings, allocations, openShipments, openProductionOrders, inboundTransfers, openPurchaseOrders] = await Promise.all([
-    client.externalWmsBinding.count({ where: { warehouseId } }),
+    client.externalWmsBinding.count({ where: { OR: [{ warehouseId }, { returnsWarehouseId: warehouseId }] } }),
     countOpenAllocations(client, warehouseId),
     client.shipment.count({ where: { warehouseId, status: { in: ['PENDING', 'PICKING', 'PACKED'] } } }),
     client.productionOrder.count({ where: { warehouseId, status: { in: ['DRAFT', 'IN_PROGRESS'] } } }),

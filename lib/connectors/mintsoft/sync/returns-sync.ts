@@ -11,6 +11,8 @@ type ReturnsBinding = {
   id: string
   externalWarehouseId: string
   warehouseId: string
+  /** Null = returns go to the binding's own warehouse. */
+  returnsWarehouseId: string | null
   returnsMode: 'DISABLED' | 'POLL' | 'WEBHOOK'
   active: boolean
   connection: {
@@ -73,6 +75,16 @@ export function isMintsoftReturnFullyMatched(params: {
   return Boolean(params.orderId && params.productId && params.bindingId)
 }
 
+/**
+ * The IMS warehouse a binding's returns arrive at: its configured returns warehouse, else the binding's own warehouse (today's behaviour).
+ * Only the returns inbox uses this; stock sync, align-down and dispatch keep reading `warehouseId`.
+ */
+export function resolveBindingReturnsWarehouseId(binding: { warehouseId: string; returnsWarehouseId?: string | null } | null | undefined): string | null {
+  if (!binding) return null
+  return binding.returnsWarehouseId ?? binding.warehouseId
+}
+
+/** `bindingWarehouseId` is the binding's EFFECTIVE returns warehouse (resolveBindingReturnsWarehouseId). */
 export function resolveMintsoftReturnWarehouseId(params: {
   existingStatus: string | null
   existingWarehouseId: string | null
@@ -203,6 +215,7 @@ async function getReturnsBindings(): Promise<ReturnsBinding[]> {
       id: true,
       externalWarehouseId: true,
       warehouseId: true,
+      returnsWarehouseId: true,
       returnsMode: true,
       active: true,
       connection: {
@@ -507,12 +520,12 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
               qty,
               reason,
               reference,
-              warehouseId: binding?.warehouseId ?? null,
+              warehouseId: resolveBindingReturnsWarehouseId(binding),
               receivedAt,
               rawPayload,
               status: 'NEW',
             },
-            bindingWarehouseId: binding?.warehouseId ?? null,
+            bindingWarehouseId: resolveBindingReturnsWarehouseId(binding),
             now,
           })
           frozen = saved.outcome === 'unchanged'
