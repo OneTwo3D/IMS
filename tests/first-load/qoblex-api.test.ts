@@ -791,7 +791,7 @@ test('--sku-exclusions: the repo owner list is copied into the run and named in 
   assert.ok(manifest.inputs.some((i: { dataset: string; file: string }) => i.dataset === 'sku-exclusions' && i.file === 'sku-exclusions.csv'))
   assert.equal(readFileSync(path.join(dir, 'sku-exclusions.csv'), 'utf8'), readFileSync(list, 'utf8'), 'the copy is byte-identical')
   const ok = await prepare(path.join(dir, MANIFEST_FILE), ['--dry-run'])
-  assert.ok(ok.stdout.includes('| sku-exclusions | EMITTED | EXCLUSION_REGISTERED | 70 |'), 'all 26 rows registered')
+  assert.ok(ok.stdout.includes('| sku-exclusions | EMITTED | EXCLUSION_REGISTERED | 70 |'), 'all 70 rows registered')
   assert.ok(!ok.stdout.includes('CONFLICTING_EXCLUSION'))
   // a second exclusion file naming one of the SKUs with another reason is refused
   writeFileSync(path.join(dir, 'second-exclusions.csv'), 'sku,reason\n425415627,"a different reason for the same SKU"\n')
