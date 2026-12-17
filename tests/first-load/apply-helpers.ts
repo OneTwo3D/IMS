@@ -63,7 +63,7 @@ export function syntheticDatasets(): Partial<Record<DatasetName, IngestedDataset
     'purchase-order-lines': ds('purchase-order-lines', [
       { orderKey: PO_ONE, supplierName: 'ZQSENT Timber Co', destinationWarehouseCode: 'ZQSENT-MAIN', sku: 'ZQSENT-OAK-BOARD', qtyOrdered: '60', qtyReceived: '0', unitCostForeign: '4.25' },
       { orderKey: PO_TWO, supplierName: 'ZQSENT Cotton Ltd', destinationWarehouseCode: 'ZQSENT-MAIN', sku: 'ZQSENT-TSHIRT-M', qtyOrdered: '20', qtyReceived: '0', unitCostForeign: '2.1' },
-      { orderKey: PO_TWO, supplierName: 'ZQSENT Cotton Ltd', destinationWarehouseCode: 'ZQSENT-MAIN', sku: 'ZQSENT-TSHIRT-S', qtyOrdered: '30', qtyReceived: '0', unitCostForeign: '2.1' },
+      { orderKey: PO_TWO, supplierName: 'ZQSENT Cotton Ltd', destinationWarehouseCode: 'ZQSENT-MAIN', sku: 'ZQSENT-TSHIRT-S', qtyOrdered: '30', qtyReceived: '0', unitCostForeign: '2.1', lineDiscountPercent: '15' }, // a discounted open line (owner ruling 2026-12-17): carried as lineDiscountStr + lineDiscountForeign and verified at read-back
     ]),
   }
 }

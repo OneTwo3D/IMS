@@ -455,16 +455,41 @@ test('ORDER-LEVEL DISCOUNT: an in-scope order with a non-zero order discount mak
   assert.equal((await run('R7', [po('PO1', [line('A', '10', '4', '2')], { discount: '0.000000' })], lines)).item.outcome, 'pass')
 })
 
-// [mutation: the open-line discount check removed / applied to a fully received line / applied to R8 / a blank discount treated as non-zero]
-test('LINE DISCOUNT: an open Qoblex line with a non-zero Discount (%) makes R7 inconclusive (a gross price is never compared with a gross price); a fully received discounted line, a blank or 0 discount and R8 are unaffected', async () => {
-  const mine = [po('PO1', [line('A', '10', '4', '2')])]
+// [mutation: the discount not applied on the report's side (gross against net) / applied to a fully received line / applied to the received quantity / a blank discount treated as non-zero / the net unit rounded at the wrong place]
+test('LINE DISCOUNT: an open Qoblex line with a Discount (%) is compared NET with IMS\'s stored (discounted) cost: net passes, the gross price is a finding; a fully received discounted line, a blank or 0 discount and R8 are unaffected', async () => {
+  // outstanding 6 at price 2 less 15%: 12 - 1.8 = 10.2, so a unit cost of 1.7
   const open15 = [poLine('PO1', 'A', '10', '4', '2', { lineDiscountPercent: '15' })]
-  const r7 = await run('R7', mine, open15)
-  assert.deepEqual([r7.item.outcome, r7.item.reasons], ['inconclusive', ['VALUE_SHAPE_MISMATCH']])
-  assert.equal((await run('R8', mine, open15)).item.outcome, 'pass', 'R8 compares quantities only')
+  const net = [po('PO1', [line('A', '10', '4', '1.7')])]
+  assert.equal((await run('R7', net, open15)).item.outcome, 'pass', 'IMS holds the net cost the first load stored')
+  const gross = await run('R7', [po('PO1', [line('A', '10', '4', '2')])], open15)
+  assert.equal(gross.item.outcome, 'fail', 'IMS at the gross price is not the discounted figure')
+  assert.deepEqual(keys(gross.item, 'bothDiffer'), ['PO1', 'PO1|value-exact-gbp'])
+  assert.equal((await run('R8', net, open15)).item.outcome, 'pass', 'R8 compares quantities only')
+  assert.equal((await run('R7', [po('PO1', [line('A', '10', '4', '2')])], [poLine('PO1', 'A', '10', '4', '2')])).item.outcome, 'pass', 'no discount: the gross price is the cost')
   const receivedOnly = [poLine('PO1', 'A', '10', '4', '2'), poLine('PO1', 'B', '5', '5', '9', { lineDiscountPercent: '15' })]
-  assert.equal((await run('R7', mine, receivedOnly)).item.outcome, 'pass', 'a fully received discounted line is not compared')
-  for (const zero of ['0', '', '0.00']) assert.equal((await run('R7', mine, [poLine('PO1', 'A', '10', '4', '2', { lineDiscountPercent: zero })])).item.outcome, 'pass', JSON.stringify(zero))
+  assert.equal((await run('R7', [po('PO1', [line('A', '10', '4', '2')])], receivedOnly)).item.outcome, 'pass', 'a fully received discounted line is not compared')
+  for (const zero of ['0', '', '0.00']) assert.equal((await run('R7', [po('PO1', [line('A', '10', '4', '2')])], [poLine('PO1', 'A', '10', '4', '2', { lineDiscountPercent: zero })])).item.outcome, 'pass', JSON.stringify(zero))
+  // the discount is on the OUTSTANDING quantity (the quantity the line was loaded at): 3 outstanding of 9 at price 4 less 20% = 9.6 / 3 = 3.2
+  assert.equal((await run('R7', [po('PO2', [line('A', '3', '0', '3.2')])], [poLine('PO2', 'A', '9', '6', '4', { lineDiscountPercent: '20' })])).item.outcome, 'pass')
+})
+
+// [mutation: the discount amount not rounded to 4 decimal places / not half-up / the net unit rounded before the discount]
+test('LINE DISCOUNT: the net unit follows the purchase-order form\'s rounding: the discount to 4 decimal places half-up, the unit at six places (a repeating decimal agrees at the sixth, not the seventh)', async () => {
+  // 9 x 1 less 12.345%: discount 1.11105 -> 1.1111 (half-up), net 7.8889 / 9 = 0.876544...
+  const report = [poLine('PO1', 'A', '9', '0', '1', { lineDiscountPercent: '12.345' })]
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876544')])], report)).item.outcome, 'pass')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545')])], report)).item.outcome, 'fail', 'one millionth off is a finding for a GBP order')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876543')])], report)).item.outcome, 'fail')
+})
+
+// [mutation: the discounted unit converted before the discount / the unrounded unit converted twice]
+test('LINE DISCOUNT: a foreign order converts the NET unit at the central rate (EUR 0.4 less 20% = 0.32, / 1.15 = 0.278261)', async () => {
+  const fx = [fxRow('EUR', '1.15', '2026-02-27T00:00:00.000Z')]
+  const report = [poLine('PO901', 'S', '10000', '0', '0.4', { lineDiscountPercent: '20' })]
+  const ok = await run('R7', [po('PO901', [line('S', '10000', '0', '0.278261')], { currency: 'EUR' })], report, { fixture: { fx } })
+  assert.equal(ok.item.outcome, 'pass')
+  const gross = await run('R7', [po('PO901', [line('S', '10000', '0', '0.347826')], { currency: 'EUR' })], report, { fixture: { fx } })
+  assert.equal(gross.item.outcome, 'fail', 'the gross converted cost (0.347826) is not the discounted one')
 })
 
 // [mutation: the empty proof granted when only first-load orders are counted]

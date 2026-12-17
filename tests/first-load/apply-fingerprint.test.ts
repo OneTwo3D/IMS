@@ -116,6 +116,26 @@ test('purchase-order lines: a difference in any per-line column, a missing line 
   }
 })
 
+// [mutation: the discount cells dropped from the prepared file / from the line fingerprint / from the numbers the read-back recomputes the stored amounts from]
+test('a discounted purchase-order line: the prepared file carries lineDiscountStr and the amount, the fingerprint and the read-back numbers include them, and a changed discount is a conflict', () => {
+  const ORDERS = '05-purchase-orders-001-of-001.csv'
+  const files = preparedFiles(prepareSynthetic())
+  const text = new TextDecoder().decode(files.get(ORDERS)!)
+  // 30 x 2.1 = 63 at 15%: 9.45
+  assert.match(text, /ZQSENT-TSHIRT-S,30,2\.1,9\.45,15%,/, 'the gross price, the amount and the percentage text sit in the line')
+  const unit = prepared.steps.find((s) => s.step === 'purchase-orders')!.units.find((u) => u.key === ORDER_TWO)!
+  assert.deepEqual(unit.poLines!.map((l) => l.discount).sort(), [0, 9.45], 'the read-back recomputes the stored amounts from the file\'s discount')
+  assert.ok((JSON.parse(unit.fingerprint) as { lines: string[] }).lines.some((l) => l.includes('9.4500|15%')), 'the line fingerprint holds the discount amount and its text')
+  const entry: ObservedEntry = { key: unit.key, collisionKey: unit.collisionKey, fingerprint: unit.fingerprint, recipe: null }
+  assert.ok(!hasConflict(classifyStep('purchase-orders', [unit], { entries: [entry] })))
+  const fp = JSON.parse(unit.fingerprint) as { lines: string[] }
+  for (const edit of [(l: string) => l.replace('9.4500|15%', '0.0000|'), (l: string) => l.replace('9.4500', '9.4600'), (l: string) => l.replace('|15%', '|20%')]) {
+    const lines = fp.lines.map((l) => (l.includes('9.4500|15%') ? edit(l) : l))
+    assert.notDeepEqual(lines, fp.lines)
+    assert.ok(hasConflict(classifyStep('purchase-orders', [unit], { entries: [{ ...entry, fingerprint: JSON.stringify({ ...fp, lines }) }] })))
+  }
+})
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // No prepared-file value in any problem text
 // ---------------------------------------------------------------------------------------------------------------------------------

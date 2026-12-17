@@ -376,7 +376,7 @@ function ingest(dataset: 'stock-lots' | 'products' | 'purchase-order-lines', spe
   // pass on it only on a named proof that also needs IMS to hold no open order.
   if (out.rejected.length > 0 || out.recordsRead !== out.rows.length || (out.rows.length === 0 && dataset !== 'purchase-order-lines')) return bad()
   // A ghost row is dropped, and the ingest reports its quantity and warehouse cells. A ghost is zero only when the total AND every warehouse cell is
-  // blank or zero (a total of 0 over MIL1 +5 / CAMBRIDGE -5 is stock). A ghost holding stock is stock the pack was shown and would discard: the part is
+  // blank or zero (a total of 0 over MIL1 +5 / CBG -5 is stock). A ghost holding stock is stock the pack was shown and would discard: the part is
   // inconclusive, never read without it (and first load and pack would otherwise agree on the loss by construction) unless the owner accepted exactly that
   // ghost, SKU and quantities, in the accepted-ghost list (collectEvidence marks it `accepted`).
   if (dataset !== 'purchase-order-lines' && (dataset === 'stock-lots' ? evidence.stock : evidence.products).ghostRows.some((ghost) => !ghost.zero && ghost.accepted === undefined)) return bad('QOBLEX_GHOST_STOCK')

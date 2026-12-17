@@ -19,7 +19,7 @@ const lines = readFileSync(path.join(NATIVE, 'stock-on-hand.csv'), 'utf8').split
 const TEMPLATE = lines.find((l) => l.includes('"SYN-1001"'))!
 // column positions come from the fixture's header row, never hard-coded: the first Quantity is the all-warehouses total, the next ones are the warehouse blocks in order
 const QTY_AT = lines[1].replace(/^\uFEFF/, '').split(',').map((h, i) => [h.replace(/"/g, ''), i] as const).filter(([h]) => h === 'Quantity').map(([, i]) => i)
-const [TOTAL_AT, MIL1_AT, CAMBRIDGE_AT, RESTOCK_AT] = QTY_AT
+const [TOTAL_AT, MIL1_AT, CBG_AT, RES_AT] = QTY_AT
 const row = (sku: string, state: string, type: string, name = `Name of ${sku}`) =>
   TEMPLATE.replace('"Synthetic widget A","SYN-1001","","Active","Unknown","simple"', `"${name}","${sku}","","${state}","Unknown","${type}"`)
 const csv = (...extra: string[]) => Buffer.from([lines[0], lines[1], ...extra, ''].join('\r\n'))
@@ -187,7 +187,7 @@ test('ghost rows: a typed row and an Unknown row of one SKU keep the typed one a
   const cells = ghost.slice(1, -1).split('","')
   cells[TOTAL_AT] = '0.000000'
   cells[MIL1_AT] = '5.000000'
-  cells[CAMBRIDGE_AT] = '-5.000000'
+  cells[CBG_AT] = '-5.000000'
   const cancelling = stock(csv(typed, cells.map((c) => `"${c}"`).join(',')))
   precondition(t, 'cancelling ghost reported', cancelling.notes?.length ?? 0)
   assert.equal(cancelling.notes![0].zero, false)
@@ -211,8 +211,8 @@ test('ghost rows: a dropped ghost that holds stock is a WARNING naming its SKU, 
   }
   const holding = stock(csv(typed, ghostRow('GW-1', '7.000000')))
   precondition(t, 'holding ghost reported', holding.notes?.length ?? 0)
-  const cancel = stock(csv(row('GW-2', 'Active', 'simple'), ghostRow('GW-2', '0.000000', { [MIL1_AT]: '5.000000', [CAMBRIDGE_AT]: '-5.000000', [RESTOCK_AT]: '0.000000' })))
-  const zero = stock(csv(row('GW-3', 'Active', 'simple'), ghostRow('GW-3', '', { [MIL1_AT]: '', [CAMBRIDGE_AT]: '', [RESTOCK_AT]: '' })))
+  const cancel = stock(csv(row('GW-2', 'Active', 'simple'), ghostRow('GW-2', '0.000000', { [MIL1_AT]: '5.000000', [CBG_AT]: '-5.000000', [RES_AT]: '0.000000' })))
+  const zero = stock(csv(row('GW-3', 'Active', 'simple'), ghostRow('GW-3', '', { [MIL1_AT]: '', [CBG_AT]: '', [RES_AT]: '' })))
   assert.equal(zero.notes![0].zero, true, 'the zero fixture is a genuinely zero ghost')
   const result = run({ products: ds('products', [product('GW-1'), product('GW-2'), product('GW-3')]), 'stock-lots': { ...holding, notes: [...holding.notes!, ...cancel.notes!, ...zero.notes!] } })
   const ghosts = result.report.findings.filter((f) => f.code === 'GHOST_ROW_DROPPED')
@@ -260,7 +260,7 @@ test('ghost rows: a ghost with a blank total over non-zero warehouse cells is re
   const c = row('GB-1', 'Active', 'Unknown', 'Synthetic ghost').slice(1, -1).split('","')
   c[TOTAL_AT] = ''
   c[MIL1_AT] = '5.000000'
-  c[CAMBRIDGE_AT] = '-5.000000'
+  c[CBG_AT] = '-5.000000'
   const lots = stock(csv(typed, c.map((x) => `"${x}"`).join(',')))
   assert.deepEqual(lots.rejected.map((r) => r.code), ['WIDE_TOTAL_MISMATCH'])
   const result = run({ products: ds('products', [product('GB-1')]), 'stock-lots': lots })

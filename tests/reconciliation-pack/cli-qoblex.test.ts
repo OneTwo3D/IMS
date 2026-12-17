@@ -39,7 +39,7 @@ function rig(over: { qty?: string; value?: string; wooSkus?: string[]; imsSkus?:
       ] }
       if (/FROM accounting_account_balance_snapshots/.test(sql)) return { rows: [] }
       if (/FROM products/.test(sql)) return { rows: imsSkus.map((sku, i) => ({ id: cuid(i + 1), sku, type: 'SIMPLE', active: true, lifecycle: 'ACTIVE', parentId: null })) }
-      if (/FROM warehouses/.test(sql)) return { rows: [{ id: cuid(101), code: 'MIL1', active: true }, { id: cuid(102), code: 'CAMBRIDGE', active: true }, { id: cuid(103), code: 'RXT2', active: true }] }
+      if (/FROM warehouses/.test(sql)) return { rows: [{ id: cuid(101), code: 'MIL1', active: true }, { id: cuid(102), code: 'CBG', active: true }, { id: cuid(103), code: 'RXT2', active: true }] }
       if (/FROM external_wms_bindings/.test(sql)) return { rows: [{ connector: 'x', warehouse_id: cuid(103), warehouse_code: 'RXT2', external_id: '9', active: true, mode: 'NOTIFICATION_ONLY', confirmed: false }] }
       return { rows: [] }
     },
@@ -120,7 +120,7 @@ test('a difference is a fail with the identities named, an IDENTITY SWAP across 
   const r = rig({ qty: '11' })
   assert.equal(await run(r, args(scratchDir(bases), '--items', 'R2', '--qoblex-export', exportDir)), 5)
   assert.equal(line(r, 'R2'), 'R2 fail DIFFERENCES')
-  const swapped = writeExport(bases, { stock: stockCsv([{ sku: 'SKU-1', location: 'CAMBRIDGE', qty: '10', unitCost: '2.5' }, { sku: 'SKU-2', location: 'MIL1', qty: '4', unitCost: '10' }]) })
+  const swapped = writeExport(bases, { stock: stockCsv([{ sku: 'SKU-1', location: 'CBG', qty: '10', unitCost: '2.5' }, { sku: 'SKU-2', location: 'MIL1', qty: '4', unitCost: '10' }]) })
   const s = rig()
   assert.equal(await run(s, args(scratchDir(bases), '--items', 'R2', '--qoblex-export', swapped)), 5)
   assert.equal(line(s, 'R2'), 'R2 fail DIFFERENCES')
@@ -184,7 +184,7 @@ test('--sku-exclusions: a named file that cannot be read is a refusal (exit 2); 
 // [mutation: a token passed through unsanitised / the export path or a file's text reaches an output]
 test('SECRETS SCAN: a credential-shaped SKU is digested, and neither the export path, a manifest value nor a file\'s text reaches any output', async () => {
   const secret = 'ck_live_SECRETSKUVALUE123456789abcdefgh'
-  const exportDir = writeExport(bases, { stock: stockCsv([{ sku: secret, location: 'MIL1', qty: '10', unitCost: '2.5' }, { sku: 'SKU-2', location: 'CAMBRIDGE', qty: '4', unitCost: '10' }]) })
+  const exportDir = writeExport(bases, { stock: stockCsv([{ sku: secret, location: 'MIL1', qty: '10', unitCost: '2.5' }, { sku: 'SKU-2', location: 'CBG', qty: '4', unitCost: '10' }]) })
   const dir = scratchDir(bases)
   const r = rig()
   assert.equal(await run(r, args(dir, '--items', 'R2', '--qoblex-export', exportDir)), 5)
@@ -213,7 +213,7 @@ test('a column map that is not the native one (here one that skips a row kind) c
   m.datasets.products.rowSelect = { column: 'Product Type', keep: ['simple'], skip: ['variable'] }
   const map = JSON.stringify(m)
   const exportDir = writeExport(bases, {
-    stock: clean, products: null, locations: ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: false })),
+    stock: clean, products: null, locations: ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: false })),
     extra: { 'map.json': map, 'stock.csv': clean },
     patch: (man) => { const ref = { file: 'stock.csv', sha256: sha256(clean), columnMap: { file: 'map.json', sha256: sha256(map) } }; man.stock = ref; man.products = ref },
   })
@@ -228,7 +228,7 @@ test('END TO END: a whitespace-padded or non-NFC Qoblex SKU can never make R2, R
   for (const [label, qob] of [['padded', ' SKU-1'], ['trailing', 'SKU-1 '], ['non-NFC', 'SKU-É'.normalize('NFD')]] as const) {
     const plain = label === 'non-NFC' ? 'SKU-É' : 'SKU-1'
     const exportDir = writeExport(bases, {
-      stock: stockCsv([{ sku: qob, location: 'MIL1', qty: '10', unitCost: '2.5' }, { sku: 'SKU-2', location: 'CAMBRIDGE', qty: '4', unitCost: '10' }]),
+      stock: stockCsv([{ sku: qob, location: 'MIL1', qty: '10', unitCost: '2.5' }, { sku: 'SKU-2', location: 'CBG', qty: '4', unitCost: '10' }]),
       products: productsCsv([{ sku: qob }, { sku: 'SKU-2' }]),
     })
     const r = rig({ imsSkus: [plain, 'SKU-2'], wooSkus: [plain, 'SKU-2'] })

@@ -1,15 +1,17 @@
 /**
- * Owner ruling (2026-10-26): the Qoblex Incoming report has a per-line Discount (%) that the load never applies. An OPEN line (a quantity outstanding) with a
- * non-zero discount would import the GROSS price as its unit cost, so it is refused (PO_LINE_DISCOUNT_NOT_SUPPORTED). A blank discount is 0; a value that is not
- * a plain number from 0 to 100 is BAD_DISCOUNT. A line that is not imported (fully or over received, closed, cancelled) is not judged.
+ * Owner ruling (2026-12-17, replacing the 2026-10-26 refusal): the Qoblex Incoming report has a per-line Discount (%), and an OPEN line (a quantity outstanding) that carries one
+ * is loaded WITH it: the purchase-orders file keeps the gross price in unitCostForeign and gives lineDiscountStr ("15%") and lineDiscountForeign (the amount, by the purchase-order
+ * form's own rule over the outstanding quantity), so the importer stores the net unit cost. A blank discount is 0; a value that is not a plain number from 0 to 100 is BAD_DISCOUNT.
+ * A line that is not imported (fully or over received, closed, cancelled) is not judged.
  *
- * Every arm names the mutation that turns it red (all are in /var/tmp/disc-mut.py).
+ * Every arm names the mutation that turns it red.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { ingestDataset, parseColumnMap } from '../../lib/first-load/ingest.ts'
+import { parseDiscountInput } from '../../lib/domain/purchasing/line-totals.ts'
 import { dispositionCodes, ds, precondition, product, rowsOf, run } from './helpers.ts'
 
 const NATIVE = path.join(process.cwd(), 'tests', 'first-load', 'fixtures', 'qoblex-native')
@@ -17,15 +19,65 @@ const line = (orderKey: string, extra: Record<string, string> = {}) => ({ orderK
 const po = (lines: Array<Record<string, string>>) => run({ products: ds('products', [product('A'), product('B')]), 'purchase-order-lines': ds('purchase-order-lines', lines) })
 const codes = (r: ReturnType<typeof run>, outcome: 'REJECTED' | 'EXCLUDED') => dispositionCodes(r, 'purchase-order-lines', outcome).sort()
 
-// [mutation: the discount check removed / the zero test inverted / the check run on a fully received line]
-test('an OPEN line with a non-zero discount is refused PO_LINE_DISCOUNT_NOT_SUPPORTED, naming the order and SKU; the run is blocked and the line is not loaded', (t) => {
-  const r = po([line('O1', { lineDiscountPercent: '15' }), line('O2', { lineDiscountPercent: '0.5' }), line('O3', { lineDiscountPercent: '100' }), line('O4', { qtyReceived: '1', lineDiscountPercent: '15' })])
+// [mutation: the discount dropped from the file / the amount computed on the ordered instead of the outstanding quantity / the percent text changed / the discount applied to the price cell]
+test('an OPEN line with a non-zero discount is LOADED with it: the gross price, lineDiscountStr "15%" and the amount over the OUTSTANDING quantity; nothing is refused', (t) => {
+  const r = po([
+    line('O1', { lineDiscountPercent: '15' }),
+    line('O2', { lineDiscountPercent: '0.5', unitCostForeign: '7.43' }),
+    line('O3', { lineDiscountPercent: '100' }),
+    line('O4', { qtyOrdered: '10', qtyReceived: '4', unitCostForeign: '7.43', lineDiscountPercent: '20' }),
+  ])
   precondition(t, 'lines', 4)
-  assert.deepEqual(codes(r, 'REJECTED'), ['PO_LINE_DISCOUNT_NOT_SUPPORTED', 'PO_LINE_DISCOUNT_NOT_SUPPORTED', 'PO_LINE_DISCOUNT_NOT_SUPPORTED', 'PO_LINE_DISCOUNT_NOT_SUPPORTED'], 'part received is still open')
-  assert.equal(r.blocking, true)
-  assert.deepEqual(rowsOf(r, 'purchase-orders'), [])
-  const reason = r.report.dispositions.find((d) => d.code === 'PO_LINE_DISCOUNT_NOT_SUPPORTED')?.reason ?? ''
-  assert.ok(/order O1 line A /.test(reason), 'the reason names the order and the SKU')
+  assert.deepEqual(codes(r, 'REJECTED'), [])
+  assert.equal(r.blocking, false)
+  assert.deepEqual(
+    rowsOf(r, 'purchase-orders').map((x) => [x.orderKey, x.qty, x.unitCostForeign, x.lineDiscountStr, x.lineDiscountForeign]),
+    [
+      ['T-O1', '2', '3', '15%', '0.9'], // 2 x 3 x 15%
+      ['T-O2', '2', '7.43', '0.5%', '0.0743'], // 14.86 x 0.5%
+      ['T-O3', '2', '3', '100%', '6'],
+      ['T-O4', '6', '7.43', '20%', '8.916'], // outstanding 6 (not the ordered 10): 44.58 x 20%
+    ],
+  )
+})
+
+// [mutation: the discount of a line lost when its order has other lines / the percentage applied to another line / the amount computed on the ordered quantity]
+test('REAL CASE (POQ498, Mandala Roseworks): four discounted lines of one order (15%, 20%, 20%, 15%) beside plain ones each carry their own percentage and amount', (t) => {
+  const skus = ['41979297569-03', '41979297569-05', '41979297569-08', '8699430530-06', '8699430530-01']
+  const rows = [
+    { orderKey: 'POQ498', supplierName: 'Sup', sku: skus[0], qtyOrdered: '12', qtyReceived: '0', unitCostForeign: '8.5', lineDiscountPercent: '15' },
+    { orderKey: 'POQ498', supplierName: 'Sup', sku: skus[1], qtyOrdered: '6', qtyReceived: '2', unitCostForeign: '8.5', lineDiscountPercent: '20' },
+    { orderKey: 'POQ498', supplierName: 'Sup', sku: skus[2], qtyOrdered: '4', qtyReceived: '0', unitCostForeign: '9.99', lineDiscountPercent: '20' },
+    { orderKey: 'POQ498', supplierName: 'Sup', sku: skus[3], qtyOrdered: '10', qtyReceived: '0', unitCostForeign: '3.333', lineDiscountPercent: '15' },
+    { orderKey: 'POQ498', supplierName: 'Sup', sku: skus[4], qtyOrdered: '10', qtyReceived: '0', unitCostForeign: '3', lineDiscountPercent: '0' },
+  ]
+  const r = run({ products: ds('products', skus.map((sku) => product(sku))), 'purchase-order-lines': ds('purchase-order-lines', rows) })
+  precondition(t, 'lines', rows.length)
+  assert.deepEqual(codes(r, 'REJECTED'), [])
+  assert.equal(r.blocking, false)
+  const out = rowsOf(r, 'purchase-orders').map((x) => [x.sku, x.qty, x.unitCostForeign, x.lineDiscountStr, x.lineDiscountForeign])
+  assert.deepEqual(out.sort((a, b) => (a[0]! < b[0]! ? -1 : 1)), [
+    ['41979297569-03', '12', '8.5', '15%', '15.3'], // 12 x 8.5 = 102, 15%
+    ['41979297569-05', '4', '8.5', '20%', '6.8'], // 4 outstanding x 8.5 = 34, 20%
+    ['41979297569-08', '4', '9.99', '20%', '7.992'], // 39.96, 20%
+    ['8699430530-01', '10', '3', '', ''],
+    ['8699430530-06', '10', '3.333', '15%', '4.9995'], // 33.33, 15%
+  ].sort((a, b) => (a[0]! < b[0]! ? -1 : 1)))
+})
+
+// [mutation: the discount cells filled for a line without one / a blank discount written as 0%]
+test('a line without a discount carries empty discount cells (nothing is written as 0%)', (t) => {
+  const r = po([line('O1'), line('O2', { lineDiscountPercent: '0' }), line('O3', { lineDiscountPercent: '' })])
+  precondition(t, 'lines', 3)
+  assert.deepEqual(rowsOf(r, 'purchase-orders').map((x) => [x.lineDiscountStr, x.lineDiscountForeign]), [['', ''], ['', ''], ['', '']])
+})
+
+// [mutation: the amount computed by another rule than the purchase-order form's / not rounded to 4 decimal places]
+test('the amount is the purchase-order form\'s rule (parseDiscountInput): the percentage of the line value, half-up to 4 decimal places, whatever the percent\'s own decimals', (t) => {
+  const r = po([line('O1', { qtyOrdered: '3', unitCostForeign: '1.11111', lineDiscountPercent: '12.345678' })])
+  precondition(t, 'lines', 1)
+  assert.equal(parseDiscountInput('12.345678%', 3 * 1.11111), 0.4115) // the form's own figure
+  assert.deepEqual(rowsOf(r, 'purchase-orders').map((x) => [x.lineDiscountStr, x.lineDiscountForeign]), [['12.345678%', '0.4115']])
 })
 
 // [mutation: a fully received line judged / a closed line judged / a cancelled line judged]
@@ -52,12 +104,12 @@ test('a blank, 0, 0.00 or whitespace discount loads the line normally at the wri
 })
 
 // [mutation: the non-numeric test removed / the upper bound removed / the lower bound removed / the bound moved to >= 100]
-test('a discount that is not a number, is negative, or is above 100 is BAD_DISCOUNT; exactly 100 is a valid (refused-as-discounted) value, not a bad one', (t) => {
+test('a discount that is not a number, is negative, or is above 100 is BAD_DISCOUNT; exactly 100 is a valid value, not a bad one', (t) => {
   const bad = ['abc', '120', '100.01', '-5', '15%', '1,5', '1e1']
   const r = po(bad.map((d, i) => line(`B${i}`, { lineDiscountPercent: d })))
   precondition(t, 'bad values', bad.length)
   assert.deepEqual(codes(r, 'REJECTED'), bad.map(() => 'BAD_DISCOUNT'))
-  assert.deepEqual(codes(po([line('O1', { lineDiscountPercent: '100' })]), 'REJECTED'), ['PO_LINE_DISCOUNT_NOT_SUPPORTED'])
+  assert.deepEqual(codes(po([line('O1', { lineDiscountPercent: '100' })]), 'REJECTED'), [])
 })
 
 // [mutation: the discount column removed from the pinned map / the canonical column dropped from the spec]
@@ -67,7 +119,7 @@ test('the pinned native map reads Discount (%) into lineDiscountPercent, and a n
   const csv = readFileSync(path.join(NATIVE, 'incoming-stock.csv'), 'utf8').replace('"18.5","0"', '"18.5","15"')
   precondition(t, 'edited', csv.includes('"18.5","15"') ? 1 : 0)
   const result = ingestDataset('purchase-order-lines', Buffer.from(csv, 'utf8'), 'incoming-stock.csv', mapping)
-  assert.deepEqual(result.rows.map((row) => row.values.lineDiscountPercent), ['15', '0', '0', '0'])
+  assert.deepEqual(result.rows.map((row) => row.values.lineDiscountPercent), ['15', '0', '20', '0'])
 })
 
 const mapText = () => readFileSync(path.join(NATIVE, 'maps', 'qoblex-incoming-stock.map.json'), 'utf8')
@@ -153,7 +205,7 @@ const noHeaderMap = (discount: string, extra: (d: PoMap['datasets']['purchase-or
   extra(d)
 }), 'x.map.json').datasets['purchase-order-lines']!
 const refusal = (header: string, mapping: ReturnType<typeof noHeaderMap>) => {
-  const cells = ['O1', 'Sup', 'A', '2', '0', '100', 'Approved'].concat(header.split(',').slice(7).map(() => 'x'))
+  const cells = ['T-O1', 'Sup', 'A', '2', '0', '100', 'Approved'].concat(header.split(',').slice(7).map(() => 'x'))
   const csv = `${header}\r\n${cells.join(',')}\r\n`
   try { ingestDataset('purchase-order-lines', Buffer.from(csv, 'utf8'), 'po.csv', mapping); return '' } catch (e) { return String((e as Error).message) }
 }

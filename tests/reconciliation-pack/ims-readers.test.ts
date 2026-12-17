@@ -440,9 +440,9 @@ test('a component of an unknown rate, a duplicate component and an unreadable se
 // [mutation: the warehouses section reads a page / drops a duplicate code / coerces an inactive flag]
 test('the warehouses section reads every warehouse, and a repeated code, a repeated id or a row that is not exact makes the section unreadable', async () => {
   const row = (over: Record<string, unknown> = {}) => ({ id: 'w1', code: 'MIL1', active: true, ...over })
-  const good = await readImsSnapshot(fake(() => [row(), row({ id: 'w2', code: 'CAMBRIDGE', active: false })]), { sections: ['warehouses'] })
+  const good = await readImsSnapshot(fake(() => [row(), row({ id: 'w2', code: 'CBG', active: false })]), { sections: ['warehouses'] })
   assert.ok(good.ok && good.sections.warehouses!.ok && good.sections.warehouses!.value.length === 2)
-  if (good.ok && good.sections.warehouses!.ok) assert.deepEqual(good.sections.warehouses!.value[1], { id: 'w2', code: 'CAMBRIDGE', active: false })
+  if (good.ok && good.sections.warehouses!.ok) assert.deepEqual(good.sections.warehouses!.value[1], { id: 'w2', code: 'CBG', active: false })
   const reasons = async (rows: Array<Record<string, unknown>>) => {
     const read = await readImsSnapshot(fake(() => rows), { sections: ['warehouses'] })
     return read.ok && !read.sections.warehouses!.ok ? read.sections.warehouses!.reason : 'read'

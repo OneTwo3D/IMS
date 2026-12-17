@@ -22,7 +22,7 @@ const nativeDir = path.join(process.cwd(), 'tests/first-load/fixtures/qoblex-nat
 const nativeLines = readFileSync(path.join(nativeDir, 'stock-on-hand.csv'), 'utf8').split('\r\n')
 const LABEL_AND_HEADER = nativeLines.slice(0, 2)
 const NATIVE_MAP = QOBLEX_NATIVE_COLUMN_MAP
-const NATIVE_LOCATIONS = ['MIL1', 'CAMBRIDGE', 'RESTOCK', 'QUARANTINE-CAMBRIDGE', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
+const NATIVE_LOCATIONS = ['MIL1', 'CBG', 'RES', 'QAR', 'RXT2'].map((code) => ({ code, company: 'ACME', threePl: code === 'RXT2' }))
 
 /** One row of the native stock-on-hand report: 56 cells, the total quantity at 15, the five warehouse quantities at 22, 29, 36, 43 and 50. */
 function nativeRow(row: { sku: string; type?: string; state?: string; total: string; cells?: [string, string, string, string, string] }): string {
@@ -53,14 +53,14 @@ test('a ghost row with a NON-ZERO quantity makes the stock AND the products part
   assert.ok(r.ok)
   assert.equal(reason(r.value.stock), 'QOBLEX_GHOST_STOCK')
   assert.equal(reason(r.value.products), 'QOBLEX_GHOST_STOCK')
-  assert.deepEqual(r.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: '5', cells: 'MIL1=5; CAMBRIDGE=0; RESTOCK=0; QUARANTINE-CAMBRIDGE=0; RXT2=0', zero: false }], 'the refused part is still explained')
+  assert.deepEqual(r.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: '5', cells: 'MIL1=5; CBG=0; RES=0; QAR=0; RXT2=0', zero: false }], 'the refused part is still explained')
 
   const zeroGhost = nativeRow({ sku: 'SYN-A', type: 'Unknown', total: '0', cells: ['0', '0', '0', '0', '0'] })
   const ok = read(nativeExport([typed, zeroGhost]))
   assert.ok(ok.ok)
   assert.equal(reason(ok.value.stock), 'ok', JSON.stringify(ok.value.stock))
   assert.equal(reason(ok.value.products), 'ok')
-  assert.deepEqual(ok.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: '0', cells: 'MIL1=0; CAMBRIDGE=0; RESTOCK=0; QUARANTINE-CAMBRIDGE=0; RXT2=0', zero: true }])
+  assert.deepEqual(ok.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: '0', cells: 'MIL1=0; CBG=0; RES=0; QAR=0; RXT2=0', zero: true }])
   assert.deepEqual(ok.value.evidence.products.ghostRows, [{ sku: 'SYN-A', quantity: '0', cells: '', zero: true }])
   assert.equal(ok.value.evidence.stock.rowsSkipped['ghost row dropped'], 1)
 })
@@ -79,7 +79,7 @@ test('a ghost whose total is 0 or blank but whose warehouse cells do not cancel 
     assert.equal(reason(r.value.stock), stockReason, label)
     // the products part reads no warehouse cells (it lists products, not stock): the stock part is where the cancelling cells are judged
     assert.equal(reason(r.value.products), 'ok', label)
-    assert.deepEqual(r.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: total, cells: 'MIL1=5; CAMBRIDGE=-5; RESTOCK=0; QUARANTINE-CAMBRIDGE=0; RXT2=0', zero: false }], label)
+    assert.deepEqual(r.value.evidence.stock.ghostRows, [{ sku: 'SYN-A', quantity: total, cells: 'MIL1=5; CBG=-5; RES=0; QAR=0; RXT2=0', zero: false }], label)
   }
   // an unreadable cell is never zero
   const odd = nativeRow({ sku: 'SYN-A', type: 'Unknown', total: '0', cells: ['abc', '0', '0', '0', '0'] })
@@ -255,12 +255,12 @@ test('a changed quantity re-flags the ghost: another total, a changed or added w
 
 // [mutation: the cancelling cells of a zero-total ghost are not part of the match]
 test('a zero-total ghost over cancelling cells is accepted by its cells and re-flagged when one cell moves', () => {
-  const list = acceptedCsv([['SYN-A', 'MIL1', '5', 'owner ruled'], ['SYN-A', 'CAMBRIDGE', '-5', 'owner ruled']])
+  const list = acceptedCsv([['SYN-A', 'MIL1', '5', 'owner ruled'], ['SYN-A', 'CBG', '-5', 'owner ruled']])
   const ok = read(acceptedExport([TYPED_A, ghostA('0', ['5', '-5', '0', '0', '0'])], list))
   assert.ok(ok.ok)
   assert.equal(reason(ok.value.stock), 'ok', JSON.stringify(ok.value.stock))
   assert.equal(reason(ok.value.products), 'ok')
-  assert.deepEqual(ok.value.evidence.stock.ghostRows[0]!.accepted, [{ cell: 'MIL1', quantity: '5' }, { cell: 'CAMBRIDGE', quantity: '-5' }])
+  assert.deepEqual(ok.value.evidence.stock.ghostRows[0]!.accepted, [{ cell: 'MIL1', quantity: '5' }, { cell: 'CBG', quantity: '-5' }])
   const moved = read(acceptedExport([TYPED_A, ghostA('0', ['6', '-6', '0', '0', '0'])], list))
   assert.ok(moved.ok)
   assert.equal(reason(moved.value.stock), 'QOBLEX_GHOST_STOCK')

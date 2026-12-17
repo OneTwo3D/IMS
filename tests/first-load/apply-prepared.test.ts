@@ -243,7 +243,7 @@ test('zero cost: the accepted set must EQUAL the zero-cost pairs in the file (a 
 test('warehouses: every code used must be declared and every declared code used', (t) => {
   precondition(t, 'warehouses', loadOk(honest).warehouseCodes.length)
   expectProblem(honest, /1 warehouse code\(s\) used by the files are not declared.*opening-stock chunk 1 line 4/, { expectWarehouses: { 'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: false } } })
-  expectProblem(honest, /declared in the apply manifest expectWarehouses but used by no selected file/, { expectWarehouses: { 'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: false }, 'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false }, 'QUARANTINE-CAMBRIDGE': { type: 'QUARANTINE', availableForSale: false, syncToStore: false } } })
+  expectProblem(honest, /declared in the apply manifest expectWarehouses but used by no selected file/, { expectWarehouses: { 'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: false }, 'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false }, 'QAR': { type: 'QUARANTINE', availableForSale: false, syncToStore: false } } })
   expectProblem(withReport(honest, (r) => { r.warehouseCodesUsed = ['ZQSENT-MAIN'] }), /1 warehouse code\(s\) in the files are not listed by the prepared report \(first use at opening-stock chunk 1 line 4\)/)
 })
 
