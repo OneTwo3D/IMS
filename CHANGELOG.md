@@ -10,6 +10,32 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 7.0.0 - 2026-12-17
+
+### Operator actions (breaking)
+
+- **Before deploying, make sure no more than one warehouse is flagged Default return warehouse, and that exactly one active warehouse carries it.** `scripts/deploy.sh` now refuses to start (nothing stopped) while more than one is flagged, naming the codes; the migration `20261215150000_default_return_warehouse_unique` stops the same way. Fix it on the running build: Settings > Warehouses, tick it on the chosen warehouse (the quarantine warehouse) and save, which clears the others, or run `npm run warehouse:set-default-return -- --code <code> --operator <email> [--apply]` (dry run by default). With none flagged the deploy still goes ahead, but rollout readiness blocks and refunds with returned quantities restock nothing.
+- **If the migration was missed and aborted,** it leaves a FAILED row in `_prisma_migrations` and every later `prisma migrate deploy` refuses (P3009): release the fence as `deploy.sh` prints and start the old unit, fix the flag, run `npx prisma migrate resolve --rolled-back 20261215150000_default_return_warehouse_unique` (nothing was applied), then re-run the deploy. See "Default return warehouse (exactly one)" in docs/installation.md.
+- Optional, no action for a normal deploy: `npm run tax:mapping-repoint -- --accept-category-difference` and `npm run tax:rate-set-active` are new tools for an operator who needs them (for example on stage); nothing changes unless they are run.
+
+### Exactly one default return warehouse, and no silent refund without one (inventory, WooCommerce)
+
+- A partial unique index now allows at most one warehouse flagged **Default return warehouse**; saving a warehouse with the flag (create or edit) clears it on the others in the same transaction and writes an Activity Log row naming the operator and the warehouses cleared. The migration stops if more than one is flagged (stage has two) and changes nothing, so `scripts/deploy.sh` now refuses BEFORE stopping anything while more than one is flagged, naming the codes. Fix the flag BEFORE deploying, on the running build: Settings > Warehouses, tick it on the chosen warehouse and save (clears the others), then deploy. Saving a warehouse that leaves no active default return warehouse warns.
+- A booking made automatically by the storefront refund sync into the default return warehouse is no longer physical-return proof (a refund quantity alone never is); proof needs a separate booking into a QUARANTINE or RESTOCK warehouse by a person, or a logged Fulfillable return. Readiness BLOCKS while the default return warehouse is available for sale or synced to the store, and warns when the default is a quarantine warehouse (it conflicts with the condition-check switch, whose refusal now names the fix).
+- New `npm run warehouse:set-default-return -- --code <code> --operator <email> [--apply]` sets it on an existing install through the same transactional path (dry run by default). Owner decision: the default return warehouse is the quarantine warehouse; refunded goods wait there for inspection, then move to Restock.
+- `/api/admin/rollout-readiness` blocks when there is no active default return warehouse, several, or the flagged one is inactive, and warns when its type is neither QUARANTINE nor RESTOCK. The first-load apply manifest may declare `defaultReturnWarehouse` on one warehouse and the warehouses rail verifies it.
+- A WooCommerce refund with returned quantities and no return warehouse now writes a WARNING on the order and raises an operator task (`REFUND_NO_RETURN_WAREHOUSE`); the `refund_synced` text says nothing was restocked and no cost of goods sold was reversed instead of "only shipped units are restocked".
+- Tests: unit (verdicts, clear/set helper, refund warning and task, readiness classification, apply manifest), DB tier against a real Postgres (the index, transactional set, rollback), apply rail.
+
+Docs: docs/installation.md (Default return warehouse), docs/first-load-apply.md, docs/sync-exceptions.md, help-docs/settings.md, help-docs/woocommerce.md, help-docs/warehouse.md.
+
+### Tax mapping re-point: opt-in category difference, and a command to switch a tax rate on (tax)
+
+- `npm run tax:mapping-repoint` takes an opt-in `--accept-category-difference`. With it a re-point is also accepted when the target differs from an exact duplicate only in a source reporting category of NULL against DOMESTIC, and a source with no country against GB. Rate, Xero tax type, scheme posting type, compound flag and an active target must still match, and an IOSS, VOEC or OSS category is never accepted. The dry run lists each accepted difference, the `--confirm` digest covers the flag and the differences, and every applied row's activity-log entry names the difference. Without the flag nothing changes.
+- New `npm run tax:rate-set-active -- --id <tax rate id> --operator <email> [--apply]` switches an inactive tax rate on the way Settings > Accounting > Tax rates does (same locks, same replaced-rate refusal, same activity-log row, no Xero write). Dry run by default.
+
+Docs: docs/installation.md (storefront tax-rate mappings) and help-docs/woocommerce.md (Tax Rates).
+
 ## 6.0.0 - 2026-12-17
 
 ### Operator actions (breaking)

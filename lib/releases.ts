@@ -14,6 +14,28 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '7.0.0',
+    date: '2026-12-17',
+    title: 'Exactly one default return warehouse, no silent refund without one, and a safer tax mapping re-point',
+    summary: 'Breaking release (one operator action before deploy) with 2 additive migrations. At most one warehouse can be flagged Default return warehouse, enforced by the database; the deploy refuses while more than one is flagged. A storefront refund with returned quantities and no return warehouse now raises a warning and an operator task instead of passing silently. The tax mapping re-point gains an opt-in category-difference mode and a command to switch a tax rate on.',
+    userMessage: 'IMS 7.0 allows only one Default return warehouse; saving a warehouse with the flag clears it on the others. Refunded goods wait in that warehouse for inspection, and a refund with returned quantities and no return warehouse now raises a task instead of passing silently. Administrators: before the deploy, make sure no more than one warehouse is flagged (steps below). The tax mapping re-point tool and a new command to switch a tax rate on are for administrators who need them.',
+    userHighlights: [
+      'Settings > Warehouses: only one warehouse can be the Default return warehouse; saving with the flag clears it on the others and is logged.',
+      'A storefront refund with returned quantities and no return warehouse raises a warning on the order and an operator task, and says nothing was restocked.',
+      'A booking made automatically by the refund sync into the default return warehouse is no longer proof of a physical return.',
+    ],
+    technicalHighlights: [
+      '2 additive migrations: 20261215150000_default_return_warehouse_unique (partial unique index; stops if more than one warehouse is flagged) and 20261215150100_refund_no_return_warehouse_task_reason.',
+      'scripts/deploy.sh refuses in its validate phase while more than one warehouse is flagged; /api/admin/rollout-readiness blocks on none, several or an inactive default return warehouse.',
+      'New commands: npm run warehouse:set-default-return, npm run tax:rate-set-active, and npm run tax:mapping-repoint --accept-category-difference (opt-in; dry run lists each accepted difference).',
+    ],
+    operatorActions: [
+      'Before the deploy, make sure no more than one warehouse is flagged Default return warehouse, and that exactly one active warehouse carries it (the quarantine warehouse). On the running build: Settings > Warehouses, tick it on the chosen warehouse and save (this clears the others), or run npm run warehouse:set-default-return -- --code <code> --operator <email> (dry run), then add --apply. The deploy refuses to start while more than one is flagged; with none flagged it proceeds but rollout readiness blocks.',
+      'If the migration 20261215150000_default_return_warehouse_unique was missed and aborted, it leaves a FAILED row in _prisma_migrations and later migrations refuse (P3009). Recover in this order: release the fence as deploy.sh prints and start the old unit; fix the flag in Settings > Warehouses; run npx prisma migrate resolve --rolled-back 20261215150000_default_return_warehouse_unique (nothing was applied); re-run the deploy. See "Default return warehouse (exactly one)" in docs/installation.md.',
+      'Optional, no action for a normal deploy: the tax mapping re-point with --accept-category-difference and the tax:rate-set-active command only matter if you need them (for example on stage). Nothing changes unless they are run.',
+    ],
+  },
+  {
     version: '6.0.0',
     date: '2026-12-17',
     title: 'New app shell and design foundation, Xero parallel draft invoices (switched off), returns and refund proof hardening, erasure through WooCommerce, and a shared Xero call budget',
