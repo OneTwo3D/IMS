@@ -10,9 +10,12 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
-## 5.17.0 - 2026-12-15
+## 6.0.0 - 2026-12-17
 
-Operator actions: none required. 26 additive migrations apply on deploy. Optional one-off steps: `npm run wc:hand-linked-warehouse-state:backfill -- --dry-run` (then `--apply`) for hand-linked orders cancelled in WooCommerce, and one storefront tax-rate import after deploying. New settings default to off.
+### Operator actions (breaking)
+
+- **After deploying, run one WooCommerce tax-rate import before you trust the storefront tax-mapping readiness gate.** The gate now records when each mapping was last seen in the live store (new column `last_seen_in_store_at`, set only by the import). Until one import has run, a mapping that was removed by hand cannot be told apart from one that is still in the store, so the gate can read wrongly. Run the import from Sync > WooCommerce, then check the readiness gate.
+- **After deploying, run `npm run wc:hand-linked-warehouse-state:backfill` once: dry run first (`-- --dry-run`), then apply (`-- --apply`).** It lists the open hand-linked orders that WooCommerce cancelled or withdrew and that may already be in the warehouse, and with apply it raises the missing "stop it in the warehouse system" operator tasks and records the warehouse state on those orders. It never calls the warehouse or WooCommerce, and a second run changes nothing.
 
 ### Cron heartbeat configuration is parsed one way and refused when wrong (ops)
 - `IMS_CRON_HEARTBEATS` accepts `1`/`true`/`yes` (on) and `0`/`false`/`no`/empty (off) in both the app and `deploy/bin/lib.sh`; any other value refuses the crontab write with a clear error instead of being read as off.
