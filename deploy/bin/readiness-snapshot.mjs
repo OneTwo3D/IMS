@@ -76,9 +76,11 @@ export function packMirrorCaps(env = process.env) {
 }
 export const PACK_COPY_TIMEOUT_MS = 180_000
 export const STALE_STAGING_MIN_AGE_MS = 30 * 60_000
+/** The lock's debris is judged by file mtime, which a clock step (NTP correction, a VM resumed) can move by hours; a live run's temporary file lives for microseconds and its moved-away lock for two renames, so the window is much wider than the staging directories' (those are in use for a whole copy). */
+export const LOCK_LEFTOVER_MIN_AGE_MS = 6 * 3_600_000
 export const PACK_TMP_NAME_RE = /^\.(reconciliation-pack\.json|reconciliation-pack\.md|evidence\.jsonl)\.[0-9a-f]{12}\.tmp$/
 export const STALE_STAGING_RE = /^\.pack-mirror-(old-)?[0-9a-f]{16}$/
-/** The lock's own debris: the temporary file of a run that crashed before linking it, and a stale lock moved away and not deleted. Regular root-owned files older than STALE_STAGING_MIN_AGE_MS are swept with the leftover directories. */
+/** The lock's own debris: the temporary file of a run that crashed before linking it, and a stale lock moved away and not deleted. Regular root-owned files older than LOCK_LEFTOVER_MIN_AGE_MS (6 hours, not the staging directories' half hour: a clock step must not make a live run's file look old) are swept with the leftover directories. */
 export const LOCK_LEFTOVER_RE = /^\.pack-mirror\.lock\.(tmp|stale)-[0-9a-f]{12}$/
 const DOCKER_ENV_PASSTHROUGH = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_RUNTIME_DIR']
 
@@ -365,13 +367,15 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
   // The lock's debris is judged by lstat (never follows a link): a plain regular file, root's, old enough that no live run can still be using it.
   const warnings = []
   const sweepLstat = deps.sweepLstat ?? ((file) => lstatSync(file))
-  for (const leftover of readdirSync(parent)) {
+  let leftovers = []
+  try { leftovers = readdirSync(parent) } catch (error) { warnings.push(`the directory ${parent} could not be listed for leftovers (${error.code ?? error.message}); old leftovers were not swept`) }
+  for (const leftover of leftovers) {
     const isDirLeftover = STALE_STAGING_RE.test(leftover)
     if (!isDirLeftover && !LOCK_LEFTOVER_RE.test(leftover)) continue
     const file = path.join(parent, leftover)
     try {
       const info = sweepLstat(file)
-      if (info.uid !== rootUid || now.getTime() - info.mtimeMs <= STALE_STAGING_MIN_AGE_MS) continue
+      if (info.uid !== rootUid || now.getTime() - info.mtimeMs <= (isDirLeftover ? STALE_STAGING_MIN_AGE_MS : LOCK_LEFTOVER_MIN_AGE_MS)) continue
       if (isDirLeftover) { if (info.isDirectory()) rmSync(file, { recursive: true, force: true }) } else if (info.isFile() && !info.isSymbolicLink()) unlinkSync(file)
     } catch (error) {
       if (error.code !== 'ENOENT') warnings.push(`the leftover ${file} could not be swept (${error.code ?? error.message}); remove it by hand`)
@@ -465,7 +469,7 @@ function lockOwnerAlive(pid, startTicks) {
  *    two renames wide and only opens when a crashed run's lock is being replaced at the same moment. Operators can always delete the file by hand.
  * Returns { held: true, release } (a no-op release when the parent is not a root-controlled directory: the refresh and the removal refuse on the same test, so nothing is touched), or { held: false, busy: <why> }.
  * A moved-away lock that cannot be given back is left in place, never deleted (it is a live run's lock), and the busy text says two runs may be active.
- * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs, deps.readLockFile, deps.lockLink.
+ * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs, deps.readLockFile, deps.lockLink, deps.lockUnlinkTmp.
  */
 export function acquireMirrorLock(target, deps = {}) {
   const parent = path.dirname(target)
@@ -477,10 +481,14 @@ export function acquireMirrorLock(target, deps = {}) {
   const lockRename = deps.lockRename ?? renameSync
   const nowMs = deps.nowMs ?? Date.now()
   const content = `${pid} ${processStartTicks(pid)}\n`
+  let lostTmp = null // the error code when the temporary file vanished before it could be linked (on the last attempt)
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    lostTmp = null
     const tmp = path.join(parent, `${PACK_MIRROR_LOCK_FILE}.tmp-${randomBytes(6).toString('hex')}`)
     let fd = null
-    let opened = false // ENOENT means "no parent directory" only from the open; from the link it means our temporary file was swept away while this run was paused
+    let opened = false
+    let linked = false // once the link succeeds the lock is HELD: nothing after that may undo it or retry
+    // ENOENT means "no parent directory" only from the open; from the link it means our temporary file was swept away while this run was paused
     try {
       fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
       writeSync(fd, content)
@@ -490,7 +498,9 @@ export function acquireMirrorLock(target, deps = {}) {
       opened = true
       const made = lstatSync(tmp)
       ;(deps.lockLink ?? linkSync)(tmp, lockFile)
-      unlinkSync(tmp)
+      linked = true
+      // Best effort: the lock is ours now. A temporary name that is already gone (or cannot be removed) is only debris, which the sweep removes later; it must never turn a held lock into a retry.
+      try { (deps.lockUnlinkTmp ?? unlinkSync)(tmp) } catch { /* debris only */ }
       let released = false
       return {
         held: true,
@@ -506,7 +516,8 @@ export function acquireMirrorLock(target, deps = {}) {
     } catch (error) {
       if (fd !== null) { try { closeSync(fd) } catch { /* the descriptor is already unusable */ } }
       try { unlinkSync(tmp) } catch { /* it was never made, or is already gone */ }
-      if (error.code === 'ENOENT') { if (opened) continue; return noop } // lost the temporary file: try again with a new one (busy once the attempts are used up)
+      if (linked) return { held: false, busy: `the lock ${lockFile} was taken but could not be confirmed (${error.code ?? error.message})` } // unreachable in practice: nothing after the link throws
+      if (error.code === 'ENOENT') { if (opened) { lostTmp = error.code; continue } return noop } // lost the temporary file: try again with a new one (busy once the attempts are used up)
       if (error.code !== 'EEXIST') return { held: false, busy: `the lock ${lockFile} could not be made (${error.code ?? error.message})` }
     }
     // The lock exists: judge it.
@@ -525,7 +536,7 @@ export function acquireMirrorLock(target, deps = {}) {
         // What was moved is not the lock that was judged (another run replaced it first): give it back if the name is still free, and stop either way.
         try { linkSync(away, lockFile) } catch {
           // The give-back failed (the name was taken again, or the link could not be made). The moved file is some run's live lock, so it is NOT deleted: it is left where it is and two runs may now be active.
-          return { held: false, busy: `another run took ${lockFile} while it was being judged stale, and its lock could not be given back: it was left at ${away} and two runs may be active; check that no run is under way, then delete ${away} (a later run removes it once it is half an hour old)` }
+          return { held: false, busy: `another run took ${lockFile} while it was being judged stale, and its lock could not be given back: it was left at ${away} and two runs may be active; check that no run is under way, then delete ${away} (a later run removes it once it is six hours old, counted from when the lock was created)` }
         }
         unlinkSync(away)
         return { held: false, busy: `another run took ${lockFile} while it was being judged stale` }
@@ -535,6 +546,7 @@ export function acquireMirrorLock(target, deps = {}) {
       if (error.code !== 'ENOENT') return { held: false, busy: `the stale lock ${lockFile} could not be removed (${error.code ?? error.message})` }
     }
   }
+  if (lostTmp !== null) return { held: false, busy: `the lock's temporary file vanished before it could be linked to ${lockFile} (${lostTmp}), twice; something is removing files from ${parent}` }
   return { held: false, busy: `${lockFile} could not be taken (another run is competing for it)` }
 }
 

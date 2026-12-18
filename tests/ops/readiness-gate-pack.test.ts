@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
@@ -575,4 +575,30 @@ test('mirror on disk: a directory that can no longer be looked into (not a direc
   publish(dir, T2)
   const gone = readNewestPackReport(dir, NOW, {}, () => { rmSync(dir, { recursive: true, force: true }); writeFileSync(dir, 'now a plain file') })
   assert.ok('untrusted' in gone && /changed while it was being read/.test(gone.untrusted), JSON.stringify(gone))
+})
+
+test('mirror on disk: the directory replaced by another one during the chain read (same stamp content, or none at all) is untrusted, never read as the first', () => {
+  // The A-B-A swap: the stamp read after the chain equals the one read before (the new mirror carries the same stamp), so only the directory's identity (device and inode) tells the two apart.
+  const stamped = scratch()
+  const stampedDir = path.join(stamped, 'mirror')
+  publish(stampedDir, T2)
+  const stampText = JSON.stringify(stamp())
+  writeFileSync(path.join(stampedDir, PACK_MIRROR_STAMP_FILE), stampText, { mode: 0o640 })
+  assert.ok('record' in readNewestPackReport(stampedDir, NOW, {}, () => undefined), 'unchanged: read')
+  const replacedStamped = readNewestPackReport(stampedDir, NOW, {}, () => {
+    renameSync(stampedDir, path.join(stamped, 'aside'))
+    publish(stampedDir, T2)
+    writeFileSync(path.join(stampedDir, PACK_MIRROR_STAMP_FILE), stampText, { mode: 0o640 })
+  })
+  assert.ok('untrusted' in replacedStamped && /changed while it was being read/.test(replacedStamped.untrusted), JSON.stringify(replacedStamped))
+
+  const bare = scratch()
+  const bareDir = path.join(bare, 'chain')
+  publish(bareDir, T2)
+  const replacedBare = readNewestPackReport(bareDir, NOW, {}, () => {
+    renameSync(bareDir, path.join(bare, 'aside'))
+    publish(bareDir, T2)
+  })
+  assert.ok('untrusted' in replacedBare && /changed while it was being read/.test(replacedBare.untrusted), JSON.stringify(replacedBare))
+  assert.ok(PACK_ITEM_IDS.every((id) => assessPackItems(replacedBare, ctx({ phase: 'P0' }))[id].kind !== 'pass'))
 })

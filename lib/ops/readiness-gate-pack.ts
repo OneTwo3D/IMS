@@ -73,8 +73,10 @@ const CHANGED_WHILE_READ = `the reconciliation pack mirror changed while it was 
  * A directory without a stamp is read as before (the stage path: the chain written by this account).
  */
 export function readNewestPackReport(dir: string, now: Date = new Date(), stampPolicy: TrustPolicy = { allowedUids: [0], refuseHardlinks: true }, afterChainRead?: () => void): PackReportRead {
+  let before: { dev: number; ino: number }
   try {
-    lstatSync(dir)
+    const first = lstatSync(dir)
+    before = { dev: first.dev, ino: first.ino }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { none: 'the reconciliation pack report directory does not exist' }
     throw error
@@ -102,6 +104,12 @@ export function readNewestPackReport(dir: string, now: Date = new Date(), stampP
   // A mirror is read under the same policy as its stamp (root only, no hard links): the directory, ancestors, run directories and files must all be root's, as the helper makes them.
   const chain = readPackChain(dir, hasStamp ? stampPolicy : {})
   afterChainRead?.() // a seam for the tests: lets one change the mirror between the chain read and the second stamp read
+  // The directory itself must be the same one it was before the chain read (device and inode, by lstat: a link is never followed). A swap that puts a mirror back with the SAME stamp content (A, then B, then A-looking) passes both stamp looks below,
+  // yet the chain may have been read half from one directory and half from the other; the identity is what tells them apart. A directory that cannot be looked at any more is the same answer (fail closed).
+  try {
+    const after = lstatSync(dir)
+    if (after.dev !== before.dev || after.ino !== before.ino) return { untrusted: CHANGED_WHILE_READ }
+  } catch { return { untrusted: CHANGED_WHILE_READ } }
   // The helper swaps the whole mirror directory in one rename, so a stamp read BEFORE the chain could describe the old mirror while the chain read the new one (or the reverse). Read the stamp again
   // AFTER the chain: any difference, or a stamp that can no longer be read under the policy, means the two were not read from one mirror and nothing is used (fail closed; the next run reads a settled mirror).
   if (hasStamp) {
