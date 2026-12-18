@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validateSkuExclusionsText } from '../../lib/first-load/qoblex-api/cli.ts'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { readImsFile, validateSkuExclusionsText } from '../../lib/first-load/qoblex-api/cli.ts'
 import { ingestDataset } from '../../lib/first-load/ingest.ts'
 
 // [mutation: the header order fixed to sku,reason / the reason not NFC-normalised before the conflict check]
@@ -30,4 +33,17 @@ test('the snapshot exclusion validator and prepare accept and refuse the same he
     const prepare = accepts(() => ingestDataset('sku-exclusions', new TextEncoder().encode(text), 'f', null))
     assert.equal(validator, prepare, `header ${JSON.stringify(header)}: validator ${validator}, prepare ${prepare}`)
   }
+})
+
+// [mutation: readImsFile decodes the exclusion list non-fatally]
+test('the snapshot reads the exclusion list as strictly as prepare: invalid UTF-8 is refused, valid text passes', () => {
+  const dir = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), 'excl-'))
+  const bad = path.join(dir, 'bad.csv')
+  writeFileSync(bad, Buffer.concat([Buffer.from('sku,reason\nAAA-1,caf'), Buffer.from([0xe9]), Buffer.from('\n')]))
+  try {
+  assert.throws(() => readImsFile(bad, 'sku-exclusions'), /not valid UTF-8/)
+  const good = path.join(dir, 'good.csv')
+  writeFileSync(good, 'sku,reason\nAAA-1,café\n')
+  assert.equal(readImsFile(good, 'sku-exclusions').text, 'sku,reason\nAAA-1,café\n')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

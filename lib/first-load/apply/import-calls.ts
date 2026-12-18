@@ -58,7 +58,8 @@ export function planImportCalls(step: ApplyStepId, bytes: Uint8Array, maxRows: n
     if (keyIndex < 0) throw new ImportCallError('ORDER_KEY_MISSING')
     const orders = new Map<string, string[][]>()
     for (const row of rows) {
-      const key = row[keyIndex] ?? ''
+      // Trimmed, as the importer trims an order key: two spellings of one key must land in one call.
+      const key = (row[keyIndex] ?? '').trim()
       if (key === '') throw new ImportCallError('ORDER_KEY_MISSING')
       ;(orders.get(key) ?? orders.set(key, []).get(key)!).push(row)
     }

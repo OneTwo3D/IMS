@@ -156,6 +156,17 @@ function parseCsvBoolean(value: string): boolean {
   return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'y'
 }
 
+/** A tax-rate cell: a number, with one optional trailing '%' ('20%' is 20). Blank is null; anything else unreadable is NaN (the caller refuses it). */
+function parseTaxRateCell(raw: string): number | null {
+  const text = raw.trim().replace(/%$/, '').trim()
+  if (text === '') return raw.trim() === '' ? null : Number.NaN
+  const parsed = parseOptionalNumber(text)
+  return parsed === null ? Number.NaN : parsed
+}
+
+/** Group-key prefix of a purchase-order row with no orderKey (NUL: never part of a real key). */
+const KEYLESS_GROUP_PREFIX = '\u0000'
+
 function normalizeTaxRateValue(value: number | null): number | undefined {
   if (value === null || value <= 0) return undefined
   return value > 1 ? value / 100 : value
@@ -2323,21 +2334,31 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       continue
     }
 
-    const key = explicitKey || `row-${lineNum}`
+    // A row with no key is an order of its own. Its group key starts with NUL, which a CSV order key cannot carry, so it can never equal an explicit key (an explicit 'row-7' is a real key).
+    const key = explicitKey || `${KEYLESS_GROUP_PREFIX}row-${lineNum}`
     const lineTaxRateName = readCsvValue(row, 'taxRateName', 'taxrate', 'taxRate').trim() || undefined
-    const lineTaxRateValue = normalizeTaxRateValue(parseOptionalNumber(readCsvValue(row, 'taxRateValue', 'taxratevalue')))
+    const rawLineTaxValue = parseTaxRateCell(readCsvValue(row, 'taxRateValue', 'taxratevalue'))
+    const rawOrderTaxValue = parseTaxRateCell(readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue'))
+    const lineTaxRateValue = normalizeTaxRateValue(Number.isNaN(rawLineTaxValue) ? null : rawLineTaxValue)
     const orderTaxRateName = readCsvValue(row, 'orderTaxRateName', 'ordertaxratename').trim() || lineTaxRateName
-    const orderTaxRateValue = normalizeTaxRateValue(parseOptionalNumber(readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue')))
+    const orderTaxRateValue = normalizeTaxRateValue(Number.isNaN(rawOrderTaxValue) ? null : rawOrderTaxValue)
       ?? lineTaxRateValue
     // A typed but unreadable number is refused, never read as blank (a typo in a discount cell would create the order at the gross price). Blank stays allowed.
     const badNumber = (['taxRateValue', 'orderTaxRateValue', 'orderDiscountForeign', 'lineDiscountForeign'] as const).find((column) => {
-      const raw = column === 'taxRateValue' ? readCsvValue(row, 'taxRateValue', 'taxratevalue')
-        : column === 'orderTaxRateValue' ? readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue')
-        : column === 'orderDiscountForeign' ? readCsvValue(row, 'orderDiscountForeign', 'discountAmount', 'orderDiscount')
+      if (column === 'taxRateValue') return Number.isNaN(rawLineTaxValue)
+      if (column === 'orderTaxRateValue') return Number.isNaN(rawOrderTaxValue)
+      const raw = column === 'orderDiscountForeign' ? readCsvValue(row, 'orderDiscountForeign', 'discountAmount', 'orderDiscount')
         : readCsvValue(row, 'lineDiscountForeign', 'discountAmount', 'lineDiscountAmount')
       return raw.trim() !== '' && parseOptionalNumber(raw) === null
     })
-    if (badNumber) { refuseRow(`${badNumber} is not a number`); continue }
+    if (badNumber) {
+      const isTax = badNumber === 'taxRateValue' || badNumber === 'orderTaxRateValue'
+      refuseRow(`${badNumber} is not a number${isTax ? ' (a number such as 20, or 20%)' : ''}`)
+      continue
+    }
+    // A negative tax rate is never a rate. Zero is a real rate (zero-rated) and stays accepted.
+    const negativeTax = rawLineTaxValue !== null && rawLineTaxValue < 0 ? 'taxRateValue' : rawOrderTaxValue !== null && rawOrderTaxValue < 0 ? 'orderTaxRateValue' : null
+    if (negativeTax) { refuseRow(`${negativeTax} must not be negative`); continue }
     const resolvedLineTaxRateId = resolveImportedTaxRateId(taxRates, 'PURCHASE', lineTaxRateName, lineTaxRateValue)
     if ((lineTaxRateName || lineTaxRateValue !== undefined) && !resolvedLineTaxRateId) {
       refuseRow(`could not resolve purchase tax rate`)
@@ -2380,7 +2401,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       existing.orderDiscountForeign !== groupCandidate.orderDiscountForeign
     ) {
       existing.invalid = true
-      refuseRow(`grouped purchase order "${key}" has inconsistent order-level fields`)
+      refuseRow(`grouped purchase order "${explicitKey}" has inconsistent order-level fields`)
       continue
     }
 
@@ -2416,8 +2437,8 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const explicitPoKeys = Array.from(
     new Set(
       Array.from(groups.entries())
-        .map(([groupKey, group]) => group.importKey ?? groupKey)
-        .filter((key) => !key.startsWith('row-')),
+        .map(([, group]) => group.importKey)
+        .filter((key): key is string => key !== undefined),
     ),
   )
   const existingPoRefs = explicitPoKeys.length
@@ -2437,11 +2458,11 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const poFxErrors: string[] = []
   for (const [groupKey, g] of groups.entries()) {
     if (g.invalid) continue
-    const key = g.importKey ?? (groupKey.startsWith('row-') ? undefined : groupKey)
+    const key = g.importKey
     if (key && existingPoRefs.has(key)) continue
     let asOf: Date | undefined
     try { asOf = system?.systemImportToken === SYSTEM_IMPORT && g.createdOn !== '' ? endOfBusinessDateUtc(g.createdOn) : undefined } catch { asOf = undefined }
-    const checked = await checkStatedFxRate({ label: `Purchase order "${key ?? groupKey}"`, currency: g.currency, baseCurrency, stated: g.statedFxRate, asOf: asOf ?? new Date() })
+    const checked = await checkStatedFxRate({ label: `Purchase order "${key ?? groupKey.slice(KEYLESS_GROUP_PREFIX.length)}"`, currency: g.currency, baseCurrency, stated: g.statedFxRate, asOf: asOf ?? new Date() })
     if (checked.refusal) poFxErrors.push(checked.refusal)
     else poFxRates.set(groupKey, { rate: checked.rate, asOf })
   }
@@ -2460,7 +2481,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       result.skipped += g.lines.length
       continue
     }
-    const importKey = g.importKey ?? (groupKey.startsWith('row-') ? undefined : groupKey)
+    const importKey = g.importKey
     if (importKey && existingPoRefs.has(importKey)) {
       result.errors.push(`Purchase order "${importKey}" already exists — skipping duplicate import`)
       result.skipped += g.lines.length

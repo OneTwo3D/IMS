@@ -33,7 +33,7 @@ mock.module('@/lib/db', {
         { id: 'w1', code: 'OK1', name: 'Open', availableForPurchaseOrders: true },
         { id: 'w2', code: 'NOPO', name: 'Closed', availableForPurchaseOrders: false },
       ] },
-      taxRate: { findMany: async () => [] },
+      taxRate: { findMany: async () => [{ id: 't20', name: 'Standard', rate: 0.2, usedFor: 'PURCHASE', active: true }] },
       purchaseOrder: { findMany: async () => [] },
     },
   },
@@ -98,10 +98,10 @@ test('every row-level refusal kind refuses its whole order; a row with no order 
 })
 
 // A wider file: every column a row-level refusal can come from. Columns: orderKey, supplierName, sku, qty, unitCostForeign, destinationWarehouseCode, createdOn, lineExpectedDelivery, taxRateName, taxRateValue, orderDiscountForeign, lineDiscountForeign
-const WIDE_HEADER = 'orderKey,supplierName,sku,qty,unitCostForeign,destinationWarehouseCode,createdOn,lineExpectedDelivery,taxRateName,taxRateValue,orderDiscountForeign,lineDiscountForeign'
-const wideRow = (over: Partial<Record<'orderKey' | 'supplierName' | 'sku' | 'qty' | 'unitCostForeign' | 'destinationWarehouseCode' | 'createdOn' | 'lineExpectedDelivery' | 'taxRateName' | 'taxRateValue' | 'orderDiscountForeign' | 'lineDiscountForeign', string>> = {}): string => {
-  const r = { orderKey: 'O1', supplierName: 'Sup', sku: 'BBB', qty: '1', unitCostForeign: '2', destinationWarehouseCode: 'OK1', createdOn: '', lineExpectedDelivery: '', taxRateName: '', taxRateValue: '', orderDiscountForeign: '', lineDiscountForeign: '', ...over }
-  return [r.orderKey, r.supplierName, r.sku, r.qty, r.unitCostForeign, r.destinationWarehouseCode, r.createdOn, r.lineExpectedDelivery, r.taxRateName, r.taxRateValue, r.orderDiscountForeign, r.lineDiscountForeign].join(',')
+const WIDE_HEADER = 'orderKey,supplierName,sku,qty,unitCostForeign,destinationWarehouseCode,createdOn,lineExpectedDelivery,taxRateName,taxRateValue,orderTaxRateValue,orderDiscountForeign,lineDiscountForeign'
+const wideRow = (over: Partial<Record<'orderKey' | 'supplierName' | 'sku' | 'qty' | 'unitCostForeign' | 'destinationWarehouseCode' | 'createdOn' | 'lineExpectedDelivery' | 'taxRateName' | 'taxRateValue' | 'orderTaxRateValue' | 'orderDiscountForeign' | 'lineDiscountForeign', string>> = {}): string => {
+  const r = { orderKey: 'O1', supplierName: 'Sup', sku: 'BBB', qty: '1', unitCostForeign: '2', destinationWarehouseCode: 'OK1', createdOn: '', lineExpectedDelivery: '', taxRateName: '', taxRateValue: '', orderTaxRateValue: '', orderDiscountForeign: '', lineDiscountForeign: '', ...over }
+  return [r.orderKey, r.supplierName, r.sku, r.qty, r.unitCostForeign, r.destinationWarehouseCode, r.createdOn, r.lineExpectedDelivery, r.taxRateName, r.taxRateValue, r.orderTaxRateValue, r.orderDiscountForeign, r.lineDiscountForeign].join(',')
 }
 
 test('createdOn, lineExpectedDelivery, an unresolved tax rate, a missing supplierName or sku and an unreadable number each refuse the whole order', async () => {
@@ -114,6 +114,9 @@ test('createdOn, lineExpectedDelivery, an unresolved tax rate, a missing supplie
     ['missing supplierName', wideRow({ supplierName: '' })],
     ['missing sku', wideRow({ sku: '' })],
     ['non-numeric taxRateValue', wideRow({ taxRateValue: 'abc' })],
+    ['non-numeric orderTaxRateValue', wideRow({ orderTaxRateValue: 'abc' })],
+    ['negative taxRateValue', wideRow({ taxRateValue: '-20' })],
+    ['negative orderTaxRateValue', wideRow({ orderTaxRateValue: '-5%' })],
     ['non-numeric orderDiscountForeign', wideRow({ orderDiscountForeign: 'abc' })],
     ['non-numeric lineDiscountForeign', wideRow({ lineDiscountForeign: 'abc' })],
   ]
@@ -139,4 +142,27 @@ test('an order that straddles the 10,000-row cap is refused whole; the other row
   const r = await importPurchaseOrdersCsv(form(csv(rows))) as unknown as { proposedChanges: { created: number }; errors: string[] }
   assert.ok(r.errors.some((e) => /Purchase order "O1" was not created: .*row limit/.test(e)), JSON.stringify(r.errors.slice(0, 3)))
   assert.equal(r.proposedChanges.created, 9_999, 'the 9,999 keyless rows are still orders of their own; O1 is not')
+})
+
+test('a tax rate cell may carry a trailing %, zero stays accepted, and the non-number error says what a number is', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  for (const cell of ['20', '20%', ' 20 % ', '0']) {
+    created.length = 0
+    const r = await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow({ taxRateValue: cell })].join('\n'), 'execute')) as unknown as { errors?: string[] }
+    assert.deepEqual(created, ['BBB'], `taxRateValue ${JSON.stringify(cell)} is accepted: ${JSON.stringify(r.errors)}`)
+  }
+  created.length = 0
+  const bad = await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow({ orderTaxRateValue: '20%%' })].join('\n'), 'execute')) as unknown as { errors?: string[] }
+  assert.deepEqual(created, [])
+  assert.ok((bad.errors ?? []).some((e) => /orderTaxRateValue is not a number \(a number such as 20/.test(e)), JSON.stringify(bad.errors))
+  const neg = await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow({ taxRateValue: '-20' })].join('\n'), 'execute')) as unknown as { errors?: string[] }
+  assert.ok((neg.errors ?? []).some((e) => /taxRateValue must not be negative/.test(e)), JSON.stringify(neg.errors))
+})
+
+test('a keyless row is an order of its own even when an explicit orderKey is spelled like its generated key', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  created.length = 0
+  // the keyless row is file line 3
+  await importPurchaseOrdersCsv(form(csv(['row-3,Sup,AAA,1,2,OK1', ',Sup,BBB,1,2,OK1']), 'execute'))
+  assert.deepEqual([...created].sort(), ['AAA', 'BBB'])
 })

@@ -370,8 +370,8 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
     const supplierNames = new Set((suppliers?.data.rows ?? []).map((row) => cell(suppliers!, row, 'name').trim().toUpperCase()))
     // A line whose net cost is zero (a 100% discount) is accepted by name, like zero-cost opening stock: acceptZeroCostPoLines must EQUAL the set of such lines.
     const zeroCostPoLines: string[] = []
-    // warehouse -> where its problem sits and how many purchase-order rows load into it (the problem names the first row only; the count is filled in after the loop)
-    const warehousesNotForPo = new Map<string, { problemAt: number; rows: number }>()
+    // warehouse -> where its problem sits and how many purchase-order rows load into it (the problem names the first row only; its message is built after the loop, once the count is known)
+    const warehousesNotForPo = new Map<string, { firstRow: string; rows: number }>()
     const zeroCostPoLineAt = new Map<string, string>()
     const supplierCurrencies = new Map((suppliers?.data.rows ?? []).map((row) => [cell(suppliers!, row, 'name').trim().toUpperCase(), cell(suppliers!, row, 'currency').trim().toUpperCase()] as const))
     for (const row of orders.data.rows) {
@@ -400,8 +400,7 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
           const seen = warehousesNotForPo.get(warehouse)
           if (seen !== undefined) seen.rows++
           else {
-            warehousesNotForPo.set(warehouse, { problemAt: problems.length, rows: 1 })
-            problems.push(`purchase-orders ${rowLocation(row)}: the destination warehouse does not declare availableForPurchaseOrders: true in the apply manifest expectWarehouses (the importer refuses a warehouse that is not available for purchase orders; reported once per warehouse, at its first row)`)
+            warehousesNotForPo.set(warehouse, { firstRow: rowLocation(row), rows: 1 })
           }
         }
       }
@@ -420,8 +419,8 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(createdOn) || Number.isNaN(Date.parse(`${createdOn}T00:00:00Z`))) problems.push(`purchase-orders ${rowLocation(row)}: a foreign order needs its created day (createdOn, YYYY-MM-DD): its rate is the fx_rates rate at the end of that day`)
       }
     }
-    for (const { problemAt, rows } of warehousesNotForPo.values()) {
-      problems[problemAt] = problems[problemAt].replace('reported once per warehouse, at its first row)', `reported once per warehouse, at its first row; ${rows} purchase-order row(s) load into it)`)
+    for (const { firstRow, rows } of warehousesNotForPo.values()) {
+      problems.push(`purchase-orders ${firstRow}: the destination warehouse does not declare availableForPurchaseOrders: true in the apply manifest expectWarehouses (the importer refuses a warehouse that is not available for purchase orders; reported once per warehouse, at its first row; ${rows} purchase-order row(s) load into it)`)
     }
     const zeroFindingPo = (report.findings ?? []).find((f) => f.code === 'ZERO_COST_PO_LINE')
     const uniqueZero = [...new Set(zeroCostPoLines)].sort()
