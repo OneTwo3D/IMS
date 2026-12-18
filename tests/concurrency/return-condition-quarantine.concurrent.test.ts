@@ -876,10 +876,29 @@ test('deactivating a Mintsoft binding keeps its returns warehouse; reactivating 
   assert.match(invalid.error ?? '', /available for sale/)
   assert.equal((await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true } })).active, false)
 
+  // A DIFFERENT invalid non-null value on the inactive binding is refused too (not just the stored one re-sent), nothing changed.
+  const otherForSale = await db.warehouse.create({ data: { code: `QY${w.tag.slice(0, 8)}`, name: `qc other for sale ${w.tag}`, type: 'STANDARD', availableForSale: true }, select: { id: true } })
+  t.after(async () => { await db.warehouse.deleteMany({ where: { id: otherForSale.id } }) })
+  const different = await mintsoft.saveMintsoftBinding({ id: binding.id, warehouseId: w.main.id, externalWarehouseId: `qc-ext-${w.tag}`, active: true, returnsWarehouseId: otherForSale.id })
+  assert.equal(different.success, false)
+  assert.match(different.error ?? '', /available for sale/)
+  assert.equal((await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true, returnsWarehouseId: true } })).returnsWarehouseId, rxt.id, 'the stored value is untouched')
+
   // Recoverable: clearing Returns go to on the deactivated binding (as the table does) and re-activating succeeds.
   const cleared = await mintsoft.saveMintsoftBinding({ id: binding.id, warehouseId: w.main.id, externalWarehouseId: `qc-ext-${w.tag}`, active: false, returnsWarehouseId: null })
   assert.equal(cleared.success, true, cleared.error)
   assert.equal((await save(true)).success, true)
   assert.deepEqual(await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true, returnsWarehouseId: true } }), { active: true, returnsWarehouseId: null })
+
+  // A stale align-down reason on a binding that is not Align To WMS: a save that re-sends it is refused once the reason is inactive (so the table sends null
+  // for such a binding), and the same save with null goes through.
+  const staleReason = await db.adjustmentReason.create({ data: { name: `QC stale reason ${w.tag}`, accountCode: '5150', active: false }, select: { id: true } })
+  w.reasonIds.push(staleReason.id)
+  const savePlain = (alignDownReasonId: string | null) => mintsoft.saveMintsoftBinding({ id: binding.id, warehouseId: w.main.id, externalWarehouseId: `qc-ext-${w.tag}`, active: true, stockSyncMode: 'DISABLED', alignDownReasonId, returnsWarehouseId: null })
+  const stale = await savePlain(staleReason.id)
+  assert.equal(stale.success, false)
+  assert.match(stale.error ?? '', /align-down adjustment reason no longer exists or is inactive/)
+  const withoutReason = await savePlain(null)
+  assert.equal(withoutReason.success, true, withoutReason.error)
   await db.activityLog.deleteMany({ where: { entityId: binding.id } })
 })

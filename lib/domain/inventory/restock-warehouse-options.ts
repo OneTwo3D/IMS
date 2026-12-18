@@ -1,3 +1,5 @@
+import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
+
 /** The warehouses the returns-inbox restock dialog offers, as a pure function (so the dialog and its test share one rule). */
 export type RestockWarehouseCandidate = { id: string; code: string; type: string | null; active: boolean }
 
@@ -8,8 +10,8 @@ export function restockWarehouseOptions<T extends RestockWarehouseCandidate>(
   const active = warehouses.filter((warehouse) => warehouse.active)
   if (!params.conditionCheck) return active
   // An Unsellable return staged in a returns-only warehouse goes to quarantine; everything else keeps the ordinary (non-quarantine) list.
-  if (params.condition === 'UNSELLABLE' && params.returnsOnly) return active.filter((warehouse) => warehouse.type === 'QUARANTINE')
-  return active.filter((warehouse) => warehouse.type !== 'QUARANTINE')
+  if (params.condition === 'UNSELLABLE' && params.returnsOnly) return active.filter((warehouse) => isQuarantineWarehouseType(warehouse.type))
+  return active.filter((warehouse) => !isQuarantineWarehouseType(warehouse.type))
 }
 
 /** The selected warehouse id, kept when it is still offered, else the item's own warehouse when offered, else the first option, else ''. */
