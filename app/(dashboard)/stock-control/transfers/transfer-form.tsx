@@ -14,6 +14,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog'
 import { createTransfer, type TransferRow } from '@/app/actions/transfers'
+import { SkipGoodsInField, qualifiesForSkipGoodsIn, type SkipGoodsInPair } from './skip-goods-in-field'
 import { ProductLink } from '@/components/inventory/product-link'
 import type { ProductRow } from '@/app/actions/products'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
@@ -26,6 +27,7 @@ type Props = {
   warehouses: Warehouse[]
   products: ProductRow[]
   stockLevels: StockLevels
+  skipGoodsInPairs: SkipGoodsInPair[]
   onCreated: (t: TransferRow) => void
   onClose: () => void
 }
@@ -52,11 +54,12 @@ function StockCell({ entry, dim, label }: { entry: StockLevelEntry; dim?: boolea
   )
 }
 
-export function TransferFormDialog({ warehouses, products, stockLevels, onCreated, onClose }: Props) {
+export function TransferFormDialog({ warehouses, products, stockLevels, skipGoodsInPairs, onCreated, onClose }: Props) {
   const [fromId, setFromId] = useState(() => pickDefaultWarehouseId(warehouses))
   // The destination is the first active warehouse that is not the source (the flagged default when it is not the source).
   const [toId, setToId] = useState(() => pickDefaultWarehouseId(warehouses, pickDefaultWarehouseId(warehouses)))
   const [notes, setNotes] = useState('')
+  const [skipGoodsIn, setSkipGoodsIn] = useState(false)
   const [lines, setLines] = useState<Line[]>([])
   const [nextKey, setNextKey] = useState(0)
   const [search, setSearch] = useState('')
@@ -92,7 +95,7 @@ export function TransferFormDialog({ warehouses, products, stockLevels, onCreate
     if (valid.length === 0) { setError('Add at least one product with a quantity greater than zero.'); return }
     if (fromId === toId) { setError('Source and destination warehouses must be different.'); return }
     setSaving(true)
-    const res = await createTransfer(fromId, toId, valid, notes)
+    const res = await createTransfer(fromId, toId, valid, notes, undefined, { skipWmsGoodsIn: skipGoodsIn && qualifiesForSkipGoodsIn(skipGoodsInPairs, fromId, toId) })
     setSaving(false)
     if (res.success && res.transfer) {
       onCreated(res.transfer)
@@ -129,6 +132,8 @@ export function TransferFormDialog({ warehouses, products, stockLevels, onCreate
               </Select>
             </div>
           </div>
+
+          <SkipGoodsInField pairs={skipGoodsInPairs} fromId={fromId} toId={toId} checked={skipGoodsIn} onChange={setSkipGoodsIn} />
 
           {/* Notes */}
           <div className="space-y-1.5">

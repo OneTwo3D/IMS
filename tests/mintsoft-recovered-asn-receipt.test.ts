@@ -366,7 +366,7 @@ const wmsAsnLineMapDelegate = {
 
 const db: Record<string, unknown> = {
   wmsSyncJob: { create: async () => ({ id: 'job-1' }), update: async () => ({ id: 'job-1' }) },
-  stockTransfer: { findUnique: async () => transferRow(), findMany: async () => [transferRow()] },
+  stockTransfer: { findUnique: async () => transferRow(), findMany: async (args?: { where?: { skipWmsGoodsIn?: boolean } }) => (args?.where?.skipWmsGoodsIn ? [] : [transferRow()]) },
   wmsAsnMap: wmsAsnMapDelegate,
   wmsAsnLineMap: wmsAsnLineMapDelegate,
   product: {

@@ -18,6 +18,7 @@ import { stampFirstClose } from '@/lib/domain/inventory/return-parcel-ledger'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
+import { findSkipWmsGoodsInTransferIds, SKIP_WMS_GOODS_IN_ASN_REFUSAL } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { listForeignAsnMarks, markForeignAsn, readForeignAsnIds, unmarkForeignAsn, type ForeignAsnResult, type ForeignAsnSourceType } from '@/lib/domain/wms/foreign-asn-marks'
 import { alignmentConfirmationSurvivesSave, alignmentDryRunEvidenceQuery } from '@/lib/domain/wms/alignment-dry-run'
 import { lockMintsoftCourierServiceMap, lockMintsoftDispatchSettings } from '@/lib/connectors/mintsoft/settings/dispatch-settings-lock'
@@ -4672,6 +4673,11 @@ export async function createMintsoftTransferAsn(
   const parsedInput = MintsoftCreatePurchaseOrderAsnInputSchema.safeParse(input)
   if (!parsedInput.success) {
     return { success: false, error: getValidationErrorMessage(parsedInput.error) }
+  }
+
+  // A transfer booked without a goods-in notice (units already in the warehouse) never raises an ASN; checked before anything is reserved.
+  if ((await findSkipWmsGoodsInTransferIds(db, [parsedId.data])).has(parsedId.data)) {
+    return { success: false, error: SKIP_WMS_GOODS_IN_ASN_REFUSAL }
   }
 
   if (!await isIntegrationPluginEnabled('mintsoft')) {

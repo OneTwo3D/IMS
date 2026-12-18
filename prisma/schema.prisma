@@ -3280,6 +3280,11 @@ model StockTransfer {
   notes           String?
   dispatchedAt    DateTime?
   completedAt     DateTime?
+  /// "Book only, no goods-in notice": the units are already physically in the destination warehouse system, so no WMS ASN is raised for this
+  /// transfer. Allowed only from a binding's returns warehouse into that binding's warehouse; decided at create/edit while a draft.
+  skipWmsGoodsIn  Boolean             @default(false)
+  /// The user who set skipWmsGoodsIn (no FK: an audit pointer that must survive user removal).
+  skipWmsGoodsInById String?
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
