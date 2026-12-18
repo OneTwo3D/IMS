@@ -3,7 +3,7 @@ import { chmodSync, cpSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFil
 import path from 'node:path'
 import test, { after } from 'node:test'
 
-import { PACK_DEFAULT_REPORT_DIR, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, accountGid, mirrorPackChain, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
+import { PACK_DEFAULT_REPORT_DIR, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, accountGid, mirrorPackChain, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
 import { PACK_MIRROR_STAMP_FILE, readNewestPackReport } from '../../lib/ops/readiness-gate-pack.ts'
 import { PACK_EVIDENCE_FILE, PACK_LOCK_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
@@ -29,6 +29,7 @@ after(() => { for (const dir of bases) rmSync(dir, { recursive: true, force: tru
 const SHA = 'b'.repeat(40)
 const ENV = JSON.stringify(['PATH=/usr/bin', 'FILE_SCAN_MODE=disabled'])
 const IMS_GID = 1234
+const ME = typeof process.getuid === 'function' ? process.getuid() : 0
 
 /** A real chain, written by the real publisher (the "container" side). */
 function makeSource(runs = 2): string {
@@ -54,6 +55,9 @@ function setup(source: string, tamper: (copyDir: string) => void = () => undefin
       return ''
     },
     chown: (file: string, uid: number, gid: number) => { chowns.push([file, uid, gid]) },
+    // The real run needs root-owned ancestors and a root-owned stamp; a normal account stands in for root here.
+    rootUid: ME,
+    ancestorUids: [ME, 0],
   }
   const run = (over: Partial<Parameters<typeof mirrorPackChain>[0]> = {}, now = NOW) => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target, imsGid: IMS_GID, ...over }, deps, now)
   return { base, target, calls, chowns, run }
@@ -103,10 +107,10 @@ test('the mirror: the pack\'s lock and claim files beside the runs are not copie
   m.run()
   assert.deepEqual(readdirSync(m.target).filter((n) => !RUN_ID_RE.test(n)), [PACK_MIRROR_STAMP_FILE])
   const empty = setup(source)
-  const emptyRun = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Error response from daemon: Could not find the file /var/lib/x in container ims-blue') }, chown: () => undefined }, NOW)
+  const emptyRun = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Error response from daemon: Could not find the file /var/lib/x in container ims-blue') }, chown: () => undefined, rootUid: ME, ancestorUids: [ME, 0] }, NOW)
   assert.equal(emptyRun().runs, 0)
   assert.deepEqual(readdirSync(empty.target), [PACK_MIRROR_STAMP_FILE])
-  const broken = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Cannot connect to the Docker daemon') }, chown: () => undefined }, NOW)
+  const broken = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Cannot connect to the Docker daemon') }, chown: () => undefined, rootUid: ME, ancestorUids: [ME, 0] }, NOW)
   assert.throws(broken, /docker cp of the pack chain failed/)
 })
 
@@ -148,10 +152,10 @@ test('the mirror: a re-run swaps the old mirror out; a target that is a symlink 
   const m = setup(makeSource(1))
   m.run({}, new Date(NOW.getTime() - 60_000))
   const first = JSON.parse(readFileSync(path.join(m.target, PACK_MIRROR_STAMP_FILE), 'utf8')).copiedAt
-  writeFileSync(path.join(m.target, 'stale-marker'), 'x')
+  mkdirSync(path.join(m.target, '20200101T000000Z-aaaaaaaaaaaa'))
   m.run({}, NOW)
   assert.notEqual(JSON.parse(readFileSync(path.join(m.target, PACK_MIRROR_STAMP_FILE), 'utf8')).copiedAt, first)
-  assert.throws(() => lstatSync(path.join(m.target, 'stale-marker')), /ENOENT/, 'the old mirror is gone, not merged')
+  assert.throws(() => lstatSync(path.join(m.target, '20200101T000000Z-aaaaaaaaaaaa')), /ENOENT/, 'the old mirror is gone, not merged')
   assert.deepEqual(stagingLeft(m.base), [])
   const link = setup(makeSource(1))
   symlinkSync(link.base, link.target)
@@ -168,9 +172,9 @@ test('the mirror: a failed copy leaves the previous mirror in place', () => {
   const before = readdirSync(m.target).sort()
   const bad = setup(makeSource(1), (copy) => writeFileSync(path.join(copy, readdirSync(copy).find((n) => RUN_ID_RE.test(n))!, 'extra'), 'x'))
   mkdirSync(bad.target)
-  writeFileSync(path.join(bad.target, 'keep'), 'x')
+  writeFileSync(path.join(bad.target, 'MIRROR.json'), 'previous')
   assert.throws(() => bad.run(), /copied chain/)
-  assert.deepEqual(readdirSync(bad.target), ['keep'])
+  assert.deepEqual(readdirSync(bad.target), ['MIRROR.json'])
   assert.deepEqual(readdirSync(m.target).sort(), before)
 })
 
@@ -195,4 +199,86 @@ test('parity: the run-id pattern and file names inlined in the root-owned helper
   assert.ok(imports.every((name) => name!.startsWith('node:')), 'still only Node built-ins')
   assert.match(readFileSync(path.join(process.cwd(), 'lib/ops/readiness-gate-pack.ts'), 'utf8'), /PACK_MIRROR_STAMP_FILE = 'MIRROR.json'/)
   assert.equal(PACK_MIRROR_STAMP_FILE, 'MIRROR.json')
+})
+
+test('the mirror NEVER replaces a directory that is not empty or a previous mirror, and leaves it untouched', () => {
+  const m = setup(makeSource(1))
+  mkdirSync(m.target)
+  writeFileSync(path.join(m.target, 'deployment.json'), 'precious')
+  assert.throws(() => m.run(), /not empty and not a previous pack mirror/)
+  assert.deepEqual(readdirSync(m.target), ['deployment.json'])
+  assert.equal(readFileSync(path.join(m.target, 'deployment.json'), 'utf8'), 'precious')
+  assert.deepEqual(m.calls, [], 'docker never ran')
+  assert.deepEqual(stagingLeft(m.base), [])
+  // a run-id name that is a file, a symlinked stamp, a stamp with a second link, a stamp owned by another account: all refused
+  const cases: Array<[string, (dir: string) => void, Partial<Parameters<typeof mirrorPackChain>[2]>?]> = [
+    ['run id that is a file', (dir) => writeFileSync(path.join(dir, '20200101T000000Z-aaaaaaaaaaaa'), 'x')],
+    ['stamp that is a symlink', (dir) => symlinkSync('/etc/hostname', path.join(dir, 'MIRROR.json'))],
+    ['stamp with two links', (dir) => { writeFileSync(path.join(dir, 'MIRROR.json'), 'x'); linkSync(path.join(dir, 'MIRROR.json'), path.join(dir, 'other-name')) }],
+  ]
+  for (const [name, prepare] of cases) {
+    const c = setup(makeSource(1))
+    mkdirSync(c.target)
+    prepare(c.target)
+    const before = readdirSync(c.target).sort()
+    assert.throws(() => c.run(), /not empty|MIRROR\.json|not a directory/, name)
+    assert.deepEqual(readdirSync(c.target).sort(), before, name)
+  }
+  const foreign = setup(makeSource(1))
+  mkdirSync(foreign.target)
+  writeFileSync(path.join(foreign.target, 'MIRROR.json'), 'x')
+  assert.throws(() => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: foreign.target, imsGid: IMS_GID }, { docker: () => '', chown: () => undefined, rootUid: ME + 1, ancestorUids: [ME, 0] }, NOW), /not a root-owned single-link/)
+  const empty = setup(makeSource(1))
+  mkdirSync(empty.target)
+  assert.equal(empty.run().runs, 1, 'an empty directory may be replaced')
+})
+
+test('the mirror refuses a target that equals or contains the snapshot file, or lies inside it', () => {
+  const m = setup(makeSource(1))
+  const out = path.join(m.base, 'deployment.json')
+  assert.throws(() => m.run({ target: m.base, outFile: out }), /equals, contains or lies inside/)
+  assert.throws(() => m.run({ target: path.dirname(out), outFile: out }), /equals, contains or lies inside/)
+  assert.throws(() => m.run({ target: out, outFile: out }), /equals, contains or lies inside/)
+  assert.throws(() => m.run({ target: path.join(out, 'sub'), outFile: out }), /equals, contains or lies inside/)
+  assert.deepEqual(m.calls, [])
+  assert.deepEqual(readdirSync(m.base), [])
+  assert.equal(m.run({ outFile: out }).runs, 1, 'a sibling target is fine')
+})
+
+test('the mirror refuses a parent that is not root-controlled, touching nothing (stale staging is removed only after that check)', () => {
+  const m = setup(makeSource(1))
+  const stale = path.join(m.base, '.pack-mirror-0123456789abcdef')
+  mkdirSync(stale)
+  const untrusted = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: m.target, imsGid: IMS_GID }, { docker: () => '', chown: () => undefined, rootUid: ME, ancestorUids: [] }, NOW)
+  assert.throws(untrusted, /not root-controlled/)
+  assert.ok(lstatSync(stale).isDirectory(), 'refused before any cleanup')
+  chmodSync(m.base, 0o777)
+  assert.throws(() => m.run(), /writable by group or others/)
+  chmodSync(m.base, 0o700)
+  m.run()
+  assert.deepEqual(stagingLeft(m.base), [], 'the stale staging directory of an interrupted run is removed once the location is trusted')
+})
+
+test('the mirror drops the pack\'s leftover temporary files and unpublished run directories instead of refusing, and the reader agrees', () => {
+  const source = makeSource(2)
+  const [first, second] = readdirSync(source).filter((n) => RUN_ID_RE.test(n)).sort()
+  writeFileSync(path.join(source, first!, `.${PACK_EVIDENCE_FILE}.0123456789ab.tmp`), 'half')
+  writeFileSync(path.join(source, first!, `.${PACK_REPORT_JSON}.0123456789ab.tmp`), 'half')
+  const unpublished = path.join(source, '20990101T000000Z-cccccccccccc')
+  mkdirSync(unpublished, { mode: 0o700 })
+  writeFileSync(path.join(unpublished, PACK_REPORT_MARKDOWN), 'x')
+  // a JSON mid-commit: linked to its temporary name (two links) until the temporary is unlinked
+  linkSync(path.join(source, second!, PACK_REPORT_JSON), path.join(source, second!, `.${PACK_REPORT_JSON}.aaaaaaaaaaaa.tmp`))
+  const before = readPackChain(source)
+  assert.ok(before.ok)
+  const m = setup(source)
+  m.run()
+  const runs = readdirSync(m.target).filter((n) => RUN_ID_RE.test(n)).sort()
+  assert.deepEqual(runs, [first, second], 'the unpublished run is not mirrored')
+  assert.deepEqual(readdirSync(path.join(m.target, first!)).sort(), [PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN].sort())
+  if (ME !== 0) for (const run of runs) chmodSync(path.join(m.target, run), 0o700)
+  const after = readPackChain(m.target)
+  assert.ok(after.ok, JSON.stringify(after))
+  if (after.ok && before.ok) assert.deepEqual(after.reports.map((r) => r.sha256), before.reports.map((r) => r.sha256))
+  assert.ok(PACK_TMP_NAME_RE.test(`.evidence.jsonl.0123456789ab.tmp`) && !PACK_TMP_NAME_RE.test('.evidence.jsonl.xyz.tmp') && !PACK_TMP_NAME_RE.test('evidence.jsonl.0123456789ab.tmp'))
 })

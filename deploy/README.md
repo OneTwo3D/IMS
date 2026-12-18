@@ -599,7 +599,7 @@ readable by uid 1001. The reconciliation pack's reports are on this mount too
 container keeps the chain and recurring differences keep maturing across deploys. The readiness gate run on the host cannot read this
 chain directly: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001).
 It reads a root-made mirror instead: `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json --pack-mirror /var/lib/ims-readiness/reconciliation-pack-reports`
-copies the chain out with `docker cp`, refuses it whole on anything the pack never writes, makes it `root:ims` 0750/0640 and stamps it (`MIRROR.json`, valid 10 minutes), and the gate is run with
+copies the chain out with `docker cp`, refuses it whole on a symlink, hard link or unexpected name inside a run (lock files, unpublished runs and leftover temporaries are left out), only replaces an existing mirror directory, makes it `root:ims` 0750/0640 and stamps it (`MIRROR.json`, valid 10 minutes), and the gate is run with
 `--pack-report-dir /var/lib/ims-readiness/reconciliation-pack-reports` (docs/installation.md, "The pack chain mirror"). Without the mirror the pack items are `unreadable` and the gate is NO-GO at every phase.
 `docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports` only lets you inspect the files; it does not feed the gate. The pack creates the directory itself if it is
 missing. The readiness gate's own reports and the

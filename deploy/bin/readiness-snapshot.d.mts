@@ -20,8 +20,9 @@ export const PACK_MIRROR_STAMP_FILE: string
 export function packSourceDir(envJson: string): string
 export function accountGid(passwdText: string, account: string): number
 export function mirrorPackChain(
-  opts: { name: string; slot: string; release: string; envJson: string; target: string; imsGid: number },
-  deps: { docker: (args: string[]) => string; chown?: (file: string, uid: number, gid: number) => void },
+  opts: { name: string; slot: string; release: string; envJson: string; target: string; imsGid: number; outFile?: string },
+  deps: { docker: (args: string[]) => string; chown?: (file: string, uid: number, gid: number) => void; rootUid?: number; ancestorUids?: number[] },
   now?: Date,
 ): { runs: number; source: string }
 export function parseArgs(argv: string[]): { out: string; mirror: string | undefined; account: string } | null
+export const PACK_TMP_NAME_RE: RegExp

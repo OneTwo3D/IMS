@@ -47,6 +47,8 @@ export const PACK_REPORT_FILE_NAMES = ['reconciliation-pack.json', 'reconciliati
 export const PACK_DEFAULT_REPORT_DIR = '/var/lib/onetwoinventory/reconciliation-pack-reports'
 export const PACK_STATE_ROOT = '/var/lib/onetwoinventory/'
 export const PACK_MIRROR_STAMP_FILE = 'MIRROR.json'
+export const PACK_TMP_NAME_RE = /^\.(reconciliation-pack\.json|reconciliation-pack\.md|evidence\.jsonl)\.[0-9a-f]{12}\.tmp$/
+const STALE_STAGING_RE = /^\.pack-mirror-(old-)?[0-9a-f]{16}$/
 const DOCKER_ENV_PASSTHROUGH = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_RUNTIME_DIR']
 
 export function dockerChildEnv(env = process.env) {
@@ -205,6 +207,11 @@ function vetCopiedChain(root) {
       continue
     }
     if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`${name} in the copied chain is not a real directory`)
+    // An interrupted publication leaves `.<report file>.<12 hex>.tmp` files in its run directory (lib/reconciliation-pack/publish.ts); the gate's reader ignores them. They are dropped
+    // BEFORE the other checks, so the transient second link of a JSON being committed does not count either.
+    for (const inner of readdirSync(full)) if (PACK_TMP_NAME_RE.test(inner)) rmSync(path.join(full, inner), { force: true })
+    // A run directory with no JSON is an unpublished run (the reader counts it and skips it): it does not enter the mirror.
+    if (!readdirSync(full).includes('reconciliation-pack.json')) { rmSync(full, { recursive: true, force: true }); continue }
     dirs.push(full)
     for (const inner of readdirSync(full)) {
       const file = path.join(full, inner)
@@ -218,20 +225,60 @@ function vetCopiedChain(root) {
   return { dirs, files }
 }
 
+
+/** Why `dir` and every ancestor are not directories only the listed uids can modify (real, not symlinks, owned by them, no group/other write unless root-owned sticky); null when they are. */
+function ancestorsProblem(dir, allowedUids) {
+  let current = path.resolve(dir)
+  for (;;) {
+    let info
+    try { info = lstatSync(current) } catch (error) { return `cannot inspect ${current} (${error.code ?? error.message})` }
+    if (info.isSymbolicLink() || !info.isDirectory()) return `${current} is not a real directory`
+    if (!allowedUids.includes(info.uid)) return `${current} is not owned by root`
+    if ((info.mode & 0o022) !== 0 && !((info.mode & 0o1000) !== 0 && info.uid === 0)) return `${current} is writable by group or others`
+    const parent = path.dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+}
+
+/** Why an existing `target` may not be replaced; null when it may: absent, empty, or a previous mirror (a root-owned single-link regular MIRROR.json plus run directories and nothing else). */
+function targetProblem(target, rootUid) {
+  let info
+  try { info = lstatSync(target) } catch (error) { return error.code === 'ENOENT' ? null : `cannot inspect ${target} (${error.code ?? error.message})` }
+  if (info.isSymbolicLink() || !info.isDirectory()) return `${target} exists and is not a directory (a symlink or file is never replaced)`
+  for (const name of readdirSync(target)) {
+    const entry = lstatSync(path.join(target, name))
+    if (name === PACK_MIRROR_STAMP_FILE) {
+      if (!entry.isFile() || entry.uid !== rootUid || entry.nlink > 1) return `${target} holds a ${PACK_MIRROR_STAMP_FILE} that is not a root-owned single-link regular file`
+    } else if (!PACK_RUN_ID_RE.test(name) || entry.isSymbolicLink() || !entry.isDirectory()) {
+      return `${target} is not empty and not a previous pack mirror (it holds ${JSON.stringify(name)}); an existing directory is never replaced`
+    }
+  }
+  return null
+}
+
 /**
  * Copies the container's reconciliation-pack chain to `target`, root-owned and group-readable by `imsGid`, with a MIRROR.json stamp. Throws on any problem; the
  * staging directory is removed and a previous mirror is left in place unless the swap itself had started. `deps.docker` is the argument-vector docker runner;
  * `deps.chown(path, uid, gid)` defaults to lchown.
  */
-export function mirrorPackChain({ name, slot, release, envJson, target, imsGid }, deps, now = new Date()) {
+export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, outFile }, deps, now = new Date()) {
   const source = packSourceDir(envJson)
   const chown = deps.chown ?? ((file, uid, gid) => lchownSync(file, uid, gid))
   const parent = path.dirname(target)
-  try {
-    const existing = lstatSync(target)
-    if (existing.isSymbolicLink() || !existing.isDirectory()) throw new Error(`${target} exists and is not a directory (a symlink or file is never replaced)`)
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error
+  const rootUid = deps.rootUid ?? 0
+  if (!path.isAbsolute(target)) throw new Error(`${target} is not an absolute path`)
+  if (outFile !== undefined) {
+    const out = path.resolve(outFile)
+    if (target === out || out.startsWith(`${target}/`) || target.startsWith(`${out}/`)) throw new Error(`the mirror directory ${target} equals, contains or lies inside the snapshot file ${out}`)
+  }
+  const ancestors = ancestorsProblem(parent, deps.ancestorUids ?? [0])
+  if (ancestors !== null) throw new Error(`the mirror's parent directory is not root-controlled (${ancestors})`)
+  const problem = targetProblem(target, rootUid)
+  if (problem !== null) throw new Error(problem)
+  // Only now, with the location judged safe, are leftovers of an interrupted earlier run removed.
+  for (const leftover of readdirSync(parent)) {
+    if (STALE_STAGING_RE.test(leftover) && lstatSync(path.join(parent, leftover)).isDirectory()) rmSync(path.join(parent, leftover), { recursive: true, force: true })
   }
   const staging = path.join(parent, `.pack-mirror-${randomBytes(8).toString('hex')}`)
   const old = path.join(parent, `.pack-mirror-old-${randomBytes(8).toString('hex')}`)
@@ -342,7 +389,7 @@ function main(argv) {
       const name = `ims-${served.slot}`
       const envJson = deps.docker(['inspect', '--format', '{{json .Config.Env}}', name]).trim()
       const imsGid = accountGid(readFileSync('/etc/passwd', 'utf8'), args.account)
-      const result = mirrorPackChain({ name, slot: served.slot, release: served.release, envJson, target: mirrorTarget, imsGid }, deps)
+      const result = mirrorPackChain({ name, slot: served.slot, release: served.release, envJson, target: mirrorTarget, imsGid, outFile: target }, deps)
       console.error(`Mirrored ${result.runs} reconciliation pack run(s) from ${result.source} in ${name} to ${mirrorTarget} (root-owned, group-readable by ${args.account}).`)
     } catch (error) {
       console.error(`Refusing: the reconciliation pack mirror was not made (${error.message}).`)
