@@ -2238,6 +2238,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   }))
   const { createPurchaseOrder } = await import('./purchase-orders')
 
+  const restrictedOrderKeys = new Map<string, number>()
   const groups = new Map<string, {
     importKey?: string
     supplierId: string
@@ -2301,6 +2302,8 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     if (destinationWarehouse && !isAvailableForPurchaseOrders(destinationWarehouse)) {
       result.errors.push(`Row ${lineNum}: ${restrictedDestinationMessage(warehouseLabel(destinationWarehouse))}`)
       result.skipped++
+      // An order is created whole or not at all: the other rows of the same order key are refused with it (see restrictedOrderKeys below), so a mixed-destination order is never partly created.
+      restrictedOrderKeys.set(readCsvValue(row, 'orderKey', 'purchaseOrderKey', 'orderkey', 'reference').trim() || `row-${lineNum}`, lineNum)
       continue
     }
 
@@ -2378,6 +2381,14 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       taxRateId: resolvedLineTaxRateId,
       expectedDelivery: lineExpectedDelivery || undefined,
     })
+  }
+
+  for (const [badKey, firstBadLine] of restrictedOrderKeys) {
+    const group = groups.get(badKey)
+    if (group && !group.invalid) {
+      group.invalid = true
+      result.errors.push(`Purchase order "${badKey}" was not created: row ${firstBadLine} of the same order key has a destination warehouse that is not available for purchase orders, and an order is created whole or not at all`)
+    }
   }
 
   const createdPurchaseOrderIds: string[] = []

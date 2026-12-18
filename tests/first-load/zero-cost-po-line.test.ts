@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseDiscountInput } from '../../lib/domain/purchasing/parse-discount.ts'
-import { normaliseZeroCostPoLineEntry, parseApplyManifest } from '../../lib/first-load/apply/manifest.ts'
+import { digestableManifest, normaliseZeroCostPoLineEntry, parseApplyManifest } from '../../lib/first-load/apply/manifest.ts'
 import { WAREHOUSES, loadOk, manifestText, prepareSynthetic, preparedFiles, problemsOf, syntheticDatasets } from './apply-helpers.ts'
 import { ds, findingCodes, precondition, product, rowsOf, run } from './helpers.ts'
 
@@ -91,4 +91,21 @@ test('expectWarehouses: availableForPurchaseOrders is a boolean when given, and 
   const off = problemsOf(honest, { expectWarehouses: { 'ZQSENT-MAIN': { ...WAREHOUSES['ZQSENT-MAIN'], availableForPurchaseOrders: false }, 'ZQSENT-OVER': WAREHOUSES['ZQSENT-OVER'] } })
   assert.ok(off.some((p) => /destination warehouse does not declare availableForPurchaseOrders: true/.test(p)))
   assert.deepEqual(problemsOf(honest), [])
+})
+
+// [mutation: the key is always in the digest (every earlier manifest and rehearsal changes digest) / the key is never in the digest (an acceptance edit does not change it)]
+test('digest: acceptZeroCostPoLines is part of the manifest digest only when it lists a line, so a manifest without any keeps the digest it had', () => {
+  const none = digestableManifest(parseApplyManifest(manifestText())) as Record<string, unknown>
+  assert.ok(!('acceptZeroCostPoLines' in none), 'an empty list adds no key')
+  const some = digestableManifest(parseApplyManifest(manifestText({ acceptZeroCostPoLines: [ZERO_LINE_KEY] }))) as Record<string, unknown>
+  assert.deepEqual(some.acceptZeroCostPoLines, [ZERO_LINE_KEY])
+})
+
+// [mutation: the problem is added for every purchase-order row of the warehouse]
+test('a purchase-order warehouse that does not declare availableForPurchaseOrders is reported once, however many rows load into it', () => {
+  const honest = preparedFiles(prepareSynthetic())
+  const rows = (syntheticDatasets()['purchase-order-lines']?.rows.length ?? 0)
+  assert.ok(rows > 1, 'precondition: more than one purchase-order row')
+  const problems = problemsOf(honest, { expectWarehouses: { 'ZQSENT-MAIN': { ...WAREHOUSES['ZQSENT-MAIN'], availableForPurchaseOrders: false }, 'ZQSENT-OVER': WAREHOUSES['ZQSENT-OVER'] } })
+  assert.equal(problems.filter((p) => /does not declare availableForPurchaseOrders: true/.test(p)).length, 1, JSON.stringify(problems))
 })

@@ -186,7 +186,8 @@ export interface StockGroupReport {
 
 export interface PrepareReport {
   tool: 'first-load-prepare'
-  formatVersion: 1
+  /** 2: line discounts are rounded by the purchase-order form's rule (Math.round to 4 places). A version 1 directory carries the older exact-decimal rounding. */
+  formatVersion: 2
   runId: string | null
   verdict: 'PASS' | 'BLOCKED'
   config: {
@@ -2748,7 +2749,7 @@ export function prepare(input: PrepareInput): PrepareResult {
   const finalOutputs = blocking || run.selfCheck.length > 0 ? [] : outputs
   const report: PrepareReport = {
     tool: 'first-load-prepare',
-    formatVersion: 1,
+    formatVersion: 2,
     runId: config.runId,
     verdict: blocking || run.selfCheck.length > 0 ? 'BLOCKED' : 'PASS',
     config: {

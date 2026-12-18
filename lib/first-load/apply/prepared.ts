@@ -177,7 +177,8 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
   if (!isRecord(reportRaw)) return { ok: false, problems: [`${PREPARED_REPORT_NAME} is not a JSON object`] }
   const report = reportRaw as unknown as PrepareReport
   const reportSha256 = sha256Hex(reportBytes)
-  if (report.tool !== 'first-load-prepare' || report.formatVersion !== 1) problems.push('the prepared report is not a first-load-prepare report of format version 1')
+  if (report.tool === 'first-load-prepare' && (report.formatVersion as number) === 1) problems.push('the prepared directory was made by an earlier release (report format version 1, before the purchase-order discount rounding change): re-prepare it with this release')
+  else if (report.tool !== 'first-load-prepare' || report.formatVersion !== 2) problems.push('the prepared report is not a first-load-prepare report of format version 2')
   if (report.verdict !== 'PASS') problems.push('the prepared report verdict is not PASS')
   if (!Array.isArray(report.selfCheckFailures) || report.selfCheckFailures.length > 0) problems.push('the prepared report records self-check failures (or has no such list)')
   if (report.accountingBalanced !== true) problems.push('the prepared report says its row accounting does not balance')
@@ -369,6 +370,7 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
     const supplierNames = new Set((suppliers?.data.rows ?? []).map((row) => cell(suppliers!, row, 'name').trim().toUpperCase()))
     // A line whose net cost is zero (a 100% discount) is accepted by name, like zero-cost opening stock: acceptZeroCostPoLines must EQUAL the set of such lines.
     const zeroCostPoLines: string[] = []
+    const warehousesNotForPo = new Set<string>()
     const zeroCostPoLineAt = new Map<string, string>()
     const supplierCurrencies = new Map((suppliers?.data.rows ?? []).map((row) => [cell(suppliers!, row, 'name').trim().toUpperCase(), cell(suppliers!, row, 'currency').trim().toUpperCase()] as const))
     for (const row of orders.data.rows) {
@@ -393,7 +395,10 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
         usedWarehouses.add(warehouse); if (!warehouseLines.has(warehouse)) warehouseLines.set(warehouse, `purchase-orders ${rowLocation(row)}`)
         // The importer refuses a destination with "Available in purchase orders" off, so the manifest must assert the flag on for every warehouse a purchase order loads into.
         const declaredProfile = manifest.expectWarehouses[warehouse]
-        if (declaredProfile !== undefined && declaredProfile.availableForPurchaseOrders !== true) problems.push(`purchase-orders ${rowLocation(row)}: the destination warehouse does not declare availableForPurchaseOrders: true in the apply manifest expectWarehouses (the importer refuses a warehouse that is not available for purchase orders)`)
+        if (declaredProfile !== undefined && declaredProfile.availableForPurchaseOrders !== true && !warehousesNotForPo.has(warehouse)) {
+          warehousesNotForPo.add(warehouse)
+          problems.push(`purchase-orders ${rowLocation(row)}: the destination warehouse does not declare availableForPurchaseOrders: true in the apply manifest expectWarehouses (the importer refuses a warehouse that is not available for purchase orders; reported once per warehouse, at its first row)`)
+        }
       }
       const currency = cell(orders, row, 'currency').trim().toUpperCase()
       const fx = cell(orders, row, 'fxRateToBase').trim()

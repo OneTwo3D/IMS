@@ -352,13 +352,17 @@ export function validateSkuExclusionsText(text: string, where: string): void {
     if (error instanceof CsvFormatError) throw new UsageError(`${where} is not a readable CSV: ${error.message}`)
     throw error
   }
-  if (parsed.header.length !== 2 || parsed.header[0] !== 'sku' || parsed.header[1] !== 'reason') throw new UsageError(`${where} must have the header sku,reason`)
+  // Either column order is accepted (as prepare's loader does); cells are NFC-normalised and trimmed like prepare's clean().
+  const header = parsed.header.map((h) => h.normalize('NFC').trim())
+  const skuAt = header.indexOf('sku')
+  const reasonAt = header.indexOf('reason')
+  if (header.length !== 2 || skuAt < 0 || reasonAt < 0) throw new UsageError(`${where} must have the header sku,reason (either order)`)
   const reasons = new Map<string, { sku: string; reason: string }>()
   for (const row of parsed.rows) {
     if (row.cells.length !== 2) throw new UsageError(`${where} line ${row.line}: expected 2 cells (sku, reason)`)
-    const sku = parseSku(row.cells[0])
+    const sku = parseSku(row.cells[skuAt])
     if (!sku.ok) throw new UsageError(`${where} line ${row.line}: ${sku.reason}`)
-    const reason = row.cells[1].trim()
+    const reason = row.cells[reasonAt].normalize('NFC').replace(/\r\n?/g, '\n').trim()
     if (reason === '') throw new UsageError(`${where} line ${row.line}: an exclusion needs a written reason`)
     const seen = reasons.get(sku.key)
     if (seen !== undefined && (seen.reason !== reason || seen.sku !== sku.sku)) throw new UsageError(`${where} line ${row.line}: the same SKU is listed with different reasons or different letter case`)

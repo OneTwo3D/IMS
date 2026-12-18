@@ -76,6 +76,11 @@ export const VALUE_EXACT_GBP_TOKEN = 'value-exact-gbp'
 const Dec = Prisma.Decimal
 type Dec = Prisma.Decimal
 /** One stored-precision step (a millionth of a pound) is TWO of these units, so the catalogue's GBP 1 limit (1 unit) is exceeded by any nonzero difference. */
+/**
+ * R7 net-unit tie tolerance: IMS computes a discounted line's net unit in a double, the pack in exact Decimal half-up, so a discounted line's unit can differ by up to one
+ * millionth, from any cause. An absolute difference of at most 0.000001 per unit on a DISCOUNTED line's net unit is not a finding, judged line by line (r7Gap); an undiscounted line stays exact.
+ */
+export const R7_NET_UNIT_TIE = new Dec('0.000001')
 const HALF_MICRO_UNITS = new Dec(2_000_000)
 
 const inconclusive = (id: PoItemId, sources: readonly PackSourceCode[], ...reasons: PackReasonCode[]): ItemInput => ({ id, outcome: 'inconclusive', reasons: [...new Set(reasons)], sources: [...sources] })
@@ -90,7 +95,7 @@ function fromComparison(id: PoItemId, result: CompareResult): ItemInput {
 // One side each, as { identity -> figures }. Built before anything is compared; a malformed input ends here.
 // ---------------------------------------------------------------------------------------------
 
-export type Order = { key: KeyPart[]; token: string; currency: string; createdAt: string; value: Dec; lines: Map<string, { sku: string; outstanding: Dec; /** The quantity the line is STORED at (IMS: the load-time quantity; the report side: its own outstanding). */ qty: Dec }>; native: boolean; /** No first-load provenance: listed, never judged, never matched to the export. */ outOfScope: boolean; discount: Dec }
+export type Order = { key: KeyPart[]; token: string; currency: string; createdAt: string; value: Dec; lines: Map<string, { sku: string; outstanding: Dec; /** The quantity the line is STORED at (IMS: the load-time quantity; the report side: its own outstanding). */ qty: Dec; /** The unit the order value was built from (IMS: unitCostBase; report: the net unit after conversion and rounding). */ unit?: Dec; /** Report side: the line carries a discount, so its unit may differ by R7_NET_UNIT_TIE. */ discounted?: boolean }>; native: boolean; /** No first-load provenance: listed, never judged, never matched to the export. */ outOfScope: boolean; discount: Dec }
 type Side = { ok: true; orders: Map<string, Order> } | { ok: false; reason: PackReasonCode }
 
 const dec = (text: string): Dec | null => parseDecimalStrict(text)
@@ -112,7 +117,7 @@ export function imsSide(orders: readonly PoRow[], prefix: string, scope?: Readon
     const discount = dec(po.discount)
     if (discount === null) return { ok: false, reason: 'BAD_VALUE' }
     let value = new Dec(0)
-    const lines = new Map<string, { sku: string; outstanding: Dec; qty: Dec }>()
+    const lines = new Map<string, { sku: string; outstanding: Dec; qty: Dec; unit?: Dec }>()
     for (const line of po.lines) {
       const qty = dec(line.qty)
       const received = dec(line.qtyReceived)
@@ -121,7 +126,7 @@ export function imsSide(orders: readonly PoRow[], prefix: string, scope?: Readon
       const outstanding = qty.minus(received)
       if (outstanding.isNegative()) return { ok: false, reason: 'BAD_VALUE' }
       if (lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
-      lines.set(line.sku, { sku: line.sku, outstanding, qty })
+      lines.set(line.sku, { sku: line.sku, outstanding, qty, unit: cost })
       value = value.plus(outstanding.mul(cost))
     }
     out.set(token, { key, token, currency: po.currency, createdAt: po.createdAt, value: round6(value), lines, native: !explained, outOfScope, discount })
@@ -173,7 +178,8 @@ export function netUnitPrice(price: Dec, loadedQty: Dec, lineDiscountPercent: st
   if (pct.isZero() || !loadedQty.gt(0)) return price
   const lineTotal = loadedQty.mul(price)
   const discount = new Dec(percentDiscountOfTotal(loadedQty.toNumber() * price.toNumber(), pct.toNumber()).toFixed(4))
-  return lineTotal.minus(discount).div(loadedQty)
+  // clamped at zero as createPurchaseOrder clamps (Math.max(0, ...)): a 100% discount over a product with more than 4 decimals leaves a sub-0.0001 remainder that must not go negative
+  return Dec.max(lineTotal.minus(discount), new Dec(0)).div(loadedQty)
 }
 
 /**
@@ -216,9 +222,10 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
     }
     // a booked base-currency order is stored at six decimals (unitCostBase), so the net unit is rounded the same way before it is multiplied
     if (booked !== undefined && booked.currency === QOBLEX_BASE_CURRENCY) unit = round6(unit)
-    const have = out.get(token) ?? { key: [{ kind: 'order-ref', raw: line.orderKey }] as KeyPart[], token, currency, createdAt: booked?.createdAt ?? '', value: new Dec(0), lines: new Map<string, { sku: string; outstanding: Dec; qty: Dec }>(), native: false, outOfScope: false, discount: new Dec(0) }
+    const have = out.get(token) ?? { key: [{ kind: 'order-ref', raw: line.orderKey }] as KeyPart[], token, currency, createdAt: booked?.createdAt ?? '', value: new Dec(0), lines: new Map<string, { sku: string; outstanding: Dec; qty: Dec; unit?: Dec; discounted?: boolean }>(), native: false, outOfScope: false, discount: new Dec(0) }
     if (have.lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
-    have.lines.set(line.sku, { sku: line.sku, outstanding, qty: outstanding })
+    const discounted = !(dec(line.lineDiscountPercent === '' ? '0' : line.lineDiscountPercent)?.isZero() ?? true)
+    have.lines.set(line.sku, { sku: line.sku, outstanding, qty: outstanding, unit, discounted })
     have.value = round6(have.value.plus(outstanding.mul(unit)))
     out.set(token, have)
   }
@@ -228,6 +235,24 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
 // ---------------------------------------------------------------------------------------------
 // The comparisons
 // ---------------------------------------------------------------------------------------------
+
+/**
+ * The value difference R7 judges for a matched GBP order, with the tie allowance applied PER LINE: when both sides hold the same lines at the same outstanding quantities, the gap is
+ * the sum over the lines of outstanding x the unit difference beyond the line's own allowance (R7_NET_UNIT_TIE on a discounted line, none on an undiscounted one), so one line's
+ * allowance never absorbs another line's error. Any other shape falls back to the exact order value difference.
+ */
+function r7Gap(a: Order, b: Order): Dec {
+  const whole = a.value.minus(b.value).abs()
+  if (a.lines.size !== b.lines.size) return whole
+  let gap = new Dec(0)
+  for (const [sku, mine] of a.lines) {
+    const theirs = b.lines.get(sku)
+    if (theirs === undefined || mine.unit === undefined || theirs.unit === undefined || !mine.outstanding.eq(theirs.outstanding)) return whole
+    const diff = mine.unit.minus(theirs.unit).abs().minus(theirs.discounted ? R7_NET_UNIT_TIE : new Dec(0))
+    if (diff.gt(0)) gap = gap.plus(diff.mul(mine.outstanding))
+  }
+  return gap
+}
 
 function r7Rows(mine: ReadonlyMap<string, Order>, theirs: ReadonlyMap<string, Order>): { ims: SideRow[]; vendor: SideRow[] } | PackReasonCode {
   const ims: SideRow[] = []
@@ -240,7 +265,8 @@ function r7Rows(mine: ReadonlyMap<string, Order>, theirs: ReadonlyMap<string, Or
     if (a.currency === QOBLEX_BASE_CURRENCY) {
       const exactKey: KeyPart[] = [...a.key, { kind: 'sku', raw: VALUE_EXACT_GBP_TOKEN }]
       ims.push({ key: exactKey, value: '0', currency: QOBLEX_BASE_CURRENCY })
-      vendor.push({ key: exactKey, value: decimalText(a.value.minus(b.value).abs().mul(HALF_MICRO_UNITS)), currency: QOBLEX_BASE_CURRENCY })
+      const gap = r7Gap(a, b)
+      vendor.push({ key: exactKey, value: decimalText(gap.mul(HALF_MICRO_UNITS)), currency: QOBLEX_BASE_CURRENCY })
     }
   }
   return { ims, vendor }

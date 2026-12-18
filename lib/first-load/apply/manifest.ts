@@ -299,7 +299,8 @@ export function digestableManifest(manifest: ApplyManifest): unknown {
     steps: manifest.steps,
     expectWarehouses: manifest.expectWarehouses,
     acceptZeroCost: manifest.acceptZeroCost,
-    acceptZeroCostPoLines: manifest.acceptZeroCostPoLines,
+    // Present only when non-empty: a manifest written before the key existed (or one with no zero-cost purchase-order lines) keeps the digest it always had, so its rehearsal and run record still match.
+    ...(manifest.acceptZeroCostPoLines.length > 0 ? { acceptZeroCostPoLines: manifest.acceptZeroCostPoLines } : {}),
     forbidSkus: manifest.forbidSkus,
     stockExtractedAt: manifest.stockExtractedAt,
     wooSnapshot: manifest.wooSnapshot === null ? null : { origin: manifest.wooSnapshot.origin, visibilityChecked: manifest.wooSnapshot.visibilityChecked },

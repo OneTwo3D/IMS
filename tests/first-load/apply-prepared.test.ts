@@ -112,6 +112,7 @@ test('report: a blocked, unbalanced, self-check-failing or ERROR-bearing report 
     ['accounting does not balance', (r) => { r.accountingBalanced = false }, /does not balance/],
     ['unaccounted records', (r) => { r.accounting[0].unaccounted = 1 }, /unaccounted/],
     ['ERROR finding', (r) => { r.findings.push({ severity: 'ERROR', code: 'SOMETHING_BAD', message: 'm' }) }, /1 ERROR finding\(s\)/],
+    ['report format 1 (made before the discount rounding change)', (r) => { (r as unknown as { formatVersion: number }).formatVersion = 1 }, /re-prepare it with this release/],
     ['other tool', (r) => { r.tool = 'something-else' }, /not a first-load-prepare report/],
     ['prepared for USD', (r) => { r.config.baseCurrency = 'USD' }, /different base currency/],
   ]
