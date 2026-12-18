@@ -106,9 +106,9 @@ async function validateImportFile(
   return { file }
 }
 
-function capRows<T>(rows: T[]): { rows: T[]; dropped: number } {
-  if (rows.length <= MAX_IMPORT_ROWS) return { rows, dropped: 0 }
-  return { rows: rows.slice(0, MAX_IMPORT_ROWS), dropped: rows.length - MAX_IMPORT_ROWS }
+function capRows<T>(rows: T[], limit: number = MAX_IMPORT_ROWS): { rows: T[]; dropped: number; droppedRows: T[] } {
+  if (rows.length <= limit) return { rows, dropped: 0, droppedRows: [] }
+  return { rows: rows.slice(0, limit), dropped: rows.length - limit, droppedRows: rows.slice(limit) }
 }
 
 function buildImportPreviewResult(
@@ -2217,7 +2217,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const baseCurrency = await getBaseCurrencyCode()
 
   const parsed = parseCsvValidated(await validated.file.text())
-  const { rows, dropped } = capRows(parsed)
+  const { rows, dropped, droppedRows } = capRows(parsed)
   const result: ImportResult = { created: 0, updated: 0, skipped: 0, errors: [] }
   if (dropped > 0) {
     result.errors.push(`File has more than ${MAX_IMPORT_ROWS} rows — ${dropped} row(s) skipped`)
@@ -2240,6 +2240,12 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
 
   // Every row-level refusal of a row that carries an explicit order key lands here (key -> first refused row): the whole order is then refused after all rows are read, so an order is created whole or not at all.
   const refusedOrderKeys = new Map<string, number>()
+  // An order that straddles the row cap is cut: its dropped rows are never read, so it is refused whole like any other order with a refused row.
+  const cutOrderKeys = new Set<string>()
+  for (const dropRow of droppedRows) {
+    const cutKey = readCsvValue(dropRow, 'orderKey', 'purchaseOrderKey', 'orderkey', 'reference').trim()
+    if (cutKey) cutOrderKeys.add(cutKey)
+  }
   const groups = new Map<string, {
     importKey?: string
     supplierId: string
@@ -2323,6 +2329,15 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     const orderTaxRateName = readCsvValue(row, 'orderTaxRateName', 'ordertaxratename').trim() || lineTaxRateName
     const orderTaxRateValue = normalizeTaxRateValue(parseOptionalNumber(readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue')))
       ?? lineTaxRateValue
+    // A typed but unreadable number is refused, never read as blank (a typo in a discount cell would create the order at the gross price). Blank stays allowed.
+    const badNumber = (['taxRateValue', 'orderTaxRateValue', 'orderDiscountForeign', 'lineDiscountForeign'] as const).find((column) => {
+      const raw = column === 'taxRateValue' ? readCsvValue(row, 'taxRateValue', 'taxratevalue')
+        : column === 'orderTaxRateValue' ? readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue')
+        : column === 'orderDiscountForeign' ? readCsvValue(row, 'orderDiscountForeign', 'discountAmount', 'orderDiscount')
+        : readCsvValue(row, 'lineDiscountForeign', 'discountAmount', 'lineDiscountAmount')
+      return raw.trim() !== '' && parseOptionalNumber(raw) === null
+    })
+    if (badNumber) { refuseRow(`${badNumber} is not a number`); continue }
     const resolvedLineTaxRateId = resolveImportedTaxRateId(taxRates, 'PURCHASE', lineTaxRateName, lineTaxRateValue)
     if ((lineTaxRateName || lineTaxRateValue !== undefined) && !resolvedLineTaxRateId) {
       refuseRow(`could not resolve purchase tax rate`)
@@ -2382,6 +2397,13 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     })
   }
 
+  for (const cutKey of cutOrderKeys) {
+    const group = groups.get(cutKey)
+    if (group && !group.invalid) {
+      group.invalid = true
+      result.errors.push(`Purchase order "${cutKey}" was not created: the file has more than ${MAX_IMPORT_ROWS} rows and some rows of this order were cut by the row limit, and an order is created whole or not at all`)
+    }
+  }
   for (const [badKey, firstBadLine] of refusedOrderKeys) {
     const group = groups.get(badKey)
     if (group && !group.invalid) {
