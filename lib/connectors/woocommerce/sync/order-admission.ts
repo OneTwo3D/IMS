@@ -810,7 +810,7 @@ export async function linkHandMadeOrderToWcRefusal(input: { rowId: string; sales
         }
       } catch (surfaceError) {
         // Only a module that failed to load reaches here (every step above logs its own failure). The live-status refine, the check-it task and the warehouse-id heal
-        // all never ran. The push sweep's heal is NOT a backstop here (it already ran and missed, and runs once per id record): only a redelivery of the same status heals it.
+        // all never ran. The push sweep's heal is a backstop when the warehouse id is recorded AFTER the hand-link transaction commits (it then finds the committed link and task). It misses only when the sweep recorded the id while the link transaction was still in flight (its unlocked pre-check could not see the uncommitted link, and the heal runs once per id record); then only a redelivery of the same status heals it.
         const surfaceErrorName = surfaceError instanceof Error ? surfaceError.constructor.name : typeof surfaceError
         console.error('wc_hand_link: link-time follow-ups SKIPPED because a module failed to load (live-status refine, check-it task for a standing "not verified" hold, warehouse-id heal); the hold row stays', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })
         console.error('wc_hand_link: the check-it task and the link-time warehouse-id heal were SKIPPED because a module failed to load; check the order in WooCommerce, and if the warehouse task says the warehouse id is not yet known, search the warehouse system by the order reference', { externalOrderId: outcome.externalOrderId, error: surfaceErrorName })

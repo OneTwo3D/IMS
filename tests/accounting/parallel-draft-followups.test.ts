@@ -519,6 +519,7 @@ test('CLAIM BOUNDARY, switch OFF, never attempted: the claimed draft is retired 
   assert.equal(claimData[0].status, 'CANCELLED')
   assert.match(String(claimData[0].errorMessage), /comparison draft only/)
   assert.doesNotMatch(String(claimData[0].errorMessage), /stray DRAFT/)
+  assert.equal(claimData[0].abandonedBeforeRemoteCall, undefined, 'never attempted: the flag is left unwritten')
 })
 
 test('CLAIM BOUNDARY, switch OFF, an earlier attempt (stamp or spent retry): the sentence warns of a stray Xero DRAFT', async () => {
@@ -532,6 +533,7 @@ test('CLAIM BOUNDARY, switch OFF, an earlier attempt (stamp or spent retry): the
 test('CLAIM BOUNDARY, switch OFF, a stamped claimed row is an earlier attempt even with a stale abandonedBeforeRemoteCall flag (the flag only belongs on CANCELLED rows: a possibly-sent draft is never recorded as unsent)', async () => {
   const { claimData } = await claimBoundary({ switchValue: 'off', attemptedInvoiceNumber: 'IMS-12345', abandonedBeforeRemoteCall: true })
   assert.match(String(claimData[0].errorMessage), /stray DRAFT/)
+  assert.equal(claimData[0].abandonedBeforeRemoteCall, false, 'the stale flag is cleared at the claim boundary')
 })
 
 test('CLAIM BOUNDARY, switch UNREADABLE: the draft is handed back (producer-held, nothing retired), never cancelled as "switched off"', async () => {
