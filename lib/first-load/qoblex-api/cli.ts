@@ -378,7 +378,7 @@ export function readImsFile(file: string, dataset: 'ims-tax-rates' | 'ims-fx-rat
   let text: string
   try {
     // The exclusion list is decoded as prepare decodes it: strictly, so invalid UTF-8 is refused here instead of being snapshotted as U+FFFD and failing later in prepare.
-    text = dataset === 'sku-exclusions' ? new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file)) : readFileSync(file, 'utf8')
+    text = dataset === 'sku-exclusions' ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file)) : readFileSync(file, 'utf8')
   } catch (error) { throw new UsageError(`cannot read ${file}: ${error instanceof TypeError ? 'it is not valid UTF-8' : error instanceof Error ? error.message : String(error)}`) }
   return { dataset, name: `${dataset}.csv`, text }
 }

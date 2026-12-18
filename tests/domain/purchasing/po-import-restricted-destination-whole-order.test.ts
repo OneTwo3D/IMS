@@ -16,9 +16,12 @@ mock.module('@/lib/currencies/fx-table-lock', {
   },
 })
 const created: string[] = []
+const createdTax: Array<{ orderTaxRateValue: number | undefined; lineTaxRateId: string | undefined }> = []
+let existingRefs: string[] = []
 mock.module('@/app/actions/purchase-orders', {
   namedExports: {
-    createPurchaseOrder: async (input: { lines: Array<{ sku: string }>; supplierRef?: string }) => {
+    createPurchaseOrder: async (input: { lines: Array<{ sku: string; taxRateId?: string }>; supplierRef?: string; taxRateValue?: number }) => {
+      createdTax.push({ orderTaxRateValue: input.taxRateValue, lineTaxRateId: input.lines[0]?.taxRateId })
       created.push(input.lines.map((l) => l.sku).join('+'))
       return { success: true, po: { id: `po-${created.length}` } }
     },
@@ -33,8 +36,8 @@ mock.module('@/lib/db', {
         { id: 'w1', code: 'OK1', name: 'Open', availableForPurchaseOrders: true },
         { id: 'w2', code: 'NOPO', name: 'Closed', availableForPurchaseOrders: false },
       ] },
-      taxRate: { findMany: async () => [{ id: 't20', name: 'Standard', rate: 0.2, usedFor: 'PURCHASE', active: true }] },
-      purchaseOrder: { findMany: async () => [] },
+      taxRate: { findMany: async () => [{ id: 't20', name: 'Standard', rate: 0.2, usedFor: 'PURCHASE', active: true }, { id: 't1', name: 'One', rate: 0.01, usedFor: 'PURCHASE', active: true }, { id: 't05', name: 'Half', rate: 0.005, usedFor: 'PURCHASE', active: true }] },
+      purchaseOrder: { findMany: async () => existingRefs.map((reference) => ({ reference })) },
     },
   },
 })
@@ -146,10 +149,18 @@ test('an order that straddles the 10,000-row cap is refused whole; the other row
 
 test('a tax rate cell may carry a trailing %, zero stays accepted, and the non-number error says what a number is', async () => {
   const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
-  for (const cell of ['20', '20%', ' 20 % ', '0']) {
+  // cell -> [tax rate id the line resolves to, order-level fraction]: '%' is always a percent ('1%' is 0.01), a bare 1 or less is a fraction
+  const accepted: Array<[string, string | undefined, number | undefined]> = [['20', 't20', 0.2], ['0.2', 't20', 0.2], ['20%', 't20', 0.2], [' 20 % ', 't20', 0.2], ['1%', 't1', 0.01], ['0.5%', 't05', 0.005], ['0', undefined, undefined]]
+  for (const [cell, rateId, fraction] of accepted) {
     created.length = 0
+    createdTax.length = 0
     const r = await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow({ taxRateValue: cell })].join('\n'), 'execute')) as unknown as { errors?: string[] }
     assert.deepEqual(created, ['BBB'], `taxRateValue ${JSON.stringify(cell)} is accepted: ${JSON.stringify(r.errors)}`)
+    assert.deepEqual(createdTax, [{ orderTaxRateValue: fraction, lineTaxRateId: rateId }], `taxRateValue ${JSON.stringify(cell)}`)
+    created.length = 0
+    createdTax.length = 0
+    await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow({ orderTaxRateValue: cell })].join('\n'), 'execute'))
+    assert.deepEqual(createdTax.map((t) => t.orderTaxRateValue), [fraction], `orderTaxRateValue ${JSON.stringify(cell)}`)
   }
   created.length = 0
   const bad = await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow({ orderTaxRateValue: '20%%' })].join('\n'), 'execute')) as unknown as { errors?: string[] }
@@ -165,4 +176,28 @@ test('a keyless row is an order of its own even when an explicit orderKey is spe
   // the keyless row is file line 3
   await importPurchaseOrdersCsv(form(csv(['row-3,Sup,AAA,1,2,OK1', ',Sup,BBB,1,2,OK1']), 'execute'))
   assert.deepEqual([...created].sort(), ['AAA', 'BBB'])
+})
+
+test('an explicit orderKey starting with row- gets the existing-order duplicate check; an order key spelled like the internal keyless key cannot merge with a keyless row', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  existingRefs = ['row-9']
+  try {
+    created.length = 0
+    const r = await importPurchaseOrdersCsv(form(csv(['row-9,Sup,AAA,1,2,OK1']), 'execute')) as unknown as { errors: string[] }
+    assert.deepEqual(created, [])
+    assert.ok(r.errors.some((e) => /Purchase order "row-9" already exists/.test(e)), JSON.stringify(r.errors))
+  } finally { existingRefs = [] }
+  created.length = 0
+  // a key spelled like the internal keyless key stays a separate order from the keyless row on line 3
+  await importPurchaseOrdersCsv(form(csv(['r:3,Sup,AAA,1,2,OK1', ',Sup,BBB,1,2,OK1']), 'execute'))
+  assert.deepEqual([...created].sort(), ['AAA', 'BBB'])
+})
+
+test('the FX refusal for a keyless row names its row, with no internal group-key prefix', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  created.length = 0
+  const header = 'orderKey,supplierName,sku,qty,unitCostForeign,destinationWarehouseCode,fxRateToBase'
+  const r = await importPurchaseOrdersCsv(form([header, ',Sup,AAA,1,2,OK1,abc'].join('\n'), 'execute')) as unknown as { errors: string[] }
+  const fx = r.errors.find((e) => /FX_RATE_INVALID/.test(e)) ?? ''
+  assert.match(fx, /^Purchase order "row 2": FX_RATE_INVALID/, JSON.stringify(r.errors))
 })
