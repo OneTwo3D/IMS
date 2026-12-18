@@ -52,7 +52,7 @@ export const PACK_REPORT_DIR_ENV = 'RECONCILIATION_PACK_REPORT_DIR'
 export function resolvePackReportDir(env: Readonly<Record<string, string | undefined>> = process.env): string | null {
   const value = env[PACK_REPORT_DIR_ENV]
   if (value === undefined) return DEFAULT_PACK_REPORT_DIR
-  if (!value.startsWith('/') || /[\u0000-\u001f\u007f]/.test(value)) return null
+  if (!value.startsWith('/') || value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value)) return null
   const normalised = path.posix.normalize(value).replace(/\/+$/, '')
   return normalised === '' ? null : normalised
 }

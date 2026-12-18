@@ -366,7 +366,8 @@ const CONTAINER_STATE_ROOT = '/var/lib/onetwoinventory'
 /**
  * The reconciliation pack's report chain must survive replacing the container. `RECONCILIATION_PACK_REPORT_DIR` unset is fine outside the
  * container (the pack falls back to /var/tmp); set, it must be an absolute path (a set but invalid value is refused by the pack, never
- * replaced by the default). In the container layout (BACKUP_DIR on the state volume) it must resolve under that volume.
+ * replaced by the default). Inside the container image, which says so with `IMS_RUNTIME=container` (the stage unit shares the
+ * `/var/lib/onetwoinventory` paths but is not a container, so the paths cannot tell), the directory must resolve under the state volume.
  */
 export function checkPackReportDir(checks: PreflightCheck[], env: Env): void {
   const name = 'RECONCILIATION_PACK_REPORT_DIR'
@@ -375,9 +376,8 @@ export function checkPackReportDir(checks: PreflightCheck[], env: Env): void {
     add(checks, 'fail', 'pack-report-dir', name, `${name} is set but is not an absolute directory path; the reconciliation pack would refuse to run.`)
     return
   }
-  const inContainer = path.resolve(envValue(env, 'BACKUP_DIR') || '/').startsWith(`${CONTAINER_STATE_ROOT}/`)
-  if (inContainer && !(resolved === `${CONTAINER_STATE_ROOT}` || resolved.startsWith(`${CONTAINER_STATE_ROOT}/`))) {
-    add(checks, 'fail', 'pack-report-dir', name, `${name} must be under ${CONTAINER_STATE_ROOT} (the persistent state volume), so the report chain survives replacing the container; it resolves to ${resolved}.`)
+  if (envValue(env, 'IMS_RUNTIME') === 'container' && !(resolved === CONTAINER_STATE_ROOT || resolved.startsWith(`${CONTAINER_STATE_ROOT}/`))) {
+    add(checks, 'fail', 'pack-report-dir', name, `${name} must be under ${CONTAINER_STATE_ROOT} (the persistent state volume) in the container, so the report chain survives replacing it; it resolves to ${resolved}.`)
     return
   }
   add(checks, 'pass', 'pack-report-dir', name, `The reconciliation pack report directory is ${resolved}.`)

@@ -317,7 +317,7 @@ test('the report directory is RECONCILIATION_PACK_REPORT_DIR when it is an absol
   assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: state }), state)
   assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: `${state}/` }), state)
   assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: `${state}//a/../` }), state, 'normalised')
-  for (const bad of ['', 'relative/dir', '/', '/..', '/x\ny']) assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: bad }), null, JSON.stringify(bad))
+  for (const bad of ['', 'relative/dir', '/', '/..', '/x ', ' /x', '/x\ny']) assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: bad }), null, JSON.stringify(bad))
   const saved = process.env[PACK_REPORT_DIR_ENV]
   try {
     process.env[PACK_REPORT_DIR_ENV] = state

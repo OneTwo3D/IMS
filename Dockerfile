@@ -148,6 +148,7 @@ ENV NODE_ENV=production \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
     HOME=/tmp \
+    IMS_RUNTIME=container \
     BACKUP_DIR=/var/lib/onetwoinventory/backups \
     UPLOAD_STORAGE_DIR=/var/lib/onetwoinventory/uploads \
     PUBLIC_UPLOAD_STORAGE_DIR=/var/lib/onetwoinventory/public-uploads \

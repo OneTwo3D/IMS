@@ -89,8 +89,13 @@ test('with no directory argument the verifier reads RECONCILIATION_PACK_REPORT_D
     assert.equal(verifyNamedPackReport(r.parsed, r.exit), null)
     process.env.RECONCILIATION_PACK_REPORT_DIR = `${r.reportDir}/`
     assert.deepEqual(verifyNamedPackReport(r.parsed, r.exit), { sequence: 1 })
-    process.env.RECONCILIATION_PACK_REPORT_DIR = 'relative/reports'
-    assert.equal(verifyNamedPackReport(r.parsed, r.exit), null)
+    // The report is valid (and verifies when named explicitly), so a null below can only come from the invalid variable: it is refused,
+    // not replaced by a default.
+    assert.deepEqual(verifyNamedPackReport(r.parsed, r.exit, r.reportDir), { sequence: 1 }, 'the report is valid at its own location')
+    for (const bad of ['relative/reports', `${r.reportDir} `, '']) {
+      process.env.RECONCILIATION_PACK_REPORT_DIR = bad
+      assert.equal(verifyNamedPackReport(r.parsed, r.exit), null, JSON.stringify(bad))
+    }
   } finally {
     if (saved === undefined) delete process.env.RECONCILIATION_PACK_REPORT_DIR
     else process.env.RECONCILIATION_PACK_REPORT_DIR = saved

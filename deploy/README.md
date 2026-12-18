@@ -297,7 +297,7 @@ two entry points, plus `render-managed-crontab` (used by host cron setup, not a 
 checkouts are unchanged. `/app` is owned by the `ims` user because the pack only runs when the running uid is root or owns the
 checkout root. Its reports go to `/var/lib/onetwoinventory/reconciliation-pack-reports` inside the container (`RECONCILIATION_PACK_REPORT_DIR`,
 set in the image and in `ims.env`), on the state volume, so the report chain (the carried settling state) survives replacing the container;
-a checkout or the stage host, where the variable is unset, keeps `/var/tmp/ims-reconciliation-pack-reports`. The container smoke test runs the pack through the cron route.
+a checkout or the stage host, where the variable is unset, keeps `/var/tmp/ims-reconciliation-pack-reports` (the image also sets `IMS_RUNTIME=container`, which makes production preflight require the directory to be under the state volume; the stage unit does not set it). The container smoke test runs the pack through the cron route.
 
 ### Cron runs on the host, not in the container
 
@@ -597,8 +597,9 @@ writes an upload on a named volume, removes the container, starts a new one on t
 readable by uid 1001. The reconciliation pack's reports are on this mount too
 (`/var/lib/onetwoinventory/reconciliation-pack-reports`, host path `/srv/ims/state/reconciliation-pack-reports`), so replacing the
 container keeps the chain and recurring differences keep maturing across deploys. The readiness gate run on the host cannot read this
-chain today: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001), so the gate's reconciliation-pack check reports no usable report on a container host. Look at the chain from inside the
-container (`docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports`). The pack creates the directory itself if it is
+chain today: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001), so
+the gate's reconciliation-pack items R1-R15 are `unreadable` on a container host, which is NO-GO at P2 on every run until that limit is solved
+(tracked separately). `docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports` only lets you inspect the files; it does not feed the gate.. The pack creates the directory itself if it is
 missing. The readiness gate's own reports and the
 first-load apply reports are not on the volume: those commands run from a checkout on the host, never in the container, and the gate
 judges the newest state each run rather than carrying history. Reports left in the old `/var/tmp` location of a container are not migrated (none are known).
