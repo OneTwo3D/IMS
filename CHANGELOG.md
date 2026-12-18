@@ -10,6 +10,102 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 9.0.0 - 2026-12-18
+
+### Operator actions (breaking)
+
+- **Container hosts only:** add `RECONCILIATION_PACK_REPORT_DIR=/var/lib/onetwoinventory/reconciliation-pack-reports` to `/etc/ims/ims.env` and re-run `deploy/bin/host-bootstrap.sh` so `/srv/ims/state/reconciliation-pack-reports` exists (1001:1001, 0750). Production preflight now fails on an invalid value or, in the image, one outside the state volume. The non-container stage host (systemd) needs no change.
+- No database migration in this release.
+- First-load operators: finish or restore any in-flight first-load run BEFORE deploying; the prepared report is now format version 2, so old prepared directories, rehearsals and run records must be re-prepared and re-rehearsed.
+
+### Quarantine booking for returns-only warehouse returns; only active bindings hold a returns warehouse (Mintsoft returns)
+
+- A Mintsoft return staged in a binding's returns-only warehouse (its **Returns go to** warehouse, such as RXT2, which is not any binding's main warehouse) can now be booked **Unsellable** straight into an IMS quarantine warehouse (such as QAR), in the returns inbox restock and in the refund dialog. Mintsoft keeps that location's stock out of the bound warehouse's count, so nothing is counted twice. The refusals are unchanged for returns in a binding's main warehouse and for bindings with no returns warehouse. The restock dialog lists only quarantine warehouses for an Unsellable returns-only return (the option filter is `lib/domain/inventory/restock-warehouse-options.ts`).
+- The reverse check (a returns warehouse cannot be saved as a binding's main warehouse) and the quarantine-type census now count only ACTIVE bindings, so an inactive binding no longer blocks its returns warehouse. Deactivating keeps the Returns go to value; re-activating a binding re-validates it and is refused if it is no longer valid. An inactive binding no longer redirects the refund dialog's returns destination.
+- Wording: the restock dialog hint and the help pages say "the warehouse the return is staged in" instead of "the bound warehouse"; a missing full stop in the Warehouse help page is fixed.
+- Tests: `tests/concurrency/return-condition-quarantine.concurrent.test.ts` (inbox and refund, allowed for returns-only, refused for main, deactivation), `tests/db/mintsoft-returns-warehouse.test.ts`, `tests/domain/inventory/quarantine-warehouse.test.ts`, `tests/domain/inventory/restock-warehouse-options.test.ts`.
+
+Docs: help-docs/stock-control.md, help-docs/warehouse.md.
+
+### First load and reconciliation pack: review follow-ups (first load)
+
+- The prepared report is format version 2 (discount rounding by the purchase-order form's rule); `first-load:apply` refuses a directory prepared before this release and says to re-prepare it. Re-preparing changes the prepared-report hash, which is part of the manifest digest, so after this release old prepared directories, rehearsals and run records (including RUNNING and PARTIAL ones) do not match: re-prepare and re-rehearse. **Operator note: finish or restore any in-flight first-load run BEFORE deploying this release.**
+- The apply manifest digest includes `acceptZeroCostPoLines` only when it lists a line. Where a digest differs the refusal now says it may have changed after an upgrade and to re-run the rehearsal.
+- The reconciliation pack clamps a discounted line's net unit at zero (a 100% discount). R7 tolerates up to 0.000001 per unit on a discounted line, for any cause, judged line by line so an undiscounted line stays exact.
+- The purchase-order CSV importer refuses a whole order when any of its rows names a warehouse that is not available for purchase orders, instead of creating the other rows.
+- The "does not declare availableForPurchaseOrders" apply problem is reported once per warehouse. The snapshot exclusion check accepts either column order and NFC-normalises reasons like prepare.
+
+Docs: docs/installation.md (reconciliation pack R7), docs/first-load-input-spec.md (prepared-report format, digest, exclusions).
+
+### Returns-only warehouse booking follow-ups: restock dialog preselection, re-activation message, write-off advice
+
+- The returns inbox restock dialog no longer opens with a quarantine warehouse (such as QAR) preselected for an ordinary return that is not staged in a returns-only warehouse; it preselects only a warehouse the server accepts at that point (the warehouse the return is staged in when offered, else the first ordinary one).
+- Re-activating a binding whose kept **Returns go to** warehouse is no longer valid is refused with a message pointing to the fix: **Returns go to** can now be changed (or set to Same as binding warehouse) on a deactivated binding in the bindings table, then re-activate.
+- The warning that **Returns go to** must match where the warehouse system really books returns now also appears next to the field in the bindings table and in the Warehouse help page.
+- The write-off advice (restock dialog hint and refusals) no longer treats a deactivated binding's returns warehouse as live, consistent with the returns-only check.
+- Tests: `tests/domain/inventory/restock-warehouse-options.test.ts`, `tests/domain/inventory/wms-returns-warehouse-refusal.test.ts`, `tests/domain/inventory/wms-write-off-route-active.test.ts`, `tests/db/mintsoft-returns-warehouse.test.ts`.
+
+Docs: help-docs/warehouse.md.
+
+### Purchase-order CSV import: an order is created whole or not at all (first load)
+
+- User-visible: the purchase-order CSV importer now skips a whole order when any of its rows is refused (unknown supplier, SKU or warehouse, bad quantity, cost, `createdOn` or line date, unresolvable tax rate), in the preview and when importing. Before, only a restricted destination warehouse did that and the other row errors skipped just their row, so an order could be created from its remaining rows. Rows with no `orderKey` are still orders of their own. An order with rows past the 10,000-row import limit is skipped whole as well.
+- User-visible: a non-numeric `taxRateValue`, `orderTaxRateValue`, `orderDiscountForeign` or `lineDiscountForeign` (for example a typo such as `abc`) is now refused, and so is its whole order, instead of being read as blank (which created the order at the gross price). Blank cells are still allowed.
+- First load apply: the "does not declare availableForPurchaseOrders" problem now also says how many purchase-order rows load into that warehouse.
+- The snapshot exclusion check reads its header exactly as prepare does (no extra normalisation), with a test that the two accept and refuse the same headers.
+- Reconciliation pack R7: a fully received line no longer makes an order fall back to the exact order-level check, so the per-line discount allowance still applies; nothing else is more lenient.
+
+Docs: docs/first-load-input-spec.md (purchase-orders output header), help-docs/purchasing.md (CSV import).
+
+### Mintsoft bindings: Re-activate action, stale align-down reason, shared quarantine type
+
+- The Mintsoft bindings table has a **Re-activate** button (with a confirmation) on a deactivated binding. It goes through the same checks as any binding save (a still-valid **Returns go to**, a main warehouse that is not another active binding's returns warehouse), and the deactivate dialog now points to it instead of Add Binding. Re-activate restores the link only: the binding keeps its stock sync mode (Disabled after Deactivate), which this screen cannot change.
+- Changing **Returns go to** on a binding that is not set to Align To WMS no longer re-sends its old write-off reason, so a reason that was made inactive later cannot block the change.
+- The quarantine warehouse type now lives in one client-safe module shared by the restock dialog helper, the bindings table and the server rules (no behaviour change).
+- Tests: `tests/domain/inventory/wms-write-off-route-active.test.ts` (fake settings client, asserted routes, a main warehouse that is also an inactive binding's returns warehouse), `tests/concurrency/return-condition-quarantine.concurrent.test.ts` (a different invalid returns warehouse and a stale inactive align-down reason on a re-activated, non-Align-To-WMS binding: refused when re-sent, accepted as null).
+
+Docs: help-docs/warehouse.md (re-activation now names the Re-activate button).
+
+### Purchase-order CSV import: review follow-ups (first load)
+
+- User-visible: a purchase-order CSV row with no `orderKey` is now always an order of its own, even when another row's explicit `orderKey` is spelled like the generated one (for example `row-3`); before, the two could be merged into one order. An explicit `orderKey` that starts with `row-` is also now checked for an existing order with that reference (the "already exists" skip), which was missed before.
+- User-visible: `taxRateValue` and `orderTaxRateValue` accept a trailing `%` (`20%` is 20). A value that is not a number is refused with "a number such as 20", and a negative tax rate is refused (with its whole order); zero is still accepted but, as before, resolves to no tax rate (the line falls back to the order's or the supplier's default). With a `%` the number is always a percent (`1%` is 1%, `0.5%` is half a percent); without one, 1 or less is read as a fraction.
+- First load apply: the order-key grouping of the purchase-order calls ignores surrounding spaces, as the importer does, so two spellings of one key stay in one call.
+- First load snapshot: the sku-exclusions file is decoded strictly as UTF-8, as prepare does, so invalid bytes are refused when the snapshot is made, not later in prepare.
+- The "does not declare availableForPurchaseOrders" problem is now built with its row count in one step (same wording).
+
+Docs: help-docs/purchasing.md (CSV import section and the whole-order bullet), docs/first-load-input-spec.md (taxRateValue).
+
+### Review follow-ups: Re-activate dialog wording, quarantine type constant, snapshot decoding
+
+- The Re-activate binding confirmation shows the stock sync mode by its usual name (Disabled, Notification Only, Align To WMS) and no longer claims a Disabled mode was set when the binding was deactivated (a binding created inactive is Disabled too).
+- The sales order return dialogs use the shared quarantine warehouse type helper instead of repeated literals. No behaviour change.
+- The Qoblex snapshot reads the tax-rate, FX-rate and non-stock files with the same strict UTF-8 decoding as the exclusions file and prepare, so a file with invalid bytes is refused at snapshot time.
+
+Docs: none — the wording change only restates names the help page already uses; the snapshot decoding is covered by docs/first-load-input-spec.md as is.
+
+### Mintsoft bindings stock sync labels and strict zero-cost decode (Mintsoft)
+
+- Integrations > Mintsoft bindings table shows the stock sync mode as its label (Notification Only, Align To WMS) like the Re-activate dialog, instead of the raw enum value.
+- The Qoblex snapshot reads `--zero-cost-skus` with the same strict UTF-8 decode as the other IMS files: an invalid-UTF-8 file is refused instead of being decoded to U+FFFD and hashed.
+
+Docs: none — the help text does not name the raw enum values in the bindings table; the change is display-only.
+
+### Reconciliation pack reports now live on the container's state volume
+
+- Operations: in the container image the reconciliation pack's report chain is written to `/var/lib/onetwoinventory/reconciliation-pack-reports` (new `RECONCILIATION_PACK_REPORT_DIR`, set in the Dockerfile and in `deploy/host/ims.env.template`), on the persistent state volume. Before, it was under `/var/tmp` inside the container, so replacing the container lost the chain: carried settling state reset and a recurring difference restarted as a first observation on every deploy, so it could never mature into a failure.
+- The CLI default, the scheduled run's child environment and report verifier, and the readiness gate's `--pack-report-dir` default all resolve the directory the same way: `RECONCILIATION_PACK_REPORT_DIR` (normalised) when set to an absolute path, otherwise the old `/var/tmp/ims-reconciliation-pack-reports` when it is unset. A checkout or the non-container stage host, where the variable is unset, is unchanged. A variable that is set but blank, relative or `/` is refused (CLI code `REPORT_DIR_ENV_INVALID`, recorded as a fault by the scheduled run) instead of quietly falling back to `/var/tmp`. `--report-dir` / `--pack-report-dir` still win.
+- Production preflight has a new `pack-report-dir` check: the variable must be a valid absolute path, and under `/var/lib/onetwoinventory` when `IMS_RUNTIME=container` (set by the image only; the stage unit is not a container and is unaffected, an unset variable passes there).
+- `host-bootstrap.sh` creates `/srv/ims/state/reconciliation-pack-reports` (1001:1001, 0750) beside the other state directories. The readiness-gate and first-load-apply report directories stay under `/var/tmp`: those commands run from a checkout on the host, not in the container, and a gate run judges the current state rather than carrying history.
+
+#### Operator actions
+
+On an existing container host, add `RECONCILIATION_PACK_REPORT_DIR=/var/lib/onetwoinventory/reconciliation-pack-reports` to `/etc/ims/ims.env` (the image sets the same default; production preflight fails if the value is invalid, or, in the image (`IMS_RUNTIME=container`, new), outside the state volume) and re-run `deploy/bin/host-bootstrap.sh` so `/srv/ims/state/reconciliation-pack-reports` exists with the right owner (1001:1001, 0750); the pack creates the directory itself if it is missing. No stage-host change.
+
+Known limit: the readiness gate run on the host cannot read the container's chain (it is private to uid 1001 and the gate refuses root), so the gate's pack items R1-R16 are `unreadable` on a container host, and an unreadable item blocks in every phase, so the gate is NO-GO at P0, P1 and P2 on every run until this is solved (tracked separately). `docker exec ... ls` only lets you inspect the files. Not a regression: the chain was never host-readable.
+
+Docs: deploy/README.md, docs/installation.md and docs/development.md updated; no help-docs change, the pack is operator-only.
+
 ## 8.0.0 - 2026-12-17
 
 ### Operator actions (breaking)
