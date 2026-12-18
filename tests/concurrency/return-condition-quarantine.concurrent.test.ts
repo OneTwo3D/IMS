@@ -835,7 +835,7 @@ test('refund dialog: an unsellable return of units whose binding returns to a re
   assert.equal((await stockAt(w, w.qar.id)).qty, 1)
 })
 
-test('deactivating a Mintsoft binding clears its returns warehouse and logs it, so that warehouse can be bound again', SKIP, async (t) => {
+test('deactivating a Mintsoft binding keeps its returns warehouse; reactivating re-validates it', SKIP, async (t) => {
   const w = await seedWorld({ orders: 1 })
   const rxt = await seedReturnsOnlyWarehouse(w, t)
   t.after(() => w.teardown())
@@ -844,13 +844,29 @@ test('deactivating a Mintsoft binding clears its returns warehouse and logs it, 
   const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: w.main.id, connector: 'mintsoft', externalWarehouseId: `qc-ext-${w.tag}`, returnsWarehouseId: rxt.id }, select: { id: true } })
   const { isAnotherBindingsReturnsWarehouse } = await import('@/lib/domain/inventory/wms-returns-warehouse')
   assert.equal(await isAnotherBindingsReturnsWarehouse(db, rxt.id, null), true)
-  const result = await mintsoft.deleteMintsoftBinding(binding.id)
-  assert.equal(result.success, true)
+  assert.equal((await mintsoft.deleteMintsoftBinding(binding.id)).success, true)
   const after = await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true, returnsWarehouseId: true } })
-  assert.deepEqual(after, { active: false, returnsWarehouseId: null })
-  assert.equal(await isAnotherBindingsReturnsWarehouse(db, rxt.id, null), false)
-  const logged = await db.activityLog.findFirst({ where: { entityId: binding.id, action: 'mintsoft_binding_deactivated' }, select: { description: true, metadata: true } })
-  assert.match(logged?.description ?? '', /returns warehouse was cleared/)
-  assert.equal((logged?.metadata as { clearedReturnsWarehouseId?: string } | null)?.clearedReturnsWarehouseId, rxt.id)
+  assert.deepEqual(after, { active: false, returnsWarehouseId: rxt.id }, 'the setting is kept')
+  assert.equal(await isAnotherBindingsReturnsWarehouse(db, rxt.id, null), false, 'but an inactive binding does not hold the warehouse')
+  const save = (active: boolean) => mintsoft.saveMintsoftBinding({ id: binding.id, warehouseId: w.main.id, externalWarehouseId: `qc-ext-${w.tag}`, active })
+
+  // Reactivate with a still-valid value: accepted, and the value survives.
+  const ok = await save(true)
+  assert.equal(ok.success, true, ok.error)
+  assert.equal((await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { returnsWarehouseId: true, active: true } })).returnsWarehouseId, rxt.id)
+  assert.equal((await save(false)).success, true)
+
+  // The returns warehouse became another active binding's main warehouse meanwhile: reactivation is refused, nothing changed.
+  const other = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: rxt.id, connector: 'mintsoft', externalWarehouseId: `qc-ext2-${w.tag}` }, select: { id: true } })
+  const refused = await save(true)
+  assert.equal(refused.success, false)
+  assert.match(refused.error ?? '', /cannot be re-activated/)
+  assert.equal((await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true } })).active, false)
+  await db.externalWmsBinding.delete({ where: { id: other.id } })
+  // ...or was flagged for sale.
+  await db.warehouse.update({ where: { id: rxt.id }, data: { availableForSale: true } })
+  const flagged = await save(true)
+  assert.equal(flagged.success, false)
+  assert.match(flagged.error ?? '', /available for sale/)
   await db.activityLog.deleteMany({ where: { entityId: binding.id } })
 })

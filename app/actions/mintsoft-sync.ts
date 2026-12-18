@@ -4,7 +4,7 @@ import { isAnotherBindingsReturnsWarehouse, validateWmsReturnsWarehouse, WMS_BIN
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
-import { isQuarantineWarehouseType, QUARANTINE_WMS_BINDING_REFUSAL, readReturnConditionCheckEnabled, RETURN_CONDITIONS, wmsUnsellableReturnRefusal } from '@/lib/domain/inventory/quarantine-warehouse'
+import { isQuarantineWarehouseType, QUARANTINE_WMS_BINDING_REFUSAL, returnsOnlyWarehouseIds, readReturnConditionCheckEnabled, RETURN_CONDITIONS, wmsUnsellableReturnRefusal } from '@/lib/domain/inventory/quarantine-warehouse'
 import { parseShopIossNumber, SHOP_IOSS_NUMBER_SETTING } from '@/lib/domain/accounting/shop-ioss-number'
 import { randomUUID } from 'node:crypto'
 
@@ -1751,11 +1751,16 @@ export async function getMintsoftDashboardData(): Promise<MintsoftDashboardData>
     writeOffRouteByWarehouseCode: returnConditionCheckEnabled
       ? await writeOffRoutesByWarehouseCode(db, bindings, enabledWmsConnectorIds(pluginState))
       : {},
-    returnsOnlyWarehouseCodes: (() => {
-      const mainCodes = new Set(bindings.map((binding) => binding.warehouse.code))
-      return [...new Set(bindings.flatMap((binding) => (binding.active && binding.returnsWarehouse ? [binding.returnsWarehouse.code] : [])))].filter((code) => !mainCodes.has(code))
-    })(),
+    returnsOnlyWarehouseCodes: await loadReturnsOnlyWarehouseCodes(),
   }
+}
+
+/** The codes of the returns-only warehouses, by the same domain helper the restock server check uses (every connector's bindings, not only Mintsoft's). */
+async function loadReturnsOnlyWarehouseCodes(): Promise<string[]> {
+  const returning = await db.externalWmsBinding.findMany({ where: { active: true, returnsWarehouseId: { not: null } }, select: { returnsWarehouseId: true } })
+  const ids = await returnsOnlyWarehouseIds(db, returning.map((binding) => binding.returnsWarehouseId))
+  if (ids.size === 0) return []
+  return (await db.warehouse.findMany({ where: { id: { in: [...ids] } }, select: { code: true } })).map((warehouse) => warehouse.code)
 }
 
 export async function getMintsoftOnboardingConnectionData(): Promise<MintsoftOnboardingConnectionData> {
@@ -2507,21 +2512,24 @@ export async function saveMintsoftBinding(
 
   // Omitted = the returns warehouse is not part of this save: it is neither validated nor written (the align-down reason handler and the other
   // saves that are not about it leave it out, so a stale value from an open page can never overwrite it). null clears it.
-  // A deactivated binding keeps no returns warehouse: the value would be dead weight the UI cannot clear, and it would keep that warehouse
-  // from ever being bound. Deactivating through this save therefore clears it (the audit diff below records the change).
-  const clearsReturnsWarehouse = (data.active ?? true) === false
-  const returnsWarehouseChange = data.returnsWarehouseId !== undefined || clearsReturnsWarehouse
-  const nextReturnsWarehouseId = clearsReturnsWarehouse ? null : (data.returnsWarehouseId ?? null)
-  if (data.returnsWarehouseId && !clearsReturnsWarehouse) {
+  const returnsWarehouseChange = data.returnsWarehouseId !== undefined
+  const nextReturnsWarehouseId = data.returnsWarehouseId ?? null
+  {
     const current = data.id
-      ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true } }))?.returnsWarehouseId ?? null
+      ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true, active: true } }))
       : null
-    const refusal = await validateWmsReturnsWarehouse(db, {
-      returnsWarehouseId: data.returnsWarehouseId,
-      bindingId: data.id ?? null,
-      unchanged: data.returnsWarehouseId === current,
-    })
-    if (refusal) return { success: false, error: refusal }
+    // The effective value: the incoming one, else the stored one. Checked when it changes, and again when an inactive binding is (re)activated
+    // (the warehouse may have become another binding's main warehouse, or been flagged for sale or sync, while the binding was inactive).
+    const effective = returnsWarehouseChange ? nextReturnsWarehouseId : (current?.returnsWarehouseId ?? null)
+    const reactivating = (data.active ?? true) && current != null && !current.active
+    if (effective && (returnsWarehouseChange || reactivating)) {
+      const refusal = await validateWmsReturnsWarehouse(db, {
+        returnsWarehouseId: effective,
+        bindingId: data.id ?? null,
+        unchanged: !reactivating && effective === (current?.returnsWarehouseId ?? null),
+      })
+      if (refusal) return { success: false, error: reactivating ? `This binding cannot be re-activated: its Returns go to warehouse is no longer valid. ${refusal} Change Returns go to and save again.` : refusal }
+    }
   }
   // The other direction: an active binding's main warehouse cannot be another binding's returns warehouse (saving, and re-activating an inactive binding).
   if ((data.active ?? true) && await isAnotherBindingsReturnsWarehouse(db, data.warehouseId, data.id ?? null)) {
@@ -6070,7 +6078,6 @@ export async function deleteMintsoftBinding(
     select: {
       id: true,
       warehouseId: true,
-      returnsWarehouseId: true,
     },
   })
   if (!binding) {
@@ -6084,8 +6091,6 @@ export async function deleteMintsoftBinding(
       active: false,
       stockSyncMode: 'DISABLED',
       stockMasterSystem: 'IMS',
-      // An inactive binding keeps no returns warehouse (it would block that warehouse from ever being bound).
-      returnsWarehouseId: null,
     },
   })
 
@@ -6094,8 +6099,8 @@ export async function deleteMintsoftBinding(
     entityId: binding.id,
     tag: 'sync',
     action: 'mintsoft_binding_deactivated',
-    description: binding.returnsWarehouseId ? 'Deactivated Mintsoft warehouse binding; its returns warehouse was cleared' : 'Deactivated Mintsoft warehouse binding',
-    metadata: { id: binding.id, warehouseId: binding.warehouseId, ...(binding.returnsWarehouseId ? { clearedReturnsWarehouseId: binding.returnsWarehouseId } : {}) },
+    description: 'Deactivated Mintsoft warehouse binding',
+    metadata: { id: binding.id, warehouseId: binding.warehouseId },
   })
 
   revalidatePath('/sync')
