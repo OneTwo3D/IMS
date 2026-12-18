@@ -47,3 +47,18 @@ test('the snapshot reads the exclusion list as strictly as prepare: invalid UTF-
   assert.equal(readImsFile(good, 'sku-exclusions').text, 'sku,reason\nAAA-1,café\n')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+// [mutation: readImsFile decodes without ignoreBOM: true (the BOM is silently dropped, as prepare does not)]
+test('the snapshot decodes an exclusion list with a UTF-8 BOM exactly as prepare does (the BOM is kept), and validator and prepare agree on it', () => {
+  const dir = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), 'excl-'))
+  try {
+    const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('sku,reason\nAAA-1,discontinued\n')])
+    const file = path.join(dir, 'bom.csv')
+    writeFileSync(file, bytes)
+    const text = readImsFile(file, 'sku-exclusions').text
+    assert.equal(text, new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes))
+    assert.equal(text.charCodeAt(0), 0xfeff, 'the BOM is kept, so the snapshot copy and prepare read the same text')
+    const accepts = (check: () => void): boolean => { try { check(); return true } catch { return false } }
+    assert.equal(accepts(() => validateSkuExclusionsText(text, 'f')), accepts(() => ingestDataset('sku-exclusions', bytes, 'f', null)))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

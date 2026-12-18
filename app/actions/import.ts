@@ -1781,7 +1781,7 @@ async function importTransfersCsvInner(formData: FormData, system?: SystemImport
     invalidTransferKeys.set(previousRowKey, previousLineNum)
   }
   for (const [badKey, firstBadLine] of invalidTransferKeys) {
-    const group = groups.get(`k:${badKey}`)
+    const group = groups.get(badKey)
     if (group && !group.invalid) {
       group.invalid = true
       result.errors.push(`Transfer "${badKey}" was not created: row ${firstBadLine} of the same transferKey is invalid, and a transfer is created whole or not at all`)
