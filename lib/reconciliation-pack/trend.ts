@@ -17,7 +17,7 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
-import { checkAncestors, readTrustedRegularFileBytes, type ComponentInfo } from '@/lib/ops/published-report'
+import { checkAncestors, readTrustedRegularFileBytes, type ComponentInfo, type TrustPolicy } from '@/lib/ops/published-report'
 import { MAX_EVIDENCE_BYTES, MAX_REPORTS_READ, MAX_REPORT_JSON_BYTES, PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN, type PackChainCode, type PackItemId, type PackOutcome } from '@/lib/reconciliation-pack/constants'
 import { RUN_ID_RE, ReportInvalid, extractSettlingLines, parseReport, sha256Hex, verifyEvidence, type ReportRecord, type SettlingLine } from '@/lib/reconciliation-pack/report'
 
@@ -36,20 +36,22 @@ function refuse(code: PackChainCode, runId: string | null = null): ChainResult {
  * A symlink or a non-directory is always a problem. A directory this account owns must be private (0700-class: no group or
  * other bits). A ROOT-owned directory may be group-readable (0750): it is the root-made host mirror of the container's chain
  * (deploy/bin/readiness-snapshot.mjs --pack-mirror), which only root can write; it is a problem only if group or others can
- * WRITE it. Any other owner is a problem.
+ * WRITE it. Any other owner is a problem. With a policy that names `allowedUids` (the mirror read: root only) an owner outside the list is a problem
+ * whoever is running, so a directory owned by the gate's own account is not accepted there.
  */
-export function runDirProblem(info: ComponentInfo, myUid: number): boolean {
+export function runDirProblem(info: ComponentInfo, myUid: number, policy: TrustPolicy = {}): boolean {
   if (info.isSymlink || !info.isDirectory) return true
+  if (policy.allowedUids !== undefined && !policy.allowedUids.includes(info.uid)) return true
   if (info.uid === myUid) return (info.mode & 0o077) !== 0
   if (info.uid === 0) return (info.mode & 0o022) !== 0
   return true
 }
 
-function runDirProblemAt(dir: string): boolean {
+function runDirProblemAt(dir: string, policy: TrustPolicy): boolean {
   try {
     const info = lstatSync(dir)
     const me = typeof process.getuid === 'function' ? process.getuid() : 0
-    return runDirProblem({ isDirectory: info.isDirectory(), isSymlink: info.isSymbolicLink(), uid: info.uid, mode: info.mode }, me)
+    return runDirProblem({ isDirectory: info.isDirectory(), isSymlink: info.isSymbolicLink(), uid: info.uid, mode: info.mode }, me, policy)
   } catch { return true }
 }
 
@@ -57,8 +59,12 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
 }
 
-export function readPackChain(reportDir: string): ChainResult {
-  if (checkAncestors(reportDir, 'report directory') !== null) return refuse('DIR_UNTRUSTED')
+/**
+ * `policy` is the trust policy of the read. The default (root and the running account) is every other reader's; the readiness gate passes `{ allowedUids: [0], refuseHardlinks: true }`
+ * for a directory that carries a root-written mirror stamp: then the directory, its ancestors, every run directory and every file must be root's, and no file may have a second link.
+ */
+export function readPackChain(reportDir: string, policy: TrustPolicy = {}): ChainResult {
+  if (checkAncestors(reportDir, 'report directory', policy) !== null) return refuse('DIR_UNTRUSTED')
   let names: string[]
   try { names = readdirSync(reportDir) } catch { return refuse('DIR_UNREADABLE') }
   const candidates = names.filter((name) => RUN_ID_RE.test(name)).sort()
@@ -68,18 +74,18 @@ export function readPackChain(reportDir: string): ChainResult {
   let unpublished = 0
   for (const runId of candidates) {
     const dir = path.join(reportDir, runId)
-    if (runDirProblemAt(dir)) return refuse('PAIR_INVALID', runId)
+    if (runDirProblemAt(dir, policy)) return refuse('PAIR_INVALID', runId)
     let jsonBytes: Buffer
-    try { jsonBytes = readTrustedRegularFileBytes(path.join(dir, PACK_REPORT_JSON), MAX_REPORT_JSON_BYTES) } catch (error) {
+    try { jsonBytes = readTrustedRegularFileBytes(path.join(dir, PACK_REPORT_JSON), MAX_REPORT_JSON_BYTES, policy) } catch (error) {
       if (isMissing(error)) { unpublished += 1; continue }
       return refuse('PAIR_INVALID', runId)
     }
     try {
       const record = parseReport(jsonBytes.toString('utf8'))
       if (record.runId !== runId) throw new ReportInvalid('the run id is not the directory name')
-      const markdown = readTrustedRegularFileBytes(path.join(dir, PACK_REPORT_MARKDOWN), MAX_REPORT_JSON_BYTES)
+      const markdown = readTrustedRegularFileBytes(path.join(dir, PACK_REPORT_MARKDOWN), MAX_REPORT_JSON_BYTES, policy)
       if (sha256Hex(markdown) !== record.companionMarkdownSha256) throw new ReportInvalid('the Markdown does not match the digest the JSON records')
-      const evidence = readTrustedRegularFileBytes(path.join(dir, PACK_EVIDENCE_FILE), MAX_EVIDENCE_BYTES)
+      const evidence = readTrustedRegularFileBytes(path.join(dir, PACK_EVIDENCE_FILE), MAX_EVIDENCE_BYTES, policy)
       verifyEvidence(evidence.toString('utf8'), record)
       if (sha256Hex(evidence) !== record.evidence.sha256) throw new ReportInvalid('the evidence bytes are not valid UTF-8 text')
       found.push({ sequence: record.sequence, runId, sha256: sha256Hex(jsonBytes), record, settling: extractSettlingLines(evidence.toString('utf8')) })

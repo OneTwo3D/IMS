@@ -562,6 +562,15 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
     // Only the system error CODE reaches the text: the message can carry a path.
     packRead = { untrusted: `the reconciliation pack report location could not be read (${(error as NodeJS.ErrnoException | undefined)?.code ?? 'error'})` }
   }
+  // A report read from the host mirror is believed only for the deployment it was copied from: the root-written stamp's slot and release must equal the serving
+  // deployment's (the snapshot the rehearsal check read, or one read now). A deployment that cannot be read, or another slot or release, makes the pack items unreadable.
+  if ('record' in packRead && packRead.mirror !== undefined) {
+    const claim = packRead.mirror
+    let served = servedSnapshot as ServedDeployment | null
+    if (served === null) { try { served = deps.readServedDeployment() } catch { served = null } }
+    if (served === null) packRead = { untrusted: 'the reconciliation pack mirror cannot be tied to a deployment: the serving deployment could not be read' }
+    else if (claim.slot !== served.artefact.slot || claim.release !== served.artefact.release) packRead = { untrusted: 'the reconciliation pack mirror was copied from another slot or release than the one now serving' }
+  }
   let systemIdentifier: string | { unreadable: string }
   try {
     systemIdentifier = await deps.readSystemIdentifier()

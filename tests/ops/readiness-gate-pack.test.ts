@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
@@ -494,4 +494,52 @@ test('mirror on disk: a stamp that is a symlink is refused', () => {
   writeFileSync(path.join(dir, 'real.json'), JSON.stringify(stamp()), { mode: 0o640 })
   symlinkSync(path.join(dir, 'real.json'), path.join(dir, PACK_MIRROR_STAMP_FILE))
   assert.ok('untrusted' in readNewestPackReport(dir, NOW, {}))
+})
+
+test('mirror on disk: the stamp\'s slot and release are handed on; a mirror is read under the stamp\'s root-only policy (hard links and foreign owners refused), an unstamped directory is not', () => {
+  const dir = scratch()
+  publish(dir, T2)
+  writeFileSync(path.join(dir, PACK_MIRROR_STAMP_FILE), JSON.stringify(stamp()), { mode: 0o640 })
+  const read = readNewestPackReport(dir, NOW, {})
+  assert.ok('record' in read)
+  if ('record' in read) assert.deepEqual(read.mirror, { slot: 'blue', release: SHA })
+  // a hard link on a report file: refused once a stamp is present, never for a directory without one
+  const run = runDirs(dir)[0]!
+  linkSync(path.join(dir, run, 'evidence.jsonl'), path.join(dir, run, 'evidence.jsonl.copy'))
+  const linked = readNewestPackReport(dir, NOW, { refuseHardlinks: true })
+  assert.ok('untrusted' in linked && /not trusted/.test(linked.untrusted), JSON.stringify(linked))
+  const unstamped = scratch()
+  publish(unstamped, T2)
+  const unstampedRun = runDirs(unstamped)[0]!
+  linkSync(path.join(unstamped, unstampedRun, 'evidence.jsonl'), path.join(unstamped, unstampedRun, 'evidence.jsonl.copy'))
+  const unstampedRead = readNewestPackReport(unstamped, NOW, { refuseHardlinks: true })
+  assert.ok('record' in unstampedRead && unstampedRead.mirror === undefined)
+  // root-only owners: the account running this test owns the chain, so the root-only policy refuses it (only meaningful off root)
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const own = scratch()
+    publish(own, T2)
+    writeFileSync(path.join(own, PACK_MIRROR_STAMP_FILE), JSON.stringify(stamp()), { mode: 0o640 })
+    assert.ok('record' in readNewestPackReport(own, NOW, { allowedUids: [0, process.getuid()] }), 'allowing this account as well reads it')
+    const refused = readNewestPackReport(own, NOW, { allowedUids: [0] })
+    assert.ok('untrusted' in refused)
+  }
+})
+
+const mirrorClaim = (over: Record<string, unknown> = {}) => ({ record: packRecord('P1'), mirror: { slot: GATE_ARTEFACT.slot, release: GATE_ARTEFACT.release, ...over } }) as PackReportRead
+
+test('collected: a mirror is believed only for the deployment serving now (slot and release), whichever way the deployment is read', async () => {
+  const idsOf = (results: Readonly<Record<string, CheckResult | undefined>>) => PACK_ITEM_IDS.map((id) => results[`pack-${id}`]!)
+  const matching = await collectGateResults(OPTIONS, gateDeps({ readNewestPackReport: () => mirrorClaim() }))
+  assert.ok(idsOf(matching.results).some((r) => r.kind === 'pass'), 'a matching mirror is used')
+  for (const [name, over] of [['other release', { release: 'c'.repeat(40) }], ['other slot', { slot: 'green' }]] as const) {
+    const { results } = await collectGateResults(OPTIONS, gateDeps({ readNewestPackReport: () => mirrorClaim(over) }))
+    assert.ok(idsOf(results).every((r) => r.kind !== 'pass' && r.kind !== 'fail'), name)
+    assert.ok(idsOf(results).some((r) => r.kind === 'unreadable' && /another slot or release/.test(r.reason)), name)
+  }
+  const unreadableDeployment = await collectGateResults(OPTIONS, gateDeps({ readNewestPackReport: () => mirrorClaim(), readServedDeployment: () => { throw new Error('nginx names green') } }))
+  assert.ok(idsOf(unreadableDeployment.results).every((r) => r.kind !== 'pass'))
+  assert.ok(idsOf(unreadableDeployment.results).some((r) => r.kind === 'unreadable' && /could not be read/.test(r.reason)))
+  // a directory that is not a mirror carries no claim: the deployment is not consulted for it
+  const plain = await collectGateResults(OPTIONS, gateDeps({ readNewestPackReport: () => ({ record: packRecord('P1') }), readServedDeployment: () => { throw new Error('unreadable') } }))
+  assert.ok(idsOf(plain.results).some((r) => r.kind === 'pass'))
 })
