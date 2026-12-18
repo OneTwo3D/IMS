@@ -76,6 +76,11 @@ export const VALUE_EXACT_GBP_TOKEN = 'value-exact-gbp'
 const Dec = Prisma.Decimal
 type Dec = Prisma.Decimal
 /** One stored-precision step (a millionth of a pound) is TWO of these units, so the catalogue's GBP 1 limit (1 unit) is exceeded by any nonzero difference. */
+/**
+ * R7 net-unit tie tolerance: IMS computes a discounted line's net unit in a double, the pack in exact Decimal half-up, so a unit that falls on a six-decimal half-tie can differ by one
+ * millionth. An absolute difference of at most 0.000001 per unit on a DISCOUNTED line's net unit is not a finding; an undiscounted line stays exact.
+ */
+export const R7_NET_UNIT_TIE = new Dec('0.000001')
 const HALF_MICRO_UNITS = new Dec(2_000_000)
 
 const inconclusive = (id: PoItemId, sources: readonly PackSourceCode[], ...reasons: PackReasonCode[]): ItemInput => ({ id, outcome: 'inconclusive', reasons: [...new Set(reasons)], sources: [...sources] })
@@ -90,7 +95,7 @@ function fromComparison(id: PoItemId, result: CompareResult): ItemInput {
 // One side each, as { identity -> figures }. Built before anything is compared; a malformed input ends here.
 // ---------------------------------------------------------------------------------------------
 
-export type Order = { key: KeyPart[]; token: string; currency: string; createdAt: string; value: Dec; lines: Map<string, { sku: string; outstanding: Dec; /** The quantity the line is STORED at (IMS: the load-time quantity; the report side: its own outstanding). */ qty: Dec }>; native: boolean; /** No first-load provenance: listed, never judged, never matched to the export. */ outOfScope: boolean; discount: Dec }
+export type Order = { key: KeyPart[]; token: string; currency: string; createdAt: string; value: Dec; lines: Map<string, { sku: string; outstanding: Dec; /** The quantity the line is STORED at (IMS: the load-time quantity; the report side: its own outstanding). */ qty: Dec }>; native: boolean; /** No first-load provenance: listed, never judged, never matched to the export. */ outOfScope: boolean; discount: Dec; /** Report side only: the absolute value difference a discounted line's net unit may differ by (0.000001 per unit outstanding): see R7_NET_UNIT_TIE. */ tieSlack?: Dec }
 type Side = { ok: true; orders: Map<string, Order> } | { ok: false; reason: PackReasonCode }
 
 const dec = (text: string): Dec | null => parseDecimalStrict(text)
@@ -173,7 +178,8 @@ export function netUnitPrice(price: Dec, loadedQty: Dec, lineDiscountPercent: st
   if (pct.isZero() || !loadedQty.gt(0)) return price
   const lineTotal = loadedQty.mul(price)
   const discount = new Dec(percentDiscountOfTotal(loadedQty.toNumber() * price.toNumber(), pct.toNumber()).toFixed(4))
-  return lineTotal.minus(discount).div(loadedQty)
+  // clamped at zero as createPurchaseOrder clamps (Math.max(0, ...)): a 100% discount over a product with more than 4 decimals leaves a sub-0.0001 remainder that must not go negative
+  return Dec.max(lineTotal.minus(discount), new Dec(0)).div(loadedQty)
 }
 
 /**
@@ -220,6 +226,7 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
     if (have.lines.has(line.sku)) return { ok: false, reason: 'DUPLICATE_KEY' }
     have.lines.set(line.sku, { sku: line.sku, outstanding, qty: outstanding })
     have.value = round6(have.value.plus(outstanding.mul(unit)))
+    if (!(dec(line.lineDiscountPercent === '' ? '0' : line.lineDiscountPercent)?.isZero() ?? true)) have.tieSlack = (have.tieSlack ?? new Dec(0)).plus(outstanding.mul(R7_NET_UNIT_TIE))
     out.set(token, have)
   }
   return { ok: true, orders: out }
@@ -240,7 +247,8 @@ function r7Rows(mine: ReadonlyMap<string, Order>, theirs: ReadonlyMap<string, Or
     if (a.currency === QOBLEX_BASE_CURRENCY) {
       const exactKey: KeyPart[] = [...a.key, { kind: 'sku', raw: VALUE_EXACT_GBP_TOKEN }]
       ims.push({ key: exactKey, value: '0', currency: QOBLEX_BASE_CURRENCY })
-      vendor.push({ key: exactKey, value: decimalText(a.value.minus(b.value).abs().mul(HALF_MICRO_UNITS)), currency: QOBLEX_BASE_CURRENCY })
+      const gap = Dec.max(a.value.minus(b.value).abs().minus(b.tieSlack ?? new Dec(0)), new Dec(0))
+      vendor.push({ key: exactKey, value: decimalText(gap.mul(HALF_MICRO_UNITS)), currency: QOBLEX_BASE_CURRENCY })
     }
   }
   return { ims, vendor }

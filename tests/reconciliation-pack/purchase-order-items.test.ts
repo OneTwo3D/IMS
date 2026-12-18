@@ -482,8 +482,10 @@ test('LINE DISCOUNT: the net unit follows the purchase-order form\'s rounding: t
   // 9 x 1 less 12.345%: discount 1.11105 -> 1.1111 (half-up), net 7.8889 / 9 = 0.876544...
   const report = [poLine('PO1', 'A', '9', '0', '1', { lineDiscountPercent: '12.345' })]
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876544')])], report)).item.outcome, 'pass')
-  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545')])], report)).item.outcome, 'fail', 'one millionth off is a finding for a GBP order')
-  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876543')])], report)).item.outcome, 'fail')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545')])], report)).item.outcome, 'pass', 'one millionth off a DISCOUNTED unit is a 6-decimal half-tie, tolerated (R7_NET_UNIT_TIE)')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876546')])], report)).item.outcome, 'fail', 'two millionths off is a finding')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876543')])], report)).item.outcome, 'pass', 'one millionth under is tolerated too')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876542')])], report)).item.outcome, 'fail')
 })
 
 // [mutation: the pack rounds the discount by another rule than the form (decimal half-up of the exact product) / the shared helper is bypassed]
@@ -568,4 +570,35 @@ test('R7 RATE FRESHNESS: the row may be at most R7_FX_MAX_RATE_AGE_DAYS (7, INCL
   assert.equal((await run('R7', order, lines, { fixture: { fx: [fxRow('USD', '1.25', day(900), true)] } })).item.outcome, 'pass')
   assert.deepEqual((await run('R7', order, lines, { fixture: { fx: [fxRow('USD', '1.25', day(900), true), fxRow('USD', '1.25', day(20))] } })).item.reasons, ['CURRENCY_UNKNOWN'])
   assert.equal((await run('R7', [po('PO1', [line('A', '100', '0', '12.5')], { createdAt: at })], lines, { fixture: { fx: [] } })).item.outcome, 'pass', 'GBP needs no row')
+})
+
+// [mutation: the clamp at zero removed]
+test('LINE DISCOUNT: a 100% discount over a product with more than 4 decimals nets to zero, never a negative unit', () => {
+  // 3 x 0.33333 = 0.99999 as doubles 0.9999899999999999 (or 0.99999): the 4-place discount (1.0000 at 100%) exceeds the exact total of 0.99999
+  const unit = netUnitPrice(new Dec('0.33333'), new Dec('3'), '100')
+  assert.equal(unit?.toFixed(), '0')
+  assert.ok(netUnitPrice(new Dec('0.123456'), new Dec('7'), '100')!.gte(0))
+  assert.equal(netUnitPrice(new Dec('0.123456'), new Dec('7'), '100')?.toFixed(), '0')
+})
+
+// [mutation: the tolerance applied to undiscounted lines too]
+test('R7 TIE: an undiscounted GBP line stays exact (one millionth off is a finding)', async () => {
+  assert.equal((await run('R7', [po('PO2', [line('A', '10', '5', '0.015001')])], [poLine('PO2', 'A', '10', '5', '0.015')])).item.outcome, 'fail')
+})
+
+// [mutation: Math.round(x * 10000) / 10000 replaced by another rounding; expected values worked out by hand, not by percentDiscountOfTotal]
+test('LINE DISCOUNT PARITY: hand-computed net units pin Math.round(x * 10000) / 10000 independently of the shared helper', () => {
+  // price, qty, percent, expected net unit (each worked out by hand: total, the discount to 4 places half-up, the remainder over the quantity)
+  const cases: Array<[string, string, string, string]> = [
+    ['10', '3', '12.5', '8.75'],        // 30, discount 3.75, 26.25 / 3
+    ['19.99', '3', '7', '18.5907'],     // 59.97, discount 4.1979, 55.7721 / 3
+    ['0.015', '10', '15', '0.01275'],   // 0.15, discount 0.0225, 0.1275 / 10
+    ['9', '1', '12.345', '7.8889'],     // discount 1.11105 -> 1.1111: 7.8889
+    ['2', '5', '33.333', '1.33334'],    // 10, discount 3.3333, 6.6667 / 5
+    ['1', '3', '33.3333', '0.666667'],  // 3, discount 0.999999 -> 1.0000, 2 / 3
+  ]
+  for (const [price, qty, pct, expected] of cases) {
+    const got = netUnitPrice(new Dec(price), new Dec(qty), pct)!
+    assert.ok(got.minus(new Dec(expected)).abs().lt('0.0000005'), `${qty} x ${price} less ${pct}%: got ${got.toFixed()}`)
+  }
 })

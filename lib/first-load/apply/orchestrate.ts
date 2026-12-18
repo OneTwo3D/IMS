@@ -214,7 +214,7 @@ export function checkRehearsalGate(record: unknown, expected: { manifestDigest: 
   const problems: string[] = []
   if (r.formatVersion !== REHEARSAL_RECORD_FORMAT_VERSION) problems.push('the rehearsal report is not format version 1')
   if (r.verdict !== 'OK') problems.push('the rehearsal verdict is missing or is not OK')
-  if (r.manifestDigest !== expected.manifestDigest) problems.push('the rehearsal was of a different load (its manifest digest differs)')
+  if (r.manifestDigest !== expected.manifestDigest) problems.push('the rehearsal was of a different load, or of the same load before a release that changed what the manifest digest covers (its manifest digest differs): re-run the rehearsal with this build')
   if (expected.systemId === null || typeof r.systemId !== 'string' || r.systemId !== expected.systemId) problems.push('the rehearsal was run against a different target (its system id differs, or the target\'s is unknown)')
   const finished = typeof r.finishedAt === 'string' ? Date.parse(r.finishedAt) : NaN
   if (Number.isNaN(finished)) problems.push('the rehearsal report has no usable finishedAt')
@@ -298,7 +298,7 @@ export async function runLoad(prepared: PreparedRun, ports: ApplyPorts, options:
   if (existing === null && options.resume) return finish('PRECONDITION_REFUSED', ['--resume was given but no run record exists for this database'], planSteps, null)
   if (existing !== null) {
     if (!options.resume) return finish('PRECONDITION_REFUSED', ['a run record already exists in this database; this command refuses to start a second load over it (use --resume for the same load)'], planSteps, existing)
-    if (existing.manifestDigest !== prepared.manifestDigest) return finish('PRECONDITION_REFUSED', ['the run record is for a different load (its digest is not this load\'s)'], planSteps, existing)
+    if (existing.manifestDigest !== prepared.manifestDigest) return finish('PRECONDITION_REFUSED', ['the run record is for a different load, or was written before a release that changed what the manifest digest covers (its digest is not this load\'s)'], planSteps, existing)
     // An APPLIED run is resumable for VERIFICATION ONLY: no step is run and no importer is called.
     if (!RESUMABLE_STATUSES.has(existing.status) && existing.status !== 'APPLIED') return finish('PRECONDITION_REFUSED', [`the run record is ${existing.status}, which is not resumable`], planSteps, existing)
   }
