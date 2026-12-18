@@ -10,6 +10,39 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.1.0 - 2026-12-18
+
+### WooCommerce tax-rate plan no longer sets a state on postcode- or city-scoped rates (tax)
+
+- The tax-rate plan read a region from the IMS rate name ("PT-30 VAT" is region 30) and planned to set that state on the matching store rate. For Madeira the store rate is scoped by postcodes (90* to 94*) with no state, and WooCommerce has no states for Portugal, so the change would have stopped the rate matching and Madeira orders would have been charged 23% instead of 22%. A store rate that carries a postcode or a city now never gets a state set or changed; the plan reports the new finding `REGION_NOT_APPLIED_SCOPED` and leaves only the state alone (the rate stays linked and its other differences are still planned; a non-empty differing state is reported too, to check by hand). The reconciliation pack's R13 still reports such a rate as REGION_DIFFERS, a known and accepted difference. Unscoped rates are planned as before.
+
+Docs: docs/installation.md updated (tax-rate plan section); no help-docs change, the plan is operator-only.
+
+### R13 no longer reports a difference for postcode-scoped regional rates; the tax-rate plan blocks a scoped twin (tax)
+
+- R13 compared the region the IMS rate name states ("PT-30 VAT" is region 30) with the state of the store rate. The live Madeira rate has no state (WooCommerce defines none for Portugal) and is scoped by postcodes 90* to 94*, so R13 reported REGION_DIFFERS on every run and the pack could never be clean. A store rate with an empty state whose postcodes all lie inside the known postcode prefixes of the region the IMS name states (Madeira 90 to 94, Azores 95 to 99, Canary Islands 35 and 38), judged on the full postcodes and cities lists of the store rate (the R13 read now requests `postcodes` and `cities`; the singular fields hold one row only), now carries only the informational note REGION_BY_POSTCODE (listed as an extra matched key, never a finding). Any other scope on a state-less rate (a city, an unknown region, swapped or foreign postcodes, a bare *) is REGION_UNVERIFIED. A scoped rate with a non-empty state that differs, and any unscoped mismatch, are still REGION_DIFFERS.
+- The tax-rate plan's twin check now treats an unmapped store rate with the same name, country and class that has a postcode or a city as a twin whatever its state, so it raises the UNMAPPED_TWIN blocker instead of planning a CREATE of a dead "PT-30 VAT" with state 30. The REGION_NOT_APPLIED_SCOPED text no longer says R13 reports REGION_DIFFERS.
+
+Docs: docs/installation.md updated (R13 and the tax-rate plan); no help-docs change, the pack and the plan are operator-only.
+
+### A transfer can be booked without a goods-in notice, to move returned units from the returns warehouse into the bound warehouse (stock)
+
+- A new **Book only, no goods-in notice** box on a stock transfer (new transfer form and draft edit), shown only when the source is a warehouse binding's **Returns go to** warehouse (for example RXT2) and the destination is that binding's own warehouse (for example MIL1); any other pair is refused by the server. A flagged transfer books the stock move in IMS exactly like an ordinary transfer (dispatch and receipt, FIFO cost moving with the units), but never raises a goods-in notice (ASN): the ASN button is hidden and the ASN create is refused for every warehouse connector. Use it after the warehouse has moved returned units out of the returns location inside Mintsoft, so Mintsoft's MIL1 count rose and IMS still held the units in RXT2; once the transfer is received the discrepancy clears at the next stock sync.
+- Who set the flag is stored on the transfer and shown on its detail, and the activity log records that the transfer was booked without a goods-in notice. The flag is checked again at dispatch.
+- Schema: two additive columns on `stock_transfers` (`skipWmsGoodsIn`, default false, and `skipWmsGoodsInById`); no operator action.
+
+Docs: help-docs/stock-control.md (Warehouse Transfers) and help-docs/warehouse.md (Returns go to) updated.
+
+### The ASN booked-in callback no longer stores the raw request body (stock)
+
+- From this release the warehouse's ASN booked-in callback is stored as an allowlisted projection (ids, references, timestamps, statuses, warehouse ids, and per item SKU, product id, line-correlation keys and quantities). Other fields a callback happens to carry, such as a name, email or address, are dropped before they reach the database. Free-text reference and status strings that are kept (for example Reference, POReference, ExternalReference) are stored up to 200 characters and could carry whatever the warehouse puts there. Receipt processing is unchanged: it never read the stored body, and re-reads the ASN from the warehouse.
+- Rows stored before this release keep their raw body until retention compacts them, and retention compacts only processed rows: dead-lettered, held, pending, requires-review and discarded rows keep theirs indefinitely. There is no data migration.
+
+Docs: docs/wms-connector-boundary.md updated.
+
+Fixed: the derived-copy erasure reconcile no longer gives up on an erased order after three days. Each erased order stays a subject until a completed pass proves no derived accounting copy or notification text is left (new `sales_orders.derivedCopiesVerifiedAt`, expand-only, no backfill: existing erased orders are re-checked once); a failed or partial pass marks nothing done, and a backlog drains oldest-first, 200 orders per run.
+Docs: docs/installation.md (erasure section).
+
 ## 10.0.0 - 2026-12-18
 
 ### Operator actions (breaking)
