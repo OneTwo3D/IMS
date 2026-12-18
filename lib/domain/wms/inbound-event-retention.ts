@@ -17,7 +17,7 @@ import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-ev
  * reason. `(connector, externalEventId)` is the table's UNIQUE idempotency key: it is what makes a
  * redelivered callback a duplicate instead of a second booking-in. Deleting the row would let a
  * redelivered or replayed old event be accepted as new and REAPPLY ITS STOCK MOVEMENT. So the row
- * survives forever as a tombstone; what expires is the bulky, PII-carrying `payload` (and
+ * survives forever as a tombstone; what expires is the bulky `payload` (and
  * `reviewDetails`, which holds a whole dry-run image of the receipt).
  *
  * AND ONLY WHEN IT IS RESOLVED. A retention policy that discards UNRESOLVED work destroys evidence,
@@ -26,10 +26,12 @@ import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-ev
  *   PROCESSED       — resolved. Its effect is applied and recorded elsewhere (stock movements, ASN
  *                     maps, mutation-audit rows). The payload is the only thing left to reclaim.
  *   DEAD            — dead-lettered. THE EFFECT WAS NEVER APPLIED, and this row's payload is the
- *                     only record of what the WMS said. It is replayable from the sync exception
- *                     inbox, and a replay re-attempts THIS payload — compacting it would silently
- *                     turn a recoverable failure into an unrecoverable one while leaving a row that
- *                     still looks replayable.
+ *                     only stored record of what the WMS said. It is replayable from the sync exception
+ *                     inbox; for booked-in ASN events the processor re-reads the ASN from the
+ *                     warehouse rather than replaying the body (the stored payload is an allowlisted
+ *                     projection, lib/connectors/mintsoft/webhook-payload.ts), but the row is kept
+ *                     as evidence, and compacting it would still turn a recoverable failure into an
+ *                     unrecoverable one while leaving a row that still looks replayable.
  *   REQUIRES_REVIEW — waiting on an operator decision; `reviewDetails` IS the thing being reviewed.
  *   PENDING /
  *   PENDING_RETRY /

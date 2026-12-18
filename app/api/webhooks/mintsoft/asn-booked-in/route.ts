@@ -15,6 +15,7 @@ import {
   type MintsoftWebhookEventRepository,
   type PersistMintsoftWebhookEventInput,
 } from '@/lib/connectors/mintsoft/webhook-events'
+import { projectMintsoftBookedInPayload } from '@/lib/connectors/mintsoft/webhook-payload'
 import { createMintsoftWebhookEventRepository } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
 import { isIntegrationPluginEnabled } from '@/lib/integration-plugins'
 import { getMaintenanceModeResponse } from '@/lib/maintenance-mode'
@@ -265,7 +266,8 @@ export async function handleMintsoftBookedInWebhook(
   const eventInput: PersistMintsoftWebhookEventInput = {
     externalEventId,
     externalAsnId,
-    payload: payload as Prisma.InputJsonValue,
+    // Allowlisted projection, never the raw body: see lib/connectors/mintsoft/webhook-payload.ts.
+    payload: projectMintsoftBookedInPayload(payload) as Prisma.InputJsonValue,
   }
 
   const result = await persistMintsoftWebhookEvent(

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import test from 'node:test'
 import { NextResponse } from 'next/server'
 import {
@@ -757,4 +757,80 @@ test('o3d-hl8l r3: the fenced webhook 503 carries Retry-After, so "the sender re
   const cron = buildMaintenanceModeResponse('cron', { reason: null })
   assert.equal(cron.status, 423)
   assert.equal(cron.headers.get('Retry-After'), null)
+})
+
+test('Mintsoft booked-in webhook route stores an allowlisted projection, never customer fields', async () => {
+  const logs: unknown[] = []
+  const createdInputs: PersistMintsoftWebhookEventInput[] = []
+  const repository: MintsoftWebhookEventRepository = {
+    async createEvent(input) {
+      createdInputs.push(input)
+      return { id: 'event-pii' }
+    },
+    async findEvent() {
+      return null
+    },
+    async updatePendingEvent() {
+      throw new Error('updatePendingEvent should not run for a new event')
+    },
+  }
+
+  const response = await handleMintsoftBookedInWebhook(
+    buildSignedWebhookRequest({
+      eventId: 'evt-pii',
+      asnId: 'asn-pii',
+      ASNId: 4242,
+      WarehouseId: 7,
+      Status: 'Booked In',
+      CustomerName: 'Jane Doe',
+      Email: 'jane@example.com',
+      Address: { Line1: '1 High St' },
+      Items: [
+        { SKU: 'SKU-1', QuantityBooked: 3, ProductId: 99, CustomerName: 'Jane Doe', Email: 'jane@example.com', Address1: '1 High St' },
+      ],
+    }),
+    buildWebhookRouteDependencies(repository, logs),
+  )
+
+  assert.equal(response.status, 202)
+  assert.equal(createdInputs.length, 1)
+  const stored = createdInputs[0]!.payload as Record<string, unknown>
+  assert.equal(createdInputs[0]!.externalEventId, 'evt-pii')
+  assert.equal(createdInputs[0]!.externalAsnId, 'asn-pii')
+  assert.equal(stored.ASNId, 4242)
+  assert.equal(stored.WarehouseId, 7)
+  assert.equal(stored.Status, 'Booked In')
+  assert.deepEqual(stored.Items, [{ SKU: 'SKU-1', QuantityBooked: 3, ProductId: 99 }])
+  const serialised = JSON.stringify(stored)
+  for (const leaked of ['Jane', 'jane@example.com', 'High St', 'CustomerName', 'Address']) {
+    assert.ok(!serialised.includes(leaked), `stored payload must not contain ${leaked}`)
+  }
+})
+
+test('Mintsoft booked-in webhook route derives event identity from the raw body, not the projection', async () => {
+  const createdInputs: PersistMintsoftWebhookEventInput[] = []
+  const repository: MintsoftWebhookEventRepository = {
+    async createEvent(input) {
+      createdInputs.push(input)
+      return { id: 'event-id' }
+    },
+    async findEvent() {
+      return null
+    },
+    async updatePendingEvent() {
+      throw new Error('unexpected')
+    },
+  }
+  // No allowlisted identity key at all: the event id falls back to the hash of the RAW body (which
+  // includes the dropped key), so identity cannot depend on what the projection kept.
+  const timestamp = new Date().toISOString()
+  const rawBody = JSON.stringify({ timestamp, customKey: 'dropped' })
+  const response = await handleMintsoftBookedInWebhook(
+    buildSignedWebhookRequest({ customKey: 'dropped' }, timestamp),
+    buildWebhookRouteDependencies(repository, []),
+  )
+  assert.equal(response.status, 202)
+  assert.equal(createdInputs[0]!.externalEventId, createHash('sha256').update(rawBody).digest('hex'))
+  assert.equal(createdInputs[0]!.externalAsnId, null)
+  assert.equal('customKey' in (createdInputs[0]!.payload as object), false)
 })
