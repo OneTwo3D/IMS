@@ -28,6 +28,7 @@ export const RELEASES: AppRelease[] = [
       'Database migrations are additive only: stock_transfers.skipWmsGoodsIn (default false) and skipWmsGoodsInById, and sales_orders.derivedCopiesVerifiedAt (nullable, no backfill). Applied by the normal migrate step.',
       'The flagged transfer is validated at create and again at dispatch; the ASN create is refused for every warehouse connector for a flagged transfer.',
       'R13 reads postcodes and cities from the store rate; a state-less rate whose postcodes lie inside the known prefixes of the region named by the IMS rate gets the informational note REGION_BY_POSTCODE; the plan adds REGION_NOT_APPLIED_SCOPED and treats a scoped unmapped same-name rate as an UNMAPPED_TWIN blocker.',
+      'New database tests for the erasure (tests only, no behaviour change).',
       'ASN booked-in payload is an allowlisted projection; rows stored earlier keep their raw body until retention compacts them (processed rows only). Derived-copy erasure reconcile drains oldest-first, 200 orders per run.',
     ],
   },

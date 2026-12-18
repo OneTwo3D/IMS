@@ -43,6 +43,12 @@ Docs: docs/wms-connector-boundary.md updated.
 Fixed: the derived-copy erasure reconcile no longer gives up on an erased order after three days. Each erased order stays a subject until a completed pass proves no derived accounting copy or notification text is left (new `sales_orders.derivedCopiesVerifiedAt`, expand-only, no backfill: existing erased orders are re-checked once); a failed or partial pass marks nothing done, and a backlog drains oldest-first, 200 orders per run.
 Docs: docs/installation.md (erasure section).
 
+### Personal-data erasure: tests for behaviours a mutation pass showed unguarded (tests)
+
+- New database tests for the erasure: stock movement note clearing, the core clearing push-link and returns free text without the database trigger, the trigger and the invalid-recipient writer honouring the customer anonymised marker, shipment tracking numbers and single name words in old activity text, and the Mintsoft returns sync failing closed and taking the order lock before reading the erasure marker. Tests only; no behaviour change.
+
+Docs: none — test-only change, no operator or developer behaviour changes.
+
 ## 10.0.0 - 2026-12-18
 
 ### Operator actions (breaking)
