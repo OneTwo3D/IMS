@@ -5,10 +5,11 @@ import { writeOffRoutesByWarehouseCode, type WriteOffRouteBinding } from '../../
 const binding = (active: boolean): WriteOffRouteBinding & { warehouse: { code: string }; returnsWarehouse: { code: string } | null } => ({
   connector: 'mintsoft',
   active,
-  stockSyncMode: 'NOTIFICATION_ONLY',
-  alignmentConfirmedAt: null,
-  discrepancyThresholds: null,
-  alignDownReason: null,
+  // Align To WMS with everything align-down needs, so the main warehouse's own route is ALIGNED* and differs from the IMS_MASTER of a returns-only warehouse.
+  stockSyncMode: 'ALIGN_TO_WMS',
+  alignmentConfirmedAt: new Date('2026-01-01T00:00:00Z'),
+  discrepancyThresholds: { absoluteDelta: 5, percentDelta: 10 },
+  alignDownReason: { active: true, accountCode: '5150' },
   connection: { active: true },
   warehouse: { code: 'MIL1' },
   returnsWarehouse: { code: 'RXT2' },
@@ -21,7 +22,7 @@ test('the write-off advice route lists a returns warehouse only for an ACTIVE bi
   const active = await writeOffRoutesByWarehouseCode(settingsClient, [binding(true)], ['mintsoft'])
   assert.deepEqual(Object.keys(active).sort(), ['MIL1', 'RXT2'])
   assert.equal(active.RXT2?.mode, 'IMS_MASTER', 'a returns-only warehouse is written off in IMS')
-  assert.notEqual(active.MIL1?.mode, 'UNKNOWN', 'the settings read succeeded, so the main warehouse reads its binding route')
+  assert.ok(['ALIGNED', 'ALIGNED_SYNC_NOW'].includes(active.MIL1?.mode ?? ''), `the main warehouse reads its own binding route, got ${active.MIL1?.mode}`)
   const inactive = await writeOffRoutesByWarehouseCode(settingsClient, [binding(false)], ['mintsoft'])
   assert.deepEqual(Object.keys(inactive), ['MIL1'], 'a deactivated binding keeps its returns warehouse but does not redirect returns to it')
 })
@@ -31,8 +32,7 @@ test('a warehouse that is an active binding main and an inactive binding returns
   const inactiveOther = { ...binding(false), warehouse: { code: 'OTH1' }, returnsWarehouse: { code: 'MIL1' } }
   const routes = await writeOffRoutesByWarehouseCode(settingsClient, [activeMain, inactiveOther], ['mintsoft'])
   assert.deepEqual(Object.keys(routes).sort(), ['MIL1', 'OTH1', 'RXT2'])
-  const alone = await writeOffRoutesByWarehouseCode(settingsClient, [activeMain], ['mintsoft'])
-  assert.deepEqual(routes.MIL1, alone.MIL1, 'MIL1 keeps the route of its own active binding: the inactive binding does not make it a returns-only warehouse')
+  assert.ok(['ALIGNED', 'ALIGNED_SYNC_NOW'].includes(routes.MIL1?.mode ?? ''), `MIL1 keeps the route of its own active binding, not IMS_MASTER; got ${routes.MIL1?.mode}`)
   assert.equal(routes.RXT2?.mode, 'IMS_MASTER')
 })
 

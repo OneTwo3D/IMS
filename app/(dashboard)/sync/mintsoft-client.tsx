@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useTransition } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { AlertTriangle, Check, Loader2, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react'
+import { AlertTriangle, Check, Loader2, Plus, RefreshCw, RotateCcw, Settings2, Trash2 } from 'lucide-react'
 import {
   confirmMintsoftAlignmentMode,
   deleteMintsoftBinding,
@@ -168,7 +168,7 @@ export function MintsoftClient({ data, configured }: Props) {
   const [isBindingDialogOpen, setIsBindingDialogOpen] = useState(false)
   // Confirmation for the two row actions that change what a warehouse does: going live with stock
   // corrections, and deactivating the binding.
-  const [bindingDialog, setBindingDialog] = useState<{ kind: 'go-live' | 'deactivate'; binding: MintsoftBindingRow } | null>(null)
+  const [bindingDialog, setBindingDialog] = useState<{ kind: 'go-live' | 'deactivate' | 'reactivate'; binding: MintsoftBindingRow } | null>(null)
   const [bindingDialogError, setBindingDialogError] = useState<string | null>(null)
   const [isRestockDialogOpen, setIsRestockDialogOpen] = useState(false)
   const [label, setLabel] = useState(data.connection.label)
@@ -436,7 +436,8 @@ export function MintsoftClient({ data, configured }: Props) {
   }
 
   // Re-activate an existing deactivated binding through the same whole-binding save (so the returns-warehouse and main-warehouse checks run).
-  // Deactivating left it disabled with IMS as stock master, so it comes back in that state; returnsWarehouseId is left out (the stored value is re-checked).
+  // It comes back in the stock sync mode it was left in: Deactivate forces DISABLED (IMS stock master), and no screen here changes an existing binding's mode,
+  // so a re-activated binding stays Disabled. returnsWarehouseId is left out (the stored value is re-checked).
   function handleReactivateBinding(binding: MintsoftBindingRow) {
     setError('')
     startTransition(async () => {
@@ -458,12 +459,12 @@ export function MintsoftClient({ data, configured }: Props) {
         setError(result.error ?? 'Failed to re-activate the Mintsoft binding')
         return
       }
-      flashSaved('Mintsoft binding re-activated')
+      flashSaved('Mintsoft binding re-activated (stock sync mode unchanged)')
       router.refresh()
     })
   }
 
-  function openBindingDialog(kind: 'go-live' | 'deactivate', binding: MintsoftBindingRow) {
+  function openBindingDialog(kind: 'go-live' | 'deactivate' | 'reactivate', binding: MintsoftBindingRow) {
     setBindingDialogError(null)
     setBindingDialog({ kind, binding })
   }
@@ -865,11 +866,11 @@ export function MintsoftClient({ data, configured }: Props) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          onClick={() => handleReactivateBinding(binding)}
+                          onClick={() => openBindingDialog('reactivate', binding)}
                           disabled={isPending}
                           aria-label={`Re-activate binding for ${binding.warehouseCode}`}
                         >
-                          <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                          <RotateCcw className="h-4 w-4" aria-hidden="true" />
                           Re-activate
                         </Button>
                       ) : null}
@@ -1271,7 +1272,23 @@ export function MintsoftClient({ data, configured }: Props) {
         description={bindingDialog ? (
           <p>
             Stock sync for warehouse <strong>{bindingDialog.binding.warehouseCode}</strong> ({bindingDialog.binding.warehouseName})
-            will stop: the binding is switched to disabled with IMS as stock master. You can bring it back with Re-activate on its row.
+            will stop: the binding is switched to disabled with IMS as stock master. Re-activate on its row restores the link, but not stock sync: the stock sync mode stays Disabled and cannot be changed from this screen.
+          </p>
+        ) : null}
+      />
+
+      <ConfirmDialog
+        open={bindingDialog?.kind === 'reactivate'}
+        onOpenChange={(open) => { if (!open) setBindingDialog(null) }}
+        title={`Re-activate binding for ${bindingDialog?.binding.warehouseCode ?? ''}`}
+        confirmLabel="Re-activate binding"
+        pending={isPending}
+        error={bindingDialogError}
+        onConfirm={() => { if (bindingDialog) { const { binding } = bindingDialog; setBindingDialog(null); handleReactivateBinding(binding) } }}
+        description={bindingDialog ? (
+          <p>
+            Warehouse <strong>{bindingDialog.binding.warehouseCode}</strong> ({bindingDialog.binding.warehouseName}) is linked to Mintsoft again, with its
+            Returns go to setting checked first. Stock sync mode stays <strong>{bindingDialog.binding.stockSyncMode}</strong>{bindingDialog.binding.stockSyncMode === 'DISABLED' ? ' (set when it was deactivated), so no stock is synced; this screen cannot change the mode of an existing binding' : ''}.
           </p>
         ) : null}
       />
