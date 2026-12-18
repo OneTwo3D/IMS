@@ -566,10 +566,11 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
   // deployment's (the snapshot the rehearsal check read, or one read now). A deployment that cannot be read, or another slot or release, makes the pack items unreadable.
   if ('record' in packRead && packRead.mirror !== undefined) {
     const claim = packRead.mirror
-    let served = servedSnapshot as ServedDeployment | null
-    if (served === null) { try { served = deps.readServedDeployment() } catch { served = null } }
-    if (served === null) packRead = { untrusted: 'the reconciliation pack mirror cannot be tied to a deployment: the serving deployment could not be read' }
-    else if (claim.slot !== served.artefact.slot || claim.release !== served.artefact.release) packRead = { untrusted: 'the reconciliation pack mirror was copied from another slot or release than the one now serving' }
+    // readDeployment folds a read failure into its result ({ unreadable }); no failure is swallowed here.
+    const known = servedSnapshot as ServedDeployment | null
+    const deployment = known !== null ? { artefact: known.artefact } : readDeployment(deps)
+    if ('unreadable' in deployment) packRead = { untrusted: 'the reconciliation pack mirror cannot be tied to a deployment: the serving deployment could not be read' }
+    else if (claim.slot !== deployment.artefact.slot || claim.release !== deployment.artefact.release) packRead = { untrusted: 'the reconciliation pack mirror was copied from another slot or release than the one now serving' }
   }
   let systemIdentifier: string | { unreadable: string }
   try {
