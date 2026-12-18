@@ -48,6 +48,18 @@ test('the snapshot reads the exclusion list as strictly as prepare: invalid UTF-
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+// [mutation: readImsFile decodes the tax-rate, FX-rate and non-stock files non-fatally again]
+test('the snapshot reads the tax-rate, FX-rate and non-stock files as strictly as prepare: invalid UTF-8 is refused', () => {
+  const dir = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), 'imsfile-'))
+  try {
+    for (const dataset of ['ims-tax-rates', 'ims-fx-rates', 'non-stock-skus'] as const) {
+      const bad = path.join(dir, `${dataset}.csv`)
+      writeFileSync(bad, Buffer.concat([Buffer.from('a,b\nx,caf'), Buffer.from([0xe9]), Buffer.from('\n')]))
+      assert.throws(() => readImsFile(bad, dataset), /not valid UTF-8/, dataset)
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 // [mutation: readImsFile decodes without ignoreBOM: true (the BOM is silently dropped, as prepare does not)]
 test('the snapshot decodes an exclusion list with a UTF-8 BOM exactly as prepare does (the BOM is kept), and validator and prepare agree on it', () => {
   const dir = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), 'excl-'))

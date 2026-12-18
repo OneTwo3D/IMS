@@ -66,6 +66,9 @@ type Props = {
   configured: boolean
 }
 
+/** The stock sync mode names the Add Binding dialog and the help page use. */
+const STOCK_SYNC_MODE_LABELS: Record<string, string> = { DISABLED: 'Disabled', NOTIFICATION_ONLY: 'Notification Only', ALIGN_TO_WMS: 'Align To WMS' }
+
 const RECEIPT_REVIEW_WARNING_LABELS: Record<string, string> = {
   cost_layer_snapshot_missing: 'Cost-layer snapshot missing',
   missing_local_line: 'IMS line missing',
@@ -1288,7 +1291,7 @@ export function MintsoftClient({ data, configured }: Props) {
         description={bindingDialog ? (
           <p>
             Warehouse <strong>{bindingDialog.binding.warehouseCode}</strong> ({bindingDialog.binding.warehouseName}) is linked to Mintsoft again, with its
-            Returns go to setting checked first. Stock sync mode stays <strong>{bindingDialog.binding.stockSyncMode}</strong>{bindingDialog.binding.stockSyncMode === 'DISABLED' ? ' (set when it was deactivated), so no stock is synced; this screen cannot change the mode of an existing binding' : ''}.
+            Returns go to setting checked first. Stock sync mode stays <strong>{STOCK_SYNC_MODE_LABELS[bindingDialog.binding.stockSyncMode] ?? bindingDialog.binding.stockSyncMode}</strong>{bindingDialog.binding.stockSyncMode === 'DISABLED' ? ', so no stock is synced; this screen cannot change the mode of an existing binding' : ''}.
           </p>
         ) : null}
       />

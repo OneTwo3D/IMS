@@ -36,6 +36,14 @@ test('a warehouse that is an active binding main and an inactive binding returns
   assert.equal(routes.RXT2?.mode, 'IMS_MASTER')
 })
 
+test('a warehouse that is an active binding main and another active binding returns warehouse keeps its main-warehouse route', async () => {
+  const first = binding(true)
+  const second = { ...binding(true), warehouse: { code: 'OTH1' }, returnsWarehouse: { code: 'MIL1' } }
+  const routes = await writeOffRoutesByWarehouseCode(settingsClient, [first, second], ['mintsoft'])
+  assert.ok(['ALIGNED', 'ALIGNED_SYNC_NOW'].includes(routes.MIL1?.mode ?? ''), `MIL1 is a main warehouse of an active binding, not returns-only; got ${routes.MIL1?.mode}`)
+  assert.equal(routes.RXT2?.mode, 'IMS_MASTER')
+})
+
 test('a failing settings read leaves every listed code UNKNOWN', async () => {
   const broken = { setting: { findUnique: async () => { throw new Error('db down') }, findMany: async () => { throw new Error('db down') } } } as never
   const routes = await writeOffRoutesByWarehouseCode(broken, [binding(true)], ['mintsoft'])

@@ -1,5 +1,6 @@
 'use client'
 
+import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import { INVOICING_STATE_CLASS, INVOICING_STATE_LABELS } from '@/lib/domain/sales/invoicing-state-labels'
 import { useState, useTransition, useCallback, useEffect, type ComponentProps } from 'react'
 import { useRenderSync, useResyncedState } from '@/lib/react/use-render-sync'
@@ -208,10 +209,10 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
   const [reason, setReason] = useState('')
   const [returnReasonId, setReturnReasonId] = useState('')
   // Nothing has shipped yet (the only orders that can take an exchange): there is no stock to return, and the server refuses a return warehouse before the order has shipped.
-  const [returnWhId, setReturnWhId] = useState(order.shipmentStatuses.includes('SHIPPED') ? pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => w.type !== 'QUARANTINE') : warehouses) : '')
+  const [returnWhId, setReturnWhId] = useState(order.shipmentStatuses.includes('SHIPPED') ? pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses) : '')
   // Switch return_condition_check_enabled: the returned items' condition; unsellable goes to a quarantine warehouse.
   const [returnCondition, setReturnCondition] = useState<'' | 'SELLABLE' | 'UNSELLABLE'>('')
-  const conditionWarehouses = conditionCheck && returnCondition ? warehouses.filter((w) => (w.type === 'QUARANTINE') === (returnCondition === 'UNSELLABLE')) : warehouses
+  const conditionWarehouses = conditionCheck && returnCondition ? warehouses.filter((w) => isQuarantineWarehouseType(w.type) === (returnCondition === 'UNSELLABLE')) : warehouses
   const [refundLines, setRefundLines] = useState(order.lines.map((l) => ({ ...l, qtyRefund: 0 })))
   const [error, setError] = useState('')
   const [warning, setWarning] = useState('')
@@ -305,8 +306,8 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
                 setReturnCondition(next)
                 // The warehouse must agree with the condition: unsellable into quarantine, sellable into an ordinary warehouse.
                 const current = warehouses.find((w) => w.id === returnWhId)
-                if (next && returnWhId && (current?.type === 'QUARANTINE') !== (next === 'UNSELLABLE')) {
-                  setReturnWhId(warehouses.find((w) => (w.type === 'QUARANTINE') === (next === 'UNSELLABLE'))?.id ?? '')
+                if (next && returnWhId && isQuarantineWarehouseType(current?.type) !== (next === 'UNSELLABLE')) {
+                  setReturnWhId(warehouses.find((w) => isQuarantineWarehouseType(w.type) === (next === 'UNSELLABLE'))?.id ?? '')
                 }
               }} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
                 <option value="">Select the condition</option>
@@ -317,7 +318,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
           <div className="space-y-1.5"><Label>Return to Warehouse</Label>
             <select value={returnWhId} onChange={(e) => setReturnWhId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
               <option value="">No stock return</option>
-              {conditionWarehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{conditionCheck && w.type === 'QUARANTINE' ? ' (quarantine)' : ''}</option>))}
+              {conditionWarehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{conditionCheck && isQuarantineWarehouseType(w.type) ? ' (quarantine)' : ''}</option>))}
             </select></div>
         </div>
         <Table className="rounded-md border"><TableHeader className="bg-muted/50"><TableRow>
@@ -2213,7 +2214,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           orderId={so.id}
           allocations={allocations}
           lines={so.lines}
-          warehouses={returnConditionCheckEnabled ? warehouses.filter((w) => w.type !== 'QUARANTINE') : warehouses}
+          warehouses={returnConditionCheckEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses}
           status={so.status}
           shipments={shipments}
           requirementsByLine={requirementsByLine}
@@ -2601,7 +2602,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
       {/* Dialogs */}
       {deleteTarget && <DeleteRefundDialog refund={deleteTarget} onClose={() => setDeleteTarget(null)} />}
-      {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => w.type !== 'QUARANTINE') : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} exchangeCatalogue={exchangeCatalogue} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
+      {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} exchangeCatalogue={exchangeCatalogue} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
       {showNotes && <NotesDialog order={so} onClose={() => setShowNotes(false)} />}
       {showAddresses && editScope.scope === 'ADDRESS_NOTES' && <AddressesDialog order={so} onClose={() => setShowAddresses(false)} />}
       {showEdit && editForm && editScope.scope === 'FULL' && (
