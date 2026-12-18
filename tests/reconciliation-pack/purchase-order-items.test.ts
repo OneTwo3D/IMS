@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { Prisma } from '../../app/generated/prisma/client.ts'
+import { parseDiscountInput, percentDiscountOfTotal } from '../../lib/domain/purchasing/parse-discount.ts'
 import { identityToken } from '../../lib/reconciliation-pack/identity.ts'
 import { getPackItem } from '../../lib/reconciliation-pack/constants.ts'
 import type { FirstLoadProvenance, FxRateRow, ImsRead, ImsReadOptions, PoLineRow, PoRow } from '../../lib/reconciliation-pack/ims-readers.ts'
 import { R7_FX_MAX_RATE_AGE_DAYS } from '../../lib/reconciliation-pack/constants.ts'
-import { ORDER_LINES_TOKEN, VALUE_EXACT_GBP_TOKEN, imsSide, qoblexSide, rateAt, runPoItem, type PoItemContext } from '../../lib/reconciliation-pack/purchase-order-items.ts'
+import { ORDER_LINES_TOKEN, netUnitPrice, VALUE_EXACT_GBP_TOKEN, imsSide, qoblexSide, rateAt, runPoItem, type PoItemContext } from '../../lib/reconciliation-pack/purchase-order-items.ts'
 import type { QoblexPoLine } from '../../lib/reconciliation-pack/qoblex-source.ts'
 import { PO_PREFIX, poLine, poLines, sourceOf } from './qoblex-fixtures.ts'
+
+const Dec = Prisma.Decimal
 
 /**
  * R7 AND R8 over doubles of the IMS read and of the Qoblex source. The mutation each test closes is named above it.
@@ -480,6 +484,36 @@ test('LINE DISCOUNT: the net unit follows the purchase-order form\'s rounding: t
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876544')])], report)).item.outcome, 'pass')
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545')])], report)).item.outcome, 'fail', 'one millionth off is a finding for a GBP order')
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876543')])], report)).item.outcome, 'fail')
+})
+
+// [mutation: the pack rounds the discount by another rule than the form (decimal half-up of the exact product) / the shared helper is bypassed]
+test('LINE DISCOUNT PARITY: the net unit uses the purchase-order form\'s ONE rounding (Math.round on the float product), the same function the first load calls', () => {
+  // 1 x 0.57 less 12.5%: the float product 0.57 x 12.5 / 100 = 0.07125 rounds UP at the fourth place on the form's rule (0.0713); the form is what IMS stores
+  const formDiscount = Math.round((1 * 0.57 * 12.5 / 100) * 10000) / 10000
+  assert.equal(percentDiscountOfTotal(1 * 0.57, 12.5), formDiscount)
+  assert.equal(parseDiscountInput('12.5%', 1 * 0.57), formDiscount)
+  const unit = netUnitPrice(new Dec('0.57'), new Dec('1'), '12.5')
+  assert.equal(unit?.toFixed(), new Dec('0.57').minus(new Dec(formDiscount.toFixed(4))).toFixed())
+  // a sweep of qty/price/percent combinations: the pack's net unit is exactly the form's (total - formDiscount) / qty
+  for (const qty of [1, 3, 7, 12, 250]) for (const price of ['0.57', '1.05', '0.015', '4.2', '19.99']) for (const pct of ['5', '12.5', '12.345', '33.333', '100']) {
+    const total = qty * Number(price)
+    const got = netUnitPrice(new Dec(price), new Dec(qty), pct)!
+    const expectedUnit = new Dec(String(total)).minus(new Dec(percentDiscountOfTotal(total, Number(pct)).toFixed(4))).div(qty)
+    assert.ok(got.minus(expectedUnit).abs().lt('0.0000005'), `${qty} x ${price} less ${pct}%`)
+  }
+  assert.equal(netUnitPrice(new Dec('2'), new Dec('5'), '')?.toFixed(), '2', 'a blank discount leaves the price exactly')
+  assert.equal(netUnitPrice(new Dec('2'), new Dec('5'), '0')?.toFixed(), '2')
+  assert.equal(netUnitPrice(new Dec('2'), new Dec('5'), '100')?.toFixed(), '0', 'a 100% discount is a zero net unit')
+})
+
+// [mutation: the discount spread over the CURRENT outstanding quantity instead of the quantity IMS stored the line at]
+test('LINE DISCOUNT AFTER A PART-RECEIPT: R7 stays stable when IMS received part of a discounted line (the discount was fixed at the load-time quantity)', async () => {
+  // loaded at 10 x 0.015 less 15%: discount 0.0225, net unit 0.01275. Five are received; Qoblex now reports 5 outstanding, where the discount over 5 would give 0.01274
+  const report = [poLine('PO1', 'A', '10', '5', '0.015', { lineDiscountPercent: '15' })]
+  assert.equal((await run('R7', [po('PO1', [line('A', '10', '5', '0.01275')])], report)).item.outcome, 'pass', 'the stored unit is the load-time net')
+  assert.equal((await run('R7', [po('PO1', [line('A', '10', '5', '0.01274')])], report)).item.outcome, 'fail', 'a different stored unit is still a finding')
+  // undiscounted lines stay GBP-exact
+  assert.equal((await run('R7', [po('PO2', [line('A', '10', '5', '0.015001')])], [poLine('PO2', 'A', '10', '5', '0.015')])).item.outcome, 'fail')
 })
 
 // [mutation: the discounted unit converted before the discount / the unrounded unit converted twice]

@@ -28,7 +28,7 @@ export const NO_LOCK: StepLock = { assertLive: async () => undefined }
 export type FileMap = Map<string, Uint8Array>
 
 export const WAREHOUSES = {
-  'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: false },
+  'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: false, availableForPurchaseOrders: true },
   'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false },
 } as const
 

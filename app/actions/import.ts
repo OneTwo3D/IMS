@@ -34,6 +34,7 @@ import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { recordComponentRowFailure, type ComponentPassRow } from '@/lib/products/import-row-accounting'
 import { endOfBusinessDateUtc } from '@/lib/currencies/fx-select'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
+import { isAvailableForPurchaseOrders, restrictedDestinationMessage, warehouseLabel } from '@/lib/domain/purchasing/po-warehouse-eligibility'
 import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { FxTableBusyError, FxTableLockLostError, withFxTableHeldStill, type FxTableGuard } from '@/lib/currencies/fx-table-lock'
 import { lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
@@ -2226,8 +2227,9 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const skuMap = new Map(products.map((p) => [p.sku.toUpperCase(), p]))
   const suppliers = await db.supplier.findMany({ select: { id: true, name: true, currency: true } })
   const supplierMap = new Map(suppliers.map((s) => [s.name.toUpperCase(), s]))
-  const warehouses = await db.warehouse.findMany({ select: { id: true, code: true } })
+  const warehouses = await db.warehouse.findMany({ select: { id: true, code: true, name: true, availableForPurchaseOrders: true } })
   const warehouseCodeToId = new Map(warehouses.map((w) => [w.code.toUpperCase(), w.id]))
+  const warehouseById = new Map(warehouses.map((w) => [w.id, w]))
   const taxRates = (await db.taxRate.findMany({
     select: { id: true, name: true, rate: true, usedFor: true, active: true },
   })).map((taxRate) => ({
@@ -2291,6 +2293,13 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     const destinationWarehouseId = destinationWarehouseCode ? warehouseCodeToId.get(destinationWarehouseCode) : undefined
     if (destinationWarehouseCode && !destinationWarehouseId) {
       result.errors.push(`Row ${lineNum}: warehouse "${destinationWarehouseCode}" not found`)
+      result.skipped++
+      continue
+    }
+    // A warehouse with "Available in purchase orders" off cannot be a PO destination (the form and the server actions refuse it; so does the import).
+    const destinationWarehouse = destinationWarehouseId ? warehouseById.get(destinationWarehouseId) : undefined
+    if (destinationWarehouse && !isAvailableForPurchaseOrders(destinationWarehouse)) {
+      result.errors.push(`Row ${lineNum}: ${restrictedDestinationMessage(warehouseLabel(destinationWarehouse))}`)
       result.skipped++
       continue
     }

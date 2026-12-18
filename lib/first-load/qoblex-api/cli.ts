@@ -12,6 +12,8 @@
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { CsvFormatError, parseCsvStrict } from '../csv'
+import { parseSku } from '../validate'
 import { QOBLEX_NATIVE_MAP_FILES } from './native-maps'
 import { lineStillOpen, renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
 import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from './client'
@@ -106,7 +108,11 @@ function parseArgs(argv: string[]): Args {
     else if (arg === '--ims-tax-rates') args.imsTaxRates = value()
     else if (arg === '--ims-fx-rates') args.imsFxRates = value()
     else if (arg === '--non-stock-skus') args.nonStockSkus = value()
-    else if (arg === '--sku-exclusions') args.skuExclusions = value()
+    else if (arg === '--sku-exclusions') {
+      // a repeated flag would silently keep the last file: the owner list is ONE file, so a second one is refused
+      if (args.skuExclusions !== null) throw new UsageError('--sku-exclusions may be given only once (the exclusion list is one file)')
+      args.skuExclusions = value()
+    }
     else if (arg === '--zero-cost-skus') args.zeroCostSkus = value()
     else if (arg === '--max-purchase-tax-rate') args.maxPurchaseTaxRate = value()
     else if (arg === '--allow-origin') args.allowOrigins.push(value())
@@ -336,6 +342,30 @@ function runVerify(dir: string, io: CliIo): number {
   return QOBLEX_SNAPSHOT_EXIT_CODES.OK
 }
 
+/**
+ * The exclusion list is checked when it is SNAPSHOTTED, not only when the run is prepared: a malformed file (wrong header, a bad SKU, a missing reason, one SKU with two
+ * different reasons) is refused here, before the copy is made. The same rules as prepare's `loadExclusions`.
+ */
+export function validateSkuExclusionsText(text: string, where: string): void {
+  let parsed
+  try { parsed = parseCsvStrict(text) } catch (error) {
+    if (error instanceof CsvFormatError) throw new UsageError(`${where} is not a readable CSV: ${error.message}`)
+    throw error
+  }
+  if (parsed.header.length !== 2 || parsed.header[0] !== 'sku' || parsed.header[1] !== 'reason') throw new UsageError(`${where} must have the header sku,reason`)
+  const reasons = new Map<string, { sku: string; reason: string }>()
+  for (const row of parsed.rows) {
+    if (row.cells.length !== 2) throw new UsageError(`${where} line ${row.line}: expected 2 cells (sku, reason)`)
+    const sku = parseSku(row.cells[0])
+    if (!sku.ok) throw new UsageError(`${where} line ${row.line}: ${sku.reason}`)
+    const reason = row.cells[1].trim()
+    if (reason === '') throw new UsageError(`${where} line ${row.line}: an exclusion needs a written reason`)
+    const seen = reasons.get(sku.key)
+    if (seen !== undefined && (seen.reason !== reason || seen.sku !== sku.sku)) throw new UsageError(`${where} line ${row.line}: the same SKU is listed with different reasons or different letter case`)
+    reasons.set(sku.key, { sku: sku.sku, reason })
+  }
+}
+
 function readImsFile(file: string, dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'): { dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'; name: string; text: string } {
   let stat
   try { stat = lstatSync(file) } catch (error) { throw new UsageError(`cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`) }
@@ -373,7 +403,7 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
       ...(args.imsTaxRates !== null ? [readImsFile(args.imsTaxRates, 'ims-tax-rates')] : []),
       ...(args.imsFxRates !== null ? [readImsFile(args.imsFxRates, 'ims-fx-rates')] : []),
       ...(args.nonStockSkus !== null ? [readImsFile(args.nonStockSkus, 'non-stock-skus')] : []),
-      ...(args.skuExclusions !== null ? [readImsFile(args.skuExclusions, 'sku-exclusions')] : []),
+      ...(args.skuExclusions !== null ? [(() => { const file = readImsFile(args.skuExclusions, 'sku-exclusions'); validateSkuExclusionsText(file.text, 'the --sku-exclusions file'); return file })()] : []),
     ]
     if (args.zeroCostSkus !== null) {
       let raw: string
