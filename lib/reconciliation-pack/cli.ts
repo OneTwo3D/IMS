@@ -8,7 +8,7 @@
  * anything else happens, and what the command prints about a refusal is a closed code (PACK_CLI_CODES), never the argument.
  */
 
-import { PACK_CLI_FLAGS, PACK_ITEM_IDS, resolvePackReportDir, type PackCliCode, type PackItemId } from '@/lib/reconciliation-pack/constants'
+import { PACK_CLI_FLAGS, PACK_ITEM_IDS, DEFAULT_PACK_REPORT_DIR, resolvePackReportDir, type PackCliCode, type PackItemId } from '@/lib/reconciliation-pack/constants'
 import { READINESS_PHASES, type ReadinessPhase } from '@/lib/ops/readiness-gate-constants'
 
 export type PackArgs = {
@@ -66,7 +66,7 @@ export function parsePackArgs(argv: readonly string[], now: Date): PackArgs | { 
       return CREDENTIAL_SHAPE.test(arg) ? bad('CREDENTIAL_ARGUMENT') : bad()
     }
   }
-  const out: PackArgs = { phase: 'P0', asOf: null, items: null, acceptances: null, qoblexExport: null, skuExclusions: null, reportDir: resolvePackReportDir(), basisOnly: flags.has('--basis-only'), vendorReadsOnly: flags.has('--vendor-reads-only'), help: flags.has('--help') }
+  const out: PackArgs = { phase: 'P0', asOf: null, items: null, acceptances: null, qoblexExport: null, skuExclusions: null, reportDir: DEFAULT_PACK_REPORT_DIR, basisOnly: flags.has('--basis-only'), vendorReadsOnly: flags.has('--vendor-reads-only'), help: flags.has('--help') }
   if (out.help) return out
   const phase = values.get('--phase')
   if (phase === undefined || !(READINESS_PHASES as readonly string[]).includes(phase)) return bad()
@@ -89,7 +89,13 @@ export function parsePackArgs(argv: readonly string[], now: Date): PackArgs | { 
   out.skuExclusions = values.get('--sku-exclusions') ?? null
   // The basis check runs no item, so an input only an item reads is a contradiction, not something to quietly drop.
   if (out.basisOnly && (out.qoblexExport !== null || out.skuExclusions !== null)) return bad()
-  out.reportDir = values.get('--report-dir') ?? resolvePackReportDir()
+  const explicitDir = values.get('--report-dir')
+  if (explicitDir !== undefined) out.reportDir = explicitDir
+  else {
+    const fromEnv = resolvePackReportDir()
+    if (fromEnv === null) return bad('REPORT_DIR_ENV_INVALID')
+    out.reportDir = fromEnv
+  }
   return out
 }
 

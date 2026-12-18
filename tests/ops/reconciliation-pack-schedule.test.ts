@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { beforeEach } from 'node:test'
 
 import { DEFAULT_PACK_REPORT_DIR, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants'
 import {
@@ -9,6 +9,7 @@ import { runScheduledReconciliationPack, scheduledChildEnv, type ScheduledPackDe
 import { startNpmScript, type ChildResult, type ChildSpec, type StartedScript } from '../../lib/ops/readiness-gate-collect'
 import { assertClosedRecord } from '../reconciliation-pack/schedule-helpers'
 
+beforeEach(() => { delete process.env.RECONCILIATION_PACK_REPORT_DIR })
 const RUN_ID = '20261023T030000Z-0123456789ab'
 const dir = `${DEFAULT_PACK_REPORT_DIR}/${RUN_ID}`
 const PUBLISHED_STDERR = `Report: ${dir}/${PACK_REPORT_JSON}\nReport: ${dir}/${PACK_REPORT_MARKDOWN}\n`
@@ -384,6 +385,7 @@ test('startNpmScript: a process that cannot be started rejects `spawned` and res
 
 test('the scheduled child keeps RECONCILIATION_PACK_REPORT_DIR, so it publishes where the verifier looks', () => {
   const dir = '/var/lib/onetwoinventory/reconciliation-pack-reports'
+  assert.equal(scheduledChildEnv({ PATH: '/usr/bin', RECONCILIATION_PACK_REPORT_DIR: '' }, false).RECONCILIATION_PACK_REPORT_DIR, '', 'a blank value reaches the child, which refuses it')
   for (const vendorReads of [false, true]) {
     assert.equal(scheduledChildEnv({ PATH: '/usr/bin', RECONCILIATION_PACK_REPORT_DIR: dir }, vendorReads).RECONCILIATION_PACK_REPORT_DIR, dir)
     assert.ok(!('RECONCILIATION_PACK_REPORT_DIR' in scheduledChildEnv({ PATH: '/usr/bin' }, vendorReads)))

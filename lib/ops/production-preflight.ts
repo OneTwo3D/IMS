@@ -12,6 +12,7 @@ import {
 } from '@/lib/ops/instance-identity'
 import { checkFileScanHealth, type FileScanResult } from '@/lib/security/file-scan'
 import { RETIRED_ENV_VARS } from '@/lib/ops/retired-env-vars'
+import { resolvePackReportDir } from '@/lib/reconciliation-pack/constants'
 import { readProducerEnforcement } from '@/lib/security/producer-seam'
 import { explainProducerDisposition } from '@/lib/security/producer-disposition'
 import { PRODUCER_HOLD_ENFORCED_ENV } from '@/lib/security/producer-disposition-constants'
@@ -360,6 +361,28 @@ function getPreflightStorageDirectories(env: Env): Array<{ label: string; direct
   ]
 }
 
+const CONTAINER_STATE_ROOT = '/var/lib/onetwoinventory'
+
+/**
+ * The reconciliation pack's report chain must survive replacing the container. `RECONCILIATION_PACK_REPORT_DIR` unset is fine outside the
+ * container (the pack falls back to /var/tmp); set, it must be an absolute path (a set but invalid value is refused by the pack, never
+ * replaced by the default). In the container layout (BACKUP_DIR on the state volume) it must resolve under that volume.
+ */
+export function checkPackReportDir(checks: PreflightCheck[], env: Env): void {
+  const name = 'RECONCILIATION_PACK_REPORT_DIR'
+  const resolved = resolvePackReportDir(env)
+  if (resolved === null) {
+    add(checks, 'fail', 'pack-report-dir', name, `${name} is set but is not an absolute directory path; the reconciliation pack would refuse to run.`)
+    return
+  }
+  const inContainer = path.resolve(envValue(env, 'BACKUP_DIR') || '/').startsWith(`${CONTAINER_STATE_ROOT}/`)
+  if (inContainer && !(resolved === `${CONTAINER_STATE_ROOT}` || resolved.startsWith(`${CONTAINER_STATE_ROOT}/`))) {
+    add(checks, 'fail', 'pack-report-dir', name, `${name} must be under ${CONTAINER_STATE_ROOT} (the persistent state volume), so the report chain survives replacing the container; it resolves to ${resolved}.`)
+    return
+  }
+  add(checks, 'pass', 'pack-report-dir', name, `The reconciliation pack report directory is ${resolved}.`)
+}
+
 function parseProxyEntries(value: string | undefined): string[] {
   return String(value ?? '')
     .split(',')
@@ -594,6 +617,8 @@ export async function runProductionPreflight(options: PreflightOptions = {}): Pr
   if (!envValue(env, 'BACKUP_DIR')) {
     add(checks, 'fail', 'backup-dir', 'BACKUP_DIR', 'BACKUP_DIR must be explicitly configured in production.')
   }
+
+  checkPackReportDir(checks, env)
 
   await Promise.all(
     getPreflightStorageDirectories(env).map(({ label, directory }) => checkWritableDirectory(checks, label, directory)),

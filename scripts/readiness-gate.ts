@@ -61,7 +61,7 @@ import { readDatabaseUrlFile } from '../lib/ops/database-url-file.ts'
 import { readBuildIdentity } from '../lib/ops/build-identity.ts'
 import { DEFAULT_SNAPSHOT_FILE, confirmStillServing, defaultLiveProbe, readCurrentDeployment } from '../lib/ops/artefact-identity.ts'
 import { readNewestPackReport } from '../lib/ops/readiness-gate-pack.ts'
-import { resolvePackReportDir } from '../lib/reconciliation-pack/constants.ts'
+import { DEFAULT_PACK_REPORT_DIR, resolvePackReportDir } from '../lib/reconciliation-pack/constants.ts'
 import { publishGateReport } from '../lib/ops/readiness-gate-publish.ts'
 import { UntrustedPathError, checkAncestors, readTrustedRegularFile, verifyPublishedReport } from '../lib/ops/published-report.ts'
 import { OUTBOUND_CONNECTORS } from '../lib/security/outbound-write-hold-constants.ts'
@@ -91,7 +91,7 @@ ${READINESS_GATE_EXIT_CODES.map((row) => `  ${String(row.code).padStart(2)}  ${r
 `
 
 export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: string } {
-  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: resolvePackReportDir(), reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, databaseUrlFile: null, json: false, help: false }
+  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: DEFAULT_PACK_REPORT_DIR, reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, databaseUrlFile: null, json: false, help: false }
   let phase: ReadinessPhase | null = null
   const seen = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {
@@ -126,6 +126,11 @@ export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: s
   if (out.help) return out
   if (phase === null) return { error: '--phase is required (there is no default: the same installation can be ready for one phase and not the next)' }
   out.phase = phase
+  if (!seen.has('--pack-report-dir')) {
+    const fromEnv = resolvePackReportDir()
+    if (fromEnv === null) return { error: 'RECONCILIATION_PACK_REPORT_DIR is set but is not an absolute directory path; fix it or name the directory with --pack-report-dir' }
+    out.packReportDir = fromEnv
+  }
   if (phase === 'P2' && out.expectGranted === null) return { error: '--expect-granted is required for P2: name the connectors that are meant to be able to write, or none' }
   if (phase !== 'P2' && out.expectGranted !== null) return { error: `--expect-granted applies to P2 only; ${phase} expects every connector held` }
   return out

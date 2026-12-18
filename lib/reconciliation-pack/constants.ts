@@ -12,6 +12,7 @@
  * Imports are types and the gate's existing item list only: no database, no framework.
  */
 
+import path from 'node:path'
 import { PACK_ITEMS, type PackItemId, type ReadinessPhase } from '@/lib/ops/readiness-gate-constants'
 import type { ReadSyncStreamId } from '@/lib/ops/read-sync-liveness-constants'
 
@@ -43,13 +44,17 @@ export const PACK_REPORT_DIR_ENV = 'RECONCILIATION_PACK_REPORT_DIR'
 
 /**
  * The directory every reader and writer of the report chain (the CLI, the scheduled run's verifier, the readiness gate) uses when none is
- * named on a command line: `RECONCILIATION_PACK_REPORT_DIR` when set to an absolute path, otherwise `DEFAULT_PACK_REPORT_DIR`. A set but
- * relative or blank value is ignored (the fallback applies) rather than resolved against whatever the working directory happens to be.
+ * named on a command line. Variable UNSET: `DEFAULT_PACK_REPORT_DIR`. Variable SET to an absolute path: that path, normalised (`.`/`..`/
+ * repeated slashes folded, no trailing slash) so the `Report:` line a run prints, the scheduled run's path pattern and the verifier all
+ * name the same string. Variable SET but blank, relative or `/`: null. A misconfigured container must be refused, never quietly sent back
+ * to `/var/tmp`, because that is the path replacing the container loses.
  */
-export function resolvePackReportDir(env: Readonly<Record<string, string | undefined>> = process.env): string {
+export function resolvePackReportDir(env: Readonly<Record<string, string | undefined>> = process.env): string | null {
   const value = env[PACK_REPORT_DIR_ENV]
-  if (typeof value === 'string' && value.startsWith('/') && value.length > 1) return value.replace(/\/+$/, '') || DEFAULT_PACK_REPORT_DIR
-  return DEFAULT_PACK_REPORT_DIR
+  if (value === undefined) return DEFAULT_PACK_REPORT_DIR
+  if (!value.startsWith('/') || /[\u0000-\u001f\u007f]/.test(value)) return null
+  const normalised = path.posix.normalize(value).replace(/\/+$/, '')
+  return normalised === '' ? null : normalised
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -602,7 +607,7 @@ export const PACK_CLI_FLAGS: ReadonlyArray<{ flag: string; value: string; meanin
   { flag: '--as-of', value: 'YYYY-MM-DD', meaning: 'the cycle date D (default: yesterday, UTC); a real calendar date before today (UTC)' },
   { flag: '--items', value: 'R1 to R16, comma-separated, each once', meaning: 'run only these items (default: all); every other item is reported inconclusive with NOT_SELECTED, so a partial run never exits 0 unless every other item the phase applies is not applicable' },
   { flag: '--acceptances', value: 'file', meaning: 'the written warning-acceptance file R15 uses, in the readiness gate\'s format (default ops/readiness-warning-acceptances.json in the checkout; absent means no warning is accepted; a named file that cannot be read is a refusal)' },
-  { flag: '--report-dir', value: 'directory', meaning: `where reports are published (default ${DEFAULT_PACK_REPORT_DIR}, or the absolute path in ${PACK_REPORT_DIR_ENV} when set); created mode 0700 if absent, and it and every ancestor must be modifiable only by root or the running account` },
+  { flag: '--report-dir', value: 'directory', meaning: `where reports are published (default ${DEFAULT_PACK_REPORT_DIR}, or ${PACK_REPORT_DIR_ENV} when set to an absolute path; a set but invalid value is refused as REPORT_DIR_ENV_INVALID); created mode 0700 if absent, and it and every ancestor must be modifiable only by root or the running account` },
   { flag: '--basis-only', value: '-', meaning: 'check only whether the as-of basis for --as-of exists, and run no item: it makes the same two liveness reads and the same basis read and settle a run makes, prints `ready` or `not ready` with the first reason from the basis table (and the transit leg\'s reason, which only R10 needs), and exits 0 when ready and 5 when not; ready means the basis is available and the inventory comparison is not withheld' },
   { flag: '--vendor-reads-only', value: '-', meaning: 'allow the vendor items (R1, R9, R12, R13, R14, R16) to read the vendors, GET requests only, to the paths and parameters the pack lists and at the pace it sets (WooCommerce for R9, R12, R13 and R14; Mintsoft for R1 and R14, with its stored fixed API key and never a login; Xero for R12 and R16, with the stored token, never refreshed); without it NO vendor is contacted, no vendor credential is read, and those items are inconclusive with VENDOR_READS_OFF (the readiness gate reads that as not available, like NO_RUNNER). It never enables a write: the vendor transports refuse any other method' },
   { flag: '--qoblex-export', value: 'directory', meaning: 'the operator-supplied Qoblex export (R2, R5, R7, R8, R14): a directory holding a manifest and the files it names, each read once. Without it the Qoblex items are inconclusive with QOBLEX_EXPORT_OFF and nothing is read. See the Qoblex export contract' },
@@ -622,6 +627,7 @@ export const PACK_CLI_CODES = {
   ACCEPTANCE_FILE_UNREADABLE: 'the acceptance file named with --acceptances could not be read',
   EXCLUSION_FILE_UNREADABLE: 'the exclusion file named with --sku-exclusions could not be read',
   DATABASE_UNREADABLE: 'the database could not be read, so the report could not be attributed to a cluster; nothing was published',
+  REPORT_DIR_ENV_INVALID: 'RECONCILIATION_PACK_REPORT_DIR is set but is not an absolute directory path (and no --report-dir was given); it is never replaced by the default, which would put the report chain where replacing the container loses it',
 } as const
 export type PackCliCode = keyof typeof PACK_CLI_CODES
 export function renderPackCliCodeTable(): string {

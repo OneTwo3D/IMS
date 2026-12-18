@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { chmodSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import test, { after } from 'node:test'
+import test, { after, beforeEach } from 'node:test'
 
 import { verifyNamedPackReport } from '../../lib/ops/reconciliation-pack-schedule'
 import { PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants'
@@ -16,6 +16,7 @@ import { allBrackets, at, cleanup, scratchDir } from '../reconciliation-pack/hel
  */
 const bases: string[] = []
 after(() => cleanup(bases))
+beforeEach(() => { delete process.env.RECONCILIATION_PACK_REPORT_DIR })
 
 function published() {
   const reportDir = path.join(scratchDir(bases), 'reports')
@@ -78,4 +79,20 @@ test('an intact report verifies through the classifier as published, with the ve
   const record = classifyChildEnd({ scheduleRunId: 'x', phase: 'P1', vendorReads: false, durationMs: 0 }, { exitCode: r.exit, timedOut: false, stderr: '' }, () => verifyNamedPackReport(r.parsed, r.exit, r.reportDir))
   // no printed paths: not published even though the report on disk is intact
   assert.equal(record.outcome, 'failed')
+})
+
+test('with no directory argument the verifier reads RECONCILIATION_PACK_REPORT_DIR, and a set but invalid value verifies nothing', () => {
+  const r = published()
+  const saved = process.env.RECONCILIATION_PACK_REPORT_DIR
+  try {
+    // Unset: the /var/tmp default, which holds no such report.
+    assert.equal(verifyNamedPackReport(r.parsed, r.exit), null)
+    process.env.RECONCILIATION_PACK_REPORT_DIR = `${r.reportDir}/`
+    assert.deepEqual(verifyNamedPackReport(r.parsed, r.exit), { sequence: 1 })
+    process.env.RECONCILIATION_PACK_REPORT_DIR = 'relative/reports'
+    assert.equal(verifyNamedPackReport(r.parsed, r.exit), null)
+  } finally {
+    if (saved === undefined) delete process.env.RECONCILIATION_PACK_REPORT_DIR
+    else process.env.RECONCILIATION_PACK_REPORT_DIR = saved
+  }
 })

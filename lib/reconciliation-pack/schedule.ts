@@ -44,7 +44,7 @@ const INTERNAL_LINE_RE = /\(treat as inconclusive\): INTERNAL$/m
 const REPORT_LINE_RE = /^Report: (\S+)$/gm
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const reportPathRe = (): RegExp => new RegExp(`^${escapeRe(resolvePackReportDir())}/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})/(${escapeRe(PACK_REPORT_JSON)}|${escapeRe(PACK_REPORT_MARKDOWN)})$`)
+const reportPathRe = (): RegExp => new RegExp(`^${escapeRe(resolvePackReportDir() ?? '\0')}/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})/(${escapeRe(PACK_REPORT_JSON)}|${escapeRe(PACK_REPORT_MARKDOWN)})$`)
 
 export type ParsedPackOutput = {
   /** A code from the pack's own tables, or null. */

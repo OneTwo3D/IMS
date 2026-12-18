@@ -596,11 +596,12 @@ startup warning; the mount is the operator's responsibility. The container smoke
 writes an upload on a named volume, removes the container, starts a new one on the same volume and checks both are still there and
 readable by uid 1001. The reconciliation pack's reports are on this mount too
 (`/var/lib/onetwoinventory/reconciliation-pack-reports`, host path `/srv/ims/state/reconciliation-pack-reports`), so replacing the
-container keeps the chain and recurring differences keep maturing across deploys. Gate commands run on the host (outside the
-container) must pass `--pack-report-dir /srv/ims/state/reconciliation-pack-reports` to read it, and run as the `ims` account (the directory is owned by uid 1001, and the chain is trusted only when root or the running account owns it). The readiness gate's own reports and the
+container keeps the chain and recurring differences keep maturing across deploys. The readiness gate run on the host cannot read this
+chain today: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001), so the gate's reconciliation-pack check reports no usable report on a container host. Look at the chain from inside the
+container (`docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports`). The pack creates the directory itself if it is
+missing. The readiness gate's own reports and the
 first-load apply reports are not on the volume: those commands run from a checkout on the host, never in the container, and the gate
-judges the newest state each run rather than carrying history. A container that already holds reports in the old
-`/var/tmp` location (none are known) can copy them with `docker cp <container>:/var/tmp/ims-reconciliation-pack-reports/. /srv/ims/state/reconciliation-pack-reports/` run as uid 1001.
+judges the newest state each run rather than carrying history. Reports left in the old `/var/tmp` location of a container are not migrated (none are known).
 
 ### Smoke test
 
