@@ -10,6 +10,59 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.0.0 - 2026-12-18
+
+### Operator actions (breaking)
+
+- **Container hosts only:** re-run `deploy/bin/host-bootstrap.sh` from a checkout at the merged sha so the new `readiness-snapshot.mjs` helper is installed. Then, as root, run `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json --pack-mirror /var/lib/ims-readiness/reconciliation-pack-reports` immediately before every readiness gate run (the mirror is believed for 10 minutes), and run the gate as `ims` with `npm run readiness:gate -- --phase <P> --database-url-file <file> --pack-report-dir /var/lib/ims-readiness/reconciliation-pack-reports`. The container image needs `test`, `readlink` and `du`. A refused mirror refresh deletes the previous mirror, so the gate is NO-GO (pack items unreadable) until the helper succeeds. The non-container stage host (systemd) needs no change.
+- No database migration in this release.
+
+### The readiness gate can read the reconciliation pack chain on a container host (a root-made mirror)
+
+- Operations: `deploy/bin/readiness-snapshot.mjs` takes a new `--pack-mirror <dir>` option (and `--pack-mirror-account <name>`, default `ims`). It copies the pack's report chain out of the serving container with `docker cp`, refuses the whole copy on a symlink, a non-regular or hard-linked file, a file name inside a run directory the pack never writes, or a deeper tree (the pack's lock and claim files, unpublished runs and leftover temporary files are left out), refuses a mirror location whose ancestors are not root-controlled, and replaces an existing directory only if it is empty or a root-owned previous mirror (stamp required), makes it `root:<ims group>` (directories 0750, files 0640), writes a `MIRROR.json` stamp (copy time, slot, release, source) and swaps it into place. Argument parsing is now strict.
+- The readiness gate reads a directory that carries a `MIRROR.json` only if the stamp is root-owned, well-formed and under 10 minutes old; otherwise every pack item is unreadable with a fixed message. The chain verifier is unchanged and now also accepts a root-owned 0750 run directory (an `ims`-owned one must still be 0700). A directory without a stamp, which is every stage-host and checkout run, is read exactly as before.
+- This removes the "known limit" that made the gate NO-GO at every phase on a container host because uid 1001's private chain was unreadable to `ims`.
+
+#### Operator actions
+
+Production container host only; the stage host needs nothing. Re-run `deploy/bin/host-bootstrap.sh` from a checkout at the merged sha (it installs the new helper), then as root `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json --pack-mirror /var/lib/ims-readiness/reconciliation-pack-reports`, then as `ims` `npm run readiness:gate -- --phase <P> --database-url-file <file> --pack-report-dir /var/lib/ims-readiness/reconciliation-pack-reports`. Repeat the root step immediately before every gate run (the mirror is believed for 10 minutes). Check once that `docker cp` from the bind-mounted state path produces the expected run directories.
+
+Docs: docs/installation.md and deploy/README.md updated; no help-docs change, the gate is operator-only.
+
+### The pack chain host mirror is harder to abuse and fails closed more often (ops)
+
+- Operations: `deploy/bin/readiness-snapshot.mjs --pack-mirror` now probes the pack source inside the container before copying (it must exist, be a real directory with no symlink in its path, and be under 512 MiB by `du`): only a source that does not exist yet is an empty mirror, every other docker failure is a refusal (it used to map any "no such file or directory" to an empty mirror that replaced a good one). The copy has its own 180 s timeout, is refused (and the staging copy removed) when the host measures more than 512 MiB or 25,000 entries after `docker cp` (disk use during the copy is bounded only by the timeout and `du`), and is refused at once when it contains the pack's `.run.lock`, which the pack holds for its whole run: re-run after the pack finishes. A refused refresh (including a refusal before the mirror step) now renames the previous stamped mirror aside and deletes it (an older green could otherwise outlive a newer red for its 10 minutes); a cleanup failure after a successful swap is a warning with exit 0 instead of "mirror was not made"; leftover `.pack-mirror-*` directories are removed only when older than 30 minutes, so a concurrent run's live directory survives; a previous mirror whose stamp or run directories others can write is never replaced. The helper's `main` is exported for tests.
+- The readiness gate reads a stamped mirror under a root-only trust policy (directory, ancestors, run directories and files must be root's, no hard-linked report file), and compares the stamp's slot and release with the serving deployment: another slot or release, or an unreadable deployment, makes every pack item unreadable.
+- Tests: end to end as root (a real `root:group` 0750/0640 mirror read by another uid through the group bit), the failed-swap restore, the cleanup warning, and `main()` wiring and exit codes.
+
+#### Operator actions
+
+Production container host only: re-run `deploy/bin/host-bootstrap.sh` from a checkout at the merged sha so the new helper is installed. A refused refresh now deletes the mirror, so the gate is NO-GO (pack items unreadable) until the helper succeeds. A stale `.run.lock` left by a crashed pack run blocks the mirror until it is cleared. The container image needs `test`, `readlink` and `du`. Nothing else changes in how the helper and the gate are run.
+
+Docs: docs/installation.md and deploy/README.md updated; no help-docs change, the gate is operator-only.
+
+### The pack chain mirror helper serialises its runs, its caps can be raised, and the gate reads a mirror consistently (ops)
+
+- Operations: `deploy/bin/readiness-snapshot.mjs --pack-mirror` now writes the deployment snapshot, then takes a root-only lock file (`.pack-mirror.lock` in the mirror's parent directory, made whole by a hard link, holding its pid and process start time) for the whole refresh and for the removal after a refusal. A second run that cannot get it stops at once without touching the mirror or the leftover directories (and so does not remove the previous mirror, which still expires by its stamp) and says so; a lock left by a process that no longer exists (pid and start time checked), or an unparseable one (its content is not `<pid> <start time>`) older than 30 minutes, is taken over; a run releases only the lock file it made. A run stopped by the lock now exits 3 (busy), distinct from 1 (a refusal) and 2 (usage); the lock's own leftover temporary and moved-away files are swept once half an hour old, and a moved-away lock that cannot be given back is left in place (the helper says two runs may be active) rather than deleted. The sweep is best effort per entry (a file that vanishes mid-sweep never fails a refresh), a lock whose temporary file was swept while the run was paused is retried and then busy rather than treated as no lock, and the busy log line starts with "Busy:". Before, two overlapping runs could delete each other's fresh mirror or aside directory.
+- The 512 MiB and 25,000-entry caps remain the defaults (the entry cap already fits the reader's 5,000 runs of three files) and can be changed in the helper's environment with `IMS_PACK_MIRROR_MAX_BYTES` and `IMS_PACK_MIRROR_MAX_ENTRIES` (plain positive integers; a bad value is a refusal; `sudo` strips them, so pass them through it). The refusal messages name the variable.
+- The readiness gate reads the mirror's stamp again after reading the chain: if it changed in between (the helper swapped the mirror mid-read) every pack item is unreadable for that run and the next run reads a settled mirror, and a directory that had no stamp is checked again for one after the chain read, so a swap that falls between the two looks is caught as well.
+- When a refused refresh removed the previous mirror but could not delete the renamed-aside copy, the helper no longer says a previous mirror "may still be believed": it says the mirror is gone (the gate fails closed) and names the leftover to delete.
+- Tests: lock contention (the loser touches nothing, release after success and refusal, dead-owner takeover), the cap override and its validation, the stamp changing or vanishing mid-read, the aside-only deletion failure message, the give-back failing with EEXIST, the same inode with other content, a missing parent (the no-op lock), a creation error other than EEXIST, an unreadable lock (EACCES), the sweep of the lock's own debris, the busy exit code with the --out snapshot still written, and a stamp appearing after the chain read of an unstamped directory.
+
+#### Operator actions
+
+Production container host only: re-run `deploy/bin/host-bootstrap.sh` from a checkout at the merged sha so the new helper is installed. If a helper run ever reports that the lock is held and no run is under way, delete `.pack-mirror.lock` beside the mirror directory. Raise `IMS_PACK_MIRROR_MAX_BYTES` only if a real chain is refused for size.
+
+Docs: docs/installation.md and deploy/README.md updated; no help-docs change, the gate is operator-only.
+
+### The pack mirror's gate read and lock helper: remaining low-priority follow-ups (ops)
+
+- Operations: the readiness gate now also compares the pack mirror directory's identity (device and inode, by lstat) before and after reading the chain, for a stamped and an unstamped mirror alike. A swap that leaves a directory carrying the very same stamp (or none) used to pass the stamp comparison; it is now `unreadable` for that run (the existing "changed while it was being read" message), as is a directory that can no longer be looked at.
+- `deploy/bin/readiness-snapshot.mjs --pack-mirror`: the lock's own debris (`.pack-mirror.lock.tmp-*`, `.pack-mirror.lock.stale-*`) is swept only once it is six hours old (`LOCK_LEFTOVER_MIN_AGE_MS`), because a clock step moves file times by hours; the staging directories keep their half hour. A failure to list the parent directory is a warning, never a failed refresh. Once the lock's hard link succeeds the lock is held: an already-vanished temporary file afterwards is ignored instead of triggering a retry (which would have reported a lock this run itself holds as busy). When the temporary file vanishes before it can be linked, twice, the Busy text says so with the error code instead of saying another run is competing. The give-back-failure text says the six-hour age counts from when the lock was created.
+- Tests: the gate's directory swap (stamped and unstamped), the debris window (an hour-old file survives), an unlistable parent, a temporary file gone after the link, the "vanished" Busy text and the `Busy:` log prefix, and an old regular file and an old symlink named like a staging directory (both survive).
+
+Docs: docs/installation.md ("The pack chain mirror") and deploy/README.md updated; no help-docs change, the gate is operator-only.
+
 ## 9.0.0 - 2026-12-18
 
 ### Operator actions (breaking)
