@@ -146,6 +146,15 @@ test('UPDATE state: a postcode- or city-scoped store rate never gets a state fro
   }
 })
 
+test('UPDATE state: a scoped store rate with a non-empty wrong state keeps it: finding, no change (Canary Islands, state TF)', () => {
+  const input = consistent()
+  input.woo = input.woo.map((w) => (w.id === '3' ? { ...w, state: 'TF', postcode: '35*;38*', city: '' } : w))
+  input.mappings = input.mappings.map((m) => (m.externalTaxRateId === '3' ? mapOf(input.woo.find((w) => w.id === '3')!, 'rCAN') : m))
+  const p = plan(input)
+  assert.deepEqual(p.changes, [])
+  assert.deepEqual(p.findings.map((f) => `${f.code}:${f.wooId}`).sort(), ['REGION_NOT_APPLIED_SCOPED:3', 'SCOPE_NOT_RECORDABLE:3'])
+})
+
 test('UPDATE state: an unscoped store rate whose IMS name states a region still gets the state (no regression)', () => {
   const input = consistent()
   input.woo = input.woo.map((w) => (w.id === '4' ? { ...w, state: '', postcode: '', city: '' } : w))

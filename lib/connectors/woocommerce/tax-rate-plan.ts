@@ -148,7 +148,7 @@ export type WooTaxBlocker = { code: WooTaxBlockerCode; imsRateId: string; wooId:
 export const WOO_TAX_FINDING_CODES = {
   IMS_PERCENT_UNREADABLE: 'the IMS percentage cannot be read, so the rate is not planned',
   SCOPE_NOT_RECORDABLE: 'the store rate has a postcode or a city, which IMS cannot record: left as it is (R13 reports it as REGION_UNVERIFIED)',
-  REGION_NOT_APPLIED_SCOPED: 'the IMS rate name states a region, but the store rate is already scoped by postcode or city (a country may define no states at all, as Portugal does), so setting a state on it would stop it matching any customer: the state is left as it is and the rate stays linked',
+  REGION_NOT_APPLIED_SCOPED: 'the IMS rate name states a region that the store rate state does not (the state is empty or another one), but the store rate is scoped by postcode or city (a country may define no states at all, as Portugal does), so setting a state on it could stop it matching any customer: the state is left as it is, the other fields are still planned, and the rate stays linked. Check a non-empty state by hand. The reconciliation pack (R13) still reports this rate as REGION_DIFFERS: a known, accepted difference for postcode- or city-scoped regional rates',
   REGION_NOT_RECORDED: 'the store rate has a state that the IMS rate name does not state; the writer never clears a state (clearing it would widen the rate), so the difference stays until the owner settles it',
   COUNTRY_NOT_RECORDED: 'the store rate has a country and the IMS rate has none; the writer never clears a country, so the difference stays until the owner settles it',
   REGION_NAME_UNREADABLE: 'the IMS rate name may state a region in a form the name parser does not read: the store rate state is left as it is',
