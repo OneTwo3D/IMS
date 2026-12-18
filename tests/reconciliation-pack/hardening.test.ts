@@ -9,7 +9,7 @@ import { PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../.
 import { defaultItems, newRunId, publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
 import { ReportInvalid, buildReport, deriveExitCode, parseReport, sha256Hex, verifyEvidence, type ItemInput, type ReportInput } from '../../lib/reconciliation-pack/report.ts'
 import { canonicalKey } from '../../lib/reconciliation-pack/identity.ts'
-import { readPackChain } from '../../lib/reconciliation-pack/trend.ts'
+import { readPackChain, runDirProblem } from '../../lib/reconciliation-pack/trend.ts'
 import { NOW, at, cleanup, itemFromComparison, key, scratchDir } from './helpers.ts'
 
 /** A small evidence cap, so the cut is exercised without a hundred thousand entries. */
@@ -161,4 +161,17 @@ test('a run directory that is group-readable (0750) is not a published directory
   assert.equal(chainCode(dir), 'ok')
   writeFileSync(path.join(dir, 'README'), 'not a run directory')
   assert.equal(chainCode(dir), 'ok', 'unrelated names are ignored, not trusted as reports')
+})
+
+test('runDirProblem: a root-owned 0750 run directory (the host mirror) is fine, anything group/other-writable or foreign is refused', () => {
+  const dir = (uid: number, mode: number) => ({ isDirectory: true, isSymlink: false, uid, mode })
+  assert.equal(runDirProblem(dir(0, 0o750), 1001), false, 'root 0750 (the mirror)')
+  assert.equal(runDirProblem(dir(0, 0o700), 1001), false)
+  assert.equal(runDirProblem(dir(0, 0o770), 1001), true, 'root but group-writable')
+  assert.equal(runDirProblem(dir(0, 0o757), 1001), true, 'root but other-writable')
+  assert.equal(runDirProblem(dir(1001, 0o700), 1001), false, 'mine, private')
+  assert.equal(runDirProblem(dir(1001, 0o750), 1001), true, 'mine but group-readable (stage keeps refusing)')
+  assert.equal(runDirProblem(dir(1002, 0o700), 1001), true, 'another account')
+  assert.equal(runDirProblem({ isDirectory: true, isSymlink: true, uid: 0, mode: 0o700 }, 1001), true, 'a symlink')
+  assert.equal(runDirProblem({ isDirectory: false, isSymlink: false, uid: 0, mode: 0o700 }, 1001), true, 'not a directory')
 })

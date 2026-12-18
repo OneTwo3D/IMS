@@ -4,7 +4,8 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 
 import { collectGateResults, type GateDeps } from '../../lib/ops/readiness-gate-collect.ts'
-import { assessPackItem, assessPackItems, combineDerivations, readNewestPackReport, type PackAssessContext, type PackReportRead } from '../../lib/ops/readiness-gate-pack.ts'
+import { PACK_MIRROR_STAMP_FILE, assessPackItem, assessPackItems, assessPackMirrorStamp, combineDerivations, readNewestPackReport, type PackAssessContext, type PackReportRead } from '../../lib/ops/readiness-gate-pack.ts'
+import { SNAPSHOT_MAX_AGE_MS } from '../../lib/ops/artefact-identity.ts'
 import { PACK_ITEMS } from '../../lib/ops/readiness-gate-constants.ts'
 import { decideVerdict, type CheckResult } from '../../lib/ops/readiness-gate.ts'
 import { PACK_CADENCE_MAX_AGE_MS, PACK_ITEM_IDS, getPackItem, itemApplicability, type PackItemId } from '../../lib/reconciliation-pack/constants.ts'
@@ -447,4 +448,50 @@ test('R1 is read like R9: VENDOR_READS_OFF alone is not available, an item still
   assert.equal(assessPackItem({ record: packRecord('P1', { items: { R1: packPass('R1') } }) }, 'R1', ctx()).kind, 'pass')
   assert.equal(itemApplicability('R1', 'P0'), 'not-applicable')
   assert.equal(assessPackItem({ record: packRecord('P1', { items: { R1: packPass('R1') } }) }, 'R1', ctx({ phase: 'P0' })).kind, 'not-available', 'the catalogue says R1 does not apply at P0, whatever the report says')
+})
+
+// ---- the root-made host mirror (MIRROR.json stamp) ------------------------------------------------------
+
+const SHA = 'a'.repeat(40)
+const stamp = (over: Record<string, unknown> = {}, at: Date = NOW) => ({ version: 1, copiedAt: at.toISOString(), slot: 'blue', release: SHA, sourceDir: '/var/lib/onetwoinventory/reconciliation-pack-reports', ...over })
+
+test('mirror stamp: fresh is accepted; 11 minutes old, in the future and a bad shape are refused with fixed text', () => {
+  assert.equal(assessPackMirrorStamp(stamp(), NOW), null)
+  assert.equal(assessPackMirrorStamp(stamp({}, new Date(NOW.getTime() - SNAPSHOT_MAX_AGE_MS + 1000)), NOW), null)
+  assert.match(assessPackMirrorStamp(stamp({}, new Date(NOW.getTime() - 11 * 60_000)), NOW)!, /11 minutes old/)
+  assert.match(assessPackMirrorStamp(stamp({}, new Date(NOW.getTime() + 10 * 60_000)), NOW)!, /future/)
+  for (const bad of [null, [], 'x', stamp({ version: 2 }), stamp({ slot: 'red' }), stamp({ release: 'abc' }), stamp({ sourceDir: '' }), stamp({ copiedAt: 'nope' }), stamp({ copiedAt: 5 })]) {
+    assert.ok(assessPackMirrorStamp(bad, NOW) !== null, JSON.stringify(bad))
+  }
+})
+
+test('mirror on disk: no stamp = unchanged (stage), a fresh stamp reads the chain, a stale or forged one makes every item unreadable', () => {
+  const trustSelf = {}
+  const dir = scratch()
+  publish(dir, T2)
+  assert.ok('record' in readNewestPackReport(dir, NOW, trustSelf), 'no stamp: read exactly as before')
+  writeFileSync(path.join(dir, PACK_MIRROR_STAMP_FILE), JSON.stringify(stamp()), { mode: 0o640 })
+  const fresh = readNewestPackReport(dir, NOW, trustSelf)
+  assert.ok('record' in fresh)
+  const stale = readNewestPackReport(dir, new Date(NOW.getTime() + 20 * 60_000), trustSelf)
+  assert.ok('untrusted' in stale && /minutes old/.test(stale.untrusted) && /as root again/.test(stale.untrusted))
+  const results = assessPackItems(stale, ctx({ phase: 'P0' }))
+  assert.ok(PACK_ITEM_IDS.every((id) => results[id].kind !== 'pass'), 'a stale mirror passes nothing')
+  // not written by root: the default policy (root only) refuses a file this account wrote
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const forged = readNewestPackReport(dir, NOW)
+    assert.ok('untrusted' in forged && /not written by root/.test(forged.untrusted))
+  }
+  writeFileSync(path.join(dir, PACK_MIRROR_STAMP_FILE), 'not json', { mode: 0o640 })
+  assert.ok('untrusted' in readNewestPackReport(dir, NOW, trustSelf))
+  chmodSync(path.join(dir, PACK_MIRROR_STAMP_FILE), 0o666)
+  assert.ok('untrusted' in readNewestPackReport(dir, NOW, trustSelf), 'a group/other-writable stamp is refused')
+})
+
+test('mirror on disk: a stamp that is a symlink is refused', () => {
+  const dir = scratch()
+  publish(dir, T2)
+  writeFileSync(path.join(dir, 'real.json'), JSON.stringify(stamp()), { mode: 0o640 })
+  symlinkSync(path.join(dir, 'real.json'), path.join(dir, PACK_MIRROR_STAMP_FILE))
+  assert.ok('untrusted' in readNewestPackReport(dir, NOW, {}))
 })

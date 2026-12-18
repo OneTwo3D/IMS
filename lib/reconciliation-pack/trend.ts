@@ -2,7 +2,7 @@
  * THE TREND READER: every published pair, verified, and the chain between them.
  *
  * It trusts nothing it finds. The report directory and every ancestor must be ones only root or this account can
- * modify; every run directory is a real 0700-class directory; every file is opened once with O_NOFOLLOW and
+ * modify; every run directory is a real directory (0700-class when this account owns it; a root-owned one may be 0750, the host mirror); every file is opened once with O_NOFOLLOW and
  * digested over the very bytes that are then parsed (`readTrustedRegularFileBytes`). A pair is accepted only if
  * the JSON parses strictly, names its Markdown and its evidence by sha256 and those match, and every derived
  * value (summary, exit code, per-item counts) equals what the evidence and items imply. Then the chain: reports
@@ -17,7 +17,7 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
-import { checkAncestors, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
+import { checkAncestors, readTrustedRegularFileBytes, type ComponentInfo } from '@/lib/ops/published-report'
 import { MAX_EVIDENCE_BYTES, MAX_REPORTS_READ, MAX_REPORT_JSON_BYTES, PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN, type PackChainCode, type PackItemId, type PackOutcome } from '@/lib/reconciliation-pack/constants'
 import { RUN_ID_RE, ReportInvalid, extractSettlingLines, parseReport, sha256Hex, verifyEvidence, type ReportRecord, type SettlingLine } from '@/lib/reconciliation-pack/report'
 
@@ -31,11 +31,25 @@ function refuse(code: PackChainCode, runId: string | null = null): ChainResult {
   return { ok: false, code, runId }
 }
 
-function runDirProblem(dir: string): boolean {
+/**
+ * Whether a run directory must be refused, from its lstat facts alone (pure, so it is unit-tested with synthetic values).
+ * A symlink or a non-directory is always a problem. A directory this account owns must be private (0700-class: no group or
+ * other bits). A ROOT-owned directory may be group-readable (0750): it is the root-made host mirror of the container's chain
+ * (deploy/bin/readiness-snapshot.mjs --pack-mirror), which only root can write; it is a problem only if group or others can
+ * WRITE it. Any other owner is a problem.
+ */
+export function runDirProblem(info: ComponentInfo, myUid: number): boolean {
+  if (info.isSymlink || !info.isDirectory) return true
+  if (info.uid === myUid) return (info.mode & 0o077) !== 0
+  if (info.uid === 0) return (info.mode & 0o022) !== 0
+  return true
+}
+
+function runDirProblemAt(dir: string): boolean {
   try {
     const info = lstatSync(dir)
     const me = typeof process.getuid === 'function' ? process.getuid() : 0
-    return info.isSymbolicLink() || !info.isDirectory() || (info.uid !== 0 && info.uid !== me) || (info.mode & 0o077) !== 0
+    return runDirProblem({ isDirectory: info.isDirectory(), isSymlink: info.isSymbolicLink(), uid: info.uid, mode: info.mode }, me)
   } catch { return true }
 }
 
@@ -54,7 +68,7 @@ export function readPackChain(reportDir: string): ChainResult {
   let unpublished = 0
   for (const runId of candidates) {
     const dir = path.join(reportDir, runId)
-    if (runDirProblem(dir)) return refuse('PAIR_INVALID', runId)
+    if (runDirProblemAt(dir)) return refuse('PAIR_INVALID', runId)
     let jsonBytes: Buffer
     try { jsonBytes = readTrustedRegularFileBytes(path.join(dir, PACK_REPORT_JSON), MAX_REPORT_JSON_BYTES) } catch (error) {
       if (isMissing(error)) { unpublished += 1; continue }

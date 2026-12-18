@@ -26,7 +26,10 @@
  */
 
 import { lstatSync } from 'node:fs'
+import path from 'node:path'
 
+import { SNAPSHOT_MAX_AGE_MS } from '@/lib/ops/artefact-identity'
+import { readTrustedRegularFile, type TrustPolicy } from '@/lib/ops/published-report'
 import type { CheckResult } from '@/lib/ops/readiness-gate'
 import { PACK_ITEMS, type PackItemId, type ReadinessPhase } from '@/lib/ops/readiness-gate-constants'
 import { PACK_CADENCE_MAX_AGE_MS, PACK_ITEM_IDS_BY_SCHEMA, PACK_LEGACY_SCHEMA_VERSION, PACK_OUTCOMES, getPackItem, itemApplicability, type PackOutcome } from '@/lib/reconciliation-pack/constants'
@@ -35,13 +38,57 @@ import { readPackChain } from '@/lib/reconciliation-pack/trend'
 
 export type PackReportRead = { none: string } | { untrusted: string } | { record: ReportRecord }
 
-/** The newest report in `dir`, or why there is none. Throws only for an error it cannot classify (the caller makes that unreadable). */
-export function readNewestPackReport(dir: string): PackReportRead {
+/** The stamp file the root-owned host mirror carries (deploy/bin/readiness-snapshot.mjs --pack-mirror). Never a run id, so the chain reader ignores it. */
+export const PACK_MIRROR_STAMP_FILE = 'MIRROR.json'
+const MAX_STAMP_BYTES = 64 * 1024
+const MIRROR_SKEW_MS = 60_000
+const FULL_SHA = /^[0-9a-f]{40}$/
+
+/**
+ * Whether a parsed mirror stamp is acceptable at `now`: version 1, a slot, a full release sha, the source directory, and a copy time that is not in the
+ * future (beyond a minute of clock skew) and no older than the deployment snapshot's limit. Returns a FIXED reason or null; nothing from the file reaches the text.
+ */
+export function assessPackMirrorStamp(parsed: unknown, now: Date): string | null {
+  const v = parsed as Record<string, unknown> | null
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return 'the mirror stamp is not a JSON object'
+  if (v.version !== 1 || (v.slot !== 'blue' && v.slot !== 'green') || typeof v.release !== 'string' || !FULL_SHA.test(v.release) || typeof v.sourceDir !== 'string' || v.sourceDir.length === 0) return 'the mirror stamp has the wrong shape'
+  const at = typeof v.copiedAt === 'string' ? Date.parse(v.copiedAt) : Number.NaN
+  if (!Number.isFinite(at)) return 'the mirror stamp has no readable copiedAt'
+  const age = now.getTime() - at
+  if (age < -MIRROR_SKEW_MS) return 'the mirror stamp claims to be from the future'
+  if (age > SNAPSHOT_MAX_AGE_MS) return `the mirror is ${Math.round(age / 60_000)} minutes old (limit ${SNAPSHOT_MAX_AGE_MS / 60_000})`
+  return null
+}
+
+const MIRROR_FIX = 'run readiness-snapshot.mjs --pack-mirror as root again'
+
+/**
+ * The newest report in `dir`, or why there is none. Throws only for an error it cannot classify (the caller makes that unreadable).
+ *
+ * A directory that carries a MIRROR.json is the root-made host mirror of the container's chain: the stamp must be root-written (`stampPolicy`) and fresh,
+ * or nothing in it is used. A directory without one is read as before (the stage path: the chain written by this account).
+ */
+export function readNewestPackReport(dir: string, now: Date = new Date(), stampPolicy: TrustPolicy = { allowedUids: [0], refuseHardlinks: true }): PackReportRead {
   try {
     lstatSync(dir)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { none: 'the reconciliation pack report directory does not exist' }
     throw error
+  }
+  const stampFile = path.join(dir, PACK_MIRROR_STAMP_FILE)
+  let hasStamp = true
+  try { lstatSync(stampFile) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    hasStamp = false
+  }
+  if (hasStamp) {
+    let problem: string | null
+    try {
+      problem = assessPackMirrorStamp(JSON.parse(readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy)), now)
+    } catch {
+      problem = 'the mirror stamp is missing, unreadable or not written by root'
+    }
+    if (problem !== null) return { untrusted: `the reconciliation pack mirror is not trusted (${problem}); ${MIRROR_FIX}` }
   }
   const chain = readPackChain(dir)
   // The code is one of the pack's closed words; nothing from a file reaches the text.
