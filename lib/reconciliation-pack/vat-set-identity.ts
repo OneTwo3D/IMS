@@ -19,7 +19,7 @@
  *   (xeroReportTaxType of the IMS rate against the live ReportTaxType).
  *   Two more identities close what an equal percentage leaves open: the Woo rate's class against the class its IMS mapping recorded (CLASS_DIFFERS; empty is "standard"),
  *   a positive-percentage Woo rate must apply to shipping (SHIPPING_NOT_TAXED; a zero rate is exempt), the Woo compound flag against the IMS isCompound (COMPOUND_DIFFERS), and the ordered components of the IMS rate against the Xero type's (COMPONENTS_DIFFER, the re-key's componentMeaningDifference).
- *   REGION: IMS has no region field; it records a region only as the name suffix ("PT-30 VAT"). A Woo rate's state must equal it (REGION_DIFFERS); where IMS records none and the Woo rate is regional or shares country and class with another region, it is REGION_UNVERIFIED (a finding, never a pass), so a swapped pair of regional mappings cannot pass.
+ *   REGION: IMS has no region field; it records a region only as the name suffix ("PT-30 VAT"). A Woo rate's state must equal it (REGION_DIFFERS), except that a postcode- or city-scoped rate with an EMPTY state is only the note REGION_BY_POSTCODE (the scope carries the region; not a finding); where IMS records none and the Woo rate is regional or shares country and class with another region, it is REGION_UNVERIFIED (a finding, never a pass), so a swapped pair of regional mappings cannot pass.
  *
  * Every row carries ZERO OR MORE reasons from a closed list; no reasons means the identity is identical across the systems it is in.
  */
@@ -82,8 +82,14 @@ export const VAT_SET_REASONS = {
 export type VatSetReason = keyof typeof VAT_SET_REASONS
 export const VAT_SET_REASON_LIST = Object.keys(VAT_SET_REASONS) as VatSetReason[]
 
+/** Informational notes: listed beside a row, never a finding (a row with only notes is identical). */
+export const VAT_SET_NOTES = {
+  REGION_BY_POSTCODE: 'the IMS rate name states a region ("PT-30 VAT" is region 30), but the WooCommerce rate has no state and is scoped by a postcode or a city (a country may define no states at all, as Portugal does): the region is applied by that scope in the store, which R13 cannot verify. Not a difference and not a finding; check the postcodes or the city by hand',
+} as const
+export type VatSetNote = keyof typeof VAT_SET_NOTES
+
 export type VatSetSystem = 'woo' | 'ims' | 'xero'
-export type VatSetRow = { system: VatSetSystem; id: string; reasons: VatSetReason[]; /** Both names, only on an IMS row with XERO_NAME_DIFFERS (ims, xero) and a Woo row with WOO_NAME_DIFFERS (ims, woo). */ names?: { ims: string; xero?: string; woo?: string } }
+export type VatSetRow = { system: VatSetSystem; id: string; reasons: VatSetReason[]; /** Informational notes, only when there are some. Never a finding. */ notes?: VatSetNote[]; /** Both names, only on an IMS row with XERO_NAME_DIFFERS (ims, xero) and a Woo row with WOO_NAME_DIFFERS (ims, woo). */ names?: { ims: string; xero?: string; woo?: string } }
 export type VatSetSummary = {
   inScope: Record<VatSetSystem, number>
   identical: Record<VatSetSystem, number>
@@ -167,9 +173,9 @@ export function compareVatSetIdentity(input: VatSetInput): VatSetRow[] {
 
   const rows: VatSetRow[] = []
   const nameDifferences = new Map<string, { ims: string; xero?: string; woo?: string }>()
-  const add = (system: VatSetSystem, id: string, reasons: Set<VatSetReason>): void => {
+  const add = (system: VatSetSystem, id: string, reasons: Set<VatSetReason>, notes: readonly VatSetNote[] = []): void => {
     const names = (system === 'ims' && reasons.has('XERO_NAME_DIFFERS')) || (system === 'woo' && reasons.has('WOO_NAME_DIFFERS')) ? nameDifferences.get(`${system}|${id}`) : undefined
-    rows.push({ system, id, reasons: VAT_SET_REASON_LIST.filter((reason) => reasons.has(reason)), ...(names === undefined ? {} : { names }) })
+    rows.push({ system, id, reasons: VAT_SET_REASON_LIST.filter((reason) => reasons.has(reason)), ...(names === undefined ? {} : { names }), ...(notes.length === 0 ? {} : { notes: [...notes] }) })
   }
 
   // The checks between an IMS rate and its live Xero type (shared by the IMS row).
@@ -199,6 +205,7 @@ export function compareVatSetIdentity(input: VatSetInput): VatSetRow[] {
 
   for (const woo of input.woo) {
     const reasons = new Set<VatSetReason>()
+    const notes: VatSetNote[] = []
     const target = mappedTo.get(woo.id)
     const ims = target === undefined ? undefined : ratesById.get(target)
     if (target === undefined || ims === undefined) reasons.add('WOO_UNMAPPED')
@@ -223,7 +230,9 @@ export function compareVatSetIdentity(input: VatSetInput): VatSetRow[] {
       const wooState = regionToken(woo.state, wooCountry)
       const hasExtra = woo.postcode.trim() !== '' || woo.city.trim() !== ''
       if (recorded !== null) {
-        if (wooState !== recorded) reasons.add('REGION_DIFFERS')
+        // A postcode- or city-scoped store rate with NO state carries its region by that scope (a country may define no states, as Portugal does): not a difference, a note. A non-empty state that differs, or an unscoped mismatch, is still REGION_DIFFERS.
+        if (wooState === '' && hasExtra) notes.push('REGION_BY_POSTCODE')
+        else if (wooState !== recorded) reasons.add('REGION_DIFFERS')
         else if (hasExtra) reasons.add('REGION_UNVERIFIED')
       } else if (wooState !== '' || hasExtra || (regionsByCountryClass.get(`${wooCountry}|${normaliseClass(woo.class)}`)?.size ?? 0) > 1) reasons.add('REGION_UNVERIFIED')
       // Same rule as the VAT difference report (WOO_SHIPPING_NOT_TAXED), judged on its reference percentage: the ACTIVE live Xero type's, else the IMS rate's. Only for a rate that report also judges (an in-scope IMS rate).
@@ -231,7 +240,7 @@ export function compareVatSetIdentity(input: VatSetInput): VatSetRow[] {
       const reference = (liveType !== undefined && liveType.status === 'ACTIVE' ? xeroPercent(liveType) : null) ?? imsValue
       if (imsInScopeIds.has(ims.id) && !woo.shipping && reference !== null && reference.gt(0)) reasons.add('SHIPPING_NOT_TAXED')
     }
-    add('woo', woo.id, reasons)
+    add('woo', woo.id, reasons, notes)
   }
 
   for (const rate of imsInScope) {

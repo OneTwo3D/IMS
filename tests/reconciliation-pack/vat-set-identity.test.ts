@@ -599,3 +599,28 @@ test('two IMS rates on one Xero type are still a DUPLICATE_MAPPING (the IMS side
   assert.ok(reasonsOf(rows, 'ims', 'rZ').includes('DUPLICATE_MAPPING'))
   assert.ok(reasonsOf(rows, 'ims', 'rZ2').includes('DUPLICATE_MAPPING'))
 })
+
+test('REGION_BY_POSTCODE: a postcode- or city-scoped rate with an EMPTY state against a regional IMS name is a note, not a difference; a wrong non-empty state and an unscoped mismatch still are', () => {
+  const rowOf = (rows: VatSetRow[], id: string): VatSetRow => rows.find((row) => row.system === 'woo' && row.id === id)!
+  // Madeira as the store has it: state empty, postcodes 90* to 94*.
+  for (const scope of [{ postcode: '90*;91*;92*;93*;94*' }, { city: 'Funchal' }]) {
+    const madeira = base(); madeira.woo = madeira.woo.map((w) => (w.id === '4' ? { ...w, state: '', ...scope } : w))
+    const rows = compareVatSetIdentity(madeira)
+    assert.deepEqual(reasonsOf(rows, 'woo', '4'), [], 'no difference')
+    assert.deepEqual(rowOf(rows, '4').notes, ['REGION_BY_POSTCODE'])
+    assert.deepEqual(rows.filter((row) => row.reasons.length > 0), [], 'the whole set is clean')
+    assert.equal(summariseVatSet(rows).identical.woo, 4)
+  }
+  // No note on a rate that needs none.
+  assert.equal(rowOf(compareVatSetIdentity(base()), '4').notes, undefined)
+  // A scoped rate with a non-empty state that is not the IMS region is still a difference, and has no note.
+  const wrong = base(); wrong.woo = wrong.woo.map((w) => (w.id === '4' ? { ...w, state: '20', postcode: '90*' } : w))
+  const wrongRows = compareVatSetIdentity(wrong)
+  assert.deepEqual(reasonsOf(wrongRows, 'woo', '4'), ['REGION_DIFFERS'])
+  assert.equal(rowOf(wrongRows, '4').notes, undefined)
+  // An unscoped mismatch (state empty, no postcode or city) is still a difference.
+  const unscoped = base(); unscoped.woo = unscoped.woo.map((w) => (w.id === '4' ? { ...w, state: '' } : w))
+  assert.deepEqual(reasonsOf(compareVatSetIdentity(unscoped), 'woo', '4'), ['REGION_DIFFERS'])
+  // The note is not a reason.
+  assert.ok(!VAT_SET_REASON_LIST.includes('REGION_BY_POSTCODE' as never))
+})

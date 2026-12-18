@@ -269,6 +269,12 @@ async function runR13(context: VendorItemContext): Promise<ItemInput> {
         if (row.reasons.length === 0) vendorLeg.push({ key })
         legPopulation.add(canonicalKey(key))
       }
+      // An informational note is listed identical on both sides: never a finding.
+      for (const note of row.notes ?? []) {
+        const key = setKey(row.system, row.id, note)
+        imsLeg.push({ key }); vendorLeg.push({ key })
+        legPopulation.add(canonicalKey(key))
+      }
     }
     const leg = compareItem('R13', { ims: imsLeg, vendor: vendorLeg, imsComplete: true, vendorComplete: true, population: legPopulation, emptyProof: walked.value.total === 0 ? 'vendor-total-zero' : undefined })
     if (leg.status === 'compared' && outcomeOfComparison(leg).outcome === 'fail') return fromComparison('R13', leg, [IMS, WOO], ['VENDOR_LIST_UNPROVEN'])
@@ -302,6 +308,12 @@ async function runR13(context: VendorItemContext): Promise<ItemInput> {
     for (const key of keys) {
       ims.push({ key })
       if (row.reasons.length === 0) vendor.push({ key })
+      population.add(canonicalKey(key))
+    }
+    // An informational note (REGION_BY_POSTCODE) is listed identical on both sides: never a finding.
+    for (const note of row.notes ?? []) {
+      const key = setKey(row.system, row.id, note)
+      ims.push({ key }); vendor.push({ key })
       population.add(canonicalKey(key))
     }
   }

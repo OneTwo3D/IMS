@@ -743,3 +743,23 @@ test('THE UK ZERO-RATED RATE on the REAL store shape (lib/tax/eu-vat-seed.json: 
     }
   }
 })
+
+test('BLOCKER: an unmapped postcode- or city-scoped store rate with the name, country and class of a regional IMS rate is a twin whatever its state (no dead CREATE); an unscoped one with another state is not', () => {
+  for (const scope of [{ postcode: '90*;91*;92*;93*;94*' }, { city: 'Funchal' }]) {
+    const input = consistent()
+    input.rates.push(ims('rPT', { name: 'PT-30 VAT', countryCode: 'PT' }))
+    input.woo.push(woo('70', { name: 'PT-30 VAT', country: 'PT', state: '', ...scope }))
+    const p = plan(input)
+    assert.deepEqual(p.blockers, [{ code: 'UNMAPPED_TWIN', imsRateId: 'rPT', wooId: '70' }])
+  }
+  // The same rate without a scope and with another state is not a twin (existing behaviour).
+  const unscoped = consistent()
+  unscoped.rates.push(ims('rPT', { name: 'PT-30 VAT', countryCode: 'PT' }))
+  unscoped.woo.push(woo('70', { name: 'PT-30 VAT', country: 'PT', state: '20' }))
+  assert.deepEqual(plan(unscoped).blockers, [])
+  // A scoped rate of another name or country is not a twin.
+  const other = consistent()
+  other.rates.push(ims('rPT', { name: 'PT-30 VAT', countryCode: 'PT' }))
+  other.woo.push(woo('70', { name: 'PT-20 VAT', country: 'PT', state: '', postcode: '90*' }), woo('71', { name: 'PT-30 VAT', country: 'ES', state: '', postcode: '90*' }))
+  assert.deepEqual(plan(other).blockers, [])
+})

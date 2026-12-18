@@ -1,0 +1,6 @@
+### R13 no longer reports a difference for postcode-scoped regional rates; the tax-rate plan blocks a scoped twin (tax)
+
+- R13 compared the region the IMS rate name states ("PT-30 VAT" is region 30) with the state of the store rate. The live Madeira rate has no state (WooCommerce defines none for Portugal) and is scoped by postcodes 90* to 94*, so R13 reported REGION_DIFFERS on every run and the pack could never be clean. A store rate with a postcode or a city and an empty state, against an IMS name that states a region, now carries only the informational note REGION_BY_POSTCODE (listed as an identical row, never a finding; the scope applies the region in the store, which R13 cannot verify). A scoped rate with a non-empty state that differs, and any unscoped mismatch, are still REGION_DIFFERS.
+- The tax-rate plan's twin check now treats an unmapped store rate with the same name, country and class that has a postcode or a city as a twin whatever its state, so it raises the UNMAPPED_TWIN blocker instead of planning a CREATE of a dead "PT-30 VAT" with state 30. The REGION_NOT_APPLIED_SCOPED text no longer says R13 reports REGION_DIFFERS.
+
+Docs: docs/installation.md updated (R13 and the tax-rate plan); no help-docs change, the pack and the plan are operator-only.
