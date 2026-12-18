@@ -14,6 +14,25 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.1.0',
+    date: '2026-12-18',
+    title: 'Book-only stock transfers from the returns warehouse, tax-rate plan and R13 fixes for scoped regional rates, and GDPR erasure hardening',
+    summary: 'Non-breaking release, no operator action. Two additive nullable or defaulted columns (stock_transfers skipWmsGoodsIn and skipWmsGoodsInById, sales_orders derivedCopiesVerifiedAt) are applied by the normal migrate step. A stock transfer from a binding\'s returns-to warehouse into the binding\'s own warehouse can be booked without a goods-in notice; the WooCommerce tax-rate plan and reconciliation pack R13 no longer mishandle postcode- or city-scoped regional rates such as Madeira; the ASN booked-in callback stores an allowlisted projection instead of the raw body; and the derived-copy erasure reconcile no longer gives up after three days.',
+    userMessage: 'IMS 10.1 adds a Book only, no goods-in notice option on stock transfers from the returns warehouse into the bound warehouse, so units the warehouse has already moved can be booked in IMS without raising a goods-in notice.',
+    userHighlights: [
+      'Stock transfers: a Book only, no goods-in notice box, shown only when the source is a binding\'s Returns go to warehouse and the destination is that binding\'s own warehouse. The stock moves as in an ordinary transfer, but no goods-in notice is raised.',
+      'Tax: the tax-rate plan never sets a state on a postcode- or city-scoped store rate, and the reconciliation pack no longer reports a difference for the Madeira, Azores and Canary Islands postcode-scoped rates.',
+      'Privacy: the warehouse booked-in callback no longer stores the raw request body, and erased orders stay under reconciliation until no derived copy is left.',
+    ],
+    technicalHighlights: [
+      'Database migrations are additive only: stock_transfers.skipWmsGoodsIn (default false) and skipWmsGoodsInById, and sales_orders.derivedCopiesVerifiedAt (nullable, no backfill). Applied by the normal migrate step.',
+      'The flagged transfer is validated at create and again at dispatch; the ASN create is refused for every warehouse connector for a flagged transfer.',
+      'R13 reads postcodes and cities from the store rate; a state-less rate whose postcodes lie inside the known prefixes of the region named by the IMS rate gets the informational note REGION_BY_POSTCODE; the plan adds REGION_NOT_APPLIED_SCOPED and treats a scoped unmapped same-name rate as an UNMAPPED_TWIN blocker.',
+      'New database tests for the erasure (tests only, no behaviour change).',
+      'ASN booked-in payload is an allowlisted projection; rows stored earlier keep their raw body until retention compacts them (processed rows only). Derived-copy erasure reconcile drains oldest-first, 200 orders per run.',
+    ],
+  },
+  {
     version: '10.0.0',
     date: '2026-12-18',
     title: 'The readiness gate reads the reconciliation pack chain on a container host through a root-made mirror',
