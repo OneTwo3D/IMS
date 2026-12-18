@@ -9,6 +9,6 @@
 
 On an existing container host, add `RECONCILIATION_PACK_REPORT_DIR=/var/lib/onetwoinventory/reconciliation-pack-reports` to `/etc/ims/ims.env` (the image sets the same default; production preflight fails if the value is invalid, or, in the image (`IMS_RUNTIME=container`, new), outside the state volume) and re-run `deploy/bin/host-bootstrap.sh` so `/srv/ims/state/reconciliation-pack-reports` exists with the right owner (1001:1001, 0750); the pack creates the directory itself if it is missing. No stage-host change.
 
-Known limit: the readiness gate run on the host cannot read the container's chain (it is private to uid 1001 and the gate refuses root), so the gate's pack items R1-R15 are `unreadable` on a container host, which is NO-GO at P2 on every run until this is solved (tracked separately). `docker exec ... ls` only lets you inspect the files. Not a regression: the chain was never host-readable.
+Known limit: the readiness gate run on the host cannot read the container's chain (it is private to uid 1001 and the gate refuses root), so the gate's pack items R1-R16 are `unreadable` on a container host, and an unreadable item blocks in every phase, so the gate is NO-GO at P0, P1 and P2 on every run until this is solved (tracked separately). `docker exec ... ls` only lets you inspect the files. Not a regression: the chain was never host-readable.
 
 Docs: deploy/README.md, docs/installation.md and docs/development.md updated; no help-docs change, the pack is operator-only.
