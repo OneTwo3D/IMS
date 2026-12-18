@@ -4,7 +4,7 @@ import { isAnotherBindingsReturnsWarehouse, validateWmsReturnsWarehouse, WMS_BIN
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
-import { isQuarantineWarehouseType, QUARANTINE_WMS_BINDING_REFUSAL, readReturnConditionCheckEnabled, RETURN_CONDITIONS, wmsUnsellableReturnRefusal } from '@/lib/domain/inventory/quarantine-warehouse'
+import { isQuarantineWarehouseType, QUARANTINE_WMS_BINDING_REFUSAL, returnsOnlyWarehouseIds, readReturnConditionCheckEnabled, RETURN_CONDITIONS, wmsUnsellableReturnRefusal } from '@/lib/domain/inventory/quarantine-warehouse'
 import { parseShopIossNumber, SHOP_IOSS_NUMBER_SETTING } from '@/lib/domain/accounting/shop-ioss-number'
 import { randomUUID } from 'node:crypto'
 
@@ -486,6 +486,8 @@ export type MintsoftDashboardData = {
   returnConditionCheckEnabled: boolean
   /** The 3PL write-off route per bound warehouse code, as the server's refusal computes it (loadWmsWriteOffRoute); a code not listed is UNKNOWN. */
   writeOffRouteByWarehouseCode: Record<string, WmsWriteOffRoute>
+  /** Codes of the returns-only warehouses (an active binding's Returns go to, and no binding's main warehouse): an unsellable return staged there may be booked into IMS quarantine. */
+  returnsOnlyWarehouseCodes: string[]
 }
 
 export type MintsoftAdjustmentReasonOption = {
@@ -1749,7 +1751,16 @@ export async function getMintsoftDashboardData(): Promise<MintsoftDashboardData>
     writeOffRouteByWarehouseCode: returnConditionCheckEnabled
       ? await writeOffRoutesByWarehouseCode(db, bindings, enabledWmsConnectorIds(pluginState))
       : {},
+    returnsOnlyWarehouseCodes: await loadReturnsOnlyWarehouseCodes(),
   }
+}
+
+/** The codes of the returns-only warehouses, by the same domain helper the restock server check uses (every connector's bindings, not only Mintsoft's). */
+async function loadReturnsOnlyWarehouseCodes(): Promise<string[]> {
+  const returning = await db.externalWmsBinding.findMany({ where: { active: true, returnsWarehouseId: { not: null } }, select: { returnsWarehouseId: true } })
+  const ids = await returnsOnlyWarehouseIds(db, returning.map((binding) => binding.returnsWarehouseId))
+  if (ids.size === 0) return []
+  return (await db.warehouse.findMany({ where: { id: { in: [...ids] } }, select: { code: true } })).map((warehouse) => warehouse.code)
 }
 
 export async function getMintsoftOnboardingConnectionData(): Promise<MintsoftOnboardingConnectionData> {
@@ -2502,16 +2513,23 @@ export async function saveMintsoftBinding(
   // Omitted = the returns warehouse is not part of this save: it is neither validated nor written (the align-down reason handler and the other
   // saves that are not about it leave it out, so a stale value from an open page can never overwrite it). null clears it.
   const returnsWarehouseChange = data.returnsWarehouseId !== undefined
-  if (data.returnsWarehouseId) {
+  const nextReturnsWarehouseId = data.returnsWarehouseId ?? null
+  {
     const current = data.id
-      ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true } }))?.returnsWarehouseId ?? null
+      ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true, active: true } }))
       : null
-    const refusal = await validateWmsReturnsWarehouse(db, {
-      returnsWarehouseId: data.returnsWarehouseId,
-      bindingId: data.id ?? null,
-      unchanged: data.returnsWarehouseId === current,
-    })
-    if (refusal) return { success: false, error: refusal }
+    // The effective value: the incoming one, else the stored one. Checked when it changes, and again when an inactive binding is (re)activated
+    // (the warehouse may have become another binding's main warehouse, or been flagged for sale or sync, while the binding was inactive).
+    const effective = returnsWarehouseChange ? nextReturnsWarehouseId : (current?.returnsWarehouseId ?? null)
+    const reactivating = (data.active ?? true) && current != null && !current.active
+    if (effective && (returnsWarehouseChange || reactivating)) {
+      const refusal = await validateWmsReturnsWarehouse(db, {
+        returnsWarehouseId: effective,
+        bindingId: data.id ?? null,
+        unchanged: !reactivating && effective === (current?.returnsWarehouseId ?? null),
+      })
+      if (refusal) return { success: false, error: reactivating ? `This binding cannot be re-activated: its Returns go to warehouse is no longer valid. ${refusal} Change Returns go to and save again.` : refusal }
+    }
   }
   // The other direction: an active binding's main warehouse cannot be another binding's returns warehouse (saving, and re-activating an inactive binding).
   if ((data.active ?? true) && await isAnotherBindingsReturnsWarehouse(db, data.warehouseId, data.id ?? null)) {
@@ -2534,7 +2552,7 @@ export async function saveMintsoftBinding(
     syncFrequencyMinutes: Math.max(1, Math.trunc(data.syncFrequencyMinutes ?? 60)),
     reportRecipients,
     alignDownReasonId: nextStockSyncMode === 'ALIGN_TO_WMS' ? alignDownReasonId : null,
-    ...(returnsWarehouseChange ? { returnsWarehouseId: data.returnsWarehouseId ?? null } : {}),
+    ...(returnsWarehouseChange ? { returnsWarehouseId: nextReturnsWarehouseId } : {}),
     ...(discrepancyThresholds
       ? { discrepancyThresholds }
       : { discrepancyThresholds: Prisma.JsonNull }),
@@ -2675,7 +2693,7 @@ export async function saveMintsoftBinding(
     const bindingDiff = diffConfigSnapshots(
       auditedBindingSnapshot(existingBindingForAudit),
       // An omitted returns warehouse is not written, so the after image keeps the row's own value.
-      auditedBindingSnapshot({ ...bindingData, returnsWarehouseId: returnsWarehouseChange ? (data.returnsWarehouseId ?? null) : (existingBindingForAudit?.returnsWarehouseId ?? null) }) ?? {},
+      auditedBindingSnapshot({ ...bindingData, returnsWarehouseId: returnsWarehouseChange ? nextReturnsWarehouseId : (existingBindingForAudit?.returnsWarehouseId ?? null) }) ?? {},
     )
     await logActivity({
       entityType: 'SYNC',
