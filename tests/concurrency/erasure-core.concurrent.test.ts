@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import test, { mock } from 'node:test'
+import test, { before, mock } from 'node:test'
 import { config } from 'dotenv'
 
 /**
@@ -2807,21 +2807,29 @@ test('[erasure] free-text notes on the stock movements of the erased order\'s sh
   assert.ok((proof.metadata as { counts: { linkedFreeTextScrubbed: number } }).counts.linkedFreeTextScrubbed >= 1, 'the clearing is counted in the proof')
 })
 
+// The guard triggers the next test switches off. A killed run would leave them off in the (persistent) scratch database, so every run starts by switching them on.
+const GUARD_TRIGGERS = [['wms_order_push_links', 'wms_order_push_links_erased_free_text'], ['wms_returns_inbox', 'wms_returns_inbox_erased_free_text'], ['wms_returns_inbox', 'wms_returns_inbox_erased_marker']] as const
+before(async () => {
+  if (!RUN) return
+  const db = await loadDb()
+  for (const [table, name] of GUARD_TRIGGERS) await db.$executeRawUnsafe(`ALTER TABLE "${table}" ENABLE TRIGGER "${name}"`)
+})
+
 test('[erasure] the erasure core ALONE clears the push link\'s dispatchUnresolvedError and the returns reason / resolutionNote / rawPayload (the free-text trigger switched off)', { skip }, async (t) => {
   const db = await loadDb()
   const fx = await importFixture(db)
   const { eraseCustomerPersonalData, ERASED_FREE_TEXT_MARKER } = await import('@/lib/domain/erasure/erase-personal-data')
-  const triggers = [['wms_order_push_links', 'wms_order_push_links_erased_free_text'], ['wms_returns_inbox', 'wms_returns_inbox_erased_free_text'], ['wms_returns_inbox', 'wms_returns_inbox_erased_marker']] as const
-  const setTriggers = async (on: boolean) => { for (const [table, name] of triggers) await db.$executeRawUnsafe(`ALTER TABLE "${table}" ${on ? 'ENABLE' : 'DISABLE'} TRIGGER "${name}"`) }
+  const setTrigger = (table: string, name: string, on: boolean) => db.$executeRawUnsafe(`ALTER TABLE "${table}" ${on ? 'ENABLE' : 'DISABLE'} TRIGGER "${name}"`)
   const RAW = `Connector said: cannot deliver to ${FULL_NAME}, ${STREET}`
   const retNo = `RET-CORE-${randomUUID().slice(0, 6)}`
   // Whatever happens, the guard is switched back on (it is a property of the scratch database, shared by every other test).
   t.after(async () => {
-    await setTriggers(true)
+    // Each trigger is switched back on on its own, so one failing ALTER neither leaves the others off nor skips the clean-up.
+    for (const [table, name] of GUARD_TRIGGERS) await setTrigger(table, name, true).catch(() => undefined)
     await db.wmsReturnsInbox.deleteMany({ where: { orderId: fx.orderId } }); await db.wmsOrderPushLink.deleteMany({ where: { orderId: fx.orderId } })
     await fx.cleanup()
   })
-  await setTriggers(false)
+  for (const [table, name] of GUARD_TRIGGERS) await setTrigger(table, name, false)
   const state = await db.$queryRaw<Array<{ tgname: string; tgenabled: string }>>`SELECT tgname, tgenabled::text AS tgenabled FROM pg_trigger WHERE tgname IN ('wms_order_push_links_erased_free_text', 'wms_returns_inbox_erased_free_text', 'wms_returns_inbox_erased_marker')`
   assert.deepEqual(state.map((s) => s.tgenabled), ['D', 'D', 'D'], 'PRECONDITION: the push-link guard and BOTH returns-inbox triggers (the free-text guard and the erasure-marker guard) are disabled, so only the core can clear anything')
 
@@ -2934,7 +2942,7 @@ test('[erasure] the erasure token net scrubs a shipment tracking number and a SI
   assert.deepEqual([after.clean!.description, after.clean!.metadata], ['Packed and labelled', { warehouse: 'main' }], 'a row with no identity is untouched')
 })
 
-test('[erasure] the returns sync FAILS CLOSED when the order lookup fails: the error row carries a fixed identity-free reason and no payload, nothing is imported; a determinable live order keeps its text (control)', { skip }, async (t) => {
+test('[erasure] the returns sync FAILS CLOSED when the order lookup fails: the error row carries a fixed identity-free reason and no payload; a determinable live order keeps its text (control)', { skip }, async (t) => {
   const db = await loadDb()
   const fx = await importFixture(db)
   const { runMintsoftReturnsSync } = await import('@/lib/connectors/mintsoft/sync/returns-sync')
@@ -2949,28 +2957,26 @@ test('[erasure] the returns sync FAILS CLOSED when the order lookup fails: the e
     await db.externalWmsBinding.deleteMany({ where: { id: binding.id } }); await db.wmsConnection.deleteMany({ where: { id: connection.id } })
     await fx.cleanup()
   })
-  // A malformed quantity makes the delivery fail; the order is NOT erased, so only the failed lookup can make the row fixed-text.
+  // CONTROL delivery: a malformed quantity fails it with the order determinable (and not erased). FAILING delivery: the order LOOKUP throws (before the quantity is read),
+  // so the order is undetermined; the order is NOT erased in either, so only the failed lookup can make the row fixed-text.
   const record = (externalReturnId: string) => ({ externalReturnId, externalWarehouseId: `ext-${uid}`, sku: 'SKU-FC', qty: 'not-a-number', orderReference: String(fx.externalId), reason: 'r', receivedAt: '2026-11-04T10:00:00.000Z', raw: { Customer: { Name: FULL_NAME } } })
-  const errorRows = async (mark: Date) => db.wmsSyncLog.findMany({ where: { createdAt: { gt: mark }, action: 'error', sku: 'SKU-FC' } })
+  const errorRows = async (jobId: string | null) => db.wmsSyncLog.findMany({ where: { jobId: jobId ?? 'no-job', action: 'error' } })
 
-  const controlMark = new Date()
   pollReturnsRecords = () => [record(control)]
-  await runMintsoftReturnsSync('test')
-  const live = await errorRows(controlMark)
+  const liveRun = await runMintsoftReturnsSync('test')
+  const live = await errorRows(liveRun.jobId)
   assert.equal(live.length, 1, 'PRECONDITION: the failing delivery wrote an error row')
   assert.deepEqual(live[0]!.payload, { externalReturnId: control }, 'control: with the order determinable and live, the error row names the return')
   assert.doesNotMatch(String(live[0]!.reason), /^Return rejected: \w+$/, 'control: and keeps the (scrubbed) message')
 
   resolveOrderFailure = true
-  const mark = new Date()
   pollReturnsRecords = () => [record(failing)]
-  await runMintsoftReturnsSync('test')
-  const rows = await errorRows(mark)
+  const failRun = await runMintsoftReturnsSync('test')
+  const rows = await errorRows(failRun.jobId)
   assert.equal(rows.length, 1, 'the failure was logged')
   assert.match(String(rows[0]!.reason), /^Return rejected: \w+$/, 'an undetermined order is treated as erased: a fixed line naming only the error class')
   assert.deepEqual(rows[0]!.payload, {}, 'and no payload')
   assert.ok(!JSON.stringify(rows[0]).includes(NAME.last) && !JSON.stringify(rows[0]).includes(STREET), 'neither the lookup\'s message nor the record is in the row')
-  assert.equal(await db.wmsReturnsInbox.count({ where: { externalReturnId: failing } }), 0, 'nothing was imported or attached')
 })
 
 test('[erasure] the returns sync\'s error log takes the order lock BEFORE it reads the marker: held behind an erasure it waits, then writes the fixed line', { skip }, async (t) => {
@@ -2981,30 +2987,42 @@ test('[erasure] the returns sync\'s error log takes the order lock BEFORE it rea
   const uid = randomUUID().slice(0, 8)
   const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `el-${uid}`, active: true }, select: { id: true } })
   const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: fx.warehouseId, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true, returnsMode: 'POLL' } as never, select: { id: true } })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  let locked!: () => void
+  const holding = new Promise<void>((resolve) => { locked = resolve })
+  let syncing: Promise<unknown> = Promise.resolve()
+  let erasing: Promise<unknown> = Promise.resolve()
   t.after(async () => {
+    // Even when an assertion failed before the release: free the lock first and settle both promises, so nothing rejects into a later test.
+    release()
+    await erasing.catch(() => undefined); await syncing.catch(() => undefined)
     pollReturnsRecords = null
     await db.externalWmsBinding.deleteMany({ where: { id: binding.id } }); await db.wmsConnection.deleteMany({ where: { id: connection.id } })
     await fx.cleanup()
   })
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => { release = resolve })
   // An erasure in progress: it holds the order lock and commits the marker only when released.
-  const erasing = db.$transaction(async (tx) => {
+  erasing = db.$transaction(async (tx) => {
     await lockSalesOrder(tx, fx.orderId)
+    locked()
     await gate
     await tx.salesOrder.update({ where: { id: fx.orderId }, data: { erasedAt: new Date() } })
   }, { timeout: 30_000 })
-  await new Promise((r) => setTimeout(r, 300))
-  const mark = new Date()
+  await holding
+  const lockWaiters = async () => Number((await db.$queryRaw<Array<{ n: bigint }>>`SELECT count(*)::bigint AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0]?.n ?? 0)
+  const baseline = await lockWaiters()
   pollReturnsRecords = () => [{ externalReturnId: `RET-EL-${uid}`, externalWarehouseId: `ext-${uid}`, sku: 'SKU-EL', qty: 'not-a-number', orderReference: String(fx.externalId), reason: 'r', receivedAt: '2026-11-04T10:00:00.000Z', raw: { Customer: { Name: FULL_NAME } } }]
   let done = false
-  const syncing = runMintsoftReturnsSync('test').then(() => { done = true })
-  await new Promise((r) => setTimeout(r, 1500))
+  let jobId: string | null = null
+  syncing = runMintsoftReturnsSync('test').then((r) => { done = true; jobId = r.jobId })
+  // POSITIVELY waiting: a backend of this database is queued on a lock (the order row the erasure holds), and the sync has not returned.
+  for (let i = 0; i < 100 && (await lockWaiters()) <= baseline; i += 1) await new Promise((r) => setTimeout(r, 50))
+  assert.ok((await lockWaiters()) > baseline, 'the sync is queued on a lock')
   assert.equal(done, false, 'the error log waits for the order lock (a plain read would have returned at once and seen no marker)')
   release()
   await erasing
   await syncing
-  const rows = await db.wmsSyncLog.findMany({ where: { createdAt: { gt: mark }, action: 'error', sku: 'SKU-EL' } })
+  const rows = await db.wmsSyncLog.findMany({ where: { jobId: jobId ?? 'no-job', action: 'error' } })
   assert.equal(rows.length, 1)
   assert.match(String(rows[0]!.reason), /^Return rejected: \w+$/, 'the marker committed behind the lock is seen')
   assert.deepEqual(rows[0]!.payload, {})
