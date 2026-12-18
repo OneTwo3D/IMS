@@ -93,30 +93,51 @@ export async function scrubAccountingDerivedCopiesInTx(tx: Client, orderIds: str
 }
 
 /**
- * HOW FAR BACK THE RECONCILE LOOKS FOR ERASURES, with a margin. The reconcile is driven by the SUBJECTS (orders erased, or whose customer was erased, within this
- * window), never by the age of a row: a row that is OLD but was updated by a transaction that overlapped the erasure commit (the writer's trigger snapshot saw the
- * order live) is revisited like any other. Every derived store is searched through the subject's keys (order id, its refund ids, the order url).
+ * WHICH SUBJECTS THE RECONCILE REVISITS. A subject is an erased order (its own erasedAt, or its customer's gdprAnonymisedAt) that is NOT YET VERIFIED:
+ * `sales_orders.derivedCopiesVerifiedAt` is NULL or older than the erasure. The reconcile is driven by the SUBJECTS, never by the age of a row (a row that is
+ * OLD but was updated by a transaction that overlapped the erasure commit, the writer's trigger snapshot having seen the order live, is revisited like any
+ * other), and never by a time window: a subject stays pending until a COMPLETED pass (every statement ran, nothing dirty left for it) stamps it. A cron that
+ * was down or failing for any length of time therefore loses nothing; the backlog drains on the runs after it. Every derived store is searched through the
+ * subject's keys (order id, its refund ids, the order url).
  */
-export const DERIVED_RECONCILE_WINDOW = Prisma.sql`interval '3 days'`
-/** Rows changed per statement, and the most statements-rounds one run makes before it reports what is left instead of draining it. */
+export const DERIVED_RECONCILE_SETTLE = Prisma.sql`interval '1 hour'`
+/** Rows changed per statement, and the most statement-rounds one run makes before it reports what is left instead of draining it. */
 export const DERIVED_RECONCILE_BATCH = 500
 export const DERIVED_RECONCILE_MAX_ROUNDS = 20
+/** Subjects taken per run, oldest erasure first: the per-run work is bounded, a long backlog drains over several runs. */
+export const DERIVED_RECONCILE_SUBJECT_BATCH = 200
 
-export type DerivedReconcileResult = { changed: number; remaining: number; rounds: number }
+export type DerivedReconcileResult = {
+  changed: number
+  /** Derived rows still dirty for the subjects of THIS run (0 = the pass completed). The cron treats > 0 as a failure. */
+  remaining: number
+  rounds: number
+  /** Subjects this run examined. */
+  subjects: number
+  /** Subjects this run proved clean and stamped verified. */
+  verified: number
+  /** Subjects still pending after this run (beyond the subject batch, or erased too recently to settle); informational, not a failure. */
+  pending: number
+}
 
-// The erased subjects of the window and their keys, as CTEs shared by every statement below.
-const subjects = Prisma.sql`
-  subj AS (SELECT o."id" FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId"
-            WHERE o."erasedAt" >= now() - ${DERIVED_RECONCILE_WINDOW} OR c."gdprAnonymisedAt" >= now() - ${DERIVED_RECONCILE_WINDOW}),
+// The erasure instant of an order: the later of its own and its customer's.
+const erasedAtOf = Prisma.sql`greatest(o."erasedAt", c."gdprAnonymisedAt")`
+const subjectScope = Prisma.sql`(o."erasedAt" IS NOT NULL OR c."gdprAnonymisedAt" IS NOT NULL)
+  AND (o."derivedCopiesVerifiedAt" IS NULL OR o."derivedCopiesVerifiedAt" < ${erasedAtOf})`
+
+// The subjects of one run (their ids passed in) and their keys, as CTEs shared by every statement below.
+const subjectsOf = (ids: string[]) => Prisma.sql`
+  subj AS (SELECT unnest(${text(ids)}) AS "id"),
   refs AS (SELECT s."id" AS "refId", 'SalesOrder' AS "refType" FROM subj s
            UNION ALL SELECT r."id", 'SalesOrderRefund' FROM "sales_order_refunds" r WHERE r."orderId" IN (SELECT "id" FROM subj))`
 
 const notificationDirty = Prisma.sql`(t."title" <> 'Notification redacted' OR t."message" <> 'The text of this notification was removed by a personal-data erasure.')`
 const notificationSubject = Prisma.sql`t."actionUrl" ~ '^/sales/[^/?#]+' AND substring(t."actionUrl" from '^/sales/([^/?#]+)') IN (SELECT "id" FROM subj)`
 
-async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRaw'>): Promise<number> {
+async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRaw'>, ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0
   const left = await client.$queryRaw<Array<{ n: bigint }>>`
-    WITH ${subjects}
+    WITH ${subjectsOf(ids)}
     SELECT (SELECT count(*) FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
              WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty})
          + (SELECT count(*) FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
@@ -128,13 +149,27 @@ async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRa
 
 /**
  * Finish what the triggers could not see: rows written by a transaction that overlapped an erasure's commit. Idempotent; runs from the email-outbox cron.
- * Drains in bounded batches until nothing is left or MAX_ROUNDS is reached; the caller must treat `remaining > 0` as a failure (the cron does).
+ *
+ * DURABLE: takes the oldest pending subjects (at most `subjectBatch`), drains their dirty rows in bounded batches, and ONLY WHEN THE PASS COMPLETED with
+ * nothing left stamps them `derivedCopiesVerifiedAt`. A pass that throws, or leaves rows (`remaining > 0`), stamps nothing: the same subjects come up again
+ * on the next run. An erasure younger than DERIVED_RECONCILE_SETTLE is scrubbed on every run but not stamped yet, because a writer whose transaction
+ * straddled the erasure commit may still be about to commit its stale copy. The caller must treat `remaining > 0` as a failure (the cron does).
  */
-export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>, batch = DERIVED_RECONCILE_BATCH, maxRounds = DERIVED_RECONCILE_MAX_ROUNDS): Promise<DerivedReconcileResult> {
+export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>, batch = DERIVED_RECONCILE_BATCH, maxRounds = DERIVED_RECONCILE_MAX_ROUNDS, subjectBatch = DERIVED_RECONCILE_SUBJECT_BATCH): Promise<DerivedReconcileResult> {
+  // The pass instant is read BEFORE anything is scanned: a stamp can only ever claim "clean as of the start of this pass".
+  const started = (await client.$queryRaw<Array<{ t: Date }>>`SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS t`)[0]!.t
+  const picked = await client.$queryRaw<Array<{ id: string; settled: boolean }>>`
+    SELECT o."id", ${erasedAtOf} <= ${started}::timestamp - ${DERIVED_RECONCILE_SETTLE} AS "settled"
+      FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId"
+     WHERE ${subjectScope}
+     ORDER BY ${erasedAtOf} ASC, o."id" ASC
+     LIMIT ${subjectBatch}`
+  const ids = picked.map((p) => p.id)
   let changed = 0
   let rounds = 0
-  while (rounds < maxRounds) {
+  while (ids.length > 0 && rounds < maxRounds) {
     rounds += 1
+    const subjects = subjectsOf(ids)
     const events = Number(await client.$executeRaw`
       UPDATE "accounting_events" x SET "linesJson" = gdpr_scrub_contact(x."linesJson", gdpr_event_keeps_contact_name(x))
        WHERE x."id" IN (WITH ${subjects} SELECT e."id" FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
@@ -157,5 +192,17 @@ export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClie
     changed += round
     if (round === 0) break
   }
-  return { changed, remaining: await remainingDerived(client), rounds }
+  const remaining = await remainingDerived(client, ids)
+  // Stamp only the settled subjects of a pass that completed. A re-check inside the UPDATE keeps a subject whose erasure moved on meanwhile pending.
+  let verified = 0
+  const settledIds = picked.filter((p) => p.settled).map((p) => p.id)
+  if (remaining === 0 && settledIds.length > 0) {
+    verified = Number(await client.$executeRaw`
+      UPDATE "sales_orders" o SET "derivedCopiesVerifiedAt" = ${started}::timestamp
+        FROM "sales_orders" o2 LEFT JOIN "customers" c ON c."id" = o2."customerId"
+       WHERE o."id" = o2."id" AND o."id" = ANY(${text(settledIds)}) AND ${erasedAtOf} <= ${started}::timestamp`)
+  }
+  const pendingRows = await client.$queryRaw<Array<{ n: bigint }>>`
+    SELECT count(*) AS n FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId" WHERE ${subjectScope}`
+  return { changed, remaining, rounds, subjects: ids.length, verified, pending: Number(pendingRows[0]?.n ?? 0) }
 }

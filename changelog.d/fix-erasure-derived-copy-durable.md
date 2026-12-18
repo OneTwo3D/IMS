@@ -1,0 +1,2 @@
+Fixed: the derived-copy erasure reconcile no longer gives up on an erased order after three days. Each erased order stays a subject until a completed pass proves no derived accounting copy or notification text is left (new `sales_orders.derivedCopiesVerifiedAt`, expand-only, no backfill: existing erased orders are re-checked once); a failed or partial pass marks nothing done, and a backlog drains oldest-first, 200 orders per run.
+Docs: docs/installation.md (erasure section).
