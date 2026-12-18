@@ -4909,6 +4909,7 @@ export async function createMintsoftTransferAsn(
           id: true,
           reference: true,
           status: true,
+          skipWmsGoodsIn: true,
           toWarehouseId: true,
           toWarehouse: {
             select: {
@@ -4971,6 +4972,9 @@ export async function createMintsoftTransferAsn(
       if (transfer.status !== 'IN_TRANSIT') {
         return refuse('Mintsoft ASNs can only be created for transfers that are already in transit.')
       }
+
+      // Re-checked under the transfer lock: the early check above ran before it.
+      if (transfer.skipWmsGoodsIn) return refuse(SKIP_WMS_GOODS_IN_ASN_REFUSAL)
 
       const productLinks = transfer.lines.length === 0
         ? []

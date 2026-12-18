@@ -492,6 +492,19 @@ export async function updateTransferDraft(
     })
     const updatedRow = await mapRow(updated)
     if (skipWmsGoodsIn && !existing.skipWmsGoodsIn) await logSkipWmsGoodsIn(id, updatedRow)
+    if (!skipWmsGoodsIn && existing.skipWmsGoodsIn) {
+      const setter = existing.skipWmsGoodsInById
+        ? await db.user.findUnique({ where: { id: existing.skipWmsGoodsInById }, select: { name: true } })
+        : null
+      await logActivity({
+        entityType: 'STOCK_TRANSFER',
+        entityId: id,
+        action: 'skip_wms_goods_in_cleared',
+        tag: 'stock',
+        description: `Transfer ${updatedRow.reference}: "book only, no goods-in notice" was cleared (it had been set by ${setter?.name ?? 'an unknown user'}); a goods-in notice can be raised for it again`,
+        metadata: { reference: updatedRow.reference, skipWmsGoodsIn: false, previouslySetById: existing.skipWmsGoodsInById },
+      })
+    }
 
     return { success: true, transfer: updatedRow }
   } catch (e) {
@@ -531,7 +544,7 @@ export async function dispatchTransfer(id: string): Promise<TransferResult> {
       // The flag was checked when it was set; the binding may have been re-pointed since, so check again before stock moves.
       if (transfer.skipWmsGoodsIn) {
         const refusal = await validateSkipWmsGoodsIn(tx, { fromWarehouseId: transfer.fromWarehouseId, toWarehouseId: transfer.toWarehouseId })
-        if (refusal) throw new Error(refusal)
+        if (refusal) throw new Error(`${refusal} The warehouse binding has changed since this draft was saved: edit the draft and untick the box (it is cleared when you save), then dispatch.`)
       }
 
       // vp70: a draft with no lines would otherwise flip to IN_TRANSIT with no

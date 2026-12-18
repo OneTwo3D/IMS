@@ -147,7 +147,8 @@ export async function createWmsTransferAsn(
   // mintsoft-sync.ts:createMintsoftTransferAsn → requirePermission('stock_control.transfer')
   await requirePermission('stock_control.transfer')
   // A transfer booked without a goods-in notice never raises an ASN, for any connector.
-  if (typeof transferId === 'string' && (await findSkipWmsGoodsInTransferIds(db, [transferId])).has(transferId)) {
+  const transferKey = typeof transferId === 'string' ? transferId : transferId == null ? '' : String(transferId)
+  if (transferKey && (await findSkipWmsGoodsInTransferIds(db, [transferKey])).has(transferKey)) {
     return { success: false, error: SKIP_WMS_GOODS_IN_ASN_REFUSAL }
   }
   const resolved = await resolveWmsAsn()

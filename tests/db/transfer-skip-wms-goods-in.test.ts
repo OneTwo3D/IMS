@@ -11,7 +11,7 @@ import { config } from 'dotenv'
  *  - the flag and who set it are stored, and the activity log carries the entry;
  *  - a non-qualifying pair is refused and nothing is written (no transfer row);
  *  - dispatch + receive of a flagged transfer leave the same stock levels, movements (type, qty, value) and cost layers as an unflagged twin;
- *  - the connector-neutral ASN facade refuses to create an ASN for the flagged transfer and offers none, and the unflagged twin is not refused.
+ *  - the connector-neutral ASN facade refuses to create an ASN for the flagged transfer and the unflagged twin is not refused (the state read and the dispatch re-check are unit-tested in tests/transfer-skip-wms-goods-in-asn.test.ts and tests/transfer-skip-wms-goods-in-dispatch.test.ts).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 
