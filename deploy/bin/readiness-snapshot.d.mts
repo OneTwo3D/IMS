@@ -22,6 +22,8 @@ export function accountGid(passwdText: string, account: string): number
 export const PACK_LOCK_FILE: string
 export const PACK_MIRROR_MAX_BYTES: number
 export const PACK_MIRROR_MAX_ENTRIES: number
+export const PACK_MIRROR_LOCK_FILE: string
+export const STALE_STAGING_RE: RegExp
 export const PACK_COPY_TIMEOUT_MS: number
 export const STALE_STAGING_MIN_AGE_MS: number
 export type MirrorDeps = {
@@ -32,14 +34,25 @@ export type MirrorDeps = {
   rootUid?: number
   ancestorUids?: number[]
   lstat?: (p: string) => { uid: number; mode: number; isDirectory: () => boolean; isSymbolicLink: () => boolean }
+  env?: Record<string, string | undefined>
+  caps?: { maxBytes: number; maxEntries: number }
+  pid?: number
+  isAlive?: (pid: number, startTicks: string) => boolean
+  lockRename?: (from: string, to: string) => void
+  nowMs?: number
 }
+export type InvalidationResult = { status: 'clear'; detail?: undefined } | { status: 'kept' | 'aside-remains'; detail: string }
+export type MirrorLock = { held: true; release: () => void } | { held: false; busy: string }
+export function packMirrorCaps(env?: Record<string, string | undefined>): { maxBytes: number; maxEntries: number }
+export function acquireMirrorLock(target: string, deps?: Partial<MirrorDeps>): MirrorLock
+export function describeInvalidation(result: InvalidationResult): string
 export function assertCopyWithinCaps(root: string, maxBytes?: number, maxEntries?: number): void
 export function mirrorPackChain(
   opts: { name: string; slot: string; release: string; envJson: string; target: string; imsGid: number; outFile?: string },
   deps: MirrorDeps,
   now?: Date,
 ): { runs: number; source: string; warnings: string[] }
-export function invalidateMirror(target: string, deps?: Pick<MirrorDeps, 'rootUid' | 'ancestorUids' | 'lstat' | 'rename' | 'remove'>): string | null
+export function invalidateMirror(target: string, deps?: Pick<MirrorDeps, 'rootUid' | 'ancestorUids' | 'lstat' | 'rename' | 'remove'>): InvalidationResult
 export function main(
   argv: string[],
   io?: {

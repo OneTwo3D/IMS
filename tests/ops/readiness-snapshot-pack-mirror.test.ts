@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
-import { PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, accountGid, assertCopyWithinCaps, invalidateMirror, main, mirrorPackChain, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
+import { PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, PACK_MIRROR_LOCK_FILE, PACK_MIRROR_MAX_ENTRIES, STALE_STAGING_RE, accountGid, acquireMirrorLock, assertCopyWithinCaps, describeInvalidation, invalidateMirror, main, mirrorPackChain, packMirrorCaps, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
 import { PACK_MIRROR_STAMP_FILE, readNewestPackReport } from '../../lib/ops/readiness-gate-pack.ts'
 import { PACK_EVIDENCE_FILE, PACK_LOCK_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
@@ -447,26 +447,35 @@ test('a stamp or run directory that others can write makes the previous mirror a
 
 test('invalidateMirror removes a previous stamped mirror, keeps anything else, and is quiet when there is none', () => {
   const m = setup(makeSource(1))
-  assert.equal(invalidateMirror(m.target, m.deps), null, 'nothing there')
+  assert.deepEqual(invalidateMirror(m.target, m.deps), { status: 'clear' }, 'nothing there')
   m.run()
   // The stamped target is renamed aside BEFORE any deletion starts, so a reader (or a kill mid-delete) never sees a stamp-less chain at the target.
   const seen: Array<{ targetGone: boolean; aside: boolean }> = []
-  assert.equal(invalidateMirror(m.target, { ...m.deps, remove: (dir: string) => { seen.push({ targetGone: !existsSync(m.target), aside: path.basename(dir).startsWith('.pack-mirror-old-') }); rmSync(dir, { recursive: true, force: true }) } }), null)
+  assert.deepEqual(invalidateMirror(m.target, { ...m.deps, remove: (dir: string) => { seen.push({ targetGone: !existsSync(m.target), aside: path.basename(dir).startsWith('.pack-mirror-old-') }); rmSync(dir, { recursive: true, force: true }) } }), { status: 'clear' })
   assert.deepEqual(seen, [{ targetGone: true, aside: true }])
   assert.throws(() => lstatSync(m.target), /ENOENT/)
   assert.deepEqual(stagingLeft(m.base), [])
   m.run()
-  assert.match(invalidateMirror(m.target, { ...m.deps, remove: () => { throw new Error('EBUSY') } }) ?? '', /taken out of place but its remains/)
+  // LOW-A: only the aside copy could not be deleted. The target is already gone (the gate fails closed), so the result is its own status and the sentence must NOT say a mirror may still be believed.
+  const asideOnly = invalidateMirror(m.target, { ...m.deps, remove: () => { throw new Error('EBUSY') } })
+  assert.equal(asideOnly.status, 'aside-remains')
+  assert.match(asideOnly.detail, /remains in .*\.pack-mirror-old-.*could not be deleted/)
   assert.throws(() => lstatSync(m.target), /ENOENT/)
+  const said = describeInvalidation(asideOnly)
+  assert.doesNotMatch(said, /may still be believed/)
+  assert.match(said, /no longer at the mirror path.*fails closed.*leftover copy/)
+  assert.match(describeInvalidation({ status: 'kept', detail: 'because' }), /may still be believed until it ages out \(10 minutes\): because\./)
+  assert.match(describeInvalidation({ status: 'clear' }), /previous pack mirror was removed/)
   const foreign = setup(makeSource(1))
   mkdirSync(foreign.target)
   writeFileSync(path.join(foreign.target, 'deployment.json'), 'precious')
-  assert.equal(invalidateMirror(foreign.target, foreign.deps), null, 'no stamp: not a mirror, left alone')
+  assert.deepEqual(invalidateMirror(foreign.target, foreign.deps), { status: 'clear' }, 'no stamp: not a mirror, left alone')
   assert.equal(readFileSync(path.join(foreign.target, 'deployment.json'), 'utf8'), 'precious')
   writeFileSync(path.join(foreign.target, PACK_MIRROR_STAMP_FILE), 'x')
-  assert.match(invalidateMirror(foreign.target, foreign.deps) ?? '', /left alone/, 'a stamped directory holding other files is not a mirror')
+  assert.match(String(invalidateMirror(foreign.target, foreign.deps).detail), /left alone/, 'a stamped directory holding other files is not a mirror')
   assert.ok(readdirSync(foreign.target).includes('deployment.json'))
-  assert.match(invalidateMirror(foreign.target, { ...foreign.deps, ancestorUids: [] }) ?? '', /not root-controlled/)
+  assert.equal(invalidateMirror(foreign.target, { ...foreign.deps, ancestorUids: [] }).status, 'kept')
+  assert.match(String(invalidateMirror(foreign.target, { ...foreign.deps, ancestorUids: [] }).detail), /not root-controlled/)
 })
 
 /** main() with every host fact injected. */
@@ -528,7 +537,7 @@ test('main(): a refused mirror refresh exits 1 and REMOVES the previous mirror (
   })()
   assert.equal(second.code, 1, second.logs.join('\n'))
   assert.throws(() => lstatSync(rig.mirror), /ENOENT/, 'the previous mirror is gone')
-  assert.ok(second.logs.some((l) => /previous mirror was removed/.test(l)))
+  assert.ok(second.logs.some((l) => /previous pack mirror was removed/.test(l)))
   // an account that is not in passwd is also a refusal that invalidates
   const noAccount = mainRig()
   assert.equal(noAccount.code(), 0)
@@ -573,4 +582,174 @@ test('main(): a refusal before the mirror step (deployment unreadable, snapshot 
   assert.equal(notWritable, 1)
   assert.throws(() => lstatSync(again.mirror), /ENOENT/)
   assert.ok(logs.some((l) => /previous pack mirror was removed/.test(l)))
+})
+
+test('main(): when only the aside copy cannot be deleted after a refusal, the log says the mirror is gone and does not claim it may still be believed (LOW-A)', () => {
+  const rig = mainRig()
+  assert.equal(rig.code(), 0)
+  const logs: string[] = []
+  const rig2 = setup(makeSource(1))
+  const code = main(['--out', rig.out, '--pack-mirror', rig.mirror], {
+    getuid: () => 0, interpreterProblem: () => null, readServed: () => { throw new Error('nginx names green') },
+    deps: { ...rig2.deps, remove: () => { throw new Error('EBUSY') } }, log: (l) => logs.push(l),
+  })
+  assert.equal(code, 1)
+  assert.throws(() => lstatSync(rig.mirror), /ENOENT/, 'the target is gone')
+  const text = logs.join('\n')
+  assert.match(text, /no longer at the mirror path/)
+  assert.doesNotMatch(text, /may still be believed/)
+})
+
+test('the lock: a second run that cannot get it stops WITHOUT touching the mirror or the leftovers, and says so (LOW-4)', () => {
+  const rig = mainRig()
+  assert.equal(rig.code(), 0)
+  const before = readFileSync(path.join(rig.mirror, PACK_MIRROR_STAMP_FILE), 'utf8')
+  // An old leftover that a second run would delete if it got as far as the cleanup, and a live run's lock.
+  const leftover = path.join(rig.base, '.pack-mirror-old-0123456789abcdef')
+  mkdirSync(leftover)
+  agedOver(leftover)
+  writeFileSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE), `${process.pid} 0\n`, { mode: 0o600 })
+  rig.logs.length = 0
+  assert.equal(rig.code(), 1)
+  assert.match(rig.logs.join('\n'), /another readiness-snapshot run is working on the pack mirror.*The mirror was not touched/)
+  assert.ok(rig.logs.some((l) => /Wrote the deployment snapshot/.test(l)), 'the snapshot (it does not touch the mirror) is written before the lock is needed')
+  assert.equal(readFileSync(path.join(rig.mirror, PACK_MIRROR_STAMP_FILE), 'utf8'), before, 'the mirror is exactly as it was')
+  assert.ok(existsSync(leftover), 'the leftover cleanup did not run')
+  assert.ok(existsSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE)), "the other run's lock is not removed by the loser")
+  // The same refusal paths do not touch it either: an unreadable deployment would otherwise invalidate the mirror.
+  const refused = main(['--out', rig.out, '--pack-mirror', rig.mirror], { getuid: () => 0, interpreterProblem: () => null, readServed: () => { throw new Error('nginx names green') }, deps: setup(makeSource(1)).deps, log: () => undefined })
+  assert.equal(refused, 1)
+  assert.ok(existsSync(rig.mirror), 'a busy run never invalidates')
+  assert.equal(readFileSync(path.join(rig.mirror, PACK_MIRROR_STAMP_FILE), 'utf8'), before)
+})
+
+test('the lock: taken and released around a run (also after a refusal); a dead owner is taken over; a live one is not', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  assert.equal(rig.code(), 0)
+  assert.ok(!existsSync(lockFile), 'released after a successful run')
+  const bad = mainRig({ served: () => { throw new Error('nginx names green') } })
+  assert.equal(bad.code(), 1)
+  assert.ok(!existsSync(path.join(bad.base, PACK_MIRROR_LOCK_FILE)), 'released after a refusal')
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const target = path.join(rig.base, 'mirror')
+  const first = acquireMirrorLock(target, deps)
+  assert.equal(first.held, true)
+  assert.match(readFileSync(lockFile, 'utf8'), new RegExp(`^${process.pid} [0-9]+\\n$`))
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.tmp-')), [], 'the temporary file is gone')
+  const second = acquireMirrorLock(target, { ...deps, isAlive: () => true })
+  assert.equal(second.held, false)
+  assert.match(String(second.busy), /another run holds/)
+  first.release()
+  first.release()
+  assert.ok(!existsSync(lockFile))
+  // a crashed run's lock (its pid is gone) is taken over
+  writeFileSync(lockFile, '999999 0\n', { mode: 0o600 })
+  const takeover = acquireMirrorLock(target, { ...deps, isAlive: () => false })
+  assert.equal(takeover.held, true)
+  assert.match(readFileSync(lockFile, 'utf8'), new RegExp(`^${process.pid} `))
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.stale-')), [], 'no stale-lock debris')
+  takeover.release()
+  // an unreadable owner (not a pid) is never taken over
+  writeFileSync(lockFile, 'junk', { mode: 0o600 })
+  assert.equal(acquireMirrorLock(target, { ...deps, isAlive: () => false }).held, false)
+  // the lock lives in a root-controlled parent only: a parent root does not control is left to the refusals downstream (no lock file made)
+  rmSync(lockFile)
+  assert.equal(acquireMirrorLock(target, { ancestorUids: [], lstat: testLstat }).held, true)
+  assert.ok(!existsSync(lockFile))
+})
+
+test('the lock name is not a leftover staging name, so the cleanup (which only removes matching directories) never reaches it', () => {
+  assert.ok(!STALE_STAGING_RE.test(PACK_MIRROR_LOCK_FILE))
+  assert.ok(!STALE_STAGING_RE.test(`${PACK_MIRROR_LOCK_FILE}.tmp-0123456789ab`))
+  // and as a directory of that name, aged: the cleanup leaves it alone
+  const m = setup(makeSource(1))
+  const dir = path.join(m.base, PACK_MIRROR_LOCK_FILE)
+  mkdirSync(dir)
+  agedOver(dir)
+  m.run()
+  assert.ok(existsSync(dir))
+})
+
+test('the lock: release only removes the file this run made (a lock another run now holds is left alone)', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const mine = acquireMirrorLock(path.join(rig.base, 'mirror'), deps)
+  assert.equal(mine.held, true)
+  linkSync(lockFile, `${lockFile}.keep`) // keeps the old inode allocated, so the new file cannot reuse its number
+  rmSync(lockFile) // taken away (say, by hand), then another run makes its own
+  writeFileSync(lockFile, '4242 7\n', { mode: 0o600 })
+  if (mine.held) mine.release()
+  assert.equal(readFileSync(lockFile, 'utf8'), '4242 7\n', "another run's lock survives a late release")
+})
+
+test('the lock: a reused pid is not the owner (start time differs); the same start time is', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const target = path.join(rig.base, 'mirror')
+  writeFileSync(lockFile, `${process.pid} 1\n`, { mode: 0o600 })
+  const real = acquireMirrorLock(target, deps) // default liveness: this pid exists, and its real start time is not "1" on Linux
+  if (process.platform === 'linux') { assert.equal(real.held, true, 'a live pid with another start time is a different process'); if (real.held) real.release() } else assert.equal(real.held, false)
+  const seen: Array<[number, string]> = []
+  writeFileSync(lockFile, '777 55\n', { mode: 0o600 })
+  const busy = acquireMirrorLock(target, { ...deps, isAlive: (pid: number, start: string) => { seen.push([pid, start]); return true } })
+  assert.equal(busy.held, false)
+  assert.deepEqual(seen, [[777, '55']], 'pid and start time are both passed to the liveness check')
+})
+
+test('the lock: a lock another run replaced while it was being judged stale is given back, not deleted', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  writeFileSync(lockFile, '999999 0\n', { mode: 0o600 })
+  // The seam: between the judgement and the rename another run replaces the dead lock with its own live one.
+  const lockRename = (from: string, to: string) => { rmSync(from); writeFileSync(from, '31337 9\n', { mode: 0o600 }); renameSync(from, to) }
+  const result = acquireMirrorLock(path.join(rig.base, 'mirror'), { ...deps, isAlive: () => false, lockRename })
+  assert.equal(result.held, false)
+  assert.match(String((result as { busy: string }).busy), /took .* while it was being judged stale/)
+  assert.equal(readFileSync(lockFile, 'utf8'), '31337 9\n', 'the live lock is back under its name')
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.stale-')), [])
+})
+
+test('the lock: an empty or partial lock (a crash, or anyone else) blocks while young and is taken over once older than 30 minutes', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const target = path.join(rig.base, 'mirror')
+  for (const junk of ['', '123', '123 ', 'abc def\n']) {
+    writeFileSync(lockFile, junk, { mode: 0o600 })
+    const young = acquireMirrorLock(target, deps)
+    assert.equal(young.held, false, JSON.stringify(junk))
+    assert.match(String((young as { busy: string }).busy), /not a pid yet/)
+    const old = acquireMirrorLock(target, { ...deps, nowMs: Date.now() + 31 * 60_000 })
+    assert.equal(old.held, true, `${JSON.stringify(junk)} older than 30 minutes`)
+    if (old.held) old.release()
+    assert.ok(!existsSync(lockFile))
+  }
+  // a complete lock is made atomically: a crash after the temporary file leaves no lock name behind
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.startsWith(PACK_MIRROR_LOCK_FILE)), [])
+})
+
+test('caps: the defaults hold, an environment override raises or lowers them, a bad value is a refusal, and both the probe and the copy honour them (LOW-5)', () => {
+  assert.deepEqual(packMirrorCaps({}), { maxBytes: PACK_MIRROR_MAX_BYTES, maxEntries: PACK_MIRROR_MAX_ENTRIES })
+  assert.deepEqual(packMirrorCaps({ IMS_PACK_MIRROR_MAX_BYTES: '2147483648', IMS_PACK_MIRROR_MAX_ENTRIES: '40000' }), { maxBytes: 2147483648, maxEntries: 40000 })
+  for (const bad of ['0', '-1', '1.5', 'abc', '1e9', '0x10', ' 5', '99999999999999999999']) assert.throws(() => packMirrorCaps({ IMS_PACK_MIRROR_MAX_BYTES: bad }), /IMS_PACK_MIRROR_MAX_BYTES must be a positive whole number/, bad)
+  assert.throws(() => packMirrorCaps({ IMS_PACK_MIRROR_MAX_ENTRIES: 'many' }), /IMS_PACK_MIRROR_MAX_ENTRIES must be/)
+  // the source probe: 600 MiB by du is refused by default, accepted with a raised byte cap
+  const big = { kib: 600 * 1024 }
+  const refused = setup(makeSource(1), undefined, big)
+  assert.throws(() => refused.run(), /more than 536870912 bytes.*IMS_PACK_MIRROR_MAX_BYTES/)
+  const raised = setup(makeSource(1), undefined, big, { env: { IMS_PACK_MIRROR_MAX_BYTES: String(1024 * 1024 * 1024) } })
+  assert.equal(raised.run().runs, 1)
+  // the copy measured on the host: a lowered entry cap refuses a normal copy and removes the staging copy; an invalid environment is a refusal before anything is copied
+  const lowered = setup(makeSource(2), undefined, {}, { env: { IMS_PACK_MIRROR_MAX_ENTRIES: '3' } })
+  assert.throws(() => lowered.run(), /more than 3 entries.*IMS_PACK_MIRROR_MAX_ENTRIES/)
+  assert.deepEqual(stagingLeft(lowered.base), [])
+  const invalid = setup(makeSource(1), undefined, {}, { env: { IMS_PACK_MIRROR_MAX_BYTES: 'lots' } })
+  assert.throws(() => invalid.run(), /must be a positive whole number/)
+  assert.ok(!invalid.calls.some((c) => c[0] === 'cp'), 'nothing was copied')
+  assert.deepEqual(stagingLeft(invalid.base), [])
+  assert.throws(() => assertCopyWithinCaps(makeSource(1), 10, 1000), /more than 10 bytes.*IMS_PACK_MIRROR_MAX_BYTES/)
 })
