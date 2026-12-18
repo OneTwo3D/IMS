@@ -501,7 +501,7 @@ export async function updateTransferDraft(
         entityId: id,
         action: 'skip_wms_goods_in_cleared',
         tag: 'stock',
-        description: `Transfer ${updatedRow.reference}: "book only, no goods-in notice" was cleared (it had been set by ${setter?.name ?? 'an unknown user'}); a goods-in notice can be raised for it again`,
+        description: `Transfer ${updatedRow.reference}: "book only, no goods-in notice" was cleared (it had been set by ${setter?.name ?? 'an unknown user'}); it is no longer protected from a goods-in notice`,
         metadata: { reference: updatedRow.reference, skipWmsGoodsIn: false, previouslySetById: existing.skipWmsGoodsInById },
       })
     }
