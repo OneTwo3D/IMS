@@ -36,7 +36,9 @@ import { PACK_CADENCE_MAX_AGE_MS, PACK_ITEM_IDS_BY_SCHEMA, PACK_LEGACY_SCHEMA_VE
 import type { ReportRecord } from '@/lib/reconciliation-pack/report'
 import { readPackChain } from '@/lib/reconciliation-pack/trend'
 
-export type PackReportRead = { none: string } | { untrusted: string } | { record: ReportRecord }
+/** `mirror` is present when the report came from a root-made host mirror: the slot and release its root-written stamp claims, which the gate compares with the serving deployment (readiness-gate-collect.ts). */
+export type PackMirrorClaim = { slot: 'blue' | 'green'; release: string }
+export type PackReportRead = { none: string } | { untrusted: string } | { record: ReportRecord; mirror?: PackMirrorClaim }
 
 /** The stamp file the root-owned host mirror carries (deploy/bin/readiness-snapshot.mjs --pack-mirror). Never a run id, so the chain reader ignores it. */
 export const PACK_MIRROR_STAMP_FILE = 'MIRROR.json'
@@ -66,7 +68,8 @@ const MIRROR_FIX = 'run readiness-snapshot.mjs --pack-mirror as root again'
  * The newest report in `dir`, or why there is none. Throws only for an error it cannot classify (the caller makes that unreadable).
  *
  * A directory that carries a MIRROR.json is the root-made host mirror of the container's chain: the stamp must be root-written (`stampPolicy`) and fresh,
- * or nothing in it is used. A directory without one is read as before (the stage path: the chain written by this account).
+ * or nothing in it is used, and the chain is then read under the SAME root-only policy. The stamp's slot and release are returned as `mirror` for the caller to compare with the serving deployment.
+ * A directory without a stamp is read as before (the stage path: the chain written by this account).
  */
 export function readNewestPackReport(dir: string, now: Date = new Date(), stampPolicy: TrustPolicy = { allowedUids: [0], refuseHardlinks: true }): PackReportRead {
   try {
@@ -81,20 +84,24 @@ export function readNewestPackReport(dir: string, now: Date = new Date(), stampP
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     hasStamp = false
   }
+  let mirror: PackMirrorClaim | undefined
   if (hasStamp) {
     let problem: string | null
     try {
-      problem = assessPackMirrorStamp(JSON.parse(readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy)), now)
+      const parsed: unknown = JSON.parse(readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy))
+      problem = assessPackMirrorStamp(parsed, now)
+      if (problem === null) mirror = { slot: (parsed as PackMirrorClaim).slot, release: (parsed as PackMirrorClaim).release }
     } catch {
       problem = 'the mirror stamp is missing, unreadable or not written by root'
     }
     if (problem !== null) return { untrusted: `the reconciliation pack mirror is not trusted (${problem}); ${MIRROR_FIX}` }
   }
-  const chain = readPackChain(dir)
+  // A mirror is read under the same policy as its stamp (root only, no hard links): the directory, ancestors, run directories and files must all be root's, as the helper makes them.
+  const chain = readPackChain(dir, hasStamp ? stampPolicy : {})
   // The code is one of the pack's closed words; nothing from a file reaches the text.
   if (!chain.ok) return { untrusted: `the reconciliation pack report location is not trusted (${chain.code}); a report that another account could have written, or a chain that does not verify, proves nothing, so no report was used` }
   if (chain.head === null) return { none: 'no reconciliation pack report was found' }
-  return { record: chain.head.record }
+  return mirror === undefined ? { record: chain.head.record } : { record: chain.head.record, mirror }
 }
 
 export type PackAssessContext = {

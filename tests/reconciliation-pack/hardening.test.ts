@@ -173,5 +173,9 @@ test('runDirProblem: a root-owned 0750 run directory (the host mirror) is fine, 
   assert.equal(runDirProblem(dir(1001, 0o750), 1001), true, 'mine but group-readable (stage keeps refusing)')
   assert.equal(runDirProblem(dir(1002, 0o700), 1001), true, 'another account')
   assert.equal(runDirProblem({ isDirectory: true, isSymlink: true, uid: 0, mode: 0o700 }, 1001), true, 'a symlink')
+  // the mirror read names its owners: root only, whoever runs the gate
+  assert.equal(runDirProblem(dir(0, 0o750), 1001, { allowedUids: [0] }), false)
+  assert.equal(runDirProblem(dir(1001, 0o700), 1001, { allowedUids: [0] }), true, 'the gate\'s own account is not a root-made mirror\'s owner')
+  assert.equal(runDirProblem(dir(0, 0o770), 1001, { allowedUids: [0] }), true)
   assert.equal(runDirProblem({ isDirectory: false, isSymlink: false, uid: 0, mode: 0o700 }, 1001), true, 'not a directory')
 })
