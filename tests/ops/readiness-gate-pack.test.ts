@@ -569,3 +569,10 @@ test('mirror on disk: a stamp that appears while the chain of an unstamped direc
   assert.ok('untrusted' in appeared && /changed while it was being read/.test(appeared.untrusted), JSON.stringify(appeared))
   assert.ok(PACK_ITEM_IDS.every((id) => assessPackItems(appeared, ctx({ phase: 'P0' }))[id].kind !== 'pass'))
 })
+
+test('mirror on disk: a directory that can no longer be looked into (not a directory) while the chain is being read is untrusted, not read', () => {
+  const dir = scratch()
+  publish(dir, T2)
+  const gone = readNewestPackReport(dir, NOW, {}, () => { rmSync(dir, { recursive: true, force: true }); writeFileSync(dir, 'now a plain file') })
+  assert.ok('untrusted' in gone && /changed while it was being read/.test(gone.untrusted), JSON.stringify(gone))
+})

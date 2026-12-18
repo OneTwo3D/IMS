@@ -41,7 +41,9 @@ export type MirrorDeps = {
   isAlive?: (pid: number, startTicks: string) => boolean
   lockRename?: (from: string, to: string) => void
   nowMs?: number
+  lockLink?: (from: string, to: string) => void
   readLockFile?: (file: string) => string
+  sweepLstat?: (file: string) => { uid: number; mtimeMs: number; isFile: () => boolean; isDirectory: () => boolean; isSymbolicLink: () => boolean }
 }
 export type InvalidationResult = { status: 'clear'; detail?: undefined } | { status: 'kept' | 'aside-remains'; detail: string }
 export type MirrorLock = { held: true; release: () => void } | { held: false; busy: string }

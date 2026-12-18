@@ -361,13 +361,20 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
   if (problem !== null) throw new Error(problem)
   // Only now, with the location judged safe, are leftovers of an interrupted earlier run removed: root-owned ones older than STALE_STAGING_MIN_AGE_MS only, so a
   // concurrent run's live staging or aside directory is never deleted from under it.
+  // The sweep is best effort per entry: another run's file can vanish between the listing and the look (a lock's temporary file lives for microseconds), and that must never fail a refresh (which would remove the previous mirror).
+  // The lock's debris is judged by lstat (never follows a link): a plain regular file, root's, old enough that no live run can still be using it.
+  const warnings = []
+  const sweepLstat = deps.sweepLstat ?? ((file) => lstatSync(file))
   for (const leftover of readdirSync(parent)) {
-    const leftoverInfo = STALE_STAGING_RE.test(leftover) ? lstatSync(path.join(parent, leftover)) : null
-    if (leftoverInfo !== null && leftoverInfo.isDirectory() && leftoverInfo.uid === rootUid && now.getTime() - leftoverInfo.mtimeMs > STALE_STAGING_MIN_AGE_MS) rmSync(path.join(parent, leftover), { recursive: true, force: true })
-    // The lock's debris: lstat (never follows a link), a plain regular file, root's, and old enough that no live run can still be using it.
-    if (LOCK_LEFTOVER_RE.test(leftover)) {
-      const info = lstatSync(path.join(parent, leftover))
-      if (info.isFile() && !info.isSymbolicLink() && info.uid === rootUid && now.getTime() - info.mtimeMs > STALE_STAGING_MIN_AGE_MS) unlinkSync(path.join(parent, leftover))
+    const isDirLeftover = STALE_STAGING_RE.test(leftover)
+    if (!isDirLeftover && !LOCK_LEFTOVER_RE.test(leftover)) continue
+    const file = path.join(parent, leftover)
+    try {
+      const info = sweepLstat(file)
+      if (info.uid !== rootUid || now.getTime() - info.mtimeMs <= STALE_STAGING_MIN_AGE_MS) continue
+      if (isDirLeftover) { if (info.isDirectory()) rmSync(file, { recursive: true, force: true }) } else if (info.isFile() && !info.isSymbolicLink()) unlinkSync(file)
+    } catch (error) {
+      if (error.code !== 'ENOENT') warnings.push(`the leftover ${file} could not be swept (${error.code ?? error.message}); remove it by hand`)
     }
   }
   const staging = path.join(parent, `.pack-mirror-${randomBytes(8).toString('hex')}`)
@@ -375,7 +382,6 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
   mkdirSync(staging, { mode: 0o700 }) // not recursive: EEXIST is a refusal. It stays root:0700 throughout: docker cp may give the COPY the container's uid, and that uid must not be able to reach it.
   const copy = path.join(staging, 'chain')
   let swapped = false
-  const warnings = []
   try {
     const caps = deps.caps ?? packMirrorCaps(deps.env ?? process.env)
     const probe = probeSource(deps, name, source, caps.maxBytes)
@@ -459,7 +465,7 @@ function lockOwnerAlive(pid, startTicks) {
  *    two renames wide and only opens when a crashed run's lock is being replaced at the same moment. Operators can always delete the file by hand.
  * Returns { held: true, release } (a no-op release when the parent is not a root-controlled directory: the refresh and the removal refuse on the same test, so nothing is touched), or { held: false, busy: <why> }.
  * A moved-away lock that cannot be given back is left in place, never deleted (it is a live run's lock), and the busy text says two runs may be active.
- * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs, deps.readLockFile.
+ * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs, deps.readLockFile, deps.lockLink.
  */
 export function acquireMirrorLock(target, deps = {}) {
   const parent = path.dirname(target)
@@ -474,14 +480,16 @@ export function acquireMirrorLock(target, deps = {}) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const tmp = path.join(parent, `${PACK_MIRROR_LOCK_FILE}.tmp-${randomBytes(6).toString('hex')}`)
     let fd = null
+    let opened = false // ENOENT means "no parent directory" only from the open; from the link it means our temporary file was swept away while this run was paused
     try {
       fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
       writeSync(fd, content)
       fsyncSync(fd)
       closeSync(fd)
       fd = null
+      opened = true
       const made = lstatSync(tmp)
-      linkSync(tmp, lockFile)
+      ;(deps.lockLink ?? linkSync)(tmp, lockFile)
       unlinkSync(tmp)
       let released = false
       return {
@@ -498,7 +506,7 @@ export function acquireMirrorLock(target, deps = {}) {
     } catch (error) {
       if (fd !== null) { try { closeSync(fd) } catch { /* the descriptor is already unusable */ } }
       try { unlinkSync(tmp) } catch { /* it was never made, or is already gone */ }
-      if (error.code === 'ENOENT') return noop
+      if (error.code === 'ENOENT') { if (opened) continue; return noop } // lost the temporary file: try again with a new one (busy once the attempts are used up)
       if (error.code !== 'EEXIST') return { held: false, busy: `the lock ${lockFile} could not be made (${error.code ?? error.message})` }
     }
     // The lock exists: judge it.
@@ -620,7 +628,7 @@ export function main(argv, io = {}) {
   if (interpreter) { log(`Refusing: the node binary running this helper is not root's (${interpreter}). Run it as: /usr/bin/node ${process.argv[1]} --out <file>`); return 2 }
   // One run at a time per mirror: everything that can touch the mirror (the refresh, the leftover cleanup, the removal after a refusal) happens under the lock. The deployment snapshot does not touch the mirror,
   // so it is written first and without the lock; a run that cannot get the lock stops before it touches the mirror and says so (it then also does not invalidate: the other run owns the mirror).
-  const busyText = (busy) => `Refusing: another readiness-snapshot run is working on the pack mirror (${busy}). The mirror was not touched; run it again when that run has finished.`
+  const busyText = (busy) => `Busy: another readiness-snapshot run is working on the pack mirror (${busy}). The mirror was not touched; run it again when that run has finished.`
   // Any refusal from here on, when a mirror was asked for, removes the previous mirror (renamed aside, then deleted): it must not stay believed while the snapshot or the deployment is in doubt.
   const invalidatePrevious = () => {
     if (args.mirror === undefined) return ''

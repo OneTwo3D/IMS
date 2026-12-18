@@ -741,6 +741,16 @@ test('the lock: an empty or partial lock (a crash, or anyone else) blocks while 
   assert.ok(existsSync(crashedTmp), 'and it is not the lock: only the sweep removes it')
 })
 
+test('the lock: ENOENT from the link (our temporary file was swept while paused) is busy, never the no-op lock', () => {
+  const rig = mainRig()
+  let links = 0
+  const result = acquireMirrorLock(path.join(rig.base, 'mirror'), { ...lockDeps, lockLink: () => { links += 1; throw Object.assign(new Error('gone'), { code: 'ENOENT' }) } })
+  assert.equal(result.held, false)
+  assert.equal(links, 2, 'retried once with a new temporary file')
+  assert.ok(!existsSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE)))
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.tmp-')), [], 'no temporary file is left')
+})
+
 const lockDeps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
 
 test('the lock: a give-back that fails (the name was taken again) leaves the moved file in place, says two runs may be active, and is busy', () => {
@@ -852,4 +862,30 @@ test('caps: the defaults hold, an environment override raises or lowers them, a 
   assert.ok(!invalid.calls.some((c) => c[0] === 'cp'), 'nothing was copied')
   assert.deepEqual(stagingLeft(invalid.base), [])
   assert.throws(() => assertCopyWithinCaps(makeSource(1), 10, 1000), /more than 10 bytes.*IMS_PACK_MIRROR_MAX_BYTES/)
+})
+
+test('the sweep is best effort: a matching entry that vanishes (lstat ENOENT) or cannot be looked at never fails the refresh, and a non-root owner is left alone', () => {
+  const m = setup(makeSource(1), undefined, {}, { sweepLstat: (file: string) => { if (file.endsWith('.tmp-0123456789ab')) throw Object.assign(new Error('gone'), { code: 'ENOENT' }); if (file.endsWith('.tmp-cccccccccccc')) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return lstatSync(file) } })
+  const vanished = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.tmp-0123456789ab`)
+  const denied = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.tmp-cccccccccccc`)
+  const swept = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.stale-dddddddddddd`)
+  for (const file of [vanished, denied, swept]) { writeFileSync(file, 'x'); utimesSync(file, new Date(NOW.getTime() - 3600_000), new Date(NOW.getTime() - 3600_000)) }
+  const result = m.run()
+  assert.equal(result.runs, 1, 'the refresh succeeded')
+  assert.ok(!existsSync(swept), 'the other entries are still swept')
+  assert.ok(existsSync(vanished) && existsSync(denied))
+  assert.equal(result.warnings.length, 1, 'ENOENT is silent, any other error is a warning')
+  assert.match(result.warnings[0]!, /could not be swept \(EACCES\)/)
+})
+
+test('the sweep removes only root-owned debris: with another uid as root, old matching files and directories survive', () => {
+  const m = setup(makeSource(1), undefined, {}, { rootUid: ME + 1, ancestorUids: [ME, 0] })
+  const file = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.stale-0123456789ab`)
+  const dir = path.join(m.base, '.pack-mirror-eeeeeeeeeeeeeeee')
+  writeFileSync(file, 'x')
+  mkdirSync(dir)
+  agedOver(dir)
+  utimesSync(file, new Date(NOW.getTime() - 3600_000), new Date(NOW.getTime() - 3600_000))
+  m.run()
+  assert.ok(existsSync(file) && existsSync(dir), 'not root-owned: left alone')
 })
