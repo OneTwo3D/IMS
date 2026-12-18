@@ -61,8 +61,8 @@ mock.module('@/lib/db', {
       salesOrder: { findMany: async (a: { where: { customerId?: string | { in?: string[]; notIn?: string[]; not?: null }; customerEmail?: { equals: string }; OR?: Array<{ customerId: null | { notIn: string[] } }>; externalCustomerId?: number } }) => {
         const w = a.where
         if (w.customerEmail) {
-          const notIn = (w.OR?.find((c) => c.customerId !== null)?.customerId as { notIn: string[] } | undefined)?.notIn ?? []
-          return state.orders.filter((o) => (o.customerId === null || !notIn.includes(o.customerId)) && (o.customerEmail ?? '').trim().toLowerCase() === w.customerEmail!.equals.trim().toLowerCase()).map((o) => ({ customerId: o.customerId }))
+          const notIn = (typeof w.customerId === 'object' ? w.customerId.notIn : undefined) ?? []
+          return state.orders.filter((o) => o.customerId !== null && !notIn.includes(o.customerId) && (o.customerEmail ?? '').trim().toLowerCase() === w.customerEmail!.equals.trim().toLowerCase()).map((o) => ({ customerId: o.customerId }))
         }
         if (w.externalCustomerId !== undefined && typeof w.customerId === 'object') {
           const notIn = w.customerId.notIn ?? []
@@ -700,15 +700,15 @@ test('addresses: the current email and order emails that FOLD to it are sent onc
   assert.ok(!JSON.stringify(state.logged).includes('elsewhere') && !JSON.stringify(state.logged).includes('gmail'), 'no address on the audit rows')
 })
 
-test('every address that would be SENT is refused when a live customer outside the erasure (email, order email) or an unlinked order carries it; nothing is sent', async () => {
-  for (const via of ['email', 'order', 'unlinked'] as const) {
+test('every address that would be SENT is refused when a live customer outside the erasure (email, order email) carries it; nothing is sent; a guest order with the own address does not refuse', async () => {
+  for (const via of ['email', 'order'] as const) {
     reset()
     shop()
     state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }, { id: 'other', email: via === 'email' ? 'New+Shop@Example.com' : 'unrelated@example.com', _count: { shoppingLinks: 0 } }]
     // the order address folds to the record's own email, so it WOULD be sent
-    state.orders = [{ customerId: 'c1', customerEmail: 'new+shop@example.com', externalCustomerId: null }, ...(via === 'order' ? [{ customerId: 'other', customerEmail: ' NEW+SHOP@example.com', externalCustomerId: null }] : []), ...(via === 'unlinked' ? [{ customerId: null, customerEmail: 'New+Shop@example.com', externalCustomerId: null }] : [])]
+    state.orders = [{ customerId: 'c1', customerEmail: 'new+shop@example.com', externalCustomerId: null }, ...(via === 'order' ? [{ customerId: 'other', customerEmail: ' NEW+SHOP@example.com', externalCustomerId: null }] : [])]
     const r = await runStep(['c1'])
-    assert.match(r.error ?? '', via === 'unlinked' ? /linked to no customer/ : /customer id other/)
+    assert.match(r.error ?? '', /customer id other/)
     assert.doesNotMatch(r.error ?? '', /example\.com/i, 'no address in the text')
     assert.equal(state.fetchCalls.length, 0)
     assert.equal((state.logged[0]!.metadata as { outcome: string }).outcome, 'refused-other-customer')
@@ -716,10 +716,16 @@ test('every address that would be SENT is refused when a live customer outside t
   // the CURRENT email of the record is checked the same way
   reset()
   shop()
-  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }]
-  state.orders = [{ customerId: null, customerEmail: 'NEW@example.com', externalCustomerId: null }]
-  assert.match((await runStep(['c1'])).error ?? '', /linked to no customer/)
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }, { id: 'other', email: 'NEW@example.com', _count: { shoppingLinks: 0 } }]
+  assert.match((await runStep(['c1'])).error ?? '', /customer id other/)
   assert.equal(state.fetchCalls.length, 0)
+  // a guest order (linked to no customer) carrying the record's own email, or a folded form of it, is theirs: nothing refuses and the addresses are sent
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }]
+  state.orders = [{ customerId: null, customerEmail: 'NEW@example.com', externalCustomerId: null }, { customerId: null, customerEmail: 'new+guest@example.com', externalCustomerId: null }, { customerId: 'c1', customerEmail: 'new+guest@example.com', externalCustomerId: null }]
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.deepEqual(sentEmails().sort(), ['new+guest@example.com', 'new@example.com'])
 })
 
 test('CRIT: a storefront customer id carried only by an ORDER is never this record\'s own; the account email behind it is not read or sent', async () => {

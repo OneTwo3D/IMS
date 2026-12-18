@@ -36,17 +36,15 @@ const looksLikeEmail = (v: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test
  *     id on its own link, its customer row or an order (otherwise the step is refused: the id is not provably this record's);
  *   - an order email that FOLDS (capitals, +tag, gmail dots) to one of those.
  * Every other order email is not sent and not looked up: it is counted so the operator is told to check it by hand. Every address that would be sent is also refused when a live
- * customer outside this erasure has it as an email or an order email, or an order not linked to any customer carries it (nothing is sent then).
+ * customer outside this erasure has it as an email or an order email (nothing is sent then). A guest order (linked to no customer) with the address is the person's own and is not a hit.
  */
 type AddressPlan =
   | { ok: true; addresses: string[]; skipped: number }
   | { ok: false; shared: Collision }
-  | { ok: false; otherCustomer: string | null }
+  | { ok: false; otherCustomer: string }
   | { ok: false; read: WooReadFailure }
 
 const WOO_ID = /^[1-9][0-9]{0,18}$/
-/** `otherCustomer` value when the carrier is an order that is linked to no customer. */
-const UNLINKED_ORDER = null
 
 async function planAddresses(memberId: string, currentRaw: string, set: ProtectedIdentities, erasureSet: string[]): Promise<AddressPlan> {
   const current = currentRaw.trim()
@@ -98,13 +96,13 @@ async function planAddresses(memberId: string, currentRaw: string, set: Protecte
   return { ok: true, addresses: approved, skipped }
 }
 
-/** A live customer OUTSIDE the erasure set that carries `address` as its email or as an order email, or an order linked to no customer that carries it. */
-async function liveCarrierOutside(address: string, erasureSet: string[]): Promise<{ found: false } | { found: true; id: string | null }> {
+/** A live customer OUTSIDE the erasure set that carries `address` as its email or as the email of one of its orders. */
+async function liveCarrierOutside(address: string, erasureSet: string[]): Promise<{ found: false } | { found: true; id: string }> {
   const insensitive = { equals: address, mode: 'insensitive' as const }
   const byEmail = await db.customer.findMany({ where: { id: { notIn: erasureSet }, gdprAnonymisedAt: null, email: insensitive }, select: { id: true }, take: 1 }) as Array<{ id: string }>
   if (byEmail[0]) return { found: true, id: byEmail[0].id }
-  const byOrder = await db.salesOrder.findMany({ where: { customerEmail: insensitive, OR: [{ customerId: null }, { customerId: { notIn: erasureSet } }] }, select: { customerId: true }, distinct: ['customerId'] }) as Array<{ customerId: string | null }>
-  if (byOrder.some((o) => o.customerId === null)) return { found: true, id: UNLINKED_ORDER }
+  // an order linked to no customer (a guest order) is not a hit: for the person's own addresses it is theirs and is erased by the storefront
+  const byOrder = await db.salesOrder.findMany({ where: { customerEmail: insensitive, customerId: { not: null, notIn: erasureSet } }, select: { customerId: true }, distinct: ['customerId'] }) as Array<{ customerId: string | null }>
   const ids = byOrder.map((o) => o.customerId).filter((id): id is string => id !== null)
   if (ids.length === 0) return { found: false }
   const live = await db.customer.findMany({ where: { id: { in: ids }, gdprAnonymisedAt: null }, select: { id: true }, take: 1 }) as Array<{ id: string }>
@@ -194,11 +192,7 @@ async function refuseOf(plan: AddressPlan, memberId: string, midRun: boolean, se
   if (plan.ok || 'shared' in plan) return null
   const earlier = earlierErasure(midRun, sentNow)
   if ('read' in plan) return wooReadRefusal(earlier, plan.read, true)
-  await auditIt({ memberId, outcome: 'refused-other-customer', ...(plan.otherCustomer ? { collidesWith: plan.otherCustomer } : {}) })
-  if (plan.otherCustomer === null) {
-    const member = await describeRecord(memberId)
-    return `An address that would be sent to the storefront for the record ${member} of this person is also carried by an order that is linked to no customer. The storefront finds people by email, so asking it to erase that address would erase that order's data too, and IMS cannot tell whose it is. ${nothingSent(earlier)} to the storefront for it${earlierClause(earlier)}. To go on: link or erase that order first (Sales), or cancel this erasure request and erase this person by hand in WP admin (Tools > Erase Personal Data).`
-  }
+  await auditIt({ memberId, outcome: 'refused-other-customer', collidesWith: plan.otherCustomer })
   const [member, other] = await Promise.all([describeRecord(memberId), describeRecord(plan.otherCustomer)])
   return `An address or storefront customer id of the record ${member} of this person is also the email, order email or storefront customer id of ${other}, a live record that is NOT part of this erasure. The storefront finds people by email, so asking it to erase that address could erase ${other}'s storefront account and orders. ${nothingSent(earlier)} to the storefront for it${earlierClause(earlier)}. To go on: if both records are the same person, merge them (so they are erased together) and run Anonymise again; if not, cancel this erasure request or erase this person by hand in WP admin (Tools > Erase Personal Data).`
 }
