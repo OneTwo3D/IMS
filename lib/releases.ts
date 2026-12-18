@@ -14,6 +14,28 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '8.0.0',
+    date: '2026-12-17',
+    title: 'Mintsoft returns can go to their own warehouse, first-load warehouse codes and PO destinations, and a layout fix',
+    summary: 'Breaking release (one operator action after deploy) with 1 additive migration. Each Mintsoft warehouse binding gets a Returns go to setting so returns can be staged and restocked in a separate returns warehouse; empty keeps today\'s behaviour. The first-load tooling maps Qoblex locations to the IMS warehouse codes, takes each open PO\'s destination from Qoblex, carries PO line discounts and excludes eight draft parents. The app shell no longer scrolls away on long pages.',
+    userMessage: 'IMS 8.0 adds a Returns go to setting on each Mintsoft warehouse binding (Integrations > Mintsoft). Set it to RXT2 on the MIL1 binding so returns from the Mintsoft warehouse are staged and restocked there; until it is set nothing changes. Long pages no longer push the sidebar and header out of view.',
+    userHighlights: [
+      'Integrations > Mintsoft: each warehouse binding has a Returns go to setting; empty keeps returns in the binding\'s own warehouse.',
+      'A chosen returns warehouse becomes the returns inbox row\'s warehouse and the restock dialog default, so the restock posts stock and the cost-of-goods reversal there.',
+      'Long pages (for example sales orders with attachments) no longer scroll the sidebar and header away or show a grey band below the page.',
+    ],
+    technicalHighlights: [
+      '1 additive migration: 20261217120000_wms_binding_returns_warehouse (nullable external_wms_bindings.returnsWarehouseId).',
+      'The server refuses a returns warehouse that is inactive, another active binding\'s main warehouse, or (with the return condition check on) a quarantine warehouse.',
+      'First load (built, switched off until a first load is run): Qoblex locations map to MIL1/CBG/RES/QAR/RXT2, open PO destination comes from the Ship To column, PO line discounts are carried, and ops/first-load/sku-exclusions.csv leaves eight draft parents out.',
+    ],
+    operatorActions: [
+      'After the deploy, open Integrations > Mintsoft and set Returns go to = RXT2 on the MIL1 binding (stage and production). Before saving, check that RXT2 is not available for sale and not synced to the store: the server refuses a returns warehouse that is either. A return already waiting moves to RXT2 only if the returns sync re-reads it; any other waiting return is restocked into RXT2 by choosing it in the restock dialog. Manual returns keep going to the default return warehouse (QAR). RXT2 must stay out of any Mintsoft binding. A stage with no MIL1 binding defers this step until one is created.',
+      'The deploy runs 1 additive migration (20261217120000_wms_binding_returns_warehouse, nullable external_wms_bindings.returnsWarehouseId); no other action for a normal deploy.',
+      'First-load operators only: expectWarehouses must declare the Restock warehouse as RES (type RESTOCK) and the quarantine warehouse as QAR (type QUARANTINE), matching the new Qoblex location codes; a warehouse that purchase orders load into must declare availableForPurchaseOrders true; every zero-cost PO line must be listed in acceptZeroCostPoLines. No action for an install that does not run the first load.',
+    ],
+  },
+  {
     version: '7.0.0',
     date: '2026-12-17',
     title: 'Exactly one default return warehouse, no silent refund without one, and a safer tax mapping re-point',
