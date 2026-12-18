@@ -63,3 +63,80 @@ test('commit mode: createPurchaseOrder is called for the clean order only, never
   const r = await importPurchaseOrdersCsv(form(csv(['O1,Sup,AAA,1,2,OK1', 'O1,Sup,BBB,1,2,NOPO', 'O2,Sup,BBB,1,2,OK1']), 'execute')) as unknown as { created?: number; errors?: string[] }
   assert.deepEqual(created, ['BBB'], `only O2 (its single BBB line) is created: ${JSON.stringify(r)}`)
 })
+
+// Any row-level refusal (not only a restricted destination) refuses the whole order key: the order is created whole or not at all.
+test('an unknown SKU on row 1 refuses the whole order, in preview and execute; another order is unaffected', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const rows = ['O1,Sup,NOPE,1,2,OK1', 'O1,Sup,AAA,1,2,OK1', 'O2,Sup,BBB,1,2,OK1']
+
+  created.length = 0
+  const preview = await importPurchaseOrdersCsv(form(csv(rows))) as unknown as { proposedChanges: { created: number; skipped: number }; errors: string[] }
+  assert.ok(preview.errors.some((e) => /Purchase order "O1" was not created/.test(e)), JSON.stringify(preview.errors))
+  assert.deepEqual({ created: preview.proposedChanges.created, skipped: preview.proposedChanges.skipped }, { created: 1, skipped: 2 })
+  assert.deepEqual(created, [], 'preview never calls createPurchaseOrder')
+
+  const r = await importPurchaseOrdersCsv(form(csv(rows), 'execute')) as unknown as { errors?: string[] }
+  assert.deepEqual(created, ['BBB'], `only O2 is created: ${JSON.stringify(r)}`)
+})
+
+test('every row-level refusal kind refuses its whole order; a row with no order key only loses itself', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const bad = [
+    'O1,Nobody,BBB,1,2,OK1', // supplier not found
+    'O1,Sup,BBB,0,2,OK1', // bad qty
+    'O1,Sup,BBB,1,-2,OK1', // bad cost
+    'O1,Sup,BBB,1,2,GONE', // warehouse not found
+  ]
+  for (const badRow of bad) {
+    created.length = 0
+    await importPurchaseOrdersCsv(form(csv([badRow, 'O1,Sup,AAA,1,2,OK1']), 'execute'))
+    assert.deepEqual(created, [], `order O1 must not be created for: ${badRow}`)
+  }
+  created.length = 0
+  await importPurchaseOrdersCsv(form(csv([',Sup,NOPE,1,2,OK1', ',Sup,AAA,1,2,OK1']), 'execute'))
+  assert.deepEqual(created, ['AAA'], 'rows without an order key are separate orders')
+})
+
+// A wider file: every column a row-level refusal can come from. Columns: orderKey, supplierName, sku, qty, unitCostForeign, destinationWarehouseCode, createdOn, lineExpectedDelivery, taxRateName, taxRateValue, orderDiscountForeign, lineDiscountForeign
+const WIDE_HEADER = 'orderKey,supplierName,sku,qty,unitCostForeign,destinationWarehouseCode,createdOn,lineExpectedDelivery,taxRateName,taxRateValue,orderDiscountForeign,lineDiscountForeign'
+const wideRow = (over: Partial<Record<'orderKey' | 'supplierName' | 'sku' | 'qty' | 'unitCostForeign' | 'destinationWarehouseCode' | 'createdOn' | 'lineExpectedDelivery' | 'taxRateName' | 'taxRateValue' | 'orderDiscountForeign' | 'lineDiscountForeign', string>> = {}): string => {
+  const r = { orderKey: 'O1', supplierName: 'Sup', sku: 'BBB', qty: '1', unitCostForeign: '2', destinationWarehouseCode: 'OK1', createdOn: '', lineExpectedDelivery: '', taxRateName: '', taxRateValue: '', orderDiscountForeign: '', lineDiscountForeign: '', ...over }
+  return [r.orderKey, r.supplierName, r.sku, r.qty, r.unitCostForeign, r.destinationWarehouseCode, r.createdOn, r.lineExpectedDelivery, r.taxRateName, r.taxRateValue, r.orderDiscountForeign, r.lineDiscountForeign].join(',')
+}
+
+test('createdOn, lineExpectedDelivery, an unresolved tax rate, a missing supplierName or sku and an unreadable number each refuse the whole order', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const good = wideRow({ sku: 'AAA' })
+  const arms: Array<[string, string]> = [
+    ['createdOn', wideRow({ createdOn: '2026-13-45' })],
+    ['lineExpectedDelivery', wideRow({ lineExpectedDelivery: 'soon' })],
+    ['unresolved tax rate', wideRow({ taxRateName: 'No such rate' })],
+    ['missing supplierName', wideRow({ supplierName: '' })],
+    ['missing sku', wideRow({ sku: '' })],
+    ['non-numeric taxRateValue', wideRow({ taxRateValue: 'abc' })],
+    ['non-numeric orderDiscountForeign', wideRow({ orderDiscountForeign: 'abc' })],
+    ['non-numeric lineDiscountForeign', wideRow({ lineDiscountForeign: 'abc' })],
+  ]
+  for (const [what, badRow] of arms) {
+    for (const rows of [[badRow, good], [good, badRow]]) {
+      created.length = 0
+      const r = await importPurchaseOrdersCsv(form([WIDE_HEADER, ...rows].join('\n'), 'execute')) as unknown as { errors?: string[] }
+      assert.deepEqual(created, [], `${what}: order O1 must not be created: ${JSON.stringify(r.errors)}`)
+    }
+  }
+  // control: the same file with a blank in every one of those cells creates the order
+  created.length = 0
+  await importPurchaseOrdersCsv(form([WIDE_HEADER, wideRow(), good].join('\n'), 'execute'))
+  assert.deepEqual(created, ['BBB+AAA'], 'control: a clean order is created from both rows')
+})
+
+test('an order that straddles the 10,000-row cap is refused whole; the other rows within the cap are unaffected', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const rows = ['O1,Sup,AAA,1,2,OK1']
+  for (let i = 0; i < 9_999; i++) rows.push(',Sup,BBB,1,2,OK1')
+  rows.push('O1,Sup,BBB,1,2,OK1') // row 10,001: dropped by the cap
+  created.length = 0
+  const r = await importPurchaseOrdersCsv(form(csv(rows))) as unknown as { proposedChanges: { created: number }; errors: string[] }
+  assert.ok(r.errors.some((e) => /Purchase order "O1" was not created: .*row limit/.test(e)), JSON.stringify(r.errors.slice(0, 3)))
+  assert.equal(r.proposedChanges.created, 9_999, 'the 9,999 keyless rows are still orders of their own; O1 is not')
+})

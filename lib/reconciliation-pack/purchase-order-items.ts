@@ -243,10 +243,15 @@ export function qoblexSide(lines: readonly QoblexPoLine[], context: { mine: Read
  */
 function r7Gap(a: Order, b: Order): Dec {
   const whole = a.value.minus(b.value).abs()
-  if (a.lines.size !== b.lines.size) return whole
+  // A line with nothing outstanding adds nothing to either order's value, and the report side never holds one (qoblexSide drops it) while the IMS side does: both are read WITHOUT such lines,
+  // so an order with a fully received line is still judged line by line. Every other difference in the lines (a line on one side only, another quantity) still falls back to the exact value.
+  const open = (order: Order): Map<string, Order['lines'] extends Map<string, infer L> ? L : never> => new Map([...order.lines].filter(([, line]) => !line.outstanding.isZero()))
+  const mineOpen = open(a)
+  const theirsOpen = open(b)
+  if (mineOpen.size !== theirsOpen.size) return whole
   let gap = new Dec(0)
-  for (const [sku, mine] of a.lines) {
-    const theirs = b.lines.get(sku)
+  for (const [sku, mine] of mineOpen) {
+    const theirs = theirsOpen.get(sku)
     if (theirs === undefined || mine.unit === undefined || theirs.unit === undefined || !mine.outstanding.eq(theirs.outstanding)) return whole
     const diff = mine.unit.minus(theirs.unit).abs().minus(theirs.discounted ? R7_NET_UNIT_TIE : new Dec(0))
     if (diff.gt(0)) gap = gap.plus(diff.mul(mine.outstanding))

@@ -106,9 +106,9 @@ async function validateImportFile(
   return { file }
 }
 
-function capRows<T>(rows: T[]): { rows: T[]; dropped: number } {
-  if (rows.length <= MAX_IMPORT_ROWS) return { rows, dropped: 0 }
-  return { rows: rows.slice(0, MAX_IMPORT_ROWS), dropped: rows.length - MAX_IMPORT_ROWS }
+function capRows<T>(rows: T[], limit: number = MAX_IMPORT_ROWS): { rows: T[]; dropped: number; droppedRows: T[] } {
+  if (rows.length <= limit) return { rows, dropped: 0, droppedRows: [] }
+  return { rows: rows.slice(0, limit), dropped: rows.length - limit, droppedRows: rows.slice(limit) }
 }
 
 function buildImportPreviewResult(
@@ -2217,7 +2217,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   const baseCurrency = await getBaseCurrencyCode()
 
   const parsed = parseCsvValidated(await validated.file.text())
-  const { rows, dropped } = capRows(parsed)
+  const { rows, dropped, droppedRows } = capRows(parsed)
   const result: ImportResult = { created: 0, updated: 0, skipped: 0, errors: [] }
   if (dropped > 0) {
     result.errors.push(`File has more than ${MAX_IMPORT_ROWS} rows — ${dropped} row(s) skipped`)
@@ -2238,7 +2238,14 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   }))
   const { createPurchaseOrder } = await import('./purchase-orders')
 
-  const restrictedOrderKeys = new Map<string, number>()
+  // Every row-level refusal of a row that carries an explicit order key lands here (key -> first refused row): the whole order is then refused after all rows are read, so an order is created whole or not at all.
+  const refusedOrderKeys = new Map<string, number>()
+  // An order that straddles the row cap is cut: its dropped rows are never read, so it is refused whole like any other order with a refused row.
+  const cutOrderKeys = new Set<string>()
+  for (const dropRow of droppedRows) {
+    const cutKey = readCsvValue(dropRow, 'orderKey', 'purchaseOrderKey', 'orderkey', 'reference').trim()
+    if (cutKey) cutOrderKeys.add(cutKey)
+  }
   const groups = new Map<string, {
     importKey?: string
     supplierId: string
@@ -2262,20 +2269,27 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]
     const lineNum = i + 2
+    const explicitKey = readCsvValue(row, 'orderKey', 'purchaseOrderKey', 'orderkey', 'reference').trim()
+    // A refused row: reported, counted as skipped, and (when it names an order key) its whole order is refused with it.
+    const refuseRow = (message: string) => {
+      result.errors.push(`Row ${lineNum}: ${message}`)
+      result.skipped++
+      if (explicitKey && !refusedOrderKeys.has(explicitKey)) refusedOrderKeys.set(explicitKey, lineNum)
+    }
     const supplierName = readCsvValue(row, 'supplierName', 'suppliername', 'supplier').trim()
     const sku = readCsvValue(row, 'sku').trim()
     const qty = Number(readCsvValue(row, 'qty') || 1)
     const unitCost = parseOptionalNumber(readCsvValue(row, 'unitCostForeign', 'unitcostforeign', 'unitcost', 'cost'))
 
-    if (!supplierName) { result.errors.push(`Row ${lineNum}: missing supplierName`); result.skipped++; continue }
-    if (!sku) { result.errors.push(`Row ${lineNum}: missing sku`); result.skipped++; continue }
-    if (!Number.isFinite(qty) || qty <= 0) { result.errors.push(`Row ${lineNum}: invalid qty`); result.skipped++; continue }
-    if (unitCost === null || unitCost < 0) { result.errors.push(`Row ${lineNum}: invalid unitCostForeign`); result.skipped++; continue }
+    if (!supplierName) { refuseRow(`missing supplierName`); continue }
+    if (!sku) { refuseRow(`missing sku`); continue }
+    if (!Number.isFinite(qty) || qty <= 0) { refuseRow(`invalid qty`); continue }
+    if (unitCost === null || unitCost < 0) { refuseRow(`invalid unitCostForeign`); continue }
 
     const supplier = supplierMap.get(supplierName.toUpperCase())
-    if (!supplier) { result.errors.push(`Row ${lineNum}: supplier "${supplierName}" not found`); result.skipped++; continue }
+    if (!supplier) { refuseRow(`supplier "${supplierName}" not found`); continue }
     const product = skuMap.get(sku.toUpperCase())
-    if (!product) { result.errors.push(`Row ${lineNum}: SKU "${sku}" not found`); result.skipped++; continue }
+    if (!product) { refuseRow(`SKU "${sku}" not found`); continue }
 
     const currency = readCsvValue(row, 'currency').trim() || supplier.currency || baseCurrency
     // An order's rate is ALWAYS the central fx_rates rate. The file's fxRateToBase is not a source: blank is fine, and a stated rate is checked against the
@@ -2284,8 +2298,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     const createdOn = readCsvValue(row, 'createdOn', 'createdon').trim()
     if (createdOn !== '') {
       try { endOfBusinessDateUtc(createdOn) } catch {
-        result.errors.push(`Row ${lineNum}: createdOn "${createdOn}" is not a real date (YYYY-MM-DD)`)
-        result.skipped++
+        refuseRow(`createdOn "${createdOn}" is not a real date (YYYY-MM-DD)`)
         continue
       }
     }
@@ -2293,39 +2306,41 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     const destinationWarehouseCode = readCsvValue(row, 'destinationWarehouseCode', 'warehouseCode', 'warehouse').trim().toUpperCase()
     const destinationWarehouseId = destinationWarehouseCode ? warehouseCodeToId.get(destinationWarehouseCode) : undefined
     if (destinationWarehouseCode && !destinationWarehouseId) {
-      result.errors.push(`Row ${lineNum}: warehouse "${destinationWarehouseCode}" not found`)
-      result.skipped++
+      refuseRow(`warehouse "${destinationWarehouseCode}" not found`)
       continue
     }
     // A warehouse with "Available in purchase orders" off cannot be a PO destination (the form and the server actions refuse it; so does the import).
     const destinationWarehouse = destinationWarehouseId ? warehouseById.get(destinationWarehouseId) : undefined
     if (destinationWarehouse && !isAvailableForPurchaseOrders(destinationWarehouse)) {
-      result.errors.push(`Row ${lineNum}: ${restrictedDestinationMessage(warehouseLabel(destinationWarehouse))}`)
-      result.skipped++
-      // An order is created whole or not at all: the other rows of the same order key are refused with it (see restrictedOrderKeys below), so a mixed-destination order is never partly created.
-      restrictedOrderKeys.set(readCsvValue(row, 'orderKey', 'purchaseOrderKey', 'orderkey', 'reference').trim() || `row-${lineNum}`, lineNum)
+      refuseRow(`${restrictedDestinationMessage(warehouseLabel(destinationWarehouse))}`)
       continue
     }
 
     // Optional per-line delivery date (blank = the line follows the order's expectedDelivery). A date-only value, like the order's.
     const lineExpectedDelivery = readCsvValue(row, 'lineExpectedDelivery', 'lineexpecteddelivery').trim()
     if (lineExpectedDelivery !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(lineExpectedDelivery)) {
-      result.errors.push(`Row ${lineNum}: lineExpectedDelivery "${lineExpectedDelivery}" is not YYYY-MM-DD`)
-      result.skipped++
+      refuseRow(`lineExpectedDelivery "${lineExpectedDelivery}" is not YYYY-MM-DD`)
       continue
     }
 
-    const explicitKey = readCsvValue(row, 'orderKey', 'purchaseOrderKey', 'orderkey', 'reference').trim()
     const key = explicitKey || `row-${lineNum}`
     const lineTaxRateName = readCsvValue(row, 'taxRateName', 'taxrate', 'taxRate').trim() || undefined
     const lineTaxRateValue = normalizeTaxRateValue(parseOptionalNumber(readCsvValue(row, 'taxRateValue', 'taxratevalue')))
     const orderTaxRateName = readCsvValue(row, 'orderTaxRateName', 'ordertaxratename').trim() || lineTaxRateName
     const orderTaxRateValue = normalizeTaxRateValue(parseOptionalNumber(readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue')))
       ?? lineTaxRateValue
+    // A typed but unreadable number is refused, never read as blank (a typo in a discount cell would create the order at the gross price). Blank stays allowed.
+    const badNumber = (['taxRateValue', 'orderTaxRateValue', 'orderDiscountForeign', 'lineDiscountForeign'] as const).find((column) => {
+      const raw = column === 'taxRateValue' ? readCsvValue(row, 'taxRateValue', 'taxratevalue')
+        : column === 'orderTaxRateValue' ? readCsvValue(row, 'orderTaxRateValue', 'ordertaxratevalue')
+        : column === 'orderDiscountForeign' ? readCsvValue(row, 'orderDiscountForeign', 'discountAmount', 'orderDiscount')
+        : readCsvValue(row, 'lineDiscountForeign', 'discountAmount', 'lineDiscountAmount')
+      return raw.trim() !== '' && parseOptionalNumber(raw) === null
+    })
+    if (badNumber) { refuseRow(`${badNumber} is not a number`); continue }
     const resolvedLineTaxRateId = resolveImportedTaxRateId(taxRates, 'PURCHASE', lineTaxRateName, lineTaxRateValue)
     if ((lineTaxRateName || lineTaxRateValue !== undefined) && !resolvedLineTaxRateId) {
-      result.errors.push(`Row ${lineNum}: could not resolve purchase tax rate`)
-      result.skipped++
+      refuseRow(`could not resolve purchase tax rate`)
       continue
     }
 
@@ -2365,8 +2380,7 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       existing.orderDiscountForeign !== groupCandidate.orderDiscountForeign
     ) {
       existing.invalid = true
-      result.errors.push(`Row ${lineNum}: grouped purchase order "${key}" has inconsistent order-level fields`)
-      result.skipped++
+      refuseRow(`grouped purchase order "${key}" has inconsistent order-level fields`)
       continue
     }
 
@@ -2383,11 +2397,18 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     })
   }
 
-  for (const [badKey, firstBadLine] of restrictedOrderKeys) {
+  for (const cutKey of cutOrderKeys) {
+    const group = groups.get(cutKey)
+    if (group && !group.invalid) {
+      group.invalid = true
+      result.errors.push(`Purchase order "${cutKey}" was not created: the file has more than ${MAX_IMPORT_ROWS} rows and some rows of this order were cut by the row limit, and an order is created whole or not at all`)
+    }
+  }
+  for (const [badKey, firstBadLine] of refusedOrderKeys) {
     const group = groups.get(badKey)
     if (group && !group.invalid) {
       group.invalid = true
-      result.errors.push(`Purchase order "${badKey}" was not created: row ${firstBadLine} of the same order key has a destination warehouse that is not available for purchase orders, and an order is created whole or not at all`)
+      result.errors.push(`Purchase order "${badKey}" was not created: row ${firstBadLine} of the same order key was refused (see its error above), and an order is created whole or not at all`)
     }
   }
 
