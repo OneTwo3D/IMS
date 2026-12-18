@@ -26,13 +26,14 @@
 // smaller than PACK_MIRROR_MAX_BYTES by `du`; a source that does not exist yet is an empty mirror, any other failure is a refusal), the copy has its own timeout, a copy
 // that holds more than the byte or entry cap is refused, and a copy that holds the pack's run lock (the pack holds it for its WHOLE run) is refused at once: re-run after the pack finishes. A refused refresh REMOVES the previous
 // mirror (an older green report must not outlive a newer red one). Leftover staging directories are removed only when older than half an hour (a concurrent run's live one is not).
-// A cleanup failure after the swap is a warning, not a failure: the new mirror is in place. KEEP THE REPORT NAME RULES BELOW IN STEP with lib/reconciliation-pack/{report,constants}.ts (a test compares them).
+// A cleanup failure after the swap is a warning, not a failure: the new mirror is in place. Only one run works on a mirror at a time: a root-only lock file (O_EXCL) in the mirror's parent covers the whole refresh and the removal after a refusal; a run that cannot get it stops without touching the mirror.
+// The byte and entry caps default to PACK_MIRROR_MAX_BYTES / PACK_MIRROR_MAX_ENTRIES and can be raised (or lowered) with IMS_PACK_MIRROR_MAX_BYTES / IMS_PACK_MIRROR_MAX_ENTRIES in the helper's environment. KEEP THE REPORT NAME RULES BELOW IN STEP with lib/reconciliation-pack/{report,constants}.ts (a test compares them).
 //
 // KEEP THE KEY LIST IN STEP with CONFIG_IDENTITY_KEYS in lib/ops/config-identity.ts (a test compares them).
 
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fsyncSync, lchownSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fsyncSync, lchownSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -55,6 +56,24 @@ export const PACK_LOCK_FILE = '.run.lock'
 /** The most the copy may hold, by `du` in the container before the copy and by a walk of the copy before it is judged. A real chain is kilobytes per run. */
 export const PACK_MIRROR_MAX_BYTES = 512 * 1024 * 1024
 export const PACK_MIRROR_MAX_ENTRIES = 25_000
+/** The lock file in the mirror's parent directory (root-made, O_EXCL). Its name does not match STALE_STAGING_RE, so the leftover cleanup never touches it. */
+export const PACK_MIRROR_LOCK_FILE = '.pack-mirror.lock'
+const CAP_ENV = { maxBytes: 'IMS_PACK_MIRROR_MAX_BYTES', maxEntries: 'IMS_PACK_MIRROR_MAX_ENTRIES' }
+
+/**
+ * The byte and entry caps in force: the defaults above unless the helper's environment sets IMS_PACK_MIRROR_MAX_BYTES / IMS_PACK_MIRROR_MAX_ENTRIES (plain positive integers).
+ * The defaults suit a normal chain (5000 runs of three small files fit in 25,000 entries); the reader accepts evidence files of up to 128 MB, so an installation with a larger chain raises the byte cap.
+ * A value that is not a positive safe integer throws: a mistyped cap is a refusal, never a silent fall back to a different one.
+ */
+export function packMirrorCaps(env = process.env) {
+  const read = (key, fallback) => {
+    const raw = env[key]
+    if (raw === undefined || raw === '') return fallback
+    if (!/^[1-9][0-9]{0,15}$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`${key} must be a positive whole number (got ${JSON.stringify(String(raw).slice(0, 40))})`)
+    return Number(raw)
+  }
+  return { maxBytes: read(CAP_ENV.maxBytes, PACK_MIRROR_MAX_BYTES), maxEntries: read(CAP_ENV.maxEntries, PACK_MIRROR_MAX_ENTRIES) }
+}
 export const PACK_COPY_TIMEOUT_MS = 180_000
 export const STALE_STAGING_MIN_AGE_MS = 30 * 60_000
 export const PACK_TMP_NAME_RE = /^\.(reconciliation-pack\.json|reconciliation-pack\.md|evidence\.jsonl)\.[0-9a-f]{12}\.tmp$/
@@ -215,10 +234,10 @@ export function assertCopyWithinCaps(root, maxBytes = PACK_MIRROR_MAX_BYTES, max
       const full = path.join(dir, name)
       const info = lstatSync(full)
       entries += 1
-      if (entries > maxEntries) throw new Error(`the copied chain holds more than ${maxEntries} entries`)
+      if (entries > maxEntries) throw new Error(`the copied chain holds more than ${maxEntries} entries (raise ${CAP_ENV.maxEntries} if this chain is genuinely this large)`)
       if (info.isDirectory()) pending.push(full)
       else bytes += info.size
-      if (bytes > maxBytes) throw new Error(`the copied chain holds more than ${maxBytes} bytes`)
+      if (bytes > maxBytes) throw new Error(`the copied chain holds more than ${maxBytes} bytes (raise ${CAP_ENV.maxBytes} if this chain is genuinely this large)`)
     }
   }
 }
@@ -304,7 +323,7 @@ function dockerProbe(deps, args, what) {
  * Looks at the pack's source directory INSIDE the container before anything is copied. Returns { missing: true } when it does not exist yet (the pack never ran: an empty
  * mirror), otherwise null. Throws when it is not a real directory, has a symlink anywhere in its path (a symlinked source would copy whatever it points at), or `du` says it is larger than the cap.
  */
-function probeSource(deps, name, source) {
+function probeSource(deps, name, source, maxBytes = PACK_MIRROR_MAX_BYTES) {
   if (dockerProbe(deps, ['exec', name, 'test', '-e', source], 'checking the pack source directory').status === 1) return { missing: true }
   if (dockerProbe(deps, ['exec', name, 'test', '-d', source], 'checking the pack source directory').status === 1) throw new Error(`${source} in ${name} is not a directory`)
   const resolved = dockerProbe(deps, ['exec', name, 'readlink', '-f', source], 'resolving the pack source directory')
@@ -312,7 +331,7 @@ function probeSource(deps, name, source) {
   const sized = dockerProbe(deps, ['exec', name, 'du', '-sk', source], 'measuring the pack source directory')
   const kib = Number(sized.out.trim().split(/\s+/)[0])
   if (sized.status !== 0 || !Number.isFinite(kib) || kib < 0) throw new Error(`the size of ${source} in ${name} could not be read`)
-  if (kib * 1024 > PACK_MIRROR_MAX_BYTES) throw new Error(`${source} in ${name} holds more than ${PACK_MIRROR_MAX_BYTES} bytes, which is more than a pack chain should; refusing to copy it`)
+  if (kib * 1024 > maxBytes) throw new Error(`${source} in ${name} holds more than ${maxBytes} bytes, which is more than the byte cap allows (raise ${CAP_ENV.maxBytes} if this chain is genuinely this large); refusing to copy it`)
   return null
 }
 
@@ -351,7 +370,8 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
   let swapped = false
   const warnings = []
   try {
-    const probe = probeSource(deps, name, source)
+    const caps = deps.caps ?? packMirrorCaps(deps.env ?? process.env)
+    const probe = probeSource(deps, name, source, caps.maxBytes)
     mkdirSync(copy, { mode: 0o700 })
     if (probe === null) {
       // The pack holds its run lock for its WHOLE run, and a copy taken during a publication can hold a JSON the source later retracts: a copy that holds the lock is refused at
@@ -361,7 +381,7 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
       } catch (error) {
         throw new Error(`docker cp of the pack chain failed (${String(error?.message ?? error).split('\n')[0]})`)
       }
-      assertCopyWithinCaps(copy)
+      assertCopyWithinCaps(copy, caps.maxBytes, caps.maxEntries)
       if (readdirSync(copy).includes(PACK_LOCK_FILE)) throw new Error("the pack's run lock was present in the copy (a pack run is under way, or a stale lock was left behind: see the pack's LOCK_UNPROVABLE); re-run this helper after the pack finishes")
     }
     const { dirs, files } = vetCopiedChain(copy)
@@ -401,28 +421,91 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
 }
 
 /**
+ * Takes the root-only lock that serialises runs on one mirror: an O_EXCL file `.pack-mirror.lock` in the mirror's parent (which must be root-controlled, as for the mirror itself),
+ * holding the owner's pid. Two runs at once would let the loser delete the winner's fresh mirror or a leftover cleanup delete the winner's aside directory mid-swap, so the caller holds it
+ * around the WHOLE refresh or invalidation and a run that cannot get it stops WITHOUT touching the mirror. A lock whose owner pid no longer exists (a crashed run) is taken over: it is
+ * renamed away first and the file it held is checked to be the one judged dead, so a lock another run just made is never removed.
+ * Returns { held: true, release } (release is safe to call twice), { held: false, busy: <why> } when another run holds it or it could not be made, or { held: true, release } with
+ * a no-op release when the parent is not a root-controlled directory (nothing is touched below that either: the refresh and the removal refuse on the same test).
+ * `deps.pid` (default process.pid) and `deps.isAlive(pid)` are test seams.
+ */
+export function acquireMirrorLock(target, deps = {}) {
+  const parent = path.dirname(target)
+  const lockFile = path.join(parent, PACK_MIRROR_LOCK_FILE)
+  const noop = { held: true, release: () => undefined }
+  if (!path.isAbsolute(target) || ancestorsProblem(parent, deps.ancestorUids ?? [0], deps.lstat) !== null) return noop
+  const pid = deps.pid ?? process.pid
+  const isAlive = deps.isAlive ?? ((other) => { try { process.kill(other, 0); return true } catch (error) { return error.code === 'EPERM' } })
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let fd = null
+    try {
+      fd = openSync(lockFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
+      writeSync(fd, `${pid}\n`)
+      closeSync(fd)
+      fd = null
+      let released = false
+      return { held: true, release: () => { if (released) return; released = true; try { unlinkSync(lockFile) } catch { /* already gone: nothing to release */ } } }
+    } catch (error) {
+      if (fd !== null) { try { closeSync(fd) } catch { /* the descriptor is already unusable */ } try { unlinkSync(lockFile) } catch { /* it may not be ours to remove; the next run judges it */ } }
+      if (error.code === 'ENOENT') return noop
+      if (error.code !== 'EEXIST') return { held: false, busy: `the lock ${lockFile} could not be made (${error.code ?? error.message})` }
+    }
+    let text
+    try { text = readFileSync(lockFile, 'utf8') } catch (error) { if (error.code === 'ENOENT') continue; return { held: false, busy: `the lock ${lockFile} could not be read (${error.code ?? error.message})` } }
+    const owner = Number(text.trim())
+    if (!/^[0-9]+$/.test(text.trim()) || owner < 1 || isAlive(owner)) return { held: false, busy: `another run holds ${lockFile} (pid ${text.trim().slice(0, 20) || 'unknown'}); if no run is under way, delete that file` }
+    const away = `${lockFile}.stale-${randomBytes(6).toString('hex')}`
+    try {
+      renameSync(lockFile, away)
+      const moved = readFileSync(away, 'utf8')
+      if (moved !== text) {
+        // We moved a lock another run made after we read it: give it back if the name is still free, and stop either way.
+        try { linkSync(away, lockFile) } catch { /* someone else took the name: that run is its own owner now */ }
+        rmSync(away, { force: true })
+        return { held: false, busy: `another run took ${lockFile} while it was being judged stale` }
+      }
+      rmSync(away, { force: true })
+    } catch (error) {
+      if (error.code !== 'ENOENT') return { held: false, busy: `the stale lock ${lockFile} (pid ${owner}) could not be removed (${error.code ?? error.message})` }
+    }
+  }
+  return { held: false, busy: `${lockFile} could not be taken (another run is competing for it)` }
+}
+
+/**
  * Removes a PREVIOUS mirror (one that passes the same root-owned, stamped checks a replacement would) after a refused refresh: left in place it would stay believed for the rest of its
- * ten minutes, and an older GREEN report must not outlive a newer RED one. The gate then finds no mirror directory and fails closed. Returns null when nothing is left behind, otherwise why it was kept.
+ * ten minutes, and an older GREEN report must not outlive a newer RED one. The gate then finds no mirror directory and fails closed. Returns { status, detail }: 'clear' (no previous mirror is left to be believed), 'kept' (the previous mirror is STILL IN PLACE and may be believed until it ages out; detail says why) or 'aside-remains' (the target is gone, so the gate fails closed, and only the renamed-aside copy could not be deleted; detail names it).
+ * `describeInvalidation` turns that into the sentence the operator reads.
  */
 export function invalidateMirror(target, deps = {}) {
+  const CLEAR = { status: 'clear' }
+  const kept = (detail) => ({ status: 'kept', detail })
   try {
-    if (!path.isAbsolute(target)) return `${target} is not an absolute path`
+    if (!path.isAbsolute(target)) return kept(`${target} is not an absolute path`)
     const ancestors = ancestorsProblem(path.dirname(target), deps.ancestorUids ?? [0], deps.lstat)
-    if (ancestors !== null) return `the previous mirror was left alone: its parent directory is not root-controlled (${ancestors})`
-    try { lstatSync(path.join(target, PACK_MIRROR_STAMP_FILE)) } catch (error) { return error.code === 'ENOENT' ? null : `cannot inspect the previous mirror (${error.code ?? error.message})` }
+    if (ancestors !== null) return kept(`the previous mirror was left alone: its parent directory is not root-controlled (${ancestors})`)
+    try { lstatSync(path.join(target, PACK_MIRROR_STAMP_FILE)) } catch (error) { return error.code === 'ENOENT' ? CLEAR : kept(`cannot inspect the previous mirror (${error.code ?? error.message})`) }
     const problem = targetProblem(target, deps.rootUid ?? 0)
-    if (problem !== null) return `the previous mirror was left alone: ${problem}`
+    if (problem !== null) return kept(`the previous mirror was left alone: ${problem}`)
     // Renamed aside FIRST (one atomic step: the stamped target is gone at once), then deleted. Deleting in place could remove MIRROR.json before the run directories, and a gate
     // reading in that moment (or after a kill mid-delete) would see an unstamped root-owned chain and trust it under the default policy.
     const aside = path.join(path.dirname(target), `.pack-mirror-old-${randomBytes(8).toString('hex')}`)
     ;(deps.rename ?? renameSync)(target, aside)
     try { (deps.remove ?? ((dir) => rmSync(dir, { recursive: true, force: true })))(aside) } catch (error) {
-      return `the previous mirror was taken out of place but its remains in ${aside} could not be deleted (${error.code ?? error.message}); delete it by hand (a later run removes it once it is half an hour old)`
+      return { status: 'aside-remains', detail: `its remains in ${aside} could not be deleted (${error.code ?? error.message}); delete that directory by hand (a later run removes it once it is half an hour old)` }
     }
-    return null
+    return CLEAR
   } catch (error) {
-    return `the previous mirror could not be removed (${error.code ?? error.message})`
+    // The rename may or may not have happened: look, rather than guess.
+    return existsSync(target) ? kept(`the previous mirror could not be removed (${error.code ?? error.message})`) : { status: 'aside-remains', detail: `the previous mirror could not be removed cleanly (${error.code ?? error.message}), but nothing is left at ${target}` }
   }
+}
+
+/** The sentence for an invalidateMirror result (a refusal's log line). */
+export function describeInvalidation(result) {
+  if (result.status === 'clear') return 'Any previous pack mirror was removed, so the gate cannot read an older report as current.'
+  if (result.status === 'aside-remains') return `The previous pack mirror is no longer at the mirror path, so the gate cannot read it (it fails closed); only a leftover copy remains: ${result.detail}.`
+  return `A previous pack mirror may still be believed until it ages out (10 minutes): ${result.detail}.`
 }
 
 /**
@@ -477,19 +560,25 @@ export function main(argv, io = {}) {
   const interpreter = (io.interpreterProblem ?? interpreterProblem)()
   if (interpreter) { log(`Refusing: the node binary running this helper is not root's (${interpreter}). Run it as: /usr/bin/node ${process.argv[1]} --out <file>`); return 2 }
   // Any refusal from here on, when a mirror was asked for, removes the previous mirror (renamed aside, then deleted): it must not stay believed while the snapshot or the deployment is in doubt.
-  const invalidatePrevious = () => {
-    if (args.mirror === undefined) return ''
-    const kept = invalidateMirror(path.resolve(args.mirror), io.deps ?? {})
-    return kept === null ? ' Any previous pack mirror was removed.' : ` A previous pack mirror may still be believed until it ages out (10 minutes): ${kept}.`
-  }
-  let served
-  try { served = (io.readServed ?? readServedDeployment)() } catch (error) { log(`Refusing: ${error.message}.${invalidatePrevious()}`); return 1 }
-  const target = path.resolve(args.out)
+  const invalidatePrevious = () => (args.mirror === undefined ? '' : ` ${describeInvalidation(invalidateMirror(path.resolve(args.mirror), io.deps ?? {}))}`)
+  // One run at a time per mirror: the lock covers everything below that can touch the mirror (the refresh, the removal after a refusal, the leftover cleanup). A run that cannot get it
+  // stops here, before it reads or writes anything, and says so; the other run owns the mirror.
+  const lock = args.mirror === undefined ? { held: true, release: () => undefined } : acquireMirrorLock(path.resolve(args.mirror), io.deps ?? {})
+  if (!lock.held) { log(`Refusing: another readiness-snapshot run is working on the pack mirror (${lock.busy}). Nothing was changed, the mirror was not touched; run it again when that run has finished.`); return 1 }
   try {
-    writeSnapshotFile(target, buildSnapshot(served))
-  } catch (error) {
-    log(`Refusing: could not write ${target} (${error.code ?? error.message}).${invalidatePrevious()}`)
-    return 1
+    return run()
+  } finally {
+    lock.release()
+  }
+  function run() {
+    let served
+    try { served = (io.readServed ?? readServedDeployment)() } catch (error) { log(`Refusing: ${error.message}.${invalidatePrevious()}`); return 1 }
+    const target = path.resolve(args.out)
+    try {
+      writeSnapshotFile(target, buildSnapshot(served))
+    } catch (error) {
+      log(`Refusing: could not write ${target} (${error.code ?? error.message}).${invalidatePrevious()}`)
+      return 1
   }
   log(`Wrote the deployment snapshot of slot ${served.slot} (release ${served.release}, ${Object.keys(served.env).length} listed configuration keys) to ${target}`)
   if (args.mirror !== undefined) {
@@ -504,12 +593,12 @@ export function main(argv, io = {}) {
       log(`Mirrored ${result.runs} reconciliation pack run(s) from ${result.source} in ${name} to ${mirrorTarget} (root-owned, group-readable by ${args.account}).`)
       for (const warning of result.warnings) log(`Warning: ${warning}`)
     } catch (error) {
-      const kept = invalidateMirror(mirrorTarget, deps ?? {})
-      log(`Refusing: the reconciliation pack mirror was not made (${error.message}). ${kept === null ? 'Any previous mirror was removed, so the gate cannot read an older report as current.' : `A previous mirror may still be believed until it ages out (10 minutes): ${kept}.`}`)
+      log(`Refusing: the reconciliation pack mirror was not made (${error.message}). ${describeInvalidation(invalidateMirror(mirrorTarget, deps ?? {}))}`)
       return 1
     }
   }
   return 0
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = main(process.argv.slice(2))

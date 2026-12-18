@@ -71,7 +71,7 @@ const MIRROR_FIX = 'run readiness-snapshot.mjs --pack-mirror as root again'
  * or nothing in it is used, and the chain is then read under the SAME root-only policy. The stamp's slot and release are returned as `mirror` for the caller to compare with the serving deployment.
  * A directory without a stamp is read as before (the stage path: the chain written by this account).
  */
-export function readNewestPackReport(dir: string, now: Date = new Date(), stampPolicy: TrustPolicy = { allowedUids: [0], refuseHardlinks: true }): PackReportRead {
+export function readNewestPackReport(dir: string, now: Date = new Date(), stampPolicy: TrustPolicy = { allowedUids: [0], refuseHardlinks: true }, afterChainRead?: () => void): PackReportRead {
   try {
     lstatSync(dir)
   } catch (error) {
@@ -85,10 +85,12 @@ export function readNewestPackReport(dir: string, now: Date = new Date(), stampP
     hasStamp = false
   }
   let mirror: PackMirrorClaim | undefined
+  let stampText = ''
   if (hasStamp) {
     let problem: string | null
     try {
-      const parsed: unknown = JSON.parse(readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy))
+      stampText = readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy)
+      const parsed: unknown = JSON.parse(stampText)
       problem = assessPackMirrorStamp(parsed, now)
       if (problem === null) mirror = { slot: (parsed as PackMirrorClaim).slot, release: (parsed as PackMirrorClaim).release }
     } catch {
@@ -98,6 +100,14 @@ export function readNewestPackReport(dir: string, now: Date = new Date(), stampP
   }
   // A mirror is read under the same policy as its stamp (root only, no hard links): the directory, ancestors, run directories and files must all be root's, as the helper makes them.
   const chain = readPackChain(dir, hasStamp ? stampPolicy : {})
+  afterChainRead?.() // a seam for the tests: lets one change the mirror between the chain read and the second stamp read
+  // The helper swaps the whole mirror directory in one rename, so a stamp read BEFORE the chain could describe the old mirror while the chain read the new one (or the reverse). Read the stamp again
+  // AFTER the chain: any difference, or a stamp that can no longer be read under the policy, means the two were not read from one mirror and nothing is used (fail closed; the next run reads a settled mirror).
+  if (hasStamp) {
+    let again: string | null
+    try { again = readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy) } catch { again = null }
+    if (again !== stampText) return { untrusted: `the reconciliation pack mirror changed while it was being read; ${MIRROR_FIX}, or simply retry once the helper has finished` }
+  }
   // The code is one of the pack's closed words; nothing from a file reaches the text.
   if (!chain.ok) return { untrusted: `the reconciliation pack report location is not trusted (${chain.code}); a report that another account could have written, or a chain that does not verify, proves nothing, so no report was used` }
   if (chain.head === null) return { none: 'no reconciliation pack report was found' }

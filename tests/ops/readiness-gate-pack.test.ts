@@ -543,3 +543,18 @@ test('collected: a mirror is believed only for the deployment serving now (slot 
   const plain = await collectGateResults(OPTIONS, gateDeps({ readNewestPackReport: () => ({ record: packRecord('P1') }), readServedDeployment: () => { throw new Error('unreadable') } }))
   assert.ok(idsOf(plain.results).some((r) => r.kind === 'pass'))
 })
+
+test('mirror on disk: a stamp that changes (or disappears) while the chain is being read makes every item unreadable; an unchanged one is still read', () => {
+  const trustSelf = {}
+  const dir = scratch()
+  publish(dir, T2)
+  const stampFile = path.join(dir, PACK_MIRROR_STAMP_FILE)
+  writeFileSync(stampFile, JSON.stringify(stamp()), { mode: 0o640 })
+  assert.ok('record' in readNewestPackReport(dir, NOW, trustSelf, () => undefined), 'nothing changed: read')
+  const swapped = readNewestPackReport(dir, NOW, trustSelf, () => writeFileSync(stampFile, JSON.stringify(stamp({}, new Date(NOW.getTime() - 1000))), { mode: 0o640 }))
+  assert.ok('untrusted' in swapped && /changed while it was being read/.test(swapped.untrusted), 'another mirror swapped in between the two reads')
+  assert.ok(PACK_ITEM_IDS.every((id) => assessPackItems(swapped, ctx({ phase: 'P0' }))[id].kind !== 'pass'))
+  writeFileSync(stampFile, JSON.stringify(stamp()), { mode: 0o640 })
+  const gone = readNewestPackReport(dir, NOW, trustSelf, () => rmSync(stampFile))
+  assert.ok('untrusted' in gone && /changed while it was being read/.test(gone.untrusted), 'the stamp vanished between the two reads')
+})
