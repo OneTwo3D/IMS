@@ -29,7 +29,7 @@
  *
  * THE CHANGES (a closed set, each with before and after values)
  *   CREATE           an in-scope IMS rate has no counterpart in the store (no mapping, or only mappings to rates the store no longer has).
- *   UPDATE           the counterpart differs in name, percent, country, state (region), class, compound or shipping. Only the fields that differ are sent.
+ *   UPDATE           the counterpart differs in name, percent, country, state (region; never on a postcode- or city-scoped rate), class, compound or shipping. Only the fields that differ are sent.
  *   DELETE           an owned rate maps to an IMS rate that is out of scope (inactive, purchase-only, reverse charge), or is an extra counterpart of an in-scope rate (R13: one Woo rate each; the UK zero-rated rate is a declared sharing of many store rates: never deleted as a duplicate, only renamed).
  *                    A duplicate DELETE names its KEEPER (the counterpart that stays) and records the keeper's full live fields (state, postcode, city, compound, shipping, class, name, percent,
  *                    country); both are in the digest, and the writer compares them again immediately before the send (KEEPER_CHANGED).
@@ -39,7 +39,10 @@
  *   rate       the percent IMS computes tax at (R13's imsPercent), four decimals.
  *   country    the IMS country code, normalised (UK is GB, EL is GR).
  *   state      the region the IMS rate NAME states ("PT-30 VAT" is 30), as R13 reads it. The writer sets or changes a region; it NEVER clears one (a state on a store rate that the IMS name does
- *              not record is a finding for the owner: wiping it would widen the rate to a whole country).
+ *              not record is a finding for the owner: wiping it would widen the rate to a whole country). EXCEPTION: a store rate that carries a postcode or a city is scoped by that, not by a state
+ *              (Madeira's "PT-30 VAT" is scoped by postcodes 90* to 94* with no state, and WooCommerce defines no states for PT): the writer never sets or changes its state, because a state no customer can
+ *              have would make the rate never match. That case is the finding REGION_NOT_APPLIED_SCOPED (beside SCOPE_NOT_RECORDABLE) and the rate stays matched and linked. The planner has no list of the
+ *              store's countries and states (the port is GET-only on the three pack collections), so the scope rule is the only guard; a country with no states and an unscoped rate is not detected.
  *   class      the class slug of the IMS tax category (standard, zero-rate, reduced-rate, second-reduced-rate, exempt), from the order import's own table.
  *   compound   the IMS isCompound.
  *   shipping   ALWAYS true for a positive rate (shipping carries the goods' VAT rate, owner ruling). A 0% rate may keep shipping off (R13's exemption): the writer never turns shipping off, and
@@ -145,6 +148,7 @@ export type WooTaxBlocker = { code: WooTaxBlockerCode; imsRateId: string; wooId:
 export const WOO_TAX_FINDING_CODES = {
   IMS_PERCENT_UNREADABLE: 'the IMS percentage cannot be read, so the rate is not planned',
   SCOPE_NOT_RECORDABLE: 'the store rate has a postcode or a city, which IMS cannot record: left as it is (R13 reports it as REGION_UNVERIFIED)',
+  REGION_NOT_APPLIED_SCOPED: 'the IMS rate name states a region that the store rate state does not (the state is empty or another one), but the store rate is scoped by postcode or city (a country may define no states at all, as Portugal does), so setting a state on it could stop it matching any customer: the state is left as it is, the other fields are still planned, and the rate stays linked. Check a non-empty state by hand. The reconciliation pack (R13) still reports this rate as REGION_DIFFERS: a known, accepted difference for postcode- or city-scoped regional rates',
   REGION_NOT_RECORDED: 'the store rate has a state that the IMS rate name does not state; the writer never clears a state (clearing it would widen the rate), so the difference stays until the owner settles it',
   COUNTRY_NOT_RECORDED: 'the store rate has a country and the IMS rate has none; the writer never clears a country, so the difference stays until the owner settles it',
   REGION_NAME_UNREADABLE: 'the IMS rate name may state a region in a form the name parser does not read: the store rate state is left as it is',
@@ -310,6 +314,7 @@ function compareToDesired(woo: WooTaxRateDetail, rate: TaxRateRow, desired: Desi
     const wantState = regionToken(want.state, want.country || wooCountry)
     if (wooState !== wantState) {
       if (want.state === '') findings.push({ code: 'REGION_NOT_RECORDED', wooId: woo.id, imsRateId: rate.id })
+      else if (woo.postcode.trim() !== '' || woo.city.trim() !== '') findings.push({ code: 'REGION_NOT_APPLIED_SCOPED', wooId: woo.id, imsRateId: rate.id })
       else set('state', want.state)
     }
   } else if (woo.state.trim() !== '') findings.push({ code: 'REGION_NAME_UNREADABLE', wooId: woo.id, imsRateId: rate.id })
