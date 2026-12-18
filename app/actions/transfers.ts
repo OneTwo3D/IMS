@@ -27,6 +27,7 @@ import {
   transferLineOutstandingQty,
   type TransferLineLandedQty,
 } from '@/lib/domain/inventory/transfer-landed-quantity'
+import { validateSkipWmsGoodsIn } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { lockWmsAsnLineMapsForTransferLines } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { closeTransferAsnsForDispatchCancel, describeClosedTransferAsns, TransferAsnBlocksDispatchCancelError, type ClosedTransferAsn } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
 import { planTransferPartialReceipt } from '@/lib/domain/inventory/transfer-partial-receipt'
@@ -76,6 +77,10 @@ export type TransferRow = {
   toWarehouseName: string
   status: 'DRAFT' | 'IN_TRANSIT' | 'RECEIVED' | 'CANCELLED'
   notes: string | null
+  /** Booked without a goods-in notice: no WMS ASN is raised, the units are already in the destination warehouse system. */
+  skipWmsGoodsIn: boolean
+  /** Name of the user who set `skipWmsGoodsIn` (null when not set, or the user no longer exists). */
+  skipWmsGoodsInByName: string | null
   dispatchedAt: string | null
   completedAt: string | null
   createdAt: string
@@ -169,6 +174,8 @@ async function mapRow(t: {
   toWarehouseId: string
   status: string
   notes: string | null
+  skipWmsGoodsIn: boolean
+  skipWmsGoodsInById: string | null
   dispatchedAt: Date | null
   completedAt: Date | null
   createdAt: Date
@@ -180,6 +187,9 @@ async function mapRow(t: {
     id: line.id,
     qtyReceived: line.qtyReceived as never,
   })))
+  const skipSetBy = t.skipWmsGoodsIn && t.skipWmsGoodsInById
+    ? await db.user.findUnique({ where: { id: t.skipWmsGoodsInById }, select: { name: true } })
+    : null
   return {
     id: t.id,
     reference: t.reference,
@@ -191,6 +201,8 @@ async function mapRow(t: {
     toWarehouseName: t.toWarehouse.name,
     status: t.status as TransferRow['status'],
     notes: t.notes,
+    skipWmsGoodsIn: t.skipWmsGoodsIn,
+    skipWmsGoodsInByName: skipSetBy?.name ?? null,
     dispatchedAt: t.dispatchedAt?.toISOString() ?? null,
     completedAt: t.completedAt?.toISOString() ?? null,
     createdAt: t.createdAt.toISOString(),
@@ -213,6 +225,8 @@ const TRANSFER_SELECT = {
   toWarehouseId: true,
   status: true,
   notes: true,
+  skipWmsGoodsIn: true,
+  skipWmsGoodsInById: true,
   dispatchedAt: true,
   completedAt: true,
   createdAt: true,
@@ -248,14 +262,32 @@ export async function getTransfers(limit = 200): Promise<TransferRow[]> {
 // Create (Draft)
 // ---------------------------------------------------------------------------
 
+async function logSkipWmsGoodsIn(transferId: string, row: Pick<TransferRow, 'reference' | 'fromWarehouseName' | 'toWarehouseName'>) {
+  await logActivity({
+    entityType: 'STOCK_TRANSFER',
+    entityId: transferId,
+    action: 'skip_wms_goods_in',
+    tag: 'stock',
+    description: `Transfer ${row.reference} from ${row.fromWarehouseName} to ${row.toWarehouseName} is booked without a goods-in notice: the units are already in the destination warehouse system, so no ASN is raised`,
+    metadata: { reference: row.reference, skipWmsGoodsIn: true },
+  })
+}
+
+/**
+ * `skipWmsGoodsIn`: book the move in IMS without raising a goods-in notice (ASN) in the warehouse system, because the units are already in the
+ * destination warehouse system. Only from a binding's returns warehouse into that binding's warehouse (see lib/domain/wms/transfer-skip-goods-in.ts).
+ */
+export type TransferOptions = { skipWmsGoodsIn?: boolean }
+
 export async function createTransfer(
   fromWarehouseId: string,
   toWarehouseId: string,
   lines: TransferLine[],
   notes?: string,
   reference?: string,
+  options?: TransferOptions,
 ): Promise<TransferResult> {
-  await requirePermission('stock_control.transfer')
+  const session = await requirePermission('stock_control.transfer')
   if (fromWarehouseId === toWarehouseId) {
     return { message: 'Source and destination warehouses must be different.' }
   }
@@ -290,6 +322,12 @@ export async function createTransfer(
     return { message: 'Invalid product in transfer.' }
   }
 
+  const skipWmsGoodsIn = options?.skipWmsGoodsIn === true
+  if (skipWmsGoodsIn) {
+    const refusal = await validateSkipWmsGoodsIn(db, { fromWarehouseId, toWarehouseId })
+    if (refusal) return { message: refusal }
+  }
+
   try {
     // vp70: an auto-generated reference (TRF-YYYYMMDD-<4 base36>) can collide on a
     // busy day; retry with a fresh one on a unique-constraint (P2002) violation.
@@ -305,6 +343,8 @@ export async function createTransfer(
           fromWarehouseId,
           toWarehouseId,
           notes: notes || null,
+          skipWmsGoodsIn,
+          skipWmsGoodsInById: skipWmsGoodsIn ? session.user.id : null,
           lines: {
             create: validLines.map((l) => ({
               productId: l.productId,
@@ -345,6 +385,7 @@ export async function createTransfer(
       tag: 'stock',
       description: `Created transfer from ${mapped.fromWarehouseName} to ${mapped.toWarehouseName}`,
     })
+    if (skipWmsGoodsIn) await logSkipWmsGoodsIn(transfer.id, mapped)
 
     return { success: true, transfer: mapped }
   } catch (e) {
@@ -371,9 +412,10 @@ export async function updateTransferDraft(
   fromWarehouseId: string,
   toWarehouseId: string,
   lines: TransferLine[],
-  notes?: string
+  notes?: string,
+  options?: TransferOptions,
 ): Promise<TransferResult> {
-  await requirePermission('stock_control.transfer')
+  const session = await requirePermission('stock_control.transfer')
   if (fromWarehouseId === toWarehouseId) {
     return { message: 'Source and destination warehouses must be different.' }
   }
@@ -399,8 +441,14 @@ export async function updateTransferDraft(
     return { message: 'Invalid product in transfer.' }
   }
 
+  const skipWmsGoodsIn = options?.skipWmsGoodsIn === true
+  if (skipWmsGoodsIn) {
+    const refusal = await validateSkipWmsGoodsIn(db, { fromWarehouseId, toWarehouseId })
+    if (refusal) return { message: refusal }
+  }
+
   try {
-    const existing = await db.stockTransfer.findUnique({ where: { id }, select: { status: true } })
+    const existing = await db.stockTransfer.findUnique({ where: { id }, select: { status: true, skipWmsGoodsIn: true, skipWmsGoodsInById: true } })
     if (!existing) return { message: 'Transfer not found.' }
     if (existing.status !== 'DRAFT') return { message: 'Only draft transfers can be edited.' }
 
@@ -417,6 +465,9 @@ export async function updateTransferDraft(
           fromWarehouseId,
           toWarehouseId,
           notes: notes || null,
+          skipWmsGoodsIn,
+          // Who set it: kept while the flag stays on, otherwise (re)recorded for a newly set flag and cleared when turned off.
+          skipWmsGoodsInById: skipWmsGoodsIn ? (existing.skipWmsGoodsIn ? existing.skipWmsGoodsInById : session.user.id) : null,
           lines: {
             create: validLines.map((l) => ({
               productId: l.productId,
@@ -439,8 +490,23 @@ export async function updateTransferDraft(
       tag: 'stock',
       description: 'Updated transfer draft',
     })
+    const updatedRow = await mapRow(updated)
+    if (skipWmsGoodsIn && !existing.skipWmsGoodsIn) await logSkipWmsGoodsIn(id, updatedRow)
+    if (!skipWmsGoodsIn && existing.skipWmsGoodsIn) {
+      const setter = existing.skipWmsGoodsInById
+        ? await db.user.findUnique({ where: { id: existing.skipWmsGoodsInById }, select: { name: true } })
+        : null
+      await logActivity({
+        entityType: 'STOCK_TRANSFER',
+        entityId: id,
+        action: 'skip_wms_goods_in_cleared',
+        tag: 'stock',
+        description: `Transfer ${updatedRow.reference}: "book only, no goods-in notice" was cleared (it had been set by ${setter?.name ?? 'an unknown user'}); it is no longer protected from a goods-in notice`,
+        metadata: { reference: updatedRow.reference, skipWmsGoodsIn: false, previouslySetById: existing.skipWmsGoodsInById },
+      })
+    }
 
-    return { success: true, transfer: await mapRow(updated) }
+    return { success: true, transfer: updatedRow }
   } catch (e) {
     console.error(e)
 
@@ -474,6 +540,12 @@ export async function dispatchTransfer(id: string): Promise<TransferResult> {
       if (!transfer) throw new Error('Transfer not found')
       const transition = validateStockTransferStatusTransition(transfer.status, 'IN_TRANSIT')
       if (!transition.success) throw new Error(transition.error)
+
+      // The flag was checked when it was set; the binding may have been re-pointed since, so check again before stock moves.
+      if (transfer.skipWmsGoodsIn) {
+        const refusal = await validateSkipWmsGoodsIn(tx, { fromWarehouseId: transfer.fromWarehouseId, toWarehouseId: transfer.toWarehouseId })
+        if (refusal) throw new Error(`${refusal} The warehouse binding has changed since this draft was saved: edit the draft and untick the box (it is cleared when you save), then dispatch.`)
+      }
 
       // vp70: a draft with no lines would otherwise flip to IN_TRANSIT with no
       // stock movement and could then be "received" as a no-op. Reject it.

@@ -548,7 +548,9 @@ const settings = settingsDouble({
   // and its absence is the whole finding — the zone must come from the CONNECTOR, not from a
   // default written for somebody else's warehouse.
 })
-mock.module('@/lib/db', { namedExports: { db: settings.client, prisma: settings.client } })
+// The ASN facade asks which transfers are booked without a goods-in notice; none is.
+const dbDouble = Object.assign(settings.client, { stockTransfer: { findMany: async () => [] } })
+mock.module('@/lib/db', { namedExports: { db: dbDouble, prisma: dbDouble } })
 
 /**
  * The SETTINGS READ is a database read, and it is the second process boundary this file has to

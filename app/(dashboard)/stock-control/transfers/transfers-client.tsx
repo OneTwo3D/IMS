@@ -10,6 +10,7 @@ import { CsvBar } from '@/components/ui/csv-bar'
 import { importTransfersCsv } from '@/app/actions/import'
 import type { WmsTransferAsnState } from '@/lib/connectors/wms/asn-types'
 import { TransferFormDialog } from './transfer-form'
+import type { SkipGoodsInPair } from './skip-goods-in-field'
 import { TransferList } from './transfer-list'
 import type { TransferRow } from '@/app/actions/transfers'
 import type { ProductRow } from '@/app/actions/products'
@@ -23,9 +24,10 @@ type Props = {
   initialTransfers: TransferRow[]
   wmsAsnStates: Record<string, WmsTransferAsnState>
   stockLevels: Record<string, Record<string, StockLevelEntry>>
+  skipGoodsInPairs: SkipGoodsInPair[]
 }
 
-export function TransfersClient({ warehouses, products, initialTransfers, wmsAsnStates, stockLevels }: Props) {
+export function TransfersClient({ warehouses, products, initialTransfers, wmsAsnStates, stockLevels, skipGoodsInPairs }: Props) {
   const [transfers, setTransfers] = useResyncedState(initialTransfers)
   const [showCreate, setShowCreate] = useState(false)
   const warehouseCount = warehouses.length
@@ -74,6 +76,7 @@ export function TransfersClient({ warehouses, products, initialTransfers, wmsAsn
         products={products}
         wmsAsnStates={wmsAsnStates}
         stockLevels={stockLevels}
+        skipGoodsInPairs={skipGoodsInPairs}
         onTransferUpdated={handleUpdated}
       />
       {showCreate && canCreateTransfer && (
@@ -81,6 +84,7 @@ export function TransfersClient({ warehouses, products, initialTransfers, wmsAsn
           warehouses={warehouses}
           products={products}
           stockLevels={stockLevels}
+          skipGoodsInPairs={skipGoodsInPairs}
           onCreated={handleCreated}
           onClose={() => setShowCreate(false)}
         />

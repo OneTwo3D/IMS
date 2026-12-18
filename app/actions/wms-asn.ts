@@ -1,6 +1,8 @@
 'use server'
 
+import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
+import { findSkipWmsGoodsInTransferIds, SKIP_WMS_GOODS_IN_ASN_REFUSAL } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { resolveActiveWmsConnector } from '@/lib/connectors/wms/active-connector'
 import { findWmsConnectorLabel, getWmsConnectorHooks } from '@/lib/connectors/wms/registry'
 import { decorateWmsAsnState, unsupportedWmsAsnState } from '@/lib/connectors/wms/asn-types'
@@ -112,8 +114,18 @@ export async function getWmsTransferAsnStates(
   const resolved = await resolveWmsAsn()
   if (!resolved.actions) return {}
   const states = await resolved.actions.getTransferAsnStates(transferIds)
+  // A transfer booked without a goods-in notice offers no ASN, whatever the connector says (the create below refuses it too).
+  const skipGoodsIn = await findSkipWmsGoodsInTransferIds(db, Object.keys(states))
   return Object.fromEntries(
-    Object.entries(states).map(([id, state]) => [id, decorateWmsAsnState(state, resolved.label)]),
+    Object.entries(states).map(([id, state]) => [
+      id,
+      decorateWmsAsnState(
+        skipGoodsIn.has(id) && state.existingAsns.length === 0
+          ? { ...state, canCreate: false, blockedReason: SKIP_WMS_GOODS_IN_ASN_REFUSAL }
+          : state,
+        resolved.label,
+      ),
+    ]),
   )
 }
 
@@ -134,6 +146,11 @@ export async function createWmsTransferAsn(
 ): Promise<WmsCreateAsnResult> {
   // mintsoft-sync.ts:createMintsoftTransferAsn → requirePermission('stock_control.transfer')
   await requirePermission('stock_control.transfer')
+  // A transfer booked without a goods-in notice never raises an ASN, for any connector.
+  const transferKey = typeof transferId === 'string' ? transferId : transferId == null ? '' : String(transferId)
+  if (transferKey && (await findSkipWmsGoodsInTransferIds(db, [transferKey])).has(transferKey)) {
+    return { success: false, error: SKIP_WMS_GOODS_IN_ASN_REFUSAL }
+  }
   const resolved = await resolveWmsAsn()
   if (!resolved.actions) return asnUnavailable(resolved)
   return resolved.actions.createTransferAsn(transferId, input)

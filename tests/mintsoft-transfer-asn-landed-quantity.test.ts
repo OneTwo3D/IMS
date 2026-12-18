@@ -381,7 +381,7 @@ const db: Record<string, unknown> = {
   },
   stockTransfer: {
     findUnique: async () => transferRow(),
-    findMany: async () => [transferRow()],
+    findMany: async (args?: { where?: { skipWmsGoodsIn?: boolean } }) => (args?.where?.skipWmsGoodsIn ? [] : [transferRow()]),
   },
   wmsAsnMap: wmsAsnMapDelegate,
   wmsAsnPushAttempt: { create: async () => ({ id: 'attempt-1' }), updateMany: async () => ({ count: 0 }), findFirst: async () => null },

@@ -33,6 +33,7 @@ import {
 import type { ProductRow } from '@/app/actions/products'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
+import { SkipGoodsInField, SkipGoodsInNote, qualifiesForSkipGoodsIn, type SkipGoodsInPair } from './skip-goods-in-field'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { StatusBadge } from '@/components/ui/status-badge'
@@ -73,6 +74,7 @@ function EditDraftForm({
   warehouses,
   products,
   stockLevels,
+  skipGoodsInPairs,
   onSaved,
   onCancel,
 }: {
@@ -80,12 +82,14 @@ function EditDraftForm({
   warehouses: Warehouse[]
   products: ProductRow[]
   stockLevels: StockLevels
+  skipGoodsInPairs: SkipGoodsInPair[]
   onSaved: (t: TransferRow) => void
   onCancel: () => void
 }) {
   const [fromId, setFromId] = useState(transfer.fromWarehouseId)
   const [toId, setToId] = useState(transfer.toWarehouseId)
   const [notes, setNotes] = useState(transfer.notes ?? '')
+  const [skipGoodsIn, setSkipGoodsIn] = useState(transfer.skipWmsGoodsIn)
   const [lines, setLines] = useState<(TransferLine & { key: number })[]>(
     transfer.lines.map((l, i) => ({ key: i, ...l }))
   )
@@ -117,7 +121,7 @@ function EditDraftForm({
     if (valid.length === 0) { setError('Add at least one product with qty > 0.'); return }
     if (fromId === toId) { setError('Warehouses must be different.'); return }
     setSaving(true)
-    const res = await updateTransferDraft(transfer.id, fromId, toId, valid, notes)
+    const res = await updateTransferDraft(transfer.id, fromId, toId, valid, notes, { skipWmsGoodsIn: skipGoodsIn && qualifiesForSkipGoodsIn(skipGoodsInPairs, fromId, toId) })
     setSaving(false)
     if (res.success && res.transfer) { onSaved(res.transfer) }
     else { setError(res.message ?? 'Failed to save.') }
@@ -141,6 +145,8 @@ function EditDraftForm({
       </div>
 
       <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes (optional)" className="h-8 text-sm max-w-lg" />
+
+      <SkipGoodsInField pairs={skipGoodsInPairs} fromId={fromId} toId={toId} checked={skipGoodsIn} onChange={setSkipGoodsIn} />
 
       {/* Product search */}
       <div className="relative max-w-md">
@@ -573,6 +579,7 @@ function TransferCard({
   products,
   wmsAsnState,
   stockLevels,
+  skipGoodsInPairs,
   onUpdated,
 }: {
   transfer: TransferRow
@@ -580,6 +587,7 @@ function TransferCard({
   products: ProductRow[]
   wmsAsnState: WmsTransferAsnState | null
   stockLevels: StockLevels
+  skipGoodsInPairs: SkipGoodsInPair[]
   onUpdated: (t: TransferRow) => void
 }) {
   const router = useRouter()
@@ -711,11 +719,13 @@ function TransferCard({
             )}
             {transfer.status === 'IN_TRANSIT' && (
               <>
-                <Button size="sm" variant="outline" className="h-7 text-xs gap-1"
-                  onClick={() => setShowWmsDialog(true)}
-                  disabled={!wmsAsnState}>
-                  <Upload className="h-3 w-3" /> {wmsAsnState?.connectorLabel ?? 'WMS'} ASN
-                </Button>
+                {!transfer.skipWmsGoodsIn && (
+                  <Button size="sm" variant="outline" className="h-7 text-xs gap-1"
+                    onClick={() => setShowWmsDialog(true)}
+                    disabled={!wmsAsnState}>
+                    <Upload className="h-3 w-3" /> {wmsAsnState?.connectorLabel ?? 'WMS'} ASN
+                  </Button>
+                )}
                 <Button size="sm" variant="outline" className="h-7 text-xs gap-1"
                   onClick={() => setShowPartialDialog(true)} disabled={actioning}>
                   <PackageCheck className="h-3 w-3" /> Receive Partial
@@ -776,6 +786,7 @@ function TransferCard({
                   ))}
                 </TableBody>
               </Table>
+              <SkipGoodsInNote transfer={transfer} />
               {transfer.status === 'IN_TRANSIT' && (
                 <p className="text-xs text-blue-600 dark:text-blue-400">
                   Stock has been booked out of <strong>{transfer.fromWarehouseCode}</strong> and is in transit to <strong>{transfer.toWarehouseCode}</strong>. Not available for sale.
@@ -795,6 +806,7 @@ function TransferCard({
               warehouses={warehouses}
               products={products}
               stockLevels={stockLevels}
+              skipGoodsInPairs={skipGoodsInPairs}
               onSaved={(updated) => { setTransfer(updated); onUpdated(updated); setEditing(false) }}
               onCancel={() => setEditing(false)}
             />
@@ -831,6 +843,7 @@ type ListProps = {
   products: ProductRow[]
   wmsAsnStates: Record<string, WmsTransferAsnState>
   stockLevels: StockLevels
+  skipGoodsInPairs: SkipGoodsInPair[]
   onTransferUpdated: (t: TransferRow) => void
 }
 
@@ -840,6 +853,7 @@ export function TransferList({
   products,
   wmsAsnStates,
   stockLevels,
+  skipGoodsInPairs,
   onTransferUpdated,
 }: ListProps) {
   const [collapsed, setCollapsed] = useState(false)
@@ -881,6 +895,7 @@ export function TransferList({
                 products={products}
                 wmsAsnState={wmsAsnStates[transfer.id] ?? null}
                 stockLevels={stockLevels}
+                skipGoodsInPairs={skipGoodsInPairs}
                 onUpdated={onTransferUpdated}
               />
             ))}
@@ -907,6 +922,7 @@ export function TransferList({
                   products={products}
                   wmsAsnState={wmsAsnStates[t.id] ?? null}
                   stockLevels={stockLevels}
+                  skipGoodsInPairs={skipGoodsInPairs}
                   onUpdated={onTransferUpdated}
                 />
               ))}
@@ -933,6 +949,7 @@ function MobileTransferCard({
   products,
   wmsAsnState,
   stockLevels,
+  skipGoodsInPairs,
   onUpdated,
 }: {
   transfer: TransferRow
@@ -940,6 +957,7 @@ function MobileTransferCard({
   products: ProductRow[]
   wmsAsnState: WmsTransferAsnState | null
   stockLevels: StockLevels
+  skipGoodsInPairs: SkipGoodsInPair[]
   onUpdated: (t: TransferRow) => void
 }) {
   const router = useRouter()
@@ -1029,9 +1047,11 @@ function MobileTransferCard({
         )}
         {transfer.status === 'IN_TRANSIT' && (
           <>
-            <Button size="sm" variant="outline" className="h-8 text-xs gap-1" onClick={() => setShowWmsDialog(true)} disabled={!wmsAsnState}>
-              <Upload className="h-3 w-3" /> {wmsAsnState?.connectorLabel ?? 'WMS'} ASN
-            </Button>
+            {!transfer.skipWmsGoodsIn && (
+              <Button size="sm" variant="outline" className="h-8 text-xs gap-1" onClick={() => setShowWmsDialog(true)} disabled={!wmsAsnState}>
+                <Upload className="h-3 w-3" /> {wmsAsnState?.connectorLabel ?? 'WMS'} ASN
+              </Button>
+            )}
             <Button size="sm" variant="outline" className="h-8 text-xs gap-1" onClick={() => setShowPartialDialog(true)} disabled={actioning}>
               <PackageCheck className="h-3 w-3" /> Receive Partial
             </Button>
@@ -1062,6 +1082,7 @@ function MobileTransferCard({
       {expanded && !editing && (
         <div className="mt-3 space-y-2 border-t border-border pt-3">
           {transfer.notes && <p className="text-xs text-muted-foreground italic">{transfer.notes}</p>}
+          <SkipGoodsInNote transfer={transfer} />
           {transfer.lines.map((line) => (
             <div key={line.id} className="flex items-center gap-3 rounded-md bg-muted/40 px-2.5 py-2">
               <ProductThumb productId={line.productId} imageUrl={imageMap.get(line.productId) ?? null} name={line.productName} />
@@ -1084,6 +1105,7 @@ function MobileTransferCard({
             warehouses={warehouses}
             products={products}
             stockLevels={stockLevels}
+            skipGoodsInPairs={skipGoodsInPairs}
             onSaved={(updated) => { setTransfer(updated); onUpdated(updated); setEditing(false) }}
             onCancel={() => setEditing(false)}
           />
