@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
-import { LOCK_LEFTOVER_RE, PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, PACK_MIRROR_LOCK_FILE, PACK_MIRROR_MAX_ENTRIES, STALE_STAGING_RE, accountGid, acquireMirrorLock, assertCopyWithinCaps, describeInvalidation, invalidateMirror, main, mirrorPackChain, packMirrorCaps, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
+import { LOCK_LEFTOVER_MIN_AGE_MS, LOCK_LEFTOVER_RE, PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, PACK_MIRROR_LOCK_FILE, PACK_MIRROR_MAX_ENTRIES, STALE_STAGING_MIN_AGE_MS, STALE_STAGING_RE, accountGid, acquireMirrorLock, assertCopyWithinCaps, describeInvalidation, invalidateMirror, main, mirrorPackChain, packMirrorCaps, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
 import { PACK_MIRROR_STAMP_FILE, readNewestPackReport } from '../../lib/ops/readiness-gate-pack.ts'
 import { PACK_EVIDENCE_FILE, PACK_LOCK_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
@@ -88,6 +88,8 @@ function setup(source: string, tamper: (copyDir: string) => void = () => undefin
 /** Makes a leftover directory older than the helper's staleness limit relative to NOW (the tests run on a fixed clock; the file's real mtime is later). */
 const agedOver = (dir: string) => { const old = new Date(NOW.getTime() - 3600_000); utimesSync(dir, old, old) }
 const stagingLeft = (base: string) => readdirSync(base).filter((n) => n.startsWith('.pack-mirror-'))
+/** Makes the lock's debris older than ITS window (six hours, wider than the staging directories') relative to NOW. */
+const debrisAged = (file: string, link = false) => { const old = new Date(NOW.getTime() - LOCK_LEFTOVER_MIN_AGE_MS - 3600_000); if (link) lutimesSync(file, old, old); else utimesSync(file, old, old) }
 const mode = (file: string) => lstatSync(file).mode & 0o777
 
 test('the mirror: copies the chain with docker cp (no shell), sets 0750 dirs / 0640 files / 0640 stamp, chowns everything to root:ims', () => {
@@ -613,6 +615,7 @@ test('the lock: a second run that cannot get it stops WITHOUT touching the mirro
   writeFileSync(rig.out, 'stale snapshot')
   assert.equal(rig.code(), 3, 'busy has its own exit code')
   assert.match(rig.logs.join('\n'), /another readiness-snapshot run is working on the pack mirror.*The mirror was not touched/)
+  assert.ok(rig.logs.some((l) => /^Busy:/.test(l)), 'the busy log line starts with Busy:')
   const written = JSON.parse(readFileSync(rig.out, 'utf8')) as { version: number; slot: string; release: string }
   assert.deepEqual([written.version, written.slot, written.release], [1, 'blue', SHA], 'the --out snapshot is written with the new content even when the mirror step is busy')
   assert.ok(rig.logs.some((l) => /Wrote the deployment snapshot/.test(l)), 'the snapshot (it does not touch the mirror) is written before the lock is needed')
@@ -747,8 +750,26 @@ test('the lock: ENOENT from the link (our temporary file was swept while paused)
   const result = acquireMirrorLock(path.join(rig.base, 'mirror'), { ...lockDeps, lockLink: () => { links += 1; throw Object.assign(new Error('gone'), { code: 'ENOENT' }) } })
   assert.equal(result.held, false)
   assert.equal(links, 2, 'retried once with a new temporary file')
+  assert.match(String((result as { busy: string }).busy), /temporary file vanished.*\(ENOENT\)/)
+  assert.doesNotMatch(String((result as { busy: string }).busy), /competing/, 'not another run: our own file was removed')
   assert.ok(!existsSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE)))
   assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.tmp-')), [], 'no temporary file is left')
+})
+
+test('the lock: a temporary file that is already gone after a successful link leaves the lock HELD (no retry), and it is our file', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  let links = 0
+  const result = acquireMirrorLock(path.join(rig.base, 'mirror'), {
+    ...lockDeps,
+    lockLink: (from: string, to: string) => { links += 1; linkSync(from, to) },
+    lockUnlinkTmp: (file: string) => { rmSync(file); throw Object.assign(new Error('gone'), { code: 'ENOENT' }) },
+  })
+  assert.equal(result.held, true, 'the link succeeded, so the lock is ours')
+  assert.equal(links, 1, 'never retried after a successful link')
+  assert.equal(readFileSync(lockFile, 'utf8').split(' ')[0], String(process.pid), 'the lock file is the one this run made')
+  if (result.held) result.release()
+  assert.ok(!existsSync(lockFile), 'and release removes it')
 })
 
 const lockDeps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
@@ -766,7 +787,7 @@ test('the lock: a give-back that fails (the name was taken again) leaves the mov
   }
   const result = acquireMirrorLock(path.join(rig.base, 'mirror'), { ...lockDeps, isAlive: () => false, lockRename })
   assert.equal(result.held, false)
-  assert.match(String((result as { busy: string }).busy), /could not be given back.*two runs may be active/)
+  assert.match(String((result as { busy: string }).busy), /could not be given back.*two runs may be active.*counted from when the lock was created/)
   assert.equal(readFileSync(lockFile, 'utf8'), '4242 7\n', 'the newest lock is untouched')
   const moved = readdirSync(rig.base).filter((n) => n.includes('.stale-'))
   assert.equal(moved.length, 1, 'the moved-away file is left, not deleted')
@@ -816,7 +837,7 @@ test('the lock: an existing lock that cannot be read (EACCES) is busy, and one t
   if (vanished.held) vanished.release()
 })
 
-test('the leftover sweep also removes the lock\'s own debris (.tmp-/.stale- regular root-owned files older than 30 minutes), never a symlink, a young file or another name', () => {
+test('the leftover sweep also removes the lock\'s own debris (.tmp-/.stale- regular root-owned files older than six hours), never a symlink, a young file or another name', () => {
   assert.ok(LOCK_LEFTOVER_RE.test(`${PACK_MIRROR_LOCK_FILE}.tmp-0123456789ab`))
   assert.ok(LOCK_LEFTOVER_RE.test(`${PACK_MIRROR_LOCK_FILE}.stale-0123456789ab`))
   assert.ok(!LOCK_LEFTOVER_RE.test(PACK_MIRROR_LOCK_FILE))
@@ -831,11 +852,25 @@ test('the leftover sweep also removes the lock\'s own debris (.tmp-/.stale- regu
   const link = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.stale-bbbbbbbbbbbb`)
   for (const file of [oldTmp, oldStale, young, other, victim]) writeFileSync(file, 'x')
   symlinkSync(victim, link)
-  const old = new Date(NOW.getTime() - 3600_000)
-  for (const file of [oldTmp, oldStale, other, victim]) utimesSync(file, old, old)
-  lutimesSync(link, old, old)
+  const halfDay = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.tmp-eeeeeeeeeeee`)
+  const dirNamed = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.tmp-222222222222`)
+  const hexLink = path.join(m.base, '.pack-mirror-1111111111111111')
+  const hexFile = path.join(m.base, '.pack-mirror-2222222222222222')
+  writeFileSync(halfDay, 'x')
+  writeFileSync(hexFile, 'x')
+  mkdirSync(dirNamed)
+  symlinkSync(victim, hexLink)
+  for (const file of [oldTmp, oldStale, other, victim, hexFile, dirNamed]) debrisAged(file)
+  debrisAged(link, true)
+  debrisAged(hexLink, true)
+  // a clock step must not expose a live run's file: 1 hour old is still inside the debris window (it is outside the staging directories' half hour)
+  utimesSync(halfDay, new Date(NOW.getTime() - 3600_000), new Date(NOW.getTime() - 3600_000))
   m.run()
   assert.ok(!existsSync(oldTmp) && !existsSync(oldStale), 'old debris is removed')
+  assert.ok(existsSync(halfDay), 'an hour-old temporary file is inside the debris window')
+  assert.ok(existsSync(dirNamed) && lstatSync(dirNamed).isDirectory(), 'a directory under a debris name is not removed (regular files only)')
+  assert.ok(existsSync(hexFile) && lstatSync(hexFile).isFile(), 'an old regular file named like a staging directory survives (directories only)')
+  assert.ok(lstatSync(hexLink).isSymbolicLink() && existsSync(victim), 'an old symlink named like a staging directory survives and is not followed')
   assert.ok(existsSync(young), 'a young temporary file may belong to a live run')
   assert.ok(existsSync(other), 'only the two debris names')
   assert.ok(lstatSync(link).isSymbolicLink() && existsSync(victim), 'a symlink is never followed or removed')
@@ -864,12 +899,25 @@ test('caps: the defaults hold, an environment override raises or lowers them, a 
   assert.throws(() => assertCopyWithinCaps(makeSource(1), 10, 1000), /more than 10 bytes.*IMS_PACK_MIRROR_MAX_BYTES/)
 })
 
+test('the sweep window for the lock\'s debris is six hours (named constant), wider than the staging directories\' half hour', () => {
+  assert.equal(LOCK_LEFTOVER_MIN_AGE_MS, 6 * 3_600_000)
+  assert.ok(LOCK_LEFTOVER_MIN_AGE_MS > STALE_STAGING_MIN_AGE_MS)
+})
+
+test('the sweep: a parent that cannot be listed is a warning, never a failed refresh', { skip: ME === 0 && 'root can list any directory' }, () => {
+  const m = setup(makeSource(1))
+  // the listing is the helper's own readdirSync, so the parent is made write-and-search only (no read bit) for the run
+  const result = (() => { chmodSync(m.base, 0o300); try { return m.run() } finally { chmodSync(m.base, 0o700) } })()
+  assert.equal(result.runs, 1, 'the refresh succeeded')
+  assert.ok(result.warnings.some((w) => /could not be listed for leftovers \(EACCES\)/.test(w)), result.warnings.join(' | '))
+})
+
 test('the sweep is best effort: a matching entry that vanishes (lstat ENOENT) or cannot be looked at never fails the refresh, and a non-root owner is left alone', () => {
   const m = setup(makeSource(1), undefined, {}, { sweepLstat: (file: string) => { if (file.endsWith('.tmp-0123456789ab')) throw Object.assign(new Error('gone'), { code: 'ENOENT' }); if (file.endsWith('.tmp-cccccccccccc')) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return lstatSync(file) } })
   const vanished = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.tmp-0123456789ab`)
   const denied = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.tmp-cccccccccccc`)
   const swept = path.join(m.base, `${PACK_MIRROR_LOCK_FILE}.stale-dddddddddddd`)
-  for (const file of [vanished, denied, swept]) { writeFileSync(file, 'x'); utimesSync(file, new Date(NOW.getTime() - 3600_000), new Date(NOW.getTime() - 3600_000)) }
+  for (const file of [vanished, denied, swept]) { writeFileSync(file, 'x'); debrisAged(file) }
   const result = m.run()
   assert.equal(result.runs, 1, 'the refresh succeeded')
   assert.ok(!existsSync(swept), 'the other entries are still swept')
@@ -885,7 +933,7 @@ test('the sweep removes only root-owned debris: with another uid as root, old ma
   writeFileSync(file, 'x')
   mkdirSync(dir)
   agedOver(dir)
-  utimesSync(file, new Date(NOW.getTime() - 3600_000), new Date(NOW.getTime() - 3600_000))
+  debrisAged(file)
   m.run()
   assert.ok(existsSync(file) && existsSync(dir), 'not root-owned: left alone')
 })

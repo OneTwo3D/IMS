@@ -27,6 +27,7 @@ export const STALE_STAGING_RE: RegExp
 export const LOCK_LEFTOVER_RE: RegExp
 export const PACK_COPY_TIMEOUT_MS: number
 export const STALE_STAGING_MIN_AGE_MS: number
+export const LOCK_LEFTOVER_MIN_AGE_MS: number
 export type MirrorDeps = {
   docker: (args: string[], opts?: { timeoutMs?: number }) => string
   chown?: (file: string, uid: number, gid: number) => void
@@ -42,6 +43,7 @@ export type MirrorDeps = {
   lockRename?: (from: string, to: string) => void
   nowMs?: number
   lockLink?: (from: string, to: string) => void
+  lockUnlinkTmp?: (file: string) => void
   readLockFile?: (file: string) => string
   sweepLstat?: (file: string) => { uid: number; mtimeMs: number; isFile: () => boolean; isDirectory: () => boolean; isSymbolicLink: () => boolean }
 }
