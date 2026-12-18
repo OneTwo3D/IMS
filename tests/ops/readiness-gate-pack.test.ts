@@ -558,3 +558,14 @@ test('mirror on disk: a stamp that changes (or disappears) while the chain is be
   const gone = readNewestPackReport(dir, NOW, trustSelf, () => rmSync(stampFile))
   assert.ok('untrusted' in gone && /changed while it was being read/.test(gone.untrusted), 'the stamp vanished between the two reads')
 })
+
+test('mirror on disk: a stamp that appears while the chain of an unstamped directory is being read makes every item unreadable', () => {
+  const dir = scratch()
+  publish(dir, T2)
+  const stampFile = path.join(dir, PACK_MIRROR_STAMP_FILE)
+  assert.ok('record' in readNewestPackReport(dir, NOW, {}, () => undefined), 'no stamp before or after: read as an unstamped chain')
+  // the helper's swap fell between the first look and the chain read: the new mirror (stamped) is what was read, under the default policy
+  const appeared = readNewestPackReport(dir, NOW, {}, () => writeFileSync(stampFile, JSON.stringify(stamp()), { mode: 0o640 }))
+  assert.ok('untrusted' in appeared && /changed while it was being read/.test(appeared.untrusted), JSON.stringify(appeared))
+  assert.ok(PACK_ITEM_IDS.every((id) => assessPackItems(appeared, ctx({ phase: 'P0' }))[id].kind !== 'pass'))
+})

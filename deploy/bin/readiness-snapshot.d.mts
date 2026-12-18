@@ -24,6 +24,7 @@ export const PACK_MIRROR_MAX_BYTES: number
 export const PACK_MIRROR_MAX_ENTRIES: number
 export const PACK_MIRROR_LOCK_FILE: string
 export const STALE_STAGING_RE: RegExp
+export const LOCK_LEFTOVER_RE: RegExp
 export const PACK_COPY_TIMEOUT_MS: number
 export const STALE_STAGING_MIN_AGE_MS: number
 export type MirrorDeps = {
@@ -40,6 +41,7 @@ export type MirrorDeps = {
   isAlive?: (pid: number, startTicks: string) => boolean
   lockRename?: (from: string, to: string) => void
   nowMs?: number
+  readLockFile?: (file: string) => string
 }
 export type InvalidationResult = { status: 'clear'; detail?: undefined } | { status: 'kept' | 'aside-remains'; detail: string }
 export type MirrorLock = { held: true; release: () => void } | { held: false; busy: string }

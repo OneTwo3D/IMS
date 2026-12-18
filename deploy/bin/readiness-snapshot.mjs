@@ -56,7 +56,7 @@ export const PACK_LOCK_FILE = '.run.lock'
 /** The most the copy may hold, by `du` in the container before the copy and by a walk of the copy before it is judged. A real chain is kilobytes per run. */
 export const PACK_MIRROR_MAX_BYTES = 512 * 1024 * 1024
 export const PACK_MIRROR_MAX_ENTRIES = 25_000
-/** The lock file in the mirror's parent directory (root-made, O_EXCL). Its name does not match STALE_STAGING_RE, so the leftover cleanup never touches it. */
+/** The lock file in the mirror's parent directory (root-made: a complete temporary file hard-linked to this name, so it is never seen empty). Its name does not match STALE_STAGING_RE, so the leftover cleanup never touches it. */
 export const PACK_MIRROR_LOCK_FILE = '.pack-mirror.lock'
 const CAP_ENV = { maxBytes: 'IMS_PACK_MIRROR_MAX_BYTES', maxEntries: 'IMS_PACK_MIRROR_MAX_ENTRIES' }
 
@@ -78,6 +78,8 @@ export const PACK_COPY_TIMEOUT_MS = 180_000
 export const STALE_STAGING_MIN_AGE_MS = 30 * 60_000
 export const PACK_TMP_NAME_RE = /^\.(reconciliation-pack\.json|reconciliation-pack\.md|evidence\.jsonl)\.[0-9a-f]{12}\.tmp$/
 export const STALE_STAGING_RE = /^\.pack-mirror-(old-)?[0-9a-f]{16}$/
+/** The lock's own debris: the temporary file of a run that crashed before linking it, and a stale lock moved away and not deleted. Regular root-owned files older than STALE_STAGING_MIN_AGE_MS are swept with the leftover directories. */
+export const LOCK_LEFTOVER_RE = /^\.pack-mirror\.lock\.(tmp|stale)-[0-9a-f]{12}$/
 const DOCKER_ENV_PASSTHROUGH = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_RUNTIME_DIR']
 
 export function dockerChildEnv(env = process.env) {
@@ -362,6 +364,11 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
   for (const leftover of readdirSync(parent)) {
     const leftoverInfo = STALE_STAGING_RE.test(leftover) ? lstatSync(path.join(parent, leftover)) : null
     if (leftoverInfo !== null && leftoverInfo.isDirectory() && leftoverInfo.uid === rootUid && now.getTime() - leftoverInfo.mtimeMs > STALE_STAGING_MIN_AGE_MS) rmSync(path.join(parent, leftover), { recursive: true, force: true })
+    // The lock's debris: lstat (never follows a link), a plain regular file, root's, and old enough that no live run can still be using it.
+    if (LOCK_LEFTOVER_RE.test(leftover)) {
+      const info = lstatSync(path.join(parent, leftover))
+      if (info.isFile() && !info.isSymbolicLink() && info.uid === rootUid && now.getTime() - info.mtimeMs > STALE_STAGING_MIN_AGE_MS) unlinkSync(path.join(parent, leftover))
+    }
   }
   const staging = path.join(parent, `.pack-mirror-${randomBytes(8).toString('hex')}`)
   const old = path.join(parent, `.pack-mirror-old-${randomBytes(8).toString('hex')}`)
@@ -451,7 +458,8 @@ function lockOwnerAlive(pid, startTicks) {
  *    if it is not, it is linked back. This is best effort, not an atomic compare-and-delete: a third run that creates the lock in the instant between the rename and the link-back makes the give-back fail, and that lock is lost; the window is
  *    two renames wide and only opens when a crashed run's lock is being replaced at the same moment. Operators can always delete the file by hand.
  * Returns { held: true, release } (a no-op release when the parent is not a root-controlled directory: the refresh and the removal refuse on the same test, so nothing is touched), or { held: false, busy: <why> }.
- * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs.
+ * A moved-away lock that cannot be given back is left in place, never deleted (it is a live run's lock), and the busy text says two runs may be active.
+ * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs, deps.readLockFile.
  */
 export function acquireMirrorLock(target, deps = {}) {
   const parent = path.dirname(target)
@@ -496,7 +504,7 @@ export function acquireMirrorLock(target, deps = {}) {
     // The lock exists: judge it.
     let judged
     let text
-    try { judged = lstatSync(lockFile); text = readFileSync(lockFile, 'utf8') } catch (error) { if (error.code === 'ENOENT') continue; return { held: false, busy: `the lock ${lockFile} could not be read (${error.code ?? error.message})` } }
+    try { judged = lstatSync(lockFile); text = (deps.readLockFile ?? ((file) => readFileSync(file, 'utf8')))(lockFile) } catch (error) { if (error.code === 'ENOENT') continue; return { held: false, busy: `the lock ${lockFile} could not be read (${error.code ?? error.message})` } }
     const match = /^([0-9]+) ([0-9]+)\n$/.exec(text)
     const owner = match === null ? 0 : Number(match[1])
     const stale = match === null ? nowMs - judged.mtimeMs > LOCK_UNPARSEABLE_STALE_MS : owner < 1 || !isAlive(owner, match[2])
@@ -507,8 +515,11 @@ export function acquireMirrorLock(target, deps = {}) {
       const moved = lstatSync(away)
       if (moved.dev !== judged.dev || moved.ino !== judged.ino || readFileSync(away, 'utf8') !== text) {
         // What was moved is not the lock that was judged (another run replaced it first): give it back if the name is still free, and stop either way.
-        try { linkSync(away, lockFile) } catch { /* the name was taken again: that run owns it */ }
-        rmSync(away, { force: true })
+        try { linkSync(away, lockFile) } catch {
+          // The give-back failed (the name was taken again, or the link could not be made). The moved file is some run's live lock, so it is NOT deleted: it is left where it is and two runs may now be active.
+          return { held: false, busy: `another run took ${lockFile} while it was being judged stale, and its lock could not be given back: it was left at ${away} and two runs may be active; check that no run is under way, then delete ${away} (a later run removes it once it is half an hour old)` }
+        }
+        unlinkSync(away)
         return { held: false, busy: `another run took ${lockFile} while it was being judged stale` }
       }
       rmSync(away, { force: true })
@@ -596,7 +607,8 @@ export function parseArgs(argv) {
 
 /**
  * The entry point. `io` replaces the host facts for tests: `getuid`, `interpreterProblem`, `readServed`, `deps` (docker, chown, ... as in mirrorPackChain), `readPasswd`, `log`.
- * Exit codes: 0 done (a warning about a leftover is still 0), 1 a refusal after the arguments and account were accepted (the previous pack mirror is then removed), 2 usage, not root, or a node that is not root's.
+ * Exit codes: 0 done (a warning about a leftover is still 0), 1 a refusal after the arguments and account were accepted (the previous pack mirror is then removed, unless another run holds the lock), 2 usage, not root, or a node that is not root's,
+ * 3 busy: another run holds the mirror lock, so the mirror (and the previous mirror) was not touched; run it again once that run has finished.
  */
 export function main(argv, io = {}) {
   const log = io.log ?? ((line) => console.error(line))
@@ -630,7 +642,7 @@ export function main(argv, io = {}) {
   if (args.mirror !== undefined) {
     const mirrorTarget = path.resolve(args.mirror)
     const lock = acquireMirrorLock(mirrorTarget, io.deps ?? {})
-    if (!lock.held) { log(busyText(lock.busy)); return 1 }
+    if (!lock.held) { log(busyText(lock.busy)); return 3 }
     let deps = io.deps
     try {
       deps ??= defaultDeps()
