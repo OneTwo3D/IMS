@@ -26,6 +26,8 @@ let accountingMocked = false
 let mailerImpl: ((message: { to: string }) => Promise<Record<string, unknown>>) | null = null
 // When set, the Mintsoft connector double returns these records from pollReturns.
 let pollReturnsRecords: (() => Array<Record<string, unknown>>) | null = null
+// When true, the order lookup the Mintsoft returns sync makes by the warehouse's order reference FAILS (an unreachable or erroring lookup).
+let resolveOrderFailure = false
 // Runs when the importer's customer step is entered, inside the ORDER-CREATE TRANSACTION and before the customer is looked up.
 // The tracking each fulfilment update was asked to record (see the completion test). The real function still runs.
 const fulfilmentTracking: Array<unknown[]> = []
@@ -92,7 +94,7 @@ async function mockActionEnvironment() {
   const wcApi = await import('@/lib/connectors/woocommerce/api')
   mock.module('@/lib/connectors/woocommerce/api', { namedExports: { ...wcApi, wcFetch: (path: string, params: Record<string, string> = {}, ...rest: never[]) => (wcFetchImpl ? wcFetchImpl(path, params) : (wcApi.wcFetch as (...a: unknown[]) => unknown)(path, params, ...rest)) } })
   const fulfilment = await import('@/lib/fulfillment/external-fulfillment')
-  mock.module('@/lib/fulfillment/external-fulfillment', { namedExports: { ...fulfilment, applyExternalFulfillmentUpdate: async (args: { tracking?: unknown[] }) => { fulfilmentTracking.push(args.tracking ?? []); return fulfilment.applyExternalFulfillmentUpdate(args as never) } } })
+  mock.module('@/lib/fulfillment/external-fulfillment', { namedExports: { ...fulfilment, applyExternalFulfillmentUpdate: async (args: { tracking?: unknown[] }) => { fulfilmentTracking.push(args.tracking ?? []); return fulfilment.applyExternalFulfillmentUpdate(args as never) }, resolveOrderForExternalFulfillment: async (...args: unknown[]) => { if (resolveOrderFailure) throw new Error(`order lookup failed for ${FULL_NAME} at ${STREET}`); return (fulfilment.resolveOrderForExternalFulfillment as (...a: unknown[]) => unknown)(...args) } } })
   actionsMocked = true
 }
 
@@ -2767,4 +2769,243 @@ test('[erasure] the storefront MIRROR (an order erased on its own, taking its la
   // the first order was erased on its own; the customer keeps the second live order the importer committed first, so the customer is NOT erased and that order is live
   assert.equal(imported2.erasedAt, null)
   assert.ok((await db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId } })).erasedAt, 'the mirrored order is erased')
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Behaviours a mutation pass over the erasure showed no test failed without. Each test below failed against the mutant named in its comment.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+test('[erasure] free-text notes on the stock movements of the erased order\'s shipment lines are cleared; the importer\'s own idempotency sentence, a movement of another order and an empty note are kept', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { eraseCustomerPersonalData, ERASED_FREE_TEXT_MARKER } = await import('@/lib/domain/erasure/erase-personal-data')
+  const product = await db.product.create({ data: { sku: `SM-${randomUUID().slice(0, 8)}`, name: 'Movement note product', type: 'SIMPLE' }, select: { id: true } })
+  t.after(async () => {
+    await db.stockMovement.deleteMany({ where: { productId: product.id } })
+    await db.shipmentLine.deleteMany({ where: { productId: product.id } })
+    await fx.cleanup()
+    await db.product.deleteMany({ where: { id: product.id } })
+  })
+  const line = await db.salesOrderLine.findFirstOrThrow({ where: { orderId: fx.orderId }, select: { id: true } })
+  const shipment = await db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId }, select: { id: true } })
+  const shipmentLine = await db.shipmentLine.create({ data: { shipmentId: shipment.id, lineId: line.id, productId: product.id, qty: 1 } })
+  const SYSTEM = `Historical WC import — Order #${fx.externalId}`
+  const move = (note: string | null, shipmentLineId: string | null) => db.stockMovement.create({ data: { type: 'RETURN_INBOUND', productId: product.id, toWarehouseId: fx.warehouseId, qty: 1, note, shipmentLineId } as never })
+  const free = await move(`Packed for ${FULL_NAME}, ${STREET}`, shipmentLine.id)
+  const system = await move(SYSTEM, shipmentLine.id)
+  const empty = await move(null, shipmentLine.id)
+  const other = await move(`Packed for ${FULL_NAME}`, null) // not on any shipment line of the erased order: out of reach by design
+  const note = async (id: string) => (await db.stockMovement.findUniqueOrThrow({ where: { id } })).note
+  assert.match((await note(free.id))!, new RegExp(NAME.last), 'PRECONDITION: the note holds the name')
+
+  assert.equal((await eraseCustomerPersonalData(fx.customerId, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  assert.equal(await note(free.id), ERASED_FREE_TEXT_MARKER, 'a free-text note is replaced by the marker')
+  assert.equal(await note(system.id), SYSTEM, 'the importer\'s idempotency sentence (an order number only) is kept: the import finds its movements by it')
+  assert.equal(await note(empty.id), null, 'no note stays no note')
+  assert.equal(await note(other.id), `Packed for ${FULL_NAME}`, 'a movement not tied to the order\'s shipment lines is not touched')
+  const proof = await db.activityLog.findFirstOrThrow({ where: { entityType: 'CUSTOMER', entityId: fx.customerId, action: 'gdpr_erasure_recorded' } })
+  assert.ok((proof.metadata as { counts: { linkedFreeTextScrubbed: number } }).counts.linkedFreeTextScrubbed >= 1, 'the clearing is counted in the proof')
+})
+
+test('[erasure] the erasure core ALONE clears the push link\'s dispatchUnresolvedError and the returns reason / resolutionNote / rawPayload (the free-text trigger switched off)', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { eraseCustomerPersonalData, ERASED_FREE_TEXT_MARKER } = await import('@/lib/domain/erasure/erase-personal-data')
+  const triggers = [['wms_order_push_links', 'wms_order_push_links_erased_free_text'], ['wms_returns_inbox', 'wms_returns_inbox_erased_free_text'], ['wms_returns_inbox', 'wms_returns_inbox_erased_marker']] as const
+  const setTriggers = async (on: boolean) => { for (const [table, name] of triggers) await db.$executeRawUnsafe(`ALTER TABLE "${table}" ${on ? 'ENABLE' : 'DISABLE'} TRIGGER "${name}"`) }
+  const RAW = `Connector said: cannot deliver to ${FULL_NAME}, ${STREET}`
+  const retNo = `RET-CORE-${randomUUID().slice(0, 6)}`
+  // Whatever happens, the guard is switched back on (it is a property of the scratch database, shared by every other test).
+  t.after(async () => {
+    await setTriggers(true)
+    await db.wmsReturnsInbox.deleteMany({ where: { orderId: fx.orderId } }); await db.wmsOrderPushLink.deleteMany({ where: { orderId: fx.orderId } })
+    await fx.cleanup()
+  })
+  await setTriggers(false)
+  const state = await db.$queryRaw<Array<{ tgname: string; tgenabled: string }>>`SELECT tgname, tgenabled::text AS tgenabled FROM pg_trigger WHERE tgname IN ('wms_order_push_links_erased_free_text', 'wms_returns_inbox_erased_free_text', 'wms_returns_inbox_erased_marker')`
+  assert.deepEqual(state.map((s) => s.tgenabled), ['D', 'D', 'D'], 'PRECONDITION: the push-link guard and BOTH returns-inbox triggers (the free-text guard and the erasure-marker guard) are disabled, so only the core can clear anything')
+
+  const link = await db.wmsOrderPushLink.create({ data: { orderId: fx.orderId, connector: 'mintsoft', externalOrderId: 'WMS-CORE', lastError: RAW, dispatchLastError: RAW, dispatchUnresolvedError: RAW } as never })
+  const inbox = await db.wmsReturnsInbox.create({ data: { orderId: fx.orderId, connector: 'mintsoft', externalReturnId: retNo, reason: RAW, resolutionNote: RAW, rawPayload: { who: FULL_NAME, note: STREET } } as never })
+  // The orders are not erased yet, so this proves nothing about the trigger by itself; the control that matters is the write AFTER the erasure below.
+  assert.equal((await eraseCustomerPersonalData(fx.customerId, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const keptLink = await db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })
+  assert.deepEqual([keptLink.lastError, keptLink.dispatchLastError, keptLink.dispatchUnresolvedError], [ERASED_FREE_TEXT_MARKER, ERASED_FREE_TEXT_MARKER, ERASED_FREE_TEXT_MARKER])
+  assert.equal(keptLink.externalOrderId, 'WMS-CORE', 'the reference is kept')
+  const keptInbox = await db.wmsReturnsInbox.findUniqueOrThrow({ where: { id: inbox.id } })
+  assert.deepEqual([keptInbox.reason, keptInbox.resolutionNote, keptInbox.rawPayload], [ERASED_FREE_TEXT_MARKER, ERASED_FREE_TEXT_MARKER, {}])
+  // CONTROL: with the triggers off, a write after the erasure really is NOT guarded, so the clearing above was the core's.
+  await db.wmsOrderPushLink.update({ where: { id: link.id }, data: { dispatchUnresolvedError: RAW } })
+  assert.equal((await db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })).dispatchUnresolvedError, RAW, 'control: nothing but the disabled trigger would have cleared this')
+})
+
+test('[erasure] the free-text trigger and the payment-note trigger honour the CUSTOMER anonymised marker on an order that has no erasedAt; a live customer keeps its text', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { ERASED_FREE_TEXT_MARKER } = await import('@/lib/domain/erasure/erase-personal-data')
+  const RAW = `Connector said: cannot deliver to ${FULL_NAME}`
+  t.after(async () => {
+    await db.wmsReturnsInbox.deleteMany({ where: { orderId: fx.orderId } }); await db.wmsOrderPushLink.deleteMany({ where: { orderId: fx.orderId } })
+    await db.payment.deleteMany({ where: { orderId: fx.orderId } }); await fx.cleanup()
+  })
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId }, select: { erasedAt: true } })
+  assert.equal(order.erasedAt, null, 'PRECONDITION: the order itself carries no erasure marker')
+  const write = async (ref: string) => {
+    // One push link per order: written (insert) the first time, updated the second.
+    const link = await db.wmsOrderPushLink.upsert({ where: { orderId: fx.orderId }, create: { orderId: fx.orderId, connector: 'mintsoft', lastError: RAW } as never, update: { lastError: RAW } })
+    const inbox = await db.wmsReturnsInbox.create({ data: { orderId: fx.orderId, connector: 'mintsoft', externalReturnId: `RET-${ref}-${randomUUID().slice(0, 6)}`, reason: RAW, rawPayload: { who: FULL_NAME } } as never })
+    const pay = await db.payment.create({ data: { orderId: fx.orderId, amount: 1, currency: 'GBP', paidAt: new Date('2026-11-02T10:00:00Z'), reference: `CUST-${ref}`, notes: RAW } as never })
+    return {
+      link: (await db.wmsOrderPushLink.findUniqueOrThrow({ where: { id: link.id } })).lastError,
+      inbox: await db.wmsReturnsInbox.findUniqueOrThrow({ where: { id: inbox.id }, select: { reason: true, rawPayload: true } }),
+      pay: (await db.payment.findUniqueOrThrow({ where: { id: pay.id } })).notes,
+    }
+  }
+  // CONTROL: the customer is live, so the same writes keep their text.
+  const live = await write('live')
+  assert.deepEqual([live.link, live.inbox.reason, live.pay], [RAW, RAW, RAW], 'control: a live customer\'s order keeps its connector text')
+  // The customer is anonymised (by anyone) while the order row has no marker yet.
+  await db.customer.update({ where: { id: fx.customerId }, data: { gdprAnonymisedAt: new Date() } })
+  const guarded = await write('anon')
+  assert.equal(guarded.link, ERASED_FREE_TEXT_MARKER, 'push link text')
+  assert.deepEqual([guarded.inbox.reason, guarded.inbox.rawPayload], [ERASED_FREE_TEXT_MARKER, {}], 'returns inbox text and raw payload')
+  assert.equal(guarded.pay, null, 'payment note')
+})
+
+test('[erasure] the invalid-recipient writer honours the CUSTOMER anonymised marker on an order with no erasedAt: no suppression row, a fixed reason, the placeholder address', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { writeInvalidRecipientOutcome } = await import('@/lib/email-outbox-invalid-recipient')
+  const { EMAIL_RECIPIENT_ERASED_REASON, ERASED_RECIPIENT_PLACEHOLDER } = await import('@/lib/domain/erasure/email-recipient')
+  const liveTo = `live+${randomUUID().slice(0, 8)}@example.test`
+  const anonTo = `anon+${randomUUID().slice(0, 8)}@example.test`
+  t.after(async () => { await db.emailSuppression.deleteMany({ where: { email: { in: [liveTo, anonTo] } } }); await fx.cleanup() })
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId }, select: { erasedAt: true } })).erasedAt, null, 'PRECONDITION: the order has no erasure marker')
+  const claimedAt = new Date('2026-11-06T09:00:00Z')
+  const claim = async (to: string) => {
+    const token = `tok-${randomUUID().slice(0, 6)}`
+    const row = await db.emailOutbox.create({ data: { kind: 'UNKNOWN_KIND', toEmail: to, subject: 'x', html: 'queued', referenceType: 'SalesOrder', referenceId: fx.orderId, status: 'PROCESSING', lockedBy: token, processingStartedAt: claimedAt } })
+    return { id: row.id, token, claimedAt }
+  }
+  const settle = (to: string) => ({ status: 'FAILED', lastError: `550 5.1.1 <${to}> user unknown` })
+  const run = async (to: string) => {
+    const c = await claim(to)
+    const landed = await writeInvalidRecipientOutcome({ orderId: fx.orderId, claim: c, normalizedRecipient: to, suppressionReason: 'invalid', now: new Date(), settleData: settle(to) })
+    return { landed, row: await db.emailOutbox.findUniqueOrThrow({ where: { id: c.id } }), suppressed: await db.emailSuppression.count({ where: { email: to } }) }
+  }
+  // CONTROL: a live customer's invalid recipient is suppressed and keeps the server's text.
+  const live = await run(liveTo)
+  assert.deepEqual([live.landed, live.suppressed, live.row.toEmail], [true, 1, liveTo], 'control: written for a live customer')
+  assert.match(live.row.lastError ?? '', /user unknown/)
+  // The customer is anonymised; the order is not marked.
+  await db.customer.update({ where: { id: fx.customerId }, data: { gdprAnonymisedAt: new Date() } })
+  const anon = await run(anonTo)
+  assert.equal(anon.landed, true, 'the fenced outbox write still lands')
+  assert.equal(anon.suppressed, 0, 'no suppression row for an anonymised customer\'s address')
+  assert.deepEqual([anon.row.status, anon.row.toEmail, anon.row.lastError], ['FAILED', ERASED_RECIPIENT_PLACEHOLDER, EMAIL_RECIPIENT_ERASED_REASON])
+  assert.ok(!JSON.stringify(anon.row).includes(anonTo), 'no field of the row holds the address or the server text that echoes it')
+})
+
+test('[erasure] the erasure token net scrubs a shipment tracking number and a SINGLE word of a multi-word value (company, street) inside old activity text (description and metadata) that no current column holds', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { eraseCustomerPersonalData, ERASED_TEXT } = await import('@/lib/domain/erasure/erase-personal-data')
+  const SHIP_ONLY = 'TRK-SHIPONLY-4471' // on a second shipment only: not on the order, not on the first shipment
+  const warehouseId = fx.warehouseId
+  await db.shipment.create({ data: { orderId: fx.orderId, warehouseId, trackingNumber: SHIP_ONLY } })
+  const row = (id: string, description: string, metadata: object) =>
+    db.activityLog.create({ data: { id: `${id}-${fx.orderId}`, entityType: 'SALES_ORDER', entityId: fx.orderId, action: 'wc_note', tag: 'sales', level: 'INFO', description, metadata } })
+  await row('gap-track', `Despatched with tracking ${SHIP_ONLY} today`, { carrierRef: SHIP_ONLY })
+  // One WORD of a multi-word value (the company "Quillfeather Ironworks", the street "77 Marmalade Lane"): no current column holds the word on its own, so only the word split of the token net can find it.
+  await row('gap-word', `Left at the Ironworks gate on ${STREET.split(' ')[1]} side`, { site: 'Ironworks', nested: { street: STREET.split(' ')[1] } })
+  await row('gap-clean', 'Packed and labelled', { warehouse: 'main' })
+  t.after(async () => { await db.shipment.deleteMany({ where: { orderId: fx.orderId, trackingNumber: SHIP_ONLY } }); await fx.cleanup() })
+  const rows = async () => Object.fromEntries((await db.activityLog.findMany({ where: { id: { startsWith: 'gap-' }, entityId: fx.orderId } })).map((r) => [r.id.split('-')[1]!, r]))
+  const before = await rows()
+  assert.ok(before.track!.description.includes(SHIP_ONLY) && before.word!.description.includes('Ironworks'), 'PRECONDITION: the old rows hold the values')
+
+  assert.equal((await eraseCustomerPersonalData(fx.customerId, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const after = await rows()
+  assert.equal(Object.keys(after).length, 3, 'no row was deleted')
+  assert.ok(!JSON.stringify(after.track).includes(SHIP_ONLY), 'the shipment tracking number is gone from description and metadata')
+  assert.ok(after.track!.description.includes(ERASED_TEXT))
+  assert.ok(!JSON.stringify(after.word).includes('Ironworks') && !JSON.stringify(after.word).includes('Marmalade'), 'a lone word of a company or street is gone from description and metadata')
+  assert.ok(after.word!.description.includes(ERASED_TEXT))
+  assert.deepEqual([after.clean!.description, after.clean!.metadata], ['Packed and labelled', { warehouse: 'main' }], 'a row with no identity is untouched')
+})
+
+test('[erasure] the returns sync FAILS CLOSED when the order lookup fails: the error row carries a fixed identity-free reason and no payload, nothing is imported; a determinable live order keeps its text (control)', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { runMintsoftReturnsSync } = await import('@/lib/connectors/mintsoft/sync/returns-sync')
+  const uid = randomUUID().slice(0, 8)
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `fc-${uid}`, active: true }, select: { id: true } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: fx.warehouseId, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true, returnsMode: 'POLL' } as never, select: { id: true } })
+  const failing = `RET-FC-${uid}`
+  const control = `RET-FCC-${uid}`
+  t.after(async () => {
+    resolveOrderFailure = false; pollReturnsRecords = null
+    await db.wmsReturnsInbox.deleteMany({ where: { externalReturnId: { in: [failing, control] } } })
+    await db.externalWmsBinding.deleteMany({ where: { id: binding.id } }); await db.wmsConnection.deleteMany({ where: { id: connection.id } })
+    await fx.cleanup()
+  })
+  // A malformed quantity makes the delivery fail; the order is NOT erased, so only the failed lookup can make the row fixed-text.
+  const record = (externalReturnId: string) => ({ externalReturnId, externalWarehouseId: `ext-${uid}`, sku: 'SKU-FC', qty: 'not-a-number', orderReference: String(fx.externalId), reason: 'r', receivedAt: '2026-11-04T10:00:00.000Z', raw: { Customer: { Name: FULL_NAME } } })
+  const errorRows = async (mark: Date) => db.wmsSyncLog.findMany({ where: { createdAt: { gt: mark }, action: 'error', sku: 'SKU-FC' } })
+
+  const controlMark = new Date()
+  pollReturnsRecords = () => [record(control)]
+  await runMintsoftReturnsSync('test')
+  const live = await errorRows(controlMark)
+  assert.equal(live.length, 1, 'PRECONDITION: the failing delivery wrote an error row')
+  assert.deepEqual(live[0]!.payload, { externalReturnId: control }, 'control: with the order determinable and live, the error row names the return')
+  assert.doesNotMatch(String(live[0]!.reason), /^Return rejected: \w+$/, 'control: and keeps the (scrubbed) message')
+
+  resolveOrderFailure = true
+  const mark = new Date()
+  pollReturnsRecords = () => [record(failing)]
+  await runMintsoftReturnsSync('test')
+  const rows = await errorRows(mark)
+  assert.equal(rows.length, 1, 'the failure was logged')
+  assert.match(String(rows[0]!.reason), /^Return rejected: \w+$/, 'an undetermined order is treated as erased: a fixed line naming only the error class')
+  assert.deepEqual(rows[0]!.payload, {}, 'and no payload')
+  assert.ok(!JSON.stringify(rows[0]).includes(NAME.last) && !JSON.stringify(rows[0]).includes(STREET), 'neither the lookup\'s message nor the record is in the row')
+  assert.equal(await db.wmsReturnsInbox.count({ where: { externalReturnId: failing } }), 0, 'nothing was imported or attached')
+})
+
+test('[erasure] the returns sync\'s error log takes the order lock BEFORE it reads the marker: held behind an erasure it waits, then writes the fixed line', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { runMintsoftReturnsSync } = await import('@/lib/connectors/mintsoft/sync/returns-sync')
+  const { lockSalesOrder } = await import('@/lib/domain/sales/allocation-service')
+  const uid = randomUUID().slice(0, 8)
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `el-${uid}`, active: true }, select: { id: true } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: fx.warehouseId, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true, returnsMode: 'POLL' } as never, select: { id: true } })
+  t.after(async () => {
+    pollReturnsRecords = null
+    await db.externalWmsBinding.deleteMany({ where: { id: binding.id } }); await db.wmsConnection.deleteMany({ where: { id: connection.id } })
+    await fx.cleanup()
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  // An erasure in progress: it holds the order lock and commits the marker only when released.
+  const erasing = db.$transaction(async (tx) => {
+    await lockSalesOrder(tx, fx.orderId)
+    await gate
+    await tx.salesOrder.update({ where: { id: fx.orderId }, data: { erasedAt: new Date() } })
+  }, { timeout: 30_000 })
+  await new Promise((r) => setTimeout(r, 300))
+  const mark = new Date()
+  pollReturnsRecords = () => [{ externalReturnId: `RET-EL-${uid}`, externalWarehouseId: `ext-${uid}`, sku: 'SKU-EL', qty: 'not-a-number', orderReference: String(fx.externalId), reason: 'r', receivedAt: '2026-11-04T10:00:00.000Z', raw: { Customer: { Name: FULL_NAME } } }]
+  let done = false
+  const syncing = runMintsoftReturnsSync('test').then(() => { done = true })
+  await new Promise((r) => setTimeout(r, 1500))
+  assert.equal(done, false, 'the error log waits for the order lock (a plain read would have returned at once and seen no marker)')
+  release()
+  await erasing
+  await syncing
+  const rows = await db.wmsSyncLog.findMany({ where: { createdAt: { gt: mark }, action: 'error', sku: 'SKU-EL' } })
+  assert.equal(rows.length, 1)
+  assert.match(String(rows[0]!.reason), /^Return rejected: \w+$/, 'the marker committed behind the lock is seen')
+  assert.deepEqual(rows[0]!.payload, {})
 })
