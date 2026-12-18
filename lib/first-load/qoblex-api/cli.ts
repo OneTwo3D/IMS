@@ -371,16 +371,18 @@ export function validateSkuExclusionsText(text: string, where: string): void {
   }
 }
 
-export function readImsFile(file: string, dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'): { dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'; name: string; text: string } {
+/** Reads an operator-supplied file as prepare decodes it: strictly (fatal UTF-8, BOM kept), so invalid UTF-8 is refused here instead of being snapshotted as U+FFFD and failing later in prepare. */
+export function readStrictUtf8File(file: string): string {
   let stat
   try { stat = lstatSync(file) } catch (error) { throw new UsageError(`cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`) }
   if (!stat.isFile()) throw new UsageError(`${file} is not a regular file`)
-  let text: string
   try {
-    // Every IMS file is decoded as prepare decodes it: strictly, so invalid UTF-8 is refused here instead of being snapshotted as U+FFFD and failing later in prepare.
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file))
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file))
   } catch (error) { throw new UsageError(`cannot read ${file}: ${error instanceof TypeError ? 'it is not valid UTF-8' : error instanceof Error ? error.message : String(error)}`) }
-  return { dataset, name: `${dataset}.csv`, text }
+}
+
+export function readImsFile(file: string, dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'): { dataset: 'ims-tax-rates' | 'ims-fx-rates' | 'non-stock-skus' | 'sku-exclusions'; name: string; text: string } {
+  return { dataset, name: `${dataset}.csv`, text: readStrictUtf8File(file) }
 }
 
 export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: QoblexSnapshotDeps = {}): Promise<number> {
@@ -416,8 +418,8 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
       ...(args.skuExclusions !== null ? [(() => { const file = readImsFile(args.skuExclusions, 'sku-exclusions'); validateSkuExclusionsText(file.text, 'the --sku-exclusions file'); return file })()] : []),
     ]
     if (args.zeroCostSkus !== null) {
-      let raw: string
-      try { raw = readFileSync(args.zeroCostSkus, 'utf8') } catch (error) { throw new UsageError(`cannot read ${args.zeroCostSkus}: ${error instanceof Error ? error.message : String(error)}`) }
+      // Same strict decode as the IMS files; the sha is of the decoded text, as for every other dataset (sha256Hex(f.text)).
+      const raw = readStrictUtf8File(args.zeroCostSkus)
       zeroCostSkus = new Set(raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== '' && !l.startsWith('#')))
       zeroCostSha = sha256Hex(raw)
     }
