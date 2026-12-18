@@ -134,6 +134,28 @@ test('UPDATE state: a regional rate whose store state is another region, or none
   assert.deepEqual(plan(input).changes, [])
 })
 
+test('UPDATE state: a postcode- or city-scoped store rate never gets a state from the IMS name (PT-30 Madeira): finding, no change, still linked', () => {
+  for (const scope of [{ postcode: '90*;91*;92*;93*;94*', city: '' }, { postcode: '', city: 'Funchal' }]) {
+    const input = consistent()
+    input.woo = input.woo.map((w) => (w.id === '4' ? { ...w, state: '', ...scope } : w))
+    input.mappings = input.mappings.map((m) => (m.externalTaxRateId === '4' ? mapOf(input.woo.find((w) => w.id === '4')!, 'rPT30') : m))
+    const p = plan(input)
+    assert.deepEqual(p.changes, [])
+    assert.deepEqual(p.blockers, [])
+    assert.deepEqual(p.findings.map((f) => `${f.code}:${f.wooId}`).sort(), ['REGION_NOT_APPLIED_SCOPED:4', 'SCOPE_NOT_RECORDABLE:4'])
+  }
+})
+
+test('UPDATE state: an unscoped store rate whose IMS name states a region still gets the state (no regression)', () => {
+  const input = consistent()
+  input.woo = input.woo.map((w) => (w.id === '4' ? { ...w, state: '', postcode: '', city: '' } : w))
+  input.mappings = input.mappings.map((m) => (m.externalTaxRateId === '4' ? mapOf(input.woo.find((w) => w.id === '4')!, 'rPT30') : m))
+  const p = plan(input)
+  const change = only(p)
+  assert.deepEqual(change.kind === 'UPDATE' ? change.fields : null, [{ field: 'state', before: '', after: '30' }])
+  assert.ok(!p.findings.some((f) => f.code === 'REGION_NOT_APPLIED_SCOPED'))
+})
+
 test('UPDATE: several differences in one rate are one UPDATE listing every field, in a fixed order', () => {
   const input = consistent()
   input.woo = input.woo.map((w) => (w.id === '2' ? { ...w, rate: '21.0000', compound: true, shipping: false, name: 'Germany' } : w))
