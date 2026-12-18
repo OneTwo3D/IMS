@@ -99,7 +99,7 @@ function GdprDialog({ customer, clusterMembers: allMembers, resumeLists, onClose
         <DialogFooter>
           {warning ? <Button onClick={onClose}>Close</Button> : (<>
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-          <Button variant="destructive" onClick={handleAnonymise} disabled={isPending || !canConfirm}>
+          <Button variant="destructive" onClick={handleAnonymise} disabled={isPending || !canConfirm || (resumeLists !== null && !resumeLists.resumableHere)}>
             {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
             Anonymise
           </Button>

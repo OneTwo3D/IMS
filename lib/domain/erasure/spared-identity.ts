@@ -134,7 +134,7 @@ const stringField = (obj: unknown, key: string): string | undefined => {
  * One pass has ONE time budget; running out of it after reads that succeeded is `budget` (too many accounts to check in time: a retry gives the same answer) ONLY when the read that failed started with less than a full try's time left; a read that had a full try and still failed or hung is an outage (`unavailable`), because a retry after the outage would succeed.
  * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
-export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {})): Promise<WooAccountEmails> {
+export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {}), rawOut?: Map<string, string>): Promise<WooAccountEmails> {
   // ONE clock for the whole pass over the accounts: `totalBudgetMs` is the most this call spends on the shop, however many accounts it reads
   const started = wooReadRetry.now()
   const emails = new Map<string, string>()
@@ -160,6 +160,8 @@ export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<s
       if (email === undefined && !nullEmail) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
       if (email === undefined || email.trim() === '') return { ok: false, reason: 'no-identity', recordId, attempts: result.attempts }
       cache.set(wooId, emailHash(email))
+      // the address itself, for a caller that must SEND it (the member's own account): trimmed, never logged
+      rawOut?.set(wooId, email.trim())
       answered += 1
     }
     const h = cache.get(wooId)
@@ -182,4 +184,29 @@ export async function collisionFor(memberId: string, email: string | null | unde
     if (owner && owner !== memberId) return { kind: 'storefront-customer', recordId: owner }
   }
   return null
+}
+
+/** The shop's answer to "which storefront accounts carry this email?": their customer ids (empty: none). */
+export type WooEmailLookup = { ok: true; wooIds: string[] } | WooReadFailure
+
+/**
+ * READ ONLY. Asks the shop (GET /customers?email=...&role=all) which storefront accounts carry `email`, so the storefront step can tell whether an address found on a record's orders
+ * belongs to that record's own storefront customer or to somebody else. `read` takes the address in place of a path (the default asks the shop); the same retries and the same single
+ * time budget as the account reads. Anything but a list answer is a failure the caller refuses on (fail closed): a 4xx is `refused`, a non-list answer `unreadable`.
+ */
+export async function wooCustomerIdsForEmail(email: string, recordId: string, read: WooCustomerReader = (address, signal) => wcFetch('/customers', { email: address, role: 'all', per_page: '100' }, undefined, signal ? { signal } : {})): Promise<WooEmailLookup> {
+  const result = await readWithRetry(read, email, wooReadRetry.now())
+  if (result.error) {
+    const status = statusOf(result.error)
+    const definite = status !== undefined && status !== 429 && status < 500
+    return { ok: false, reason: definite ? 'refused' : 'unavailable', recordId, attempts: result.attempts, ...(definite ? { status } : {}) }
+  }
+  if (!Array.isArray(result.data)) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
+  const ids: string[] = []
+  for (const row of result.data) {
+    const id = row && typeof row === 'object' ? (row as Record<string, unknown>).id : undefined
+    if ((typeof id === 'number' && Number.isInteger(id) && id > 0) || (typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id))) ids.push(String(id))
+    else return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
+  }
+  return { ok: true, wooIds: ids }
 }

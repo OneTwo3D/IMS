@@ -86,6 +86,7 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
         excludedMemberIds: pending.excludedMemberIds,
         memberIdentityKeys: pending.memberIdentityKeys,
         clusterIds: cluster.ids,
+        currentId: customerId,
         people: new Map(saved.map((r) => [r.id, { label: label(r), erased: r.gdprAnonymisedAt !== null }] as const)),
       }),
     }

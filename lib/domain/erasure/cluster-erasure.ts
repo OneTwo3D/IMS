@@ -33,7 +33,7 @@ import { lockCrmIdentity } from '@/lib/domain/crm/identity-lock'
 import { eraseCustomerPersonalData } from './erase-personal-data'
 import { emailHash, HELD_EMAIL_PREFIX, savedHeldIds } from './spared-identity'
 import { CustomerKeysChanged, lockStorefrontCustomerKeys, readStorefrontCustomerIds } from './customer-key-lock'
-import { EMPTY_WAREHOUSE_SUMMARY, ERASURE_FAILURE_ACTION, ERASURE_FAILURE_DESCRIPTION, STOREFRONT_STOP_COMPLETE, type ErasureTrigger, type ErasureWarehouseSummary } from './erasure-record'
+import { EMPTY_WAREHOUSE_SUMMARY, ERASURE_FAILURE_ACTION, ERASURE_FAILURE_DESCRIPTION, STOREFRONT_STOP_COMPLETE, type ErasureTrigger, type ErasureWarehouseSummary, type StorefrontVerdict } from './erasure-record'
 
 export type EraseClusterResult =
   | { success: true; requestId: string; erasedCustomerIds: string[]; warehouse: ErasureWarehouseSummary; heldBackCustomerIds?: string[]; heldBackIncomplete?: true }
@@ -62,6 +62,8 @@ type Options = {
    * click resumes it), or null to go on. The storefront step uses it, so the shop is asked about EXACTLY the members this erasure covers, never a second, separately derived list.
    */
   beforeMembers?: (memberIds: string[], requestId: string, erasedSoFar: number, heldBackIds: string[]) => Promise<string | null>
+  /** What the storefront step proved for ONE member in this request (all its addresses completed, with or without items kept); read just before that member is erased. */
+  storefrontVerdictFor?: (memberId: string) => StorefrontVerdict | undefined
 }
 
 type Plan = { ok: true; requestId: string; members: string[] } | { ok: false; error: string }
@@ -267,7 +269,7 @@ async function eraseMemberGuarded(requestId: string, memberId: string, options: 
         const request = await tx.customerClusterErasure.findUnique({ where: { id: requestId }, select: { status: true, memberIds: true, excludedMemberIds: true } })
         if (!request || request.status !== 'PENDING') return { kind: 'cancelled' }
         if (!request.memberIds.includes(memberId) || request.excludedMemberIds.includes(memberId)) return { kind: 'skipped' }
-        const result = await eraseCustomer(memberId, { trigger: options.trigger, userId: options.userId, tx })
+        const result = await eraseCustomer(memberId, { trigger: options.trigger, userId: options.userId, tx, storefrontVerdict: options.storefrontVerdictFor?.(memberId) })
         if (!result.success) return result.error === 'Customer already anonymised' ? { kind: 'skipped' } : { kind: 'failed', error: result.error }
         return { kind: 'erased', result, finish: result.afterCommit ?? (async () => {}) }
       }, { maxWait: 10_000, timeout: 120_000 })
@@ -307,7 +309,7 @@ async function finalPhase(requestId: string, finalId: string, options: Options, 
         let last: Awaited<ReturnType<EraseCustomerFn>> | null = null
         const row = await tx.customer.findUnique({ where: { id: finalId }, select: { gdprAnonymisedAt: true } })
         if (row && !row.gdprAnonymisedAt) {
-          last = await eraseCustomer(finalId, { trigger: options.trigger, userId: options.userId, tx })
+          last = await eraseCustomer(finalId, { trigger: options.trigger, userId: options.userId, tx, storefrontVerdict: options.storefrontVerdictFor?.(finalId) })
           // already anonymised by someone else since: done; anything else leaves the request PENDING
           if (!last.success && last.error !== 'Customer already anonymised') return { kind: 'failed', error: last.error }
           if (last.success && last.afterCommit) finish = last.afterCommit

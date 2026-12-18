@@ -11,7 +11,9 @@ export function ErasureResumeLists({ lists, currentId }: { lists: ResumeLists; c
   const willErase = lists.toErase.length + lists.joined.length
   return (
     <div role="note" className="space-y-2 rounded-md border border-destructive/40 p-3" data-testid="gdpr-resume-lists">
-      <p className="text-sm font-medium text-destructive">An erasure of this person is already in progress. Anonymise resumes it: {willErase} record{willErase === 1 ? '' : 's'} will be anonymised.</p>
+      {lists.resumableHere
+        ? <p className="text-sm font-medium text-destructive">An erasure of this person is already in progress. Anonymise resumes it: {willErase} record{willErase === 1 ? '' : 's'} will be anonymised.</p>
+        : <p className="text-sm font-medium text-destructive" data-testid="gdpr-resume-elsewhere">An erasure of this person is already in progress, but this record is not on its list (it was spared, or joined the person after the request was saved), so Anonymise is not offered here. Open one of the records listed below to resume it.</p>}
       {willErase > 0 && (
         <ul className="list-disc pl-5 text-sm" data-testid="gdpr-resume-erase">
           {lists.toErase.map((m) => item(m))}
@@ -19,7 +21,7 @@ export function ErasureResumeLists({ lists, currentId }: { lists: ResumeLists; c
         </ul>
       )}
       {lists.joined.length > 0 && (
-        <p className="text-xs text-muted-foreground">Records that joined are erased first. A joined record that shares a mailbox with a spared record is held back instead, and is reported when the erasure finishes.</p>
+        <p className="text-xs text-muted-foreground">Records that joined are erased first when the request is resumed. A joined record that shares a mailbox with a spared record is held back instead, and is reported when the erasure finishes.</p>
       )}
       {lists.spared.length > 0 && (
         <div>

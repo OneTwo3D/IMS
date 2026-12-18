@@ -569,7 +569,7 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
   const storefront = createStorefrontErasureStep(session.user.id ?? null)
   // The erasure itself, and its name-free proof live in one place: see lib/domain/erasure. A customer merged with others is one person (owner decision
   // 2026-11-18): the erasure covers EVERY live record of the cluster, each by the same core, each with its own name-free record.
-  const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds, beforeMembers: (ids, requestId, erasedSoFar, heldBack) => storefront.run(ids, requestId, erasedSoFar, heldBack) })
+  const result = await eraseCustomerClusterPersonalData(customerId, { trigger: 'ON_REQUEST', userId: session.user.id ?? null, expectedMemberIds, beforeMembers: (ids, requestId, erasedSoFar, heldBack) => storefront.run(ids, requestId, erasedSoFar, heldBack), storefrontVerdictFor: (id) => storefront.verdictFor(id) })
   if (result.success) revalidatePath('/sales/contacts')
   // Records that share a mailbox with a record the operator SPARED were held back (neither erased nor sent to the storefront): say so, in the success AND the failure result.
   const heldNote = result.heldBackCustomerIds && result.heldBackCustomerIds.length > 0

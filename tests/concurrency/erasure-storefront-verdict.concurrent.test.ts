@@ -28,29 +28,35 @@ async function loadDb() {
 }
 type Db = Awaited<ReturnType<typeof loadDb>>
 
-async function erasedWithAudit(db: Db, outcomes: string[]) {
+type Verdict = 'propagated' | 'propagated-items-kept'
+
+/** Erase one customer through the CLUSTER erasure (the operator's path), with an optional storefront verdict from the step, after optional (possibly stale) audit rows. */
+async function erased(db: Db, opts: { staleAuditRows?: string[]; verdict?: Verdict }) {
   const customer = await db.customer.create({ data: { firstName: 'Verdict', lastName: 'Tester', email: `verdict.${randomUUID().slice(0, 8)}@example.test` } })
-  for (const outcome of outcomes) {
-    await db.activityLog.create({ data: { entityType: 'CUSTOMER', entityId: customer.id, tag: 'sales', level: 'INFO', action: 'gdpr_storefront_erasure_requested', description: 'Anonymise: storefront erasure request', metadata: { outcome, wooRequestId: 41 } } as never })
+  for (const outcome of opts.staleAuditRows ?? []) {
+    await db.activityLog.create({ data: { entityType: 'CUSTOMER', entityId: customer.id, tag: 'sales', level: 'INFO', action: 'gdpr_storefront_erasure_requested', description: 'Anonymise: storefront erasure request', metadata: { outcome, wooRequestId: 41, erasureRequestId: 'an-older-request' } } as never })
   }
-  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
-  const result = await eraseCustomerPersonalData(customer.id, { trigger: 'ON_REQUEST', userId: null })
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const result = await eraseCustomerClusterPersonalData(customer.id, { trigger: 'ON_REQUEST', userId: null, expectedMemberIds: [customer.id], storefrontVerdictFor: () => opts.verdict })
   assert.equal(result.success, true, JSON.stringify(result))
   const row = await db.activityLog.findFirstOrThrow({ where: { entityType: 'CUSTOMER', entityId: customer.id, action: 'gdpr_erasure_recorded' } })
   return { customerId: customer.id, systems: (row.metadata as { systems: Record<string, string> }).systems }
 }
 
-test('[erasure record] the Storefront verdict is "propagated" once the shop completed IMS\'s erasure request, and "not-attempted" otherwise', { skip }, async (t) => {
+test('[erasure record] the Storefront verdict comes from what the step proved in THIS request: propagated, propagated-items-kept, or not-attempted (an old completed audit row proves nothing)', { skip }, async (t) => {
   const db = await loadDb()
   const ids: string[] = []
-  t.after(async () => { await db.activityLog.deleteMany({ where: { entityId: { in: ids } } }); await db.customer.deleteMany({ where: { id: { in: ids } } }) })
+  t.after(async () => { await db.customerClusterErasure.deleteMany({ where: { requestedCustomerId: { in: ids } } }); await db.activityLog.deleteMany({ where: { entityId: { in: ids } } }); await db.customer.deleteMany({ where: { id: { in: ids } } }) })
 
-  const done = await erasedWithAudit(db, ['completed']); ids.push(done.customerId)
-  assert.equal(done.systems.storefront, 'propagated', 'the shop completed the request')
+  const done = await erased(db, { verdict: 'propagated' }); ids.push(done.customerId)
+  assert.equal(done.systems.storefront, 'propagated')
 
-  const never = await erasedWithAudit(db, []); ids.push(never.customerId)
-  assert.equal(never.systems.storefront, 'not-attempted', 'no request was made')
+  const kept = await erased(db, { verdict: 'propagated-items-kept' }); ids.push(kept.customerId)
+  assert.equal(kept.systems.storefront, 'propagated-items-kept', 'the shop kept some data: not plain "erased"')
 
-  const failed = await erasedWithAudit(db, ['failed', 'held', 'incomplete']); ids.push(failed.customerId)
-  assert.equal(failed.systems.storefront, 'not-attempted', 'a failed, held or unfinished request is not completion')
+  const stale = await erased(db, { staleAuditRows: ['completed'] }); ids.push(stale.customerId)
+  assert.equal(stale.systems.storefront, 'not-attempted', 'a completed row of an earlier request (or of one address) is not proof for this erasure')
+
+  const never = await erased(db, {}); ids.push(never.customerId)
+  assert.equal(never.systems.storefront, 'not-attempted')
 })

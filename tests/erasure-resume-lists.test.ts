@@ -18,6 +18,7 @@ test('resume lists: the saved live records, the spared ones AND the records that
     excludedMemberIds: ['spared'],
     memberIdentityKeys: { 'heldEmail:held': 'x', 'sparedEmail:spared': 'y' },
     clusterIds: ['a', 'spared', 'held', 'late', 'lateErased'],
+    currentId: 'a',
     people,
   })
   assert.deepEqual(lists.toErase.map((m) => m.id), ['a'], 'an erased saved record is not listed')
@@ -27,7 +28,7 @@ test('resume lists: the saved live records, the spared ones AND the records that
 })
 
 test('resume lists: nothing joined and nothing spared gives empty lists', () => {
-  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, clusterIds: ['a'], people })
+  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, clusterIds: ['a'], currentId: 'a', people })
   assert.deepEqual([lists.joined, lists.spared, lists.held], [[], [], []])
 })
 
@@ -35,7 +36,7 @@ test('resume dialog: renders the joined record under "will be anonymised" and th
   const { createElement } = await import('react')
   const { renderToStaticMarkup } = await import('react-dom/server')
   const { ErasureResumeLists } = await import('@/app/(dashboard)/sales/contacts/[id]/erasure-resume-lists')
-  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, clusterIds: ['a', 'spared', 'late'], people })
+  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, clusterIds: ['a', 'spared', 'late'], currentId: 'a', people })
   const html = renderToStaticMarkup(createElement(ErasureResumeLists, { lists, currentId: 'a' }))
   const erase = /data-testid="gdpr-resume-erase">([\s\S]*?)<\/ul>/.exec(html)?.[1] ?? ''
   const spared = /data-testid="gdpr-resume-spared">([\s\S]*?)<\/ul>/.exec(html)?.[1] ?? ''
@@ -44,4 +45,21 @@ test('resume dialog: renders the joined record under "will be anonymised" and th
   assert.doesNotMatch(erase, /Spared/)
   assert.match(spared, /Spared/)
   assert.match(html, /2 records will be anonymised/)
+})
+
+test('resume dialog: on a spared or joined record\'s own page it does not promise that Anonymise resumes the request', async () => {
+  const { createElement } = await import('react')
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const { ErasureResumeLists } = await import('@/app/(dashboard)/sales/contacts/[id]/erasure-resume-lists')
+  for (const currentId of ['spared', 'late']) {
+    const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, clusterIds: ['a', 'spared', 'late'], currentId, people })
+    assert.equal(lists.resumableHere, false)
+    const html = renderToStaticMarkup(createElement(ErasureResumeLists, { lists, currentId }))
+    assert.match(html, /gdpr-resume-elsewhere/)
+    assert.match(html, /Open one of the records listed below to resume it/)
+    assert.doesNotMatch(html, /Anonymise resumes it/)
+  }
+  const mine = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, clusterIds: ['a'], currentId: 'a', people })
+  assert.equal(mine.resumableHere, true)
+  assert.match(renderToStaticMarkup(createElement(ErasureResumeLists, { lists: mine, currentId: 'a' })), /Anonymise resumes it/)
 })

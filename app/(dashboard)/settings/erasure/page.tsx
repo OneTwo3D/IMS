@@ -15,6 +15,7 @@ const VERDICT_LABEL: Record<string, string> = {
   'not-applicable': 'Nothing held',
   'not-attempted': 'Not attempted',
   propagated: 'Erased at the storefront (request completed)',
+  'propagated-items-kept': 'Erased at the storefront, but the shop kept some data',
 }
 const RETENTION_BASIS: Record<string, string> = {
   'financial-year-end': 'Six years from the end of the financial year of the latest posted document.',

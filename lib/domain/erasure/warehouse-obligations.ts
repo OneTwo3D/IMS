@@ -2,7 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { provesNoRemoteWmsCall } from '@/lib/domain/wms/order-push-sweep'
 import {
   EMPTY_WAREHOUSE_SUMMARY, defaultSystemVerdicts, identityFreeOrderToken,
-  type ErasureExternalSystem, type ErasureSystemVerdict, type ErasureTrigger, type ErasureWarehouseSummary,
+  type ErasureExternalSystem, type ErasureSystemVerdict, type StorefrontVerdict, type ErasureTrigger, type ErasureWarehouseSummary,
 } from './erasure-record'
 
 /**
@@ -85,11 +85,11 @@ export async function summariseWarehouseOrdersInTx(
 }
 
 /** The verdict of each external system, from what the erasure found. */
-export function decideSystemVerdicts(input: { trigger: ErasureTrigger; warehouse: ErasureWarehouseSummary; accountingTraces: boolean; storefrontRequestCompleted?: boolean }): Record<ErasureExternalSystem, ErasureSystemVerdict> {
+export function decideSystemVerdicts(input: { trigger: ErasureTrigger; warehouse: ErasureWarehouseSummary; accountingTraces: boolean; storefrontVerdict?: StorefrontVerdict }): Record<ErasureExternalSystem, ErasureSystemVerdict> {
   const base = defaultSystemVerdicts(input.trigger)
-  // The shop completed an erasure request that IMS asked for (the retained audit row of the operator's Anonymise): the storefront step is DONE, not "not attempted". A storefront that
+  // The storefront step proved it completed every request IMS made for this record in THIS erasure request: it is DONE, not "not attempted". A storefront that
   // erased first and was mirrored keeps 'erased-at-source'.
-  if (input.storefrontRequestCompleted && base.storefront === 'not-attempted') base.storefront = 'propagated'
+  if (input.storefrontVerdict && base.storefront === 'not-attempted') base.storefront = input.storefrontVerdict
   const w = input.warehouse
   return {
     ...base,

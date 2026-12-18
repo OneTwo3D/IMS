@@ -12,7 +12,8 @@ import { savedHeldIds } from './spared-identity'
 
 export type ResumePerson = { label: string; erased: boolean }
 export type ResumeMember = { id: string; label: string }
-export type ResumeLists = { toErase: ResumeMember[]; joined: ResumeMember[]; spared: ResumeMember[]; held: ResumeMember[] }
+/** `resumableHere`: the record whose page is open is on the request's saved list, so Anonymise there resumes it. A spared or joined record is not: the request is resumed from one of the records it lists. */
+export type ResumeLists = { toErase: ResumeMember[]; joined: ResumeMember[]; spared: ResumeMember[]; held: ResumeMember[]; resumableHere: boolean }
 
 export function buildResumeLists(input: {
   memberIds: readonly string[]
@@ -20,6 +21,8 @@ export function buildResumeLists(input: {
   memberIdentityKeys: unknown
   /** The ids of the person's merged records as they are now. */
   clusterIds: readonly string[]
+  /** The record whose page is open. */
+  currentId: string
   people: ReadonlyMap<string, ResumePerson>
 }): ResumeLists {
   const live = (id: string): ResumeMember | null => {
@@ -32,5 +35,5 @@ export function buildResumeLists(input: {
   const heldIds = savedHeldIds(input.memberIdentityKeys)
   const held = new Set(heldIds)
   const joinedIds = input.clusterIds.filter((id) => !saved.has(id) && !spared.has(id) && !held.has(id))
-  return { toErase: pick(input.memberIds), joined: pick(joinedIds), spared: pick(input.excludedMemberIds), held: pick(heldIds) }
+  return { toErase: pick(input.memberIds), joined: pick(joinedIds), spared: pick(input.excludedMemberIds), held: pick(heldIds), resumableHere: input.memberIds.includes(input.currentId) && live(input.currentId) !== null }
 }

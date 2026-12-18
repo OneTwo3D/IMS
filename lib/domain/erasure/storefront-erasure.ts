@@ -14,10 +14,11 @@
  */
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { STOREFRONT_ERASURE_REQUEST_ACTION, STOREFRONT_STOP_CANCELLED, STOREFRONT_STOP_COMPLETE } from './erasure-record'
+import { STOREFRONT_ERASURE_REQUEST_ACTION, STOREFRONT_STOP_CANCELLED, STOREFRONT_STOP_COMPLETE, type StorefrontVerdict } from './erasure-record'
+import { looseIdentityEmail } from '@/lib/domain/crm/identity-key'
 import { isPlaceholderEmail } from '@/lib/connectors/woocommerce/sync/anonymisation'
 import { wooErasureRequestShadow } from '@/lib/connectors/woocommerce/operator-action-seam'
-import { collisionFor, protectedIdentities, savedHeldIds, wooAccountEmails, type Collision, type ProtectedIdentities, type WooReadFailure } from './spared-identity'
+import { collisionFor, emailKey, protectedIdentities, savedHeldIds, wooAccountEmails, wooCustomerIdsForEmail, type Collision, type ProtectedIdentities, type WooReadFailure } from './spared-identity'
 import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome } from '@/lib/connectors/woocommerce/erasure-request'
 
 const CONNECTOR = 'woocommerce'
@@ -26,25 +27,83 @@ const CONNECTOR = 'woocommerce'
 const looksLikeEmail = (v: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)
 
 /**
- * EVERY ADDRESS A RECORD IS KNOWN BY: its current email first, then the customer email each of its orders carries (an earlier address the person had when ordering, which the
- * contact's email no longer shows). The storefront erases by email, so asking only for the current address would leave the account and orders that still carry an earlier one.
- * Distinct ignoring capitals and white space; placeholders and things that are not addresses are left out.
+ * THE ADDRESSES THE STOREFRONT IS ASKED TO ERASE FOR ONE RECORD. The storefront erases by email, so each address sent must be one of THIS record's own, never somebody else's.
+ * An order's customer email is NOT proof of that (the storefront import takes the BILLING email; an order attaches by storefront customer id; an operator can edit it), so:
+ *   - the contact's current email, and the account email the shop holds for each of the record's own storefront customer ids (read only), are the record's own identities and are sent;
+ *   - an order email that folds (capitals, +tag, gmail dots) to one of those identities is the same mailbox and is sent;
+ *   - any other order email is sent only when it is NOT the email (or an order email) of a live IMS customer outside this erasure AND the shop (read only) has no account with that
+ *     address, or only accounts that are this record's own storefront customers. Otherwise it is not sent, and is counted so the operator is told to check it by hand.
+ * An address that is also the email or an order email of a live customer outside the erasure refuses the whole step (nothing is sent).
  */
-async function addressesOf(memberId: string, current: string): Promise<string[]> {
-  const rows = await db.salesOrder.findMany({ where: { customerId: { in: [memberId] }, customerEmail: { not: null } }, select: { customerEmail: true } }) as Array<{ customerEmail: string | null }>
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const raw of [current, ...rows.map((r) => r.customerEmail ?? '')]) {
-    const email = raw.trim()
-    const key = email.toLowerCase()
-    if (!email || seen.has(key) || isPlaceholderEmail(email) || (email !== current && !looksLikeEmail(email))) continue
-    seen.add(key)
-    out.push(email)
+type AddressPlan =
+  | { ok: true; addresses: string[]; skipped: number }
+  | { ok: false; shared: Collision }
+  | { ok: false; otherCustomer: string }
+  | { ok: false; read: WooReadFailure }
+
+const WOO_ID = /^[1-9][0-9]{0,18}$/
+
+async function planAddresses(memberId: string, currentRaw: string, set: ProtectedIdentities, erasureSet: string[]): Promise<AddressPlan> {
+  const current = currentRaw.trim()
+  const [orders, links] = await Promise.all([
+    db.salesOrder.findMany({ where: { customerId: { in: [memberId] } }, select: { customerEmail: true, externalCustomerId: true } }) as Promise<Array<{ customerEmail: string | null; externalCustomerId: number | string | null }>>,
+    db.shoppingCustomerLink.findMany({ where: { customerId: { in: [memberId] }, connector: CONNECTOR }, select: { externalCustomerId: true } }) as Promise<Array<{ externalCustomerId: number | string }>>,
+  ])
+  // the record's own storefront customers
+  const ownIds = new Map<string, string>()
+  for (const id of [...orders.map((o) => o.externalCustomerId), ...links.map((l) => l.externalCustomerId)]) if (id != null && WOO_ID.test(String(id))) ownIds.set(String(id), memberId)
+  const identities: string[] = []
+  const identityKeys = new Set<string>()
+  const addIdentity = (raw: string) => {
+    const key = emailKey(raw)
+    if (key && !identityKeys.has(key) && !isPlaceholderEmail(raw)) { identityKeys.add(key); identities.push(raw.trim()) }
   }
-  return out
+  addIdentity(current)
+  if (ownIds.size > 0) {
+    const raw = new Map<string, string>()
+    const read = await wooAccountEmails(ownIds, new Map(), undefined, raw)
+    if (!read.ok) return { ok: false, read }
+    for (const email of raw.values()) addIdentity(email)
+  }
+  const folds = new Set(identities.map((a) => looseIdentityEmail(a)).filter((f): f is string => f !== null))
+  const approved = [...identities]
+  const seen = new Set(identityKeys)
+  let skipped = 0
+  for (const rawAddress of orders.map((o) => o.customerEmail ?? '')) {
+    const address = rawAddress.trim()
+    const key = emailKey(address)
+    if (!key || seen.has(key) || isPlaceholderEmail(address) || !looksLikeEmail(address)) continue
+    seen.add(key)
+    const fold = looseIdentityEmail(address)
+    if (fold !== null && folds.has(fold)) { approved.push(address); continue }
+    // someone else's address? A live customer outside this erasure with it as their email, or as the email of one of their orders
+    const other = await liveCustomerOutside(address, erasureSet)
+    if (other) return { ok: false, otherCustomer: other }
+    const lookup = await wooCustomerIdsForEmail(address, memberId)
+    if (!lookup.ok) return { ok: false, read: lookup }
+    if (lookup.wooIds.every((id) => ownIds.has(id))) approved.push(address)
+    else skipped += 1
+  }
+  for (const address of approved) {
+    const hit = await collisionFor(memberId, address, set)
+    if (hit) return { ok: false, shared: hit }
+  }
+  return { ok: true, addresses: approved, skipped }
 }
 
-type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled' | 'stopped-completed' | 'refused-shared-identity'; collidesWith?: string; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
+/** The id of a live IMS customer OUTSIDE the erasure set whose email, or the email of one of whose orders, is `address` (ignoring capitals and white space); null when none. */
+async function liveCustomerOutside(address: string, erasureSet: string[]): Promise<string | null> {
+  const insensitive = { equals: address, mode: 'insensitive' as const }
+  const byEmail = await db.customer.findMany({ where: { id: { notIn: erasureSet }, gdprAnonymisedAt: null, email: insensitive }, select: { id: true }, take: 1 }) as Array<{ id: string }>
+  if (byEmail[0]) return byEmail[0].id
+  const byOrder = await db.salesOrder.findMany({ where: { customerEmail: insensitive, customerId: { not: null, notIn: erasureSet } }, select: { customerId: true }, distinct: ['customerId'] }) as Array<{ customerId: string | null }>
+  const ids = byOrder.map((o) => o.customerId).filter((id): id is string => id !== null)
+  if (ids.length === 0) return null
+  const live = await db.customer.findMany({ where: { id: { in: ids }, gdprAnonymisedAt: null }, select: { id: true }, take: 1 }) as Array<{ id: string }>
+  return live[0]?.id ?? null
+}
+
+type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled' | 'stopped-completed' | 'refused-shared-identity' | 'refused-other-customer' | 'skipped-unproven-address'; collidesWith?: string; erasureRequestId?: string; skippedAddresses?: number; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
 
 async function audit(a: Audit, userId: string | null): Promise<void> {
   await logActivity({
@@ -54,7 +113,7 @@ async function audit(a: Audit, userId: string | null): Promise<void> {
     level: a.outcome === 'completed' || a.outcome === 'local-only' ? 'INFO' : 'WARNING',
     action: STOREFRONT_ERASURE_REQUEST_ACTION,
     description: 'Anonymise: storefront erasure request (see metadata for the request id and outcome)',
-    metadata: { outcome: a.outcome, ...(a.collidesWith ? { collidesWith: a.collidesWith } : {}), wooRequestId: a.requestId ?? null, replayed: a.replayed ?? false, httpStatus: a.httpStatus ?? null, retainedErasers: a.retained ?? [] },
+    metadata: { outcome: a.outcome, ...(a.erasureRequestId ? { erasureRequestId: a.erasureRequestId } : {}), ...(a.skippedAddresses ? { skippedAddresses: a.skippedAddresses } : {}), ...(a.collidesWith ? { collidesWith: a.collidesWith } : {}), wooRequestId: a.requestId ?? null, replayed: a.replayed ?? false, httpStatus: a.httpStatus ?? null, retainedErasers: a.retained ?? [] },
     userId,
     resolveUser: false,
   })
@@ -98,21 +157,22 @@ function earlierClause(e: EarlierErasure): string {
 }
 
 /** The refusal when the shop's own account of a spared or held-back record could not be used. The wording follows the CAUSE: a retry only helps for an outage, so the others say what has to be fixed instead. */
-async function wooReadRefusal(earlier: EarlierErasure, failure: WooReadFailure): Promise<string> {
+async function wooReadRefusal(earlier: EarlierErasure, failure: WooReadFailure, own = false): Promise<string> {
   const record = await describeRecord(failure.recordId)
-  const lead = `The storefront account of the record ${record}, which was spared (excluded) from this erasure or held back from it,`
+  const lead = own ? `The storefront accounts of the record ${record} of this person (its own account, and the accounts for the addresses on its orders)` : `The storefront account of the record ${record}, which was spared (excluded) from this erasure or held back from it,`
+  const cannot = own ? 'IMS cannot tell which addresses of this record it may ask the storefront to erase' : 'IMS cannot check that erasing this person leaves that record alone'
   const tail = `${nothingSent(earlier)} to the storefront for it${earlierClause(earlier)}.`
   switch (failure.reason) {
     case 'unavailable':
-      return `${lead} could not be read from the shop (${failure.attempts === 1 ? 'tried once' : `tried ${failure.attempts} times`}; the shop did not answer in time or answered with an error), so IMS cannot check that erasing this person leaves that record alone. ${tail} Check the WooCommerce connection (Sync > WooCommerce) and click Anonymise again; it is safe to retry.`
+      return `${lead} could not be read from the shop (${failure.attempts === 1 ? 'tried once' : `tried ${failure.attempts} times`}; the shop did not answer in time or answered with an error), so ${cannot}. ${tail} Check the WooCommerce connection (Sync > WooCommerce) and click Anonymise again; it is safe to retry.`
     case 'refused':
-      return `${lead} could not be read: the shop answered with HTTP ${failure.status ?? 'an error'}, which a retry will not change, so IMS cannot check that erasing this person leaves that record alone. ${tail} Check that the WooCommerce API user can read customers and that the shop address is right (Sync > WooCommerce), then click Anonymise again.`
+      return `${lead} could not be read: the shop answered with HTTP ${failure.status ?? 'an error'}, which a retry will not change, so ${cannot}. ${tail} Check that the WooCommerce API user can read customers and that the shop address is right (Sync > WooCommerce), then click Anonymise again.`
     case 'unreadable':
-      return `${lead} came back in a form IMS cannot read (no email field), which a retry will not change, so IMS cannot check that erasing this person leaves that record alone. ${tail} Check the WooCommerce version and any plugin that changes customer answers, then click Anonymise again.`
+      return `${lead} came back in a form IMS cannot read (no email field), which a retry will not change, so ${cannot}. ${tail} Check the WooCommerce version and any plugin that changes customer answers, then click Anonymise again.`
     case 'budget':
-      return `${lead} could not be checked: this person's spared and held-back records carry more storefront accounts than IMS can read in the time allowed for one check (${record} was the next to read). Retrying gives the same answer, so IMS cannot check that erasing this person leaves that record alone. ${tail} Check those storefront accounts by hand in WP admin (Users) and erase this person there (Tools > Erase Personal Data), then cancel the request.`
+      return `${lead} could not be checked: this person's spared and held-back records carry more storefront accounts than IMS can read in the time allowed for one check (${record} was the next to read). Retrying gives the same answer, so ${cannot}. ${tail} Check those storefront accounts by hand in WP admin (Users) and erase this person there (Tools > Erase Personal Data), then cancel the request.`
     case 'no-identity':
-      return `IMS cannot identify the storefront account of the record ${record}, which was spared (excluded) from this erasure or held back from it: the shop returns no account email for it (blank or hidden by a privacy plugin; a billing email is not used in its place), so IMS cannot check that erasing this person leaves it alone. Retrying will not help. ${tail} Check that account by hand in WP admin (Users): give it an email, or make sure the API user sees customer emails unredacted; or erase this person by hand there (Tools > Erase Personal Data) and cancel the request.`
+      return `IMS cannot identify the storefront account of the record ${record}${own ? '' : ', which was spared (excluded) from this erasure or held back from it'}: the shop returns no account email for it (blank or hidden by a privacy plugin; a billing email is not used in its place), so ${cannot}. Retrying will not help. ${tail} Check that account by hand in WP admin (Users): give it an email, or make sure the API user sees customer emails unredacted; or erase this person by hand there (Tools > Erase Personal Data) and cancel the request.`
   }
 }
 
@@ -125,13 +185,23 @@ function failureText(outcome: Exclude<WooErasureOutcome, { status: 'completed' }
   }
 }
 
+/** The operator text for a refused address plan (null when the plan is fine). Shared-identity plans are worded by the caller (it audits them and names the spared records). */
+async function refuseOf(plan: AddressPlan, memberId: string, midRun: boolean, sentNow: number, auditIt: (a: Audit) => Promise<void>): Promise<string | null> {
+  if (plan.ok || 'shared' in plan) return null
+  const earlier = earlierErasure(midRun, sentNow)
+  if ('read' in plan) return wooReadRefusal(earlier, plan.read, true)
+  await auditIt({ memberId, outcome: 'refused-other-customer', collidesWith: plan.otherCustomer })
+  const [member, other] = await Promise.all([describeRecord(memberId), describeRecord(plan.otherCustomer)])
+  return `An address carried by the orders of the record ${member} of this person is also the email (or an order email) of ${other}, a live record that is NOT part of this erasure. The storefront finds people by email, so asking it to erase that address could erase ${other}'s storefront account and orders. ${nothingSent(earlier)} to the storefront for it${earlierClause(earlier)}. To go on: if both records are the same person, merge them (so they are erased together) and run Anonymise again; if not, cancel this erasure request or erase this person by hand in WP admin (Tools > Erase Personal Data).`
+}
+
 /**
  * Built once per Anonymise click and handed to the cluster erasure as `beforeMembers` (cluster-erasure.ts). It is called with the members THAT ERASURE will erase, after its PENDING
  * request exists (merge and unmerge are refused for those records meanwhile), so the shop is asked about exactly the records the local step then erases, including the records
  * an operator spared (never in the list) and those that joined mid-run (called again for them). The summary is read after the run.
  */
 export function createStorefrontErasureStep(userId: string | null) {
-  const summary = { mode: 'off' as 'off' | 'local-only' | 'storefront', requestIds: [] as number[], replayed: 0, retained: [] as string[] }
+  const summary = { mode: 'off' as 'off' | 'local-only' | 'storefront', requestIds: [] as number[], replayed: 0, retained: [] as string[], skippedAddresses: 0, verdicts: new Map<string, StorefrontVerdict>() }
 
   /** Reads the CURRENT account email of every storefront customer id of the spared and held records (links and orders) from the shop. No cache across calls: every send re-reads. */
   async function withAccountEmails(set: ProtectedIdentities): Promise<ProtectedIdentities | WooReadFailure> {
@@ -144,6 +214,7 @@ export function createStorefrontErasureStep(userId: string | null) {
   const isFailure = (x: ProtectedIdentities | WooReadFailure): x is WooReadFailure => 'ok' in x
 
   async function run(memberIds: string[], requestId: string, erasedSoFar: number, heldNow: string[] = []): Promise<string | null> {
+    const auditReq = (a: Audit) => audit({ ...a, erasureRequestId: requestId }, userId)
     if (!(await isWooErasureRequestEnabled())) return null
     // Only ever upgrade the mode across calls: a later local-only call must not hide the storefront note or the retained warning.
     if (summary.mode === 'off') summary.mode = 'local-only'
@@ -178,18 +249,20 @@ export function createStorefrontErasureStep(userId: string | null) {
     const toSend = members.some((m) => !sparedIds.includes(m.id) && !held.includes(m.id) && (m._count.shoppingLinks > 0 || hasOrders.has(m.id)))
     const protectedNow = toSend ? await withAccountEmails(protectedBase) : protectedBase
     if (isFailure(protectedNow)) return wooReadRefusal(earlierErasure(midRun, sentNow), protectedNow)
+    const erasureSet = [...new Set([...memberIds, ...(request?.memberIds ?? [])])]
     for (const m of members) {
       if (sparedIds.includes(m.id) || held.includes(m.id)) continue
-      // the current address AND the earlier ones (the email on its orders): each is what the storefront will be asked to erase
       let hit = await collisionFor(m.id, m.email, protectedNow)
+      let refusal: Awaited<ReturnType<typeof refuseOf>> = null
       if (!hit && (m._count.shoppingLinks > 0 || hasOrders.has(m.id))) {
-        for (const address of await addressesOf(m.id, (m.email ?? '').trim())) {
-          hit = await collisionFor(m.id, address, protectedNow)
-          if (hit) break
-        }
+        // every address that would be sent for this record (its own identities and the order addresses that are provably its own), checked before the first request leaves
+        const plan = await planAddresses(m.id, m.email ?? '', protectedNow, erasureSet)
+        refusal = await refuseOf(plan, m.id, midRun, sentNow, auditReq)
+        if (!plan.ok && 'shared' in plan) hit = plan.shared
       }
+      if (refusal) return refusal
       if (hit) {
-        await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
+        await auditReq({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId })
         return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, hit, sparedIds)
       }
     }
@@ -198,7 +271,7 @@ export function createStorefrontErasureStep(userId: string | null) {
     for (const m of members) {
       const linked = m._count.shoppingLinks > 0 || hasOrders.has(m.id)
       if (!linked) {
-        await audit({ memberId: m.id, outcome: 'local-only' }, userId)
+        await auditReq({ memberId: m.id, outcome: 'local-only' })
         continue
       }
       // Re-read the request just before each send: a manager may have cancelled it, or spared this record, while the earlier requests were running.
@@ -206,13 +279,13 @@ export function createStorefrontErasureStep(userId: string | null) {
       if (!live || live.status !== 'PENDING') {
         // COMPLETE means another click finished the request (nobody cancelled it): say that, and audit it as such.
         const completed = live?.status === 'COMPLETE'
-        await audit({ memberId: m.id, outcome: completed ? 'stopped-completed' : 'stopped-cancelled' }, userId)
+        await auditReq({ memberId: m.id, outcome: completed ? 'stopped-completed' : 'stopped-cancelled' })
         // Keep this click's own storefront results (request ids, retained items) for the operator's note, even though the run stops here.
         if (asked > 0) summary.mode = 'storefront'
         return completed ? STOREFRONT_STOP_COMPLETE : STOREFRONT_STOP_CANCELLED
       }
       if (live.excludedMemberIds.includes(m.id) || !live.memberIds.includes(m.id)) {
-        await audit({ memberId: m.id, outcome: 'skipped-spared' }, userId)
+        await auditReq({ memberId: m.id, outcome: 'skipped-spared' })
         continue
       }
       // Re-read the member's email and the protected set immediately before the send, and send exactly the value that was checked.
@@ -229,46 +302,60 @@ export function createStorefrontErasureStep(userId: string | null) {
       const latestKeys = latest?.memberIdentityKeys ?? request?.memberIdentityKeys
       const latestSet = await withAccountEmails(await protectedIdentities(latestSpared, [...new Set([...held, ...savedHeldIds(latestKeys)])], latestKeys))
       if (isFailure(latestSet)) return wooReadRefusal(earlierErasure(midRun, sentNow), latestSet)
-      const addresses = await addressesOf(m.id, email)
-      let hit = null as Collision | null
-      for (const address of addresses) {
-        hit = await collisionFor(m.id, address, latestSet)
-        if (hit) break
+      // The addresses to send for this record, decided now (fresh reads), each checked against the protected set and, for an order address, against every live customer outside the erasure.
+      const plan = await planAddresses(m.id, email, latestSet, erasureSet)
+      const planRefusal = await refuseOf(plan, m.id, midRun, sentNow, auditReq)
+      if (planRefusal) return planRefusal
+      if (!plan.ok) {
+        if (!('shared' in plan)) return 'The storefront step could not decide which addresses to send. Nothing more was sent.'
+        await auditReq({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: plan.shared.recordId })
+        return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, plan.shared, latestSpared)
       }
-      if (hit) {
-        await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
-        return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, hit, latestSpared)
+      if (plan.skipped > 0) {
+        summary.skippedAddresses += plan.skipped
+        await auditReq({ memberId: m.id, outcome: 'skipped-unproven-address', skippedAddresses: plan.skipped })
       }
       asked += 1
       // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure. One request per address; the first that does not complete stops the step.
       const shadow = await wooErasureRequestShadow(m.id)
-      for (const address of addresses) {
+      let memberSent = 0 // requests THIS click made the storefront run for this record (a replayed one was done earlier)
+      let kept = false
+      for (const address of plan.addresses) {
         const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure(address)
         if (outcome.status === 'completed') {
           if (!summary.requestIds.includes(outcome.requestId)) summary.requestIds.push(outcome.requestId)
-          if (!outcome.replayed) sentNow += 1
+          if (!outcome.replayed) memberSent += 1
           if (outcome.replayed) summary.replayed += 1
+          if (outcome.retained.length > 0) kept = true
           for (const name of outcome.retained) if (!summary.retained.includes(name)) summary.retained.push(name)
-          await audit({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed, retained: outcome.retained }, userId)
+          await auditReq({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed, retained: outcome.retained })
           continue
         }
-        await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
+        await auditReq({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined })
         const earlier = sentNow
-        const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
-        const kept = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
+        // This record may be partly erased at the storefront: a request of its own may have run part-way, or an earlier address of it was already erased in this click.
+        const partlyErased = outcome.status === 'incomplete' || outcome.status === 'failed' || memberSent > 0
+        const partlyNote = memberSent > 0 ? ` This record may already be partly erased at the storefront (${memberSent} of its ${plan.addresses.length} addresses were erased); IMS has not erased it yet.` : ''
+        const keptNote = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
         const tail = midRun
-          ? ` Earlier records of this person were already erased in IMS (and, where they had a storefront account or orders, at the storefront)${earlier > 0 ? `, and this click made the storefront erase ${earlier} more record${earlier === 1 ? '' : 's'} that IMS has not erased yet (IMS mirrors ${earlier === 1 ? 'it' : 'them'} on its next storefront sync)` : ''}; this request stays open and clicking Anonymise again resumes it.${kept}`
+          ? ` Earlier records of this person were already erased in IMS (and, where they had a storefront account or orders, at the storefront)${earlier > 0 ? `, and this click made the storefront erase ${earlier} more record${earlier === 1 ? '' : 's'} that IMS has not erased yet (IMS mirrors ${earlier === 1 ? 'it' : 'them'} on its next storefront sync)` : ''}; this request stays open and clicking Anonymise again resumes it.${partlyNote}${keptNote}`
           : earlier > 0
-          ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.`
-          : mayHavePartlyErased
+          ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.${partlyNote}`
+          : partlyErased
             ? ' The storefront may already have erased part of this person\'s data; IMS has not erased anything yet, and clicking Anonymise again continues safely.'
             : ' Nothing was erased in IMS or at the storefront by this click.'
-        return failureText(outcome) + tail + (midRun ? '' : kept)
+        return failureText(outcome) + tail + (midRun ? '' : keptNote)
       }
+      // every address of this record completed in THIS request: the proof the erasure record is built from
+      if (memberSent > 0) sentNow += 1
+      summary.verdicts.set(m.id, kept ? 'propagated-items-kept' : 'propagated')
     }
     if (asked > 0) summary.mode = 'storefront'
     return null
   }
 
-  return { run, summary }
+  /** What the step proved for one record in this click: every address sent completed in this request (with or without items kept). Absent: not proven (local-only, not run, or a refusal). */
+  const verdictFor = (memberId: string): StorefrontVerdict | undefined => summary.verdicts.get(memberId)
+
+  return { run, summary, verdictFor }
 }
