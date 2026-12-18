@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { chmodSync, cpSync, lchownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, lchownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
-import { PACK_COPY_ATTEMPTS, PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, accountGid, assertCopyWithinCaps, invalidateMirror, main, mirrorPackChain, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
+import { PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, accountGid, assertCopyWithinCaps, invalidateMirror, main, mirrorPackChain, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
 import { PACK_MIRROR_STAMP_FILE, readNewestPackReport } from '../../lib/ops/readiness-gate-pack.ts'
 import { PACK_EVIDENCE_FILE, PACK_LOCK_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
@@ -79,7 +79,7 @@ function setup(source: string, tamper: (copyDir: string) => void = () => undefin
     chown: (file: string, uid: number, gid: number) => { chowns.push([file, uid, gid]) },
     // The real run needs root-owned ancestors and a root-owned stamp; a normal account stands in for root here.
     rootUid: ME,
-    ancestorUids: [ME, 0], lstat: testLstat, sleep: () => undefined,
+    ancestorUids: [ME, 0], lstat: testLstat,
     ...extra,
   }
   const run = (over: Partial<Parameters<typeof mirrorPackChain>[0]> = {}, now = NOW) => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target, imsGid: IMS_GID, ...over }, deps, now)
@@ -385,18 +385,12 @@ test('the copy caps: more bytes or more entries than the cap are refused (a cont
   assert.deepEqual(stagingLeft(m.base), [])
 })
 
-test('a copy that holds the pack\'s run lock (a publication was under way) is repeated, then refused', () => {
-  const source = makeSource(1)
-  let copies = 0
-  const lockFirstTwice = setup(source, (copy) => { copies += 1; if (copies <= 2) writeFileSync(path.join(copy, PACK_LOCK_FILE), '{}') })
-  assert.equal(lockFirstTwice.run().runs, 1, 'the third copy is clean')
-  assert.equal(copies, 3)
-  assert.deepEqual(readdirSync(lockFirstTwice.target).filter((n) => !RUN_ID_RE.test(n)), [PACK_MIRROR_STAMP_FILE])
-  const always = setup(source, (copy) => writeFileSync(path.join(copy, PACK_LOCK_FILE), '{}'))
-  assert.throws(() => always.run(), /run lock was present/)
-  assert.equal(always.calls.filter((c) => c[0] === 'cp').length, PACK_COPY_ATTEMPTS)
-  assert.throws(() => lstatSync(always.target), /ENOENT/)
-  assert.deepEqual(stagingLeft(always.base), [])
+test('a copy that holds the pack\'s run lock (the pack holds it for its whole run) is refused at once, with no retry and nothing published', () => {
+  const m = setup(makeSource(1), (copy) => writeFileSync(path.join(copy, PACK_LOCK_FILE), '{}'))
+  assert.throws(() => m.run(), /run lock was present.*re-run this helper after the pack finishes/)
+  assert.equal(m.calls.filter((c) => c[0] === 'cp').length, 1)
+  assert.throws(() => lstatSync(m.target), /ENOENT/)
+  assert.deepEqual(stagingLeft(m.base), [])
 })
 
 test('leftover staging directories are removed only when older than the limit: a concurrent run\'s live one survives', () => {
@@ -455,7 +449,14 @@ test('invalidateMirror removes a previous stamped mirror, keeps anything else, a
   const m = setup(makeSource(1))
   assert.equal(invalidateMirror(m.target, m.deps), null, 'nothing there')
   m.run()
-  assert.equal(invalidateMirror(m.target, m.deps), null)
+  // The stamped target is renamed aside BEFORE any deletion starts, so a reader (or a kill mid-delete) never sees a stamp-less chain at the target.
+  const seen: Array<{ targetGone: boolean; aside: boolean }> = []
+  assert.equal(invalidateMirror(m.target, { ...m.deps, remove: (dir: string) => { seen.push({ targetGone: !existsSync(m.target), aside: path.basename(dir).startsWith('.pack-mirror-old-') }); rmSync(dir, { recursive: true, force: true }) } }), null)
+  assert.deepEqual(seen, [{ targetGone: true, aside: true }])
+  assert.throws(() => lstatSync(m.target), /ENOENT/)
+  assert.deepEqual(stagingLeft(m.base), [])
+  m.run()
+  assert.match(invalidateMirror(m.target, { ...m.deps, remove: () => { throw new Error('EBUSY') } }) ?? '', /taken out of place but its remains/)
   assert.throws(() => lstatSync(m.target), /ENOENT/)
   const foreign = setup(makeSource(1))
   mkdirSync(foreign.target)
@@ -555,5 +556,21 @@ test('end to end as root: a real root:group mirror is read by an unprivileged ac
   chmodSync(stampFile, 0o640)
   const run = readdirSync(m.target).find((n) => RUN_ID_RE.test(n))!
   lchownSync(path.join(m.target, run), GID, GID)
+  chmodSync(path.join(m.target, run), 0o700) // private and reader-owned: nothing but the root-only owner rules can refuse it (runDirProblem's allowedUids and the file-ancestor check both do; runDirProblem alone is proven in tests/reconciliation-pack/hardening.test.ts)
   assert.equal(readAs().record, false, 'a run directory owned by the reading account is not accepted under the root-only policy')
+})
+
+test('main(): a refusal before the mirror step (deployment unreadable, snapshot not writable) also removes the previous mirror', () => {
+  const rig = mainRig()
+  assert.equal(rig.code(), 0)
+  const unreadable = main(['--out', rig.out, '--pack-mirror', rig.mirror], { getuid: () => 0, interpreterProblem: () => null, readServed: () => { throw new Error('nginx names green') }, deps: setup(makeSource(1)).deps, log: () => undefined })
+  assert.equal(unreadable, 1)
+  assert.throws(() => lstatSync(rig.mirror), /ENOENT/)
+  const again = mainRig()
+  assert.equal(again.code(), 0)
+  const logs: string[] = []
+  const notWritable = main(['--out', path.join(again.base, 'no-such-dir', 'deployment.json'), '--pack-mirror', again.mirror], { getuid: () => 0, interpreterProblem: () => null, readServed: () => ({ slot: 'blue', release: SHA, buildId: 'build1234', env: {} }), deps: setup(makeSource(1)).deps, log: (l) => logs.push(l) })
+  assert.equal(notWritable, 1)
+  assert.throws(() => lstatSync(again.mirror), /ENOENT/)
+  assert.ok(logs.some((l) => /previous pack mirror was removed/.test(l)))
 })

@@ -24,7 +24,7 @@
 // unchanged chain verifier and believes it only while the root-written stamp is fresh. Trust moves to root's copy: the container can forge its own chain
 // (as ever) but `ims` cannot forge the mirror. The source is probed first with `docker exec` (it must exist, be a real directory with no symlink in its path, and be
 // smaller than PACK_MIRROR_MAX_BYTES by `du`; a source that does not exist yet is an empty mirror, any other failure is a refusal), the copy has its own timeout, a copy
-// that holds more than the byte or entry cap is refused, and a copy that holds the pack's run lock (a publication was under way) is repeated. A refused refresh REMOVES the previous
+// that holds more than the byte or entry cap is refused, and a copy that holds the pack's run lock (the pack holds it for its WHOLE run) is refused at once: re-run after the pack finishes. A refused refresh REMOVES the previous
 // mirror (an older green report must not outlive a newer red one). Leftover staging directories are removed only when older than half an hour (a concurrent run's live one is not).
 // A cleanup failure after the swap is a warning, not a failure: the new mirror is in place. KEEP THE REPORT NAME RULES BELOW IN STEP with lib/reconciliation-pack/{report,constants}.ts (a test compares them).
 //
@@ -56,8 +56,6 @@ export const PACK_LOCK_FILE = '.run.lock'
 export const PACK_MIRROR_MAX_BYTES = 512 * 1024 * 1024
 export const PACK_MIRROR_MAX_ENTRIES = 25_000
 export const PACK_COPY_TIMEOUT_MS = 180_000
-export const PACK_COPY_ATTEMPTS = 3
-export const PACK_COPY_RETRY_DELAY_MS = 3_000
 export const STALE_STAGING_MIN_AGE_MS = 30 * 60_000
 export const PACK_TMP_NAME_RE = /^\.(reconciliation-pack\.json|reconciliation-pack\.md|evidence\.jsonl)\.[0-9a-f]{12}\.tmp$/
 const STALE_STAGING_RE = /^\.pack-mirror-(old-)?[0-9a-f]{16}$/
@@ -75,7 +73,6 @@ export function defaultDeps(frontUrl = process.env.IMS_FRONT_URL ?? 'http://127.
     readFile: (file) => readFileSync(file, 'utf8'),
     exists: (file) => existsSync(file),
     docker: (args, opts = {}) => execFileSync('docker', args, { encoding: 'utf8', timeout: opts.timeoutMs ?? 30_000, env: dockerChildEnv(), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 4 * 1024 * 1024 }),
-    sleep: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) },
     headerSlot: () => {
       try {
         const out = execFileSync('curl', ['-sI', '--max-time', '5', `${frontUrl}/login`], { encoding: 'utf8', timeout: 10_000, env: { PATH: process.env.PATH ?? '' }, stdio: ['ignore', 'pipe', 'ignore'] })
@@ -323,14 +320,13 @@ function probeSource(deps, name, source) {
  * Copies the container's reconciliation-pack chain to `target`, root-owned and group-readable by `imsGid`, with a MIRROR.json stamp. Throws on any problem; the
  * staging directory is removed and a previous mirror is left in place unless the swap itself had started. Returns { runs, source, warnings }: a cleanup problem AFTER the
  * swap is a warning, because the new mirror is in place. `deps.docker(args, { timeoutMs })` is the argument-vector docker runner; `deps.chown(path, uid, gid)` defaults to lchown;
- * `deps.rename`, `deps.remove` (the post-swap cleanup) and `deps.sleep` default to renameSync, a recursive rmSync and a blocking wait.
+ * `deps.rename`, and `deps.remove` (the post-swap cleanup) default to renameSync and a recursive rmSync.
  */
 export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, outFile }, deps, now = new Date()) {
   const source = packSourceDir(envJson)
   const chown = deps.chown ?? ((file, uid, gid) => lchownSync(file, uid, gid))
   const rename = deps.rename ?? renameSync
   const remove = deps.remove ?? ((dir) => rmSync(dir, { recursive: true, force: true }))
-  const sleep = deps.sleep ?? ((ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) })
   const parent = path.dirname(target)
   const rootUid = deps.rootUid ?? 0
   if (!path.isAbsolute(target)) throw new Error(`${target} is not an absolute path`)
@@ -358,20 +354,15 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
     const probe = probeSource(deps, name, source)
     mkdirSync(copy, { mode: 0o700 })
     if (probe === null) {
-      // A publication holds the pack's run lock for as long as it is committing; a copy taken then can hold a JSON the source later retracts. Repeat the copy, and refuse when it keeps happening.
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          deps.docker(['cp', `${name}:${source}/.`, copy], { timeoutMs: PACK_COPY_TIMEOUT_MS })
-        } catch (error) {
-          throw new Error(`docker cp of the pack chain failed (${String(error?.message ?? error).split('\n')[0]})`)
-        }
-        assertCopyWithinCaps(copy)
-        if (!readdirSync(copy).includes(PACK_LOCK_FILE)) break
-        if (attempt >= PACK_COPY_ATTEMPTS) throw new Error(`the pack's run lock was present in each of ${PACK_COPY_ATTEMPTS} copies (a publication is under way, or a stale lock was left behind: see the pack's LOCK_UNPROVABLE)`)
-        rmSync(copy, { recursive: true, force: true })
-        mkdirSync(copy, { mode: 0o700 })
-        sleep(PACK_COPY_RETRY_DELAY_MS)
+      // The pack holds its run lock for its WHOLE run, and a copy taken during a publication can hold a JSON the source later retracts: a copy that holds the lock is refused at
+      // once (re-run this helper after the pack finishes). A stale lock left by a crashed run also blocks the mirror until an operator clears it.
+      try {
+        deps.docker(['cp', `${name}:${source}/.`, copy], { timeoutMs: PACK_COPY_TIMEOUT_MS })
+      } catch (error) {
+        throw new Error(`docker cp of the pack chain failed (${String(error?.message ?? error).split('\n')[0]})`)
       }
+      assertCopyWithinCaps(copy)
+      if (readdirSync(copy).includes(PACK_LOCK_FILE)) throw new Error("the pack's run lock was present in the copy (a pack run is under way, or a stale lock was left behind: see the pack's LOCK_UNPROVABLE); re-run this helper after the pack finishes")
     }
     const { dirs, files } = vetCopiedChain(copy)
     for (const file of files) { chown(file, 0, imsGid); chmodSync(file, 0o640) }
@@ -421,7 +412,13 @@ export function invalidateMirror(target, deps = {}) {
     try { lstatSync(path.join(target, PACK_MIRROR_STAMP_FILE)) } catch (error) { return error.code === 'ENOENT' ? null : `cannot inspect the previous mirror (${error.code ?? error.message})` }
     const problem = targetProblem(target, deps.rootUid ?? 0)
     if (problem !== null) return `the previous mirror was left alone: ${problem}`
-    rmSync(target, { recursive: true, force: true })
+    // Renamed aside FIRST (one atomic step: the stamped target is gone at once), then deleted. Deleting in place could remove MIRROR.json before the run directories, and a gate
+    // reading in that moment (or after a kill mid-delete) would see an unstamped root-owned chain and trust it under the default policy.
+    const aside = path.join(path.dirname(target), `.pack-mirror-old-${randomBytes(8).toString('hex')}`)
+    ;(deps.rename ?? renameSync)(target, aside)
+    try { (deps.remove ?? ((dir) => rmSync(dir, { recursive: true, force: true })))(aside) } catch (error) {
+      return `the previous mirror was taken out of place but its remains in ${aside} could not be deleted (${error.code ?? error.message}); delete it by hand (a later run removes it once it is half an hour old)`
+    }
     return null
   } catch (error) {
     return `the previous mirror could not be removed (${error.code ?? error.message})`
@@ -479,13 +476,19 @@ export function main(argv, io = {}) {
   if (uid !== 0) { log('Refusing: run as root (docker and the serving container are needed, and the file must be root-owned).'); return 2 }
   const interpreter = (io.interpreterProblem ?? interpreterProblem)()
   if (interpreter) { log(`Refusing: the node binary running this helper is not root's (${interpreter}). Run it as: /usr/bin/node ${process.argv[1]} --out <file>`); return 2 }
+  // Any refusal from here on, when a mirror was asked for, removes the previous mirror (renamed aside, then deleted): it must not stay believed while the snapshot or the deployment is in doubt.
+  const invalidatePrevious = () => {
+    if (args.mirror === undefined) return ''
+    const kept = invalidateMirror(path.resolve(args.mirror), io.deps ?? {})
+    return kept === null ? ' Any previous pack mirror was removed.' : ` A previous pack mirror may still be believed until it ages out (10 minutes): ${kept}.`
+  }
   let served
-  try { served = (io.readServed ?? readServedDeployment)() } catch (error) { log(`Refusing: ${error.message}`); return 1 }
+  try { served = (io.readServed ?? readServedDeployment)() } catch (error) { log(`Refusing: ${error.message}.${invalidatePrevious()}`); return 1 }
   const target = path.resolve(args.out)
   try {
     writeSnapshotFile(target, buildSnapshot(served))
   } catch (error) {
-    log(`Refusing: could not write ${target} (${error.code ?? error.message}).`)
+    log(`Refusing: could not write ${target} (${error.code ?? error.message}).${invalidatePrevious()}`)
     return 1
   }
   log(`Wrote the deployment snapshot of slot ${served.slot} (release ${served.release}, ${Object.keys(served.env).length} listed configuration keys) to ${target}`)
