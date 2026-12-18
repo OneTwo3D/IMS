@@ -531,12 +531,9 @@ test('[derived copies] a pass that throws mid-way stamps nothing; the next run r
   const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
   const s = await staleSubject(db, 10 * DAY, 'throw')
   t.after(() => s.cleanup())
-  let calls = 0
-  const failing = {
-    $queryRaw: ((...a: unknown[]) => (db.$queryRaw as (...x: unknown[]) => unknown)(...a)) as typeof db.$queryRaw,
-    $executeRaw: ((...a: unknown[]) => { calls += 1; if (calls === 3) throw new Error('boom mid-pass'); return (db.$executeRaw as (...x: unknown[]) => unknown)(...a) }) as typeof db.$executeRaw,
-  }
-  await assert.rejects(() => reconcileDerivedCopies(failing), /boom mid-pass/)
+  const failing = failingFor(db, s.orderId)
+  const failedRun = await reconcileDerivedCopies(failing)
+  assert.ok(failedRun.failed >= 1, 'the failure is isolated and reported, not thrown')
   assert.equal(await s.verifiedAt(), null, 'a failed pass marks nothing done')
   const retry = await reconcileDerivedCopies(db)
   assert.equal(retry.remaining, 0)
@@ -607,4 +604,70 @@ test('[derived copies] the subject batch is respected, oldest erasure first; the
   assert.ok(await subjects[4]!.verifiedAt())
   assert.equal(r3.remaining, 0)
   assert.doesNotMatch(await subjects[4]!.contact(), /example\.test/)
+})
+
+/** A client that throws for every statement that names `badId` and not `goodId` (the pick-wide attempt stamp names both and so passes). */
+function failingFor(db: Db, badId: string) {
+  const guard = (a: unknown[]) => { const j = JSON.stringify(a); if (j.includes(badId) && !j.includes('sales_orders')) throw new Error('boom for one subject') }
+  return {
+    $queryRaw: ((...a: unknown[]) => { guard(a); return (db.$queryRaw as (...x: unknown[]) => unknown)(...a) }) as typeof db.$queryRaw,
+    $executeRaw: ((...a: unknown[]) => { guard(a); return (db.$executeRaw as (...x: unknown[]) => unknown)(...a) }) as typeof db.$executeRaw,
+  }
+}
+
+test('[derived copies] one subject that always fails does not block the others, and does not pin the head of the queue', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const bad = await staleSubject(db, 4100 * DAY, 'bad')
+  const good1 = await staleSubject(db, 4099 * DAY, 'good1')
+  const good2 = await staleSubject(db, 4098 * DAY, 'good2')
+  t.after(async () => { await bad.cleanup(); await good1.cleanup(); await good2.cleanup() })
+  const client = failingFor(db, bad.orderId)
+  const r1 = await reconcileDerivedCopies(client, 500, 20, 2) // picks bad (oldest) and good1
+  assert.equal(r1.failed, 1)
+  assert.ok(await good1.verifiedAt(), 'the clean subject beside the failing one is stamped')
+  assert.equal(await bad.verifiedAt(), null)
+  const r2 = await reconcileDerivedCopies(client, 500, 20, 2) // bad was attempted last, so the NEWER subject goes first
+  assert.ok(await good2.verifiedAt(), 'a newer subject is reached although the oldest keeps failing')
+  assert.ok(r2.failed >= 1)
+  assert.equal(await bad.verifiedAt(), null)
+  assert.match(await bad.contact(), /example\.test/, 'still pending, never falsely stamped')
+})
+
+test('[derived copies] a fresh erasure is scrubbed on every run even when the backlog is larger than the subject batch', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const olds = [await staleSubject(db, 4200 * DAY, 'bl1'), await staleSubject(db, 4199 * DAY, 'bl2'), await staleSubject(db, 4198 * DAY, 'bl3')]
+  const fresh = await staleSubject(db, 60_000, 'fresh2')
+  t.after(async () => { for (const s of [...olds, fresh]) await s.cleanup() })
+  const r = await reconcileDerivedCopies(db, 500, 20, 1)
+  assert.doesNotMatch(await fresh.contact(), /example\.test/, 'scrubbed despite a backlog of three and a batch of one')
+  assert.equal(await fresh.verifiedAt(), null, 'inside the settle margin: scrubbed, not stamped')
+  assert.ok(await olds[0]!.verifiedAt())
+  assert.equal(await olds[1]!.verifiedAt(), null, 'the batch of one is respected for the backlog')
+  assert.ok(r.pending >= 3)
+})
+
+test('[derived copies] an anonymisation that lands between the pick and the stamp is not stamped without its settle margin', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const s = await staleSubject(db, 10 * DAY, 'race')
+  const customer = await db.customer.create({ data: { firstName: 'Race', lastName: 'Erased', email: `race.${EMAIL}` } })
+  t.after(async () => { await s.cleanup(); await db.customer.deleteMany({ where: { id: customer.id } }) })
+  await db.$executeRaw`UPDATE "sales_orders" SET "customerId" = ${customer.id} WHERE "id" = ${s.orderId}`
+  let hooked = false
+  const hook = {
+    $queryRaw: ((...a: unknown[]) => (db.$queryRaw as (...x: unknown[]) => unknown)(...a)) as typeof db.$queryRaw,
+    $executeRaw: (async (...a: unknown[]) => {
+      if (!hooked) { hooked = true; await db.$executeRaw`UPDATE "customers" SET "gdprAnonymisedAt" = now() - interval '30 minutes' WHERE "id" = ${customer.id}` } // started just before the pass, committed after the pick
+      return (db.$executeRaw as (...x: unknown[]) => unknown)(...a)
+    }) as typeof db.$executeRaw,
+  }
+  const r = await reconcileDerivedCopies(hook, 500, 20, 5)
+  assert.ok(hooked)
+  assert.equal(r.remaining, 0)
+  assert.equal(await s.verifiedAt(), null, 'not stamped: the new erasure has not settled')
+  await db.$executeRaw`UPDATE "customers" SET "gdprAnonymisedAt" = now() - interval '2 hours' WHERE "id" = ${customer.id}`
+  await reconcileDerivedCopies(db)
+  assert.ok(await s.verifiedAt(), 'stamped once it has settled')
 })

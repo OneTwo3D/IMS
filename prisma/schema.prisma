@@ -2554,6 +2554,8 @@ model SalesOrder {
   /// (lib/domain/erasure/derived-copies.ts). NULL = not yet proven, which is every row at deploy: erased orders are re-checked once. An order is a pending
   /// subject while this is NULL or older than its erasure. Never set by a failed or partial pass.
   derivedCopiesVerifiedAt DateTime?
+  /// When the derived-copy reconcile last picked this order as a subject; the pick is least-recently-attempted first so one subject that keeps failing cannot pin the head of the queue.
+  derivedCopiesAttemptedAt DateTime?
 
   externalCreatedAt DateTime?        // order date in shopping connector
   externalUpdatedAt DateTime?

@@ -109,16 +109,20 @@ export const DERIVED_RECONCILE_SUBJECT_BATCH = 200
 
 export type DerivedReconcileResult = {
   changed: number
-  /** Derived rows still dirty for the subjects of THIS run (0 = the pass completed). The cron treats > 0 as a failure. */
+  /** Derived rows still dirty, summed over the subjects of THIS run that could be checked (0 = every pass completed). The cron treats > 0 as a failure. */
   remaining: number
   rounds: number
   /** Subjects this run examined. */
   subjects: number
   /** Subjects this run proved clean and stamped verified. */
   verified: number
+  /** Subjects whose scrub or re-check threw (isolated: the others were still processed). The cron treats > 0 as a failure. */
+  failed: number
   /** Subjects still pending after this run (beyond the subject batch, or erased too recently to settle); informational, not a failure. */
   pending: number
 }
+/** Upper bound on the always-included recent subjects (erased within the settle margin) per run. */
+export const DERIVED_RECONCILE_RECENT_CAP = 1000
 
 // The erasure instant of an order: the later of its own and its customer's.
 const erasedAtOf = Prisma.sql`greatest(o."erasedAt", c."gdprAnonymisedAt")`
@@ -150,59 +154,80 @@ async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRa
 /**
  * Finish what the triggers could not see: rows written by a transaction that overlapped an erasure's commit. Idempotent; runs from the email-outbox cron.
  *
- * DURABLE: takes the oldest pending subjects (at most `subjectBatch`), drains their dirty rows in bounded batches, and ONLY WHEN THE PASS COMPLETED with
- * nothing left stamps them `derivedCopiesVerifiedAt`. A pass that throws, or leaves rows (`remaining > 0`), stamps nothing: the same subjects come up again
- * on the next run. An erasure younger than DERIVED_RECONCILE_SETTLE is scrubbed on every run but not stamped yet, because a writer whose transaction
- * straddled the erasure commit may still be about to commit its stale copy. The caller must treat `remaining > 0` as a failure (the cron does).
+ * DURABLE and PER SUBJECT. A run examines (1) EVERY pending subject erased within DERIVED_RECONCILE_SETTLE (up to RECENT_CAP), whatever the backlog, because
+ * a writer whose transaction straddled that erasure may still commit a stale copy; these are scrubbed each run but not yet stamped; and (2) at most
+ * `subjectBatch` older pending subjects, least recently attempted first (`derivedCopiesAttemptedAt` NULL first), then oldest erasure, so a subject that
+ * always fails goes to the back of the queue instead of pinning the head. Each subject is scrubbed and re-checked on its own, a throwing subject is counted
+ * in `failed` and does not stop the others, and ONLY a subject that is settled and whose own re-check found nothing dirty is stamped `derivedCopiesVerifiedAt`.
+ * The caller must treat `remaining > 0` or `failed > 0` as a failure (the cron does).
  */
 export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>, batch = DERIVED_RECONCILE_BATCH, maxRounds = DERIVED_RECONCILE_MAX_ROUNDS, subjectBatch = DERIVED_RECONCILE_SUBJECT_BATCH): Promise<DerivedReconcileResult> {
   // The pass instant is read BEFORE anything is scanned: a stamp can only ever claim "clean as of the start of this pass".
   const started = (await client.$queryRaw<Array<{ t: Date }>>`SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS t`)[0]!.t
-  const picked = await client.$queryRaw<Array<{ id: string; settled: boolean }>>`
-    SELECT o."id", ${erasedAtOf} <= ${started}::timestamp - ${DERIVED_RECONCILE_SETTLE} AS "settled"
-      FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId"
-     WHERE ${subjectScope}
-     ORDER BY ${erasedAtOf} ASC, o."id" ASC
-     LIMIT ${subjectBatch}`
-  const ids = picked.map((p) => p.id)
+  const settledBefore = Prisma.sql`${started}::timestamp - ${DERIVED_RECONCILE_SETTLE}`
+  const recent = await client.$queryRaw<Array<{ id: string }>>`
+    SELECT o."id" FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId"
+     WHERE ${subjectScope} AND ${erasedAtOf} > ${settledBefore}
+     ORDER BY ${erasedAtOf} ASC, o."id" ASC LIMIT ${DERIVED_RECONCILE_RECENT_CAP}`
+  const backlog = await client.$queryRaw<Array<{ id: string }>>`
+    SELECT o."id" FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId"
+     WHERE ${subjectScope} AND ${erasedAtOf} <= ${settledBefore}
+     ORDER BY o."derivedCopiesAttemptedAt" ASC NULLS FIRST, ${erasedAtOf} ASC, o."id" ASC LIMIT ${subjectBatch}`
+  const ids = [...recent, ...backlog].map((p) => p.id)
+  if (ids.length > 0) await client.$executeRaw`UPDATE "sales_orders" SET "derivedCopiesAttemptedAt" = ${started}::timestamp WHERE "id" = ANY(${text(ids)})`
   let changed = 0
-  let rounds = 0
-  while (ids.length > 0 && rounds < maxRounds) {
-    rounds += 1
-    const subjects = subjectsOf(ids)
-    const events = Number(await client.$executeRaw`
-      UPDATE "accounting_events" x SET "linesJson" = gdpr_scrub_contact(x."linesJson", gdpr_event_keeps_contact_name(x))
-       WHERE x."id" IN (WITH ${subjects} SELECT e."id" FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
-                         WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty} LIMIT ${batch})`)
-    const logs = Number(await client.$executeRaw`
-      UPDATE "accounting_event_logs" x
-         SET ${logSet('x')}
-        FROM "accounting_events" e
-       WHERE e."id" = x."accountingEventId"
-         AND x."id" IN (WITH ${subjects} SELECT l."id" FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
-                         JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId" WHERE ${logDirty} LIMIT ${batch})`)
-    const errors = Number(await client.$executeRaw`
-      UPDATE "accounting_sync_logs" x SET "errorMessage" = ${DERIVED_ERROR_MARKER}::text
-       WHERE x."id" IN (WITH ${subjects} SELECT s."id" FROM "accounting_sync_logs" s JOIN refs ON refs."refType" = s."referenceType" AND refs."refId" = s."referenceId"
-                         WHERE ${errorDirty('s')} LIMIT ${batch})`)
-    const notes = Number(await client.$executeRaw`
-      UPDATE "notifications" n SET "title" = 'Notification redacted', "message" = 'The text of this notification was removed by a personal-data erasure.'
-       WHERE n."id" IN (WITH ${subjects} SELECT t."id" FROM "notifications" t WHERE ${notificationSubject} AND ${notificationDirty} LIMIT ${batch})`)
-    const round = events + logs + errors + notes
-    changed += round
-    if (round === 0) break
+  let maxRound = 0
+  let remaining = 0
+  const clean: string[] = []
+  const failedIds: string[] = []
+  const backlogIds = new Set(backlog.map((b) => b.id))
+  for (const id of ids) {
+    try {
+      const one = [id]
+      let rounds = 0
+      while (rounds < maxRounds) {
+        rounds += 1
+        const subjects = subjectsOf(one)
+        const events = Number(await client.$executeRaw`
+          UPDATE "accounting_events" x SET "linesJson" = gdpr_scrub_contact(x."linesJson", gdpr_event_keeps_contact_name(x))
+           WHERE x."id" IN (WITH ${subjects} SELECT e."id" FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
+                             WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty} LIMIT ${batch})`)
+        const logs = Number(await client.$executeRaw`
+          UPDATE "accounting_event_logs" x
+             SET ${logSet('x')}
+            FROM "accounting_events" e
+           WHERE e."id" = x."accountingEventId"
+             AND x."id" IN (WITH ${subjects} SELECT l."id" FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
+                             JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId" WHERE ${logDirty} LIMIT ${batch})`)
+        const errors = Number(await client.$executeRaw`
+          UPDATE "accounting_sync_logs" x SET "errorMessage" = ${DERIVED_ERROR_MARKER}::text
+           WHERE x."id" IN (WITH ${subjects} SELECT s."id" FROM "accounting_sync_logs" s JOIN refs ON refs."refType" = s."referenceType" AND refs."refId" = s."referenceId"
+                             WHERE ${errorDirty('s')} LIMIT ${batch})`)
+        const notes = Number(await client.$executeRaw`
+          UPDATE "notifications" n SET "title" = 'Notification redacted', "message" = 'The text of this notification was removed by a personal-data erasure.'
+           WHERE n."id" IN (WITH ${subjects} SELECT t."id" FROM "notifications" t WHERE ${notificationSubject} AND ${notificationDirty} LIMIT ${batch})`)
+        const round = events + logs + errors + notes
+        changed += round
+        if (round === 0) break
+      }
+      maxRound = Math.max(maxRound, rounds)
+      const left = await remainingDerived(client, one)
+      remaining += left
+      if (left === 0 && backlogIds.has(id)) clean.push(id)
+    } catch {
+      failedIds.push(id)
+    }
   }
-  const remaining = await remainingDerived(client, ids)
-  // Stamp only the settled subjects of a pass that completed. A re-check inside the UPDATE keeps a subject whose erasure moved on meanwhile pending.
+  // Stamp only the settled subjects whose own re-check was clean. The settle margin is re-applied here against the erasure instant as it stands NOW: an
+  // anonymisation that started just before the pass and committed after the pick must not be stamped without its margin.
   let verified = 0
-  const settledIds = picked.filter((p) => p.settled).map((p) => p.id)
-  if (remaining === 0 && settledIds.length > 0) {
+  if (clean.length > 0) {
     verified = Number(await client.$executeRaw`
       UPDATE "sales_orders" o SET "derivedCopiesVerifiedAt" = ${started}::timestamp
         FROM "sales_orders" o2 LEFT JOIN "customers" c ON c."id" = o2."customerId"
-       WHERE o."id" = o2."id" AND o."id" = ANY(${text(settledIds)}) AND ${erasedAtOf} <= ${started}::timestamp`)
+       WHERE o."id" = o2."id" AND o."id" = ANY(${text(clean)}) AND ${erasedAtOf} <= ${settledBefore}`)
   }
   const pendingRows = await client.$queryRaw<Array<{ n: bigint }>>`
     SELECT count(*) AS n FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId" WHERE ${subjectScope}`
-  return { changed, remaining, rounds, subjects: ids.length, verified, pending: Number(pendingRows[0]?.n ?? 0) }
+  return { changed, remaining, rounds: maxRound, subjects: ids.length, verified, failed: failedIds.length, pending: Number(pendingRows[0]?.n ?? 0) }
 }
