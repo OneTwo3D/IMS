@@ -1,4 +1,4 @@
-import { Prisma } from '@/app/generated/prisma/client'
+import { Prisma, type PrismaClient } from '@/app/generated/prisma/client'
 import { mirroredPostStanding } from '@/lib/domain/accounting/ledger-standing'
 import { HISTORICAL_BACKFILL_REVISION_ORDER_BASIS, LIVE_UNSTAMPED_WRITE_REVISION_ORDER_BASIS } from '@/lib/domain/accounting/accounting-event-mirror'
 
@@ -132,23 +132,69 @@ const subjectScope = Prisma.sql`(o."erasedAt" IS NOT NULL OR c."gdprAnonymisedAt
 // The subjects of one run (their ids passed in) and their keys, as CTEs shared by every statement below.
 const subjectsOf = (ids: string[]) => Prisma.sql`
   subj AS (SELECT unnest(${text(ids)}) AS "id"),
-  refs AS (SELECT s."id" AS "refId", 'SalesOrder' AS "refType" FROM subj s
-           UNION ALL SELECT r."id", 'SalesOrderRefund' FROM "sales_order_refunds" r WHERE r."orderId" IN (SELECT "id" FROM subj))`
+  refs AS (SELECT s."id" AS "refId", 'SalesOrder' AS "refType", s."id" AS "orderId" FROM subj s
+           UNION ALL SELECT r."id", 'SalesOrderRefund', r."orderId" FROM "sales_order_refunds" r WHERE r."orderId" IN (SELECT "id" FROM subj))`
 
 const notificationDirty = Prisma.sql`(t."title" <> 'Notification redacted' OR t."message" <> 'The text of this notification was removed by a personal-data erasure.')`
 const notificationSubject = Prisma.sql`t."actionUrl" ~ '^/sales/[^/?#]+' AND substring(t."actionUrl" from '^/sales/([^/?#]+)') IN (SELECT "id" FROM subj)`
 
-async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRaw'>, ids: string[]): Promise<number> {
-  if (ids.length === 0) return 0
-  const left = await client.$queryRaw<Array<{ n: bigint }>>`
-    WITH ${subjectsOf(ids)}
-    SELECT (SELECT count(*) FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
-             WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty})
-         + (SELECT count(*) FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
-             JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId" WHERE ${logDirty})
-         + (SELECT count(*) FROM "accounting_sync_logs" s JOIN refs ON refs."refType" = s."referenceType" AND refs."refId" = s."referenceId" WHERE ${errorDirty('s')})
-         + (SELECT count(*) FROM "notifications" t WHERE ${notificationSubject} AND ${notificationDirty}) AS n`
-  return Number(left[0]?.n ?? 0)
+/** Dirty derived rows per subject (one grouped query over all four stores). A subject with none is absent from the map. */
+async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRaw'>, ids: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>()
+  if (ids.length === 0) return out
+  const rows = await client.$queryRaw<Array<{ id: string; n: bigint }>>`
+    WITH ${subjectsOf(ids)},
+    dirty AS (
+      SELECT refs."orderId" AS "id" FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
+        WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty}
+      UNION ALL
+      SELECT refs."orderId" FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
+        JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId" WHERE ${logDirty}
+      UNION ALL
+      SELECT refs."orderId" FROM "accounting_sync_logs" s JOIN refs ON refs."refType" = s."referenceType" AND refs."refId" = s."referenceId" WHERE ${errorDirty('s')}
+      UNION ALL
+      SELECT substring(t."actionUrl" from '^/sales/([^/?#]+)') FROM "notifications" t WHERE ${notificationSubject} AND ${notificationDirty})
+    SELECT "id", count(*) AS n FROM dirty GROUP BY "id"`
+  for (const r of rows) out.set(r.id, Number(r.n))
+  return out
+}
+
+/** One set-based scrub of these subjects in bounded rounds. Throws on any statement error. */
+async function scrubSubjects(client: Pick<Prisma.TransactionClient, '$executeRaw'>, ids: string[], batch: number, maxRounds: number): Promise<{ changed: number; rounds: number }> {
+  let changed = 0
+  let rounds = 0
+  const subjects = subjectsOf(ids)
+  while (rounds < maxRounds) {
+    rounds += 1
+    const events = Number(await client.$executeRaw`
+      UPDATE "accounting_events" x SET "linesJson" = gdpr_scrub_contact(x."linesJson", gdpr_event_keeps_contact_name(x))
+       WHERE x."id" IN (WITH ${subjects} SELECT e."id" FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
+                         WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty} LIMIT ${batch})`)
+    const logs = Number(await client.$executeRaw`
+      UPDATE "accounting_event_logs" x
+         SET ${logSet('x')}
+        FROM "accounting_events" e
+       WHERE e."id" = x."accountingEventId"
+         AND x."id" IN (WITH ${subjects} SELECT l."id" FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
+                         JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId" WHERE ${logDirty} LIMIT ${batch})`)
+    const errors = Number(await client.$executeRaw`
+      UPDATE "accounting_sync_logs" x SET "errorMessage" = ${DERIVED_ERROR_MARKER}::text
+       WHERE x."id" IN (WITH ${subjects} SELECT s."id" FROM "accounting_sync_logs" s JOIN refs ON refs."refType" = s."referenceType" AND refs."refId" = s."referenceId"
+                         WHERE ${errorDirty('s')} LIMIT ${batch})`)
+    const notes = Number(await client.$executeRaw`
+      UPDATE "notifications" n SET "title" = 'Notification redacted', "message" = 'The text of this notification was removed by a personal-data erasure.'
+       WHERE n."id" IN (WITH ${subjects} SELECT t."id" FROM "notifications" t WHERE ${notificationSubject} AND ${notificationDirty} LIMIT ${batch})`)
+    const round = events + logs + errors + notes
+    changed += round
+    if (round === 0) break
+  }
+  return { changed, rounds }
+}
+
+/** Identity-free description of a failure: the Prisma code and SQLSTATE, or the error's class. Never the message (it can echo row text). */
+function errorClass(e: unknown): string {
+  const x = e as { code?: unknown; meta?: { code?: unknown }; constructor?: { name?: string } }
+  return [x?.code, x?.meta?.code].filter((v) => typeof v === 'string').join('/') || x?.constructor?.name || 'unknown'
 }
 
 /**
@@ -161,7 +207,8 @@ async function remainingDerived(client: Pick<Prisma.TransactionClient, '$queryRa
  * in `failed` and does not stop the others, and ONLY a subject that is settled and whose own re-check found nothing dirty is stamped `derivedCopiesVerifiedAt`.
  * The caller must treat `remaining > 0` or `failed > 0` as a failure (the cron does).
  */
-export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClient, '$executeRaw' | '$queryRaw'>, batch = DERIVED_RECONCILE_BATCH, maxRounds = DERIVED_RECONCILE_MAX_ROUNDS, subjectBatch = DERIVED_RECONCILE_SUBJECT_BATCH): Promise<DerivedReconcileResult> {
+export async function reconcileDerivedCopies(client: Pick<PrismaClient, '$executeRaw' | '$queryRaw' | '$transaction'>, // a root client, never a transaction: a failed statement would poison it
+   batch = DERIVED_RECONCILE_BATCH, maxRounds = DERIVED_RECONCILE_MAX_ROUNDS, subjectBatch = DERIVED_RECONCILE_SUBJECT_BATCH): Promise<DerivedReconcileResult> {
   // The pass instant is read BEFORE anything is scanned: a stamp can only ever claim "clean as of the start of this pass".
   const started = (await client.$queryRaw<Array<{ t: Date }>>`SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS t`)[0]!.t
   const settledBefore = Prisma.sql`${started}::timestamp - ${DERIVED_RECONCILE_SETTLE}`
@@ -177,46 +224,40 @@ export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClie
   if (ids.length > 0) await client.$executeRaw`UPDATE "sales_orders" SET "derivedCopiesAttemptedAt" = ${started}::timestamp WHERE "id" = ANY(${text(ids)})`
   let changed = 0
   let maxRound = 0
-  let remaining = 0
-  const clean: string[] = []
-  const failedIds: string[] = []
-  const backlogIds = new Set(backlog.map((b) => b.id))
-  for (const id of ids) {
-    try {
-      const one = [id]
-      let rounds = 0
-      while (rounds < maxRounds) {
-        rounds += 1
-        const subjects = subjectsOf(one)
-        const events = Number(await client.$executeRaw`
-          UPDATE "accounting_events" x SET "linesJson" = gdpr_scrub_contact(x."linesJson", gdpr_event_keeps_contact_name(x))
-           WHERE x."id" IN (WITH ${subjects} SELECT e."id" FROM "accounting_events" e JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId"
-                             WHERE jsonb_typeof(e."linesJson" -> 'contact') = 'object' AND ${eventDirty} LIMIT ${batch})`)
-        const logs = Number(await client.$executeRaw`
-          UPDATE "accounting_event_logs" x
-             SET ${logSet('x')}
-            FROM "accounting_events" e
-           WHERE e."id" = x."accountingEventId"
-             AND x."id" IN (WITH ${subjects} SELECT l."id" FROM "accounting_event_logs" l JOIN "accounting_events" e ON e."id" = l."accountingEventId"
-                             JOIN refs ON refs."refType" = e."sourceEntityType" AND refs."refId" = e."sourceEntityId" WHERE ${logDirty} LIMIT ${batch})`)
-        const errors = Number(await client.$executeRaw`
-          UPDATE "accounting_sync_logs" x SET "errorMessage" = ${DERIVED_ERROR_MARKER}::text
-           WHERE x."id" IN (WITH ${subjects} SELECT s."id" FROM "accounting_sync_logs" s JOIN refs ON refs."refType" = s."referenceType" AND refs."refId" = s."referenceId"
-                             WHERE ${errorDirty('s')} LIMIT ${batch})`)
-        const notes = Number(await client.$executeRaw`
-          UPDATE "notifications" n SET "title" = 'Notification redacted', "message" = 'The text of this notification was removed by a personal-data erasure.'
-           WHERE n."id" IN (WITH ${subjects} SELECT t."id" FROM "notifications" t WHERE ${notificationSubject} AND ${notificationDirty} LIMIT ${batch})`)
-        const round = events + logs + errors + notes
-        changed += round
-        if (round === 0) break
-      }
-      maxRound = Math.max(maxRound, rounds)
-      const left = await remainingDerived(client, one)
-      remaining += left
-      if (left === 0 && backlogIds.has(id)) clean.push(id)
-    } catch {
-      failedIds.push(id)
+  const failedIds = new Set<string>()
+  const fail = (id: string, e: unknown) => { failedIds.add(id); console.error('[erasure] derived-copy reconcile failed for a subject', { orderId: id, error: errorClass(e) }) }
+  // SET-BASED first: one bounded pass over the whole picked set. Only if a set statement throws is each subject retried on its own, so one bad subject is isolated.
+  try {
+    const r = await scrubSubjects(client, ids, batch, maxRounds)
+    changed += r.changed
+    maxRound = r.rounds
+  } catch {
+    for (const id of ids) {
+      try {
+        const r = await scrubSubjects(client, [id], batch, maxRounds)
+        changed += r.changed
+        maxRound = Math.max(maxRound, r.rounds)
+      } catch (e) { fail(id, e) }
     }
+  }
+  // ONE grouped re-check; per subject only if that query itself throws.
+  const left = new Map<string, number>()
+  const live = ids.filter((id) => !failedIds.has(id))
+  try {
+    for (const [id, n] of await remainingDerived(client, live)) left.set(id, n)
+  } catch {
+    for (const id of live) {
+      try { const one = await remainingDerived(client, [id]); left.set(id, one.get(id) ?? 0) } catch (e) { fail(id, e) }
+    }
+  }
+  let remaining = 0
+  const backlogIds = new Set(backlog.map((b) => b.id))
+  const clean: string[] = []
+  for (const id of live) {
+    if (failedIds.has(id)) continue
+    const n = left.get(id) ?? 0
+    remaining += n
+    if (n === 0 && backlogIds.has(id)) clean.push(id)
   }
   // Stamp only the settled subjects whose own re-check was clean. The settle margin is re-applied here against the erasure instant as it stands NOW: an
   // anonymisation that started just before the pass and committed after the pick must not be stamped without its margin.
@@ -229,5 +270,5 @@ export async function reconcileDerivedCopies(client: Pick<Prisma.TransactionClie
   }
   const pendingRows = await client.$queryRaw<Array<{ n: bigint }>>`
     SELECT count(*) AS n FROM "sales_orders" o LEFT JOIN "customers" c ON c."id" = o."customerId" WHERE ${subjectScope}`
-  return { changed, remaining, rounds: maxRound, subjects: ids.length, verified, failed: failedIds.length, pending: Number(pendingRows[0]?.n ?? 0) }
+  return { changed, remaining, rounds: maxRound, subjects: ids.length, verified, failed: failedIds.size, pending: Number(pendingRows[0]?.n ?? 0) }
 }
