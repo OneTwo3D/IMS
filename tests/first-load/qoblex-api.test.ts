@@ -1047,6 +1047,17 @@ test('an unknown argument is never echoed: a token that is not an option is name
   assert.ok(!origin.stderr.includes(SECRET))
 })
 
+// [mutation: --zero-cost-skus read with readFileSync(..., 'utf8') instead of the strict decode]
+test('--zero-cost-skus is decoded strictly: an invalid-UTF-8 file is refused, not snapshotted as U+FFFD', async () => {
+  const file = path.join(fresh('zero-badutf8'), 'zero.txt')
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, Buffer.concat([Buffer.from('SYN-8001\n# caf'), Buffer.from([0xe9]), Buffer.from('\n')]))
+  const out = fresh('zero-badutf8-run')
+  const result = await snapshotCli(['--out', out, '--zero-cost-skus', file], loadPull())
+  assert.equal(result.code, QOBLEX_SNAPSHOT_EXIT_CODES.USAGE)
+  assert.match(result.stderr, /not valid UTF-8/)
+})
+
 test('--zero-cost-skus entries that matched nothing are printed, and the counts say what they count', async () => {
   const file = path.join(fresh('zero-unused'), 'zero.txt')
   mkdirSync(path.dirname(file), { recursive: true })
