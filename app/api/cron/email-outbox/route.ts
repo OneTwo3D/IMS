@@ -40,17 +40,19 @@ export async function GET(request: Request) {
   await attempt('free-text', () => reconcileErasedFreeText())
   // The raw storefront payload copies of erased orders.
   await attempt('raw-payloads', () => reconcileRawPayloads(db), (r) => r.remaining)
-  // The derived accounting copies and notification text of erased orders (looks at every erased subject of the window, whatever the age of the rows).
-  await attempt('derived-copies', () => reconcileDerivedCopies(db), (r) => r.remaining)
+  // The derived accounting copies and notification text of erased orders: durable per subject (every pending erased order until a completed pass proves it clean; no time window).
+  const derived = await attempt('derived-copies', () => reconcileDerivedCopies(db), (r) => r.remaining + (r.failed ?? 0))
+  const derivedSummary = derived ? { derivedCopies: { subjects: derived.subjects, verified: derived.verified, failed: derived.failed, pending: derived.pending } } : {}
   if (incomplete.length > 0) {
     await logActivity({
       entityType: 'SYSTEM', tag: 'erasure', action: 'erasure_reconcile_incomplete', level: 'ERROR',
       description: 'An erasure reconcile pass did not finish (see metadata for which); personal data may remain on rows of an erased order',
-      metadata: { incomplete }, resolveUser: false,
+      metadata: { incomplete, ...derivedSummary }, resolveUser: false,
     }).catch(() => undefined)
-    const body = { ...result, erasureReconcileIncomplete: incomplete }
+    const body = { ...result, erasureReconcileIncomplete: incomplete, ...derivedSummary }
     return cronResultResponse(body, { outcomeClass: cronOutcome('email-outbox', body) })
   }
-  const body = erasure && erasure.addressesErased > 0 ? { ...result, erasureReconciled: erasure } : result
+  const derivedBacklog = derived && derived.pending > 0 ? derivedSummary : {}
+  const body = { ...result, ...(erasure && erasure.addressesErased > 0 ? { erasureReconciled: erasure } : {}), ...derivedBacklog }
   return cronResultResponse(body, { outcomeClass: cronOutcome('email-outbox', body) })
 }

@@ -26,6 +26,8 @@
       "wclcHandlingComponent": null,
       "iossNumber": null,
       "deliveryTerm": null,
+      "derivedCopiesAttemptedAt": null,
+      "derivedCopiesVerifiedAt": null,
       "billingAddress": {
         "line1": "1 Test St",
         "country": "GB"
@@ -210,6 +212,8 @@
       "wclcHandlingComponent": null,
       "iossNumber": null,
       "deliveryTerm": null,
+      "derivedCopiesAttemptedAt": null,
+      "derivedCopiesVerifiedAt": null,
       "billingAddress": {
         "line1": "1 Test St",
         "country": "GB"
@@ -371,6 +375,8 @@
       "wclcHandlingComponent": null,
       "iossNumber": null,
       "deliveryTerm": null,
+      "derivedCopiesAttemptedAt": null,
+      "derivedCopiesVerifiedAt": null,
       "billingAddress": {
         "line1": "1 Test St",
         "country": "GB"
@@ -532,6 +538,8 @@
       "wclcHandlingComponent": null,
       "iossNumber": null,
       "deliveryTerm": null,
+      "derivedCopiesAttemptedAt": null,
+      "derivedCopiesVerifiedAt": null,
       "billingAddress": {
         "line1": "1 Test St",
         "country": "GB"
@@ -716,6 +724,8 @@
       "wclcHandlingComponent": null,
       "iossNumber": null,
       "deliveryTerm": null,
+      "derivedCopiesAttemptedAt": null,
+      "derivedCopiesVerifiedAt": null,
       "billingAddress": {
         "line1": "1 Test St",
         "country": "GB"

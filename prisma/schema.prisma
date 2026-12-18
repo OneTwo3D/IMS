@@ -2550,6 +2550,12 @@ model SalesOrder {
   /// Set once, under the order row lock, when the order's personal data was erased. A non-null value is the POSITIVE marker the
   /// inbound importers check before writing identity columns back, so a later sync cannot re-populate an erased order.
   erasedAt          DateTime?
+  /// The moment a COMPLETED derived-copy reconcile pass proved this erased order (and its refunds) has no derived accounting copy or notification text left
+  /// (lib/domain/erasure/derived-copies.ts). NULL = not yet proven, which is every row at deploy: erased orders are re-checked once. An order is a pending
+  /// subject while this is NULL or older than its erasure. Never set by a failed or partial pass.
+  derivedCopiesVerifiedAt DateTime?
+  /// When the derived-copy reconcile last picked this order as a subject; the pick is least-recently-attempted first so one subject that keeps failing cannot pin the head of the queue.
+  derivedCopiesAttemptedAt DateTime?
 
   externalCreatedAt DateTime?        // order date in shopping connector
   externalUpdatedAt DateTime?

@@ -488,3 +488,203 @@ test('[derived copies] an event-log body that has no contact block is left exact
   const later = await db.accountingEventLog.create({ data: { accountingEventId: fx.ids.pendingEvent, action: 'payload_superseded', metadata: { enqueuedLinesJson: body } } })
   assert.deepEqual(later.metadata, { enqueuedLinesJson: body })
 })
+
+// ── DURABLE RECONCILE: an erased order stays a subject until a COMPLETED pass proves it clean (no time window) ──
+
+const DAY = 24 * 3600 * 1000
+type Db = Awaited<ReturnType<typeof loadDb>>
+/** A root-client look-alike whose raw statements can be intercepted. */
+const wrapClient = (db: Db, over: { $queryRaw: unknown; $executeRaw: unknown }) => ({ ...over, $transaction: db.$transaction.bind(db) }) as unknown as Db
+
+/** An order with one dirty (identity-carrying) pending event, erased `ageMs` ago by a bare marker (no erasure run: the stale-snapshot writer's copy is what the reconcile must find). */
+async function staleSubject(db: Db, ageMs: number, tag: string) {
+  const order = await makeOrder(db, null, NAME, `${tag}.${EMAIL}`)
+  const event = await db.accountingEvent.create({ data: { type: 'INVOICE', sourceEntityType: 'SalesOrder', sourceEntityId: order.id, businessDate: new Date('2026-11-02'), status: 'PENDING', idempotencyKey: `derived-${randomUUID()}`, linesJson: contactDoc(NAME, `${tag}.${EMAIL}`), currency: 'GBP' } as never })
+  await db.$executeRaw`UPDATE "sales_orders" SET "erasedAt" = ${new Date(Date.now() - ageMs)}::timestamp WHERE "id" = ${order.id}`
+  return {
+    orderId: order.id, eventId: event.id,
+    verifiedAt: async () => (await db.salesOrder.findUniqueOrThrow({ where: { id: order.id }, select: { derivedCopiesVerifiedAt: true } })).derivedCopiesVerifiedAt,
+    contact: async () => dump((await db.accountingEvent.findUniqueOrThrow({ where: { id: event.id } })).linesJson),
+    async cleanup() {
+      await db.accountingEventLog.deleteMany({ where: { accountingEventId: event.id } })
+      await db.accountingEvent.deleteMany({ where: { id: event.id } })
+      await db.activityLog.deleteMany({ where: { entityId: order.id } })
+      await db.salesOrder.deleteMany({ where: { id: order.id } })
+    },
+  }
+}
+
+test('[derived copies] a subject erased 10 days ago with a leftover copy and no prior completed pass is repaired and then stamped verified', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const s = await staleSubject(db, 10 * DAY, 'ten')
+  t.after(() => s.cleanup())
+  assert.match(await s.contact(), /example\.test/, 'PRECONDITION: the copy carries the identity')
+  assert.equal(await s.verifiedAt(), null)
+  const r = await reconcileDerivedCopies(db)
+  assert.ok(r.changed >= 1)
+  assert.equal(r.remaining, 0)
+  assert.doesNotMatch(await s.contact(), /example\.test/)
+  assert.ok(await s.verifiedAt(), 'a completed pass stamps it')
+})
+
+test('[derived copies] a failing subject is isolated and reported, nothing is stamped for it, and the next run retries it', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const s = await staleSubject(db, 10 * DAY, 'throw')
+  t.after(() => s.cleanup())
+  const failing = failingFor(db, s.orderId)
+  const failedRun = await reconcileDerivedCopies(failing)
+  assert.ok(failedRun.failed >= 1, 'the failure is isolated and reported, not thrown')
+  assert.equal(await s.verifiedAt(), null, 'a failed pass marks nothing done')
+  const retry = await reconcileDerivedCopies(db)
+  assert.equal(retry.remaining, 0)
+  assert.ok(retry.subjects >= 1)
+  assert.doesNotMatch(await s.contact(), /example\.test/)
+  assert.ok(await s.verifiedAt())
+})
+
+test('[derived copies] a pass that leaves rows behind (cap hit) stamps nothing', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const s = await staleSubject(db, 10 * DAY, 'cap')
+  t.after(() => s.cleanup())
+  const capped = await reconcileDerivedCopies(db, 500, 0)
+  assert.ok(capped.remaining > 0)
+  assert.equal(await s.verifiedAt(), null)
+  assert.equal((await reconcileDerivedCopies(db)).remaining, 0)
+  assert.ok(await s.verifiedAt())
+})
+
+test('[derived copies] a verified subject is not scanned again; an erasure younger than the settle margin is repaired but not stamped yet', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const old = await staleSubject(db, 10 * DAY, 'verified')
+  const fresh = await staleSubject(db, 60_000, 'fresh')
+  t.after(async () => { await old.cleanup(); await fresh.cleanup() })
+  const first = await reconcileDerivedCopies(db)
+  assert.equal(first.remaining, 0)
+  assert.ok(await old.verifiedAt())
+  assert.equal(await fresh.verifiedAt(), null, 'one minute after the erasure it is not settled')
+  assert.doesNotMatch(await fresh.contact(), /example\.test/, 'but it is already repaired')
+  // The verified subject gets a new dirty copy: it is out of scope, so a run leaves it alone (this is the contract: verified = done).
+  await withTriggersOff(db, (tx) => tx.accountingEvent.update({ where: { id: old.eventId }, data: { linesJson: contactDoc(NAME, `verified.${EMAIL}`) } }))
+  const second = await reconcileDerivedCopies(db)
+  assert.match(await old.contact(), /example\.test/, 'not re-scanned')
+  assert.equal(second.remaining, 0)
+  // The pending (unsettled) one was re-examined.
+  assert.ok(second.subjects >= 1)
+  // A later erasure of the same order (customer anonymised after the stamp) makes it pending again.
+  const customer = await db.customer.create({ data: { firstName: 'Late', lastName: 'Erased', email: `late.${EMAIL}` } })
+  t.after(async () => { await db.customer.deleteMany({ where: { id: customer.id } }) })
+  await db.$executeRaw`UPDATE "sales_orders" SET "customerId" = ${customer.id} WHERE "id" = ${old.orderId}`
+  await db.$executeRaw`UPDATE "sales_orders" SET "derivedCopiesVerifiedAt" = now() - interval '5 days' WHERE "id" = ${old.orderId}`
+  await db.$executeRaw`UPDATE "customers" SET "gdprAnonymisedAt" = now() - interval '2 hours' WHERE "id" = ${customer.id}`
+  const third = await reconcileDerivedCopies(db)
+  assert.doesNotMatch(await old.contact(), /example\.test/, 'a later erasure is a subject again')
+  assert.equal(third.remaining, 0)
+})
+
+test('[derived copies] the subject batch is respected, oldest erasure first; the backlog drains over several runs', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  // Older than any other erased order in the scratch database, so these come first.
+  const subjects = [] as Awaited<ReturnType<typeof staleSubject>>[]
+  for (let i = 0; i < 5; i++) subjects.push(await staleSubject(db, 4000 * DAY - i * DAY, `batch${i}`)) // i=0 is the oldest
+  t.after(async () => { for (const s of subjects) await s.cleanup() })
+  const r1 = await reconcileDerivedCopies(db, 500, 20, 2)
+  assert.equal(r1.subjects, 2)
+  assert.equal(r1.verified, 2)
+  assert.ok(await subjects[0]!.verifiedAt() && await subjects[1]!.verifiedAt(), 'the two oldest')
+  assert.equal(await subjects[2]!.verifiedAt(), null)
+  assert.match(await subjects[4]!.contact(), /example\.test/, 'the newest is untouched by run 1')
+  assert.ok(r1.pending >= 3)
+  const r2 = await reconcileDerivedCopies(db, 500, 20, 2)
+  assert.equal(r2.subjects, 2)
+  assert.ok(await subjects[2]!.verifiedAt() && await subjects[3]!.verifiedAt())
+  const r3 = await reconcileDerivedCopies(db, 500, 20, 2)
+  assert.ok(await subjects[4]!.verifiedAt())
+  assert.equal(r3.remaining, 0)
+  assert.doesNotMatch(await subjects[4]!.contact(), /example\.test/)
+})
+
+/** A client that throws for every statement that names `badId` and not `goodId` (the pick-wide attempt stamp names both and so passes). */
+function failingFor(db: Db, badId: string) {
+  const guard = (a: unknown[]) => { const j = JSON.stringify(a); if (j.includes(badId) && !j.includes('sales_orders')) throw new Error('boom for one subject') }
+  return wrapClient(db, {
+    $queryRaw: (...a: unknown[]) => { guard(a); return (db.$queryRaw as (...x: unknown[]) => unknown)(...a) },
+    $executeRaw: (...a: unknown[]) => { guard(a); return (db.$executeRaw as (...x: unknown[]) => unknown)(...a) },
+  })
+}
+
+test('[derived copies] one subject that always fails does not block the others, and does not pin the head of the queue', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const bad = await staleSubject(db, 4100 * DAY, 'bad')
+  const good1 = await staleSubject(db, 4099 * DAY, 'good1')
+  const good2 = await staleSubject(db, 4098 * DAY, 'good2')
+  t.after(async () => { await bad.cleanup(); await good1.cleanup(); await good2.cleanup() })
+  const client = failingFor(db, bad.orderId)
+  const r1 = await reconcileDerivedCopies(client, 500, 20, 2) // picks bad (oldest) and good1
+  assert.equal(r1.failed, 1)
+  assert.ok(await good1.verifiedAt(), 'the clean subject beside the failing one is stamped')
+  assert.equal(await bad.verifiedAt(), null)
+  const r2 = await reconcileDerivedCopies(client, 500, 20, 2) // bad was attempted last, so the NEWER subject goes first
+  assert.ok(await good2.verifiedAt(), 'a newer subject is reached although the oldest keeps failing')
+  assert.ok(r2.failed >= 1)
+  assert.equal(await bad.verifiedAt(), null)
+  assert.match(await bad.contact(), /example\.test/, 'still pending, never falsely stamped')
+})
+
+test('[derived copies] a fresh erasure is scrubbed on every run even when the backlog is larger than the subject batch', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const olds = [await staleSubject(db, 4200 * DAY, 'bl1'), await staleSubject(db, 4199 * DAY, 'bl2'), await staleSubject(db, 4198 * DAY, 'bl3')]
+  const fresh = await staleSubject(db, 60_000, 'fresh2')
+  t.after(async () => { for (const s of [...olds, fresh]) await s.cleanup() })
+  const r = await reconcileDerivedCopies(db, 500, 20, 1)
+  assert.doesNotMatch(await fresh.contact(), /example\.test/, 'scrubbed despite a backlog of three and a batch of one')
+  assert.equal(await fresh.verifiedAt(), null, 'inside the settle margin: scrubbed, not stamped')
+  assert.ok(await olds[0]!.verifiedAt())
+  assert.equal(await olds[1]!.verifiedAt(), null, 'the batch of one is respected for the backlog')
+  assert.ok(r.pending >= 3)
+})
+
+test('[derived copies] an anonymisation that lands between the pick and the stamp is not stamped without its settle margin', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const s = await staleSubject(db, 10 * DAY, 'race')
+  const customer = await db.customer.create({ data: { firstName: 'Race', lastName: 'Erased', email: `race.${EMAIL}` } })
+  t.after(async () => { await s.cleanup(); await db.customer.deleteMany({ where: { id: customer.id } }) })
+  await db.$executeRaw`UPDATE "sales_orders" SET "customerId" = ${customer.id} WHERE "id" = ${s.orderId}`
+  let hooked = false
+  const hook = wrapClient(db, {
+    $queryRaw: (...a: unknown[]) => (db.$queryRaw as (...x: unknown[]) => unknown)(...a),
+    $executeRaw: async (...a: unknown[]) => {
+      if (!hooked) { hooked = true; await db.$executeRaw`UPDATE "customers" SET "gdprAnonymisedAt" = now() - interval '30 minutes' WHERE "id" = ${customer.id}` } // started just before the pass, committed after the pick
+      return (db.$executeRaw as (...x: unknown[]) => unknown)(...a)
+    },
+  })
+  const r = await reconcileDerivedCopies(hook, 500, 20, 5)
+  assert.ok(hooked)
+  assert.equal(r.remaining, 0)
+  assert.equal(await s.verifiedAt(), null, 'not stamped: the new erasure has not settled')
+  await db.$executeRaw`UPDATE "customers" SET "gdprAnonymisedAt" = now() - interval '2 hours' WHERE "id" = ${customer.id}`
+  await reconcileDerivedCopies(db)
+  assert.ok(await s.verifiedAt(), 'stamped once it has settled')
+})
+
+test('[derived copies] a set statement that fails falls back per subject: the bad subject is isolated, the others are scrubbed and stamped in the same run', { skip }, async (t) => {
+  const db = await loadDb()
+  const { reconcileDerivedCopies } = await import('@/lib/domain/erasure/derived-copies')
+  const bad = await staleSubject(db, 4300 * DAY, 'sfb')
+  const a = await staleSubject(db, 4299 * DAY, 'sfa')
+  const b = await staleSubject(db, 4298 * DAY, 'sfc')
+  t.after(async () => { await bad.cleanup(); await a.cleanup(); await b.cleanup() })
+  const r = await reconcileDerivedCopies(failingFor(db, bad.orderId), 500, 20, 3)
+  assert.equal(r.failed, 1)
+  assert.ok(r.changed >= 2)
+  assert.ok(await a.verifiedAt() && await b.verifiedAt())
+  assert.doesNotMatch(await a.contact() + await b.contact(), /example\.test/)
+  assert.equal(await bad.verifiedAt(), null)
+})
