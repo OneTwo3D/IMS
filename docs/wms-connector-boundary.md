@@ -421,3 +421,18 @@ a per-line waiver:
 Product-mutation sync is dispatched generically too: `app/actions/products.ts`
 calls `scheduleWmsProductSync` (`lib/domain/wms/product-sync-dispatch.ts`), which
 resolves the active WMS connector — no connector literal in the product actions.
+
+## What the ASN booked-in callback stores
+
+`app/api/webhooks/mintsoft/asn-booked-in/route.ts` does not persist the callback body as
+received. `wms_inbound_receipt_events.payload` holds an **allowlisted projection**
+(`projectMintsoftBookedInPayload`, `lib/connectors/mintsoft/webhook-payload.ts`): ids,
+references, event timestamps, statuses, warehouse ids and, per item (`Items` / `Lines` /
+`ASNItems` / `Products`), SKU, product id and quantities. Unknown keys are dropped at the top
+level and inside items, non-scalar values are dropped, strings are capped at 200 characters
+and arrays at 500 items. ASN receipts carry no customer data by design; the projection means a
+callback that carries a name, email or address anyway leaves no unkeyed personal data behind
+(there is no subject key on the row to erase by). The event identity (`externalEventId`,
+`externalAsnId`) is still taken from the raw body, and nothing reads the stored payload to
+process the receipt: the booked-in processor re-reads the ASN and its quantities from the
+warehouse. To keep a new field in the audit record, add its name to the allowlists in that file.

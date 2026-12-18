@@ -758,3 +758,48 @@ test('o3d-hl8l r3: the fenced webhook 503 carries Retry-After, so "the sender re
   assert.equal(cron.status, 423)
   assert.equal(cron.headers.get('Retry-After'), null)
 })
+
+test('Mintsoft booked-in webhook route stores an allowlisted projection, never customer fields', async () => {
+  const logs: unknown[] = []
+  const createdInputs: PersistMintsoftWebhookEventInput[] = []
+  const repository: MintsoftWebhookEventRepository = {
+    async createEvent(input) {
+      createdInputs.push(input)
+      return { id: 'event-pii' }
+    },
+    async findEvent() {
+      return null
+    },
+    async updatePendingEvent() {
+      throw new Error('updatePendingEvent should not run for a new event')
+    },
+  }
+
+  const response = await handleMintsoftBookedInWebhook(
+    buildSignedWebhookRequest({
+      eventId: 'evt-pii',
+      ASNId: 4242,
+      WarehouseId: 7,
+      Status: 'Booked In',
+      CustomerName: 'Jane Doe',
+      Email: 'jane@example.com',
+      Address: { Line1: '1 High St' },
+      Items: [
+        { SKU: 'SKU-1', QuantityBooked: 3, ProductId: 99, CustomerName: 'Jane Doe', Email: 'jane@example.com', Address1: '1 High St' },
+      ],
+    }),
+    buildWebhookRouteDependencies(repository, logs),
+  )
+
+  assert.equal(response.status, 202)
+  assert.equal(createdInputs.length, 1)
+  const stored = createdInputs[0]!.payload as Record<string, unknown>
+  assert.equal(stored.ASNId, 4242)
+  assert.equal(stored.WarehouseId, 7)
+  assert.equal(stored.Status, 'Booked In')
+  assert.deepEqual(stored.Items, [{ SKU: 'SKU-1', QuantityBooked: 3, ProductId: 99 }])
+  const serialised = JSON.stringify(stored)
+  for (const leaked of ['Jane', 'jane@example.com', 'High St', 'CustomerName', 'Address']) {
+    assert.ok(!serialised.includes(leaked), `stored payload must not contain ${leaked}`)
+  }
+})
