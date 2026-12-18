@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
@@ -129,8 +129,7 @@ test('the mirror REFUSES whole (and leaves no staging) on a planted symlink, ext
 })
 function require_link(from: string, to: string) {
   rmSync(to)
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  return (process.getBuiltinModule('node:fs') as typeof import('node:fs')).linkSync(from, to)
+  linkSync(from, to)
 }
 
 test('the mirror: the source directory comes from the container environment and must be a normalised absolute path under the state volume', () => {
