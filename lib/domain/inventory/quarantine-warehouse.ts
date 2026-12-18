@@ -20,13 +20,14 @@
  * sellable warehouse, or a sellable return into quarantine, is refused, so the warehouse a unit sits in always says whether
  * it may be sold.
  */
+import { isQuarantineWarehouseType, QUARANTINE_WAREHOUSE_TYPE } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { RESERVATION_RELEASING_SHIPMENT_STATUS, residualAllocationRows } from '@/lib/domain/inventory/reservation-residual'
 import { wmsUnsellableReturnRefusal, type WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
 
 export const RETURN_CONDITION_CHECK_SETTING_KEY = 'return_condition_check_enabled'
 
-export const QUARANTINE_WAREHOUSE_TYPE = 'QUARANTINE' as const
+export { QUARANTINE_WAREHOUSE_TYPE, isQuarantineWarehouseType }
 
 export const RETURN_CONDITIONS = ['SELLABLE', 'UNSELLABLE'] as const
 export type ReturnCondition = (typeof RETURN_CONDITIONS)[number]
@@ -43,10 +44,6 @@ export async function readReturnConditionCheckEnabled(client: unknown): Promise<
   if (!reader?.setting?.findUnique) return false
   const row = await reader.setting.findUnique({ where: { key: RETURN_CONDITION_CHECK_SETTING_KEY }, select: { value: true } })
   return returnConditionCheckEnabledFromSetting(row?.value)
-}
-
-export function isQuarantineWarehouseType(type: string | null | undefined): boolean {
-  return type === QUARANTINE_WAREHOUSE_TYPE
 }
 
 export function parseReturnCondition(value: unknown): ReturnCondition | null {

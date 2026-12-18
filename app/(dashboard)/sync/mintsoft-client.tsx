@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useTransition } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { AlertTriangle, Check, Loader2, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react'
+import { AlertTriangle, Check, Loader2, Plus, RefreshCw, RotateCcw, Settings2, Trash2 } from 'lucide-react'
 import {
   confirmMintsoftAlignmentMode,
   deleteMintsoftBinding,
@@ -46,6 +46,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { MintsoftCourierMapSection, MintsoftOrderDispatchSection, MintsoftSendIossNumberSection } from './mintsoft-courier-map'
 import { Textarea } from '@/components/ui/textarea'
 import { MergeCandidatesSection } from './merge-candidates-section'
+import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import { initialRestockWarehouseId, restockWarehouseOptions, resolveRestockWarehouseId } from '@/lib/domain/inventory/restock-warehouse-options'
 import { wmsUnsellableWriteOffAdvice } from '@/lib/domain/inventory/wms-unsellable-advice'
 
@@ -167,7 +168,7 @@ export function MintsoftClient({ data, configured }: Props) {
   const [isBindingDialogOpen, setIsBindingDialogOpen] = useState(false)
   // Confirmation for the two row actions that change what a warehouse does: going live with stock
   // corrections, and deactivating the binding.
-  const [bindingDialog, setBindingDialog] = useState<{ kind: 'go-live' | 'deactivate'; binding: MintsoftBindingRow } | null>(null)
+  const [bindingDialog, setBindingDialog] = useState<{ kind: 'go-live' | 'deactivate' | 'reactivate'; binding: MintsoftBindingRow } | null>(null)
   const [bindingDialogError, setBindingDialogError] = useState<string | null>(null)
   const [isRestockDialogOpen, setIsRestockDialogOpen] = useState(false)
   const [label, setLabel] = useState(data.connection.label)
@@ -421,7 +422,8 @@ export function MintsoftClient({ data, configured }: Props) {
         syncFrequencyMinutes: binding.syncFrequencyMinutes,
         discrepancyThresholds: binding.discrepancyThresholds ?? undefined,
         reportRecipients: binding.reportRecipients,
-        alignDownReasonId: binding.alignDownReasonId,
+        // Only an Align To WMS binding keeps a write-off reason (the server validates a supplied one even on a disabled binding, so a stale inactive reason would block this save).
+        alignDownReasonId: binding.stockSyncMode === 'ALIGN_TO_WMS' ? binding.alignDownReasonId : null,
         returnsWarehouseId: nextWarehouseId || null,
       })
       if (!result.success) {
@@ -433,7 +435,36 @@ export function MintsoftClient({ data, configured }: Props) {
     })
   }
 
-  function openBindingDialog(kind: 'go-live' | 'deactivate', binding: MintsoftBindingRow) {
+  // Re-activate an existing deactivated binding through the same whole-binding save (so the returns-warehouse and main-warehouse checks run).
+  // It comes back in the stock sync mode it was left in: Deactivate forces DISABLED (IMS stock master), and no screen here changes an existing binding's mode,
+  // so a re-activated binding stays Disabled. returnsWarehouseId is left out (the stored value is re-checked).
+  function handleReactivateBinding(binding: MintsoftBindingRow) {
+    setError('')
+    startTransition(async () => {
+      const result = await saveMintsoftBinding({
+        id: binding.id,
+        warehouseId: binding.warehouseId,
+        externalWarehouseId: binding.externalWarehouseId,
+        active: true,
+        stockSyncMode: binding.stockSyncMode as 'DISABLED' | 'NOTIFICATION_ONLY' | 'ALIGN_TO_WMS',
+        stockMasterSystem: binding.stockMasterSystem as 'IMS' | 'WMS',
+        bundleSyncDirection: binding.bundleSyncDirection as 'DISABLED' | 'IMS_TO_WMS' | 'WMS_TO_IMS',
+        returnsMode: binding.returnsMode as 'DISABLED' | 'POLL' | 'WEBHOOK',
+        syncFrequencyMinutes: binding.syncFrequencyMinutes,
+        discrepancyThresholds: binding.discrepancyThresholds ?? undefined,
+        reportRecipients: binding.reportRecipients,
+        alignDownReasonId: binding.stockSyncMode === 'ALIGN_TO_WMS' ? binding.alignDownReasonId : null,
+      })
+      if (!result.success) {
+        setError(result.error ?? 'Failed to re-activate the Mintsoft binding')
+        return
+      }
+      flashSaved('Mintsoft binding re-activated (stock sync mode unchanged)')
+      router.refresh()
+    })
+  }
+
+  function openBindingDialog(kind: 'go-live' | 'deactivate' | 'reactivate', binding: MintsoftBindingRow) {
     setBindingDialogError(null)
     setBindingDialog({ kind, binding })
   }
@@ -756,7 +787,7 @@ export function MintsoftClient({ data, configured }: Props) {
                       <option value="">Same as binding warehouse</option>
                       {data.warehouses
                         .filter((warehouse) => warehouse.active || warehouse.id === binding.returnsWarehouseId)
-                        .filter((warehouse) => !data.returnConditionCheckEnabled || warehouse.type !== 'QUARANTINE')
+                        .filter((warehouse) => !data.returnConditionCheckEnabled || !isQuarantineWarehouseType(warehouse.type))
                         .filter((warehouse) => warehouse.id === binding.warehouseId || !data.bindings.some((other) => other.active && other.id !== binding.id && other.warehouseId === warehouse.id))
                         // A warehouse that is for sale or synced to the store would offer the returned unit for sale: only the binding's own warehouse (the default) or a not-for-sale, not-synced one.
                         .filter((warehouse) => warehouse.id === binding.warehouseId || warehouse.id === binding.returnsWarehouseId || (!warehouse.availableForSale && !warehouse.syncToStore))
@@ -830,6 +861,19 @@ export function MintsoftClient({ data, configured }: Props) {
                         <RefreshCw className="h-4 w-4" aria-hidden="true" />
                         Sync now
                       </Button>
+                      {!binding.active ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openBindingDialog('reactivate', binding)}
+                          disabled={isPending}
+                          aria-label={`Re-activate binding for ${binding.warehouseCode}`}
+                        >
+                          <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                          Re-activate
+                        </Button>
+                      ) : null}
                       <Button
                         type="button"
                         variant="ghost"
@@ -1228,7 +1272,23 @@ export function MintsoftClient({ data, configured }: Props) {
         description={bindingDialog ? (
           <p>
             Stock sync for warehouse <strong>{bindingDialog.binding.warehouseCode}</strong> ({bindingDialog.binding.warehouseName})
-            will stop: the binding is switched to disabled with IMS as stock master. You can set it up again with Add Binding.
+            will stop: the binding is switched to disabled with IMS as stock master. Re-activate on its row restores the link, but not stock sync: the stock sync mode stays Disabled and cannot be changed from this screen.
+          </p>
+        ) : null}
+      />
+
+      <ConfirmDialog
+        open={bindingDialog?.kind === 'reactivate'}
+        onOpenChange={(open) => { if (!open) setBindingDialog(null) }}
+        title={`Re-activate binding for ${bindingDialog?.binding.warehouseCode ?? ''}`}
+        confirmLabel="Re-activate binding"
+        pending={isPending}
+        error={bindingDialogError}
+        onConfirm={() => { if (bindingDialog) { const { binding } = bindingDialog; setBindingDialog(null); handleReactivateBinding(binding) } }}
+        description={bindingDialog ? (
+          <p>
+            Warehouse <strong>{bindingDialog.binding.warehouseCode}</strong> ({bindingDialog.binding.warehouseName}) is linked to Mintsoft again, with its
+            Returns go to setting checked first. Stock sync mode stays <strong>{bindingDialog.binding.stockSyncMode}</strong>{bindingDialog.binding.stockSyncMode === 'DISABLED' ? ' (set when it was deactivated), so no stock is synced; this screen cannot change the mode of an existing binding' : ''}.
           </p>
         ) : null}
       />
