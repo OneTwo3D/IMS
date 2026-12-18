@@ -63,3 +63,36 @@ test('commit mode: createPurchaseOrder is called for the clean order only, never
   const r = await importPurchaseOrdersCsv(form(csv(['O1,Sup,AAA,1,2,OK1', 'O1,Sup,BBB,1,2,NOPO', 'O2,Sup,BBB,1,2,OK1']), 'execute')) as unknown as { created?: number; errors?: string[] }
   assert.deepEqual(created, ['BBB'], `only O2 (its single BBB line) is created: ${JSON.stringify(r)}`)
 })
+
+// Any row-level refusal (not only a restricted destination) refuses the whole order key: the order is created whole or not at all.
+test('an unknown SKU on row 1 refuses the whole order, in preview and execute; another order is unaffected', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const rows = ['O1,Sup,NOPE,1,2,OK1', 'O1,Sup,AAA,1,2,OK1', 'O2,Sup,BBB,1,2,OK1']
+
+  created.length = 0
+  const preview = await importPurchaseOrdersCsv(form(csv(rows))) as unknown as { proposedChanges: { created: number; skipped: number }; errors: string[] }
+  assert.ok(preview.errors.some((e) => /Purchase order "O1" was not created/.test(e)), JSON.stringify(preview.errors))
+  assert.deepEqual({ created: preview.proposedChanges.created, skipped: preview.proposedChanges.skipped }, { created: 1, skipped: 2 })
+  assert.deepEqual(created, [], 'preview never calls createPurchaseOrder')
+
+  const r = await importPurchaseOrdersCsv(form(csv(rows), 'execute')) as unknown as { errors?: string[] }
+  assert.deepEqual(created, ['BBB'], `only O2 is created: ${JSON.stringify(r)}`)
+})
+
+test('every row-level refusal kind refuses its whole order; a row with no order key only loses itself', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  const bad = [
+    'O1,Nobody,BBB,1,2,OK1', // supplier not found
+    'O1,Sup,BBB,0,2,OK1', // bad qty
+    'O1,Sup,BBB,1,-2,OK1', // bad cost
+    'O1,Sup,BBB,1,2,GONE', // warehouse not found
+  ]
+  for (const badRow of bad) {
+    created.length = 0
+    await importPurchaseOrdersCsv(form(csv([badRow, 'O1,Sup,AAA,1,2,OK1']), 'execute'))
+    assert.deepEqual(created, [], `order O1 must not be created for: ${badRow}`)
+  }
+  created.length = 0
+  await importPurchaseOrdersCsv(form(csv([',Sup,NOPE,1,2,OK1', ',Sup,AAA,1,2,OK1']), 'execute'))
+  assert.deepEqual(created, ['AAA'], 'rows without an order key are separate orders')
+})

@@ -981,7 +981,7 @@ transferKey,fromWarehouseCode,toWarehouseCode,status,sku,qty,notes
 
 ### Output header: purchase-orders
 
-Importer: `importPurchaseOrdersCsv` (app/actions/import.ts). Template: `app/api/export/purchase-orders/route.ts`. Orders are created as DRAFT by the importer and stay DRAFT.
+Importer: `importPurchaseOrdersCsv` (app/actions/import.ts). Template: `app/api/export/purchase-orders/route.ts`. Orders are created as DRAFT by the importer and stay DRAFT. **An order is created whole or not at all:** rows that share an `orderKey` are one order, and when ANY of its rows is refused (an unknown supplier, SKU or warehouse, a warehouse that is not available for purchase orders, a bad quantity, cost, `createdOn` or line date, an unresolvable tax rate, or order-level fields that differ between rows) the whole order is skipped, in the preview and in the commit, and every other order of the file is unaffected. A row with no `orderKey` is an order of its own.
 
 ```text
 orderKey,supplierName,currency,fxRateToBase,destinationWarehouseCode,sku,qty,unitCostForeign,lineDiscountForeign,lineDiscountStr,taxRateName,taxRateValue,orderTaxRateName,orderTaxRateValue,pricesIncludeVat,supplierRef,expectedDelivery,lineExpectedDelivery,orderDiscountForeign,notes,createdOn

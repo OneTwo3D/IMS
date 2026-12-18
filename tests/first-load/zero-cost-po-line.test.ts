@@ -109,3 +109,17 @@ test('a purchase-order warehouse that does not declare availableForPurchaseOrder
   const problems = problemsOf(honest, { expectWarehouses: { 'ZQSENT-MAIN': { ...WAREHOUSES['ZQSENT-MAIN'], availableForPurchaseOrders: false }, 'ZQSENT-OVER': WAREHOUSES['ZQSENT-OVER'] } })
   assert.equal(problems.filter((p) => /does not declare availableForPurchaseOrders: true/.test(p)).length, 1, JSON.stringify(problems))
 })
+
+// [mutation: the count dropped from the message / counted for the first row only / counted across all warehouses]
+test('the availableForPurchaseOrders problem says how many rows load into the warehouse, without echoing any prepared-file value', () => {
+  const honest = preparedFiles(prepareSynthetic())
+  const ordersFile = honest.get('05-purchase-orders-001-of-001.csv')
+  assert.ok(ordersFile !== undefined, 'precondition: the prepared purchase-orders file')
+  const text = typeof ordersFile === 'string' ? ordersFile : Buffer.from(ordersFile).toString('utf8')
+  const expected = text.split('\n').slice(1).filter((line) => line.includes('ZQSENT-MAIN')).length
+  assert.ok(expected > 1, 'precondition: more than one row loads into the warehouse')
+  const problems = problemsOf(honest, { expectWarehouses: { 'ZQSENT-MAIN': { ...WAREHOUSES['ZQSENT-MAIN'], availableForPurchaseOrders: false }, 'ZQSENT-OVER': WAREHOUSES['ZQSENT-OVER'] } })
+  const problem = problems.find((p) => /does not declare availableForPurchaseOrders: true/.test(p)) ?? ''
+  assert.match(problem, new RegExp(`${expected} purchase-order row\\(s\\) load into it`), problem)
+  assert.ok(!problem.includes('ZQSENT-MAIN'), 'the warehouse code of the prepared file is not echoed')
+})

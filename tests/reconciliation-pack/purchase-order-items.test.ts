@@ -488,6 +488,21 @@ test('LINE DISCOUNT: the net unit follows the purchase-order form\'s rounding: t
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876542')])], report)).item.outcome, 'fail')
 })
 
+// [mutation: lines with nothing outstanding kept on the IMS side but dropped on the report's (the per-line allowance lost) / the zero-outstanding filter applied to the line match of R8 / the allowance given to an undiscounted line]
+test('LINE DISCOUNT ALLOWANCE WITH A FULLY RECEIVED LINE: the order is still judged line by line, so a discounted line one millionth off passes; an undiscounted line one millionth off is still a finding', async () => {
+  const received = line('B', '5', '5', '3')
+  const reportReceived = poLine('PO1', 'B', '5', '5', '3')
+  // 9 x 1 less 12.345%: net unit 0.876544 (see the rounding test), stored one millionth higher with 9 outstanding, beside a line that is fully received
+  const discounted = [poLine('PO1', 'A', '9', '0', '1', { lineDiscountPercent: '12.345' }), reportReceived]
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545'), received])], discounted)).item.outcome, 'pass', 'one millionth off a discounted unit passes although IMS also holds a fully received line')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876546'), received])], discounted)).item.outcome, 'fail', 'two millionths off is still a finding')
+  const plain = [poLine('PO1', 'A', '9', '0', '2'), reportReceived]
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '2'), received])], plain)).item.outcome, 'pass', 'exact undiscounted line passes')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '2.000001'), received])], plain)).item.outcome, 'fail', 'an undiscounted line one millionth off is a finding')
+  // a line outstanding on one side only is not hidden by the filter
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876544'), line('B', '5', '4', '3')])], discounted)).item.outcome, 'fail', 'a line still outstanding in IMS but received in the report is a finding')
+})
+
 // [mutation: the pack rounds the discount by another rule than the form (decimal half-up of the exact product) / the shared helper is bypassed]
 test('LINE DISCOUNT PARITY: the net unit uses the purchase-order form\'s ONE rounding (Math.round on the float product), the same function the first load calls', () => {
   // 1 x 0.57 less 12.5%: the float product 0.57 x 12.5 / 100 = 0.07125 rounds UP at the fourth place on the form's rule (0.0713); the form is what IMS stores

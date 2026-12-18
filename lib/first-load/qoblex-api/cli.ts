@@ -352,8 +352,9 @@ export function validateSkuExclusionsText(text: string, where: string): void {
     if (error instanceof CsvFormatError) throw new UsageError(`${where} is not a readable CSV: ${error.message}`)
     throw error
   }
-  // Either column order is accepted (as prepare's loader does); cells are NFC-normalised and trimmed like prepare's clean().
-  const header = parsed.header.map((h) => h.normalize('NFC').trim())
+  // Either column order is accepted (as prepare's loader does). The header is read exactly as prepare reads it: the CSV reader's own trim and nothing else (no NFC folding), so a header
+  // this validator accepts is accepted by prepare and the other way round.
+  const header = parsed.header
   const skuAt = header.indexOf('sku')
   const reasonAt = header.indexOf('reason')
   if (header.length !== 2 || skuAt < 0 || reasonAt < 0) throw new UsageError(`${where} must have the header sku,reason (either order)`)
