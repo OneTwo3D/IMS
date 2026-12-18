@@ -22,6 +22,28 @@ import { isWooErasureRequestEnabled, requestWooErasure, type WooErasureOutcome }
 
 const CONNECTOR = 'woocommerce'
 
+/** An address worth sending to the storefront: one @, no white space inside, a dot in the domain. (An earlier address that is not even shaped like one cannot be an account email.) */
+const looksLikeEmail = (v: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)
+
+/**
+ * EVERY ADDRESS A RECORD IS KNOWN BY: its current email first, then the customer email each of its orders carries (an earlier address the person had when ordering, which the
+ * contact's email no longer shows). The storefront erases by email, so asking only for the current address would leave the account and orders that still carry an earlier one.
+ * Distinct ignoring capitals and white space; placeholders and things that are not addresses are left out.
+ */
+async function addressesOf(memberId: string, current: string): Promise<string[]> {
+  const rows = await db.salesOrder.findMany({ where: { customerId: { in: [memberId] }, customerEmail: { not: null } }, select: { customerEmail: true } }) as Array<{ customerEmail: string | null }>
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of [current, ...rows.map((r) => r.customerEmail ?? '')]) {
+    const email = raw.trim()
+    const key = email.toLowerCase()
+    if (!email || seen.has(key) || isPlaceholderEmail(email) || (email !== current && !looksLikeEmail(email))) continue
+    seen.add(key)
+    out.push(email)
+  }
+  return out
+}
+
 type Audit = { memberId: string; outcome: WooErasureOutcome['status'] | 'local-only' | 'skipped-spared' | 'stopped-cancelled' | 'stopped-completed' | 'refused-shared-identity'; collidesWith?: string; requestId?: number | null; replayed?: boolean; httpStatus?: number; retained?: string[] }
 
 async function audit(a: Audit, userId: string | null): Promise<void> {
@@ -158,7 +180,14 @@ export function createStorefrontErasureStep(userId: string | null) {
     if (isFailure(protectedNow)) return wooReadRefusal(earlierErasure(midRun, sentNow), protectedNow)
     for (const m of members) {
       if (sparedIds.includes(m.id) || held.includes(m.id)) continue
-      const hit = await collisionFor(m.id, m.email, protectedNow)
+      // the current address AND the earlier ones (the email on its orders): each is what the storefront will be asked to erase
+      let hit = await collisionFor(m.id, m.email, protectedNow)
+      if (!hit && (m._count.shoppingLinks > 0 || hasOrders.has(m.id))) {
+        for (const address of await addressesOf(m.id, (m.email ?? '').trim())) {
+          hit = await collisionFor(m.id, address, protectedNow)
+          if (hit) break
+        }
+      }
       if (hit) {
         await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
         return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, hit, sparedIds)
@@ -200,35 +229,42 @@ export function createStorefrontErasureStep(userId: string | null) {
       const latestKeys = latest?.memberIdentityKeys ?? request?.memberIdentityKeys
       const latestSet = await withAccountEmails(await protectedIdentities(latestSpared, [...new Set([...held, ...savedHeldIds(latestKeys)])], latestKeys))
       if (isFailure(latestSet)) return wooReadRefusal(earlierErasure(midRun, sentNow), latestSet)
-      const hit = await collisionFor(m.id, email, latestSet)
+      const addresses = await addressesOf(m.id, email)
+      let hit = null as Collision | null
+      for (const address of addresses) {
+        hit = await collisionFor(m.id, address, latestSet)
+        if (hit) break
+      }
       if (hit) {
         await audit({ memberId: m.id, outcome: 'refused-shared-identity', collidesWith: hit.recordId }, userId)
         return sharedIdentityRefusal(earlierErasure(midRun, sentNow), m.id, hit, latestSpared)
       }
       asked += 1
-      // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure.
+      // The producer-side hold first (a shadow is recorded and nothing is sent), then the egress barrier inside requestWooErasure. One request per address; the first that does not complete stops the step.
       const shadow = await wooErasureRequestShadow(m.id)
-      const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure(email)
-      if (outcome.status === 'completed') {
-        summary.requestIds.push(outcome.requestId)
-        if (!outcome.replayed) sentNow += 1
-        if (outcome.replayed) summary.replayed += 1
-        for (const name of outcome.retained) if (!summary.retained.includes(name)) summary.retained.push(name)
-        await audit({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed, retained: outcome.retained }, userId)
-        continue
+      for (const address of addresses) {
+        const outcome: WooErasureOutcome = shadow ? { status: 'held', notice: shadow.notice } : await requestWooErasure(address)
+        if (outcome.status === 'completed') {
+          if (!summary.requestIds.includes(outcome.requestId)) summary.requestIds.push(outcome.requestId)
+          if (!outcome.replayed) sentNow += 1
+          if (outcome.replayed) summary.replayed += 1
+          for (const name of outcome.retained) if (!summary.retained.includes(name)) summary.retained.push(name)
+          await audit({ memberId: m.id, outcome: 'completed', requestId: outcome.requestId, replayed: outcome.replayed, retained: outcome.retained }, userId)
+          continue
+        }
+        await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
+        const earlier = sentNow
+        const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
+        const kept = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
+        const tail = midRun
+          ? ` Earlier records of this person were already erased in IMS (and, where they had a storefront account or orders, at the storefront)${earlier > 0 ? `, and this click made the storefront erase ${earlier} more record${earlier === 1 ? '' : 's'} that IMS has not erased yet (IMS mirrors ${earlier === 1 ? 'it' : 'them'} on its next storefront sync)` : ''}; this request stays open and clicking Anonymise again resumes it.${kept}`
+          : earlier > 0
+          ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.`
+          : mayHavePartlyErased
+            ? ' The storefront may already have erased part of this person\'s data; IMS has not erased anything yet, and clicking Anonymise again continues safely.'
+            : ' Nothing was erased in IMS or at the storefront by this click.'
+        return failureText(outcome) + tail + (midRun ? '' : kept)
       }
-      await audit({ memberId: m.id, outcome: outcome.status, requestId: 'requestId' in outcome ? outcome.requestId : null, httpStatus: outcome.status === 'failed' ? outcome.httpStatus : undefined }, userId)
-      const earlier = sentNow
-      const mayHavePartlyErased = outcome.status === 'incomplete' || outcome.status === 'failed'
-      const kept = summary.retained.length > 0 ? ` The storefront also kept data for an earlier record (${summary.retained.join('; ')}).` : ''
-      const tail = midRun
-        ? ` Earlier records of this person were already erased in IMS (and, where they had a storefront account or orders, at the storefront)${earlier > 0 ? `, and this click made the storefront erase ${earlier} more record${earlier === 1 ? '' : 's'} that IMS has not erased yet (IMS mirrors ${earlier === 1 ? 'it' : 'them'} on its next storefront sync)` : ''}; this request stays open and clicking Anonymise again resumes it.${kept}`
-        : earlier > 0
-        ? ` The storefront already erased ${earlier} earlier record${earlier === 1 ? '' : 's'} of this person; IMS will mirror those orders on its next storefront sync. IMS has not erased anything else yet, and clicking Anonymise again continues safely.`
-        : mayHavePartlyErased
-          ? ' The storefront may already have erased part of this person\'s data; IMS has not erased anything yet, and clicking Anonymise again continues safely.'
-          : ' Nothing was erased in IMS or at the storefront by this click.'
-      return failureText(outcome) + tail + (midRun ? '' : kept)
     }
     if (asked > 0) summary.mode = 'storefront'
     return null

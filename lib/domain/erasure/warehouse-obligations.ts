@@ -85,8 +85,11 @@ export async function summariseWarehouseOrdersInTx(
 }
 
 /** The verdict of each external system, from what the erasure found. */
-export function decideSystemVerdicts(input: { trigger: ErasureTrigger; warehouse: ErasureWarehouseSummary; accountingTraces: boolean }): Record<ErasureExternalSystem, ErasureSystemVerdict> {
+export function decideSystemVerdicts(input: { trigger: ErasureTrigger; warehouse: ErasureWarehouseSummary; accountingTraces: boolean; storefrontRequestCompleted?: boolean }): Record<ErasureExternalSystem, ErasureSystemVerdict> {
   const base = defaultSystemVerdicts(input.trigger)
+  // The shop completed an erasure request that IMS asked for (the retained audit row of the operator's Anonymise): the storefront step is DONE, not "not attempted". A storefront that
+  // erased first and was mirrored keeps 'erased-at-source'.
+  if (input.storefrontRequestCompleted && base.storefront === 'not-attempted') base.storefront = 'propagated'
   const w = input.warehouse
   return {
     ...base,

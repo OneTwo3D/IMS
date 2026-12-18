@@ -20,6 +20,7 @@ import {
   serializeSettingValue,
 } from '@/lib/settings-store'
 import { validateWooCommerceBaseUrl } from '@/lib/connectors/woocommerce/url-safety'
+import { WC_ERASURE_PASSWORD_URL_KEY } from '@/lib/connectors/woocommerce/erasure-request'
 import { wcFetch } from '@/lib/connectors/woocommerce/api'
 import { getBaseCurrencyCode } from '@/lib/base-currency'
 import { getPublicAppUrl } from '@/lib/public-app-url'
@@ -390,6 +391,18 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
         update: { value: serializeSettingValue(k, v ?? '') },
       }),
     )
+  // The erasure application password is BOUND to the storefront it is entered for: writing a new one records the shop address of this moment, and the erasure step refuses to send
+  // unless that equals the shop address then (lib/connectors/woocommerce/erasure-request.ts). A shop address that cannot be validated binds to nothing, which refuses every send.
+  const newErasurePassword = typeof data.wc_erasure_api_password === 'string' ? data.wc_erasure_api_password : ''
+  if (newErasurePassword !== '' && !isMaskedSecret(newErasurePassword)) {
+    const shop = validateWooCommerceBaseUrl((await getSettingValue('wc_url')) ?? '')
+    const bound = shop.ok ? shop.normalizedUrl : ''
+    ops.push(db.setting.upsert({
+      where: { key: WC_ERASURE_PASSWORD_URL_KEY },
+      create: { key: WC_ERASURE_PASSWORD_URL_KEY, value: serializeSettingValue(WC_ERASURE_PASSWORD_URL_KEY, bound) },
+      update: { value: serializeSettingValue(WC_ERASURE_PASSWORD_URL_KEY, bound) },
+    }))
+  }
   // o3d-hqvrp.91: a rotated webhook secret leaves every existing WC webhook signing with the old one
   // until "Setup Webhooks" is re-run, so keep the replaced secret for a grace window instead of
   // refusing every delivery (verifyWcWebhook accepts it until the stored expiry).

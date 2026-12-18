@@ -16,6 +16,8 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
+import type { ResumeLists } from '@/lib/domain/erasure/resume-lists'
+import { ErasureResumeLists } from './erasure-resume-lists'
 
 
 
@@ -26,7 +28,7 @@ function formatAddr(a: AddressData | null): string {
 
 export type ClusterMemberView = { id: string; fullName: string; email: string | null; anonymised?: boolean }
 
-function GdprDialog({ customer, clusterMembers: allMembers, onClose }: { customer: CustomerDetail; clusterMembers: ClusterMemberView[]; onClose: () => void }) {
+function GdprDialog({ customer, clusterMembers: allMembers, resumeLists, onClose }: { customer: CustomerDetail; clusterMembers: ClusterMemberView[]; resumeLists: ResumeLists | null; onClose: () => void }) {
   // Only LIVE members are shown and sent: the server's cluster never contains an erased record, so sending one would be refused every time.
   const clusterMembers = allMembers.filter((m) => !m.anonymised)
   const router = useRouter()
@@ -69,7 +71,8 @@ function GdprDialog({ customer, clusterMembers: allMembers, onClose }: { custome
           <p className="text-muted-foreground">
             The following data will be cleared: name, email, phone, company, tax number, billing/shipping addresses, notes, and all linked order customer details.
           </p>
-          {clusterMembers.length > 1 && (
+          {resumeLists && <ErasureResumeLists lists={resumeLists} currentId={customer.id} />}
+          {!resumeLists && clusterMembers.length > 1 && (
             <div role="note" className="space-y-1.5 rounded-md border border-destructive/40 p-3" data-testid="gdpr-cluster-members">
               <p className="text-sm font-medium text-destructive">
                 This customer is merged with {clusterMembers.length - 1} other record{clusterMembers.length - 1 === 1 ? '' : 's'} (the same person). All {clusterMembers.length} records and their orders will be anonymised:
@@ -107,9 +110,9 @@ function GdprDialog({ customer, clusterMembers: allMembers, onClose }: { custome
   )
 }
 
-type Props = { customer: CustomerDetail; clusterMembers?: ClusterMemberView[] }
+type Props = { customer: CustomerDetail; clusterMembers?: ClusterMemberView[]; /** What an open erasure of this person will and will not erase; null when none is open. */ resumeLists?: ResumeLists | null }
 
-export function CustomerDetailClient({ customer, clusterMembers = [] }: Props) {
+export function CustomerDetailClient({ customer, clusterMembers = [], resumeLists = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' })
@@ -247,7 +250,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [] }: Props) {
         )}
       </Card>
 
-      {showGdpr && <GdprDialog customer={customer} clusterMembers={clusterMembers} onClose={() => setShowGdpr(false)} />}
+      {showGdpr && <GdprDialog customer={customer} clusterMembers={clusterMembers} resumeLists={resumeLists} onClose={() => setShowGdpr(false)} />}
     </div>
   )
 }

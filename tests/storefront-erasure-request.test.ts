@@ -70,7 +70,7 @@ async function runStep(ids: string[], erasedSoFar = 0) {
 }
 
 function reset() {
-  state.settings = new Map([['wc_erasure_request_enabled', 'true'], ['wc_url', 'https://shop.example.com'], ['wc_erasure_api_user', 'eraser'], ['wc_erasure_api_password', 'app pass']])
+  state.settings = new Map([['wc_erasure_request_enabled', 'true'], ['wc_url', 'https://shop.example.com'], ['wc_erasure_api_user', 'eraser'], ['wc_erasure_api_password', 'app pass'], ['wc_erasure_api_password_url', 'https://shop.example.com']])
   state.fetchCalls = []
   state.fetchResult = () => Response.json({ request_id: 41, status: 'completed', replayed: false }, { status: 200 })
   state.shadow = null
@@ -641,4 +641,56 @@ test('step: too many storefront accounts for one pass is refused with its own te
   } finally {
     Object.assign(wooReadRetry, original)
   }
+})
+
+const sentEmails = () => state.fetchCalls.map((c) => (JSON.parse(String(c.init.body)) as { email: string }).email)
+
+test('earlier addresses: every distinct address the record is known by (current email AND the email on its orders) is sent, once each, ignoring capitals', async () => {
+  reset()
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }]
+  state.orders = [
+    { customerId: 'c1', customerEmail: 'old@example.com', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: ' NEW@example.com ', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: 'old@example.com', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: null, externalCustomerId: null },
+    { customerId: 'c1', customerEmail: 'not an address', externalCustomerId: null },
+  ]
+  const r = await runStep(['c1'])
+  assert.equal(r.error, null)
+  assert.deepEqual(sentEmails().sort(), ['new@example.com', 'old@example.com'])
+  assert.ok(!JSON.stringify(state.logged).includes('example.com'), 'no address on the audit rows')
+})
+
+test('earlier addresses: an earlier address that equals a spared record\'s email refuses the whole step before anything is sent', async () => {
+  reset()
+  state.customers = [
+    { id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } },
+    { id: 'spared', email: 'old@example.com', _count: { shoppingLinks: 1 } },
+  ]
+  state.orders = [{ customerId: 'c1', customerEmail: 'OLD@example.com', externalCustomerId: null }]
+  spareReq(['spared'])
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /customer id spared/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('password binding: a stored password with no binding, or bound to another storefront, is refused with a clear message and nothing is sent', async () => {
+  reset()
+  state.settings.delete('wc_erasure_api_password_url')
+  const unbound = await requestWooErasure('a@b.co')
+  assert.equal(unbound.status, 'not_configured')
+  assert.match((unbound as { error: string }).error, /not tied to a storefront|enter the application password again/i)
+  assert.equal(state.fetchCalls.length, 0)
+
+  reset()
+  state.settings.set('wc_erasure_api_password_url', 'https://other-shop.example.org')
+  const other = await requestWooErasure('a@b.co')
+  assert.equal(other.status, 'not_configured')
+  assert.match((other as { error: string }).error, /different storefront/i)
+  assert.equal(state.fetchCalls.length, 0)
+  assert.ok(!JSON.stringify(other).includes('app pass'))
+
+  reset()
+  state.settings.set('wc_erasure_api_password_url', 'HTTPS://Shop.Example.com/')
+  assert.equal((await requestWooErasure('a@b.co')).status, 'completed', 'the same storefront written differently is the same storefront')
 })

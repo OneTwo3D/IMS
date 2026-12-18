@@ -24,6 +24,7 @@ import {
   ERASURE_PLACEHOLDER_LAST_NAME,
   ERASURE_PLACEHOLDER_NAME,
   ERASURE_RECORD_ACTION,
+  STOREFRONT_ERASURE_REQUEST_ACTION,
   EMPTY_WAREHOUSE_SUMMARY,
   type ErasureWarehouseSummary,
   ERASURE_RECORD_DESCRIPTION,
@@ -448,6 +449,10 @@ async function eraseUnderLocksInTx(
   // Every value that identifies the subject (the tokens that remove it from activity rows) is read only AFTER the caller's locks, so an edit
   // that was in flight has either committed (and is read here) or is blocked until the erasure is done.
   const before = eraseCustomer && customerId ? await tx.customer.findUnique({ where: { id: customerId } }) : null
+  // Did the shop complete an erasure request that IMS made for this customer (the operator's Anonymise leaves a retained audit row per request)? Read before any activity row is scrubbed.
+  const storefrontRequestCompleted = eraseCustomer && customerId
+    ? (await tx.activityLog.count({ where: { entityType: 'CUSTOMER', entityId: customerId, action: STOREFRONT_ERASURE_REQUEST_ACTION, metadata: { path: ['outcome'], equals: 'completed' } } })) > 0
+    : false
   const orderRows = await tx.salesOrder.findMany({
     where: { id: { in: orderIds } },
     select: { customerName: true, customerEmail: true, customerVatNumber: true, billingAddress: true, shippingAddress: true, notes: true, internalNotes: true, trackingNumber: true },
@@ -547,7 +552,7 @@ async function eraseUnderLocksInTx(
     // conservative, never "not applicable", and it also dates the retention from the erasure date at the latest (see hasStorefrontHistory, accountingRetentionInTx).
     || storefrontHistory
     || await (async () => { const d = await postedLedgerDocumentsInTx(tx, orderIds, refundRows.map((r) => r.id)); return d.orders.length > 0 || d.refunds.length > 0 })()
-  const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces })
+  const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces, storefrontRequestCompleted })
   // HOW LONG THE LEDGER KEEPS IT: six years from the end of the financial year of the latest Xero-posted document (see erasure-record.ts). Read under the same locks.
   const retention = accountingTraces ? await accountingRetentionInTx(tx, orderIds, refundRows.map((r) => r.id), erasedAt, storefrontHistory) : undefined
   const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: linksDeleted.count, activityRowsScrubbed, linkedFreeTextScrubbed, ...rawCounts, ...derivedCounts, ...orderCounts }

@@ -52,9 +52,10 @@ export const ERASURE_TRIGGERS = ['ON_REQUEST', 'MIRRORED_FROM_STOREFRONT', 'SCHE
 export type ErasureTrigger = (typeof ERASURE_TRIGGERS)[number]
 
 /**
- * What happened to an external system's copy. IMS makes NO write to any external system for an erasure (an erasure must never become an outbound write), so
- * `propagated` is reserved for a future propagation and is not written today.
+ * What happened to an external system's copy. IMS writes to no external system for an erasure itself, EXCEPT that an operator's Anonymise asks the storefront to run its own
+ * erasure request first (storefront-erasure.ts): when the shop completed it, the storefront verdict is `propagated`.
  *   erased-at-source          the storefront anonymised the order first and IMS mirrored it (the trigger says so)
+ *   propagated                IMS asked the storefront to erase this person (Anonymise) and the shop completed the request (the audit row of the click has the request id)
  *   retained-legal-obligation the copy is KEPT because the law requires it, a FINAL verdict (UK GDPR Art 17(3)(b): accounting records are kept 6 years). The Xero contact and documents: the name
  *                             shows on every historical invoice. `retention.accounting.retainUntil` is the date after which the retention reason ends. Xero is never written or anonymised.
  *   refused                   the copy is still live and IMS did not write to the system (open warehouse orders: an operator handles them by hand)
