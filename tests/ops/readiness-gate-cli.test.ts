@@ -7,6 +7,7 @@ import test, { after } from 'node:test'
 import { verifyPublishedReport } from '../../lib/ops/published-report.ts'
 import { READINESS_GATE_EXIT_CODES } from '../../lib/ops/readiness-gate-constants.ts'
 import type { GateDeps } from '../../lib/ops/readiness-gate-collect.ts'
+import { DEFAULT_PACK_REPORT_DIR } from '../../lib/reconciliation-pack/constants'
 import { parseGateArgs, runReadinessGate } from '../../scripts/readiness-gate.ts'
 import { ALL_CONSTRAINTS, GATE_BUILD, GATE_ARTEFACT, NOW, acceptanceText, cleanInvariant, cleanOutbound, greenRehearsal, validAcceptance, APPLY_RUN, APPLY_SYSTEM_ID, greenApplyReport, packRecord } from '../helpers/readiness-gate-fixtures.ts'
 import { scratchRoot } from '../helpers/scratch-root'
@@ -288,4 +289,22 @@ test('an acceptance file another account could have written is NOT used [mutatio
   const dir = await attempt((d) => { mkdirSync(path.join(d, 'asdir'), { mode: 0o700 }); return path.join(d, 'asdir') })
   assert.equal(dir.code, 1, 'a directory is not a regular file: the file is rejected and the warning stays unaccepted')
   assert.equal(dir.record?.acceptanceFile.status, 'rejected')
+})
+
+test('the pack report directory default follows RECONCILIATION_PACK_REPORT_DIR; an invalid value is an error unless --pack-report-dir is given', () => {
+  const saved = process.env.RECONCILIATION_PACK_REPORT_DIR
+  const phase = ['--phase', 'P0']
+  try {
+    delete process.env.RECONCILIATION_PACK_REPORT_DIR
+    assert.equal((parseGateArgs(phase) as { packReportDir: string }).packReportDir, DEFAULT_PACK_REPORT_DIR)
+    process.env.RECONCILIATION_PACK_REPORT_DIR = '/var/lib/onetwoinventory/reconciliation-pack-reports/'
+    assert.equal((parseGateArgs(phase) as { packReportDir: string }).packReportDir, '/var/lib/onetwoinventory/reconciliation-pack-reports')
+    assert.equal((parseGateArgs([...phase, '--pack-report-dir', '/srv/x']) as { packReportDir: string }).packReportDir, '/srv/x')
+    process.env.RECONCILIATION_PACK_REPORT_DIR = 'relative'
+    assert.ok('error' in parseGateArgs(phase))
+    assert.equal((parseGateArgs([...phase, '--pack-report-dir', '/srv/x']) as { packReportDir: string }).packReportDir, '/srv/x')
+  } finally {
+    if (saved === undefined) delete process.env.RECONCILIATION_PACK_REPORT_DIR
+    else process.env.RECONCILIATION_PACK_REPORT_DIR = saved
+  }
 })

@@ -418,7 +418,7 @@ remove what it creates (the temp-dir sentinel fails a unit process that leaves i
 which tests never reach without an explicit directory: the `--root` (cluster parent) default of `first-load:apply --rehearse`
 (`lib/first-load/apply/cli.ts`, `DEFAULT_ROOT`) and of `rehearse:first-install` / `rehearse:woo-import`; the report-directory
 defaults `/var/tmp/ims-rehearsal-reports`, `/var/tmp/ims-first-load-apply-reports`,
-`/var/tmp/ims-reconciliation-pack-reports` and `/var/tmp/ims-readiness-gate-reports`; and the gate's lock file
+`/var/tmp/ims-reconciliation-pack-reports` (overridden by `RECONCILIATION_PACK_REPORT_DIR`, which the container image points at its state volume) and `/var/tmp/ims-readiness-gate-reports`; and the gate's lock file
 `/var/tmp/ims-gate-heavy.lock`. These are documented operator defaults (docs/installation.md, docs/first-load-apply.md);
 override them with `--root` / `--report-dir` when you do not want a run on the SSD.
 

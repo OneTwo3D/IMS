@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { chmodSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
-import test, { afterEach } from 'node:test'
+import test, { afterEach, beforeEach } from 'node:test'
 
 import { runPackCli, type PackCliDeps } from '../../scripts/reconciliation-pack.ts'
 import { KEPT_ENV, accountAllowed, buildPackEnv, defaultAsOf, isCalendarDate, parsePackArgs } from '../../lib/reconciliation-pack/cli.ts'
-import { PACK_CLI_CODES, PACK_CLI_FLAGS, PACK_EXIT_CODES, PACK_ITEM_IDS } from '../../lib/reconciliation-pack/constants.ts'
+import { DEFAULT_PACK_REPORT_DIR, PACK_CLI_CODES, PACK_CLI_FLAGS, PACK_EXIT_CODES, PACK_ITEM_IDS, PACK_REPORT_DIR_ENV, resolvePackReportDir } from '../../lib/reconciliation-pack/constants.ts'
 import type { ImsQueryClient } from '../../lib/reconciliation-pack/ims-readers.ts'
 import { readPackChain } from '../../lib/reconciliation-pack/trend.ts'
 import { NOW, cleanup, realEvidence, scratchDir } from './helpers.ts'
@@ -16,6 +16,7 @@ import { goodReport, makeStale } from './liveness-fixtures.ts'
 
 const bases: string[] = []
 afterEach(() => cleanup(bases))
+beforeEach(() => { delete process.env[PACK_REPORT_DIR_ENV] })
 
 const SID = '7000000000000000001'
 const clean = realEvidence()
@@ -307,4 +308,32 @@ test('nothing from the database URL, the evidence ids or an exception reaches th
   await run(r, base(dir), { env: { DATABASE_URL: `postgresql://ims:${secret}@127.0.0.1:1/x` } })
   assert.ok(!text(r).includes(secret))
   for (const name of readdirSync(dir)) if (/^\d{8}T/.test(name)) for (const f of readdirSync(path.join(dir, name))) assert.ok(!readFileSync(path.join(dir, name, f), 'utf8').includes(secret), f)
+})
+
+test('the report directory is RECONCILIATION_PACK_REPORT_DIR when it is an absolute path, otherwise the /var/tmp default; --report-dir wins over both', () => {
+  const state = '/var/lib/onetwoinventory/reconciliation-pack-reports'
+  assert.equal(resolvePackReportDir({}), DEFAULT_PACK_REPORT_DIR)
+  assert.equal(DEFAULT_PACK_REPORT_DIR, '/var/tmp/ims-reconciliation-pack-reports')
+  assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: state }), state)
+  assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: `${state}/` }), state)
+  assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: `${state}//a/../` }), state, 'normalised')
+  for (const bad of ['', 'relative/dir', '/', '/..', '/x ', ' /x', '/x\ny']) assert.equal(resolvePackReportDir({ [PACK_REPORT_DIR_ENV]: bad }), null, JSON.stringify(bad))
+  const saved = process.env[PACK_REPORT_DIR_ENV]
+  try {
+    process.env[PACK_REPORT_DIR_ENV] = state
+    const fromEnv = parsePackArgs(['--phase', 'P1'], NOW)
+    assert.ok(!('code' in fromEnv) && fromEnv.reportDir === state)
+    const named = parsePackArgs(['--phase', 'P1', '--report-dir', '/srv/x'], NOW)
+    assert.ok(!('code' in named) && named.reportDir === '/srv/x')
+    process.env[PACK_REPORT_DIR_ENV] = 'relative'
+    assert.deepEqual(parsePackArgs(['--phase', 'P1'], NOW), { code: 'REPORT_DIR_ENV_INVALID' })
+    const explicit = parsePackArgs(['--phase', 'P1', '--report-dir', '/srv/x'], NOW)
+    assert.ok(!('code' in explicit) && explicit.reportDir === '/srv/x', 'an explicit directory needs no valid variable')
+    delete process.env[PACK_REPORT_DIR_ENV]
+    const fallback = parsePackArgs(['--phase', 'P1'], NOW)
+    assert.ok(!('code' in fallback) && fallback.reportDir === DEFAULT_PACK_REPORT_DIR)
+  } finally {
+    if (saved === undefined) delete process.env[PACK_REPORT_DIR_ENV]
+    else process.env[PACK_REPORT_DIR_ENV] = saved
+  }
 })

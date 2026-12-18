@@ -251,7 +251,7 @@ Deploy by the full-SHA tag; the moving tags exist for convenience only.
   `node_modules`: only what Next's file tracing put in `.next/standalone`. Prisma 7 has no
   query-engine binary, and `pg` / `@prisma/adapter-pg` are pure JS, so nothing native is needed
   for the database. `HEALTHCHECK` is `GET /login` expecting 200 (done with `node`; there is no
-  `curl`). Persistent state lives under `/var/lib/onetwoinventory/{backups,uploads,public-uploads,invoice-pdfs}`
+  `curl`). Persistent state lives under `/var/lib/onetwoinventory/{backups,uploads,public-uploads,invoice-pdfs,reconciliation-pack-reports}`
   (a declared `VOLUME`, pre-owned by uid 1001; the matching `*_DIR` variables default to these). **A persistent mount there is
   REQUIRED**: see "Persistent state" below.
 - **`migrate`**: the Prisma CLI (version taken from `package-lock.json`), `dotenv`, `prisma/`
@@ -295,8 +295,9 @@ command in turn runs `npm run read-sync:status`. The image has no `scripts/` tre
 two entry points, plus `render-managed-crontab` (used by host cron setup, not a child process), with esbuild into self-contained files, `/app/dist-scripts/reconciliation-pack.mjs`, `/app/dist-scripts/read-sync-status.mjs` and `/app/dist-scripts/render-managed-crontab.mjs`. `lib/ops/readiness-gate-collect.ts` (`bundledScriptPath`) runs `node <bundle>` when
 `<cwd>/dist-scripts/<file>` exists for one of those two scripts, and `npm run <script>` otherwise, so the stage host and
 checkouts are unchanged. `/app` is owned by the `ims` user because the pack only runs when the running uid is root or owns the
-checkout root. Its reports go to `/var/tmp/ims-reconciliation-pack-reports` inside the container (not a declared volume;
-mount one there to keep them). The container smoke test runs the pack through the cron route.
+checkout root. Its reports go to `/var/lib/onetwoinventory/reconciliation-pack-reports` inside the container (`RECONCILIATION_PACK_REPORT_DIR`,
+set in the image and in `ims.env`), on the state volume, so the report chain (the carried settling state) survives replacing the container;
+a checkout or the stage host, where the variable is unset, keeps `/var/tmp/ims-reconciliation-pack-reports` (the image also sets `IMS_RUNTIME=container`, which makes production preflight require the directory to be under the state volume; the stage unit does not set it). The container smoke test runs the pack through the cron route.
 
 ### Cron runs on the host, not in the container
 
@@ -443,7 +444,7 @@ is not 0600/0400.
 **Storage variables and the backup set.** `ims.env` must set `BACKUP_DIR`, `UPLOAD_STORAGE_DIR`, `PUBLIC_UPLOAD_STORAGE_DIR`,
 `INVOICE_PDF_STORAGE_DIR` and `FILE_SCAN_MODE` explicitly (production preflight fails without them; the template carries the values). The
 four paths are container paths under `/var/lib/onetwoinventory`, the mount of the host's `/srv/ims/state`; `host-bootstrap.sh` creates
-`backups`, `uploads`, `public-uploads` and `invoice-pdfs` there (1001:1001, 0750), because the bind mount hides the directories the image
+`backups`, `uploads`, `public-uploads`, `invoice-pdfs` and `reconciliation-pack-reports` there (1001:1001, 0750), because the bind mount hides the directories the image
 creates. `FILE_SCAN_MODE=disabled` because the image ships no scanner. **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
 must be in the backup set**: stored invoice PDFs are retained for 6 years, and a database backup does not contain them.
 
@@ -593,8 +594,15 @@ Replace the container by starting the new one on the SAME volume or directory. T
 an anonymous one (both are plain mounts to it, and the naming Docker uses for anonymous volumes is not a contract), so there is no
 startup warning; the mount is the operator's responsibility. The container smoke test proves persistence: it takes a backup and
 writes an upload on a named volume, removes the container, starts a new one on the same volume and checks both are still there and
-readable by uid 1001. The reconciliation pack's reports (`/var/tmp/ims-reconciliation-pack-reports`) are a separate path, not
-covered by this mount.
+readable by uid 1001. The reconciliation pack's reports are on this mount too
+(`/var/lib/onetwoinventory/reconciliation-pack-reports`, host path `/srv/ims/state/reconciliation-pack-reports`), so replacing the
+container keeps the chain and recurring differences keep maturing across deploys. The readiness gate run on the host cannot read this
+chain today: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001), so
+the gate's reconciliation-pack items R1-R16 are `unreadable` on a container host, and an unreadable item blocks in every phase, so the gate is NO-GO at P0, P1 and P2 on every run until that limit is solved
+(tracked separately). `docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports` only lets you inspect the files; it does not feed the gate. The pack creates the directory itself if it is
+missing. The readiness gate's own reports and the
+first-load apply reports are not on the volume: those commands run from a checkout on the host, never in the container, and the gate
+judges the newest state each run rather than carrying history. Reports left in the old `/var/tmp` location of a container are not migrated (none are known).
 
 ### Smoke test
 

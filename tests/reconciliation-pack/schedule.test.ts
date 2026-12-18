@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { beforeEach } from 'node:test'
 
 import { parsePackArgs } from '../../lib/reconciliation-pack/cli'
 import {
@@ -15,6 +15,7 @@ import {
 } from '../../lib/reconciliation-pack/schedule-constants'
 
 const RUN_ID = '20261023T030000Z-0123456789ab'
+beforeEach(() => { delete process.env.RECONCILIATION_PACK_REPORT_DIR })
 const dir = `${DEFAULT_PACK_REPORT_DIR}/${RUN_ID}`
 const published = `Report: ${dir}/${PACK_REPORT_JSON}\nReport: ${dir}/${PACK_REPORT_MARKDOWN}\n`
 const BASE = { scheduleRunId: '11111111-2222-4333-8444-555555555555', phase: 'P1' as const, vendorReads: false, durationMs: 1234 }
@@ -149,4 +150,21 @@ test('the closed code tables do not overlap, and every code has a sentence', () 
   // LOCK codes of the pack and this job's ALREADY_RUNNING are different words; no code is in two tables
   assert.equal(new Set([...all, ...command]).size, all.length + command.length)
   for (const text of [...Object.values(PACK_SCHEDULE_REFUSALS), ...Object.values(PACK_SCHEDULE_FAILURES)]) assert.ok(text.length > 20)
+})
+
+test('parsePackOutput accepts report paths under RECONCILIATION_PACK_REPORT_DIR (normalised) and then not the fallback default; a set but invalid value accepts none', () => {
+  const state = '/var/lib/onetwoinventory/reconciliation-pack-reports'
+  const line = (base: string) => `Report: ${base}/${RUN_ID}/${PACK_REPORT_JSON}\n`
+  const saved = process.env.RECONCILIATION_PACK_REPORT_DIR
+  try {
+    process.env.RECONCILIATION_PACK_REPORT_DIR = `${state}//`
+    assert.equal(parsePackOutput(line(state)).reportJson, `${state}/${RUN_ID}/${PACK_REPORT_JSON}`)
+    assert.equal(parsePackOutput(line(DEFAULT_PACK_REPORT_DIR)).reportJson, null)
+    process.env.RECONCILIATION_PACK_REPORT_DIR = 'relative'
+    assert.equal(parsePackOutput(line(DEFAULT_PACK_REPORT_DIR)).reportJson, null)
+    assert.equal(parsePackOutput(line('relative')).reportJson, null)
+  } finally {
+    if (saved === undefined) delete process.env.RECONCILIATION_PACK_REPORT_DIR
+    else process.env.RECONCILIATION_PACK_REPORT_DIR = saved
+  }
 })

@@ -110,7 +110,7 @@ chmod 0750 "$R/srv/ims/state"
 # refused up front for a clear error. The state directory itself is root-created and chowned above (its parent /srv/ims is root-only).
 # Not recursive: existing contents are never touched. A pre-existing subdirectory owned by someone else makes the chmod fail: bootstrap stops.
 as_app() { if [ "$(id -u)" = 0 ]; then setpriv --reuid=1001 --regid=1001 --clear-groups "$@"; else "$@"; fi; }
-for d in backups uploads public-uploads invoice-pdfs; do
+for d in backups uploads public-uploads invoice-pdfs reconciliation-pack-reports; do
   p="$R/srv/ims/state/$d"
   if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then die "$p is a symlink or not a directory; refusing to touch it. Inspect /srv/ims/state by hand"; fi
   as_app install -d -m 0750 "$p" || die "could not create $p as uid 1001"

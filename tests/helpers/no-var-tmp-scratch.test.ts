@@ -19,7 +19,6 @@ const ALLOWED: Record<string, string> = {
   'scripts/rehearse-first-install.ts': 'operator default: --root (cluster parent) and --report-dir of `npm run rehearse:first-install`',
   'scripts/rehearse-woo-import.ts': 'operator default: --root and --report-dir of the Woo import rehearsal',
   'lib/first-load/apply/cli.ts': 'operator default: --root of `first-load:apply --rehearse` (operator runbook, docs/first-load-apply.md)',
-  'scripts/container-smoke.sh': 'reads the published reconciliation-pack report from the operator default dir inside the smoke container',
   'tests/first-load/po-currency-from-supplier.test.ts': 'the owner\'s real export files, left there by hand; read only, skipped when absent',
   // Inert strings: path text under test, nothing is created there.
   'tests/helpers/readiness-gate-fixtures.ts': 'a restore-point path inside a fixture report; never created',

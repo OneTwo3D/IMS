@@ -1036,7 +1036,7 @@ t_bootstrap_is_idempotent_and_leaves_secrets_and_postgres_alone() {
   eq "$(readlink "$R/etc/nginx/sites-enabled/ims")" ../sites-available/ims
   [ -f "$R/etc/nginx/ims-upstream.conf" ] || fail "no upstream placeholder"
   eq "$(stat -c %a "$R/srv/ims/state")" 750
-  for d in backups uploads public-uploads invoice-pdfs; do
+  for d in backups uploads public-uploads invoice-pdfs reconciliation-pack-reports; do
     [ -d "$R/srv/ims/state/$d" ] || fail "bootstrap did not create the state subdirectory $d (the bind mount hides the image's own)"
     eq "$(stat -c %a "$R/srv/ims/state/$d")" 750 "mode of $d"
   done
