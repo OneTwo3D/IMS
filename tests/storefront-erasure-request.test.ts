@@ -48,6 +48,11 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async (p: Recor
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      $queryRaw: async (strings: TemplateStringsArray, set: string[], address: string) => {
+        const same = (a: string | null) => (a ?? '').trim().toLowerCase() === address.trim().toLowerCase()
+        if (strings.join('?').includes('sales_orders')) return state.orders.filter((o) => o.customerId !== null && !set.includes(o.customerId) && same(o.customerEmail) && state.customers.some((c) => c.id === o.customerId)).map((o) => ({ id: o.customerId }))
+        return state.customers.filter((c) => !set.includes(c.id) && same(c.email)).map((c) => ({ id: c.id }))
+      },
       customerClusterErasure: { findUnique: async () => { state.requestReads += 1; return state.requestAt ? state.requestAt(state.requestReads) : state.request } },
       customer: {
         findMany: async (a: { where: { id: { in?: string[]; notIn?: string[] }; email?: { equals: string }; externalCustomerId?: number } }) => {
@@ -55,7 +60,7 @@ mock.module('@/lib/db', {
           if (w.id.notIn) return state.customers.filter((c) => !w.id.notIn!.includes(c.id) && (w.email ? (c.email ?? '').trim().toLowerCase() === w.email.equals.trim().toLowerCase() : true) && (w.externalCustomerId !== undefined ? c.externalCustomerId === w.externalCustomerId : true))
           return state.customers.filter((c) => w.id.in!.includes(c.id))
         },
-        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, gdprAnonymisedAt: null, firstName: `First ${c.id}`, lastName: 'Last', company: null } : null },
+        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, externalCustomerId: c.externalCustomerId ?? null, gdprAnonymisedAt: null, firstName: `First ${c.id}`, lastName: 'Last', company: null } : null },
         count: async (a: { where: { id: { in: string[] } } }) => (state.erasedIds.length > 0 ? a.where.id.in.filter((i) => state.erasedIds.includes(i)).length : state.erasedBefore),
       },
       salesOrder: { findMany: async (a: { where: { customerId?: string | { in?: string[]; notIn?: string[]; not?: null }; customerEmail?: { equals: string }; OR?: Array<{ customerId: null | { notIn: string[] } }>; externalCustomerId?: number } }) => {
@@ -693,7 +698,7 @@ test('addresses: the current email and order emails that FOLD to it are sent onc
   const step = await stepFor()
   assert.equal(await step.run(['c1'], 'req1', 0), null)
   assert.deepEqual(sentEmails().sort(), ['j.doe@gmail.com', 'jdoe+shop@gmail.com'])
-  assert.equal(step.summary.skippedAddresses, 1)
+  assert.equal(step.summary.skippedAddresses, 2, 'the billing address and the text that is not an address')
   assert.equal(step.verdictFor('c1'), 'addresses-skipped', 'not everything was sent: never a plain "erased"')
   assert.deepEqual(state.wooReads, [], 'no shop read for an order email')
   assert.ok(state.logged.some((l) => (l.metadata as { outcome: string }).outcome === 'skipped-unproven-address'))
@@ -808,24 +813,53 @@ test('an address that collides with a record held back AFTER the first check is 
   assert.equal(state.fetchCalls.length, 0)
 })
 
-test('verdicts: every address completed -> propagated; items kept -> propagated-items-kept; an order email left out -> addresses-skipped (wins); one address failing -> none', async () => {
-  const run = async (results: Array<() => Response>, extraOrder = 'a+old@one.test') => {
+test('storefront customers that only an ORDER or the customer row carry (not its own link) are not sent, are counted, and the record is addresses-skipped; the shop is not asked about them', async () => {
+  for (const carrier of ['order', 'customer-row'] as const) {
+    reset()
+    shop({ '5': 'own@shop.test' })
+    state.customers = [{ id: 'c1', email: 'a@one.test', externalCustomerId: carrier === 'customer-row' ? 88 : undefined, _count: { shoppingLinks: 1 } }]
+    state.wooLinks = [{ customerId: 'c1', externalCustomerId: '5' }]
+    state.orders = [{ customerId: 'c1', customerEmail: 'a@one.test', externalCustomerId: carrier === 'order' ? 77 : 5 }]
+    const step = await stepFor()
+    assert.equal(await step.run(['c1'], 'req1', 0), null)
+    assert.deepEqual(sentEmails().sort(), ['a@one.test', 'own@shop.test'])
+    assert.equal(step.summary.skippedAccounts, 1)
+    assert.equal(step.verdictFor('c1'), 'addresses-skipped')
+    assert.deepEqual([...new Set(state.wooReads)], ['/customers/5'], 'only the own account is read')
+    assert.ok(state.logged.some((l) => (l.metadata as { skippedAccounts?: number }).skippedAccounts === 1))
+  }
+})
+
+test('an order email that is not shaped like an address is counted as skipped (it cannot leave a plain "erased" verdict)', async () => {
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }]
+  state.orders = [{ customerId: 'c1', customerEmail: 'not an address', externalCustomerId: null }]
+  const step = await stepFor()
+  assert.equal(await step.run(['c1'], 'req1', 0), null)
+  assert.equal(step.summary.skippedAddresses, 1)
+  assert.equal(step.verdictFor('c1'), 'addresses-skipped')
+})
+
+test('verdicts: two requests completed -> propagated, second one kept items -> propagated-items-kept; the same with an order email left out -> addresses-skipped; one address failing -> none', async () => {
+  const run = async (results: Array<() => Response>, orders: string[]) => {
     reset()
     shop()
     state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }]
-    state.orders = [{ customerId: 'c1', customerEmail: extraOrder, externalCustomerId: null }]
+    state.orders = orders.map((customerEmail) => ({ customerId: 'c1', customerEmail, externalCustomerId: null }))
     let i = 0
     state.fetchResult = () => results[Math.min(i++, results.length - 1)]!()
     const step = await stepFor()
     const error = await step.run(['c1'], 'req1', 0)
-    return { error, verdict: step.verdictFor('c1') }
+    return { error, verdict: step.verdictFor('c1'), sent: sentEmails().length }
   }
   const ok = () => Response.json({ request_id: 41, status: 'completed' }, { status: 200 })
   const kept = () => Response.json({ request_id: 42, status: 'completed', erasers: [{ name: 'WooCommerce Order Data', items_retained: true }] }, { status: 200 })
-  assert.deepEqual(await run([ok]), { error: null, verdict: 'propagated' })
-  assert.deepEqual(await run([ok, kept]), { error: null, verdict: 'propagated-items-kept' })
-  assert.deepEqual(await run([ok, kept], 'billing@elsewhere.test'), { error: null, verdict: 'addresses-skipped' })
-  const failed = await run([ok, () => Response.json({}, { status: 500 })])
+  const two = ['a+old@one.test']
+  assert.deepEqual(await run([ok, ok], two), { error: null, verdict: 'propagated', sent: 2 })
+  assert.deepEqual(await run([ok, kept], two), { error: null, verdict: 'propagated-items-kept', sent: 2 })
+  assert.deepEqual(await run([ok, kept], [...two, 'billing@elsewhere.test']), { error: null, verdict: 'addresses-skipped', sent: 2 }, 'a left-out address wins over items kept')
+  const failed = await run([ok, () => Response.json({}, { status: 500 })], two)
   assert.ok(failed.error)
   assert.equal(failed.verdict, undefined)
 })

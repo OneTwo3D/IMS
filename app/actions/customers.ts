@@ -579,7 +579,9 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
   // Order email addresses that were NOT sent to the storefront (not provably this person's own): said in the success AND the failure result, as a number only.
   const skipped = storefront.summary.skippedAddresses
   const skippedNote = skipped > 0 ? `${skipped} other email address${skipped === 1 ? '' : 'es'} on this customer's orders ${skipped === 1 ? 'was' : 'were'} not sent to the storefront (${skipped === 1 ? 'it is' : 'they are'} not provably this person's own). Check ${skipped === 1 ? 'it' : 'them'} by hand in WP admin (Tools > Erase Personal Data).` : null
-  if (!result.success) return { success: false, error: [result.error, heldNote, heldIncompleteNote, skippedNote].filter(Boolean).join(' ') }
+  const accounts = storefront.summary.skippedAccounts
+  const accountsNote = accounts > 0 ? `${accounts} storefront account${accounts === 1 ? '' : 's'} on this customer's orders ${accounts === 1 ? 'was' : 'were'} not erased (${accounts === 1 ? 'it is' : 'they are'} not this customer's own account link). Check ${accounts === 1 ? 'it' : 'them'} by hand in WP admin (Users, and Tools > Erase Personal Data).` : null
+  if (!result.success) return { success: false, error: [result.error, heldNote, heldIncompleteNote, skippedNote, accountsNote].filter(Boolean).join(' ') }
   // The operator is told AT THE TIME OF ERASURE what the erasure did not reach: warehouse orders still open hold the person's name and address, and IMS
   // does not write to the live warehouse. The sentence carries a number only.
   const open = result.warehouse.open
@@ -591,8 +593,8 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
       : `Storefront erasure request${sf.requestIds.length === 1 ? '' : 's'} ${sf.requestIds.map((id) => `#${id}`).join(', ')} completed${sf.replayed > 0 ? ' (already done earlier)' : ''}.`
     : null
   if (open + ambiguous > 0) {
-    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, heldNote, heldIncompleteNote, skippedNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
+    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, heldNote, heldIncompleteNote, skippedNote, accountsNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
   }
-  const note = [storefrontNote, heldNote, heldIncompleteNote, skippedNote].filter(Boolean).join(' ')
+  const note = [storefrontNote, heldNote, heldIncompleteNote, skippedNote, accountsNote].filter(Boolean).join(' ')
   return note ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: note } : { success: true, erasedRecords: result.erasedCustomerIds.length }
 }

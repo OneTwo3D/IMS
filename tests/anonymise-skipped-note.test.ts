@@ -5,7 +5,7 @@ import test, { mock } from 'node:test'
  * The operator is told how many order email addresses were NOT sent to the storefront, in the success result AND in the failure result of Anonymise (a number only, no address).
  * The cluster erasure and the storefront step are replaced by fakes; the action's own message assembly is what is under test.
  */
-const state = { skipped: 0, cluster: { success: true } as { success: boolean; error?: string } }
+const state = { skipped: 0, accounts: 0, cluster: { success: true } as { success: boolean; error?: string } }
 
 mock.module('next/cache', { namedExports: { revalidatePath: () => {}, unstable_rethrow: () => {} } })
 mock.module('@/lib/db', { namedExports: { db: {} } })
@@ -13,7 +13,7 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {},
 mock.module('@/lib/auth/server', { namedExports: { requireInternalUser: async () => ({ user: { id: 'u1' } }), requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }) } })
 mock.module('@/lib/domain/erasure/storefront-erasure', {
   namedExports: {
-    createStorefrontErasureStep: () => ({ run: async () => null, verdictFor: () => undefined, summary: { mode: 'storefront', requestIds: [41], replayed: 0, retained: [], skippedAddresses: state.skipped } }),
+    createStorefrontErasureStep: () => ({ run: async () => null, verdictFor: () => undefined, summary: { mode: 'storefront', requestIds: [41], replayed: 0, retained: [], skippedAddresses: state.skipped, skippedAccounts: state.accounts } }),
   },
 })
 mock.module('@/lib/domain/erasure/cluster-erasure', {
@@ -45,8 +45,18 @@ test('Anonymise says how many order email addresses were not sent, on success an
   assert.match(failed.error ?? '', /It stopped\./)
   assert.match(failed.error ?? '', /1 other email address on this customer's orders was not sent to the storefront/)
 
+  state.skipped = 0
+  state.accounts = 2
+  const accounts = await anonymiseCustomer('c1', ['c1'])
+  assert.equal(accounts.success, false)
+  assert.match(accounts.error ?? '', /2 storefront accounts on this customer's orders were not erased/)
+  state.cluster = { success: true }
+  const accountsOk = await anonymiseCustomer('c1', ['c1'])
+  assert.match(accountsOk.warning ?? '', /2 storefront accounts on this customer's orders were not erased/)
+
   state.cluster = { success: true }
   state.skipped = 0
+  state.accounts = 0
   const none = await anonymiseCustomer('c1', ['c1'])
   assert.doesNotMatch(none.warning ?? '', /not sent to the storefront/)
 })

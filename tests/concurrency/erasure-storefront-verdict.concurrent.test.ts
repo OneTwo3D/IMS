@@ -5,8 +5,8 @@ import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
 /**
- * The retained erasure record's Storefront verdict follows what really happened: when the shop COMPLETED the erasure request IMS asked for (the retained audit row of the
- * operator's Anonymise), the record says so (`propagated`), not "not attempted". Without that audit row it stays "not attempted"; a failed or held request is not completion.
+ * The retained erasure record's Storefront verdict is what the storefront step proved for THAT record in THAT erasure request (handed in as `storefrontVerdictFor`): propagated,
+ * propagated-items-kept or addresses-skipped. With no proof it stays "not attempted"; an audit row of an earlier request proves nothing.
  */
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
 const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
