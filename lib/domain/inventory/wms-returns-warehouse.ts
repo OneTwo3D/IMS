@@ -48,11 +48,11 @@ async function isOwnBindingWarehouse(client: Client, input: { returnsWarehouseId
 /**
  * The other direction of the check above: is this warehouse ANOTHER binding's returns warehouse? A binding's main warehouse is stock-synced by its
  * warehouse system, so it cannot also receive another binding's returns (that sync would not count them). Used when a binding is saved or
- * (re)activated with this `warehouseId`.
+ * (re)activated with this `warehouseId`. Only ACTIVE bindings count: an inactive binding's returns warehouse is not in use.
  */
 export async function isAnotherBindingsReturnsWarehouse(client: Client, warehouseId: string, bindingId: string | null): Promise<boolean> {
   const other = await client.externalWmsBinding.findFirst({
-    where: { returnsWarehouseId: warehouseId, ...(bindingId ? { id: { not: bindingId } } : {}) },
+    where: { returnsWarehouseId: warehouseId, active: true, ...(bindingId ? { id: { not: bindingId } } : {}) },
     select: { id: true },
   })
   return other != null

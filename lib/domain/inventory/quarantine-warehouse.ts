@@ -201,8 +201,10 @@ export function wmsReturnRestockRefusal(params: {
   warehouse: { code: string; type: string | null }
   /** The write-off route of the warehouse the return arrived at (loadWmsWriteOffRoute). */
   route?: WmsWriteOffRoute
+  /** The return is staged in a returns-only warehouse (returnsOnlyWarehouseIds): the 3PL does not count it, so the general rule applies. */
+  returnsOnly?: boolean
 }): string | null {
-  if (params.enabled && params.condition === 'UNSELLABLE') return wmsUnsellableReturnRefusal(params.route ?? { mode: 'UNKNOWN' })
+  if (params.enabled && params.condition === 'UNSELLABLE' && !params.returnsOnly) return wmsUnsellableReturnRefusal(params.route ?? { mode: 'UNKNOWN' })
   return returnConditionRestockRefusal(params)
 }
 
@@ -256,7 +258,7 @@ export async function loadQuarantineBlockers(
   options: { inboundTransfers?: boolean } = { inboundTransfers: true },
 ): Promise<QuarantineBlockers> {
   const [wmsBindings, allocations, openShipments, openProductionOrders, inboundTransfers, openPurchaseOrders] = await Promise.all([
-    client.externalWmsBinding.count({ where: { OR: [{ warehouseId }, { returnsWarehouseId: warehouseId }] } }),
+    client.externalWmsBinding.count({ where: { OR: [{ warehouseId }, { returnsWarehouseId: warehouseId, active: true }] } }),
     countOpenAllocations(client, warehouseId),
     client.shipment.count({ where: { warehouseId, status: { in: ['PENDING', 'PICKING', 'PACKED'] } } }),
     client.productionOrder.count({ where: { warehouseId, status: { in: ['DRAFT', 'IN_PROGRESS'] } } }),
@@ -337,6 +339,25 @@ export async function quarantineSwitchOnRefusal(
 export { wmsUnsellableRefundRefusal, wmsUnsellableReturnRefusal, wmsUnsellableWriteOffAdvice, type WmsStockMode, type WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
 
 /**
+ * Which of these warehouses are RETURNS-ONLY: the returns warehouse (Returns go to) of an ACTIVE warehouse binding, and no binding's main
+ * warehouse. Mintsoft keeps stock in such a warehouse out of the bound warehouse's count until it is transferred back, so a unit booked there
+ * (and then to an IMS quarantine warehouse) cannot be counted twice: the unsellable-at-the-3PL refusals do not apply to it.
+ */
+export async function returnsOnlyWarehouseIds(
+  client: Pick<Prisma.TransactionClient, 'externalWmsBinding'>,
+  warehouseIds: readonly (string | null | undefined)[],
+): Promise<Set<string>> {
+  const ids = [...new Set(warehouseIds.filter((id): id is string => Boolean(id)))]
+  if (ids.length === 0) return new Set()
+  const [asReturns, asMain] = await Promise.all([
+    client.externalWmsBinding.findMany({ where: { active: true, returnsWarehouseId: { in: ids } }, select: { returnsWarehouseId: true } }),
+    client.externalWmsBinding.findMany({ where: { warehouseId: { in: ids } }, select: { warehouseId: true } }),
+  ])
+  const main = new Set(asMain.map((b) => b.warehouseId))
+  return new Set(asReturns.flatMap((b) => (b.returnsWarehouseId && !main.has(b.returnsWarehouseId) ? [b.returnsWarehouseId] : [])))
+}
+
+/**
  * The refund dialog's counterpart of the returns-inbox rule: units that shipped from a warehouse bound to a warehouse system (or an
  * order the warehouse system holds, a SYNCED push link) come back to that 3PL, where the warehouse system counts them again. With the
  * switch on, such an UNSELLABLE return cannot be quarantined in IMS (quarantine is IMS-only): the same refusal as the inbox.
@@ -362,19 +383,25 @@ export async function refundReturnsToWmsWarehouse(
     const shippedFrom = [...new Set(bound.map((s) => s.warehouseId))]
     const bindings = await client.externalWmsBinding.findMany({
       where: { warehouseId: { in: shippedFrom } },
-      select: { warehouseId: true, returnsWarehouseId: true, returnsWarehouse: { select: { code: true } } },
+      select: { warehouseId: true, active: true, returnsWarehouseId: true, returnsWarehouse: { select: { code: true } } },
     })
     const warehouseIds = new Set<string>()
     const returnsWarehouseCodes = new Set<string>()
     for (const id of shippedFrom) {
-      const redirected = bindings.filter((b) => b.warehouseId === id && b.returnsWarehouseId)
+      // An inactive binding does not redirect: its units are not booked at a returns warehouse.
+      const redirected = bindings.filter((b) => b.warehouseId === id && b.active && b.returnsWarehouseId)
       if (redirected.length === 0 || redirected.length < bindings.filter((b) => b.warehouseId === id).length) warehouseIds.add(id)
       for (const b of redirected) {
         warehouseIds.add(b.returnsWarehouseId as string)
         if (b.returnsWarehouse) returnsWarehouseCodes.add(b.returnsWarehouse.code)
       }
     }
-    return { warehouseIds: [...warehouseIds], returnsWarehouseCodes: [...returnsWarehouseCodes] }
+    // Units that come back to a returns-only warehouse are not counted by the warehouse system there (Mintsoft keeps that location's stock out of
+    // the bound warehouse until a transfer), so quarantining them in IMS cannot double count: only the other destinations still refuse.
+    const returnsOnly = await returnsOnlyWarehouseIds(client, [...warehouseIds])
+    const remaining = [...warehouseIds].filter((id) => !returnsOnly.has(id))
+    if (remaining.length === 0) return null
+    return { warehouseIds: remaining, returnsWarehouseCodes: [...returnsWarehouseCodes] }
   }
   const link = await client.wmsOrderPushLink.findFirst({ where: { orderId: params.orderId, state: 'SYNCED' }, select: { id: true } })
   return link ? { warehouseIds: [], returnsWarehouseCodes: [] } : null

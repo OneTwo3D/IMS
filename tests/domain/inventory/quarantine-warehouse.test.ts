@@ -145,14 +145,43 @@ test('a quarantine warehouse may not be the default return warehouse nor take pu
   assert.equal(quarantineWarehouseSettingsRefusal({ ...base, enabled: false, defaultReturnWarehouse: true, availableForPurchaseOrders: true }), null)
 })
 
-test('refund readers follow the binding\'s returns warehouse: units shipped from MIL1 point at RXT2', async () => {
-  const client = (bindings: Array<{ warehouseId: string; returnsWarehouseId: string | null; returnsWarehouse: { code: string } | null }>) => ({
+test('refund readers follow the binding\'s returns warehouse: units shipped from MIL1 point at RXT2 (when RXT2 is also some binding\'s main warehouse it still refuses)', async () => {
+  const client = (bindings: Array<{ warehouseId: string; returnsWarehouseId: string | null; returnsWarehouse: { code: string } | null }>, rxtIsMain: boolean) => ({
     shipment: { findMany: async () => [{ warehouseId: 'mil1' }, { warehouseId: 'mil1' }] },
-    externalWmsBinding: { findMany: async () => bindings },
+    externalWmsBinding: {
+      findMany: async (args: { where: Record<string, unknown> }) => {
+        if ('returnsWarehouseId' in args.where) return bindings.filter((b) => b.returnsWarehouseId).map((b) => ({ returnsWarehouseId: b.returnsWarehouseId }))
+        if ((args.where.warehouseId as { in: string[] }).in.includes('rxt2')) return rxtIsMain ? [{ warehouseId: 'rxt2' }] : []
+        return bindings.map((b) => ({ active: true, ...b }))
+      },
+    },
     wmsOrderPushLink: { findFirst: async () => null },
   }) as never
-  const redirected = await refundReturnsToWmsWarehouse(client([{ warehouseId: 'mil1', returnsWarehouseId: 'rxt2', returnsWarehouse: { code: 'RXT2' } }]), { orderId: 'o1', lineIds: null })
+  const redirected = await refundReturnsToWmsWarehouse(client([{ warehouseId: 'mil1', returnsWarehouseId: 'rxt2', returnsWarehouse: { code: 'RXT2' } }], true), { orderId: 'o1', lineIds: null })
   assert.deepEqual(redirected, { warehouseIds: ['rxt2'], returnsWarehouseCodes: ['RXT2'] })
-  const plain = await refundReturnsToWmsWarehouse(client([{ warehouseId: 'mil1', returnsWarehouseId: null, returnsWarehouse: null }]), { orderId: 'o1', lineIds: null })
+  const plain = await refundReturnsToWmsWarehouse(client([{ warehouseId: 'mil1', returnsWarehouseId: null, returnsWarehouse: null }], false), { orderId: 'o1', lineIds: null })
   assert.deepEqual(plain, { warehouseIds: ['mil1'], returnsWarehouseCodes: [] })
 })
+
+test('refund readers: a returns-only destination is not refused; the main warehouse, mixed bindings and inactive bindings still are', async () => {
+  type B = { warehouseId: string; active?: boolean; returnsWarehouseId: string | null; returnsWarehouse: { code: string } | null }
+  const client = (bindings: B[], returnsBindings: Array<{ returnsWarehouseId: string }> = [], mains: Array<{ warehouseId: string }> = []) => ({
+    shipment: { findMany: async () => [{ warehouseId: 'mil1' }] },
+    externalWmsBinding: {
+      findMany: async (args: { where: Record<string, unknown> }) => {
+        if ('returnsWarehouseId' in args.where) return returnsBindings
+        if ((args.where.warehouseId as { in: string[] } | undefined)?.in?.includes('rxt2')) return mains
+        return bindings.map((b) => ({ active: true, ...b }))
+      },
+    },
+    wmsOrderPushLink: { findFirst: async () => ({ id: 'link' }) },
+  }) as never
+  const rxt: B = { warehouseId: 'mil1', returnsWarehouseId: 'rxt2', returnsWarehouse: { code: 'RXT2' } }
+  assert.equal(await refundReturnsToWmsWarehouse(client([rxt], [{ returnsWarehouseId: 'rxt2' }]), { orderId: 'o1', lineIds: null }), null, 'returns-only: allowed')
+  assert.notEqual(await refundReturnsToWmsWarehouse(client([rxt], [{ returnsWarehouseId: 'rxt2' }], [{ warehouseId: 'rxt2' }]), { orderId: 'o1', lineIds: null }), null, 'returns warehouse that is also a main warehouse: refused')
+  assert.deepEqual(await refundReturnsToWmsWarehouse(client([{ ...rxt, returnsWarehouseId: null, returnsWarehouse: null }]), { orderId: 'o1', lineIds: null }), { warehouseIds: ['mil1'], returnsWarehouseCodes: [] }, 'no returns warehouse: main refused')
+  assert.deepEqual(await refundReturnsToWmsWarehouse(client([{ ...rxt, active: false }]), { orderId: 'o1', lineIds: null }), { warehouseIds: ['mil1'], returnsWarehouseCodes: [] }, 'inactive binding does not redirect')
+  const mixed = await refundReturnsToWmsWarehouse(client([rxt, { ...rxt, returnsWarehouseId: null, returnsWarehouse: null }], [{ returnsWarehouseId: 'rxt2' }]), { orderId: 'o1', lineIds: null })
+  assert.deepEqual(mixed?.warehouseIds, ['mil1'], 'a binding of the same warehouse without a returns warehouse keeps the refusal')
+})
+

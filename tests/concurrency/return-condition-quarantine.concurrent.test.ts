@@ -750,3 +750,107 @@ test('a refund booked into quarantine is physical-return proof when a person mad
   assert.equal(bySync.success, true, bySync.error)
   assert.equal(await held(sync.orderId), 1, 'the storefront sync booking into quarantine is a refund quantity alone: held, not proof')
 })
+
+/** A returns-only warehouse (not for sale, not synced) to point a binding's Returns go to at, removed after the world's own teardown. */
+async function seedReturnsOnlyWarehouse(w: World, t: { after: (fn: () => Promise<void>) => void }) {
+  const { db } = await loadDeps()
+  const rxt = await db.warehouse.create({ data: { code: `QX${w.tag.slice(0, 8)}`, name: `qc returns only ${w.tag}`, type: 'STANDARD', availableForSale: false, syncToStore: false }, select: { id: true, code: true } })
+  t.after(async () => {
+    await db.externalWmsBinding.deleteMany({ where: { returnsWarehouseId: rxt.id } })
+    await db.stockLevel.deleteMany({ where: { warehouseId: rxt.id } })
+    await db.warehouse.deleteMany({ where: { id: rxt.id } })
+  })
+  return rxt
+}
+
+test('Mintsoft returns inbox: an unsellable return staged in a returns-only warehouse may be quarantined; one staged in the main warehouse is still refused', SKIP, async (t) => {
+  const w = await seedWorld({ orders: 1 })
+  const rxt = await seedReturnsOnlyWarehouse(w, t)
+  t.after(() => w.teardown())
+  const { db, mintsoft, quarantine } = await loadDeps()
+  await setSwitch(true)
+  await enableWmsPlugin(t)
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `qc-${w.tag}` }, select: { id: true } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: w.main.id, connector: 'mintsoft', externalWarehouseId: `qc-ext-${w.tag}`, stockSyncMode: 'NOTIFICATION_ONLY', returnsWarehouseId: rxt.id }, select: { id: true } })
+  await db.costLayer.create({ data: { productId: w.product.id, warehouseId: w.main.id, receivedQty: '1', remainingQty: '1', unitCostBase: '45' } })
+  await db.stockLevel.update({ where: { productId_warehouseId: { productId: w.product.id, warehouseId: w.main.id } }, data: { quantity: '1' } })
+  const row = async (suffix: string, warehouseId: string) => {
+    const inbox = await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `QC-RXT-${suffix}-${w.tag}`, productId: w.product.id, sku: w.product.sku, qty: 1, status: 'NEW', warehouseId } as never, select: { id: true } })
+    w.inboxIds.push(inbox.id)
+    return inbox.id
+  }
+  const inMain = await row('MAIN', w.main.id)
+  const inRxt = await row('RXT', rxt.id)
+
+  // Staged in the binding's MAIN warehouse: refused as before, nothing written.
+  const refused = await mintsoft.restockMintsoftReturnInboxItem({ id: inMain, warehouseId: w.qar.id, condition: 'UNSELLABLE' })
+  assert.equal(refused.success, false)
+  assert.equal(refused.error, quarantine.wmsUnsellableReturnRefusal({ mode: 'IMS_MASTER' }))
+  assert.deepEqual(await stockAt(w, w.qar.id), { qty: 0, reserved: 0, layers: [] })
+
+  // Staged in the returns-only warehouse: allowed into quarantine, refused into an ordinary warehouse (the general condition rule).
+  const wrongWarehouse = await mintsoft.restockMintsoftReturnInboxItem({ id: inRxt, warehouseId: w.main.id, condition: 'UNSELLABLE' })
+  assert.equal(wrongWarehouse.success, false)
+  assert.doesNotMatch(wrongWarehouse.error ?? '', /3PL warehouse/)
+  assert.match(wrongWarehouse.error ?? '', /quarantine/i)
+  const booked = await mintsoft.restockMintsoftReturnInboxItem({ id: inRxt, warehouseId: w.qar.id, condition: 'UNSELLABLE' })
+  assert.equal(booked.success, true, booked.error)
+  assert.equal((await stockAt(w, w.qar.id)).qty, 1, 'booked Unsellable straight into quarantine')
+  assert.equal((await db.wmsReturnsInbox.findUniqueOrThrow({ where: { id: inRxt }, select: { status: true } })).status, 'RESTOCKED')
+
+  // An inactive binding does not make its returns warehouse returns-only.
+  const again = await row('RXT2', rxt.id)
+  await db.externalWmsBinding.update({ where: { id: binding.id }, data: { active: false } })
+  assert.equal((await mintsoft.restockMintsoftReturnInboxItem({ id: again, warehouseId: w.qar.id, condition: 'UNSELLABLE' })).success, false)
+  // A binding with no returns warehouse: its main warehouse stays refused.
+  await db.externalWmsBinding.update({ where: { id: binding.id }, data: { active: true, returnsWarehouseId: null } })
+  assert.equal((await mintsoft.restockMintsoftReturnInboxItem({ id: inMain, warehouseId: w.qar.id, condition: 'UNSELLABLE' })).success, false)
+})
+
+test('refund dialog: an unsellable return of units whose binding returns to a returns-only warehouse may be quarantined; the main warehouse and a binding with no returns warehouse still refuse', SKIP, async (t) => {
+  const w = await seedWorld({ orders: 2 })
+  const rxt = await seedReturnsOnlyWarehouse(w, t)
+  t.after(() => w.teardown())
+  const { db, sales, quarantine } = await loadDeps()
+  await setSwitch(true)
+  await enableWmsPlugin(t)
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `qc-${w.tag}` }, select: { id: true } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: w.main.id, connector: 'mintsoft', externalWarehouseId: `qc-ext-${w.tag}`, stockSyncMode: 'NOTIFICATION_ONLY' }, select: { id: true } })
+  const r = returnLine(w, 0)
+
+  // No returns warehouse on the binding: refused as before.
+  const noReturns = await sales.createRefund(r.orderId, r.lines, 'qc return', w.qar.id, { returnCondition: 'UNSELLABLE' })
+  assert.equal(noReturns.success, false)
+  assert.equal(noReturns.error, quarantine.wmsUnsellableRefundRefusal({ mode: 'IMS_MASTER' }))
+  assert.equal(await db.salesOrderRefund.count({ where: { orderId: r.orderId } }), 0)
+
+  // A returns-only warehouse on an INACTIVE binding does not redirect (and no longer counts as returns-only): still refused.
+  await db.externalWmsBinding.update({ where: { id: binding.id }, data: { returnsWarehouseId: rxt.id, active: false } })
+  assert.equal((await sales.createRefund(r.orderId, r.lines, 'qc return', w.qar.id, { returnCondition: 'UNSELLABLE' })).success, false)
+
+  // Active binding with a returns-only warehouse: the unit may go straight into quarantine.
+  await db.externalWmsBinding.update({ where: { id: binding.id }, data: { active: true } })
+  const allowed = await sales.createRefund(r.orderId, r.lines, 'qc return', w.qar.id, { returnCondition: 'UNSELLABLE' })
+  assert.equal(allowed.success, true, allowed.error)
+  assert.equal((await stockAt(w, w.qar.id)).qty, 1)
+})
+
+test('deactivating a Mintsoft binding clears its returns warehouse and logs it, so that warehouse can be bound again', SKIP, async (t) => {
+  const w = await seedWorld({ orders: 1 })
+  const rxt = await seedReturnsOnlyWarehouse(w, t)
+  t.after(() => w.teardown())
+  const { db, mintsoft } = await loadDeps()
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `qc-${w.tag}` }, select: { id: true } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: w.main.id, connector: 'mintsoft', externalWarehouseId: `qc-ext-${w.tag}`, returnsWarehouseId: rxt.id }, select: { id: true } })
+  const { isAnotherBindingsReturnsWarehouse } = await import('@/lib/domain/inventory/wms-returns-warehouse')
+  assert.equal(await isAnotherBindingsReturnsWarehouse(db, rxt.id, null), true)
+  const result = await mintsoft.deleteMintsoftBinding(binding.id)
+  assert.equal(result.success, true)
+  const after = await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true, returnsWarehouseId: true } })
+  assert.deepEqual(after, { active: false, returnsWarehouseId: null })
+  assert.equal(await isAnotherBindingsReturnsWarehouse(db, rxt.id, null), false)
+  const logged = await db.activityLog.findFirst({ where: { entityId: binding.id, action: 'mintsoft_binding_deactivated' }, select: { description: true, metadata: true } })
+  assert.match(logged?.description ?? '', /returns warehouse was cleared/)
+  assert.equal((logged?.metadata as { clearedReturnsWarehouseId?: string } | null)?.clearedReturnsWarehouseId, rxt.id)
+  await db.activityLog.deleteMany({ where: { entityId: binding.id } })
+})

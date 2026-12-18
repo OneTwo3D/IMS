@@ -1,5 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
-import { wmsReturnRestockRefusal, type ReturnCondition } from '@/lib/domain/inventory/quarantine-warehouse'
+import { returnsOnlyWarehouseIds, wmsReturnRestockRefusal, type ReturnCondition } from '@/lib/domain/inventory/quarantine-warehouse'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { applyReturnInboundStockTx, type RefundReturnRow } from '@/lib/domain/sales/refund-service'
 import { loadReturnParcelLedger } from '@/lib/domain/inventory/return-parcel-ledger'
@@ -102,8 +102,11 @@ export async function restockWmsReturnInboxTx(
   // The write-off route of an unsellable unit depends on the binding of the warehouse the return arrived at (the inbox row's own warehouse,
   // set from the binding when it was polled); only read when that refusal can fire.
   // An unsellable unit at the 3PL is refused; its write-off route is read AFTER this transaction rolls back (not under the row lock).
-  if (conditionCheck && data.condition === 'UNSELLABLE') throw new UnsellableAtThreePlRefusal(item.warehouseId)
-  const conditionRefusal = wmsReturnRestockRefusal({ enabled: conditionCheck, condition: data.condition ?? null, warehouse })
+  // Exception: a return staged in a binding's returns-only warehouse (not any binding's main warehouse) is not counted by the warehouse system,
+  // so it may be booked Unsellable straight into an IMS quarantine warehouse (the general condition rule below still applies).
+  const returnsOnly = conditionCheck && data.condition === 'UNSELLABLE' && (await returnsOnlyWarehouseIds(tx, [item.warehouseId])).has(item.warehouseId ?? '')
+  if (conditionCheck && data.condition === 'UNSELLABLE' && !returnsOnly) throw new UnsellableAtThreePlRefusal(item.warehouseId)
+  const conditionRefusal = wmsReturnRestockRefusal({ enabled: conditionCheck, condition: data.condition ?? null, warehouse, returnsOnly })
   if (conditionRefusal) throw new Error(conditionRefusal)
   if (!item.productId) {
     throw new Error(`This ${connectorLabel} return cannot be restocked because its SKU is not mapped to an IMS product.`)

@@ -587,6 +587,20 @@ export function MintsoftClient({ data, configured }: Props) {
     setIsRestockDialogOpen(true)
   }
 
+  const restockItemIsReturnsOnly = restockItemWarehouseCode != null && data.returnsOnlyWarehouseCodes.includes(restockItemWarehouseCode)
+
+  // The warehouse choice depends on the condition for a returns-only return (Unsellable goes to quarantine, Sellable back into stock): reset it.
+  function handleRestockConditionChange(next: '' | 'SELLABLE' | 'UNSELLABLE') {
+    setRestockCondition(next)
+    if (!restockItemIsReturnsOnly) return
+    const wantsQuarantine = next === 'UNSELLABLE'
+    const keep = data.warehouses.find((warehouse) => warehouse.id === restockWarehouseId && warehouse.active && (warehouse.type === 'QUARANTINE') === wantsQuarantine)
+    if (keep) return
+    const pick = data.warehouses.find((warehouse) => warehouse.active && (warehouse.type === 'QUARANTINE') === wantsQuarantine && (wantsQuarantine || warehouse.code === restockItemWarehouseCode))
+      ?? data.warehouses.find((warehouse) => warehouse.active && (warehouse.type === 'QUARANTINE') === wantsQuarantine)
+    setRestockWarehouseId(pick?.id ?? '')
+  }
+
   function handleRestockReturn() {
     setError('')
     startTransition(async () => {
@@ -742,7 +756,7 @@ export function MintsoftClient({ data, configured }: Props) {
                       <option value="">Same as binding warehouse</option>
                       {data.warehouses
                         .filter((warehouse) => warehouse.active || warehouse.id === binding.returnsWarehouseId)
-                        .filter((warehouse) => !data.returnConditionCheckEnabled || warehouse.type !== 'QUARANTINE')
+                        .filter((warehouse) => !data.returnConditionCheckEnabled || (restockCondition === 'UNSELLABLE' && restockItemIsReturnsOnly ? warehouse.type === 'QUARANTINE' : warehouse.type !== 'QUARANTINE'))
                         .filter((warehouse) => warehouse.id === binding.warehouseId || !data.bindings.some((other) => other.active && other.id !== binding.id && other.warehouseId === warehouse.id))
                         // A warehouse that is for sale or synced to the store would offer the returned unit for sale: only the binding's own warehouse (the default) or a not-for-sale, not-synced one.
                         .filter((warehouse) => warehouse.id === binding.warehouseId || warehouse.id === binding.returnsWarehouseId || (!warehouse.availableForSale && !warehouse.syncToStore))
@@ -1551,14 +1565,16 @@ export function MintsoftClient({ data, configured }: Props) {
           {data.returnConditionCheckEnabled && (
             <div className="space-y-1.5">
               <Label className="text-xs">Condition of the returned items</Label>
-              <Select value={restockCondition} onChange={(event) => setRestockCondition(event.target.value as '' | 'SELLABLE' | 'UNSELLABLE')}>
+              <Select value={restockCondition} onChange={(event) => handleRestockConditionChange(event.target.value as '' | 'SELLABLE' | 'UNSELLABLE')}>
                 <option value="">Select the condition</option>
                 <option value="SELLABLE">Sellable: back into stock</option>
                 <option value="UNSELLABLE">Unsellable</option>
               </Select>
               <p className="text-xs text-muted-foreground">
-                {restockCondition === 'UNSELLABLE'
-                  ? `An unsellable unit at the Mintsoft warehouse cannot be quarantined in IMS (quarantine is IMS-only, and Mintsoft would still count it). Restock it as Sellable into the bound warehouse (this clears a return in transit). ${wmsUnsellableWriteOffAdvice((restockItemWarehouseCode ? data.writeOffRouteByWarehouseCode[restockItemWarehouseCode] : undefined) ?? { mode: 'UNKNOWN' })}`
+                {restockCondition === 'UNSELLABLE' && restockItemIsReturnsOnly
+                  ? 'This return is staged in a returns-only warehouse, which Mintsoft keeps out of its stock count, so an unsellable unit can be booked straight into an IMS quarantine warehouse. Choose the quarantine warehouse below.'
+                  : restockCondition === 'UNSELLABLE'
+                  ? `An unsellable unit at the Mintsoft warehouse cannot be quarantined in IMS (quarantine is IMS-only, and Mintsoft would still count it). Restock it as Sellable into the warehouse this return is staged in (this clears a return in transit). ${wmsUnsellableWriteOffAdvice((restockItemWarehouseCode ? data.writeOffRouteByWarehouseCode[restockItemWarehouseCode] : undefined) ?? { mode: 'UNKNOWN' })}`
                   : 'Quarantine is kept in IMS only, so a return held at the Mintsoft warehouse is restocked here only when it is sellable.'}
               </p>
             </div>
@@ -1598,7 +1614,7 @@ export function MintsoftClient({ data, configured }: Props) {
             <Button
               type="button"
               onClick={handleRestockReturn}
-              disabled={isPending || !restockItemId || !restockWarehouseId || (data.returnConditionCheckEnabled && restockCondition !== 'SELLABLE')}
+              disabled={isPending || !restockItemId || !restockWarehouseId || (data.returnConditionCheckEnabled && restockCondition !== 'SELLABLE' && !(restockCondition === 'UNSELLABLE' && restockItemIsReturnsOnly))}
             >
               {isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               Confirm Restock

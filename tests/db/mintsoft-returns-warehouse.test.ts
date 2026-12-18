@@ -82,3 +82,29 @@ test('returns warehouse validation and the SetNull relation', { skip }, async ()
     await db.warehouse.deleteMany({ where: { id: { in: [mil.id, ear.id, rxt.id, off.id, quar.id, sale.id, synced.id] } } })
   }
 })
+
+test('only ACTIVE bindings count in the reverse check, and the quarantine census', { skip }, async () => {
+  const { db, mod } = await world()
+  const quarantineMod = await import('../../lib/domain/inventory/quarantine-warehouse.ts')
+  const tag = randomUUID().slice(0, 8).toUpperCase()
+  const [mil, rxt] = await Promise.all([
+    db.warehouse.create({ data: { code: `MRA-MIL-${tag}`, name: 'MIL', type: 'STANDARD' } }),
+    db.warehouse.create({ data: { code: `MRA-RXT-${tag}`, name: 'RXT', type: 'STANDARD', availableForSale: false } }),
+  ])
+  const conn = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `mra-${tag}` } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: conn.id, warehouseId: mil.id, connector: 'mintsoft', externalWarehouseId: `x-${tag}`, returnsWarehouseId: rxt.id } })
+  try {
+    assert.equal(await mod.isAnotherBindingsReturnsWarehouse(db, rxt.id, null), true)
+    assert.equal((await quarantineMod.loadQuarantineBlockers(db, rxt.id)).wmsBindings, 1)
+    await db.externalWmsBinding.update({ where: { id: binding.id }, data: { active: false } })
+    assert.equal(await mod.isAnotherBindingsReturnsWarehouse(db, rxt.id, null), false, 'an inactive binding no longer holds its returns warehouse')
+    assert.equal((await quarantineMod.loadQuarantineBlockers(db, rxt.id)).wmsBindings, 0)
+    assert.deepEqual([...(await quarantineMod.returnsOnlyWarehouseIds(db, [rxt.id, mil.id]))], [], 'inactive: not returns-only')
+    await db.externalWmsBinding.update({ where: { id: binding.id }, data: { active: true } })
+    assert.deepEqual([...(await quarantineMod.returnsOnlyWarehouseIds(db, [rxt.id, mil.id]))], [rxt.id])
+  } finally {
+    await db.externalWmsBinding.delete({ where: { id: binding.id } })
+    await db.wmsConnection.delete({ where: { id: conn.id } })
+    await db.warehouse.deleteMany({ where: { id: { in: [mil.id, rxt.id] } } })
+  }
+})
