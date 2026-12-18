@@ -340,7 +340,7 @@ export { wmsUnsellableRefundRefusal, wmsUnsellableReturnRefusal, wmsUnsellableWr
 
 /**
  * Which of these warehouses are RETURNS-ONLY: the returns warehouse (Returns go to) of an ACTIVE warehouse binding, and no binding's main
- * warehouse. Mintsoft keeps stock in such a warehouse out of the bound warehouse's count until it is transferred back, so a unit booked there
+ * warehouse. The warehouse system keeps stock in such a warehouse out of the bound warehouse's count until it is transferred back, so a unit booked there
  * (and then to an IMS quarantine warehouse) cannot be counted twice: the unsellable-at-the-3PL refusals do not apply to it.
  */
 export async function returnsOnlyWarehouseIds(
@@ -396,7 +396,7 @@ export async function refundReturnsToWmsWarehouse(
         if (b.returnsWarehouse) returnsWarehouseCodes.add(b.returnsWarehouse.code)
       }
     }
-    // Units that come back to a returns-only warehouse are not counted by the warehouse system there (Mintsoft keeps that location's stock out of
+    // Units that come back to a returns-only warehouse are not counted by the warehouse system there (the warehouse system keeps that location's stock out of
     // the bound warehouse until a transfer), so quarantining them in IMS cannot double count: only the other destinations still refuse.
     const returnsOnly = await returnsOnlyWarehouseIds(client, [...warehouseIds])
     const remaining = [...warehouseIds].filter((id) => !returnsOnly.has(id))
