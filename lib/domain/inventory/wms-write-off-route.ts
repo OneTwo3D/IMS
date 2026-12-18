@@ -132,7 +132,8 @@ export async function loadWmsWriteOffRoute(
   const ids = [...new Set(warehouseIds.filter((id): id is string => Boolean(id)))]
   if (ids.length === 0) return { mode: 'UNKNOWN' }
   const bindings = await client.externalWmsBinding.findMany({
-    where: { OR: [{ warehouseId: { in: ids } }, { returnsWarehouseId: { in: ids } }] },
+    // A deactivated binding keeps its returns warehouse but no longer redirects returns to it (same rule as returnsOnlyWarehouseIds).
+    where: { OR: [{ warehouseId: { in: ids } }, { returnsWarehouseId: { in: ids }, active: true }] },
     select: { ...WRITE_OFF_ROUTE_BINDING_SELECT, warehouseId: true, returnsWarehouseId: true },
   }) as Array<WriteOffRouteBinding & { warehouseId: string; returnsWarehouseId: string | null }>
   // Only a binding's MAIN warehouse reads that binding's route: its stock sync aligns that warehouse. A warehouse that is only some binding's
@@ -159,9 +160,10 @@ export async function writeOffRoutesByWarehouseCode(
   enabledConnectors: readonly string[],
 ): Promise<Record<string, WmsWriteOffRoute>> {
   // A binding's route belongs to its MAIN warehouse only. A warehouse that is only a binding's returns warehouse is not stock-synced (align-down
-  // never touches it), so the unit there is written off in IMS: IMS_MASTER.
+  // never touches it), so the unit there is written off in IMS: IMS_MASTER. Only an ACTIVE binding's returns warehouse counts (a deactivated binding keeps
+  // the value but no longer redirects returns).
   const mainCodes = [...new Set(bindings.map((b) => b.warehouse.code))]
-  const returnsOnlyCodes = [...new Set(bindings.flatMap((b) => (b.returnsWarehouse ? [b.returnsWarehouse.code] : [])))].filter((code) => !mainCodes.includes(code))
+  const returnsOnlyCodes = [...new Set(bindings.flatMap((b) => (b.active && b.returnsWarehouse ? [b.returnsWarehouse.code] : [])))].filter((code) => !mainCodes.includes(code))
   const codes = [...mainCodes, ...returnsOnlyCodes]
   try {
     const context = await loadWriteOffRouteContext(client, bindings.map((b) => b.connector), { enabledConnectors })

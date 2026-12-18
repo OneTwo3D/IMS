@@ -57,3 +57,8 @@ export async function isAnotherBindingsReturnsWarehouse(client: Client, warehous
   })
   return other != null
 }
+
+/** The refusal shown when re-activating a binding whose kept returns warehouse is no longer valid (a deactivated binding's Returns go to cannot be edited, so the fix is on the warehouse or the other binding). */
+export function reactivationReturnsWarehouseRefusal(refusal: string): string {
+  return `This binding cannot be re-activated: its Returns go to warehouse is no longer valid. ${refusal} A deactivated binding's Returns go to cannot be edited: fix the cause on the warehouse itself (or on the other binding) and re-activate the binding again.`
+}
