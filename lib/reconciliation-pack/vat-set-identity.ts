@@ -19,7 +19,7 @@
  *   (xeroReportTaxType of the IMS rate against the live ReportTaxType).
  *   Two more identities close what an equal percentage leaves open: the Woo rate's class against the class its IMS mapping recorded (CLASS_DIFFERS; empty is "standard"),
  *   a positive-percentage Woo rate must apply to shipping (SHIPPING_NOT_TAXED; a zero rate is exempt), the Woo compound flag against the IMS isCompound (COMPOUND_DIFFERS), and the ordered components of the IMS rate against the Xero type's (COMPONENTS_DIFFER, the re-key's componentMeaningDifference).
- *   REGION: IMS has no region field; it records a region only as the name suffix ("PT-30 VAT"). A Woo rate's state must equal it (REGION_DIFFERS), except that a postcode- or city-scoped rate with an EMPTY state is only the note REGION_BY_POSTCODE (the scope carries the region; not a finding); where IMS records none and the Woo rate is regional or shares country and class with another region, it is REGION_UNVERIFIED (a finding, never a pass), so a swapped pair of regional mappings cannot pass.
+ *   REGION: IMS has no region field; it records a region only as the name suffix ("PT-30 VAT"). A Woo rate's state must equal it (REGION_DIFFERS), except that a rate with an EMPTY state whose postcodes all lie inside the known postcode prefixes of that region (REGION_POSTCODE_PREFIXES: Madeira 90-94, Azores 95-99, Canaries 35, 38) is only the note REGION_BY_POSTCODE (not a finding), and an EMPTY-state rate with any other scope (a city, an unknown region, a postcode outside the prefixes, a bare "*") is REGION_UNVERIFIED; where IMS records none and the Woo rate is regional or shares country and class with another region, it is REGION_UNVERIFIED (a finding, never a pass), so a swapped pair of regional mappings cannot pass.
  *
  * Every row carries ZERO OR MORE reasons from a closed list; no reasons means the identity is identical across the systems it is in.
  */
@@ -82,9 +82,43 @@ export const VAT_SET_REASONS = {
 export type VatSetReason = keyof typeof VAT_SET_REASONS
 export const VAT_SET_REASON_LIST = Object.keys(VAT_SET_REASONS) as VatSetReason[]
 
+/**
+ * Known postcode prefixes of regions that a store scopes by postcode alone (WooCommerce defines no states for them), keyed `<COUNTRY>-<REGION as the IMS name states it>`. A region that is not here is never confirmed by postcode.
+ * Madeira PT-30 is 90 to 94, the Azores PT-20 is 95 to 99, the Canary Islands ES-CN are 35 (Las Palmas) and 38 (Santa Cruz de Tenerife).
+ */
+export const REGION_POSTCODE_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  'PT-30': ['90', '91', '92', '93', '94'],
+  'PT-20': ['95', '96', '97', '98', '99'],
+  'ES-CN': ['35', '38'],
+}
+
+/**
+ * Whether EVERY pattern of a WooCommerce postcode scope lies inside the prefixes of the region. Patterns are separated by ";" and may be a prefix with a trailing "*" ("90*"), a range ("9000-9499" or "9000...9499",
+ * equal-length digits, every prefix the range crosses must belong to the region) or an exact code ("9000-001"). A city scope, an empty or bare "*" pattern, an unknown region or any pattern outside the prefixes is false.
+ */
+export function postcodesInsideRegion(postcode: string, city: string, country: string, region: string): boolean {
+  const prefixes = REGION_POSTCODE_PREFIXES[`${country.toUpperCase()}-${region.toUpperCase()}`]
+  if (prefixes === undefined || city.trim() !== '') return false
+  const patterns = postcode.split(';').map((part) => part.trim().toUpperCase())
+  if (patterns.length === 0 || patterns.some((part) => part === '')) return false
+  const width = prefixes[0]!.length
+  const inside = (text: string): boolean => prefixes.some((prefix) => text.startsWith(prefix))
+  return patterns.every((pattern) => {
+    const range = /^(\d+)(?:\.\.\.|-)(\d+)$/.exec(pattern)
+    if (range !== null && range[1]!.length === range[2]!.length && range[1]!.length >= width) {
+      const from = Number(range[1]!.slice(0, width)); const to = Number(range[2]!.slice(0, width))
+      if (to < from || Number(range[1]) > Number(range[2])) return false
+      for (let value = from; value <= to; value += 1) if (!prefixes.includes(String(value).padStart(width, '0'))) return false
+      return true
+    }
+    if (!/^[0-9A-Z][0-9A-Z -]*\*?$/.test(pattern)) return false
+    return inside(pattern.replace(/\*$/, ''))
+  })
+}
+
 /** Informational notes: listed beside a row, never a finding (a row with only notes is identical). */
 export const VAT_SET_NOTES = {
-  REGION_BY_POSTCODE: 'the IMS rate name states a region ("PT-30 VAT" is region 30), but the WooCommerce rate has no state and is scoped by a postcode or a city (a country may define no states at all, as Portugal does): the region is applied by that scope in the store, which R13 cannot verify. Not a difference and not a finding; check the postcodes or the city by hand',
+  REGION_BY_POSTCODE: 'the IMS rate name states a region ("PT-30 VAT" is region 30), but the WooCommerce rate has no state and every postcode of its scope lies inside the known postcode prefixes of that region (a country may define no states at all, as Portugal does): the region is applied by that scope in the store, which R13 cannot fully verify. Not a difference and not a finding; check the postcodes by hand',
 } as const
 export type VatSetNote = keyof typeof VAT_SET_NOTES
 
@@ -230,9 +264,11 @@ export function compareVatSetIdentity(input: VatSetInput): VatSetRow[] {
       const wooState = regionToken(woo.state, wooCountry)
       const hasExtra = woo.postcode.trim() !== '' || woo.city.trim() !== ''
       if (recorded !== null) {
-        // A postcode- or city-scoped store rate with NO state carries its region by that scope (a country may define no states, as Portugal does): not a difference, a note. A non-empty state that differs, or an unscoped mismatch, is still REGION_DIFFERS.
-        if (wooState === '' && hasExtra) notes.push('REGION_BY_POSTCODE')
-        else if (wooState !== recorded) reasons.add('REGION_DIFFERS')
+        // A store rate with NO state that is scoped by postcodes lying entirely inside the postcode prefixes of the recorded region (a country may define no states, as Portugal does) carries its region by that scope: a note, not a difference. Any other scope on a state-less rate (a city, an unknown region, a postcode outside or beyond the region, a bare "*") cannot be confirmed: REGION_UNVERIFIED. A non-empty state that differs, or an unscoped mismatch, is still REGION_DIFFERS.
+        if (wooState === '' && hasExtra) {
+          if (postcodesInsideRegion(woo.postcode, woo.city, wooCountry, recorded)) notes.push('REGION_BY_POSTCODE')
+          else reasons.add('REGION_UNVERIFIED')
+        } else if (wooState !== recorded) reasons.add('REGION_DIFFERS')
         else if (hasExtra) reasons.add('REGION_UNVERIFIED')
       } else if (wooState !== '' || hasExtra || (regionsByCountryClass.get(`${wooCountry}|${normaliseClass(woo.class)}`)?.size ?? 0) > 1) reasons.add('REGION_UNVERIFIED')
       // Same rule as the VAT difference report (WOO_SHIPPING_NOT_TAXED), judged on its reference percentage: the ACTIVE live Xero type's, else the IMS rate's. Only for a rate that report also judges (an in-scope IMS rate).

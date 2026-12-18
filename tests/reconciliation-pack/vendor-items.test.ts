@@ -505,3 +505,16 @@ test('the routes: completed is added by the reconcile sweeps and delivered by th
   assert.ok(read('lib/connectors/woocommerce/sync/withdrawal.ts').includes("export const WDRAW_SUBMITTED_STATUS_KEY = 'wc_withdrawal_submitted_status'") && read('lib/connectors/woocommerce/sync/withdrawal.ts').includes("export const WDRAW_APPROVED_STATUS_KEY = 'wc_withdrawal_approved_status'"))
   assert.ok(read('lib/connectors/woocommerce/sync/withdrawal.ts').includes("DEFAULT_WDRAW_SUBMITTED_STATUS = 'pending-wdraw'") && read('lib/connectors/woocommerce/sync/withdrawal.ts').includes("DEFAULT_WDRAW_APPROVED_STATUS = 'withdrawn'"))
 })
+
+test('R13: a Madeira-shaped store rate (no state, postcodes 90* to 94*) on "PT-30 VAT" is no finding and lists the REGION_BY_POSTCODE note key; Azores postcodes on it are a REGION_UNVERIFIED finding', async () => {
+  const madeiraRate = rate('r1', { name: 'PT-30 VAT', rate: '0.2200', countryCode: 'PT' })
+  // A second, unmapped store rate makes the item fail, so its entries are listed; the Madeira rate itself must add nothing to the findings.
+  const run = async (postcode: string) => runVendorItem('R13', context({ rates: [madeiraRate], mappings: [mapping('1')] }, { taxes: [wooTax(1, { name: 'PT-30 VAT', rate: '22.0000', country: 'PT', state: '', postcode }), wooTax(2)] }).ctx)
+  const madeira = await run('90*;91*;92*;93*;94*')
+  assert.deepEqual(keys(madeira, 'onlyIms').filter((key) => key.startsWith('vat-set|woo|') && key.endsWith('|1')), [], 'no finding for the Madeira rate')
+  assert.ok(keys(madeira, 'bothEqual').includes('vat-set|woo|region-by-postcode|1'), 'the note key is listed as a matched key')
+  assert.ok(keys(madeira, 'bothEqual').includes('vat-set|woo|identical|1'), 'beside the identical key')
+  const azores = await run('95*;96*;97*;98*;99*')
+  assert.deepEqual(keys(azores, 'onlyIms').filter((key) => key.endsWith('|1') && key.startsWith('vat-set|woo|')), ['vat-set|woo|region-unverified|1'])
+  assert.ok(!keys(azores, 'bothEqual').includes('vat-set|woo|region-by-postcode|1'))
+})
