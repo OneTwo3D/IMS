@@ -482,7 +482,7 @@ test('LINE DISCOUNT: the net unit follows the purchase-order form\'s rounding: t
   // 9 x 1 less 12.345%: discount 1.11105 -> 1.1111 (half-up), net 7.8889 / 9 = 0.876544...
   const report = [poLine('PO1', 'A', '9', '0', '1', { lineDiscountPercent: '12.345' })]
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876544')])], report)).item.outcome, 'pass')
-  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545')])], report)).item.outcome, 'pass', 'one millionth off a DISCOUNTED unit is a 6-decimal half-tie, tolerated (R7_NET_UNIT_TIE)')
+  assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876545')])], report)).item.outcome, 'pass', 'one millionth off a DISCOUNTED unit is within the 1 millionth per unit allowance on discounted lines (R7_NET_UNIT_TIE)')
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876546')])], report)).item.outcome, 'fail', 'two millionths off is a finding')
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876543')])], report)).item.outcome, 'pass', 'one millionth under is tolerated too')
   assert.equal((await run('R7', [po('PO1', [line('A', '9', '0', '0.876542')])], report)).item.outcome, 'fail')
@@ -601,4 +601,14 @@ test('LINE DISCOUNT PARITY: hand-computed net units pin Math.round(x * 10000) / 
     const got = netUnitPrice(new Dec(price), new Dec(qty), pct)!
     assert.ok(got.minus(new Dec(expected)).abs().lt('0.0000005'), `${qty} x ${price} less ${pct}%: got ${got.toFixed()}`)
   }
+})
+
+// [mutation: the allowance pooled per order, so a discounted line's allowance absorbs an undiscounted line's error]
+test('R7 TIE: the allowance is per line; a large discounted line does not absorb an undiscounted line\'s error in the same order', async () => {
+  // A: 20000 outstanding, 10% off 1 = 0.9 (allowance 0.02 in total). B: 10 outstanding at 2, stored 2.000005 (50 millionths of a pound over)
+  const report = [poLine('PO1', 'A', '20000', '0', '1', { lineDiscountPercent: '10' }), poLine('PO1', 'B', '10', '0', '2')]
+  const bad = await run('R7', [po('PO1', [line('A', '20000', '0', '0.9'), line('B', '10', '0', '2.000005')])], report)
+  assert.equal(bad.item.outcome, 'fail')
+  const ok = await run('R7', [po('PO1', [line('A', '20000', '0', '0.900001'), line('B', '10', '0', '2')])], report)
+  assert.equal(ok.item.outcome, 'pass', 'the discounted line alone may be a millionth per unit off')
 })

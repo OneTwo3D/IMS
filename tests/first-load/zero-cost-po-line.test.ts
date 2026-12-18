@@ -94,7 +94,7 @@ test('expectWarehouses: availableForPurchaseOrders is a boolean when given, and 
 })
 
 // [mutation: the key is always in the digest (every earlier manifest and rehearsal changes digest) / the key is never in the digest (an acceptance edit does not change it)]
-test('digest: acceptZeroCostPoLines is part of the manifest digest only when it lists a line, so a manifest from before the key keeps its digest', () => {
+test('digest: acceptZeroCostPoLines is part of the manifest digest only when it lists a line, so a manifest without any keeps the digest it had', () => {
   const none = digestableManifest(parseApplyManifest(manifestText())) as Record<string, unknown>
   assert.ok(!('acceptZeroCostPoLines' in none), 'an empty list adds no key')
   const some = digestableManifest(parseApplyManifest(manifestText({ acceptZeroCostPoLines: [ZERO_LINE_KEY] }))) as Record<string, unknown>

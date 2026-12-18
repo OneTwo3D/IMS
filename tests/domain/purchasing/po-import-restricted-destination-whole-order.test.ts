@@ -15,6 +15,15 @@ mock.module('@/lib/currencies/fx-table-lock', {
     withFxTableHeldStill: async (fn: (guard: unknown) => unknown) => fn({ lost: false, assertHeld: () => {} }),
   },
 })
+const created: string[] = []
+mock.module('@/app/actions/purchase-orders', {
+  namedExports: {
+    createPurchaseOrder: async (input: { lines: Array<{ sku: string }>; supplierRef?: string }) => {
+      created.push(input.lines.map((l) => l.sku).join('+'))
+      return { success: true, po: { id: `po-${created.length}` } }
+    },
+  },
+})
 mock.module('@/lib/db', {
   namedExports: {
     db: {
@@ -31,10 +40,10 @@ mock.module('@/lib/db', {
 })
 
 const csv = (lines: string[]) => ['orderKey,supplierName,sku,qty,unitCostForeign,destinationWarehouseCode', ...lines].join('\n')
-const form = (text: string) => {
+const form = (text: string, mode = 'preview') => {
   const f = new FormData()
   f.set('file', new File([text], 'po.csv', { type: 'text/csv' }))
-  f.set('mode', 'preview')
+  f.set('mode', mode)
   return f
 }
 
@@ -46,4 +55,11 @@ test('a mixed-destination order is refused whole, in either row order; a clean o
     // O2's one line is creatable; both lines of O1 (the eligible one too) are skipped
     assert.deepEqual({ created: r.proposedChanges.created, skipped: r.proposedChanges.skipped }, { created: 1, skipped: 2 })
   }
+})
+
+test('commit mode: createPurchaseOrder is called for the clean order only, never for the mixed-destination order', async () => {
+  const { importPurchaseOrdersCsv } = await import('@/app/actions/import')
+  created.length = 0
+  const r = await importPurchaseOrdersCsv(form(csv(['O1,Sup,AAA,1,2,OK1', 'O1,Sup,BBB,1,2,NOPO', 'O2,Sup,BBB,1,2,OK1']), 'execute')) as unknown as { created?: number; errors?: string[] }
+  assert.deepEqual(created, ['BBB'], `only O2 (its single BBB line) is created: ${JSON.stringify(r)}`)
 })
