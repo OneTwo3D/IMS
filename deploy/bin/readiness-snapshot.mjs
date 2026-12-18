@@ -17,11 +17,18 @@
 // There is NO checkout fallback. Docker is run with an argument vector (no shell); the container environment (`docker inspect` Config.Env) is
 // parsed literally in this process and filtered to the listed non-secret keys before anything is written: secrets never leave this process.
 //
+// PACK MIRROR (--pack-mirror <dir>). The reconciliation pack's report chain lives INSIDE the container (uid 1001, files 0600, dirs 0700), so the gate,
+// which runs as `ims`, cannot read it. With --pack-mirror this helper copies the chain out with `docker cp` (no shell) into a root-owned staging directory,
+// refuses it whole on a symlink, a non-regular file, a hard link, a name the pack never writes or a tree deeper than the pack's layout, then makes it
+// root:<ims group> 0750/0640, stamps it (MIRROR.json: copy time, slot, release, source) and swaps it into place. The gate reads the mirror with its own
+// unchanged chain verifier and believes it only while the root-written stamp is fresh. Trust moves to root's copy: the container can forge its own chain
+// (as ever) but `ims` cannot forge the mirror. KEEP THE REPORT NAME RULES BELOW IN STEP with lib/reconciliation-pack/{report,constants}.ts (a test compares them).
+//
 // KEEP THE KEY LIST IN STEP with CONFIG_IDENTITY_KEYS in lib/ops/config-identity.ts (a test compares them).
 
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fsyncSync, lchownSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -35,6 +42,11 @@ export const SNAPSHOT_KEYS = [
 const BUILD_ID = /^[A-Za-z0-9_-]{4,64}$/
 const FULL_SHA = /^[0-9a-f]{40}$/
 const LOOPBACK_FRONT_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/
+export const PACK_RUN_ID_RE = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$/
+export const PACK_REPORT_FILE_NAMES = ['reconciliation-pack.json', 'reconciliation-pack.md', 'evidence.jsonl']
+export const PACK_DEFAULT_REPORT_DIR = '/var/lib/onetwoinventory/reconciliation-pack-reports'
+export const PACK_STATE_ROOT = '/var/lib/onetwoinventory/'
+export const PACK_MIRROR_STAMP_FILE = 'MIRROR.json'
 const DOCKER_ENV_PASSTHROUGH = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_RUNTIME_DIR']
 
 export function dockerChildEnv(env = process.env) {
@@ -155,6 +167,119 @@ export function writeSnapshotFile(target, snapshot) {
   }
 }
 
+/** RECONCILIATION_PACK_REPORT_DIR from the container's `docker inspect {{json .Config.Env}}` text; unset means the image default. Throws on anything not strictly under the state volume. */
+export function packSourceDir(envJson) {
+  const parsed = JSON.parse(envJson)
+  if (!Array.isArray(parsed) || !parsed.every((entry) => typeof entry === 'string')) throw new Error('the container environment is not a list of KEY=value strings')
+  const entry = parsed.find((e) => e.startsWith('RECONCILIATION_PACK_REPORT_DIR='))
+  const dir = entry === undefined ? PACK_DEFAULT_REPORT_DIR : entry.slice(entry.indexOf('=') + 1)
+  if (!path.posix.isAbsolute(dir) || dir.split('/').includes('..') || path.posix.normalize(dir) !== dir || !dir.startsWith(PACK_STATE_ROOT) || dir.length <= PACK_STATE_ROOT.length || dir.includes('\0') || dir.endsWith('/')) {
+    throw new Error(`RECONCILIATION_PACK_REPORT_DIR in the container is not a normalised absolute path under ${PACK_STATE_ROOT}`)
+  }
+  return dir
+}
+
+/** The primary gid of `account` from /etc/passwd text. Throws when the account is absent or the line is malformed. */
+export function accountGid(passwdText, account) {
+  for (const line of passwdText.split('\n')) {
+    const fields = line.split(':')
+    if (fields[0] === account) {
+      const gid = Number(fields[3])
+      if (!Number.isInteger(gid) || gid < 0) throw new Error(`the passwd entry of ${account} has no numeric group id`)
+      return gid
+    }
+  }
+  throw new Error(`the account ${account} does not exist on this host`)
+}
+
+/** Walks the copied tree and returns every path with its depth (directories first). Throws on anything the pack never writes. Top level: only run directories are kept (the pack's lock and claim files are not copied on). */
+function vetCopiedChain(root) {
+  const dirs = [root]
+  const files = []
+  for (const name of readdirSync(root)) {
+    const full = path.join(root, name)
+    const info = lstatSync(full)
+    if (!PACK_RUN_ID_RE.test(name)) {
+      // The pack's own lock, reclaim guard and sequence-claim files live beside the runs; the gate never reads them. They do not enter the mirror.
+      rmSync(full, { recursive: true, force: true })
+      continue
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`${name} in the copied chain is not a real directory`)
+    dirs.push(full)
+    for (const inner of readdirSync(full)) {
+      const file = path.join(full, inner)
+      const fileInfo = lstatSync(file)
+      if (!PACK_REPORT_FILE_NAMES.includes(inner)) throw new Error(`${name}/${inner} in the copied chain is not a file the pack writes`)
+      if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) throw new Error(`${name}/${inner} in the copied chain is not a regular file`)
+      if (fileInfo.nlink > 1) throw new Error(`${name}/${inner} in the copied chain has more than one link`)
+      files.push(file)
+    }
+  }
+  return { dirs, files }
+}
+
+/**
+ * Copies the container's reconciliation-pack chain to `target`, root-owned and group-readable by `imsGid`, with a MIRROR.json stamp. Throws on any problem; the
+ * staging directory is removed and a previous mirror is left in place unless the swap itself had started. `deps.docker` is the argument-vector docker runner;
+ * `deps.chown(path, uid, gid)` defaults to lchown.
+ */
+export function mirrorPackChain({ name, slot, release, envJson, target, imsGid }, deps, now = new Date()) {
+  const source = packSourceDir(envJson)
+  const chown = deps.chown ?? ((file, uid, gid) => lchownSync(file, uid, gid))
+  const parent = path.dirname(target)
+  try {
+    const existing = lstatSync(target)
+    if (existing.isSymbolicLink() || !existing.isDirectory()) throw new Error(`${target} exists and is not a directory (a symlink or file is never replaced)`)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const staging = path.join(parent, `.pack-mirror-${randomBytes(8).toString('hex')}`)
+  const old = path.join(parent, `.pack-mirror-old-${randomBytes(8).toString('hex')}`)
+  mkdirSync(staging, { mode: 0o700 }) // not recursive: EEXIST is a refusal. It stays root:0700 throughout: docker cp may give the COPY the container's uid, and that uid must not be able to reach it.
+  const copy = path.join(staging, 'chain')
+  let swapped = false
+  try {
+    mkdirSync(copy, { mode: 0o700 })
+    try {
+      deps.docker(['cp', `${name}:${source}/.`, copy])
+    } catch (error) {
+      // A source that does not exist yet (the pack never ran) is an empty mirror: the gate then reports "no report".
+      if (!/no such (container:path|file or directory)|could not find the file/i.test(String(error.message ?? error))) throw new Error(`docker cp of the pack chain failed (${String(error.message ?? error).split('\n')[0]})`)
+    }
+    const { dirs, files } = vetCopiedChain(copy)
+    for (const file of files) { chown(file, 0, imsGid); chmodSync(file, 0o640) }
+    for (const dir of dirs.slice(1)) { chown(dir, 0, imsGid); chmodSync(dir, 0o750) }
+    const stamp = path.join(copy, PACK_MIRROR_STAMP_FILE)
+    let fd = null
+    try {
+      fd = openSync(stamp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
+      writeSync(fd, `${JSON.stringify({ version: 1, copiedAt: now.toISOString(), slot, release, sourceDir: source }, null, 2)}\n`)
+      fsyncSync(fd)
+      closeSync(fd)
+      fd = null
+    } finally {
+      if (fd !== null) closeSync(fd)
+    }
+    chown(stamp, 0, imsGid)
+    chmodSync(stamp, 0o640)
+    chown(copy, 0, imsGid)
+    chmodSync(copy, 0o750)
+    let hadOld = true
+    try { renameSync(target, old) } catch (error) { if (error.code !== 'ENOENT') throw error; hadOld = false }
+    swapped = true
+    renameSync(copy, target)
+    if (hadOld) rmSync(old, { recursive: true, force: true })
+    rmSync(staging, { recursive: true, force: true })
+    return { runs: dirs.length - 1, source }
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true })
+    // A failed swap puts the previous mirror back (it is still stamped, so it ages out); with none to restore the gate finds no mirror and fails closed.
+    if (swapped && !existsSync(target)) { try { renameSync(old, target) } catch { /* nothing to restore */ } }
+    try { rmSync(old, { recursive: true, force: true }) } catch { /* left for the next run to remove by hand */ }
+    throw error
+  }
+}
+
 /**
  * The interpreter running this file is trusted code only if it is root's: the real path of `process.execPath` and every directory above it must be owned
  * by root and not writable by group or others (a `node` under an `ims`-owned directory, nvm say, would run `ims`'s binary as root). Returns the problem or null.
@@ -176,16 +301,33 @@ export function interpreterProblem(execPath = process.execPath, stat = (p) => ls
   }
 }
 
+/** Strict argument parsing: `--out <file>` is required; `--pack-mirror <dir>` and `--pack-mirror-account <name>` are optional, each once. Returns { out, mirror, account } or null. */
+export function parseArgs(argv) {
+  const out = { out: undefined, mirror: undefined, account: 'ims' }
+  const seen = new Set()
+  for (let i = 0; i < argv.length; i += 2) {
+    const flag = argv[i]
+    const value = argv[i + 1]
+    if (!['--out', '--pack-mirror', '--pack-mirror-account'].includes(flag) || seen.has(flag) || !value || value.startsWith('--')) return null
+    seen.add(flag)
+    if (flag === '--out') out.out = value
+    else if (flag === '--pack-mirror') out.mirror = value
+    else out.account = value
+  }
+  if (!out.out) return null
+  if (seen.has('--pack-mirror-account') && !seen.has('--pack-mirror')) return null
+  return out
+}
+
 function main(argv) {
-  const at = argv.indexOf('--out')
-  const out = at >= 0 ? argv[at + 1] : undefined
-  if (argv.length !== 2 || at !== 0 || !out || out.startsWith('--')) { console.error('Usage: readiness-snapshot.mjs --out <file>'); return 2 }
+  const args = parseArgs(argv)
+  if (args === null) { console.error('Usage: readiness-snapshot.mjs --out <file> [--pack-mirror <dir> [--pack-mirror-account <name>]]'); return 2 }
   if (typeof process.getuid === 'function' && process.getuid() !== 0) { console.error('Refusing: run as root (docker and the serving container are needed, and the file must be root-owned).'); return 2 }
   const interpreter = interpreterProblem()
   if (interpreter) { console.error(`Refusing: the node binary running this helper is not root's (${interpreter}). Run it as: /usr/bin/node ${process.argv[1]} --out <file>`); return 2 }
   let served
   try { served = readServedDeployment() } catch (error) { console.error(`Refusing: ${error.message}`); return 1 }
-  const target = path.resolve(out)
+  const target = path.resolve(args.out)
   try {
     writeSnapshotFile(target, buildSnapshot(served))
   } catch (error) {
@@ -193,6 +335,20 @@ function main(argv) {
     return 1
   }
   console.error(`Wrote the deployment snapshot of slot ${served.slot} (release ${served.release}, ${Object.keys(served.env).length} listed configuration keys) to ${target}`)
+  if (args.mirror !== undefined) {
+    const mirrorTarget = path.resolve(args.mirror)
+    try {
+      const deps = defaultDeps()
+      const name = `ims-${served.slot}`
+      const envJson = deps.docker(['inspect', '--format', '{{json .Config.Env}}', name]).trim()
+      const imsGid = accountGid(readFileSync('/etc/passwd', 'utf8'), args.account)
+      const result = mirrorPackChain({ name, slot: served.slot, release: served.release, envJson, target: mirrorTarget, imsGid }, deps)
+      console.error(`Mirrored ${result.runs} reconciliation pack run(s) from ${result.source} in ${name} to ${mirrorTarget} (root-owned, group-readable by ${args.account}).`)
+    } catch (error) {
+      console.error(`Refusing: the reconciliation pack mirror was not made (${error.message}).`)
+      return 1
+    }
+  }
   return 0
 }
 

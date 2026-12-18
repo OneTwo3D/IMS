@@ -177,7 +177,7 @@ function defaultDeps(env: Record<string, string | undefined>, snapshotFile: stri
     readNewestRehearsal: (dir) => readNewestRehearsal(dir, verifyPublishedReport, rehearsalTrustPolicy()),
     readApplyRun: defaultReadApplyRun,
     readApplyReports,
-    readNewestPackReport,
+    readNewestPackReport: (dir, at) => readNewestPackReport(dir, at),
     readSystemIdentifier: defaultReadSystemIdentifier,
     readStorefrontTaxMappings: defaultReadStorefrontTaxMappings,
     env,

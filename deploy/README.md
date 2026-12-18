@@ -285,7 +285,7 @@ Every `child_process` call in `app/` and `lib/` was checked:
 | `crontab` | in-app Scheduler reconciliation (`lib/crontab-reconcile*.ts`) | No: there is no cron daemon in the container. Schedule the cron endpoints externally with `CRON_SECRET` |
 | file scanner (for example `clamscan`) | `lib/security/file-scan.ts`, only when `FILE_SCAN_COMMAND` / `FILE_SCAN_COMMAND_ARGV` is configured | No: none is configured by default. Deployments that enable upload scanning must supply the scanner (a derived image or a sidecar) |
 | `git` | `lib/ops/build-identity.ts`, used only by the operator readiness-gate commands | No: those commands are not run from the container |
-| `docker` | `deploy/bin/readiness-snapshot.mjs` (installed root-owned to `/usr/local/lib/ims-deploy/` by host-bootstrap.sh, run by root under a root-owned `node`: `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json`, a root-owned non-sticky directory host-bootstrap creates): inspects the serving slot's container and reads `/app/RELEASE_SHA`, `/app/.next/BUILD_ID` and its listed environment keys into a root-owned snapshot file | No: run on the host (see docs/installation.md, "How it feeds the go/no-go gate"). The image carries `/app/RELEASE_SHA` (build argument `IMS_RELEASE_SHA`, passed by image.yml) |
+| `docker` | `deploy/bin/readiness-snapshot.mjs` (installed root-owned to `/usr/local/lib/ims-deploy/` by host-bootstrap.sh, run by root under a root-owned `node`: `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json`, a root-owned non-sticky directory host-bootstrap creates): inspects the serving slot's container and reads `/app/RELEASE_SHA`, `/app/.next/BUILD_ID` and its listed environment keys into a root-owned snapshot file; with `--pack-mirror <dir>` it also `docker cp`s the reconciliation pack chain into a root-owned, stamped mirror for the gate | No: run on the host (see docs/installation.md, "How it feeds the go/no-go gate"). The image carries `/app/RELEASE_SHA` (build argument `IMS_RELEASE_SHA`, passed by image.yml) |
 | `npm` / `tsx` | the readiness-gate commands, and the reconciliation pack child (below) | No: replaced by pre-bundled scripts where the server needs them |
 
 ### Scripts the server starts as children
@@ -597,9 +597,11 @@ writes an upload on a named volume, removes the container, starts a new one on t
 readable by uid 1001. The reconciliation pack's reports are on this mount too
 (`/var/lib/onetwoinventory/reconciliation-pack-reports`, host path `/srv/ims/state/reconciliation-pack-reports`), so replacing the
 container keeps the chain and recurring differences keep maturing across deploys. The readiness gate run on the host cannot read this
-chain today: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001), so
-the gate's reconciliation-pack items R1-R16 are `unreadable` on a container host, and an unreadable item blocks in every phase, so the gate is NO-GO at P0, P1 and P2 on every run until that limit is solved
-(tracked separately). `docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports` only lets you inspect the files; it does not feed the gate. The pack creates the directory itself if it is
+chain directly: the directory and its files are private to uid 1001 (0750/0700/0600), the gate refuses root, and the host `ims` account is a system account with another uid (not 1001).
+It reads a root-made mirror instead: `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json --pack-mirror /var/lib/ims-readiness/reconciliation-pack-reports`
+copies the chain out with `docker cp`, refuses it whole on anything the pack never writes, makes it `root:ims` 0750/0640 and stamps it (`MIRROR.json`, valid 10 minutes), and the gate is run with
+`--pack-report-dir /var/lib/ims-readiness/reconciliation-pack-reports` (docs/installation.md, "The pack chain mirror"). Without the mirror the pack items are `unreadable` and the gate is NO-GO at every phase.
+`docker exec <slot> ls /var/lib/onetwoinventory/reconciliation-pack-reports` only lets you inspect the files; it does not feed the gate. The pack creates the directory itself if it is
 missing. The readiness gate's own reports and the
 first-load apply reports are not on the volume: those commands run from a checkout on the host, never in the container, and the gate
 judges the newest state each run rather than carrying history. Reports left in the old `/var/tmp` location of a container are not migrated (none are known).

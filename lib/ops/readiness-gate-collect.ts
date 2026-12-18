@@ -101,7 +101,7 @@ export type GateDeps = {
   /** Every published apply report in `dir`, each read ONCE, or a reason there is none. Throws when the directory cannot be read. */
   readApplyReports: (dir: string) => ApplyReportsRead
   /** The newest reconciliation pack report in `dir` (by sequence, through the pack's chain reader), or why there is none. Throws when it cannot be classified. */
-  readNewestPackReport: (dir: string) => PackReportRead
+  readNewestPackReport: (dir: string, now: Date) => PackReportRead
   /** The database's cluster system identifier. Throws when it cannot be read. */
   readSystemIdentifier: () => Promise<string>
   /** The storefront tax-rate mappings, the IMS rates they name and the store identity configured now (a read; never calls WooCommerce). Throws when they cannot be read. */
@@ -557,7 +557,7 @@ export async function collectGateResults(options: CollectOptions, deps: GateDeps
   // untrusted, for another installation or phase, or too old for an item's cadence makes that item unreadable, never a pass.
   let packRead: PackReportRead
   try {
-    packRead = deps.readNewestPackReport(options.packReportDir)
+    packRead = deps.readNewestPackReport(options.packReportDir, now)
   } catch (error) {
     // Only the system error CODE reaches the text: the message can carry a path.
     packRead = { untrusted: `the reconciliation pack report location could not be read (${(error as NodeJS.ErrnoException | undefined)?.code ?? 'error'})` }
