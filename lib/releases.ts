@@ -14,6 +14,29 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '9.0.0',
+    date: '2026-12-18',
+    title: 'Returns-only warehouse quarantine booking, whole-order purchase-order import, and reconciliation pack reports on the state volume',
+    summary: 'Breaking release for container hosts (one operator action), no database migration. A Mintsoft return staged in a returns-only warehouse can be booked Unsellable straight into quarantine, and only active bindings hold a returns warehouse. The purchase-order CSV importer creates an order whole or not at all and reads tax rates more strictly. The reconciliation pack report chain moves to the container state volume so recurring differences can mature across deploys. First-load and pack review follow-ups, Re-activate for deactivated Mintsoft bindings.',
+    userMessage: 'IMS 9.0 lets a return staged in a returns-only warehouse such as RXT2 be booked Unsellable straight into quarantine, adds a Re-activate button for deactivated Mintsoft bindings, and makes the purchase-order CSV import create each order whole or not at all.',
+    userHighlights: [
+      'Returns inbox and refund dialog: an Unsellable return staged in a returns-only warehouse can be booked into a quarantine warehouse such as QAR; the restock dialog no longer preselects a quarantine warehouse for an ordinary return.',
+      'Integrations > Mintsoft: a Re-activate button on deactivated bindings (with the usual checks), and the stock sync mode shows its label in the bindings table.',
+      'Purchase-order CSV import: an order is skipped whole when any of its rows is refused; tax rates accept a trailing % and non-numeric values are refused instead of read as blank.',
+    ],
+    technicalHighlights: [
+      'No database migration.',
+      'Reconciliation pack reports: RECONCILIATION_PACK_REPORT_DIR points at /var/lib/onetwoinventory/reconciliation-pack-reports in the container image; production preflight has a new pack-report-dir check; host-bootstrap.sh creates the directory. Unset keeps the old /var/tmp default (stage host unchanged).',
+      'Only active bindings now count in the returns-warehouse reverse check and the quarantine census; re-activating re-validates the binding.',
+      'First load (built, switched off until a first load is run): prepared report format version 2, apply refuses older prepared directories; pack R7 tolerates discounted lines line by line.',
+    ],
+    operatorActions: [
+      'Container hosts only: add RECONCILIATION_PACK_REPORT_DIR=/var/lib/onetwoinventory/reconciliation-pack-reports to /etc/ims/ims.env and re-run deploy/bin/host-bootstrap.sh so /srv/ims/state/reconciliation-pack-reports exists (1001:1001, 0750). The non-container stage host needs no change.',
+      'No database migration in this release.',
+      'First-load operators only: finish or restore any in-flight first-load run before deploying; the prepared report is now format version 2, so re-prepare and re-rehearse old prepared directories.',
+    ],
+  },
+  {
     version: '8.0.0',
     date: '2026-12-17',
     title: 'Mintsoft returns can go to their own warehouse, first-load warehouse codes and PO destinations, and a layout fix',
