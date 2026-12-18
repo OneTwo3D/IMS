@@ -63,6 +63,7 @@ export function assessPackMirrorStamp(parsed: unknown, now: Date): string | null
 }
 
 const MIRROR_FIX = 'run readiness-snapshot.mjs --pack-mirror as root again'
+const CHANGED_WHILE_READ = `the reconciliation pack mirror changed while it was being read; ${MIRROR_FIX}, or simply retry once the helper has finished`
 
 /**
  * The newest report in `dir`, or why there is none. Throws only for an error it cannot classify (the caller makes that unreadable).
@@ -106,7 +107,13 @@ export function readNewestPackReport(dir: string, now: Date = new Date(), stampP
   if (hasStamp) {
     let again: string | null
     try { again = readTrustedRegularFile(stampFile, MAX_STAMP_BYTES, stampPolicy) } catch { again = null }
-    if (again !== stampText) return { untrusted: `the reconciliation pack mirror changed while it was being read; ${MIRROR_FIX}, or simply retry once the helper has finished` }
+    if (again !== stampText) return { untrusted: CHANGED_WHILE_READ }
+  } else {
+    // No stamp was seen at first, but the helper's swap (rename the old mirror aside, rename the new one in) may have fallen between that look and the chain read: the chain would then be the NEW mirror, read under the
+    // default policy with no freshness check and no slot binding. A stamp that exists now (or cannot be looked at) means that may have happened, so nothing is used (fail closed; the next run reads a settled mirror).
+    try { lstatSync(stampFile); return { untrusted: CHANGED_WHILE_READ } } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { untrusted: CHANGED_WHILE_READ }
+    }
   }
   // The code is one of the pack's closed words; nothing from a file reaches the text.
   if (!chain.ok) return { untrusted: `the reconciliation pack report location is not trusted (${chain.code}); a report that another account could have written, or a chain that does not verify, proves nothing, so no report was used` }
