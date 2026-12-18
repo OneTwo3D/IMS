@@ -28,7 +28,7 @@ async function loadDb() {
 }
 type Db = Awaited<ReturnType<typeof loadDb>>
 
-type Verdict = 'propagated' | 'propagated-items-kept'
+type Verdict = 'propagated' | 'propagated-items-kept' | 'addresses-skipped'
 
 /** Erase one customer through the CLUSTER erasure (the operator's path), with an optional storefront verdict from the step, after optional (possibly stale) audit rows. */
 async function erased(db: Db, opts: { staleAuditRows?: string[]; verdict?: Verdict }) {
@@ -53,6 +53,9 @@ test('[erasure record] the Storefront verdict comes from what the step proved in
 
   const kept = await erased(db, { verdict: 'propagated-items-kept' }); ids.push(kept.customerId)
   assert.equal(kept.systems.storefront, 'propagated-items-kept', 'the shop kept some data: not plain "erased"')
+
+  const skipped = await erased(db, { verdict: 'addresses-skipped' }); ids.push(skipped.customerId)
+  assert.equal(skipped.systems.storefront, 'addresses-skipped', 'some order emails were not sent: not plain "erased"')
 
   const stale = await erased(db, { staleAuditRows: ['completed'] }); ids.push(stale.customerId)
   assert.equal(stale.systems.storefront, 'not-attempted', 'a completed row of an earlier request (or of one address) is not proof for this erasure')

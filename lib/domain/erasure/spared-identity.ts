@@ -185,28 +185,3 @@ export async function collisionFor(memberId: string, email: string | null | unde
   }
   return null
 }
-
-/** The shop's answer to "which storefront accounts carry this email?": their customer ids (empty: none). */
-export type WooEmailLookup = { ok: true; wooIds: string[] } | WooReadFailure
-
-/**
- * READ ONLY. Asks the shop (GET /customers?email=...&role=all) which storefront accounts carry `email`, so the storefront step can tell whether an address found on a record's orders
- * belongs to that record's own storefront customer or to somebody else. `read` takes the address in place of a path (the default asks the shop); the same retries and the same single
- * time budget as the account reads. Anything but a list answer is a failure the caller refuses on (fail closed): a 4xx is `refused`, a non-list answer `unreadable`.
- */
-export async function wooCustomerIdsForEmail(email: string, recordId: string, read: WooCustomerReader = (address, signal) => wcFetch('/customers', { email: address, role: 'all', per_page: '100' }, undefined, signal ? { signal } : {})): Promise<WooEmailLookup> {
-  const result = await readWithRetry(read, email, wooReadRetry.now())
-  if (result.error) {
-    const status = statusOf(result.error)
-    const definite = status !== undefined && status !== 429 && status < 500
-    return { ok: false, reason: definite ? 'refused' : 'unavailable', recordId, attempts: result.attempts, ...(definite ? { status } : {}) }
-  }
-  if (!Array.isArray(result.data)) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
-  const ids: string[] = []
-  for (const row of result.data) {
-    const id = row && typeof row === 'object' ? (row as Record<string, unknown>).id : undefined
-    if ((typeof id === 'number' && Number.isInteger(id) && id > 0) || (typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id))) ids.push(String(id))
-    else return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
-  }
-  return { ok: true, wooIds: ids }
-}

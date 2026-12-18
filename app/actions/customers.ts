@@ -576,7 +576,10 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
     ? `${result.heldBackCustomerIds.length} other record${result.heldBackCustomerIds.length === 1 ? ' was' : 's were'} NOT erased and not sent to the storefront: ${result.heldBackCustomerIds.length === 1 ? 'it has' : 'they have'} the same mailbox as a record spared (excluded) from this erasure. Check ${result.heldBackCustomerIds.length === 1 ? 'it' : 'them'} by hand.`
     : null
   const heldIncompleteNote = result.heldBackIncomplete ? 'The list of held-back records may be INCOMPLETE: the person is too large to check in full, so records reachable only through a held-back record may not be listed or protected. Check the contacts that share this person\'s mailboxes by hand.' : null
-  if (!result.success) return { success: false, error: [result.error, heldNote, heldIncompleteNote].filter(Boolean).join(' ') }
+  // Order email addresses that were NOT sent to the storefront (not provably this person's own): said in the success AND the failure result, as a number only.
+  const skipped = storefront.summary.skippedAddresses
+  const skippedNote = skipped > 0 ? `${skipped} other email address${skipped === 1 ? '' : 'es'} on this customer's orders ${skipped === 1 ? 'was' : 'were'} not sent to the storefront (${skipped === 1 ? 'it is' : 'they are'} not provably this person's own). Check ${skipped === 1 ? 'it' : 'them'} by hand in WP admin (Tools > Erase Personal Data).` : null
+  if (!result.success) return { success: false, error: [result.error, heldNote, heldIncompleteNote, skippedNote].filter(Boolean).join(' ') }
   // The operator is told AT THE TIME OF ERASURE what the erasure did not reach: warehouse orders still open hold the person's name and address, and IMS
   // does not write to the live warehouse. The sentence carries a number only.
   const open = result.warehouse.open
@@ -588,8 +591,8 @@ export async function anonymiseCustomer(customerId: string, expectedMemberIds: s
       : `Storefront erasure request${sf.requestIds.length === 1 ? '' : 's'} ${sf.requestIds.map((id) => `#${id}`).join(', ')} completed${sf.replayed > 0 ? ' (already done earlier)' : ''}.`
     : null
   if (open + ambiguous > 0) {
-    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, heldNote, heldIncompleteNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
+    return { success: true, erasedRecords: result.erasedCustomerIds.length, openWarehouseOrders: open, ambiguousWarehouseOrders: ambiguous, warning: [storefrontNote, heldNote, heldIncompleteNote, skippedNote, openWarehouseOrdersWarning(open, ambiguous)].filter(Boolean).join(' ') }
   }
-  const note = [storefrontNote, heldNote, heldIncompleteNote].filter(Boolean).join(' ')
+  const note = [storefrontNote, heldNote, heldIncompleteNote, skippedNote].filter(Boolean).join(' ')
   return note ? { success: true, erasedRecords: result.erasedCustomerIds.length, warning: note } : { success: true, erasedRecords: result.erasedCustomerIds.length }
 }
