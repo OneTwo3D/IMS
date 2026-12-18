@@ -113,4 +113,10 @@ describe('the executor', () => {
     assert.throws(() => planImportCalls('purchase-orders', new TextEncoder().encode(text), 2), (e: unknown) => e instanceof ImportCallError && e.code === 'ORDER_TOO_LARGE' && !/BIG/.test(e.message))
     assert.equal(planImportCalls('purchase-orders', new TextEncoder().encode(text), 3).length, 2, 'control: at the bound it is two calls')
   })
+
+  it('the planner groups order keys trimmed, as the importer does: two spellings of one key are one order', async () => {
+    const { planImportCalls, ImportCallError } = await import('../../lib/first-load/apply/import-calls')
+    const text = 'orderKey,sku\r\nA,1\r\n A ,2\r\nA ,3\r\n'
+    assert.throws(() => planImportCalls('purchase-orders', new TextEncoder().encode(text), 2), (e: unknown) => e instanceof ImportCallError && e.code === 'ORDER_TOO_LARGE')
+  })
 })
