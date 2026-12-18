@@ -1,6 +1,6 @@
 'use server'
 
-import { isAnotherBindingsReturnsWarehouse, validateWmsReturnsWarehouse, WMS_BINDING_IS_RETURNS_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/wms-returns-warehouse'
+import { isAnotherBindingsReturnsWarehouse, reactivationReturnsWarehouseRefusal, validateWmsReturnsWarehouse, WMS_BINDING_IS_RETURNS_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/wms-returns-warehouse'
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
@@ -2528,7 +2528,7 @@ export async function saveMintsoftBinding(
         bindingId: data.id ?? null,
         unchanged: !reactivating && effective === (current?.returnsWarehouseId ?? null),
       })
-      if (refusal) return { success: false, error: reactivating ? `This binding cannot be re-activated: its Returns go to warehouse is no longer valid. ${refusal} Change Returns go to and save again.` : refusal }
+      if (refusal) return { success: false, error: reactivating ? reactivationReturnsWarehouseRefusal(refusal) : refusal }
     }
   }
   // The other direction: an active binding's main warehouse cannot be another binding's returns warehouse (saving, and re-activating an inactive binding).

@@ -46,7 +46,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { MintsoftCourierMapSection, MintsoftOrderDispatchSection, MintsoftSendIossNumberSection } from './mintsoft-courier-map'
 import { Textarea } from '@/components/ui/textarea'
 import { MergeCandidatesSection } from './merge-candidates-section'
-import { restockWarehouseOptions, resolveRestockWarehouseId } from '@/lib/domain/inventory/restock-warehouse-options'
+import { initialRestockWarehouseId, restockWarehouseOptions, resolveRestockWarehouseId } from '@/lib/domain/inventory/restock-warehouse-options'
 import { wmsUnsellableWriteOffAdvice } from '@/lib/domain/inventory/wms-unsellable-advice'
 
 type Props = {
@@ -584,8 +584,8 @@ export function MintsoftClient({ data, configured }: Props) {
     setRestockItemId(item.id)
     setRestockItemSku(item.sku ?? '')
     setRestockItemWarehouseCode(item.warehouseCode)
-    const matchingWarehouse = data.warehouses.find((warehouse) => warehouse.code === item.warehouseCode && warehouse.active)
-    setRestockWarehouseId(matchingWarehouse?.id ?? data.warehouses.find((warehouse) => warehouse.active)?.id ?? '')
+    // Never preselect a warehouse the server would refuse for an ordinary return (a quarantine warehouse while the condition check is on).
+    setRestockWarehouseId(initialRestockWarehouseId(data.warehouses, { conditionCheck: data.returnConditionCheckEnabled, itemWarehouseCode: item.warehouseCode }))
     setRestockCondition('')
     setIsRestockDialogOpen(true)
   }
@@ -750,7 +750,7 @@ export function MintsoftClient({ data, configured }: Props) {
                       className="h-7 w-44 text-xs"
                       aria-label={`Returns go to, for ${binding.warehouseCode}`}
                       value={binding.returnsWarehouseId ?? ''}
-                      disabled={isPending || !binding.active}
+                      disabled={isPending}
                       onChange={(event) => handleChangeReturnsWarehouse(binding, event.target.value)}
                     >
                       <option value="">Same as binding warehouse</option>
@@ -766,7 +766,7 @@ export function MintsoftClient({ data, configured }: Props) {
                           </option>
                         ))}
                     </Select>
-                    <p className="mt-1 max-w-44 text-[11px] text-muted-foreground">Where polled Mintsoft returns are staged and restocked.</p>
+                    <p className="mt-1 max-w-44 text-[11px] text-muted-foreground">Where polled Mintsoft returns are staged and restocked. Must match where Mintsoft really books returns: a separate warehouse here lets unsellable returns go to quarantine, which is counted twice if Mintsoft actually receives them into the main warehouse.</p>
                   </TableCell>
                   <TableCell>
                     <div className="text-sm">{binding.stockSyncMode}</div>

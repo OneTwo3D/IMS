@@ -60,6 +60,10 @@ test('returns warehouse validation and the SetNull relation', { skip }, async ()
     const byCode = await routeMod.writeOffRoutesByWarehouseCode(db, [{ connector: 'mintsoft', active: true, stockSyncMode: 'NOTIFICATION_ONLY', alignmentConfirmedAt: null, discrepancyThresholds: null, alignDownReason: null, connection: { active: true }, warehouse: { code: mil.code }, returnsWarehouse: { code: rxt.code } }], ['mintsoft'])
     assert.equal(byCode[rxt.code]?.mode, 'IMS_MASTER')
     assert.equal(byCode[mil.code]?.mode, 'IMS_MASTER')
+    // A deactivated binding keeps its returns warehouse but no longer redirects returns to it: the server route reads it as unbound.
+    await db.externalWmsBinding.update({ where: { id: milBinding.id }, data: { active: false } })
+    assert.deepEqual(await routeMod.loadWmsWriteOffRoute(db, [rxt.id]), { mode: 'UNKNOWN' }, 'inactive binding: not a returns-only warehouse')
+    await db.externalWmsBinding.update({ where: { id: milBinding.id }, data: { active: true } })
     await db.externalWmsBinding.update({ where: { id: milBinding.id }, data: { returnsWarehouseId: null } })
 
     await db.setting.upsert({ where: { key: settingKey }, create: { key: settingKey, value: 'true' }, update: { value: 'true' } })

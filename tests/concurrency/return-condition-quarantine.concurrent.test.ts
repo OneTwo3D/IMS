@@ -868,5 +868,18 @@ test('deactivating a Mintsoft binding keeps its returns warehouse; reactivating 
   const flagged = await save(true)
   assert.equal(flagged.success, false)
   assert.match(flagged.error ?? '', /available for sale/)
+  assert.equal((await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true } })).active, false)
+
+  // Still refused: re-activating with another invalid value (a for-sale warehouse), nothing changed.
+  const invalid = await mintsoft.saveMintsoftBinding({ id: binding.id, warehouseId: w.main.id, externalWarehouseId: `qc-ext-${w.tag}`, active: true, returnsWarehouseId: rxt.id })
+  assert.equal(invalid.success, false)
+  assert.match(invalid.error ?? '', /available for sale/)
+  assert.equal((await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true } })).active, false)
+
+  // Recoverable: clearing Returns go to on the deactivated binding (as the table does) and re-activating succeeds.
+  const cleared = await mintsoft.saveMintsoftBinding({ id: binding.id, warehouseId: w.main.id, externalWarehouseId: `qc-ext-${w.tag}`, active: false, returnsWarehouseId: null })
+  assert.equal(cleared.success, true, cleared.error)
+  assert.equal((await save(true)).success, true)
+  assert.deepEqual(await db.externalWmsBinding.findUniqueOrThrow({ where: { id: binding.id }, select: { active: true, returnsWarehouseId: true } }), { active: true, returnsWarehouseId: null })
   await db.activityLog.deleteMany({ where: { entityId: binding.id } })
 })
