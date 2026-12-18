@@ -750,7 +750,7 @@ export function MintsoftClient({ data, configured }: Props) {
                       className="h-7 w-44 text-xs"
                       aria-label={`Returns go to, for ${binding.warehouseCode}`}
                       value={binding.returnsWarehouseId ?? ''}
-                      disabled={isPending || !binding.active}
+                      disabled={isPending}
                       onChange={(event) => handleChangeReturnsWarehouse(binding, event.target.value)}
                     >
                       <option value="">Same as binding warehouse</option>
