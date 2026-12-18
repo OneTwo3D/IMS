@@ -9,7 +9,7 @@
  */
 
 import {
-  DEFAULT_PACK_REPORT_DIR, PACK_CHAIN_CODES, PACK_CLI_CODES, PACK_EXIT_CODES, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN,
+  resolvePackReportDir, PACK_CHAIN_CODES, PACK_CLI_CODES, PACK_EXIT_CODES, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN,
 } from '@/lib/reconciliation-pack/constants'
 import {
   PACK_SCHEDULE_NOT_A_FAULT_CODES, PACK_SCHEDULE_FAILURES, PACK_SCHEDULE_PHASES, PACK_SCHEDULE_RECORD_VERSION, PACK_SCHEDULE_REFUSALS,
@@ -44,7 +44,7 @@ const INTERNAL_LINE_RE = /\(treat as inconclusive\): INTERNAL$/m
 const REPORT_LINE_RE = /^Report: (\S+)$/gm
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const REPORT_PATH_RE = new RegExp(`^${escapeRe(DEFAULT_PACK_REPORT_DIR)}/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})/(${escapeRe(PACK_REPORT_JSON)}|${escapeRe(PACK_REPORT_MARKDOWN)})$`)
+const reportPathRe = (): RegExp => new RegExp(`^${escapeRe(resolvePackReportDir())}/([0-9]{8}T[0-9]{6}Z-[0-9a-f]{12})/(${escapeRe(PACK_REPORT_JSON)}|${escapeRe(PACK_REPORT_MARKDOWN)})$`)
 
 export type ParsedPackOutput = {
   /** A code from the pack's own tables, or null. */
@@ -60,7 +60,7 @@ export function parsePackOutput(stderr: string): ParsedPackOutput {
   if (codeLine && CLOSED_COMMAND_CODES.has(codeLine[1]!)) out.code = codeLine[1]!
   else if (INTERNAL_LINE_RE.test(stderr)) out.code = 'INTERNAL'
   for (const match of stderr.matchAll(REPORT_LINE_RE)) {
-    const parsed = REPORT_PATH_RE.exec(match[1]!)
+    const parsed = reportPathRe().exec(match[1]!)
     if (!parsed) continue
     if (out.runId !== null && out.runId !== parsed[1]) { out.runId = null; out.reportJson = null; out.reportMarkdown = null; return out }
     out.runId = parsed[1]!

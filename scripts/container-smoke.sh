@@ -363,7 +363,7 @@ done
 echo "    OK: a cron.d file cron would ignore (group/world-writable, or not owned by root) reads as an unreadable scheduler"
 
 pack_run_id="$(jq -r '.packRunId // empty' "$body")"
-report_json="$(docker exec "$APP_NAME" cat "/var/tmp/ims-reconciliation-pack-reports/${pack_run_id}/reconciliation-pack.json")" || fail "cannot read the published pack report"
+report_json="$(docker exec "$APP_NAME" cat "/var/lib/onetwoinventory/reconciliation-pack-reports/${pack_run_id}/reconciliation-pack.json")" || fail "cannot read the published pack report"
 echo "    pack items: $(printf '%s' "$report_json" | jq -c '[.items[] | {id, outcome, reasons}]')"
 if printf '%s' "$report_json" | jq -e '[.items[].reasons[]?] | any(. == "SOURCE_UNREADABLE")' >/dev/null; then
   fail "a pack item is inconclusive because a source (the scheduler or a feed read) was unreadable"

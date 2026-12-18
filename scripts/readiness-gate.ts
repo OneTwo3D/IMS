@@ -61,7 +61,7 @@ import { readDatabaseUrlFile } from '../lib/ops/database-url-file.ts'
 import { readBuildIdentity } from '../lib/ops/build-identity.ts'
 import { DEFAULT_SNAPSHOT_FILE, confirmStillServing, defaultLiveProbe, readCurrentDeployment } from '../lib/ops/artefact-identity.ts'
 import { readNewestPackReport } from '../lib/ops/readiness-gate-pack.ts'
-import { DEFAULT_PACK_REPORT_DIR } from '../lib/reconciliation-pack/constants.ts'
+import { resolvePackReportDir } from '../lib/reconciliation-pack/constants.ts'
 import { publishGateReport } from '../lib/ops/readiness-gate-publish.ts'
 import { UntrustedPathError, checkAncestors, readTrustedRegularFile, verifyPublishedReport } from '../lib/ops/published-report.ts'
 import { OUTBOUND_CONNECTORS } from '../lib/security/outbound-write-hold-constants.ts'
@@ -91,7 +91,7 @@ ${READINESS_GATE_EXIT_CODES.map((row) => `  ${String(row.code).padStart(2)}  ${r
 `
 
 export function parseGateArgs(argv: readonly string[]): GateCliArgs | { error: string } {
-  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: DEFAULT_PACK_REPORT_DIR, reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, databaseUrlFile: null, json: false, help: false }
+  const out: GateCliArgs = { phase: 'P0', expectGranted: null, acceptances: null, rehearsalDir: DEFAULT_REHEARSAL_DIR, applyReportDir: DEFAULT_APPLY_REPORT_DIR, packReportDir: resolvePackReportDir(), reportDir: DEFAULT_REPORT_DIR, deploymentSnapshot: DEFAULT_SNAPSHOT_FILE, databaseUrlFile: null, json: false, help: false }
   let phase: ReadinessPhase | null = null
   const seen = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {

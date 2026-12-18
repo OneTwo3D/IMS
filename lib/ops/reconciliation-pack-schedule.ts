@@ -7,7 +7,7 @@ import { resolveCronEnablement } from '@/lib/domain/settings/cron-enablement'
 import { buildChildEnv, startNpmScript, type ChildResult, type ChildSpec, type StartedScript } from '@/lib/ops/readiness-gate-collect'
 import { VENDOR_ENV } from '@/lib/reconciliation-pack/cli'
 import { checkAncestors, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
-import { DEFAULT_PACK_REPORT_DIR, MAX_EVIDENCE_BYTES, MAX_REPORT_JSON_BYTES, PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN, PACK_SCHEMA_VERSION } from '@/lib/reconciliation-pack/constants'
+import { PACK_REPORT_DIR_ENV, resolvePackReportDir, MAX_EVIDENCE_BYTES, MAX_REPORT_JSON_BYTES, PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN, PACK_SCHEMA_VERSION } from '@/lib/reconciliation-pack/constants'
 import { RUN_ID_RE, parseReport, sha256Hex, verifyEvidence } from '@/lib/reconciliation-pack/report'
 import { lockPackScheduleSettings } from '@/lib/reconciliation-pack/schedule-lock'
 import { db } from '@/lib/db'
@@ -82,6 +82,10 @@ export type ScheduledPackDeps = {
 /** The child's environment: the gate commands' whitelist, plus the storefront-credential key names ONLY for a vendor-reads run. */
 export function scheduledChildEnv(source: Record<string, string | undefined>, vendorReads: boolean): Record<string, string> {
   const env = buildChildEnv(source)
+  // The child must publish where the verifier (this process) looks: the whitelist would otherwise drop the variable and the child would
+  // fall back to /var/tmp while the verifier reads the state volume.
+  const reportDir = source[PACK_REPORT_DIR_ENV]
+  if (reportDir !== undefined && reportDir !== '') env[PACK_REPORT_DIR_ENV] = reportDir
   if (vendorReads) {
     for (const name of VENDOR_ENV) {
       const value = source[name]
@@ -114,7 +118,7 @@ function adaptRunChild(run: (spec: ChildSpec) => Promise<ChildResult>): (spec: C
  * digest, line count and content the JSON records, the sequence is a positive integer, and the exit code the JSON derived is the
  * exit code the command ended with. Files are read as trusted regular files (never symlinks, owned by root or this account).
  */
-export function verifyNamedPackReport(parsed: ParsedPackOutput, exitCode: number, reportDir: string = DEFAULT_PACK_REPORT_DIR): { sequence: number } | null {
+export function verifyNamedPackReport(parsed: ParsedPackOutput, exitCode: number, reportDir: string = resolvePackReportDir()): { sequence: number } | null {
   try {
     if (parsed.runId === null || !RUN_ID_RE.test(parsed.runId)) return null
     if (checkAncestors(reportDir, 'report directory') !== null) return null

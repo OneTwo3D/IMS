@@ -141,7 +141,8 @@ RUN apt-get update \
       /var/lib/onetwoinventory/backups \
       /var/lib/onetwoinventory/uploads \
       /var/lib/onetwoinventory/public-uploads \
-      /var/lib/onetwoinventory/invoice-pdfs
+      /var/lib/onetwoinventory/invoice-pdfs \
+      /var/lib/onetwoinventory/reconciliation-pack-reports
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000 \
@@ -150,7 +151,8 @@ ENV NODE_ENV=production \
     BACKUP_DIR=/var/lib/onetwoinventory/backups \
     UPLOAD_STORAGE_DIR=/var/lib/onetwoinventory/uploads \
     PUBLIC_UPLOAD_STORAGE_DIR=/var/lib/onetwoinventory/public-uploads \
-    INVOICE_PDF_STORAGE_DIR=/var/lib/onetwoinventory/invoice-pdfs
+    INVOICE_PDF_STORAGE_DIR=/var/lib/onetwoinventory/invoice-pdfs \
+    RECONCILIATION_PACK_REPORT_DIR=/var/lib/onetwoinventory/reconciliation-pack-reports
 
 # Standalone server + its traced node_modules (server.js, package.json, .next/server, node_modules).
 COPY --from=build --chown=1001:1001 /app/.next/standalone ./

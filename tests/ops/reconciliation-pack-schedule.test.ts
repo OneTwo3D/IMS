@@ -381,3 +381,11 @@ test('startNpmScript: a process that cannot be started rejects `spawned` and res
   const result = await started.done
   assert.equal(result.exitCode, null)
 })
+
+test('the scheduled child keeps RECONCILIATION_PACK_REPORT_DIR, so it publishes where the verifier looks', () => {
+  const dir = '/var/lib/onetwoinventory/reconciliation-pack-reports'
+  for (const vendorReads of [false, true]) {
+    assert.equal(scheduledChildEnv({ PATH: '/usr/bin', RECONCILIATION_PACK_REPORT_DIR: dir }, vendorReads).RECONCILIATION_PACK_REPORT_DIR, dir)
+    assert.ok(!('RECONCILIATION_PACK_REPORT_DIR' in scheduledChildEnv({ PATH: '/usr/bin' }, vendorReads)))
+  }
+})
