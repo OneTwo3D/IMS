@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import test, { after } from 'node:test'
 
-import { PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, PACK_MIRROR_LOCK_FILE, PACK_MIRROR_MAX_ENTRIES, accountGid, acquireMirrorLock, assertCopyWithinCaps, describeInvalidation, invalidateMirror, main, mirrorPackChain, packMirrorCaps, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
+import { PACK_DEFAULT_REPORT_DIR, PACK_MIRROR_MAX_BYTES, PACK_REPORT_FILE_NAMES, PACK_RUN_ID_RE, PACK_TMP_NAME_RE, PACK_MIRROR_LOCK_FILE, PACK_MIRROR_MAX_ENTRIES, STALE_STAGING_RE, accountGid, acquireMirrorLock, assertCopyWithinCaps, describeInvalidation, invalidateMirror, main, mirrorPackChain, packMirrorCaps, packSourceDir, parseArgs } from '../../deploy/bin/readiness-snapshot.mjs'
 import { PACK_MIRROR_STAMP_FILE, readNewestPackReport } from '../../lib/ops/readiness-gate-pack.ts'
 import { PACK_EVIDENCE_FILE, PACK_LOCK_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN } from '../../lib/reconciliation-pack/constants.ts'
 import { publishSyntheticRun } from '../../lib/reconciliation-pack/harness.ts'
@@ -608,10 +608,11 @@ test('the lock: a second run that cannot get it stops WITHOUT touching the mirro
   const leftover = path.join(rig.base, '.pack-mirror-old-0123456789abcdef')
   mkdirSync(leftover)
   agedOver(leftover)
-  writeFileSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE), `${process.pid}\n`, { mode: 0o600 })
+  writeFileSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE), `${process.pid} 0\n`, { mode: 0o600 })
   rig.logs.length = 0
   assert.equal(rig.code(), 1)
-  assert.match(rig.logs.join('\n'), /another readiness-snapshot run is working on the pack mirror.*the mirror was not touched/)
+  assert.match(rig.logs.join('\n'), /another readiness-snapshot run is working on the pack mirror.*The mirror was not touched/)
+  assert.ok(rig.logs.some((l) => /Wrote the deployment snapshot/.test(l)), 'the snapshot (it does not touch the mirror) is written before the lock is needed')
   assert.equal(readFileSync(path.join(rig.mirror, PACK_MIRROR_STAMP_FILE), 'utf8'), before, 'the mirror is exactly as it was')
   assert.ok(existsSync(leftover), 'the leftover cleanup did not run')
   assert.ok(existsSync(path.join(rig.base, PACK_MIRROR_LOCK_FILE)), "the other run's lock is not removed by the loser")
@@ -619,6 +620,7 @@ test('the lock: a second run that cannot get it stops WITHOUT touching the mirro
   const refused = main(['--out', rig.out, '--pack-mirror', rig.mirror], { getuid: () => 0, interpreterProblem: () => null, readServed: () => { throw new Error('nginx names green') }, deps: setup(makeSource(1)).deps, log: () => undefined })
   assert.equal(refused, 1)
   assert.ok(existsSync(rig.mirror), 'a busy run never invalidates')
+  assert.equal(readFileSync(path.join(rig.mirror, PACK_MIRROR_STAMP_FILE), 'utf8'), before)
 })
 
 test('the lock: taken and released around a run (also after a refusal); a dead owner is taken over; a live one is not', () => {
@@ -633,7 +635,8 @@ test('the lock: taken and released around a run (also after a refusal); a dead o
   const target = path.join(rig.base, 'mirror')
   const first = acquireMirrorLock(target, deps)
   assert.equal(first.held, true)
-  assert.equal(readFileSync(lockFile, 'utf8').trim(), String(process.pid))
+  assert.match(readFileSync(lockFile, 'utf8'), new RegExp(`^${process.pid} [0-9]+\\n$`))
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.tmp-')), [], 'the temporary file is gone')
   const second = acquireMirrorLock(target, { ...deps, isAlive: () => true })
   assert.equal(second.held, false)
   assert.match(String(second.busy), /another run holds/)
@@ -641,10 +644,10 @@ test('the lock: taken and released around a run (also after a refusal); a dead o
   first.release()
   assert.ok(!existsSync(lockFile))
   // a crashed run's lock (its pid is gone) is taken over
-  writeFileSync(lockFile, '999999\n', { mode: 0o600 })
+  writeFileSync(lockFile, '999999 0\n', { mode: 0o600 })
   const takeover = acquireMirrorLock(target, { ...deps, isAlive: () => false })
   assert.equal(takeover.held, true)
-  assert.equal(readFileSync(lockFile, 'utf8').trim(), String(process.pid))
+  assert.match(readFileSync(lockFile, 'utf8'), new RegExp(`^${process.pid} `))
   assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.stale-')), [], 'no stale-lock debris')
   takeover.release()
   // an unreadable owner (not a pid) is never taken over
@@ -656,13 +659,77 @@ test('the lock: taken and released around a run (also after a refusal); a dead o
   assert.ok(!existsSync(lockFile))
 })
 
-test('the leftover cleanup keeps a lock file (its name is not a staging name)', () => {
+test('the lock name is not a leftover staging name, so the cleanup (which only removes matching directories) never reaches it', () => {
+  assert.ok(!STALE_STAGING_RE.test(PACK_MIRROR_LOCK_FILE))
+  assert.ok(!STALE_STAGING_RE.test(`${PACK_MIRROR_LOCK_FILE}.tmp-0123456789ab`))
+  // and as a directory of that name, aged: the cleanup leaves it alone
   const m = setup(makeSource(1))
-  const lockFile = path.join(m.base, PACK_MIRROR_LOCK_FILE)
-  writeFileSync(lockFile, `${process.pid}\n`)
-  agedOver(lockFile)
+  const dir = path.join(m.base, PACK_MIRROR_LOCK_FILE)
+  mkdirSync(dir)
+  agedOver(dir)
   m.run()
-  assert.ok(existsSync(lockFile))
+  assert.ok(existsSync(dir))
+})
+
+test('the lock: release only removes the file this run made (a lock another run now holds is left alone)', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const mine = acquireMirrorLock(path.join(rig.base, 'mirror'), deps)
+  assert.equal(mine.held, true)
+  linkSync(lockFile, `${lockFile}.keep`) // keeps the old inode allocated, so the new file cannot reuse its number
+  rmSync(lockFile) // taken away (say, by hand), then another run makes its own
+  writeFileSync(lockFile, '4242 7\n', { mode: 0o600 })
+  if (mine.held) mine.release()
+  assert.equal(readFileSync(lockFile, 'utf8'), '4242 7\n', "another run's lock survives a late release")
+})
+
+test('the lock: a reused pid is not the owner (start time differs); the same start time is', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const target = path.join(rig.base, 'mirror')
+  writeFileSync(lockFile, `${process.pid} 1\n`, { mode: 0o600 })
+  const real = acquireMirrorLock(target, deps) // default liveness: this pid exists, and its real start time is not "1" on Linux
+  if (process.platform === 'linux') { assert.equal(real.held, true, 'a live pid with another start time is a different process'); if (real.held) real.release() } else assert.equal(real.held, false)
+  const seen: Array<[number, string]> = []
+  writeFileSync(lockFile, '777 55\n', { mode: 0o600 })
+  const busy = acquireMirrorLock(target, { ...deps, isAlive: (pid: number, start: string) => { seen.push([pid, start]); return true } })
+  assert.equal(busy.held, false)
+  assert.deepEqual(seen, [[777, '55']], 'pid and start time are both passed to the liveness check')
+})
+
+test('the lock: a lock another run replaced while it was being judged stale is given back, not deleted', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  writeFileSync(lockFile, '999999 0\n', { mode: 0o600 })
+  // The seam: between the judgement and the rename another run replaces the dead lock with its own live one.
+  const lockRename = (from: string, to: string) => { rmSync(from); writeFileSync(from, '31337 9\n', { mode: 0o600 }); renameSync(from, to) }
+  const result = acquireMirrorLock(path.join(rig.base, 'mirror'), { ...deps, isAlive: () => false, lockRename })
+  assert.equal(result.held, false)
+  assert.match(String((result as { busy: string }).busy), /took .* while it was being judged stale/)
+  assert.equal(readFileSync(lockFile, 'utf8'), '31337 9\n', 'the live lock is back under its name')
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.includes('.stale-')), [])
+})
+
+test('the lock: an empty or partial lock (a crash, or anyone else) blocks while young and is taken over once older than 30 minutes', () => {
+  const rig = mainRig()
+  const lockFile = path.join(rig.base, PACK_MIRROR_LOCK_FILE)
+  const deps = { rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }
+  const target = path.join(rig.base, 'mirror')
+  for (const junk of ['', '123', '123 ', 'abc def\n']) {
+    writeFileSync(lockFile, junk, { mode: 0o600 })
+    const young = acquireMirrorLock(target, deps)
+    assert.equal(young.held, false, JSON.stringify(junk))
+    assert.match(String((young as { busy: string }).busy), /not a pid yet/)
+    const old = acquireMirrorLock(target, { ...deps, nowMs: Date.now() + 31 * 60_000 })
+    assert.equal(old.held, true, `${JSON.stringify(junk)} older than 30 minutes`)
+    if (old.held) old.release()
+    assert.ok(!existsSync(lockFile))
+  }
+  // a complete lock is made atomically: a crash after the temporary file leaves no lock name behind
+  assert.deepEqual(readdirSync(rig.base).filter((n) => n.startsWith(PACK_MIRROR_LOCK_FILE)), [])
 })
 
 test('caps: the defaults hold, an environment override raises or lowers them, a bad value is a refusal, and both the probe and the copy honour them (LOW-5)', () => {

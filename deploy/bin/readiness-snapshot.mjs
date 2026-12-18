@@ -26,7 +26,7 @@
 // smaller than PACK_MIRROR_MAX_BYTES by `du`; a source that does not exist yet is an empty mirror, any other failure is a refusal), the copy has its own timeout, a copy
 // that holds more than the byte or entry cap is refused, and a copy that holds the pack's run lock (the pack holds it for its WHOLE run) is refused at once: re-run after the pack finishes. A refused refresh REMOVES the previous
 // mirror (an older green report must not outlive a newer red one). Leftover staging directories are removed only when older than half an hour (a concurrent run's live one is not).
-// A cleanup failure after the swap is a warning, not a failure: the new mirror is in place. Only one run works on a mirror at a time: a root-only lock file (O_EXCL) in the mirror's parent covers the whole refresh and the removal after a refusal; a run that cannot get it stops without touching the mirror.
+// A cleanup failure after the swap is a warning, not a failure: the new mirror is in place. Only one run works on a mirror at a time: a root-only lock file in the mirror's parent covers the whole refresh and the removal after a refusal (the deployment snapshot is written first, outside it); a run that cannot get it stops without touching the mirror.
 // The byte and entry caps default to PACK_MIRROR_MAX_BYTES / PACK_MIRROR_MAX_ENTRIES and can be raised (or lowered) with IMS_PACK_MIRROR_MAX_BYTES / IMS_PACK_MIRROR_MAX_ENTRIES in the helper's environment. KEEP THE REPORT NAME RULES BELOW IN STEP with lib/reconciliation-pack/{report,constants}.ts (a test compares them).
 //
 // KEEP THE KEY LIST IN STEP with CONFIG_IDENTITY_KEYS in lib/ops/config-identity.ts (a test compares them).
@@ -77,7 +77,7 @@ export function packMirrorCaps(env = process.env) {
 export const PACK_COPY_TIMEOUT_MS = 180_000
 export const STALE_STAGING_MIN_AGE_MS = 30 * 60_000
 export const PACK_TMP_NAME_RE = /^\.(reconciliation-pack\.json|reconciliation-pack\.md|evidence\.jsonl)\.[0-9a-f]{12}\.tmp$/
-const STALE_STAGING_RE = /^\.pack-mirror-(old-)?[0-9a-f]{16}$/
+export const STALE_STAGING_RE = /^\.pack-mirror-(old-)?[0-9a-f]{16}$/
 const DOCKER_ENV_PASSTHROUGH = ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'XDG_RUNTIME_DIR']
 
 export function dockerChildEnv(env = process.env) {
@@ -420,14 +420,38 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
   }
 }
 
+const LOCK_UNPARSEABLE_STALE_MS = 30 * 60_000
+
+/** The process start time (field 22 of /proc/<pid>/stat, in clock ticks since boot) as text, or '0' when it cannot be read. Together with the pid it tells a process from a later one that reused the pid. */
+function processStartTicks(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    return /^[0-9]+$/.test(fields[19] ?? '') ? fields[19] : '0'
+  } catch {
+    return '0'
+  }
+}
+
+/** True when the process named by a lock is still the one that made it: the pid exists AND (when the start time was recorded and can be read) its start time is the recorded one. */
+function lockOwnerAlive(pid, startTicks) {
+  try { process.kill(pid, 0) } catch (error) { if (error.code !== 'EPERM') return false }
+  if (startTicks === '0') return true
+  const now = processStartTicks(pid)
+  return now === '0' || now === startTicks
+}
+
 /**
- * Takes the root-only lock that serialises runs on one mirror: an O_EXCL file `.pack-mirror.lock` in the mirror's parent (which must be root-controlled, as for the mirror itself),
- * holding the owner's pid. Two runs at once would let the loser delete the winner's fresh mirror or a leftover cleanup delete the winner's aside directory mid-swap, so the caller holds it
- * around the WHOLE refresh or invalidation and a run that cannot get it stops WITHOUT touching the mirror. A lock whose owner pid no longer exists (a crashed run) is taken over: it is
- * renamed away first and the file it held is checked to be the one judged dead, so a lock another run just made is never removed.
- * Returns { held: true, release } (release is safe to call twice), { held: false, busy: <why> } when another run holds it or it could not be made, or { held: true, release } with
- * a no-op release when the parent is not a root-controlled directory (nothing is touched below that either: the refresh and the removal refuse on the same test).
- * `deps.pid` (default process.pid) and `deps.isAlive(pid)` are test seams.
+ * Takes the root-only lock that serialises runs on one mirror: `.pack-mirror.lock` in the mirror's parent (which must be root-controlled, as for the mirror itself), holding "<pid> <start time>".
+ * Two runs at once would let the loser delete the winner's fresh mirror or a leftover cleanup delete the winner's aside directory mid-swap, so the caller holds it around the whole refresh or
+ * invalidation and a run that cannot get it stops WITHOUT touching the mirror.
+ *  - It is made complete or not at all: the content is written to a temporary file, which is hard-linked to the lock name (link fails with EEXIST when the lock exists) and then unlinked, so a crash never leaves an empty lock.
+ *  - `release` removes the lock only if the name still refers to the file this run made (device and inode), never another run's lock.
+ *  - A lock is stale when its owner (pid AND start time, so a reused pid does not count) is gone, or when it is unparseable and older than 30 minutes. A stale lock is renamed away and the moved file checked to be the one judged;
+ *    if it is not, it is linked back. This is best effort, not an atomic compare-and-delete: a third run that creates the lock in the instant between the rename and the link-back makes the give-back fail, and that lock is lost; the window is
+ *    two renames wide and only opens when a crashed run's lock is being replaced at the same moment. Operators can always delete the file by hand.
+ * Returns { held: true, release } (a no-op release when the parent is not a root-controlled directory: the refresh and the removal refuse on the same test, so nothing is touched), or { held: false, busy: <why> }.
+ * Test seams: deps.pid, deps.isAlive(pid, startTicks), deps.lockRename, deps.nowMs.
  */
 export function acquireMirrorLock(target, deps = {}) {
   const parent = path.dirname(target)
@@ -435,38 +459,61 @@ export function acquireMirrorLock(target, deps = {}) {
   const noop = { held: true, release: () => undefined }
   if (!path.isAbsolute(target) || ancestorsProblem(parent, deps.ancestorUids ?? [0], deps.lstat) !== null) return noop
   const pid = deps.pid ?? process.pid
-  const isAlive = deps.isAlive ?? ((other) => { try { process.kill(other, 0); return true } catch (error) { return error.code === 'EPERM' } })
+  const isAlive = deps.isAlive ?? lockOwnerAlive
+  const lockRename = deps.lockRename ?? renameSync
+  const nowMs = deps.nowMs ?? Date.now()
+  const content = `${pid} ${processStartTicks(pid)}\n`
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const tmp = path.join(parent, `${PACK_MIRROR_LOCK_FILE}.tmp-${randomBytes(6).toString('hex')}`)
     let fd = null
     try {
-      fd = openSync(lockFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
-      writeSync(fd, `${pid}\n`)
+      fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
+      writeSync(fd, content)
+      fsyncSync(fd)
       closeSync(fd)
       fd = null
+      const made = lstatSync(tmp)
+      linkSync(tmp, lockFile)
+      unlinkSync(tmp)
       let released = false
-      return { held: true, release: () => { if (released) return; released = true; try { unlinkSync(lockFile) } catch { /* already gone: nothing to release */ } } }
+      return {
+        held: true,
+        release: () => {
+          if (released) return
+          released = true
+          try {
+            const now = lstatSync(lockFile)
+            if (now.dev === made.dev && now.ino === made.ino) unlinkSync(lockFile)
+          } catch { /* already gone: nothing to release */ }
+        },
+      }
     } catch (error) {
-      if (fd !== null) { try { closeSync(fd) } catch { /* the descriptor is already unusable */ } try { unlinkSync(lockFile) } catch { /* it may not be ours to remove; the next run judges it */ } }
+      if (fd !== null) { try { closeSync(fd) } catch { /* the descriptor is already unusable */ } }
+      try { unlinkSync(tmp) } catch { /* it was never made, or is already gone */ }
       if (error.code === 'ENOENT') return noop
       if (error.code !== 'EEXIST') return { held: false, busy: `the lock ${lockFile} could not be made (${error.code ?? error.message})` }
     }
+    // The lock exists: judge it.
+    let judged
     let text
-    try { text = readFileSync(lockFile, 'utf8') } catch (error) { if (error.code === 'ENOENT') continue; return { held: false, busy: `the lock ${lockFile} could not be read (${error.code ?? error.message})` } }
-    const owner = Number(text.trim())
-    if (!/^[0-9]+$/.test(text.trim()) || owner < 1 || isAlive(owner)) return { held: false, busy: `another run holds ${lockFile} (pid ${text.trim().slice(0, 20) || 'unknown'}); if no run is under way, delete that file` }
+    try { judged = lstatSync(lockFile); text = readFileSync(lockFile, 'utf8') } catch (error) { if (error.code === 'ENOENT') continue; return { held: false, busy: `the lock ${lockFile} could not be read (${error.code ?? error.message})` } }
+    const match = /^([0-9]+) ([0-9]+)\n$/.exec(text)
+    const owner = match === null ? 0 : Number(match[1])
+    const stale = match === null ? nowMs - judged.mtimeMs > LOCK_UNPARSEABLE_STALE_MS : owner < 1 || !isAlive(owner, match[2])
+    if (!stale) return { held: false, busy: `another run holds ${lockFile} (${match === null ? 'its content is not a pid yet' : `pid ${owner}`}); if no run is under way, delete that file` }
     const away = `${lockFile}.stale-${randomBytes(6).toString('hex')}`
     try {
-      renameSync(lockFile, away)
-      const moved = readFileSync(away, 'utf8')
-      if (moved !== text) {
-        // We moved a lock another run made after we read it: give it back if the name is still free, and stop either way.
-        try { linkSync(away, lockFile) } catch { /* someone else took the name: that run is its own owner now */ }
+      lockRename(lockFile, away)
+      const moved = lstatSync(away)
+      if (moved.dev !== judged.dev || moved.ino !== judged.ino || readFileSync(away, 'utf8') !== text) {
+        // What was moved is not the lock that was judged (another run replaced it first): give it back if the name is still free, and stop either way.
+        try { linkSync(away, lockFile) } catch { /* the name was taken again: that run owns it */ }
         rmSync(away, { force: true })
         return { held: false, busy: `another run took ${lockFile} while it was being judged stale` }
       }
       rmSync(away, { force: true })
     } catch (error) {
-      if (error.code !== 'ENOENT') return { held: false, busy: `the stale lock ${lockFile} (pid ${owner}) could not be removed (${error.code ?? error.message})` }
+      if (error.code !== 'ENOENT') return { held: false, busy: `the stale lock ${lockFile} could not be removed (${error.code ?? error.message})` }
     }
   }
   return { held: false, busy: `${lockFile} could not be taken (another run is competing for it)` }
@@ -559,30 +606,31 @@ export function main(argv, io = {}) {
   if (uid !== 0) { log('Refusing: run as root (docker and the serving container are needed, and the file must be root-owned).'); return 2 }
   const interpreter = (io.interpreterProblem ?? interpreterProblem)()
   if (interpreter) { log(`Refusing: the node binary running this helper is not root's (${interpreter}). Run it as: /usr/bin/node ${process.argv[1]} --out <file>`); return 2 }
+  // One run at a time per mirror: everything that can touch the mirror (the refresh, the leftover cleanup, the removal after a refusal) happens under the lock. The deployment snapshot does not touch the mirror,
+  // so it is written first and without the lock; a run that cannot get the lock stops before it touches the mirror and says so (it then also does not invalidate: the other run owns the mirror).
+  const busyText = (busy) => `Refusing: another readiness-snapshot run is working on the pack mirror (${busy}). The mirror was not touched; run it again when that run has finished.`
   // Any refusal from here on, when a mirror was asked for, removes the previous mirror (renamed aside, then deleted): it must not stay believed while the snapshot or the deployment is in doubt.
-  const invalidatePrevious = () => (args.mirror === undefined ? '' : ` ${describeInvalidation(invalidateMirror(path.resolve(args.mirror), io.deps ?? {}))}`)
-  // One run at a time per mirror: the lock covers everything below that can touch the mirror (the refresh, the removal after a refusal, the leftover cleanup). A run that cannot get it
-  // stops here, before it reads or writes anything, and says so; the other run owns the mirror.
-  const lock = args.mirror === undefined ? { held: true, release: () => undefined } : acquireMirrorLock(path.resolve(args.mirror), io.deps ?? {})
-  if (!lock.held) { log(`Refusing: another readiness-snapshot run is working on the pack mirror (${lock.busy}). Nothing was changed, the mirror was not touched; run it again when that run has finished.`); return 1 }
-  try {
-    return run()
-  } finally {
-    lock.release()
+  const invalidatePrevious = () => {
+    if (args.mirror === undefined) return ''
+    const mirrorTarget = path.resolve(args.mirror)
+    const lock = acquireMirrorLock(mirrorTarget, io.deps ?? {})
+    if (!lock.held) return ` The pack mirror was not touched: another run holds its lock (${lock.busy}).`
+    try { return ` ${describeInvalidation(invalidateMirror(mirrorTarget, io.deps ?? {}))}` } finally { lock.release() }
   }
-  function run() {
-    let served
-    try { served = (io.readServed ?? readServedDeployment)() } catch (error) { log(`Refusing: ${error.message}.${invalidatePrevious()}`); return 1 }
-    const target = path.resolve(args.out)
-    try {
-      writeSnapshotFile(target, buildSnapshot(served))
-    } catch (error) {
-      log(`Refusing: could not write ${target} (${error.code ?? error.message}).${invalidatePrevious()}`)
-      return 1
+  let served
+  try { served = (io.readServed ?? readServedDeployment)() } catch (error) { log(`Refusing: ${error.message}.${invalidatePrevious()}`); return 1 }
+  const target = path.resolve(args.out)
+  try {
+    writeSnapshotFile(target, buildSnapshot(served))
+  } catch (error) {
+    log(`Refusing: could not write ${target} (${error.code ?? error.message}).${invalidatePrevious()}`)
+    return 1
   }
   log(`Wrote the deployment snapshot of slot ${served.slot} (release ${served.release}, ${Object.keys(served.env).length} listed configuration keys) to ${target}`)
   if (args.mirror !== undefined) {
     const mirrorTarget = path.resolve(args.mirror)
+    const lock = acquireMirrorLock(mirrorTarget, io.deps ?? {})
+    if (!lock.held) { log(busyText(lock.busy)); return 1 }
     let deps = io.deps
     try {
       deps ??= defaultDeps()
@@ -595,10 +643,11 @@ export function main(argv, io = {}) {
     } catch (error) {
       log(`Refusing: the reconciliation pack mirror was not made (${error.message}). ${describeInvalidation(invalidateMirror(mirrorTarget, deps ?? {}))}`)
       return 1
+    } finally {
+      lock.release()
     }
   }
   return 0
-  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = main(process.argv.slice(2))
