@@ -14,6 +14,26 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.0.0',
+    date: '2026-12-18',
+    title: 'The readiness gate reads the reconciliation pack chain on a container host through a root-made mirror',
+    summary: 'Breaking release for container hosts (operator actions), no database migration, no change to the screens. The readiness gate could not read the reconciliation pack report chain on a container host, so its pack items were unreadable and the gate was NO-GO at every phase. A root-run helper now mirrors the chain out of the container into a root-controlled directory that the gate reads under a strict trust policy, and fails closed on anything unexpected. Follow-up hardening: the helper serialises its runs with a lock, its size caps can be raised, and the gate compares the mirror consistently across the read.',
+    userMessage: 'IMS 10.0 changes nothing you see in the app. It is an operations release: the go-live readiness check can now read the reconciliation pack history on the production container host.',
+    userHighlights: [
+      'No change to the screens or to how orders, stock or purchasing behave.',
+      'Operations only: the go-live readiness gate can read the reconciliation pack report chain on a container host.',
+    ],
+    technicalHighlights: [
+      'No database migration.',
+      'readiness-snapshot.mjs --pack-mirror copies the pack chain out of the serving container with docker cp, refuses symlinks, non-regular or hard-linked files, unknown file names and deeper trees, caps the copy (512 MiB, 25,000 entries by default, IMS_PACK_MIRROR_MAX_BYTES and IMS_PACK_MIRROR_MAX_ENTRIES override), writes a root-owned MIRROR.json stamp and swaps the mirror into place under a root-only lock; a refused refresh deletes the previous mirror.',
+      'The readiness gate reads a stamped mirror only if it is root-owned, well-formed, under 10 minutes old and matches the serving slot and release; it compares the mirror stamp and directory identity before and after the read. A directory without a stamp (stage host, checkout) is read as before.',
+    ],
+    operatorActions: [
+      'Container hosts only: re-run deploy/bin/host-bootstrap.sh from a checkout at the merged sha so the new readiness-snapshot.mjs helper is installed. Then, as root, run readiness-snapshot.mjs with --pack-mirror /var/lib/ims-readiness/reconciliation-pack-reports immediately before every readiness gate run (the mirror is believed for 10 minutes), and run the gate as ims with --pack-report-dir /var/lib/ims-readiness/reconciliation-pack-reports. The container image needs test, readlink and du. The non-container stage host needs no change. A refused mirror refresh deletes the previous mirror, so the gate is NO-GO (pack items unreadable) until the helper succeeds. A stale .run.lock left by a crashed pack run blocks the mirror until it is cleared.',
+      'No database migration in this release.',
+    ],
+  },
+  {
     version: '9.0.0',
     date: '2026-12-18',
     title: 'Returns-only warehouse quarantine booking, whole-order purchase-order import, and reconciliation pack reports on the state volume',
