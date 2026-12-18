@@ -30,6 +30,8 @@ const SHA = 'b'.repeat(40)
 const ENV = JSON.stringify(['PATH=/usr/bin', 'FILE_SCAN_MODE=disabled'])
 const IMS_GID = 1234
 const ME = typeof process.getuid === 'function' ? process.getuid() : 0
+/** The shared scratch root above the test directories is a sticky world-writable directory, which the helper rightly refuses; the directories this file makes are judged for real, everything above them is stood in for as root's 0755. */
+const testLstat = (p: string) => (p.includes('ims-pack-mirror-') ? lstatSync(p) : { uid: 0, mode: 0o040755, isDirectory: () => true, isSymbolicLink: () => false })
 
 /** A real chain, written by the real publisher (the "container" side). */
 function makeSource(runs = 2): string {
@@ -57,7 +59,7 @@ function setup(source: string, tamper: (copyDir: string) => void = () => undefin
     chown: (file: string, uid: number, gid: number) => { chowns.push([file, uid, gid]) },
     // The real run needs root-owned ancestors and a root-owned stamp; a normal account stands in for root here.
     rootUid: ME,
-    ancestorUids: [ME, 0],
+    ancestorUids: [ME, 0], lstat: testLstat,
   }
   const run = (over: Partial<Parameters<typeof mirrorPackChain>[0]> = {}, now = NOW) => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target, imsGid: IMS_GID, ...over }, deps, now)
   return { base, target, calls, chowns, run }
@@ -107,10 +109,10 @@ test('the mirror: the pack\'s lock and claim files beside the runs are not copie
   m.run()
   assert.deepEqual(readdirSync(m.target).filter((n) => !RUN_ID_RE.test(n)), [PACK_MIRROR_STAMP_FILE])
   const empty = setup(source)
-  const emptyRun = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Error response from daemon: Could not find the file /var/lib/x in container ims-blue') }, chown: () => undefined, rootUid: ME, ancestorUids: [ME, 0] }, NOW)
+  const emptyRun = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Error response from daemon: Could not find the file /var/lib/x in container ims-blue') }, chown: () => undefined, rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }, NOW)
   assert.equal(emptyRun().runs, 0)
   assert.deepEqual(readdirSync(empty.target), [PACK_MIRROR_STAMP_FILE])
-  const broken = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Cannot connect to the Docker daemon') }, chown: () => undefined, rootUid: ME, ancestorUids: [ME, 0] }, NOW)
+  const broken = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: empty.target, imsGid: IMS_GID }, { docker: () => { throw new Error('Cannot connect to the Docker daemon') }, chown: () => undefined, rootUid: ME, ancestorUids: [ME, 0], lstat: testLstat }, NOW)
   assert.throws(broken, /docker cp of the pack chain failed/)
 })
 
@@ -227,7 +229,7 @@ test('the mirror NEVER replaces a directory that is not empty or a previous mirr
   const foreign = setup(makeSource(1))
   mkdirSync(foreign.target)
   writeFileSync(path.join(foreign.target, 'MIRROR.json'), 'x')
-  assert.throws(() => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: foreign.target, imsGid: IMS_GID }, { docker: () => '', chown: () => undefined, rootUid: ME + 1, ancestorUids: [ME, 0] }, NOW), /not a root-owned single-link/)
+  assert.throws(() => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: foreign.target, imsGid: IMS_GID }, { docker: () => '', chown: () => undefined, rootUid: ME + 1, ancestorUids: [ME, 0], lstat: testLstat }, NOW), /not a root-owned single-link|not a root-owned directory/)
   const empty = setup(makeSource(1))
   mkdirSync(empty.target)
   assert.equal(empty.run().runs, 1, 'an empty directory may be replaced')
@@ -281,4 +283,44 @@ test('the mirror drops the pack\'s leftover temporary files and unpublished run 
   assert.ok(after.ok, JSON.stringify(after))
   if (after.ok && before.ok) assert.deepEqual(after.reports.map((r) => r.sha256), before.reports.map((r) => r.sha256))
   assert.ok(PACK_TMP_NAME_RE.test(`.evidence.jsonl.0123456789ab.tmp`) && !PACK_TMP_NAME_RE.test('.evidence.jsonl.xyz.tmp') && !PACK_TMP_NAME_RE.test('evidence.jsonl.0123456789ab.tmp'))
+})
+
+test('with the DEFAULT trust (root only), an account-owned parent, a sticky world-writable root-owned parent and a group-writable one are all refused', () => {
+  const m = setup(makeSource(1))
+  const defaults = { docker: () => '', chown: () => undefined }
+  const make = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: m.target, imsGid: IMS_GID }, { ...defaults, ...(arguments_ ?? {}) }, NOW)
+  let arguments_: Record<string, unknown> | undefined
+  if (ME !== 0) assert.throws(make, /not owned by root/, 'a real parent owned by this (non-root) account')
+  const stat = (mode: number, uid = 0) => () => ({ uid, mode: 0o040000 | mode, isDirectory: () => true, isSymbolicLink: () => false })
+  arguments_ = { lstat: stat(0o41777) }
+  assert.throws(make, /writable by group or others/, 'root-owned sticky /tmp-style parent')
+  arguments_ = { lstat: stat(0o40775) }
+  assert.throws(make, /writable by group or others/)
+  arguments_ = { lstat: stat(0o40755, 1001) }
+  assert.throws(make, /not owned by root/)
+  assert.deepEqual(m.calls, [])
+  assert.deepEqual(stagingLeft(m.base), [])
+})
+
+test('the mirror target must itself be root-owned, hold the stamp when it is not empty, and keep only root-owned run directories', () => {
+  const m = setup(makeSource(1))
+  mkdirSync(m.target)
+  mkdirSync(path.join(m.target, '20200101T000000Z-aaaaaaaaaaaa'))
+  assert.throws(() => m.run(), /it has no MIRROR\.json/, 'run directories alone are not a previous mirror')
+  const other = setup(makeSource(1))
+  mkdirSync(other.target)
+  writeFileSync(path.join(other.target, 'MIRROR.json'), 'x')
+  mkdirSync(path.join(other.target, '20200101T000000Z-aaaaaaaaaaaa'))
+  assert.equal(other.run().runs, 1, 'stamp plus run directories is a previous mirror')
+  const foreign = setup(makeSource(1))
+  mkdirSync(foreign.target)
+  writeFileSync(path.join(foreign.target, 'MIRROR.json'), 'x')
+  mkdirSync(path.join(foreign.target, '20200101T000000Z-aaaaaaaaaaaa'))
+  const asOther = () => mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: foreign.target, imsGid: IMS_GID }, { docker: () => '', chown: () => undefined, rootUid: ME + 1, ancestorUids: [ME, 0], lstat: testLstat }, NOW)
+  assert.throws(asOther, /not a root-owned directory|not a root-owned single-link/)
+  const stale = setup(makeSource(1))
+  const leftover = path.join(stale.base, '.pack-mirror-0123456789abcdef')
+  mkdirSync(leftover)
+  mirrorPackChain({ name: 'ims-blue', slot: 'blue', release: SHA, envJson: ENV, target: stale.target, imsGid: IMS_GID }, { docker: () => '', chown: () => undefined, rootUid: ME + 1, ancestorUids: [ME, 0], lstat: testLstat }, NOW)
+  assert.ok(lstatSync(leftover).isDirectory(), 'a stale entry not owned by root is not removed')
 })

@@ -21,7 +21,7 @@ export function packSourceDir(envJson: string): string
 export function accountGid(passwdText: string, account: string): number
 export function mirrorPackChain(
   opts: { name: string; slot: string; release: string; envJson: string; target: string; imsGid: number; outFile?: string },
-  deps: { docker: (args: string[]) => string; chown?: (file: string, uid: number, gid: number) => void; rootUid?: number; ancestorUids?: number[] },
+  deps: { docker: (args: string[]) => string; chown?: (file: string, uid: number, gid: number) => void; rootUid?: number; ancestorUids?: number[]; lstat?: (p: string) => { uid: number; mode: number; isDirectory: () => boolean; isSymbolicLink: () => boolean } },
   now?: Date,
 ): { runs: number; source: string }
 export function parseArgs(argv: string[]): { out: string; mirror: string | undefined; account: string } | null

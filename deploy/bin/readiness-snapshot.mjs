@@ -226,32 +226,36 @@ function vetCopiedChain(root) {
 }
 
 
-/** Why `dir` and every ancestor are not directories only the listed uids can modify (real, not symlinks, owned by them, no group/other write unless root-owned sticky); null when they are. */
-function ancestorsProblem(dir, allowedUids) {
+/** Why `dir` and every ancestor are not directories only the listed uids can modify (real, not symlinks, owned by them, no group/other write, sticky or not); null when they are. */
+function ancestorsProblem(dir, allowedUids, stat = (p) => lstatSync(p)) {
   let current = path.resolve(dir)
   for (;;) {
     let info
-    try { info = lstatSync(current) } catch (error) { return `cannot inspect ${current} (${error.code ?? error.message})` }
+    try { info = stat(current) } catch (error) { return `cannot inspect ${current} (${error.code ?? error.message})` }
     if (info.isSymbolicLink() || !info.isDirectory()) return `${current} is not a real directory`
     if (!allowedUids.includes(info.uid)) return `${current} is not owned by root`
-    if ((info.mode & 0o022) !== 0 && !((info.mode & 0o1000) !== 0 && info.uid === 0)) return `${current} is writable by group or others`
+    // No sticky exception: in a sticky world-writable directory (/tmp) another account could still plant a tree and race root's removals.
+    if ((info.mode & 0o022) !== 0) return `${current} is writable by group or others`
     const parent = path.dirname(current)
     if (parent === current) return null
     current = parent
   }
 }
 
-/** Why an existing `target` may not be replaced; null when it may: absent, empty, or a previous mirror (a root-owned single-link regular MIRROR.json plus run directories and nothing else). */
+/** Why an existing `target` may not be replaced; null when it may: absent, empty, or a previous mirror (itself root-owned and root-writable only, with a root-owned single-link regular MIRROR.json plus root-owned run directories and nothing else; a non-empty directory without the stamp is refused). */
 function targetProblem(target, rootUid) {
   let info
   try { info = lstatSync(target) } catch (error) { return error.code === 'ENOENT' ? null : `cannot inspect ${target} (${error.code ?? error.message})` }
   if (info.isSymbolicLink() || !info.isDirectory()) return `${target} exists and is not a directory (a symlink or file is never replaced)`
-  for (const name of readdirSync(target)) {
+  if (info.uid !== rootUid || (info.mode & 0o022) !== 0) return `${target} is not a root-owned directory that only root can write`
+  const names = readdirSync(target)
+  if (names.length > 0 && !names.includes(PACK_MIRROR_STAMP_FILE)) return `${target} is not empty and not a previous pack mirror (it has no ${PACK_MIRROR_STAMP_FILE}); an existing directory is never replaced`
+  for (const name of names) {
     const entry = lstatSync(path.join(target, name))
     if (name === PACK_MIRROR_STAMP_FILE) {
       if (!entry.isFile() || entry.uid !== rootUid || entry.nlink > 1) return `${target} holds a ${PACK_MIRROR_STAMP_FILE} that is not a root-owned single-link regular file`
-    } else if (!PACK_RUN_ID_RE.test(name) || entry.isSymbolicLink() || !entry.isDirectory()) {
-      return `${target} is not empty and not a previous pack mirror (it holds ${JSON.stringify(name)}); an existing directory is never replaced`
+    } else if (!PACK_RUN_ID_RE.test(name) || entry.isSymbolicLink() || !entry.isDirectory() || entry.uid !== rootUid) {
+      return `${target} is not empty and not a previous pack mirror (it holds ${JSON.stringify(name)}, which is not a root-owned run directory); an existing directory is never replaced`
     }
   }
   return null
@@ -272,13 +276,14 @@ export function mirrorPackChain({ name, slot, release, envJson, target, imsGid, 
     const out = path.resolve(outFile)
     if (target === out || out.startsWith(`${target}/`) || target.startsWith(`${out}/`)) throw new Error(`the mirror directory ${target} equals, contains or lies inside the snapshot file ${out}`)
   }
-  const ancestors = ancestorsProblem(parent, deps.ancestorUids ?? [0])
+  const ancestors = ancestorsProblem(parent, deps.ancestorUids ?? [0], deps.lstat)
   if (ancestors !== null) throw new Error(`the mirror's parent directory is not root-controlled (${ancestors})`)
   const problem = targetProblem(target, rootUid)
   if (problem !== null) throw new Error(problem)
   // Only now, with the location judged safe, are leftovers of an interrupted earlier run removed.
   for (const leftover of readdirSync(parent)) {
-    if (STALE_STAGING_RE.test(leftover) && lstatSync(path.join(parent, leftover)).isDirectory()) rmSync(path.join(parent, leftover), { recursive: true, force: true })
+    const leftoverInfo = STALE_STAGING_RE.test(leftover) ? lstatSync(path.join(parent, leftover)) : null
+    if (leftoverInfo !== null && leftoverInfo.isDirectory() && leftoverInfo.uid === rootUid) rmSync(path.join(parent, leftover), { recursive: true, force: true })
   }
   const staging = path.join(parent, `.pack-mirror-${randomBytes(8).toString('hex')}`)
   const old = path.join(parent, `.pack-mirror-old-${randomBytes(8).toString('hex')}`)
