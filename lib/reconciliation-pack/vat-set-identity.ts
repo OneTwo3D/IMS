@@ -93,21 +93,24 @@ export const REGION_POSTCODE_PREFIXES: Readonly<Record<string, readonly string[]
 }
 
 /**
- * Whether EVERY pattern of a WooCommerce postcode scope lies inside the prefixes of the region. Patterns are separated by ";" and may be a prefix with a trailing "*" ("90*"), a range ("9000-9499" or "9000...9499",
- * equal-length digits, every prefix the range crosses must belong to the region) or an exact code ("9000-001"). A city scope, an empty or bare "*" pattern, an unknown region or any pattern outside the prefixes is false.
+ * Whether the scope of a store rate lies entirely inside the postcode prefixes of the region. It judges the FULL lists of the REST row (`postcodes[]` and `cities[]`: the singular `postcode` and `city` hold only one
+ * location row in WooCommerce v3), and is false when either list is absent (older WooCommerce: completeness cannot be proven), when any city is set, when the list is empty, for an unknown region, and for any entry
+ * outside the prefixes. An entry is a prefix with a trailing "*" ("90*"), a range with "..." ("9000...9499", equal-length digits, every 2-digit prefix it crosses must belong to the region: WooCommerce knows no other range
+ * form) or an exact code ("9000-001", a "-" code is an exact code, not a range). Prefixes, ranges and exact codes are judged by their LEADING DIGITS only.
  */
-export function postcodesInsideRegion(postcode: string, city: string, country: string, region: string): boolean {
+export function postcodesInsideRegion(postcodes: readonly string[] | undefined, cities: readonly string[] | undefined, country: string, region: string): boolean {
   const prefixes = REGION_POSTCODE_PREFIXES[`${country.toUpperCase()}-${region.toUpperCase()}`]
-  if (prefixes === undefined || city.trim() !== '') return false
-  const patterns = postcode.split(';').map((part) => part.trim().toUpperCase())
+  if (prefixes === undefined || postcodes === undefined || cities === undefined) return false
+  if (cities.some((city) => city.trim() !== '')) return false
+  const patterns = postcodes.map((part) => part.trim().toUpperCase())
   if (patterns.length === 0 || patterns.some((part) => part === '')) return false
   const width = prefixes[0]!.length
   const inside = (text: string): boolean => prefixes.some((prefix) => text.startsWith(prefix))
   return patterns.every((pattern) => {
-    const range = /^(\d+)(?:\.\.\.|-)(\d+)$/.exec(pattern)
-    if (range !== null && range[1]!.length === range[2]!.length && range[1]!.length >= width) {
+    const range = /^(\d+)\.\.\.(\d+)$/.exec(pattern)
+    if (range !== null) {
+      if (range[1]!.length !== range[2]!.length || range[1]!.length < width || Number(range[1]) > Number(range[2])) return false
       const from = Number(range[1]!.slice(0, width)); const to = Number(range[2]!.slice(0, width))
-      if (to < from || Number(range[1]) > Number(range[2])) return false
       for (let value = from; value <= to; value += 1) if (!prefixes.includes(String(value).padStart(width, '0'))) return false
       return true
     }
@@ -258,15 +261,15 @@ export function compareVatSetIdentity(input: VatSetInput): VatSetRow[] {
       if (wooCategory === null) reasons.add('CATEGORY_UNVERIFIED')
       else if (!sharing && wooCategory !== ims.taxCategory) reasons.add('CATEGORY_DIFFERS')
       if (comparableName(woo.name) !== comparableName(ims.name)) { reasons.add('WOO_NAME_DIFFERS'); nameDifferences.set(`woo|${woo.id}`, { ims: ims.name, woo: woo.name }) }
-      // REGION: IMS records a region only in the rate name. A recorded region must equal the Woo state (and Woo then has no postcode or city IMS could not hold); where IMS records none, a Woo rate that is regional, or shares country and class with another region, cannot be confirmed.
+      // REGION: IMS records a region only in the rate name. A recorded region must equal the Woo state; a Woo rate with a postcode or a city is confirmed only through the full scope lists and the known region prefixes (the note REGION_BY_POSTCODE, state empty) or is REGION_UNVERIFIED (state equal); where IMS records none, a Woo rate that is regional, or shares country and class with another region, cannot be confirmed.
       const wooCountry = normaliseCountryCode(woo.country)
       const recorded = imsRegion(ims.name, wooCountry)
       const wooState = regionToken(woo.state, wooCountry)
-      const hasExtra = woo.postcode.trim() !== '' || woo.city.trim() !== ''
+      const hasExtra = woo.postcode.trim() !== '' || woo.city.trim() !== '' || (woo.postcodes ?? []).some((entry) => entry.trim() !== '') || (woo.cities ?? []).some((entry) => entry.trim() !== '')
       if (recorded !== null) {
         // A store rate with NO state that is scoped by postcodes lying entirely inside the postcode prefixes of the recorded region (a country may define no states, as Portugal does) carries its region by that scope: a note, not a difference. Any other scope on a state-less rate (a city, an unknown region, a postcode outside or beyond the region, a bare "*") cannot be confirmed: REGION_UNVERIFIED. A non-empty state that differs, or an unscoped mismatch, is still REGION_DIFFERS.
         if (wooState === '' && hasExtra) {
-          if (postcodesInsideRegion(woo.postcode, woo.city, wooCountry, recorded)) notes.push('REGION_BY_POSTCODE')
+          if (postcodesInsideRegion(woo.postcodes, woo.cities, wooCountry, recorded)) notes.push('REGION_BY_POSTCODE')
           else reasons.add('REGION_UNVERIFIED')
         } else if (wooState !== recorded) reasons.add('REGION_DIFFERS')
         else if (hasExtra) reasons.add('REGION_UNVERIFIED')

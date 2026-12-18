@@ -290,6 +290,7 @@ function desiredOf(rate: TaxRateRow, componentRates: readonly TaxComponentRateRo
 }
 
 /** The field differences between a store rate and the desired state, and the findings that follow from what the writer will not change. */
+// NOTE ON SCOPE: the planner and the writer read only the singular `postcode` and `city` of a store rate, and only for EMPTINESS (any location row makes the singular non-empty). The full lists (`postcodes[]`, `cities[]`) are judged by R13 alone.
 function compareToDesired(woo: WooTaxRateDetail, rate: TaxRateRow, desired: Desired): { fields: FieldChange[]; after: WooTaxRateFields; findings: WooTaxFinding[] } {
   const want = desired.fields
   const fields: FieldChange[] = []
