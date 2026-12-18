@@ -361,7 +361,7 @@ export const QOBLEX_NATIVE_PO_COLUMN_MAP = `{
  * The same incoming-report map for the file the first-load API SNAPSHOT renders (lib/first-load/qoblex-api): that file carries a trailing `Ship To` column
  * (the order's receiving location) that the hand-downloaded export does not, and the snapshot writes this map next to it. It is accepted by digest exactly as
  * the hand-export map is, and pinned by a test byte for byte to the snapshot's own map. The pack has no use for the column: R7 and R8 never read the warehouse of
- * an order (a destination other than MIL1 or Restock is refused by the file's status before it ever reaches the map).
+ * an order (a `Ship To` other than `1 MIL1` or `3 Restock` is refused when the snapshot is rendered, and the pack's own ingest rejects a destination the closed value list does not know, so that part is SOURCE_UNREADABLE).
  */
 export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
   "formatVersion": 1,

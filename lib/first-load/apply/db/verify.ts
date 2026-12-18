@@ -15,7 +15,9 @@
  * database's and the application's) and from the order of timestamps; a count needs neither. What a count cannot see is a row deleted and another inserted in the same load, which
  * needs the application running and writing during it; the application is stopped for a load (docs/first-load-apply.md), and the quiesce rail checks nobody else is connected.
  */
-import { db } from '@/lib/db'
+import { db, DB_POOL_ACQUISITION_TIMEOUT_MS } from '@/lib/db'
+import { INTEGRATION_PLUGIN_KEYS_IN_LOCK_ORDER } from '@/lib/integration-plugin-keys'
+import { ACCOUNTING_MAPPING_SETTING_KEYS, accountingMappingSettingKeys } from '@/lib/integration-plugin-selection-lock'
 import { getBaseCurrencyCode, isBaseCurrencyLocked } from '@/lib/base-currency'
 import { findBomRecipeDrift } from '@/lib/products/bom-recipe'
 import { buildOutboundStatusReport, outboundStatusExitCode } from '@/lib/ops/outbound-status'
@@ -27,7 +29,7 @@ import type { PreparedRun } from '../prepared'
 import { classifyStep } from '../residual'
 import {
   HELD_IDS_CAP, accountingItem, censusItems, chainItem, compareMigrations, expectedWrittenTables, fileStockPairs, item, openingMovementsItem, parseBaseline, purchaseOrdersItem, stockTotalsItem,
-  type Baseline, type Reading, type StoredLayer, type StoredMovement, type VerificationId,
+  type Baseline, type Reading, type SettingsProbe, type StoredLayer, type StoredMovement, type VerificationId,
 } from '../verify-core'
 import { loadFacts, setFactOnce } from './journal'
 import { observeStep } from './observe'
@@ -49,15 +51,17 @@ export interface VerifyDeps {
   preload?: PreloadReaders
 }
 
-async function tableNames(): Promise<string[]> {
-  const names = (await db.$queryRaw<Array<{ table_name: string }>>`select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name`).map((r) => r.table_name)
+type Reader = Pick<typeof db, '$queryRaw' | '$queryRawUnsafe'>
+
+async function tableNames(c: Reader = db): Promise<string[]> {
+  const names = (await c.$queryRaw<Array<{ table_name: string }>>`select table_name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name`).map((r) => r.table_name)
   if (names.length === 0 || names.some((n) => !TABLE_NAME.test(n))) throw new Error('the table list is empty or holds a name this reader does not trust')
   return names
 }
 
 /** Exact row count of every base table of the schema. */
-export async function countAllTables(names: readonly string[]): Promise<Record<string, number>> {
-  const rows = await db.$queryRawUnsafe<Array<{ t: string; n: string }>>(names.map((n) => `select '${n}' as t, count(*)::text as n from "${n}"`).join(' union all '))
+export async function countAllTables(names: readonly string[], c: Reader = db): Promise<Record<string, number>> {
+  const rows = await c.$queryRawUnsafe<Array<{ t: string; n: string }>>(names.map((n) => `select '${n}' as t, count(*)::text as n from "${n}"`).join(' union all '))
   const out: Record<string, number> = {}
   for (const row of rows) out[row.t] = Number(row.n)
   if (Object.keys(out).length !== names.length) throw new Error('a table was not counted')
@@ -65,25 +69,54 @@ export async function countAllTables(names: readonly string[]): Promise<Record<s
 }
 
 /** A digest of the CONTENT of each table (md5 over its rows' text, sorted): the identity of what is in it, which a count cannot give. */
-export async function digestTables(names: readonly string[]): Promise<Record<string, string>> {
+export async function digestTables(names: readonly string[], c: Reader = db): Promise<Record<string, string>> {
   if (names.length === 0) return {}
-  const rows = await db.$queryRawUnsafe<Array<{ t: string; d: string }>>(names.map((n) => `select '${n}' as t, md5(coalesce(string_agg(x, E'\\n' order by x), '')) as d from (select r::text as x from "${n}" r) s`).join(' union all '))
+  const rows = await c.$queryRawUnsafe<Array<{ t: string; d: string }>>(names.map((n) => `select '${n}' as t, md5(coalesce(string_agg(x, E'\\n' order by x), '')) as d from (select r::text as x from "${n}" r) s`).join(' union all '))
   const out: Record<string, string> = {}
   for (const row of rows) out[row.t] = row.d
   if (Object.keys(out).length !== names.length) throw new Error('a table was not digested')
   return out
 }
 
+/**
+ * The settings rows the application's selection lock inserts when absent, with the value it inserts: every integration plugin switch as 'false', every accounting connector's
+ * account-mapping rows as ''. Derived from the lock's own lists (never copied), so a new connector is tolerated by construction.
+ */
+export function toleratedSettingInserts(): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const k of INTEGRATION_PLUGIN_KEYS_IN_LOCK_ORDER) out[k] = 'false'
+  for (const id of Object.keys(ACCOUNTING_MAPPING_SETTING_KEYS) as Array<Parameters<typeof accountingMappingSettingKeys>[0]>) for (const k of accountingMappingSettingKeys(id)) out[k] = ''
+  return out
+}
+
+/** The settings probe: the content of every settings row but the tolerated keys, and the state of each tolerated row (see toleratedSettingInserts). */
+export async function readSettingsProbe(c: Reader = db): Promise<SettingsProbe> {
+  const tolerated = toleratedSettingInserts()
+  const keys = Object.keys(tolerated)
+  const others = await c.$queryRaw<Array<{ d: string }>>`select md5(coalesce(string_agg(x, E'\n' order by x), '')) as d from (select r::text as x from settings r where r.key <> all(${keys}::text[])) s`
+  const rows = await c.$queryRaw<Array<{ key: string; value: string; digest: string }>>`select r.key as key, r.value as value, md5(r::text) as digest from settings r where r.key = any(${keys}::text[])`
+  if (others.length !== 1) throw new Error('the settings were not digested')
+  const out: SettingsProbe['rows'] = Object.fromEntries(keys.map((k) => [k, null]))
+  for (const row of rows) out[row.key] = { value: row.value, digest: row.digest }
+  return { others: others[0].d, tolerated, rows: out }
+}
+
 export async function readNow(): Promise<Reading> {
-  const names = await tableNames()
   const written = expectedWrittenTables()
-  const held = await db.activityLog.findMany({ where: { action: OUTBOUND_HELD_ACTION }, select: { id: true }, take: HELD_IDS_CAP + 1 })
-  return {
-    tables: await countAllTables(names),
-    // Every table the runner does NOT write is compared by content; the runner's own tables are compared record by record by the other items.
-    digests: await digestTables(names.filter((n) => !written.has(n))),
-    heldIds: held.length > HELD_IDS_CAP ? null : held.map((h) => h.id).sort(),
-  }
+  // The counts, the content digests, the refused-write ids and the settings probe are read inside ONE read-only REPEATABLE READ transaction: one snapshot, so a concurrent write cannot make them disagree.
+  // The census counts and digests every table, so on a real-sized database it needs far more than Prisma's 5 s default.
+  return db.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
+    const names = await tableNames(tx)
+    const held = await tx.activityLog.findMany({ where: { action: OUTBOUND_HELD_ACTION }, select: { id: true }, take: HELD_IDS_CAP + 1 })
+    return {
+      tables: await countAllTables(names, tx),
+      // Every table the runner does NOT write is compared by content; the runner's own tables are compared record by record by the other items.
+      digests: await digestTables(names.filter((n) => !written.has(n)), tx),
+      heldIds: held.length > HELD_IDS_CAP ? null : held.map((h) => h.id).sort(),
+      settingsProbe: await readSettingsProbe(tx),
+    }
+  }, { isolationLevel: 'RepeatableRead', timeout: 120_000, maxWait: DB_POOL_ACQUISITION_TIMEOUT_MS + 1_000 })
 }
 
 /** Record the starting state once. Returns true when this call recorded it. The ports call it at the start of every step, after the rails passed. */

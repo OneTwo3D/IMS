@@ -343,9 +343,9 @@ export { wmsUnsellableRefundRefusal, wmsUnsellableReturnRefusal, wmsUnsellableWr
  * `lineIds` are the refunded order lines; null means some refund line names no order line, so every shipment of the order counts.
  */
 export async function refundReturnsToWmsWarehouse(
-  client: Pick<Prisma.TransactionClient, 'wmsOrderPushLink' | 'shipment'>,
+  client: Pick<Prisma.TransactionClient, 'wmsOrderPushLink' | 'shipment' | 'externalWmsBinding'>,
   params: { orderId: string; lineIds: readonly string[] | null },
-): Promise<{ warehouseIds: string[] } | null> {
+): Promise<{ warehouseIds: string[]; returnsWarehouseCodes: string[] } | null> {
   // The bound warehouses the refunded units shipped from decide the write-off route (loadWmsWriteOffRoute); a SYNCED push link with no bound
   // shipment refuses too, with no warehouse to read a route from (UNKNOWN: both routes are given).
   const bound = await client.shipment.findMany({
@@ -357,7 +357,25 @@ export async function refundReturnsToWmsWarehouse(
     },
     select: { warehouseId: true },
   })
-  if (bound.length > 0) return { warehouseIds: [...new Set(bound.map((s) => s.warehouseId))] }
+  if (bound.length > 0) {
+    // The units come back to where the binding books its returns: its returns warehouse when one is set (MIL1 -> RXT2), else the shipped-from warehouse.
+    const shippedFrom = [...new Set(bound.map((s) => s.warehouseId))]
+    const bindings = await client.externalWmsBinding.findMany({
+      where: { warehouseId: { in: shippedFrom } },
+      select: { warehouseId: true, returnsWarehouseId: true, returnsWarehouse: { select: { code: true } } },
+    })
+    const warehouseIds = new Set<string>()
+    const returnsWarehouseCodes = new Set<string>()
+    for (const id of shippedFrom) {
+      const redirected = bindings.filter((b) => b.warehouseId === id && b.returnsWarehouseId)
+      if (redirected.length === 0 || redirected.length < bindings.filter((b) => b.warehouseId === id).length) warehouseIds.add(id)
+      for (const b of redirected) {
+        warehouseIds.add(b.returnsWarehouseId as string)
+        if (b.returnsWarehouse) returnsWarehouseCodes.add(b.returnsWarehouse.code)
+      }
+    }
+    return { warehouseIds: [...warehouseIds], returnsWarehouseCodes: [...returnsWarehouseCodes] }
+  }
   const link = await client.wmsOrderPushLink.findFirst({ where: { orderId: params.orderId, state: 'SYNCED' }, select: { id: true } })
-  return link ? { warehouseIds: [] } : null
+  return link ? { warehouseIds: [], returnsWarehouseCodes: [] } : null
 }

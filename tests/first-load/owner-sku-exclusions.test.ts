@@ -42,6 +42,29 @@ test('owner exclusion file: header, one row per SKU, a reason on each, and exact
   assert.ok(POD_PARENTS.every((p) => skus.includes(p)))
 })
 
+test('owner exclusion file: every POD variation prefix maps to exactly one excluded POD parent, and its written reason names that parent', (t) => {
+  precondition(t, 'rows read', rows.length)
+  // POD variation SKUs read PREFIX_variant; the prefix is the print-on-demand product, not the Woo parent id, so the owner list is the only record of which parent each prefix belongs to
+  const EXPECTED_PARENT_OF_PREFIX = new Map([
+    ['64F39F2A19B65', '14216122063'],
+    ['64F3A6CFAB2BA', '26777122123'],
+    ['64F3929E86481', '27942122044'],
+    ['64F3A4279E797', '47835122109'],
+  ])
+  const counts = new Map<string, number>()
+  for (const r of rows) {
+    const sku = r.sku ?? ''
+    if (!/^64F3[0-9A-F]+_/.test(sku)) continue
+    const prefix = sku.split('_')[0]!
+    const named = /excluded parent (\d+)/.exec(r.reason ?? '')?.[1]
+    assert.equal(named, EXPECTED_PARENT_OF_PREFIX.get(prefix), `${sku}: its reason names the parent of prefix ${prefix}`)
+    counts.set(prefix, (counts.get(prefix) ?? 0) + 1)
+  }
+  assert.deepEqual([...counts.keys()].sort(), [...EXPECTED_PARENT_OF_PREFIX.keys()].sort(), 'exactly the four POD prefixes')
+  assert.deepEqual([...new Set(EXPECTED_PARENT_OF_PREFIX.values())].sort(), POD_PARENTS.slice().sort(), 'the prefixes cover exactly the four POD parents, one each')
+  assert.deepEqual([...counts.entries()].sort(), [['64F3929E86481', 2], ['64F39F2A19B65', 25], ['64F3A4279E797', 2], ['64F3A6CFAB2BA', 2]])
+})
+
 test('owner exclusion file: an excluded Woo-only parent is not reported and not loaded', (t) => {
   const result = run({
     products: ds('products', [product('KEEP-01', 'VARIANT')]),

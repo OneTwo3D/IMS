@@ -32,6 +32,7 @@ import {
   STRANDED_TRANSFER_DAYS,
   VARIANT_PARENT_STATUS_LIFECYCLE,
   SUPPLIER_PURCHASE_TAX_TYPES,
+  zeroCostPoLineKey,
   type DatasetName,
   type ImporterTarget,
   type InTransitConvention,
@@ -2222,7 +2223,7 @@ function loadPurchaseOrders(run: Run): void {
       if (discount.value.gt(100)) { reject('BAD_DISCOUNT', `lineDiscountPercent ${JSON.stringify(v.lineDiscountPercent)} is above 100`); continue }
       if (!discount.value.isZero()) {
         discountPercent = fmt(discount.value)
-        discountAmount = new D(parseDiscountInput(`${discountPercent}%`, Number(outstanding.mul(cost.value).toFixed())).toFixed(4))
+        discountAmount = new D(parseDiscountInput(`${discountPercent}%`, Number(outstanding.toFixed()) * Number(cost.value.toFixed())).toFixed(4))
       }
     }
 
@@ -2279,6 +2280,7 @@ function loadPurchaseOrders(run: Run): void {
 
   const byOrder = new Map<string, Line[]>()
   for (const c of candidates) byOrder.set(c.orderKey, [...(byOrder.get(c.orderKey) ?? []), c])
+  const zeroCostPoLines: string[] = []
   for (const [orderKey, list] of [...byOrder.entries()].sort((a, b) => cmp(a[0], b[0]))) {
     const shapes = new Set(list.map((l) => JSON.stringify([l.supplierName.toUpperCase(), l.currency, l.fxText, l.createdOn, l.warehouse, l.pricesIncludeVat, l.supplierRef, l.expectedDelivery, l.notes, l.taxRateName, l.taxRateValue])))
     if (shapes.size > 1) {
@@ -2301,6 +2303,8 @@ function loadPurchaseOrders(run: Run): void {
     }
     for (const l of list) run.add('purchase-order-lines', l.row.line, `${orderKey}/${l.sku}`, 'EMITTED', 'PO_LINE', 'outstanding quantity is in the purchase-orders import file')
     for (const l of list) if (l.warehouse) run.warehouses.add(l.warehouse)
+    // L5: a 100% discount loads a zero-cost line (the importer stores a net unit cost of 0): a warning the operator must accept by name, like zero-cost opening stock.
+    for (const l of list) if (l.discountPercent !== '' && l.discountAmount.gte(l.qty.mul(l.unitCost))) zeroCostPoLines.push(zeroCostPoLineKey(`${prefix}${orderKey}`, l.sku))
     const ordered = [...list].sort((a, b) => cmp(a.key, b.key) || cmp(fmt(a.qty), fmt(b.qty)) || cmp(a.unitCost.toFixed(), b.unitCost.toFixed()) || cmp(a.discountAmount.toFixed(), b.discountAmount.toFixed()))
     run.poOutputs.push({
       key: orderKey,
@@ -2315,6 +2319,9 @@ function loadPurchaseOrders(run: Run): void {
         return IMPORT_TARGETS['purchase-orders'].headers.map((h) => cells[h] ?? '')
       }),
     })
+  }
+  if (zeroCostPoLines.length > 0) {
+    run.find('WARNING', 'ZERO_COST_PO_LINE', 'purchase-order line(s) with a 100% discount load at a net unit cost of zero (the importer accepts it, the stock would be valued at zero): confirm the discount in Qoblex and accept each line in the apply manifest acceptZeroCostPoLines', 'purchase-order-lines', zeroCostPoLines.sort())
   }
 }
 

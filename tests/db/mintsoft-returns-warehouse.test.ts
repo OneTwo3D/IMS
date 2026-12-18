@@ -25,9 +25,9 @@ test('returns warehouse validation and the SetNull relation', { skip }, async ()
   const tag = randomUUID().slice(0, 8).toUpperCase()
   const wh = async (suffix: string, extra: Record<string, unknown> = {}) =>
     db.warehouse.create({ data: { code: `MRW-${suffix}-${tag}`, name: suffix, type: 'STANDARD', ...extra } })
-  const [mil, ear, rxt, off, quar] = await Promise.all([
-    wh('MIL'), wh('EAR'), wh('RXT'), wh('OFF', { active: false }),
-    wh('QAR', { type: 'QUARANTINE', availableForSale: false, availableForPurchaseOrders: false }),
+  const [mil, ear, rxt, off, quar, sale, synced] = await Promise.all([
+    wh('MIL'), wh('EAR', { availableForSale: false }), wh('RXT', { availableForSale: false }), wh('OFF', { availableForSale: false, active: false }),
+    wh('QAR', { type: 'QUARANTINE', availableForSale: false, availableForPurchaseOrders: false }), wh('SALE'), wh('SYNC', { availableForSale: false, syncToStore: true }),
   ])
   const conn = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `mrw-${tag}` } })
   const connectionId = conn.id
@@ -45,6 +45,22 @@ test('returns warehouse validation and the SetNull relation', { skip }, async ()
     assert.match((await check(off.id)) ?? '', /must be an active warehouse/)
     assert.equal(await check(off.id, { unchanged: true }), null, 'an unchanged value may stay after the warehouse is deactivated')
     assert.equal(await check(quar.id), null, 'quarantine is only refused with the condition check on')
+    assert.match((await check(sale.id)) ?? '', /available for sale or synced to the store/)
+    assert.match((await check(synced.id)) ?? '', /available for sale or synced to the store/)
+    assert.equal(await check(sale.id, { unchanged: true }), null, 'an unchanged value may stay')
+    assert.equal(await check(mil.id), null, 'the own warehouse may be for sale')
+    // The reverse: a warehouse that is another binding's returns warehouse cannot be a binding's main warehouse.
+    await db.externalWmsBinding.update({ where: { id: milBinding.id }, data: { returnsWarehouseId: rxt.id } })
+    assert.equal(await mod.isAnotherBindingsReturnsWarehouse(db, rxt.id, earBinding.id), true)
+    assert.equal(await mod.isAnotherBindingsReturnsWarehouse(db, rxt.id, milBinding.id), false)
+    assert.equal(await mod.isAnotherBindingsReturnsWarehouse(db, ear.id, null), false)
+    // M1: only the binding's MAIN warehouse reads its route; a returns-only warehouse is the IMS route.
+    const routeMod = await import('../../lib/domain/inventory/wms-write-off-route.ts')
+    assert.deepEqual(await routeMod.loadWmsWriteOffRoute(db, [rxt.id]), { mode: 'IMS_MASTER' })
+    const byCode = await routeMod.writeOffRoutesByWarehouseCode(db, [{ connector: 'mintsoft', active: true, stockSyncMode: 'NOTIFICATION_ONLY', alignmentConfirmedAt: null, discrepancyThresholds: null, alignDownReason: null, connection: { active: true }, warehouse: { code: mil.code }, returnsWarehouse: { code: rxt.code } }], ['mintsoft'])
+    assert.equal(byCode[rxt.code]?.mode, 'IMS_MASTER')
+    assert.equal(byCode[mil.code]?.mode, 'IMS_MASTER')
+    await db.externalWmsBinding.update({ where: { id: milBinding.id }, data: { returnsWarehouseId: null } })
 
     await db.setting.upsert({ where: { key: settingKey }, create: { key: settingKey, value: 'true' }, update: { value: 'true' } })
     assert.match((await check(quar.id)) ?? '', /quarantine warehouse cannot receive warehouse-system returns/)
@@ -63,6 +79,6 @@ test('returns warehouse validation and the SetNull relation', { skip }, async ()
     else await db.setting.deleteMany({ where: { key: settingKey } })
     await db.externalWmsBinding.deleteMany({ where: { id: { in: [milBinding.id, earBinding.id] } } })
     await db.wmsConnection.delete({ where: { id: conn.id } })
-    await db.warehouse.deleteMany({ where: { id: { in: [mil.id, ear.id, rxt.id, off.id, quar.id] } } })
+    await db.warehouse.deleteMany({ where: { id: { in: [mil.id, ear.id, rxt.id, off.id, quar.id, sale.id, synced.id] } } })
   }
 })

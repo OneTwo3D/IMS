@@ -17,6 +17,8 @@ const settingRows = new Map<string, string>()
 const upserts: Array<{ key: string; value: string }> = []
 const deletedSettingKeys: string[] = []
 let existingBindingRow: Record<string, unknown> | null = null
+// Another binding whose returns warehouse is the saved binding's warehouse (the reverse probe); none by default.
+let otherBindingReturnsHere: { id: string } | null = null
 let runningSyncJob: Record<string, unknown> | null = null
 const handoverJobs: Array<Record<string, unknown>> = []
 const handoverStamps: Array<Record<string, unknown>> = []
@@ -68,7 +70,7 @@ const db: Record<string, unknown> = {
   },
   externalWmsBinding: {
     // The returns-warehouse validation probes for ANOTHER active binding on a warehouse (where.warehouseId); there is none in this double.
-    findFirst: async ({ where }: { where?: { warehouseId?: string } } = {}) => (where?.warehouseId ? null : existingBindingRow),
+    findFirst: async ({ where }: { where?: { warehouseId?: string; returnsWarehouseId?: string } } = {}) => (where?.returnsWarehouseId ? otherBindingReturnsHere : where?.warehouseId ? null : existingBindingRow),
     update: async ({ data }: { data: Record<string, unknown> }) => {
       // The handover's last-sync stamps are recorded apart from the save's own write.
       if ('lastStockSyncStatus' in data) { handoverStamps.push(data); return { id: 'bind-1' } }
@@ -181,6 +183,7 @@ async function loadActions() {
 }
 
 function reset() {
+  otherBindingReturnsHere = null
   logs.length = 0
   upserts.length = 0
   deletedSettingKeys.length = 0
@@ -702,7 +705,7 @@ test('a refused save leaves no handover: stale compare-and-set, and a live sync'
   assert.deepEqual([handoverJobs.length, handoverStamps.length, bindingUpdates.length], [0, 0, 0], 'live sync: no handover job, no stamps, no write')
 })
 
-test('a binding save audits the returns warehouse it moved, and an omitted value leaves it unchanged', async () => {
+test('a binding save audits the returns warehouse it moved, and an omitted value leaves it unchanged and unwritten', async () => {
   const { saveMintsoftBinding } = await loadActions()
   const base = { id: 'bind-1', warehouseId: 'wh-1', externalWarehouseId: '7', active: true, stockSyncMode: 'NOTIFICATION_ONLY', stockMasterSystem: 'IMS', bundleSyncDirection: 'DISABLED', returnsMode: 'DISABLED', syncFrequencyMinutes: 60, reportRecipients: ['ops@example.test'] } as const
   reset()
@@ -714,9 +717,28 @@ test('a binding save audits the returns warehouse it moved, and an omitted value
   assert.equal(existingBindingRow?.returnsWarehouseId, 'wh-rxt2')
 
   // A whole-binding save that does not send the field (the align-down handler) must not clear it.
+  const updatesBefore = bindingUpdates.length
   assert.equal((await saveMintsoftBinding({ ...base, syncFrequencyMinutes: 30 })).success, true)
+  assert.equal('returnsWarehouseId' in bindingUpdates[updatesBefore]!, false, 'an omitted returns warehouse is dropped from the write, not read back and rewritten')
   assert.equal(existingBindingRow?.returnsWarehouseId, 'wh-rxt2')
   // An explicit null puts returns back on the binding warehouse.
   assert.equal((await saveMintsoftBinding({ ...base, syncFrequencyMinutes: 30, returnsWarehouseId: null })).success, true)
   assert.equal(existingBindingRow?.returnsWarehouseId, null)
+})
+
+test('a binding cannot be saved or re-activated on a warehouse that is another binding\'s returns warehouse', async () => {
+  const { saveMintsoftBinding } = await loadActions()
+  const base = { id: 'bind-1', warehouseId: 'wh-rxt2', externalWarehouseId: '7', stockSyncMode: 'NOTIFICATION_ONLY', stockMasterSystem: 'IMS', bundleSyncDirection: 'DISABLED', returnsMode: 'DISABLED', syncFrequencyMinutes: 60, reportRecipients: ['ops@example.test'] } as const
+  reset()
+  existingBindingRow = { ...BASE_BINDING, active: false }
+  otherBindingReturnsHere = { id: 'bind-2' }
+  const activated = await saveMintsoftBinding({ ...base, active: true })
+  assert.equal(activated.success, false)
+  assert.match(activated.error ?? '', /another warehouse binding's returns warehouse/)
+  assert.equal(bindingUpdates.length, 0)
+  // An inactive binding may still be edited (it does not take part in the stock sync).
+  assert.equal((await saveMintsoftBinding({ ...base, active: false })).success, true)
+  // And with no other binding returning there, it saves.
+  otherBindingReturnsHere = null
+  assert.equal((await saveMintsoftBinding({ ...base, active: true })).success, true)
 })

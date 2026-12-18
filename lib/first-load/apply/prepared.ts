@@ -19,7 +19,7 @@ import {
 } from './constants'
 import { IMPORT_CALL_MAX_ROWS } from './import-calls'
 import { componentSkus, keyStep, rowLocation, type KeyedUnit, type StepRow, type StepRows } from './keys'
-import { digestableManifest, zeroCostKey, type ApplyManifest } from './manifest'
+import { digestableManifest, zeroCostKey, zeroCostPoLineKey, type ApplyManifest } from './manifest'
 
 export interface PreparedStep {
   step: ApplyStepId
@@ -367,8 +367,20 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
 
   if (orders) {
     const supplierNames = new Set((suppliers?.data.rows ?? []).map((row) => cell(suppliers!, row, 'name').trim().toUpperCase()))
+    // A line whose net cost is zero (a 100% discount) is accepted by name, like zero-cost opening stock: acceptZeroCostPoLines must EQUAL the set of such lines.
+    const zeroCostPoLines: string[] = []
+    const zeroCostPoLineAt = new Map<string, string>()
     const supplierCurrencies = new Map((suppliers?.data.rows ?? []).map((row) => [cell(suppliers!, row, 'name').trim().toUpperCase(), cell(suppliers!, row, 'currency').trim().toUpperCase()] as const))
     for (const row of orders.data.rows) {
+      const lineQty = parseDecimal(cell(orders, row, 'qty'), 'qty', NUMERIC_LIMITS.stockQty)
+      const lineCost = parseDecimal(cell(orders, row, 'unitCostForeign'), 'unitCostForeign', NUMERIC_LIMITS.unitCost)
+      const lineDiscountText = cell(orders, row, 'lineDiscountForeign').trim()
+      const lineDiscount = lineDiscountText === '' ? null : parseDecimal(lineDiscountText, 'lineDiscountForeign', NUMERIC_LIMITS.unitCost)
+      if (lineDiscount !== null && lineDiscount.ok && lineQty.ok && lineCost.ok && lineDiscount.value.gte(lineQty.value.mul(lineCost.value)) && lineQty.value.gt(0)) {
+        const key = zeroCostPoLineKey(cell(orders, row, 'orderKey'), cell(orders, row, 'sku'))
+        zeroCostPoLines.push(key)
+        zeroCostPoLineAt.set(key, `purchase-orders ${rowLocation(row)}`)
+      }
       const supplier = cell(orders, row, 'supplierName').trim().toUpperCase()
       if (!supplierNames.has(supplier)) problems.push(`purchase-orders ${rowLocation(row)}: the supplier is not in the suppliers file`)
       // PO_CURRENCY_DIFFERS_FROM_SUPPLIER: prepare takes an order's currency from its supplier, so a difference here can only come from an edited or inconsistent file.
@@ -377,7 +389,12 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
       if (!productByUpper.has(sku.toUpperCase())) problems.push(`purchase-orders ${rowLocation(row)}: the SKU is not a product in the products file`)
       const warehouse = cell(orders, row, 'destinationWarehouseCode').trim().toUpperCase()
       if (warehouse === '') problems.push(`purchase-orders ${rowLocation(row)}: no destinationWarehouseCode (the warehouse is never assumed)`)
-      else { usedWarehouses.add(warehouse); if (!warehouseLines.has(warehouse)) warehouseLines.set(warehouse, `purchase-orders ${rowLocation(row)}`) }
+      else {
+        usedWarehouses.add(warehouse); if (!warehouseLines.has(warehouse)) warehouseLines.set(warehouse, `purchase-orders ${rowLocation(row)}`)
+        // The importer refuses a destination with "Available in purchase orders" off, so the manifest must assert the flag on for every warehouse a purchase order loads into.
+        const declaredProfile = manifest.expectWarehouses[warehouse]
+        if (declaredProfile !== undefined && declaredProfile.availableForPurchaseOrders !== true) problems.push(`purchase-orders ${rowLocation(row)}: the destination warehouse does not declare availableForPurchaseOrders: true in the apply manifest expectWarehouses (the importer refuses a warehouse that is not available for purchase orders)`)
+      }
       const currency = cell(orders, row, 'currency').trim().toUpperCase()
       const fx = cell(orders, row, 'fxRateToBase').trim()
       if (currency === SUPPORTED_BASE_CURRENCY) {
@@ -393,6 +410,14 @@ export function loadPreparedRun(input: PreparedInput): PreparedLoad {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(createdOn) || Number.isNaN(Date.parse(`${createdOn}T00:00:00Z`))) problems.push(`purchase-orders ${rowLocation(row)}: a foreign order needs its created day (createdOn, YYYY-MM-DD): its rate is the fx_rates rate at the end of that day`)
       }
     }
+    const zeroFindingPo = (report.findings ?? []).find((f) => f.code === 'ZERO_COST_PO_LINE')
+    const uniqueZero = [...new Set(zeroCostPoLines)].sort()
+    if ((zeroFindingPo?.keys?.length ?? 0) !== uniqueZero.length) problems.push(`purchase-orders: ${uniqueZero.length} zero-cost line(s) in the file, ${zeroFindingPo?.keys?.length ?? 0} in the prepared report`)
+    const acceptedPo = manifest.acceptZeroCostPoLines
+    const missingPo = uniqueZero.filter((p) => !acceptedPo.includes(p))
+    const extraPo = acceptedPo.filter((p) => !uniqueZero.includes(p))
+    if (missingPo.length > 0) problems.push(`purchase-orders: ${missingPo.length} zero-cost line(s) (a 100% discount) are not accepted in the apply manifest acceptZeroCostPoLines (first at ${missingPo.slice(0, 10).map((m) => zeroCostPoLineAt.get(m)).join('; ')})`)
+    if (extraPo.length > 0) problems.push(`the apply manifest acceptZeroCostPoLines accepts ${extraPo.length} line(s) that are not zero-cost purchase-order lines`)
   }
 
   const declared = Object.keys(manifest.expectWarehouses).sort()

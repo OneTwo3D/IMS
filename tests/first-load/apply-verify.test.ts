@@ -356,6 +356,48 @@ describe('the first-load post-run verification, database side', { timeout: 30 * 
       try { return await fn() } finally { await s.sql(`update first_load_apply_runs set facts = $1::jsonb`, [JSON.stringify(original)]) }
     }
 
+    it('write-census: the settings rows the lock inserts, absent at the start and inserted by the load pass; another value, an existing row changed, or another key fails', async () => {
+      // Mutation: drop the settings probe from readNow (or the tolerance from censusItems) and the first arm is red; widen the tolerance to any settings change and the others are green.
+      const keys = Object.keys(m.verify.toleratedSettingInserts())
+      for (const k of ['plugin_woocommerce_enabled', 'plugin_xero_enabled', 'plugin_mintsoft_enabled', 'xero_inventory_account', 'xero_transit_account']) assert.ok(keys.includes(k), k)
+      const saved = await s.sql<{ key: string; value: string }>(`select key, value from settings where key = any($1::text[])`, [keys])
+      const put = (key: string, value: string) => s.sql(`insert into settings (key, value, "updatedAt") values ($1, $2, now()) on conflict (key) do update set value = excluded.value`, [key, value])
+      const restore = async () => {
+        await s.sql(`delete from settings where key = any($1::text[]) or key = 'zq_stray'`, [keys])
+        for (const r of saved) await put(r.key, r.value)
+      }
+      try {
+        // Absent at the baseline, inserted with the values the selection lock writes.
+        await s.sql(`delete from settings where key = any($1::text[])`, [keys])
+        const inserted = await withBaselineNow(async () => {
+          const lock = await import('../../lib/integration-plugin-selection-lock')
+          const { db } = await import('../../lib/db')
+          // The REAL lock, against a database without the rows: it inserts whatever it inserts.
+          await db.$transaction((tx) => lock.lockIntegrationPluginSelection(tx))
+          await db.$transaction((tx) => lock.lockAccountingMappingSelection(tx, 'xero'))
+          assert.equal((await s.sql<{ n: string }>(`select count(*)::text as n from settings where key = any($1::text[])`, [keys]))[0]!.n, String(keys.length), 'the lock inserted exactly the tolerated rows')
+          return m.verify.createVerifier(deps())(prepared, steps)
+        })
+        assert.equal(byId(inserted)['write-census'].result, 'pass', JSON.stringify(byId(inserted)['write-census']))
+        // Absent at the baseline, inserted with another value.
+        await s.sql(`delete from settings where key = any($1::text[])`, [keys])
+        const wrongValue = await withBaselineNow(async () => { await put('plugin_xero_enabled', 'true'); return m.verify.createVerifier(deps())(prepared, steps) })
+        assert.equal(byId(wrongValue)['write-census'].result, 'fail')
+        assert.match(byId(wrongValue)['write-census'].actual, /settings/)
+        // Another key inserted beside the tolerated ones.
+        await s.sql(`delete from settings where key = any($1::text[])`, [keys])
+        const otherKey = await withBaselineNow(async () => { await put('plugin_xero_enabled', 'false'); await put('zq_stray', 'x'); return m.verify.createVerifier(deps())(prepared, steps) })
+        assert.equal(byId(otherKey)['write-census'].result, 'fail')
+        assert.match(byId(otherKey)['write-census'].actual, /settings/)
+        // Present at the baseline, then changed.
+        await s.sql(`delete from settings where key = 'zq_stray'`)
+        await put('plugin_xero_enabled', 'false')
+        const changed = await withBaselineNow(async () => { await put('plugin_xero_enabled', 'true'); return m.verify.createVerifier(deps())(prepared, steps) })
+        assert.equal(byId(changed)['write-census'].result, 'fail')
+        assert.match(byId(changed)['write-census'].actual, /settings/)
+      } finally { await restore() }
+    })
+
     it('no-held-writes: the same number of refused writes with ANOTHER row is caught (by id, not count)', async () => {
       // Mutation: compare the lengths of the id lists and this is green.
       const ins = (id: string) => s.sql(`insert into activity_logs (id, action, "entityType", "entityId", tag, description, "createdAt") values ($1, 'OUTBOUND_WRITE_HELD', 'IMPORT', 'x', 'system', 'x', now())`, [id])

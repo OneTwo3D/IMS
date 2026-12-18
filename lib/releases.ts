@@ -30,9 +30,9 @@ export const RELEASES: AppRelease[] = [
       'First load (built, switched off until a first load is run): Qoblex locations map to MIL1/CBG/RES/QAR/RXT2, open PO destination comes from the Ship To column, PO line discounts are carried, and ops/first-load/sku-exclusions.csv leaves eight draft parents out.',
     ],
     operatorActions: [
-      'After the deploy, open Integrations > Mintsoft and set Returns go to = RXT2 on the MIL1 binding (stage and production). Returns already staged and waiting move to RXT2 when the returns sync re-reads them; older waiting returns are restocked into RXT2 by choosing it in the restock dialog. Manual returns keep going to the default return warehouse (QAR). RXT2 must stay out of any Mintsoft binding. A stage with no MIL1 binding defers this step until one is created.',
+      'After the deploy, open Integrations > Mintsoft and set Returns go to = RXT2 on the MIL1 binding (stage and production). Before saving, check that RXT2 is not available for sale and not synced to the store: the server refuses a returns warehouse that is either. A return already waiting moves to RXT2 only if the returns sync re-reads it; any other waiting return is restocked into RXT2 by choosing it in the restock dialog. Manual returns keep going to the default return warehouse (QAR). RXT2 must stay out of any Mintsoft binding. A stage with no MIL1 binding defers this step until one is created.',
       'The deploy runs 1 additive migration (20261217120000_wms_binding_returns_warehouse, nullable external_wms_bindings.returnsWarehouseId); no other action for a normal deploy.',
-      'First-load operators only: expectWarehouses must declare the Restock warehouse as RES (type RESTOCK) and the quarantine warehouse as QAR (type QUARANTINE), matching the new Qoblex location codes. No action for an install that does not run the first load.',
+      'First-load operators only: expectWarehouses must declare the Restock warehouse as RES (type RESTOCK) and the quarantine warehouse as QAR (type QUARANTINE), matching the new Qoblex location codes; a warehouse that purchase orders load into must declare availableForPurchaseOrders true; every zero-cost PO line must be listed in acceptZeroCostPoLines. No action for an install that does not run the first load.',
     ],
   },
   {

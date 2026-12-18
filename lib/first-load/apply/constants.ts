@@ -196,11 +196,11 @@ export type ApplyMode = (typeof APPLY_MODES)[number]
 
 /** The warehouse profile keys and the types a warehouse can have (prisma enum WarehouseType; a test keeps them equal). */
 export const WAREHOUSE_TYPES = ['STANDARD', 'QUARANTINE', 'RESTOCK'] as const
-export const WAREHOUSE_PROFILE_KEYS = ['type', 'availableForSale', 'syncToStore', 'defaultReturnWarehouse'] as const
+export const WAREHOUSE_PROFILE_KEYS = ['type', 'availableForSale', 'syncToStore', 'defaultReturnWarehouse', 'availableForPurchaseOrders'] as const
 
 /** The apply manifest keys, a closed list. */
 export const APPLY_MANIFEST_KEYS = [
-  'formatVersion', 'runId', 'preparedDir', 'baseCurrency', 'steps', 'expectWarehouses', 'acceptZeroCost', 'forbidSkus', 'restorePointDir', 'wooSnapshot', 'stockExtractedAt',
+  'formatVersion', 'runId', 'preparedDir', 'baseCurrency', 'steps', 'expectWarehouses', 'acceptZeroCost', 'acceptZeroCostPoLines', 'forbidSkus', 'restorePointDir', 'wooSnapshot', 'stockExtractedAt',
 ] as const
 export const APPLY_WOO_SNAPSHOT_KEYS = ['snapshot', 'provenance', 'variantParents', 'productStatus', 'origin', 'visibilityChecked'] as const
 

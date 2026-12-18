@@ -39,7 +39,7 @@ test('the digest changes with the manifest and with the prepared files, and igno
   const digests = new Map<string, string>()
   digests.set('runId', loadOk(honest, { runId: 'other-run' }).manifestDigest)
   digests.set('steps', loadOk(honest, { steps: ['suppliers', 'products'], expectWarehouses: undefined, acceptZeroCost: undefined, fxRates: undefined }).manifestDigest)
-  digests.set('profile', loadOk(honest, { expectWarehouses: { 'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: true }, 'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false } } }).manifestDigest)
+  digests.set('profile', loadOk(honest, { expectWarehouses: { 'ZQSENT-MAIN': { type: 'STANDARD', availableForSale: true, syncToStore: true, availableForPurchaseOrders: true }, 'ZQSENT-OVER': { type: 'RESTOCK', availableForSale: false, syncToStore: false } } }).manifestDigest)
   digests.set('stock extract instant', loadOk(honest, { stockExtractedAt: new Date(Date.parse(STOCK_EXTRACTED_AT) - 60_000).toISOString() }).manifestDigest)
   digests.set('file byte', loadOk(withConsistentFile(honest, SUPPLIERS, (text) => text.replace('NONE', 'INPUT2'))).manifestDigest)
   precondition(t, 'variants compared', digests.size)

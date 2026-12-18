@@ -131,10 +131,22 @@ export async function loadWmsWriteOffRoute(
 ): Promise<WmsWriteOffRoute> {
   const ids = [...new Set(warehouseIds.filter((id): id is string => Boolean(id)))]
   if (ids.length === 0) return { mode: 'UNKNOWN' }
-  const bindings = await client.externalWmsBinding.findMany({ where: { OR: [{ warehouseId: { in: ids } }, { returnsWarehouseId: { in: ids } }] }, select: WRITE_OFF_ROUTE_BINDING_SELECT }) as WriteOffRouteBinding[]
-  if (bindings.length === 0) return { mode: 'UNKNOWN' }
-  const context = await loadWriteOffRouteContext(client, bindings.map((b) => b.connector))
-  return combineWmsWriteOffRoutes(bindings.map((b) => routeForBinding(b, context)))
+  const bindings = await client.externalWmsBinding.findMany({
+    where: { OR: [{ warehouseId: { in: ids } }, { returnsWarehouseId: { in: ids } }] },
+    select: { ...WRITE_OFF_ROUTE_BINDING_SELECT, warehouseId: true, returnsWarehouseId: true },
+  }) as Array<WriteOffRouteBinding & { warehouseId: string; returnsWarehouseId: string | null }>
+  // Only a binding's MAIN warehouse reads that binding's route: its stock sync aligns that warehouse. A warehouse that is only some binding's
+  // returns warehouse is not synced at all (align-down never touches it), so nothing writes a unit off there for you: IMS_MASTER.
+  const mainIds = new Set(bindings.map((b) => b.warehouseId))
+  const mainBindings = bindings.filter((b) => ids.includes(b.warehouseId))
+  const returnsOnlyIds = ids.filter((id) => !mainIds.has(id) && bindings.some((b) => b.returnsWarehouseId === id))
+  if (mainBindings.length === 0 && returnsOnlyIds.length === 0) return { mode: 'UNKNOWN' }
+  const mainRoutes: WmsWriteOffRoute[] = []
+  if (mainBindings.length > 0) {
+    const context = await loadWriteOffRouteContext(client, mainBindings.map((b) => b.connector))
+    mainRoutes.push(...mainBindings.map((b) => routeForBinding(b, context)))
+  }
+  return combineWmsWriteOffRoutes([...mainRoutes, ...returnsOnlyIds.map((): WmsWriteOffRoute => ({ mode: 'IMS_MASTER' }))])
 }
 
 /**
@@ -146,12 +158,17 @@ export async function writeOffRoutesByWarehouseCode(
   bindings: ReadonlyArray<WriteOffRouteBinding & { warehouse: { code: string }; returnsWarehouse?: { code: string } | null }>,
   enabledConnectors: readonly string[],
 ): Promise<Record<string, WmsWriteOffRoute>> {
-  // A binding's returns arrive at its returns warehouse when one is set, so that warehouse's code reads the binding's route too.
-  const codesOf = (b: { warehouse: { code: string }; returnsWarehouse?: { code: string } | null }) => [b.warehouse.code, ...(b.returnsWarehouse ? [b.returnsWarehouse.code] : [])]
-  const codes = [...new Set(bindings.flatMap(codesOf))]
+  // A binding's route belongs to its MAIN warehouse only. A warehouse that is only a binding's returns warehouse is not stock-synced (align-down
+  // never touches it), so the unit there is written off in IMS: IMS_MASTER.
+  const mainCodes = [...new Set(bindings.map((b) => b.warehouse.code))]
+  const returnsOnlyCodes = [...new Set(bindings.flatMap((b) => (b.returnsWarehouse ? [b.returnsWarehouse.code] : [])))].filter((code) => !mainCodes.includes(code))
+  const codes = [...mainCodes, ...returnsOnlyCodes]
   try {
     const context = await loadWriteOffRouteContext(client, bindings.map((b) => b.connector), { enabledConnectors })
-    return Object.fromEntries(codes.map((code) => [code, combineWmsWriteOffRoutes(bindings.filter((b) => codesOf(b).includes(code)).map((b) => routeForBinding(b, context)))]))
+    return Object.fromEntries([
+      ...mainCodes.map((code) => [code, combineWmsWriteOffRoutes(bindings.filter((b) => b.warehouse.code === code).map((b) => routeForBinding(b, context)))] as const),
+      ...returnsOnlyCodes.map((code) => [code, { mode: 'IMS_MASTER' as const }] as const),
+    ])
   } catch {
     return Object.fromEntries(codes.map((code) => [code, { mode: 'UNKNOWN' as const }]))
   }
