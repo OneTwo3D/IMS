@@ -424,15 +424,29 @@ resolves the active WMS connector — no connector literal in the product action
 
 ## What the ASN booked-in callback stores
 
-`app/api/webhooks/mintsoft/asn-booked-in/route.ts` does not persist the callback body as
-received. `wms_inbound_receipt_events.payload` holds an **allowlisted projection**
-(`projectMintsoftBookedInPayload`, `lib/connectors/mintsoft/webhook-payload.ts`): ids,
-references, event timestamps, statuses, warehouse ids and, per item (`Items` / `Lines` /
-`ASNItems` / `Products`), SKU, product id and quantities. Unknown keys are dropped at the top
-level and inside items, non-scalar values are dropped, strings are capped at 200 characters
-and arrays at 500 items. ASN receipts carry no customer data by design; the projection means a
-callback that carries a name, email or address anyway leaves no unkeyed personal data behind
-(there is no subject key on the row to erase by). The event identity (`externalEventId`,
-`externalAsnId`) is still taken from the raw body, and nothing reads the stored payload to
-process the receipt: the booked-in processor re-reads the ASN and its quantities from the
-warehouse. To keep a new field in the audit record, add its name to the allowlists in that file.
+From the release that introduced it, `app/api/webhooks/mintsoft/asn-booked-in/route.ts` does
+not persist the callback body as received. `wms_inbound_receipt_events.payload` holds an
+**allowlisted projection** (`projectMintsoftBookedInPayload`,
+`lib/connectors/mintsoft/webhook-payload.ts`): ids, references, event timestamps, statuses,
+warehouse ids and, per item (`Items` / `Lines` / `ASNItems` / `AsnLines` / `OrderItems` /
+`Products`), SKU, product id, line-correlation keys and quantities. Unknown keys are dropped at
+the top level and inside items, non-scalar values are dropped, strings are capped at 200
+characters and arrays at 500 items. ASN receipts carry no customer data by design; the
+projection stops a callback that carries a name, email or address as its own field from leaving
+it behind on a row with no subject key to erase by.
+
+Residual: the free-text reference and status strings that ARE kept (for example `Reference`,
+`POReference`, `ExternalReference`, `Status`) are stored up to 200 characters and could carry
+whatever the warehouse puts there. The projection does not make the stored payload
+personal-data-free.
+
+Rows stored before this release keep their raw body until retention compacts them
+(`lib/domain/wms/inbound-event-retention.ts`), and retention compacts only PROCESSED rows: DEAD,
+held, PENDING, REQUIRES_REVIEW and DISCARDED rows keep their original body indefinitely. There
+is no data migration.
+
+The event identity (`externalEventId`, `externalAsnId`) is taken from the raw body, and nothing
+reads the stored payload to process the receipt: the booked-in processor re-reads the ASN and
+its quantities from the warehouse. To keep a new field in the audit record, add its name to the
+allowlists in that file. The operator Re-check path writes its own small payload and does not go
+through the projection.

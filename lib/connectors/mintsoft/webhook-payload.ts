@@ -21,22 +21,23 @@ const MAX_ITEMS = 500
 const TOP_LEVEL_KEYS = new Set([
   'eventid', 'id', 'asnid', 'externalasnid', 'externalid',
   'timestamp', 'eventtime', 'occurredat', 'createdat', 'updatedat', 'bookedinat', 'eta', 'expecteddate',
-  'source', 'event', 'eventtype', 'type',
+  'event', 'eventtype', 'type',
+  'lastupdated', 'estimateddelivery', 'goodsintype', 'bookedindate',
   'reference', 'asnreference', 'externalreference', 'poreference', 'purchaseorderreference',
   'status', 'asnstatus', 'statusid', 'asnstatusid',
   'warehouseid', 'clientid',
   'quantitybooked', 'quantity', 'totalquantity', 'bookedinqty',
-  'reason', 'requestedat',
 ])
 
 /** Lower-cased names of the arrays whose elements are projected per item. */
-const ITEM_ARRAY_KEYS = new Set(['items', 'lines', 'asnitems', 'products'])
+const ITEM_ARRAY_KEYS = new Set(['items', 'lines', 'asnitems', 'products', 'asnlines', 'orderitems'])
 
 /** Lower-cased names of the scalar fields kept on each item. */
 const ITEM_KEYS = new Set([
   'id', 'itemid', 'lineid', 'asnitemid', 'productid', 'sku', 'productsku', 'externalsku', 'barcode',
   'quantity', 'quantitybooked', 'quantityreceived', 'receivedquantity', 'expectedquantity', 'quantityexpected',
-  'bookedinqty', 'quantityrejected',
+  'bookedinqty', 'quantityrejected', 'quantityreceieved',
+  'sourcelineid', 'referencelineid', 'externalreference', 'asnlineid', 'externalasnlineid',
   'warehouseid', 'status', 'statusid',
   'bookedinat', 'updatedat', 'createdat',
 ])
