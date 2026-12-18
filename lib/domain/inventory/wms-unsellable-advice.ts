@@ -14,7 +14,8 @@
  *    the adjustment book the same unit off twice.
  *  - ALIGNED_MANUAL: aligned, but align-down cannot run even from Sync now (`why` names a missing binding condition, never the cron). The 3PL writes it off there AND IMS is adjusted by
  *    hand, which also clears the discrepancy.
- *  - IMS_MASTER: NOTIFICATION_ONLY or DISABLED, or the binding/connection is inactive (nothing aligns). A real write-off at the 3PL and an
+ *  - IMS_MASTER: NOTIFICATION_ONLY or DISABLED, or the binding/connection is inactive (nothing aligns).
+ *    Also a warehouse that is ONLY a binding's returns warehouse (Returns go to): the stock sync never aligns it, so nothing writes the unit off there for you. A real write-off at the 3PL and an
  *    IMS stock adjustment.
  *  - UNKNOWN: no binding known, or several that disagree. Both routes are given.
  * NOTE ON WHAT THIS MODELS. The facts are STATIC (the binding, its reason, thresholds, the job, the inventory account). A per-product hold the
@@ -115,10 +116,14 @@ export function wmsUnsellableWriteOffAdvice(route: WmsWriteOffRoute): string {
 
 /** The returns-inbox refusal for an UNSELLABLE unit held at the 3PL. */
 export function wmsUnsellableReturnRefusal(route: WmsWriteOffRoute): string {
-  return `This return is at the 3PL warehouse, and quarantine is kept in IMS only: the warehouse system would still count the unit, and stock alignment would book it into the bound warehouse a second time. Restock it as Sellable into the bound warehouse instead (that also clears a return in transit). ${wmsUnsellableWriteOffAdvice(route)} Nothing was recorded.`
+  return `This return is at the 3PL warehouse, and quarantine is kept in IMS only: the warehouse system would still count the unit, and stock alignment would book it into the bound warehouse a second time. Restock it as Sellable into the warehouse this return is staged in instead (the bound warehouse, or the binding's returns warehouse; that also clears a return in transit). ${wmsUnsellableWriteOffAdvice(route)} Nothing was recorded.`
 }
 
 /** The refund-dialog refusal for an UNSELLABLE return of units that shipped from a WMS-bound warehouse. */
-export function wmsUnsellableRefundRefusal(route: WmsWriteOffRoute): string {
-  return `These units shipped from a 3PL warehouse (bound to the warehouse system), so they go back to the 3PL, and quarantine is kept in IMS only: the warehouse system would count them again and stock alignment would book them into the bound warehouse a second time. Record the refund as Sellable into that warehouse (or with no stock return). ${wmsUnsellableWriteOffAdvice(route)} Nothing was recorded.`
+export function wmsUnsellableRefundRefusal(route: WmsWriteOffRoute, returnsWarehouseCodes: readonly string[] = []): string {
+  // With a returns warehouse set on the binding, the units come back there (not into the bound warehouse): name it.
+  const target = returnsWarehouseCodes.length > 0
+    ? `the binding's returns warehouse (${returnsWarehouseCodes.join(', ')}), where its returns are booked`
+    : 'that warehouse'
+  return `These units shipped from a 3PL warehouse (bound to the warehouse system), so they go back to the 3PL, and quarantine is kept in IMS only: the warehouse system would count them again and stock alignment would book them into the bound warehouse a second time. Record the refund as Sellable into ${target} (or with no stock return). ${wmsUnsellableWriteOffAdvice(route)} Nothing was recorded.`
 }

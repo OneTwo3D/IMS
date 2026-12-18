@@ -389,7 +389,6 @@ export function MintsoftClient({ data, configured }: Props) {
         discrepancyThresholds: binding.discrepancyThresholds ?? undefined,
         reportRecipients: binding.reportRecipients,
         alignDownReasonId: nextReasonId || null,
-        returnsWarehouseId: binding.returnsWarehouseId,
       })
 
       if (!result.success) {
@@ -403,6 +402,7 @@ export function MintsoftClient({ data, configured }: Props) {
   }
 
   // saveMintsoftBinding replaces the whole binding, so send the row's current values alongside the new returns warehouse ('' = the binding's own).
+  // The other whole-binding saves leave returnsWarehouseId out, which the server reads as "not part of this save".
   function handleChangeReturnsWarehouse(binding: MintsoftBindingRow, nextWarehouseId: string) {
     setError('')
     startTransition(async () => {
@@ -744,6 +744,8 @@ export function MintsoftClient({ data, configured }: Props) {
                         .filter((warehouse) => warehouse.active || warehouse.id === binding.returnsWarehouseId)
                         .filter((warehouse) => !data.returnConditionCheckEnabled || warehouse.type !== 'QUARANTINE')
                         .filter((warehouse) => warehouse.id === binding.warehouseId || !data.bindings.some((other) => other.active && other.id !== binding.id && other.warehouseId === warehouse.id))
+                        // A warehouse that is for sale or synced to the store would offer the returned unit for sale: only the binding's own warehouse (the default) or a not-for-sale, not-synced one.
+                        .filter((warehouse) => warehouse.id === binding.warehouseId || warehouse.id === binding.returnsWarehouseId || (!warehouse.availableForSale && !warehouse.syncToStore))
                         .map((warehouse) => (
                           <option key={warehouse.id} value={warehouse.id}>
                             {warehouse.code} · {warehouse.name}

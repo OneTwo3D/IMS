@@ -556,7 +556,7 @@ export async function runMintsoftReturnsSync(triggeredBy: string): Promise<Mints
                 ? `Mintsoft return ${record.externalReturnId} updated in the returns inbox`
                 : `Mintsoft return ${record.externalReturnId} staged in the returns inbox`,
               before: lockedRow[0] ? { status: lockedRow[0].status, warehouseId: lockedRow[0].warehouseId } : null,
-              after: { sku: saved.sku, qty, reason: saved.erasedAt ? null : reason, reference, orderMatched: Boolean(order), productMatched: Boolean(product) },
+              after: { warehouseId: resolveBindingReturnsWarehouseId(binding), sku: saved.sku, qty, reason: saved.erasedAt ? null : reason, reference, orderMatched: Boolean(order), productMatched: Boolean(product) },
               triggeredBy: 'returns-sync',
             }),
           })
