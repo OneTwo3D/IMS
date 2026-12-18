@@ -43,14 +43,15 @@
  *              (Madeira's "PT-30 VAT" is scoped by postcodes 90* to 94* with no state, and WooCommerce defines no states for PT): the writer never sets or changes its state, because a state no customer can
  *              have would make the rate never match. That case is the finding REGION_NOT_APPLIED_SCOPED (beside SCOPE_NOT_RECORDABLE) and the rate stays matched and linked. The planner has no list of the
  *              store's countries and states (the port is GET-only on the three pack collections), so the scope rule is the only guard; a country with no states and an unscoped rate is not detected.
+ *              R13 agrees on this one case: a store rate with an EMPTY state and postcodes inside the known prefixes of the region the IMS name states is the informational note REGION_BY_POSTCODE there, not REGION_DIFFERS (other scopes are REGION_UNVERIFIED there).
  *   class      the class slug of the IMS tax category (standard, zero-rate, reduced-rate, second-reduced-rate, exempt), from the order import's own table.
  *   compound   the IMS isCompound.
  *   shipping   ALWAYS true for a positive rate (shipping carries the goods' VAT rate, owner ruling). A 0% rate may keep shipping off (R13's exemption): the writer never turns shipping off, and
  *              creates a 0% rate with shipping off.
- *   postcode, city  NOT managed: IMS cannot record them. A new rate has none; an existing one keeps its own, and a rate that has some is a finding (R13 reports REGION_UNVERIFIED for it).
+ *   postcode, city  NOT managed: IMS cannot record them. A new rate has none; an existing one keeps its own, and a rate that has some is a finding (R13 reports REGION_UNVERIFIED for it, or only the note REGION_BY_POSTCODE where the IMS name states a region and the store state is empty).
  * A country is likewise never cleared (an IMS rate with no country against a store rate that has one is a finding).
  *
- * A BLOCKER stops an apply: an UNMAPPED_TWIN is an unmapped store rate (not owned, or owned by record) that already looks like the one a CREATE would add (same name, country, class and state). Creating it would leave two rates
+ * A BLOCKER stops an apply: an UNMAPPED_TWIN is an unmapped store rate (not owned, or owned by record) that already looks like the one a CREATE would add (same name, country, class and state; a postcode- or city-scoped store rate is a twin whatever its state). Creating it would leave two rates
  * of one identity; the owner maps (adopts) it instead.
  *
  * The digest binds the changes, the blockers and the findings, in a canonical order. A confirmation of it is a confirmation of exactly this plan.
@@ -147,8 +148,8 @@ export type WooTaxBlocker = { code: WooTaxBlockerCode; imsRateId: string; wooId:
 
 export const WOO_TAX_FINDING_CODES = {
   IMS_PERCENT_UNREADABLE: 'the IMS percentage cannot be read, so the rate is not planned',
-  SCOPE_NOT_RECORDABLE: 'the store rate has a postcode or a city, which IMS cannot record: left as it is (R13 reports it as REGION_UNVERIFIED)',
-  REGION_NOT_APPLIED_SCOPED: 'the IMS rate name states a region that the store rate state does not (the state is empty or another one), but the store rate is scoped by postcode or city (a country may define no states at all, as Portugal does), so setting a state on it could stop it matching any customer: the state is left as it is, the other fields are still planned, and the rate stays linked. Check a non-empty state by hand. The reconciliation pack (R13) still reports this rate as REGION_DIFFERS: a known, accepted difference for postcode- or city-scoped regional rates',
+  SCOPE_NOT_RECORDABLE: 'the store rate has a postcode or a city, which IMS cannot record: left as it is (R13 reports REGION_UNVERIFIED for it, or only the note REGION_BY_POSTCODE where the IMS name states a region, the store state is empty and every postcode lies inside the known postcodes of that region; a non-empty state that differs is REGION_DIFFERS there)',
+  REGION_NOT_APPLIED_SCOPED: 'the IMS rate name states a region that the store rate state does not (the state is empty or another one), but the store rate is scoped by postcode or city (a country may define no states at all, as Portugal does), so setting a state on it could stop it matching any customer: the state is left as it is, the other fields are still planned, and the rate stays linked. Check a non-empty state by hand. The reconciliation pack (R13) reports a scoped rate whose state is EMPTY as the informational note REGION_BY_POSTCODE (not a difference); a scoped rate with a non-empty state that differs is still REGION_DIFFERS there',
   REGION_NOT_RECORDED: 'the store rate has a state that the IMS rate name does not state; the writer never clears a state (clearing it would widen the rate), so the difference stays until the owner settles it',
   COUNTRY_NOT_RECORDED: 'the store rate has a country and the IMS rate has none; the writer never clears a country, so the difference stays until the owner settles it',
   REGION_NAME_UNREADABLE: 'the IMS rate name may state a region in a form the name parser does not read: the store rate state is left as it is',
@@ -289,6 +290,7 @@ function desiredOf(rate: TaxRateRow, componentRates: readonly TaxComponentRateRo
 }
 
 /** The field differences between a store rate and the desired state, and the findings that follow from what the writer will not change. */
+// NOTE ON SCOPE: the planner and the writer read only the singular `postcode` and `city` of a store rate, and only for EMPTINESS (any location row makes the singular non-empty). The full lists (`postcodes[]`, `cities[]`) are judged by R13 alone.
 function compareToDesired(woo: WooTaxRateDetail, rate: TaxRateRow, desired: Desired): { fields: FieldChange[]; after: WooTaxRateFields; findings: WooTaxFinding[] } {
   const want = desired.fields
   const fields: FieldChange[] = []
@@ -478,7 +480,9 @@ export function planWooTaxRates(input: WooTaxPlanInput): WooTaxPlan {
         if (mappingByWoo.has(woo.id)) continue
         const want = desired.fields
         if (comparableName(woo.name) === comparableName(want.name) && normaliseCountryCode(woo.country) === want.country
-          && normaliseClass(woo.class) === normaliseClass(want.class) && regionToken(woo.state, want.country) === regionToken(want.state, want.country)) {
+          && normaliseClass(woo.class) === normaliseClass(want.class)
+          // A postcode- or city-scoped store rate is the same identity whatever its state (WooCommerce defines no states for some countries; Madeira's rate has none).
+          && (regionToken(woo.state, want.country) === regionToken(want.state, want.country) || woo.postcode.trim() !== '' || woo.city.trim() !== '')) {
           blockers.push({ code: 'UNMAPPED_TWIN', imsRateId: rate.id, wooId: woo.id })
         }
       }

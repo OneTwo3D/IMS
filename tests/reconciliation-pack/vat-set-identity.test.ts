@@ -599,3 +599,62 @@ test('two IMS rates on one Xero type are still a DUPLICATE_MAPPING (the IMS side
   assert.ok(reasonsOf(rows, 'ims', 'rZ').includes('DUPLICATE_MAPPING'))
   assert.ok(reasonsOf(rows, 'ims', 'rZ2').includes('DUPLICATE_MAPPING'))
 })
+
+test('REGION_BY_POSTCODE: a postcode- or city-scoped rate with an EMPTY state against a regional IMS name is a note, not a difference; a wrong non-empty state and an unscoped mismatch still are', () => {
+  const rowOf = (rows: VatSetRow[], id: string): VatSetRow => rows.find((row) => row.system === 'woo' && row.id === id)!
+  // Madeira as the store has it: state empty, postcodes 90* to 94*.
+  for (const scope of [{ postcode: '90*;91*;92*;93*;94*' }]) {
+    const madeira = base(); madeira.woo = madeira.woo.map((w) => (w.id === '4' ? { ...w, state: '', ...scope, postcodes: ['90*', '91*', '92*', '93*', '94*'], cities: [] } : w))
+    const rows = compareVatSetIdentity(madeira)
+    assert.deepEqual(reasonsOf(rows, 'woo', '4'), [], 'no difference')
+    assert.deepEqual(rowOf(rows, '4').notes, ['REGION_BY_POSTCODE'])
+    assert.deepEqual(rows.filter((row) => row.reasons.length > 0), [], 'the whole set is clean')
+    assert.equal(summariseVatSet(rows).identical.woo, 4)
+  }
+  // No note on a rate that needs none.
+  assert.equal(rowOf(compareVatSetIdentity(base()), '4').notes, undefined)
+  // A scoped rate with a non-empty state that is not the IMS region is still a difference, and has no note.
+  const wrong = base(); wrong.woo = wrong.woo.map((w) => (w.id === '4' ? { ...w, state: '20', postcode: '90*', postcodes: ['90*'], cities: [] } : w))
+  const wrongRows = compareVatSetIdentity(wrong)
+  assert.deepEqual(reasonsOf(wrongRows, 'woo', '4'), ['REGION_DIFFERS'])
+  assert.equal(rowOf(wrongRows, '4').notes, undefined)
+  // An unscoped mismatch (state empty, no postcode or city) is still a difference.
+  const unscoped = base(); unscoped.woo = unscoped.woo.map((w) => (w.id === '4' ? { ...w, state: '' } : w))
+  assert.deepEqual(reasonsOf(compareVatSetIdentity(unscoped), 'woo', '4'), ['REGION_DIFFERS'])
+  // The note is not a reason.
+  assert.ok(!VAT_SET_REASON_LIST.includes('REGION_BY_POSTCODE' as never))
+})
+
+test('REGION_BY_POSTCODE needs the FULL postcode list inside the region: swapped scopes, a bare *, a city, an unknown region, a hidden second row and absent lists are REGION_UNVERIFIED; prefixes, ... ranges and exact codes inside it are the note', () => {
+  // The REST shape: the singular postcode holds ONE row (the last), the arrays the whole list.
+  const withScope = (scope: Partial<WooTaxRateDetail>, state = '') => { const input = base(); input.woo = input.woo.map((w) => (w.id === '4' ? { ...w, state, ...scope } : w)); return compareVatSetIdentity(input) }
+  const lists = (postcodes: string[], cities: string[] = []): Partial<WooTaxRateDetail> => ({ postcode: postcodes[postcodes.length - 1] ?? '', postcodes, cities })
+  const note = (rows: VatSetRow[]) => rows.find((row) => row.system === 'woo' && row.id === '4')!.notes
+  for (const postcodes of [['90*', '91*', '92*', '93*', '94*'], ['9000...9499'], ['9000-001', '9400-123'], [' 90* ', ' 94* '], ['9000-9499']]) {
+    const rows = withScope(lists(postcodes))
+    assert.deepEqual([reasonsOf(rows, 'woo', '4'), note(rows)], [[], ['REGION_BY_POSTCODE']], postcodes.join(';'))
+  }
+  assert.deepEqual(reasonsOf(withScope(lists(['9000...9499', '9500-001'])), 'woo', '4'), ['REGION_UNVERIFIED'], 'a hyphen is an exact code judged by its prefix, never a range')
+  for (const postcodes of [['95*', '96*', '97*', '98*', '99*'], ['*'], ['9*'], ['90*', '95*'], ['95*', '90*'], ['9000...9599'], ['9500...9599'], ['90*', '', '91*'], ['35*'], [] as string[]]) {
+    const rows = withScope(lists(postcodes))
+    assert.deepEqual([reasonsOf(rows, 'woo', '4'), note(rows)], [postcodes.length === 0 ? ['REGION_DIFFERS'] : ['REGION_UNVERIFIED'], undefined], postcodes.join(';'))
+  }
+  // The real REST shape: the singular field shows only the last row of the list.
+  const real = withScope({ postcode: '94*', postcodes: ['90*', '91*', '92*', '93*', '94*'], cities: [] })
+  assert.deepEqual([reasonsOf(real, 'woo', '4'), note(real)], [[], ['REGION_BY_POSTCODE']])
+  const hidden = withScope({ postcode: '90*', postcodes: ['95*', '90*'], cities: [] })
+  assert.deepEqual([reasonsOf(hidden, 'woo', '4'), note(hidden)], [['REGION_UNVERIFIED'], undefined], 'the singular field shows only the Madeira row; the Azores row is in the list')
+  // Arrays absent (an older store): the scope cannot be proven complete, so no note.
+  const absent = withScope({ postcode: '90*' })
+  assert.deepEqual([reasonsOf(absent, 'woo', '4'), note(absent)], [['REGION_UNVERIFIED'], undefined])
+  const onlyOne = withScope({ postcode: '90*', postcodes: ['90*'] })
+  assert.deepEqual(reasonsOf(onlyOne, 'woo', '4'), ['REGION_UNVERIFIED'], 'cities absent too')
+  assert.deepEqual(reasonsOf(withScope({ city: 'Funchal', postcodes: [], cities: ['Funchal'] }), 'woo', '4'), ['REGION_UNVERIFIED'], 'city scope')
+  assert.deepEqual(reasonsOf(withScope(lists(['90*'], ['Funchal'])), 'woo', '4'), ['REGION_UNVERIFIED'], 'postcode with a city')
+  // An unknown region (not in the table) is never confirmed by postcode.
+  const unknown = base(); unknown.woo = unknown.woo.map((w) => (w.id === '3' ? { ...w, name: 'ES-TF VAT', state: '', ...lists(['35*']) } : w)); unknown.rates = unknown.rates.map((r) => (r.id === 'rCAN' ? { ...r, name: 'ES-TF VAT' } : r))
+  assert.deepEqual(reasonsOf(compareVatSetIdentity(unknown), 'woo', '3'), ['REGION_UNVERIFIED'])
+  // The Canary Islands are in the table.
+  const canary = base(); canary.woo = canary.woo.map((w) => (w.id === '3' ? { ...w, state: '', ...lists(['35*', '38*']) } : w))
+  assert.deepEqual(reasonsOf(compareVatSetIdentity(canary), 'woo', '3'), [])
+})

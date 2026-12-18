@@ -59,8 +59,12 @@ export type WooTaxRateDetail = {
   rate: string
   country: string
   state: string
+  /** The singular postcode and city of the REST row: in WooCommerce v3 they hold only ONE location row (each row overwrites the last; deprecated since 5.3), so they prove emptiness, never the full scope. */
   postcode: string
   city: string
+  /** The full lists of the store rate (`postcodes[]`, `cities[]`). Absent on a store that does not send them (older WooCommerce): then the scope is not known to be complete. */
+  postcodes?: string[]
+  cities?: string[]
   /** The tax class slug; the store's standard class is "standard". */
   class: string
   shipping: boolean
@@ -167,7 +171,15 @@ function flag(value: unknown): boolean {
   return value
 }
 
-const TAX_DETAIL_FIELDS = 'id,name,rate,country,state,postcode,city,class,shipping,compound'
+const TAX_DETAIL_FIELDS = 'id,name,rate,country,state,postcode,postcodes,city,cities,class,shipping,compound'
+const MAX_SCOPE_ENTRIES = 1000
+
+/** An optional array of location strings (`postcodes[]`, `cities[]`): absent stays absent, anything else than an array of plain strings within the caps is unreadable. */
+function locationList(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > MAX_SCOPE_ENTRIES) throw new Stop('SOURCE_UNREADABLE')
+  return value.map((entry) => plainText(entry, 256))
+}
 
 function parseTaxRateDetail(raw: unknown): WooTaxRateDetail {
   const r = record(raw)
@@ -176,6 +188,7 @@ function parseTaxRateDetail(raw: unknown): WooTaxRateDetail {
   return {
     id: rowId(r.id), name: plainText(r.name), rate,
     country: plainText(r.country, 8), state: plainText(r.state, 64), postcode: plainText(r.postcode, 2048), city: plainText(r.city, 2048),
+    ...(r.postcodes === undefined ? {} : { postcodes: locationList(r.postcodes) }), ...(r.cities === undefined ? {} : { cities: locationList(r.cities) }),
     class: plainText(r.class, 64), shipping: flag(r.shipping), compound: flag(r.compound),
   }
 }

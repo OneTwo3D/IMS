@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { WOO_MIN_REQUEST_INTERVAL_MS } from '../../lib/reconciliation-pack/constants.ts'
-import { readWooOrders, readWooProducts, readWooTaxRates, type WooPage } from '../../lib/reconciliation-pack/woo-source.ts'
+import { readWooOrders, readWooProducts, readWooTaxRateDetails, readWooTaxRates, type WooPage } from '../../lib/reconciliation-pack/woo-source.ts'
 import { fakeStore, many, noSleep, order, type Tweak } from './woo-fixtures.ts'
 
 /**
@@ -249,4 +249,16 @@ test('a quiet store gives the same list from both sweeps, with the empty proof o
   const data: Mutable = { orders: { processing: [], 'on-hold': [] } }
   const store = shifting(data, (call, nth, d) => { if (call.status === 'processing' && call.page === '1' && nth === 2) d.orders.processing = [order(7)] })
   assert.deepEqual(await readWooOrders(store, SWEEP_STATUSES, opts), { ok: false, reason: 'VENDOR_READ_UNSTABLE' })
+})
+
+test('the tax-rate detail read requests and carries the full postcodes[] and cities[] lists (the singular fields hold one row); absent lists stay absent; a malformed list is unreadable', async () => {
+  const row = (extra: Record<string, unknown>) => ({ id: 1, name: 'PT-30 VAT', rate: '22.0000', country: 'PT', state: '', postcode: '94*', city: '', class: '', shipping: true, compound: false, ...extra })
+  const store = fakeStore({ taxes: [row({ postcodes: ['90*', '91*', '94*'], cities: [] })] })
+  const read = await readWooTaxRateDetails(store, opts)
+  assert.ok(read.ok)
+  if (read.ok) assert.deepEqual([read.value.rates[0]!.postcodes, read.value.rates[0]!.cities], [['90*', '91*', '94*'], []])
+  assert.ok(store.calls.every((c) => c.collection === 'taxes' && /(^|,)postcodes(,|$)/.test(c.params._fields ?? '') && /(^|,)cities(,|$)/.test(c.params._fields ?? '')))
+  const absent = await readWooTaxRateDetails(fakeStore({ taxes: [row({})] }), opts)
+  assert.ok(absent.ok && absent.value.rates[0]!.postcodes === undefined && absent.value.rates[0]!.cities === undefined)
+  for (const bad of [{ postcodes: '90*' }, { postcodes: [1] }, { cities: { a: 1 } }, { postcodes: Array.from({ length: 1001 }, () => '9*') }]) assert.equal((await readWooTaxRateDetails(fakeStore({ taxes: [row(bad)] }), opts)).ok, false)
 })
