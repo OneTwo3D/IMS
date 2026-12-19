@@ -412,7 +412,7 @@ async function scanOpeningJournals(input: { client: typeof db; connector: string
   const { allocationJournalSwitchOn, planAllocatedOpening } = await import('./allocated-opening-journal-store')
   const expectation = openingJournalExpectation({
     switchOn: allocationJournalSwitchOn(input.balanceDate),
-    plan: await planAllocatedOpening(client),
+    plan: await planAllocatedOpening(client as never, undefined, { balanceDate: input.balanceDate, fetchedAt: input.fetchedAt }),
     recorded: records.length > 0,
     ...(records.length > 0 ? { recordState: openingRecordStateOf(records, byId) } : {}),
   })
