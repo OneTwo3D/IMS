@@ -144,15 +144,17 @@ test('the journal is DR Allocated Inventory / CR Inventory for the same amount',
 })
 
 test('apply refuses: switch off, already recorded, locked day, nothing to open, undecided orders; and proceeds otherwise', () => {
-  const plan = { orders: [{ orderId: 'a' }] as never, journalAmount: 10, needsReviewCount: 0 }
-  const ok = { switchOn: true, alreadyRecorded: false, plan, acceptSkipped: false, lockedDay: false }
+  const plan = { orders: [{ orderId: 'a' }] as never, journalAmount: 10, skipped: [] as never }
+  const undecided = [{ orderId: 'u1', orderRef: 'SO-u1', reason: 'debit_journal_missing', detail: 'x' }, { orderId: 'u2', orderRef: 'SO-u2', reason: 'relief_journal_unresolved', detail: 'y' }, { orderId: 'c1', orderRef: 'SO-c1', reason: 'cancelled', detail: 'z' }] as never
+  const ok = { switchOn: true, alreadyRecorded: false, plan, lockedDay: false }
   assert.equal(openingApplyRefusal(ok), null)
   assert.match(openingApplyRefusal({ ...ok, switchOn: false })!, /switch is not on/)
   assert.match(openingApplyRefusal({ ...ok, alreadyRecorded: true })!, /never posted twice/)
   assert.match(openingApplyRefusal({ ...ok, lockedDay: true })!, /locked/)
   assert.match(openingApplyRefusal({ ...ok, plan: { ...plan, orders: [] as never, journalAmount: 0 } })!, /nothing to open/)
-  assert.match(openingApplyRefusal({ ...ok, plan: { ...plan, needsReviewCount: 2 } })!, /2 order\(s\) could not be decided/)
-  assert.equal(openingApplyRefusal({ ...ok, plan: { ...plan, needsReviewCount: 2 }, acceptSkipped: true }), null)
+  assert.match(openingApplyRefusal({ ...ok, plan: { ...plan, skipped: undecided } })!, /2 order\(s\) could not be decided.*SO-u1.*SO-u2/)
+  assert.doesNotMatch(openingApplyRefusal({ ...ok, plan: { ...plan, skipped: undecided } })!, /SO-c1/)
+  assert.equal(openingApplyRefusal({ ...ok, plan: { ...plan, skipped: [undecided[2]] as never } }), null)
 })
 
 test('a missing opening journal is expected only after the switch and only while uncovered value remains', () => {
@@ -195,8 +197,9 @@ test('CLI apply needs --yes and --by; with them it applies once and reports the 
   assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--yes'] }), ALLOCATED_OPENING_EXIT.usage)
   assert.equal(bare.applied.length, 0)
   const good = harness()
-  assert.equal(await runAllocatedOpeningCli({ ...good.options, argv: ['--apply', '--yes', '--by', 'Owner', '--accept-skipped', '--date', '2026-12-21'] }), ALLOCATED_OPENING_EXIT.ok)
-  assert.deepEqual(good.applied, [{ date: '2026-12-21', by: 'Owner', note: null, acceptSkipped: true }])
+  assert.equal(await runAllocatedOpeningCli({ ...good.options, argv: ['--apply', '--yes', '--by', 'Owner', '--date', '2026-12-21'] }), ALLOCATED_OPENING_EXIT.ok)
+  assert.deepEqual(good.applied, [{ date: '2026-12-21', by: 'Owner', note: null }])
+  assert.equal(await runAllocatedOpeningCli({ ...harness().options, argv: ['--apply', '--yes', '--by', 'Owner', '--accept-skipped'] }), ALLOCATED_OPENING_EXIT.usage)
   const refused = harness({ apply: async () => ({ ok: false as const, refused: 'already recorded' }) })
   assert.equal(await runAllocatedOpeningCli({ ...refused.options, argv: ['--apply', '--yes', '--by', 'Owner'] }), ALLOCATED_OPENING_EXIT.refused)
   assert.match(refused.err.join('\n'), /Refused: already recorded/)

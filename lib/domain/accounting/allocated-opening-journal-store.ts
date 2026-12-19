@@ -90,7 +90,6 @@ export type ApplyOpeningInput = {
   date: string
   by: string
   note: string | null
-  acceptSkipped: boolean
   /** Test seams. */
   lockDate?: () => Promise<string | null>
   env?: Record<string, string | undefined>
@@ -115,7 +114,6 @@ export async function applyAllocatedOpening(input: ApplyOpeningInput): Promise<A
     switchOn: allocationJournalSwitchOn(input.date, input.env),
     alreadyRecorded: existing !== null,
     plan,
-    acceptSkipped: input.acceptSkipped,
     lockedDay: isOnOrBeforeLock(input.date, lockDate),
   })
   if (refusal) return { ok: false, refused: refusal }
@@ -147,7 +145,7 @@ export async function applyAllocatedOpening(input: ApplyOpeningInput): Promise<A
         data: {
           entityType: 'SYSTEM', action: 'allocated_opening_journal_queued', tag: 'sync', level: 'WARNING',
           description: `Allocated Inventory opening journal ${referenceId} queued by ${input.by}: DR ${allocatedAccount} / CR ${inventoryAccount} £${plan.journalAmount.toFixed(2)} for ${plan.orders.length} open order(s) whose Group A2 debit was held as a shadow, dated ${input.date}.`,
-          metadata: { referenceId, syncLogId, amount: plan.journalAmount, orderCount: plan.orders.length, skipped: plan.skipped.length, acceptSkipped: input.acceptSkipped },
+          metadata: { referenceId, syncLogId, amount: plan.journalAmount, orderCount: plan.orders.length, skipped: plan.skipped.length },
         },
       })
       return { ok: true as const, journalId: journal.id, syncLogId, referenceId, amount: plan.journalAmount, orderCount: plan.orders.length }

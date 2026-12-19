@@ -3351,7 +3351,7 @@ async function stageRefundAccountingReversals(
     // So the question is asked of the attribution, always, and the stamp is left to the one job it
     // is evidence for — inside the proof, telling "A2 never ran" from "A2 ran and recorded no
     // figure" when there is no amount to read.
-    const basis = await proveAllocationDebitPosting(tx, stagedA2 ?? {
+    const basis = await proveAllocationDebitPosting(tx, stagedA2 ? { ...stagedA2, orderId: params.orderId } : {
       inventoryAllocatedDate: null,
       allocationBatchAmount: null,
       allocationBatchPasses: null,

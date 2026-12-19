@@ -19,7 +19,7 @@ import { addMoney, roundQuantity, subtractMoney, toDecimal, type Decimal } from 
  * seeing that either (debit and relief both missing, so they cancel and need no opening). A relief that IS (or will be) in the ledger is NOT subtracted:
  * that credit needs the debit this journal supplies, which is the whole point. Orders whose debit already posted contribute nothing.
  *
- * ORDERS THE PLAN WILL NOT DECIDE (listed, never guessed, and `apply` refuses while any is listed unless the operator accepts them): a debit or relief
+ * ORDERS THE PLAN WILL NOT DECIDE (listed, never guessed, and `apply` refuses while any is listed: there is no partial opening, because the one-time record would then block a later apply and leave them uncovered for good): a debit or relief
  * journal whose row is gone or whose standing is unproven (failed, cancelled without proof), and an order a refund or reversal touched (the refund path
  * refuses a credit against a debit it cannot prove posted, so IMS raises no credit for it). A CANCELLED order is listed as not open: nothing will relieve it.
  *
@@ -249,14 +249,16 @@ export function openingJournalExpectation(input: { switchOn: boolean; plan: Pick
 export function openingApplyRefusal(input: {
   switchOn: boolean
   alreadyRecorded: boolean
-  plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount' | 'needsReviewCount'>
-  acceptSkipped: boolean
+  plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount' | 'skipped'>
   lockedDay: boolean
 }): string | null {
   if (!input.switchOn) return 'The Xero switch is not on for this date: the producer hold still shadows the allocation journal, so a journal posted now would be recorded as another shadow. Apply it after the switch, dated on or after the live-from day.'
   if (input.alreadyRecorded) return 'An opening journal is already recorded for this connector and account. It is never posted twice; nothing was changed.'
   if (input.lockedDay) return 'The journal date falls in a locked accounting period; choose a later date.'
   if (input.plan.orders.length === 0 || input.plan.journalAmount <= 0) return 'No open order holds an unposted (shadow) Allocated Inventory debit, so there is nothing to open.'
-  if (input.plan.needsReviewCount > 0 && !input.acceptSkipped) return `${input.plan.needsReviewCount} order(s) could not be decided (listed in the dry run). Resolve them, or pass --accept-skipped to open the rest and leave those uncovered (the nightly check will keep reporting them).`
+  // NO PARTIAL OPENING: the record is one per connector and account, so an opening posted around undecided orders would block the apply that
+  // covers them later and leave them uncovered for good. Resolve every listed order first (or let them leave the plan), then apply once.
+  const review = input.plan.skipped.filter((entry) => openingSkipNeedsReview(entry.reason))
+  if (review.length > 0) return `${review.length} order(s) could not be decided, and a partial opening is not allowed (it could never be completed later): ${review.map((entry) => `${entry.orderRef} (${entry.orderId}) [${entry.reason}]`).join('; ')}. Resolve them and run the dry run again.`
   return null
 }
