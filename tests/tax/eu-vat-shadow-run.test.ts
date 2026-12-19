@@ -272,10 +272,10 @@ test('the shadow files and the functions they reach contain no write', () => {
   for (const pattern of FORBIDDEN) assert.equal(pattern.test(preview), false, `previewTreatedSalesInvoice matches ${pattern}`)
 })
 
-test('a storefront order number that is not a plain identifier is replaced by the WooCommerce order id in the text and the JSON', async () => {
-  const bad = ['Jane Private 1001', 'jane@example.invalid', 'x'.repeat(41), '#1001 ', '']
-  const good = ['WC-1001/B#2', '1001']
-  const refs = [...bad, ...good].map((orderNumber, i) => ({ orderId: `id-${i}`, orderNumber, externalOrderId: String(9000 + i) }))
+test('the free-text storefront order number is never printed: only the WooCommerce order id, else the IMS order id', async () => {
+  const numbers = ['Jane Private 1001', 'jane@example.invalid', 'x'.repeat(41), '#1001 ', '', 'Jane.Doe', 'Jane-Doe']
+  const refs = numbers.map((orderNumber, i) => ({ orderId: `id-${i}`, orderNumber, externalOrderId: String(9000 + i) }))
+  refs.push({ orderId: 'cmims123', orderNumber: 'Jane_Doe', externalOrderId: 'not-numeric' })
   const base = ports({ '1': {} })
   const report = await runEuVatShadow({
     ...base,
@@ -284,12 +284,12 @@ test('a storefront order number that is not a plain identifier is replaced by th
     async buildIms(ref) { return ref.externalOrderId === '9001' ? { kind: 'refused', code: 'store_credit' } : { kind: 'built', invoice: invoice(), warnings: [], stampSource: 'provisional', route: 'scheme', regime: 'IOSS' } },
     async fetchXeroInvoice() { return { kind: 'found', invoice: xeroFor() } },
   }, { selection: { kind: 'orders', refs: ['x'] }, maxOrders: 50 })
-  assert.deepEqual(report.results.map((r) => r.orderNumber), ['9000', '9001', '9002', '9003', '9004', 'WC-1001/B#2', '1001'])
+  assert.deepEqual(report.results.map((r) => r.orderNumber), ['9000', '9001', '9002', '9003', '9004', '9005', '9006', 'cmims123'])
   const text = renderEuVatShadowText(report)
   const json = JSON.stringify(euVatShadowJson(report))
   for (const out of [text, json]) {
-    assert.doesNotMatch(out, /Jane Private|jane@example|xxxxxxxx/)
+    assert.doesNotMatch(out, /Jane|jane@example|xxxxxxxx/)
     assert.match(out, /9001/)
-    assert.match(out, /WC-1001\/B#2/)
+    assert.match(out, /cmims123/)
   }
 })

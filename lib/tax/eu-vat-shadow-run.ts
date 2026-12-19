@@ -80,13 +80,11 @@ const emptyCounts = (): Record<ShadowStatus, number> => ({ match: 0, differs: 0,
 
 /**
  * The order identifier printed in the text and JSON output. The storefront's order number is free text (a custom order-number plugin can put anything in it,
- * including a name or an e-mail address), and the report is the one the runbook calls safe to paste, so it is shown only when it is a plain identifier:
- * 1 to 40 characters of letters, digits and `. _ - / #`, starting with a letter or digit. Anything else is replaced by the WooCommerce numeric order id, and
- * if that is not a plain identifier either, by the IMS order id.
+ * including a name, `Jane.Doe` passes any "looks like an id" pattern), and the report is the one the runbook calls safe to paste, so the free-text number is
+ * NEVER printed. Only generated identifiers are: the WooCommerce numeric order id, else the IMS order id, else `unknown`.
  */
-export const SHADOW_DISPLAY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/#]{0,39}$/
+export const SHADOW_DISPLAY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/
 export function shadowDisplayOrderId(ref: ShadowOrderRef): string {
-  if (SHADOW_DISPLAY_ID_PATTERN.test(ref.orderNumber)) return ref.orderNumber
   if (/^[0-9]{1,20}$/.test(ref.externalOrderId)) return ref.externalOrderId
   return SHADOW_DISPLAY_ID_PATTERN.test(ref.orderId) ? ref.orderId : 'unknown'
 }
