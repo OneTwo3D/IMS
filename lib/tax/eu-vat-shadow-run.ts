@@ -78,6 +78,25 @@ const CODE_HINTS: Record<string, string> = {
 
 const emptyCounts = (): Record<ShadowStatus, number> => ({ match: 0, differs: 0, review: 0, no_xero_doc: 0, ims_refused: 0, not_comparable: 0 })
 
+/**
+ * The order identifier printed in the text and JSON output. The storefront's order number is free text (a custom order-number plugin can put anything in it,
+ * including a name, `Jane.Doe` passes any "looks like an id" pattern), and the report is the one the runbook calls safe to paste, so the free-text number is
+ * NEVER printed. Only generated identifiers are: the WooCommerce numeric order id, else the IMS order id, else `unknown`.
+ */
+export const SHADOW_DISPLAY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/
+export function shadowDisplayOrderId(ref: ShadowOrderRef): string {
+  if (/^[0-9]{1,20}$/.test(ref.externalOrderId)) return ref.externalOrderId
+  return SHADOW_DISPLAY_ID_PATTERN.test(ref.orderId) ? ref.orderId : 'unknown'
+}
+
+/**
+ * An --orders reference that matched nothing is never printed, not even a numeric one: an unmatched number may be a phone number or
+ * another personal identifier typed by mistake. It is shown only by its position in the --orders list.
+ */
+export function shadowDisplayUnresolvedRef(_ref: string, index: number): string {
+  return `reference ${index + 1} (not shown)`
+}
+
 const blank = (orderNumber: string, status: ShadowStatus, detail: string | null): ShadowOrderResult => ({
   orderNumber, status, detail, boundary: false, route: null, regime: null, stampSource: null, warningCodes: [], xeroStatus: null, comparison: null,
 })
@@ -88,7 +107,7 @@ export async function runEuVatShadow(ports: ShadowPorts, options: { selection: S
   const listed = await ports.listOrders(options.selection, maxOrders + 1)
   const truncated = listed.refs.length > maxOrders
   const refs = listed.refs.slice(0, maxOrders)
-  const report: ShadowReport = { maxOrders, truncated, unresolved: listed.unresolved, skippedNotEu: 0, results: [], counts: emptyCounts() }
+  const report: ShadowReport = { maxOrders, truncated, unresolved: listed.unresolved.map(shadowDisplayUnresolvedRef), skippedNotEu: 0, results: [], counts: emptyCounts() }
 
   for (const ref of refs) {
     const result = await runOne(ports, ref)
@@ -101,15 +120,15 @@ export async function runEuVatShadow(ports: ShadowPorts, options: { selection: S
 
 async function runOne(ports: ShadowPorts, ref: ShadowOrderRef): Promise<ShadowOrderResult | 'not_eu'> {
   const loaded = await ports.loadWcOrder(ref)
-  if (!loaded.ok) return blank(ref.orderNumber, 'not_comparable', `the WooCommerce order could not be read (${loaded.code})`)
+  if (!loaded.ok) return blank(shadowDisplayOrderId(ref), 'not_comparable', `the WooCommerce order could not be read (${loaded.code})`)
   const destination = normaliseDestination(loaded.wc.destination)
   if (!SCHEME_DESTINATIONS.has(destination)) return 'not_eu'
 
   const built = await ports.buildIms(ref, loaded.wc)
-  if (built.kind === 'refused') return blank(ref.orderNumber, 'ims_refused', shadowRefusalDetail(built.code, built.unmappedRateIds))
+  if (built.kind === 'refused') return blank(shadowDisplayOrderId(ref), 'ims_refused', shadowRefusalDetail(built.code, built.unmappedRateIds))
 
   const boundary = isBoundaryOrder(built.warnings)
-  const base: ShadowOrderResult = { ...blank(ref.orderNumber, 'match', null), boundary, route: built.route, regime: built.regime, stampSource: built.stampSource, warningCodes: built.warnings.map((w) => w.code) }
+  const base: ShadowOrderResult = { ...blank(shadowDisplayOrderId(ref), 'match', null), boundary, route: built.route, regime: built.regime, stampSource: built.stampSource, warningCodes: built.warnings.map((w) => w.code) }
 
   if (loaded.wc.invoiceNumber === null || loaded.wc.invoiceNumber.trim() === '') {
     return { ...base, status: 'not_comparable', detail: 'the order has no invoice number yet (`_wcpdf_invoice_number`), so there is no Xero invoice to look for' }
