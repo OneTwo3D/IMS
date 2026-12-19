@@ -26,6 +26,7 @@ import {
   type UnearnedReversalSyncRow,
 } from '@/lib/domain/accounting/deferred-trueup'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
+import { ALLOCATED_OPENING_REFERENCE_PREFIX } from '@/lib/domain/accounting/allocated-opening-journal'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
 import { takeDailyBatchWindow, resolveXeroDailyBatchLimit } from '@/lib/connectors/xero/daily-sync'
 import {
@@ -694,6 +695,8 @@ export async function getXeroDailyBatchHistory(
         ],
       },
       createdAt: { gte: since },
+      // The Allocated Inventory opening journal (switch day) is not a day's A2 batch: it would replace the real A2 entry of its date.
+      NOT: { referenceId: { startsWith: `${ALLOCATED_OPENING_REFERENCE_PREFIX}-` } },
     },
     orderBy: { createdAt: 'desc' },
   })

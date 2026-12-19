@@ -14,6 +14,8 @@ let logs: Row[] = []
 let orderRows: Row[] = []
 let posted: Row[] = []
 let handRows: Row[] = []
+let openingRecords: Row[] = []
+let openingCoverage: Row[] = []
 let items: Row[] = []
 let itemSeq = 0
 let refundRecords: Row[] = []
@@ -52,6 +54,8 @@ mock.module('@/lib/db', {
         return [...shadowedRefundIds, ...(ops ? [] : creditNoteShadowedRefundIds)].filter((id) => q.values.includes(id)).map((id) => ({ id: `sh-${id}`, operation: 'x', subject_type: 'SalesOrderRefund', subject_id: id, occurrences: 1 }))
       },
       salesOrder: { findMany: async ({ cursor }: { cursor?: unknown }) => (cursor ? [] : orderRows) },
+      allocatedOpeningJournal: { findMany: async () => openingRecords },
+      allocatedOpeningCoverage: { findMany: async () => openingCoverage },
       allocatedHandPosting: {
         findMany: async () => handRows,
         create: async ({ data }: { data: Row }) => { const row = { id: `h${handRows.length + 1}`, ...data }; handRows.push(row); return row },
@@ -86,7 +90,7 @@ const load = async (record = false) => (await mod()).loadAllocatedInventoryGlRec
 const snap = (date: string, amount: string, fetched?: string): Snap => ({ date, amount, fetchedAt: at(fetched ?? `${new Date(new Date(`${date}T00:00:00Z`).getTime() + 86_400_000).toISOString().slice(0, 10)}T01:00:00.000Z`) })
 const reset = () => {
   snaps = [snap('2026-07-10', '0')]
-  logs = []; orderRows = []; posted = []; handRows = []; items = []; itemSeq = 0; refundRecords = []; refundLogs = []; shadowedSyncIds = []; shadowedRefundIds = []; creditNoteShadowedRefundIds = []
+  logs = []; orderRows = []; posted = []; handRows = []; openingRecords = []; openingCoverage = []; items = []; itemSeq = 0; refundRecords = []; refundLogs = []; shadowedSyncIds = []; shadowedRefundIds = []; creditNoteShadowedRefundIds = []
   delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
 }
 const syncRow = (id: string, extra: Row = {}) => ({ id, status: 'SYNCED', settlementBasis: null, externalTransactionId: null, abandonedBeforeRemoteCall: null, syncedAt: at('2026-07-09T22:00:00Z'), payload: { date: '2026-07-09' }, ...extra })
@@ -631,4 +635,64 @@ test('L-3: a journal dated after the balance date is not ambiguous even if it po
   const r = await load()
   assert.ok(r.available && r.level)
   assert.equal(r.level.expected, 0)
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The opening journal at the Xero switch: the debit for the open orders whose A2 debit was only a P1 shadow.
+// ---------------------------------------------------------------------------------------------------------------------------------
+const shadowRow = (id: string) => syncRow(id, { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW', syncedAt: null })
+
+test('opening journal: after the switch a shadow A2 debit with NO opening journal is reported by name, and the expected level does not count the shadow', async () => {
+  reset(); snaps = [snap('2026-07-10', '0')]
+  orderRows = [lorder('sh', '100')]; posted = [shadowRow('a-sh')]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.expected, 0, 'a shadow debit is not in the ledger and is not expected there')
+  assert.deepEqual(r.level.breakdown.openingJournalMissing, { orderCount: 1, amount: 100, recorded: false })
+  const finding = (await inv()).allocatedInventoryReconciliationFindings(r, null).find((f) => f.code === 'allocated_inventory_opening_journal_missing')
+  assert.ok(finding, 'the missing opening journal is its own finding')
+  assert.match(finding.message, /no Allocated Inventory opening journal has been posted for 1 open order/)
+  assert.match(finding.message, /allocated:opening-journal/)
+})
+
+test('opening journal: the hold still in force owes no opening journal (Group B credits nothing yet)', async () => {
+  reset(); process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'xero'
+  try {
+    orderRows = [lorder('sh', '100')]; posted = [shadowRow('a-sh')]
+    const r = await load()
+    assert.ok(r.available && r.level)
+    assert.equal(r.level.breakdown.openingJournalMissing, null)
+  } finally { delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS }
+})
+
+test('opening journal: a posted opening journal is expected in the ledger and matches the Group B relief that follows; the shadow debit itself is not counted', async () => {
+  reset(); snaps = [snap('2026-07-10', '100')]
+  orderRows = [lorder('sh', '100')]
+  openingRecords = [{ amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh' }]
+  posted = [shadowRow('a-sh'), syncRow('open-1')]
+  const held = await load()
+  assert.ok(held.available && held.level)
+  assert.equal(held.level.breakdown.openingJournal, 100)
+  assert.equal(held.level.breakdown.openingJournalMissing, null, 'the order is covered')
+  assert.equal(held.level.expected, 100)
+  assert.equal(held.level.difference, 0)
+  // The order ships after the switch: Group B credits 100 (a posted journal). Debit (opening) and credit match, so the account nets to nothing.
+  orderRows = [lorder('sh', '100', { lines: [{ qty: '1' }], shipments: [ship('sh', '100')] })]
+  posted = [shadowRow('a-sh'), syncRow('open-1'), syncRow('b-sh')]; snaps = [snap('2026-07-10', '0')]
+  const shipped = await load()
+  assert.ok(shipped.available && shipped.level)
+  assert.equal(shipped.level.expected, 0)
+  assert.equal(shipped.level.difference, 0)
+})
+
+test('opening journal: one recorded but not yet visible in the balance is informational and adds nothing; without it the Group B credit shows as a difference', async () => {
+  reset(); snaps = [snap('2026-07-10', '-100')]
+  orderRows = [lorder('sh', '100', { shipments: [ship('sh', '100')] })]
+  openingRecords = [{ amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh' }]
+  posted = [shadowRow('a-sh'), syncRow('b-sh'), syncRow('open-1', { status: 'PENDING', syncedAt: null })]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.breakdown.openingJournal, 0)
+  assert.equal(r.level.breakdown.openingJournalNotYetInLedger, 100)
+  assert.equal(r.level.expected, -100)
 })

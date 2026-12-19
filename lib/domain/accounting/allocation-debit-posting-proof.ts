@@ -77,6 +77,7 @@ import {
 import { addMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import {
   LEDGER_STANDING_SELECT,
+  isShadowedObligation,
   ledgerStanding,
   rowsThatMayHaveReachedLedger,
   type LedgerStandingRow,
@@ -369,6 +370,12 @@ export function proveJournalPosting(
  * `@/lib/domain/accounting/allocation-debit-passes`.
  */
 export type AllocationDebitAttribution = {
+  /**
+   * The order's id. OPTIONAL and used for one thing only: to find the order's allocated-opening coverage row (the one-time Xero-switch opening
+   * journal, DR Allocated Inventory / CR Inventory) when a pass's own journal is a shadow. Absent = no coverage is ever looked for, which is the
+   * stricter answer.
+   */
+  orderId?: string
   inventoryAllocatedDate: Date | null
   /** Prisma Decimal | number | null. CUMULATIVE across every A2 pass this order has been through. */
   allocationBatchAmount: { toString(): string } | number | null
@@ -457,6 +464,19 @@ export type AllocationDebitPostingProof<C extends string = string> =
   | { kind: 'refused'; reason: string }
 
 export type AllocationDebitPostingProofClient = {
+  /** Optional: a client without it never finds coverage, so a shadow pass keeps its refusal. */
+  allocatedOpeningCoverage?: {
+    findUnique(args: {
+      where: { orderId: string }
+      select: {
+        shadowDebit: true
+        journal: { select: { connector: true; accountCode: true; syncLogId: true; amountBase: true } }
+      }
+    }): Promise<{
+      shadowDebit: { toString(): string } | number
+      journal: { connector: string; accountCode: string; syncLogId: string | null; amountBase: { toString(): string } | number }
+    } | null>
+  }
   accountingSyncLog: {
     findUnique(args: {
       where: { id: string }
@@ -469,6 +489,39 @@ function recordedAmount(value: AllocationDebitAttribution['allocationBatchAmount
   if (value === null || value === undefined) return null
   const parsed = typeof value === 'number' ? value : Number(value.toString())
   return Number.isFinite(parsed) ? parsed : null
+}
+
+/**
+ * The posted debit an ALLOCATED OPENING JOURNAL stands in for, for ONE order, or null when there is none to rely on.
+ *
+ * The one-time opening (DR Allocated Inventory / CR Inventory, posted at the Xero switch) debits, per covered order, the value its shadow A2 passes
+ * never put in the ledger. Those passes stay shadow forever, so without this the proof refuses every later refund or reversal of a covered order
+ * and the opening's debit is stranded. It counts ONLY when the opening journal is CONFIRMED posted (not queued, failed, shadow, cancelled or merely
+ * operator-asserted), on the connector and the account this credit would land in, and its own lines debit that account for at least its amount.
+ */
+async function openingCoveredShadowDebit(
+  client: AllocationDebitPostingProofClient,
+  orderId: string | undefined,
+  target: { activeConnector: string; allocatedInventoryAccount: string },
+): Promise<{ shadowDebit: number; syncLogId: string } | null> {
+  if (!orderId || !client.allocatedOpeningCoverage) return null
+  const coverage = await client.allocatedOpeningCoverage.findUnique({
+    where: { orderId },
+    select: { shadowDebit: true, journal: { select: { connector: true, accountCode: true, syncLogId: true, amountBase: true } } },
+  })
+  if (!coverage || !coverage.journal.syncLogId) return null
+  if (coverage.journal.connector !== target.activeConnector || coverage.journal.accountCode !== target.allocatedInventoryAccount) return null
+  const row = await client.accountingSyncLog.findUnique({
+    where: { id: coverage.journal.syncLogId },
+    select: { connector: true, payload: true, payloadAccountNets: true, ...LEDGER_STANDING_SELECT },
+  })
+  if (!row || row.connector !== target.activeConnector || !journalRowProvesAmount(row)) return null
+  const proof = proveJournalPosting([row], target.allocatedInventoryAccount, 'debit')
+  const openingAmount = Number(coverage.journal.amountBase.toString())
+  if (proof.kind !== 'proved' || !Number.isFinite(openingAmount) || proof.amount + 0.005 < openingAmount) return null
+  const shadowDebit = Number(coverage.shadowDebit.toString())
+  if (!Number.isFinite(shadowDebit) || shadowDebit <= 0) return null
+  return { shadowDebit, syncLogId: coverage.journal.syncLogId }
 }
 
 /** A pass moved pounds if it is more than half a penny either side of zero. */
@@ -615,6 +668,10 @@ export async function proveAllocationDebitPosting<C extends string = string>(
     const journalId = pass.syncLogId as string
     byJournal.set(journalId, (byJournal.get(journalId) ?? 0) + pass.amount)
   }
+  // A shadow pass is satisfied by this order's CONFIRMED opening-journal coverage, up to the shadow debit that coverage recorded, and by nothing else.
+  let opening: { shadowDebit: number; syncLogId: string } | null | undefined
+  let openingShare = 0
+  const openingJournalIds: string[] = []
   for (const [journalId, share] of byJournal) {
     const journal = await client.accountingSyncLog.findUnique({
       where: { id: journalId },
@@ -642,6 +699,14 @@ export async function proveAllocationDebitPosting<C extends string = string>(
           ? `the A2 journal this order was staged into was raised on ${journal.connector}, but this reversal would be raised on ${target.activeConnector} — a credit there would move pounds that ledger never held`
           : `the A2 journal this order was staged into names no ledger, so whether its pounds are in the books this ${target.activeConnector} reversal would credit cannot be established`,
       }
+    }
+    if (isShadowedObligation(journal)) {
+      if (opening === undefined) opening = await openingCoveredShadowDebit(client, order.orderId, { activeConnector: target.activeConnector, allocatedInventoryAccount: target.allocatedInventoryAccount })
+      if (opening) {
+        openingShare += share
+        continue
+      }
+      // No confirmed coverage: fall through to the shadow refusal below.
     }
     // o3d-3la07 (M9): THIS IS THE EXISTENCE QUESTION ("is there a journal at all?") and an
     // operator-asserted one answers it (D2): the journal is claimed to exist, so the refusal below is
@@ -711,7 +776,16 @@ export async function proveAllocationDebitPosting<C extends string = string>(
       }
     }
   }
-  const journalIds = [...byJournal.keys()]
+  if (opening && openingShare > 0) {
+    if (openingShare > opening.shadowDebit + 0.005) {
+      return {
+        kind: 'refused',
+        reason: `this order's shadow A2 passes total £${openingShare.toFixed(2)} but the posted opening journal covered only £${opening.shadowDebit.toFixed(2)} of shadow debit for it, so the rest is not proved to have reached Allocated Inventory (${target.allocatedInventoryAccount})`,
+      }
+    }
+    openingJournalIds.push(opening.syncLogId)
+  }
+  const journalIds = [...byJournal.keys(), ...openingJournalIds]
   return {
     kind: 'posted',
     recordedDebit: recorded,

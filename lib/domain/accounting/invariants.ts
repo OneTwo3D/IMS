@@ -7,6 +7,7 @@ import { isFullyShippedTerminalStatus } from '@/lib/domain/accounting/revenue-re
 import { LEDGER_STANDING_SELECT, SHADOWED_OBLIGATION_WHERE, isShadowedObligation, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { loadInventoryGlReconciliation } from '@/lib/domain/accounting/inventory-gl-reconciliation'
 import type { LevelItemState } from '@/lib/domain/accounting/allocated-level'
+import { ALLOCATED_OPENING_COMMAND } from '@/lib/domain/accounting/allocated-opening-journal'
 import { loadAllocatedInventoryGlReconciliation, loadStoredAllocatedOpenItem, scanShippedOrderAllocatedResidue, type AllocatedInventoryGlReconciliationResult, type ShippedOrderAllocatedResidueScan } from '@/lib/domain/accounting/allocated-inventory-gl-reconciliation'
 import { loadCogsGlReconciliation } from '@/lib/domain/accounting/cogs-gl-reconciliation'
 import { COGS_CROSS_CHECK_FLOWS, TRANSIT_CROSS_CHECK_FLOWS, crossCheckSubledgerAgainstQueuedJournals, type SubledgerCrossCheck } from '@/lib/domain/accounting/subledger-journal-cross-check'
@@ -1776,6 +1777,15 @@ export function allocatedInventoryReconciliationFindings(
       const detailsBase = {
         balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, glBalance: level.glBalance, expectedBalance: level.expected, difference: level.difference,
         tolerance: level.tolerance, breakdown: b, uncertainJournals: level.uncertainJournals.slice(0, 50), glProvenance: reconciliation.glProvenance, producerHold: reconciliation.producerHold,
+      }
+      if (b.openingJournalMissing && !reconciliation.producerHold) {
+        const m = b.openingJournalMissing
+        findings.push({
+          severity: ALLOCATED_LEVEL_DIFFERENCE_SEVERITY,
+          code: 'allocated_inventory_opening_journal_missing',
+          message: `The Xero switch is on but ${m.recorded ? 'the Allocated Inventory opening journal does not cover' : 'no Allocated Inventory opening journal has been posted for'} ${m.orderCount} open order(s) whose Group A2 allocation debit was only a shadow before the switch (£${m.amount.toFixed(2)}). The Group B relief that follows on those orders credits ${reconciliation.accountCode} with no matching debit, so the account goes negative. Run the dry run of ${ALLOCATED_OPENING_COMMAND} to see the orders and amount, then apply it (it posts one journal, DR Allocated Inventory / CR Inventory, once). See the Xero sync help page, "Allocated Inventory opening journal".`,
+          details: { balanceDate: reconciliation.balanceDate, accountCode: reconciliation.accountCode, orderCount: m.orderCount, amount: m.amount, openingJournalRecorded: m.recorded },
+        })
       }
       if (d.kind === 'open') {
         openReported = true

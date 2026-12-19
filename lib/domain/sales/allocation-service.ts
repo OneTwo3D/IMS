@@ -1476,7 +1476,7 @@ async function reverseOrphanedAllocationPostingInner(
   // are the same value rather than two reads of a setting that can change between them. It is passed
   // as `string | null` and a null REFUSES — an optional connector reads as the permissive answer when
   // absent, which silently deletes the whole cross-ledger check (see `AllocationDebitCreditTarget`).
-  const proof = await proveAllocationDebitPosting(tx, order ?? {
+  const proof = await proveAllocationDebitPosting(tx, order ? { ...order, orderId } : {
     inventoryAllocatedDate: null,
     allocationBatchAmount: null,
     allocationBatchPasses: null,

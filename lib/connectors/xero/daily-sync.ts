@@ -481,7 +481,7 @@ function returnSnapshotLayers(
   }
 }
 
-type PendingSyncLogParams = {
+export type PendingSyncLogParams = {
   type: 'DAILY_BATCH_REVENUE_DEFERRAL' | 'DAILY_BATCH_INVENTORY_ALLOC' | 'DAILY_BATCH_GROUP_B' | 'DAILY_BATCH_INVENTORY_RECONCILIATION' | 'DAILY_BATCH_COGS_RECONCILIATION' | 'DAILY_BATCH_TRANSIT_RECONCILIATION' | 'DAILY_BATCH_GRIR_RECLASS'
   referenceId: string
   payload: Record<string, unknown>
@@ -499,7 +499,7 @@ export class DailyBatchSuppressedError extends Error {
   }
 }
 
-async function createPendingSyncLog(
+export async function createPendingSyncLog(
   tx: AccountingMirrorClient,
   params: PendingSyncLogParams,
   /** Optional: set to whether the journal was QUEUED (false = the producer hold recorded a shadow and nothing was queued). */
