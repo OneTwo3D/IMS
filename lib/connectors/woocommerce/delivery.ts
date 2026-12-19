@@ -36,7 +36,13 @@ export async function getWcDeliveryStatus(externalOrderId: number): Promise<Deli
       carrier = first.tracking_provider
     }
 
-    const status = trackshipStatus?.value ?? (order.status === 'completed' ? 'delivered' : null)
+    // A Woo order status of `delivered` (set by the TrackShip plugin or by hand) is delivery
+    // evidence in its own right and wins over a stale `_trackship_status`. It is only a signal:
+    // checkDeliveryStatus() asks about orders IMS already holds as SHIPPED, so it can advance
+    // SHIPPED -> DELIVERED and never forces DELIVERED onto an order IMS has not shipped.
+    const status = order.status === 'delivered'
+      ? 'delivered'
+      : (trackshipStatus?.value ?? (order.status === 'completed' ? 'delivered' : null))
     if (!status) return null
 
     return {

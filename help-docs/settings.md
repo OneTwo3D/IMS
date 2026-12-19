@@ -147,6 +147,7 @@ Toggle the dispatch email for direct (non-storefront) orders (off by default). W
 Shown when the WooCommerce integration is enabled. Toggle the delivery tracking module on or off. When enabled:
 
 - **Source** — choose between WooCommerce (AST plugin) or TrackShip API direct
+- **WooCommerce delivered status** — with the WooCommerce source, an order counts as delivered when TrackShip reports it delivered or when its WooCommerce status is `delivered`, including a status set by hand in WooCommerce. Either way only an order IMS has already shipped moves to Delivered; an order IMS has not shipped is never forced to Delivered.
 - **Shipping carriers** — configure which carriers are available in the carrier dropdown when shipping orders. Pre-populated with common carriers: Royal Mail, DPD, DHL, FedEx, UPS, Hermes/Evri, Yodel, Parcelforce, TNT, Amazon Logistics, GLS, USPS, and more.
 - **Tracking links** — when delivery tracking is enabled, tracking numbers become clickable links that open the carrier's tracking website. A 17track fallback is used for carriers without a dedicated tracking URL.
 - **Delivery status cron** — the endpoint `/api/cron/delivery-status` polls for delivery status updates on a schedule.
