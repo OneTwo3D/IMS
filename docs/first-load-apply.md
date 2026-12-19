@@ -9,7 +9,7 @@ The first-load tool (`npm run first-load:prepare`, see [first-load-input-spec.md
 > 2. Disable every cron job and scheduled task that connects to it (the sync sweeps, the backup job, report jobs). **The runner refuses while this account's crontab holds an active line that calls the application** (other than the three read-only jobs named under "The pre-load rails"): comment out or remove the managed block (`# --- OTI CRON START ---` to `END`) and any legacy line first. Note that `install.sh`, `update.sh` and `deploy.sh` re-create those lines (the owner decided they rewrite legacy lines too): do not run any of them between the rehearsal and the end of the load.
 > 3. Close every interactive session (psql, a database GUI, an admin shell) on it.
 > 4. Recommended, and the only thing that actually prevents a late writer: during the load, block the application's database role from connecting (disable its login, or revoke its connect right on this database) and re-enable it afterwards. The runner's checks below detect a session that connects; this step stops one from connecting at all.
-> 5. Start the runner with `PGAPPNAME=ims-first-load-apply` in its environment (so its sessions are recognisable to you in `pg_stat_activity`), over a TCP connection from a Linux host. The runner's role must be a superuser or a member of `pg_read_all_stats`, or it cannot see other sessions and refuses.
+> 5. Start the runner with `PGAPPNAME=ims-first-load-apply` in its environment (so its sessions are recognisable to you in `pg_stat_activity`), over a TCP connection from a Linux host. The runner's role must be a superuser or a member of BOTH `pg_read_all_settings` (it reads `current_setting('data_directory')` to identify the cluster) and `pg_read_all_stats` (it must see other sessions), or it refuses; the ordinary application role is neither. See "Preparing the target" below for the recommended temporary role.
 >
 > The runner **proves that no other client session is connected now** (before anything is written, at the start of each step, just before its first write, and before EVERY bounded importer call of at most 500 rows). A session that connects between two calls is detected at the next call only, so the most it can overlap is one bounded call; it cannot prove that none will connect later. See "The quiesce rail" and the not-proven list.
 
@@ -20,6 +20,31 @@ The first-load tool (`npm run first-load:prepare`, see [first-load-input-spec.md
 **What is not built yet:** running `npm run validate:db` against the loaded database (the verification instead checks the migration table, the invariant report and the stock identities directly), the real-data rehearsal on the owner's files, and anything that fences the database (out of scope: the application is stopped).
 
 The code is in `lib/first-load/apply/`: `constants.ts` (every constant and operator sentence), `manifest.ts` (the operator's manifest), `prepared.ts` (load and verify), `keys.ts` (natural keys and fingerprints), `normal-form.ts` (what "the same value" means, in one place), `residual.ts` (what is still to load), `import-calls.ts` (how a file is cut into importer calls), `orchestrate.ts` (plan, apply, resume), `report.ts` and `io.ts`; and in `lib/first-load/apply/db/`: `observe.ts`, `execute.ts`, `journal.ts`, `lock.ts`, `rails.ts`, `verify.ts` and `ports.ts`. The pure verification rules are in `verify-core.ts`, and the command's pure part in `cli.ts`.
+
+## Preparing the target (what the first production load needed)
+
+Each item below stopped the first production load once. Do them before the rehearsal, in this order.
+
+1. **A runner role that can read the server settings.** The application role cannot read `data_directory`, and the runner refuses with "the runner's role may not read the server settings it needs" (exit 3, `PRECONDITION_REFUSED`; before this message existed it was the generic "could not be read"). Create a temporary dedicated login role, point a 0600 copy of the installation env file at it (`DATABASE_URL` over TCP, never the socket), and drop it once the load is verified:
+
+   ```sql
+   CREATE ROLE ims_firstload LOGIN PASSWORD '<from the vault>' VALID UNTIL '<a day or two ahead>';
+   GRANT <app role> TO ims_firstload;
+   GRANT pg_read_all_settings, pg_read_all_stats TO ims_firstload;
+   -- after the verified load:
+   DROP OWNED BY ims_firstload; DROP ROLE ims_firstload;
+   ```
+
+   With the runner on its own role you can also disable the application role's login for the duration (checklist item 4).
+2. **Exchange rates, in this order.** `fx:backfill-ecb` refuses a currency with no live (non `ecb-history`) row, because a backfilled row would become its latest rate. On a fresh install run the daily FX refresh once first (the `ims-fx-rates` cron endpoint) so every non-base currency has a live row, THEN backfill ECB history with `--to` the day before the first live row, THEN `first-load:export-fx-rates`. Without history, `first-load:prepare` blocks with `FX_RATE_MISSING` on purchase order lines.
+3. **The base currency is not locked.** Saving the organisation details at the first login sets `base_currency_locked` to `true`, and the empty-target rail then refuses ("the base currency is already locked"). Before the load set it back (the load sets and locks it again), and keep the base currency the one the manifest expects:
+
+   ```sql
+   UPDATE settings SET value = 'false' WHERE key = 'base_currency_locked';
+   ```
+4. **Connectors off, not removed.** The `connectors` rail refuses a connector that is enabled and could write. Setting `plugin_xero_enabled` to `false` is enough for Xero (the stored token stays); the same holds for WooCommerce (store URL and keys) and Mintsoft (credential, active connection or warehouse binding): disable the plugin, do not delete the credentials. Switch them back on after the verified load.
+5. **The checkout's git commit must be readable by the load's OS account.** The rehearsal record is bound to the code commit and tree, and the apply refuses it ("the code of this checkout cannot be identified") when git cannot read the checkout, typically git's "dubious ownership" check because the checkout belongs to another account. Run the runner as the checkout's owner; do not widen `safe.directory` for root.
+6. **A rehearsal record is bound to its prepared directory and snapshot.** A fresh Qoblex (or WooCommerce) snapshot means running `first-load:prepare`, writing the manifest and `--rehearse` again, and passing the NEW record to `--apply`; an older record is refused.
 
 ## What a load is
 
@@ -482,7 +507,7 @@ Just before the first purchase-order write the runner records, once, on the run 
 
 Part of the rails below, and the one that makes the others mean something: they read, then the importers write, and only a database with no other writer keeps the two consistent. It reads `pg_stat_activity` for client backends of the current database and counts every one that is not **provably this process's own**.
 
-Ownership is proved by the socket, not by the label: every connection this process holds is a TCP socket listed in `/proc/self/fd` and `/proc/net/tcp{,6}`, whose remote end must be the server's own endpoint (`inet_server_addr()`, `inet_server_port()`), and the server shows the same connection with `client_addr` AND `client_port` equal to our local address and port, compared in one canonical text form (an IPv4-mapped IPv6 address is its IPv4 address). The port alone is not an identity: a client on another host can use the same source port, so a session with our port from another address is counted. A session from another process, even on the same machine and even one that copied the runner's `application_name`, differs in address or port and is counted. A Unix-socket session has no client address and is counted, as is any session whose address is unusable; where `/proc` cannot be read, or the role cannot see other sessions (it needs superuser or `pg_read_all_stats`), or the view is unreadable, the rail refuses. System and background backends (autovacuum, WAL, statistics) are not client backends and are ignored; a session that is closing gets about a second to leave.
+Ownership is proved by the socket, not by the label: every connection this process holds is a TCP socket listed in `/proc/self/fd` and `/proc/net/tcp{,6}`, whose remote end must be the server's own endpoint (`inet_server_addr()`, `inet_server_port()`), and the server shows the same connection with `client_addr` AND `client_port` equal to our local address and port, compared in one canonical text form (an IPv4-mapped IPv6 address is its IPv4 address). The port alone is not an identity: a client on another host can use the same source port, so a session with our port from another address is counted. A session from another process, even on the same machine and even one that copied the runner's `application_name`, differs in address or port and is counted. A Unix-socket session has no client address and is counted, as is any session whose address is unusable; where `/proc` cannot be read, or the role cannot see other sessions (it needs superuser or `pg_read_all_stats`; the identity read before it also needs `pg_read_all_settings`), or the view is unreadable, the rail refuses. System and background backends (autovacuum, WAL, statistics) are not client backends and are ignored; a session that is closing gets about a second to leave.
 
 It runs in the preflight, at the start of every step, before the first write of every step, and before **every bounded importer call** (in the same per-call guard as the lock and run-record checks). It refuses, with a value-free sentence, or, between calls, stops the file with `QuiesceError`. This also covers the empty-target and foreign-row rechecks: a first run's emptiness is proved once in the preflight, and nothing else can connect to change it before the writes without the next check seeing it.
 
