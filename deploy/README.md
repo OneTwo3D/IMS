@@ -464,7 +464,7 @@ clamd, so clamd needs no access to the container filesystem. Connecting to a soc
    Test as that uid: `setpriv --reuid 1001 --regid 1001 --clear-groups clamdscan --ping 3` should print `PONG`.
 3. In `/etc/ims/ims.env` set `FILE_SCAN_MODE=command`, `FILE_SCAN_COMMAND_ARGV=["clamdscan","--no-summary","--fdpass","{file}"]` (no surrounding quotes: `docker run --env-file` keeps them as part of the value) and
    `FILE_SCAN_NAME=clamav` (commented lines are in `deploy/host/ims.env.template`).
-4. Redeploy (the new mount only applies to a freshly started slot), then prove it:
+4. Redeploy (the new mount only applies to a freshly started slot). When the new slot's `FILE_SCAN_MODE` is `command`, `deploy.sh` and `rollback.sh` probe the scanner INSIDE the new container after its health check and BEFORE switching nginx: `scanner_probe` in `deploy/bin/lib.sh` reads the mode from the running container, runs `FILE_SCAN_COMMAND_ARGV` (`{file}` replaced) on a small clean temp file as the container user, and needs exit 0 (30 s timeout; only the exit status is logged). A missing or unmounted socket directory, a socket the container user cannot connect to, a missing scanner, or an unset `FILE_SCAN_COMMAND_ARGV` (the legacy `FILE_SCAN_COMMAND` string form is not probed and is refused) stops the new slot and the previous release keeps serving. Then prove it:
    `docker exec ims-<slot> clamdscan --ping 3` prints `PONG`, the production preflight reports the scanner healthy, and an EICAR upload is
    rejected (steps in `docs/ops/invoice-pdf-malware-scanning.md`).
 
@@ -543,7 +543,7 @@ a `schema=` other than `public`, or any `options=`, is refused (per-tenant schem
 
 **Rollback.** `rollback.sh` always RE-CREATES the previous slot from the recorded release image with the CURRENT, re-validated `ims.env`
 (a stopped container would keep the environment it was made with, stale after a credential rotation; `docker start` is never used; a
-missing image is pulled or the rollback refuses), health-checks it,
+missing image is pulled or the rollback refuses), health-checks it, probes the upload scanner when `FILE_SCAN_MODE=command` (same probe as deploy; a failure stops the slot and the current release keeps serving),
 switches nginx back, stops the current slot (kept) and swaps `current` and `previous`.
 
 **Host cron.** The jobs append to `/var/log/one-two-inventory/cron.log` (the renderer's default, passed explicitly); `host-bootstrap.sh`

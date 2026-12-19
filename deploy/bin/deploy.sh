@@ -7,11 +7,12 @@
 # ACTIVE one through an included upstream file. A deploy starts the new release in the idle slot, health-checks it, switches the
 # upstream atomically, and leaves the previous slot STOPPED but not removed (fast rollback). Steps, in order:
 #
-#   1. pull both images (runtime, migrate)             6. switch the nginx upstream (atomic file + nginx -t + graceful reload)
-#   2. pre-migration check (below)                     7. verify http://127.0.0.1:3000/login = 200 through nginx
-#   3. run the migrate image                           8. stop (do not remove) the previous slot
-#   4. start the new image in the idle slot            9. record deploy/{current,previous} (only now)
-#   5. wait for http://127.0.0.1:<port>/login = 200   10. re-render and install the host crontab
+#   1. pull both images (runtime, migrate)             6. when FILE_SCAN_MODE=command, probe the upload scanner inside the new slot
+#   2. pre-migration check (below)                     7. switch the nginx upstream (atomic file + nginx -t + graceful reload)
+#   3. run the migrate image                           8. verify http://127.0.0.1:3000/login = 200 through nginx
+#   4. start the new image in the idle slot            9. stop (do not remove) the previous slot
+#   5. wait for http://127.0.0.1:<port>/login = 200   10. record deploy/{current,previous} (only now)
+#                                                      11. re-render and install the host crontab
 #
 # Pre-migration check. The old release keeps serving while the new one migrates, so every PENDING migration must be backward
 # compatible with it: the first line of its migration.sql must be the comment `-- expand-only`. Anything else is refused BEFORE
@@ -180,6 +181,8 @@ fail_new_slot() {
 run_slot "$new_slot" "$sha" || fail_new_slot "could not start ${new_name}"
 wait_http_200 "http://127.0.0.1:${new_port}/login" "$IMS_HEALTH_TIMEOUT_S" \
   || { docker logs --tail 50 "$new_name" >&2 2>&1 || true; fail_new_slot "${new_name} did not become healthy; it is stopped, the ${old_slot} release keeps serving"; }
+scanner_probe "$new_name" \
+  || fail_new_slot "the upload scanner is unusable in ${new_name} (likely: the clamd socket directory is missing on the host or not mounted, the socket permissions deny the container user uid 1001, or the scanner is not installed); it is stopped, the ${old_slot} release keeps serving"
 
 # --- 6./7. switch and verify through nginx --------------------------------------------------------------------------------------
 switch_upstream "$new_port" || fail_new_slot "could not switch the nginx upstream; the previous upstream is restored"

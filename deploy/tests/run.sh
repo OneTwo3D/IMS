@@ -980,6 +980,53 @@ t_slot_mounts_clamav_socket_dir_read_only_only_when_present() {
   grep -qF -- "-v $T/clamav:/var/run/clamav:ro" <<< "$run_line" || fail "the clamd socket dir is not mounted read-only"
 }
 
+t_deploy_skips_the_scanner_probe_when_scanning_is_disabled() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  echo disabled > "$STUB/scan_mode"; touch "$STUB/scan_fail"   # would fail if it were probed
+  deploy "$B"
+  eq "$rc" 0 "deploy with scanning disabled"
+  log_lacks '^SCAN-PROBE'
+  eq "$(cat "$IMS_DEPLOY_DIR/current")" "$B green"
+}
+
+t_deploy_fails_before_switching_when_the_scanner_probe_fails() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  echo command > "$STUB/scan_mode"; touch "$STUB/scan_fail"
+  cp "$IMS_UPSTREAM_FILE" "$T/upstream.before"
+  deploy "$B"
+  [ "$rc" != 0 ] || fail "deploy succeeded although the scanner probe failed"
+  log_has '^SCAN-PROBE ims-green'
+  log_lacks '^nginx reload'
+  cmp -s "$IMS_UPSTREAM_FILE" "$T/upstream.before" || fail "upstream changed"
+  eq "$(cat "$IMS_DEPLOY_DIR/current")" "$A blue" "current"
+  eq "$(container_running ims-blue)" 1 "the old slot must keep serving"
+  eq "$(container_running ims-green)" 0 "the new slot must be stopped"
+}
+
+t_deploy_succeeds_when_the_scanner_probe_passes() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  echo command > "$STUB/scan_mode"
+  deploy "$B"
+  eq "$rc" 0 "deploy with a passing scanner probe"
+  before '^SCAN-PROBE ims-green' '^nginx reload'
+  eq "$(cat "$IMS_DEPLOY_DIR/current")" "$B green"
+}
+
+t_rollback_dies_without_switching_when_the_scanner_probe_fails() {
+  seed_active green "$B"; seed_stopped blue "$A"
+  migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  echo command > "$STUB/scan_mode"; touch "$STUB/scan_fail"
+  cp "$IMS_UPSTREAM_FILE" "$T/upstream.before"
+  rollback
+  [ "$rc" != 0 ] || fail "rollback succeeded although the scanner probe failed"
+  log_has '^SCAN-PROBE ims-blue'
+  log_lacks '^nginx reload'
+  cmp -s "$IMS_UPSTREAM_FILE" "$T/upstream.before" || fail "upstream changed"
+  eq "$(cat "$IMS_DEPLOY_DIR/current")" "$B green"
+  eq "$(container_running ims-green)" 1
+  eq "$(container_running ims-blue)" 0 "the previous slot must be stopped again"
+}
+
 t_slots_mount_shared_state_and_read_only_cron_dir() {
   seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
   deploy "$B"

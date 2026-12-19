@@ -287,6 +287,41 @@ run_slot() { # <slot> <sha>
     "$(runtime_image "$sha")" >/dev/null
 }
 
+# Upload scanner probe, run against a freshly started slot BEFORE nginx is switched to it. The mode is read from the RUNNING container
+# (what the app will really use), not from the env file. Only mode `command` is probed: the container runs the configured argv
+# (FILE_SCAN_COMMAND_ARGV, {file} replaced) on a small clean temp file and must see exit 0. A missing clamd socket directory, a socket the
+# container user cannot connect to, or a missing scanner binary all fail here instead of surfacing as 503s on upload. Only the exit
+# status or the reason is logged, never env values or scanner output. The legacy FILE_SCAN_COMMAND string form is not probed: it is refused
+# with a message so the probe can never pass silently.
+SCANNER_PROBE_JS="$(cat <<'EOF'
+const cp = require("child_process"), fs = require("fs"), os = require("os"), path = require("path");
+const raw = process.env.FILE_SCAN_COMMAND_ARGV;
+const bail = (m) => { console.error(m); process.exit(2); };
+if (!raw || !raw.trim()) bail(process.env.FILE_SCAN_COMMAND ? "only the FILE_SCAN_COMMAND string form is set; the deploy probe needs FILE_SCAN_COMMAND_ARGV" : "FILE_SCAN_COMMAND_ARGV is not set");
+let argv;
+try { argv = JSON.parse(raw); } catch { bail("FILE_SCAN_COMMAND_ARGV is not valid JSON"); }
+if (!Array.isArray(argv) || argv.length === 0 || argv.some((v) => typeof v !== "string")) bail("FILE_SCAN_COMMAND_ARGV is not a non-empty JSON array of strings");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scanprobe-"));
+const file = path.join(dir, "probe.txt");
+fs.writeFileSync(file, "ims deploy scanner probe\n", { mode: 0o644 });
+const cmd = argv.map((v) => v.replace("{file}", file));
+if (!argv.some((v) => v.includes("{file}"))) cmd.push(file);
+const r = cp.spawnSync(cmd[0], cmd.slice(1), { timeout: 30000, stdio: "ignore" });
+fs.rmSync(dir, { recursive: true, force: true });
+const why = r.error ? (r.error.code || "error") : (r.signal ? "signal " + r.signal : "exit status " + r.status);
+console.error("scanner probe: " + why);
+process.exit(!r.error && !r.signal && r.status === 0 ? 0 : 1);
+EOF
+)"
+scanner_probe() { # <container>
+  local c="$1" mode
+  mode="$(docker exec "$c" printenv FILE_SCAN_MODE 2>/dev/null || true)"
+  mode="$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [ "$mode" = command ] || return 0
+  log "FILE_SCAN_MODE=command: probing the upload scanner in ${c} before switching traffic"
+  docker exec "$c" node -e "$SCANNER_PROBE_JS" >&2
+}
+
 http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" 2>/dev/null || true; }
 
 wait_http_200() { # <url> <timeout-s>

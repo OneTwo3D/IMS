@@ -26,6 +26,10 @@ case "${1:-}" in
       *Config.Image*) echo "$image" ;;
       *State.Running*) if [ "$(sed -n 's/^running=//p' "$cdir/$name")" = 1 ]; then echo true; else echo false; fi ;;
     esac ;;
+  exec) # the scanner probe: `exec <c> printenv FILE_SCAN_MODE` answers from $STUB/scan_mode; `exec <c> node -e <js>` fails when $STUB/scan_fail exists
+    if [ "${3:-}" = printenv ]; then [ -s "$STUB/scan_mode" ] && cat "$STUB/scan_mode" || exit 1
+    elif [ "${3:-}" = node ]; then echo "SCAN-PROBE $2" >> "$STUB/calls.log"; [ ! -e "$STUB/scan_fail" ]
+    fi ;;
   rm) for a in "${@:2}"; do case "$a" in -*) ;; *) rm -f "$cdir/$a" ;; esac; done ;;
   stop|start)
     cname="${*: -1}"; f="$cdir/$cname"; [ -f "$f" ] || exit 1
