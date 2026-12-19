@@ -63,7 +63,7 @@ interface Identity extends ReportTarget {
 /** The refusal for an identity read that failed. A missing privilege (SQLSTATE 42501) gets its own sentence, naming the role membership that fixes it; it never echoes the driver's message (which can carry connection details). */
 export function identityReadRefusal(error: unknown): string {
   const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined
-  if (code === '42501') return 'the target database was reached, but the runner\'s role may not read the server settings it needs (current_setting(\'data_directory\') needs superuser or membership of pg_read_all_settings; the load also needs pg_read_all_stats): use a dedicated role that is a member of both'
+  if (code === '42501') return 'the target database was reached, but the runner\'s role was refused one of the identity reads (current_setting(\'data_directory\') needs superuser or membership of pg_read_all_settings; pg_control_system() needs EXECUTE, granted to PUBLIC by default; _prisma_migrations needs SELECT; the load also needs pg_read_all_stats): use a dedicated role that is a member of the app role, pg_read_all_settings and pg_read_all_stats, and check none of those grants was revoked'
   return 'the target database could not be read (no connection, or it is not an IMS database)'
 }
 
