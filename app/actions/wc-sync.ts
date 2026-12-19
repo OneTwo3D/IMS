@@ -38,7 +38,8 @@ import {
   evaluateWooCommerceEnableConnectionGate,
 } from '@/lib/connectors/woocommerce/connection-test-gate'
 import { normaliseStoreIdentity } from '@/lib/connectors/woocommerce/tax-rate-plan'
-import { WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY, parseWcProductPullExcludedSkus, validateWcProductPullExcludedSkus } from '@/lib/connectors/woocommerce/sync/product-pull-exclusions'
+import type { Prisma } from '@/app/generated/prisma/client'
+import { normaliseExcludedSku, WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY, parseWcProductPullExcludedSkus, validateWcProductPullExcludedSkus } from '@/lib/connectors/woocommerce/sync/product-pull-exclusions'
 import { normaliseWcOrderStatus } from '@/lib/connectors/woocommerce/order-status-filter'
 import { WC_WEBHOOK_SECRET_GRACE_HOURS, WC_WEBHOOK_SECRET_PREVIOUS_KEY, WC_WEBHOOK_SECRET_PREVIOUS_UNTIL_KEY } from '@/lib/connectors/woocommerce/sync/webhook-verify'
 import {
@@ -384,7 +385,7 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
     getConnectionTestState: () => getIntegrationConnectionTestState('woocommerce'),
   })
   if (!gate.ok) return { success: false, error: gate.error }
-  const ops = Object.entries(data)
+  const ops: Prisma.PrismaPromise<unknown>[] = Object.entries(data)
     .filter((entry): entry is [string, string] => SYNC_SETTING_KEYS.includes(entry[0]) && entry[0] !== WC_STOCK_BASELINE_KEY && !MACHINE_MANAGED_SYNC_KEYS.has(entry[0]) && typeof entry[1] === 'string')
     // SEC-M8: a masked secret means "keep the stored one". It skips the step-up gate above
     // (shouldFreshGateSecretWrite), so it must also skip the write, or a caller could set the
@@ -426,6 +427,15 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
           update: { value: serializeSettingValue(key, value) },
         }))
       }
+    }
+  }
+  // A SKU taken OFF the never-create list must be importable again, but the pull advanced its modified-date cursor past the (unchanged) skipped product,
+  // so a cursor-windowed pull would never see it. Clear both product cursors in the same transaction so the next pull is a full walk. Adding SKUs resets nothing.
+  if (typeof data.wc_product_pull_excluded_skus === 'string') {
+    const previous = new Set(parseWcProductPullExcludedSkus(await getSettingValue(WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY)).map(normaliseExcludedSku))
+    const next = new Set(parseWcProductPullExcludedSkus(data.wc_product_pull_excluded_skus).map(normaliseExcludedSku))
+    if ([...previous].some((sku) => !next.has(sku))) {
+      ops.push(db.setting.deleteMany({ where: { key: { in: ['last_wc_product_sync_at', 'last_wc_product_reconcile_at'] } } }))
     }
   }
   await db.$transaction(ops)

@@ -564,6 +564,7 @@ Some WooCommerce products are kept out of IMS on purpose. In **Sync > WooCommerc
 - It stops **creation** only. A product that already exists in IMS keeps being updated, so removing a product from IMS is a separate step.
 - A skipped item counts as skipped, not as an error, and does not hold the sync position. Each run that skipped anything writes one info line to the activity log with the count.
 - An empty box changes nothing.
+- Removing a SKU from the list clears the product sync position, so the next pull is a full walk and imports it. Changes take effect from the next pull; a pull already running uses the list it started with.
 
 ### GTIN and MPN (flag, default OFF)
 
