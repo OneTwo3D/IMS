@@ -14,6 +14,27 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.2.0',
+    date: '2026-12-19',
+    title: 'Erasure: four residual gaps closed before go-live',
+    summary: 'One operator step: after the deploy, enter the storefront erasure application password again once (Sync > WooCommerce > Storefront erasure request). Until then, storefront erasure requests are refused and nothing is sent to the wrong shop. No database migration in this release. Anonymise asks the storefront only about addresses that are provably the record\'s own, the saved erasure password is bound to the shop it was entered for, the retained erasure record shows the Storefront step from what that request proved, and the Anonymise dialog for an erasure in progress lists the records that joined the person.',
+    userMessage: 'IMS 10.2 tightens personal-data erasure: the storefront is asked only about addresses that are provably the record\'s own, and the erasure record shows exactly what was erased at the storefront.',
+    userHighlights: [
+      'Erasure: Anonymise sends the storefront only the record\'s own account email and order emails that are the same mailbox; other order emails are not sent, and the result says how many were left out and shows the erasure as only partly erased at the storefront.',
+      'Erasure: the retained erasure record shows the Storefront step as erased at the storefront, erased but the shop kept some data, or not attempted.',
+      'Erasure: the Anonymise dialog for an erasure in progress lists the records that joined the person, as well as the spared and held-back ones.',
+    ],
+    technicalHighlights: [
+      'The storefront erasure application password is bound to the shop it was entered for; a password saved earlier, or entered for another shop, is refused with a message to enter it again, so a request is never sent to the wrong shop.',
+      'An address that a live contact outside the erasure also carries (as their email or an order email) refuses the step before anything is sent.',
+      'The Storefront step of the retained record is derived from what the step proved in that erasure request; stale audit rows no longer count.',
+      'No database migration in this release.',
+    ],
+    operatorActions: [
+      'After the deploy, enter the storefront erasure application password again once (Sync > WooCommerce > Storefront erasure request > save). Until then Anonymise on a contact with a storefront account or orders is refused with a message saying so; nothing is erased and nothing is sent to the wrong shop.',
+    ],
+  },
+  {
     version: '10.1.0',
     date: '2026-12-18',
     title: 'Book-only stock transfers from the returns warehouse, tax-rate plan and R13 fixes for scoped regional rates, and GDPR erasure hardening',
