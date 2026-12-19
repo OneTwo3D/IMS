@@ -5,7 +5,7 @@ import test from 'node:test'
 
 /**
  * THE CLUSTER OVERLAY IS A READ-TIME LENS, NOT A SOURCE OF TRUTH. Only the CRM page, its actions, the identity report, the backfill and the cluster erasure
- * may import it; the importer (apart from writing the audit row), the invoice routes, the accounting connectors and the erasure core must keep reading the
+ * may import it (the storefront step of the erasure imports only the pure identity fold `looseIdentityEmail`, to tell whether an order email is the same mailbox as the record's own, and reads no overlay); the importer (apart from writing the audit row), the invoice routes, the accounting connectors and the erasure core must keep reading the
  * Customer row they always read. A new importer of lib/domain/crm fails here until it is decided.
  */
 const cwd = new URL('../../..', import.meta.url).pathname
@@ -29,6 +29,7 @@ test('only the decided modules import lib/domain/crm', () => {
     'lib/domain/crm/merge-service.ts',
     'lib/domain/erasure/cluster-erasure-control.ts',
     'lib/domain/erasure/cluster-erasure.ts',
+    'lib/domain/erasure/storefront-erasure.ts',
     'scripts/crm-backfill-order-customer-id.ts',
     'scripts/report-customer-identity.ts',
   ])
