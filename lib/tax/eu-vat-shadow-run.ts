@@ -89,6 +89,14 @@ export function shadowDisplayOrderId(ref: ShadowOrderRef): string {
   return SHADOW_DISPLAY_ID_PATTERN.test(ref.orderId) ? ref.orderId : 'unknown'
 }
 
+/**
+ * An --orders reference that matched nothing is the operator's own free text, so it gets the same rule as the order number: a purely numeric
+ * reference is printed, anything else is shown only by its position in the --orders list.
+ */
+export function shadowDisplayUnresolvedRef(ref: string, index: number): string {
+  return /^[0-9]{1,20}$/.test(ref) ? ref : `reference ${index + 1} (not shown)`
+}
+
 const blank = (orderNumber: string, status: ShadowStatus, detail: string | null): ShadowOrderResult => ({
   orderNumber, status, detail, boundary: false, route: null, regime: null, stampSource: null, warningCodes: [], xeroStatus: null, comparison: null,
 })
@@ -99,7 +107,7 @@ export async function runEuVatShadow(ports: ShadowPorts, options: { selection: S
   const listed = await ports.listOrders(options.selection, maxOrders + 1)
   const truncated = listed.refs.length > maxOrders
   const refs = listed.refs.slice(0, maxOrders)
-  const report: ShadowReport = { maxOrders, truncated, unresolved: listed.unresolved, skippedNotEu: 0, results: [], counts: emptyCounts() }
+  const report: ShadowReport = { maxOrders, truncated, unresolved: listed.unresolved.map(shadowDisplayUnresolvedRef), skippedNotEu: 0, results: [], counts: emptyCounts() }
 
   for (const ref of refs) {
     const result = await runOne(ports, ref)

@@ -293,3 +293,14 @@ test('the free-text storefront order number is never printed: only the WooCommer
     assert.match(out, /cmims123/)
   }
 })
+
+test('an unmatched free-text --orders reference is never printed; a numeric one is', async () => {
+  const base = ports({})
+  const p: ShadowPorts = { ...base, async listOrders() { return { refs: [], unresolved: ['4711', 'Jane.Doe'] } } }
+  const report = await runEuVatShadow(p, { selection: { kind: 'orders', refs: ['4711', 'Jane.Doe'] }, maxOrders: 10 })
+  assert.deepEqual(report.unresolved, ['4711', 'reference 2 (not shown)'])
+  const text = renderEuVatShadowText(report)
+  const json = JSON.stringify(euVatShadowJson(report))
+  for (const out of [text, json]) assert.equal(out.includes('Jane.Doe'), false)
+  assert.equal(shadowExitCode(report), 4)
+})
