@@ -6,7 +6,7 @@ import { journalNetMovement } from './journal-account-nets'
 import { LEDGER_STANDING_SELECT, isShadowedObligation, ledgerStanding } from './ledger-standing'
 import { Prisma } from '@/app/generated/prisma/client'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
-import { openingJournalExpectation } from './allocated-opening-journal'
+import { classifyOpeningRecord, openingJournalExpectation, type OpeningRecordState } from './allocated-opening-journal'
 
 /**
  * Allocated Inventory LEVEL reconciliation: what the ledger balance of the account should be, built from IMS's own records, from a £0 opening.
@@ -83,7 +83,7 @@ export type AllocatedLevelBreakdown = {
   /** £ of opening journal(s) recorded but not (yet) visible in the balance (queued, failed, or dated after it): informational, not added. */
   openingJournalNotYetInLedger: number
   /** After the switch: open shadow A2 debits no opening journal covers (null when none). The Group B reliefs on these orders will credit an account holding no matching debit. */
-  openingJournalMissing: { orderCount: number; amount: number; recorded: boolean } | null
+  openingJournalMissing: { orderCount: number; amount: number; recorded: boolean; /** Where the recorded opening journal stands, when one is recorded (it counts as covering only once posted). */ recordState?: OpeningRecordState } | null
 }
 
 export type AllocatedLevelInputs = {
@@ -374,6 +374,12 @@ async function scanReversalCredits(input: { client: typeof db; connector: string
 
 type OpeningScan = { visible: number; visibleOrderCount: number; notYetInLedger: number; ambiguous: number; asserted: number; missing: AllocatedLevelBreakdown['openingJournalMissing'] }
 
+/** The one recorded opening journal's state (a connector and account hold at most one): posted wins, else the first record's. */
+function openingRecordStateOf(records: ReadonlyArray<{ syncLogId: string | null }>, byId: ReadonlyMap<string, unknown>): OpeningRecordState {
+  const states = records.map((record) => classifyOpeningRecord(record.syncLogId ? (byId.get(record.syncLogId) as never) : undefined))
+  return states.includes('posted') ? 'posted' : states[0]!
+}
+
 /**
  * The opening journal(s) of the account, counted when visible in the balance like any other journal, and (after the switch) the shadow debits no opening
  * journal covers. A journal row that is gone is not read as posted. The "missing" half plans the uncovered orders (a read of the same orders the level
@@ -408,10 +414,11 @@ async function scanOpeningJournals(input: { client: typeof db; connector: string
     switchOn: allocationJournalSwitchOn(input.balanceDate),
     plan: await planAllocatedOpening(client),
     recorded: records.length > 0,
+    ...(records.length > 0 ? { recordState: openingRecordStateOf(records, byId) } : {}),
   })
   return {
     visible: round2(visible.toNumber()), visibleOrderCount: visibleOrders, notYetInLedger: round2(notYet.toNumber()), ambiguous, asserted,
-    missing: expectation.kind === 'missing' ? { orderCount: expectation.orderCount, amount: expectation.amount, recorded: expectation.recorded } : null,
+    missing: expectation.kind === 'missing' ? { orderCount: expectation.orderCount, amount: expectation.amount, recorded: expectation.recorded, ...(expectation.recordState ? { recordState: expectation.recordState } : {}) } : null,
   }
 }
 

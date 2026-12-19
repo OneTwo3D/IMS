@@ -8,6 +8,8 @@ import {
   buildAllocatedOpeningJournal,
   buildAllocatedOpeningReferenceId,
   classifyOpeningJournal,
+  classifyOpeningRecord,
+  type OpeningRecordState,
   computeAllocatedOpening,
   openingApplyRefusal,
   type AllocatedOpeningPlan,
@@ -19,17 +21,23 @@ import { isOnOrBeforeLock } from '@/lib/domain/accounting/daily-batch-event-date
 /**
  * The database side of the Allocated Inventory opening journal (see allocated-opening-journal.ts for the why and the rule).
  *
- *   planAllocatedOpening   READ ONLY. Every order with an A2 stamp that no opening journal covers yet, with the journal rows it names classified.
+ *   planAllocatedOpening   READ ONLY. Every order with an A2 stamp that no POSTED opening journal covers, with the journal rows it names classified.
  *   applyAllocatedOpening  WRITES. Refuses unless the Xero switch is on for the journal date, once only, in ONE transaction: the opening record and
  *                          its per-order coverage first (a unique index makes a concurrent or repeated apply fail and roll the whole thing back),
  *                          then the journal through the same daily-batch journal path Group A2 uses.
+ *
+ * COVERAGE COUNTS ONLY ONCE THE JOURNAL HAS POSTED. The record and its coverage are written BEFORE Xero hears of the journal, so a record whose sync row was
+ * cancelled or never posts must not read as "covered": planning would drop its orders, a second apply would be refused and the missing-opening check would
+ * stop seeing them, and the later Group B credit would meet no debit. So the plan treats an order as covered only when its journal's sync row is posted
+ * (classifyOpeningRecord); every other state keeps the orders in the plan and is reported by name (queued, failed, replaceable, unproven).
+ * A record PROVEN never to have posted (replaceable) is superseded by a new apply, in the same locked transaction, so there is never a second live journal.
  */
 
 export const OPENING_CONNECTOR = 'xero'
 const ORDER_PAGE = 500
 const LOG_CHUNK = 500
 
-type PlanClient = Pick<typeof db, 'salesOrder' | 'accountingSyncLog' | 'allocatedOpeningCoverage'>
+type PlanClient = Pick<typeof db, 'salesOrder' | 'accountingSyncLog' | 'allocatedOpeningCoverage' | 'allocatedOpeningJournal'>
 
 /** The ledger and Allocated Inventory account the A2 passes must name. */
 export type OpeningExpected = { connector: string; accountCode: string | null }
@@ -44,9 +52,28 @@ async function mappedAllocatedAccountOrNull(): Promise<string | null> {
   try { return (await (await import('@/lib/connectors/xero/settings')).getXeroSettings()).xero_allocated_inventory_account.trim() || null } catch { return null }
 }
 
+/**
+ * Every recorded opening journal with where it stands, read from the sync row it queued (not from the record). A record with no sync row id, or whose row
+ * is gone, is `unproven`: it cannot be counted as posted and cannot be proven absent.
+ */
+async function loadOpeningRecordStates(client: Pick<PlanClient, 'accountingSyncLog' | 'allocatedOpeningJournal'>): Promise<Array<{ id: string; referenceId: string; syncLogId: string | null; orderCount: number; amount: number; state: OpeningRecordState }>> {
+  const records = await client.allocatedOpeningJournal.findMany({ select: { id: true, referenceId: true, syncLogId: true, orderCount: true, amountBase: true } })
+  const ids = records.map((record) => record.syncLogId).filter((id): id is string => id !== null)
+  const logs = ids.length === 0 ? [] : await client.accountingSyncLog.findMany({ where: { id: { in: ids } }, select: { ...LEDGER_STANDING_SELECT, id: true } })
+  const byId = new Map(logs.map((log) => [log.id, log]))
+  return records.map((record) => ({
+    id: record.id, referenceId: record.referenceId, syncLogId: record.syncLogId, orderCount: record.orderCount, amount: Number(record.amountBase),
+    state: classifyOpeningRecord(record.syncLogId ? (byId.get(record.syncLogId) as never) : undefined),
+  }))
+}
+
 export async function planAllocatedOpening(client: PlanClient = db, expectedInput?: OpeningExpected): Promise<AllocatedOpeningPlan> {
   const expected = expectedInput ?? { connector: OPENING_CONNECTOR, accountCode: await mappedAllocatedAccountOrNull() }
-  const covered = new Set((await client.allocatedOpeningCoverage.findMany({ select: { orderId: true } })).map((row) => row.orderId))
+  // An order is covered only by a journal that has POSTED. A queued, failed, cancelled or unreadable one leaves its orders in the plan (see the header).
+  const records = await loadOpeningRecordStates(client)
+  const postedJournalIds = new Set(records.filter((record) => record.state === 'posted').map((record) => record.id))
+  const covered = new Set((await client.allocatedOpeningCoverage.findMany({ select: { orderId: true, journalId: true } })).filter((row) => postedJournalIds.has(row.journalId)).map((row) => row.orderId))
+  const unposted = records.find((record) => record.state !== 'posted') ?? null
   const inputs: OpeningOrderInput[] = []
   const logIds = new Set<string>()
   let cursor: string | undefined
@@ -92,7 +119,8 @@ export async function planAllocatedOpening(client: PlanClient = db, expectedInpu
     const found = new Map(logs.map((log) => [log.id, log]))
     for (const id of chunk) classes.set(id, classifyOpeningJournal(found.get(id) as never))
   }
-  return computeAllocatedOpening({ orders: inputs, classOf: (id) => classes.get(id) ?? 'missing', expected })
+  const plan = computeAllocatedOpening({ orders: inputs, classOf: (id) => classes.get(id) ?? 'missing', expected })
+  return unposted ? { ...plan, existingRecord: { referenceId: unposted.referenceId, state: unposted.state, orderCount: unposted.orderCount, amount: unposted.amount } } : plan
 }
 
 export type ApplyOpeningInput = {
@@ -136,18 +164,40 @@ export async function applyAllocatedOpening(input: ApplyOpeningInput): Promise<A
       // refund creation takes it to commit, so once we hold it no A2 stamp, refund or relief can land until we commit. Then the plan is recomputed HERE, in
       // this transaction, and must equal the plan the operator reviewed: an order stamped between the dry run and now changes the digest and nothing is written.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ACCOUNTING_WRITE_LOCK_KEY})`
-      const existing = await tx.allocatedOpeningJournal.findUnique({ where: { connector_accountCode: { connector: OPENING_CONNECTOR, accountCode: allocatedAccount } }, select: { id: true } })
+      const existing = await tx.allocatedOpeningJournal.findUnique({ where: { connector_accountCode: { connector: OPENING_CONNECTOR, accountCode: allocatedAccount } }, select: { id: true, referenceId: true, syncLogId: true } })
+      // WHERE THE RECORDED JOURNAL STANDS, read under the lock and with its sync row locked FOR UPDATE: a replacement is allowed only when that row is PROVEN
+      // never to have posted, and a locked row cannot be revived or claimed between this read and the delete below.
+      let existingState: OpeningRecordState | undefined
+      if (existing) {
+        if (existing.syncLogId) await tx.$queryRaw`SELECT id FROM accounting_sync_logs WHERE id = ${existing.syncLogId} FOR UPDATE`
+        const row = existing.syncLogId ? await tx.accountingSyncLog.findUnique({ where: { id: existing.syncLogId }, select: LEDGER_STANDING_SELECT }) : null
+        existingState = classifyOpeningRecord(row ?? undefined)
+      }
       const plan = await readPlan(tx as never, expected)
       const refusal = openingApplyRefusal({
         switchOn: allocationJournalSwitchOn(input.date, input.env),
         alreadyRecorded: existing !== null,
+        ...(existingState ? { recordState: existingState } : {}),
         plan,
         lockedDay: isOnOrBeforeLock(input.date, lockDate),
         expectedDigest: input.planDigest,
       })
       if (refusal) return { ok: false as const, refused: refusal }
-      const referenceId = buildAllocatedOpeningReferenceId(input.date, plan.orders.map((order) => order.orderId))
+      const superseding = existing !== null && existingState === 'replaceable' ? existing : null
+      const referenceId = buildAllocatedOpeningReferenceId(input.date, plan.orders.map((order) => order.orderId), superseding?.syncLogId ?? superseding?.id ?? null)
       const payload = buildAllocatedOpeningJournal({ date: input.date, referenceId, orderCount: plan.orders.length, amount: plan.journalAmount, allocatedAccount, inventoryAccount })
+      // SUPERSEDE a journal proven never to have posted: its record and coverage go (cascade) in this same transaction, before the new record is written, so
+      // the unique (connector, account) and per-order indexes still allow only ONE live journal and a crash leaves either the old state or the new one.
+      if (superseding) {
+        await tx.allocatedOpeningJournal.delete({ where: { id: superseding.id } })
+        await tx.activityLog.create({
+          data: {
+            entityType: 'SYSTEM', action: 'allocated_opening_journal_superseded', tag: 'sync', level: 'WARNING',
+            description: `Allocated Inventory opening journal ${superseding.referenceId} was proven never to have posted (its sync row ${superseding.syncLogId ?? 'is missing'} was cancelled before any remote call, or verified absent); its record and coverage were replaced by a new opening journal by ${input.by}.`,
+            metadata: { supersededReferenceId: superseding.referenceId, supersededSyncLogId: superseding.syncLogId },
+          },
+        })
+      }
       // The record and its coverage FIRST: the unique index on (connector, account) makes a second apply fail here, before any journal is queued, and the
       // whole transaction (journal included) rolls back.
       const journal = await tx.allocatedOpeningJournal.create({
@@ -166,8 +216,8 @@ export async function applyAllocatedOpening(input: ApplyOpeningInput): Promise<A
       await tx.activityLog.create({
         data: {
           entityType: 'SYSTEM', action: 'allocated_opening_journal_queued', tag: 'sync', level: 'WARNING',
-          description: `Allocated Inventory opening journal ${referenceId} queued by ${input.by}: DR ${allocatedAccount} / CR ${inventoryAccount} £${plan.journalAmount.toFixed(2)} for ${plan.orders.length} open order(s) whose Group A2 debit was held as a shadow, dated ${input.date}.`,
-          metadata: { referenceId, syncLogId, amount: plan.journalAmount, orderCount: plan.orders.length, skipped: plan.skipped.length },
+          description: `Allocated Inventory opening journal ${referenceId}${superseding ? ` (replacing ${superseding.referenceId}, which never posted)` : ''} queued by ${input.by}: DR ${allocatedAccount} / CR ${inventoryAccount} £${plan.journalAmount.toFixed(2)} for ${plan.orders.length} open order(s) whose Group A2 debit was held as a shadow, dated ${input.date}.`,
+          metadata: { referenceId, syncLogId, amount: plan.journalAmount, orderCount: plan.orders.length, skipped: plan.skipped.length, supersedes: superseding?.referenceId ?? null },
         },
       })
       return { ok: true as const, journalId: journal.id, syncLogId, referenceId, amount: plan.journalAmount, orderCount: plan.orders.length }

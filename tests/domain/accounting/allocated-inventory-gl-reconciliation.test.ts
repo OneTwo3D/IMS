@@ -668,7 +668,7 @@ test('opening journal: the hold still in force owes no opening journal (Group B 
 test('opening journal: a posted opening journal is expected in the ledger and matches the Group B relief that follows; the shadow debit itself is not counted', async () => {
   reset(); snaps = [snap('2026-07-10', '100')]
   orderRows = [lorder('sh', '100')]
-  openingRecords = [{ amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh' }]
+  openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
   posted = [shadowRow('a-sh'), syncRow('open-1')]
   const held = await load()
   assert.ok(held.available && held.level)
@@ -688,11 +688,43 @@ test('opening journal: a posted opening journal is expected in the ledger and ma
 test('opening journal: one recorded but not yet visible in the balance is informational and adds nothing; without it the Group B credit shows as a difference', async () => {
   reset(); snaps = [snap('2026-07-10', '-100')]
   orderRows = [lorder('sh', '100', { shipments: [ship('sh', '100')] })]
-  openingRecords = [{ amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh' }]
+  openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
   posted = [shadowRow('a-sh'), syncRow('b-sh'), syncRow('open-1', { status: 'PENDING', syncedAt: null })]
   const r = await load()
   assert.ok(r.available && r.level)
   assert.equal(r.level.breakdown.openingJournal, 0)
   assert.equal(r.level.breakdown.openingJournalNotYetInLedger, 100)
   assert.equal(r.level.expected, -100)
+})
+
+test('opening journal: coverage counts only once POSTED - a queued, failed or cancelled record leaves its orders in the missing-opening check, by state', async () => {
+  const cases: Array<[string, Row, string, RegExp]> = [
+    ['queued', { status: 'PENDING', syncedAt: null }, 'queued', /queued for Xero and not yet confirmed posted/],
+    ['failed', { status: 'FAILED', syncedAt: null }, 'failed', /failed to post/],
+    ['cancelled with proof', { status: 'CANCELLED', abandonedBeforeRemoteCall: true, syncedAt: null }, 'replaceable', /proven never to have posted/],
+    ['cancelled without proof', { status: 'CANCELLED', abandonedBeforeRemoteCall: false, syncedAt: null }, 'unproven', /without proof it never reached Xero/],
+  ]
+  for (const [label, rowExtra, state, message] of cases) {
+    reset(); snaps = [snap('2026-07-10', '0')]
+    orderRows = [lorder('sh', '100')]
+    openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
+    posted = [shadowRow('a-sh'), syncRow('open-1', rowExtra)]
+    const r = await load()
+    assert.ok(r.available && r.level, label)
+    assert.deepEqual(r.level.breakdown.openingJournalMissing, { orderCount: 1, amount: 100, recorded: true, recordState: state }, `${label}: the uncovered debit stays visible`)
+    const finding = (await inv()).allocatedInventoryReconciliationFindings(r, null).find((f) => f.code === 'allocated_inventory_opening_journal_missing')
+    assert.ok(finding, label)
+    assert.match(finding.message, message, label)
+    assert.equal((finding.details as { openingJournalState?: string }).openingJournalState, state, label)
+  }
+})
+
+test('opening journal: a POSTED record covers its orders and nothing is reported missing (unchanged)', async () => {
+  reset(); snaps = [snap('2026-07-10', '100')]
+  orderRows = [lorder('sh', '100')]
+  openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
+  posted = [shadowRow('a-sh'), syncRow('open-1', { externalTransactionId: 'J-1' })]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.breakdown.openingJournalMissing, null)
 })

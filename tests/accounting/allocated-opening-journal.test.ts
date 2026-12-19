@@ -10,6 +10,8 @@ import {
   isAllocatedOpeningReference,
   openingApplyRefusal,
   openingJournalExpectation,
+  classifyOpeningRecord,
+  describeOpeningRecordState,
   type OpeningJournalClass,
   type OpeningOrderInput,
 } from '../../lib/domain/accounting/allocated-opening-journal'
@@ -249,4 +251,51 @@ test('CLI apply needs --yes and --by; with them it applies once and reports the 
   const empty = harness({ plan: async () => ({ ...cliPlan(0, 0), skipped: [], needsReviewCount: 0 }) })
   assert.equal(await runAllocatedOpeningCli({ ...empty.options, argv: [] }), ALLOCATED_OPENING_EXIT.nothing)
   assert.equal(await runAllocatedOpeningCli({ ...harness().options, argv: ['--date', '2026-02-30'] }), ALLOCATED_OPENING_EXIT.usage)
+})
+
+test('an opening record is judged by its sync row: only posted covers; proven-absent is the one replaceable state', () => {
+  const row = (extra: Record<string, unknown>) => ({ status: 'SYNCED', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null, ...extra }) as never
+  assert.equal(classifyOpeningRecord(row({ externalTransactionId: 'J1' })), 'posted')
+  assert.equal(classifyOpeningRecord(row({ settlementBasis: 'OPERATOR_ASSERTION', externalTransactionId: 'J1' })), 'posted')
+  assert.equal(classifyOpeningRecord(row({ status: 'PENDING' })), 'queued')
+  assert.equal(classifyOpeningRecord(row({ status: 'PROCESSING' })), 'queued')
+  assert.equal(classifyOpeningRecord(row({ status: 'FAILED' })), 'failed', 'a failed row is retried by the daily sync, so it is not proven absent')
+  assert.equal(classifyOpeningRecord(row({ status: 'CANCELLED', abandonedBeforeRemoteCall: true })), 'replaceable')
+  assert.equal(classifyOpeningRecord(row({ status: 'CANCELLED', settlementBasis: 'VERIFIED_ABSENT' })), 'replaceable')
+  assert.equal(classifyOpeningRecord(row({ status: 'CANCELLED', abandonedBeforeRemoteCall: false })), 'unproven')
+  assert.equal(classifyOpeningRecord(row({ status: 'CANCELLED', settlementBasis: 'OPERATOR_ASSERTION' })), 'unproven', 'an operator saying NOT_POSTED is not proof')
+  assert.equal(classifyOpeningRecord(row({ status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })), 'unproven', 'a shadow proves only that IMS did not send it')
+  assert.equal(classifyOpeningRecord(undefined), 'unproven')
+  for (const state of ['posted', 'queued', 'failed', 'replaceable', 'unproven'] as const) assert.ok(describeOpeningRecordState(state).length > 0)
+})
+
+test('apply refusal names the recorded journal state; only a replaceable one lets a new apply through', () => {
+  const plan = { orders: [{ orderId: 'a' }] as never, journalAmount: 10, skipped: [] as never }
+  const base = { switchOn: true, alreadyRecorded: true, plan, lockedDay: false }
+  assert.match(openingApplyRefusal({ ...base, recordState: 'queued' })!, /already queued.*second live journal/)
+  assert.match(openingApplyRefusal({ ...base, recordState: 'failed' })!, /failed to post/)
+  assert.match(openingApplyRefusal({ ...base, recordState: 'unproven' })!, /without proof/)
+  assert.match(openingApplyRefusal({ ...base, recordState: 'posted' })!, /never posted twice/)
+  assert.equal(openingApplyRefusal({ ...base, recordState: 'replaceable' }), null)
+  assert.match(openingApplyRefusal({ ...base, recordState: 'replaceable', switchOn: false })!, /switch is not on/, 'a replacement is still subject to every other refusal')
+  assert.match(openingApplyRefusal({ ...base, recordState: 'replaceable', plan: { ...plan, orders: [] as never, journalAmount: 0 } })!, /nothing to open/)
+})
+
+test('the missing-opening expectation carries the recorded journal state, so a queued or cancelled record is visible by name', () => {
+  const plan = { orders: [{ orderId: 'a' }] as never, journalAmount: 10 }
+  assert.deepEqual(openingJournalExpectation({ switchOn: true, plan, recorded: true, recordState: 'queued' }), { kind: 'missing', orderCount: 1, amount: 10, recorded: true, recordState: 'queued' })
+  assert.deepEqual(openingJournalExpectation({ switchOn: true, plan, recorded: false, recordState: 'queued' }), { kind: 'missing', orderCount: 1, amount: 10, recorded: false })
+})
+
+test('CLI dry run names a recorded journal that is not yet posted, with what apply will do about it', async () => {
+  for (const [state, expected] of [['queued', /QUEUED.*Apply is refused/], ['replaceable', /REPLACEABLE.*PROVEN never to have posted.*supersedes/]] as const) {
+    const h = harness({ plan: async () => ({ ...cliPlan(20, 2), existingRecord: { referenceId: 'A2OPEN-old', state, orderCount: 2, amount: 20 } }) })
+    assert.equal(await runAllocatedOpeningCli({ ...h.options, argv: [] }), ALLOCATED_OPENING_EXIT.ok)
+    const line = h.out.find((l) => l.startsWith('Recorded opening journal A2OPEN-old'))
+    assert.ok(line, state)
+    assert.match(line, expected)
+  }
+  const plain = harness()
+  await runAllocatedOpeningCli({ ...plain.options, argv: [] })
+  assert.ok(!plain.out.some((l) => l.startsWith('Recorded opening journal')), 'no line when nothing is recorded')
 })
