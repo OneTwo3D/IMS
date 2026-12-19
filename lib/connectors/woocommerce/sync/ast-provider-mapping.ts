@@ -12,7 +12,8 @@
  *   1. A FedEx-labelled order (`_fedex_tracking_number` or `_fedex_shipment_id` on the WooCommerce order) -> `fedex`.
  *      The warehouse reports those with the generic "Local Collection" courier, so the courier name cannot tell them apart.
  *   2. A Click & Drop-forwarded order (`_clickdrop_label_pushed` truthy) -> `royal-mail`. Same reason.
- *   3. Otherwise an EXACT lookup of the courier name in the table. The plugin does `mapping.get(courier_name)`: it has no
+ *   3. Otherwise an EXACT lookup of the courier name in the table, then the table value resolved to the slug AST would store
+ *      (see AST_PROVIDER_SLUG_RESOLUTION). The plugin does `mapping.get(courier_name)`: it has no
  *      aliases and no case folding, so neither does this. Only surrounding whitespace is trimmed (IMS trims carriers
  *      before building a tracking row anyway).
  *   4. Anything else is UNMAPPED. The caller keeps what IMS wrote before, and counts the miss. Never a guess.
@@ -27,6 +28,16 @@ export const WC_AST_PROVIDER_MAPPING_SETTING = 'wc_ast_provider_mapping_enabled'
 
 export const CLICKDROP_AST_PROVIDER = 'royal-mail'
 export const FEDEX_AST_PROVIDER = 'fedex'
+
+/**
+ * Plugin-table slugs that are NOT an AST provider slug. The plugin never wrote its table value to the order: it passed it to
+ * AST Pro's add_tracking_item(), which resolves it through the provider table's `api_provider_name` list first
+ * (AST_Carriers::get_provider_slug_from_name) and stores the slug that comes out. IMS writes the item itself, so it must store
+ * that resolved slug. On the live store (AST Pro 5.1.0) exactly one table value resolves differently from itself: `spring_global`
+ * is listed under `usps` (there is no `spring_global` provider; `spring-gds` exists but does not list it), so the old plugin
+ * stored `usps`. Every other table value is itself a `ts_slug` and resolves to itself. Re-check this list after an AST upgrade.
+ */
+export const AST_PROVIDER_SLUG_RESOLUTION: Readonly<Record<string, string>> = Object.freeze({ spring_global: 'usps' })
 
 /** WooCommerce order meta the label plugins stamp; read from the order IMS fetches just before it writes tracking. */
 export const WC_FEDEX_TRACKING_META_KEYS = ['_fedex_tracking_number', '_fedex_shipment_id'] as const
@@ -125,7 +136,10 @@ export function resolveAstProvider(input: {
     if (applies) return { kind: 'fedex', slug: FEDEX_AST_PROVIDER }
   }
   if (isClickDropForwardedOrder(input.orderMeta) && (!multi || !mapped)) return { kind: 'clickdrop', slug: CLICKDROP_AST_PROVIDER }
-  if (mapped) return { kind: 'courier', slug: WMS_COURIER_TO_AST_PROVIDER[courier] }
+  if (mapped) {
+    const tableSlug = WMS_COURIER_TO_AST_PROVIDER[courier]
+    return { kind: 'courier', slug: Object.prototype.hasOwnProperty.call(AST_PROVIDER_SLUG_RESOLUTION, tableSlug) ? AST_PROVIDER_SLUG_RESOLUTION[tableSlug] : tableSlug }
+  }
   return { kind: 'unmapped', courier }
 }
 

@@ -82,8 +82,20 @@ test('every plugin table entry maps identically (table-driven from the plugin fi
   assert.equal(Object.keys(FIXTURE).length, 31)
   assert.deepEqual({ ...mapping.WMS_COURIER_TO_AST_PROVIDER }, FIXTURE)
   for (const [courier, slug] of Object.entries(FIXTURE)) {
-    assert.deepEqual(mapping.resolveAstProvider({ courier, orderMeta: [] }), { kind: 'courier', slug }, courier)
+    const stored = mapping.AST_PROVIDER_SLUG_RESOLUTION[slug] ?? slug
+    assert.deepEqual(mapping.resolveAstProvider({ courier, orderMeta: [] }), { kind: 'courier', slug: stored }, courier)
   }
+})
+
+test('spring_global is stored as usps: the slug AST Pro resolves it to (live provider table), the only table value that differs', async () => {
+  const { mapping } = await load()
+  assert.deepEqual({ ...mapping.AST_PROVIDER_SLUG_RESOLUTION }, { spring_global: 'usps' })
+  for (const courier of ['Spring Global Tracked IOSS / PDDP [USA/EU]', 'Spring Global Tracked Worldwide [DDU]']) {
+    assert.deepEqual(mapping.resolveAstProvider({ courier, orderMeta: [] }), { kind: 'courier', slug: 'usps' }, courier)
+  }
+  // every other slug the table produces is its own AST ts_slug (checked against the live provider table on 2026-12-19)
+  const others = new Set(Object.values(FIXTURE).filter((s) => s !== 'spring_global'))
+  assert.deepEqual([...others].sort(), ['dhl-express', 'evri', 'parcelforce', 'royal-mail', 'ups'])
 })
 
 test('the lookup is exact like the plugin: no aliases, no case folding, no partial match', async () => {

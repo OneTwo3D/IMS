@@ -271,3 +271,36 @@ test('the shadow files and the functions they reach contain no write', () => {
   const preview = sliceFunction(treatment, 'export async function previewTreatedSalesInvoice(').replace(/Parameters<typeof treatImportedSalesInvoice>/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
   for (const pattern of FORBIDDEN) assert.equal(pattern.test(preview), false, `previewTreatedSalesInvoice matches ${pattern}`)
 })
+
+test('the free-text storefront order number is never printed: only the WooCommerce order id, else the IMS order id', async () => {
+  const numbers = ['Jane Private 1001', 'jane@example.invalid', 'x'.repeat(41), '#1001 ', '', 'Jane.Doe', 'Jane-Doe']
+  const refs = numbers.map((orderNumber, i) => ({ orderId: `id-${i}`, orderNumber, externalOrderId: String(9000 + i) }))
+  refs.push({ orderId: 'cmims123', orderNumber: 'Jane_Doe', externalOrderId: 'not-numeric' })
+  const base = ports({ '1': {} })
+  const report = await runEuVatShadow({
+    ...base,
+    async listOrders() { return { refs, unresolved: [] } },
+    async loadWcOrder(ref) { return ref.externalOrderId === '9000' ? { ok: false, code: 'http_404' } : { ok: true, wc: { destination: 'DE', invoiceNumber: 'INV-1', order: {} } } },
+    async buildIms(ref) { return ref.externalOrderId === '9001' ? { kind: 'refused', code: 'store_credit' } : { kind: 'built', invoice: invoice(), warnings: [], stampSource: 'provisional', route: 'scheme', regime: 'IOSS' } },
+    async fetchXeroInvoice() { return { kind: 'found', invoice: xeroFor() } },
+  }, { selection: { kind: 'orders', refs: ['x'] }, maxOrders: 50 })
+  assert.deepEqual(report.results.map((r) => r.orderNumber), ['9000', '9001', '9002', '9003', '9004', '9005', '9006', 'cmims123'])
+  const text = renderEuVatShadowText(report)
+  const json = JSON.stringify(euVatShadowJson(report))
+  for (const out of [text, json]) {
+    assert.doesNotMatch(out, /Jane|jane@example|xxxxxxxx/)
+    assert.match(out, /9001/)
+    assert.match(out, /cmims123/)
+  }
+})
+
+test('an unmatched --orders reference is never printed, numeric or free text', async () => {
+  const base = ports({})
+  const p: ShadowPorts = { ...base, async listOrders() { return { refs: [], unresolved: ['07700900123', 'Jane.Doe'] } } }
+  const report = await runEuVatShadow(p, { selection: { kind: 'orders', refs: ['07700900123', 'Jane.Doe'] }, maxOrders: 10 })
+  assert.deepEqual(report.unresolved, ['reference 1 (not shown)', 'reference 2 (not shown)'])
+  const text = renderEuVatShadowText(report)
+  const json = JSON.stringify(euVatShadowJson(report))
+  for (const out of [text, json]) for (const raw of ['Jane.Doe', '07700900123']) assert.equal(out.includes(raw), false)
+  assert.equal(shadowExitCode(report), 4)
+})

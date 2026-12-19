@@ -131,8 +131,10 @@ RUN apt-get update \
  && apt-get update \
  && apt-get install -y --no-install-recommends postgresql-client-17 \
  && apt-get purge -y --auto-remove curl gnupg \
+ && apt-get install -y --no-install-recommends clamdscan \
  && rm -rf /var/lib/apt/lists/* \
  && pg_dump --version | grep -q ' 17\.' \
+ && command -v clamdscan >/dev/null \
  && groupadd --gid 1001 ims \
  && useradd --uid 1001 --gid ims --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ims \
  && install -d -o ims -g ims -m 0750 \
@@ -154,6 +156,11 @@ ENV NODE_ENV=production \
     PUBLIC_UPLOAD_STORAGE_DIR=/var/lib/onetwoinventory/public-uploads \
     INVOICE_PDF_STORAGE_DIR=/var/lib/onetwoinventory/invoice-pdfs \
     RECONCILIATION_PACK_REPORT_DIR=/var/lib/onetwoinventory/reconciliation-pack-reports
+
+# ClamAV client only (`clamdscan`, bookworm package of the same name; no clamd daemon, no freshclam). It scans through the HOST's clamd over
+# the unix socket deploy/bin/lib.sh bind-mounts from /var/run/clamav when that directory exists (deploy/README.md, "Upload malware scanning").
+# With `clamdscan --fdpass` the client opens the file and passes the descriptor, so clamd needs no access to this container's filesystem.
+RUN printf '%s\n' 'LocalSocket /var/run/clamav/clamd.ctl' > /etc/clamav/clamd.conf
 
 # Standalone server + its traced node_modules (server.js, package.json, .next/server, node_modules).
 COPY --from=build --chown=1001:1001 /app/.next/standalone ./
