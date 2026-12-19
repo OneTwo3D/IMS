@@ -462,7 +462,7 @@ clamd, so clamd needs no access to the container filesystem. Connecting to a soc
    is `LocalSocketMode 666`, which works. If the socket is 0660 `clamav:clamav`, the container user cannot connect; set
    `LocalSocketMode 666` in `/etc/clamav/clamd.conf` on the host and restart clamd, or add `--group-add` to `run_slot` for the clamav gid.
    Test as that uid: `setpriv --reuid 1001 --regid 1001 --clear-groups clamdscan --ping 3` should print `PONG`.
-3. In `/etc/ims/ims.env` set `FILE_SCAN_MODE=command`, `FILE_SCAN_COMMAND_ARGV='["clamdscan","--no-summary","--fdpass","{file}"]'` and
+3. In `/etc/ims/ims.env` set `FILE_SCAN_MODE=command`, `FILE_SCAN_COMMAND_ARGV=["clamdscan","--no-summary","--fdpass","{file}"]` (no surrounding quotes: `docker run --env-file` keeps them as part of the value) and
    `FILE_SCAN_NAME=clamav` (commented lines are in `deploy/host/ims.env.template`).
 4. Redeploy (the new mount only applies to a freshly started slot), then prove it:
    `docker exec ims-<slot> clamdscan --ping 3` prints `PONG`, the production preflight reports the scanner healthy, and an EICAR upload is

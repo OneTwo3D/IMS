@@ -1134,7 +1134,9 @@ strings in its cache key.
 
 Invoice PDF scanning is disabled by default. Set `FILE_SCAN_MODE=command` and
 `FILE_SCAN_COMMAND_ARGV='["clamdscan","--no-summary","--fdpass","{file}"]'` to
-enable fail-closed scanning. IMS writes uploaded PDFs to
+enable fail-closed scanning (single quotes suit a shell-style `.env` or a systemd
+`EnvironmentFile`; in the container host's `/etc/ims/ims.env`, which is passed to
+`docker run --env-file`, write the JSON without quotes). IMS writes uploaded PDFs to
 `$UPLOAD_STORAGE_DIR/quarantine/invoices`, runs the command against the
 quarantined path, and moves the file to `$UPLOAD_STORAGE_DIR/invoices` only when
 the scanner exits `0`. Exit `1` (signature match) rejects the upload as infected
