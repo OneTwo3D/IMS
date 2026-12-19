@@ -934,7 +934,7 @@ export async function syncWcRefund(
         shippingForeign: true,
         lines: {
           select: {
-            id: true, productId: true, externalLineItemId: true, description: true, qty: true, totalBase: true, totalForeign: true,
+            id: true, productId: true, externalLineItemId: true, externalFeeItemId: true, description: true, qty: true, totalBase: true, totalForeign: true,
             taxBase: true,
             taxForeign: true,
             taxRate: { select: { rate: true, reverseCharge: true } },
@@ -1432,7 +1432,7 @@ export async function syncWcRefund(
       if (unmatched.length > 0 || unwritable.length > 0) {
         const describe = (feeLine: (typeof refundedFeeLines)[number]) => `"${feeLine.name ?? '(unnamed)'}" (${parseDecimalAbs(feeLine.total).toFixed(2)} net, ${parseDecimalAbs(feeLine.total_tax).toFixed(2)} tax)`
         const parts: string[] = []
-        if (unmatched.length > 0) parts.push(`refunds fee ${unmatched.map(describe).join(', ')} that IMS cannot match to exactly one fee line on the original order (it matches by name, and only when no other fee on the order has that name)`)
+        if (unmatched.length > 0) parts.push(`refunds fee ${unmatched.map(describe).join(', ')} that IMS cannot match to exactly one fee line on the original order (it matches by the fee item id stored at import, and for an order imported before that by name, and only when no other fee on the order has that name)`)
         if (unwritable.length > 0) parts.push(`refunds fee ${unwritable.map(describe).join(', ')}: a fee refund carrying tax but no net cannot be recorded automatically`)
         const error = withLedgerCheck(`WooCommerce refund ${wcRefund.id} ${parts.join(' and ')}, so the refund was NOT recorded and nothing was sent to Xero. Record the refund manually from the order, crediting that fee line.`)
         await upsertRefundPark(client, { soId: so.id, externalId: String(wcRefund.id), status: 'QUARANTINED', errorMessage: error, payload: wcRefund })

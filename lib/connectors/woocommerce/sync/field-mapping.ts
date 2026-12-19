@@ -247,6 +247,8 @@ export type MappedLine = {
    */
   externalTaxRateId: number | null
   externalLineItemId: number | null
+  /** The WooCommerce fee_lines item id; set on fee lines only (`externalLineItemId` stays null on them: that null is what marks a fee line). */
+  externalFeeItemId?: number | null
   /** Mirrored line meta `_wc_label_customs_unit_value` (see readWcLineCustomsUnitValue); null when absent. */
   wcCustomsUnitValue?: string | null
   taxCategoryFallback?: TaxCategory
@@ -464,6 +466,7 @@ export function mapWcFeeLines(feeLines: WcFeeLine[]): MappedLine[] {
         forceNoTax: tax <= 0.000001 && !externalTaxRateId,
         externalTaxRateId: typeof externalTaxRateId === 'number' && externalTaxRateId > 0 ? externalTaxRateId : null,
         externalLineItemId: null,
+        externalFeeItemId: typeof feeLine.id === 'number' && Number.isInteger(feeLine.id) && feeLine.id > 0 ? feeLine.id : null,
         taxCategoryFallback: mapWcTaxClassToCategory(feeLine.tax_class),
         wclcFeeKind: readWclcFeeKind(feeLine),
         isFeeLine: true,
