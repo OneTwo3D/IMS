@@ -14,7 +14,9 @@ const VERDICT_LABEL: Record<string, string> = {
   'not-technically-possible': 'Cannot be erased there',
   'not-applicable': 'Nothing held',
   'not-attempted': 'Not attempted',
-  propagated: 'Propagated',
+  propagated: 'Erased at the storefront (request completed)',
+  'addresses-skipped': 'Partly erased at the storefront: some order addresses or storefront accounts were not sent',
+  'propagated-items-kept': 'Erased at the storefront, but the shop kept some data',
 }
 const RETENTION_BASIS: Record<string, string> = {
   'financial-year-end': 'Six years from the end of the financial year of the latest posted document.',

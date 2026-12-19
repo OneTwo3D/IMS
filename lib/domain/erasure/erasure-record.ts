@@ -52,9 +52,12 @@ export const ERASURE_TRIGGERS = ['ON_REQUEST', 'MIRRORED_FROM_STOREFRONT', 'SCHE
 export type ErasureTrigger = (typeof ERASURE_TRIGGERS)[number]
 
 /**
- * What happened to an external system's copy. IMS makes NO write to any external system for an erasure (an erasure must never become an outbound write), so
- * `propagated` is reserved for a future propagation and is not written today.
+ * What happened to an external system's copy. IMS writes to no external system for an erasure itself, EXCEPT that an operator's Anonymise asks the storefront to run its own
+ * erasure request first (storefront-erasure.ts): when the shop completed every request of this erasure for the record, the storefront verdict is `propagated` (or `propagated-items-kept`).
  *   erased-at-source          the storefront anonymised the order first and IMS mirrored it (the trigger says so)
+ *   propagated                IMS asked the storefront to erase this record in THIS erasure request (Anonymise), for every address it sent, and the shop completed each request
+ *   addresses-skipped         the requests made completed, but some order email addresses or storefront accounts were NOT sent (not provably the record's own): part of the person's data may remain at the storefront
+ *   propagated-items-kept     the same, but at least one shop eraser reported items KEPT (for example order data under WooCommerce's own retention setting): not everything is gone
  *   retained-legal-obligation the copy is KEPT because the law requires it, a FINAL verdict (UK GDPR Art 17(3)(b): accounting records are kept 6 years). The Xero contact and documents: the name
  *                             shows on every historical invoice. `retention.accounting.retainUntil` is the date after which the retention reason ends. Xero is never written or anonymised.
  *   refused                   the copy is still live and IMS did not write to the system (open warehouse orders: an operator handles them by hand)
@@ -62,7 +65,7 @@ export type ErasureTrigger = (typeof ERASURE_TRIGGERS)[number]
  *   not-applicable            IMS holds nothing in that system for this subject
  *   not-attempted             nothing was done and nothing is recorded as decided
  */
-export const ERASURE_SYSTEM_VERDICTS = ['propagated', 'refused', 'retained-legal-obligation', 'erased-at-source', 'not-technically-possible', 'not-applicable', 'not-attempted'] as const
+export const ERASURE_SYSTEM_VERDICTS = ['propagated', 'refused', 'retained-legal-obligation', 'erased-at-source', 'not-technically-possible', 'not-applicable', 'not-attempted', 'propagated-items-kept', 'addresses-skipped'] as const
 export type ErasureSystemVerdict = (typeof ERASURE_SYSTEM_VERDICTS)[number]
 
 /**
@@ -197,6 +200,9 @@ export type ErasureRecordMetadata = {
   /** When the ledger holds the subject: how long and why. Absent on records written before the 2026-12-12 ruling. */
   retention?: ErasureRetention
 }
+
+/** What the storefront step proved for ONE record in the erasure request that is erasing it (storefront-erasure.ts), handed to the core. */
+export type StorefrontVerdict = 'propagated' | 'propagated-items-kept' | 'addresses-skipped'
 
 /** The verdicts that follow from the trigger alone (nothing in the subject's data is read): used where no richer decision was made (an order created already erased). */
 export function defaultSystemVerdicts(trigger: ErasureTrigger): Record<ErasureExternalSystem, ErasureSystemVerdict> {

@@ -132,6 +132,18 @@ export function CustomerIdentityPanel({ identity }: { identity: CustomerIdentity
               </li>
             ))}
           </ul>
+          {identity.pendingErasure.lists.joined.length > 0 && (
+            <div data-testid="pending-erasure-joined">
+              <p className="text-xs font-medium">Joined this person since the request was saved (the next Anonymise erases these first):</p>
+              <ul className="list-disc pl-5">{identity.pendingErasure.lists.joined.map((m) => <li key={m.id}>{m.label}</li>)}</ul>
+            </div>
+          )}
+          {identity.pendingErasure.lists.spared.length > 0 && (
+            <div data-testid="pending-erasure-spared">
+              <p className="text-xs font-medium">Spared (excluded), not erased:</p>
+              <ul className="list-disc pl-5">{identity.pendingErasure.lists.spared.map((m) => <li key={m.id}>{m.label}</li>)}</ul>
+            </div>
+          )}
           {identity.canMerge && (
             <div className="flex flex-wrap items-center gap-2">
               <Input className="h-8 w-80 text-xs" placeholder="Reason (required, at least 5 characters)" value={erasureReason} onChange={(e) => setErasureReason(e.target.value)} aria-label="Reason" />

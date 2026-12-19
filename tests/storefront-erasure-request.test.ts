@@ -14,16 +14,18 @@ const state = {
   shadow: null as { notice: string } | null,
   egressHeld: false,
   logged: [] as Array<Record<string, unknown>>,
-  customers: [] as Array<{ id: string; email: string | null; _count: { shoppingLinks: number } }>,
+  customers: [] as Array<{ id: string; email: string | null; externalCustomerId?: number; _count: { shoppingLinks: number } }>,
   orderLinks: [] as Array<{ order: { customerId: string } }>,
   request: { status: 'PENDING', memberIds: ['c1', 'c2'], excludedMemberIds: [] as string[], memberIdentityKeys: {} as Record<string, unknown> } as { status: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys?: Record<string, unknown> } | null,
-  orders: [] as Array<{ customerId: string; customerEmail: string | null; externalCustomerId: number | null }>,
+  orders: [] as Array<{ customerId: string | null; customerEmail: string | null; externalCustomerId: number | null }>,
   wooLinks: [] as Array<{ customerId: string; externalCustomerId: string }>,
   clusterIds: [] as string[],
   asked: [] as string[],
   wooReads: [] as string[],
   erasedBefore: 0,
   erasedIds: [] as string[],
+  requestReads: 0,
+  requestAt: null as null | ((n: number) => { status: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys?: Record<string, unknown> } | null),
   wooReply: (() => ({ data: { email: 'account@shop.test' } })) as (path: string) => { data: unknown; error?: string },
 }
 
@@ -34,7 +36,7 @@ mock.module('@/lib/security/connector-fetch', {
   namedExports: { connectorFetch: async (url: string, init: RequestInit) => { state.fetchCalls.push({ url: String(url), init }); return state.fetchResult() } },
 })
 mock.module('@/lib/connectors/woocommerce/api', {
-  namedExports: { wcFetch: async (path: string) => { state.wooReads.push(path); return state.wooReply(path) } },
+  namedExports: { wcFetch: async (path: string, params: Record<string, string> = {}) => { const full = Object.keys(params).length > 0 ? `${path}?${new URLSearchParams(params).toString()}` : path; state.wooReads.push(full); return state.wooReply(full) } },
 })
 mock.module('@/lib/connectors/woocommerce/producer-egress', {
   namedExports: { wooEgressHold: () => (state.egressHeld ? { held: true, notice: 'egress held', queuedNotice: '', reason: 'x' } : { held: false }) },
@@ -46,14 +48,39 @@ mock.module('@/lib/activity-log', { namedExports: { logActivity: async (p: Recor
 mock.module('@/lib/db', {
   namedExports: {
     db: {
-      customerClusterErasure: { findUnique: async () => state.request },
+      $queryRaw: async (strings: TemplateStringsArray, set: string[], address: string) => {
+        const same = (a: string | null) => (a ?? '').trim().toLowerCase() === address.trim().toLowerCase()
+        if (strings.join('?').includes('sales_orders')) return state.orders.filter((o) => o.customerId !== null && !set.includes(o.customerId) && same(o.customerEmail) && state.customers.some((c) => c.id === o.customerId)).map((o) => ({ id: o.customerId }))
+        return state.customers.filter((c) => !set.includes(c.id) && same(c.email)).map((c) => ({ id: c.id }))
+      },
+      customerClusterErasure: { findUnique: async () => { state.requestReads += 1; return state.requestAt ? state.requestAt(state.requestReads) : state.request } },
       customer: {
-        findMany: async (a: { where: { id: { in: string[] } } }) => state.customers.filter((c) => a.where.id.in.includes(c.id)),
-        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, gdprAnonymisedAt: null, firstName: `First ${c.id}`, lastName: 'Last', company: null } : null },
+        findMany: async (a: { where: { id: { in?: string[]; notIn?: string[] }; email?: { equals: string }; externalCustomerId?: number } }) => {
+          const w = a.where
+          if (w.id.notIn) return state.customers.filter((c) => !w.id.notIn!.includes(c.id) && (w.email ? (c.email ?? '').trim().toLowerCase() === w.email.equals.trim().toLowerCase() : true) && (w.externalCustomerId !== undefined ? c.externalCustomerId === w.externalCustomerId : true))
+          return state.customers.filter((c) => w.id.in!.includes(c.id))
+        },
+        findUnique: async (a: { where: { id: string } }) => { const c = state.customers.find((x) => x.id === a.where.id); return c ? { email: c.email, externalCustomerId: c.externalCustomerId ?? null, gdprAnonymisedAt: null, firstName: `First ${c.id}`, lastName: 'Last', company: null } : null },
         count: async (a: { where: { id: { in: string[] } } }) => (state.erasedIds.length > 0 ? a.where.id.in.filter((i) => state.erasedIds.includes(i)).length : state.erasedBefore),
       },
-      salesOrder: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.orders.filter((o) => (typeof a.where.customerId === 'string' ? o.customerId === a.where.customerId && o.externalCustomerId !== null : a.where.customerId.in.includes(o.customerId))) },
-      shoppingCustomerLink: { findMany: async (a: { where: { customerId: string | { in: string[] } } }) => state.wooLinks.filter((l) => (typeof a.where.customerId === 'string' ? l.customerId === a.where.customerId : a.where.customerId.in.includes(l.customerId))) },
+      salesOrder: { findMany: async (a: { where: { customerId?: string | { in?: string[]; notIn?: string[]; not?: null }; customerEmail?: { equals: string }; OR?: Array<{ customerId: null | { notIn: string[] } }>; externalCustomerId?: number } }) => {
+        const w = a.where
+        if (w.customerEmail) {
+          const notIn = (typeof w.customerId === 'object' ? w.customerId.notIn : undefined) ?? []
+          return state.orders.filter((o) => o.customerId !== null && !notIn.includes(o.customerId) && (o.customerEmail ?? '').trim().toLowerCase() === w.customerEmail!.equals.trim().toLowerCase()).map((o) => ({ customerId: o.customerId }))
+        }
+        if (w.externalCustomerId !== undefined && typeof w.customerId === 'object') {
+          const notIn = w.customerId.notIn ?? []
+          return state.orders.filter((o) => o.externalCustomerId === w.externalCustomerId && o.customerId !== null && !notIn.includes(o.customerId)).map((o) => ({ customerId: o.customerId }))
+        }
+        const cid = w.customerId
+        return state.orders.filter((o) => (typeof cid === 'string' ? o.customerId === cid && o.externalCustomerId !== null : cid!.in!.includes(o.customerId as string)))
+      } },
+      shoppingCustomerLink: { findMany: async (a: { where: { customerId?: string | { in?: string[]; notIn?: string[] }; externalCustomerId?: string } }) => {
+        const w = a.where
+        if (w.externalCustomerId !== undefined) return state.wooLinks.filter((l) => l.externalCustomerId === w.externalCustomerId && !((w.customerId as { notIn: string[] }).notIn ?? []).includes(l.customerId)).map((l) => ({ customerId: l.customerId }))
+        return state.wooLinks.filter((l) => (typeof w.customerId === 'string' ? l.customerId === w.customerId : w.customerId!.in!.includes(l.customerId)))
+      } },
       shoppingOrderLink: { findMany: async () => state.orderLinks },
     },
   },
@@ -70,7 +97,7 @@ async function runStep(ids: string[], erasedSoFar = 0) {
 }
 
 function reset() {
-  state.settings = new Map([['wc_erasure_request_enabled', 'true'], ['wc_url', 'https://shop.example.com'], ['wc_erasure_api_user', 'eraser'], ['wc_erasure_api_password', 'app pass']])
+  state.settings = new Map([['wc_erasure_request_enabled', 'true'], ['wc_url', 'https://shop.example.com'], ['wc_erasure_api_user', 'eraser'], ['wc_erasure_api_password', 'app pass'], ['wc_erasure_api_password_url', 'https://shop.example.com']])
   state.fetchCalls = []
   state.fetchResult = () => Response.json({ request_id: 41, status: 'completed', replayed: false }, { status: 200 })
   state.shadow = null
@@ -86,6 +113,8 @@ function reset() {
   state.wooReads = []
   state.erasedBefore = 0
   state.erasedIds = []
+  state.requestReads = 0
+  state.requestAt = null
   state.wooReply = () => ({ data: { email: 'account@shop.test' } })
 }
 
@@ -165,7 +194,7 @@ test('step: only the members it is GIVEN are asked (an id not passed is never se
   assert.deepEqual(r.summary.requestIds, [41])
   assert.deepEqual(state.asked, ['c1'])
   assert.ok(state.fetchCalls.every((c) => !String(c.init.body).includes('reseller')))
-  assert.deepEqual(state.logged[0]!.metadata, { outcome: 'completed', wooRequestId: 41, replayed: false, httpStatus: null, retainedErasers: [] })
+  assert.deepEqual(state.logged[0]!.metadata, { outcome: 'completed', erasureRequestId: 'req1', wooRequestId: 41, replayed: false, httpStatus: null, retainedErasers: [] })
   assert.ok(!JSON.stringify(state.logged).includes('jane@example.com'))
 })
 
@@ -641,4 +670,217 @@ test('step: too many storefront accounts for one pass is refused with its own te
   } finally {
     Object.assign(wooReadRetry, original)
   }
+})
+
+const sentEmails = () => state.fetchCalls.map((c) => (JSON.parse(String(c.init.body)) as { email: string }).email)
+/** The shop's account reads (`/customers/<id>`). Order emails are never looked up at the shop. */
+function shop(account: Record<string, string | null> = {}) {
+  state.wooReply = (path) => {
+    const one = /^\/customers\/(\d+)$/.exec(path)
+    if (one) return { data: { email: account[one[1]!] ?? 'account@shop.test' } }
+    return { data: null, error: `WC API error: 404 unexpected ${path}` }
+  }
+}
+const stepFor = async () => (await import('@/lib/domain/erasure/storefront-erasure')).createStorefrontErasureStep('u1')
+
+test('addresses: the current email and order emails that FOLD to it are sent once each; any other order email is NOT sent and NOT looked up at the shop, and is counted', async () => {
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'j.doe@gmail.com', _count: { shoppingLinks: 1 } }]
+  state.orders = [
+    { customerId: 'c1', customerEmail: ' J.Doe@gmail.com ', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: 'jdoe+shop@gmail.com', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: 'billing@elsewhere.test', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: 'billing@elsewhere.test', externalCustomerId: null },
+    { customerId: 'c1', customerEmail: null, externalCustomerId: null },
+    { customerId: 'c1', customerEmail: 'not an address', externalCustomerId: null },
+  ]
+  const step = await stepFor()
+  assert.equal(await step.run(['c1'], 'req1', 0), null)
+  assert.deepEqual(sentEmails().sort(), ['j.doe@gmail.com', 'jdoe+shop@gmail.com'])
+  assert.equal(step.summary.skippedAddresses, 2, 'the billing address and the text that is not an address')
+  assert.equal(step.verdictFor('c1'), 'addresses-skipped', 'not everything was sent: never a plain "erased"')
+  assert.deepEqual(state.wooReads, [], 'no shop read for an order email')
+  assert.ok(state.logged.some((l) => (l.metadata as { outcome: string }).outcome === 'skipped-unproven-address'))
+  assert.ok(!JSON.stringify(state.logged).includes('elsewhere') && !JSON.stringify(state.logged).includes('gmail'), 'no address on the audit rows')
+})
+
+test('every address that would be SENT is refused when a live customer outside the erasure (email, order email) carries it; nothing is sent; a guest order with the own address does not refuse', async () => {
+  for (const via of ['email', 'order'] as const) {
+    reset()
+    shop()
+    state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }, { id: 'other', email: via === 'email' ? 'New+Shop@Example.com' : 'unrelated@example.com', _count: { shoppingLinks: 0 } }]
+    // the order address folds to the record's own email, so it WOULD be sent
+    state.orders = [{ customerId: 'c1', customerEmail: 'new+shop@example.com', externalCustomerId: null }, ...(via === 'order' ? [{ customerId: 'other', customerEmail: ' NEW+SHOP@example.com', externalCustomerId: null }] : [])]
+    const r = await runStep(['c1'])
+    assert.match(r.error ?? '', /customer id other/)
+    assert.doesNotMatch(r.error ?? '', /example\.com/i, 'no address in the text')
+    assert.equal(state.fetchCalls.length, 0)
+    assert.equal((state.logged[0]!.metadata as { outcome: string }).outcome, 'refused-other-customer')
+  }
+  // the CURRENT email of the record is checked the same way
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }, { id: 'other', email: 'NEW@example.com', _count: { shoppingLinks: 0 } }]
+  assert.match((await runStep(['c1'])).error ?? '', /customer id other/)
+  assert.equal(state.fetchCalls.length, 0)
+  // a guest order (linked to no customer) carrying the record's own email, or a folded form of it, is theirs: nothing refuses and the addresses are sent
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }]
+  state.orders = [{ customerId: null, customerEmail: 'NEW@example.com', externalCustomerId: null }, { customerId: null, customerEmail: 'new+guest@example.com', externalCustomerId: null }, { customerId: 'c1', customerEmail: 'new+guest@example.com', externalCustomerId: null }]
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.deepEqual(sentEmails().sort(), ['new+guest@example.com', 'new@example.com'])
+})
+
+test('CRIT: a storefront customer id carried only by an ORDER is never this record\'s own; the account email behind it is not read or sent', async () => {
+  reset()
+  shop({ '7': 'victim@shop.test' })
+  state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 0 } }, { id: 'victim', email: 'v@two.test', _count: { shoppingLinks: 1 } }]
+  state.orderLinks = [{ order: { customerId: 'c1' } }]
+  state.wooLinks = [{ customerId: 'victim', externalCustomerId: '7' }]
+  state.orders = [{ customerId: 'c1', customerEmail: 'a@one.test', externalCustomerId: 7 }]
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.deepEqual(sentEmails(), ['a@one.test'], 'only the record\'s own email')
+  assert.ok(!state.wooReads.includes('/customers/7'), 'the account behind an order-carried id is not even read')
+})
+
+test('own storefront customer (its own link) is read and its account email sent; the id is refused when a live record outside the erasure also carries it; a blank account email refuses', async () => {
+  reset()
+  shop({ '7': 'Account@Shop.test' })
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'c1', externalCustomerId: '7' }]
+  assert.equal((await runStep(['c1'])).error, null)
+  assert.deepEqual(sentEmails().sort(), ['Account@Shop.test', 'new@example.com'])
+
+  for (const carrier of ['order', 'customer-row'] as const) {
+    reset()
+    shop({ '7': 'Account@Shop.test' })
+    state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }, { id: 'other', email: 'o@two.test', externalCustomerId: carrier === 'customer-row' ? 7 : undefined, _count: { shoppingLinks: 0 } }]
+    state.wooLinks = [{ customerId: 'c1', externalCustomerId: '7' }]
+    state.orders = carrier === 'order' ? [{ customerId: 'other', customerEmail: null, externalCustomerId: 7 }] : []
+    const r = await runStep(['c1'])
+    assert.match(r.error ?? '', /customer id other/)
+    assert.equal(state.fetchCalls.length, 0)
+  }
+
+  reset()
+  shop({ '7': '' })
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }]
+  state.wooLinks = [{ customerId: 'c1', externalCustomerId: '7' }]
+  assert.match((await runStep(['c1'])).error ?? '', /cannot identify the storefront account/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('partial failure: a record whose second address fails (also when the first was REPLAYED) is reported as possibly partly erased, is not counted as erased, and gets no verdict', async () => {
+  for (const replayed of [false, true]) {
+    reset()
+    shop()
+    state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }, { id: 'c2', email: 'b@two.test', _count: { shoppingLinks: 1 } }]
+    state.orders = [{ customerId: 'c2', customerEmail: 'B+old@two.test', externalCustomerId: null }]
+    let n = 0
+    state.fetchResult = () => { n += 1; return n <= 2 ? Response.json({ request_id: 40 + n, status: 'completed', replayed: replayed && n === 2 }, { status: 200 }) : Response.json({}, { status: 500 }) }
+    const step = await stepFor()
+    const error = await step.run(['c1', 'c2'], 'req1', 0)
+    assert.match(error ?? '', /may already be partly erased at the storefront \(1 of its 2 addresses/)
+    assert.equal(step.verdictFor('c1'), 'propagated')
+    assert.equal(step.verdictFor('c2'), undefined)
+    if (!replayed) assert.match(error ?? '', /already erased 1 earlier record of this person/)
+  }
+  reset()
+  shop()
+  state.customers = [{ id: 'c2', email: 'b@two.test', _count: { shoppingLinks: 1 } }]
+  state.orders = [{ customerId: 'c2', customerEmail: 'b+old@two.test', externalCustomerId: null }]
+  let n = 0
+  state.fetchResult = () => { n += 1; return n === 1 ? Response.json({ request_id: 41, status: 'completed', replayed: false }, { status: 200 }) : Response.json({ request_id: 42, status: 'incomplete' }, { status: 202 }) }
+  const only = await runStep(['c2'])
+  assert.match(only.error ?? '', /may already have erased part/)
+  assert.doesNotMatch(only.error ?? '', /Nothing was erased/)
+})
+
+test('an address that collides with a record held back AFTER the first check is refused by the per-send re-check, nothing sent', async () => {
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'new@example.com', _count: { shoppingLinks: 1 } }, { id: 'held', email: 'elsewhere@example.net', _count: { shoppingLinks: 0 } }]
+  state.orders = [{ customerId: 'c1', customerEmail: 'new+old@example.com', externalCustomerId: null }]
+  const { emailHash } = await import('@/lib/domain/erasure/spared-identity')
+  const base = { status: 'PENDING', memberIds: ['c1'], excludedMemberIds: [] as string[], memberIdentityKeys: {} as Record<string, unknown> }
+  state.request = base
+  // reads: 1 start, 2 live check, 3 latest keys: the record is held (its email hash saved) only from the third read on
+  state.requestAt = (n) => (n >= 3 ? { ...base, memberIdentityKeys: { 'heldEmail:held': emailHash('new+old@example.com')! } } : base)
+  const r = await runStep(['c1'])
+  assert.match(r.error ?? '', /customer id held/)
+  assert.equal(state.fetchCalls.length, 0)
+})
+
+test('storefront customers that only an ORDER or the customer row carry (not its own link) are not sent, are counted, and the record is addresses-skipped; the shop is not asked about them', async () => {
+  for (const carrier of ['order', 'customer-row'] as const) {
+    reset()
+    shop({ '5': 'own@shop.test' })
+    state.customers = [{ id: 'c1', email: 'a@one.test', externalCustomerId: carrier === 'customer-row' ? 88 : undefined, _count: { shoppingLinks: 1 } }]
+    state.wooLinks = [{ customerId: 'c1', externalCustomerId: '5' }]
+    state.orders = [{ customerId: 'c1', customerEmail: 'a@one.test', externalCustomerId: carrier === 'order' ? 77 : 5 }]
+    const step = await stepFor()
+    assert.equal(await step.run(['c1'], 'req1', 0), null)
+    assert.deepEqual(sentEmails().sort(), ['a@one.test', 'own@shop.test'])
+    assert.equal(step.summary.skippedAccounts, 1)
+    assert.equal(step.verdictFor('c1'), 'addresses-skipped')
+    assert.deepEqual([...new Set(state.wooReads)], ['/customers/5'], 'only the own account is read')
+    assert.ok(state.logged.some((l) => (l.metadata as { skippedAccounts?: number }).skippedAccounts === 1))
+  }
+})
+
+test('an order email that is not shaped like an address is counted as skipped (it cannot leave a plain "erased" verdict)', async () => {
+  reset()
+  shop()
+  state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }]
+  state.orders = [{ customerId: 'c1', customerEmail: 'not an address', externalCustomerId: null }]
+  const step = await stepFor()
+  assert.equal(await step.run(['c1'], 'req1', 0), null)
+  assert.equal(step.summary.skippedAddresses, 1)
+  assert.equal(step.verdictFor('c1'), 'addresses-skipped')
+})
+
+test('verdicts: two requests completed -> propagated, second one kept items -> propagated-items-kept; the same with an order email left out -> addresses-skipped; one address failing -> none', async () => {
+  const run = async (results: Array<() => Response>, orders: string[]) => {
+    reset()
+    shop()
+    state.customers = [{ id: 'c1', email: 'a@one.test', _count: { shoppingLinks: 1 } }]
+    state.orders = orders.map((customerEmail) => ({ customerId: 'c1', customerEmail, externalCustomerId: null }))
+    let i = 0
+    state.fetchResult = () => results[Math.min(i++, results.length - 1)]!()
+    const step = await stepFor()
+    const error = await step.run(['c1'], 'req1', 0)
+    return { error, verdict: step.verdictFor('c1'), sent: sentEmails().length }
+  }
+  const ok = () => Response.json({ request_id: 41, status: 'completed' }, { status: 200 })
+  const kept = () => Response.json({ request_id: 42, status: 'completed', erasers: [{ name: 'WooCommerce Order Data', items_retained: true }] }, { status: 200 })
+  const two = ['a+old@one.test']
+  assert.deepEqual(await run([ok, ok], two), { error: null, verdict: 'propagated', sent: 2 })
+  assert.deepEqual(await run([ok, kept], two), { error: null, verdict: 'propagated-items-kept', sent: 2 })
+  assert.deepEqual(await run([ok, kept], [...two, 'billing@elsewhere.test']), { error: null, verdict: 'addresses-skipped', sent: 2 }, 'a left-out address wins over items kept')
+  const failed = await run([ok, () => Response.json({}, { status: 500 })], two)
+  assert.ok(failed.error)
+  assert.equal(failed.verdict, undefined)
+})
+
+test('password binding: a stored password with no binding, or bound to another storefront, is refused with a clear message and nothing is sent', async () => {
+  reset()
+  state.settings.delete('wc_erasure_api_password_url')
+  const unbound = await requestWooErasure('a@b.co')
+  assert.equal(unbound.status, 'not_configured')
+  assert.match((unbound as { error: string }).error, /not tied to a storefront|enter the application password again/i)
+  assert.equal(state.fetchCalls.length, 0)
+
+  reset()
+  state.settings.set('wc_erasure_api_password_url', 'https://other-shop.example.org')
+  const other = await requestWooErasure('a@b.co')
+  assert.equal(other.status, 'not_configured')
+  assert.match((other as { error: string }).error, /different storefront/i)
+  assert.equal(state.fetchCalls.length, 0)
+  assert.ok(!JSON.stringify(other).includes('app pass'))
+
+  reset()
+  state.settings.set('wc_erasure_api_password_url', 'HTTPS://Shop.Example.com/')
+  assert.equal((await requestWooErasure('a@b.co')).status, 'completed', 'the same storefront written differently is the same storefront')
 })

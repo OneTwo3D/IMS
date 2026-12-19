@@ -7,6 +7,8 @@ import { clusterOf } from '@/lib/domain/crm/cluster-resolver'
 import { loadCompanyGroup, type CompanyGroup } from '@/lib/domain/crm/company-group'
 import { mergeCustomers, unmergeCustomer } from '@/lib/domain/crm/merge-service'
 import { cancelClusterErasure, excludeClusterErasureMember } from '@/lib/domain/erasure/cluster-erasure-control'
+import { buildResumeLists, type ResumeLists } from '@/lib/domain/erasure/resume-lists'
+import { savedHeldIds } from '@/lib/domain/erasure/spared-identity'
 import { getSettingValue } from '@/lib/settings-store'
 import { loadTimeline, type TimelinePage } from '@/lib/domain/crm/timeline'
 
@@ -41,6 +43,8 @@ export type PendingErasureView = {
   requestedCustomerId: string
   /** The saved list: erased members have no name or email left. */
   members: Array<{ id: string; label: string; erased: boolean }>
+  /** What a resume will and will not erase: the saved live records, the records that joined since, the spared ones and the held-back ones (the Anonymise dialog lists all four). */
+  lists: ResumeLists
 }
 
 const MERGE_ROLES = ['MANAGER', 'ADMIN'] as const
@@ -63,15 +67,27 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
   const pending = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { hasSome: cluster.ids } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
   let pendingErasure: PendingErasureView | null = null
   if (pending) {
-    const saved = await db.customer.findMany({ where: { id: { in: pending.memberIds } }, select: { id: true, firstName: true, lastName: true, email: true, gdprAnonymisedAt: true } })
+    // The saved members, the spared and held ones, and every live record of the person now (a record that joined since is in none of the saved lists).
+    const held = savedHeldIds(pending.memberIdentityKeys)
+    const wanted = [...new Set([...pending.memberIds, ...pending.excludedMemberIds, ...held, ...cluster.ids])]
+    const saved = await db.customer.findMany({ where: { id: { in: wanted } }, select: { id: true, firstName: true, lastName: true, email: true, gdprAnonymisedAt: true } })
     const savedById = new Map(saved.map((r) => [r.id, r]))
+    const label = (r: { id: string; firstName: string; lastName: string; email: string | null }) => [`${r.firstName} ${r.lastName}`.trim(), r.email].filter(Boolean).join(' - ') || r.id
     pendingErasure = {
       requestId: pending.id,
       requestedCustomerId: pending.requestedCustomerId,
       members: pending.memberIds.map((id) => {
         const r = savedById.get(id)
         if (!r || r.gdprAnonymisedAt) return { id, label: 'Erased record', erased: true }
-        return { id, label: [`${r.firstName} ${r.lastName}`.trim(), r.email].filter(Boolean).join(' - ') || id, erased: false }
+        return { id, label: label(r), erased: false }
+      }),
+      lists: buildResumeLists({
+        memberIds: pending.memberIds,
+        excludedMemberIds: pending.excludedMemberIds,
+        memberIdentityKeys: pending.memberIdentityKeys,
+        clusterIds: cluster.ids,
+        currentId: customerId,
+        people: new Map(saved.map((r) => [r.id, { label: label(r), erased: r.gdprAnonymisedAt !== null }] as const)),
       }),
     }
   }

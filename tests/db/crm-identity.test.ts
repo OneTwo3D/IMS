@@ -895,8 +895,9 @@ test('the shop is READ for the current account email of a spared record before t
   assert.deepEqual(shop.sent, [])
   assert.equal((await db.customer.findUniqueOrThrow({ where: { id: p }, select: { gdprAnonymisedAt: true } })).gdprAnonymisedAt, null)
 
-  // a different account email: the send goes ahead
-  shopReads.reply = () => ({ data: { email: `else.${RUN}@example.test` } })
+  // a different account email for the spared record: the send goes ahead. The member's OWN storefront account (its own link) is read too, and answers with the member's address,
+  // which is the same mailbox as its current email (so one address is sent); the spared record's account answers with another address.
+  shopReads.reply = (path: string) => ({ data: { email: path === `/customers/${wooId}` ? `else.${RUN}@example.test` : `office.${RUN}@example.test` } })
   const ok = await click(p, [p, x])
   assert.equal(ok.success, true, JSON.stringify(ok))
   assert.deepEqual(shop.sent, [`office.${RUN}@example.test`])

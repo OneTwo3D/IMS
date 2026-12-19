@@ -12,6 +12,9 @@
  * SAFETY. Off unless `wc_erasure_request_enabled` is 'true'. A write to the shop, so it asks the producer seam first (operation
  * `erasure-request`) and goes through the egress barrier and the outbound-write hold: on stage, or while the hold stands, nothing is sent and the
  * outcome is `held`. The endpoint is idempotent (an open request is reused, a completed one is replayed), so every non-success outcome is safe to retry.
+ * BINDING. The application password is bound to the storefront it was entered for: saving it records the shop address (`wc_erasure_api_password_url`, written by saveWcSyncSettings
+ * only), and a send is refused unless that equals the shop address now. A password entered for one shop therefore never authorises an erasure at another (the shop address changed, or
+ * the settings were copied), and a password saved before the binding existed is refused until it is entered again.
  * The email is sent in the body only; it is never logged, never in an outcome and never in an error.
  */
 
@@ -24,6 +27,8 @@ import { wooEgressHold } from './producer-egress'
 export const WC_ERASURE_ENABLED_KEY = 'wc_erasure_request_enabled'
 export const WC_ERASURE_USER_KEY = 'wc_erasure_api_user'
 export const WC_ERASURE_PASSWORD_KEY = 'wc_erasure_api_password'
+/** The shop address (normalised) the stored application password was entered for. Written only with the password, by saveWcSyncSettings. */
+export const WC_ERASURE_PASSWORD_URL_KEY = 'wc_erasure_api_password_url'
 export const WC_ERASURE_PATH = '/wp-json/o3d-privacy/v1/erasure-requests'
 /** The plugin spends at most 45 s erasing; allow a little more. */
 export const WC_ERASURE_TIMEOUT_MS = 60_000
@@ -58,13 +63,20 @@ function asRequestId(v: unknown): number | null {
 
 /** The caller has already asked the producer seam (wooErasureRequestShadow, in storefront-erasure.ts); this is the egress barrier and the call. */
 export async function requestWooErasure(email: string): Promise<WooErasureOutcome> {
-  const map = await getSettingValues(['wc_url', WC_ERASURE_USER_KEY, WC_ERASURE_PASSWORD_KEY])
+  const map = await getSettingValues(['wc_url', WC_ERASURE_USER_KEY, WC_ERASURE_PASSWORD_KEY, WC_ERASURE_PASSWORD_URL_KEY])
   const url = map.get('wc_url') ?? ''
   const user = map.get(WC_ERASURE_USER_KEY) ?? ''
   const password = map.get(WC_ERASURE_PASSWORD_KEY) ?? ''
   if (!url || !user || !password) return { status: 'not_configured', error: 'The storefront erasure request is switched on but its WordPress user and application password are not set (Sync > WooCommerce).' }
   const validated = validateWooCommerceBaseUrl(url)
   if (!validated.ok) return { status: 'not_configured', error: validated.error }
+  // The password must belong to THIS storefront. An old password with no binding is refused (safe side) until it is entered again.
+  const boundTo = (map.get(WC_ERASURE_PASSWORD_URL_KEY) ?? '').trim()
+  if (!boundTo) return { status: 'not_configured', error: 'The storefront erasure password is not tied to a storefront (it was saved before that check existed). Enter the application password again and save (Sync > WooCommerce > Storefront erasure request). Nothing was sent.' }
+  const boundValidated = validateWooCommerceBaseUrl(boundTo)
+  if (!boundValidated.ok || boundValidated.normalizedUrl.toLowerCase() !== validated.normalizedUrl.toLowerCase()) {
+    return { status: 'not_configured', error: 'The storefront erasure password was entered for a different storefront than the one IMS is connected to now. Enter the application password of this storefront again and save (Sync > WooCommerce > Storefront erasure request). Nothing was sent.' }
+  }
 
   const hold = wooEgressHold()
   if (hold.held) return { status: 'held', notice: hold.notice }

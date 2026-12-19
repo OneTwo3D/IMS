@@ -134,7 +134,7 @@ const stringField = (obj: unknown, key: string): string | undefined => {
  * One pass has ONE time budget; running out of it after reads that succeeded is `budget` (too many accounts to check in time: a retry gives the same answer) ONLY when the read that failed started with less than a full try's time left; a read that had a full try and still failed or hung is an outage (`unavailable`), because a retry after the outage would succeed.
  * `cache` keeps the answers for the rest of one read; the storefront step passes a fresh one before every send.
  */
-export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {})): Promise<WooAccountEmails> {
+export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<string, string | null> = new Map(), read: WooCustomerReader = (path, signal) => wcFetch(path, {}, undefined, signal ? { signal } : {}), rawOut?: Map<string, string>): Promise<WooAccountEmails> {
   // ONE clock for the whole pass over the accounts: `totalBudgetMs` is the most this call spends on the shop, however many accounts it reads
   const started = wooReadRetry.now()
   const emails = new Map<string, string>()
@@ -160,6 +160,8 @@ export async function wooAccountEmails(wooIds: Map<string, string>, cache: Map<s
       if (email === undefined && !nullEmail) return { ok: false, reason: 'unreadable', recordId, attempts: result.attempts }
       if (email === undefined || email.trim() === '') return { ok: false, reason: 'no-identity', recordId, attempts: result.attempts }
       cache.set(wooId, emailHash(email))
+      // the address itself, for a caller that must SEND it (the member's own account): trimmed, never logged
+      rawOut?.set(wooId, email.trim())
       answered += 1
     }
     const h = cache.get(wooId)

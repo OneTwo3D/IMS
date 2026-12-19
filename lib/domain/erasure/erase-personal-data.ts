@@ -24,6 +24,7 @@ import {
   ERASURE_PLACEHOLDER_LAST_NAME,
   ERASURE_PLACEHOLDER_NAME,
   ERASURE_RECORD_ACTION,
+  type StorefrontVerdict,
   EMPTY_WAREHOUSE_SUMMARY,
   type ErasureWarehouseSummary,
   ERASURE_RECORD_DESCRIPTION,
@@ -442,7 +443,7 @@ export type EraseCustomerResult =
  */
 async function eraseUnderLocksInTx(
   tx: Prisma.TransactionClient,
-  input: { customerId: string | null; eraseCustomer: boolean; targetOrderIds: string[]; requestId: string; erasedAt: Date; trigger: ErasureTrigger; userId: string | null; outcome: ErasureOutcome },
+  input: { customerId: string | null; eraseCustomer: boolean; targetOrderIds: string[]; requestId: string; erasedAt: Date; trigger: ErasureTrigger; userId: string | null; outcome: ErasureOutcome; storefrontVerdict?: StorefrontVerdict },
 ): Promise<string | null> {
   const { customerId, eraseCustomer, targetOrderIds: orderIds, erasedAt } = input
   // Every value that identifies the subject (the tokens that remove it from activity rows) is read only AFTER the caller's locks, so an edit
@@ -547,7 +548,7 @@ async function eraseUnderLocksInTx(
     // conservative, never "not applicable", and it also dates the retention from the erasure date at the latest (see hasStorefrontHistory, accountingRetentionInTx).
     || storefrontHistory
     || await (async () => { const d = await postedLedgerDocumentsInTx(tx, orderIds, refundRows.map((r) => r.id)); return d.orders.length > 0 || d.refunds.length > 0 })()
-  const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces })
+  const systems = decideSystemVerdicts({ trigger: input.trigger, warehouse, accountingTraces, storefrontVerdict: input.storefrontVerdict })
   // HOW LONG THE LEDGER KEEPS IT: six years from the end of the financial year of the latest Xero-posted document (see erasure-record.ts). Read under the same locks.
   const retention = accountingTraces ? await accountingRetentionInTx(tx, orderIds, refundRows.map((r) => r.id), erasedAt, storefrontHistory) : undefined
   const counts: ErasureCounts = { customers: eraseCustomer ? 1 : 0, shoppingCustomerLinks: linksDeleted.count, activityRowsScrubbed, linkedFreeTextScrubbed, ...rawCounts, ...derivedCounts, ...orderCounts }
@@ -572,7 +573,7 @@ async function eraseUnderLocksInTx(
 export async function eraseCustomerInTx(
   tx: Prisma.TransactionClient,
   customerId: string,
-  input: { requestId: string; erasedAt: Date; trigger: ErasureTrigger; userId: string | null; outcome: ReturnType<typeof emptyOutcome> },
+  input: { requestId: string; erasedAt: Date; trigger: ErasureTrigger; userId: string | null; outcome: ReturnType<typeof emptyOutcome>; storefrontVerdict?: StorefrontVerdict },
 ): Promise<string | null> {
   // LOCKS FIRST. The storefront-customer KEY LOCKS (customer-key-lock.ts) come before the customer row lock, so an import of one of this customer's orders and
   // this erasure serialise; the ids are read unlocked, locked, and re-read under the customer lock (a new id means retry).
@@ -584,7 +585,7 @@ export async function eraseCustomerInTx(
   if (lockedCustomer[0]!.gdprAnonymisedAt) return 'Customer already anonymised'
   const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "sales_orders" WHERE "customerId" = ${customerId} ORDER BY id FOR UPDATE`
   if ((await readStorefrontCustomerIds(tx, customerId)).some((id) => !keysLocked.includes(id))) throw new CustomerKeysChanged()
-  return eraseUnderLocksInTx(tx, { customerId, eraseCustomer: true, targetOrderIds: locked.map((o) => o.id), requestId: input.requestId, erasedAt: input.erasedAt, trigger: input.trigger, userId: input.userId, outcome: input.outcome })
+  return eraseUnderLocksInTx(tx, { customerId, eraseCustomer: true, targetOrderIds: locked.map((o) => o.id), requestId: input.requestId, erasedAt: input.erasedAt, trigger: input.trigger, userId: input.userId, outcome: input.outcome, storefrontVerdict: input.storefrontVerdict })
 }
 
 /** Erase a customer and every order linked to them. Idempotent: a second call refuses and changes nothing. */
@@ -599,13 +600,15 @@ export async function eraseCustomerPersonalData(
      * once it has committed. A refusal is returned as a result; any other failure is thrown, so the caller's transaction rolls back with it.
      */
     tx?: Prisma.TransactionClient
+    /** What the storefront step proved for THIS record in THIS erasure request (storefront-erasure.ts); absent: the verdict follows the trigger alone. */
+    storefrontVerdict?: StorefrontVerdict
   },
 ): Promise<EraseCustomerResult> {
   const requestId = randomUUID()
   const erasedAt = new Date()
   if (options.tx) {
     const outcome = emptyOutcome()
-    const refusal = await eraseCustomerInTx(options.tx, customerId, { requestId, erasedAt, trigger: options.trigger, userId: options.userId, outcome })
+    const refusal = await eraseCustomerInTx(options.tx, customerId, { requestId, erasedAt, trigger: options.trigger, userId: options.userId, outcome, storefrontVerdict: options.storefrontVerdict })
     if (refusal) return { success: false, error: refusal }
     return { success: true, requestId, warehouse: outcome.warehouse, afterCommit: () => removeErasedAttachmentFiles(outcome.attachmentStoredNames, requestId, options.userId) }
   }
@@ -615,7 +618,7 @@ export async function eraseCustomerPersonalData(
     for (let attempt = 1; ; attempt += 1) {
       try {
         refusal = await db.$transaction(async (tx): Promise<string | null> => {
-          return eraseCustomerInTx(tx, customerId, { requestId, erasedAt, trigger: options.trigger, userId: options.userId, outcome })
+          return eraseCustomerInTx(tx, customerId, { requestId, erasedAt, trigger: options.trigger, userId: options.userId, outcome, storefrontVerdict: options.storefrontVerdict })
         }, ERASURE_TRANSACTION_OPTIONS)
         break
       } catch (e) {
