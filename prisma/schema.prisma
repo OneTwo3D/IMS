@@ -2608,6 +2608,8 @@ model SalesOrderLine {
   orderId         String
   productId       String?    // null if product deleted / not found
   externalLineItemId Int?
+  /// The WooCommerce `fee_lines` item id of a mirrored FEE line, stored at import so a storefront refund of the fee (its `_refunded_item_id`) links by id. NULL on goods lines and on a fee line imported before the column existed (those keep the name match). Kept apart from `externalLineItemId`, whose null is what marks a line as a fee.
+  externalFeeItemId Int? @map("external_fee_item_id")
   /// Which wclc fee a mirrored WooCommerce FEE line is (duty_flat | uhf | duty_fee), from the line's own item meta.
   /// Null on every goods line and on any fee line that carries no wclc marker. Identifies a fee line without
   /// inferring it from an empty SKU.

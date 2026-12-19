@@ -4028,6 +4028,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
       return {
         productId: l.productId,
         externalLineItemId: l.externalLineItemId,
+        externalFeeItemId: l.externalFeeItemId ?? null,
         wclcFeeKind: l.wclcFeeKind ?? null,
         wcCustomsUnitValue: l.wcCustomsUnitValue ?? null,
         sku: l.sku,

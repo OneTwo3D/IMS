@@ -1,0 +1,2 @@
+-- sales_order_lines.external_fee_item_id: the WooCommerce fee_lines item id of a mirrored fee line, so a storefront refund of that fee is linked by the refunded item id instead of the fee name. ADDITIVE ONLY: one nullable column, no default, no backfill (a line imported before this column keeps the name match). Deliberately NOT external_line_item_id: a null there is what marks a line as a fee elsewhere.
+ALTER TABLE "sales_order_lines" ADD COLUMN "external_fee_item_id" INTEGER;

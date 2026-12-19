@@ -106,6 +106,7 @@ test('old untaxed order: fee lines with no meta map exactly as before (tax 0, fo
     forceNoTax: true,
     externalTaxRateId: null,
     externalLineItemId: null,
+    externalFeeItemId: 9,
     taxCategoryFallback: 'STANDARD',
     wclcFeeKind: null,
     isFeeLine: true,
