@@ -283,7 +283,7 @@ Every `child_process` call in `app/` and `lib/` was checked:
 | `psql` | backup restore (`/api/backup/restore`) | Yes, same package |
 | `flock` | the crontab/reconcile lock helper | Yes: `util-linux`, part of the base image |
 | `crontab` | in-app Scheduler reconciliation (`lib/crontab-reconcile*.ts`) | No: there is no cron daemon in the container. Schedule the cron endpoints externally with `CRON_SECRET` |
-| file scanner (for example `clamscan`) | `lib/security/file-scan.ts`, only when `FILE_SCAN_COMMAND` / `FILE_SCAN_COMMAND_ARGV` is configured | No: none is configured by default. Deployments that enable upload scanning must supply the scanner (a derived image or a sidecar) |
+| `clamdscan` (ClamAV client only) | `lib/security/file-scan.ts`, only when `FILE_SCAN_MODE=command` and `FILE_SCAN_COMMAND_ARGV` names it | Yes: Debian `clamdscan` package, plus `/etc/clamav/clamd.conf` pointing at `/var/run/clamav/clamd.ctl`. No daemon and no signatures in the image: it scans through the HOST's `clamd` (see "Upload malware scanning" below). Scanning stays off until the env lines are set |
 | `git` | `lib/ops/build-identity.ts`, used only by the operator readiness-gate commands | No: those commands are not run from the container |
 | `docker` | `deploy/bin/readiness-snapshot.mjs` (installed root-owned to `/usr/local/lib/ims-deploy/` by host-bootstrap.sh, run by root under a root-owned `node`: `/usr/bin/node /usr/local/lib/ims-deploy/readiness-snapshot.mjs --out /var/lib/ims-readiness/deployment.json`, a root-owned non-sticky directory host-bootstrap creates): inspects the serving slot's container and reads `/app/RELEASE_SHA`, `/app/.next/BUILD_ID` and its listed environment keys into a root-owned snapshot file; with `--pack-mirror <dir>` it also `docker cp`s the reconciliation pack chain into a root-owned, stamped mirror for the gate | No: run on the host (see docs/installation.md, "How it feeds the go/no-go gate"). The image carries `/app/RELEASE_SHA` (build argument `IMS_RELEASE_SHA`, passed by image.yml) |
 | `npm` / `tsx` | the readiness-gate commands, and the reconciliation pack child (below) | No: replaced by pre-bundled scripts where the server needs them |
@@ -445,8 +445,28 @@ is not 0600/0400.
 `INVOICE_PDF_STORAGE_DIR` and `FILE_SCAN_MODE` explicitly (production preflight fails without them; the template carries the values). The
 four paths are container paths under `/var/lib/onetwoinventory`, the mount of the host's `/srv/ims/state`; `host-bootstrap.sh` creates
 `backups`, `uploads`, `public-uploads`, `invoice-pdfs` and `reconciliation-pack-reports` there (1001:1001, 0750), because the bind mount hides the directories the image
-creates. `FILE_SCAN_MODE=disabled` because the image ships no scanner. **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
+creates. `FILE_SCAN_MODE=disabled` until the host runs `clamd` (see "Upload malware scanning"). **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
 must be in the backup set**: stored invoice PDFs are retained for 6 years, and a database backup does not contain them.
+
+### Upload malware scanning (host clamd)
+
+The runtime image carries only the ClamAV client `clamdscan`. The daemon and the signature database live on the host, and `run_slot` in
+`deploy/bin/lib.sh` bind-mounts the host socket directory `/var/run/clamav` read-only at the same path in the container, **only when that
+directory exists on the host** (so a host without clamd still deploys; override the host path with `IMS_CLAMAV_SOCKET_DIR`). The image's
+`/etc/clamav/clamd.conf` sets `LocalSocket /var/run/clamav/clamd.ctl`. With `--fdpass` the client opens the file and hands the descriptor to
+clamd, so clamd needs no access to the container filesystem. Connecting to a socket works through a read-only mount.
+
+1. On the host: `apt-get install -y clamav-daemon clamav-freshclam`, confirm signatures exist (`ls /var/lib/clamav/*.c[lv]d`), then
+   `systemctl enable --now clamav-daemon`.
+2. Check the socket is usable by the container user (uid 1001, not in any host group): `ls -l /var/run/clamav/clamd.ctl`. Debian's default
+   is `LocalSocketMode 666`, which works. If the socket is 0660 `clamav:clamav`, the container user cannot connect; set
+   `LocalSocketMode 666` in `/etc/clamav/clamd.conf` on the host and restart clamd, or add `--group-add` to `run_slot` for the clamav gid.
+   Test as that uid: `setpriv --reuid 1001 --regid 1001 --clear-groups clamdscan --ping 3` should print `PONG`.
+3. In `/etc/ims/ims.env` set `FILE_SCAN_MODE=command`, `FILE_SCAN_COMMAND_ARGV='["clamdscan","--no-summary","--fdpass","{file}"]'` and
+   `FILE_SCAN_NAME=clamav` (commented lines are in `deploy/host/ims.env.template`).
+4. Redeploy (the new mount only applies to a freshly started slot), then prove it:
+   `docker exec ims-<slot> clamdscan --ping 3` prints `PONG`, the production preflight reports the scanner healthy, and an EICAR upload is
+   rejected (steps in `docs/ops/invoice-pdf-malware-scanning.md`).
 
 **The instance role is mandatory.** `deploy.sh` and `rollback.sh` refuse to start a release unless `ims.env` sets `IMS_INSTANCE_ROLE` to one of `production`, `stage`, `development` or `e2e` (the production host sets `production`; `deploy/host/ims.env.template` carries the line). An undeclared instance fails closed in the application: the production preflight fails and the Xero tenant guard treats it as non-production. Set it in every environment's env file BEFORE deploying a release that includes this check.
 

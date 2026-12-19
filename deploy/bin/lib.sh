@@ -10,6 +10,7 @@ IMS_STATE_DIR="${IMS_STATE_DIR:-/srv/ims/state}"
 IMS_DEPLOY_DIR="${IMS_DEPLOY_DIR:-/srv/ims/deploy}"
 IMS_UPSTREAM_FILE="${IMS_UPSTREAM_FILE:-/etc/nginx/ims-upstream.conf}"
 IMS_CROND_DIR="${IMS_CROND_DIR:-/etc/cron.d}"
+IMS_CLAMAV_SOCKET_DIR="${IMS_CLAMAV_SOCKET_DIR:-/var/run/clamav}"
 IMS_CROND_NAME="${IMS_CROND_NAME:-onetwo3d-ims}"
 # The directory the rendered cron jobs append to. It MUST be the renderer's own default (DEFAULT_CRON_LOG_PATH in lib/crontab-sync.ts; a
 # test compares them) and must exist and be writable by the cron user (root) BEFORE the crontab is installed: a redirection into a
@@ -272,12 +273,17 @@ run_slot() { # <slot> <sha>
   assert_not_serving "$slot" || return 1
   assert_no_draining_workers || return 1
   docker rm -f "$name" >/dev/null 2>&1 || true
+  # Host clamd socket directory (read-only), only on hosts that run clamd, so a host without it still deploys. Connecting to a unix
+  # socket works through a read-only mount. See deploy/README.md, "Upload malware scanning".
+  local -a clamav_mount=()
+  [ -d "$IMS_CLAMAV_SOCKET_DIR" ] && clamav_mount=(-v "${IMS_CLAMAV_SOCKET_DIR}:/var/run/clamav:ro")
   docker run -d --name "$name" --restart unless-stopped --network host \
     --env-file "$IMS_ENV_FILE" \
     -e "PORT=$(slot_port "$slot")" -e HOSTNAME=127.0.0.1 -e PRODUCER_HOLD_ENFORCED_DESTINATIONS=all \
     -e IMS_SCHEDULER_CRONTAB_FILE="/host-cron.d/${IMS_CROND_NAME}" -e IMS_SCHEDULER_CRONTAB_FORMAT=cron.d \
     -v "${IMS_STATE_DIR}:/var/lib/onetwoinventory" \
     -v "${IMS_CROND_DIR}:/host-cron.d:ro" \
+    ${clamav_mount[@]+"${clamav_mount[@]}"} \
     "$(runtime_image "$sha")" >/dev/null
 }
 

@@ -32,7 +32,7 @@ setup() {
   printf 'DATABASE_URL=postgresql://u:%s@127.0.0.1:5432/ims\nCRON_SECRET=x\nPRODUCER_HOLD_ENFORCED_DESTINATIONS=all\nIMS_INSTANCE_ROLE=production\n' "$PW" > "$T/etc/ims.env"
   chmod 600 "$T/etc/ims.env"; echo 'CRON_SECRET=x' > "$T/etc/cron.env"; chmod 600 "$T/etc/cron.env"
   export IMS_ENV_FILE="$T/etc/ims.env" IMS_CRON_ENV_FILE="$T/etc/cron.env" IMS_STATE_DIR="$T/state" IMS_DEPLOY_DIR="$T/deploy" \
-         IMS_UPSTREAM_FILE="$T/nginx/ims-upstream.conf" IMS_CROND_DIR="$T/crond" IMS_DEPLOY_NO_ROOT_CHECK=1 IMS_HC_BIN="$T/none" \
+         IMS_UPSTREAM_FILE="$T/nginx/ims-upstream.conf" IMS_CROND_DIR="$T/crond" IMS_CLAMAV_SOCKET_DIR="$T/no-clamav" IMS_DEPLOY_NO_ROOT_CHECK=1 IMS_HC_BIN="$T/none" \
          IMS_DRAIN_POLL_S=2 IMS_HEALTH_TIMEOUT_S=6 IMS_FRONT_TIMEOUT_S=4 IMS_HEALTH_INTERVAL_S=2
   export PATH="$HERE/stubs:$PATH"
   printf '# header\n# --- OTI CRON START ---\n* * * * *  root  echo job\n# --- OTI CRON END ---\n' > "$STUB/cronout"
@@ -964,6 +964,20 @@ t_cron_render_with_nothing_deployed_is_a_noop() {
   rc=0; "$BIN/cron-render.sh" --only-if-changed > "$T/out" 2>&1 || rc=$?
   eq "$rc" 0 "nothing deployed"
   log_lacks '^docker'
+}
+
+t_slot_mounts_clamav_socket_dir_read_only_only_when_present() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  deploy "$B"
+  eq "$rc" 0 "deploy without clamd"
+  run_line="$(grep -E '^docker run -d --name ims-green' "$STUB/calls.log")"
+  ! grep -qF -- '/var/run/clamav' <<< "$run_line" || fail "the clamd socket dir is mounted although the host has none"
+  mkdir -p "$T/clamav"; export IMS_CLAMAV_SOCKET_DIR="$T/clamav"
+  seed_active blue "$A"; : > "$STUB/calls.log"
+  deploy "$B"
+  eq "$rc" 0 "deploy with clamd"
+  run_line="$(grep -E '^docker run -d --name ims-green' "$STUB/calls.log")"
+  grep -qF -- "-v $T/clamav:/var/run/clamav:ro" <<< "$run_line" || fail "the clamd socket dir is not mounted read-only"
 }
 
 t_slots_mount_shared_state_and_read_only_cron_dir() {
