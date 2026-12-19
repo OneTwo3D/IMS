@@ -14,6 +14,21 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.2.1',
+    date: '2026-12-19',
+    title: 'Mintsoft foreign-order reader reads the order creation time, and a runbook change to the stage proof',
+    summary: 'Non-breaking backend patch, no operator action and no database migration. The foreign-order reader now reads the order creation time from the field Mintsoft actually sends, so the writers check no longer counts every Mintsoft order as foreign.',
+    userMessage: 'IMS 10.2.1 is a backend patch: the check that looks for orders created outside IMS in Mintsoft now reads their creation time correctly. Nothing changes in the screens.',
+    userHighlights: [
+      'No change to screens or workflows in this release.',
+    ],
+    technicalHighlights: [
+      'The foreign-order reader reads the order creation time from AtNewDate, the field live Mintsoft Order/List rows carry; before, every row was undated and counted foreign. Fractions beyond milliseconds (7 digits) are truncated before parsing.',
+      'Runbook only: the stage proof replaces the attended test despatch with a watch of the first real full and split despatches after go-live.',
+      'No database migration in this release.',
+    ],
+  },
+  {
     version: '10.2.0',
     date: '2026-12-19',
     title: 'Erasure: four residual gaps closed before go-live',
