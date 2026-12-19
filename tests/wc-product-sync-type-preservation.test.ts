@@ -813,6 +813,8 @@ const txClient = {
     findUnique: async ({ where }: { where: { key: string } }) => (settingValues.has(where.key) ? { key: where.key, value: settingValues.get(where.key) } : null),
   },
   $executeRaw: cursorRaw((key, value) => { state.settingUpserts.push(key); cursorWrites.set(key, value) }, async () => 1),
+  // The shared-lock read of the never-create list inside the cursor commit (wcProductPullExclusionsStillHold).
+  $queryRaw: async () => (settingValues.has('wc_product_pull_excluded_skus') ? [{ value: settingValues.get('wc_product_pull_excluded_skus') }] : []),
 }
 
 const dbMock = {
@@ -3566,4 +3568,41 @@ test('a full list never pins the cursor: a new conflict is recorded in the durab
     const marker = JSON.parse(settingValues.get(PERMANENT_CONFLICT_OVERFLOW_SETTING) ?? 'null') as { ids: Array<{ id: number; sku: string }> } | null
     assert.deepEqual(marker?.ids.map((e) => e.id), [77], `run ${run}: durable marker holds the overflow id once`)
   }
+})
+
+test('[exclusions] a SKU removed from the never-create list between pull start and cursor advance: the cursor is NOT written', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  seedCursorRun()
+  settingValues.set('wc_product_pull_excluded_skus', 'AAA\nBBB')
+  let served = 0
+  productServe = () => {
+    served++
+    // The operator removes BBB (and the save clears the cursor) while the pull is reading.
+    if (served === 1) { settingValues.set('wc_product_pull_excluded_skus', 'AAA'); settingValues.delete(CURSOR) }
+    return served === 1 ? [{ ...skulessProduct(1), date_modified_gmt: '2026-11-02T00:00:00' } as unknown as Row] : []
+  }
+  const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+  assert.deepEqual(result.errors, [])
+  assert.equal(state.settingUpserts.includes(CURSOR), false, 'the reconcile cursor is not re-created')
+  assert.equal(state.settingUpserts.includes('last_wc_product_sync_at'), false, 'nor the poll cursor')
+  assert.equal(settingValues.has(CURSOR), false, 'so the next pull is a full walk')
+})
+
+test('[exclusions] an unchanged (or only extended) never-create list still lets the cursor advance', async () => {
+  const { syncAllWcProducts } = await import('@/lib/connectors/woocommerce/sync/product-sync')
+  resetState()
+  cursorWrites.clear()
+  seedCursorRun()
+  settingValues.set('wc_product_pull_excluded_skus', 'AAA')
+  let served = 0
+  productServe = () => {
+    served++
+    if (served === 1) settingValues.set('wc_product_pull_excluded_skus', 'aaa, CCC')
+    return served === 1 ? [{ ...skulessProduct(1), date_modified_gmt: '2026-11-02T00:00:00' } as unknown as Row] : []
+  }
+  const result = await capturingWarnings(() => syncAllWcProducts({ mode: 'reconcile' }))
+  assert.deepEqual(result.errors, [])
+  assert.equal(state.settingUpserts.includes(CURSOR), true)
 })

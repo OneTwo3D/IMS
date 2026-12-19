@@ -13,7 +13,7 @@ import { after } from 'next/server'
 import { db } from '@/lib/db'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
-import { isWcProductPullExcluded, loadWcProductPullExclusions, type WcProductPullExclusions } from './product-pull-exclusions'
+import { isWcProductPullExcluded, loadWcProductPullExclusions, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
 import {
   MAX_PERMANENT_CONFLICT_REATTEMPTS,
   MAX_STORED_PERMANENT_CONFLICTS,
@@ -2721,6 +2721,8 @@ export async function syncAllWcProducts(
   const cursorKey = mode === 'poll' ? 'last_wc_product_sync_at' : 'last_wc_product_reconcile_at'
   // The cursor this run may commit is fixed before its first WooCommerce read (see read-cursor.ts).
   const readStartedAtMs = Date.now()
+  // The never-create list this pull starts with: if a SKU leaves it before the cursor commit below, the cursor is not written (see wcProductPullExclusionsStillHold).
+  const startExclusions = await loadWcProductPullExclusions()
   let totalProducts = 0
   let processedProducts = 0
 
@@ -3104,6 +3106,9 @@ export async function syncAllWcProducts(
       if (result.permanentErrors.length > 0) {
         await logActivityInTransaction(tx, { ...permanentConflictLine, userId: null })
       }
+      // A SKU taken off the never-create list while this pull ran was skipped by it, so the pull's position must not stand: leave the cursors
+      // as the save left them (absent) and the next pull is a full walk.
+      if (!(await wcProductPullExclusionsStillHold(tx as unknown as Parameters<typeof wcProductPullExclusionsStillHold>[0], startExclusions))) return
       // Never behind what is stored (only sweeps write it; the product webhook keeps its own stamp).
       await advancePullCursor(tx, cursorKey, cursorAt)
       // A clean reconcile reads every product the poll would (status=any), so the poll cursor follows it:

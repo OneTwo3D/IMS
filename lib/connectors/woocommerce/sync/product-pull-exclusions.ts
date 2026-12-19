@@ -85,3 +85,20 @@ export async function loadWcProductPullExclusions(): Promise<WcProductPullExclus
   const row = await db.setting.findUnique({ where: { key: WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY } })
   return buildWcProductPullExclusions(row?.value)
 }
+
+/**
+ * Whether every SKU on the list the pull STARTED with is still on the stored list. Read inside the transaction that writes the pull's cursors,
+ * with a shared row lock, so a concurrent save of the list either committed before this read (and is seen) or waits until the cursor write has
+ * committed (and its own cursor reset then runs after it). A false answer means a SKU was removed mid-pull: the pull must NOT write its cursors,
+ * or it would re-create the position the save just cleared and the unchanged product would never be imported.
+ */
+export async function wcProductPullExclusionsStillHold(
+  tx: { $queryRaw: (query: TemplateStringsArray, ...values: unknown[]) => PromiseLike<unknown> },
+  startSet: WcProductPullExclusions,
+): Promise<boolean> {
+  if (startSet.size === 0) return true
+  const rows = (await tx.$queryRaw`SELECT value FROM settings WHERE key = ${WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY} FOR SHARE`) as Array<{ value: string | null }>
+  const current = buildWcProductPullExclusions(rows[0]?.value)
+  for (const sku of startSet) if (!current.has(sku)) return false
+  return true
+}
