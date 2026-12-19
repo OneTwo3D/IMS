@@ -139,8 +139,8 @@ export async function drawPackingSlip(doc: PDFKit.PDFDocument, data: PackingSlip
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 90 },
-    { label: 'Product', width: 245, wrap: true },
+    { label: 'SKU', width: 110 },
+    { label: 'Product', width: 225, wrap: true },
     { label: 'Loc.', width: 40 },
     { label: 'Qty', width: 45, align: 'right' },
     { label: 'Packed', width: 50, align: 'center' },

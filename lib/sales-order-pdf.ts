@@ -165,8 +165,8 @@ export async function renderSalesOrderPdf(
   const { view, totalsRows } = orderDocumentMoney(so)
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Description', width: 195, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Description', width: 170, wrap: true },
     { label: 'Qty', width: 40, align: 'right' },
     { label: `Price ${view.basisLabel} (${sym})`, width: 65, align: 'right' },
     { label: 'Discount', width: 50, align: 'right' },

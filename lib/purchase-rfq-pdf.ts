@@ -130,10 +130,10 @@ export async function renderRfqPdfBuffer(po: RfqPurchaseOrder, tpl: RfqDocumentT
   // Table
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Product', width: 125, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Product', width: 115, wrap: true },
     { label: 'Barcode / EAN', width: 75 },
-    { label: 'MPN', width: 90 },
+    { label: 'MPN', width: 75 },
     { label: 'Quantity', width: 60, align: 'right' },
     { label: 'Unit', width: 45, align: 'right' },
   ]
