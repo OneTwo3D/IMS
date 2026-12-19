@@ -38,6 +38,8 @@ import {
   evaluateWooCommerceEnableConnectionGate,
 } from '@/lib/connectors/woocommerce/connection-test-gate'
 import { normaliseStoreIdentity } from '@/lib/connectors/woocommerce/tax-rate-plan'
+import type { Prisma } from '@/app/generated/prisma/client'
+import { normaliseExcludedSku, WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY, parseWcProductPullExcludedSkus, validateWcProductPullExcludedSkus } from '@/lib/connectors/woocommerce/sync/product-pull-exclusions'
 import { normaliseWcOrderStatus } from '@/lib/connectors/woocommerce/order-status-filter'
 import { WC_WEBHOOK_SECRET_GRACE_HOURS, WC_WEBHOOK_SECRET_PREVIOUS_KEY, WC_WEBHOOK_SECRET_PREVIOUS_UNTIL_KEY } from '@/lib/connectors/woocommerce/sync/webhook-verify'
 import {
@@ -65,6 +67,8 @@ export type WcSyncSettings = {
   wc_sync_order_statuses: string
   wc_sync_product_enabled: string
   wc_sync_product_direction: string
+  /** SKUs the WooCommerce product pull never creates in IMS: one per line (a JSON array is also accepted). Existing products are still updated. */
+  wc_product_pull_excluded_skus: string
   wc_stock_sync_enabled: string
   /** When IMS on-hand was counted/opened for this store (ISO instant, '' = not set). Stored with the connection generation; see stock-held-orders.ts BASELINE-COVERED COMPLETED ORDERS. */
   /** Read-only here: changed only by saveWcStockBaseline. */
@@ -125,7 +129,7 @@ export type WcSyncSettings = {
  */
 const SYNC_SETTING_KEYS = [
   'wc_sync_enabled', 'wc_sync_order_statuses',
-  'wc_sync_product_enabled', 'wc_sync_product_direction', 'wc_stock_sync_enabled', WC_STOCK_BASELINE_KEY, 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
+  'wc_sync_product_enabled', 'wc_sync_product_direction', WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY, 'wc_stock_sync_enabled', WC_STOCK_BASELINE_KEY, 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
   'product_identifier_split_enabled', 'wc_order_divergence_detection_enabled', 'wc_order_amendment_write_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_ast_provider_mapping_enabled',
   'wc_webhook_secret', 'wc_webhook_last_received_at', 'wc_order_webhook_last_received_at', 'wc_product_webhook_last_received_at',
   'wc_order_webhook_last_processed_at', 'wc_product_webhook_last_processed_at',
@@ -159,6 +163,7 @@ const SYNC_DEFAULTS: WcSyncSettings = {
   wc_sync_order_statuses: '["processing"]',
   wc_sync_product_enabled: 'false',
   wc_sync_product_direction: 'from_wc',
+  wc_product_pull_excluded_skus: '',
   wc_stock_sync_enabled: 'false',
   wc_stock_baseline_at: '',
   wc_cogs_sync_enabled: 'false',
@@ -356,6 +361,10 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   if (typeof data.wc_back_in_stock_date_buffer_days === 'string' && !/^\d{1,3}$/.test(data.wc_back_in_stock_date_buffer_days.trim())) {
     return { success: false, error: 'The back-in-stock buffer must be a whole number of days (0-365).', code: 'wc_back_in_stock_buffer_invalid' }
   }
+  if (typeof data.wc_product_pull_excluded_skus === 'string') {
+    const excludedSkusError = validateWcProductPullExcludedSkus(data.wc_product_pull_excluded_skus)
+    if (excludedSkusError) return { success: false, error: excludedSkusError, code: 'wc_product_pull_excluded_skus_invalid' }
+  }
   // Turning the stock push ON needs the owner's confirmation that Qoblex's push is stopped (two writers would otherwise push stock).
   const attestationRefusal = await refuseGuardedSettingWithoutAttestation(data, {
     db: db as unknown as AttestationDb,
@@ -376,7 +385,7 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
     getConnectionTestState: () => getIntegrationConnectionTestState('woocommerce'),
   })
   if (!gate.ok) return { success: false, error: gate.error }
-  const ops = Object.entries(data)
+  const ops: Prisma.PrismaPromise<unknown>[] = Object.entries(data)
     .filter((entry): entry is [string, string] => SYNC_SETTING_KEYS.includes(entry[0]) && entry[0] !== WC_STOCK_BASELINE_KEY && !MACHINE_MANAGED_SYNC_KEYS.has(entry[0]) && typeof entry[1] === 'string')
     // SEC-M8: a masked secret means "keep the stored one". It skips the step-up gate above
     // (shouldFreshGateSecretWrite), so it must also skip the write, or a caller could set the
@@ -420,8 +429,20 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
       }
     }
   }
+  // A SKU taken OFF the never-create list must be importable again, but the pull advanced its modified-date cursor past the (unchanged) skipped product,
+  // so a cursor-windowed pull would never see it. Clear both product cursors in the same transaction so the next pull is a full walk. Adding SKUs resets nothing.
+  if (typeof data.wc_product_pull_excluded_skus === 'string') {
+    const previous = new Set(parseWcProductPullExcludedSkus(await getSettingValue(WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY)).map(normaliseExcludedSku))
+    const next = new Set(parseWcProductPullExcludedSkus(data.wc_product_pull_excluded_skus).map(normaliseExcludedSku))
+    if ([...previous].some((sku) => !next.has(sku))) {
+      ops.push(db.setting.deleteMany({ where: { key: { in: ['last_wc_product_sync_at', 'last_wc_product_reconcile_at'] } } }))
+    }
+  }
   await db.$transaction(ops)
-  await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'Updated WooCommerce sync settings' })
+  const excludedNote = typeof data.wc_product_pull_excluded_skus === 'string'
+    ? ` (product pull exclusion list: ${parseWcProductPullExcludedSkus(data.wc_product_pull_excluded_skus).length} SKU(s))`
+    : ''
+  await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: `Updated WooCommerce sync settings${excludedNote}` })
   revalidatePath('/sync')
   return { success: true }
 }
