@@ -14,6 +14,33 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.3.0',
+    date: '2026-12-19',
+    title: 'Allocated Inventory opening journal for the Xero switch, a never-create SKU list for the WooCommerce product pull, and zero-rated untaxed export shipping',
+    summary: 'Non-breaking release; the operator steps are listed under operator actions. Two additive migrations are applied by the normal migrate step. A new operator command posts the Allocated Inventory opening journal at the Xero switch (built, nothing posts until it is run). The WooCommerce product pull can be given a list of SKUs it must never create. Untaxed shipping on export orders now posts on the Zero Rated (ZERORATEDOUTPUT) rate. Refunded fees link by fee item id, a WooCommerce Delivered status counts as delivery evidence, Spring Global tracking is written as usps, and PDF item tables no longer clip SKUs.',
+    userMessage: 'IMS 10.3 adds a list of SKUs the WooCommerce product pull must never create, posts untaxed shipping on export orders on the Zero Rated rate instead of holding the invoice, counts a WooCommerce Delivered status as delivery, and stops PDF item tables clipping long SKUs.',
+    userHighlights: [
+      'WooCommerce: new setting Never create these SKUs from WooCommerce (Sync settings, Product Sync); a listed SKU is skipped by the product pull and the product webhook, and one already in IMS is still updated.',
+      'Export orders: shipping with no tax now posts on the Zero Rated (0%) rate, so the invoice is no longer held when two 0% rates match.',
+      'WooCommerce: an order set to Delivered in the storefront counts as delivered once IMS has shipped it.',
+      'Documents: SKU columns on purchase order, RFQ, sales order, packing slip and manufacturing order PDFs are wider and wrap instead of being cut off.',
+    ],
+    technicalHighlights: [
+      'Migrations: 20261219100000_sales_order_line_external_fee_item_id (one nullable column, no backfill) and 20261219120000_allocated_opening_journal (two new tables). Both are expand-only.',
+      'New command npm run allocated:opening-journal (dry run, then --apply --yes --by <name> --plan-digest <digest>) posts one journal, DR Allocated Inventory / CR Inventory, for open orders whose allocation debit was only a shadow. It refuses unless the Xero switch is on, never posts twice, and is built, switched off until an operator runs it. The nightly level check reports allocated_inventory_opening_journal_missing when it is due.',
+      'Refunded fees are linked through the stored WooCommerce fee item id; orders imported earlier keep the name match.',
+      'With Map couriers to tracking providers on, Spring Global is written as usps (the provider the store resolves); the setting is still off by default.',
+      'The runtime image includes clamdscan and bind-mounts the host clamd socket when present; scanning stays off until FILE_SCAN_MODE=command is set.',
+      'The readiness gate passes the cron heartbeat settings to its children; the EU VAT shadow report prints only a plain order identifier; erasure mutation-survivor tests added.',
+    ],
+    operatorActions: [
+      'Run the migrations. This release adds 2 migrations since 10.2.1, both additive and applied by the normal migrate step; older builds ignore them, so rolling the code back is safe without reversing them.',
+      'At the Xero switch, run npm run allocated:opening-journal (dry run), review the plan, then apply it with --apply --yes --by <name> --plan-digest <digest>. Nothing posts before you run it.',
+      'Optional: list SKUs the product pull must never create (Sync settings, Product Sync); an empty list changes nothing.',
+      'Optional: on a host with ClamAV, follow deploy/README.md to enable upload scanning; it stays off until FILE_SCAN_MODE=command is set.',
+    ],
+  },
+  {
     version: '10.2.1',
     date: '2026-12-19',
     title: 'Mintsoft foreign-order reader reads the order creation time, and a runbook change to the stage proof',
