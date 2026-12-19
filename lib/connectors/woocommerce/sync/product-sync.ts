@@ -13,6 +13,7 @@ import { after } from 'next/server'
 import { db } from '@/lib/db'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
+import { isWcProductPullExcluded, loadWcProductPullExclusions, type WcProductPullExclusions } from './product-pull-exclusions'
 import {
   MAX_PERMANENT_CONFLICT_REATTEMPTS,
   MAX_STORED_PERMANENT_CONFLICTS,
@@ -892,6 +893,13 @@ async function persistMappingIfVersionMatches(
  *   4. Re-read the version inside that transaction and abandon the import if it moved — the
  *      same contract stock sync already honours.
  */
+/** Thrown inside the write transaction to abandon it (nothing has been written yet) when the parent SKU is excluded from the pull. */
+class WcProductPullExcludedSignal extends Error {
+  constructor() {
+    super('WooCommerce product pull: SKU is on the excluded list')
+  }
+}
+
 export async function syncWcProductToIms(
   wcProduct: WcFullProduct,
   /**
@@ -904,10 +912,13 @@ export async function syncWcProductToIms(
    * under; a mismatch means the payload is stale and none of it may be written.
    */
   observedVersion?: string,
-): Promise<{ success: boolean; error?: string; permanent?: boolean }> {
+): Promise<{ success: boolean; error?: string; permanent?: boolean; /** The parent was not created because its SKU is on the operator's pull-exclusion list. */ excluded?: boolean; /** Variations not created because their SKU is on that list. */ excludedVariations?: number }> {
   try {
     const sku = asTrimmedString(wcProduct.sku)
     if (!sku) return { success: true } // skip products without SKU
+    // The operator's "never create these" list (wc_product_pull_excluded_skus). Read once per product, before the lock set.
+    const pullExclusions = await loadWcProductPullExclusions()
+    const excludedVariationCounter = { count: 0 }
 
     // Fence step 1 (o3d-mlc7): credentials and settings version snapshotted TOGETHER under
     // the advisory lock, before a single remote read. Taking them separately would let a
@@ -1295,6 +1306,8 @@ export async function syncWcProductToIms(
           productId = existing.id
           productSku = existing.sku
         } else {
+          // The pull never CREATES an excluded product (its variations are never reached); an existing row took the branch above and is still updated.
+          if (isWcProductPullExcluded(pullExclusions, sku)) throw new WcProductPullExcludedSignal()
           const created = await tx.product.create({
             data: {
               sku,
@@ -1390,6 +1403,8 @@ export async function syncWcProductToIms(
               existing
                 ? { hsCode: existing.hsCode ?? null, countryOfOrigin: existing.countryOfOrigin ?? null, customsDescription: existing.customsDescription ?? null }
                 : null,
+              pullExclusions,
+              excludedVariationCounter,
             ),
           )
         }
@@ -1509,8 +1524,9 @@ export async function syncWcProductToIms(
       return { success: false, error: summary, permanent: true }
     }
 
-    return { success: true }
+    return { success: true, ...(excludedVariationCounter.count > 0 ? { excludedVariations: excludedVariationCounter.count } : {}) }
   } catch (e) {
+    if (e instanceof WcProductPullExcludedSignal) return { success: true, excluded: true }
     const permanent = isPermanentProductSyncConflict(e)
     await db.shoppingSyncLog.create({
       data: {
@@ -1946,6 +1962,10 @@ async function applyVariations(
   customsWarnings: string[],
   /** The parent's IMS customs values BEFORE this import wrote them (null for a parent created by it): the fallback that decides what a variation with no inheritance record held. */
   parentImsBefore: WcTradeSnapshot | null,
+  /** The operator's pull-exclusion list: a variation on it is never CREATED (an existing row is still updated). */
+  pullExclusions: WcProductPullExclusions,
+  /** Counts the variations skipped by that list, for the caller's per-run line. */
+  excludedVariationCounter: { count: number },
 ): Promise<WcProductStructureConflict[]> {
   const conflicts: WcProductStructureConflict[] = []
   const variationContent: Array<{ productId: string; source: Parameters<typeof storeWcProductContent>[2] }> = []
@@ -2191,6 +2211,10 @@ async function applyVariations(
       // would write the first sibling's fresh description/image straight back out again.
       existingBySku.set(sku, { ...existing, ...updateData } as typeof existing)
     } else {
+      if (isWcProductPullExcluded(pullExclusions, sku)) {
+        excludedVariationCounter.count++
+        continue
+      }
       const created = await tx.product.create({
         data: {
           sku,
@@ -2825,6 +2849,8 @@ export async function syncAllWcProducts(
     const ms = parseWcGmtInstant(raw).getTime()
     return Number.isNaN(ms) || ms < Date.parse('2000-01-01T00:00:00Z') ? null : ms
   }
+  /** Parents and variations the pull declined to create because their SKU is on `wc_product_pull_excluded_skus`. */
+  let excludedSkipped = 0
   const importProduct = async (product: WcFullProduct) => {
     if (!product.sku) {
       processedProducts++
@@ -2840,7 +2866,12 @@ export async function syncAllWcProducts(
     const pageVersion = latestPageVersion
     const r = await syncWcProductToIms(product, pageVersion)
     processedProducts++
-    if (r.success) {
+    if (r.success && r.excluded) {
+      // On the operator's never-create list and not in IMS: counted as skipped, never an error, so it cannot hold the cursor.
+      result.skipped++
+      excludedSkipped++
+    } else if (r.success) {
+      excludedSkipped += r.excludedVariations ?? 0
       result.synced++
       if (storedConflictIds.has(product.id)) conflictDelta.remove.push({ id: product.id, at: new Date().toISOString() })
     } else if (r.permanent) {
@@ -2879,6 +2910,14 @@ export async function syncAllWcProducts(
   if (walked.error) {
     result.errors.push(walked.error)
     await reportProgress(`Failed to fetch WooCommerce products: ${walked.error}`)
+  }
+  if (excludedSkipped > 0) {
+    await logActivity({
+      entityType: 'SYNC', action: 'wc_product_pull_excluded_skipped', tag: 'sync', level: 'INFO',
+      description: `WooCommerce product pull: ${excludedSkipped} product(s) or variation(s) not created because their SKU is on the excluded list`,
+      metadata: { mode, count: excludedSkipped },
+      resolveUser: false,
+    })
   }
   // Products with no real modified time are imported but cannot place the position: say so once, naming them.
   if (walked.unplaceable.length > 0) {

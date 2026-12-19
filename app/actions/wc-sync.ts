@@ -38,6 +38,7 @@ import {
   evaluateWooCommerceEnableConnectionGate,
 } from '@/lib/connectors/woocommerce/connection-test-gate'
 import { normaliseStoreIdentity } from '@/lib/connectors/woocommerce/tax-rate-plan'
+import { WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY, parseWcProductPullExcludedSkus, validateWcProductPullExcludedSkus } from '@/lib/connectors/woocommerce/sync/product-pull-exclusions'
 import { normaliseWcOrderStatus } from '@/lib/connectors/woocommerce/order-status-filter'
 import { WC_WEBHOOK_SECRET_GRACE_HOURS, WC_WEBHOOK_SECRET_PREVIOUS_KEY, WC_WEBHOOK_SECRET_PREVIOUS_UNTIL_KEY } from '@/lib/connectors/woocommerce/sync/webhook-verify'
 import {
@@ -65,6 +66,8 @@ export type WcSyncSettings = {
   wc_sync_order_statuses: string
   wc_sync_product_enabled: string
   wc_sync_product_direction: string
+  /** SKUs the WooCommerce product pull never creates in IMS: one per line (a JSON array is also accepted). Existing products are still updated. */
+  wc_product_pull_excluded_skus: string
   wc_stock_sync_enabled: string
   /** When IMS on-hand was counted/opened for this store (ISO instant, '' = not set). Stored with the connection generation; see stock-held-orders.ts BASELINE-COVERED COMPLETED ORDERS. */
   /** Read-only here: changed only by saveWcStockBaseline. */
@@ -125,7 +128,7 @@ export type WcSyncSettings = {
  */
 const SYNC_SETTING_KEYS = [
   'wc_sync_enabled', 'wc_sync_order_statuses',
-  'wc_sync_product_enabled', 'wc_sync_product_direction', 'wc_stock_sync_enabled', WC_STOCK_BASELINE_KEY, 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
+  'wc_sync_product_enabled', 'wc_sync_product_direction', WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY, 'wc_stock_sync_enabled', WC_STOCK_BASELINE_KEY, 'wc_cogs_sync_enabled', 'wc_back_in_stock_date_enabled', 'wc_back_in_stock_date_buffer_days',
   'product_identifier_split_enabled', 'wc_order_divergence_detection_enabled', 'wc_order_amendment_write_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_ast_provider_mapping_enabled',
   'wc_webhook_secret', 'wc_webhook_last_received_at', 'wc_order_webhook_last_received_at', 'wc_product_webhook_last_received_at',
   'wc_order_webhook_last_processed_at', 'wc_product_webhook_last_processed_at',
@@ -159,6 +162,7 @@ const SYNC_DEFAULTS: WcSyncSettings = {
   wc_sync_order_statuses: '["processing"]',
   wc_sync_product_enabled: 'false',
   wc_sync_product_direction: 'from_wc',
+  wc_product_pull_excluded_skus: '',
   wc_stock_sync_enabled: 'false',
   wc_stock_baseline_at: '',
   wc_cogs_sync_enabled: 'false',
@@ -356,6 +360,10 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   if (typeof data.wc_back_in_stock_date_buffer_days === 'string' && !/^\d{1,3}$/.test(data.wc_back_in_stock_date_buffer_days.trim())) {
     return { success: false, error: 'The back-in-stock buffer must be a whole number of days (0-365).', code: 'wc_back_in_stock_buffer_invalid' }
   }
+  if (typeof data.wc_product_pull_excluded_skus === 'string') {
+    const excludedSkusError = validateWcProductPullExcludedSkus(data.wc_product_pull_excluded_skus)
+    if (excludedSkusError) return { success: false, error: excludedSkusError, code: 'wc_product_pull_excluded_skus_invalid' }
+  }
   // Turning the stock push ON needs the owner's confirmation that Qoblex's push is stopped (two writers would otherwise push stock).
   const attestationRefusal = await refuseGuardedSettingWithoutAttestation(data, {
     db: db as unknown as AttestationDb,
@@ -421,7 +429,10 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
     }
   }
   await db.$transaction(ops)
-  await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: 'Updated WooCommerce sync settings' })
+  const excludedNote = typeof data.wc_product_pull_excluded_skus === 'string'
+    ? ` (product pull exclusion list: ${parseWcProductPullExcludedSkus(data.wc_product_pull_excluded_skus).length} SKU(s))`
+    : ''
+  await logActivity({ entityType: 'SETTING', tag: 'settings', action: 'updated', description: `Updated WooCommerce sync settings${excludedNote}` })
   revalidatePath('/sync')
   return { success: true }
 }

@@ -555,6 +555,16 @@ or raise the ceiling).
 the notification is the whole remedy — it reports as *incomplete* rather than complete, and tells you
 to re-run the same dates.
 
+### Products the pull must never create
+
+Some WooCommerce products are kept out of IMS on purpose. In **Sync > WooCommerce > Product Sync**, the box **Never create these SKUs from WooCommerce** takes one SKU per line (commas also separate; a JSON array is accepted), saved with **Save Settings** under the setting `wc_product_pull_excluded_skus`.
+
+- The product pull and the product webhook will not create an IMS product for a listed SKU. A listed variable product is skipped with all its variations; a listed variation is skipped on its own while its siblings import.
+- Matching is exact after trimming spaces and ignores case.
+- It stops **creation** only. A product that already exists in IMS keeps being updated, so removing a product from IMS is a separate step.
+- A skipped item counts as skipped, not as an error, and does not hold the sync position. Each run that skipped anything writes one info line to the activity log with the count.
+- An empty box changes nothing.
+
 ### GTIN and MPN (flag, default OFF)
 
 By default IMS pushes the barcode to WooCommerce's GTIN field whenever it is all digits, and pushes no part number. Setting `product_identifier_split_enabled` (**Sync > Products > Split product identifiers (GTIN / MPN)**, off by default) changes the IMS-to-WooCommerce write only: the GTIN field is then sent only for a real GTIN (valid length and check digit, fewer than four leading zeros), so a zero-padded counter such as `00000287` is no longer sent there, and the product's MPN is written to Yoast's product identifier **MPN** field (`wpseo_global_identifier_values`, or `wpseo_variation_global_identifiers_values` for a variation). WooCommerce itself strips letters from the GTIN field, which is why the part number cannot live there. The same switch governs the Mintsoft EAN/UPC write; see [Warehouse (Mintsoft)](warehouse.md) and [Barcode versus MPN](inventory.md#barcode-versus-mpn). Importing from WooCommerce is not changed by it.

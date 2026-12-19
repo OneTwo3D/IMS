@@ -1405,6 +1405,18 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                 <p className="text-xs text-muted-foreground">Off by default. When on, IMS sends only a real GTIN to WooCommerce&apos;s GTIN field and the part number to the Yoast MPN field, and writes the GTIN to the warehouse EAN field and the part number to the warehouse UPC field. Applies to both connectors.</p>
               </div>
             </label>
+            <div className="space-y-1">
+              <Label htmlFor="wc-product-pull-excluded-skus">Never create these SKUs from WooCommerce</Label>
+              <textarea
+                id="wc-product-pull-excluded-skus"
+                rows={4}
+                value={s.wc_product_pull_excluded_skus ?? ''}
+                onChange={(e) => setS({ ...s, wc_product_pull_excluded_skus: e.target.value })}
+                placeholder={'One SKU per line'}
+                className="w-full rounded border border-input px-2 py-1 font-mono text-xs"
+              />
+              <p className="text-xs text-muted-foreground">The WooCommerce product pull (and product webhook) will not create an IMS product for these SKUs. A variable product on the list is skipped with all its variations; a listed variation is skipped on its own. Matching ignores case and surrounding spaces. A product already in IMS is still updated. Takes effect on the next pull after you save.</p>
+            </div>
             {s.wc_sync_product_enabled === 'true' && (
               <div className="space-y-2">
                 <Label>Direction</Label>
