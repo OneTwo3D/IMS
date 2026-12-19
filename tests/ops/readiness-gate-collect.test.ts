@@ -170,6 +170,12 @@ test('children get a whitelisted environment: no credential, no grant, no SMTP, 
   // The whitelist itself carries no forbidden name (universal over the list).
   for (const name of CHILD_ENV_WHITELIST) assert.ok(!FORBIDDEN_ENV_PATTERNS.some((pattern) => pattern.test(name)) || name === 'DATABASE_URL', name)
   assert.equal(Object.keys(buildChildEnv({ PATH: '', HOME: undefined })).includes('PATH'), false, 'an empty value is not passed on')
+  const hb = buildChildEnv({ IMS_CRON_HEARTBEATS: '1', IMS_CRON_HEARTBEATS_PREFIX: 'o3d-hc', SMTP_PASSWORD: 'x' })
+  assert.equal(hb.IMS_CRON_HEARTBEATS, '1', 'the heartbeat switch reaches the child')
+  assert.equal(hb.IMS_CRON_HEARTBEATS_PREFIX, 'o3d-hc', 'the heartbeat prefix reaches the child')
+  assert.equal('SMTP_PASSWORD' in hb, false)
+  const hbEmpty = buildChildEnv({ IMS_CRON_HEARTBEATS: '', IMS_CRON_HEARTBEATS_PREFIX: undefined })
+  assert.equal('IMS_CRON_HEARTBEATS' in hbEmpty || 'IMS_CRON_HEARTBEATS_PREFIX' in hbEmpty, false, 'empty heartbeat values are dropped')
   // No secret on a command line: the spec carries only a fixed script name.
   assert.deepEqual(Object.keys(d.spawned[0]!).sort(), ['cwd', 'env', 'script', 'silent', 'timeoutMs'], 'no argument carries anything but fixed words')
   assert.equal(/postgres/.test(d.spawned[0]!.script), false)

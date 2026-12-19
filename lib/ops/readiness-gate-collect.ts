@@ -29,6 +29,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
 import { createHash } from 'node:crypto'
+import { HEARTBEATS_ENV, HEARTBEATS_PREFIX_ENV } from '@/lib/ops/cron-heartbeats'
 
 import { UntrustedPathError, checkAncestors, readTrustedRegularFile, readTrustedRegularFileBytes, rehearsalWriterUids, type TrustPolicy } from '@/lib/ops/published-report'
 import {
@@ -141,8 +142,9 @@ async function guarded(label: string, collect: () => Promise<CheckResult> | Chec
  * The only variables of this process a child may inherit. PRISMA_DEV_DB_CONFIRM is the operator's own opt-in for the
  * schema commands (scripts/prisma-dev-db.sh refuses a DATABASE_URL that is not on this host without it); the gate never
  * sets it, so a database on another host makes the schema check fail with that script's refusal until the operator exports it.
+ * IMS_CRON_HEARTBEATS and its _PREFIX are passed so a child (read-sync:status) resolves the same heartbeat wrapping the rendered cron.d file uses; without them it expects plain lines and reports every job unscheduled.
  * NOT a connector credential, an outbound grant, SMTP, NODE_OPTIONS or PG*. */
-export const CHILD_ENV_WHITELIST = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'npm_config_cache', 'DATABASE_URL', 'PRISMA_DEV_DB_CONFIRM', 'IMS_SCHEDULER_CRONTAB_FILE', 'IMS_SCHEDULER_CRONTAB_FORMAT'] as const
+export const CHILD_ENV_WHITELIST = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'npm_config_cache', 'DATABASE_URL', 'PRISMA_DEV_DB_CONFIRM', 'IMS_SCHEDULER_CRONTAB_FILE', 'IMS_SCHEDULER_CRONTAB_FORMAT', HEARTBEATS_ENV, HEARTBEATS_PREFIX_ENV] as const
 
 /** Fixed additions: do not source the checkout's .env over the database URL, and make no telemetry request. */
 export const CHILD_ENV_FIXED: Record<string, string> = {
