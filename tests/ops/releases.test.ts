@@ -114,9 +114,9 @@ test('the current release mirrors its changelog operator actions when it has any
   const start = changelog.indexOf(`## ${CURRENT_RELEASE.version} - `)
   assert.ok(start >= 0, 'the changelog has a section for the current release')
   const section = changelog.slice(start, changelog.indexOf('\n## ', start + 5))
-  const heading = section.indexOf('### Operator actions (breaking)')
+  const heading = section.indexOf('### Operator actions')
   if (!CURRENT_RELEASE.operatorActions || CURRENT_RELEASE.operatorActions.length === 0) {
-    assert.equal(heading, -1, 'a release with no operatorActions has no breaking operator list in the changelog')
+    assert.equal(heading, -1, 'a release with no operatorActions has no operator actions list in the changelog')
   } else {
     for (const item of CURRENT_RELEASE.operatorActions) assert.ok(item.trim().length > 0 && !item.includes('**'))
     const ops = section.slice(heading, section.indexOf('\n### ', heading + 5))
