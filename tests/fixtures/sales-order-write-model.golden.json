@@ -117,6 +117,7 @@
       {
         "productId": "RED",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc RED",
@@ -140,6 +141,7 @@
       {
         "productId": "STD1",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD1",
@@ -163,6 +165,7 @@
       {
         "productId": "STD2",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD2",
@@ -303,6 +306,7 @@
       {
         "productId": "RED",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc RED",
@@ -326,6 +330,7 @@
       {
         "productId": "STD1",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD1",
@@ -466,6 +471,7 @@
       {
         "productId": "STD1",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD1",
@@ -489,6 +495,7 @@
       {
         "productId": "STD2",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD2",
@@ -629,6 +636,7 @@
       {
         "productId": "RED",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc RED",
@@ -652,6 +660,7 @@
       {
         "productId": "STD1",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD1",
@@ -675,6 +684,7 @@
       {
         "productId": "STD2",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD2",
@@ -815,6 +825,7 @@
       {
         "productId": "STD1",
         "externalLineItemId": null,
+        "externalFeeItemId": null,
         "wclcFeeKind": null,
         "wcCustomsUnitValue": null,
         "description": "Desc STD1",
