@@ -54,16 +54,21 @@ const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 1
 
 /** Page content width is 495pt (A4 less 50pt margins); the columns below add up to it. */
 export function poDocumentColumns(symbol: string, opts: { showSupplierSku: boolean; showPurchaseUnits: boolean; showLineEta?: boolean; showCosts?: boolean }): PoColumn[] {
+  const showCosts = opts.showCosts !== false // defaults ON; the unpriced layout (Warehouse and Read-only) has no price columns at all.
+  // SKU-like columns get up to 84pt (~17 characters at 8pt; the longest real SKUs break after a "-" or "_" onto a second line rather than
+  // clip). When optional columns (supplier SKU + delivery + purchase units) crowd the page they give way, down to 60pt, so the Product
+  // column keeps at least ~90pt.
+  const otherFixed = 22 + 66 + (opts.showPurchaseUnits ? 64 : 40) + (showCosts ? 56 * 2 : 0) + (opts.showLineEta ? 56 : 0)
+  const skuColumns = opts.showSupplierSku ? 2 : 1
+  const skuWidth = Math.max(60, Math.min(84, Math.floor((495 - 90 - otherFixed) / skuColumns)))
   const cols: PoColumn[] = [
     { label: '#', width: 22, align: 'right' },
-    { label: 'SKU', width: 62 },
+    { label: 'SKU', width: skuWidth },
   ]
-  if (opts.showSupplierSku) cols.push({ label: 'Supplier SKU', width: 62 })
+  if (opts.showSupplierSku) cols.push({ label: 'Supplier SKU', width: skuWidth })
   cols.push({ label: 'Product', width: 0, wrap: true }) // width is filled below
   cols.push({ label: 'Barcode / EAN', width: 66 })
   cols.push({ label: 'Qty', width: opts.showPurchaseUnits ? 64 : 40, align: 'right' })
-  // showCosts defaults ON; the unpriced layout (Warehouse and Read-only) has no price columns at all.
-  const showCosts = opts.showCosts !== false
   if (showCosts) cols.push({ label: opts.showPurchaseUnits ? `Cost/unit (${symbol})` : `Unit cost (${symbol})`, width: 56, align: 'right' })
   if (opts.showLineEta) cols.push({ label: 'Delivery', width: 56, align: 'right' })
   if (showCosts) cols.push({ label: `Total (${symbol})`, width: 56, align: 'right' })

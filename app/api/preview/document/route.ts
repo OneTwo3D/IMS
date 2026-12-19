@@ -97,8 +97,8 @@ async function generateSalesOrderPreview(branding: Branding, today: string) {
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Description', width: 195, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Description', width: 170, wrap: true },
     { label: 'Qty', width: 40, align: 'right' },
     { label: 'Price (£)', width: 65, align: 'right' },
     { label: 'Discount', width: 50, align: 'right' },
@@ -148,8 +148,8 @@ async function generateQuotePreview(branding: Branding, today: string) {
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Description', width: 195, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Description', width: 170, wrap: true },
     { label: 'Qty', width: 40, align: 'right' },
     { label: 'Price (£)', width: 65, align: 'right' },
     { label: 'Discount', width: 50, align: 'right' },
@@ -229,10 +229,10 @@ async function generateRfqPreview(branding: Branding, today: string) {
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Product', width: 125, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Product', width: 115, wrap: true },
     { label: 'Barcode / EAN', width: 75 },
-    { label: 'MPN', width: 90 },
+    { label: 'MPN', width: 75 },
     { label: 'Quantity', width: 60, align: 'right' },
     { label: 'Unit', width: 45, align: 'right' },
   ]
@@ -259,8 +259,8 @@ async function generatePackingSlipPreview(branding: Branding, today: string) {
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 30, align: 'right' },
-    { label: 'SKU', width: 90 },
-    { label: 'Product', width: 280, wrap: true },
+    { label: 'SKU', width: 110 },
+    { label: 'Product', width: 260, wrap: true },
     { label: 'Qty', width: 60, align: 'right' },
     { label: 'Packed', width: 50, align: 'center' },
   ]
@@ -332,10 +332,10 @@ async function generateManufacturingOrderPreview(branding: Branding, today: stri
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Component', width: 130, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Component', width: 120, wrap: true },
     { label: 'Barcode / EAN', width: 75 },
-    { label: 'MPN', width: 90 },
+    { label: 'MPN', width: 75 },
     { label: 'Per Unit', width: 50, align: 'right' },
     { label: 'Total Qty', width: 50, align: 'right' },
   ]

@@ -26,12 +26,12 @@ test('a wrap column grows the row to fit a long value (full title shown over mul
   assert.ok(long > short + 8, `wrapped long row (${long}) must be taller than the short row (${short})`)
 })
 
-test('a non-wrap column stays single-line for a long value (ellipsised, height unchanged)', () => {
+test('a non-wrap column never clips: a long value breaks onto extra lines and the row grows', () => {
   const cols: PdfTableColumn[] = [
-    { label: 'Description', width: 230 }, // no wrap
+    { label: 'Description', width: 230 }, // no wrap: single-value column
     { label: 'Qty', width: 40, align: 'right' },
   ]
   const short = tableHeight(cols, [[SHORT, '1']])
   const long = tableHeight(cols, [[LONG, '1']])
-  assert.equal(long, short, 'non-wrap row height must not change with a long value')
+  assert.ok(long > short, 'non-wrap row grows instead of ellipsising a long value')
 })

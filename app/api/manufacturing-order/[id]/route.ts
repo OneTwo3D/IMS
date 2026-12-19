@@ -137,10 +137,10 @@ export async function GET(
 
   const columns: PdfTableColumn[] = [
     { label: '#', width: 25, align: 'right' },
-    { label: 'SKU', width: 70 },
-    { label: 'Component', width: 130, wrap: true },
+    { label: 'SKU', width: 95 },
+    { label: 'Component', width: 120, wrap: true },
     { label: 'Barcode / EAN', width: 75 },
-    { label: 'MPN', width: 90 },
+    { label: 'MPN', width: 75 },
     { label: 'Per Unit', width: 50, align: 'right' },
     { label: 'Total Qty', width: 50, align: 'right' },
   ]

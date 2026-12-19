@@ -78,11 +78,39 @@ export type PdfTableColumn = {
   width: number       // in points
   align?: 'left' | 'right' | 'center'
   /**
-   * When true, the cell wraps onto multiple lines to show the full value, and the
-   * row grows to fit (instead of single-line + ellipsis). Use for free-text columns
-   * like product descriptions where the whole value must be visible.
+   * When true, the cell word-wraps (PDFKit line breaking) and the row grows to fit. Use for free-text columns like
+   * product descriptions. Columns without it hold single values (SKU, barcode, numbers): those break after - _ / or . if too wide for the column, also growing the row; no cell is ever ellipsised or clipped.
    */
   wrap?: boolean
+}
+
+/**
+ * Splits a single-line cell value (SKU, barcode, MPN, number...) into lines that each fit `width` points in the doc's current font.
+ * Nothing is ever clipped or ellipsised: a value that is too wide breaks after the last "-", "_", "/" or "." that still fits (never at a space, which would be invisible at a line end),
+ * and only when it has no such break point does it split between characters.
+ */
+export function breakCellLines(doc: PDFKit.PDFDocument, value: string, width: number): string[] {
+  const lines: string[] = []
+  for (const para of value.split(/\r?\n/)) {
+    let rest = para
+    if (rest === '') { lines.push(''); continue }
+    while (rest.length > 0) {
+      if (doc.widthOfString(rest) <= width) { lines.push(rest); break }
+      // Longest prefix that fits (at least one character, so we always advance).
+      let fit = 1
+      while (fit < rest.length && doc.widthOfString(rest.slice(0, fit + 1)) <= width) fit++
+      let cut = fit
+      for (let i = fit; i >= 1; i--) {
+        if (/[-_/.]/.test(rest[i - 1])) { cut = i; break }
+      }
+      // A break point only helps when it leaves a reasonable chunk on the line; otherwise split by character.
+      if (cut < Math.min(3, fit)) cut = fit
+      // No character is dropped or trimmed: the lines concatenate back to the exact value (an identifier may hold internal spaces).
+      lines.push(rest.slice(0, cut))
+      rest = rest.slice(cut)
+    }
+  }
+  return lines
 }
 
 export type PdfTableRow = string[]
@@ -339,9 +367,10 @@ export function drawTable(
     let thisRowHeight = rowHeight
     for (let ci = 0; ci < columns.length; ci++) {
       const col = columns[ci]
-      if (!col.wrap) continue
       const val = rows[ri][ci] ?? ''
-      const textHeight = doc.heightOfString(val, { width: col.width - 8 })
+      const textHeight = col.wrap
+        ? doc.heightOfString(val, { width: col.width - 8 })
+        : breakCellLines(doc, val, col.width - 8).length * doc.currentLineHeight()
       thisRowHeight = Math.max(thisRowHeight, Math.ceil(textHeight) + 10)
     }
 
@@ -361,12 +390,17 @@ export function drawTable(
       const col = columns[ci]
       const val = rows[ri][ci] ?? ''
       const align = (col.align ?? 'left') as 'left' | 'right' | 'center'
-      // wrap → multi-line, full value shown; otherwise keep it on one line and
-      // ellipsise so a wide value (e.g. MPN/barcode) never splits mid-row.
-      const textOpts = col.wrap
-        ? { width: col.width - 8, align, lineBreak: true }
-        : { width: col.width - 8, align, lineBreak: false, ellipsis: true }
-      doc.text(val, x + 4, y + 6, textOpts)
+      if (col.wrap) {
+        // Free text (descriptions): wraps at word boundaries, row grows to fit.
+        doc.text(val, x + 4, y + 6, { width: col.width - 8, align, lineBreak: true })
+      } else {
+        // Single-value columns (SKU, barcode, MPN, numbers): never clipped. A value wider than the column breaks after - _ / . or a space
+        // (character split as a last resort) and the row grows, instead of being cut off with an ellipsis.
+        const lineH = doc.currentLineHeight()
+        breakCellLines(doc, val, col.width - 8).forEach((line, li) => {
+          doc.text(line, x + 4, y + 6 + li * lineH, { width: col.width - 8, align, lineBreak: false })
+        })
+      }
       x += col.width
     }
 
