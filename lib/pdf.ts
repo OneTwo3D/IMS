@@ -79,15 +79,14 @@ export type PdfTableColumn = {
   align?: 'left' | 'right' | 'center'
   /**
    * When true, the cell word-wraps (PDFKit line breaking) and the row grows to fit. Use for free-text columns like
-   * product descriptions. Columns without it hold single values (SKU, barcode, numbers): those break at - _ / . or a
-   * space if too wide for the column, also growing the row; no cell is ever ellipsised or clipped.
+   * product descriptions. Columns without it hold single values (SKU, barcode, numbers): those break after - _ / or . if too wide for the column, also growing the row; no cell is ever ellipsised or clipped.
    */
   wrap?: boolean
 }
 
 /**
  * Splits a single-line cell value (SKU, barcode, MPN, number...) into lines that each fit `width` points in the doc's current font.
- * Nothing is ever clipped or ellipsised: a value that is too wide breaks after the last "-", "_", "/", "." or space that still fits,
+ * Nothing is ever clipped or ellipsised: a value that is too wide breaks after the last "-", "_", "/" or "." that still fits (never at a space, which would be invisible at a line end),
  * and only when it has no such break point does it split between characters.
  */
 export function breakCellLines(doc: PDFKit.PDFDocument, value: string, width: number): string[] {
@@ -102,12 +101,13 @@ export function breakCellLines(doc: PDFKit.PDFDocument, value: string, width: nu
       while (fit < rest.length && doc.widthOfString(rest.slice(0, fit + 1)) <= width) fit++
       let cut = fit
       for (let i = fit; i >= 1; i--) {
-        if (/[-_/. ]/.test(rest[i - 1])) { cut = i; break }
+        if (/[-_/.]/.test(rest[i - 1])) { cut = i; break }
       }
       // A break point only helps when it leaves a reasonable chunk on the line; otherwise split by character.
       if (cut < Math.min(3, fit)) cut = fit
-      lines.push(rest.slice(0, cut).replace(/ +$/, ''))
-      rest = rest.slice(cut).replace(/^ +/, '')
+      // No character is dropped or trimmed: the lines concatenate back to the exact value (an identifier may hold internal spaces).
+      lines.push(rest.slice(0, cut))
+      rest = rest.slice(cut)
     }
   }
   return lines

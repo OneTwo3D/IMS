@@ -41,6 +41,17 @@ test('breakCellLines: every line fits, nothing is lost or ellipsised, breaks fal
   assert.deepEqual(breakCellLines(doc, 'AV261-1-01', 200), ['AV261-1-01'])
 })
 
+test('breakCellLines keeps internal spaces: the wrapped lines rebuild the exact identifier', () => {
+  const { doc } = createPdfDocument({ title: 'T' })
+  doc.font('Helvetica').fontSize(8)
+  for (const value of ['PART 123456789012345', 'AB  CD EF-GH 1234567890', ' lead and trail ']) {
+    const lines = breakCellLines(doc, value, 40)
+    assert.ok(lines.length > 1, `${value} wraps at 40pt`)
+    assert.equal(lines.join(''), value, `no separator of ${JSON.stringify(value)} is dropped`)
+    for (const line of lines) assert.ok(doc.widthOfString(line) <= 40.01)
+  }
+})
+
 test('a single-value column grows the row for a too-wide value instead of clipping it', () => {
   const cols: PdfTableColumn[] = [{ label: 'SKU', width: 60 }, { label: 'Qty', width: 40, align: 'right' }]
   const heightFor = (sku: string) => {
