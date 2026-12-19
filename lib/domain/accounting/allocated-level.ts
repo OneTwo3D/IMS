@@ -6,6 +6,7 @@ import { journalNetMovement } from './journal-account-nets'
 import { LEDGER_STANDING_SELECT, isShadowedObligation, ledgerStanding } from './ledger-standing'
 import { Prisma } from '@/app/generated/prisma/client'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
+import { openingJournalExpectation } from './allocated-opening-journal'
 
 /**
  * Allocated Inventory LEVEL reconciliation: what the ledger balance of the account should be, built from IMS's own records, from a £0 opening.
@@ -17,6 +18,10 @@ import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-e
  *   2. the LIFETIME pin-vs-dispatch spread on fully shipped orders (A2 debits at the pinned layer cost, Group B relieves at the cost at
  *      dispatch, so a shipped order can legitimately leave a small positive or negative remainder: by design, not a window of 120 days);
  *   3. the hand postings an operator recorded after following IMS's own advice ("post CR Allocated / DR Inventory by hand").
+ *   4. the OPENING JOURNAL posted at the Xero switch (allocated-opening-journal.ts): the debit for the open orders whose Group A2 debit was only a
+ *      shadow in the P1 period and so never reached the ledger. Their A2 passes are not counted (the journals were shadows); the opening journal
+ *      is, once it is visible in the balance, so the Group B reliefs that follow match a debit. After the switch, shadow debits that no opening
+ *      journal covers are reported as a MISSING OPENING JOURNAL (`openingJournalMissing`), never silently left to show as a negative balance.
  *
  * Anything else in the ledger (a posting by Xeroom, Qoblex or a person that was not recorded here) is DRIFT, and it shows up as a difference.
  *
@@ -72,6 +77,13 @@ export type AllocatedLevelBreakdown = {
   /** Of those, journal rows that no longer exist (only a never-posted or shadowed row is ever deleted) and of those, the ones a durable shadow record names. */
   journalRowsMissing: number
   journalRowsMissingShadowed: number
+  /** £ of opening journal(s) (the debit for the shadow-period allocations at the Xero switch) visible in the balance: ADDED to the level. */
+  openingJournal: number
+  openingJournalOrderCount: number
+  /** £ of opening journal(s) recorded but not (yet) visible in the balance (queued, failed, or dated after it): informational, not added. */
+  openingJournalNotYetInLedger: number
+  /** After the switch: open shadow A2 debits no opening journal covers (null when none). The Group B reliefs on these orders will credit an account holding no matching debit. */
+  openingJournalMissing: { orderCount: number; amount: number; recorded: boolean } | null
 }
 
 export type AllocatedLevelInputs = {
@@ -360,6 +372,49 @@ async function scanReversalCredits(input: { client: typeof db; connector: string
   return reversalCreditsFromJournals({ orderRows, refunds, refundRows, shadowedRefundIds, balanceDate: input.balanceDate, fetchedAt: input.fetchedAt, accountCode: input.accountCode })
 }
 
+type OpeningScan = { visible: number; visibleOrderCount: number; notYetInLedger: number; ambiguous: number; asserted: number; missing: AllocatedLevelBreakdown['openingJournalMissing'] }
+
+/**
+ * The opening journal(s) of the account, counted when visible in the balance like any other journal, and (after the switch) the shadow debits no opening
+ * journal covers. A journal row that is gone is not read as posted. The "missing" half plans the uncovered orders (a read of the same orders the level
+ * already scans) and only matters once the producer hold is lifted for the balance date: while it is in force Group B credits nothing.
+ */
+async function scanOpeningJournals(input: { client: typeof db; connector: string; accountCode: string; balanceDate: string; fetchedAt: Date }): Promise<OpeningScan> {
+  const { client } = input
+  const records = await client.allocatedOpeningJournal.findMany({
+    where: { connector: input.connector, accountCode: input.accountCode },
+    select: { amountBase: true, orderCount: true, syncLogId: true },
+  })
+  let visible = toDecimal(0)
+  let visibleOrders = 0
+  let notYet = toDecimal(0)
+  let ambiguous = 0
+  let asserted = 0
+  const ids = records.map((record) => record.syncLogId).filter((id): id is string => id !== null)
+  const logs = ids.length === 0 ? [] : await client.accountingSyncLog.findMany({
+    where: { id: { in: ids } },
+    select: { ...LEDGER_STANDING_SELECT, id: true, syncedAt: true, payload: true, createdAt: true, remoteAttemptedAt: true, createDispatchedAt: true },
+  })
+  const byId = new Map(logs.map((log) => [log.id, log]))
+  for (const record of records) {
+    const log = record.syncLogId ? byId.get(record.syncLogId) : undefined
+    if (log && ledgerStanding(log as never) === 'ASSERTED_POSTED') asserted += 1
+    if (log && journalPostingAmbiguous(log as never, input.fetchedAt, input.balanceDate)) ambiguous += 1
+    if (log && journalVisibleInBalance(log as never, input)) { visible = visible.add(num(record.amountBase)); visibleOrders += record.orderCount }
+    else notYet = notYet.add(num(record.amountBase))
+  }
+  const { allocationJournalSwitchOn, planAllocatedOpening } = await import('./allocated-opening-journal-store')
+  const expectation = openingJournalExpectation({
+    switchOn: allocationJournalSwitchOn(input.balanceDate),
+    plan: await planAllocatedOpening(client),
+    recorded: records.length > 0,
+  })
+  return {
+    visible: round2(visible.toNumber()), visibleOrderCount: visibleOrders, notYetInLedger: round2(notYet.toNumber()), ambiguous, asserted,
+    missing: expectation.kind === 'missing' ? { orderCount: expectation.orderCount, amount: expectation.amount, recorded: expectation.recorded } : null,
+  }
+}
+
 /** Signed hand postings (debit positive) that were dated on or before the balance date and posted before it was read. */
 export function handPostingsInBalance(rows: ReadonlyArray<{ amount: unknown; postingDate: Date; postedAt: Date }>, input: { balanceDate: string; fetchedAt: Date }): { net: number; count: number } {
   let net = toDecimal(0)
@@ -374,8 +429,8 @@ export function handPostingsInBalance(rows: ReadonlyArray<{ amount: unknown; pos
 }
 
 /** The expected level, from its parts. Pure. */
-export function expectedAllocatedLevel(parts: Pick<AllocatedLevelBreakdown, 'openOnUnshippedOrders' | 'shippedSpread' | 'reversalCredits' | 'handPostings'>): number {
-  return round2(toDecimal(parts.openOnUnshippedOrders).add(parts.shippedSpread).sub(parts.reversalCredits).add(parts.handPostings).toNumber())
+export function expectedAllocatedLevel(parts: Pick<AllocatedLevelBreakdown, 'openOnUnshippedOrders' | 'shippedSpread' | 'reversalCredits' | 'handPostings'> & { openingJournal?: number }): number {
+  return round2(toDecimal(parts.openOnUnshippedOrders).add(parts.shippedSpread).sub(parts.reversalCredits).add(parts.handPostings).add(parts.openingJournal ?? 0).toNumber())
 }
 
 /** Read everything the level is made of and compose it. A night that cannot be placed is withheld by name (never guessed). */
@@ -383,9 +438,10 @@ export async function computeAllocatedLevel(input: AllocatedLevelInputs & { clie
   const client = input.client ?? db
   const orders = await scanOrderLevel({ balanceDate: input.balanceDate, fetchedAt: input.fetchedAt, client, batchSize: input.batchSize })
   const reversals = await scanReversalCredits({ client, connector: input.connector, accountCode: input.accountCode, balanceDate: input.balanceDate, fetchedAt: input.fetchedAt })
-  const ambiguous = orders.ambiguous + reversals.ambiguous
+  const opening = await scanOpeningJournals({ client, connector: input.connector, accountCode: input.accountCode, balanceDate: input.balanceDate, fetchedAt: input.fetchedAt })
+  const ambiguous = orders.ambiguous + reversals.ambiguous + opening.ambiguous
   if (ambiguous > 0) return { kind: 'withheld', reason: 'journal_posting_at_balance_time', detail: `${ambiguous} journal(s) that move the account may have posted either side of the balance being read (within ten minutes of it, or recovered after the attempt)` }
-  const asserted = orders.asserted + reversals.asserted
+  const asserted = orders.asserted + reversals.asserted + opening.asserted
   if (asserted > 0) return { kind: 'withheld', reason: 'journal_asserted_by_operator', detail: `${asserted} journal(s) were settled as posted by an operator typing in a document id: that is a claim, not a ledger fact, so the level is not compared until it is checked in the ledger` }
   if (reversals.unreadable > 0) return { kind: 'withheld', reason: 'journals_not_readable', detail: `${reversals.unreadable} reversal journal(s) could not be read (compacted without a per-account summary)` }
 
@@ -403,6 +459,10 @@ export async function computeAllocatedLevel(input: AllocatedLevelInputs & { clie
     refundsAssumedPostedIds: reversals.assumedRefundIds.slice(0, 50),
     handPostings: handIn.net,
     handPostingCount: handIn.count,
+    openingJournal: opening.visible,
+    openingJournalOrderCount: opening.visibleOrderCount,
+    openingJournalNotYetInLedger: opening.notYetInLedger,
+    openingJournalMissing: opening.missing,
   }
   return { kind: 'compared', expected: expectedAllocatedLevel(breakdown), breakdown, uncertainJournals: reversals.uncertain.slice(0, 50) }
 }

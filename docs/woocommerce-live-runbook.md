@@ -519,6 +519,7 @@ Xero live-from is the **start of a day**, not a VAT period: 00:00 Europe/London 
 1. **[OWNER]** Confirms the day and the instant X.
 2. **[OPS]** Turn off Xeroom's WooCommerce order note: set the option `o3d_xeroom_order_note_off` to true (wp-cli option update, through the store's cron user). Xeroom keeps posting sales invoices and keeps its marker on every order for good.
 3. **[OPS]** Set `XERO_WRITE_ALLOWED_TENANT=<the one tenant>` and `XERO_WRITES_LIVE_FROM=<X>`, restart, then set `wc_invoice_note_enabled=true` and `wc_invoice_document_enabled=true`. Both owners move at X, Xeroom's note off first (step 2), then IMS's on.
+   - **[OPS] Then the Allocated Inventory opening journal.** Once the producer hold is lifted for the allocation journal, run `npm run allocated:opening-journal` (dry run), check the amount, the order count and any order it lists as needing a look with **[OWNER]**, then `npm run allocated:opening-journal -- --date <X day> --apply --yes --by <name>`. It posts one journal, DR Allocated Inventory / CR Inventory, for the value set aside on open orders whose Group A2 debit was only a shadow in the P1 period (those debits never reached Xero, so without it the first Group B reliefs after X take Allocated Inventory negative). It refuses until the switch is on, posts once only, and the nightly Allocated Inventory check then expects it; until it is posted the check reports `allocated_inventory_opening_journal_missing`. Run it before the first daily batch that ships a P1-allocated order. See help-docs/xero-sync.md, "Allocated Inventory opening journal".
 4. **[OPS]** `npm run writers:check -- --json` expecting P2-X exit 0, and `npm run outbound:status`.
 
 ### X detection signals
@@ -531,6 +532,7 @@ Xero live-from is the **start of a day**, not a VAT period: 00:00 Europe/London 
 
 - [ ] `npm run writers:check` exits 0 (phase P2-X).
 - [ ] The first daily batch, bill and journal each post once.
+- [ ] The Allocated Inventory opening journal is posted (`allocated_inventory_opening_journal_missing` is not reported by the nightly check) and the Allocated Inventory balance matches the level IMS expects.
 - [ ] Each order invoiced after X carries **exactly one** invoice note.
 - [ ] Xero sales invoices and credit notes are still Xeroom's alone (IMS never writes them).
 
@@ -544,7 +546,7 @@ A duplicate note; a Qoblex-created document after X; `writers:check` non-zero; a
 2. **[OPS]** Set `o3d_xeroom_order_note_off` back to false (Xeroom's note on again).
 3. **[OWNER]** Reconnects Qoblex's Xero posting.
 
-X rollback does NOT undo: documents already posted to Xero (bills, journals, batches) stay and need credit notes or manual reversals; notes already written to orders; and the opening-balance journal. X is reversible only with these consequences.
+X rollback does NOT undo: documents already posted to Xero (bills, journals, batches) stay and need credit notes or manual reversals; notes already written to orders; the opening-balance journal; and the Allocated Inventory opening journal. X is reversible only with these consequences.
 
 ## After the three steps
 

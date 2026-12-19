@@ -1,4 +1,5 @@
 import { db } from '@/lib/db'
+import { isAllocatedOpeningReference } from '@/lib/domain/accounting/allocated-opening-journal'
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign } from '@/lib/domain/accounting/allocation-debit-passes'
 import { toJsonInputValue } from '@/lib/db/json-input'
 // decimal-boundary-ok: report-only (accounting reconciliation finding details)
@@ -1471,6 +1472,8 @@ export function evaluateAccountingReconciliationRows(
     }
 
     if (!SOURCE_TRACKED_EVENT_TYPES.has(event.type)) continue
+    // The Allocated Inventory opening journal is raised by an operator command, not stamped on any order: it has no source order state by design.
+    if (event.type === 'DAILY_BATCH_INVENTORY_ALLOC' && isAllocatedOpeningReference(event.sourceEntityId)) continue
     const key = sourceKey(event.type, event.sourceEntityType, event.sourceEntityId)
     // o3d-ecow: ...or a legacy bare key that this digest-suffixed id is the Xero spelling of.
     const bridgedKey = DAILY_BATCH_EVENT_TYPES.has(event.type) && event.sourceEntityType === 'DailyBatch'

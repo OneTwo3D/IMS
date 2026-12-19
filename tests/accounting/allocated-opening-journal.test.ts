@@ -1,0 +1,206 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  ALLOCATED_OPENING_REFERENCE_PREFIX,
+  buildAllocatedOpeningJournal,
+  buildAllocatedOpeningReferenceId,
+  classifyOpeningJournal,
+  computeAllocatedOpening,
+  isAllocatedOpeningReference,
+  openingApplyRefusal,
+  openingJournalExpectation,
+  type OpeningJournalClass,
+  type OpeningOrderInput,
+} from '../../lib/domain/accounting/allocated-opening-journal'
+import { ALLOCATED_OPENING_EXIT, runAllocatedOpeningCli } from '../../lib/domain/accounting/allocated-opening-journal-cli'
+
+/**
+ * The Allocated Inventory opening journal: a pure computation of the value set aside on open orders whose A2 debit was only a P1 shadow.
+ * Every arm names the mutation that turns it red.
+ */
+const pass = (amount: string, syncLogId: string | null) => ({ amount, syncLogId, connector: 'xero', accountCode: '640', batchRef: 'A2-x', at: null })
+const order = (id: string, passes: Array<ReturnType<typeof pass>>, extra: Partial<OpeningOrderInput> = {}): OpeningOrderInput => ({
+  id, orderRef: `SO-${id}`, status: 'PROCESSING',
+  allocationBatchAmount: passes.reduce((sum, p) => sum + Number(p.amount), 0), allocationBatchPasses: passes, allocationBatchSyncLogId: passes.at(-1)?.syncLogId ?? null,
+  allocationReversalAmount: null, shipments: [], refunds: [], ...extra,
+})
+const classes = (map: Record<string, OpeningJournalClass>) => (id: string): OpeningJournalClass => map[id] ?? 'missing'
+
+test('a shadow A2 debit on an open order is opened at its full value; a posted A2 debit contributes nothing (mutation: counting posted passes double-debits)', () => {
+  const plan = computeAllocatedOpening({
+    orders: [order('a', [pass('120.50', 'sh1')]), order('b', [pass('80', 'ok1')])],
+    classOf: classes({ sh1: 'shadow', ok1: 'posted' }),
+  })
+  assert.deepEqual(plan.orders.map((o) => [o.orderId, o.amount]), [['a', '120.5000']])
+  assert.equal(plan.journalAmount, 120.5)
+  assert.equal(plan.needsReviewCount, 0)
+})
+
+test('only the shadow passes of a mixed order count (a posted increment is already in the ledger)', () => {
+  const plan = computeAllocatedOpening({
+    orders: [order('m', [pass('50', 'sh1'), pass('5', 'ok1')])],
+    classOf: classes({ sh1: 'shadow', ok1: 'posted' }),
+  })
+  assert.equal(plan.orders[0]!.shadowDebit, '50.0000')
+  assert.equal(plan.journalAmount, 50)
+})
+
+test('a shadow relief is subtracted (neither side reached the ledger); a relief that is or will be in the ledger is NOT, because it needs this debit', () => {
+  const shadowRelief = computeAllocatedOpening({
+    orders: [order('p', [pass('100', 'sh1')], { shipments: [{ allocatedReliefAmount: '30', allocatedReliefSyncLogId: 'bsh' }] })],
+    classOf: classes({ sh1: 'shadow', bsh: 'shadow' }),
+  })
+  assert.equal(shadowRelief.orders[0]!.amount, '70.0000')
+  assert.equal(shadowRelief.orders[0]!.shadowRelief, '30.0000')
+  const postedRelief = computeAllocatedOpening({
+    orders: [order('p', [pass('100', 'sh1')], { shipments: [{ allocatedReliefAmount: '30', allocatedReliefSyncLogId: 'bok' }, { allocatedReliefAmount: '10', allocatedReliefSyncLogId: 'blive' }] })],
+    classOf: classes({ sh1: 'shadow', bok: 'posted', blive: 'live' }),
+  })
+  assert.equal(postedRelief.orders[0]!.amount, '100.0000', 'mutation: subtracting every relief leaves the posted credit with no debit')
+})
+
+test('a relief that raised no credit line at all is subtracted; a fully relieved shadow order opens nothing', () => {
+  const plan = computeAllocatedOpening({
+    orders: [
+      order('n', [pass('100', 'sh1')], { shipments: [{ allocatedReliefAmount: '40', allocatedReliefSyncLogId: null }] }),
+      order('f', [pass('60', 'sh2')], { shipments: [{ allocatedReliefAmount: '60', allocatedReliefSyncLogId: 'bsh' }] }),
+    ],
+    classOf: classes({ sh1: 'shadow', sh2: 'shadow', bsh: 'shadow' }),
+  })
+  assert.deepEqual(plan.orders.map((o) => [o.orderId, o.amount]), [['n', '60.0000']])
+  assert.equal(plan.skipped.length, 0, 'a fully relieved order is not open, and is not a finding either')
+})
+
+test('orders the plan cannot decide are listed, never guessed: gone or unresolved journals, refunded or reversed orders, relief above the debit', () => {
+  const plan = computeAllocatedOpening({
+    orders: [
+      order('gone', [pass('10', 'x1')]),
+      order('failed', [pass('10', 'x2')]),
+      order('refund', [pass('10', 'sh1')], { refunds: [{ allocatedReliefAmount: '4' }] }),
+      order('reversed', [pass('10', 'sh1')], { allocationReversalAmount: '10' }),
+      order('relgone', [pass('10', 'sh1')], { shipments: [{ allocatedReliefAmount: '2', allocatedReliefSyncLogId: 'bx' }] }),
+      order('relfail', [pass('10', 'sh1')], { shipments: [{ allocatedReliefAmount: '2', allocatedReliefSyncLogId: 'bf' }] }),
+      order('over', [pass('10', 'sh1')], { shipments: [{ allocatedReliefAmount: '25', allocatedReliefSyncLogId: 'bsh' }] }),
+      order('cancelled', [pass('10', 'sh1')], { status: 'CANCELLED' }),
+    ],
+    classOf: classes({ x2: 'unresolved', sh1: 'shadow', bf: 'unresolved', bsh: 'shadow' }),
+  })
+  assert.deepEqual(plan.skipped.map((s) => [s.orderId, s.reason]), [
+    ['gone', 'debit_journal_missing'],
+    ['failed', 'debit_journal_unresolved'],
+    ['refund', 'refunded_or_reversed'],
+    ['reversed', 'refunded_or_reversed'],
+    ['relgone', 'relief_journal_missing'],
+    ['relfail', 'relief_journal_unresolved'],
+    ['over', 'relief_exceeds_shadow_debit'],
+    ['cancelled', 'cancelled'],
+  ])
+  assert.equal(plan.orders.length, 0)
+  assert.equal(plan.needsReviewCount, 7, 'a cancelled order is not open and needs no review')
+})
+
+test('an order from before the pass history existed is read from its single journal; an order naming no journal is ignored', () => {
+  const legacy = order('old', [], { allocationBatchPasses: null, allocationBatchAmount: '33', allocationBatchSyncLogId: 'sh1' })
+  const none = order('none', [], { allocationBatchPasses: [], allocationBatchAmount: '9', allocationBatchSyncLogId: null })
+  const plan = computeAllocatedOpening({ orders: [legacy, none], classOf: classes({ sh1: 'shadow' }) })
+  assert.deepEqual(plan.orders.map((o) => o.orderId), ['old'])
+  assert.equal(plan.journalAmount, 33)
+})
+
+test('the journal amount is the sum rounded once to 2 decimals, not a sum of rounded orders', () => {
+  const plan = computeAllocatedOpening({
+    orders: [order('a', [pass('0.3333', 's')]), order('b', [pass('0.3333', 's')]), order('c', [pass('0.3333', 's')])],
+    classOf: classes({ s: 'shadow' }),
+  })
+  assert.equal(plan.totalExact, '0.9999')
+  assert.equal(plan.journalAmount, 1)
+})
+
+test('journal rows classify: a HELD_SHADOW cancelled row is a shadow, a confirmed or asserted one is posted, queued is live, anything else is unresolved, absent is missing', () => {
+  const row = (extra: Record<string, unknown>) => ({ status: 'SYNCED', externalTransactionId: null, settlementBasis: null, abandonedBeforeRemoteCall: null, ...extra }) as never
+  assert.equal(classifyOpeningJournal(row({ status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' })), 'shadow')
+  assert.equal(classifyOpeningJournal(row({ status: 'SYNCED', externalTransactionId: 'J1' })), 'posted')
+  assert.equal(classifyOpeningJournal(row({ status: 'SYNCED', settlementBasis: 'OPERATOR_ASSERTION', externalTransactionId: 'J1' })), 'posted')
+  assert.equal(classifyOpeningJournal(row({ status: 'PENDING' })), 'live')
+  assert.equal(classifyOpeningJournal(row({ status: 'FAILED' })), 'unresolved')
+  assert.equal(classifyOpeningJournal(row({ status: 'CANCELLED' })), 'unresolved', 'a plain cancellation is an abandonment, not a shadow')
+  assert.equal(classifyOpeningJournal(undefined), 'missing')
+})
+
+test('the reference id is stable, order-independent, and not an A2 batch reference', () => {
+  const a = buildAllocatedOpeningReferenceId('2026-12-20', ['o2', 'o1'])
+  assert.equal(a, buildAllocatedOpeningReferenceId('2026-12-20', ['o1', 'o2']))
+  assert.match(a, /^A2OPEN-2026-12-20-[0-9a-f]{8}$/)
+  assert.ok(isAllocatedOpeningReference(a))
+  assert.ok(!isAllocatedOpeningReference('A2-2026-12-20-abcdef12'))
+  assert.equal(ALLOCATED_OPENING_REFERENCE_PREFIX, 'A2OPEN')
+})
+
+test('the journal is DR Allocated Inventory / CR Inventory for the same amount', () => {
+  const j = buildAllocatedOpeningJournal({ date: '2026-12-20', referenceId: 'A2OPEN-2026-12-20-abcdef12', orderCount: 3, amount: 250.4, allocatedAccount: '640', inventoryAccount: '631' })
+  assert.deepEqual(j.lines.map((l) => [l.accountCode, l.debit ?? 0, l.credit ?? 0]), [['640', 250.4, 0], ['631', 0, 250.4]])
+  assert.equal(j.date, '2026-12-20')
+  assert.match(j.narration, /3 open order/)
+})
+
+test('apply refuses: switch off, already recorded, locked day, nothing to open, undecided orders; and proceeds otherwise', () => {
+  const plan = { orders: [{ orderId: 'a' }] as never, journalAmount: 10, needsReviewCount: 0 }
+  const ok = { switchOn: true, alreadyRecorded: false, plan, acceptSkipped: false, lockedDay: false }
+  assert.equal(openingApplyRefusal(ok), null)
+  assert.match(openingApplyRefusal({ ...ok, switchOn: false })!, /switch is not on/)
+  assert.match(openingApplyRefusal({ ...ok, alreadyRecorded: true })!, /never posted twice/)
+  assert.match(openingApplyRefusal({ ...ok, lockedDay: true })!, /locked/)
+  assert.match(openingApplyRefusal({ ...ok, plan: { ...plan, orders: [] as never, journalAmount: 0 } })!, /nothing to open/)
+  assert.match(openingApplyRefusal({ ...ok, plan: { ...plan, needsReviewCount: 2 } })!, /2 order\(s\) could not be decided/)
+  assert.equal(openingApplyRefusal({ ...ok, plan: { ...plan, needsReviewCount: 2 }, acceptSkipped: true }), null)
+})
+
+test('a missing opening journal is expected only after the switch and only while uncovered value remains', () => {
+  const plan = { orders: [{ orderId: 'a' }] as never, journalAmount: 10 }
+  assert.deepEqual(openingJournalExpectation({ switchOn: true, plan, recorded: false }), { kind: 'missing', orderCount: 1, amount: 10, recorded: false })
+  assert.deepEqual(openingJournalExpectation({ switchOn: false, plan, recorded: false }), { kind: 'none' }, 'while the hold is in force Group B credits nothing')
+  assert.deepEqual(openingJournalExpectation({ switchOn: true, plan: { orders: [] as never, journalAmount: 0 }, recorded: true }), { kind: 'none' })
+})
+
+const cliPlan = (journalAmount: number, n: number) => ({
+  orders: Array.from({ length: n }, (_, i) => ({ orderId: `o${i}`, orderRef: `SO-${i}`, shadowDebit: '10.0000', shadowRelief: '0.0000', amount: '10.0000' })),
+  totalExact: journalAmount.toFixed(4), journalAmount, skipped: [{ orderId: 'z', orderRef: 'SO-z', reason: 'debit_journal_missing' as const, detail: 'gone' }], needsReviewCount: 1,
+})
+const harness = (overrides: Record<string, unknown> = {}) => {
+  const out: string[] = []; const err: string[] = []; const applied: unknown[] = []
+  const options = {
+    today: () => '2026-12-20', plan: async () => cliPlan(20, 2), switchOn: () => true,
+    apply: async (input: unknown) => { applied.push(input); return { ok: true as const, referenceId: 'A2OPEN-x', amount: 20, orderCount: 2, syncLogId: 'log1' } },
+    stdout: { log: (l: string) => { out.push(l) } }, stderr: { error: (l: string) => { err.push(l) } }, disconnect: async () => undefined, ...overrides,
+  }
+  return { out, err, applied, options }
+}
+
+test('CLI dry run prints the amount, the order count, the covered and the undecided orders, and applies nothing', async () => {
+  const h = harness()
+  const code = await runAllocatedOpeningCli({ ...h.options, argv: [] })
+  assert.equal(code, ALLOCATED_OPENING_EXIT.ok)
+  assert.equal(h.applied.length, 0)
+  const text = h.out.join('\n')
+  assert.match(text, /DRY RUN/)
+  assert.match(text, /£20\.00 \(base currency\) for 2 order\(s\)/)
+  assert.match(text, /COVER SO-0/)
+  assert.match(text, /REVIEW SO-z \(z\) \[debit_journal_missing\]/)
+})
+
+test('CLI apply needs --yes and --by; with them it applies once and reports the journal; a refusal exits 6 and an empty plan exits 4 on a dry run', async () => {
+  const bare = harness()
+  assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--apply'] }), ALLOCATED_OPENING_EXIT.usage)
+  assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--apply', '--yes'] }), ALLOCATED_OPENING_EXIT.usage)
+  assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--yes'] }), ALLOCATED_OPENING_EXIT.usage)
+  assert.equal(bare.applied.length, 0)
+  const good = harness()
+  assert.equal(await runAllocatedOpeningCli({ ...good.options, argv: ['--apply', '--yes', '--by', 'Owner', '--accept-skipped', '--date', '2026-12-21'] }), ALLOCATED_OPENING_EXIT.ok)
+  assert.deepEqual(good.applied, [{ date: '2026-12-21', by: 'Owner', note: null, acceptSkipped: true }])
+  const refused = harness({ apply: async () => ({ ok: false as const, refused: 'already recorded' }) })
+  assert.equal(await runAllocatedOpeningCli({ ...refused.options, argv: ['--apply', '--yes', '--by', 'Owner'] }), ALLOCATED_OPENING_EXIT.refused)
+  assert.match(refused.err.join('\n'), /Refused: already recorded/)
+  const empty = harness({ plan: async () => ({ ...cliPlan(0, 0), skipped: [], needsReviewCount: 0 }) })
+  assert.equal(await runAllocatedOpeningCli({ ...empty.options, argv: [] }), ALLOCATED_OPENING_EXIT.nothing)
+  assert.equal(await runAllocatedOpeningCli({ ...harness().options, argv: ['--date', '2026-02-30'] }), ALLOCATED_OPENING_EXIT.usage)
+})

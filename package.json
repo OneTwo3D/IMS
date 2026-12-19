@@ -106,6 +106,7 @@
     "refunds:basis:backfill": "tsx scripts/backfill-refund-basis.ts",
     "wc:hand-linked-warehouse-state:backfill": "tsx scripts/backfill-hand-linked-warehouse-state.ts",
     "grir:opening-balance": "tsx scripts/grir-opening-balance.ts",
+    "allocated:opening-journal": "tsx scripts/allocated-opening-journal.ts",
     "check:server-action-auth-bypass": "node scripts/check-server-action-auth-bypass.mjs",
     "check:system-import-capability": "node scripts/check-system-import-capability.mjs",
     "check:server-action-guard-coverage": "tsx --test --experimental-test-module-mocks tests/security/server-action-guard-coverage.test.ts tests/security/server-action-guard-detector.test.ts tests/security/module-graph.test.ts",

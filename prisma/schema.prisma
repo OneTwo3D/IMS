@@ -7097,6 +7097,49 @@ model AllocatedHandPosting {
   @@map("allocated_hand_postings")
 }
 
+/// The OPENING JOURNAL for Allocated Inventory at the Xero switch. While the Xero producer hold is in force the daily batch's Group A2 debit (DR Allocated
+/// Inventory / CR Inventory) is computed and stamped on each order but recorded as a SHADOW and never posted. After the switch Group B relief credits the
+/// account for those orders, so without a matching debit it would go negative. This row records the ONE journal an operator posted at the switch for the
+/// value set aside on the orders whose A2 debit was such a shadow. At most one per connector and account (the unique index makes a second apply a no-op),
+/// and `referenceId` is the journal's own batch reference. `syncLogId` is plain text (no foreign key): the sync row may expire with retention.
+model AllocatedOpeningJournal {
+  id                   String   @id @default(cuid())
+  connector            String
+  accountCode          String   @map("account_code")
+  inventoryAccountCode String   @map("inventory_account_code")
+  /// The journal's date in the ledger (YYYY-MM-DD), the day IMS takes over posting.
+  journalDate          DateTime @map("journal_date") @db.Date
+  /// The journal's amount in the base currency, 2 decimal places, as posted.
+  amountBase           Decimal  @map("amount_base") @db.Decimal(18, 2)
+  orderCount           Int      @map("order_count")
+  referenceId          String   @unique @map("reference_id")
+  syncLogId            String?  @map("sync_log_id")
+  recordedBy           String?  @map("recorded_by")
+  note                 String?
+  createdAt            DateTime @default(now()) @map("created_at")
+  orders               AllocatedOpeningCoverage[]
+
+  @@unique([connector, accountCode])
+  @@map("allocated_opening_journals")
+}
+
+/// One order covered by an opening journal: its shadow A2 debit (`shadowDebit`) less the Group B relief that was itself only a shadow (`shadowRelief`) is
+/// the value the journal debited for it (`amountBase`). `orderId` is unique, so an order is covered once, and plain text (no foreign key) so the record
+/// outlives the order.
+model AllocatedOpeningCoverage {
+  id           String                  @id @default(cuid())
+  journalId    String                  @map("journal_id")
+  orderId      String                  @unique @map("order_id")
+  orderRef     String                  @map("order_ref")
+  amountBase   Decimal                 @map("amount_base") @db.Decimal(18, 4)
+  shadowDebit  Decimal                 @map("shadow_debit") @db.Decimal(18, 4)
+  shadowRelief Decimal                 @map("shadow_relief") @db.Decimal(18, 4)
+  journal      AllocatedOpeningJournal @relation(fields: [journalId], references: [id], onDelete: Cascade)
+
+  @@index([journalId])
+  @@map("allocated_opening_coverage")
+}
+
 /// The OPEN ITEM of the Allocated Inventory level reconciliation: the ledger balance differs from the level IMS expects (open A2 debits on
 /// unshipped orders + the lifetime pin-vs-dispatch spread + recorded hand postings, from a £0 opening) by more than the tolerance. It is
 /// carried forward every night while OPEN and is closed ONLY by an operator's acknowledgement (never by a later night looking clean), so a real

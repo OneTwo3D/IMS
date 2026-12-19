@@ -27,6 +27,8 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   accounting_events: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
   allocated_hand_postings: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
   allocated_level_items: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
+  allocated_opening_journals: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
+  allocated_opening_coverage: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
   accounting_operator_ledger_checks: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
   accounting_journal_confirmations: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
   accounting_relief_decisions: { kind: 'MUST_BE_EMPTY', reason: 'accounting ledger, sync and reconciliation records: business data this runner never writes' },
