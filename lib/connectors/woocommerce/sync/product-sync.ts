@@ -730,6 +730,17 @@ function getFirstImageUrl(images: unknown): string | null {
   return null
 }
 
+/**
+ * A wc/v3 VARIATION carries ONE picture as `image` ({id, src, ...}), not an `images` list, so reading `images`
+ * alone never found it. A list is still accepted, and wins when present, for payloads that do carry one.
+ */
+export function getWcVariationImageUrl(variation: { images?: unknown; image?: unknown }): string | null {
+  const fromList = getFirstImageUrl(variation.images)
+  if (fromList) return fromList
+  const { image } = variation
+  return image && typeof image === 'object' ? getFirstImageUrl([image]) : null
+}
+
 function normalizeAttributeOptions(options: unknown): string[] {
   if (!Array.isArray(options)) return []
   return options
@@ -2030,7 +2041,7 @@ async function applyVariations(
     const depthCm = parseNum(v.dimensions?.length)
     const widthCm = parseNum(v.dimensions?.width)
     const heightCm = parseNum(v.dimensions?.height)
-    const imageUrl = getFirstImageUrl(v.images)
+    const imageUrl = getWcVariationImageUrl(v)
     const gtin = asTrimmedString(v.global_unique_id)
     const ownCustoms = extractWcCustomsFields(v)
     const variantCustoms: WcTradeSnapshot = {

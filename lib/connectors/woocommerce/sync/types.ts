@@ -228,7 +228,9 @@ export type WcVariation = {
   stock_status: string
   weight: string
   dimensions: { length: string; width: string; height: string }
-  images: { id: number; src: string; name: string; alt: string; date_modified_gmt?: string }[]  // WC variation: single-element array
+  /** wc/v3 variations carry one picture as `image` (null/absent when none); `images` is not sent. */
+  image?: { id: number; src: string; name: string; alt: string; date_modified_gmt?: string } | null
+  images?: { id: number; src: string; name: string; alt: string; date_modified_gmt?: string }[]
   date_modified_gmt?: string
   attributes: { id: number; name: string; option: string }[]
   meta_data: WcMeta[]
