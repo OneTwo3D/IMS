@@ -1082,3 +1082,56 @@ test('o3d-4kfh r7: handed a real KIT-ness flip, the connector\'s own transaction
   assert.equal(versionOf('PARENT-KIT'), 9, 'and the KIT above it')
   assert.equal(versionOf('BOM-PARENT'), 4, 'but not the BOM above it — a BOM is a fulfilment leaf')
 })
+
+// --- variation pictures -----------------------------------------------------
+
+test('a variation picture sent as the wc/v3 single `image` object is imported', async () => {
+  const syncWcProductToIms = await loadSync()
+  resetState()
+  variationPages = {
+    '1': [
+      { ...wcVariation(111, 'VAR-1', 'Red'), images: undefined, image: { id: 901, src: 'https://shop.example/wp-content/uploads/red.jpg', name: 'red', alt: '' } },
+      { ...wcVariation(112, 'VAR-2', 'Blue'), images: undefined, image: null },
+    ],
+  }
+
+  const result = await syncWcProductToIms(variableProduct())
+
+  assert.equal(result.success, true, `sync should succeed, got: ${result.error}`)
+  assert.equal(findProductBySku('VAR-1')?.imageUrl, 'https://shop.example/wp-content/uploads/red.jpg')
+  assert.equal(findProductBySku('VAR-2')?.imageUrl ?? null, null, 'a variation with no picture stays empty')
+})
+
+test('a variation payload carrying an `images` list is still read', async () => {
+  const syncWcProductToIms = await loadSync()
+  resetState()
+  variationPages = {
+    '1': [{ ...wcVariation(111, 'VAR-1', 'Red'), images: [{ id: 902, src: 'https://shop.example/list.jpg' }] }, wcVariation(112, 'VAR-2', 'Blue')],
+  }
+
+  const result = await syncWcProductToIms(variableProduct())
+
+  assert.equal(result.success, true, `sync should succeed, got: ${result.error}`)
+  assert.equal(findProductBySku('VAR-1')?.imageUrl, 'https://shop.example/list.jpg')
+})
+
+test('an existing variation imageUrl is kept when the payload has no picture, and replaced when it has one', async () => {
+  const syncWcProductToIms = await loadSync()
+  resetState()
+  state.products.push(
+    imsRow({ id: 'ims-var-1', sku: 'VAR-1', name: 'Parent Widget — Red', type: 'VARIANT', imageUrl: 'https://ims.example/kept.jpg' }),
+    imsRow({ id: 'ims-var-2', sku: 'VAR-2', name: 'Parent Widget — Blue', type: 'VARIANT', imageUrl: 'https://ims.example/old.jpg' }),
+  )
+  variationPages = {
+    '1': [
+      { ...wcVariation(111, 'VAR-1', 'Red'), images: undefined, image: null },
+      { ...wcVariation(112, 'VAR-2', 'Blue'), images: undefined, image: { id: 903, src: 'https://shop.example/new.jpg' } },
+    ],
+  }
+
+  const result = await syncWcProductToIms(variableProduct())
+
+  assert.equal(result.success, true, `sync should succeed, got: ${result.error}`)
+  assert.equal(findProductBySku('VAR-1')?.imageUrl, 'https://ims.example/kept.jpg', 'no picture in the payload must not blank the stored one')
+  assert.equal(findProductBySku('VAR-2')?.imageUrl, 'https://shop.example/new.jpg')
+})
