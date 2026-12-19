@@ -3,7 +3,7 @@
 #
 #   rollback.sh [--force-schema-mismatch]
 #
-# Re-creates the previous slot's container from the recorded image with the CURRENT ims.env (never `docker start`), health-checks it, switches nginx
+# Re-creates the previous slot's container from the recorded image with the CURRENT ims.env (never `docker start`), health-checks it, probes the upload scanner (when FILE_SCAN_MODE=command), switches nginx
 # back, stops the current slot (kept, not removed) and swaps deploy/current and deploy/previous.
 #
 # Refused if any migration applied to the database since `previous` shipped lacks the `-- expand-only` first-line marker: the older
@@ -65,6 +65,10 @@ run_slot "$prev_slot" "$prev_sha" || die "cannot start ${prev_name}"
 if ! wait_http_200 "http://127.0.0.1:${prev_port}/login" "$IMS_HEALTH_TIMEOUT_S"; then
   stop_unless_serving "$prev_slot" || true
   die "${prev_name} did not become healthy; the current release keeps serving"
+fi
+if ! scanner_probe "$prev_name"; then
+  stop_unless_serving "$prev_slot" || true
+  die "the upload scanner is unusable in ${prev_name} (likely: the clamd socket directory is missing on the host or not mounted, the socket permissions deny the container user uid 1001, or the scanner is not installed); the current release keeps serving"
 fi
 if ! switch_upstream "$prev_port"; then
   stop_unless_serving "$prev_slot" || true
