@@ -65,6 +65,13 @@ export async function runAllocatedOpeningCli(options: AllocatedOpeningCliOptions
     stdout.log(`Journal date ${date}: the Xero switch is ${switchOn ? 'ON' : 'OFF'} for that date${switchOn ? '' : ' (apply would be refused: the producer hold still shadows the allocation journal)'}.`)
     stdout.log(`Opening Allocated Inventory: DR Allocated Inventory / CR Inventory £${plan.journalAmount.toFixed(2)} (base currency) for ${plan.orders.length} order(s).`)
     stdout.log(`Plan digest: ${plan.digest}`)
+    if (plan.existingRecord) {
+      const rec = plan.existingRecord
+      const next = rec.state === 'replaceable'
+        ? 'It is PROVEN never to have posted, so applying supersedes it with a new opening journal (the old record and its coverage are replaced in one step).'
+        : 'Apply is refused until it posts or is proven never to have posted: a second journal would risk two live journals.'
+      stdout.log(`Recorded opening journal ${rec.referenceId} (${rec.orderCount} order(s), £${rec.amount.toFixed(2)}) is ${rec.state.toUpperCase()} and is not yet confirmed posted, so its orders are listed below as uncovered. ${next}`)
+    }
     for (const order of plan.orders) stdout.log(`  COVER ${order.orderRef} (${order.orderId}): shadow A2 debit ${order.shadowDebit} - shadow relief ${order.shadowRelief} = ${order.amount}`)
     const review = plan.skipped.filter((entry) => openingSkipNeedsReview(entry.reason))
     const notOpen = plan.skipped.length - review.length

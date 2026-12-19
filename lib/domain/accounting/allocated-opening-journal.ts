@@ -42,9 +42,12 @@ export function isAllocatedOpeningReference(referenceId: string | null | undefin
   return typeof referenceId === 'string' && referenceId.startsWith(`${ALLOCATED_OPENING_REFERENCE_PREFIX}-`)
 }
 
-/** `A2OPEN-<date>-<8 hex of the sorted covered order ids>`. */
-export function buildAllocatedOpeningReferenceId(date: string, orderIds: readonly string[]): string {
-  const digest = createHash('sha256').update([...orderIds].sort().join('|')).digest('hex').slice(0, 8)
+/**
+ * `A2OPEN-<date>-<8 hex of the sorted covered order ids>`. A REPLACEMENT journal (one that supersedes a never-posted earlier one, see
+ * {@link classifyOpeningRecord}) also hashes the id of the sync row it supersedes, so its reference is never the reference of the dead row.
+ */
+export function buildAllocatedOpeningReferenceId(date: string, orderIds: readonly string[], supersedesSyncLogId?: string | null): string {
+  const digest = createHash('sha256').update([...orderIds].sort().join('|') + (supersedesSyncLogId ? `#${supersedesSyncLogId}` : '')).digest('hex').slice(0, 8)
   return `${ALLOCATED_OPENING_REFERENCE_PREFIX}-${date}-${digest}`
 }
 
@@ -69,6 +72,39 @@ export function classifyOpeningJournal(row: LedgerStandingRow | undefined): Open
   if (standing === 'CONFIRMED_POSTED' || standing === 'ASSERTED_POSTED') return 'posted'
   if (standing === 'LIVE_WORK') return 'live'
   return 'unresolved'
+}
+
+/**
+ * WHERE A RECORDED OPENING JOURNAL STANDS, read from its queued sync row (never from the record itself, which is written BEFORE the posting).
+ *
+ *   posted       the ledger answered (or an operator asserted the document exists): the coverage is real, the journal is in Xero.
+ *   queued       PENDING or PROCESSING: owed, not yet in Xero. The coverage is NOT satisfied yet and a second apply is refused (it would be a second live journal).
+ *   failed       FAILED: the daily sync retries it, so it may still post. Not proven absent; a second apply is refused.
+ *   replaceable  PROVEN never posted (cancelled before any remote call, or verified absent): the one state in which a new apply supersedes it.
+ *   unproven     cancelled or otherwise settled WITHOUT proof it never reached the ledger, an operator's NOT_POSTED claim, a shadow, an unreadable row,
+ *                or no row at all. It may be in Xero, so a second apply is refused and the operator is told to establish the fact first.
+ */
+export type OpeningRecordState = 'posted' | 'queued' | 'failed' | 'replaceable' | 'unproven'
+
+/** Classify the sync row an opening record names (undefined = no such row). One reading of the ledger standing table; nothing else decides this. */
+export function classifyOpeningRecord(row: LedgerStandingRow | undefined): OpeningRecordState {
+  if (!row) return 'unproven'
+  const standing = ledgerStanding(row)
+  if (standing === 'CONFIRMED_POSTED' || standing === 'ASSERTED_POSTED') return 'posted'
+  if (standing === 'LIVE_WORK') return 'queued'
+  if (standing === 'PROVEN_NOT_POSTED') return 'replaceable'
+  return row.status === 'FAILED' ? 'failed' : 'unproven'
+}
+
+/** How the missing-opening finding names a record that exists but does not satisfy coverage. */
+export function describeOpeningRecordState(state: OpeningRecordState): string {
+  switch (state) {
+    case 'posted': return 'is posted but does not cover'
+    case 'queued': return 'is queued for Xero and not yet confirmed posted, so it does not yet cover'
+    case 'failed': return 'failed to post (the daily sync retries it) and does not yet cover'
+    case 'replaceable': return 'was cancelled and is proven never to have posted, so it does not cover'
+    case 'unproven': return 'was cancelled or settled without proof it never reached Xero, so it cannot be counted as covering'
+  }
 }
 
 export type OpeningOrderInput = {
@@ -119,6 +155,11 @@ export type AllocatedOpeningPlan = {
   /** The journal's amount in the base currency, 2 decimals (what is posted). 0 when there is nothing to open. */
   journalAmount: number
   skipped: OpeningSkip[]
+  /**
+   * The opening journal already recorded for this connector and account when it is NOT yet confirmed posted, with where it stands. Its orders are
+   * in `orders` (coverage counts only once posted). Set by the store, never by computeAllocatedOpening; not part of the digest.
+   */
+  existingRecord?: { referenceId: string; state: OpeningRecordState; orderCount: number; amount: number } | null
   /** Skipped orders an operator must look at (not counting cancelled orders). */
   needsReviewCount: number
   /** Fingerprint of everything the operator reviews (covered orders, amounts, undecided orders). `apply` recomputes the plan under lock and refuses if it differs. */
@@ -278,29 +319,38 @@ export type OpeningExpectation =
   /** Nothing is owed: the hold is still in force, or no uncovered shadow debit is open. */
   | { kind: 'none' }
   /** The switch is on and shadow debits are open that no opening journal covers. */
-  | { kind: 'missing'; orderCount: number; amount: number; /** An opening journal exists but does not cover these orders. */ recorded: boolean }
+  | { kind: 'missing'; orderCount: number; amount: number; /** An opening journal exists but does not cover these orders. */ recorded: boolean; /** Where the recorded journal stands (only when one is recorded). */ recordState?: OpeningRecordState }
 
 /**
  * Whether the level reconciliation should report an opening journal as missing: only AFTER the switch (while the hold is in force Group B credits
  * nothing, so nothing is owed), and only when the uncovered plan still has value. Pure.
  */
-export function openingJournalExpectation(input: { switchOn: boolean; plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount'>; recorded: boolean }): OpeningExpectation {
+export function openingJournalExpectation(input: { switchOn: boolean; plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount'>; recorded: boolean; recordState?: OpeningRecordState }): OpeningExpectation {
   if (!input.switchOn) return { kind: 'none' }
   if (input.plan.orders.length === 0 || input.plan.journalAmount <= ALLOCATED_OPENING_ORDER_EPSILON) return { kind: 'none' }
-  return { kind: 'missing', orderCount: input.plan.orders.length, amount: input.plan.journalAmount, recorded: input.recorded }
+  return { kind: 'missing', orderCount: input.plan.orders.length, amount: input.plan.journalAmount, recorded: input.recorded, ...(input.recorded && input.recordState ? { recordState: input.recordState } : {}) }
 }
 
 /** Why `apply` refuses, or null when it may proceed. Pure. */
 export function openingApplyRefusal(input: {
   switchOn: boolean
   alreadyRecorded: boolean
+  /** Where the recorded journal stands (read from its sync row). Only `replaceable` lets a new apply through; unset keeps the plain "already recorded" refusal. */
+  recordState?: OpeningRecordState
   plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount' | 'skipped'> & { digest?: string }
   lockedDay: boolean
   /** The digest of the plan the operator reviewed. When given, the plan recomputed under lock must match it. */
   expectedDigest?: string
 }): string | null {
   if (!input.switchOn) return 'The Xero switch is not on for this date: the producer hold still shadows the allocation journal, so a journal posted now would be recorded as another shadow. Apply it after the switch, dated on or after the live-from day.'
-  if (input.alreadyRecorded) return 'An opening journal is already recorded for this connector and account. It is never posted twice; nothing was changed.'
+  if (input.alreadyRecorded && input.recordState !== 'replaceable') {
+    switch (input.recordState) {
+      case 'queued': return 'An opening journal is already queued for Xero for this connector and account and is not yet confirmed posted. A second one would be a second live journal; nothing was changed. Wait for it to post (or be cancelled with proof it never posted), then run the dry run again.'
+      case 'failed': return 'The recorded opening journal failed to post, but the daily sync retries a failed row, so it may still reach Xero. A replacement would risk two live journals; nothing was changed. Fix the cause and let it post, or cancel the sync row before it is ever sent, then run the dry run again.'
+      case 'unproven': return 'The recorded opening journal was cancelled or settled without proof that it never reached Xero (or its sync row cannot be read). It may be in the ledger, so a replacement would risk two live journals; nothing was changed. Establish in Xero whether it posted first.'
+      default: return 'An opening journal is already recorded for this connector and account. It is never posted twice; nothing was changed.'
+    }
+  }
   if (input.lockedDay) return 'The journal date falls in a locked accounting period; choose a later date.'
   if (input.plan.orders.length === 0 || input.plan.journalAmount <= 0) return 'No open order holds an unposted (shadow) Allocated Inventory debit, so there is nothing to open.'
   // NO PARTIAL OPENING: the record is one per connector and account, so an opening posted around undecided orders would block the apply that
