@@ -90,11 +90,11 @@ export function shadowDisplayOrderId(ref: ShadowOrderRef): string {
 }
 
 /**
- * An --orders reference that matched nothing is the operator's own free text, so it gets the same rule as the order number: a purely numeric
- * reference is printed, anything else is shown only by its position in the --orders list.
+ * An --orders reference that matched nothing is never printed, not even a numeric one: an unmatched number may be a phone number or
+ * another personal identifier typed by mistake. It is shown only by its position in the --orders list.
  */
-export function shadowDisplayUnresolvedRef(ref: string, index: number): string {
-  return /^[0-9]{1,20}$/.test(ref) ? ref : `reference ${index + 1} (not shown)`
+export function shadowDisplayUnresolvedRef(_ref: string, index: number): string {
+  return `reference ${index + 1} (not shown)`
 }
 
 const blank = (orderNumber: string, status: ShadowStatus, detail: string | null): ShadowOrderResult => ({
