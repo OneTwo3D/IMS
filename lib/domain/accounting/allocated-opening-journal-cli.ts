@@ -1,7 +1,7 @@
 import { ALLOCATED_OPENING_COMMAND, openingSkipNeedsReview, type AllocatedOpeningPlan } from '@/lib/domain/accounting/allocated-opening-journal'
 
 /**
- * `npm run allocated:opening-journal -- [--date YYYY-MM-DD] [--apply --yes --by <name> [--note <why>]]`
+ * `npm run allocated:opening-journal -- [--date YYYY-MM-DD] [--apply --yes --by <name> --plan-digest <digest> [--note <why>]]`
  *
  * The operator step at the Xero switch (see allocated-opening-journal.ts). DRY RUN BY DEFAULT: prints the amount, the order count, every covered order and
  * every order the plan could not decide, and changes nothing. `--apply --yes --by <name>` posts the one opening journal; it refuses unless the switch is on
@@ -17,7 +17,7 @@ export type AllocatedOpeningCliOptions = {
   today?: () => string
   plan?: () => Promise<AllocatedOpeningPlan>
   switchOn?: (date: string) => boolean
-  apply?: (input: { date: string; by: string; note: string | null}) => Promise<{ ok: true; referenceId: string; amount: number; orderCount: number; syncLogId: string } | { ok: false; refused: string }>
+  apply?: (input: { date: string; by: string; note: string | null; planDigest: string }) => Promise<{ ok: true; referenceId: string; amount: number; orderCount: number; syncLogId: string } | { ok: false; refused: string }>
   stdout?: Out
   stderr?: Err
   disconnect?: () => Promise<void>
@@ -29,22 +29,24 @@ export async function runAllocatedOpeningCli(options: AllocatedOpeningCliOptions
   const stdout = options.stdout ?? console
   const stderr = options.stderr ?? console
   const args = options.argv ?? process.argv.slice(2)
-  const usage = `Usage: ${ALLOCATED_OPENING_COMMAND} -- [--date YYYY-MM-DD] [--apply --yes --by <name> [--note <why>]]`
+  const usage = `Usage: ${ALLOCATED_OPENING_COMMAND} -- [--date YYYY-MM-DD] [--apply --yes --by <name> --plan-digest <digest> [--note <why>]]`
   let date = (options.today ?? londonToday)()
   let by = ''
   let note = ''
+  let planDigest = ''
   let apply = false
   let yes = false
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]
     if (arg === '--apply') apply = true
     else if (arg === '--yes') yes = true
-    else if (arg === '--date' || arg === '--by' || arg === '--note') {
+    else if (arg === '--date' || arg === '--by' || arg === '--note' || arg === '--plan-digest') {
       const value = args[i + 1]
       if (value === undefined || value.startsWith('--')) { stderr.error(`${arg} needs a value. ${usage}`); return ALLOCATED_OPENING_EXIT.usage }
       i += 1
       if (arg === '--date') date = value
       else if (arg === '--by') by = value
+      else if (arg === '--plan-digest') planDigest = value
       else note = value
     } else { stderr.error(`Unknown argument: ${arg}. ${usage}`); return ALLOCATED_OPENING_EXIT.usage }
   }
@@ -53,6 +55,8 @@ export async function runAllocatedOpeningCli(options: AllocatedOpeningCliOptions
   if (apply && !yes) { stderr.error(`--apply needs --yes: it posts a journal to the ledger. ${usage}`); return ALLOCATED_OPENING_EXIT.usage }
   if (apply && by.trim() === '') { stderr.error(`--apply needs --by (who is posting it). ${usage}`); return ALLOCATED_OPENING_EXIT.usage }
 
+  if (apply && planDigest.trim() === '') { stderr.error(`--apply needs --plan-digest <digest> from the dry run you reviewed. ${usage}`); return ALLOCATED_OPENING_EXIT.usage }
+
   try {
     const store = options.plan && options.apply && options.switchOn ? null : await import('@/lib/domain/accounting/allocated-opening-journal-store')
     const plan = await (options.plan ?? (() => store!.planAllocatedOpening()))()
@@ -60,6 +64,7 @@ export async function runAllocatedOpeningCli(options: AllocatedOpeningCliOptions
     stdout.log(apply ? 'APPLY (posts one journal)' : 'DRY RUN (nothing is changed)')
     stdout.log(`Journal date ${date}: the Xero switch is ${switchOn ? 'ON' : 'OFF'} for that date${switchOn ? '' : ' (apply would be refused: the producer hold still shadows the allocation journal)'}.`)
     stdout.log(`Opening Allocated Inventory: DR Allocated Inventory / CR Inventory £${plan.journalAmount.toFixed(2)} (base currency) for ${plan.orders.length} order(s).`)
+    stdout.log(`Plan digest: ${plan.digest}`)
     for (const order of plan.orders) stdout.log(`  COVER ${order.orderRef} (${order.orderId}): shadow A2 debit ${order.shadowDebit} - shadow relief ${order.shadowRelief} = ${order.amount}`)
     const review = plan.skipped.filter((entry) => openingSkipNeedsReview(entry.reason))
     const notOpen = plan.skipped.length - review.length
@@ -67,10 +72,10 @@ export async function runAllocatedOpeningCli(options: AllocatedOpeningCliOptions
     if (notOpen > 0) stdout.log(`  (${notOpen} cancelled order(s) with a shadow debit are not open and are left out.)`)
     if (!apply) {
       stdout.log(review.length > 0 ? `${review.length} order(s) above need a look; apply refuses while any is listed (there is no partial opening).` : 'Nothing needs a look.')
-      stdout.log(`To post it: ${ALLOCATED_OPENING_COMMAND} -- --date ${date} --apply --yes --by <name>`)
+      stdout.log(`Command for this exact plan: ${ALLOCATED_OPENING_COMMAND} -- --date ${date} --apply --yes --by <name> --plan-digest ${plan.digest}`)
       return plan.orders.length === 0 ? ALLOCATED_OPENING_EXIT.nothing : ALLOCATED_OPENING_EXIT.ok
     }
-    const outcome = await (options.apply ?? ((input) => store!.applyAllocatedOpening(input)))({ date, by, note: note.trim() === '' ? null : note })
+    const outcome = await (options.apply ?? ((input) => store!.applyAllocatedOpening(input)))({ date, by, note: note.trim() === '' ? null : note, planDigest: planDigest.trim() })
     if (!outcome.ok) { stderr.error(`Refused: ${outcome.refused}`); return ALLOCATED_OPENING_EXIT.refused }
     stdout.log(`Queued opening journal ${outcome.referenceId} (sync row ${outcome.syncLogId}): £${outcome.amount.toFixed(2)} for ${outcome.orderCount} order(s). The covered orders are recorded; running this again posts nothing.`)
     return ALLOCATED_OPENING_EXIT.ok

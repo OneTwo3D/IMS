@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
+import { parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { isShadowedObligation, ledgerStanding, type LedgerStandingRow } from '@/lib/domain/accounting/ledger-standing'
 import { addMoney, roundQuantity, subtractMoney, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 
@@ -18,6 +18,9 @@ import { addMoney, roundQuantity, subtractMoney, toDecimal, type Decimal } from 
  * The first term is what the ledger never received as a debit. The second is what Group B already "gave back" in the shadow period without the ledger
  * seeing that either (debit and relief both missing, so they cancel and need no opening). A relief that IS (or will be) in the ledger is NOT subtracted:
  * that credit needs the debit this journal supplies, which is the whole point. Orders whose debit already posted contribute nothing.
+ *
+ * PASS HISTORY. An order is only opened from a COMPLETE, CONSISTENT pass history (readable, summing to the recorded amount, every material pass journaled on the
+ * one expected ledger and account); otherwise it is listed as `pass_history_incomplete`, never opened from a partial history.
  *
  * ORDERS THE PLAN WILL NOT DECIDE (listed, never guessed, and `apply` refuses while any is listed: there is no partial opening, because the one-time record would then block a later apply and leave them uncovered for good): a debit or relief
  * journal whose row is gone or whose standing is unproven (failed, cancelled without proof), and an order a refund or reversal touched (the refund path
@@ -83,6 +86,7 @@ export type OpeningOrderInput = {
 export type OpeningSkipReason =
   | 'cancelled'
   | 'refunded_or_reversed'
+  | 'pass_history_incomplete'
   | 'debit_journal_missing'
   | 'debit_journal_unresolved'
   | 'relief_journal_missing'
@@ -117,6 +121,43 @@ export type AllocatedOpeningPlan = {
   skipped: OpeningSkip[]
   /** Skipped orders an operator must look at (not counting cancelled orders). */
   needsReviewCount: number
+  /** Fingerprint of everything the operator reviews (covered orders, amounts, undecided orders). `apply` recomputes the plan under lock and refuses if it differs. */
+  digest: string
+}
+
+/** A stable fingerprint of a plan: every covered order with its amounts, the journal amount and every skipped order with its reason. */
+export function allocatedOpeningPlanDigest(plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount' | 'skipped'>): string {
+  const lines = [
+    `amount=${plan.journalAmount.toFixed(2)}`,
+    ...plan.orders.map((o) => `O|${o.orderId}|${o.shadowDebit}|${o.shadowRelief}|${o.amount}`),
+    ...plan.skipped.map((s) => `S|${s.orderId}|${s.reason}`),
+  ].sort()
+  return createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
+}
+
+/**
+ * A COMPLETE, CONSISTENT A2 PASS HISTORY, or the reason it is not. The opening amount is the sum of the shadow passes, so it is only as good as the
+ * history: it must be readable, sum to the recorded cumulative amount, and every material pass must name a journal on the one expected ledger and account.
+ * (Whether each named journal is a shadow is decided by the caller from the journal rows.)
+ */
+export function allocationPassHistoryProblem(order: Pick<OpeningOrderInput, 'allocationBatchAmount' | 'allocationBatchPasses'>, expected?: { connector: string; accountCode: string | null }): string | null {
+  const passes = parseAllocationDebitPasses(order.allocationBatchPasses)
+  if (!passes || passes.length === 0) return 'the order has no readable A2 pass history, so the value its shadow journals covered cannot be established'
+  const recorded = num(order.allocationBatchAmount)
+  const summed = sumAllocationDebitPasses(passes)
+  if (Math.abs(summed - recorded) > ALLOCATED_OPENING_ORDER_EPSILON) return `the A2 passes sum to ${summed.toFixed(4)} but the order records ${recorded.toFixed(4)}`
+  let connector: string | null = null
+  let account: string | null = null
+  for (const pass of passes) {
+    if (Math.abs(pass.amount) <= 0) continue
+    if (pass.syncLogId === null) return `an A2 pass of ${pass.amount.toFixed(4)} raised no journal, so its debit is not on record anywhere`
+    if (pass.connector === null || pass.accountCode === null) return `the A2 pass journal ${pass.syncLogId} does not record its ledger or account`
+    if (expected && (pass.connector !== expected.connector || (expected.accountCode !== null && pass.accountCode !== expected.accountCode))) return `the A2 pass journal ${pass.syncLogId} targets ${pass.connector}/${pass.accountCode}, not ${expected.connector}/${expected.accountCode ?? 'the mapped account'}`
+    if ((connector !== null && connector !== pass.connector) || (account !== null && account !== pass.accountCode)) return 'the A2 passes name different ledgers or accounts'
+    connector = pass.connector
+    account = pass.accountCode
+  }
+  return null
 }
 
 const num = (value: unknown): number => {
@@ -131,6 +172,8 @@ const num = (value: unknown): number => {
 export function computeAllocatedOpening(input: {
   orders: readonly OpeningOrderInput[]
   classOf: (syncLogId: string) => OpeningJournalClass
+  /** The ledger and Allocated Inventory account the passes must have debited. */
+  expected?: { connector: string; accountCode: string | null }
 }): AllocatedOpeningPlan {
   const lines: OpeningOrderLine[] = []
   const skipped: OpeningSkip[] = []
@@ -143,14 +186,14 @@ export function computeAllocatedOpening(input: {
     let shadowDebit: Decimal = toDecimal(0)
     let sawShadow = false
     let undecided: { reason: OpeningSkipReason; detail: string } | null = null
-    const passes = parseAllocationDebitPasses(order.allocationBatchPasses)
-    const debits: Array<{ id: string; amount: number }> = []
-    if (passes) {
-      for (const pass of passes) if (pass.syncLogId !== null && Math.abs(pass.amount) > 0) debits.push({ id: pass.syncLogId, amount: pass.amount })
-    } else if (order.allocationBatchSyncLogId && num(order.allocationBatchAmount) > 0) {
-      // Before the pass history existed the single latest journal stands for the recorded amount.
-      debits.push({ id: order.allocationBatchSyncLogId, amount: num(order.allocationBatchAmount) })
+    const historyProblem = allocationPassHistoryProblem(order, input.expected)
+    if (historyProblem) {
+      if (order.status === 'CANCELLED') skip('cancelled', 'the order is cancelled, so nothing will relieve its debit')
+      else skip('pass_history_incomplete', historyProblem)
+      continue
     }
+    const debits: Array<{ id: string; amount: number }> = []
+    for (const pass of parseAllocationDebitPasses(order.allocationBatchPasses) ?? []) if (pass.syncLogId !== null && Math.abs(pass.amount) > 0) debits.push({ id: pass.syncLogId, amount: pass.amount })
     for (const debit of debits) {
       const kind = input.classOf(debit.id)
       if (kind === 'shadow') { shadowDebit = addMoney(shadowDebit, debit.amount); sawShadow = true }
@@ -194,12 +237,14 @@ export function computeAllocatedOpening(input: {
     })
   }
 
+  const journalAmount = roundQuantity(total, 2).toNumber()
   return {
     orders: lines,
     totalExact: roundQuantity(total, 4).toFixed(4),
-    journalAmount: roundQuantity(total, 2).toNumber(),
+    journalAmount,
     skipped,
     needsReviewCount: skipped.filter((entry) => openingSkipNeedsReview(entry.reason)).length,
+    digest: allocatedOpeningPlanDigest({ orders: lines, journalAmount, skipped }),
   }
 }
 
@@ -249,8 +294,10 @@ export function openingJournalExpectation(input: { switchOn: boolean; plan: Pick
 export function openingApplyRefusal(input: {
   switchOn: boolean
   alreadyRecorded: boolean
-  plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount' | 'skipped'>
+  plan: Pick<AllocatedOpeningPlan, 'orders' | 'journalAmount' | 'skipped'> & { digest?: string }
   lockedDay: boolean
+  /** The digest of the plan the operator reviewed. When given, the plan recomputed under lock must match it. */
+  expectedDigest?: string
 }): string | null {
   if (!input.switchOn) return 'The Xero switch is not on for this date: the producer hold still shadows the allocation journal, so a journal posted now would be recorded as another shadow. Apply it after the switch, dated on or after the live-from day.'
   if (input.alreadyRecorded) return 'An opening journal is already recorded for this connector and account. It is never posted twice; nothing was changed.'
@@ -260,5 +307,6 @@ export function openingApplyRefusal(input: {
   // covers them later and leave them uncovered for good. Resolve every listed order first (or let them leave the plan), then apply once.
   const review = input.plan.skipped.filter((entry) => openingSkipNeedsReview(entry.reason))
   if (review.length > 0) return `${review.length} order(s) could not be decided, and a partial opening is not allowed (it could never be completed later): ${review.map((entry) => `${entry.orderRef} (${entry.orderId}) [${entry.reason}]`).join('; ')}. Resolve them and run the dry run again.`
+  if (input.expectedDigest !== undefined && input.plan.digest !== input.expectedDigest) return `The plan changed since you reviewed it (reviewed digest ${input.expectedDigest}, now ${input.plan.digest ?? 'unknown'}): an order was stamped, changed or left the plan. Nothing was changed. Run the dry run again, review it, and apply with the new digest.`
   return null
 }

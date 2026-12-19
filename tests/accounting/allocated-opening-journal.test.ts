@@ -5,6 +5,7 @@ import {
   buildAllocatedOpeningJournal,
   buildAllocatedOpeningReferenceId,
   classifyOpeningJournal,
+  allocatedOpeningPlanDigest,
   computeAllocatedOpening,
   isAllocatedOpeningReference,
   openingApplyRefusal,
@@ -18,7 +19,7 @@ import { ALLOCATED_OPENING_EXIT, runAllocatedOpeningCli } from '../../lib/domain
  * The Allocated Inventory opening journal: a pure computation of the value set aside on open orders whose A2 debit was only a P1 shadow.
  * Every arm names the mutation that turns it red.
  */
-const pass = (amount: string, syncLogId: string | null) => ({ amount, syncLogId, connector: 'xero', accountCode: '640', batchRef: 'A2-x', at: null })
+const pass = (amount: string, syncLogId: string | null): { amount: string; syncLogId: string | null; connector: string | null; accountCode: string | null; batchRef: string; at: null } => ({ amount, syncLogId, connector: 'xero', accountCode: '640', batchRef: 'A2-x', at: null })
 const order = (id: string, passes: Array<ReturnType<typeof pass>>, extra: Partial<OpeningOrderInput> = {}): OpeningOrderInput => ({
   id, orderRef: `SO-${id}`, status: 'PROCESSING',
   allocationBatchAmount: passes.reduce((sum, p) => sum + Number(p.amount), 0), allocationBatchPasses: passes, allocationBatchSyncLogId: passes.at(-1)?.syncLogId ?? null,
@@ -99,12 +100,52 @@ test('orders the plan cannot decide are listed, never guessed: gone or unresolve
   assert.equal(plan.needsReviewCount, 7, 'a cancelled order is not open and needs no review')
 })
 
-test('an order from before the pass history existed is read from its single journal; an order naming no journal is ignored', () => {
-  const legacy = order('old', [], { allocationBatchPasses: null, allocationBatchAmount: '33', allocationBatchSyncLogId: 'sh1' })
-  const none = order('none', [], { allocationBatchPasses: [], allocationBatchAmount: '9', allocationBatchSyncLogId: null })
-  const plan = computeAllocatedOpening({ orders: [legacy, none], classOf: classes({ sh1: 'shadow' }) })
-  assert.deepEqual(plan.orders.map((o) => o.orderId), ['old'])
-  assert.equal(plan.journalAmount, 33)
+test('an order with an incomplete, unjournaled or inconsistent pass history is listed for review, never opened (mutation: opening from a partial history)', () => {
+  const expected = { connector: 'xero', accountCode: '640' }
+  const plan = computeAllocatedOpening({
+    orders: [
+      order('nohist', [], { allocationBatchPasses: null, allocationBatchAmount: '33', allocationBatchSyncLogId: 'sh1' }),
+      order('empty', [], { allocationBatchPasses: [], allocationBatchAmount: '9', allocationBatchSyncLogId: null }),
+      order('unjournaled', [pass('40', 'sh1'), pass('10', null)]),
+      order('sum', [pass('40', 'sh1')], { allocationBatchAmount: '55' }),
+      order('acct', [pass('40', 'sh1'), { ...pass('5', 'sh1'), accountCode: '999' }]),
+      order('ledger', [{ ...pass('40', 'sh1'), connector: 'qbo' }]),
+      order('noconn', [{ ...pass('40', 'sh1'), connector: null }]),
+      order('mixed', [pass('40', 'sh1'), { ...pass('5', 'sh1'), connector: 'qbo', accountCode: '640' }]),
+      order('cancelled', [pass('10', null)], { status: 'CANCELLED' }),
+      order('good', [pass('40', 'sh1'), pass('5', 'sh1')]),
+    ],
+    classOf: classes({ sh1: 'shadow' }),
+    expected,
+  })
+  assert.deepEqual(plan.skipped.map((s) => [s.orderId, s.reason]), [
+    ['nohist', 'pass_history_incomplete'], ['empty', 'pass_history_incomplete'], ['unjournaled', 'pass_history_incomplete'], ['sum', 'pass_history_incomplete'],
+    ['acct', 'pass_history_incomplete'], ['ledger', 'pass_history_incomplete'], ['noconn', 'pass_history_incomplete'], ['mixed', 'pass_history_incomplete'], ['cancelled', 'cancelled'],
+  ])
+  assert.deepEqual(plan.orders.map((o) => [o.orderId, o.amount]), [['good', '45.0000']])
+  assert.equal(plan.needsReviewCount, 8)
+  // and apply refuses through the same path as any undecided order
+  const refusal = openingApplyRefusal({ switchOn: true, alreadyRecorded: false, plan, lockedDay: false })
+  assert.match(refusal!, /8 order\(s\) could not be decided.*SO-nohist \(nohist\) \[pass_history_incomplete\].*SO-unjournaled/)
+})
+
+test('without an expected account the passes must still agree with one another', () => {
+  const plan = computeAllocatedOpening({ orders: [order('x', [pass('10', 's'), { ...pass('5', 's'), accountCode: '641' }])], classOf: classes({ s: 'shadow' }) })
+  assert.equal(plan.skipped[0]!.reason, 'pass_history_incomplete')
+})
+
+test('the plan digest changes when an eligible order or any amount changes, and not otherwise (mutation: digest ignoring amounts or orders)', () => {
+  const base = () => computeAllocatedOpening({ orders: [order('a', [pass('10', 's')]), order('b', [pass('20', 's')])], classOf: classes({ s: 'shadow' }) })
+  const one = base()
+  assert.equal(one.digest, base().digest)
+  assert.equal(one.digest, allocatedOpeningPlanDigest(one))
+  const late = computeAllocatedOpening({ orders: [order('a', [pass('10', 's')]), order('b', [pass('20', 's')]), order('c', [pass('1', 's')])], classOf: classes({ s: 'shadow' }) })
+  const changed = computeAllocatedOpening({ orders: [order('a', [pass('10', 's')]), order('b', [pass('20.5', 's')])], classOf: classes({ s: 'shadow' }) })
+  const lost = computeAllocatedOpening({ orders: [order('a', [pass('10', 's')])], classOf: classes({ s: 'shadow' }) })
+  const undecided = computeAllocatedOpening({ orders: [order('a', [pass('10', 's')]), order('b', [pass('20', 's')]), order('u', [pass('1', 'gone')])], classOf: classes({ s: 'shadow' }) })
+  assert.equal(new Set([one.digest, late.digest, changed.digest, lost.digest, undecided.digest]).size, 5)
+  assert.match(openingApplyRefusal({ switchOn: true, alreadyRecorded: false, plan: late, lockedDay: false, expectedDigest: one.digest })!, /plan changed since you reviewed it/)
+  assert.equal(openingApplyRefusal({ switchOn: true, alreadyRecorded: false, plan: one, lockedDay: false, expectedDigest: one.digest }), null)
 })
 
 test('the journal amount is the sum rounded once to 2 decimals, not a sum of rounded orders', () => {
@@ -166,7 +207,7 @@ test('a missing opening journal is expected only after the switch and only while
 
 const cliPlan = (journalAmount: number, n: number) => ({
   orders: Array.from({ length: n }, (_, i) => ({ orderId: `o${i}`, orderRef: `SO-${i}`, shadowDebit: '10.0000', shadowRelief: '0.0000', amount: '10.0000' })),
-  totalExact: journalAmount.toFixed(4), journalAmount, skipped: [{ orderId: 'z', orderRef: 'SO-z', reason: 'debit_journal_missing' as const, detail: 'gone' }], needsReviewCount: 1,
+  totalExact: journalAmount.toFixed(4), journalAmount, digest: 'dig1', skipped: [{ orderId: 'z', orderRef: 'SO-z', reason: 'debit_journal_missing' as const, detail: 'gone' }], needsReviewCount: 1,
 })
 const harness = (overrides: Record<string, unknown> = {}) => {
   const out: string[] = []; const err: string[] = []; const applied: unknown[] = []
@@ -186,6 +227,7 @@ test('CLI dry run prints the amount, the order count, the covered and the undeci
   const text = h.out.join('\n')
   assert.match(text, /DRY RUN/)
   assert.match(text, /£20\.00 \(base currency\) for 2 order\(s\)/)
+  assert.match(text, /Plan digest: dig1/)
   assert.match(text, /COVER SO-0/)
   assert.match(text, /REVIEW SO-z \(z\) \[debit_journal_missing\]/)
 })
@@ -194,14 +236,15 @@ test('CLI apply needs --yes and --by; with them it applies once and reports the 
   const bare = harness()
   assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--apply'] }), ALLOCATED_OPENING_EXIT.usage)
   assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--apply', '--yes'] }), ALLOCATED_OPENING_EXIT.usage)
+  assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--apply', '--yes', '--by', 'Owner'] }), ALLOCATED_OPENING_EXIT.usage, 'apply without the reviewed plan digest')
   assert.equal(await runAllocatedOpeningCli({ ...bare.options, argv: ['--yes'] }), ALLOCATED_OPENING_EXIT.usage)
   assert.equal(bare.applied.length, 0)
   const good = harness()
-  assert.equal(await runAllocatedOpeningCli({ ...good.options, argv: ['--apply', '--yes', '--by', 'Owner', '--date', '2026-12-21'] }), ALLOCATED_OPENING_EXIT.ok)
-  assert.deepEqual(good.applied, [{ date: '2026-12-21', by: 'Owner', note: null }])
-  assert.equal(await runAllocatedOpeningCli({ ...harness().options, argv: ['--apply', '--yes', '--by', 'Owner', '--accept-skipped'] }), ALLOCATED_OPENING_EXIT.usage)
+  assert.equal(await runAllocatedOpeningCli({ ...good.options, argv: ['--apply', '--yes', '--by', 'Owner', '--plan-digest', 'dig1', '--date', '2026-12-21'] }), ALLOCATED_OPENING_EXIT.ok)
+  assert.deepEqual(good.applied, [{ date: '2026-12-21', by: 'Owner', note: null, planDigest: 'dig1' }])
+  assert.equal(await runAllocatedOpeningCli({ ...harness().options, argv: ['--apply', '--yes', '--by', 'Owner', '--plan-digest', 'dig1', '--accept-skipped'] }), ALLOCATED_OPENING_EXIT.usage)
   const refused = harness({ apply: async () => ({ ok: false as const, refused: 'already recorded' }) })
-  assert.equal(await runAllocatedOpeningCli({ ...refused.options, argv: ['--apply', '--yes', '--by', 'Owner'] }), ALLOCATED_OPENING_EXIT.refused)
+  assert.equal(await runAllocatedOpeningCli({ ...refused.options, argv: ['--apply', '--yes', '--by', 'Owner', '--plan-digest', 'dig1'] }), ALLOCATED_OPENING_EXIT.refused)
   assert.match(refused.err.join('\n'), /Refused: already recorded/)
   const empty = harness({ plan: async () => ({ ...cliPlan(0, 0), skipped: [], needsReviewCount: 0 }) })
   assert.equal(await runAllocatedOpeningCli({ ...empty.options, argv: [] }), ALLOCATED_OPENING_EXIT.nothing)

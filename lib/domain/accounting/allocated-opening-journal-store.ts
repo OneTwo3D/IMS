@@ -2,6 +2,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import { parseAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
+import { ACCOUNTING_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import {
   buildAllocatedOpeningJournal,
@@ -30,12 +31,21 @@ const LOG_CHUNK = 500
 
 type PlanClient = Pick<typeof db, 'salesOrder' | 'accountingSyncLog' | 'allocatedOpeningCoverage'>
 
+/** The ledger and Allocated Inventory account the A2 passes must name. */
+export type OpeningExpected = { connector: string; accountCode: string | null }
+
 /** Is the Xero producer hold lifted for the allocation journal on `date`? (The hold shadows it; live and not-enforced both post.) */
 export function allocationJournalSwitchOn(date: string, env?: Record<string, string | undefined>, now?: Date): boolean {
   return xeroProducerSeamVerdict({ connector: OPENING_CONNECTOR, type: 'DAILY_BATCH_INVENTORY_ALLOC', payload: { date }, ...(env ? { env } : {}), ...(now ? { now } : {}) }).kind !== 'shadow'
 }
 
-export async function planAllocatedOpening(client: PlanClient = db): Promise<AllocatedOpeningPlan> {
+/** The mapped Allocated Inventory account, or null when it cannot be read (the connector is then still checked, the account is not). */
+async function mappedAllocatedAccountOrNull(): Promise<string | null> {
+  try { return (await (await import('@/lib/connectors/xero/settings')).getXeroSettings()).xero_allocated_inventory_account.trim() || null } catch { return null }
+}
+
+export async function planAllocatedOpening(client: PlanClient = db, expectedInput?: OpeningExpected): Promise<AllocatedOpeningPlan> {
+  const expected = expectedInput ?? { connector: OPENING_CONNECTOR, accountCode: await mappedAllocatedAccountOrNull() }
   const covered = new Set((await client.allocatedOpeningCoverage.findMany({ select: { orderId: true } })).map((row) => row.orderId))
   const inputs: OpeningOrderInput[] = []
   const logIds = new Set<string>()
@@ -82,7 +92,7 @@ export async function planAllocatedOpening(client: PlanClient = db): Promise<All
     const found = new Map(logs.map((log) => [log.id, log]))
     for (const id of chunk) classes.set(id, classifyOpeningJournal(found.get(id) as never))
   }
-  return computeAllocatedOpening({ orders: inputs, classOf: (id) => classes.get(id) ?? 'missing' })
+  return computeAllocatedOpening({ orders: inputs, classOf: (id) => classes.get(id) ?? 'missing', expected })
 }
 
 export type ApplyOpeningInput = {
@@ -90,8 +100,13 @@ export type ApplyOpeningInput = {
   date: string
   by: string
   note: string | null
+  /** The digest of the plan the operator reviewed (printed by the dry run). The plan recomputed under lock must match it, or nothing is written. */
+  planDigest: string
   /** Test seams. */
   lockDate?: () => Promise<string | null>
+  /** Test seam: the client and plan reader (default: the real db and planAllocatedOpening). */
+  client?: Pick<typeof db, '$transaction'>
+  planFn?: (client: PlanClient, expected: OpeningExpected) => Promise<AllocatedOpeningPlan>
   env?: Record<string, string | undefined>
 }
 
@@ -108,24 +123,31 @@ export async function applyAllocatedOpening(input: ApplyOpeningInput): Promise<A
   if (allocatedAccount === inventoryAccount) return { ok: false, refused: 'The Allocated Inventory and Inventory accounts are the same account; the journal would move nothing.' }
   const lockDate = input.lockDate ? await input.lockDate() : (await (await import('@/lib/connectors/xero/books-lock-date')).refreshXeroBooksLockDate(settings.xero_books_lock_date)).lockDate
 
-  const existing = await db.allocatedOpeningJournal.findUnique({ where: { connector_accountCode: { connector: OPENING_CONNECTOR, accountCode: allocatedAccount } }, select: { id: true } })
-  const plan = await planAllocatedOpening()
-  const refusal = openingApplyRefusal({
-    switchOn: allocationJournalSwitchOn(input.date, input.env),
-    alreadyRecorded: existing !== null,
-    plan,
-    lockedDay: isOnOrBeforeLock(input.date, lockDate),
-  })
-  if (refusal) return { ok: false, refused: refusal }
-
-  const referenceId = buildAllocatedOpeningReferenceId(input.date, plan.orders.map((order) => order.orderId))
-  const payload = buildAllocatedOpeningJournal({ date: input.date, referenceId, orderCount: plan.orders.length, amount: plan.journalAmount, allocatedAccount, inventoryAccount })
   const { createPendingSyncLog } = await import('@/lib/connectors/xero/daily-sync')
   const { getBaseCurrencyCode } = await import('@/lib/base-currency')
   const currency = await getBaseCurrencyCode()
+  const client = input.client ?? db
+  const readPlan = input.planFn ?? planAllocatedOpening
+  const expected: OpeningExpected = { connector: OPENING_CONNECTOR, accountCode: allocatedAccount }
 
   try {
-    return await db.$transaction(async (tx) => {
+    return await client.$transaction(async (tx) => {
+      // SERIALISE AGAINST THE A2 WRITERS. The daily batch (which stamps A2 passes on orders) holds this same accounting-write lock for the whole run, and
+      // refund creation takes it to commit, so once we hold it no A2 stamp, refund or relief can land until we commit. Then the plan is recomputed HERE, in
+      // this transaction, and must equal the plan the operator reviewed: an order stamped between the dry run and now changes the digest and nothing is written.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ACCOUNTING_WRITE_LOCK_KEY})`
+      const existing = await tx.allocatedOpeningJournal.findUnique({ where: { connector_accountCode: { connector: OPENING_CONNECTOR, accountCode: allocatedAccount } }, select: { id: true } })
+      const plan = await readPlan(tx as never, expected)
+      const refusal = openingApplyRefusal({
+        switchOn: allocationJournalSwitchOn(input.date, input.env),
+        alreadyRecorded: existing !== null,
+        plan,
+        lockedDay: isOnOrBeforeLock(input.date, lockDate),
+        expectedDigest: input.planDigest,
+      })
+      if (refusal) return { ok: false as const, refused: refusal }
+      const referenceId = buildAllocatedOpeningReferenceId(input.date, plan.orders.map((order) => order.orderId))
+      const payload = buildAllocatedOpeningJournal({ date: input.date, referenceId, orderCount: plan.orders.length, amount: plan.journalAmount, allocatedAccount, inventoryAccount })
       // The record and its coverage FIRST: the unique index on (connector, account) makes a second apply fail here, before any journal is queued, and the
       // whole transaction (journal included) rolls back.
       const journal = await tx.allocatedOpeningJournal.create({
