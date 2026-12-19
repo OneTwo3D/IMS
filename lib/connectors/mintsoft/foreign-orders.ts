@@ -12,6 +12,12 @@
  * real created field (never OrderDate, the channel's order date, which for a late-created order predates S): with none readable the row is counted as
  * foreign and undated unless IMS holds a link with that exact ID.
  *
+ * The field live `GET /api/Order/List` rows actually carry is `AtNewDate` (checked 2026-12-19): the time the order entered Mintsoft (status NEW), about
+ * one second after OrderDate. It is a zone-less value with 7 fractional digits (e.g. `2026-12-18T20:53:54.6045913`); the reader truncates
+ * the fraction to milliseconds before parsing. The zone is NOT proven (December cannot tell London from UTC), so a zone-less value is read as the later of the
+ * London and the UTC reading, so an order is never shown earlier than it could be. FAIL-CLOSED CONSEQUENCE (to be confirmed on stage): if an order put back to NEW after S gets a fresh AtNewDate, an order IMS
+ * holds no link for and that was created before S counts as foreign after that: the check goes red, it is never hidden.
+ *
  * A row is LINKED when IMS holds a Mintsoft push link whose external order id equals the row's ID, or (only where the link has NO id yet) whose external
  * order number equals the row's order number. A row whose number matches a link that carries a DIFFERENT id is a DUPLICATE of an order IMS made: it is
  * counted as foreign (and in `duplicates`), never as linked. The reader never writes anything, never mints a key (reads use the stored key) and returns counts only: no order
@@ -29,7 +35,7 @@ const TENANT_ZONE = 'Europe/London'
 /** The window sent to Mintsoft starts this much before S, which absorbs a clock or zone slip; the count itself is judged against S exactly. */
 const LOOKBACK_MS = 3 * 3_600_000
 /** The fields that can carry the creation time, in order of preference. */
-const CREATED_FIELDS = ['CreatedDate', 'DateCreated', 'Created'] as const
+const CREATED_FIELDS = ['CreatedDate', 'DateCreated', 'Created', 'AtNewDate'] as const
 
 export type ForeignOrderRead = {
   /** Rows of our client read. */
@@ -67,25 +73,40 @@ const asText = (value: unknown): string | null => {
   return null
 }
 
+/** Keeps at most 3 fractional digits (Mintsoft sends 7). It never rounds, so a value cannot move across the next second or across S. */
+export function truncateFraction(text: string): string {
+  return text.replace(/(\.\d{3})\d+/, '$1')
+}
+
+/** Earliest year accepted as a real creation time: a .NET empty default (0001-01-01) is not one. */
+const MIN_PLAUSIBLE_YEAR = 2000
+
 /**
- * The creation instant of a Mintsoft row, or null. A value with no zone is the tenant's wall-clock time (Europe/London): it is read as UTC-offset by the
- * zone's offset at that moment, found by comparing the formatted tenant time of the UTC reading.
+ * The creation instant of a Mintsoft row, or null. A value that is not a full date and time, is not a real date, or is implausibly old is skipped (the next
+ * field is tried; with none left the row is undated). A zoned value is exact. A value with NO zone is read FAIL-CLOSED: the zone is not proven (see the header),
+ * so it is read both as Europe/London wall-clock and as plain UTC and the LATER instant is taken, so an order is never shown earlier than it could be. This also
+ * takes the later reading in the spring-forward hour that does not exist and in the fall-back hour that happens twice.
  */
 export function mintsoftRowCreatedAt(row: Record<string, unknown>): Date | null {
   for (const field of CREATED_FIELDS) {
     const raw = row[field]
     if (typeof raw !== 'string' || raw.trim() === '') continue
-    const text = raw.trim()
+    const text = truncateFraction(raw.trim().replace(' ', 'T'))
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(text)) continue // date-only or not a date: never read as midnight
+    let at: Date
     if (/Z$|[+-]\d\d:?\d\d$/.test(text)) {
-      const at = new Date(text)
-      if (!Number.isNaN(at.getTime())) return at
-      continue
+      at = new Date(text)
+    } else {
+      const asUtc = new Date(`${text}Z`)
+      if (Number.isNaN(asUtc.getTime())) continue
+      // formatTenantCursor drops the milliseconds, so the offset is taken from the whole-second reading (else the fraction would be applied twice).
+      const wholeSecond = Math.floor(asUtc.getTime() / 1000) * 1000
+      const wall = Date.parse(`${formatTenantCursor(new Date(wholeSecond))}Z`)
+      const asLondon = new Date(asUtc.getTime() - (wall - wholeSecond))
+      at = new Date(Math.max(asUtc.getTime(), asLondon.getTime()))
     }
-    const asUtc = new Date(`${text.replace(' ', 'T')}Z`)
-    if (Number.isNaN(asUtc.getTime())) continue
-    // asUtc is the wall-clock reading placed on the UTC axis; the true instant is earlier by the tenant's offset at that time.
-    const wall = Date.parse(`${formatTenantCursor(asUtc)}Z`)
-    return new Date(asUtc.getTime() - (wall - asUtc.getTime()))
+    if (!Number.isFinite(at.getTime()) || at.getUTCFullYear() < MIN_PLAUSIBLE_YEAR) continue
+    return at
   }
   return null
 }
@@ -130,7 +151,7 @@ export async function readMintsoftForeignOrders(since: Date, deps: ForeignOrderD
     }
     out.scanned += rows.length
     // Only a row that could be foreign needs the link lookup: created at or after S, or with no readable creation time.
-    const candidates = rows.filter((row) => row.createdAt === null || row.createdAt.getTime() >= since.getTime())
+    const candidates = rows.filter((row) => row.createdAt === null || !Number.isFinite(row.createdAt.getTime()) || row.createdAt.getTime() >= since.getTime())
     if (candidates.length > 0) {
       const known = await linked(candidates.map((row) => row.id), candidates.map((row) => row.number))
       for (const row of candidates) {
@@ -139,7 +160,7 @@ export async function readMintsoftForeignOrders(since: Date, deps: ForeignOrderD
         if (row.createdAt !== null && known.numbers.has(row.number)) continue
         out.foreign += 1
         if (known.numbersWithOtherId?.has(row.number)) out.duplicates += 1
-        if (row.createdAt === null) out.undated += 1
+        if (row.createdAt === null || !Number.isFinite(row.createdAt.getTime())) out.undated += 1
       }
     }
     if (page.length < PAGE_LIMIT) return out
