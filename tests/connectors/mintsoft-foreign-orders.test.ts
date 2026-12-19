@@ -93,3 +93,36 @@ test('an undated row is spared only by an exact id link, never by a number-only 
   const out = await readMintsoftForeignOrders(S, reader([[row(1, 'W1', null), row(2, 'W2', null)]], { ids: ['1'], numbers: ['W2'] }).deps)
   assert.deepEqual([out.foreign, out.undated], [1, 1])
 })
+
+// A real-shaped Order/List row (live read 2026-12-19): no CreatedDate/DateCreated/Created; AtNewDate is the time the order entered Mintsoft.
+const liveRow = (id: number, number: string, atNew: string | null, orderDate = '2026-12-18T20:53:53.0000000') => ({
+  ID: id, OrderNumber: number, ClientId: 89,
+  OrderDate: orderDate, SourceOrderDate: null, AtNewDate: atNew, LastUpdated: '2026-12-18T20:53:54.7920908',
+  DespatchDate: null, RequiredDeliveryDate: null, RequiredDespatchDate: null,
+})
+
+test('live-shaped rows: a pre-S AtNewDate is not foreign; a post-S one with no link is; a linked one is not', async () => {
+  const afterS = new Date('2026-12-18T21:00:00.000Z')
+  const r = reader([[
+    liveRow(1, 'W1', '2026-12-18T20:53:54.6045913'),  // GMT, 20:53 UTC: before S
+    liveRow(2, 'W2', '2026-12-18T21:00:00.0000000'),  // exactly S: counted
+    liveRow(3, 'W3', '2026-12-18T22:30:00.1234567'),  // after S, no link
+    liveRow(4, 'W4', '2026-12-18T22:31:00.1234567'),  // after S, linked by id
+  ]], { ids: ['4'] })
+  const out = await readMintsoftForeignOrders(afterS, r.deps)
+  assert.deepEqual(out, { scanned: 4, foreign: 2, undated: 0, duplicates: 0, pages: 1 })
+})
+
+test('live-shaped row with OrderDate but no AtNewDate is undated and counted; OrderDate alone is never read', async () => {
+  assert.equal(mintsoftRowCreatedAt(liveRow(1, 'W1', null)), null)
+  const out = await readMintsoftForeignOrders(S, reader([[liveRow(1, 'W1', null, '2020-01-01T00:00:00.0000000')]]).deps)
+  assert.deepEqual(out, { scanned: 1, foreign: 1, undated: 1, duplicates: 0, pages: 1 })
+})
+
+test('AtNewDate with 7 fractional digits parses (truncated to ms, never rounded), in GMT and BST', () => {
+  assert.equal(mintsoftRowCreatedAt({ AtNewDate: '2026-12-18T20:53:54.6045913' })!.toISOString(), '2026-12-18T20:53:54.604Z', 'GMT: same as UTC')
+  assert.equal(mintsoftRowCreatedAt({ AtNewDate: '2026-12-18T20:53:54.9999999' })!.toISOString(), '2026-12-18T20:53:54.999Z')
+  assert.equal(mintsoftRowCreatedAt({ AtNewDate: '2027-07-05T10:00:00.5000000' })!.toISOString(), '2027-07-05T09:00:00.500Z', 'BST: one hour earlier than UTC')
+  assert.equal(mintsoftRowCreatedAt({ AtNewDate: '2027-07-05T10:00:00.5000000+01:00' })!.toISOString(), '2027-07-05T09:00:00.500Z', 'explicit offset with 7 digits')
+  assert.equal(mintsoftRowCreatedAt({ AtNewDate: '2027-07-05T10:00:00Z', LastUpdated: '2027-07-06T10:00:00' })!.toISOString(), '2027-07-05T10:00:00.000Z', 'LastUpdated is never read')
+})

@@ -12,6 +12,11 @@
  * real created field (never OrderDate, the channel's order date, which for a late-created order predates S): with none readable the row is counted as
  * foreign and undated unless IMS holds a link with that exact ID.
  *
+ * The field live `GET /api/Order/List` rows actually carry is `AtNewDate` (checked 2026-12-19): the time the order entered Mintsoft (status NEW), about
+ * one second after OrderDate. It is a zone-less tenant wall-clock value with 7 fractional digits (e.g. `2026-12-18T20:53:54.6045913`); the reader truncates
+ * the fraction to milliseconds before parsing. FAIL-CLOSED CONSEQUENCE: an order that is put back to NEW after S gets a fresh AtNewDate, so an order IMS
+ * holds no link for and that was created before S counts as foreign after that: the check goes red, it is never hidden.
+ *
  * A row is LINKED when IMS holds a Mintsoft push link whose external order id equals the row's ID, or (only where the link has NO id yet) whose external
  * order number equals the row's order number. A row whose number matches a link that carries a DIFFERENT id is a DUPLICATE of an order IMS made: it is
  * counted as foreign (and in `duplicates`), never as linked. The reader never writes anything, never mints a key (reads use the stored key) and returns counts only: no order
@@ -29,7 +34,7 @@ const TENANT_ZONE = 'Europe/London'
 /** The window sent to Mintsoft starts this much before S, which absorbs a clock or zone slip; the count itself is judged against S exactly. */
 const LOOKBACK_MS = 3 * 3_600_000
 /** The fields that can carry the creation time, in order of preference. */
-const CREATED_FIELDS = ['CreatedDate', 'DateCreated', 'Created'] as const
+const CREATED_FIELDS = ['CreatedDate', 'DateCreated', 'Created', 'AtNewDate'] as const
 
 export type ForeignOrderRead = {
   /** Rows of our client read. */
@@ -75,7 +80,8 @@ export function mintsoftRowCreatedAt(row: Record<string, unknown>): Date | null 
   for (const field of CREATED_FIELDS) {
     const raw = row[field]
     if (typeof raw !== 'string' || raw.trim() === '') continue
-    const text = raw.trim()
+    // Keep at most 3 fractional digits (Mintsoft sends 7); this never rounds, so a value cannot move across S.
+    const text = raw.trim().replace(/(\.\d{3})\d+/, '$1')
     if (/Z$|[+-]\d\d:?\d\d$/.test(text)) {
       const at = new Date(text)
       if (!Number.isNaN(at.getTime())) return at
@@ -84,8 +90,10 @@ export function mintsoftRowCreatedAt(row: Record<string, unknown>): Date | null 
     const asUtc = new Date(`${text.replace(' ', 'T')}Z`)
     if (Number.isNaN(asUtc.getTime())) continue
     // asUtc is the wall-clock reading placed on the UTC axis; the true instant is earlier by the tenant's offset at that time.
-    const wall = Date.parse(`${formatTenantCursor(asUtc)}Z`)
-    return new Date(asUtc.getTime() - (wall - asUtc.getTime()))
+    // formatTenantCursor drops the milliseconds, so the offset is taken from the whole-second reading (else the fraction would be applied twice).
+    const wholeSecond = Math.floor(asUtc.getTime() / 1000) * 1000
+    const wall = Date.parse(`${formatTenantCursor(new Date(wholeSecond))}Z`)
+    return new Date(asUtc.getTime() - (wall - wholeSecond))
   }
   return null
 }
