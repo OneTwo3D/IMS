@@ -468,3 +468,15 @@ test('the record binds the code: the same clean commit and tree is accepted, any
   for (const [label, rec, current] of arms) assert.equal(checkRecordBuild(rec, current).length, 1, label)
   precondition(t, 'build arms', arms.length)
 })
+
+test('the identity read names the missing privilege (42501) and keeps the generic refusal for every other failure', async () => {
+  // Mutation: return the generic sentence for every error and the 42501 arm fails.
+  const { identityReadRefusal } = await import('../../scripts/first-load-apply.ts')
+  const denied = identityReadRefusal(Object.assign(new Error('permission denied to examine "data_directory" postgres://u:secret@h/db'), { code: '42501' }))
+  assert.match(denied, /pg_read_all_settings/)
+  assert.match(denied, /pg_read_all_stats/)
+  assert.doesNotMatch(denied, /secret|postgres:\/\//)
+  for (const other of [Object.assign(new Error('x'), { code: 'ECONNREFUSED' }), Object.assign(new Error('x'), { code: '42P01' }), new Error('x'), null, 'x']) {
+    assert.equal(identityReadRefusal(other), 'the target database could not be read (no connection, or it is not an IMS database)')
+  }
+})
