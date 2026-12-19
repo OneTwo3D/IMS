@@ -78,6 +78,19 @@ const CODE_HINTS: Record<string, string> = {
 
 const emptyCounts = (): Record<ShadowStatus, number> => ({ match: 0, differs: 0, review: 0, no_xero_doc: 0, ims_refused: 0, not_comparable: 0 })
 
+/**
+ * The order identifier printed in the text and JSON output. The storefront's order number is free text (a custom order-number plugin can put anything in it,
+ * including a name or an e-mail address), and the report is the one the runbook calls safe to paste, so it is shown only when it is a plain identifier:
+ * 1 to 40 characters of letters, digits and `. _ - / #`, starting with a letter or digit. Anything else is replaced by the WooCommerce numeric order id, and
+ * if that is not a plain identifier either, by the IMS order id.
+ */
+export const SHADOW_DISPLAY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._\-/#]{0,39}$/
+export function shadowDisplayOrderId(ref: ShadowOrderRef): string {
+  if (SHADOW_DISPLAY_ID_PATTERN.test(ref.orderNumber)) return ref.orderNumber
+  if (/^[0-9]{1,20}$/.test(ref.externalOrderId)) return ref.externalOrderId
+  return SHADOW_DISPLAY_ID_PATTERN.test(ref.orderId) ? ref.orderId : 'unknown'
+}
+
 const blank = (orderNumber: string, status: ShadowStatus, detail: string | null): ShadowOrderResult => ({
   orderNumber, status, detail, boundary: false, route: null, regime: null, stampSource: null, warningCodes: [], xeroStatus: null, comparison: null,
 })
@@ -101,15 +114,15 @@ export async function runEuVatShadow(ports: ShadowPorts, options: { selection: S
 
 async function runOne(ports: ShadowPorts, ref: ShadowOrderRef): Promise<ShadowOrderResult | 'not_eu'> {
   const loaded = await ports.loadWcOrder(ref)
-  if (!loaded.ok) return blank(ref.orderNumber, 'not_comparable', `the WooCommerce order could not be read (${loaded.code})`)
+  if (!loaded.ok) return blank(shadowDisplayOrderId(ref), 'not_comparable', `the WooCommerce order could not be read (${loaded.code})`)
   const destination = normaliseDestination(loaded.wc.destination)
   if (!SCHEME_DESTINATIONS.has(destination)) return 'not_eu'
 
   const built = await ports.buildIms(ref, loaded.wc)
-  if (built.kind === 'refused') return blank(ref.orderNumber, 'ims_refused', shadowRefusalDetail(built.code, built.unmappedRateIds))
+  if (built.kind === 'refused') return blank(shadowDisplayOrderId(ref), 'ims_refused', shadowRefusalDetail(built.code, built.unmappedRateIds))
 
   const boundary = isBoundaryOrder(built.warnings)
-  const base: ShadowOrderResult = { ...blank(ref.orderNumber, 'match', null), boundary, route: built.route, regime: built.regime, stampSource: built.stampSource, warningCodes: built.warnings.map((w) => w.code) }
+  const base: ShadowOrderResult = { ...blank(shadowDisplayOrderId(ref), 'match', null), boundary, route: built.route, regime: built.regime, stampSource: built.stampSource, warningCodes: built.warnings.map((w) => w.code) }
 
   if (loaded.wc.invoiceNumber === null || loaded.wc.invoiceNumber.trim() === '') {
     return { ...base, status: 'not_comparable', detail: 'the order has no invoice number yet (`_wcpdf_invoice_number`), so there is no Xero invoice to look for' }
