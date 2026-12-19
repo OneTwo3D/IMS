@@ -161,6 +161,11 @@ The card shows only categories your role may act on, and its counts are cached f
 - A sales invoice or credit note line with **no tax type** is refused and nothing is sent to Xero; IMS never falls back to "No VAT". The error names each part with no type (a product line, shipping, the discount).
 - Fix: open **Settings > Accounting > Tax** and give the rate a real Xero tax type (create the rate in Xero if it is missing, then map it, or use **Import purchase tax rates from Xero**), then retry the row. An explicit "No VAT" type is also refused unless the line says why it carries no tax. For a WooCommerce order whose tax rate is unmapped or mapped to an inactive IMS rate, map the rate (Integrations > WooCommerce > Tax Rates) and re-import the order. See [Xero Accounting Sync](xero-sync.md).
 
+### Xero: an export order is held because its shipping could not be given one 0% tax type
+- A WooCommerce order sent outside the UK and the EU, with no tax charged on the shipping, could match two active 0% rates (for example "Taxes & Duties" on No VAT and "Zero Rated (0%)" on ZERORATEDOUTPUT). IMS now posts that untaxed shipping on the active 0% rate whose Xero type is **ZERORATEDOUTPUT**. UK and EU orders are not changed, and neither is shipping that WooCommerce taxed or that names a single rate itself.
+- This needs an active, non-reverse-charge 0% rate with the Xero type ZERORATEDOUTPUT. Without one, the shipping resolves as before and the order stays held.
+- A held order is rebuilt when WooCommerce touches it again (a webhook redelivery, the modified-order poll, or an edit or note on the order); the rebuilt invoice then posts normally.
+
 ### "N tax rates differ from the live Xero definition" (amber banner)
 - Someone edited a rate in Xero (or IMS) so the two no longer match. The next invoice would post with the IMS-side numbers, so fix it before then: click **Review VAT rates**, see the **Xero drift** chip on the rate, and correct whichever side is wrong. **Compare VAT rates** (Settings > Accounting > Tax) also compares IMS, Xero and WooCommerce and explains each difference.
 

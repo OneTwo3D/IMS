@@ -1,6 +1,7 @@
 /**
  * WooCommerce → IMS order import.
  */
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, isExportDestination, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 
@@ -574,6 +575,11 @@ export function resolveWcShippingTaxRate(input: {
   rateById: ReadonlyMap<number, WcResolvedRateForDocument>
   orderDefault: WcResolvedRateForDocument
   /**
+   * Set only for an order whose destination is outside the UK and the EU (lib/tax/export-shipping-zero-rate.ts): the ZERORATEDOUTPUT 0% rate that UNTAXED shipping posts on.
+   * Used only when WooCommerce charged no tax on the shipping and the choice would otherwise be a default or a tie between 0% rates. Absent: nothing changes.
+   */
+  exportZeroRate?: WcResolvedRateForDocument | null
+  /**
    * The ORDER currency (o3d-cyn r4). It sets the minor unit every comparison below is measured in —
    * "reproduces the tax Woo charged" means "to within one amount either system can post", and that
    * amount is a yen in JPY and a fils in KWD, not a penny everywhere.
@@ -609,6 +615,16 @@ export function resolveWcShippingTaxRate(input: {
   }
   const matching = [...named.values()].filter((rate) => reproducesTax(net, rate.taxRateValue, reportedTax, input.currency))
   const distinctTypes = new Set(matching.map((rate) => rate.accountingTaxType))
+  // EXPORT, UNTAXED SHIPPING (owner ruling): no tax charged on a line sent outside the UK and the EU is zero-rated. Applies where the answer would be a tie between 0% rates
+  // or the order default standing in for a rate the line does not name; a single rate the line itself names is left alone.
+  const exportZero = input.exportZeroRate
+  if (exportZero && reportedTax.eq(0) && reproducesTax(net, exportZero.taxRateValue, reportedTax, input.currency)) {
+    const tied = distinctTypes.size > 1 && distinctTypes.has(exportZero.accountingTaxType)
+    const defaultStandsIn = distinctTypes.size === 0 && reproducesTax(net, input.orderDefault.taxRateValue, reportedTax, input.currency)
+    if (tied || defaultStandsIn) {
+      return { taxType: exportZero.accountingTaxType, taxRateId: exportZero.taxRateId ?? null, rateValue: exportZero.taxRateValue, resolved: true, contributingRateCount: contributing.size }
+    }
+  }
   if (distinctTypes.size === 1) {
     const chosen = matching[0]
     return {
@@ -774,6 +790,17 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     ? wcOrder.billing.country.toLowerCase()
     : null
 
+  // The ZERORATEDOUTPUT 0% rate untaxed shipping posts on when the destination is outside the UK and the EU (lib/tax/export-shipping-zero-rate.ts). Not read for any other destination.
+  let exportZeroRate: WcResolvedRateForDocument | null = null
+  if (isExportDestination(destCountry)) {
+    const rows = await db.taxRate.findMany({
+      where: { active: true, accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
+      select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
+    })
+    const picked = pickExportZeroRate(rows.map((r) => ({ ...r, rate: Number(r.rate) })))
+    if (picked) exportZeroRate = { taxRateId: picked.id, accountingTaxType: picked.accountingTaxType, taxRateValue: picked.rate, source: 'mapped' }
+  }
+
   const orderDefaultCtx = {
     id: orderDefaultTaxRateId,
     name: taxRateName,
@@ -843,7 +870,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     }
     return resolved
   })
-  return { wcResolvedById, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
+  return { wcResolvedById, exportZeroRate, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }
 
 export type WcOrderTaxResolution = Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>
@@ -878,6 +905,7 @@ export async function resolveWcInvoiceTaxTypes(params: {
     shippingNetForeign: params.shippingForeign,
     rateById: wcResolvedById,
     orderDefault: { accountingTaxType, taxRateValue, taxRateId: orderDefaultTaxRateId },
+    exportZeroRate: resolution.exportZeroRate,
     currency: params.currency,
   })
   const lineIds = mappedLines.map((_, idx) => params.lineRateIds?.[idx] ?? lineTaxResolved[idx]?.taxRateId)
@@ -2206,6 +2234,7 @@ function reconcileWcDocumentWithOrder(
     shippingNetForeign: shippingForeign,
     rateById: wcResolvedById,
     orderDefault: { accountingTaxType, taxRateValue, taxRateId: orderDefaultTaxRateId },
+    exportZeroRate: resolution.exportZeroRate,
     currency,
   })
   const documentTaxReconciliation = reconcileWcDocumentTax([
@@ -2381,7 +2410,7 @@ async function heldUntreatedTotalDifference(payload: Record<string, unknown>, wc
   const resolution = await resolveWcOrderTaxResolution(wcOrder, mappedLines)
   const shippingTax = resolveWcShippingTaxRate({
     shippingLines: wcOrder.shipping_lines, shippingNetForeign: mapWcShipping(wcOrder).shippingForeign, rateById: resolution.wcResolvedById,
-    orderDefault: { accountingTaxType: resolution.accountingTaxType, taxRateValue: resolution.taxRateValue, taxRateId: resolution.orderDefaultTaxRateId }, currency,
+    orderDefault: { accountingTaxType: resolution.accountingTaxType, taxRateValue: resolution.taxRateValue, taxRateId: resolution.orderDefaultTaxRateId }, exportZeroRate: resolution.exportZeroRate, currency,
   })
   const num = (v: unknown): number => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)) ? Number(v) : Number.NaN
   const reconcilable = lines.map((raw, idx) => {
