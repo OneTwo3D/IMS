@@ -2614,6 +2614,45 @@ test('[erasure] an UNMATCHED return cleared by the erasure stays erased: a later
   assert.ok(logs.every((l) => !JSON.stringify(l.payload).includes(STREET)))
 })
 
+test('[erasure] the returns sync error log of a return an erasure MARKED (no order resolves) carries no payload and only the error class: the row\'s own marker decides', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const { runMintsoftReturnsSync } = await import('@/lib/connectors/mintsoft/sync/returns-sync')
+  const uid = randomUUID().slice(0, 8)
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `elog-${uid}`, active: true }, select: { id: true } })
+  const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: fx.warehouseId, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`, active: true, returnsMode: 'POLL' } as never, select: { id: true } })
+  const markedId = `RET-ELOG-M-${uid}`
+  const liveId = `RET-ELOG-L-${uid}`
+  const sku = `SKU-ELOG-${uid}`
+  t.after(async () => {
+    pollReturnsRecords = null
+    await db.wmsSyncLog.deleteMany({ where: { sku } })
+    await db.wmsReturnsInbox.deleteMany({ where: { externalReturnId: { in: [markedId, liveId] } } })
+    await db.externalWmsBinding.deleteMany({ where: { id: binding.id } })
+    await db.wmsConnection.deleteMany({ where: { id: connection.id } })
+    await fx.cleanup()
+  })
+  // An unlinked return an erasure marked: no order, so no order lock or erased order can speak for it; only its own marker does. A second, UNMARKED one is the control.
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: markedId, orderId: null, reference: 'NO-SUCH-REFERENCE', erasedAt: new Date() } as never })
+  await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: liveId, orderId: null, reference: 'NO-SUCH-REFERENCE' } as never })
+  // A malformed quantity fails the record before the inbox write, so the failure goes through the error log.
+  const bad = (externalReturnId: string) => ({
+    externalReturnId, externalWarehouseId: `ext-${uid}`, sku, qty: 'not-a-number', orderReference: 'NO-SUCH-REFERENCE', reason: `${FULL_NAME} says it arrived broken`,
+    receivedAt: '2026-11-04T10:00:00.000Z', raw: { Customer: { Name: FULL_NAME }, Note: STREET },
+  })
+  pollReturnsRecords = () => [bad(markedId), bad(liveId)]
+  await runMintsoftReturnsSync('test')
+  const logs = await db.wmsSyncLog.findMany({ where: { sku, action: 'error', job: { type: 'RETURNS_SYNC' } }, orderBy: { createdAt: 'asc' } })
+  assert.equal(logs.length, 2, 'PRECONDITION: both failed records were logged')
+  const byPayload = (id: string) => logs.find((l) => (l.payload as { externalReturnId?: string } | null)?.externalReturnId === id)
+  // Control: not erased, so the log keeps the return id (a reference, not personal data).
+  assert.ok(byPayload(liveId), 'the unmarked return\'s error row keeps the return id')
+  // The marked one: no payload, and a fixed line naming only the error class.
+  const erased = logs.find((l) => l !== byPayload(liveId))!
+  assert.deepEqual(erased.payload, {}, 'a marked return\'s error row carries no payload')
+  assert.match(String(erased.reason), /^Return rejected: \w+$/, 'and its reason is the identity-free class line')
+})
+
 test('[erasure] the audit events of an UNLINKED return hold the marker after the erasure, and a later update of that return writes no reason into a new event', { skip }, async (t) => {
   const db = await loadDb()
   const fx = await importFixture(db)

@@ -1118,3 +1118,128 @@ test('[raw payloads] targeted gaps from the mutation pass: reason typing, single
   assert.deepEqual(leaks(await lg(db, queued.id)), [], 'the queue row of a tombstoned, unimported account is projected by the reconcile')
   assert.deepEqual(leaks((await ev(db, undated.id)).payloadJson), [], 'an undated delivery counts as before the erasure')
 })
+
+test('[raw payloads] the customer tombstone carries the ERASURE\'s own time (the one every erased row carries), not the moment the raw scrub happened to run', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const hash = createHash('sha256').update(`woocommerce:${fx.wooCustomerId}`).digest('hex')
+  t.after(async () => { await db.storefrontCustomerErasureTombstone.deleteMany({ where: { customerKeyHash: hash } }); await fx.cleanup() })
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  assert.equal((await eraseCustomerPersonalData(fx.customerId, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  const customer = await db.customer.findUniqueOrThrow({ where: { id: fx.customerId }, select: { gdprAnonymisedAt: true } })
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: fx.orderId }, select: { erasedAt: true } })
+  const tomb = await db.storefrontCustomerErasureTombstone.findFirstOrThrow({ where: { customerKeyHash: hash } })
+  assert.ok(customer.gdprAnonymisedAt && order.erasedAt, 'PRECONDITION: the erasure stamped its time')
+  assert.equal(order.erasedAt.getTime(), customer.gdprAnonymisedAt.getTime(), 'PRECONDITION: one erasure time for the order and the customer')
+  // The cutoff the guards and the reconcile compare an order's creation date against: it is the erasure's time. A later one would treat an order
+  // created between the two as "before the erasure" and erase new data of a still-existing account.
+  assert.equal(tomb.erasedAt.getTime(), customer.gdprAnonymisedAt.getTime(), 'the tombstone holds the time the erasure was stamped with')
+})
+
+test('[raw payloads] an order obligation that was RETIRED is reopened when its order is named again; an order IMS holds never gets one', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const cleanups: Array<() => Promise<void>> = []
+  const reopenedId = fx.externalId + 5_500_000_000
+  const sweptId = fx.externalId + 5_600_000_000
+  const ids = [String(reopenedId), String(sweptId)]
+  const hash = createHash('sha256').update(`woocommerce:${fx.wooCustomerId}`).digest('hex')
+  t.after(async () => {
+    for (const c of cleanups) await c()
+    await db.storefrontOrderErasureObligation.deleteMany({ where: { externalOrderId: { in: ids } } })
+    await db.storefrontCustomerErasureTombstone.deleteMany({ where: { customerKeyHash: hash } })
+    await fx.cleanup()
+  })
+  const record = async (id: string) => (await db.$queryRaw<Array<{ r: boolean }>>`SELECT gdpr_record_order_obligation(${id}::text) AS r`)[0]!.r
+  const row = (id: string) => db.storefrontOrderErasureObligation.findUnique({ where: { connector_externalOrderId: { connector: 'woocommerce', externalOrderId: id } } })
+
+  // (a) the SQL function (the guard triggers and the reconcile call it): a retired obligation is reopened, a fresh one is created open.
+  const retiredAt = new Date('2026-11-01T00:00:00Z')
+  await db.storefrontOrderErasureObligation.create({ data: { connector: 'woocommerce', externalOrderId: String(reopenedId), retiredAt } })
+  assert.equal(await record(String(reopenedId)), true)
+  assert.equal((await row(String(reopenedId)))?.retiredAt, null, 'a retired obligation is open again')
+  // (b) an order IMS holds (it has a link) is never obligated: its link is what the guards and the importer read.
+  assert.equal(await record(String(fx.externalId)), false)
+  assert.equal(await row(String(fx.externalId)), null, 'no obligation for a held order')
+
+  // (c) the erasure's own scan, for an order of the erased account that IMS does not hold, reopens a retired obligation too.
+  await db.storefrontOrderErasureObligation.create({ data: { connector: 'woocommerce', externalOrderId: String(sweptId), retiredAt } })
+  const rate = Number((await db.shoppingTaxRateMapping.findFirstOrThrow({ where: { taxRateId: fx.rateId } })).externalTaxRateId)
+  const delivery = await db.shoppingWebhookEvent.create({ data: { connector: 'woocommerce', resource: 'orders', topic: 'order.created', payloadHash: sha(randomUUID()), payloadJson: rawOrder(fx, rate, { id: sweptId, number: String(sweptId) }) as never, status: 'PENDING' } })
+  cleanups.push(async () => { await db.shoppingWebhookEvent.deleteMany({ where: { id: delivery.id } }) })
+  const { eraseCustomerPersonalData } = await import('@/lib/domain/erasure/erase-personal-data')
+  assert.equal((await eraseCustomerPersonalData(fx.customerId, { trigger: 'ON_REQUEST', userId: null })).success, true)
+  assert.equal((await row(String(sweptId)))?.retiredAt, null, 'the erasure reopened the retired obligation of the account\'s unheld order')
+})
+
+test('[raw payloads] a customer with NO imported orders is still swept: the queue snapshot of an order IMS never imported is projected and obligated', { skip }, async (t) => {
+  const db = await loadDb()
+  const fx = await importFixture(db)
+  const cleanups: Array<() => Promise<void>> = []
+  const unheldId = fx.externalId + 5_700_000_000
+  const hash = createHash('sha256').update(`woocommerce:${fx.wooCustomerId}`).digest('hex')
+  t.after(async () => {
+    for (const c of cleanups) await c()
+    await db.storefrontOrderErasureObligation.deleteMany({ where: { externalOrderId: String(unheldId) } })
+    await db.storefrontCustomerErasureTombstone.deleteMany({ where: { customerKeyHash: hash } })
+    await fx.cleanup()
+  })
+  const rate = Number((await db.shoppingTaxRateMapping.findFirstOrThrow({ where: { taxRateId: fx.rateId } })).externalTaxRateId)
+  // The customer-only order's pending-FX queue row (no entity id; the customer id sits inside the snapshot), written before any erasure exists.
+  const queued = await db.shoppingSyncLog.create({ data: { connector: 'woocommerce', direction: 'FROM_CONNECTOR', status: 'PENDING', entityType: 'SalesOrder', externalId: String(unheldId), errorMessage: `rate missing for ${FULL_NAME}`,
+    payload: { reason: 'missing_fx_rate', connector: 'woocommerce', externalOrderId: String(unheldId), externalOrderNumber: String(unheldId), currency: 'GBP', asOf: null, order: rawOrder(fx, rate, { id: unheldId, number: String(unheldId), date_created_gmt: '2020-01-01T00:00:00' }) } as never } })
+  cleanups.push(async () => { await db.shoppingSyncLog.deleteMany({ where: { id: queued.id } }) })
+  assert.ok(leaks(await lg(db, queued.id)).length > 3, 'PRECONDITION: the queue row is raw')
+  // The subject of a customer erasure whose customer owns NO order IMS imported: no order ids, no linked storefront order ids, one storefront customer id.
+  const { scrubRawPayloadsInTx } = await import('@/lib/domain/erasure/raw-payloads')
+  const counts = await db.$transaction((tx) => scrubRawPayloadsInTx(tx, { orderIds: [], storefrontOrderIds: [], storefrontCustomerIds: [String(fx.wooCustomerId)] }, 0, new Date()))
+  assert.equal(counts.rawSyncLogsProjected, 1, 'the sweep reached the queue row')
+  const after = await lg(db, queued.id)
+  assert.deepEqual(leaks(after), [], 'the queue row of the unimported order is projected')
+  assert.equal(after.errorMessage, 'Text removed by GDPR erasure')
+  const ob = await db.storefrontOrderErasureObligation.findUnique({ where: { connector_externalOrderId: { connector: 'woocommerce', externalOrderId: String(unheldId) } } })
+  assert.ok(ob && ob.retiredAt === null, 'and the order is obligated')
+})
+
+test('[raw payloads] the rechecks of the return-record clearing and the return-event scrub THROW when a row is left raw (so the erasure rolls back); with nothing in the way both clear', { skip }, async (t) => {
+  const db = await loadDb()
+  const uid = randomUUID().slice(0, 8)
+  const returnId = `RET-RECHK-${uid}`
+  const inboxId = `inbox-rechk-${uid}`
+  const job = await db.wmsSyncJob.create({ data: { connector: 'mintsoft', type: 'RETURNS_SYNC', status: 'SUCCEEDED', startedAt: new Date() }, select: { id: true } })
+  t.after(async () => {
+    await db.wmsMutationEvent.deleteMany({ where: { entityId: inboxId } })
+    await db.wmsSyncJob.deleteMany({ where: { id: job.id } })
+  })
+  const { clearRawReturnLogs } = await import('@/lib/connectors/wms/return-record-keys')
+  const { scrubReturnInboxEvents } = await import('@/lib/domain/erasure/return-events')
+  const seedLog = () => db.wmsSyncLog.create({ data: { jobId: job.id, action: 'created', payload: { externalReturnId: returnId, Customer: { Name: FULL_NAME } } } })
+  const seedEvent = () => db.wmsMutationEvent.create({ data: { connector: 'mintsoft', direction: 'INBOUND', action: 'return_inbox', outcome: 'SUCCEEDED', entityType: 'RETURN', entityId: inboxId, summary: 's', after: { reason: `${FULL_NAME} says broken`, sku: 'S' } } as never })
+
+  // The saboteurs undo the write, inside a transaction that is rolled back (the DDL goes with it), standing for a row the clearing could not reach.
+  // Thrown when the call under test did NOT reject: it still rolls the saboteur back, so a failure here cannot leave a trigger in the scratch database.
+  class NotRejected extends Error { constructor() { super('the recheck did not reject') } }
+  const sabotage = (table: string, column: string) => [
+    `CREATE FUNCTION test_undo_${table}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW."${column}" := OLD."${column}"; RETURN NEW; END $$`,
+    `CREATE TRIGGER test_undo_${table} BEFORE UPDATE ON "${table}" FOR EACH ROW EXECUTE FUNCTION test_undo_${table}()`,
+  ]
+  const log = await seedLog()
+  await assert.rejects(db.$transaction(async (tx) => {
+    for (const stmt of sabotage('wms_sync_logs', 'payload')) await tx.$executeRawUnsafe(stmt)
+    await clearRawReturnLogs(tx, [returnId], [])
+    throw new NotRejected()
+  }), /Raw return record clearing incomplete/, 'a return log row the clearing could not clear fails the call')
+  assert.ok(JSON.stringify((await db.wmsSyncLog.findUniqueOrThrow({ where: { id: log.id } })).payload).includes(NAME.last), 'PRECONDITION: the failed call rolled back, the row is still raw')
+  await db.$transaction(async (tx) => { assert.equal(await clearRawReturnLogs(tx, [returnId], []), 1) })
+  assert.deepEqual((await db.wmsSyncLog.findUniqueOrThrow({ where: { id: log.id } })).payload, {}, 'control: with nothing in the way the row is cleared')
+
+  const event = await seedEvent()
+  await assert.rejects(db.$transaction(async (tx) => {
+    for (const stmt of sabotage('wms_mutation_events', 'after')) await tx.$executeRawUnsafe(stmt)
+    await scrubReturnInboxEvents(tx, [inboxId])
+    throw new NotRejected()
+  }), /Return event scrubbing incomplete/, 'an event the scrub could not clear fails the call')
+  assert.ok(JSON.stringify((await db.wmsMutationEvent.findUniqueOrThrow({ where: { id: event.id } })).after).includes(NAME.last), 'PRECONDITION: the failed call rolled back, the event is still raw')
+  assert.equal(await db.$transaction((tx) => scrubReturnInboxEvents(tx, [inboxId])), 1)
+  assert.deepEqual(((await db.wmsMutationEvent.findUniqueOrThrow({ where: { id: event.id } })).after as { reason: string }).reason, 'Text removed by GDPR erasure', 'control: with nothing in the way the event is scrubbed')
+})
