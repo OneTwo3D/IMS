@@ -10,6 +10,98 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.3.0 - 2026-12-19
+
+### Operator actions
+
+- Run the migrations. This release adds 2 migrations since 10.2.1, both additive and applied by the normal migrate step: 20261219100000 adds one nullable column to sales_order_lines (external_fee_item_id, no backfill) and 20261219120000 adds the two tables that record the Allocated Inventory opening journal. Older builds ignore them, so rolling the code back is safe without reversing the migrations.
+- At the Xero switch, once the switch is on for the date, run `npm run allocated:opening-journal` (dry run), review the plan, then apply it with `--apply --yes --by <name> --plan-digest <digest>`. Until it is posted, the nightly check reports `allocated_inventory_opening_journal_missing`. Nothing posts before you run it.
+- Optional: list SKUs the WooCommerce product pull must never create under Sync settings, Product Sync (**Never create these SKUs from WooCommerce**); an empty list changes nothing.
+- Optional: on a host with ClamAV installed, follow `deploy/README.md` and `docs/ops/invoice-pdf-malware-scanning.md` to let the runtime image scan uploads; scanning stays off until `FILE_SCAN_MODE=command` is set.
+
+### Readiness gate passes the cron heartbeat settings to its children (ops)
+
+- The readiness gate's child environment whitelist now includes `IMS_CRON_HEARTBEATS` and `IMS_CRON_HEARTBEATS_PREFIX`. Before, the `read-sync:status` child resolved heartbeats off on a host whose cron.d file is rendered with heartbeats on, found every job unscheduled and exited 6, so the read-sync-liveness check was unreadable on every run.
+- `deploy/README.md` documents the full host invocation of the gate (`--database-url-file`, pack mirror, deployment snapshot, scheduler and heartbeat environment).
+
+Docs: none — the deploy README change is the documentation; no docs/ or help-docs/ page describes this variable.
+
+### Erasure tests kill the surviving mutants of the raw-payload mutation pass (tests)
+
+- New concurrency-tier tests for the GDPR erasure code, each proven by applying the mutant by hand and watching it fail: the returns-sync error log of a return an erasure marked (no payload, class-only reason), the customer tombstone carrying the erasure's own time, a retired order obligation being reopened (and an order IMS holds never getting one), the raw sweep of a customer with no imported orders, and the return-record-log and return-event rechecks that fail the erasure when a row is left raw.
+- Tests only: no behaviour change.
+
+Docs: none — tests only; no code, docs/ or help-docs/ page changes behaviour.
+
+### First load: the preconditions production hit, and a specific refusal for a missing privilege (ops)
+
+- `first-load:apply` now says so when the runner's role may not read the server settings (`data_directory`; SQLSTATE 42501), naming `pg_read_all_settings` and `pg_read_all_stats`, instead of the generic "could not be read". Same exit code (3).
+- `docs/first-load-apply.md` gains "Preparing the target": the temporary runner role, FX refresh before the ECB backfill, resetting `base_currency_locked`, disabling (not deleting) connectors, git readability and re-running prepare, rehearsal and record after a new snapshot.
+
+Docs: docs/first-load-apply.md ("Preparing the target"), docs/installation.md ("First load (phase P0)").
+
+### PDF item tables no longer clip SKUs (documents)
+- SKU and Supplier SKU columns on the purchase order, RFQ, sales order, packing slip and manufacturing order PDFs (and their Settings > Documents previews) are wider, and a value that still does not fit breaks after a "-", "_", "/" or "." onto a second line instead of being cut off with an ellipsis. The row grows to fit. Descriptions keep wrapping at word boundaries; numeric columns stay narrow and right-aligned.
+
+Docs: none — layout-only change to PDF column widths and wrapping; no operator-facing setting or workflow changed.
+
+### Refunded fees link to the order's fee line by id, not by name (fix)
+
+- IMS now stores the WooCommerce fee item id on each fee line it imports (new nullable column `sales_order_lines.external_fee_item_id`, expand-only migration, no backfill). A storefront refund of a fee is linked through the refund line's `_refunded_item_id`, so two fees with the same name refunded separately each credit the right fee and a fee renamed in the storefront no longer quarantines the refund.
+- An order imported before this change has no stored fee id and keeps the old name match (one fee with that name, otherwise the refund is held for an operator as before).
+
+Docs: help-docs/woocommerce.md (refunds) states how a refunded fee is matched.
+
+### A WooCommerce order set to "Delivered" now counts as delivered (storefront)
+
+- With the WooCommerce delivery source, a Woo order status of `delivered` (set by TrackShip or by hand) is delivery evidence, even when the order has no TrackShip status. It moves an order IMS holds as Shipped to Delivered and wins over a stale in-transit TrackShip status. It never forces Delivered onto an order IMS has not shipped, and no status mapping was added.
+
+Docs: help-docs/settings.md (Delivery Tracking).
+
+### The EU VAT shadow report never prints the storefront order number (fix)
+
+- The `eu-vat:shadow` report (text and JSON) used to print the storefront's order number as it came. A custom order-number plugin can put free text in it, including a name or an e-mail address, and the report is the one the runbook calls safe to paste. The report now prints the WooCommerce order id instead (the IMS order id when there is none); the free-text number is never printed.
+
+Docs: help-docs/xero-sync.md (shadow report, "What it prints") states the rule.
+- An `--orders` reference that matched no order is now listed only by its position (`reference 2 (not shown)`), never as typed, numeric or not.
+
+### Spring Global tracking is written with the provider AST resolves, and the AST email trigger is documented
+
+- With **Map couriers to tracking providers** on, the two Spring Global couriers are now written as `usps`, not `spring_global`. The store's Advanced Shipment Tracking has no `spring_global` provider (it lists that name under USPS), so the old plugin's tracking items carried `usps`, and the unresolved slug would have shown no provider or link. The other mapped slugs (Royal Mail, Parcelforce, Evri, DHL Express, UPS, FedEx) were checked against the live provider table and are unchanged. The setting is still off by default, so nothing changes until it is ticked.
+- Documents, from reading the AST Pro code, that its despatch email is sent on the order's move to completed, not when tracking is written. IMS writes the tracking first and then completes the order, so no switch to AST's own tracking route was needed. A real stage order still confirms the email.
+
+Docs: `help-docs/woocommerce.md` (Tracking provider mapping) and `docs/todo/woo-mintsoft-plugin-parity-gap.md` (G5 findings).
+
+### Runtime image can scan uploads through the host clamd (ops)
+
+- The runtime Docker image now includes the ClamAV client `clamdscan` and `/etc/clamav/clamd.conf` (`LocalSocket /var/run/clamav/clamd.ctl`). The daemon and signatures stay on the host.
+- `deploy/bin/lib.sh` bind-mounts the host's `/var/run/clamav` read-only into each slot when that directory exists (override with `IMS_CLAMAV_SOCKET_DIR`); hosts without clamd deploy as before. Scanning stays off until `FILE_SCAN_MODE=command` is set.
+- Docs: `deploy/README.md` and `docs/ops/invoice-pdf-malware-scanning.md` cover host install, socket permissions for the container user, env lines and an EICAR check.
+
+### Allocated Inventory opening journal at the Xero switch (accounting)
+
+- The P1 shadow period computes and stamps the Group A2 allocation debit (DR Allocated Inventory / CR Inventory) on each order but never posts it to Xero, while Group B relief after the switch credits Allocated Inventory for every stamped order. Orders allocated in the shadow period and shipped after the switch would take the account negative.
+- New operator command `npm run allocated:opening-journal`: a dry run prints the amount, the order count, the covered orders and any order it cannot decide; `--apply --yes --by <name>` posts one journal, DR Allocated Inventory / CR Inventory, for the value set aside on open orders whose A2 debit was only a shadow (less shadow Group B reliefs). It refuses unless the Xero switch is on for the date, never posts twice, and records the covered orders (two new tables, additive migration).
+- The nightly Allocated Inventory level check now expects the opening journal once it is visible in the Xero balance, and reports `allocated_inventory_opening_journal_missing` when the switch is on and open shadow debits are not covered.
+- Once the opening journal is confirmed posted, a refund or allocation reversal of a covered order proves its Allocated Inventory debit through that journal (same connector and account, never more than the shadow debit it covered); an opening that is queued, failed or only a shadow still refuses. Apply refuses while any order cannot be decided, naming each one: there is no partial opening and no `--accept-skipped` flag.
+- An order is opened only from a complete, consistent A2 pass history (readable, summing to the recorded amount, every pass journaled on the expected ledger and account); otherwise it is listed as `pass_history_incomplete` and apply refuses. Apply now takes the accounting-write advisory lock, recomputes the plan inside its transaction and refuses (nothing written) when it differs from the reviewed plan: the dry run prints a plan digest and `--apply` requires `--plan-digest <digest>`.
+
+Docs: help-docs/xero-sync.md ("Allocated Inventory opening journal"), docs/woocommerce-live-runbook.md (step X).
+
+### WooCommerce product pull can be told never to create certain SKUs (WooCommerce sync)
+
+- New setting **Never create these SKUs from WooCommerce** (Sync settings, Product Sync; `wc_product_pull_excluded_skus`, one SKU per line). The product pull and the product webhook no longer create an IMS product for a listed SKU: a listed variable product is skipped with all its variations, a listed variation is skipped on its own. Matching ignores case and surrounding spaces.
+- The list stops creation only. A listed SKU that already exists in IMS is still updated.
+- A skipped item counts as skipped, not as an error, so it does not hold the sync position. Each run that skipped anything logs one info line with the count. An empty list changes nothing.
+
+Docs: `help-docs/woocommerce.md` (Products the pull must never create).
+
+### WooCommerce export orders: untaxed shipping posts on Zero Rated (0%)
+
+- An order sent outside the UK and the EU whose shipping carried no tax could match two active 0% rates (for example "Taxes & Duties" on No VAT and "Zero Rated (0%)" on ZERORATEDOUTPUT), so the invoice was held. That shipping now posts on the active 0% rate with Xero type ZERORATEDOUTPUT. UK and EU orders, taxed shipping and shipping that names a single rate are unchanged.
+
+Docs: help-docs/troubleshooting.md ("an export order is held because its shipping could not be given one 0% tax type").
+
 ## 10.2.1 - 2026-12-19
 
 ### Mintsoft foreign-order reader reads AtNewDate (switchover evidence)
