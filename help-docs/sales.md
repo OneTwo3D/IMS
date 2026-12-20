@@ -122,7 +122,7 @@ Sales orders use the canonical sales order workflow documented in `docs/workflow
 A shop order that the storefront still holds as unpaid is imported as **Pending Payment** and its stock is reserved straight away. It **stays Pending Payment** while it has no payment recorded: allocating it (on import, **Allocate** / **Re-Allocate**, the sweeps) reserves the stock but does not move it to Allocated, so it never looks ready to fulfil. An **Awaiting payment** badge shows beside the status on the order page and in the sales list.
 
 - **Fulfilment is refused until it is paid.** **Create Shipments**, **Start Picking** / **Mark Packed** / **Ship**, and the order's Start Picking / Start Packing / Mark Shipped actions are disabled (the tooltip says why) and the server refuses them too. Warehouse-reported progress is still recorded.
-- **When payment arrives** (the store reports the order paid, or you record the payment) the order moves to Processing and is allocated again at once, taking the normal Allocated status.
+- **When payment arrives** (the store reports the order paid, or you record the payment) the order moves to Processing and is allocated again at once, taking the normal Allocated status. Recording a payment that covers the total, or **Mark paid**, does the same.
 - **Orders made in IMS** (manual or B2B orders on invoice or credit terms) are not shop orders and are not affected: they are fulfilled without a payment as before. So are orders you hand-linked to a storefront order.
 - **Cash on delivery or a bank transfer the store never marks paid:** record the payment (or **Mark paid**) so the order can be fulfilled.
 

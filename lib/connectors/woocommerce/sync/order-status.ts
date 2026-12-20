@@ -281,6 +281,32 @@ export async function advanceReleasedOrder(orderId: string, orderNumber: string 
   }
 }
 
+/**
+ * PAYMENT RECORDED IN IMS (record payment / Mark paid) on an imported shop order that is still PENDING_PAYMENT: the same release the store's `processing` gives it.
+ * It moves to PROCESSING (the claim of the held-order confirmation included, as for the sync) and is allocated again, taking the ordinary ALLOCATED status. Nothing else
+ * would: the reallocation sweep skips PENDING_PAYMENT. The move runs under the order lock and is refused unless the order is still PENDING_PAYMENT and paid at that
+ * instant. Does nothing for any other status, a manual order or a hand-linked one. Throws on a failed move; the allocation step never throws (see advanceReleasedOrder).
+ */
+export async function releaseOrderPaidInIms(orderId: string): Promise<'advanced' | 'not-applicable'> {
+  const order = await db.salesOrder.findUnique({
+    where: { id: orderId },
+    select: { status: true, paidAt: true, externalOrderNumber: true, shoppingLinks: { where: { handLinked: false }, select: { id: true }, take: 1 } },
+  })
+  if (!order || order.status !== 'PENDING_PAYMENT' || order.paidAt === null || order.shoppingLinks.length === 0) return 'not-applicable'
+  const { applySalesOrderStatusTransition } = await import('@/app/actions/sales')
+  const moved = await applySalesOrderStatusTransition(orderId, 'PROCESSING' as never, undefined, {
+    pushStatusToWooCommerce: false,
+    internalBypassToken: INTERNAL_STATUS_TRANSITION_BYPASS,
+    guardUnderLock: (current, now) => (current === 'PENDING_PAYMENT' && now.paidAt !== null ? null : 'the order is no longer waiting for payment'),
+  })
+  if (!moved.success) {
+    if (moved.permanent) return 'not-applicable' // it moved on (or was unpaid again) between the read and the lock: nothing to release
+    throw new Error(moved.error ?? 'Could not release the paid order')
+  }
+  await advanceReleasedOrder(orderId, order.externalOrderNumber)
+  return 'advanced'
+}
+
 // ---------------------------------------------------------------------------
 // IMS → WC status push
 // ---------------------------------------------------------------------------

@@ -5392,6 +5392,20 @@ export async function deleteSalesOrder(id: string): Promise<{ success: boolean; 
   }
 }
 
+/** After a payment recorded in IMS made an imported shop order paid: release it from PENDING_PAYMENT and allocate it (lib/connectors/woocommerce/sync/order-status.ts). The payment is already committed, so a failure here is logged, never returned as the payment's failure. Not exported as an action (a plain helper in a 'use server' module must stay private). */
+async function releasePaidShopOrder(orderId: string): Promise<void> {
+  try {
+    const { releaseOrderPaidInIms } = await import('@/lib/connectors/woocommerce/sync/order-status')
+    await releaseOrderPaidInIms(orderId)
+  } catch (error) {
+    console.error(error)
+    await logActivity({
+      entityType: 'SALES_ORDER', entityId: orderId, action: 'paid_release_failed', tag: 'sales', level: 'WARNING',
+      description: `The payment was recorded, but the order could not be moved on from Pending payment: ${error instanceof Error ? error.message : String(error)}. Use Allocate, or move it to Processing by hand.`,
+    })
+  }
+}
+
 export async function markSalesOrderPaid(id: string): Promise<{ success: boolean; error?: string }> {
   try {
     await requirePermission('sales.refund')
@@ -5467,6 +5481,7 @@ export async function markSalesOrderPaid(id: string): Promise<{ success: boolean
       }
     }
 
+    if (markingAsPaid) await releasePaidShopOrder(id)
     revalidatePath('/sales')
     revalidatePath(`/sales/${id}`)
     await logActivity({
@@ -5923,6 +5938,7 @@ export async function addPayment(input: {
       }
     }
 
+    if (txResult.becamePaid) await releasePaidShopOrder(input.orderId)
     revalidatePath(`/sales/${input.orderId}`)
     await logActivity({
       entityType: 'SALES_ORDER',

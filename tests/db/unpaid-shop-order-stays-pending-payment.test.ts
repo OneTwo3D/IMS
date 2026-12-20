@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
 /**
  * An unpaid shop order reserves stock but is not advanced to ALLOCATED, cannot be fulfilled from IMS, advances when payment arrives, and the correction script puts
  * already-advanced ones back. A manual (non-shop) order and a paid shop order behave exactly as before. Real Postgres.
  */
+mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {} } })
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
 
 async function deps() {
@@ -291,4 +292,27 @@ test('e) the correction re-reads the skip conditions under the order lock: a hol
     assert.equal(await statusOf(d, held.orderId), 'ALLOCATED')
     assert.equal(await statusOf(d, shipped.orderId), 'ALLOCATED')
   } finally { await destroy(d, held); await destroy(d, shipped) }
+})
+
+test('b) payment recorded in IMS (Mark paid / record payment) on an unpaid shop order releases it: ends ALLOCATED with its stock reserved', { skip }, async () => {
+  const d = await deps()
+  const shop = await fixture(d, { shop: true, paid: false })
+  const manual = await fixture(d, { shop: false, paid: false })
+  const stillUnpaid = await fixture(d, { shop: true, paid: false })
+  try {
+    for (const fx of [shop, manual, stillUnpaid]) await d.alloc.allocateSalesOrder(d.db as never, { orderId: fx.orderId })
+    assert.equal(await statusOf(d, shop.orderId), 'PENDING_PAYMENT')
+    // what Mark paid / the payment that covers the total write, then the release step both call
+    await d.db.salesOrder.update({ where: { id: shop.orderId }, data: { paidAt: new Date() } })
+    assert.equal(await d.sync.releaseOrderPaidInIms(shop.orderId), 'advanced')
+    assert.equal(await statusOf(d, shop.orderId), 'ALLOCATED')
+    assert.equal(Number((await d.db.stockLevel.findFirstOrThrow({ where: { productId: shop.productId } })).reservedQty), 3, 'stock reserved')
+    assert.equal(await d.db.orderAllocation.count({ where: { orderId: shop.orderId } }), 1)
+    // idempotent, and not for other orders
+    assert.equal(await d.sync.releaseOrderPaidInIms(shop.orderId), 'not-applicable')
+    await d.db.salesOrder.update({ where: { id: manual.orderId }, data: { paidAt: new Date() } })
+    assert.equal(await d.sync.releaseOrderPaidInIms(manual.orderId), 'not-applicable', 'a manual order is left to the operator')
+    assert.equal(await d.sync.releaseOrderPaidInIms(stillUnpaid.orderId), 'not-applicable', 'no payment recorded')
+    assert.equal(await statusOf(d, stillUnpaid.orderId), 'PENDING_PAYMENT')
+  } finally { for (const fx of [shop, manual, stillUnpaid]) await destroy(d, fx) }
 })
