@@ -138,3 +138,23 @@ test('what a readable row carries: its kind, date, currency and rate as Xero gav
   assert.deepEqual(await walk(rateDouble({}, { baseCurrency: 'GBP' }), { budget: 0 }), { ok: false, reason: 'CAP_EXCEEDED' })
   assert.deepEqual(await readXeroRateDocuments(makeXeroWalker(rateDouble({}), { sleep: noSleep }), { from: '2026-10-02', toExclusive: '2026-07-31' }), { ok: false, reason: 'BAD_MODE' })
 })
+
+// [mutation: the payment date read from DateString only] Xero's Payment object has no DateString: its date is `Date`, as /Date(ms+0000)/.
+test('a payment is dated from its Date in the /Date(ms+0000)/ form (the UTC day), a DateString is still taken when present, and no usable date is the one unreadable document', async () => {
+  const bare = (n: number, over: Json): Json => { const row = { ...(paymentRow({ n, date: SEP, currency: 'EUR', rate: 0.8 }) as Json) }; delete row.DateString; delete row.Date; return { ...row, ...over } }
+  const midday = Date.parse(`${SEP}T13:45:00.000Z`)
+  const read = await walk(rateDouble({
+    payments: [
+      paymentRow({ n: 1, date: SEP, currency: 'EUR', rate: 0.8 }),
+      bare(2, { Date: `/Date(${midday}+0000)/` }),
+      bare(3, { Date: `/Date(${midday})/` }),
+      bare(4, { DateString: `${SEP}T00:00:00` }),
+      bare(5, {}),
+      bare(6, { Date: '2026-09-10' }),
+    ],
+  }))
+  assert.ok(read.ok)
+  const byId = new Map(read.value.documents.map((d) => [d.id, d]))
+  for (const n of [1, 2, 3, 4]) assert.deepEqual(byId.get(uuid(n)), { readable: true, kind: 'payment', id: uuid(n), date: SEP, currency: 'EUR', rate: '0.8' }, String(n))
+  for (const n of [5, 6]) assert.deepEqual(byId.get(uuid(n)), { readable: false, kind: 'payment', id: uuid(n), date: null }, String(n))
+})

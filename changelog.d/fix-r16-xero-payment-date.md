@@ -1,0 +1,3 @@
+### Reconciliation pack R16: Xero payments are read by their own date field (reconciliation)
+- Fixed R16 listing every Xero payment as DOCUMENT_UNREADABLE (value 0). Xero's Payment object has no `DateString`; its date is `Date`, in the `/Date(ms+0000)/` form, so every payment had no readable date. The payment date is now read from `Date` as the UTC day (a `DateString` is still taken when present). Payments on sterling documents are then set aside as base currency and counted, like sterling invoices, instead of being listed.
+- The R16 description in `docs/installation.md` and the item's catalogue text now name the field the payment date is read from.

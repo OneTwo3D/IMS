@@ -27,7 +27,7 @@
  * LIMITS, stated: the item count is Xero's own claim and there is no second source for it (the proof is internal consistency plus the double
  * read); the `where` syntax on Date and the payment list's paging are unverified against the live service (a service that ignores the filter is
  * unreadable because every row is checked against the window, but one that wrongly EXCLUDES documents while reporting a consistent count is not
- * detectable here); a payment's currency is the currency of the invoice or credit note it is applied to (Xero's payment has none of its own).
+ * detectable here); a payment's currency is the currency of the invoice or credit note it is applied to (Xero's payment has none of its own), and its date is its `Date` (the /Date(ms+0000)/ form, the UTC day): Xero's Payment has no DateString.
  */
 
 import { Prisma } from '@/app/generated/prisma/client'
@@ -67,6 +67,24 @@ type Spec = {
 export function xeroDateWhere(window: XeroWalkWindow): string {
   const part = (date: string) => { const m = DATE_RE.exec(date)!; return `DateTime(${Number(m[1])}, ${Number(m[2])}, ${Number(m[3])})` }
   return `Date>=${part(window.from)} AND Date<${part(window.toExclusive)}`
+}
+
+/** Xero's Microsoft JSON date, `/Date(<ms since the epoch>[+-HHMM])/`; the milliseconds are already UTC (Xero writes a +0000 offset), so the day is the UTC day of the instant. */
+const MS_DATE_RE = /^\/Date\((-?[0-9]{1,15})(?:[+-][0-9]{4})?\)\/$/
+
+/**
+ * A payment's date. Xero's Payment object has NO `DateString` (only invoices, bills and credit notes do): its date is `Date`, in the `/Date(ms+0000)/`
+ * form. A `DateString` is still taken when one is present; otherwise the UTC day of `Date`.
+ */
+function paymentDateOf(r: Record<string, unknown>): string | null {
+  const text = dateOf(r.DateString)
+  if (text !== null) return text
+  const m = typeof r.Date === 'string' ? MS_DATE_RE.exec(r.Date) : null
+  if (!m) return null
+  const when = new Date(Number(m[1]))
+  if (Number.isNaN(when.getTime())) return null
+  const day = when.toISOString().slice(0, 10)
+  return validDate(day) ? day : null
 }
 
 function dateOf(value: unknown): string | null {
@@ -131,7 +149,7 @@ const PAYMENT_SPEC: Spec = {
     const id = identity(r, 'PaymentID')
     if (r.Status === 'DELETED') return { document: { readable: false, kind: 'payment', id, date: null }, deleted: true }
     if (r.Status !== 'AUTHORISED') throw new Stop('SOURCE_UNREADABLE')
-    const date = dateOf(r.DateString)
+    const date = paymentDateOf(r)
     if (date === null) return { document: { readable: false, kind: 'payment', id, date: null }, deleted: false }
     inWindow(date, window)
     // A payment has no currency of its own: it is the currency of the document it settles (an invoice, a credit note, a prepayment or an overpayment).
