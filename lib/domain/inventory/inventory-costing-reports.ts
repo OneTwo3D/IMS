@@ -30,6 +30,7 @@ import {
   netLinearFigureBoundExact,
 } from '@/lib/domain/sales/refund-basis-analytics'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { HISTORICAL_ORDER_WHERE } from '@/lib/analytics/historical-orders'
 import { loadNettedRefundLines } from '@/lib/domain/sales/refund-demand-netting'
 import { UNCOMMITTED_SHIPMENT_STATUS } from '@/lib/domain/inventory/reservation-residual'
 import { refundLinesRaisedInPeriodWhere } from '@/lib/domain/sales/refund-credit-buckets'
@@ -1949,7 +1950,7 @@ type CogsRefundLineRow = {
  */
 async function loadCogsRefundLines(from: Date, toExclusive: Date): Promise<CogsRefundLineRow[]> {
   const rows = await db.salesOrderRefundLine.findMany({
-    where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive), { refund: { order: INVOICED_ORDER_WHERE } }] },
+    where: { AND: [refundLinesRaisedInPeriodWhere(from, toExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, { NOT: HISTORICAL_ORDER_WHERE }] } } }] },
     select: {
       totalBase: true,
       productId: true,

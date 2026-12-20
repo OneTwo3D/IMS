@@ -59,6 +59,7 @@ import {
   RETURNS_MIXED_BASIS_NOTICE,
 } from '@/lib/analytics/refund-figure-surfaces'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { HISTORICAL_ORDER_MARKER_SELECT, HISTORICAL_ORDER_WHERE, isHistoricalOrder } from '@/lib/analytics/historical-orders'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -212,6 +213,8 @@ export type CustomerReportRow = {
    * `grossProfitBase` is null exactly when this is false, and this is `costEvidence === 'complete'`.
    */
   costCaptured: boolean
+  /** This customer's in-period orders that gross profit leaves out: historical orders (completed before the opening stock count, no cost recorded). Revenue, orders and credit include them. */
+  profitExcludedOrderCount: number
   /**
    * WHY, when `costCaptured` is false. The decision and the reason are separate fields because they
    * are read by different people: a reader who only wants to know whether a number is there reads
@@ -336,6 +339,8 @@ type SalesOrderLineRow = {
    * from, and does it without an error.
    */
   fulfillmentRequirements?: unknown
+  /** The cost booked on the line; read only to tell a historical order (no cost on record) from a costed one. */
+  cogsBase?: DecimalInput | null
   totalForeign: DecimalInput
   totalBase: DecimalInput
   taxForeign: DecimalInput
@@ -374,6 +379,18 @@ type SalesOrderRow = {
   discountAmount: DecimalInput
   lines: SalesOrderLineRow[]
   shoppingLinks: Array<{ connector: string }>
+  /** Historical-order markers (lib/analytics/historical-orders.ts); absent on loaders that do not need them. */
+  outsideImsFulfilmentAt?: Date | null
+  shipments?: ReadonlyArray<unknown>
+}
+
+/** A historical order (completed before the opening stock count, no cost recorded): profit figures leave it out. */
+function isHistoricalSalesOrder(order: SalesOrderRow): boolean {
+  return isHistoricalOrder({
+    outsideImsFulfilmentAt: order.outsideImsFulfilmentAt ?? null,
+    shipments: order.shipments ?? [],
+    lines: order.lines.map((line) => ({ cogsBase: line.cogsBase ?? null })),
+  })
 }
 
 type MarginProductRef = {
@@ -629,6 +646,7 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
       createdAt: true,
       expectedDelivery: true,
       paidAt: true,
+      ...HISTORICAL_ORDER_MARKER_SELECT,
       totalForeign: true,
       totalBase: true,
       taxForeign: true,
@@ -648,6 +666,7 @@ async function loadSalesOrders(client: SalesFulfillmentAnalyticsClient, filters:
           taxForeign: true,
           taxBase: true,
           discountAmount: true,
+          cogsBase: true,
           // o3d-4gh9: the pin. Gross Margin prorates revenue to what actually shipped, and that
           // conversion is a component expansion — so it has to be the expansion the order was
           // ALLOCATED against, not whatever the catalogue says today.
@@ -1407,6 +1426,11 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     credits: CreditBuckets
     /** Credit on the orders that are UNPAID, which is the only credit AR exposure may net off. */
     unpaidCredits: CreditBuckets
+    /** Credit on the orders gross profit is measured over (historical orders left out): the NET basis one is the comparable one. */
+    profitCredits: CreditBuckets
+    /** Orders gross profit is measured over; the rest are historical (no cost recorded) and leave profit alone. */
+    profitOrderIds: Set<string>
+    profitExcludedOrderCount: number
     orderIds: Set<string>
   }
   const groups = new Map<string, CustomerGroup>()
@@ -1440,6 +1464,9 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       arExposure: new Prisma.Decimal(0),
       credits: emptyCredits(),
       unpaidCredits: emptyCredits(),
+      profitCredits: emptyCredits(),
+      profitOrderIds: new Set<string>(),
+      profitExcludedOrderCount: 0,
       orderIds: new Set<string>(),
     }
     current.orderIds.add(order.id)
@@ -1448,7 +1475,15 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     // The EX-VAT revenue gross profit is measured against. `SalesOrder.totalBase` is VAT-INCLUSIVE
     // and `CogsEntry.totalCostBase` is ex-tax, so the old `totalBase - cogs` was a subtraction
     // between two different units and overstated profit by the whole VAT on every taxable order.
-    current.revenueExVat = current.revenueExVat.add(toDecimal(order.totalBase).sub(toDecimal(order.taxBase)))
+    //
+    // A HISTORICAL ORDER (completed before the opening stock count, no cost recorded) is left out of everything gross profit is made of:
+    // its ex-VAT revenue, its cost evidence and its credit. Invoiced revenue, order count, net revenue, AR and credit keep it.
+    const historical = isHistoricalSalesOrder(order)
+    if (historical) current.profitExcludedOrderCount += 1
+    else {
+      current.profitOrderIds.add(order.id)
+      current.revenueExVat = current.revenueExVat.add(toDecimal(order.totalBase).sub(toDecimal(order.taxBase)))
+    }
     // A MISSING COST IS NOT A ZERO COST, AND A PARTIAL COST IS NOT A COMPLETE ONE.
     //
     // `cogsByOrder` is keyed on orders with a SALE_DISPATCH COGS entry inside the window; an order
@@ -1478,7 +1513,9 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     // one this branch removed: that one could not tell an absent cost from a zero one, while this
     // has just established there is nothing on the order that could post a cost at all.
     const coverage = orderCostCoverage(order, dispatchedQtyByLine)
-    if (inconsistentOrders.has(order.id)) {
+    if (historical) {
+      // No cost is recorded and none is expected: it is not a gap in the evidence, it is not part of the profit at all.
+    } else if (inconsistentOrders.has(order.id)) {
       // FIRST, ahead of coverage: a dispatch costed beyond its own quantity contradicts itself, and
       // nothing coverage can say about the order repairs that. `nothing-to-dispatch` in particular
       // must not publish here — an order with no dispatchable line that nonetheless carries an
@@ -1497,7 +1534,10 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       current.costEvidence = 'incomplete'
     }
     const orderRefunds = refundsByOrder.get(order.id) ?? []
-    for (const refund of orderRefunds) addCredit(current.credits, refund.totalsBasis, refund.totalBase)
+    for (const refund of orderRefunds) {
+      addCredit(current.credits, refund.totalsBasis, refund.totalBase)
+      if (!historical) addCredit(current.profitCredits, refund.totalsBasis, refund.totalBase)
+    }
     if (!order.paidAt) {
       current.arExposure = current.arExposure.add(toDecimal(order.totalBase))
       // Only an UNPAID order's credit reduces exposure: a credit note against an order already paid
@@ -1520,6 +1560,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     arExposure: new Prisma.Decimal(0),
     credits: emptyCredits(),
     unpaidCredits: emptyCredits(),
+    profitCredits: emptyCredits(),
+    profitExcludedOrders: 0,
     costCapturedRows: 0,
   }
   const netRevenueByGroup = new Map<string, Prisma.Decimal>()
@@ -1532,9 +1574,11 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     period_.arExposure = period_.arExposure.add(group.arExposure.sub(comparableCredit(group.unpaidCredits, 'GROSS')))
     mergeCredits(period_.credits, group.credits)
     mergeCredits(period_.unpaidCredits, group.unpaidCredits)
-    if (group.costEvidence === 'complete') {
+    mergeCredits(period_.profitCredits, group.profitCredits)
+    period_.profitExcludedOrders += group.profitExcludedOrderCount
+    if (group.costEvidence === 'complete' && group.profitOrderIds.size > 0) {
       period_.costCapturedRows += 1
-      const netRevenueExVat = group.revenueExVat.sub(comparableCredit(group.credits, 'NET'))
+      const netRevenueExVat = group.revenueExVat.sub(comparableCredit(group.profitCredits, 'NET'))
       period_.netRevenueExVat = period_.netRevenueExVat.add(netRevenueExVat)
       period_.cogs = period_.cogs.add(group.cogs)
       period_.grossProfit = period_.grossProfit.add(netRevenueExVat.sub(group.cogs))
@@ -1547,10 +1591,11 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
   const rows: CustomerReportRow[] = [...groups.entries()]
     .map(([key, row]) => {
       const netRevenue = netRevenueByGroup.get(key)!
-      const netRevenueExVat = row.revenueExVat.sub(comparableCredit(row.credits, 'NET'))
+      const netRevenueExVat = row.revenueExVat.sub(comparableCredit(row.profitCredits, 'NET'))
       const grossProfit = netRevenueExVat.sub(row.cogs)
-      // The single derivation of the decision from the reason — see `CustomerReportRow.costEvidence`.
-      const costCaptured = row.costEvidence === 'complete'
+      // The single derivation of the decision from the reason — see `CustomerReportRow.costEvidence`. A customer whose every order is
+      // historical has no cost basis at all: its profit is withheld although its cost evidence is not in doubt.
+      const costCaptured = row.costEvidence === 'complete' && row.profitOrderIds.size > 0
       return {
         customerId: row.customerId,
         customerName: row.customerName,
@@ -1568,20 +1613,21 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
         }),
         netRevenueExVatBase: moneyString(netRevenueExVat, baseCurrency),
         netRevenueExVatBaseBound: netLinearFigureBoundDecimal({
-          basisComplete: creditBasisComplete(row.credits, 'NET'),
-          unplacedCredit: unplacedCredit(row.credits, 'NET'),
+          basisComplete: creditBasisComplete(row.profitCredits, 'NET'),
+          unplacedCredit: unplacedCredit(row.profitCredits, 'NET'),
         }),
         grossProfitBase: costCaptured ? moneyString(grossProfit, baseCurrency) : null,
         // A withheld figure carries no bound: there is no published number for a relation to be
         // about, and marking it would read as a claim about something that was not published.
         grossProfitBaseBound: costCaptured
           ? netLinearFigureBoundDecimal({
-            basisComplete: creditBasisComplete(row.credits, 'NET'),
-            unplacedCredit: unplacedCredit(row.credits, 'NET'),
+            basisComplete: creditBasisComplete(row.profitCredits, 'NET'),
+            unplacedCredit: unplacedCredit(row.profitCredits, 'NET'),
           })
           : 'indeterminate',
         costCaptured,
         costEvidence: row.costEvidence,
+        profitExcludedOrderCount: row.profitExcludedOrderCount,
         arExposureBase: moneyString(row.arExposure.sub(comparableCredit(row.unpaidCredits, 'GROSS')), baseCurrency),
         arExposureBaseBound: netLinearFigureBoundDecimal({
           basisComplete: creditBasisComplete(row.unpaidCredits, 'GROSS'),
@@ -1622,10 +1668,11 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       // one level up.
       grossProfitBase: moneyString(period_.grossProfit, baseCurrency),
       grossProfitBaseBound: netLinearFigureBoundDecimal({
-        basisComplete: creditBasisComplete(period_.credits, 'NET'),
-        unplacedCredit: unplacedCredit(period_.credits, 'NET'),
+        basisComplete: creditBasisComplete(period_.profitCredits, 'NET'),
+        unplacedCredit: unplacedCredit(period_.profitCredits, 'NET'),
       }),
       costCapturedRows: String(period_.costCapturedRows),
+      profitExcludedOrders: String(period_.profitExcludedOrders),
       // Travels beside the count it is NOT part of: an inconsistent customer is withheld like an
       // incomplete one, and unlike one it will still be withheld next month if nobody acts.
       costInconsistentRows: String(inconsistentCustomers.length),
@@ -1647,6 +1694,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
         ? [`${inconsistentCustomers.length} of ${groups.size} customers are withheld as INCONSISTENT rather than incomplete: an in-period dispatch carries COGS entries for more units than the movement moved, which the FIFO engine cannot produce. What is proven here is the QUANTITY — the costed quantity exceeds the quantity that moved. Nothing here is proven about the MONEY: this check compares CogsEntry.qty against the movement and never reads CogsEntry.totalCostBase. The monetary correctness of those entries is UNMEASURED — here, and anywhere else this report shows. Duplicate entries are the usual cause of the excess quantity. Read the entries against the dispatch before altering any posted cost. Nothing further will ship to resolve this; it stands until somebody corrects the entries. ${namedInconsistentCustomers(inconsistentCustomers)}`]
         : []),
       'Non-inventory lines — services, fees, delivery charges — book no stock movement and post no cost, so they are not asked to show a dispatch and an order made only of them is fully costed at zero. A variable-parent line is not exempt: goods do leave for it and cannot be traced to it, so its cost is unknown and the order is withheld.',
+      ...(period_.profitExcludedOrders > 0 ? [`Gross profit, and the ex-VAT revenue it is measured against, exclude ${period_.profitExcludedOrders} historical ${period_.profitExcludedOrders === 1 ? 'order' : 'orders'} completed before the opening stock count (no cost recorded). Invoiced revenue, net revenue, order counts, AR exposure and credit include them.`] : []),
       REFUND_BASIS_NOTICE_CUSTOMER_MIX,
     ],
   }
@@ -1991,7 +2039,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   const marginRefundLines = await client.salesOrderRefundLine.findMany({
     // The shared period clause (`refund-credit-buckets.ts`), so this report and the COGS report cannot
     // drift on which period a credit belongs to. o3d-rv4a r2 is what that drift looks like.
-    where: { AND: [refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive), { refund: { order: INVOICED_ORDER_WHERE } }] },
+    where: { AND: [refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, { NOT: HISTORICAL_ORDER_WHERE }] } } }] },
     select: {
       productId: true,
       totalBase: true,

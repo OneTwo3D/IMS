@@ -19,6 +19,7 @@ import { NeedsAttentionCard } from '@/components/dashboard/needs-attention-card'
 import type { NeedsAttentionView } from '@/lib/domain/needs-attention/categories'
 import { formatCompactMoney, formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 
 type Props = {
   kpi: KpiSummary; chartData: ChartPoint[]; topProducts: TopProduct[]
@@ -120,7 +121,8 @@ export function cashBridgeRows(kpi: KpiSummary): { name: string; value: number; 
     { name: 'Refunds', value: -kpi.refundsCurrent, fill: 'hsl(0, 84%, 60%)', bound: 'exact' },
     { name: 'Net Sales', value: kpi.netSalesCurrent, fill: 'hsl(221, 83%, 63%)', bound },
     { name: 'COGS', value: -kpi.cogsCurrent, fill: 'hsl(0, 72%, 51%)', bound: 'exact' },
-    { name: 'Margin', value: kpi.profitCurrent, fill: 'hsl(142, 71%, 45%)', bound },
+    // Profit is taken over the orders whose cost is on record, so it carries its own verdict.
+    { name: 'Margin', value: kpi.profitCurrent, fill: 'hsl(142, 71%, 45%)', bound: kpi.profitBoundCurrent },
   ]
 }
 
@@ -406,7 +408,12 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           </div>
           <p className="text-xl sm:text-2xl font-bold mt-1">{fmtBase(kpi.cogsCurrent)}</p>
           {/* o3d-iigc: profit is net sales less COGS, so it inherits net sales' upper bound. */}
-          <p className={`text-[11px] mt-0.5 truncate ${kpi.netSalesBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundCurrent)}>Profit: {fmtBase(kpi.profitCurrent)}{boundSuffix(kpi.netSalesBoundCurrent)}</p>
+          <p className={`text-[11px] mt-0.5 truncate ${kpi.profitBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.profitBoundCurrent)}>Profit: {fmtBase(kpi.profitCurrent)}{boundSuffix(kpi.profitBoundCurrent)}</p>
+          {kpi.profitExcludedOrdersCurrent > 0 && (
+            <p className="text-[10px] text-muted-foreground mt-0.5" data-testid="profit-excludes-historical-note" title="Orders completed before the opening stock count carry no cost, so they are left out of COGS, profit and margin. Sales, orders and units include them.">
+              {historicalOrdersNote(kpi.profitExcludedOrdersCurrent)}
+            </p>
+          )}
         </Card>
         )}
         {costFiguresVisible && (

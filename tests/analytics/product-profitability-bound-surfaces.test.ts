@@ -55,7 +55,7 @@ const EXACT: Interval = { lower: 0, upper: 0 }
  * that any site deriving a relation from them fails loudly.
  */
 function fy(revenue: number, cogs: number, bound: Interval, disclose: { gross: number; unknown: number }) {
-  return { revenue, revenueExact: String(revenue), profitExact: String(revenue - cogs), cogs, profit: revenue - cogs, qtySold: 1, bound, refundsGrossBasis: disclose.gross, refundsUnknownBasis: disclose.unknown }
+  return { revenue, revenueExact: String(revenue), profitExact: String(revenue - cogs), cogs, profit: revenue - cogs, qtySold: 1, bound, profitBound: bound, profitExcludedOrders: 0, refundsGrossBasis: disclose.gross, refundsUnknownBasis: disclose.unknown }
 }
 
 type Fy = ReturnType<typeof fy>

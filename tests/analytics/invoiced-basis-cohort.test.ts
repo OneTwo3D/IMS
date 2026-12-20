@@ -20,7 +20,7 @@ mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () =
 
 const D = (v: string | number) => new Prisma.Decimal(v)
 type Row = Record<string, unknown>
-const OPS = new Set(['in', 'notIn', 'not', 'gte', 'lte', 'lt', 'some'])
+const OPS = new Set(['in', 'notIn', 'not', 'gte', 'lte', 'lt', 'some', 'none'])
 
 /** A just-enough Prisma `where` evaluator, including nested relation filters. Unknown operators throw. */
 function matches(record: Row | undefined | null, where: Row | undefined): boolean {
@@ -28,6 +28,7 @@ function matches(record: Row | undefined | null, where: Row | undefined): boolea
   return Object.entries(where).every(([key, cond]) => {
     if (key === 'AND') return (cond as Row[]).every((c) => matches(record, c))
     if (key === 'OR') return (cond as Row[]).some((c) => matches(record, c))
+    if (key === 'NOT') return !matches(record, cond as Row)
     const value = record?.[key]
     if (cond === null || typeof cond !== 'object' || cond instanceof Date) return value === cond
     const c = cond as Row
@@ -44,6 +45,7 @@ function matches(record: Row | undefined | null, where: Row | undefined): boolea
         case 'lte': return value != null && cmp(value) <= cmp(arg)
         case 'lt': return value != null && cmp(value) < cmp(arg)
         case 'some': return ((value as Row[]) ?? []).some((child) => matches(child, arg as Row))
+        case 'none': return !((value as Row[]) ?? []).some((child) => matches(child, arg as Row))
         default: throw new Error(`unsupported operator ${op}`)
       }
     })

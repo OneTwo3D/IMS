@@ -11,6 +11,7 @@ import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
 import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
+import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
 import { marginFigureBound, netLinearFigureBound, netOfRefunds, refundLineBucket, refundPctOfSale, refundTotalsBasis, unplacedCreditBoundFromParts, type DerivedFigureBound, type RefundSetBasis, type RefundTotalsBasis } from '@/lib/domain/sales/refund-basis-analytics'
 import { isFullyPaid, shortfallNow } from '@/lib/domain/sales/paid-state'
 import { loadQuarantineQtyByProduct, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -70,8 +71,16 @@ export type SalesStatRow = {
    */
   netRevenueBound: DerivedFigureBound
   netRevenue: number
+  /**
+   * COGS, profit and margin are taken over the orders whose cost is on record: historical orders (completed before the opening stock
+   * count, no cost booked, see lib/analytics/historical-orders.ts) are left out of them, and only of them.
+   */
   cogs: number
+  /** The net revenue of the orders `cogs`, `grossProfit` and `marginPct` are taken over. */
+  profitNetRevenue: number
   grossProfit: number
+  /** As netRevenueBound, for grossProfit, which is taken over a smaller set of orders. */
+  grossProfitBound: DerivedFigureBound
   marginPct: number
   /**
    * o3d-iigc round 4: margin is a RATIO, and an unsubtracted credit moves its numerator and its
@@ -103,7 +112,13 @@ export type SalesStatSummary = {
   netRevenueBound: DerivedFigureBound
   totalNetRevenue: number
   totalCogs: number
+  /** The net revenue of the orders totalCogs, totalGrossProfit and avgMarginPct are taken over. */
+  profitNetRevenue: number
   totalGrossProfit: number
+  /** As netRevenueBound, for totalGrossProfit. */
+  grossProfitBound: DerivedFigureBound
+  /** Orders in the period that COGS, profit and margin leave out (historical, no cost recorded). */
+  profitExcludedOrders: number
   avgMarginPct: number
   /** As SalesStatRow.marginPctBound, for the whole-period Avg Margin figure. */
   avgMarginPctBound: DerivedFigureBound
@@ -118,7 +133,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   if (dateTo) dateFilter.lte = new Date(dateTo + 'T23:59:59')
   const hasDateFilter = Object.keys(dateFilter).length > 0
 
-  const orders = await db.salesOrder.findMany({
+  const allOrders = await db.salesOrder.findMany({
     where: {
       // Invoiced revenue basis, shared with the dashboard, Sales Analytics and AR Aging.
       ...INVOICED_ORDER_WHERE,
@@ -126,6 +141,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     },
     select: {
       id: true, totalBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true, customerName: true, salesRep: true,
+      ...HISTORICAL_ORDER_MARKER_SELECT,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       lines: { select: { productId: true, sku: true, description: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
       // o3d-iigc: the basis was not even fetched before, so the report could not have respected it.
@@ -140,6 +156,12 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   const productInfo = new Map(products.map((p) => [p.id, p]))
   // Switch return_condition_check_enabled: quarantine stock is on hand but not available (an empty map with the switch off).
   const quarantineByProduct = await loadQuarantineQtyByProduct(db, await readReturnConditionCheckEnabled(db), null)
+  /**
+   * Every figure of the report over ONE order list. Run over every order for revenue, quantities and counts, and again over the orders whose cost
+   * is on record for COGS, profit and margin. A historical order (completed before the opening stock count, no cost booked) would otherwise
+   * count as revenue at zero cost.
+   */
+  function buildStats(orders: typeof allOrders): { rows: SalesStatRow[]; summary: SalesStatSummary } {
   const productMap = new Map<string, SalesStatRow>()
   /**
    * o3d-7jfq: `Σ max(entry, 0)` for the two buckets a NET figure cannot place, recorded HERE
@@ -176,7 +198,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
           weight: info?.weight ? Number(info.weight) : null,
           qtySold: 0, qtyRefunded: 0, netQty: 0, grossRevenue: 0, discounts: 0, refunds: 0,
           refundsGrossBasis: 0, refundsUnknownBasis: 0, refundBasisComplete: true, netRevenueBound: 'exact',
-          netRevenue: 0, cogs: 0, grossProfit: 0, marginPct: 0, marginPctBound: 'exact', orderCount: 0, avgOrderValue: 0,
+          netRevenue: 0, cogs: 0, profitNetRevenue: 0, grossProfit: 0, grossProfitBound: 'exact', marginPct: 0, marginPctBound: 'exact', orderCount: 0, avgOrderValue: 0,
         })
       }
       const row = productMap.get(pid)!
@@ -292,7 +314,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     refundBasisComplete: period.refundBasisComplete,
     netRevenueBound: 'exact',
     totalNetRevenue: m2(period.netRevenue), totalCogs: m2(period.cogs),
-    totalGrossProfit: m2(period.grossProfit), avgMarginPct: 0, avgMarginPctBound: 'exact', avgOrderValue: 0,
+    totalGrossProfit: m2(period.grossProfit), profitNetRevenue: m2(period.netRevenue), grossProfitBound: 'exact', profitExcludedOrders: 0, avgMarginPct: 0, avgMarginPctBound: 'exact', avgOrderValue: 0,
     // Quantity is left unrounded exactly as it was: it may carry fractional units, and rounding it
     // to two places here would be a change this finding did not call for.
     totalQtySold: period.netQty,
@@ -319,6 +341,28 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   summary.netRevenueBound = netLinearFigureBound({ basisComplete: period.refundBasisComplete, unplacedCredit: periodUnplaced })
   summary.avgOrderValue = summary.totalOrders > 0 ? Math.round((period.netRevenue / summary.totalOrders) * 100) / 100 : 0
   return { rows, summary }
+  }
+  const full = buildStats(allOrders)
+  const costedOrders = ordersWithCostOnRecord(allOrders)
+  const costed = buildStats(costedOrders)
+  const costedByProduct = new Map(costed.rows.map((r) => [r.productId, r]))
+  for (const row of full.rows) {
+    const c = costedByProduct.get(row.productId)
+    row.cogs = c?.cogs ?? 0
+    row.profitNetRevenue = c?.netRevenue ?? 0
+    row.grossProfit = c?.grossProfit ?? 0
+    row.grossProfitBound = c?.netRevenueBound ?? 'exact'
+    row.marginPct = c?.marginPct ?? 0
+    row.marginPctBound = c?.marginPctBound ?? 'exact'
+  }
+  full.summary.totalCogs = costed.summary.totalCogs
+  full.summary.profitNetRevenue = costed.summary.totalNetRevenue
+  full.summary.totalGrossProfit = costed.summary.totalGrossProfit
+  full.summary.grossProfitBound = costed.summary.netRevenueBound
+  full.summary.avgMarginPct = costed.summary.avgMarginPct
+  full.summary.avgMarginPctBound = costed.summary.avgMarginPctBound
+  full.summary.profitExcludedOrders = allOrders.length - costedOrders.length
+  return full
 }
 
 // ---------------------------------------------------------------------------
