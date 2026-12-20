@@ -62,9 +62,12 @@ const IMS_FULFILMENT_IN_PROGRESS: ReadonlySet<string> = new Set(['ALLOCATED', 'P
  * progress, so an order allocation moved to ALLOCATED / PICKING / PACKING still reads `processing` there: that status is
  * not a request to undo the fulfilment progress.
  */
-export function wcStatusSyncRefusal(from: string, to: string): string | null {
+export function wcStatusSyncRefusal(from: string, to: string, current?: { paidAt?: Date | null }): string | null {
   if (from === to) return null
   if (!(from in SALES_ORDER_TRANSITIONS) || !(to in SALES_ORDER_TRANSITIONS)) return null // a status the machine does not know: not ours to judge
+  // The ONE backwards move the sync may make: an order that reached ALLOCATED while unpaid (before allocation stopped advancing unpaid orders) is put back
+  // to PENDING_PAYMENT when the store still reports it unpaid. Only with no payment recorded; its allocations are kept (the write is a status change alone).
+  if (from === 'ALLOCATED' && to === 'PENDING_PAYMENT' && current && current.paidAt === null) return null
   if (!canTransitionSalesOrder(from as WorkflowSalesOrderStatus, to as WorkflowSalesOrderStatus)) {
     return `IMS does not allow ${from} -> ${to}`
   }
@@ -101,7 +104,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
         handLinked: true,
         order: {
           select: {
-            id: true, externalOrderNumber: true, status: true,
+            id: true, externalOrderNumber: true, status: true, paidAt: true,
             withdrawalHoldAt: true, withdrawalApprovedAt: true,
           },
         },
@@ -186,7 +189,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
     if (isWcStatus(wcOrder.status, 'refunded')) return { success: true }
 
     // Forward-only: the bypass below skips the state machine, so ask it here (o3d-hqvrp.81).
-    const refusal = wcStatusSyncRefusal(so.status, targetStatus)
+    const refusal = wcStatusSyncRefusal(so.status, targetStatus, { paidAt: so.paidAt })
     if (refusal) {
       // A held import that the allocation already moved on (ALLOCATED / PICKING / PACKING) and whose payment WooCommerce now reports as `processing`:
       // the move is refused, but it IS the release the confirmation waits for (`confirmationOnReleasePendingAt`), so it is claimed here, once.
@@ -214,7 +217,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
       internalBypassToken: INTERNAL_STATUS_TRANSITION_BYPASS,
       // The refusal above read the status BEFORE this write, and the write skips the state machine: a dispatch that
       // committed in between would be overwritten. Asked again against the current status under the order lock.
-      guardUnderLock: (current) => wcStatusSyncRefusal(current, targetStatus),
+      guardUnderLock: (current, now) => wcStatusSyncRefusal(current, targetStatus, now),
       // When the store moved the order to a paid status (WooCommerce stamps its paid time on that move): the confirmation of an order imported held is judged on it.
       ...(releasedAt ? { releasedAt } : {}),
     })
@@ -234,6 +237,12 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
       return { success: true }
     }
 
+    // PAYMENT ARRIVED for an order that was held unpaid (imported PENDING_PAYMENT with its stock reserved, which allocation no longer advances to ALLOCATED): it is
+    // released to PROCESSING above, and is allocated again here so it takes the normal post-allocation status (ALLOCATED) at once instead of at the next sweep. Best effort: the reallocation sweep is the backstop.
+    if (result.success && targetStatus === 'PROCESSING' && so.status === 'PENDING_PAYMENT') {
+      await advanceReleasedOrder(so.id, so.externalOrderNumber)
+    }
+
     // An order the unpaid-reservation sweep released and the store now holds on-hold keeps stock in the store: reserve it again, as an order imported on-hold is.
     if (result.success && targetStatus === 'ON_HOLD') {
       await (await import('./unpaid-reservation-release')).reallocateReleasedOrderOnHold(so.id)
@@ -250,6 +259,22 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
     return result
   } catch (e) {
     return { success: false, error: String(e), permanent: isPermanentStatusTransitionError(e) }
+  }
+}
+
+/** Re-runs allocation on an order the store just released from PENDING_PAYMENT: it keeps its reservation and takes the ordinary post-allocation status. Never throws. */
+export async function advanceReleasedOrder(orderId: string, orderNumber: string | null): Promise<void> {
+  try {
+    const [{ autoAllocateOrder }, { INTERNAL_ACTION_BYPASS }] = await Promise.all([import('@/app/actions/allocation'), import('@/lib/internal-action-bypass')])
+    const allocation = await autoAllocateOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    if (!allocation.success && allocation.error !== 'No stock available for allocation') {
+      await logActivity({
+        entityType: 'SALES_ORDER', entityId: orderId, action: 'status_sync_allocate_after_payment_failed', tag: 'sync', level: 'WARNING', resolveUser: false,
+        description: `Order #${orderNumber ?? orderId} was released by the store but allocating it again failed (${allocation.error ?? 'unknown'}); the reallocation sweep will retry.`,
+      })
+    }
+  } catch (error) {
+    console.warn(`[order-status] could not allocate released order ${orderId}`, error)
   }
 }
 

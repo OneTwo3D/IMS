@@ -1,5 +1,6 @@
 'use server'
 
+import { awaitingShopPaymentRefusal, isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
 import { isParallelDraftSyncRow } from '@/lib/domain/accounting/parallel-draft-invoice'
 import { warrantyStampAfterEdit } from '@/lib/domain/accounting/warranty-coupons'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
@@ -341,6 +342,8 @@ export type SoRow = {
   invoicedAt: string | null
   accountingInvoiceId: string | null
   paidAt: string | null
+  /** An imported shop order with no payment recorded yet: reserved but not ready to fulfil (lib/domain/sales/awaiting-payment.ts). Shown as "Awaiting payment". */
+  awaitingPayment: boolean
   /** o3d-cdhl: the part of the payment the accounting ledger no longer holds (order currency), or null. */
   paymentRemovedForeign: number | null
   notes: string | null
@@ -831,6 +834,7 @@ function mapSoRow(so: {
     invoicedAt: so.invoicedAt?.toISOString() ?? null,
     accountingInvoiceId: so.accountingInvoiceId,
     paidAt: so.paidAt?.toISOString() ?? null,
+    awaitingPayment: isAwaitingShopPayment({ paidAt: so.paidAt, status: so.status, shopImported: so.shoppingLinks.some((link) => !link.handLinked) }),
     paymentRemovedForeign: so.paymentRemovedForeign == null ? null : Number(so.paymentRemovedForeign),
     notes: so.notes,
     internalNotes: so.internalNotes,
@@ -2678,7 +2682,7 @@ export async function applySalesOrderStatusTransition(
   // CURRENT status under the order lock and a non-null answer fails the transition (see updateSalesOrderStatusUnderLock).
   // `releasedAt` (honoured only with the full bypass token, like every system-only option here): when the storefront moved the order to processing (its paid time), so
   // the confirmation of an order that was imported held is judged on the release and never on a later observation of it.
-  options?: { pushStatusToWooCommerce?: boolean; internalBypassToken?: symbol; guardUnderLock?: (currentStatus: string) => string | null; releasedAt?: Date },
+  options?: { pushStatusToWooCommerce?: boolean; internalBypassToken?: symbol; guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null }) => string | null; releasedAt?: Date },
   // `permanent: true` marks a failure a stable business rule refused, so a caller driving this from a
   // retrying transport (the Woo webhook inbox) can acknowledge it instead of retrying forever (o3d-bx9).
 ): Promise<{ success: boolean; error?: string; permanent?: boolean }> {
@@ -2990,6 +2994,11 @@ export async function applySalesOrderStatusTransition(
               storefrontStatusPush = await scheduleManualStatusPush(lockedTx as never, {
                 orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
               })
+            }
+            // An imported shop order with no payment recorded is not ready to fulfil: an operator cannot move it to a fulfilment status (the storefront sync, which carries the internal bypass, is the way it is released).
+            if (!bypassPermission && (targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING' || targetStatus === 'SHIPPED')) {
+              const awaiting = await awaitingShopPaymentRefusal(lockedTx, id)
+              if (awaiting) throw new Error(awaiting)
             }
             if (targetStatus === 'PICKING') {
               const allocCount = await lockedTx.orderAllocation.count({ where: { orderId: id } })

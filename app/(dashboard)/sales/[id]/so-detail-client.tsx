@@ -72,6 +72,7 @@ import { countryName, formatCountryDisplay } from '@/lib/countries'
 import { businessDateYmd } from '@/lib/business-date'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { AwaitingPaymentBadge, AWAITING_PAYMENT_HINT } from '@/components/sales/awaiting-payment-badge'
 
 type WarehouseInfo = { id: string; code: string; name: string; type?: string; isDefault?: boolean }
 
@@ -636,13 +637,21 @@ function PaymentDialog({ orderId, refundId, creditNoteNumber, currency, defaultA
   )
 }
 
+/** The allocation rows' product link wraps (SKU, then name) instead of running under the right-hand block on a phone. */
+const WRAPPING_SKU_CLASS = 'font-mono text-sm font-medium break-all'
+const WRAPPING_NAME_CLASS = 'text-xs text-muted-foreground min-w-0 break-words'
+/** The status actions that start fulfilment: disabled while an imported shop order is unpaid. */
+const AWAITING_PAYMENT_BLOCKED_TARGETS: readonly string[] = ['PICKING', 'PACKING', 'SHIPPED']
+
 // ---------------------------------------------------------------------------
 // Allocation Panel
 // ---------------------------------------------------------------------------
 function AllocationPanel({
-  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, refundedByLine, onRefresh,
+  orderId, allocations, lines, warehouses, status, shipments, requirementsByLine, refundedByLine, awaitingPayment, onRefresh,
 }: {
   orderId: string
+  /** An imported shop order with no payment recorded: stock may be reserved, but shipments cannot be created. */
+  awaitingPayment: boolean
   allocations: AllocationRow[]
   lines: AllocationPanelLine[]
   warehouses: WarehouseInfo[]
@@ -766,12 +775,12 @@ function AllocationPanel({
 
   return (
     <div className="rounded-md border overflow-x-auto">
-      <div className="border-b px-4 py-2 bg-muted/50 flex items-center justify-between">
+      <div className="border-b px-4 py-2 bg-muted/50 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-medium flex items-center gap-2">
           <Warehouse className="h-4 w-4 text-muted-foreground" />
           Stock Allocation
         </h2>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
           {/*
             o3d-0i5y r3: PICKING and PACKING are here because they are where a SHORT order is LEFT.
             Since r1 an order whose shipments all despatched while it still owed quantity is not
@@ -795,7 +804,7 @@ function AllocationPanel({
                 if (result.success) onRefresh()
                 else setError(result.error ?? 'Failed')
               })
-            }} disabled={isPending}>
+            }} disabled={isPending || awaitingPayment} title={awaitingPayment ? AWAITING_PAYMENT_HINT : undefined}>
               {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
               Create Shipments
             </Button>
@@ -820,8 +829,8 @@ function AllocationPanel({
       {/* Allocated items grouped by warehouse */}
       {[...byWarehouse.entries()].map(([whId, { code, name, allocs }]) => (
         <div key={whId} className="border-b last:border-b-0">
-          <div className="px-4 py-2 bg-muted/20 flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm">
+          <div className="px-4 py-2 bg-muted/20 flex flex-wrap items-center justify-between gap-x-2">
+            <div className="flex flex-wrap items-center gap-x-2 text-sm min-w-0">
               <span className="font-medium font-mono">{code}</span>
               <span className="text-muted-foreground">—</span>
               <span className="text-muted-foreground">{name}</span>
@@ -838,21 +847,21 @@ function AllocationPanel({
                 || Math.abs((lineRequirements[0]?.factor ?? 1) - 1) > 0.000001
               const covered = factor > 0 ? a.qty / factor : 0
               return (
-                <div key={a.id} className="px-4 py-2.5 flex items-center gap-3">
+                <div key={a.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   {a.imageUrl ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
                     <img src={a.imageUrl} alt="" className="w-8 h-8 rounded object-cover shrink-0" />
                   ) : (
                     <div className="w-8 h-8 rounded bg-muted shrink-0" />
                   )}
-                  <div className="flex-1 min-w-0">
-                    <ProductLink productId={a.productId} sku={a.productSku} name={a.productName} />
+                  <div className="flex-1 min-w-[10rem] break-words [overflow-wrap:anywhere]">
+                    <ProductLink productId={a.productId} sku={a.productSku} name={a.productName} skuClassName={WRAPPING_SKU_CLASS} nameClassName={WRAPPING_NAME_CLASS} />
                     {a.lineSku && a.lineSku !== a.productSku && (
                       <p className="text-xs text-muted-foreground">For sales line {a.lineSku}</p>
                     )}
                   </div>
                   {isEditing ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:pl-0">
                       <select value={editWhId} onChange={(e) => setEditWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
                         {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
                       </select>
@@ -861,7 +870,7 @@ function AllocationPanel({
                       <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setEditingId(null)}>×</Button>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-3">
+                    <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
                       <span className="text-xs text-muted-foreground">
                         Component qty <span className="font-mono font-medium text-foreground">{a.qty}</span>
                         {factor > 0 && (
@@ -898,18 +907,18 @@ function AllocationPanel({
             {backorderLines.map((l) => {
               const isAdding = showAddLine === l.id
               return (
-                <div key={l.id} className="px-4 py-2.5 flex items-center gap-3">
+                <div key={l.id} className="px-4 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   {l.imageUrl ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
                     <img src={l.imageUrl} alt="" className="w-8 h-8 rounded object-cover shrink-0" />
                   ) : (
                     <div className="w-8 h-8 rounded bg-muted shrink-0" />
                   )}
-                  <div className="flex-1 min-w-0">
-                    {l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} /> : <span className="text-sm">{l.description}</span>}
+                  <div className="flex-1 min-w-[10rem] break-words [overflow-wrap:anywhere]">
+                    {l.productId ? <ProductLink productId={l.productId} sku={l.sku} name={l.description} skuClassName={WRAPPING_SKU_CLASS} nameClassName={WRAPPING_NAME_CLASS} /> : <span className="text-sm">{l.description}</span>}
                   </div>
                   {isAdding ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex w-full flex-wrap items-center gap-2 pl-11 sm:w-auto sm:pl-0">
                       <select value={addWhId} onChange={(e) => setAddWhId(e.target.value)} className="h-7 rounded border border-input bg-background px-2 text-xs">
                         <option value="">Warehouse…</option>
                         {warehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}</option>))}
@@ -919,7 +928,7 @@ function AllocationPanel({
                       <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setShowAddLine(null)}>×</Button>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-3">
+                    <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 pl-11 sm:w-auto sm:pl-0">
                       <span className="text-xs text-muted-foreground">
                         Short <span className="font-mono font-medium text-destructive">{l.short}</span> of {l.remaining}
                       </span>
@@ -958,8 +967,10 @@ const SHIPMENT_FLOW: Record<string, { label: string; target: string }> = {
 
 
 function ShipmentsPanel({
-  shipments, carriers, deliveryTrackingEnabled, orderId, orderStatus, onRefresh,
+  shipments, carriers, deliveryTrackingEnabled, orderId, orderStatus, awaitingPayment, onRefresh,
 }: {
+  /** An imported shop order with no payment recorded: the shipment actions are refused (server side too). */
+  awaitingPayment: boolean
   shipments: ShipmentRow[]
   carriers: string[]
   deliveryTrackingEnabled: boolean
@@ -1145,7 +1156,7 @@ function ShipmentsPanel({
                   </Button>
                 )}
                 {nextAction && s.status !== 'SHIPPED' && (
-                  <Button size="sm" className="h-7 text-xs" onClick={() => handleAdvance(s.id, nextAction.target)} disabled={isPending}>
+                  <Button size="sm" className="h-7 text-xs" onClick={() => handleAdvance(s.id, nextAction.target)} disabled={isPending || awaitingPayment} title={awaitingPayment ? AWAITING_PAYMENT_HINT : undefined}>
                     {isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
                     {nextAction.label}
                   </Button>
@@ -1614,6 +1625,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
       {/* Status + Actions */}
       <div className="flex flex-wrap items-center gap-2">
         <StatusBadge domain="salesOrder" status={so.status} label={so.isQuote ? 'Quote' : undefined} />
+        {so.awaitingPayment && <AwaitingPaymentBadge />}
         {so.isQuote && (
           <span className="text-sm text-muted-foreground">
             {so.quoteValidUntil ? `Valid until ${so.quoteValidUntil}` : 'No validity date'}
@@ -1762,7 +1774,13 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
           {/* Workflow */}
           {nextActions.map((a) => (
-            <Button key={a.target} size="sm" onClick={() => handleStatusChange(a.target)} disabled={isPending}>
+            <Button
+              key={a.target}
+              size="sm"
+              onClick={() => handleStatusChange(a.target)}
+              disabled={isPending || (so.awaitingPayment && AWAITING_PAYMENT_BLOCKED_TARGETS.includes(a.target))}
+              title={so.awaitingPayment && AWAITING_PAYMENT_BLOCKED_TARGETS.includes(a.target) ? AWAITING_PAYMENT_HINT : undefined}
+            >
               {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <a.icon className="h-4 w-4 mr-1" />}
               {a.label}
             </Button>
@@ -2219,6 +2237,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           shipments={shipments}
           requirementsByLine={requirementsByLine}
           refundedByLine={refundedByLine}
+          awaitingPayment={so.awaitingPayment}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
         />
       )}
@@ -2236,6 +2255,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
           deliveryTrackingEnabled={deliveryTrackingEnabled}
           orderId={so.id}
           orderStatus={so.status}
+          awaitingPayment={so.awaitingPayment}
           onRefresh={() => { refreshAllocations(); router.refresh() }}
         />
       )}
