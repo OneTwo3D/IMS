@@ -5,7 +5,8 @@ import { acquirePinnedAdvisoryLockOrNull, type PinnedAdvisoryLock } from '@/lib/
 import { RECONCILIATION_PACK_SCHEDULE_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { resolveCronEnablement } from '@/lib/domain/settings/cron-enablement'
 import { buildChildEnv, startNpmScript, type ChildResult, type ChildSpec, type StartedScript } from '@/lib/ops/readiness-gate-collect'
-import { VENDOR_ENV } from '@/lib/reconciliation-pack/cli'
+import { INSTANCE_ROLE_ENV_VAR } from '@/lib/ops/instance-identity'
+import { VENDOR_ENV, mayKeepInstanceRole } from '@/lib/reconciliation-pack/cli'
 import { checkAncestors, readTrustedRegularFileBytes } from '@/lib/ops/published-report'
 import { PACK_REPORT_DIR_ENV, resolvePackReportDir, MAX_EVIDENCE_BYTES, MAX_REPORT_JSON_BYTES, PACK_EVIDENCE_FILE, PACK_REPORT_JSON, PACK_REPORT_MARKDOWN, PACK_SCHEMA_VERSION } from '@/lib/reconciliation-pack/constants'
 import { RUN_ID_RE, parseReport, sha256Hex, verifyEvidence } from '@/lib/reconciliation-pack/report'
@@ -89,6 +90,7 @@ export function scheduledChildEnv(source: Record<string, string | undefined>, ve
   if (reportDir !== undefined) env[PACK_REPORT_DIR_ENV] = reportDir
   if (vendorReads) {
     for (const name of VENDOR_ENV) {
+      if (name === INSTANCE_ROLE_ENV_VAR && !mayKeepInstanceRole(source)) continue
       const value = source[name]
       if (value !== undefined && value !== '') env[name] = value
     }

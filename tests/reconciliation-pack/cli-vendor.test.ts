@@ -5,6 +5,9 @@ import type { AddressInfo } from 'node:net'
 import test, { afterEach } from 'node:test'
 
 import { runPackCli, type PackCliDeps } from '../../scripts/reconciliation-pack.ts'
+import { HEARTBEATS_ENV, HEARTBEATS_PREFIX_ENV } from '../../lib/ops/cron-heartbeats.ts'
+import { instanceIsNonProduction } from '../../lib/ops/instance-identity.ts'
+import { readXeroTenantAllowList } from '../../lib/connectors/xero/tenant-guard.ts'
 import { KEPT_ENV, VENDOR_ENV, buildPackEnv, parsePackArgs } from '../../lib/reconciliation-pack/cli.ts'
 import { PACK_CLI_CODES, PACK_CLI_FLAGS } from '../../lib/reconciliation-pack/constants.ts'
 import type { ImsQueryClient } from '../../lib/reconciliation-pack/ims-readers.ts'
@@ -177,16 +180,16 @@ test('the encryption key that reads the stored credentials is kept in the enviro
   assert.deepEqual(Object.keys(buildPackEnv(parent, '/tmp')).sort(), ['DATABASE_URL', 'HOME', 'PATH'])
   assert.deepEqual(Object.keys(buildPackEnv(parent, '/tmp', true)).sort(), ['DATABASE_URL', 'ENCRYPTION_KEY', 'HOME', 'PATH', 'SETTINGS_ENCRYPTION_KEY'])
   // R12 judges the stored Xero connection by the connector's own tenant guard, so a vendor run (and only a vendor run) keeps the guard's variables.
-  const guarded = { ...parent, XERO_ALLOWED_TENANT_IDS: 'a1b2c3d4-0000-4000-8000-000000000001', XERO_BLOCKED_TENANT_IDS: 'x', XERO_TENANT_ID: 'y', XERO_ALLOWED_TENANT_NAMES: 'z', XERO_REQUIRE_DEMO_ORG: '1', NODE_ENV: 'production', XERO_WRITE_ALLOWED_TENANT: 'a1b2c3d4-0000-4000-8000-000000000001' }
+  const guarded = { ...parent, E2E_TEST_MODE: undefined, XERO_ALLOWED_TENANT_IDS: 'a1b2c3d4-0000-4000-8000-000000000001', XERO_BLOCKED_TENANT_IDS: 'x', XERO_TENANT_ID: 'y', XERO_ALLOWED_TENANT_NAMES: 'z', XERO_REQUIRE_DEMO_ORG: '1', IMS_INSTANCE_ROLE: 'production', NODE_ENV: 'production', XERO_WRITE_ALLOWED_TENANT: 'a1b2c3d4-0000-4000-8000-000000000001' }
   assert.deepEqual(Object.keys(buildPackEnv(guarded, '/tmp')).sort(), ['DATABASE_URL', 'HOME', 'PATH'])
-  assert.deepEqual(Object.keys(buildPackEnv(guarded, '/tmp', true)).sort(), ['DATABASE_URL', 'ENCRYPTION_KEY', 'HOME', 'NODE_ENV', 'PATH', 'SETTINGS_ENCRYPTION_KEY', 'XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_REQUIRE_DEMO_ORG', 'XERO_TENANT_ID'])
+  assert.deepEqual(Object.keys(buildPackEnv(guarded, '/tmp', true)).sort(), ['DATABASE_URL', 'ENCRYPTION_KEY', 'HOME', 'IMS_INSTANCE_ROLE', 'NODE_ENV', 'PATH', 'SETTINGS_ENCRYPTION_KEY', 'XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_REQUIRE_DEMO_ORG', 'XERO_TENANT_ID'])
   // Never the write grant (it would make the fetch seam's hold treat a Xero request to a non-Xero host as granted) and never the loopback allowance.
   assert.ok(!('XERO_WRITE_ALLOWED_TENANT' in buildPackEnv(guarded, '/tmp', true)) && !('E2E_TEST_MODE' in buildPackEnv(guarded, '/tmp', true)))
   // Nothing that loosens the transport survives either way: no loopback allowance, no loader variable, no vendor credential in the environment.
   for (const env of [buildPackEnv(parent, '/tmp'), buildPackEnv(parent, '/tmp', true)]) for (const name of ['E2E_TEST_MODE', 'NODE_OPTIONS', 'WC_CONSUMER_SECRET']) assert.ok(!(name in env), name)
   assert.equal(buildPackEnv({ DATABASE_URL: 'u', XERO_DAY_CALL_BUDGET: '600' }, '/tmp', true).XERO_DAY_CALL_BUDGET, '600', 'the shared day budget limit passes through for a vendor run')
   assert.ok(!('XERO_DAY_CALL_BUDGET' in buildPackEnv({ DATABASE_URL: 'u', XERO_DAY_CALL_BUDGET: '600' }, '/tmp')), 'and is not kept for a run that reads no vendor')
-  assert.deepEqual([...VENDOR_ENV], ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', 'XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'NODE_ENV', 'XERO_DAY_CALL_BUDGET'])
+  assert.deepEqual([...VENDOR_ENV], ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', 'XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'IMS_INSTANCE_ROLE', 'NODE_ENV', 'XERO_DAY_CALL_BUDGET'])
   assert.ok(!KEPT_ENV.some((name) => (VENDOR_ENV as readonly string[]).includes(name)))
 })
 
@@ -201,4 +204,52 @@ test('the command keeps the encryption keys in its whitelisted environment only 
   }
   assert.deepEqual(await kept(), ['DATABASE_URL', 'HOME'])
   assert.deepEqual(await kept('--vendor-reads-only'), ['DATABASE_URL', 'HOME', 'SETTINGS_ENCRYPTION_KEY'])
+})
+
+test('IMS_INSTANCE_ROLE is kept only for a vendor-reads run', () => {
+  const parent = { PATH: '/bin', DATABASE_URL: 'u', IMS_INSTANCE_ROLE: 'production' }
+  assert.equal(buildPackEnv(parent, '/tmp', true).IMS_INSTANCE_ROLE, 'production')
+  assert.ok(!('IMS_INSTANCE_ROLE' in buildPackEnv(parent, '/tmp')))
+  assert.ok(!('IMS_INSTANCE_ROLE' in buildPackEnv(parent, '/tmp', false)))
+})
+
+test('a production instance is still production to the tenant guard inside the pack env', () => {
+  const parent = { PATH: '/bin', DATABASE_URL: 'u', IMS_INSTANCE_ROLE: 'production', NODE_ENV: 'production' }
+  const kept = readXeroTenantAllowList(buildPackEnv(parent, '/tmp', true))
+  assert.equal(kept.instanceIsNonProduction, false)
+  assert.equal(kept.unguardedInstance, false)
+  // The bug: without the role the same instance reads as undeclared, so non-production and unguarded.
+  const dropped = readXeroTenantAllowList(buildPackEnv(parent, '/tmp', false))
+  assert.equal(dropped.instanceIsNonProduction, true)
+  assert.equal(dropped.unguardedInstance, true)
+})
+
+test('the cron heartbeat variables are kept with and without vendor reads', () => {
+  const parent = { PATH: '/bin', DATABASE_URL: 'u', [HEARTBEATS_ENV]: '1', [HEARTBEATS_PREFIX_ENV]: 'ims-' }
+  for (const vendorReads of [true, false]) {
+    const env = buildPackEnv(parent, '/tmp', vendorReads)
+    assert.equal(env[HEARTBEATS_ENV], '1')
+    assert.equal(env[HEARTBEATS_PREFIX_ENV], 'ims-')
+  }
+})
+
+test('a parent that is non-production only through E2E_TEST_MODE hands the child no production role', () => {
+  const parent = { PATH: '/bin', DATABASE_URL: 'u', IMS_INSTANCE_ROLE: 'production', E2E_TEST_MODE: '1' }
+  const child = buildPackEnv(parent, '/tmp', true)
+  assert.ok(!('IMS_INSTANCE_ROLE' in child) && !('E2E_TEST_MODE' in child))
+  assert.equal(readXeroTenantAllowList(parent).instanceIsNonProduction, true)
+  assert.equal(readXeroTenantAllowList(child).instanceIsNonProduction, true)
+  assert.equal(readXeroTenantAllowList(child).unguardedInstance, readXeroTenantAllowList(parent).unguardedInstance)
+})
+
+test('parent and child agree on production across role, E2E and NODE_ENV', () => {
+  for (const role of ['production', 'staging', undefined]) for (const e2e of ['1', undefined]) for (const nodeEnv of ['production', 'test']) {
+    const parent: Record<string, string> = { PATH: '/bin', DATABASE_URL: 'u', NODE_ENV: nodeEnv }
+    if (role) parent.IMS_INSTANCE_ROLE = role
+    if (e2e) parent.E2E_TEST_MODE = e2e
+    const child = buildPackEnv(parent, '/tmp', true)
+    const label = JSON.stringify({ role, e2e, nodeEnv })
+    assert.equal(instanceIsNonProduction(child), instanceIsNonProduction(parent), label)
+    assert.deepEqual(readXeroTenantAllowList(child).unguardedInstance, readXeroTenantAllowList(parent).unguardedInstance, label)
+  }
 })
