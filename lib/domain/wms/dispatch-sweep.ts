@@ -261,6 +261,29 @@ export const DISPATCH_MAX_CONSECUTIVE_UNRESOLVED = 5
 export const DISPATCH_MAX_CONSECUTIVE_STALLED_READS = 5
 
 /**
+ * A SCOPE MISMATCH (`wms_scope_mismatch`: a mixed-warehouse order whose allocation or shipments no longer match the part sent to the warehouse) is a condition a
+ * person fixes in IMS, so it is not an error and never dead-letters the link. It is not polled for ever either: after each mismatch read the link is not read again
+ * until a delay that doubles each time (10 minutes, 20, 40, ... capped at 6 hours) has passed, and after DISPATCH_SCOPE_MISMATCH_MAX_READS reads (about 29 hours)
+ * polling stops and the link is escalated ONCE to the sync exception inbox (a standing row a person resolves; the HIGH refused action stays open). Replaying the link
+ * from the inbox, or any read that is no longer a mismatch, starts it afresh.
+ */
+export const DISPATCH_SCOPE_MISMATCH_BASE_DELAY_MS = 10 * 60 * 1000
+export const DISPATCH_SCOPE_MISMATCH_MAX_DELAY_MS = 6 * 60 * 60 * 1000
+export const DISPATCH_SCOPE_MISMATCH_MAX_READS = 10
+
+/** How long to leave a link alone after its `count`th consecutive mismatch read (count >= 1). */
+export function scopeMismatchBackoffMs(count: number): number {
+  const exponent = Math.max(0, Math.min(Math.floor(count) - 1, 30))
+  return Math.min(DISPATCH_SCOPE_MISMATCH_MAX_DELAY_MS, DISPATCH_SCOPE_MISMATCH_BASE_DELAY_MS * 2 ** exponent)
+}
+
+/** Links NOT in a mismatch back-off: never mismatched, or the wait is over. Every poll selection carries it (flag off: the column is null for every link, so it selects exactly what it did). */
+export function scopeMismatchDueWhere(now: Date = new Date()) {
+  return { OR: [{ dispatchScopeMismatchNextAt: null }, { dispatchScopeMismatchNextAt: { lte: now } }] }
+}
+
+
+/**
  * ...and the other side of it: how many links must be unresolved AT ONCE before
  * the pass is read as connector-wide drift rather than N broken records.
  *
@@ -659,6 +682,15 @@ export type WmsDispatchSweepDeps = {
     kind?: 'STALLED',
   ): Promise<{ quarantined: boolean }>
   clearUnresolvedReads?(linkId: string): Promise<void>
+  /**
+   * Scope-mismatch back-off (see DISPATCH_SCOPE_MISMATCH_MAX_READS). `recordScopeMismatchRead` counts one consecutive mismatch read and sets when the link is next
+   * read (scopeMismatchBackoffMs); `escalateScopeMismatch` is called once the count reaches the cap and stops the polling and raises the standing exception exactly
+   * once (compare-and-set: the second caller gets `escalated: false`); `clearScopeMismatch` ends the streak on any read that is no longer a mismatch.
+   * Optional so a test double or connector that predates the cap keeps its previous behaviour (polled every pass).
+   */
+  recordScopeMismatchRead?(candidate: WmsDispatchCandidate, reason: string): Promise<{ count: number }>
+  escalateScopeMismatch?(candidate: WmsDispatchCandidate, reason: string, count: number): Promise<{ escalated: boolean }>
+  clearScopeMismatch?(linkId: string): Promise<void>
   /**
    * Drift state across passes: how many CONSECUTIVE passes were read as
    * connector-wide, and WHICH links they were.
@@ -2087,6 +2119,19 @@ export async function runWmsDispatchSweepCore(
         // budget would isolate the stragglers the moment a connector outage
         // partially recovers — records that would have recovered by themselves.
         unresolvedLinks.push({ candidate, reason: outcome.reason, count: 0 })
+      } else if (outcome.refusal?.gate === 'WMS_SCOPE_MISMATCH') {
+        // A mixed-warehouse order that does not match the part sent: counted, backed off, and escalated ONCE at the cap (see DISPATCH_SCOPE_MISMATCH_MAX_READS).
+        // Nothing is counted against the link as an error and the watermark is not held; an earlier unresolved streak is cleared unless the link was just set aside.
+        const { count } = (await deps.recordScopeMismatchRead?.(candidate, outcome.reason)) ?? { count: 0 }
+        let setAside = false
+        if (count >= DISPATCH_SCOPE_MISMATCH_MAX_READS) {
+          setAside = Boolean((await deps.escalateScopeMismatch?.(candidate, outcome.reason, count))?.escalated)
+          if (setAside) {
+            reason = `${outcome.reason} — not matched after ${count} reads; polling stopped and a person has been asked to resolve it (Sync > Exceptions)`
+            console.warn(`[wms-dispatch-sweep] scope mismatch on order ${candidate.externalOrderNumber} set aside after ${count} reads`)
+          }
+        }
+        if (!setAside) await deps.clearUnresolvedReads?.(candidate.linkId)
       } else if (outcome.refusal && outcome.refusal.permanence !== 'PERMANENT') {
         // A cancelled part with other parts STILL TO DESPATCH: those parts can still ship, so the link stays an ordinary, fully-polled candidate (nothing
         // is counted, nothing is isolated, an earlier streak is cleared). Isolating it would stop their despatches being recorded.
@@ -2102,6 +2147,8 @@ export async function runWmsDispatchSweepCore(
       } else if (outcome.action !== 'error') {
         await deps.clearUnresolvedReads?.(candidate.linkId)
       }
+      // Any read that is no longer a scope mismatch (and is not an error or an unresolved record, which say nothing about it) ends the mismatch streak.
+      if (outcome.action !== 'error' && !outcome.unresolved && outcome.refusal?.gate !== 'WMS_SCOPE_MISMATCH') await deps.clearScopeMismatch?.(candidate.linkId)
     } catch (bookkeepingError) {
       // Best-effort: the streak just doesn't move this run. An unresolved read
       // whose streak could not be recorded must still hold the cursor, so it is
@@ -3168,7 +3215,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
     },
     async listCandidates(limit) {
       const rows = await db.wmsOrderPushLink.findMany({
-        where: dispatchCandidateWhere(connectorId),
+        where: { ...dispatchCandidateWhere(connectorId), AND: [scopeMismatchDueWhere()] },
         select: { id: true, orderId: true, externalOrderNumber: true, externalOrderId: true },
         take: limit,
         orderBy: { pushedAt: 'asc' },
@@ -3201,6 +3248,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
             dispatchUnresolvedAt: null,
             despatchSettledAt: null,
             OR: DISPATCH_POLLED_ORDER_WHERE,
+            AND: [scopeMismatchDueWhere()],
           },
           select: { id: true, orderId: true, externalOrderNumber: true, externalOrderId: true },
         })
@@ -3232,6 +3280,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
             dispatchUnresolvedAt: null,
             despatchSettledAt: null,
             OR: DISPATCH_POLLED_ORDER_WHERE,
+            AND: [scopeMismatchDueWhere()],
           },
           select: { id: true, orderId: true, externalOrderNumber: true, externalOrderId: true },
         })
@@ -3286,6 +3335,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
           dispatchUnresolvedAt: null,
           // The warehouse's part is settled (mixed-warehouse scope): nothing left to observe, so it is not re-read from the warehouse.
           despatchSettledAt: null,
+          AND: [scopeMismatchDueWhere()],
           order: { status: { notIn: [...POST_DISPATCH_STATUSES] } },
         },
         select: { id: true, orderId: true, externalOrderNumber: true, externalOrderId: true },
@@ -3438,6 +3488,8 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
           dispatchUnresolvedCount: 0,
           dispatchUnresolvedError: null,
           dispatchUnresolvedAt: null,
+          dispatchScopeMismatchCount: 0,
+          dispatchScopeMismatchNextAt: null,
           // The survivor is a DIFFERENT WMS order — reconcile recency resets too.
           reconcileCheckedAt: null,
           // A hold / cancel notice was a statement about the OLD order (a 404 there is exactly what a merge looks like). Cleared, so the
@@ -3593,6 +3645,8 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
       // outcome leaves it open: closing it on a neutral pass would reopen it as a new episode on the next one and restart its two-hour alert.
       if (outcome?.dispatched === true) {
         await resolveRefusedActions(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'WMS_DESPATCH_QUANTITY' }, 'ACTION_SUCCEEDED')
+        // ...and so does a mixed-warehouse scope mismatch: the order matches the part sent again and the despatch has been applied.
+        await resolveRefusedActions(db, { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, entityId: orderId, action: 'WMS_DESPATCH_SCOPE' }, 'ACTION_SUCCEEDED')
       }
     },
     async hasOpenQuantityHold(orderId) {
@@ -3652,6 +3706,59 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
           ],
         },
         data: { dispatchUnresolvedCount: 0, dispatchUnresolvedError: null, dispatchUnresolvedAt: null },
+      })
+    },
+    async recordScopeMismatchRead(candidate) {
+      // Count first (atomic increment), then the read time that count implies; a link whose time was not written yet is simply read again, never skipped for good.
+      const current = await db.wmsOrderPushLink.update({
+        where: { id: candidate.linkId },
+        data: { dispatchScopeMismatchCount: { increment: 1 } },
+        select: { dispatchScopeMismatchCount: true },
+      })
+      await db.wmsOrderPushLink.update({
+        where: { id: candidate.linkId },
+        data: { dispatchScopeMismatchNextAt: new Date(Date.now() + scopeMismatchBackoffMs(current.dispatchScopeMismatchCount)) },
+      })
+      return { count: current.dispatchScopeMismatchCount }
+    },
+    async escalateScopeMismatch(candidate, reason, count) {
+      // Compare-and-set: only the caller that finds the link still polled and at the cap sets it aside, so the standing exception and the alert are raised exactly once.
+      const shown = `The warehouse despatched this mixed-warehouse order but IMS's allocation and shipments still do not match the part it sent (${count} reads over about ${Math.round(Array.from({ length: count - 1 }, (_, i) => scopeMismatchBackoffMs(i + 1)).reduce((a, b) => a + b, 0) / 3_600_000)} hours). Polling has stopped. ${reason}`
+      const updated = await db.wmsOrderPushLink.updateMany({
+        where: { id: candidate.linkId, dispatchUnresolvedAt: null, dispatchScopeMismatchCount: { gte: DISPATCH_SCOPE_MISMATCH_MAX_READS } },
+        data: { dispatchUnresolvedAt: new Date(), dispatchUnresolvedError: shown, dispatchUnresolvedCount: count },
+      })
+      if (updated.count === 0) return { escalated: false }
+      // COMMITTED: the link is out of the candidate set and in the exception inbox. Alerting is best effort and never propagates (as for a quarantine).
+      try {
+        await logActivity({
+          entityType: 'SALES_ORDER',
+          entityId: candidate.orderId,
+          tag: 'sync',
+          action: 'wms_dispatch_scope_mismatch_escalated',
+          description: `Dispatch polling stopped after ${count} reads of a mixed-warehouse scope mismatch (WMS order ${candidate.externalOrderNumber}): ${reason}`,
+          metadata: { orderId: candidate.orderId, externalOrderNumber: candidate.externalOrderNumber, connector: connectorId, scopeMismatchReads: count, lastReason: reason },
+          level: 'WARNING',
+          resolveUser: false,
+        })
+        const admins = await db.user.findMany({ where: { role: 'ADMIN', active: true }, select: { id: true } })
+        await Promise.all(admins.map((admin) => notify({
+          userId: admin.id,
+          type: 'error',
+          title: 'Mixed-warehouse despatch needs a person',
+          message: `Order ${candidate.externalOrderNumber}: the warehouse despatched it but IMS's allocation and shipments still do not match the part sent. Fix the order, then replay it from the sync exception inbox.`,
+          actionUrl: '/sync/exceptions',
+        })))
+      } catch (alertError) {
+        console.error('[wms-dispatch-sweep] scope-mismatch escalation alert failed:', alertError)
+      }
+      return { escalated: true }
+    },
+    async clearScopeMismatch(linkId) {
+      // Only touch rows that carry a streak, so the happy path stays write-free.
+      await db.wmsOrderPushLink.updateMany({
+        where: { id: linkId, OR: [{ dispatchScopeMismatchCount: { gt: 0 } }, { dispatchScopeMismatchNextAt: { not: null } }] },
+        data: { dispatchScopeMismatchCount: 0, dispatchScopeMismatchNextAt: null },
       })
     },
     async quarantineUnresolved(candidate, reason, count, kind) {

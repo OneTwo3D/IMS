@@ -4346,6 +4346,8 @@ export async function replayStuckDispatch(orderId: string): Promise<MutationResu
         dispatchUnresolvedAt: null,
         dispatchUnresolvedCount: 0,
         dispatchUnresolvedError: null,
+        dispatchScopeMismatchCount: 0,
+        dispatchScopeMismatchNextAt: null,
       },
     })
     if (updated.count === 0) {
@@ -4676,6 +4678,8 @@ export async function dismissWithdrawnDispatch(orderId: string): Promise<Mutatio
         dispatchUnresolvedAt: null,
         dispatchUnresolvedCount: 0,
         dispatchUnresolvedError: null,
+        dispatchScopeMismatchCount: 0,
+        dispatchScopeMismatchNextAt: null,
       },
     })
     if (cleared.count === 0) {

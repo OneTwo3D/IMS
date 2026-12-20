@@ -11,6 +11,7 @@ import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
 import type { MixedScope } from '@/lib/domain/wms/mixed-scope'
+import { checkMixedPartTotals, mixedPartTotalRefusal } from '@/lib/domain/wms/mixed-part-total-guard'
 import { isMixedWarehousePushEnabled } from '@/lib/domain/wms/mixed-scope-flag'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
@@ -872,7 +873,7 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
   }
   if (scope?.mode !== 'MIXED') return input
   const minorFactor = 10 ** currencyMinorUnits(order.currency)
-  return {
+  const part: WmsOrderPushInput = {
     ...input,
     totalVat: scope.vatMinor / minorFactor,
     shippingExVat: scope.shippingMinor / minorFactor,
@@ -889,6 +890,11 @@ export function buildPushInput(order: OrderForPush, externalWarehouseId: string,
       description: line.description,
     })),
   }
+  // MONEY GUARD: a part whose figures do not add up (to the penny) to the part total the scope computed, or whose split across the warehouses does not add up to the
+  // order, is not sent. Fail closed, before anything is claimed: a create parks VALIDATION_FAILED (no remote call, no attempt spent), an amendment is refused.
+  const verdict = checkMixedPartTotals(scope, part, minorFactor, order.currency)
+  if (!verdict.ok) throw new Error(mixedPartTotalRefusal(verdict))
+  return part
 }
 
 /**
@@ -1251,6 +1257,8 @@ type LinkWrite = {
   dispatchUnresolvedCount?: number
   dispatchUnresolvedError?: string | null
   dispatchUnresolvedAt?: Date | null
+  dispatchScopeMismatchCount?: number
+  dispatchScopeMismatchNextAt?: Date | null
   reconcileCheckedAt?: Date | null
   holdNoticeAt?: Date | null
   cancelNoticeAt?: Date | null
@@ -1288,6 +1296,9 @@ const RESET_DISPATCH_FAILURES = {
   dispatchUnresolvedCount: 0,
   dispatchUnresolvedError: null,
   dispatchUnresolvedAt: null,
+  // ...and the scope-mismatch back-off: it described the PREVIOUS warehouse order.
+  dispatchScopeMismatchCount: 0,
+  dispatchScopeMismatchNextAt: null,
   // Same rationale for the reconcile stamp: the recency belonged to the OLD
   // WMS order; the fresh one must rotate to the front of verification.
   reconcileCheckedAt: null,
