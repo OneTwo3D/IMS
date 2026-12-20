@@ -2995,8 +2995,8 @@ export async function applySalesOrderStatusTransition(
                 orderId: id, target: 'RELEASED_FROM_HOLD', enabled: ownsStorefrontStatus,
               })
             }
-            // An imported shop order with no payment recorded is not ready to fulfil: an operator cannot move it to a fulfilment status (the storefront sync, which carries the internal bypass, is the way it is released).
-            if (!bypassPermission && (targetStatus === 'ALLOCATED' || targetStatus === 'PICKING' || targetStatus === 'PACKING' || targetStatus === 'SHIPPED')) {
+            // An imported shop order with no payment recorded is not ready to fulfil: an operator cannot start picking / packing or mark it shipped (releasing a hold to ALLOCATED stays allowed; the shipment actions are fenced separately; the storefront sync, which carries the internal bypass, is the way it is released).
+            if (!bypassPermission && (targetStatus === 'PICKING' || targetStatus === 'PACKING' || targetStatus === 'SHIPPED')) {
               const awaiting = await awaitingShopPaymentRefusal(lockedTx, id)
               if (awaiting) throw new Error(awaiting)
             }

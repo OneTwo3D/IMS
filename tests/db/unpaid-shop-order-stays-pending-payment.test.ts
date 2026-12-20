@@ -225,3 +225,23 @@ test('e) the correction script moves unpaid shop orders in ALLOCATED/PROCESSING 
     assert.equal(await d.db.activityLog.count({ where: { entityId: legacyAllocated.orderId, action: d.correction.UNPAID_CORRECTION_ACTION } }), 1, 'no second entry')
   } finally { for (const fx of all) await destroy(d, fx) }
 })
+
+test('c) an operator move to Picking / Shipped is refused for an unpaid shop order; the same move on a paid order is untouched', { skip }, async () => {
+  const d = await deps()
+  const { applySalesOrderStatusTransition } = await import('../../app/actions/sales.ts')
+  const { INTERNAL_STATUS_TRANSITION_AUTH_ONLY } = await import('../../lib/sales/status-transition-bypass.ts')
+  const unpaid = await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' })
+  const paid = await fixture(d, { shop: true, paid: true, status: 'ALLOCATED' })
+  try {
+    for (const fx of [unpaid, paid]) await d.alloc.allocateSalesOrder(d.db as never, { orderId: fx.orderId })
+    const move = (id: string) => applySalesOrderStatusTransition(id, 'PICKING' as never, undefined, { internalBypassToken: INTERNAL_STATUS_TRANSITION_AUTH_ONLY, pushStatusToWooCommerce: false })
+    const refused = await move(unpaid.orderId)
+    assert.equal(refused.success, false)
+    assert.match(refused.error ?? '', /awaiting payment/)
+    assert.equal(await statusOf(d, unpaid.orderId), 'ALLOCATED')
+    // The paid order passes the fence. (The action's cache revalidation needs a Next request, so outside one it reports that after the status has moved: only the fence is asserted here.)
+    const paidMove = await move(paid.orderId)
+    assert.doesNotMatch(paidMove.error ?? '', /awaiting payment/)
+    assert.equal(await statusOf(d, paid.orderId), 'PICKING')
+  } finally { await destroy(d, unpaid); await destroy(d, paid) }
+})
