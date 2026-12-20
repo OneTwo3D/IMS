@@ -10,6 +10,25 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.3.2 - 2026-12-20
+
+### WooCommerce order reconcile no longer walks the whole completed history after a first load (woocommerce)
+
+- After a first load that imported only open orders, the hourly order reconcile had no position of its own and read every completed order the store ever had. It now starts at the opening-stock instant less the usual two-minute overlap.
+- The first load now seeds the reconcile position beside the poll position, so a fresh install never reaches the no-position case. An install with no opening-stock instant on record keeps the full first walk.
+- Adding an order status to the import selection now makes the next reconciliation read that status in full once, even with no refused order on record, so old orders in it are not hidden behind the seeded position.
+- The first load reads and validates the opening-stock instant before it stamps completion, and writes completion and both positions in one transaction, so a failed read leaves the import retryable.
+
+Docs: help-docs/woocommerce.md describes where the first reconciliation starts.
+
+### Reconciliation pack keeps the instance role and the cron heartbeat settings (reconciliation)
+
+- A pack run with vendor reads dropped `IMS_INSTANCE_ROLE` from its reduced environment, so on production the Xero tenant guard saw an undeclared, unguarded instance and refused the stored connection. Items R12 and R16 were then always inconclusive with XERO_CONNECTION_UNUSABLE. The role is now kept for vendor-reads runs (manual and scheduled), and only for those.
+- A pack run also dropped `IMS_CRON_HEARTBEATS` and `IMS_CRON_HEARTBEATS_PREFIX`, so the read-sync status check expected plain cron lines and reported every heartbeat-wrapped job as unscheduled, which made R12 and R13 always STALE_BASIS. Both are now kept by every run, with or without vendor reads.
+- The role is passed on only when the parent's own effective identity is production, so a rig that is non-production only through `E2E_TEST_MODE` (which is never passed on) does not hand the pack a bare production declaration.
+
+Docs: docs/installation.md lists the variables a vendor-reads pack run keeps.
+
 ## 10.3.1 - 2026-12-20
 
 ### Allocated Inventory opening journal: coverage counts only once it has posted (Xero)
