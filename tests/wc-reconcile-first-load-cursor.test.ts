@@ -18,6 +18,7 @@ const state = {
   facts: undefined as unknown,
   hasOrder: true,
   modifiedAfter: [] as Array<string | undefined>,
+  reads: [] as Array<{ status: string | undefined; modifiedAfter: string | undefined }>,
 }
 
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} } })
@@ -31,7 +32,10 @@ mock.module('@/lib/settings-store', {
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
     wcFetch: async (path: string, params: Record<string, string> = {}) => {
-      if (path === '/orders' && params?.status !== 'cancelled' && params?.status !== 'trash') state.modifiedAfter.push(params.modified_after)
+      if (path === '/orders' && params?.status !== 'cancelled' && params?.status !== 'trash') {
+        state.modifiedAfter.push(params.modified_after)
+        state.reads.push({ status: params.status, modifiedAfter: params.modified_after })
+      }
       return { data: [], totalPages: 1, totalItems: 0 }
     },
     wcPut: async () => ({ data: null }),
@@ -79,6 +83,7 @@ function reset(overrides: Record<string, string> = {}, facts: unknown = { openin
   state.facts = facts
   state.hasOrder = true
   state.modifiedAfter = []
+  state.reads = []
 }
 
 async function sweep(mode: 'poll' | 'reconcile') {
@@ -125,4 +130,30 @@ test('a malformed cutoff fails the run instead of walking the whole history', as
   reset({}, { openingStockCutoffAt: 'not-a-date' })
   await assert.rejects(() => sweep('reconcile'), /not a readable date/)
   assert.equal(state.modifiedAfter.length, 0)
+})
+
+test('a status added after the first load is read in FULL even with no admission-refusal record and a pre-cutoff order', async () => {
+  // The seeded reconcile cursor sits at the cutoff; an unchanged order in the newly selected status was last modified BEFORE it and was never sent to IMS,
+  // so neither the cursor nor the refusal rewind (no refusal row exists) would ever reach it.
+  const seeded = new Date(Date.parse(CUTOFF) - 120_000).toISOString()
+  reset({
+    wc_sync_order_statuses: JSON.stringify(['processing', 'on-hold']),
+    last_wc_order_reconcile_at: seeded,
+    last_wc_order_reconcile_at_statuses: JSON.stringify(['completed', 'processing']),
+  })
+  await sweep('reconcile')
+  const widenedRead = state.reads.find((read) => read.status === 'on-hold')
+  assert.ok(widenedRead, `the new status is read on its own: ${JSON.stringify(state.reads)}`)
+  assert.equal(widenedRead.modifiedAfter, undefined, 'no modified-after bound: the whole history of that status')
+  const main = state.reads.find((read) => read.status?.includes('completed'))
+  assert.equal(main?.modifiedAfter, gmt(seeded), 'the main sweep stays bounded by the seeded cursor, so completed history is not re-read')
+})
+
+test('an unchanged selection does no widening read', async () => {
+  reset({
+    last_wc_order_reconcile_at: '2026-12-01T00:00:00.000Z',
+    last_wc_order_reconcile_at_statuses: JSON.stringify(['completed', 'processing']),
+  })
+  await sweep('reconcile')
+  assert.ok(state.reads.every((read) => read.modifiedAfter === gmt('2026-12-01T00:00:00.000Z')))
 })

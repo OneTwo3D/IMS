@@ -5914,6 +5914,22 @@ export async function syncNewWcOrders(
     return { endedOnEmptyPage, page: pages + 1, position: observedAscending ? position : null }
   }
 
+  // WIDENING READ (reconcile only). The refusal rewind above only reaches back to an order IMS TURNED AWAY, and the cursor is past any order
+  // in a newly selected status that was never sent to IMS at all (an unchanged order last modified before the cursor, e.g. before the
+  // opening-stock cutoff the first load seeds the reconcile cursor at). So when the selection widens, read the newly added statuses with
+  // no modified-after bound, to an empty page, through the same import path. That is one full-history read of those statuses only (the
+  // cursor is not rewound, so `completed` history is not re-read), and it holds the cursor on failure exactly like the recovery read.
+  const widenedReadSlugs = mode !== 'poll' && selectionWidened
+    ? statuses.filter((status) => !cursorStatuses!.includes(status) && !withdrawalSlugs.has(status))
+    : []
+  if (widenedReadSlugs.length > 0) {
+    const widened = await walkOrders(widenedReadSlugs, null)
+    if (result.errors.length === 0 && !widened.endedOnEmptyPage) {
+      result.errors.push(
+        `The read of orders in the newly selected statuses ${widenedReadSlugs.join(', ')} did not reach an empty page within ${MAX_WC_PAGE_WALK_PAGES} pages, so the order reconciliation was refused.`,
+      )
+    }
+  }
   // The recovery read runs first. If it fails, the sweep below does not run (the run is held either way).
   if (recoveryDue) {
     const recovery = await walkOrders(recoverySlugs, null)

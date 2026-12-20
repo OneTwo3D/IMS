@@ -70,6 +70,21 @@ test('a real pass seeds the reconcile cursor at cutoff minus the overlap, beside
   const { WC_PULL_CURSOR_OVERLAP_MS } = await import('@/lib/connectors/woocommerce/sync/read-cursor')
   assert.equal(settings.get('last_wc_order_reconcile_at'), new Date(Date.parse(CUTOFF) - WC_PULL_CURSOR_OVERLAP_MS).toISOString())
   assert.ok(settings.has('last_wc_order_sync_at'), 'the poll cursor is still stamped')
+  assert.deepEqual(JSON.parse(settings.get('last_wc_order_reconcile_at_statuses') ?? 'null'), ['completed', 'pending-wdraw', 'processing', 'withdrawn'], 'the seeded cursor carries its selection, so a later widening is detectable')
+})
+
+test('a failing cutoff read leaves completion UNSTAMPED, so the import can be retried', async () => {
+  facts = { openingStockCutoffAt: 'not-a-date' }
+  const failed = await run()
+  assert.equal(failed.outcome, 'threw')
+  assert.equal(failed.stamped, false)
+  assert.match(failed.progress.message, /not a readable date/)
+  assert.equal(settings.has('wc_initial_import_completed'), false)
+  assert.equal(settings.has('last_wc_order_sync_at'), false)
+  facts = { openingStockCutoffAt: CUTOFF }
+  const retry = await run()
+  assert.equal(retry.stamped, true, 'the retry completes')
+  assert.equal(settings.get('wc_initial_import_completed'), 'true')
 })
 
 test('no cutoff on record: the reconcile cursor is not seeded', async () => {

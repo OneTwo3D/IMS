@@ -498,30 +498,42 @@ export async function runInitialImport(
 
     // THE ONE-SHOT, IRREVERSIBLE STAMP. Skipped, and only skipped, by a rehearsal (stampCompletion: false).
     if (stampCompletion) {
-      await db.setting.upsert({
-        where: { key: 'wc_initial_import_completed' },
-        create: { key: 'wc_initial_import_completed', value: 'true' },
-        update: { value: 'true' },
-      })
-      // The cursor and the selection it was earned under are ONE fact, written together, in one transaction:
+      // READ AND VALIDATE THE CUTOFF BEFORE ANYTHING IS STAMPED. A read error or a malformed instant throws here, with the completion
+      // stamp still unwritten, so the import fails retryably instead of unlocking live sync with no cursor.
+      // The reconcile sweep always reads `completed`. Without a cursor of its own it would walk the store's whole completed history, so
+      // it is seeded below at the opening-stock cutoff less the overlap (the same value the cursorless reconcile falls back to). No
+      // cutoff on record (an empty install): nothing to seed, and the reconcile keeps its full first walk.
+      const openingStockCutoff = await readOpeningStockCutoff()
+      // The cursor and the selection it was earned under are ONE fact, written together, in one transaction WITH the completion stamp:
       // without the poll's fingerprint every reconcile carry is skipped (webhook-primary installs would never move
       // the poll cursor) and a later widening would be undetectable. The fingerprint is the poll list taken at
       // this run's START (`pollStatusesAtStart`), never a fresh read: a status added while the import ran was not
       // read, so the next poll must see it as a widening. The withdrawal statuses the import leaves out are
       // unlinked orders the importer skips anyway (see above).
       const pollFingerprint = JSON.stringify([...pollStatusesAtStart].sort())
-      // The reconcile sweep always reads `completed`. Without a cursor of its own it would walk the store's whole completed history, so
-      // it is seeded here, at the opening-stock cutoff less the overlap (the same value the cursorless reconcile falls back to). No
-      // cutoff on record (an empty install): nothing to seed, and the reconcile keeps its full first walk.
-      const openingStockCutoff = await readOpeningStockCutoff()
+      // The seeded reconcile cursor carries the selection it was earned under too (the poll list plus the `completed` every reconcile
+      // adds), so a status added later is seen as a widening and read in full, which the cutoff-bounded cursor alone would never reach.
+      const reconcileFingerprint = JSON.stringify([...new Set([...pollStatusesAtStart, 'completed'])].sort())
       await db.$transaction(async (tx) => {
+        await tx.setting.upsert({
+          where: { key: 'wc_initial_import_completed' },
+          create: { key: 'wc_initial_import_completed', value: 'true' },
+          update: { value: 'true' },
+        })
         await tx.setting.upsert({
           where: { key: 'last_wc_order_sync_at_statuses' }, // wcCursorStatusesKey('last_wc_order_sync_at')
           create: { key: 'last_wc_order_sync_at_statuses', value: pollFingerprint },
           update: { value: pollFingerprint },
         })
         await advancePullCursor(tx, 'last_wc_order_sync_at', wcPullCursorCandidate(readStartedAtMs))
-        if (openingStockCutoff) await advancePullCursor(tx, 'last_wc_order_reconcile_at', wcPullCursorCandidate(openingStockCutoff.getTime()))
+        if (openingStockCutoff) {
+          await tx.setting.upsert({
+            where: { key: 'last_wc_order_reconcile_at_statuses' }, // wcCursorStatusesKey('last_wc_order_reconcile_at')
+            create: { key: 'last_wc_order_reconcile_at_statuses', value: reconcileFingerprint },
+            update: { value: reconcileFingerprint },
+          })
+          await advancePullCursor(tx, 'last_wc_order_reconcile_at', wcPullCursorCandidate(openingStockCutoff.getTime()))
+        }
       })
       runResult.stamped = true
     }
