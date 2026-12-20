@@ -60,6 +60,10 @@ test('[db] a full-history first reconcile walk over pre-cut-off completed orders
   await db.setting.deleteMany({ where: touched })
   await db.setting.create({ data: { key: 'wc_initial_import_completed', value: 'true' } })
   await db.setting.create({ data: { key: 'wc_sync_order_statuses', value: '["processing"]' } })
+  // The reconcile cursor is set explicitly OLDER than the opening-stock cutoff. With no cursor at all the reconcile now starts at the cutoff (see
+  // tests/wc-reconcile-first-load-cursor.test.ts), so the pre-cut-off history this test needs would not be read; a cursor older than the cutoff (an
+  // operator rewind, or an install loaded before the cutoff fact existed) is still a full-history read and must still consume nothing.
+  await db.setting.create({ data: { key: 'last_wc_order_reconcile_at', value: '2026-08-01T00:00:00.000Z' } })
 
   const base = 910_000_000 + Math.floor(Math.random() * 80_000)
   const history = Array.from({ length: 3 }, (_, i): StoreOrder => ({
@@ -88,7 +92,7 @@ test('[db] a full-history first reconcile walk over pre-cut-off completed orders
   const result = await syncNewWcOrders({ mode: 'reconcile' })
   assert.deepEqual(result.errors, [], JSON.stringify(result))
   assert.ok(requests.some((r) => r.path === '/orders' && String(r.status).includes('completed')), 'the walk asked for completed orders')
-  assert.ok(!requests.find((r) => r.path === '/orders' && String(r.status).includes('completed'))?.modified_after, 'the first read has no modified-after bound: the whole history')
+  assert.ok(requests.find((r) => r.path === '/orders' && String(r.status).includes('completed'))?.modified_after?.startsWith('2026-08-01'), 'the read is bounded only by the old cursor: the whole pre-cut-off history')
   const links = await db.shoppingOrderLink.findMany({ where: { connector: 'woocommerce', externalOrderId: { in: history.map((o) => String(o.id)) } }, select: { orderId: true } })
   assert.equal(links.length, 3, 'every historical order was recorded')
   const orderIds = links.map((l: { orderId: string }) => l.orderId)

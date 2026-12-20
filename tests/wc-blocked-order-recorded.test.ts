@@ -193,6 +193,7 @@ function txDelegates() {
     },
     update: async () => ({}),
   },
+  firstLoadApplyRun: { findFirst: async () => null },
   shoppingOrderLink: {
     updateMany: async () => ({ count: 1 }),
     findMany: async () => [],

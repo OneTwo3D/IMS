@@ -101,6 +101,7 @@ import { notify } from '@/lib/notifications'
 import { parsePositiveIntegerEnv } from '@/lib/env'
 import { startWcIncumbentEvidence } from '@/lib/domain/incumbent-evidence/record'
 import { isWcStatus, readWcOrderStatus } from './status-mapping'
+import { readOpeningStockCutoff } from './opening-stock-cutoff'
 import { bookOutsideImsDespatchIfOwed, firstSeenOutsideIms, readOpeningStockCutoffIfNeeded } from './outside-ims-despatch'
 import type { WcAdmissionRefusalReason, WcManualImportNote } from './order-admission'
 import {
@@ -5652,6 +5653,17 @@ export async function syncNewWcOrders(
   // reconcile against. Ignore any stale cursor and force a full import.
   let lastSync = existingOrder ? (lastSyncSetting?.value || null) : null
 
+  // A RECONCILE WITH NO CURSOR AFTER A FIRST LOAD DOES NOT WALK THE STORE'S WHOLE COMPLETED HISTORY.
+  // The first load imports only OPEN orders and seeds the poll cursor, so the reconcile cursor can be absent while IMS already holds
+  // orders. Reconcile always adds `completed` (order-status-filter.ts), so a null here read every completed order the store ever had
+  // (and a single per-order error kept the cursor from ever being written, so it repeated hourly). When the first load recorded the
+  // instant the opening stock was taken, nothing completed before it is this sweep's business: start there, less the usual cursor overlap.
+  // No cutoff on record (an empty install) keeps the full walk.
+  if (!lastSync && existingOrder && mode !== 'poll') {
+    const openingStockCutoff = await readOpeningStockCutoff()
+    if (openingStockCutoff) lastSync = wcPullCursorCandidate(openingStockCutoff.getTime())
+  }
+
   // A WIDENED selection re-opens the window (o3d-tj6v r4). Anything the admission boundary turned
   // away is behind this cursor — a refusal does not advance it, but the next admitted delivery
   // does — and WooCommerce fires nothing when IMS's own setting changes. So when a status that was
@@ -5902,6 +5914,22 @@ export async function syncNewWcOrders(
     return { endedOnEmptyPage, page: pages + 1, position: observedAscending ? position : null }
   }
 
+  // WIDENING READ (reconcile only). The refusal rewind above only reaches back to an order IMS TURNED AWAY, and the cursor is past any order
+  // in a newly selected status that was never sent to IMS at all (an unchanged order last modified before the cursor, e.g. before the
+  // opening-stock cutoff the first load seeds the reconcile cursor at). So when the selection widens, read the newly added statuses with
+  // no modified-after bound, to an empty page, through the same import path. That is one full-history read of those statuses only (the
+  // cursor is not rewound, so `completed` history is not re-read), and it holds the cursor on failure exactly like the recovery read.
+  const widenedReadSlugs = mode !== 'poll' && selectionWidened
+    ? statuses.filter((status) => !cursorStatuses!.includes(status) && !withdrawalSlugs.has(status))
+    : []
+  if (widenedReadSlugs.length > 0) {
+    const widened = await walkOrders(widenedReadSlugs, null)
+    if (result.errors.length === 0 && !widened.endedOnEmptyPage) {
+      result.errors.push(
+        `The read of orders in the newly selected statuses ${widenedReadSlugs.join(', ')} did not reach an empty page within ${MAX_WC_PAGE_WALK_PAGES} pages, so the order reconciliation was refused.`,
+      )
+    }
+  }
   // The recovery read runs first. If it fails, the sweep below does not run (the run is held either way).
   if (recoveryDue) {
     const recovery = await walkOrders(recoverySlugs, null)
