@@ -31,6 +31,7 @@ function order(id: string, over: { cogsBase: number | null; outsideImsFulfilment
 }
 
 let ORDERS: ReturnType<typeof order>[] = []
+let OWED: string[] = []
 
 mock.module('@/lib/db', {
   namedExports: {
@@ -42,11 +43,14 @@ mock.module('@/lib/db', {
       purchaseOrder: { findMany: async () => [] },
       salesOrderRefund: { findMany: async () => [] },
       costLayer: { findMany: async () => [] },
+      shoppingSyncLog: { findMany: async () => OWED.map((entityId) => ({ entityId })) },
     },
   },
 })
 
 const run = async () => (await import('@/app/actions/dashboard')).getDashboardData('today', 'previous_period')
+
+test.beforeEach(() => { OWED = [] })
 
 test('dashboard: profit, COGS and margin leave out a historical order; sales and order counts keep it', async () => {
   ORDERS = [
@@ -92,4 +96,37 @@ test('dashboard: with nothing historical the figures are exactly as before', asy
   assert.equal(kpi.profitCurrent, 60)
   assert.equal(kpi.marginCurrent, 60)
   assert.equal(kpi.profitExcludedOrdersCurrent, 0)
+})
+
+test('dashboard: an owed or refused despatch (open completion-refusal row) is NOT historical and stays in the profit cohort', async () => {
+  ORDERS = [
+    order('costed', { cogsBase: 40, outsideImsFulfilmentAt: null, shipments: [{ id: 's1' }] }),
+    order('owed', { cogsBase: null, outsideImsFulfilmentAt: MARKED, shipments: [] }),
+    order('historical', { cogsBase: null, outsideImsFulfilmentAt: MARKED, shipments: [] }),
+  ]
+  OWED = ['owed']
+  const { kpi } = await run()
+  assert.equal(kpi.profitExcludedOrdersCurrent, 1, 'only the genuinely historical order is excluded')
+  assert.equal(kpi.profitExcludedNetSalesCurrent, 100)
+  // Profit over costed + owed: revenue 200, cost 40 (the owed order has no cost booked yet).
+  assert.equal(kpi.profitCurrent, 160)
+})
+
+test('dashboard: the Cash Bridge adds up with an explicit Excluded step', async () => {
+  ORDERS = [
+    order('costed', { cogsBase: 40, outsideImsFulfilmentAt: null, shipments: [{ id: 's1' }] }),
+    order('historical', { cogsBase: null, outsideImsFulfilmentAt: MARKED, shipments: [] }),
+  ]
+  const { kpi } = await run()
+  const { cashBridgeRows } = await import('@/app/(dashboard)/dashboard/dashboard-client')
+  const bars = new Map(cashBridgeRows(kpi).map((b) => [b.name, b.value]))
+  assert.equal(bars.get('Net Sales'), 200)
+  assert.equal(bars.get('Excluded (no cost recorded)'), -100)
+  assert.equal(bars.get('COGS'), -40)
+  assert.equal(bars.get('Margin'), 60)
+  assert.equal(bars.get('Net Sales')! + bars.get('Excluded (no cost recorded)')! + bars.get('COGS')!, bars.get('Margin'))
+  // Nothing excluded: no extra step.
+  ORDERS = [order('costed', { cogsBase: 40, outsideImsFulfilmentAt: null, shipments: [] })]
+  const clean = await run()
+  assert.ok(!cashBridgeRows(clean.kpi).some((b) => b.name.startsWith('Excluded')))
 })

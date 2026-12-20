@@ -7,6 +7,7 @@ import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sale
 import { Prisma, type ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
+import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { refundLineBucket } from '@/lib/domain/sales/refund-basis-analytics'
 import { sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
 import {
@@ -206,7 +207,7 @@ export async function getProductProfitability(): Promise<{
       where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: currentFyStart, lt: currentFyEnd } },
       select: {
         fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        ...HISTORICAL_ORDER_MARKER_SELECT,
+        id: true, ...HISTORICAL_ORDER_MARKER_SELECT,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
         refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
@@ -216,7 +217,7 @@ export async function getProductProfitability(): Promise<{
       where: { ...INVOICED_ORDER_WHERE, createdAt: { gte: previousFyStart, lt: previousFyEnd } },
       select: {
         fxRateToBase: true, discountAmount: true, pricesIncludeVat: true, taxRatePercent: true,
-        ...HISTORICAL_ORDER_MARKER_SELECT,
+        id: true, ...HISTORICAL_ORDER_MARKER_SELECT,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { productId: true, qty: true, totalBase: true, discountAmount: true, cogsBase: true, taxRate: { select: { rate: true } } } },
         refunds: { where: { deletedAt: null }, select: { totalsBasis: true, lines: { select: { productId: true, qty: true, totalBase: true } } } },
@@ -298,8 +299,9 @@ export async function getProductProfitability(): Promise<{
   const currentFyMap = aggregateOrders(currentFyOrders)
   const previousFyMap = aggregateOrders(previousFyOrders)
   // Profit and COGS are taken over the orders whose cost is on record (historical orders have none); revenue and quantity keep every order.
-  const currentFyCostedOrders = ordersWithCostOnRecord(currentFyOrders)
-  const previousFyCostedOrders = ordersWithCostOnRecord(previousFyOrders)
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const currentFyCostedOrders = ordersWithCostOnRecord(currentFyOrders, owedDespatches)
+  const previousFyCostedOrders = ordersWithCostOnRecord(previousFyOrders, owedDespatches)
   const currentFyCostedMap = aggregateOrders(currentFyCostedOrders)
   const previousFyCostedMap = aggregateOrders(previousFyCostedOrders)
   const currentFyExcluded = currentFyOrders.length - currentFyCostedOrders.length

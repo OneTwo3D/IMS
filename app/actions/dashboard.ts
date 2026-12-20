@@ -8,6 +8,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
+import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase, normalizeOrderDiscountBase } from '@/lib/sales-currency'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
@@ -112,6 +113,8 @@ export type KpiSummary = {
    * opening stock count, which carry no cost (lib/analytics/historical-orders.ts). Revenue, order counts and units keep them.
    */
   profitExcludedOrdersCurrent: number
+  /** Net sales of those orders: the step that carries the Cash Bridge from Net Sales to the profit, which is taken without them. */
+  profitExcludedNetSalesCurrent: number
   shippingCurrent: number
   // Comparison period
   ordersComparison: number
@@ -414,7 +417,8 @@ export async function getDashboardData(
   const comp = aggregate(compOrders)
   // PROFIT, MARGIN AND COGS are taken over the orders whose cost is on record: historical orders (completed before the opening stock count, no
   // cost booked) would otherwise count as revenue at zero cost. Revenue, counts and units above keep them.
-  const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o))
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches))
   const curCosted = aggregate(costedOf(currentOrders))
   const compCosted = aggregate(costedOf(compOrders))
 
@@ -440,6 +444,7 @@ export async function getDashboardData(
       basisComplete: curCosted.refundBasisComplete,
     }),
     profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
+    profitExcludedNetSalesCurrent: r2(cur.net - curCosted.net),
     shippingCurrent: r2(cur.shipping),
     ordersComparison: compOrders.length,
     grossSalesComparison: r2(comp.gross),

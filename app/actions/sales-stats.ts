@@ -12,6 +12,7 @@ import { INVOICED_ORDER_WHERE, invoicedInPeriodWhere, invoicedPeriodDate, invoic
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
+import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { marginFigureBound, netLinearFigureBound, netOfRefunds, refundLineBucket, refundPctOfSale, refundTotalsBasis, unplacedCreditBoundFromParts, type DerivedFigureBound, type RefundSetBasis, type RefundTotalsBasis } from '@/lib/domain/sales/refund-basis-analytics'
 import { isFullyPaid, shortfallNow } from '@/lib/domain/sales/paid-state'
 import { loadQuarantineQtyByProduct, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -343,7 +344,7 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   return { rows, summary }
   }
   const full = buildStats(allOrders)
-  const costedOrders = ordersWithCostOnRecord(allOrders)
+  const costedOrders = ordersWithCostOnRecord(allOrders, await loadOwedDespatchOrderIds())
   const costed = buildStats(costedOrders)
   const costedByProduct = new Map(costed.rows.map((r) => [r.productId, r]))
   for (const row of full.rows) {

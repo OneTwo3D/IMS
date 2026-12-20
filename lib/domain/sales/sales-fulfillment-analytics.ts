@@ -59,7 +59,8 @@ import {
   RETURNS_MIXED_BASIS_NOTICE,
 } from '@/lib/analytics/refund-figure-surfaces'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
-import { HISTORICAL_ORDER_MARKER_SELECT, HISTORICAL_ORDER_WHERE, isHistoricalOrder } from '@/lib/analytics/historical-orders'
+import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder, notHistoricalOrderWhere } from '@/lib/analytics/historical-orders'
+import { owedDespatchOrderIdsFrom } from '@/lib/analytics/historical-orders-server'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -82,6 +83,8 @@ export type SalesFulfillmentAnalyticsClient = {
   stockMovement: FindManyDelegate
   shipment: FindManyDelegate
   activityLog: FindManyDelegate
+  /** Read only for the open completion-refusal rows (owed despatches); absent in a fixture means none. */
+  shoppingSyncLog?: FindManyDelegate
 }
 
 export type SalesFulfillmentAnalyticsDeps = {
@@ -385,12 +388,13 @@ type SalesOrderRow = {
 }
 
 /** A historical order (completed before the opening stock count, no cost recorded): profit figures leave it out. */
-function isHistoricalSalesOrder(order: SalesOrderRow): boolean {
+function isHistoricalSalesOrder(order: SalesOrderRow, owedDespatches: ReadonlySet<string>): boolean {
   return isHistoricalOrder({
+    id: order.id,
     outsideImsFulfilmentAt: order.outsideImsFulfilmentAt ?? null,
     shipments: order.shipments ?? [],
     lines: order.lines.map((line) => ({ cogsBase: line.cogsBase ?? null })),
-  })
+  }, owedDespatches)
 }
 
 type MarginProductRef = {
@@ -1398,6 +1402,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     loadCogsByOrder(client, window),
   ])
   assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'Customer analytics source orders')
+  const owedDespatches = await owedDespatchOrderIdsFrom(client.shoppingSyncLog)
   // What each line actually shipped inside the window — the evidence that the cost posted for an
   // order covers the revenue this report measures it against. See `orderCostCoverage`.
   const { byLine: dispatchedQtyByLine, dispatchMovements } = await loadInWindowDispatchedQtyByLine(client, window, orders, 'Customer analytics')
@@ -1478,7 +1483,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     //
     // A HISTORICAL ORDER (completed before the opening stock count, no cost recorded) is left out of everything gross profit is made of:
     // its ex-VAT revenue, its cost evidence and its credit. Invoiced revenue, order count, net revenue, AR and credit keep it.
-    const historical = isHistoricalSalesOrder(order)
+    const historical = isHistoricalSalesOrder(order, owedDespatches)
     if (historical) current.profitExcludedOrderCount += 1
     else {
       current.profitOrderIds.add(order.id)
@@ -2036,10 +2041,11 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   // to the period it was raised in, exactly as the Returns report reads it. A credit raised here
   // against a dispatch from an earlier period consequently reduces this period's revenue, which is
   // the same thing a credit note does to a month's accounts.
+  const owedForRefunds = await owedDespatchOrderIdsFrom(client.shoppingSyncLog)
   const marginRefundLines = await client.salesOrderRefundLine.findMany({
     // The shared period clause (`refund-credit-buckets.ts`), so this report and the COGS report cannot
     // drift on which period a credit belongs to. o3d-rv4a r2 is what that drift looks like.
-    where: { AND: [refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, { NOT: HISTORICAL_ORDER_WHERE }] } } }] },
+    where: { AND: [refundLinesRaisedInPeriodWhere(window.dateFrom, window.dateToExclusive), { refund: { order: { AND: [INVOICED_ORDER_WHERE, notHistoricalOrderWhere([...owedForRefunds])] } } }] },
     select: {
       productId: true,
       totalBase: true,

@@ -25,7 +25,7 @@ function baseClient(): SalesFulfillmentAnalyticsClient {
   const empty = { findMany: async () => [] }
   return {
     product: { findMany: async (args?: unknown) => (args as { where: { id: { in: string[] } } }).where.id.in.map((id) => ({ id, type: 'SIMPLE', productComponents: [] })) },
-    salesOrder: empty, salesOrderRefund: empty, salesOrderRefundLine: empty, cogsEntry: empty, stockMovement: empty, shipment: empty, activityLog: empty,
+    salesOrder: empty, shoppingSyncLog: empty, salesOrderRefund: empty, salesOrderRefundLine: empty, cogsEntry: empty, stockMovement: empty, shipment: empty, activityLog: empty,
   }
 }
 
@@ -166,4 +166,19 @@ test('margin: credit raised in the window against a historical order is out of t
   assert.equal(report.totals.refundsOutsideReportNetBasis, '0')
   assert.equal(report.totals.refundsUnattributedNetBasis, '0')
   assert.equal(report.totals.revenueBaseBound, 'exact')
+})
+
+test('customer mix: an owed despatch is not historical; it stays in profit and the customer is withheld as incomplete, not published at zero cost', async () => {
+  const orders = [order('owed', 'Owes', { outside: true })]
+  const client: SalesFulfillmentAnalyticsClient = {
+    ...baseClient(),
+    salesOrder: { findMany: async () => orders },
+    shoppingSyncLog: { findMany: async () => [{ entityId: 'owed' }] },
+  }
+  const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
+  const row = report.rows[0]!
+  assert.equal(row.profitExcludedOrderCount, 0)
+  assert.equal(row.costEvidence, 'incomplete')
+  assert.equal(row.grossProfitBase, null)
+  assert.equal(report.totals.profitExcludedOrders, '0')
 })

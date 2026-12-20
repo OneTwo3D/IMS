@@ -3,3 +3,4 @@
 - COGS, profit and margin are now taken over the orders whose cost is on record on the dashboard (KPIs, charts, Best Sellers margin, Cash Bridge), Sales Statistics (and its CSV), Product Profitability (and its CSV), Customer Mix (and its CSV) and, for credit raised against these orders, Gross Margin and the COGS report. Revenue, order and unit counts, reorder demand and customer history are unchanged. Each screen shows a note with the number of orders left out.
 
 Docs: updated help-docs/analytics.md and help-docs/dashboard.md (the rule and how it shows).
+- An order whose outside-IMS despatch is still owed or refused (an open entry under Sync > Exceptions) is not treated as historical and stays in the profit figures. The dashboard Cash Bridge gains an "Excluded (no cost recorded)" step so Net Sales, Excluded and COGS add up to the Margin bar.

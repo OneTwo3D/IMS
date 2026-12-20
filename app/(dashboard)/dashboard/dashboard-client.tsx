@@ -120,6 +120,11 @@ export function cashBridgeRows(kpi: KpiSummary): { name: string; value: number; 
     // it could not absorb are surfaced on the Net Sales card instead.
     { name: 'Refunds', value: -kpi.refundsCurrent, fill: 'hsl(0, 84%, 60%)', bound: 'exact' },
     { name: 'Net Sales', value: kpi.netSalesCurrent, fill: 'hsl(221, 83%, 63%)', bound },
+    // Net Sales includes orders completed before the opening stock count, which carry no cost and are left out of the profit; this step
+    // takes them off so the bridge adds up: Net Sales - Excluded - COGS = Margin.
+    ...(kpi.profitExcludedOrdersCurrent > 0
+      ? [{ name: 'Excluded (no cost recorded)', value: -kpi.profitExcludedNetSalesCurrent, fill: 'hsl(215, 14%, 60%)', bound: 'exact' as DerivedFigureBound }]
+      : []),
     { name: 'COGS', value: -kpi.cogsCurrent, fill: 'hsl(0, 72%, 51%)', bound: 'exact' },
     // Profit is taken over the orders whose cost is on record, so it carries its own verdict.
     { name: 'Margin', value: kpi.profitCurrent, fill: 'hsl(142, 71%, 45%)', bound: kpi.profitBoundCurrent },
