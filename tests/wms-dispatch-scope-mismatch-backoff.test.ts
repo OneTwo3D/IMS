@@ -218,3 +218,19 @@ test('a replay that lands between the count and the back-off write is not overwr
   assert.equal(row.nextAt, null, 'the replayed link keeps no back-off')
   assert.equal(row.count, 0)
 })
+
+test('two sweeps at the cap: the one that loses the escalation does not clear the standing exception (the link stays set aside, alerted once)', async () => {
+  const { state, deps } = rig({ mismatch: () => true })
+  // The unresolved-streak reset really clears the set-aside stamp, as the real one does.
+  deps.clearUnresolvedReads = async () => { state.unresolvedCleared += 1; state.quarantinedAt = null }
+  state.count = DISPATCH_SCOPE_MISMATCH_MAX_READS - 1
+  await runWmsDispatchSweepCore(deps)
+  assert.equal(state.escalations, 1)
+  assert.notEqual(state.quarantinedAt, null)
+  // A second sweep that had already read the link before it was set aside reaches the cap too and loses the compare-and-set.
+  deps.listCandidates = async () => [candidate]
+  await runWmsDispatchSweepCore(deps)
+  assert.equal(state.escalations, 1, 'alerted once')
+  assert.equal(state.unresolvedCleared, 0, 'the loser did not reset the unresolved state')
+  assert.notEqual(state.quarantinedAt, null, 'still set aside, still on Sync > Exceptions')
+})

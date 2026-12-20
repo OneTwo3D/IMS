@@ -2140,15 +2140,17 @@ export async function runWmsDispatchSweepCore(
         // A mixed-warehouse order that does not match the part sent: counted, backed off, and escalated ONCE at the cap (see DISPATCH_SCOPE_MISMATCH_MAX_READS).
         // Nothing is counted against the link as an error and the watermark is not held; an earlier unresolved streak is cleared unless the link was just set aside.
         const { count } = (await deps.recordScopeMismatchRead?.(candidate, outcome.reason)) ?? { count: 0 }
-        let setAside = false
-        if (count >= DISPATCH_SCOPE_MISMATCH_MAX_READS) {
-          setAside = Boolean((await deps.escalateScopeMismatch?.(candidate, outcome.reason, count))?.escalated)
+        // At the cap the link is (or has just been, by a concurrent sweep that won the compare-and-set) set aside: the unresolved-streak reset below would clear that
+        // timestamp and drop it from Sync > Exceptions, so it is never run at the cap, whoever escalated.
+        const atCap = count >= DISPATCH_SCOPE_MISMATCH_MAX_READS
+        if (atCap) {
+          const setAside = Boolean((await deps.escalateScopeMismatch?.(candidate, outcome.reason, count))?.escalated)
           if (setAside) {
             reason = `${outcome.reason} — not matched after ${count} reads; polling stopped and a person has been asked to resolve it (Sync > Exceptions)`
             console.warn(`[wms-dispatch-sweep] scope mismatch on order ${candidate.externalOrderNumber} set aside after ${count} reads`)
           }
         }
-        if (!setAside) await deps.clearUnresolvedReads?.(candidate.linkId)
+        if (!atCap) await deps.clearUnresolvedReads?.(candidate.linkId)
       } else if (outcome.refusal && outcome.refusal.permanence !== 'PERMANENT') {
         // A cancelled part with other parts STILL TO DESPATCH: those parts can still ship, so the link stays an ordinary, fully-polled candidate (nothing
         // is counted, nothing is isolated, an earlier streak is cleared). Isolating it would stop their despatches being recorded.
