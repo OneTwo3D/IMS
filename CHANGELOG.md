@@ -10,6 +10,45 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.4.0 - 2026-12-20
+
+### Operator actions
+- Optional, dry run first: `npm run orders:return-unpaid-to-pending` puts already-advanced unpaid shop orders back to Pending payment (`--apply` to write).
+
+### Withdrawn, never-imported Woo orders warn once (WooCommerce sync)
+- The "withdrawn order was NOT imported" warning in the activity log is now written once per order and withdrawal status, instead of on every 15-minute withdrawal sweep. The order is still refused exactly as before; a change of withdrawal status warns again.
+
+Docs: none — activity-log noise fix only; no setting, screen or documented behaviour changes.
+
+### Orders held in more than one warehouse are no longer sent whole to Mintsoft (Warehouse)
+- While the mixed-warehouse push is off, an order with items in more than one warehouse is now not sent to the warehouse: nothing is created or claimed, and a HIGH item "Order not sent to the warehouse: items in more than one warehouse" is raised under Exceptions. Split or reallocate the order (or enable the mixed-warehouse push); it is checked again shortly after (at once when its allocation changes), sent once it is no longer mixed, and the item then closes. Orders held in one warehouse are sent exactly as before, and an order already sent whole is amended as before. With the mixed-warehouse push on nothing changes.
+
+### Mixed-warehouse scoped despatch is all or nothing; the dirty-mark census sees every writer (WMS)
+- The scoped Mintsoft despatch (flag `wms_mixed_warehouse_push_enabled`, still OFF) now re-checks the part and ships every shipment of the warehouse's part in ONE transaction under the order lock. An allocation edit can no longer land between the check and a shipment, and a failure at any shipment rolls the whole part back instead of leaving the first shipments shipped. A despatch dated by the warehouse that meets a running inventory snapshot is now refused as a whole and applied again on the next pass. With the flag OFF nothing changes.
+- The census that makes every writer of an allocation, shipment line or shipment mark the warehouse scope dirty now reads every tracked source file (scripts, components, deploy and the root files as well as app and lib), also sees order and order-line deletes that cascade into allocations, nested writes through another model, and any SQL literal that writes the tables, and is itself tested with planted writers.
+
+Docs: updated docs/mintsoft.md (scoped despatch and dirty marking).
+
+### Mixed-warehouse push: money guard for each part, and a cap on re-polling a despatch mismatch (flag `wms_mixed_warehouse_push_enabled`, still OFF)
+- With the flag on, the part of a split order sent to the warehouse is now checked before it is sent: its figures must add up to the part's total to the penny, and the totals of all the parts must add up to the order. A part that does not add up is not sent (a new order is parked as Payload invalid, a change to a sent order is refused) instead of going out unchecked.
+- Split money: each line's net and VAT are shared across the warehouses in whole pence (remainders to the largest remainder), and the VAT of the discount now goes with the discount, part by part, instead of all riding with the shipping (each part's own VAT content, so zero-rated goods carry none). Unit prices sent for a part are whole pennies; the rounding goes on the discount.
+- A despatch that does not match the part sent (`wms_scope_mismatch`) is no longer re-read every sweep for ever: it is re-read after 10 minutes, then 20, 40, up to every 6 hours, and after 10 reads IMS stops polling it, tells the admins once and lists it on Sync > Exceptions for a person to replay. Adds two columns to the push link (expand-only migration).
+- Flag off: no change.
+
+### Profit, margin and COGS leave out orders completed before the opening stock count (analytics)
+- Old shop orders imported as already completed before the opening stock was counted carry no shipment, stock movement or cost, so they counted as revenue at zero cost and overstated profit and margin. A shared rule (`lib/analytics/historical-orders.ts`) now identifies them: marked as settled outside IMS, no shipped shipment and no booked line cost. An order created before the count but despatched through IMS afterwards has a shipment and a cost and stays in.
+- COGS, profit and margin are now taken over the orders whose cost is on record on the dashboard (KPIs, charts, Best Sellers margin, Cash Bridge), Sales Statistics (and its CSV), Product Profitability (and its CSV), Customer Mix (and its CSV) and, for credit raised against these orders, Gross Margin and the COGS report. Revenue, order and unit counts, reorder demand and customer history are unchanged. Each screen shows a note with the number of orders left out.
+
+Docs: updated help-docs/analytics.md and help-docs/dashboard.md (the rule and how it shows).
+- An order whose outside-IMS despatch is still owed or refused (an open entry under Sync > Exceptions) is not treated as historical and stays in the profit figures. The dashboard Cash Bridge gains an "Excluded (no cost recorded)" step so Net Sales, Excluded and COGS add up to the Margin bar.
+
+### An unpaid shop order stays Pending payment (sales, fulfilment)
+- Allocating an imported shop order that has no payment recorded now reserves its stock but no longer advances it to Allocated, so it never looks ready to fulfil. It advances (Processing, then Allocated) as soon as the store reports it paid.
+- Create Shipments, picking, packing and dispatch are refused for such an order (buttons disabled with a tooltip, and refused server side); orders made in IMS and hand-linked orders are unaffected. Warehouse-reported progress is still recorded.
+- The sales list and the order page show an "Awaiting payment" badge.
+- The store status sync may put an Allocated order back to Pending payment while it is unpaid (allocations kept); `npm run orders:return-unpaid-to-pending` (dry run, `--apply`) does the same for orders already advanced.
+- The Stock Allocation card on the order page wraps on a phone: allocation rows stack under the product name and the header buttons wrap instead of running off the screen.
+
 ## 10.3.3 - 2026-12-20
 
 ### Reconciliation pack R16: Xero payments are read by their own date field (reconciliation)
