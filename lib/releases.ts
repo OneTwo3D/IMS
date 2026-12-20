@@ -14,6 +14,19 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.3.3',
+    date: '2026-12-20',
+    title: 'Reconciliation pack R16 reads the Xero payment date',
+    summary: 'Non-breaking patch release; no migrations and no operator actions. Reconciliation pack item R16 reads each Xero payment date from the Date field, so payments are no longer all listed as unreadable.',
+    userMessage: 'IMS 10.3.3 fixes the reconciliation pack check R16, which listed every Xero payment as unreadable.',
+    userHighlights: [
+      'Reconciliation: R16 no longer lists every Xero payment as unreadable; payments on sterling documents are set aside as base currency and counted.',
+    ],
+    technicalHighlights: [
+      'Xero Payment objects carry the date in Date (the /Date(ms+0000)/ form), not DateString. R16 now reads the payment date from Date as the UTC day and still takes a DateString when present.',
+    ],
+  },
+  {
     version: '10.3.2',
     date: '2026-12-20',
     title: 'WooCommerce order reconcile start position and reconciliation pack environment fixes',

@@ -10,6 +10,12 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.3.3 - 2026-12-20
+
+### Reconciliation pack R16: Xero payments are read by their own date field (reconciliation)
+- Fixed R16 listing every Xero payment as DOCUMENT_UNREADABLE (value 0). Xero's Payment object has no `DateString`; its date is `Date`, in the `/Date(ms+0000)/` form, so every payment had no readable date. The payment date is now read from `Date` as the UTC day (a `DateString` is still taken when present). Payments on sterling documents are then set aside as base currency and counted, like sterling invoices, instead of being listed.
+- The R16 description in `docs/installation.md` and the item's catalogue text now name the field the payment date is read from.
+
 ## 10.3.2 - 2026-12-20
 
 ### WooCommerce order reconcile no longer walks the whole completed history after a first load (woocommerce)
