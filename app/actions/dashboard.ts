@@ -7,6 +7,8 @@ import { getSetting } from '@/app/actions/settings'
 import { requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures, projectTopProduct, redactDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { INVOICED_ORDER_WHERE } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { HISTORICAL_ORDER_MARKER_SELECT, isHistoricalOrder } from '@/lib/analytics/historical-orders'
+import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase, normalizeOrderDiscountBase } from '@/lib/sales-currency'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
@@ -97,6 +99,8 @@ export type KpiSummary = {
   netSalesCurrent: number
   cogsCurrent: number
   profitCurrent: number
+  /** As netSalesBoundCurrent, for profitCurrent: profit is taken over the orders whose cost is on record, so its unsubtracted credit can differ. */
+  profitBoundCurrent: DerivedFigureBound
   marginCurrent: number
   /**
    * o3d-iigc round 4: which way marginCurrent's error runs, or that it is not established. Marking
@@ -104,6 +108,13 @@ export type KpiSummary = {
    * marginFigureBound carries the case analysis.
    */
   marginBoundCurrent: DerivedFigureBound
+  /**
+   * Orders in the period that profitCurrent / cogsCurrent / marginCurrent leave out: historical orders, completed before the
+   * opening stock count, which carry no cost (lib/analytics/historical-orders.ts). Revenue, order counts and units keep them.
+   */
+  profitExcludedOrdersCurrent: number
+  /** Net sales of those orders: the step that carries the Cash Bridge from Net Sales to the profit, which is taken without them. */
+  profitExcludedNetSalesCurrent: number
   shippingCurrent: number
   // Comparison period
   ordersComparison: number
@@ -117,6 +128,8 @@ export type KpiSummary = {
   marginComparison: number
   /** As marginBoundCurrent, for the comparison period. */
   marginBoundComparison: DerivedFigureBound
+  /** As profitExcludedOrdersCurrent, for the comparison period. */
+  profitExcludedOrdersComparison: number
   // Other KPIs
   totalProducts: number
   activeProducts: number
@@ -286,6 +299,7 @@ export async function getDashboardData(
       },
       select: {
         id: true, externalOrderNumber: true, customerName: true, status: true, createdAt: true,
+        ...HISTORICAL_ORDER_MARKER_SELECT,
         totalBase: true, subtotalBase: true, shippingBase: true, discountAmount: true, fxRateToBase: true, pricesIncludeVat: true, taxRatePercent: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: { select: { cogsBase: true, qty: true, totalBase: true, discountAmount: true, productId: true, sku: true, description: true, taxRate: { select: { rate: true } } } },
@@ -401,6 +415,12 @@ export async function getDashboardData(
   const compOrders = ordersInRange(compFrom, compTo)
   const cur = aggregate(currentOrders)
   const comp = aggregate(compOrders)
+  // PROFIT, MARGIN AND COGS are taken over the orders whose cost is on record: historical orders (completed before the opening stock count, no
+  // cost booked) would otherwise count as revenue at zero cost. Revenue, counts and units above keep them.
+  const owedDespatches = await loadOwedDespatchOrderIds()
+  const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches))
+  const curCosted = aggregate(costedOf(currentOrders))
+  const compCosted = aggregate(costedOf(compOrders))
 
   const r2 = (v: number) => Math.round(v * 100) / 100
 
@@ -414,27 +434,31 @@ export async function getDashboardData(
     refundBasisCompleteCurrent: cur.refundBasisComplete,
     netSalesBoundCurrent: netLinearFigureBound({ basisComplete: cur.refundBasisComplete, unplacedCredit: unplacedOf(cur) }),
     netSalesCurrent: r2(cur.net),
-    cogsCurrent: r2(cur.cogs),
-    profitCurrent: r2(cur.net - cur.cogs),
-    marginCurrent: cur.net > 0 ? Math.round(((cur.net - cur.cogs) / cur.net) * 1000) / 10 : 0,
+    cogsCurrent: r2(curCosted.cogs),
+    profitCurrent: r2(curCosted.net - curCosted.cogs),
+    profitBoundCurrent: netLinearFigureBound({ basisComplete: curCosted.refundBasisComplete, unplacedCredit: unplacedOf(curCosted) }),
+    marginCurrent: curCosted.net > 0 ? Math.round(((curCosted.net - curCosted.cogs) / curCosted.net) * 1000) / 10 : 0,
     marginBoundCurrent: marginFigureBound({
-      netRevenue: cur.net, cogs: cur.cogs,
-      unplacedCredit: unplacedOf(cur),
-      basisComplete: cur.refundBasisComplete,
+      netRevenue: curCosted.net, cogs: curCosted.cogs,
+      unplacedCredit: unplacedOf(curCosted),
+      basisComplete: curCosted.refundBasisComplete,
     }),
+    profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
+    profitExcludedNetSalesCurrent: r2(cur.net - curCosted.net),
     shippingCurrent: r2(cur.shipping),
     ordersComparison: compOrders.length,
     grossSalesComparison: r2(comp.gross),
     refundBasisCompleteComparison: comp.refundBasisComplete,
     netSalesBoundComparison: netLinearFigureBound({ basisComplete: comp.refundBasisComplete, unplacedCredit: unplacedOf(comp) }),
     netSalesComparison: r2(comp.net),
-    cogsComparison: r2(comp.cogs),
-    marginComparison: comp.net > 0 ? Math.round(((comp.net - comp.cogs) / comp.net) * 1000) / 10 : 0,
+    cogsComparison: r2(compCosted.cogs),
+    marginComparison: compCosted.net > 0 ? Math.round(((compCosted.net - compCosted.cogs) / compCosted.net) * 1000) / 10 : 0,
     marginBoundComparison: marginFigureBound({
-      netRevenue: comp.net, cogs: comp.cogs,
-      unplacedCredit: unplacedOf(comp),
-      basisComplete: comp.refundBasisComplete,
+      netRevenue: compCosted.net, cogs: compCosted.cogs,
+      unplacedCredit: unplacedOf(compCosted),
+      basisComplete: compCosted.refundBasisComplete,
     }),
+    profitExcludedOrdersComparison: compOrders.length - costedOf(compOrders).length,
     totalProducts: products.length,
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
     inventoryValue: r2(inventoryValue),
@@ -465,23 +489,26 @@ export async function getDashboardData(
   function makePoint(label: string, curOrders: typeof orders, compOrders: typeof orders): ChartPoint {
     const c = aggregate(curOrders)
     const p = aggregate(compOrders)
+    // Margin and COGS over the orders whose cost is on record (see curCosted above); sales keep every order.
+    const cc = aggregate(costedOf(curOrders))
+    const pc = aggregate(costedOf(compOrders))
     return {
       label,
-      grossSales: r2(c.gross), netSales: r2(c.net), cogs: r2(c.cogs),
-      marginPct: c.net > 0 ? Math.round(((c.net - c.cogs) / c.net) * 1000) / 10 : 0,
+      grossSales: r2(c.gross), netSales: r2(c.net), cogs: r2(cc.cogs),
+      marginPct: cc.net > 0 ? Math.round(((cc.net - cc.cogs) / cc.net) * 1000) / 10 : 0,
       netSalesBound: netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplacedCredit: unplacedOf(c) }),
       marginPctBound: marginFigureBound({
-        netRevenue: c.net, cogs: c.cogs,
-        unplacedCredit: unplacedOf(c),
-        basisComplete: c.refundBasisComplete,
+        netRevenue: cc.net, cogs: cc.cogs,
+        unplacedCredit: unplacedOf(cc),
+        basisComplete: cc.refundBasisComplete,
       }),
-      compNetSales: r2(p.net), compCogs: r2(p.cogs),
-      compMarginPct: p.net > 0 ? Math.round(((p.net - p.cogs) / p.net) * 1000) / 10 : 0,
+      compNetSales: r2(p.net), compCogs: r2(pc.cogs),
+      compMarginPct: pc.net > 0 ? Math.round(((pc.net - pc.cogs) / pc.net) * 1000) / 10 : 0,
       compNetSalesBound: netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplacedCredit: unplacedOf(p) }),
       compMarginPctBound: marginFigureBound({
-        netRevenue: p.net, cogs: p.cogs,
-        unplacedCredit: unplacedOf(p),
-        basisComplete: p.refundBasisComplete,
+        netRevenue: pc.net, cogs: pc.cogs,
+        unplacedCredit: unplacedOf(pc),
+        basisComplete: pc.refundBasisComplete,
       }),
     }
   }
@@ -532,8 +559,13 @@ export async function getDashboardData(
    * is `netRevenueBound`.
    */
   type TopProductWorking = { totalCogs: number; refundsGrossBasisPositive: number; refundsUnknownBasisPositive: number }
-  const productMap = new Map<string, TopProduct & TopProductWorking>()
   const productLabels = new Map(products.map((p) => [p.id, p]))
+  /**
+   * The per-product accumulation over ONE order list. Run over every order for the ranking, revenue and units, and again over the orders whose cost
+   * is on record for the ratio; a historical order carries revenue and no cost, so it must not sit in its denominator.
+   */
+  function buildTopProducts(list: typeof currentOrders) {
+  const productMap = new Map<string, TopProduct & TopProductWorking>()
   function topProductRow(productId: string, sku: string, name: string): TopProduct & TopProductWorking {
     const existing = productMap.get(productId)
     // A row created by a refund line before its sales line was seen (or with no sales line at all)
@@ -555,7 +587,7 @@ export async function getDashboardData(
     productMap.set(productId, created)
     return created
   }
-  for (const o of currentOrders) {
+  for (const o of list) {
     for (const l of o.lines) {
       if (!l.productId) continue
       const row = topProductRow(l.productId, l.sku ?? '', l.description)
@@ -587,7 +619,7 @@ export async function getDashboardData(
       }
     }
   }
-  const topProducts = Array.from(productMap.values())
+  return Array.from(productMap.values())
     .map((p) => ({
       ...p,
       // Classified from the UNROUNDED figures: the classification is about which side of the
@@ -618,6 +650,14 @@ export async function getDashboardData(
       refundsUnknownBasis: r2(p.refundsUnknownBasis),
       marginPct: p.netRevenue > 0 ? Math.round(((p.netRevenue - p.totalCogs) / p.netRevenue) * 1000) / 10 : 0,
     }))
+  }
+  const topProductsCosted = new Map(buildTopProducts(costedOf(currentOrders)).map((p) => [p.productId, p]))
+  const topProducts = buildTopProducts(currentOrders)
+    .map((p) => {
+      // The margin comes from the cost-on-record set; a product sold ONLY through historical orders has no cost basis, so it shows no margin.
+      const costed = topProductsCosted.get(p.productId)
+      return { ...p, marginPct: costed?.marginPct ?? 0, marginPctBound: costed?.marginPctBound ?? ('exact' as DerivedFigureBound) }
+    })
     .sort((a, b) => b.netRevenue - a.netRevenue)
     .slice(0, 10)
 

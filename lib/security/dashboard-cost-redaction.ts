@@ -14,6 +14,7 @@ export function canViewDashboardCostFigures(role: string | null | undefined): bo
 type KpiCostFields = {
   cogsCurrent: number
   profitCurrent: number
+  profitBoundCurrent?: string
   marginCurrent: number
   marginBoundCurrent: string
   cogsComparison: number
@@ -56,6 +57,7 @@ export function redactDashboardCostFigures<
       ...input.kpi,
       cogsCurrent: 0,
       profitCurrent: 0,
+      ...('profitBoundCurrent' in input.kpi ? { profitBoundCurrent: 'exact' } : {}),
       marginCurrent: 0,
       marginBoundCurrent: 'exact',
       cogsComparison: 0,

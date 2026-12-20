@@ -71,7 +71,7 @@ export async function GET(req: NextRequest) {
         refundsUnknownBasis: r.refundsUnknownBasis.toFixed(2),
         netRevenue: r.netRevenue.toFixed(2), netRevenueBound: r.netRevenueBound,
         cogs: r.cogs.toFixed(2),
-        grossProfit: r.grossProfit.toFixed(2), grossProfitBound: r.netRevenueBound,
+        grossProfit: r.grossProfit.toFixed(2), grossProfitBound: r.grossProfitBound,
         // NOT linearBound: margin is a ratio whose numerator and denominator both move with the
         // unsubtracted credit, so it can be `indeterminate` on a row whose other three are `upper`.
         marginPct: r.marginPct, marginPctBound: r.marginPctBound,

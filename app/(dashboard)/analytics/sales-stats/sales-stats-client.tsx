@@ -17,6 +17,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
 import { boundSuffix, boundDisclosureSentence, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
+import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
 type FilterRule = { id: string; field: string; operator: string; value: string }
@@ -596,7 +597,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
     cogs: { label: moneyLabel('COGS'), align: 'right', render: (r) => <span className="tabular-nums text-xs font-mono text-muted-foreground">{r.cogs > 0 ? fmtBase(r.cogs) : '—'}</span>, footer: () => <span className="tabular-nums font-mono text-muted-foreground">{fmtBase(summary.totalCogs)}</span> },
     // A bounded profit/margin DROPS the green/red colouring: that colouring reads as a verdict, and
     // an upper bound does not support one.
-    grossProfit: { label: moneyLabel('Profit'), align: 'right', render: (r) => <span className={`tabular-nums text-xs font-mono ${r.netRevenueBound !== 'exact' ? 'text-orange-600' : r.grossProfit >= 0 ? 'text-green-600' : 'text-destructive'}`} title={linearBoundTitle(r.netRevenueBound)}>{fmtBase(r.grossProfit)}{boundSuffix(r.netRevenueBound)}</span>, footer: () => <span className={`tabular-nums font-mono ${summary.netRevenueBound === 'exact' ? 'text-green-600' : 'text-orange-600'}`} title={linearBoundTitle(summary.netRevenueBound, true)}>{fmtBase(summary.totalGrossProfit)}{boundSuffix(summary.netRevenueBound)}</span> },
+    grossProfit: { label: moneyLabel('Profit'), align: 'right', render: (r) => <span className={`tabular-nums text-xs font-mono ${r.grossProfitBound !== 'exact' ? 'text-orange-600' : r.grossProfit >= 0 ? 'text-green-600' : 'text-destructive'}`} title={linearBoundTitle(r.grossProfitBound)}>{fmtBase(r.grossProfit)}{boundSuffix(r.grossProfitBound)}</span>, footer: () => <span className={`tabular-nums font-mono ${summary.grossProfitBound === 'exact' ? 'text-green-600' : 'text-orange-600'}`} title={linearBoundTitle(summary.grossProfitBound, true)}>{fmtBase(summary.totalGrossProfit)}{boundSuffix(summary.grossProfitBound)}</span> },
     // o3d-iigc round 4: Margin reads marginPctBound, NOT refundBasisComplete. o3d-7jfq: and the
     // other three read netRevenueBound for the same reason one step on — moving one-for-one with
     // net revenue makes them the SAME kind of figure, not an EXACT one, and the flag they used to
@@ -741,11 +742,17 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <SummaryCard label="Net Revenue" value={fmtBase(summary.totalNetRevenue)} bound={summaryLinearBound} boundedBy={summaryBoundedBy} widthKnown={summaryWidthKnown} />
         <SummaryCard label="COGS" value={fmtBase(summary.totalCogs)} />
-        <SummaryCard label="Gross Profit" value={fmtBase(summary.totalGrossProfit)} bound={summaryLinearBound} boundedBy={summaryBoundedBy} widthKnown={summaryWidthKnown} valueClass="text-green-600" />
+        <SummaryCard label="Gross Profit" value={fmtBase(summary.totalGrossProfit)} bound={summary.grossProfitBound} boundedBy={summaryBoundedBy} widthKnown={summary.grossProfitBound !== 'indeterminate'} valueClass="text-green-600" />
         {/* o3d-iigc round 4: Avg Margin takes its OWN verdict, not the period's linear one. */}
         <SummaryCard label="Avg Margin" value={`${summary.avgMarginPct}%`} bound={summary.avgMarginPctBound} boundedBy={summaryBoundedBy} widthKnown={summaryWidthKnown} kind="ratio" />
         <SummaryCard label="Orders / Qty" value={`${summary.totalOrders} / ${summary.totalQtySold}`} />
       </div>
+
+      {summary.profitExcludedOrders > 0 && (
+        <p className="text-xs text-muted-foreground" data-testid="profit-excludes-historical-note">
+          {historicalOrdersNote(summary.profitExcludedOrders)} Revenue, orders and quantities include them.
+        </p>
+      )}
 
       {/* Tabs + actions */}
       <div className="border-b">

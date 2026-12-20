@@ -177,7 +177,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/(dashboard)/analytics/_components/sales-analytics-page-utils.ts',
-    figures: ['grossProfitBase', 'grossProfitBaseBound', 'loadMarginAnalyticsReportForPage', 'margin', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueExVatBase', 'revenue', 'revenueBase', 'revenueBaseBound'],
+    figures: ['grossProfitBase', 'grossProfitBaseBound', 'loadMarginAnalyticsReportForPage', 'margin', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueExVatBase', 'revenue', 'revenueBase', 'revenueBaseBound', 'profitExcludedOrders'],
     treatment: 'basis-aware',
     reason:
       'Loader/empty-totals shim for the six sales analytics reports. It carries their figure names but computes nothing; the treatment is the producer’s, and the empty-totals fallback publishes zeroes (with exact bounds) only when the source scan was refused, which the page states separately.',
@@ -219,7 +219,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/(dashboard)/analytics/product-profitability/product-profitability-client.tsx',
-    figures: ['currentFyProfit', 'currentFyRevenue', 'previousFyProfit', 'previousFyRevenue', 'profit', 'profitExact', 'revenue', 'revenueExact', 'unitMargin', 'unitMarginPct'],
+    figures: ['currentFyProfit', 'currentFyRevenue', 'previousFyProfit', 'previousFyRevenue', 'profit', 'profitExact', 'revenue', 'revenueExact', 'unitMargin', 'unitMarginPct', 'profitBound', 'profitExcludedOrders'],
     treatment: 'basis-aware',
     reason:
       'Renders the FY revenue/profit figures and the unplaced-credit columns from app/actions/product-profitability.ts. o3d-la3n: the fourteen marked sites here \u2014 cells, footers, colouring, cards and the browser-built CSV\u2019s two bound columns \u2014 classify the producer\u2019s published INTERVAL through classifyLinearFigureBound and mark nothing themselves. Twelve of them derived a \u2264 from \u2026RefundBasisComplete, a boolean that cannot say indeterminate, and the CSV\u2019s two derived it from refundsGrossBasis + refundsUnknownBasis, a signed sum in which two opposite same-basis credits cancel; round 2 removed the boolean from the wire entirely. The filtered subtotal ADDS the rows\u2019 interval endpoints (sumLinearFigureBounds) and rounds once, at display, in the direction the relation allows \u2014 summing rounded rows could publish a ceiling below the truth (o3d-l4zz). Round 3: the mark is a fact about the INTERVAL and no property of the AMOUNT may suppress it \u2014 the two table cells hide a non-positive figure behind an em dash and still print the relation (\u201c\u2014 \u2265\u201d), because the amount renderer is passed INTO markFigure and the mark is appended after it, outside every branch a cell controls.',
@@ -233,7 +233,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/(dashboard)/analytics/sales-stats/sales-stats-client.tsx',
-    figures: ['avgMarginPct', 'avgMarginPctBound', 'avgOrderValue', 'grossProfit', 'grossRevenue', 'marginBoundTitle', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netTotal', 'netTotalBasis', 'totalGrossProfit', 'totalGrossRevenue', 'totalNetRevenue'],
+    figures: ['avgMarginPct', 'avgMarginPctBound', 'avgOrderValue', 'grossProfit', 'grossRevenue', 'marginBoundTitle', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netTotal', 'netTotalBasis', 'totalGrossProfit', 'totalGrossRevenue', 'totalNetRevenue', 'grossProfitBound', 'profitExcludedOrders'],
     treatment: 'basis-aware',
     reason:
       'Renders every bounded sales-statistics figure, cards included, with the ratio marked separately from the linear figures. o3d-7jfq: the linear cells and cards READ the producer\u2019s netRevenueBound instead of deriving \u2264 from refundBasisComplete, which is a boolean and could not say indeterminate.',
@@ -247,7 +247,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/(dashboard)/dashboard/dashboard-client.tsx',
-    figures: ['avgOrderValue', 'bestSellerMarginTitle', 'bestSellerRevenueTitle', 'compMarginPct', 'compMarginPctBound', 'compNetSales', 'compNetSalesBound', 'grossSalesComparison', 'grossSalesCurrent', 'marginBoundComparison', 'marginBoundCurrent', 'marginChartTooltip', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'marginTooltipFormatter', 'netRevenue', 'netRevenueBound', 'netSales', 'netSalesBound', 'netSalesBoundComparison', 'netSalesBoundCurrent', 'netSalesComparison', 'netSalesCurrent', 'netSalesTooltipFormatter', 'profitCurrent'],
+    figures: ['avgOrderValue', 'bestSellerMarginTitle', 'bestSellerRevenueTitle', 'compMarginPct', 'compMarginPctBound', 'compNetSales', 'compNetSalesBound', 'grossSalesComparison', 'grossSalesCurrent', 'marginBoundComparison', 'marginBoundCurrent', 'marginChartTooltip', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'marginTooltipFormatter', 'netRevenue', 'netRevenueBound', 'netSales', 'netSalesBound', 'netSalesBoundComparison', 'netSalesBoundCurrent', 'netSalesComparison', 'netSalesCurrent', 'netSalesTooltipFormatter', 'profitCurrent', 'profitBoundCurrent', 'profitExcludedOrdersCurrent', 'profitExcludedNetSalesCurrent'],
     treatment: 'basis-aware',
     reason:
       'Renders the KPI cards, both chart tooltips per bucket, the cash-bridge bars and (round 5) the Best Sellers rows with their bound markers. o3d-7jfq: every linear \u2264 now reads a three-valued marker from the producer \u2014 the booleans it derived them from could not express indeterminate.',
@@ -317,14 +317,14 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/dashboard.ts',
-    figures: ['avgOrderValue', 'compMarginPct', 'compMarginPctBound', 'compNetSales', 'compNetSalesBound', 'grossSales', 'grossSalesComparison', 'grossSalesCurrent', 'marginBoundComparison', 'marginBoundCurrent', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netSales', 'netSalesBound', 'netSalesBoundComparison', 'netSalesBoundCurrent', 'netSalesComparison', 'netSalesCurrent', 'profitCurrent'],
+    figures: ['avgOrderValue', 'compMarginPct', 'compMarginPctBound', 'compNetSales', 'compNetSalesBound', 'grossSales', 'grossSalesComparison', 'grossSalesCurrent', 'marginBoundComparison', 'marginBoundCurrent', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netSales', 'netSalesBound', 'netSalesBoundComparison', 'netSalesBoundCurrent', 'netSalesComparison', 'netSalesCurrent', 'profitCurrent', 'profitBoundCurrent', 'profitExcludedOrdersComparison', 'profitExcludedOrdersCurrent', 'profitExcludedNetSalesCurrent'],
     treatment: 'basis-aware',
     reason:
       'KPIs, chart buckets and (round 5) Best Sellers all bucket refunds by stamped basis, subtract only NET, and publish a bound. o3d-7jfq: every bound comes from the unplaced credit\u2019s INTERVAL, recorded as each entry\u2019s positive part, so two opposite same-basis credits can no longer cancel into a \u2264.',
   },
   {
     file: 'lib/security/dashboard-cost-redaction.ts',
-    figures: ['compMarginPct', 'compMarginPctBound', 'marginBoundComparison', 'marginBoundCurrent', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'profitCurrent'],
+    figures: ['compMarginPct', 'compMarginPctBound', 'marginBoundComparison', 'marginBoundCurrent', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'profitCurrent', 'profitBoundCurrent'],
     treatment: 'not-refund-sensitive',
     reason:
       'Computes nothing: it copies the dashboard action\u2019s already-built response through an allowlist and, for roles barred from cost data, overwrites the cost-derived figures (profit, margin and their bound markers) with zero and \u2018exact\u2019. netRevenue and netRevenueBound are passed through unchanged from the basis-aware dashboard action.',
@@ -338,7 +338,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/product-profitability.ts',
-    figures: ['getProductProfitability', 'profit', 'profitExact', 'revenue', 'revenueExact', 'unitMargin', 'unitMarginPct'],
+    figures: ['getProductProfitability', 'profit', 'profitExact', 'revenue', 'revenueExact', 'unitMargin', 'unitMarginPct', 'profitBound', 'profitExcludedOrders', 'profitRevenue', 'profitRevenueExact'],
     treatment: 'basis-aware',
     reason:
       'FY revenue/profit bucket refunds by basis and publish, per FY, the INTERVAL their complete-basis truth occupies \u2014 \u03a3 min(entry,0) to \u03a3 max(entry,0), taken at the entry, never a signed credit sum. o3d-la3n r2: the interval and not a verdict, because a browser-side filtered subtotal must ADD endpoints; and the amounts leave here UNROUNDED, because a subtotal of cent-rounded rows can breach the very relation the interval publishes (o3d-l4zz). The completeness boolean is no longer published: it was redundant with the interval and was one of the two inputs of the rule this branch removed.',
@@ -352,7 +352,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/sales-stats.ts',
-    figures: ['avgMarginPct', 'avgMarginPctBound', 'avgOrderValue', 'grossProfit', 'grossRevenue', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netTotal', 'netTotalBasis', 'totalGrossProfit', 'totalGrossRevenue', 'totalNetRevenue'],
+    figures: ['avgMarginPct', 'avgMarginPctBound', 'avgOrderValue', 'grossProfit', 'grossRevenue', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netTotal', 'netTotalBasis', 'totalGrossProfit', 'totalGrossRevenue', 'totalNetRevenue', 'grossProfitBound', 'profitExcludedOrders', 'profitNetRevenue'],
     treatment: 'basis-aware',
     reason:
       'The original basis-aware producer; round 5 moved its period totals and margin bound onto unrounded aggregates. o3d-7jfq: it now PUBLISHES netRevenueBound for the three linear figures instead of leaving each consumer to re-derive it from two signed bucket columns.',
@@ -471,7 +471,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/api/export/sales-analytics/route.ts',
-    figures: ['grossProfitBase', 'grossProfitBaseBound', 'margin', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'shareOfRevenuePct', 'shareOfRevenuePctBound'],
+    figures: ['grossProfitBase', 'grossProfitBaseBound', 'margin', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'profitExcludedOrderCount'],
     treatment: 'basis-aware',
     reason:
       'Sales/customers/margin CSVs. Every net figure ships with its bound column and its per-basis credit columns beside it, and the producer’s basis notice travels as export metadata comment rows — a file reader has no tooltip.',
@@ -695,7 +695,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/sales/sales-fulfillment-analytics.ts',
-    figures: ['emptyMarginGroup', 'getMarginAnalyticsReport', 'grossProfit', 'grossProfitBase', 'grossProfitBaseBound', 'marginCogsBucket', 'marginPct', 'marginPctBound', 'marginRefundLines', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueByGroup', 'netRevenueByKey', 'netRevenueExVat', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'revenueDecimal', 'revenueExVat', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'totalGrossProfit', 'totalRevenue', 'unitRevenue'],
+    figures: ['emptyMarginGroup', 'getMarginAnalyticsReport', 'grossProfit', 'grossProfitBase', 'grossProfitBaseBound', 'marginCogsBucket', 'marginPct', 'marginPctBound', 'marginRefundLines', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueByGroup', 'netRevenueByKey', 'netRevenueExVat', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'revenueDecimal', 'revenueExVat', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'totalGrossProfit', 'totalRevenue', 'unitRevenue', 'profitCredits', 'profitExcludedOrderCount', 'profitExcludedOrders', 'profitOrderIds'],
     treatment: 'basis-aware',
     reason:
       'o3d-kyey fixed what round 5 had only declared. Sales, Customer Mix and Gross Margin now load the period’s credit, bucket it by its stamped basis, subtract only the bucket that is the same unit as the figure, publish the rest beside it, and mark each figure exact / ≤ / ? — ratios by their own case analysis, never from the linear flag. Customer Mix’s gross profit also moved onto the EX-VAT revenue (COGS is ex-tax) and is WITHHELD where no cost was posted.',

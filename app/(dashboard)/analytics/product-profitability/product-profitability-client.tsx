@@ -12,6 +12,7 @@ import { ProductLink } from '@/components/inventory/product-link'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { formatMoney, formatMoneyDecimalString } from '@/lib/utils'
 import { roundDecimalString, sumDecimalStrings } from '@/lib/domain/sales/decimal-string'
+import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 import type { ProfitabilityFyFigures, ProfitabilityRow, ProfitabilitySummary } from '@/app/actions/product-profitability'
 import { buildGuardedCsv } from '@/lib/csv-escape'
 import {
@@ -362,6 +363,8 @@ export function ProductProfitabilityClient({ data }: Props) {
         profit: sum((f) => f.profit),
         qtySold: sum((f) => f.qtySold),
         bound: sumLinearFigureBounds(parts.map((f) => f.bound)),
+        profitBound: sumLinearFigureBounds(parts.map((f) => f.profitBound)),
+        profitExcludedOrders: parts.length > 0 ? parts[0].profitExcludedOrders : 0,
         refundsGrossBasis: sum((f) => f.refundsGrossBasis),
         refundsUnknownBasis: sum((f) => f.refundsUnknownBasis),
       }
@@ -386,11 +389,12 @@ export function ProductProfitabilityClient({ data }: Props) {
     // finds it holds. A file reader has no tooltip, which is why the verdict travels as a column.
     const csvFy = (f: ProfitabilityFyFigures) => {
       const bound = classifyLinearFigureBound(f.bound)
+      const profitBound = classifyLinearFigureBound(f.profitBound)
       const money = (value: number) => roundBoundedAmountForDisplay(value, 'exact')
       return [
         roundBoundedAmountExact(f.revenueExact, bound), bound,
         money(f.refundsGrossBasis), money(f.refundsUnknownBasis), money(f.cogs),
-        roundBoundedAmountExact(f.profitExact, bound), bound, round2(f.qtySold),
+        roundBoundedAmountExact(f.profitExact, profitBound), profitBound, round2(f.qtySold),
       ]
     }
     const csvRows = filtered.map((r) => [
@@ -465,13 +469,13 @@ export function ProductProfitabilityClient({ data }: Props) {
       case 'currentFyRefundsGrossBasis': return <DisclosedMoney amount={r.currentFy.refundsGrossBasis} title={GROSS_BUCKET_TITLE} />
       case 'currentFyRefundsUnknownBasis': return <DisclosedMoney amount={r.currentFy.refundsUnknownBasis} title={UNKNOWN_BUCKET_TITLE} />
       case 'currentFyCogs': return <span className="tabular-nums text-xs font-mono text-muted-foreground">{r.currentFy.cogs > 0 ? fmtBase(r.currentFy.cogs) : '—'}</span>
-      case 'currentFyProfit': return <BoundedMoney fy={r.currentFy} amount={r.currentFy.profit} exact={r.currentFy.profitExact} showAmount={r.currentFy.revenue > 0 || r.currentFy.cogs > 0} verdictTone />
+      case 'currentFyProfit': return <BoundedMoney fy={r.currentFy} amount={r.currentFy.profit} exact={r.currentFy.profitExact} bound={r.currentFy.profitBound} showAmount={r.currentFy.revenue > 0 || r.currentFy.cogs > 0} verdictTone />
       case 'currentFyQtySold': return <span className="tabular-nums text-xs">{r.currentFy.qtySold > 0 ? round2(r.currentFy.qtySold) : '—'}</span>
       case 'previousFyRevenue': return <BoundedMoney fy={r.previousFy} amount={r.previousFy.revenue} exact={r.previousFy.revenueExact} showAmount={r.previousFy.revenue > 0} />
       case 'previousFyRefundsGrossBasis': return <DisclosedMoney amount={r.previousFy.refundsGrossBasis} title={GROSS_BUCKET_TITLE} />
       case 'previousFyRefundsUnknownBasis': return <DisclosedMoney amount={r.previousFy.refundsUnknownBasis} title={UNKNOWN_BUCKET_TITLE} />
       case 'previousFyCogs': return <span className="tabular-nums text-xs font-mono text-muted-foreground">{r.previousFy.cogs > 0 ? fmtBase(r.previousFy.cogs) : '—'}</span>
-      case 'previousFyProfit': return <BoundedMoney fy={r.previousFy} amount={r.previousFy.profit} exact={r.previousFy.profitExact} showAmount={r.previousFy.revenue > 0 || r.previousFy.cogs > 0} verdictTone />
+      case 'previousFyProfit': return <BoundedMoney fy={r.previousFy} amount={r.previousFy.profit} exact={r.previousFy.profitExact} bound={r.previousFy.profitBound} showAmount={r.previousFy.revenue > 0 || r.previousFy.cogs > 0} verdictTone />
       case 'previousFyQtySold': return <span className="tabular-nums text-xs">{r.previousFy.qtySold > 0 ? round2(r.previousFy.qtySold) : '—'}</span>
     }
   }
@@ -485,18 +489,20 @@ export function ProductProfitabilityClient({ data }: Props) {
    * so there is no value of `showAmount` that can reach the relation. The component itself has no
    * branch left around `m.text`: that is the property, and re-introducing one is the regression.
    */
-  function BoundedMoney({ fy, amount, exact, showAmount, verdictTone = false, className = '' }: {
+  function BoundedMoney({ fy, amount, exact, bound, showAmount, verdictTone = false, className = '' }: {
     fy: ProfitabilityFyFigures
     /** The float figure: sign and tone only. */
     amount: number
     /** The exact figure every printed digit comes from (o3d-0868). */
     exact: string
+    /** The interval the figure is classified from; the revenue's unless the figure is the profit, which is taken over fewer orders. */
+    bound?: LinearFigureBoundInterval
     /** Whether the FIGURE is worth printing. Never whether the RELATION is. */
     showAmount: boolean
     verdictTone?: boolean
     className?: string
   }) {
-    const m = markFigure(exact, fy.bound, (value) => (showAmount ? fmtBaseExact(value) : NO_AMOUNT))
+    const m = markFigure(exact, bound ?? fy.bound, (value) => (showAmount ? fmtBaseExact(value) : NO_AMOUNT))
     const tone = m.bound !== 'exact'
       ? 'text-orange-600'
       : verdictTone ? (amount > 0 ? 'text-green-600' : amount < 0 ? 'text-destructive' : '') : ''
@@ -514,12 +520,12 @@ export function ProductProfitabilityClient({ data }: Props) {
     currentFyRefundsGrossBasis: (s) => fmtBase(s.currentFy.refundsGrossBasis),
     currentFyRefundsUnknownBasis: (s) => fmtBase(s.currentFy.refundsUnknownBasis),
     currentFyCogs: (s) => fmtBase(s.currentFy.cogs),
-    currentFyProfit: (s) => markFigure(s.currentFy.profitExact, s.currentFy.bound, fmtBaseExact, true).text,
+    currentFyProfit: (s) => markFigure(s.currentFy.profitExact, s.currentFy.profitBound, fmtBaseExact, true).text,
     previousFyRevenue: (s) => markFigure(s.previousFy.revenueExact, s.previousFy.bound, fmtBaseExact, true).text,
     previousFyRefundsGrossBasis: (s) => fmtBase(s.previousFy.refundsGrossBasis),
     previousFyRefundsUnknownBasis: (s) => fmtBase(s.previousFy.refundsUnknownBasis),
     previousFyCogs: (s) => fmtBase(s.previousFy.cogs),
-    previousFyProfit: (s) => markFigure(s.previousFy.profitExact, s.previousFy.bound, fmtBaseExact, true).text,
+    previousFyProfit: (s) => markFigure(s.previousFy.profitExact, s.previousFy.profitBound, fmtBaseExact, true).text,
   }
 
   const FOOTER_TONE: Partial<Record<ColKey, (s: typeof filteredSummary) => string>> = {
@@ -533,8 +539,8 @@ export function ProductProfitabilityClient({ data }: Props) {
     // treatment that would read as one.
     currentFyRevenue: (s) => boundTone(classifyLinearFigureBound(s.currentFy.bound)),
     previousFyRevenue: (s) => boundTone(classifyLinearFigureBound(s.previousFy.bound)),
-    currentFyProfit: (s) => classifyLinearFigureBound(s.currentFy.bound) !== 'exact' ? 'text-orange-600' : s.currentFy.profit >= 0 ? 'text-green-600' : 'text-destructive',
-    previousFyProfit: (s) => classifyLinearFigureBound(s.previousFy.bound) !== 'exact' ? 'text-orange-600' : s.previousFy.profit >= 0 ? 'text-green-600' : 'text-destructive',
+    currentFyProfit: (s) => classifyLinearFigureBound(s.currentFy.profitBound) !== 'exact' ? 'text-orange-600' : s.currentFy.profit >= 0 ? 'text-green-600' : 'text-destructive',
+    previousFyProfit: (s) => classifyLinearFigureBound(s.previousFy.profitBound) !== 'exact' ? 'text-orange-600' : s.previousFy.profit >= 0 ? 'text-green-600' : 'text-destructive',
   }
 
   /**
@@ -606,7 +612,7 @@ export function ProductProfitabilityClient({ data }: Props) {
         <FyCard period={summary.fyLabel} label="COGS" value={filteredSummary.currentFy.cogs} />
         <FyCard
           period={summary.fyLabel} label="Profit" value={filteredSummary.currentFy.profit} exact={filteredSummary.currentFy.profitExact}
-          bound={filteredSummary.currentFy.bound} verdictTone
+          bound={filteredSummary.currentFy.profitBound} verdictTone
         />
         <FyCard
           period={summary.prevFyLabel} label="Revenue" value={filteredSummary.previousFy.revenue} exact={filteredSummary.previousFy.revenueExact}
@@ -615,9 +621,17 @@ export function ProductProfitabilityClient({ data }: Props) {
         <FyCard period={summary.prevFyLabel} label="COGS" value={filteredSummary.previousFy.cogs} />
         <FyCard
           period={summary.prevFyLabel} label="Profit" value={filteredSummary.previousFy.profit} exact={filteredSummary.previousFy.profitExact}
-          bound={filteredSummary.previousFy.bound} verdictTone
+          bound={filteredSummary.previousFy.profitBound} verdictTone
         />
       </div>
+
+      {(summary.currentFy.profitExcludedOrders > 0 || summary.previousFy.profitExcludedOrders > 0) && (
+        <p className="text-xs text-muted-foreground" data-testid="profit-excludes-historical-note">
+          {summary.currentFy.profitExcludedOrders > 0 && <>{summary.fyLabel}: {historicalOrdersNote(summary.currentFy.profitExcludedOrders)} </>}
+          {summary.previousFy.profitExcludedOrders > 0 && <>{summary.prevFyLabel}: {historicalOrdersNote(summary.previousFy.profitExcludedOrders)} </>}
+          Revenue and quantity include them.
+        </p>
+      )}
 
       {/* Controls bar */}
       <div className="flex flex-wrap items-end gap-4 rounded-md border p-3 bg-muted/30">

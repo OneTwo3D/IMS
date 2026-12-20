@@ -56,7 +56,7 @@ export const SALES_ANALYTICS_EXPORTS: Record<SalesAnalyticsExportType, SalesAnal
     // tests/analytics/sales-analytics-refund-basis.test.ts walks the producer's own row keys, and
     // it failed on `groupToken` before this edit. It is named here because the column ORDER is a
     // choice — beside the identity fields, not at the far end past twenty money columns.
-    columns: ['customerId', 'customerName', 'customerEmail', 'groupToken', 'orderCount', 'revenueBase', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'grossProfitBase', 'grossProfitBaseBound', 'costCaptured', 'costEvidence', 'arExposureBase', 'arExposureBaseBound', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'refundsNetBasis', 'refundsGrossBasis', 'refundsUnknownBasis'],
+    columns: ['customerId', 'customerName', 'customerEmail', 'groupToken', 'orderCount', 'revenueBase', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'grossProfitBase', 'grossProfitBaseBound', 'costCaptured', 'costEvidence', 'profitExcludedOrderCount', 'arExposureBase', 'arExposureBaseBound', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'refundsNetBasis', 'refundsGrossBasis', 'refundsUnknownBasis'],
     refundTreatment: REFUND_BASIS_NOTICE_CUSTOMER_MIX,
   },
   margin: {
