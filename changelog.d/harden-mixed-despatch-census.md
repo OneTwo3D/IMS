@@ -1,5 +1,0 @@
-### Mixed-warehouse scoped despatch is all or nothing; the dirty-mark census sees every writer (WMS)
-- The scoped Mintsoft despatch (flag `wms_mixed_warehouse_push_enabled`, still OFF) now re-checks the part and ships every shipment of the warehouse's part in ONE transaction under the order lock. An allocation edit can no longer land between the check and a shipment, and a failure at any shipment rolls the whole part back instead of leaving the first shipments shipped. A despatch dated by the warehouse that meets a running inventory snapshot is now refused as a whole and applied again on the next pass. With the flag OFF nothing changes.
-- The census that makes every writer of an allocation, shipment line or shipment mark the warehouse scope dirty now reads every tracked source file (scripts, components, deploy and the root files as well as app and lib), also sees order and order-line deletes that cascade into allocations, nested writes through another model, and any SQL literal that writes the tables, and is itself tested with planted writers.
-
-Docs: updated docs/mintsoft.md (scoped despatch and dirty marking).

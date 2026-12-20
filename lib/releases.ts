@@ -14,6 +14,28 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.4.0',
+    date: '2026-12-20',
+    title: 'Unpaid shop orders wait for payment; profit leaves out historical orders; mixed-warehouse safeguards',
+    summary: 'Minor release with one expand-only migration (two columns on the warehouse push link). Unpaid shop orders stay Pending payment and cannot be fulfilled; profit, margin and COGS leave out orders completed before the opening stock count; the mixed-warehouse push is built and switched off, with new safeguards.',
+    userMessage: 'IMS 10.4.0 keeps unpaid shop orders at Pending payment until the store reports them paid, and profit and margin no longer count old orders that have no recorded cost.',
+    userHighlights: [
+      'Sales: an imported shop order with no payment reserves stock but stays Pending payment until paid; fulfilment is refused meanwhile and an "Awaiting payment" badge shows. The Stock Allocation card now wraps on phones.',
+      'Analytics: profit, margin and COGS are taken over orders with a cost on record; orders completed before the opening stock count are left out, with a note showing how many.',
+      'Warehouse: an order held in more than one warehouse is no longer sent whole while the mixed push is off; it raises an Exceptions item instead.',
+      'WooCommerce: a withdrawn order that was never imported warns once instead of every sweep.',
+    ],
+    technicalHighlights: [
+      'Mixed-warehouse push (flag wms_mixed_warehouse_push_enabled, still OFF): each part is money-checked before sending, splits share net and VAT in whole pence, scoped despatch is one transaction under the order lock, and a despatch scope mismatch is re-read on a back-off (10 minutes doubling to 6 hours, stopped after 10 reads).',
+      'Expand-only migration 20261220120000_wms_dispatch_scope_mismatch_backoff adds two columns to the push link.',
+      'Dirty-mark census now covers every tracked source file and cascading deletes.',
+      'Shared rule lib/analytics/historical-orders.ts identifies orders completed before the opening count; npm run orders:return-unpaid-to-pending (dry run, --apply) returns already-advanced unpaid orders to Pending payment.',
+    ],
+    operatorActions: [
+      'None required. Optionally run npm run orders:return-unpaid-to-pending as a dry run, then with --apply, to put already-advanced unpaid shop orders back to Pending payment.',
+    ],
+  },
+  {
     version: '10.3.3',
     date: '2026-12-20',
     title: 'Reconciliation pack R16 reads the Xero payment date',
