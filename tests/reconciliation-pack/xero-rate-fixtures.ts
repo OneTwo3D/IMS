@@ -53,9 +53,11 @@ export const creditNoteRow = (row: RateRow): Json => ({
   CreditNoteID: uuid(row.n), Type: row.type ?? 'ACCRECCREDIT', Status: row.status ?? 'AUTHORISED', DateString: `${row.date}T00:00:00`, CurrencyCode: row.currency,
   ...(row.rate === null ? {} : { CurrencyRate: row.rate }), ...(row.over ?? {}),
 })
-/** A payment names the currency of the document it settles, through the invoice (or credit note) it carries. */
+/** Xero's Microsoft JSON date for a YYYY-MM-DD day, at 00:00 UTC. */
+export const msDate = (day: string): string => `/Date(${Date.parse(`${day}T00:00:00.000Z`)}+0000)/`
+/** A payment names the currency of the document it settles, through the invoice (or credit note) it carries. Like Xero's own Payment it carries `Date` in the /Date(ms+0000)/ form and NO `DateString`. */
 export const paymentRow = (row: RateRow & { holder?: 'Invoice' | 'CreditNote' | 'none' }): Json => ({
-  PaymentID: uuid(row.n), Status: row.status ?? 'AUTHORISED', DateString: `${row.date}T00:00:00`,
+  PaymentID: uuid(row.n), Status: row.status ?? 'AUTHORISED', Date: msDate(row.date),
   ...(row.rate === null ? {} : { CurrencyRate: row.rate }),
   ...(row.holder === 'none' ? {} : { [row.holder ?? 'Invoice']: { InvoiceID: uuid(9000 + row.n), CurrencyCode: row.currency } }), ...(row.over ?? {}),
 })

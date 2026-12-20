@@ -651,3 +651,13 @@ test('R16 SALES_INVOICE fallback (order instant unknown): the rows "of the day" 
   assert.equal((await runXeroRateItem('R16', invoice(...utcRow, BEFORE_CUT_IN))).outcome, 'pass')
   assert.equal((await runXeroRateItem('R16', invoice(...londonRow, BEFORE_CUT_IN))).outcome, 'fail')
 })
+
+// [mutation: the payment date read from DateString only] A payment as Xero sends it (Date as /Date(ms+0000)/, no DateString): a sterling one is counted as base currency, never listed unreadable.
+test('a sterling payment in the shape Xero sends is set aside as base currency, with or without a CurrencyRate; a euro one is compared', async () => {
+  const { ctx } = context({ payments: [paymentRow({ n: 1, date: SEP, currency: 'GBP', rate: null }), paymentRow({ n: 2, date: SEP, currency: 'GBP', rate: 1 }), paymentRow({ n: 3, date: SEP, currency: 'EUR', rate: 1.25 })] })
+  const run = await runXeroRateCheck(ctx)
+  assert.equal(run.summary?.documentUnreadable, 0)
+  assert.equal(run.summary?.baseCurrency, 2)
+  assert.equal(run.summary?.compared, 1)
+  assert.equal(run.summary?.equal, 1)
+})
