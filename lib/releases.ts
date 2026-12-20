@@ -14,6 +14,20 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.3.2',
+    date: '2026-12-20',
+    title: 'WooCommerce order reconcile start position and reconciliation pack environment fixes',
+    summary: 'Non-breaking patch release; no migrations and no operator actions. The hourly WooCommerce order reconcile starts at the opening-stock cutoff when it has no position of its own, instead of walking the whole completed history. The reconciliation pack keeps the instance role and the cron heartbeat settings in its reduced environment.',
+    userMessage: 'IMS 10.3.2 stops the WooCommerce order reconcile reading the whole completed order history after a first load, and fixes the reconciliation pack on production.',
+    userHighlights: [
+      'WooCommerce: after a first load, the hourly order reconcile starts at the opening-stock cutoff rather than reading every completed order the store ever had.',
+    ],
+    technicalHighlights: [
+      'The reconcile starts at the opening-stock instant less the two-minute overlap when it has no cursor; the first load seeds the reconcile position beside the poll position and writes completion and both positions in one transaction. Adding an order status to the import selection makes the next reconciliation read that status in full once.',
+      'A reconciliation pack run with vendor reads keeps IMS_INSTANCE_ROLE (only when the parent is production), so the Xero tenant guard no longer refuses the stored connection; every run keeps IMS_CRON_HEARTBEATS and IMS_CRON_HEARTBEATS_PREFIX, so heartbeat-wrapped cron jobs are no longer reported as unscheduled.',
+    ],
+  },
+  {
     version: '10.3.1',
     date: '2026-12-20',
     title: 'Allocated Inventory opening journal coverage fixes and WooCommerce variation images',
