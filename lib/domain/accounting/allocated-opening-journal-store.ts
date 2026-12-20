@@ -16,6 +16,7 @@ import {
   type OpeningJournalClass,
   type OpeningOrderInput,
 } from '@/lib/domain/accounting/allocated-opening-journal'
+import { journalVisibleInBalance } from '@/lib/domain/accounting/allocated-level'
 import { isOnOrBeforeLock } from '@/lib/domain/accounting/daily-batch-event-date'
 
 /**
@@ -37,6 +38,9 @@ export const OPENING_CONNECTOR = 'xero'
 const ORDER_PAGE = 500
 const LOG_CHUNK = 500
 
+/** The balance a plan is checked against: a journal covers its orders only when it is visible in THAT balance (posted before `fetchedAt`, dated on or before `balanceDate`). */
+export type OpeningBalanceVisibility = { balanceDate: string; fetchedAt: Date }
+
 type PlanClient = Pick<typeof db, 'salesOrder' | 'accountingSyncLog' | 'allocatedOpeningCoverage' | 'allocatedOpeningJournal'>
 
 /** The ledger and Allocated Inventory account the A2 passes must name. */
@@ -56,24 +60,32 @@ async function mappedAllocatedAccountOrNull(): Promise<string | null> {
  * Every recorded opening journal with where it stands, read from the sync row it queued (not from the record). A record with no sync row id, or whose row
  * is gone, is `unproven`: it cannot be counted as posted and cannot be proven absent.
  */
-async function loadOpeningRecordStates(client: Pick<PlanClient, 'accountingSyncLog' | 'allocatedOpeningJournal'>): Promise<Array<{ id: string; referenceId: string; syncLogId: string | null; orderCount: number; amount: number; state: OpeningRecordState }>> {
+async function loadOpeningRecordStates(client: Pick<PlanClient, 'accountingSyncLog' | 'allocatedOpeningJournal'>, visibility?: OpeningBalanceVisibility): Promise<Array<{ id: string; referenceId: string; syncLogId: string | null; orderCount: number; amount: number; state: OpeningRecordState; covers: boolean }>> {
   const records = await client.allocatedOpeningJournal.findMany({ select: { id: true, referenceId: true, syncLogId: true, orderCount: true, amountBase: true } })
   const ids = records.map((record) => record.syncLogId).filter((id): id is string => id !== null)
-  const logs = ids.length === 0 ? [] : await client.accountingSyncLog.findMany({ where: { id: { in: ids } }, select: { ...LEDGER_STANDING_SELECT, id: true } })
+  const logs = ids.length === 0 ? [] : await client.accountingSyncLog.findMany({ where: { id: { in: ids } }, select: { ...LEDGER_STANDING_SELECT, id: true, ...(visibility ? { syncedAt: true, payload: true, createdAt: true, remoteAttemptedAt: true, createDispatchedAt: true } : {}) } })
   const byId = new Map(logs.map((log) => [log.id, log]))
-  return records.map((record) => ({
-    id: record.id, referenceId: record.referenceId, syncLogId: record.syncLogId, orderCount: record.orderCount, amount: Number(record.amountBase),
-    state: classifyOpeningRecord(record.syncLogId ? (byId.get(record.syncLogId) as never) : undefined),
-  }))
+  return records.map((record) => {
+    const log = record.syncLogId ? byId.get(record.syncLogId) : undefined
+    const state = classifyOpeningRecord(log as never)
+    // Forward-looking plan: covering = posted now. Against a specific balance: covering = visible in that balance.
+    const covers = visibility ? log !== undefined && journalVisibleInBalance(log as never, visibility) : state === 'posted'
+    return { id: record.id, referenceId: record.referenceId, syncLogId: record.syncLogId, orderCount: record.orderCount, amount: Number(record.amountBase), state, covers }
+  })
 }
 
-export async function planAllocatedOpening(client: PlanClient = db, expectedInput?: OpeningExpected): Promise<AllocatedOpeningPlan> {
+/**
+ * `visibility` (the level reconciliation) judges coverage against the one balance being checked: a journal posted after that balance was read, or dated
+ * after its date, left no opening debit in it, so its orders still count as missing there. Without it (the CLI and apply) coverage is the journal's
+ * current posted state.
+ */
+export async function planAllocatedOpening(client: PlanClient = db, expectedInput?: OpeningExpected, visibility?: OpeningBalanceVisibility): Promise<AllocatedOpeningPlan> {
   const expected = expectedInput ?? { connector: OPENING_CONNECTOR, accountCode: await mappedAllocatedAccountOrNull() }
   // An order is covered only by a journal that has POSTED. A queued, failed, cancelled or unreadable one leaves its orders in the plan (see the header).
-  const records = await loadOpeningRecordStates(client)
-  const postedJournalIds = new Set(records.filter((record) => record.state === 'posted').map((record) => record.id))
+  const records = await loadOpeningRecordStates(client, visibility)
+  const postedJournalIds = new Set(records.filter((record) => record.covers).map((record) => record.id))
   const covered = new Set((await client.allocatedOpeningCoverage.findMany({ select: { orderId: true, journalId: true } })).filter((row) => postedJournalIds.has(row.journalId)).map((row) => row.orderId))
-  const unposted = records.find((record) => record.state !== 'posted') ?? null
+  const unposted = records.find((record) => !record.covers) ?? null
   const inputs: OpeningOrderInput[] = []
   const logIds = new Set<string>()
   let cursor: string | undefined

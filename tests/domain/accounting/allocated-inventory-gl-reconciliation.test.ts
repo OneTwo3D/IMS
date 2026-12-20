@@ -728,3 +728,33 @@ test('opening journal: a POSTED record covers its orders and nothing is reported
   assert.ok(r.available && r.level)
   assert.equal(r.level.breakdown.openingJournalMissing, null)
 })
+
+test('opening journal: coverage is judged against the balance being checked - a journal posted after the balance was read, or dated after its date, leaves its orders missing in that balance', async () => {
+  const cases: Array<[string, Row]> = [
+    ['posted after the balance fetch', { syncedAt: at('2026-07-12T09:00:00Z'), payload: { date: '2026-07-09' } }],
+    ['dated after the balance date', { syncedAt: at('2026-07-09T22:00:00Z'), payload: { date: '2026-07-11' } }],
+  ]
+  for (const [label, rowExtra] of cases) {
+    reset(); snaps = [snap('2026-07-10', '0')]
+    orderRows = [lorder('sh', '100')]
+    openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
+    posted = [shadowRow('a-sh'), syncRow('open-1', { externalTransactionId: 'J-1', ...rowExtra })]
+    const r = await load()
+    assert.ok(r.available && r.level, label)
+    assert.deepEqual(r.level.breakdown.openingJournalMissing, { orderCount: 1, amount: 100, recorded: true, recordState: 'posted' }, `${label}: that balance holds no opening debit`)
+    assert.equal(r.level.breakdown.openingJournal, 0, label)
+    const finding = (await inv()).allocatedInventoryReconciliationFindings(r, null).find((f) => f.code === 'allocated_inventory_opening_journal_missing')
+    assert.ok(finding, label)
+  }
+})
+
+test('opening journal: a journal posted before the balance was read and dated on or before it covers its orders in that balance', async () => {
+  reset(); snaps = [snap('2026-07-10', '100')]
+  orderRows = [lorder('sh', '100')]
+  openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
+  posted = [shadowRow('a-sh'), syncRow('open-1', { externalTransactionId: 'J-1', syncedAt: at('2026-07-10T23:00:00Z'), payload: { date: '2026-07-10' } })]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.equal(r.level.breakdown.openingJournalMissing, null)
+  assert.equal(r.level.breakdown.openingJournal, 100)
+})
