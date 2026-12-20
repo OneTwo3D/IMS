@@ -10,6 +10,27 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.3.1 - 2026-12-20
+
+### Allocated Inventory opening journal: coverage counts only once it has posted (Xero)
+
+- An opening journal's orders were treated as covered as soon as the journal was queued. If its sync row was then cancelled or never posted, planning dropped those orders, a second apply was refused and the nightly missing-opening check went quiet, so a later shipment could credit Allocated Inventory with no matching debit. Orders now count as covered only once the journal is confirmed posted. Until then they stay in the dry run and in `allocated_inventory_opening_journal_missing`, which now names the journal's state (queued, failed, proven never posted, unproven).
+- A journal proven never to have posted (cancelled before any remote call, or verified absent) can be replaced by a new apply, in one locked transaction, so there is never a second live journal; a second apply is still refused while the first is queued, failed, unproven or posted. A posted journal behaves as before.
+
+Docs: help-docs/xero-sync.md ("Allocated Inventory opening journal").
+
+### WooCommerce variation images (product sync)
+- The WooCommerce product pull now imports variation pictures. WooCommerce sends a variation's picture as a single `image` object, not an `images` list, so the importer never found it and left the IMS image empty. A variation with no picture still keeps the image already stored in IMS.
+
+Docs: none — internal sync fix; the existing product image field simply starts filling for variations, no operator workflow changes.
+
+### Allocated Inventory level check: opening journal coverage is judged against the balance checked (Xero)
+
+- The nightly missing-opening check treated an opening journal as covering its orders whenever it was posted by the time the check ran. A journal posted after the checked balance was read, or dated after that balance's date, is not in that balance, so its orders were wrongly dropped from `allocated_inventory_opening_journal_missing` for it. Coverage is now counted only when the journal is visible in the specific balance being checked (confirmed posted before the balance was read, dated on or before its date), the same rule the level uses for the opening journal amount.
+- The dry run and apply are unchanged: they still treat a journal as covering once it has posted.
+
+Docs: none — corrects which balance a nightly diagnostic judges coverage against; the documented operator workflow and wording are unchanged.
+
 ## 10.3.0 - 2026-12-19
 
 ### Operator actions
