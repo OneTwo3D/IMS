@@ -65,7 +65,10 @@ import {
   reopenShipmentForRepack,
   transitionShipmentStatus,
   type OrderCompletionAuthority,
+  SHIPMENT_TX_OPTIONS,
+  type ShipmentTransitionResult,
 } from '@/lib/domain/sales/shipment-service'
+import { SNAPSHOT_RUNNING_MARK, tryLockInventorySnapshotFloorShared } from '@/lib/domain/sales/despatch-instant'
 import { countResumableRefundReservationReleases, resolveRefundReservationReleaseOutbox } from '@/lib/domain/sales/refund-reservation-release-outbox'
 import { describeRepackReallocation } from '@/lib/domain/sales/repack-recovery-report'
 import { shipmentIsUnreopenableCommitment, summariseRepackBlockers } from '@/lib/domain/sales/repack-recovery-affordance'
@@ -1850,6 +1853,40 @@ export async function confirmAllocations(
 // Update shipment (tracking, status)
 // ---------------------------------------------------------------------------
 
+type ShipmentTransitionOptions = Parameters<typeof updateShipmentStatus>[3]
+
+/**
+ * The arguments `transitionShipmentStatus` is called with for one status change, and the completion options the post-commit reconciliation reuses. One place
+ * builds them for the single-shipment action and for the atomic batch, so the two can never disagree about the fence, the completion authority or the
+ * despatch instant.
+ */
+function shipmentTransitionInput(
+  shipmentId: string,
+  targetStatus: string,
+  extra: { trackingNumber?: string; shippingService?: string } | undefined,
+  options: ShipmentTransitionOptions,
+) {
+  const internal = options?.internalBypassToken === INTERNAL_ACTION_BYPASS
+  // Honoured only for the internal (system) caller: an operator's dispatch can never record on a held order.
+  const allowRecordWhenNotReady = options?.allowRecordWhenNotReady === true && internal
+  const completionAuthority = options?.completionAuthority ?? 'IMS'
+  const completion = {
+    completionAuthority,
+    storefrontCompletion: options?.storefrontCompletion ?? completionAuthority === 'IMS',
+    ...(options?.shipFence ? { fence: options.shipFence } : {}),
+  }
+  const input = {
+    shipmentId,
+    targetStatus,
+    extra,
+    ...(targetStatus === 'SHIPPED' && options?.shipFence ? { fence: options.shipFence } : {}),
+    ...(targetStatus === 'SHIPPED' ? { completion } : {}),
+    ...(allowRecordWhenNotReady ? { allowRecordWhenNotReady: true } : {}),
+    ...(targetStatus === 'SHIPPED' && options?.despatchedAt && internal ? { despatchedAt: options.despatchedAt } : {}),
+  }
+  return { completion, input }
+}
+
 export async function updateShipmentStatus(
   shipmentId: string,
   targetStatus: string,
@@ -1896,31 +1933,23 @@ export async function updateShipmentStatus(
      * to be moved, recorded on the order; see lib/domain/sales/despatch-instant.ts). Honoured only for the internal caller.
      */
     despatchedAt?: Date | null
+    /**
+     * INTERNAL ONLY (honoured with the internal bypass token alone): the transition was ALREADY performed, inside a caller's own transaction that has now
+     * committed (see `updateShipmentStatusesAtomically`), so only the post-commit work below runs. Nothing is transitioned again.
+     */
+    preTransitioned?: ShipmentTransitionResult
   },
 ): Promise<{ success: boolean; error?: string; despatchedWhileNotReady?: string }> {
   try {
     if (options?.internalBypassToken !== INTERNAL_ACTION_BYPASS) {
       await requirePermission('sales.process')
     }
-    // Honoured only for the internal (system) caller: an operator's dispatch can never record on a held order.
-    const allowRecordWhenNotReady = options?.allowRecordWhenNotReady === true && options?.internalBypassToken === INTERNAL_ACTION_BYPASS
-    const completionAuthority = options?.completionAuthority ?? 'IMS'
-    const completion = {
-      completionAuthority,
-      storefrontCompletion: options?.storefrontCompletion ?? completionAuthority === 'IMS',
-      ...(options?.shipFence ? { fence: options.shipFence } : {}),
-    }
+    const { completion, input } = shipmentTransitionInput(shipmentId, targetStatus, extra, options)
     // SHP-H1: for a dispatch the order promotion runs INSIDE the dispatch transaction (`completion`), so a
     // committed dispatch can never leave the order unpromoted or the operator with a failure for goods that left.
-    const result = await transitionShipmentStatus(db, {
-      shipmentId,
-      targetStatus,
-      extra,
-      ...(targetStatus === 'SHIPPED' && options?.shipFence ? { fence: options.shipFence } : {}),
-      ...(targetStatus === 'SHIPPED' ? { completion } : {}),
-      ...(allowRecordWhenNotReady ? { allowRecordWhenNotReady: true } : {}),
-      ...(targetStatus === 'SHIPPED' && options?.despatchedAt && options.internalBypassToken === INTERNAL_ACTION_BYPASS ? { despatchedAt: options.despatchedAt } : {}),
-    })
+    const result = options?.preTransitioned && options.internalBypassToken === INTERNAL_ACTION_BYPASS
+      ? options.preTransitioned
+      : await transitionShipmentStatus(db, input)
     if (!result.success) {
       try {
         await logShipmentStatusFailure(shipmentId, targetStatus, result.error)
@@ -2080,6 +2109,131 @@ export async function updateShipmentStatus(
     }
     return { success: false, error }
   }
+}
+
+export type AtomicShipmentStep = {
+  shipmentId: string
+  /** The statuses to walk the shipment through, in order, ending at SHIPPED (read under the order lock by `prepare`). */
+  targets: string[]
+  extra?: { trackingNumber?: string; shippingService?: string }
+}
+
+export type AtomicShipmentOutcome =
+  /** Every step committed together. `tailFailure` is a post-commit failure (the goods have shipped; the storefront push or similar did not finish) for the caller to report. */
+  | { success: true; shipmentIds: string[]; tailFailure?: { shipmentId: string; target: string; error: string } }
+  /** `prepare` refused under the order lock: nothing was changed. */
+  | { success: false; stage: 'refused'; reason: string }
+  /** A step failed inside the transaction: the WHOLE batch was rolled back, nothing was shipped. `shipmentId` is null when the failure was not a step's. */
+  | { success: false; stage: 'transition'; shipmentId: string | null; target: string | null; error: string }
+
+class AtomicShipmentAbort extends Error {
+  constructor(readonly outcome: Extract<AtomicShipmentOutcome, { success: false }>) {
+    super(outcome.stage === 'refused' ? outcome.reason : outcome.error)
+  }
+}
+
+/** An interactive transaction holds its pool connection and the order lock for as long as it runs: 20 s covers one shipment, more shipments earn more time, capped. */
+function atomicBatchTimeoutMs(shipmentCount: number): number {
+  return Math.min(90_000, SHIPMENT_TX_OPTIONS.timeout + Math.max(0, shipmentCount - 1) * 10_000)
+}
+
+/**
+ * MOVE SEVERAL SHIPMENTS OF ONE ORDER, ALL OR NOTHING (the scoped warehouse despatch).
+ *
+ * `updateShipmentStatus` is one transaction per shipment, so a despatch of several shipments had a gap between "the part is still what the warehouse was
+ * sent" and the last shipment shipping: an allocation edit in the gap deleted a pending shipment or changed the part, and the despatch left shipment 1 shipped
+ * and the rest not. Here the check and EVERY transition share ONE transaction under the order lock:
+ *
+ *   order row  ->  prepare (the scope re-check; reads only)  ->  every shipment row (id order)
+ *              ->  snapshot floor (shared, TRIED, only for a despatch dated by the warehouse)  ->  stock levels of every shipment, one ordered statement  ->  per shipment: its transitions.
+ *
+ * LOCK ORDER. Identical to a single dispatch (order, shipment, snapshot floor, stock levels in ("productId","warehouseId") order); only the stock levels are
+ * taken up front for the whole batch in one `ORDER BY` statement instead of shipment by shipment, so two batches (or a batch and a transfer or another order's
+ * dispatch) can never take the same two rows in opposite orders. Every allocation, shipment and refund writer takes the order lock first, so none of them can
+ * interleave with the batch: they wait for it (and then see the shipped shipments) or ran before it (and `prepare` saw their result).
+ *
+ * Any refusal or failure throws out of the transaction, which rolls EVERYTHING back (stock movements, FIFO, COGS, shipment statuses, the order flip). The
+ * post-commit work of each shipment (storefront push, e-mails, stock sync, activity) runs afterwards through `updateShipmentStatus` (`preTransitioned`), so it
+ * is the same code a single dispatch runs.
+ */
+export async function updateShipmentStatusesAtomically(
+  input: {
+    orderId: string
+    warehouseId: string
+    /** Runs under the order lock, in the transaction, before anything moves: the steps to apply, or a refusal (nothing is then changed). */
+    prepare: (tx: Prisma.TransactionClient) => Promise<{ refusal: string } | { steps: AtomicShipmentStep[] }>
+    /** The per-shipment options of `updateShipmentStatus` (fence, completion authority, despatch instant ...) except `preTransitioned`. */
+    options: Omit<NonNullable<ShipmentTransitionOptions>, 'preTransitioned' | 'internalBypassToken'>
+  },
+  token?: { internalBypassToken?: symbol },
+): Promise<AtomicShipmentOutcome> {
+  // The same guard as `updateShipmentStatus`. The callbacks it takes cannot cross the Server Action boundary, so in practice only server code reaches it.
+  if (token?.internalBypassToken !== INTERNAL_ACTION_BYPASS) {
+    await requirePermission('sales.process')
+  }
+  const options = { ...input.options, internalBypassToken: token?.internalBypassToken }
+  let current: { shipmentId: string; target: string } | null = null
+  let steps: AtomicShipmentStep[] = []
+  let results: Array<{ shipmentId: string; target: string; extra?: AtomicShipmentStep['extra']; result: ShipmentTransitionResult }> = []
+  try {
+    // The step count is only known under the lock, so the budget is the cap for a batch; a single shipment still ends at SHIPMENT_TX_OPTIONS' limit in practice.
+    const openCount = await db.shipment.count({ where: { orderId: input.orderId, warehouseId: input.warehouseId, status: { not: 'SHIPPED' } } })
+    await db.$transaction(async (tx) => {
+      await lockSalesOrder(tx, input.orderId)
+      const prepared = await input.prepare(tx)
+      if ('refusal' in prepared) throw new AtomicShipmentAbort({ success: false, stage: 'refused', reason: prepared.refusal })
+      steps = prepared.steps
+      results = []
+      if (steps.length === 0) return
+      // The shipment rows first (id order), the stock levels after: the order a single dispatch takes them in.
+      await tx.$queryRaw`SELECT id FROM "shipments" WHERE id = ANY(${steps.map((step) => step.shipmentId)}::text[]) ORDER BY id FOR UPDATE`
+      if (options.despatchedAt && !(await tryLockInventorySnapshotFloorShared(tx))) {
+        throw new AtomicShipmentAbort({ success: false, stage: 'transition', shipmentId: null, target: 'SHIPPED', error: `${SNAPSHOT_RUNNING_MARK}this despatch is dated by the warehouse and is applied again on the next pass, once the snapshot has finished.` })
+      }
+      const lines = await tx.shipmentLine.findMany({ where: { shipmentId: { in: steps.map((step) => step.shipmentId) } }, select: { productId: true } })
+      await lockStockLevels(tx, [...new Set(lines.map((line) => line.productId))], [input.warehouseId])
+      for (const step of steps) {
+        for (const target of step.targets) {
+          current = { shipmentId: step.shipmentId, target }
+          const extra = target === 'SHIPPED' ? step.extra : undefined
+          const { input: transition } = shipmentTransitionInput(step.shipmentId, target, extra, options)
+          const result = await transitionShipmentStatus(tx, transition)
+          if (!result.success) throw new AtomicShipmentAbort({ success: false, stage: 'transition', shipmentId: step.shipmentId, target, error: result.error })
+          results.push({ shipmentId: step.shipmentId, target, extra, result })
+        }
+      }
+      current = null
+    }, { maxWait: SHIPMENT_TX_OPTIONS.maxWait, timeout: atomicBatchTimeoutMs(Math.max(1, openCount)) })
+  } catch (error) {
+    if (error instanceof AtomicShipmentAbort) {
+      if (error.outcome.stage === 'transition' && error.outcome.shipmentId && error.outcome.target) {
+        try {
+          await logShipmentStatusFailure(error.outcome.shipmentId, error.outcome.target, error.outcome.error)
+        } catch (logError) {
+          console.warn('Failed to log shipment status transition failure', logError)
+        }
+      }
+      return error.outcome
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    const failed = current as { shipmentId: string; target: string } | null
+    if (failed) {
+      try {
+        await logShipmentStatusFailure(failed.shipmentId, failed.target, message)
+      } catch (logError) {
+        console.warn('Failed to log shipment status transition failure', logError)
+      }
+    }
+    return { success: false, stage: 'transition', shipmentId: failed?.shipmentId ?? null, target: failed?.target ?? null, error: message }
+  }
+
+  // COMMITTED. Everything that must not run before the commit (storefront push, e-mails, stock sync, activity) runs now, once per transition, in order.
+  let tailFailure: { shipmentId: string; target: string; error: string } | undefined
+  for (const done of results) {
+    const tail = await updateShipmentStatus(done.shipmentId, done.target, done.extra, { ...options, preTransitioned: done.result })
+    if (!tail.success && !tailFailure) tailFailure = { shipmentId: done.shipmentId, target: done.target, error: tail.error ?? `Failed to update shipment to ${done.target}` }
+  }
+  return { success: true, shipmentIds: steps.map((step) => step.shipmentId), ...(tailFailure ? { tailFailure } : {}) }
 }
 
 export async function updateShipmentTracking(

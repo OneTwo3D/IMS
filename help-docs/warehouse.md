@@ -201,7 +201,7 @@ Two switches, set by your administrator (`wms_despatch_date_enabled` and `wms_de
 
 ### Orders split across warehouses (off by default)
 
-**Off by default** (setting `wms_mixed_warehouse_push_enabled`; only `true` turns it on). While it is off, nothing described here happens for new orders: IMS pushes the whole order to Mintsoft, and a Mintsoft despatch for an order that also holds another warehouse's shipments is refused (the order shows under Exceptions) until the order is reallocated to the Mintsoft warehouse or the other warehouse's shipment is shipped by hand.
+**Off by default** (setting `wms_mixed_warehouse_push_enabled`; only `true` turns it on). While it is off, nothing described here happens for new orders: IMS pushes the whole order to Mintsoft only when all its items are in the Mintsoft warehouse. An order with items in more than one warehouse is **not sent**: it shows under Exceptions as **Order not sent to the warehouse: items in more than one warehouse** (HIGH), and nothing is created in Mintsoft. Split or reallocate the order so it is held in one warehouse (or enable the mixed-warehouse push); IMS checks it again shortly after (at once when its allocation changes), sends it once it is no longer mixed, and the item closes by itself. An order already sent whole is not affected by this check. A Mintsoft despatch for an order that also holds another warehouse's shipments is refused (the order shows under Exceptions) until the order is reallocated to the Mintsoft warehouse or the other warehouse's shipment is shipped by hand.
 
 When it is on, an order IMS has allocated to more than one warehouse is handled one part at a time:
 

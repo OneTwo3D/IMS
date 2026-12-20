@@ -881,6 +881,8 @@ async function refuseCompletionEchoOnOpenMixedPart(update: ExternalFulfillmentUp
  *  - EXACT MATCH OR NOTHING: the scope IMS would send now must carry the units that were sent, and the warehouse's open shipments must hold exactly the
  *    allocations in the warehouse. Otherwise the despatch is refused as `wms_scope_mismatch` (retryable, raised for a person, never counted as a connector
  *    failure): shipping a different set of goods than the warehouse picked would book the wrong stock and cost.
+ *  - ALL OR NOTHING: the scope check is re-run under the order lock in the SAME transaction that ships every shipment of the part (see
+ *    updateShipmentStatusesAtomically), so an allocation edit cannot land between the check and a shipment and a failure part-way ships nothing.
  *  - The order is promoted (and the storefront completed) only when EVERY shipment has shipped, exactly as for any partial despatch.
  */
 async function applyScopedWmsDespatch(
@@ -898,42 +900,22 @@ async function applyScopedWmsDespatch(
 
   const wmsWarehouseId = link.pushWarehouseId
   if (!wmsWarehouseId) return mismatch('the warehouse order records no IMS warehouse')
-  const { confirmAllocations, updateShipmentStatus } = await import('@/app/actions/allocation')
-  const readShipments = () => db.shipment.findMany({
-    where: { orderId: order.id },
-    select: { id: true, status: true, warehouseId: true, lines: { select: { lineId: true, productId: true, qty: true } } },
-    orderBy: { createdAt: 'asc' },
-  })
-  let shipments = await readShipments()
+  const { confirmAllocations, updateShipmentStatusesAtomically } = await import('@/app/actions/allocation')
+  const checkPart = (client: unknown) => checkScopedPart(client as typeof db, order.id, link, wmsWarehouseId)
 
-  // THE WAY OUT OF A MISMATCH: every shipment the warehouse holds in IMS is already shipped (by hand). There is nothing left to ship, so nothing can be
-  // shipped twice; the despatch is recorded as applied and the link settles.
-  const settledByHand = shipments.filter((shipment) => shipment.warehouseId === wmsWarehouseId)
-  if (settledByHand.length > 0 && settledByHand.every((shipment) => shipment.status === 'SHIPPED')) {
-    return recordScopedApplication(db, link, idempotencyKey, [], update, order, orderRef)
-  }
-
-  const [current, sentLines] = await Promise.all([
-    loadMixedScopeForOrder(db, order.id, wmsWarehouseId),
-    db.wmsOrderPushScopeLine.findMany({ where: { linkId: link.id, scopeVersion: link.scopeVersion }, select: { orderLineId: true, quantity: true } }),
-  ])
-  if (!current || current.mode !== 'MIXED') return mismatch('the order is no longer split the way it was when it was sent to the warehouse')
-  if (!sameScopeLines(sentLines.map((line) => ({ lineId: line.orderLineId, quantity: line.quantity.toString() })), current.lines.map((line) => ({ lineId: line.lineId, quantity: line.quantity })))) {
-    return mismatch('the units IMS holds for the warehouse differ from the units it was sent')
-  }
-
-  if (shipments.length === 0) {
+  // THE EARLY CHECK, outside any lock: it spares the lock (and the work below) for a part that is plainly wrong, and it is the only place shipments are created
+  // when the order holds none yet. It decides NOTHING that matters: the same check is run again, under the order lock, in the transaction that ships.
+  let early = await checkPart(db)
+  if (early.kind === 'no_shipments') {
     const created = await confirmAllocations(order.id, { internalBypassToken: INTERNAL_ACTION_BYPASS })
     if (!created.success) return refuseExternalFulfillment('shipment_creation_failed', created.error ?? 'Shipment creation failed')
-    shipments = await readShipments()
+    early = await checkPart(db)
   }
-  const wmsShipments = shipments.filter((shipment) => shipment.warehouseId === wmsWarehouseId)
-  const wmsAllocations = await db.orderAllocation.findMany({ where: { orderId: order.id, warehouseId: wmsWarehouseId }, select: { lineId: true, productId: true, qty: true } })
-  const difference = warehouseShipmentsMatchAllocations(
-    wmsShipments.flatMap((shipment) => shipment.lines.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: row.qty.toString() }))),
-    wmsAllocations.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: row.qty.toString() })),
-  )
-  if (difference) return mismatch(difference)
+  // THE WAY OUT OF A MISMATCH: every shipment the warehouse holds in IMS is already shipped (by hand). There is nothing left to ship, so nothing can be
+  // shipped twice; the despatch is recorded as applied and the link settles.
+  if (early.kind === 'settled') return recordScopedApplication(db, link, idempotencyKey, [], update, order, orderRef)
+  if (early.kind === 'mismatch') return mismatch(early.why)
+  if (early.kind === 'no_shipments') return mismatch('the order holds no shipment for the warehouse')
 
   const shortfalls = await findExternalFulfillmentShortfall(order.id)
   if (shortfalls.length > 0) {
@@ -954,79 +936,130 @@ async function applyScopedWmsDespatch(
   const quantityRefusal = await refuseOnDespatchQuantityMismatch(update, order.id, orderRef, wmsWarehouseId)
   if (quantityRefusal) return quantityRefusal
 
-  const open = wmsShipments.filter((shipment) => shipment.status !== 'SHIPPED')
-  // The units are compared AGAIN inside each dispatch transaction, under the order lock and before any stock movement (the pre-check above is not enough: an operator
+  // The units are compared AGAIN inside the dispatch transaction, under the order lock and before any stock movement (the pre-check above is not enough: an operator
   // edit between it and the shipping must be seen). The same fence as the unscoped path; it also carries the inherited verification fence.
   const quantityCaptured: { mismatches: DespatchQuantityMismatch[] | null } = { mismatches: null }
   const scopedFence = withQuantityFence(update, order.id, wmsWarehouseId, quantityCaptured)
-  // The partial-shipment e-mail (storefront switch) is judged ONCE, after the whole batch is applied, never shipment by shipment (see queueStorefrontPartialShipmentEmailsAfterBatch).
-  const processedInBatch: string[] = []
-  const flushPartialEmails = async (): Promise<void> => {
-    const { queueStorefrontPartialShipmentEmailsAfterBatch } = await import('@/lib/storefront-customer-email')
-    await queueStorefrontPartialShipmentEmailsAfterBatch(processedInBatch)
-  }
-  const discardPartialEmails = (): void => { processedInBatch.length = 0 }
-  for (let index = 0; index < open.length; index++) {
-    const shipment = open[index]
-    const tracking = update.tracking?.[index] ?? (update.tracking?.length === 1 ? update.tracking[0] : undefined)
-    for (const target of statusesToApply(shipment.status as ExternalShipmentStatus, 'SHIPPED')) {
-      const result = await updateShipmentStatus(
-        shipment.id,
-        target,
-        target === 'SHIPPED' && tracking ? { trackingNumber: tracking.trackingNumber, shippingService: tracking.shippingService ?? undefined } : undefined,
-        {
-          internalBypassToken: INTERNAL_ACTION_BYPASS,
-          completionAuthority: 'EXTERNAL',
-          allowRecordWhenNotReady: true,
-          // The completion job is enqueued WITH the order flip, which happens only when every shipment has shipped (see promoteOrderIfFulfilledInTx).
-          storefrontCompletion: update.storefrontAlreadyCompleted !== true,
-          skipStorefrontPush: update.storefrontAlreadyCompleted === true,
-          ...(scopedFence ? { shipFence: scopedFence } : {}),
-          deferStorefrontPartialEmail: true,
-          ...(isWmsConnectorId(update.source) && update.despatchedAt ? { despatchedAt: update.despatchedAt } : {}),
-        },
-      )
-      if (!result.success && quantityCaptured.mismatches && result.error?.startsWith(QUANTITY_FENCE_MARK)) {
-        // Caught under the order lock, before anything moved for this shipment (same as the unscoped path).
-        discardPartialEmails()
-        const error = quantityMismatchMessage(update.source, order.externalOrderNumber ?? order.orderNumber ?? order.id, quantityCaptured.mismatches)
-        await logQuantityMismatchIfChanged(update.source, order.id, error, quantityCaptured.mismatches)
-        return quantityMismatchOutcome(error, quantityCaptured.mismatches, update.despatchedQuantities)
-      }
-      if (result.success && target === 'SHIPPED') processedInBatch.push(shipment.id)
-      if (!result.success && result.error?.startsWith(SNAPSHOT_RUNNING_MARK)) {
-        // Refused before anything moved FOR THIS SHIPMENT (the snapshot holds the floor lock): not a failure, nothing to log; the next pass applies it.
-        // ACCEPTED NARROW RACE: each shipment is its own transaction, so a snapshot that starts between shipment 1's commit and shipment 2's try-lock leaves
-        // shipment 1 shipped and the partial-shipment e-mail judgement of this batch discarded (the retry's open list excludes the shipped one, as for any
-        // transient failure, see the accepted limit below). The next pass ships the rest and flips the order; the customer gets the dispatched e-mail only.
-        discardPartialEmails()
-        return refuseExternalFulfillment('snapshot_in_progress', result.error)
-      }
-      if (!result.success) {
-        // A failed batch judges NO partial e-mail: the failure may be the fence refusing the order flip AFTER the last shipment shipped, in which case the
-        // order is still PROCESSING while the store / WMS reported the whole order despatched. The retry either flips the order (dispatched e-mail, no
-        // partial) or ends in a terminal refusal; the shipments already shipped are not re-judged.
-        // ACCEPTED LIMIT (o3d-3634b): when a transient failure hits a non-last shipment, the partial e-mail of the shipments that already shipped is lost
-        // (the retry's open list excludes them), and the customer gets the dispatched e-mail only. Flushing instead would send "part of your order" for a
-        // despatch the external system reported as complete, which is false; a lost partial is the safer failure. Runbook step W lists it.
-        discardPartialEmails()
-        await logActivity({
-          entityType: 'SALES_ORDER',
-          entityId: order.id,
-          action: 'external_fulfillment_failed',
-          tag: 'sync',
-          level: 'WARNING',
-          description: `${update.source} fulfillment update failed at ${target} for order ${orderRef}`,
-          metadata: { source: update.source, shipmentId: shipment.id, target, error: result.error },
-          resolveUser: false,
-        })
-        return refuseExternalFulfillment('shipment_status_transition_failed', result.error ?? `Failed to update shipment to ${target}`)
-      }
+
+  // ONE TRANSACTION for the scope check and EVERY shipment of the part (see updateShipmentStatusesAtomically): an allocation edit can no longer land between the
+  // check and a shipment, and a failure at any shipment rolls the whole part back instead of leaving some of it shipped.
+  const outcome = await updateShipmentStatusesAtomically(
+    {
+      orderId: order.id,
+      warehouseId: wmsWarehouseId,
+      prepare: async (tx) => {
+        const check = await checkPart(tx)
+        if (check.kind === 'mismatch') return { refusal: check.why }
+        if (check.kind === 'no_shipments') return { refusal: 'the order holds no shipment for the warehouse any more' }
+        if (check.kind === 'settled') return { steps: [] }
+        return {
+          steps: check.open.map((shipment, index) => {
+            const tracking = update.tracking?.[index] ?? (update.tracking?.length === 1 ? update.tracking[0] : undefined)
+            return {
+              shipmentId: shipment.id,
+              targets: statusesToApply(shipment.status as ExternalShipmentStatus, 'SHIPPED') as string[],
+              ...(tracking ? { extra: { trackingNumber: tracking.trackingNumber, shippingService: tracking.shippingService ?? undefined } } : {}),
+            }
+          }),
+        }
+      },
+      options: {
+        completionAuthority: 'EXTERNAL',
+        allowRecordWhenNotReady: true,
+        // The completion job is enqueued WITH the order flip, which happens only when every shipment has shipped (see promoteOrderIfFulfilledInTx).
+        storefrontCompletion: update.storefrontAlreadyCompleted !== true,
+        skipStorefrontPush: update.storefrontAlreadyCompleted === true,
+        ...(scopedFence ? { shipFence: scopedFence } : {}),
+        deferStorefrontPartialEmail: true,
+        ...(isWmsConnectorId(update.source) && update.despatchedAt ? { despatchedAt: update.despatchedAt } : {}),
+      },
+    },
+    { internalBypassToken: INTERNAL_ACTION_BYPASS },
+  )
+
+  if (!outcome.success && outcome.stage === 'refused') return mismatch(outcome.reason)
+  if (!outcome.success) {
+    // The batch was rolled back as a whole: nothing was shipped, no stock moved, no e-mail judged.
+    if (quantityCaptured.mismatches && outcome.error.startsWith(QUANTITY_FENCE_MARK)) {
+      const error = quantityMismatchMessage(update.source, order.externalOrderNumber ?? order.orderNumber ?? order.id, quantityCaptured.mismatches)
+      await logQuantityMismatchIfChanged(update.source, order.id, error, quantityCaptured.mismatches)
+      return quantityMismatchOutcome(error, quantityCaptured.mismatches, update.despatchedQuantities)
     }
+    // The snapshot holds the floor lock: not a failure, nothing to log; the next pass applies the whole part.
+    if (outcome.error.startsWith(SNAPSHOT_RUNNING_MARK)) return refuseExternalFulfillment('snapshot_in_progress', outcome.error)
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: order.id,
+      action: 'external_fulfillment_failed',
+      tag: 'sync',
+      level: 'WARNING',
+      description: `${update.source} fulfillment update failed at ${outcome.target ?? 'SHIPPED'} for order ${orderRef}; nothing was shipped`,
+      metadata: { source: update.source, shipmentId: outcome.shipmentId, target: outcome.target, error: outcome.error },
+      resolveUser: false,
+    })
+    return refuseExternalFulfillment('shipment_status_transition_failed', outcome.error)
+  }
+  if (outcome.tailFailure) {
+    // The part IS shipped (one transaction); only post-commit work failed (the fence refusing the order flip after the last shipment, a storefront push ...). The
+    // retry finds every shipment shipped, settles the link and records the application. A failed batch judges NO partial e-mail (the order may still be PROCESSING
+    // while the store / WMS reported it despatched; the dispatched e-mail follows the flip).
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: order.id,
+      action: 'external_fulfillment_failed',
+      tag: 'sync',
+      level: 'WARNING',
+      description: `${update.source} fulfillment update failed at ${outcome.tailFailure.target} for order ${orderRef}`,
+      metadata: { source: update.source, shipmentId: outcome.tailFailure.shipmentId, target: outcome.tailFailure.target, error: outcome.tailFailure.error },
+      resolveUser: false,
+    })
+    return refuseExternalFulfillment('shipment_status_transition_failed', outcome.tailFailure.error)
   }
 
-  await flushPartialEmails()
-  return recordScopedApplication(db, link, idempotencyKey, open.map((shipment) => shipment.id), update, order, orderRef)
+  // The partial-shipment e-mail (storefront switch) is judged ONCE, after the whole batch is applied, never shipment by shipment (see queueStorefrontPartialShipmentEmailsAfterBatch).
+  if (outcome.shipmentIds.length > 0) {
+    const { queueStorefrontPartialShipmentEmailsAfterBatch } = await import('@/lib/storefront-customer-email')
+    await queueStorefrontPartialShipmentEmailsAfterBatch(outcome.shipmentIds)
+  }
+  return recordScopedApplication(db, link, idempotencyKey, outcome.shipmentIds, update, order, orderRef)
+}
+
+type ScopedPartCheck =
+  | { kind: 'mismatch'; why: string }
+  | { kind: 'settled' }
+  | { kind: 'no_shipments' }
+  | { kind: 'ready'; open: Array<{ id: string; status: string }> }
+
+/**
+ * The scope checks of a scoped despatch, over whatever client it is given: the plain client for the early (lock-free) look, the dispatch transaction's client
+ * for the one that counts. Reads only.
+ */
+async function checkScopedPart(client: typeof db, orderId: string, link: MixedDespatchLink, wmsWarehouseId: string): Promise<ScopedPartCheck> {
+  const shipments = await client.shipment.findMany({
+    where: { orderId },
+    select: { id: true, status: true, warehouseId: true, lines: { select: { lineId: true, productId: true, qty: true } } },
+    orderBy: { createdAt: 'asc' },
+  })
+  const wmsShipments = shipments.filter((shipment) => shipment.warehouseId === wmsWarehouseId)
+  if (wmsShipments.length > 0 && wmsShipments.every((shipment) => shipment.status === 'SHIPPED')) return { kind: 'settled' }
+
+  const [current, sentLines] = await Promise.all([
+    loadMixedScopeForOrder(client, orderId, wmsWarehouseId),
+    client.wmsOrderPushScopeLine.findMany({ where: { linkId: link.id, scopeVersion: link.scopeVersion }, select: { orderLineId: true, quantity: true } }),
+  ])
+  if (!current || current.mode !== 'MIXED') return { kind: 'mismatch', why: 'the order is no longer split the way it was when it was sent to the warehouse' }
+  if (!sameScopeLines(sentLines.map((line) => ({ lineId: line.orderLineId, quantity: line.quantity.toString() })), current.lines.map((line) => ({ lineId: line.lineId, quantity: line.quantity })))) {
+    return { kind: 'mismatch', why: 'the units IMS holds for the warehouse differ from the units it was sent' }
+  }
+  if (shipments.length === 0) return { kind: 'no_shipments' }
+
+  const wmsAllocations = await client.orderAllocation.findMany({ where: { orderId, warehouseId: wmsWarehouseId }, select: { lineId: true, productId: true, qty: true } })
+  const difference = warehouseShipmentsMatchAllocations(
+    wmsShipments.flatMap((shipment) => shipment.lines.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: row.qty.toString() }))),
+    wmsAllocations.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: row.qty.toString() })),
+  )
+  if (difference) return { kind: 'mismatch', why: difference }
+  return { kind: 'ready', open: wmsShipments.filter((shipment) => shipment.status !== 'SHIPPED').map((shipment) => ({ id: shipment.id, status: String(shipment.status) })) }
 }
 
 /** Write the application row and settle the link in ONE transaction. A concurrent apply that wrote the row first is the outcome wanted (P2002 is a success). */
