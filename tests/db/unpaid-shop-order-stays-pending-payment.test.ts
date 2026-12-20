@@ -159,10 +159,10 @@ test('c) Create Shipments is refused for an unpaid shop order, and works for a p
   const manual = await fixture(d, { shop: false, paid: false, status: 'ALLOCATED' })
   try {
     for (const fx of [unpaid, paid, manual]) await d.alloc.allocateSalesOrder(d.db as never, { orderId: fx.orderId })
-    await assert.rejects(() => d.ship.confirmSalesOrderShipments(d.db as never, unpaid.orderId), /awaiting payment/)
+    await assert.rejects(() => d.ship.confirmSalesOrderShipments(d.db as never, unpaid.orderId, { refuseAwaitingPayment: true }), /awaiting payment/)
     assert.equal(await d.db.shipment.count({ where: { orderId: unpaid.orderId } }), 0, 'nothing written')
-    assert.equal((await d.ship.confirmSalesOrderShipments(d.db as never, paid.orderId)).shipmentCount, 1)
-    assert.equal((await d.ship.confirmSalesOrderShipments(d.db as never, manual.orderId)).shipmentCount, 1)
+    assert.equal((await d.ship.confirmSalesOrderShipments(d.db as never, paid.orderId, { refuseAwaitingPayment: true })).shipmentCount, 1)
+    assert.equal((await d.ship.confirmSalesOrderShipments(d.db as never, manual.orderId, { refuseAwaitingPayment: true })).shipmentCount, 1)
   } finally { await destroy(d, unpaid); await destroy(d, paid); await destroy(d, manual) }
 })
 
@@ -175,14 +175,15 @@ test('c) picking / dispatching a shipment on an unpaid shop order is refused (in
     const shipment = await d.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId }, select: { id: true } })
     // the order's payment is later reversed in IMS (legacy: a shipment already exists on an unpaid order)
     await d.db.salesOrder.update({ where: { id: fx.orderId }, data: { paidAt: null } })
-    await assert.rejects(() => d.ship.transitionShipmentStatus(d.db as never, { shipmentId: shipment.id, targetStatus: 'PICKING' }), /awaiting payment/)
+    await assert.rejects(() => d.ship.transitionShipmentStatus(d.db as never, { shipmentId: shipment.id, targetStatus: 'PICKING', refuseAwaitingPayment: true }), /awaiting payment/)
     assert.equal((await d.db.shipment.findUniqueOrThrow({ where: { id: shipment.id } })).status, 'PENDING')
+    // a system caller (no operator flag) is not fenced, and neither is a warehouse report
     // pick under a warehouse report (allowRecordWhenNotReady) is the goods' physical state and is still recorded
     const recorded = await d.ship.transitionShipmentStatus(d.db as never, { shipmentId: shipment.id, targetStatus: 'PICKING', allowRecordWhenNotReady: true })
     assert.equal(recorded.success, true)
     // paid again: the in-app move goes through
     await d.db.salesOrder.update({ where: { id: fx.orderId }, data: { paidAt: new Date() } })
-    const packed = await d.ship.transitionShipmentStatus(d.db as never, { shipmentId: shipment.id, targetStatus: 'PACKED' })
+    const packed = await d.ship.transitionShipmentStatus(d.db as never, { shipmentId: shipment.id, targetStatus: 'PACKED', refuseAwaitingPayment: true })
     assert.equal(packed.success, true)
   } finally { await destroy(d, fx) }
 })

@@ -528,6 +528,8 @@ const ORDER_STATUSES_AT_OR_BEYOND_ALLOCATED: ReadonlySet<string> = new Set<Sales
 export async function confirmSalesOrderShipments(
   client: ShipmentServiceClient,
   orderId: string,
+  /** `refuseAwaitingPayment`: an OPERATOR'S action (the Create Shipments button): an imported shop order with no payment recorded is refused. The system callers (the external-fulfilment replay) leave it off. */
+  options?: { refuseAwaitingPayment?: boolean },
 ): Promise<ConfirmShipmentsResult> {
   return runInTransaction(client, async (tx) => {
     await lockSalesOrder(tx, orderId)
@@ -559,8 +561,10 @@ export async function confirmSalesOrderShipments(
     }
 
     // An imported shop order that has not been paid is not ready to fulfil, however it got its allocation.
-    const awaitingPayment = await awaitingShopPaymentRefusal(tx, orderId)
-    if (awaitingPayment) throw new Error(awaitingPayment)
+    if (options?.refuseAwaitingPayment) {
+      const awaitingPayment = await awaitingShopPaymentRefusal(tx, orderId)
+      if (awaitingPayment) throw new Error(awaitingPayment)
+    }
 
     const allocs = await tx.orderAllocation.findMany({
       where: { orderId },
@@ -1167,6 +1171,8 @@ export async function transitionShipmentStatus(
      * `completion`. Never set by an in-app dispatch, which refuses those statuses.
      */
     allowRecordWhenNotReady?: boolean
+    /** An OPERATOR'S pick / pack / dispatch (the shipment buttons): an imported shop order with no payment recorded is refused, under the order lock. System callers (the warehouse and storefront completion paths) leave it off. */
+    refuseAwaitingPayment?: boolean
     /**
      * A WAREHOUSE-reported dispatch: when the goods left, as the warehouse said. The dispatch is booked at this instant (bounded: see
      * resolveDespatchInstant) instead of the moment this runs, on the shipment, the stock movement, its COGS entries and the order flip alike.
@@ -1280,8 +1286,8 @@ export async function transitionShipmentStatus(
         }
       }
 
-      // An in-app dispatch of an imported shop order that has not been paid is refused as well (a warehouse-reported dispatch is the goods' physical state and is recorded).
-      if (!input.allowRecordWhenNotReady) {
+      // An operator's dispatch of an imported shop order that has not been paid is refused as well (a warehouse-reported dispatch is the goods' physical state and is recorded).
+      if (input.refuseAwaitingPayment && !input.allowRecordWhenNotReady) {
         const awaitingPayment = await awaitingShopPaymentRefusal(tx, shipment.orderId)
         if (awaitingPayment) return { success: false as const, error: awaitingPayment }
       }
@@ -1582,7 +1588,7 @@ export async function transitionShipmentStatus(
     if (lockedOrder?.status === 'ON_HOLD' && !input.allowRecordWhenNotReady) {
       throw new Error('This order is on hold, so its shipments cannot be advanced. Release the hold, then continue picking and packing.')
     }
-    if (!input.allowRecordWhenNotReady) {
+    if (input.refuseAwaitingPayment && !input.allowRecordWhenNotReady) {
       const awaitingPayment = await awaitingShopPaymentRefusal(tx, shipment.orderId)
       if (awaitingPayment) throw new Error(awaitingPayment)
     }
