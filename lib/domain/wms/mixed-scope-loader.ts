@@ -19,6 +19,24 @@ function minor(value: unknown, minorUnits: number): number {
 }
 
 /**
+ * Whether the order has an allocation with units, or a shipment with lines, in a warehouse other than `wmsWarehouseId`: the one rule that separates a FULL
+ * order from a MIXED one. Zero-quantity allocation rows and empty shipments move no goods and do not count. Reads allocations and shipments only (no kit
+ * graph, no snapshot), so it can be asked of any order, and it throws when they cannot be read (the caller decides what an unreadable answer means).
+ */
+export async function orderHoldsGoodsElsewhere(
+  client: Pick<ScopeReadClient, 'orderAllocation' | 'shipment'>,
+  orderId: string,
+  wmsWarehouseId: string,
+): Promise<boolean> {
+  const [allocations, shipments] = await Promise.all([
+    client.orderAllocation.findMany({ where: { orderId }, select: { warehouseId: true, qty: true } }),
+    client.shipment.findMany({ where: { orderId }, select: { warehouseId: true, _count: { select: { lines: true } } } }),
+  ])
+  return allocations.some((row) => row.warehouseId !== wmsWarehouseId && toDecimal(row.qty).toNumber() > 1e-6)
+    || shipments.some((row) => row.warehouseId !== wmsWarehouseId && row._count.lines > 0)
+}
+
+/**
  * Read an order's allocations, shipments and money and compute the warehouse part (see mixed-scope.ts). The only database reader of the scope: every
  * caller (create, amend, revalidation, despatch) asks here, so "what is the WMS part of this order" has one answer.
  *
@@ -31,13 +49,7 @@ export async function loadMixedScopeForOrder(
 ): Promise<MixedScope | null> {
   // FULL is decided from the allocations and shipments ALONE, before any kit graph or requirement snapshot is read: a single-warehouse order must never be
   // blocked by a graph the part computation would have needed (a circular kit, an unreadable snapshot), so it stays development's payload.
-  const [firstAllocations, firstShipments] = await Promise.all([
-    client.orderAllocation.findMany({ where: { orderId }, select: { warehouseId: true, qty: true } }),
-    client.shipment.findMany({ where: { orderId }, select: { warehouseId: true, _count: { select: { lines: true } } } }),
-  ])
-  const elsewhere = firstAllocations.some((row) => row.warehouseId !== wmsWarehouseId && toDecimal(row.qty).toNumber() > 1e-6)
-    || firstShipments.some((row) => row.warehouseId !== wmsWarehouseId && row._count.lines > 0)
-  if (!elsewhere) return { mode: 'FULL' }
+  if (!(await orderHoldsGoodsElsewhere(client, orderId, wmsWarehouseId))) return { mode: 'FULL' }
   const order = await client.salesOrder.findUnique({
     where: { id: orderId },
     select: {

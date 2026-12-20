@@ -19,6 +19,9 @@ const state = {
   transitions: [] as Array<[string, string]>,
   activity: [] as Row[],
   confirmCalls: 0,
+  batchCalls: 0,
+  failAt: null as [string, string] | null,
+  hook: null as (() => void) | null,
 }
 
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async (entry: Row) => { state.activity.push(entry) }, logActivityPersisted: async () => true } })
@@ -52,6 +55,21 @@ mock.module('@/app/actions/allocation', {
     autoAllocateOrder: async () => ({ success: true, allocationCount: 1, unallocatedQty: 0 }),
     confirmAllocations: async () => { state.confirmCalls += 1; return { success: true } },
     updateShipmentStatus: async (shipmentId: string, target: string) => { state.transitions.push([shipmentId, target]); return { success: true } },
+    // The all-or-nothing batch: `prepare` runs first (under the order lock in the real one), then every step; a failure at any step leaves NOTHING applied.
+    updateShipmentStatusesAtomically: async (input: { prepare: (tx: unknown) => Promise<{ refusal: string } | { steps: Array<{ shipmentId: string; targets: string[] }> }> }) => {
+      state.batchCalls += 1
+      const prepared = await input.prepare(dbMock)
+      if ('refusal' in prepared) return { success: false, stage: 'refused', reason: prepared.refusal }
+      const applied: Array<[string, string]> = []
+      for (const step of prepared.steps) {
+        for (const target of step.targets) {
+          if (state.failAt && state.failAt[0] === step.shipmentId && state.failAt[1] === target) return { success: false, stage: 'transition', shipmentId: step.shipmentId, target, error: 'boom' }
+          applied.push([step.shipmentId, target])
+        }
+      }
+      state.transitions.push(...applied)
+      return { success: true, shipmentIds: prepared.steps.map((step) => step.shipmentId) }
+    },
   },
 })
 mock.module('@/lib/products/kit-fulfillment', { namedExports: { loadFulfillmentProductGraph: async () => new Map(), expandFulfillmentRequirementsDecimal: () => [] } })
@@ -71,6 +89,9 @@ function reset() {
   state.transitions = []
   state.activity = []
   state.confirmCalls = 0
+  state.batchCalls = 0
+  state.failAt = null
+  state.hook = null
 }
 
 async function apply(source: 'mintsoft' | 'woocommerce') {
@@ -266,5 +287,47 @@ test('a storefront completed echo on a MIXED link whose warehouse order is held 
     state.link = { ...(state.link as Row), state: linkState }
     state.shipments = [{ ...OWN_SHIPMENT, status: 'PACKED' }]
     assert.deepEqual(await apply('woocommerce'), { success: true }, linkState)
+  }
+})
+
+test('ALL OR NOTHING: a failure at ANY shipment of the part ships nothing, records no application and leaves the link open for the retry', async () => {
+  reset()
+  state.shipments = [{ ...WMS_SHIPMENT }, { ...WMS_SHIPMENT, id: 'shp-wms-2', status: 'PENDING', lines: [{ lineId: 'l3', productId: 'p3', qty: '1.0000' }] }, { ...OWN_SHIPMENT }]
+  state.scopeLines = [{ orderLineId: 'l1', quantity: '1.0000' }, { orderLineId: 'l3', quantity: '1.0000' }]
+  state.currentScope = { mode: 'MIXED', lines: [{ lineId: 'l1', quantity: 1 }, { lineId: 'l3', quantity: 1 }] }
+  state.wmsAllocations = [{ lineId: 'l1', productId: 'p1', qty: '1.0000' }, { lineId: 'l3', productId: 'p3', qty: '1.0000' }]
+  state.failAt = ['shp-wms-2', 'PICKING']
+  const failed = await apply('mintsoft')
+  assert.equal(failed.success, false)
+  assert.equal((failed as { refusal?: string }).refusal, 'shipment_status_transition_failed')
+  assert.deepEqual(state.transitions, [], 'the first shipment is NOT left shipped when the second fails')
+  assert.equal(state.applications.length, 0)
+  assert.equal(state.link?.despatchSettledAt, null)
+  state.failAt = null
+  assert.deepEqual(await apply('mintsoft'), { success: true })
+  assert.deepEqual((state.transitions as Array<[string, string]>).filter(([, target]) => target === 'SHIPPED').map(([id]) => id), ['shp-wms', 'shp-wms-2'])
+  assert.equal(state.batchCalls, 2, 'every attempt is ONE batch, never shipment-by-shipment calls')
+})
+
+test('the scope is re-checked INSIDE the batch under the lock: a change after the early look is a scope mismatch and nothing ships', async () => {
+  reset()
+  // The early (lock-free) look sees the sent part; by the time the batch holds the order lock an allocation edit has changed it.
+  let reads = 0
+  const realScope = state.currentScope
+  const loader = dbMock.orderAllocation.findMany
+  dbMock.orderAllocation.findMany = async (...args: unknown[]) => {
+    reads += 1
+    // the early check reads once; the in-transaction one reads the edited allocations
+    return reads >= 2 ? [{ lineId: 'l1', productId: 'p1', qty: '2.0000' }] : (loader as (...a: unknown[]) => Promise<Row[]>)(...args)
+  }
+  try {
+    const result = await apply('mintsoft')
+    assert.equal((result as { refusal?: string }).refusal, 'wms_scope_mismatch')
+    assert.deepEqual(state.transitions, [])
+    assert.equal(state.applications.length, 0)
+    assert.equal(state.batchCalls, 1, 'the refusal came from inside the batch, not from the early look')
+  } finally {
+    dbMock.orderAllocation.findMany = loader
+    state.currentScope = realScope
   }
 })

@@ -305,10 +305,12 @@ test('BATCH wiring: applyExternalFulfillmentUpdate defers the per-shipment parti
   const { readFileSync } = await import('node:fs')
   const source = readFileSync('lib/fulfillment/external-fulfillment.ts', 'utf8')
   assert.equal((source.match(/deferStorefrontPartialEmail: true/g) ?? []).length, 2, 'both external loops defer the per-shipment hook')
-  assert.equal((source.match(/await flushPartialEmails\(\)/g) ?? []).length, 2, 'each loop flushes after the loop only')
-  // Six call sites. Ordinary loop: the in-lock quantity fence refusal, the snapshot-in-progress refusal and the transition failure. Scoped loop (which gained the
-  // in-lock quantity fence in o3d-kbn7o): the same three. Nothing ships for the refused shipment, so the deferred partials are dropped; a failed batch judges no partial.
-  assert.equal((source.match(/discardPartialEmails\(\)/g) ?? []).length, 6, 'each failure path discards (a failed batch judges no partial): in-lock quantity fence refusal, snapshot-in-progress refusal and transition failure, in each of the scoped and ordinary loops')
+  assert.equal((source.match(/await flushPartialEmails\(\)/g) ?? []).length, 1, 'the ordinary loop flushes after the loop only')
+  // The scoped despatch ships its whole part in ONE transaction (updateShipmentStatusesAtomically): nothing is judged until that transaction has committed, a failed batch judges nothing
+  // (it rolled back, or only post-commit work failed), and the judgement is made once, for the shipments of the batch.
+  assert.equal((source.match(/queueStorefrontPartialShipmentEmailsAfterBatch\(outcome\.shipmentIds\)/g) ?? []).length, 1, 'the scoped batch judges the partial e-mail once, after the commit')
+  // Three call sites in the ordinary loop: the in-lock quantity fence refusal, the snapshot-in-progress refusal and the transition failure. Nothing ships for the refused shipment, so the deferred partials are dropped; a failed batch judges no partial.
+  assert.equal((source.match(/discardPartialEmails\(\)/g) ?? []).length, 3, 'each ordinary-loop failure path discards (a failed batch judges no partial): in-lock quantity fence refusal, snapshot-in-progress refusal and transition failure')
   const allocation = readFileSync('app/actions/allocation.ts', 'utf8')
   assert.match(allocation, /options\?\.deferStorefrontPartialEmail !== true/)
 })
