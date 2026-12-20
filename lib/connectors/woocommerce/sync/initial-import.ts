@@ -15,6 +15,7 @@
  */
 
 import { advancePullCursor, wcPullCursorCandidate } from './read-cursor'
+import { readOpeningStockCutoff } from './opening-stock-cutoff'
 import { after } from 'next/server'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
@@ -509,6 +510,10 @@ export async function runInitialImport(
       // read, so the next poll must see it as a widening. The withdrawal statuses the import leaves out are
       // unlinked orders the importer skips anyway (see above).
       const pollFingerprint = JSON.stringify([...pollStatusesAtStart].sort())
+      // The reconcile sweep always reads `completed`. Without a cursor of its own it would walk the store's whole completed history, so
+      // it is seeded here, at the opening-stock cutoff less the overlap (the same value the cursorless reconcile falls back to). No
+      // cutoff on record (an empty install): nothing to seed, and the reconcile keeps its full first walk.
+      const openingStockCutoff = await readOpeningStockCutoff()
       await db.$transaction(async (tx) => {
         await tx.setting.upsert({
           where: { key: 'last_wc_order_sync_at_statuses' }, // wcCursorStatusesKey('last_wc_order_sync_at')
@@ -516,6 +521,7 @@ export async function runInitialImport(
           update: { value: pollFingerprint },
         })
         await advancePullCursor(tx, 'last_wc_order_sync_at', wcPullCursorCandidate(readStartedAtMs))
+        if (openingStockCutoff) await advancePullCursor(tx, 'last_wc_order_reconcile_at', wcPullCursorCandidate(openingStockCutoff.getTime()))
       })
       runResult.stamped = true
     }

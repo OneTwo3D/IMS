@@ -61,6 +61,7 @@ const orderDb: Record<string, unknown> = {
     deleteMany: async ({ where }: { where: { key: string } }) => { settings.delete(where.key); return { count: 1 } },
     upsert,
   },
+  firstLoadApplyRun: { findFirst: async () => null },
   salesOrder: {
     findFirst: async () => ({ id: 'so-1' }),
     findUnique: async () => ({ erasedAt: null }),

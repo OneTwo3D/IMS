@@ -126,6 +126,7 @@ mock.module('@/lib/db', {
           return { count: 1 }
         },
       },
+      firstLoadApplyRun: { findFirst: async () => null },
       salesOrder: { findFirst: async () => ({ id: 'so-any' }) },
       $queryRaw: async () => [],
       $executeRaw: cursorRaw((key, value) => { state.upserts.push({ key, value }); state.settings.set(key, value) }),
