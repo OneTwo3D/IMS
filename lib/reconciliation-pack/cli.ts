@@ -9,6 +9,7 @@
  */
 
 import { PACK_CLI_FLAGS, PACK_ITEM_IDS, DEFAULT_PACK_REPORT_DIR, resolvePackReportDir, type PackCliCode, type PackItemId } from '@/lib/reconciliation-pack/constants'
+import { HEARTBEATS_ENV, HEARTBEATS_PREFIX_ENV } from '@/lib/ops/cron-heartbeats'
 import { READINESS_PHASES, type ReadinessPhase } from '@/lib/ops/readiness-gate-constants'
 
 export type PackArgs = {
@@ -99,15 +100,15 @@ export function parsePackArgs(argv: readonly string[], now: Date): PackArgs | { 
   return out
 }
 
-/** The only variables a run keeps. Never a PG variable, a grant, a credential other than the database URL, or anything that loads code. */
-export const KEPT_ENV = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'DATABASE_URL', 'IMS_SCHEDULER_CRONTAB_FILE', 'IMS_SCHEDULER_CRONTAB_FORMAT'] as const
+/** The only variables a run keeps. The two heartbeat variables are kept by every run (liveness runs in every pack): without them buildReadSyncStatusReport expects plain cron lines and reports every heartbeat-wrapped job as unscheduled (see CHILD_ENV_WHITELIST in lib/ops/readiness-gate-collect.ts). Never a PG variable, a grant, a credential other than the database URL, or anything that loads code. */
+export const KEPT_ENV = ['PATH', 'LANG', 'LC_ALL', 'TZ', 'DATABASE_URL', 'IMS_SCHEDULER_CRONTAB_FILE', 'IMS_SCHEDULER_CRONTAB_FORMAT', HEARTBEATS_ENV, HEARTBEATS_PREFIX_ENV] as const
 /**
  * The variables the Xero tenant guard judges the stored connection by (lib/connectors/xero/tenant-guard.ts readXeroTenantAllowList): the
- * allow-list, the block-list, the demo requirement, and the two that say whether the instance is production. Kept only for a run that
+ * allow-list, the block-list, the demo requirement, and the two that say whether the instance is production (`IMS_INSTANCE_ROLE`, the declaration that decides, and `NODE_ENV`; lib/ops/instance-identity.ts readInstanceIdentity reads only those two besides `E2E_TEST_MODE`). Without the role an undeclared instance counts as non-production, so on production the guard saw an unguarded instance and refused the stored connection, leaving R12 and R16 inconclusive. Kept only for a run that
  * opted in to vendor reads, so the pack refuses a connection the connector would refuse. E2E_TEST_MODE is deliberately NOT kept: it
  * relaxes the guard and the fetch seam's address rules, and a real run never needs it.
  */
-export const XERO_TENANT_GUARD_ENV = ['XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'NODE_ENV'] as const
+export const XERO_TENANT_GUARD_ENV = ['XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_TENANT_NAMES', 'XERO_BLOCKED_TENANT_IDS', 'XERO_TENANT_ID', 'XERO_REQUIRE_DEMO_ORG', 'IMS_INSTANCE_ROLE', 'NODE_ENV'] as const
 /**
  * Kept ONLY when the run opted in to vendor reads: the key that decrypts the stored storefront credentials, and `XERO_DAY_CALL_BUDGET` (lib/connectors/xero/shared-call-budget.ts), which every process must carry with the SAME value because each compares the one shared count with its own limit (a run that dropped it would always enforce 950). Without the opt-in the
  * command never reads a vendor credential, so it has no use for the key and does not keep it.
