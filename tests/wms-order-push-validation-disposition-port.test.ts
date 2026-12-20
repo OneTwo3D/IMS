@@ -65,6 +65,7 @@ mock.module('@/lib/db', {
           return { count: state.updateManyCount }
         },
       },
+      refusedAction: { findMany: async () => [] },
       salesOrder: {
         findMany: async (args: Row) => { state.salesOrderFindManyArgs.push(args); return [] },
       },

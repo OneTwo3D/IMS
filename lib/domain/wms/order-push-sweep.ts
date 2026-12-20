@@ -5341,14 +5341,19 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       // Flag OFF only: orders the create guard refused as mixed rotate out of the queue (see SPAN_REFUSAL_RECHECK_MS), so they cannot starve the orders behind them.
       let excluded: string[] = []
       if (!(await isMixedWarehousePushEnabled())) {
-        const open = await db.refusedAction.findMany({
-          where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, action: 'WMS_ORDER_CREATE', gate: 'WMS_ORDER_SPANS_WAREHOUSES', resolvedAt: null },
-          select: { entityId: true, lastSeenAt: true },
-        })
-        if (open.length > 0) {
-          const writes = await db.orderAllocation.groupBy({ by: ['orderId'], where: { orderId: { in: open.map((row) => row.entityId) } }, _max: { updatedAt: true } })
-          const latest = new Map(writes.flatMap((row) => (row._max.updatedAt ? [[row.orderId, row._max.updatedAt] as const] : [])))
-          excluded = spanRefusalExclusions(open, latest, new Date())
+        try {
+          const open = await db.refusedAction.findMany({
+            where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, action: 'WMS_ORDER_CREATE', gate: 'WMS_ORDER_SPANS_WAREHOUSES', resolvedAt: null },
+            select: { entityId: true, lastSeenAt: true },
+          })
+          if (open.length > 0) {
+            const writes = await db.orderAllocation.groupBy({ by: ['orderId'], where: { orderId: { in: open.map((row) => row.entityId) } }, _max: { updatedAt: true } })
+            const latest = new Map(writes.flatMap((row) => (row._max.updatedAt ? [[row.orderId, row._max.updatedAt] as const] : [])))
+            excluded = spanRefusalExclusions(open, latest, new Date())
+          }
+        } catch (exclusionError) {
+          // Never stops the create pass: without the exclusion the queue is development's.
+          console.error(`[wms-order-push] could not read the refused mixed-warehouse orders; not rotating them out this sweep: ${scrubWmsError(exclusionError, 'read failed')}`)
         }
       }
       const rows = await db.salesOrder.findMany({ where: excluded.length > 0 ? { AND: [where, { id: { notIn: excluded } }] } : where, select, take: limit, orderBy: { updatedAt: 'asc' } })
