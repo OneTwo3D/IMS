@@ -558,6 +558,7 @@ type Seed = {
   updatable?: WmsPushUpdateLink[]
   loadMixedScope?: WmsOrderPushPort['loadMixedScope']
   loadRecordedMixedScope?: WmsOrderPushPort['loadRecordedMixedScope']
+  orderSpansWarehouses?: WmsOrderPushPort['orderSpansWarehouses']
 }
 function makePort(seed: Seed) {
   const upserts: Array<{ orderId: string; create: Record<string, unknown>; update: Record<string, unknown> }> = []
@@ -589,6 +590,7 @@ function makePort(seed: Seed) {
     recordRefusedAction: async (input) => { refusals.push(input) },
     resolveRefusedActions: async (orderId: string, action: string, gate?: string, exceptGate?: string) => { resolves.push({ orderId, action, gate, exceptGate }) },
     freezeMixedScope: async (orderId: string, readAt: Date) => { freezes.push({ orderId, readAt }) },
+    ...(seed.orderSpansWarehouses ? { orderSpansWarehouses: seed.orderSpansWarehouses } : {}),
     ...(seed.loadRecordedMixedScope ? { loadRecordedMixedScope: seed.loadRecordedMixedScope } : {}),
     ...(seed.loadMixedScope ? { loadMixedScope: seed.loadMixedScope, recordMixedScope: async (orderId: string, scope: MixedScope, readAt: Date) => { recorded.push({ orderId, scope, readAt }) } } : {}),
   }
@@ -679,4 +681,149 @@ test('o3d-gzszk: a MIXED amendment whose push warehouse is UNMAPPED stamps the w
   const r = await runWmsOrderPushSweepCore(connector({ updateOrder: async () => ({ updated: true, status: 'NEW' }) }), 'mintsoft', port, { now: NOW })
   assert.equal(r.updated, 1)
   assert.equal(updates[0].data.pushWarehouseId, 'wh-1')
+})
+
+// ---- fail-closed create while the mixed-warehouse push is OFF (no scope: the whole order would go) ----------------------------------------------------
+const SPANNING_GATE = { action: 'WMS_ORDER_CREATE', gate: 'WMS_ORDER_SPANS_WAREHOUSES' }
+
+test('create, flag OFF: a mixed order is NOT pushed, no link is written, no attempt is spent, and one standing HIGH row is raised per sweep (deduplicated by its key)', async () => {
+  let pushed = 0
+  let claims = 0
+  const asked: Array<[string, string]> = []
+  const { port, upserts, updates, refusals, validationFailures } = makePort({ createCandidates: [candidate()], orderSpansWarehouses: async (orderId, warehouseId) => { asked.push([orderId, warehouseId]); return true } })
+  port.claimForCreate = async () => { claims += 1; return 'CLAIMED' }
+  const warn = console.warn
+  console.warn = () => {}
+  let r
+  try { r = await runWmsOrderPushSweepCore(connector({ pushOrder: async () => { pushed += 1; return okPush() } }), 'mintsoft', port, { now: NOW }) } finally { console.warn = warn }
+  assert.deepEqual(asked, [['so-1', 'wh-1']])
+  assert.equal(pushed, 0)
+  assert.equal(claims, 0, 'never claimed: no link, no attempt')
+  assert.equal(upserts.length + updates.length + validationFailures.length, 0)
+  assert.equal(r.created, 0)
+  assert.equal(r.failed, 0, 'a refusal for an operator is not a failure')
+  assert.equal(refusals.length, 1)
+  assert.equal(refusals[0]!.entityId, 'so-1')
+  assert.equal(refusals[0]!.action, SPANNING_GATE.action)
+  assert.equal(refusals[0]!.gate, SPANNING_GATE.gate)
+  assert.equal(refusals[0]!.severity, 'HIGH')
+  assert.match(String(refusals[0]!.detail), /more than one warehouse/)
+  assert.match(String(refusals[0]!.detail), /Split or reallocate/)
+  // The same key on the next sweep: the real recorder upserts on (entity, action, gate), so it stays ONE row; the order is offered again.
+  await runWmsOrderPushSweepCore(connector(), 'mintsoft', port, { now: NOW })
+  assert.equal(new Set(refusals.map((row) => `${row.entityId}|${row.action}|${row.gate}`)).size, 1)
+})
+
+test('create, flag OFF: once the order is no longer mixed it is pushed exactly as before (payload byte-identical) and the standing row is closed', async () => {
+  let spans = true
+  let sent: WmsOrderPushInput | null = null
+  const { port, resolves, refusals } = makePort({ createCandidates: [candidate()], orderSpansWarehouses: async () => spans })
+  const c = connector({ pushOrder: async (input) => { sent = input; return okPush() } })
+  const warn = console.warn
+  console.warn = () => {}
+  try { await runWmsOrderPushSweepCore(c, 'mintsoft', port, { now: NOW }) } finally { console.warn = warn }
+  assert.equal(sent, null)
+  assert.equal(refusals.length, 1)
+  spans = false
+  const r = await runWmsOrderPushSweepCore(c, 'mintsoft', port, { now: NOW })
+  assert.equal(r.created, 1)
+  assert.equal(JSON.stringify(sent), GOLDEN)
+  assert.ok(resolves.some((row) => row.orderId === 'so-1' && row.action === SPANNING_GATE.action && row.gate === SPANNING_GATE.gate), 'the standing row is closed once the order is sent')
+  assert.equal(refusals.length, 1, 'nothing further is raised')
+})
+
+test('create, flag OFF: a single-warehouse order pushes with a payload identical to a port that has no guard at all', async () => {
+  const bodies: string[] = []
+  for (const orderSpansWarehouses of [undefined, async () => false]) {
+    const { port, refusals } = makePort({ createCandidates: [candidate()], ...(orderSpansWarehouses ? { orderSpansWarehouses } : {}) })
+    await runWmsOrderPushSweepCore(connector({ pushOrder: async (input) => { bodies.push(JSON.stringify(input)); return okPush() } }), 'mintsoft', port, { now: NOW })
+    assert.equal(refusals.length, 0)
+  }
+  assert.equal(bodies.length, 2)
+  assert.equal(bodies[0], bodies[1])
+  assert.equal(bodies[0], GOLDEN)
+})
+
+test('create, flag OFF: a read of the order that FAILS fails closed (nothing is pushed or claimed, no row) and counts as failed', async () => {
+  let pushed = 0
+  let claims = 0
+  const { port, refusals, upserts } = makePort({ createCandidates: [candidate()], orderSpansWarehouses: async () => { throw new Error('connection reset') } })
+  port.claimForCreate = async () => { claims += 1; return 'CLAIMED' }
+  const original = console.error
+  console.error = () => {}
+  let r
+  try { r = await runWmsOrderPushSweepCore(connector({ pushOrder: async () => { pushed += 1; return okPush() } }), 'mintsoft', port, { now: NOW }) } finally { console.error = original }
+  assert.equal(pushed, 0)
+  assert.equal(claims, 0)
+  assert.equal(r.failed, 1)
+  assert.equal(r.created, 0)
+  assert.equal(refusals.length + upserts.length, 0)
+})
+
+test('create, flag OFF: an exception that cannot be written still does not push, and counts as failed', async () => {
+  let pushed = 0
+  const { port } = makePort({ createCandidates: [candidate()], orderSpansWarehouses: async () => true })
+  port.recordRefusedAction = async () => { throw new Error('db down') }
+  const warn = console.warn
+  const original = console.error
+  console.warn = () => {}
+  console.error = () => {}
+  let r
+  try { r = await runWmsOrderPushSweepCore(connector({ pushOrder: async () => { pushed += 1; return okPush() } }), 'mintsoft', port, { now: NOW }) } finally { console.warn = warn; console.error = original }
+  assert.equal(pushed, 0)
+  assert.equal(r.failed, 1)
+})
+
+test('create, flag ON: the guard is never consulted and a MIXED order is sent as its part exactly as before', async () => {
+  let asked = 0
+  let sent: WmsOrderPushInput | null = null
+  // A real port answers false while the flag is on; a spy that would answer true proves the sweep does not ask when a scope was read.
+  const { port, refusals } = makePort({ createCandidates: [candidate()], loadMixedScope: async () => MIXED, orderSpansWarehouses: async () => { asked += 1; return true } })
+  const r = await runWmsOrderPushSweepCore(connector({ pushOrder: async (input) => { sent = input; return okPush() } }), 'mintsoft', port, { now: NOW })
+  assert.equal(asked, 0)
+  assert.equal(r.created, 1)
+  assert.equal(refusals.length, 0)
+  assert.equal(sent!.lines.length, 1)
+})
+
+test('create, flag ON: a scope that cannot be read still falls back to the whole order, and the guard is not asked (unchanged)', async () => {
+  let asked = 0
+  let sent: WmsOrderPushInput | null = null
+  const { port } = makePort({ createCandidates: [candidate()], loadMixedScope: async () => { throw new Error('circular kit') }, orderSpansWarehouses: async () => { asked += 1; return true } })
+  const original = console.error
+  console.error = () => {}
+  try { await runWmsOrderPushSweepCore(connector({ pushOrder: async (input) => { sent = input; return okPush() } }), 'mintsoft', port, { now: NOW }) } finally { console.error = original }
+  assert.equal(asked, 0)
+  assert.equal(JSON.stringify(sent), GOLDEN)
+})
+
+test('create, flag OFF: an order that became mixed between the first read and the claim is not sent: the claim is given back with no attempt spent', async () => {
+  let calls = 0
+  let pushed = 0
+  const givenBack: Array<Record<string, unknown>> = []
+  const { port, refusals } = makePort({ createCandidates: [candidate()], orderSpansWarehouses: async () => { calls += 1; return calls > 1 } })
+  ;(port as { reloadOrderForPush?: unknown }).reloadOrderForPush = async () => ({})
+  port.updateLinkIfCreateClaimOwned = async (_orderId: string, _at: Date, data: Record<string, unknown>) => { givenBack.push(data); return true }
+  const warn = console.warn
+  console.warn = () => {}
+  let r
+  try { r = await runWmsOrderPushSweepCore(connector({ pushOrder: async () => { pushed += 1; return okPush() } }), 'mintsoft', port, { now: NOW }) } finally { console.warn = warn }
+  assert.equal(calls, 2)
+  assert.equal(pushed, 0)
+  assert.equal(r.created, 0)
+  assert.equal(givenBack.length, 1)
+  assert.equal(givenBack[0]!.state, 'PENDING_CREATE')
+  assert.equal(givenBack[0]!.attempts, 0)
+  assert.equal(givenBack[0]!.lastAttemptAt, null)
+  assert.equal(refusals.length, 1)
+})
+
+test('amend, flag OFF: a link already pushed whole (not MIXED) is amended exactly as before: the create guard is not asked', async () => {
+  let asked = 0
+  const sent: WmsOrderPushInput[] = []
+  const { port } = makePort({ updatable: [dueLink({ scopeMode: null as never, scopeHash: null as never, scopeDirtyAt: null as never })], orderSpansWarehouses: async () => { asked += 1; return true } })
+  await runWmsOrderPushSweepCore(connector({ updateOrder: async (_id, input) => { sent.push(input); return { updated: true, status: 'NEW' } } }), 'mintsoft', port, { now: NOW })
+  assert.equal(asked, 0)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.lines.length, 2, 'the whole order, as the link was pushed')
 })

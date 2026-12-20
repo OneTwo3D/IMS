@@ -1518,6 +1518,12 @@ export interface WmsOrderPushPort {
    * Optional: a port without it (every test double that predates the feature) sends the whole order, exactly as before.
    */
   loadMixedScope?(orderId: string, wmsWarehouseId: string, linkIsMixed?: boolean): Promise<MixedScope | null>
+  /**
+   * Fail-closed guard for a NEW create while `wms_mixed_warehouse_push_enabled` is OFF: true when the order has goods (an allocation with units, a shipment with lines)
+   * in a warehouse other than `wmsWarehouseId`, i.e. the whole order would put another warehouse's goods on this warehouse's order. Always false while the flag is ON
+   * (the scope decides then). THROWS when it cannot be read: the caller then does not push. Optional: a port without it (test doubles that predate the guard) sends as before.
+   */
+  orderSpansWarehouses?(orderId: string, wmsWarehouseId: string): Promise<boolean>
   /** The scope recorded as SENT for the order's link (rebuilt with current prices), for a header-only amendment while the current scope cannot be sent. */
   loadRecordedMixedScope?(orderId: string): Promise<MixedScope | null>
   /** Freeze a scope change the warehouse refused as past NEW (the dirty mark is cleared only when set at or before `readAt`). */
@@ -1832,6 +1838,41 @@ export async function runWmsOrderPushSweepCore(
   const loadScope = async (orderId: string, warehouseId: string | null | undefined, linkIsMixed = false): Promise<MixedScope | undefined> => {
     if (!port.loadMixedScope || !warehouseId) return undefined
     return (await port.loadMixedScope(orderId, warehouseId, linkIsMixed)) ?? undefined
+  }
+
+  // FAIL-CLOSED CREATE GUARD (flag OFF only; the port answers false while it is on). With the mixed-warehouse push off a create sends the WHOLE order, so an order
+  // whose goods sit in more than one warehouse would have the warehouse pick another warehouse's goods. It is refused here: no link, no claim, no attempt. A standing HIGH
+  // row tells a person (split or reallocate the order, or enable the mixed-warehouse push); the order is offered again every sweep and is sent once it is no longer mixed.
+  // An order that cannot be read, or a row that cannot be written, is not pushed either, and counts as failed.
+  const refuseCreateIfSpansWarehouses = async (order: { id: string; orderNumber: string | null }, warehouseId: string | null | undefined): Promise<'CLEAR' | 'REFUSED' | 'FAILED'> => {
+    if (!port.orderSpansWarehouses || !warehouseId) return 'CLEAR'
+    try {
+      if (!(await port.orderSpansWarehouses(order.id, warehouseId))) return 'CLEAR'
+    } catch (spanError) {
+      console.error(`[wms-order-push] could not tell whether ${order.id} holds goods in more than one warehouse; not sent: ${scrubWmsError(spanError, 'read failed')}`)
+      result.failed += 1
+      return 'FAILED'
+    }
+    console.warn(`[wms-order-push] order ${order.orderNumber ?? order.id} has items in more than one warehouse and the mixed-warehouse push is off — NOT sent`)
+    try {
+      await port.recordRefusedAction?.({
+        entityType: REFUSED_ACTION_ENTITY_SALES_ORDER,
+        entityId: order.id,
+        action: 'WMS_ORDER_CREATE',
+        gate: 'WMS_ORDER_SPANS_WAREHOUSES',
+        permanence: 'RETRYABLE',
+        severity: 'HIGH',
+        intent: { orderNumber: order.orderNumber ?? null } as unknown as Prisma.InputJsonValue,
+        detail: 'This order has items in more than one warehouse, so it was not sent to the warehouse: sending it whole would have the warehouse pick goods held elsewhere. '
+          + 'Split or reallocate the order so it is held in one warehouse, or enable the mixed-warehouse push. IMS offers it again on every sweep and sends it once it is no longer mixed.',
+        now: now(),
+      })
+    } catch (recordError) {
+      console.error(`[wms-order-push] could not record the refusal of mixed-warehouse order ${order.id}`, recordError)
+      result.failed += 1
+      return 'FAILED'
+    }
+    return 'REFUSED'
   }
 
   // THE PRODUCER-SIDE HOLD (see lib/connectors/wms/producer-seam.ts). Every operation below that writes to the warehouse asks
@@ -3160,9 +3201,11 @@ export async function runWmsOrderPushSweepCore(
       // payload that WOULD have been sent. `scopeReadAt` is the instant the read began: a later allocation change marks the scope dirty after it.
       let scopeReadAt = now()
       let scope: MixedScope | undefined
+      let scopeReadFailed = false
       try {
         scope = await loadScope(order.id, order.shipFromWarehouseId)
       } catch (scopeError) {
+        scopeReadFailed = true
         // A new order has no link yet, so nothing says it is a part: a scope that cannot be read falls back to development's behaviour (the whole order), as if
         // the feature were off. (A link already pushed as a part fails closed in the amend pass.)
         console.error(`[wms-order-push] could not read the mixed-warehouse scope of ${order.id}; sending as development does: ${scrubWmsError(scopeError, 'read failed')}`)
@@ -3170,6 +3213,10 @@ export async function runWmsOrderPushSweepCore(
         result.failed += 1
         scope = undefined
       }
+
+      // No scope (the flag is off): the whole order is what would go, so an order held in more than one warehouse is refused first (see refuseCreateIfSpansWarehouses).
+      // Not while the warehouse is held (nothing is pushed then, and no shadow of a payload that must not go out is recorded) and not after a failed scope read (flag ON).
+      if (scope === undefined && !scopeReadFailed && !warehouseHeld && (await refuseCreateIfSpansWarehouses(order, order.shipFromWarehouseId)) !== 'CLEAR') continue
 
       // THE PRODUCER SEAM OF THE CREATE, BEFORE ANYTHING IS BUILT, CLAIMED OR PERSISTED. A shadow is not a claim and not a
       // failure: the link is not created, not stamped and not counted, the withdrawal fence is not consulted and no attempt is
@@ -3391,6 +3438,15 @@ export async function runWmsOrderPushSweepCore(
             }).catch(() => false)
             continue
           }
+        }
+        // The order may have become mixed between the first read and the claim: asked again with the scope, and the claim is given back like any other refusal here.
+        if (scope === undefined && !scopeReadFailed && (await refuseCreateIfSpansWarehouses(order, order.shipFromWarehouseId)) !== 'CLEAR') {
+          await port.updateLinkIfCreateClaimOwned?.(order.id, ts, {
+            state: 'PENDING_CREATE', attempts: order.pushAttempts,
+            lastError: 'Not sent by IMS: the order has items in more than one warehouse and the mixed-warehouse push is off.',
+            lastAttemptAt: null,
+          }).catch(() => false)
+          continue
         }
         try {
           sentOrder = { ...order, ...current } as typeof order
@@ -3663,6 +3719,8 @@ export async function runWmsOrderPushSweepCore(
         }
 
         result.created += 1
+        // The order is on its way: a standing "items in more than one warehouse" row from an earlier sweep is closed.
+        await port.resolveRefusedActions?.(order.id, 'WMS_ORDER_CREATE', 'WMS_ORDER_SPANS_WAREHOUSES').catch(() => {})
         await audit({
           action: 'order_create', outcome: 'SUCCEEDED', entityType: 'SALES_ORDER', entityId: order.id, externalId: push.externalOrderId,
           summary: `Order ${order.orderNumber ?? order.id} created in WMS as ${push.externalOrderNumber ?? push.externalOrderId}`
@@ -5793,6 +5851,11 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
       if (!linkIsMixed && !(await isMixedWarehousePushEnabled())) return null
       const { loadMixedScopeForOrder } = await import('@/lib/domain/wms/mixed-scope-loader')
       return loadMixedScopeForOrder(db, orderId, wmsWarehouseId)
+    },
+    async orderSpansWarehouses(orderId, wmsWarehouseId) {
+      if (await isMixedWarehousePushEnabled()) return false
+      const { orderHoldsGoodsElsewhere } = await import('@/lib/domain/wms/mixed-scope-loader')
+      return orderHoldsGoodsElsewhere(db, orderId, wmsWarehouseId)
     },
     async loadRecordedMixedScope(orderId) {
       const { loadRecordedScopeForOrder } = await import('@/lib/domain/wms/mixed-scope-loader')

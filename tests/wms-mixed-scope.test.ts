@@ -160,3 +160,18 @@ test('a part never carries negative VAT (a credit-type fee line can make the res
   const scope = computeMixedScope(input({ money: { discountMinor: 0, shippingMinor: 500, totalVatMinor: 100 } }))
   assert.equal(scope.mode === 'MIXED' && scope.vatMinor, 0)
 })
+
+// ---- the shared "is the order held in another warehouse" rule (FULL vs MIXED, and the flag-OFF create guard) -------------------------------------------
+test('orderHoldsGoodsElsewhere: only an allocation with units or a shipment with lines outside the warehouse counts', async () => {
+  const { orderHoldsGoodsElsewhere } = await import('../lib/domain/wms/mixed-scope-loader.ts')
+  const client = (allocations: Array<{ warehouseId: string; qty: number }>, shipments: Array<{ warehouseId: string; lines: number }>) => ({
+    orderAllocation: { findMany: async () => allocations },
+    shipment: { findMany: async () => shipments.map((row) => ({ warehouseId: row.warehouseId, _count: { lines: row.lines } })) },
+  }) as never
+  assert.equal(await orderHoldsGoodsElsewhere(client([{ warehouseId: 'MIL1', qty: 2 }], []), 'o', 'MIL1'), false)
+  assert.equal(await orderHoldsGoodsElsewhere(client([{ warehouseId: 'MIL1', qty: 2 }, { warehouseId: 'CBG', qty: 1 }], []), 'o', 'MIL1'), true)
+  assert.equal(await orderHoldsGoodsElsewhere(client([{ warehouseId: 'MIL1', qty: 2 }, { warehouseId: 'CBG', qty: 0 }], []), 'o', 'MIL1'), false, 'a zero-quantity row moves no goods')
+  assert.equal(await orderHoldsGoodsElsewhere(client([{ warehouseId: 'MIL1', qty: 2 }], [{ warehouseId: 'CBG', lines: 0 }]), 'o', 'MIL1'), false, 'an empty shipment moves no goods')
+  assert.equal(await orderHoldsGoodsElsewhere(client([{ warehouseId: 'MIL1', qty: 2 }], [{ warehouseId: 'CBG', lines: 1 }]), 'o', 'MIL1'), true)
+  await assert.rejects(orderHoldsGoodsElsewhere({ orderAllocation: { findMany: async () => { throw new Error('boom') } }, shipment: { findMany: async () => [] } } as never, 'o', 'MIL1'))
+})
