@@ -139,7 +139,7 @@ test('o3d-6ldlj (census): every WooCommerce-driven caller of the transition pass
       sites++
     }
   }
-  assert.equal(sites, 3, `the three WooCommerce-driven call sites (withdrawal hold, withdrawal cancel, order-status sync), found ${sites}`)
+  assert.equal(sites, 4, `the four WooCommerce-driven call sites (withdrawal hold, withdrawal cancel, order-status sync, release of an order paid in IMS), found ${sites}`)
   console.log(`census: ${sites} WooCommerce-driven transition call sites all pass pushStatusToWooCommerce:false`)
 })
 

@@ -179,7 +179,8 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
     const id = await deliver()
     assert.equal(await allocations() > 0, true, 'imported pending: stock is reserved at import')
     assert.equal(await reserved(), 2)
-    assert.equal((await order()).status, 'ALLOCATED')
+    // An unpaid import keeps its reservation but is NOT advanced to ALLOCATED (it would read as ready to fulfil): it stays Pending payment.
+    assert.equal((await order()).status, 'PENDING_PAYMENT')
     return id
   }
   return { db, rel, statusMod, mod, store, deps, run, order, allocations, reserved, releasedEntries, importedHeld, setSetting, deliver, wcPayload, product, get orderId() { return orderId! }, externalId }
@@ -220,7 +221,7 @@ test('[unpaid-release] the store shows it paid: nothing is released', { skip }, 
   assert.equal(out.released, 0)
   assert.equal(out.stillHeld.notUnpaid, 1, JSON.stringify(out))
   assert.equal(await f.reserved(), 2)
-  assert.equal((await f.order()).status, 'ALLOCATED')
+  assert.equal((await f.order()).status, 'PENDING_PAYMENT', 'only the release job ran: the order is left as it is')
   assert.equal(await f.releasedEntries(), 0)
 })
 
@@ -325,7 +326,8 @@ test('[unpaid-release] a later payment reserves the order again (ordinary status
   await f.deliver({ status: 'processing', paidAt: '2026-11-02T12:00:00', at: '2026-11-02T12:00:00' })
   const sync = await f.statusMod.syncWcOrderStatus(paid as never)
   assert.equal(sync.success, true, JSON.stringify(sync))
-  assert.equal((await f.order()).status, 'PROCESSING')
+  // The sync releases it to PROCESSING and allocates it again at once, which takes the paid order to ALLOCATED; the reallocation sweep below is the backstop and finds nothing to do.
+  assert.equal((await f.order()).status, 'ALLOCATED')
   const { sweepUnallocatedProcessingOrders } = await import('@/lib/fulfillment/reallocation-sweep')
   await f.db.setting.deleteMany({ where: { key: 'reallocation_sweep_cursor' } })
   await sweepUnallocatedProcessingOrders()

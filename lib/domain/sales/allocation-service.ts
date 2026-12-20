@@ -2,6 +2,7 @@ import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { randomUUID } from 'node:crypto'
+import { isAwaitingShopPayment, DEMOTION_FACTS_SELECT, demotionBlocker, demotionFactsOf } from '@/lib/domain/sales/awaiting-payment'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
@@ -2605,7 +2606,7 @@ export async function updateSalesOrderStatusUnderLock(
      * move. For callers that decided from a status they read earlier and write through the bypass (the WooCommerce
      * status sync): a transition that committed in between must not be overwritten.
      */
-    guardUnderLock?: (currentStatus: string) => string | null
+    guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null; demotionBlocker: string | null }) => string | null
     beforeUpdate?: (context: {
       tx: Prisma.TransactionClient
       previousStatus: string
@@ -2615,10 +2616,10 @@ export async function updateSalesOrderStatusUnderLock(
   await lockSalesOrder(tx, input.orderId)
   const lockedOrder = await tx.salesOrder.findUnique({
     where: { id: input.orderId },
-    select: { status: true },
+    select: { status: true, paidAt: true, ...DEMOTION_FACTS_SELECT },
   })
   if (!lockedOrder) throw new Error('Order not found')
-  const guardRefusal = input.guardUnderLock?.(lockedOrder.status) ?? null
+  const guardRefusal = input.guardUnderLock?.(lockedOrder.status, { paidAt: lockedOrder.paidAt, demotionBlocker: demotionBlocker(demotionFactsOf(lockedOrder)) }) ?? null
   if (guardRefusal) throw new PermanentStatusTransitionError(`${STATUS_GUARD_REFUSAL_PREFIX}${guardRefusal}`)
 
   const transition = validateManualSalesOrderStatusTransition(lockedOrder.status, input.targetStatus, {
@@ -4267,9 +4268,14 @@ export async function allocateSalesOrder(
     // review of #496).
     const locked = await tx.salesOrder.findUnique({
       where: { id: orderId },
-      select: { status: true, refundStatus: true, unpaidReservationReleasedAt: true },
+      select: {
+        status: true, refundStatus: true, unpaidReservationReleasedAt: true, paidAt: true,
+        // Whether this is an imported shop order (see awaiting-payment.ts): an unpaid one reserves stock but is not advanced to ALLOCATED.
+        shoppingLinks: { where: { handLinked: false }, select: { id: true }, take: 1 },
+      },
     })
     const lockedStatus = locked?.status ?? so.status
+    const awaitingShopPayment = locked != null && isAwaitingShopPayment({ paidAt: locked.paidAt, status: lockedStatus, shopImported: locked.shoppingLinks.length > 0 })
 
     if (input.refuseIfShipmentsExist || input.refuseIfCommittedShipmentsExist) {
       const shipmentExists = await tx.shipment.findFirst({
@@ -5096,7 +5102,8 @@ export async function allocateSalesOrder(
     // is how a concurrent PROCESSING→ON_HOLD (or →CANCELLED) got resumed to ALLOCATED off a value
     // that was no longer true (o3d-2s8, Codex review of #496). ON_HOLD/CANCELLED are not in the set,
     // so a held or cancelled order keeps its status; it is simply not un-paused by allocation.
-    if (nextAllocations.length > 0 && ['PENDING_PAYMENT', 'PROCESSING'].includes(lockedStatus)) {
+    // An UNPAID SHOP order keeps the status it has: its stock is reserved, but ALLOCATED reads "ready to ship". It advances when payment arrives (the next allocation run, or the status sync, finds paidAt set).
+    if (nextAllocations.length > 0 && ['PENDING_PAYMENT', 'PROCESSING'].includes(lockedStatus) && !awaitingShopPayment) {
       const transition = validateSalesOrderStatusTransition(lockedStatus, 'ALLOCATED')
       if (!transition.success) throw new Error(transition.error)
       await tx.salesOrder.update({ where: { id: orderId }, data: { status: 'ALLOCATED' } })

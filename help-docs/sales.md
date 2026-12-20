@@ -117,6 +117,15 @@ Sales orders use the canonical sales order workflow documented in `docs/workflow
 | **Processing** | Order confirmed and being prepared |
 | **Allocated** | Stock has been allocated from warehouses |
 
+### Awaiting payment (shop orders)
+
+A shop order that the storefront still holds as unpaid is imported as **Pending Payment** and its stock is reserved straight away. It **stays Pending Payment** while it has no payment recorded: allocating it (on import, **Allocate** / **Re-Allocate**, the sweeps) reserves the stock but does not move it to Allocated, so it never looks ready to fulfil. An **Awaiting payment** badge shows beside the status on the order page and in the sales list.
+
+- **Fulfilment is refused until it is paid.** **Create Shipments**, **Start Picking** / **Mark Packed** / **Ship**, and the order's Start Picking / Start Packing / Mark Shipped actions are disabled (the tooltip says why) and the server refuses them too. Warehouse-reported progress is still recorded.
+- **When payment arrives** (the store reports the order paid, or you record the payment) the order moves to Processing and is allocated again at once, taking the normal Allocated status. Recording a payment that covers the total, or **Mark paid**, does the same.
+- **Orders made in IMS** (manual or B2B orders on invoice or credit terms) are not shop orders and are not affected: they are fulfilled without a payment as before. So are orders you hand-linked to a storefront order.
+- **Cash on delivery or a bank transfer the store never marks paid:** record the payment (or **Mark paid**) so the order can be fulfilled.
+
 While an order is Allocated, Picking or Packing and has shipments, a second chip beside the status shows fulfilment progress derived from those shipments: **Ready to pick**, **Picking (1 of 2 parcels)**, **Packed 1 of 2 parcels**, **Packed — ready to ship**, **Partially shipped 1/3** or **Dispatched 2/2 parcels**. It appears on the order page and in the sales list; it is not a separate status and nothing is stored for it.
 | **Picking** | Items are being picked from the warehouse |
 | **Packing** | Items picked, being packed for dispatch |

@@ -1,4 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { awaitingShopPaymentRefusal } from '@/lib/domain/sales/awaiting-payment'
 import { mintDocumentNumber } from '@/lib/domain/numbering/mint'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import type { db } from '@/lib/db'
@@ -527,6 +528,8 @@ const ORDER_STATUSES_AT_OR_BEYOND_ALLOCATED: ReadonlySet<string> = new Set<Sales
 export async function confirmSalesOrderShipments(
   client: ShipmentServiceClient,
   orderId: string,
+  /** `refuseAwaitingPayment`: an OPERATOR'S action (the Create Shipments button): an imported shop order with no payment recorded is refused. The system callers (the external-fulfilment replay) leave it off. */
+  options?: { refuseAwaitingPayment?: boolean },
 ): Promise<ConfirmShipmentsResult> {
   return runInTransaction(client, async (tx) => {
     await lockSalesOrder(tx, orderId)
@@ -555,6 +558,12 @@ export async function confirmSalesOrderShipments(
       throw new Error(
         'This order is on hold, so shipments cannot be created for it. Release the hold first, then create the shipments.',
       )
+    }
+
+    // An imported shop order that has not been paid is not ready to fulfil, however it got its allocation.
+    if (options?.refuseAwaitingPayment) {
+      const awaitingPayment = await awaitingShopPaymentRefusal(tx, orderId)
+      if (awaitingPayment) throw new Error(awaitingPayment)
     }
 
     const allocs = await tx.orderAllocation.findMany({
@@ -1162,6 +1171,8 @@ export async function transitionShipmentStatus(
      * `completion`. Never set by an in-app dispatch, which refuses those statuses.
      */
     allowRecordWhenNotReady?: boolean
+    /** An OPERATOR'S pick / pack / dispatch (the shipment buttons): an imported shop order with no payment recorded is refused, under the order lock. System callers (the warehouse and storefront completion paths) leave it off. */
+    refuseAwaitingPayment?: boolean
     /**
      * A WAREHOUSE-reported dispatch: when the goods left, as the warehouse said. The dispatch is booked at this instant (bounded: see
      * resolveDespatchInstant) instead of the moment this runs, on the shipment, the stock movement, its COGS entries and the order flip alike.
@@ -1273,6 +1284,12 @@ export async function transitionShipmentStatus(
           success: false as const,
           error: orderNotReadyToDispatchMessage(String(withdrawn.status)),
         }
+      }
+
+      // An operator's dispatch of an imported shop order that has not been paid is refused as well (a warehouse-reported dispatch is the goods' physical state and is recorded).
+      if (input.refuseAwaitingPayment && !input.allowRecordWhenNotReady) {
+        const awaitingPayment = await awaitingShopPaymentRefusal(tx, shipment.orderId)
+        if (awaitingPayment) return { success: false as const, error: awaitingPayment }
       }
 
       const lockedShipment = await loadShipmentTransitionContext(tx, shipmentId)
@@ -1570,6 +1587,10 @@ export async function transitionShipmentStatus(
     // is still recorded, as the warehouse dispatch is.
     if (lockedOrder?.status === 'ON_HOLD' && !input.allowRecordWhenNotReady) {
       throw new Error('This order is on hold, so its shipments cannot be advanced. Release the hold, then continue picking and packing.')
+    }
+    if (input.refuseAwaitingPayment && !input.allowRecordWhenNotReady) {
+      const awaitingPayment = await awaitingShopPaymentRefusal(tx, shipment.orderId)
+      if (awaitingPayment) throw new Error(awaitingPayment)
     }
     await tx.$queryRaw`SELECT id FROM shipments WHERE id = ${shipmentId} FOR UPDATE`
     const locked = await tx.shipment.findUnique({

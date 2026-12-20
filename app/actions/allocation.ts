@@ -1815,7 +1815,7 @@ export async function confirmAllocations(
       await requirePermission('sales.process')
     }
     if ((await db.salesOrder.findUnique({ where: { id: orderId }, select: { isQuote: true } }))?.isQuote) return { success: false, error: QUOTE_ACTION_REFUSAL('its allocations cannot be confirmed into shipments') }
-    const result = await confirmSalesOrderShipments(db, orderId)
+    const result = await confirmSalesOrderShipments(db, orderId, options?.internalBypassToken === INTERNAL_ACTION_BYPASS ? undefined : { refuseAwaitingPayment: true })
 
     revalidatePath('/sales')
     revalidatePath(`/sales/${orderId}`)
@@ -1882,6 +1882,8 @@ function shipmentTransitionInput(
     ...(targetStatus === 'SHIPPED' && options?.shipFence ? { fence: options.shipFence } : {}),
     ...(targetStatus === 'SHIPPED' ? { completion } : {}),
     ...(allowRecordWhenNotReady ? { allowRecordWhenNotReady: true } : {}),
+    // An operator's pick / pack / dispatch refuses an imported shop order that is still unpaid (lib/domain/sales/awaiting-payment.ts); the internal callers do not.
+    ...(!internal ? { refuseAwaitingPayment: true } : {}),
     ...(targetStatus === 'SHIPPED' && options?.despatchedAt && internal ? { despatchedAt: options.despatchedAt } : {}),
   }
   return { completion, input }

@@ -23,6 +23,7 @@ import { formatMoney } from '@/lib/utils'
 import { countryName } from '@/lib/countries'
 import { SoBulkActionBar } from '@/components/sales/so-bulk-actions'
 import { StatusBadge } from '@/components/ui/status-badge'
+import { AwaitingPaymentBadge } from '@/components/sales/awaiting-payment-badge'
 
 const STATUS_LABELS: Record<SoStatus, string> = {
   DRAFT: 'Draft',
@@ -340,6 +341,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
         return (
           <TableCell key={key} className="space-x-1">
             <StatusBadge domain="salesOrder" status={so.status} size="sm" />
+            {so.awaitingPayment && <AwaitingPaymentBadge compact />}
             {so.isQuote && <QuoteBadges so={so} />}
             <FulfilmentChip so={so} />
           </TableCell>
@@ -584,6 +586,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
                       </div>
                       <div className="flex flex-col items-end gap-2">
                         <StatusBadge domain="salesOrder" status={so.status} size="sm" />
+                        {so.awaitingPayment && <AwaitingPaymentBadge compact />}
             {so.isQuote && <QuoteBadges so={so} />}
                         <FulfilmentChip so={so} />
                         <span className="text-sm font-semibold tabular-nums">
