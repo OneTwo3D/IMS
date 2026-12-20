@@ -43,7 +43,10 @@ const state = {
 }
 
 mock.module('@/lib/activity-log', {
-  namedExports: { logActivity: async (entry: Row) => { state.activity.push(entry) } },
+  namedExports: {
+    logActivity: async (entry: Row) => { state.activity.push(entry) },
+    logActivityPersisted: async (entry: Row) => { state.activity.push(entry); return true },
+  },
 })
 
 mock.module('@/lib/settings-store', {
@@ -105,6 +108,7 @@ mock.module('@/lib/db', {
         upsert: async () => ({}),
       },
       shoppingOrderLink: { findUnique: async () => null },
+      activityLog: { findFirst: async () => null },
       wcWithdrawalSuppression: {
         findMany: async () => [{ externalOrderId: state.row.externalOrderId, retiredAt: state.row.retiredAt }],
         findUnique: async () => ({ ...state.row }),

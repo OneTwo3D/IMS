@@ -40,7 +40,7 @@ import { WcFirstImportLockUnavailable, withWcFirstImportLock } from './first-imp
 import { randomUUID } from 'node:crypto'
 
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityPersisted } from '@/lib/activity-log'
 import { getSettingValues } from '@/lib/settings-store'
 import { INTERNAL_STATUS_TRANSITION_AUTH_ONLY } from '@/lib/sales/status-transition-bypass'
 import { normaliseWcOrderStatus } from '../order-status-filter'
@@ -1745,8 +1745,23 @@ export async function shouldSkipUnlinkedWithdrawalImport(
   // cannot import the order behind our back.
   await recordWithdrawalSuppressionIfWithdrawn(wcOrder)
 
-  await logActivity({
+  // The sweep re-offers this order every pass, so warn ONCE per (order, withdrawal status): an
+  // existing row for the same order and status means the operator has already been told. A changed
+  // status is new information and warns again. A failed write is not "told", so it retries.
+  const alreadyWarned = await db.activityLog.findFirst({
+    where: {
+      entityType: 'SYNC',
+      entityId: externalOrderId,
+      action: 'wc_withdrawal_order_not_imported',
+      metadata: { path: ['wcStatus'], equals: wcOrder.status },
+    },
+    select: { id: true },
+  })
+  if (alreadyWarned) return { suppress: true }
+
+  await logActivityPersisted({
     entityType: 'SYNC',
+    entityId: externalOrderId,
     action: 'wc_withdrawal_order_not_imported',
     tag: 'sync',
     level: 'WARNING',
