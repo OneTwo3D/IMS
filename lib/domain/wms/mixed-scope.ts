@@ -91,6 +91,8 @@ export type MixedReconciliation = {
   carriedElsewhereMinor: number
   /** What the parts (plus carriedElsewhereMinor) must add up to: the order's goods, shipping and VAT less the discount, less the units that belong to no part (refunded, shipped by hand). */
   expectedTotalMinor: number
+  /** Every part's VAT as sent. A negative one (credit-type fee lines pushed the residual VAT below what the parts can carry) is not a sendable part: the guard refuses it. */
+  partVatsMinor: number[]
 }
 
 /** Whole-number tolerance for decimal allocation quantities (the columns are Decimal(12,4)). */
@@ -370,6 +372,7 @@ export function computeMixedScope(input: ComputeMixedScopeInput): MixedScope {
   const reconciliation: MixedReconciliation = {
     partTotalMinor: partFigures[0].total,
     partTotalsMinor: partFigures.map((figures) => figures.total),
+    partVatsMinor: partFigures.map((figures) => figures.vat),
     carriedElsewhereMinor: shippingCarried ? 0 : input.money.shippingMinor + shippingVat,
     expectedTotalMinor: goodsNetAll - outsideNet + (input.money.totalVatMinor - outsideVat) + input.money.shippingMinor - input.money.discountMinor,
   }

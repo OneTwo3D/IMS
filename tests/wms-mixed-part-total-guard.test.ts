@@ -322,3 +322,13 @@ test('the discount VAT follows each part\'s own VAT content: 100.00 zero-rated h
   assert.deepEqual(scope.reconciliation?.partTotalsMinor, [10000 - 1000 + 1000 + 200, 10000 - 1000 + 1800])
   assert.equal(checkMixedPartTotals(scope, payloadOf(scope), 100).ok, true)
 })
+
+test('NEGATIVE_VAT: a credit-type fee that drives the residual VAT below what the parts carry is refused, not sent as a negative VAT', () => {
+  // Line VAT 4.00 in all, but the order's VAT is -1.00 (a credit-type fee line): the residual is -5.00, more than the parts can give up.
+  const scope = mixed({ lines: [line('a'), line('b')], allocations: [alloc('a', W, 1), alloc('b', A, 1)], money: { discountMinor: 0, shippingMinor: 0, totalVatMinor: -100 } })
+  assert.ok(scope.reconciliation!.partVatsMinor.some((vat) => vat < 0), 'a part is left with negative VAT')
+  const verdict = checkMixedPartTotals(scope, payloadOf(scope), 100)
+  assert.equal(verdict.ok, false)
+  if (!verdict.ok) assert.equal(verdict.code, 'NEGATIVE_VAT')
+  assert.throws(() => buildPushInput(candidate() as never, '301', scope), /Not sent: .*negative VAT/)
+})

@@ -17,7 +17,7 @@ import type { MixedScope } from '@/lib/domain/wms/mixed-scope'
  */
 export type MixedPartTotalVerdict =
   | { ok: true }
-  | { ok: false; code: 'PART_TOTAL' | 'SPLIT_TOTAL'; driftMinor: number; reason: string }
+  | { ok: false; code: 'PART_TOTAL' | 'SPLIT_TOTAL' | 'NEGATIVE_VAT'; driftMinor: number; reason: string }
 
 export type MixedPayloadFigures = {
   lines: Array<{ quantity: number; unitPriceExVat: number }>
@@ -32,6 +32,12 @@ const NOISE_MINOR = 1e-6
 export function checkMixedPartTotals(scope: MixedScope | undefined, payload: MixedPayloadFigures, minorFactor: number, currency = ''): MixedPartTotalVerdict {
   if (!scope || scope.mode !== 'MIXED' || !scope.reconciliation) return { ok: true }
   const rec = scope.reconciliation
+  // A part never carries negative VAT: when the parts' raw VAT sums below zero, nonNegativeKeepingTotal cannot balance it and leaves a negative figure on a part, which
+  // would still add up. It is not a sendable part: refuse.
+  const negative = rec.partVatsMinor.find((vat) => vat < 0)
+  if (negative !== undefined || scope.vatMinor < 0) {
+    return { ok: false, code: 'NEGATIVE_VAT', driftMinor: Math.max(1, Math.abs(negative ?? scope.vatMinor)), reason: `a part would carry negative VAT (${(Math.min(negative ?? 0, scope.vatMinor) / minorFactor).toFixed(2)}), which the order's fee lines and VAT cannot explain` }
+  }
   const shown = (minor: number): string => `${(minor / minorFactor).toFixed(Math.max(0, Math.round(Math.log10(minorFactor))))}${currency ? ` ${currency}` : ''}`
   // The figures the warehouse is actually SENT: the connector rounds every unit price, the shipping, the discount and the VAT total to 2 decimals, so the check runs on those.
   const sent = (value: number): number => roundTransmittedMoney(value) * minorFactor
@@ -61,5 +67,5 @@ export function checkMixedPartTotals(scope: MixedScope | undefined, payload: Mix
 
 /** The refusal text (fixed wording, figures only): a person checks the order's money, nothing is sent. */
 export function mixedPartTotalRefusal(verdict: Extract<MixedPartTotalVerdict, { ok: false }>): string {
-  return `Not sent: the part of this mixed-warehouse order for the warehouse does not add up (${verdict.reason}; ${verdict.code === 'PART_TOTAL' ? 'part' : 'split'} total mismatch of ${verdict.driftMinor} minor units). Nothing was sent. A person has to check the order's lines, shipping, VAT and discount.`
+  return `Not sent: the part of this mixed-warehouse order for the warehouse does not add up (${verdict.reason}; ${verdict.code === 'PART_TOTAL' ? 'part total' : verdict.code === 'SPLIT_TOTAL' ? 'split total' : 'negative VAT'} mismatch of ${verdict.driftMinor} minor units). Nothing was sent. A person has to check the order's lines, shipping, VAT and discount.`
 }
