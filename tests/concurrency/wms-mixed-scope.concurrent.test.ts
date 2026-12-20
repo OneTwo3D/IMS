@@ -105,14 +105,17 @@ test('the scope loader reads real rows: the WMS part, a kit in whole units, mone
     assert.equal(scope.shippingMinor, 500)
     // discount £3 over equal halves of £40: 150p each (the WMS part is index 0)
     assert.equal(scope.discountMinor, 150)
-    // goods VAT: half of (400 + 400) = 400, plus the residual (900 - 800 = 100) because shipping is carried
-    assert.equal(scope.vatMinor, 500)
-    // The own warehouse ships first: the WMS part carries no shipping, and no residual VAT
+    // goods VAT: half of (400 + 400) = 400. The residual (900 - 800 = 100) is shipping VAT less the VAT of the discount, so the discount's VAT goes with the discount:
+    // this part's 150p of discount at its own VAT content (400 over 2000 net = 20%) is 30p, so the part carries 400 - 30 + (100 + 60 discount VAT of both parts) = 530.
+    // (Before the discount's VAT followed the discount it was 400 + 100 = 500, with the whole residual on the shipping part.)
+    assert.equal(scope.vatMinor, 530)
+    // The own warehouse ships first: the WMS part carries no shipping and no shipping VAT
     const shipment = await d.db.shipment.create({ data: { orderId: fx.orderId, warehouseId: fx.ownId, status: 'SHIPPED', shippedAt: new Date() }, select: { id: true } })
     void shipment
     const after = await d.loader.loadMixedScopeForOrder(d.db, fx.orderId, fx.wmsId)
     assert.equal(after?.mode === 'MIXED' && after.shippingMinor, 0)
-    assert.equal(after?.mode === 'MIXED' && after.vatMinor, 400)
+    // ...and only the discount's VAT stays with it: 400 goods VAT - 30 (its 150p of discount at 20%)
+    assert.equal(after?.mode === 'MIXED' && after.vatMinor, 370)
   } finally { await clean(d, fx) }
 })
 

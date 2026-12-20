@@ -61,7 +61,8 @@ const WRITERS: Record<string, Record<string, number>> = {
     // text cannot be written back by it; pinned on purpose.
     'lib/connectors/mintsoft/legacy-bridge-import/ports.ts': 2,
     'lib/connectors/mintsoft/switchover/gaps.ts': 1, 'lib/domain/outbound-shadow/retire-held-backlog.ts': 1,
-    'lib/domain/wms/dispatch-sweep.ts': 10, 'lib/domain/wms/double-postage.ts': 2, 'lib/domain/wms/mixed-scope-record.ts': 6, 'lib/domain/wms/operator-task-done.ts': 1, 'lib/domain/wms/order-push-sweep.ts': 20, 'lib/domain/wms/order-reconcile-sweep.ts': 1, 'lib/domain/wms/scope-dirty.ts': 1, 'lib/fulfillment/external-fulfillment.ts': 1,
+    // The mixed-warehouse scope-mismatch back-off: two more writers (the escalation that sets the link aside, and the streak reset). The only text one writes is `dispatchUnresolvedError`, which is one of the trigger's guarded columns, so an erased order's text cannot be written back by it; pinned on purpose.
+    'lib/domain/wms/dispatch-sweep.ts': 12, 'lib/domain/wms/double-postage.ts': 2, 'lib/domain/wms/mixed-scope-record.ts': 6, 'lib/domain/wms/operator-task-done.ts': 1, 'lib/domain/wms/order-push-sweep.ts': 20, 'lib/domain/wms/order-reconcile-sweep.ts': 1, 'lib/domain/wms/scope-dirty.ts': 1, 'lib/fulfillment/external-fulfillment.ts': 1,
   },
   wmsOrderDiscrepancy: { 'app/actions/sync-exceptions.ts': 2, 'lib/domain/wms/dispatch-sweep.ts': 3, 'lib/domain/wms/order-reconcile-sweep.ts': 12 },
   // The restock transaction body (moved out of the Mintsoft action so a test can drive it) writes the row's status, warehouse, cleared lines and a resolution note built from the quantity and warehouse code: no customer text; pinned all the same.

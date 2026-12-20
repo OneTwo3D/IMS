@@ -4983,6 +4983,10 @@ model WmsOrderPushLink {
   scopeShippingCarried  Boolean?  @map("scope_shipping_carried")
   /// The warehouse's part of the order has despatched and been applied in IMS: dispatch polling stops and the order is never cancelled in the warehouse.
   despatchSettledAt     DateTime? @map("despatch_settled_at")
+  /// Mixed-warehouse scope mismatch on a despatch (`wms_scope_mismatch`): how many CONSECUTIVE reads found it, and when the link may next be read (exponential back-off,
+  /// see scopeMismatchBackoffMs). At the cap the dispatch sweep stops polling the link and escalates it once (dispatchUnresolvedAt). Reset by a read that matches and by a replay.
+  dispatchScopeMismatchCount  Int       @default(0) @map("dispatch_scope_mismatch_count")
+  dispatchScopeMismatchNextAt DateTime? @map("dispatch_scope_mismatch_next_at")
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 

@@ -312,6 +312,8 @@ export async function replayWmsOrderPush(salesOrderId: string): Promise<{ succes
       dispatchUnresolvedCount: 0,
       dispatchUnresolvedError: null,
       dispatchUnresolvedAt: null,
+      dispatchScopeMismatchCount: 0,
+      dispatchScopeMismatchNextAt: null,
     },
   })
   if (requeued.count === 0) {
