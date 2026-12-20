@@ -5,6 +5,8 @@ import {
   buildPushInput,
   sentLineSkusOf,
   runWmsOrderPushSweepCore,
+  spanRefusalExclusions,
+  SPAN_REFUSAL_RECHECK_MS,
   type WmsOrderPushPort,
   type WmsPushCandidate,
   type WmsPushRevalidateLink,
@@ -826,4 +828,47 @@ test('amend, flag OFF: a link already pushed whole (not MIXED) is amended exactl
   assert.equal(asked, 0)
   assert.equal(sent.length, 1)
   assert.equal(sent[0]!.lines.length, 2, 'the whole order, as the link was pushed')
+})
+
+test('create, flag OFF: refused mixed orders rotate out of the queue, so N mixed orders at the head do not starve a single-warehouse order behind them', async () => {
+  const BATCH = 3
+  const mixedIds = ['m1', 'm2', 'm3', 'm4']
+  const all = [...mixedIds.map((id) => candidate({ id, orderNumber: id })), candidate({ id: 'ok', orderNumber: 'OK' })]
+  const pushedIds: string[] = []
+  const t0 = new Date('2026-11-18T10:00:00.000Z').getTime()
+  let clock = t0
+  const { port, refusals } = makePort({ createCandidates: [], orderSpansWarehouses: async (orderId) => mixedIds.includes(orderId) })
+  // The real port composes its query from the standing refusals through spanRefusalExclusions; the double does the same over the rows the sweep recorded.
+  port.createCandidates = async (_c: string, _w: string[], limit: number) => {
+    const open = [...new Map(refusals.map((row) => [row.entityId, { entityId: row.entityId, lastSeenAt: new Date(clock) }])).values()]
+    const out = new Set(spanRefusalExclusions(open, new Map(), new Date(clock)))
+    return all.filter((row) => !out.has(row.id) && !pushedIds.includes(row.id)).slice(0, limit)
+  }
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    for (let sweep = 0; sweep < 3 && !pushedIds.includes('ok'); sweep += 1) {
+      await runWmsOrderPushSweepCore(connector({ pushOrder: async (input) => { pushedIds.push(input.externalReference); return okPush() } }), 'mintsoft', port, { now: () => new Date(clock), batchSize: BATCH })
+      clock += 60_000
+    }
+  } finally { console.warn = warn }
+  assert.deepEqual(pushedIds, ['ok'], 'the single-warehouse order is created within two sweeps while 4 mixed orders (more than a batch) stand refused')
+})
+
+test('spanRefusalExclusions: leaves a refused order out for the recheck window, and lets it back at once when an allocation was written since', () => {
+  const seen = new Date('2026-11-18T10:00:00.000Z')
+  const open = [{ entityId: 'a', lastSeenAt: seen }, { entityId: 'b', lastSeenAt: seen }]
+  const later = new Date(seen.getTime() + 60_000)
+  assert.deepEqual(spanRefusalExclusions(open, new Map(), later), ['a', 'b'])
+  assert.deepEqual(spanRefusalExclusions(open, new Map([['b', later]]), later), ['a'], 'a newer allocation write re-offers the order')
+  assert.deepEqual(spanRefusalExclusions(open, new Map([['b', seen]]), later), ['a', 'b'], 'a write at or before the refusal does not')
+  assert.deepEqual(spanRefusalExclusions(open, new Map(), new Date(seen.getTime() + SPAN_REFUSAL_RECHECK_MS)), [], 'read again after the window')
+})
+
+test('create, flag OFF: the standing row is closed as soon as the create is recorded, even when a raced withdrawal then pulls the order back', async () => {
+  const { port, resolves } = makePort({ createCandidates: [candidate()], orderSpansWarehouses: async () => false })
+  port.readWithdrawalState = async () => ({ withdrawalHoldAt: new Date('2026-11-18T09:59:00.000Z'), withdrawalApprovedAt: null })
+  const r = await runWmsOrderPushSweepCore(connector(), 'mintsoft', port, { now: NOW })
+  assert.equal(r.created, 0, 'precondition: the raced-withdrawal path was taken (not counted as created)')
+  assert.ok(resolves.some((row) => row.orderId === 'so-1' && row.action === SPANNING_GATE.action && row.gate === SPANNING_GATE.gate))
 })

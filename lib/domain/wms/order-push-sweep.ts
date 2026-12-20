@@ -1802,6 +1802,28 @@ type PushConnector = Pick<
  * connector + port. The production entry point (runWmsOrderPushSweep) wires the
  * active connector and the Prisma-backed port.
  */
+/**
+ * How long an order refused for holding goods in more than one warehouse (the create guard, flag OFF) leaves the create queue before it is read again. Without this the
+ * refused orders stay the oldest-updated candidates and fill every batch, starving the sendable orders behind them. An allocation written after the refusal brings the order
+ * back at once; otherwise it is read again after this long (a refusal re-stamps it, so a large mixed backlog is walked a batch at a time).
+ */
+export const SPAN_REFUSAL_RECHECK_MS = 30 * 60 * 1000
+
+/** The orders to leave out of this sweep's create query: open spanning refusals seen within the recheck window with no allocation written since. */
+export function spanRefusalExclusions(
+  open: ReadonlyArray<{ entityId: string; lastSeenAt: Date }>,
+  latestAllocationWrite: ReadonlyMap<string, Date>,
+  now: Date,
+): string[] {
+  return open
+    .filter((row) => now.getTime() - row.lastSeenAt.getTime() < SPAN_REFUSAL_RECHECK_MS)
+    .filter((row) => {
+      const written = latestAllocationWrite.get(row.entityId)
+      return !written || written.getTime() <= row.lastSeenAt.getTime()
+    })
+    .map((row) => row.entityId)
+}
+
 export async function runWmsOrderPushSweepCore(
   connector: PushConnector,
   connectorId: string,
@@ -3582,6 +3604,9 @@ export async function runWmsOrderPushSweepCore(
         if (scope && port.recordMixedScope) {
           await port.recordMixedScope(order.id, scope, scopeReadAt).catch((e) => console.error(`[wms-order-push] could not record the scope sent for ${order.id}: ${scrubWmsError(e, 'write failed')}`))
         }
+        // The warehouse order exists and the link records it: a standing "items in more than one warehouse" row from an earlier sweep is closed NOW, before the
+        // raced-withdrawal compensation below (which can leave this iteration early) so the row cannot outlive a successful create.
+        await port.resolveRefusedActions?.(order.id, 'WMS_ORDER_CREATE', 'WMS_ORDER_SPANS_WAREHOUSES').catch(() => {})
         // o3d-6x66: the claim's withdrawal re-check committed BEFORE this
         // remote push, so a withdrawal landing in between still gets its order
         // created in the warehouse. Usually the hold pass pulls it back, but an
@@ -3719,8 +3744,6 @@ export async function runWmsOrderPushSweepCore(
         }
 
         result.created += 1
-        // The order is on its way: a standing "items in more than one warehouse" row from an earlier sweep is closed.
-        await port.resolveRefusedActions?.(order.id, 'WMS_ORDER_CREATE', 'WMS_ORDER_SPANS_WAREHOUSES').catch(() => {})
         await audit({
           action: 'order_create', outcome: 'SUCCEEDED', entityType: 'SALES_ORDER', entityId: order.id, externalId: push.externalOrderId,
           summary: `Order ${order.orderNumber ?? order.id} created in WMS as ${push.externalOrderNumber ?? push.externalOrderId}`
@@ -5315,7 +5338,20 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
         const tail = await db.salesOrder.findMany({ where: { AND: [where, rotation.afterId ? { id: { gt: rotation.afterId } } : {}] }, select, take: limit, orderBy: { id: 'asc' } })
         return await withPreShipped(db, await withSkuRenameHolds(db, shape(tail as never) as unknown as Array<{ id: string; lines: CandidateLine[] }>, undefined, await remapOptions(connector))) as never
       }
-      const rows = await db.salesOrder.findMany({ where, select, take: limit, orderBy: { updatedAt: 'asc' } })
+      // Flag OFF only: orders the create guard refused as mixed rotate out of the queue (see SPAN_REFUSAL_RECHECK_MS), so they cannot starve the orders behind them.
+      let excluded: string[] = []
+      if (!(await isMixedWarehousePushEnabled())) {
+        const open = await db.refusedAction.findMany({
+          where: { entityType: REFUSED_ACTION_ENTITY_SALES_ORDER, action: 'WMS_ORDER_CREATE', gate: 'WMS_ORDER_SPANS_WAREHOUSES', resolvedAt: null },
+          select: { entityId: true, lastSeenAt: true },
+        })
+        if (open.length > 0) {
+          const writes = await db.orderAllocation.groupBy({ by: ['orderId'], where: { orderId: { in: open.map((row) => row.entityId) } }, _max: { updatedAt: true } })
+          const latest = new Map(writes.flatMap((row) => (row._max.updatedAt ? [[row.orderId, row._max.updatedAt] as const] : [])))
+          excluded = spanRefusalExclusions(open, latest, new Date())
+        }
+      }
+      const rows = await db.salesOrder.findMany({ where: excluded.length > 0 ? { AND: [where, { id: { notIn: excluded } }] } : where, select, take: limit, orderBy: { updatedAt: 'asc' } })
       return await withPreShipped(db, await withSkuRenameHolds(db, rows.map(({ wmsOrderPush, ...order }) => ({ ...order, pushAttempts: wmsOrderPush?.attempts ?? 0, pushDispatchedCallFloor: wmsOrderPush?.dispatchedCallFloor ?? 0 })), undefined, await remapOptions(connector))) as never
     },
     async claimForCreate(orderId, connector, attemptedAt, paidNotBefore) {
