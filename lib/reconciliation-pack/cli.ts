@@ -10,6 +10,7 @@
 
 import { PACK_CLI_FLAGS, PACK_ITEM_IDS, DEFAULT_PACK_REPORT_DIR, resolvePackReportDir, type PackCliCode, type PackItemId } from '@/lib/reconciliation-pack/constants'
 import { HEARTBEATS_ENV, HEARTBEATS_PREFIX_ENV } from '@/lib/ops/cron-heartbeats'
+import { INSTANCE_ROLE_ENV_VAR, instanceIsNonProduction } from '@/lib/ops/instance-identity'
 import { READINESS_PHASES, type ReadinessPhase } from '@/lib/ops/readiness-gate-constants'
 
 export type PackArgs = {
@@ -115,9 +116,19 @@ export const XERO_TENANT_GUARD_ENV = ['XERO_ALLOWED_TENANT_IDS', 'XERO_ALLOWED_T
  */
 export const VENDOR_ENV = ['SETTINGS_ENCRYPTION_KEY', 'ENCRYPTION_KEY', ...XERO_TENANT_GUARD_ENV, 'XERO_DAY_CALL_BUDGET'] as const
 
+/**
+ * The declared role is passed on only when the PARENT's effective identity is production. E2E_TEST_MODE is never kept (it relaxes
+ * transport rules), so a parent that is non-production only because of it (a rig with a copied production env) must not hand the child a
+ * bare `production` declaration: the child would then read as production and skip the tenant control the parent needs.
+ */
+export function mayKeepInstanceRole(parent: Readonly<Record<string, string | undefined>>): boolean {
+  return !instanceIsNonProduction({ ...parent })
+}
+
 export function buildPackEnv(parent: Readonly<Record<string, string | undefined>>, home: string, vendorReads = false): Record<string, string> {
   const env: Record<string, string> = { HOME: home }
   for (const name of vendorReads ? [...KEPT_ENV, ...VENDOR_ENV] : KEPT_ENV) {
+    if (name === INSTANCE_ROLE_ENV_VAR && !mayKeepInstanceRole(parent)) continue
     const value = parent[name]
     if (value !== undefined && value !== '') env[name] = value
   }
