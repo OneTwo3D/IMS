@@ -2682,7 +2682,7 @@ export async function applySalesOrderStatusTransition(
   // CURRENT status under the order lock and a non-null answer fails the transition (see updateSalesOrderStatusUnderLock).
   // `releasedAt` (honoured only with the full bypass token, like every system-only option here): when the storefront moved the order to processing (its paid time), so
   // the confirmation of an order that was imported held is judged on the release and never on a later observation of it.
-  options?: { pushStatusToWooCommerce?: boolean; internalBypassToken?: symbol; guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null }) => string | null; releasedAt?: Date },
+  options?: { pushStatusToWooCommerce?: boolean; internalBypassToken?: symbol; guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null; demotionBlocker: string | null }) => string | null; releasedAt?: Date },
   // `permanent: true` marks a failure a stable business rule refused, so a caller driving this from a
   // retrying transport (the Woo webhook inbox) can acknowledge it instead of retrying forever (o3d-bx9).
 ): Promise<{ success: boolean; error?: string; permanent?: boolean }> {

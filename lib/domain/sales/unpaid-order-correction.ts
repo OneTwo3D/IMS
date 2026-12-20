@@ -1,5 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
-import { AWAITING_SHOP_PAYMENT_WHERE } from '@/lib/domain/sales/awaiting-payment'
+import { AWAITING_SHOP_PAYMENT_WHERE, DEMOTION_FACTS_SELECT, demotionBlocker, demotionFactsOf } from '@/lib/domain/sales/awaiting-payment'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 import { logActivityInTransaction } from '@/lib/activity-log'
 
@@ -40,13 +40,6 @@ const CANDIDATE_WHERE = {
   shipments: { none: {} },
 } satisfies Prisma.SalesOrderWhereInput
 
-const SKIP_REASONS = (order: { outsideImsFulfilmentAt: Date | null; withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null; hasWmsPush: boolean }): string | null => {
-  if (order.outsideImsFulfilmentAt) return 'settled outside IMS'
-  if (order.withdrawalHoldAt || order.withdrawalApprovedAt) return 'EU withdrawal request on the order'
-  if (order.hasWmsPush) return 'the warehouse integration already holds a push for it'
-  return null
-}
-
 export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean; limit?: number }): Promise<UnpaidCorrectionResult> {
   const rows = await db.salesOrder.findMany({
     where: CANDIDATE_WHERE,
@@ -54,9 +47,8 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
     ...(options.limit ? { take: options.limit } : {}),
     select: {
       id: true, status: true, orderNumber: true, externalOrderNumber: true,
-      outsideImsFulfilmentAt: true, withdrawalHoldAt: true, withdrawalApprovedAt: true,
-      wmsOrderPush: { select: { id: true } },
-      _count: { select: { allocations: true } },
+      ...DEMOTION_FACTS_SELECT,
+      _count: { select: { allocations: true, shipments: true } },
     },
   })
   const result: UnpaidCorrectionResult = { candidates: [], moved: [], skipped: [] }
@@ -68,11 +60,14 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
       allocationCount: row._count.allocations,
     }
     result.candidates.push(candidate)
-    const skip = SKIP_REASONS({ ...row, hasWmsPush: row.wmsOrderPush != null })
+    const skip = demotionBlocker(demotionFactsOf(row))
     if (skip) { result.skipped.push({ ...candidate, reason: skip }); continue }
     if (!options.apply) continue
     const moved = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, row.id)
+      // The skip conditions are re-read under the lock too: a push, hold, shipment or outside-IMS settlement recorded since the scan stops the move.
+      const fresh = await tx.salesOrder.findUnique({ where: { id: row.id }, select: DEMOTION_FACTS_SELECT })
+      if (!fresh || demotionBlocker(demotionFactsOf(fresh))) return false
       // Re-proved under the lock: the one write only lands on an order that is still unpaid, still in the status the scan saw, and still has no shipment.
       const changed = await tx.salesOrder.updateMany({
         where: { id: row.id, ...CANDIDATE_WHERE, status: row.status as (typeof UNPAID_CORRECTION_FROM_STATUSES)[number] },

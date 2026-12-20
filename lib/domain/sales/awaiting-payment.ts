@@ -66,3 +66,38 @@ export async function awaitingShopPaymentRefusal(client: unknown, orderId: strin
     ? AWAITING_PAYMENT_ACTION_REFUSAL
     : null
 }
+
+/** What is read, under the order lock, to decide whether an unpaid order may be put BACK to PENDING_PAYMENT. */
+export type DemotionFacts = {
+  shipmentCount: number
+  hasWmsPush: boolean
+  withdrawalHoldAt: Date | null
+  withdrawalApprovedAt: Date | null
+  outsideImsFulfilmentAt: Date | null
+}
+
+/** The select that loads {@link DemotionFacts}. */
+export const DEMOTION_FACTS_SELECT = {
+  withdrawalHoldAt: true, withdrawalApprovedAt: true, outsideImsFulfilmentAt: true,
+  wmsOrderPush: { select: { id: true } },
+  _count: { select: { shipments: true } },
+} satisfies Prisma.SalesOrderSelect
+
+export function demotionFactsOf(row: {
+  withdrawalHoldAt: Date | null; withdrawalApprovedAt: Date | null; outsideImsFulfilmentAt: Date | null
+  wmsOrderPush: { id: string } | null; _count: { shipments: number }
+}): DemotionFacts {
+  return {
+    shipmentCount: row._count.shipments, hasWmsPush: row.wmsOrderPush != null,
+    withdrawalHoldAt: row.withdrawalHoldAt, withdrawalApprovedAt: row.withdrawalApprovedAt, outsideImsFulfilmentAt: row.outsideImsFulfilmentAt,
+  }
+}
+
+/** Why an unpaid order must NOT be moved back to PENDING_PAYMENT (null = it may). One rule for the status sync and the correction script. */
+export function demotionBlocker(facts: DemotionFacts): string | null {
+  if (facts.shipmentCount > 0) return 'it already has a shipment'
+  if (facts.outsideImsFulfilmentAt) return 'settled outside IMS'
+  if (facts.withdrawalHoldAt || facts.withdrawalApprovedAt) return 'EU withdrawal request on the order'
+  if (facts.hasWmsPush) return 'the warehouse integration already holds a push for it'
+  return null
+}

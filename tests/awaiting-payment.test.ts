@@ -29,3 +29,9 @@ test('the status sync: ALLOCATED -> PENDING_PAYMENT only with no payment; paymen
   assert.equal(wcStatusSyncRefusal('PENDING_PAYMENT', 'PROCESSING', { paidAt: new Date() }), null, 'payment arrives: the legitimate forward move')
   assert.match(wcStatusSyncRefusal('ALLOCATED', 'PROCESSING', { paidAt: new Date() }) ?? '', /further along/)
 })
+
+test('the sync does not demote an order the demotion rule blocks (shipment, push, withdrawal, outside IMS)', () => {
+  const blocked = wcStatusSyncRefusal('ALLOCATED', 'PENDING_PAYMENT', { paidAt: null, demotionBlocker: 'it already has a shipment' })
+  assert.match(blocked ?? '', /does not move ALLOCATED back to PENDING_PAYMENT: it already has a shipment/)
+  assert.equal(wcStatusSyncRefusal('ALLOCATED', 'PENDING_PAYMENT', { paidAt: null, demotionBlocker: null }), null)
+})

@@ -246,3 +246,49 @@ test('c) an operator move to Picking / Shipped is refused for an unpaid shop ord
     assert.equal(await statusOf(d, paid.orderId), 'PICKING')
   } finally { await destroy(d, unpaid); await destroy(d, paid) }
 })
+
+test('b) the sync does NOT put an unpaid ALLOCATED order back when it has a shipment, a withdrawal request or was settled outside IMS (read under the lock)', { skip }, async () => {
+  const d = await deps()
+  const shipped = await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' })
+  const withdrawn = await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' })
+  const outside = await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' })
+  const all = [shipped, withdrawn, outside]
+  try {
+    for (const fx of all) await d.alloc.allocateSalesOrder(d.db as never, { orderId: fx.orderId })
+    await d.db.shipment.create({ data: { orderId: shipped.orderId, warehouseId: shipped.warehouseId, status: 'PENDING' } })
+    await d.db.salesOrder.update({ where: { id: withdrawn.orderId }, data: { withdrawalHoldAt: new Date() } })
+    await d.db.salesOrder.update({ where: { id: outside.orderId }, data: { outsideImsFulfilmentAt: new Date() } })
+    const toPending = (id: string) => d.db.$transaction((tx) => d.alloc.updateSalesOrderStatusUnderLock(tx, {
+      orderId: id, targetStatus: 'PENDING_PAYMENT', bypass: true,
+      guardUnderLock: (current, now) => d.sync.wcStatusSyncRefusal(current, 'PENDING_PAYMENT', now),
+    }))
+    for (const fx of all) {
+      await assert.rejects(() => toPending(fx.orderId), /does not move ALLOCATED back/)
+      assert.equal(await statusOf(d, fx.orderId), 'ALLOCATED')
+    }
+  } finally { for (const fx of all) await destroy(d, fx) }
+})
+
+test('e) the correction re-reads the skip conditions under the order lock: a hold or shipment recorded after the scan stops the move', { skip }, async () => {
+  const d = await deps()
+  const held = await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' })
+  const shipped = await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' })
+  try {
+    for (const fx of [held, shipped]) await d.alloc.allocateSalesOrder(d.db as never, { orderId: fx.orderId })
+    await d.db.salesOrder.updateMany({ where: { id: { in: [held.orderId, shipped.orderId] } }, data: { status: 'ALLOCATED' } })
+    // the scan has run when $transaction is reached: record the new facts exactly there
+    const racing = {
+      salesOrder: d.db.salesOrder,
+      $transaction: async (fn: never, o?: never) => {
+        await d.db.salesOrder.update({ where: { id: held.orderId }, data: { withdrawalHoldAt: new Date() } })
+        await d.db.shipment.create({ data: { orderId: shipped.orderId, warehouseId: shipped.warehouseId, status: 'PENDING' } }).catch(() => undefined)
+        return d.db.$transaction(fn, o)
+      },
+    }
+    const out = await d.correction.correctUnpaidShopOrders(racing as never, { apply: true })
+    assert.ok(out.candidates.some((c) => c.id === held.orderId), 'the scan found it eligible')
+    assert.ok(!out.moved.some((c) => c.id === held.orderId || c.id === shipped.orderId))
+    assert.equal(await statusOf(d, held.orderId), 'ALLOCATED')
+    assert.equal(await statusOf(d, shipped.orderId), 'ALLOCATED')
+  } finally { await destroy(d, held); await destroy(d, shipped) }
+})

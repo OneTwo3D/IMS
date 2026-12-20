@@ -62,12 +62,15 @@ const IMS_FULFILMENT_IN_PROGRESS: ReadonlySet<string> = new Set(['ALLOCATED', 'P
  * progress, so an order allocation moved to ALLOCATED / PICKING / PACKING still reads `processing` there: that status is
  * not a request to undo the fulfilment progress.
  */
-export function wcStatusSyncRefusal(from: string, to: string, current?: { paidAt?: Date | null }): string | null {
+export function wcStatusSyncRefusal(from: string, to: string, current?: { paidAt?: Date | null; demotionBlocker?: string | null }): string | null {
   if (from === to) return null
   if (!(from in SALES_ORDER_TRANSITIONS) || !(to in SALES_ORDER_TRANSITIONS)) return null // a status the machine does not know: not ours to judge
   // The ONE backwards move the sync may make: an order that reached ALLOCATED while unpaid (before allocation stopped advancing unpaid orders) is put back
   // to PENDING_PAYMENT when the store still reports it unpaid. Only with no payment recorded; its allocations are kept (the write is a status change alone).
-  if (from === 'ALLOCATED' && to === 'PENDING_PAYMENT' && current && current.paidAt === null) return null
+  if (from === 'ALLOCATED' && to === 'PENDING_PAYMENT' && current && current.paidAt === null) {
+    // Only an order nothing has happened to: no shipment (any status), no warehouse push, no withdrawal, not settled outside IMS (decided under the order lock, by lib/domain/sales/awaiting-payment.ts).
+    return current.demotionBlocker ? `IMS does not move ${from} back to ${to}: ${current.demotionBlocker}` : null
+  }
   if (!canTransitionSalesOrder(from as WorkflowSalesOrderStatus, to as WorkflowSalesOrderStatus)) {
     return `IMS does not allow ${from} -> ${to}`
   }

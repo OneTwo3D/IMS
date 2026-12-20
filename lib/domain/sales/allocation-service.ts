@@ -2,7 +2,7 @@ import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { randomUUID } from 'node:crypto'
-import { isAwaitingShopPayment } from '@/lib/domain/sales/awaiting-payment'
+import { isAwaitingShopPayment, DEMOTION_FACTS_SELECT, demotionBlocker, demotionFactsOf } from '@/lib/domain/sales/awaiting-payment'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
@@ -2606,7 +2606,7 @@ export async function updateSalesOrderStatusUnderLock(
      * move. For callers that decided from a status they read earlier and write through the bypass (the WooCommerce
      * status sync): a transition that committed in between must not be overwritten.
      */
-    guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null }) => string | null
+    guardUnderLock?: (currentStatus: string, current: { paidAt: Date | null; demotionBlocker: string | null }) => string | null
     beforeUpdate?: (context: {
       tx: Prisma.TransactionClient
       previousStatus: string
@@ -2616,10 +2616,10 @@ export async function updateSalesOrderStatusUnderLock(
   await lockSalesOrder(tx, input.orderId)
   const lockedOrder = await tx.salesOrder.findUnique({
     where: { id: input.orderId },
-    select: { status: true, paidAt: true },
+    select: { status: true, paidAt: true, ...DEMOTION_FACTS_SELECT },
   })
   if (!lockedOrder) throw new Error('Order not found')
-  const guardRefusal = input.guardUnderLock?.(lockedOrder.status, { paidAt: lockedOrder.paidAt }) ?? null
+  const guardRefusal = input.guardUnderLock?.(lockedOrder.status, { paidAt: lockedOrder.paidAt, demotionBlocker: demotionBlocker(demotionFactsOf(lockedOrder)) }) ?? null
   if (guardRefusal) throw new PermanentStatusTransitionError(`${STATUS_GUARD_REFUSAL_PREFIX}${guardRefusal}`)
 
   const transition = validateManualSalesOrderStatusTransition(lockedOrder.status, input.targetStatus, {
