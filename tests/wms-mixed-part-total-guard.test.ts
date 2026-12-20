@@ -275,3 +275,50 @@ test('nonNegativeKeepingTotal: a penny short on one part comes off the largest p
   assert.equal(sum(nonNegativeKeepingTotal([-4, 10, -3])), 3)
   assert.equal(sum(nonNegativeKeepingTotal([-4, 1])), -3)
 })
+
+test('a share that does not divide by the units sent (3p over 2 units) is not sent as a fractional penny: the price is rounded up and the penny goes on the discount, the part total is unchanged', () => {
+  // 3p of a 4p line (4 ordered, 2 here, 2 elsewhere gives 2p); use a 3p line over 2 units all in this warehouse's part with another warehouse holding a second line.
+  const scope = mixed({ lines: [line('a', { orderedQty: 2, netMinor: 3, vatMinor: 0 }), line('b')], allocations: [alloc('a', W, 2), alloc('b', A, 1)], money: { discountMinor: 0, shippingMinor: 0, totalVatMinor: 200 } })
+  assert.equal(scope.lines[0].quantity, 2)
+  assert.equal(scope.lines[0].unitPriceExVat, 0.02, 'whole-penny unit price (2p, not 1.5p)')
+  assert.equal(scope.discountMinor, 1, 'the extra penny of 2 x 2p is taken off as discount')
+  assert.equal(scope.reconciliation?.partTotalMinor, 3, 'the part is still worth 3p')
+  // What the connector transmits (every figure rounded to 2 decimals) adds up to the part total.
+  assert.equal(checkMixedPartTotals(scope, payloadOf(scope), 100).ok, true)
+  // The old fractional price (1.5p) would have been sent as 2p x 2 = 4p against a 3p part: refused by the guard on the transmitted figures.
+  const fractional = { ...payloadOf(scope), lines: [{ ...scope.lines[0], unitPriceExVat: 0.015 }], discountExVat: 0 }
+  const verdict = checkMixedPartTotals(scope, fractional, 100)
+  assert.equal(verdict.ok, false)
+  if (!verdict.ok) assert.equal(verdict.code, 'PART_TOTAL')
+})
+
+test('property: every unit price sent is a whole penny, and the part still adds up', () => {
+  let seed = 99
+  const rnd = (n: number) => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n) }
+  for (let round = 0; round < 300; round += 1) {
+    const ordered = 2 + rnd(5)
+    const here = 1 + rnd(ordered - 1)
+    const netMinor = 50 + rnd(5000)
+    const scope = computeMixedScope({
+      wmsWarehouseId: W, shipments: [], minorFactor: 100,
+      lines: [line('a', { orderedQty: ordered, netMinor, vatMinor: 0 })],
+      allocations: [alloc('a', W, here), alloc('a', A, ordered - here)],
+      money: { discountMinor: rnd(3) === 0 ? rnd(Math.floor(netMinor / 2)) : 0, shippingMinor: 0, totalVatMinor: 0 },
+    })
+    if (scope.mode !== 'MIXED') continue
+    for (const l of scope.lines) assert.ok(Math.abs(l.unitPriceExVat * 100 - Math.round(l.unitPriceExVat * 100)) < 1e-9, `round ${round}`)
+    assert.equal(checkMixedPartTotals(scope, payloadOf(scope), 100).ok, true, `round ${round}`)
+  }
+})
+
+test('the discount VAT follows each part\'s own VAT content: 100.00 zero-rated here, 100.00 at 20% elsewhere, 20.00 discount, 10.00 shipping at 20%', () => {
+  // order VAT = 20% of (100.00 - 10.00 discount share) + 20% of 10.00 shipping = 18.00 + 2.00 = 20.00
+  const scope = mixed({
+    lines: [line('a', { netMinor: 10000, vatMinor: 0 }), line('b', { netMinor: 10000, vatMinor: 2000 })], allocations: [alloc('a', W, 1), alloc('b', A, 1)],
+    money: { discountMinor: 2000, shippingMinor: 1000, totalVatMinor: 2000 },
+  })
+  assert.equal(scope.discountMinor, 1000)
+  assert.equal(scope.vatMinor, 200, 'only the shipping VAT (2.00) on the zero-rated part')
+  assert.deepEqual(scope.reconciliation?.partTotalsMinor, [10000 - 1000 + 1000 + 200, 10000 - 1000 + 1800])
+  assert.equal(checkMixedPartTotals(scope, payloadOf(scope), 100).ok, true)
+})

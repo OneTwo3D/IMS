@@ -277,6 +277,23 @@ export function scopeMismatchBackoffMs(count: number): number {
   return Math.min(DISPATCH_SCOPE_MISMATCH_MAX_DELAY_MS, DISPATCH_SCOPE_MISMATCH_BASE_DELAY_MS * 2 ** exponent)
 }
 
+/** The two link writes the mismatch counter needs (the Prisma delegate satisfies it; a test passes a fake). */
+export type ScopeMismatchLinkStore = {
+  update(args: { where: { id: string }; data: { dispatchScopeMismatchCount: { increment: number } }; select: { dispatchScopeMismatchCount: true } }): Promise<{ dispatchScopeMismatchCount: number }>
+  updateMany(args: { where: { id: string; dispatchScopeMismatchCount: number }; data: { dispatchScopeMismatchNextAt: Date } }): Promise<{ count: number }>
+}
+
+/**
+ * Count one scope-mismatch read and set when the link is next read. Two writes (Prisma cannot compute the time from the incremented value), so the second is
+ * CONDITIONAL on the count still being the one this call produced: a replay that resets the streak between them leaves the second write matching nothing, instead of
+ * putting a back-off of up to 6 hours back on a link a person has just released. (A concurrent second read that moved the count on writes its own, later, time.)
+ */
+export async function recordScopeMismatchReadOn(store: ScopeMismatchLinkStore, linkId: string, now: () => number = Date.now): Promise<{ count: number }> {
+  const { dispatchScopeMismatchCount: count } = await store.update({ where: { id: linkId }, data: { dispatchScopeMismatchCount: { increment: 1 } }, select: { dispatchScopeMismatchCount: true } })
+  await store.updateMany({ where: { id: linkId, dispatchScopeMismatchCount: count }, data: { dispatchScopeMismatchNextAt: new Date(now() + scopeMismatchBackoffMs(count)) } })
+  return { count }
+}
+
 /** Links NOT in a mismatch back-off: never mismatched, or the wait is over. Every poll selection carries it (flag off: the column is null for every link, so it selects exactly what it did). */
 export function scopeMismatchDueWhere(now: Date = new Date()) {
   return { OR: [{ dispatchScopeMismatchNextAt: null }, { dispatchScopeMismatchNextAt: { lte: now } }] }
@@ -3709,17 +3726,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
       })
     },
     async recordScopeMismatchRead(candidate) {
-      // Count first (atomic increment), then the read time that count implies; a link whose time was not written yet is simply read again, never skipped for good.
-      const current = await db.wmsOrderPushLink.update({
-        where: { id: candidate.linkId },
-        data: { dispatchScopeMismatchCount: { increment: 1 } },
-        select: { dispatchScopeMismatchCount: true },
-      })
-      await db.wmsOrderPushLink.update({
-        where: { id: candidate.linkId },
-        data: { dispatchScopeMismatchNextAt: new Date(Date.now() + scopeMismatchBackoffMs(current.dispatchScopeMismatchCount)) },
-      })
-      return { count: current.dispatchScopeMismatchCount }
+      return recordScopeMismatchReadOn(db.wmsOrderPushLink, candidate.linkId)
     },
     async escalateScopeMismatch(candidate, reason, count) {
       // Compare-and-set: only the caller that finds the link still polled and at the cap sets it aside, so the standing exception and the alert are raised exactly once.

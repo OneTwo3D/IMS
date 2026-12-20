@@ -196,3 +196,25 @@ test('the replay and re-point writers reset the streak (source-level pin)', asyn
     assert.match(text, /dispatchScopeMismatchNextAt: null/, file)
   }
 })
+
+test('a replay that lands between the count and the back-off write is not overwritten by a back-off', async () => {
+  const { recordScopeMismatchReadOn } = await import('../lib/domain/wms/dispatch-sweep.ts')
+  const row = { count: 2, nextAt: null as Date | null }
+  const store = {
+    async update() { row.count += 1; return { dispatchScopeMismatchCount: row.count } },
+    async updateMany(args: { where: { dispatchScopeMismatchCount: number }; data: { dispatchScopeMismatchNextAt: Date } }) {
+      if (row.count !== args.where.dispatchScopeMismatchCount) return { count: 0 }
+      row.nextAt = args.data.dispatchScopeMismatchNextAt
+      return { count: 1 }
+    },
+  }
+  // Undisturbed: count 3, next read 40 minutes on.
+  assert.deepEqual(await recordScopeMismatchReadOn(store as never, 'l1', () => 0), { count: 3 })
+  assert.equal(row.nextAt?.getTime(), 40 * MIN)
+  // A replay (the person releases the link) between the two writes.
+  row.nextAt = null
+  const racing = { ...store, async update() { row.count += 1; const value = row.count; row.count = 0; return { dispatchScopeMismatchCount: value } } }
+  await recordScopeMismatchReadOn(racing as never, 'l1', () => 0)
+  assert.equal(row.nextAt, null, 'the replayed link keeps no back-off')
+  assert.equal(row.count, 0)
+})

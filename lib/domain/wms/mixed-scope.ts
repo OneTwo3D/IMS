@@ -320,16 +320,22 @@ export function computeMixedScope(input: ComputeMixedScopeInput): MixedScope {
     return { mode: 'EMPTY', reason: 'No unit of this order is allocated to the warehouse this link serves' }
   }
 
+  // The warehouse takes a unit price in WHOLE minor units (the connector rounds it to 2 decimals), so a share that does not divide by the units sent (3p over 2 units)
+  // cannot be sent as a fractional price: the unit price is rounded UP to a whole penny and the penny or two this adds to the line goes onto the discount, which is a
+  // whole-penny figure of its own. The part's total is unchanged (net up by the excess, discount up by the same), and the discount can only grow, never turn negative.
+  let priceRoundingExcess = 0
   for (const { line, qty, netShare, vatShare } of wmsLines) {
     if (!line.sku) throw new Error('Sales order has a line with no SKU; cannot push to WMS')
+    const wholeUnits = Math.abs(qty - Math.round(qty)) < EPS && Math.round(qty) > 0
+    const unitMinor = wholeUnits ? Math.ceil(netShare / Math.round(qty) - 1e-9) : netShare / qty
+    if (wholeUnits) priceRoundingExcess += unitMinor * Math.round(qty) - netShare
     sentLines.push({
       lineId: line.lineId,
       sku: line.sku,
       description: line.description || null,
       quantity: qty,
-      // The part's own share of the line (whole minor units, remainders by largest remainder) over the units sent, so the lines add up to the part's net exactly.
-      unitPriceExVat: netShare / input.minorFactor / qty,
-      unitPriceVat: vatShare / input.minorFactor / qty,
+      unitPriceExVat: unitMinor / input.minorFactor,
+      unitPriceVat: (wholeUnits ? roundHalfUp(vatShare / Math.round(qty)) : vatShare / qty) / input.minorFactor,
     })
   }
 
@@ -339,24 +345,28 @@ export function computeMixedScope(input: ComputeMixedScopeInput): MixedScope {
   const otherShipped = input.shipments.some((shipment) => shipment.warehouseId !== wmsWarehouseId && shipment.status === 'SHIPPED')
   const shippingCarried = input.shippingCarried ?? !otherShipped
   // The VAT that is not on a goods line is the shipping's VAT less the VAT of the discount (line VAT is stored before the order-level discount, the order's VAT after it).
-  // The discount's VAT goes with the discount, part by part (at the goods' own VAT rate); only the shipping's VAT rides with the shipping. Without a discount this is exactly the old rule.
+  // The discount's VAT goes with the discount, part by part, at each part's OWN VAT content (its VAT over its net, so zero-rated goods carry none); only the shipping's VAT
+  // rides with the shipping. Without a discount this is exactly the old rule.
   const residualVat = input.money.totalVatMinor - goodsVatAll
-  const discountVatTotal = input.money.discountMinor > 0 && goodsNetAll > 0 ? roundHalfUp((input.money.discountMinor * goodsVatAll) / goodsNetAll) : 0
-  const discountVatShares = apportionMinor(discountVatTotal, partNet)
+  // A part never carries more discount than the net it sends.
+  const discounts = parts.map((_, index) => Math.min(discountShares[index], Math.max(0, partNet[index])))
+  const discountVats = parts.map((_, index) => (partNet[index] > 0 && discounts[index] > 0 ? roundHalfUp((discounts[index] * partVat[index]) / partNet[index]) : 0))
+  const discountVatTotal = discountVats.reduce((a, b) => a + b, 0)
   const shippingVat = residualVat + discountVatTotal
   // A part never carries negative VAT (rounding of the order's VAT against its lines' can leave a part with a penny too little, and a credit-type fee line can make the
-  // residual negative): the shortfall comes off the part with the most VAT, so the parts still add up to the order. A part never carries more discount than the net it sends.
-  const rawVat = parts.map((_, index) => partVat[index] - discountVatShares[index] + (index === 0 && shippingCarried ? shippingVat : 0))
+  // residual negative): the shortfall comes off the part with the most VAT, so the parts still add up to the order.
+  const rawVat = parts.map((_, index) => partVat[index] - discountVats[index] + (index === 0 && shippingCarried ? shippingVat : 0))
   const vats = nonNegativeKeepingTotal(rawVat)
   const partFigures = parts.map((_, index) => {
     const shipping = index === 0 && shippingCarried ? input.money.shippingMinor : 0
     const vat = vats[index]
-    const discount = Math.min(discountShares[index], Math.max(0, partNet[index]))
+    const discount = discounts[index]
     return { vat, shipping, discount, total: partNet[index] + vat + shipping - discount }
   })
   const vatMinor = partFigures[0].vat
   const shippingMinor = partFigures[0].shipping
-  const discountMinor = partFigures[0].discount
+  // What is sent as the discount carries the rounding of the unit prices (see above); the part's total (reconciliation) does not change.
+  const discountMinor = partFigures[0].discount + priceRoundingExcess
   const reconciliation: MixedReconciliation = {
     partTotalMinor: partFigures[0].total,
     partTotalsMinor: partFigures.map((figures) => figures.total),

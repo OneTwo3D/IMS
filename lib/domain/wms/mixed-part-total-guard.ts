@@ -1,3 +1,4 @@
+import { roundTransmittedMoney } from '@/lib/connectors/wms/transmitted-money'
 import type { MixedScope } from '@/lib/domain/wms/mixed-scope'
 
 /**
@@ -32,8 +33,10 @@ export function checkMixedPartTotals(scope: MixedScope | undefined, payload: Mix
   if (!scope || scope.mode !== 'MIXED' || !scope.reconciliation) return { ok: true }
   const rec = scope.reconciliation
   const shown = (minor: number): string => `${(minor / minorFactor).toFixed(Math.max(0, Math.round(Math.log10(minorFactor))))}${currency ? ` ${currency}` : ''}`
-  const payloadMinor = payload.lines.reduce((sum, line) => sum + line.quantity * line.unitPriceExVat * minorFactor, 0)
-    + payload.shippingExVat * minorFactor + payload.totalVat * minorFactor - payload.discountExVat * minorFactor
+  // The figures the warehouse is actually SENT: the connector rounds every unit price, the shipping, the discount and the VAT total to 2 decimals, so the check runs on those.
+  const sent = (value: number): number => roundTransmittedMoney(value) * minorFactor
+  const payloadMinor = payload.lines.reduce((sum, line) => sum + line.quantity * sent(line.unitPriceExVat), 0)
+    + sent(payload.shippingExVat) + sent(payload.totalVat) - sent(payload.discountExVat)
   const partDiff = payloadMinor - rec.partTotalMinor
   if (!Number.isFinite(partDiff) || Math.abs(partDiff) > NOISE_MINOR) {
     return {
