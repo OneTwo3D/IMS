@@ -14,6 +14,21 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.3.1',
+    date: '2026-12-20',
+    title: 'Allocated Inventory opening journal coverage fixes and WooCommerce variation images',
+    summary: 'Non-breaking patch release; no migrations and no operator actions. The Allocated Inventory opening journal now covers its orders only once it has posted, and the nightly missing-opening check judges coverage against the balance it checks. The WooCommerce product pull now imports variation pictures.',
+    userMessage: 'IMS 10.3.1 fills in WooCommerce variation images on the product pull and tightens the Allocated Inventory opening journal checks.',
+    userHighlights: [
+      'WooCommerce: variation pictures are now imported by the product pull; a variation with no picture keeps the image already in IMS.',
+    ],
+    technicalHighlights: [
+      'The opening journal covers its orders only once confirmed posted; until then they stay in the dry run and in allocated_inventory_opening_journal_missing, which names the journal state. A journal proven never posted can be replaced by a new apply in one locked transaction.',
+      'The nightly missing-opening check counts a journal as covering only when it is visible in the balance being checked (posted before the balance was read, dated on or before its date). The dry run and apply are unchanged.',
+      'The WooCommerce importer reads a variation picture from the single image object instead of the images list.',
+    ],
+  },
+  {
     version: '10.3.0',
     date: '2026-12-19',
     title: 'Allocated Inventory opening journal for the Xero switch, a never-create SKU list for the WooCommerce product pull, and zero-rated untaxed export shipping',
