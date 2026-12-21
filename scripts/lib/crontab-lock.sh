@@ -714,6 +714,12 @@ prepare_legacy_crontab_lock() {
 # ---------------------------------------------------------------------------
 CRONTAB_LOCK_CONFLICT=75
 CRONTAB_LOCK_HELD=false
+# THE LOCK A CONFLICT WAS ABOUT. with_crontab_lock takes two locks on a host mid-rollout (the
+# pre-relocation one, then the canonical one), and both failures return ${CRONTAB_LOCK_CONFLICT}.
+# This names the path that was actually contended so a caller's message and its fuser hint point at
+# the right inode. Reset on every acquisition; callers expand it as
+# ${CRONTAB_LOCK_CONFLICT_FILE:-${CRONTAB_LOCK_FILE}}.
+CRONTAB_LOCK_CONFLICT_FILE=""
 
 # THE ONE EXEMPTION, STATED HERE RATHER THAN SPELLED OUT AT EACH CALL SITE. deploy.sh and update.sh
 # have a --dry-run that is documented to work unprivileged: it takes no root action, and no crontab
@@ -790,8 +796,10 @@ with_crontab_lock() {
   # — legacy outside, canonical inside — and it cannot deadlock against anything: a predecessor build
   # takes only the legacy lock, an application on THIS build takes only the canonical one, and every
   # writer of this build takes the two in this order.
+  CRONTAB_LOCK_CONFLICT_FILE="${CRONTAB_LOCK_FILE}"
   if [[ -n "${CRONTAB_LEGACY_LOCK_FD:-}" ]]; then
     if ! flock --exclusive --timeout "${CRONTAB_LOCK_WAIT_SECONDS}" "${CRONTAB_LEGACY_LOCK_FD}"; then
+      CRONTAB_LOCK_CONFLICT_FILE="${CRONTAB_LEGACY_LOCK_FILE}"
       return "${CRONTAB_LOCK_CONFLICT}"
     fi
   fi
