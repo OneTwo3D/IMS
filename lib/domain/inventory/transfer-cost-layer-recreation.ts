@@ -4,7 +4,7 @@
  * WHY THIS EXISTS (6oyu.19, Codex round-2 HIGH-1). Four paths land transferred units
  * back into a warehouse and rebuild layers from the frozen dispatch snapshot:
  *
- *   1. manual receipt              app/actions/transfers.ts  (applyTransferLineReceipt)
+ *   1. manual receipt              lib/domain/inventory/transfer-execution.ts  (applyTransferLineReceipt)
  *   2. dispatch cancellation       app/actions/transfers.ts  (cancelDispatchedTransfer)
  *   3. WMS webhook receipt         the connector's sync/booked-in-service.ts
  *   4. WMS stock-sync alignment    the active WMS connector's sync/stock-sync.ts
