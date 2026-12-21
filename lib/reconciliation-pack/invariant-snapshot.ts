@@ -8,7 +8,7 @@
  * every read the reports make (including the ones deep in settings, connector and GL-reconciliation helpers) sees one snapshot by
  * construction rather than by threading a client through each of them.
  *
- * How the binding works: lib/db/index.ts exports `db = globalThis.prisma ?? createPrismaClient()`. The transaction client is put
+ * How the binding works: lib/db/index.ts exports `db = globalThis.prisma ?? createPrismaClient()` (a lazy proxy only during `next build`; `applicationDbTarget()` resolves what `db` reaches). The transaction client is put
  * on `globalThis.prisma` BEFORE lib/db is first imported, so the module's `db` IS the transaction client. That only holds if
  * nothing imported lib/db earlier, so it is not assumed: inside the transaction the module's `db` is compared with the
  * transaction client, and the run gets no proof unless they are the same object.
@@ -72,7 +72,7 @@ const holder = globalThis as unknown as { prisma?: unknown }
 export async function runInvariantInOneSnapshot(run: () => Promise<unknown>, deps: InvariantSnapshotDeps = {}): Promise<unknown> {
   if (holder.prisma !== undefined) throw new Error('the application database client already exists, so the invariant run cannot be bound to one snapshot')
   const client = deps.client ?? createSnapshotClient()
-  const loadApplicationDb = deps.loadApplicationDb ?? (async () => (await import('@/lib/db')).db)
+  const loadApplicationDb = deps.loadApplicationDb ?? (async () => (await import('@/lib/db')).applicationDbTarget())
   try {
     return await client.$transaction(async (tx) => {
       await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
