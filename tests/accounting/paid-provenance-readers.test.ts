@@ -435,3 +435,43 @@ test('[scope] a DYNAMIC import of a module that reaches the detector puts the im
   assert.ok(fixtureScope(files).reaching.includes('lib/connectors/i/poller.ts'))
   assert.deepEqual(oldRegexScope(files), ['lib/connectors/i/reversals.ts'])
 })
+
+test('[scope] an identifier-initializer alias of the detector taints its callers', () => {
+  const files = {
+    'lib/connectors/j/reversals.ts':
+      `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export const findReversed = detectPaymentReversals\n`,
+    'lib/connectors/j/poller.ts':
+      `import { findReversed } from './reversals'\n${BLIND_QUERY}\n`
+      + `export const sweep = async (db: any) => findReversed(await poll(db), new Set())\n`,
+    'lib/connectors/j/unrelated.ts': `export const x = 1\n`,
+  }
+  const scope = fixtureScope(files)
+  assert.ok(scope.direct.includes('lib/connectors/j/reversals.ts'))
+  assert.ok(scope.reaching.includes('lib/connectors/j/poller.ts'))
+  assert.ok(!scope.reaching.includes('lib/connectors/j/unrelated.ts'))
+})
+
+test('[scope] a member-access initializer alias of the detector taints its callers', () => {
+  const files = {
+    'lib/connectors/k/reversals.ts':
+      `import * as pr from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export const findReversed = pr.detectPaymentReversals\n`,
+    'lib/connectors/k/poller.ts':
+      `import { findReversed } from './reversals'\n${BLIND_QUERY}\n`
+      + `export const sweep = async (db: any) => findReversed(await poll(db), new Set())\n`,
+  }
+  assert.ok(fixtureScope(files).reaching.includes('lib/connectors/k/poller.ts'))
+})
+
+test('[scope] a dynamic import with an explicit extension resolves', () => {
+  const files = {
+    'lib/connectors/l/reversals.mjs':
+      `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export function findReversed(o) { return detectPaymentReversals(o, new Set()) }\n`,
+    'lib/connectors/l/poller.ts':
+      `${BLIND_QUERY}\nexport async function sweep(db: any) {\n`
+      + `  const { findReversed } = await import('./reversals.mjs')\n  return findReversed(await poll(db))\n}\n`,
+  }
+  assert.ok(fixtureScope(files).reaching.includes('lib/connectors/l/poller.ts'))
+})
