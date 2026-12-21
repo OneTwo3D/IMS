@@ -27,6 +27,7 @@ export const NEEDS_ACTION_HREF = '/dashboard#needs-attention'
 /** The count is the sum of the card's rows. When only one category has rows, link straight to its list; otherwise to the card that lists them all. */
 export function needsActionHref(rows: readonly { href: string; count: number }[]): string {
   const nonEmpty = rows.filter((r) => r.count > 0)
+  if (nonEmpty.length === 0) return '/dashboard' // the card renders nothing at zero, so there is no anchor to jump to
   return nonEmpty.length === 1 ? nonEmpty[0].href : NEEDS_ACTION_HREF
 }
 export const SHELL_SUMMARY_TTL_MS = 60_000

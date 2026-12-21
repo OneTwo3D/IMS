@@ -12,7 +12,7 @@ test('Needs action links to the dashboard for the ADMIN and MANAGER roles (both 
     assert.deepEqual(s.needsAction, { count: 4, href: '/dashboard#needs-attention' })
   }
   const zero = await getShellStatusSummary('ADMIN', async () => ({ total: 0, rows: [] }))
-  assert.deepEqual(zero.needsAction, { count: 0, href: '/dashboard#needs-attention' })
+  assert.deepEqual(zero.needsAction, { count: 0, href: '/dashboard' })
 })
 
 test('StatusPill is a labelled link carrying the count and a visible focus style', async () => {
