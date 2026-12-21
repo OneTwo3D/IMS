@@ -666,7 +666,13 @@ export function resolveWcShippingTaxRate(input: {
   }
   // UNTAXED SHIPPING THAT NAMES NO RATE, ON AN ORDER WHOSE DEFAULT IS A TAXED RATE: the goods lines name ONE mapped 0% rate (rate 182 "Taxes & Duties"), so that rate is the answer, not a reason to hold the invoice.
   // Only when WooCommerce charged no shipping tax and the shipping line named nothing; two different 0% types among the goods rates is a tie and stays unresolved.
-  if (reportedTax.eq(0) && named.size === 0) {
+  // The shipping line must name NO WooCommerce rate id at all (an unmapped id leaves `named` empty but is still a named rate, and stays unresolved).
+  const namesAnyRateId = input.shippingLines.some((line) => (line.taxes ?? []).length > 0)
+  if (reportedTax.eq(0) && !namesAnyRateId) {
+    // An export destination's untaxed shipping is zero-rated (owner ruling above): that rule has precedence over the goods-named rate.
+    if (exportZero && reproducesTax(net, exportZero.taxRateValue, reportedTax, input.currency)) {
+      return { taxType: exportZero.accountingTaxType, taxRateId: exportZero.taxRateId ?? null, rateValue: exportZero.taxRateValue, resolved: true, contributingRateCount: contributing.size }
+    }
     const zeroTypes = new Map((input.namedZeroRates ?? []).filter((rate) => rate.source === 'mapped' && rate.taxRateValue === 0).map((rate) => [rate.accountingTaxType, rate] as const))
     if (zeroTypes.size === 1) {
       const only = [...zeroTypes.values()][0]
@@ -889,7 +895,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   // The MAPPED 0% rates the goods lines name through their own WooCommerce rate id (a reverse-charge rate is not one: it is swapped, not a plain 0%).
   const namedZeroRates: WcResolvedRateForDocument[] = mappedLines.flatMap((l, idx) => {
     const resolved = lineTaxResolved[idx]
-    return lineSources[idx] === 'woo-rate' && resolved && resolved.taxRateValue === 0 && !resolved.reverseCharge ? [resolved] : []
+    return lineSources[idx] === 'woo-rate' && mappedLines[idx]?.isFeeLine !== true && resolved && resolved.taxRateValue === 0 && !resolved.reverseCharge ? [resolved] : []
   })
   return { wcResolvedById, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }

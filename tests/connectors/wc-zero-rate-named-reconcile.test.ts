@@ -100,3 +100,24 @@ test('mixed order: no 0% rate named on the goods, untaxed shipping is still held
   const r = await reconcile(wc, [mixedLines[0]])
   assert.notEqual(r.unreconciledReason, null)
 })
+
+test('export order: untaxed unnamed shipping uses the export Zero Rated rate, not the goods-named NONE rate', async () => {
+  const { resolveWcShippingTaxRate } = await orderImport()
+  const NONE = { taxRateId: 'r-duties', accountingTaxType: 'NONE', taxRateValue: 0, source: 'mapped' as const }
+  const STD = { taxRateId: 'r-std', accountingTaxType: 'OUTPUT2', taxRateValue: 0.2, source: 'mapped' as const }
+  const ZERO = { taxRateId: 'r-zero', accountingTaxType: 'ZERORATEDOUTPUT', taxRateValue: 0, source: 'mapped' as const }
+  const base = { shippingLines: [{ total_tax: '0.00', taxes: [] }], shippingNetForeign: 10, rateById: new Map(), orderDefault: STD, namedZeroRates: [NONE], currency: 'USD' }
+  assert.equal(resolveWcShippingTaxRate({ ...base, exportZeroRate: ZERO }).taxType, 'ZERORATEDOUTPUT')
+  assert.equal(resolveWcShippingTaxRate(base).taxType, 'NONE')
+})
+
+test('an UNMAPPED rate named on the shipping line stays unresolved (no goods-named fallback)', async () => {
+  const r = await reconcile(mixed(ship([{ id: 777, total: '0' }])), mixedLines)
+  assert.notEqual(r.unreconciledReason, null)
+})
+
+test('a fee line on the 0% rate does not count as a goods-named rate', async () => {
+  const wc = order({ line_items: [goods(1, 5, '100.00', '20.00')], fee_lines: [{ id: 4, name: 'Duty', total: '5.00', total_tax: '0', taxes: [{ id: 182, total: '0' }] }], shipping_lines: ship([]), tax_lines: [tl(5, '20.00'), tl(182)] })
+  const r = await reconcile(wc, [mixedLines[0], { ...mappedLine, sku: 'F', unitPriceForeign: 5, externalTaxRateId: 182, isFeeLine: true } as never])
+  assert.notEqual(r.unreconciledReason, null)
+})
