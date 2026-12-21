@@ -884,3 +884,18 @@ test('password binding: a stored password with no binding, or bound to another s
   state.settings.set('wc_erasure_api_password_url', 'HTTPS://Shop.Example.com/')
   assert.equal((await requestWooErasure('a@b.co')).status, 'completed', 'the same storefront written differently is the same storefront')
 })
+
+test('password binding: scheme and host compare ignoring case, but a different PATH case is a different storefront', async () => {
+  reset()
+  state.settings.set('wc_url', 'https://shop.example.com/Store')
+  state.settings.set('wc_erasure_api_password_url', 'HTTPS://Shop.Example.com/Store/')
+  assert.equal((await requestWooErasure('a@b.co')).status, 'completed', 'only scheme, host and a trailing slash differ')
+
+  reset()
+  state.settings.set('wc_url', 'https://shop.example.com/Store')
+  state.settings.set('wc_erasure_api_password_url', 'https://shop.example.com/store')
+  const other = await requestWooErasure('a@b.co')
+  assert.equal(other.status, 'not_configured')
+  assert.match((other as { error: string }).error, /different storefront/i)
+  assert.equal(state.fetchCalls.length, 0)
+})
