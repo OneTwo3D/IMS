@@ -209,8 +209,9 @@ export async function getSupplier(id: string): Promise<SupplierRow | null> {
   return mapSupplier(s, avgMap.get(id) ?? { days: null, count: 0 })
 }
 
-export async function createSupplier(input: SupplierInput): Promise<{ success: boolean; supplier?: SupplierRow; error?: string }> {
-  await requirePermission('purchasing.create')
+export async function createSupplier(input: SupplierInput, system?: SystemImportContext): Promise<{ success: boolean; supplier?: SupplierRow; error?: string }> {
+  // A system-actor context (the Qoblex delta sync) replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
+  if (system?.systemImportToken !== SYSTEM_IMPORT) await requirePermission('purchasing.create')
   try {
     const baseCurrency = await getBaseCurrencyCode()
     const normalizedCountry = input.country ? (toIsoCountryCode(input.country) ?? input.country.trim()) : null
@@ -242,11 +243,11 @@ export async function createSupplier(input: SupplierInput): Promise<{ success: b
       select: SUPPLIER_SELECT,
     })
     })
-    revalidatePath('/purchase-orders')
-    await logActivity({ entityType: 'SUPPLIER', entityId: s.id, tag: 'purchase', action: 'created', description: `Created supplier: ${input.name}` })
+    if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
+    await logActivity(withSystemActor({ entityType: 'SUPPLIER', entityId: s.id, tag: 'purchase', action: 'created', description: `Created supplier: ${input.name}` }, system))
     return { success: true, supplier: mapSupplier(s) }
   } catch (e) {
-    await logActivity({ entityType: 'SUPPLIER', tag: 'purchase', action: 'created', level: 'ERROR', description: `Failed to create supplier: ${String(e)}` })
+    await logActivity(withSystemActor({ entityType: 'SUPPLIER', tag: 'purchase', action: 'created', level: 'ERROR', description: `Failed to create supplier: ${String(e)}` }, system))
     return { success: false, error: String(e) }
   }
 }

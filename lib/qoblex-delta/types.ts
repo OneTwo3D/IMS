@@ -68,6 +68,8 @@ export interface QxPurchaseOrder {
   receiving_status?: string | null
   type?: string | null
   currency?: string | null
+  is_tax_inclusive?: boolean | null
+  due_date?: string | null
   shipping_location_id?: number | null
   supplier?: { id?: number | null; name?: string | null } | null
   supplier_reference?: string | null
@@ -89,10 +91,12 @@ export interface QxGoodsReceiptDetail {
   line_items?: Array<{ product_variant?: QxVariantRef | null; quantity?: number | null; order_item?: { id?: number | null } | null }> | null
 }
 
+export interface QxUser { id: number; name?: string | null; is_virtual?: boolean | null; is_deleted?: boolean | null }
+
 export type DeltaClass = 'apply-adjustment' | 'apply-receipt' | 'apply-new-po' | 'apply-transfer' | 'report-only' | 'ignore-sale-or-integration'
 export type DeltaKind = 'adjustment' | 'goods-receipt' | 'purchase-order' | 'transfer' | 'supplier-return'
 
-export interface DeltaLine { sku: string | null; quantity: number | null; variance?: number | null; previous?: number | null; cost?: number | null; poLineId?: number | null }
+export interface DeltaLine { sku: string | null; quantity: number | null; variance?: number | null; previous?: number | null; cost?: number | null; discountPct?: number | null; poLineId?: number | null }
 
 export interface DeltaRecord {
   class: DeltaClass
@@ -107,6 +111,12 @@ export interface DeltaRecord {
   unrecognised?: boolean
   /** The fields that decided the class: ids, types, statuses, reasons, names of keywords matched. Never customer data. */
   evidence: Record<string, unknown>
+  /** The IMS AdjustmentReason name an `apply-adjustment` is booked under (from the reason table). */
+  imsReason?: string
+  /** A purchase order: a fingerprint of its status, supplier, currency and lines, stored when applied so a later change is reported, not re-applied. */
+  fingerprint?: string
+  /** A transfer seen, by dates alone, not to have left its source location at the cut-off. Recorded when applying so a later completion can be copied. */
+  notLeftAtCutoff?: boolean
   location?: string | null
   fromLocation?: string | null
   toLocation?: string | null
@@ -123,5 +133,9 @@ export interface DeltaSnapshot {
   adjustments: Array<{ row: QxAdjustmentListRow; detail: QxAdjustmentDetail | null; items: QxAdjustmentItem[] }>
   transfers: Array<{ row: QxTransferListRow; detail: QxTransferDetail | null }>
   purchaseOrders: QxPurchaseOrder[]
+  /** Qoblex users by id, read once each (GET /v1/users/{id}); a user that could not be read is absent. */
+  users: Record<string, QxUser>
+  /** Ids of pre-cutoff transfers IMS has recorded as not having left their source at the cut-off. */
+  transfersNotLeftAtCutoff: ReadonlySet<string>
   receipts: Array<{ poId: number; poNumber: string | null; summary: QxGoodsReceiptSummary; detail: QxGoodsReceiptDetail | null }>
 }

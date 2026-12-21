@@ -7179,3 +7179,23 @@ model AllocatedLevelItem {
   @@index([connector, accountCode, status])
   @@map("allocated_level_items")
 }
+
+/// Exactly-once record of what the Qoblex delta sync (parallel run only) has copied from Qoblex into IMS: one row per Qoblex record, written in the same
+/// transaction as the IMS write where there is one, so a record that was applied is never applied again. `sourceKind` names the Qoblex record kind
+/// (adjustment, goods-receipt, purchase-order, transfer) or an observation row ('transfer-at-cutoff': a transfer seen not to have left its source at the opening-stock
+/// cut-off). `lineKey` is '' for the record itself. `sourceRevision` is the Qoblex revision stamp (or, for a purchase order, a fingerprint of its lines) read when it was applied, so a
+/// record that changes afterwards is reported and not applied a second time. No customer data.
+model QoblexDeltaApplied {
+  id             String   @id @default(cuid())
+  sourceKind     String   @map("source_kind")
+  sourceId       String   @map("source_id")
+  lineKey        String   @default("") @map("line_key")
+  sourceRevision String?  @map("source_revision")
+  imsRef         String?  @map("ims_ref")
+  runId          String   @map("run_id")
+  appliedAt      DateTime @default(now()) @map("applied_at")
+
+  @@unique([sourceKind, sourceId, lineKey])
+  @@index([runId])
+  @@map("qoblex_delta_applied")
+}

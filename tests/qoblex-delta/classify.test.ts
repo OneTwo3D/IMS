@@ -16,7 +16,7 @@ import { createQoblexClient } from '../../lib/first-load/qoblex-api/client.ts'
 const CUTOFF = new Date('2026-12-19T18:40:00Z')
 const AFTER = '2026-12-20T09:00:00Z'
 const BEFORE = '2026-12-18T09:00:00Z'
-const base = (): DeltaSnapshot => ({ cutoff: CUTOFF, locations: [{ id: 1, name: '1 MIL1', type: 'Warehouse' }], adjustmentReasons: ['Damaged units'], adjustments: [], transfers: [], purchaseOrders: [], receipts: [] })
+const base = (): DeltaSnapshot => ({ cutoff: CUTOFF, locations: [{ id: 1, name: '1 MIL1', type: 'Warehouse' }], adjustmentReasons: ['Damaged units'], adjustments: [], transfers: [], purchaseOrders: [], receipts: [], users: { '7': { id: 7, is_virtual: false }, '9': { id: 9, is_virtual: true } }, transfersNotLeftAtCutoff: new Set<string>() })
 const item = (sku: string, variance: number) => ({ id: 1, product_variant: { sku }, quantity: 5, quantity_variance: variance, previous_quantity: 5 - variance, cost: 2, operation: 'Set' })
 const adj = (over: Record<string, unknown>, detail: Record<string, unknown> = {}, items = [item('A', 2)]) => ({ row: { id: 10, number: '10', created_at: AFTER, reason: 'Manual Update', status: 'Authorized', type: 'Simple', location: { id: 1, name: '1 MIL1' }, ...over }, detail: { id: 10, agents: [], comments: null, author_id: 7, ...detail }, items })
 const classes = (s: DeltaSnapshot) => classifySnapshot(s).map((r) => `${r.kind}:${r.class}`)
@@ -94,7 +94,36 @@ test('the command never sends anything but GET and writes only the two report fi
     assert.equal(JSON.parse(readFileSync(path.join(out, 'delta-report.json'), 'utf8')).mode, 'dry-run')
     assert.match(stdout, /apply-adjustment: 0/)
     // a non-GET can not even be asked of the client
-    assert.equal(await runDeltaSyncCli(['--out', path.join(dir, 'x'), '--apply'], { stdout: () => {}, stderr: () => {} }), 2)
+    assert.equal(await runDeltaSyncCli(['--out', path.join(dir, 'x'), '--bogus'], { stdout: () => {}, stderr: () => {} }), 2)
     assert.equal(await runDeltaSyncCli(['--out', path.join(dir, 'y')], { stdout: () => {}, stderr: () => {} }, { readCutoff: async () => null }), 6)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a virtual Qoblex user is an integration: ignored; an unreadable author is report-only; the owner and the Claude API user are applied', () => {
+  const s = base()
+  s.users['15807'] = { id: 15807, is_virtual: false }
+  s.users['25488'] = { id: 25488, is_virtual: false }
+  s.adjustments = [adj({ id: 1 }, { author_id: 9 }), adj({ id: 2 }, { author_id: 404 }), adj({ id: 3 }, { author_id: 15807 }), adj({ id: 4 }, { author_id: 25488 })]
+  const out = classifySnapshot(s)
+  assert.deepEqual(out.map((r) => r.class), ['ignore-sale-or-integration', 'report-only', 'apply-adjustment', 'apply-adjustment'])
+  assert.equal(out[0].evidence.authorIsVirtual, true)
+})
+test('the reason decides the IMS reason; return of goods, stock transfer and unknown reasons are report-only', () => {
+  const s = base()
+  s.adjustments = [adj({ id: 1, reason: 'Damaged units' }), adj({ id: 2, reason: 'Return of goods' }), adj({ id: 3, reason: 'Stock Transfer' }), adj({ id: 4, reason: 'Something new' })]
+  const out = classifySnapshot(s)
+  assert.deepEqual(out.map((r) => r.class), ['apply-adjustment', 'report-only', 'report-only', 'report-only'])
+  assert.equal(out[0].imsReason, 'Damaged / written off')
+})
+test('a transfer created before the cut-off is copied whole only if it is shown not to have left its source', () => {
+  const s = base()
+  const t = (over: Record<string, unknown>) => ({ row: { id: 1, number: 'TR-1', status: 'Received', created_at: BEFORE, updated_at: AFTER, received_at: AFTER, source_location: { name: 'A' }, destination_location: { name: 'B' }, ...over }, detail: { id: 1, comments: null, line_items: [{ product_variant: { sku: 'S' }, quantity: 3 }] } })
+  // untouched draft: provably not left; untouched in transit: left; completed after the cut-off with no record: cannot be shown; with a record: copied
+  s.transfers = [t({ id: 1, status: 'Draft', updated_at: BEFORE, received_at: null }), t({ id: 2, status: 'InTransit', updated_at: BEFORE, received_at: null }), t({ id: 3 }), t({ id: 4 })]
+  s.transfersNotLeftAtCutoff = new Set(['4'])
+  const out = classifySnapshot(s)
+  assert.deepEqual(out.map((r) => r.class), ['report-only', 'report-only', 'report-only', 'apply-transfer'])
+  assert.equal(out[0].notLeftAtCutoff, true)
+  assert.equal(out[1].notLeftAtCutoff, undefined)
+  assert.equal(out[2].evidence.stateAtCutoff, 'unknown')
 })

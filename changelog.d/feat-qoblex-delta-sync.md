@@ -1,4 +1,5 @@
-### Qoblex delta sync: dry-run classification of changes after the opening-stock cut-off (inventory)
-- New read-only command `npm run qoblex-delta-sync` reads every Qoblex stock adjustment, goods receipt, new purchase order and transfer created or changed after the opening-stock cut-off (from IMS, or `--since`) and classifies each one: would be applied, report only (with the reason) or ignored as a sale or integration movement. It writes a JSON and a CSV report. Only GET requests are ever sent to Qoblex and nothing is written to IMS. Applying the changes comes in a later change.
+### Qoblex delta sync for the parallel run: dry-run classification and an exactly-once apply (inventory)
+- New command `npm run qoblex-delta-sync` reads every Qoblex stock adjustment, goods receipt, new purchase order and transfer created or changed after the opening-stock cut-off (from IMS, or `--since`) and classifies each one: copied, report only (with the reason) or ignored as a sale or integration movement (including anything written by a virtual Qoblex user). It writes a JSON and a CSV report and, by default, changes nothing. Only GET requests are ever sent to Qoblex.
+- With `--apply` it copies the records into IMS through the domain services (new suppliers and POs, goods receipts at Qoblex cost with FX per event, stock adjustments by an explicit reason table, transfers), each at most once, recorded in the new `qoblex_delta_applied` table. Outbound stays held: no stock push, no connector call. The purchase-order, transfer and supplier actions gained an optional system-actor context for this.
 
-Docs: docs/first-load-apply.md (Qoblex delta sync dry run).
+Docs: docs/first-load-apply.md (Qoblex delta sync).

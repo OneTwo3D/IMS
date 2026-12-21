@@ -6,6 +6,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { enqueueStockSync } from '@/lib/shopping'
+import { SYSTEM_IMPORT, withSystemActor, type SystemImportContext } from '@/lib/first-load/apply/system-import-capability'
 import { lockStockLevels } from '@/lib/domain/sales/allocation-service'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 import { releaseOverallocations } from '@/lib/fulfillment/overallocation-rebalancer'
@@ -286,8 +287,11 @@ export async function createTransfer(
   notes?: string,
   reference?: string,
   options?: TransferOptions,
+  system?: SystemImportContext,
 ): Promise<TransferResult> {
-  const session = await requirePermission('stock_control.transfer')
+  // A system-actor context (the Qoblex delta sync) replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
+  let session: Awaited<ReturnType<typeof requirePermission>> | null = null
+  if (system?.systemImportToken !== SYSTEM_IMPORT) session = await requirePermission('stock_control.transfer')
   if (fromWarehouseId === toWarehouseId) {
     return { message: 'Source and destination warehouses must be different.' }
   }
@@ -344,7 +348,7 @@ export async function createTransfer(
           toWarehouseId,
           notes: notes || null,
           skipWmsGoodsIn,
-          skipWmsGoodsInById: skipWmsGoodsIn ? session.user.id : null,
+          skipWmsGoodsInById: skipWmsGoodsIn ? session?.user.id ?? null : null,
           lines: {
             create: validLines.map((l) => ({
               productId: l.productId,
@@ -375,29 +379,29 @@ export async function createTransfer(
       }
     }
     if (!transfer) throw new Error('Failed to create transfer after reference retries.')
-    revalidatePath('/stock-control/transfers')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/stock-control/transfers')
 
     const mapped = await mapRow(transfer)
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_TRANSFER',
       entityId: transfer.id,
       action: 'created',
       tag: 'stock',
       description: `Created transfer from ${mapped.fromWarehouseName} to ${mapped.toWarehouseName}`,
-    })
+    }, system))
     if (skipWmsGoodsIn) await logSkipWmsGoodsIn(transfer.id, mapped)
 
     return { success: true, transfer: mapped }
   } catch (e) {
     console.error(e)
 
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_TRANSFER',
       action: 'create_failed',
       tag: 'stock',
       level: 'ERROR',
       description: e instanceof Error ? e.message : 'Failed to create transfer.',
-    })
+    }, system))
 
     return { message: e instanceof Error ? e.message : 'Failed to create transfer.' }
   }
@@ -527,9 +531,9 @@ export async function updateTransferDraft(
 // Dispatch (DRAFT → IN_TRANSIT): books stock out of source warehouse
 // ---------------------------------------------------------------------------
 
-export async function dispatchTransfer(id: string): Promise<TransferResult> {
+export async function dispatchTransfer(id: string, system?: SystemImportContext): Promise<TransferResult> {
   try {
-    await requirePermission('stock_control.transfer')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) await requirePermission('stock_control.transfer')
     await db.$transaction(async (tx) => {
       // Lock the transfer row to prevent concurrent dispatch
       await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
@@ -673,27 +677,29 @@ export async function dispatchTransfer(id: string): Promise<TransferResult> {
       if (updated.count === 0) throw new Error('Transfer was already dispatched')
     }, STOCK_TX_OPTIONS)
 
-    revalidatePath('/stock-control/transfers')
-    revalidatePath('/inventory')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) {
+      revalidatePath('/stock-control/transfers')
+      revalidatePath('/inventory')
+    }
 
     const dispatched = await db.stockTransfer.findUnique({
       where: { id },
       select: { reference: true, fromWarehouseId: true, fromWarehouse: { select: { name: true } }, toWarehouse: { select: { name: true } }, lines: { select: { id: true } } },
     })
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_TRANSFER',
       entityId: id,
       action: 'dispatched',
       tag: 'stock',
       description: `Dispatched transfer from ${dispatched?.fromWarehouse.name ?? id} to ${dispatched?.toWarehouse.name ?? id}`,
-    })
-    await logActivity({
+    }, system))
+    await logActivity(withSystemActor({
       entityType: 'STOCK_ADJUSTMENT',
       entityId: id,
       action: 'transfer_out',
       tag: 'stock',
       description: `Transfer ${dispatched?.reference ?? id}: dispatched ${dispatched?.lines.length ?? 0} items from ${dispatched?.fromWarehouse.name ?? id}`,
-    })
+    }, system))
     const transferProducts = await db.stockTransferLine.findMany({
       where: { transferId: id },
       select: { productId: true },
@@ -712,7 +718,8 @@ export async function dispatchTransfer(id: string): Promise<TransferResult> {
       }
     }
 
-    try {
+    // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
+    if (system?.systemImportToken !== SYSTEM_IMPORT) try {
       await enqueueStockSync(dispatchedProductIds, 'IMS_CHANGE')
     } catch (syncError) {
       console.error(syncError)
@@ -723,14 +730,14 @@ export async function dispatchTransfer(id: string): Promise<TransferResult> {
     console.error(e)
     const msg = toInventoryConstraintMessage(e, 'Failed to dispatch transfer.')
 
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_TRANSFER',
       entityId: id,
       action: 'dispatch_failed',
       tag: 'stock',
       level: 'ERROR',
       description: msg,
-    })
+    }, system))
 
     return { message: msg }
   }
@@ -857,9 +864,9 @@ async function applyTransferLineReceipt(
 }
 
 
-export async function receiveTransfer(id: string): Promise<TransferResult> {
+export async function receiveTransfer(id: string, system?: SystemImportContext): Promise<TransferResult> {
   try {
-    await requirePermission('stock_control.transfer')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) await requirePermission('stock_control.transfer')
     await db.$transaction(async (tx) => {
       // Lock the transfer row to prevent concurrent receive
       await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
@@ -965,27 +972,29 @@ export async function receiveTransfer(id: string): Promise<TransferResult> {
       if (updated.count === 0) throw new Error('Transfer was already received')
     }, STOCK_TX_OPTIONS)
 
-    revalidatePath('/stock-control/transfers')
-    revalidatePath('/inventory')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) {
+      revalidatePath('/stock-control/transfers')
+      revalidatePath('/inventory')
+    }
 
     const received = await db.stockTransfer.findUnique({
       where: { id },
       select: { reference: true, toWarehouse: { select: { name: true } }, lines: { select: { id: true } } },
     })
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_TRANSFER',
       entityId: id,
       action: 'received',
       tag: 'stock',
       description: `Received transfer at ${received?.toWarehouse.name ?? id}`,
-    })
-    await logActivity({
+    }, system))
+    await logActivity(withSystemActor({
       entityType: 'STOCK_ADJUSTMENT',
       entityId: id,
       action: 'transfer_in',
       tag: 'stock',
       description: `Transfer ${received?.reference ?? id}: received ${received?.lines.length ?? 0} items at ${received?.toWarehouse.name ?? id}`,
-    })
+    }, system))
     const receivedTransferProducts = await db.stockTransferLine.findMany({
       where: { transferId: id },
       select: { productId: true },
@@ -1002,7 +1011,8 @@ export async function receiveTransfer(id: string): Promise<TransferResult> {
       console.error(allocError)
     }
 
-    try {
+    // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
+    if (system?.systemImportToken !== SYSTEM_IMPORT) try {
       await enqueueStockSync(receivedProductIds, 'IMS_CHANGE')
     } catch (syncError) {
       console.error(syncError)
@@ -1013,14 +1023,14 @@ export async function receiveTransfer(id: string): Promise<TransferResult> {
     console.error(e)
     const msg = toInventoryConstraintMessage(e, 'Failed to receive transfer.')
 
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_TRANSFER',
       entityId: id,
       action: 'receive_failed',
       tag: 'stock',
       level: 'ERROR',
       description: msg,
-    })
+    }, system))
 
     return { message: msg }
   }

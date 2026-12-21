@@ -1,5 +1,5 @@
-import type { QoblexClient } from '../first-load/qoblex-api/client'
-import type { DeltaSnapshot, QxAdjustmentDetail, QxAdjustmentItem, QxAdjustmentListRow, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail, QxTransferListRow } from './types'
+import { QoblexApiError, type QoblexClient } from '../first-load/qoblex-api/client'
+import type { DeltaSnapshot, QxUser, QxAdjustmentDetail, QxAdjustmentItem, QxAdjustmentListRow, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail, QxTransferListRow } from './types'
 
 /**
  * READ-ONLY pull of everything the delta sync classifies. Only GET requests exist on the client (it refuses every other method before anything is
@@ -8,7 +8,12 @@ import type { DeltaSnapshot, QxAdjustmentDetail, QxAdjustmentItem, QxAdjustmentL
  * The list endpoints are walked in full and filtered here, because the server-side filter syntax is not worth guessing at against a live account
  * (an unsupported filter is answered 422). Details are fetched ONLY for records inside the window, so the request count stays small.
  */
-export interface PullOptions { cutoff: Date; log?: (line: string) => void }
+export interface PullOptions {
+  cutoff: Date
+  /** Ids of pre-cutoff transfers IMS recorded as not having left their source at the cut-off (empty without a database). */
+  transfersNotLeftAtCutoff?: ReadonlySet<string>
+  log?: (line: string) => void
+}
 
 const after = (value: string | null | undefined, cutoff: Date): boolean => {
   if (!value || value.startsWith('0001-')) return false
@@ -42,10 +47,28 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
   const trList = await client.getPaged<QxTransferListRow>('/v1/transfers', 'lines')
   const transfers: DeltaSnapshot['transfers'] = []
   for (const row of trList.records) {
-    if (!after(row.created_at, cutoff) && !after(row.updated_at, cutoff)) continue
+    // Also every transfer still open (Draft or InTransit): where it stood at the cut-off decides whether a later completion may be copied.
+    const open = row.status === 'Draft' || row.status === 'InTransit'
+    if (!after(row.created_at, cutoff) && !after(row.updated_at, cutoff) && !open) continue
     transfers.push({ row, detail: await client.get<QxTransferDetail>(`/v1/transfers/${row.id}`) })
   }
   log(`transfers listed=${trList.count} kept=${transfers.length}`)
+
+  // Authors of the adjustments and transfers in the window, each read once: a virtual user is an integration.
+  const users: Record<string, QxUser> = {}
+  const authorIds = new Set<number>()
+  for (const a of adjustments) if (a.detail?.author_id != null) authorIds.add(a.detail.author_id)
+  for (const t of transfers) if (t.detail?.author_id != null) authorIds.add(t.detail.author_id)
+  for (const id of [...authorIds].sort((x, y) => x - y)) {
+    try {
+      users[String(id)] = await client.get<QxUser>(`/v1/users/${id}`)
+    } catch (error) {
+      // A user the key may not read is left out; the adjustment it wrote is then report-only, never applied. Any other refusal still stops the run.
+      if (error instanceof QoblexApiError && (error.status === 403 || error.status === 404)) { log(`user ${id} not readable (HTTP ${error.status})`); continue }
+      throw error
+    }
+  }
+  log(`users read=${authorIds.size}`)
 
   const poList = await client.getPaged<QxPurchaseOrder>('/v1/purchase_orders', 'lines', { expand: 'supplier,grns,line_items.product_variant' })
   const purchaseOrders = poList.records.filter((po) => after(po.created_at, cutoff) || after(po.last_updated_at, cutoff))
@@ -61,5 +84,5 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
     }
   }
   log(`purchase_orders listed=${poList.count} kept=${purchaseOrders.length} receipts=${receipts.length}`)
-  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, receipts }
+  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set() }
 }
