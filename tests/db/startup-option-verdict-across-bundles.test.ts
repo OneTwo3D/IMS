@@ -383,8 +383,39 @@ async function askBuiltServer(databaseUrl: string, timeoutMs = 90_000): Promise<
     stderr += chunk.toString()
   })
 
+  // END-OF-OUTPUT, NOT A SLEEP. The log is only complete once the child has exited AND both of its
+  // pipes have reached end-of-file, which is exactly what `close` reports (`exit` can fire while
+  // output is still buffered). Callers assert on the log, including NEGATIVE assertions that pass
+  // vacuously on a partial one, so the log is returned only after this has resolved. A child that
+  // will not close is a failure by name, carrying what was collected, never a silent snapshot.
+  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
+  const drain = async (): Promise<void> => {
+    let timedOut = false
+    const waitFor = async (ms: number): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined
+      const expired = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          resolve()
+        }, ms)
+      })
+      await Promise.race([closed, expired])
+      clearTimeout(timer)
+    }
+    child.kill('SIGTERM')
+    await waitFor(10_000)
+    if (!timedOut) return
+    timedOut = false
+    child.kill('SIGKILL')
+    await waitFor(10_000)
+    if (timedOut) {
+      throw new Error(`askBuiltServer: the server did not close its output after SIGTERM and SIGKILL; collected so far: ${stderr.slice(-4000)}`)
+    }
+  }
+
   const deadline = Date.now() + timeoutMs
   let reached = false
+  let status: number | null = null
   try {
     while (Date.now() < deadline) {
       if (child.exitCode !== null) break
@@ -403,25 +434,16 @@ async function askBuiltServer(databaseUrl: string, timeoutMs = 90_000): Promise<
       }
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
-    if (!reached) return { status: null, stderr, reached }
-
-    const response = await fetch(`http://127.0.0.1:${port}/api/notifications`, { signal: AbortSignal.timeout(20_000) })
-    // Give the server a moment to flush the stack trace behind a 500.
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    return { status: response.status, stderr, reached }
+    if (reached) {
+      const response = await fetch(`http://127.0.0.1:${port}/api/notifications`, { signal: AbortSignal.timeout(20_000) })
+      status = response.status
+    }
   } finally {
-    child.kill('SIGTERM')
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL')
-        resolve(undefined)
-      }, 5_000)
-      child.once('exit', () => {
-        clearTimeout(timer)
-        resolve(undefined)
-      })
-    })
+    // Stop the child and wait for the complete log before anything reads it. This also runs when a
+    // fetch above threw, so a failing run never leaks the server.
+    await drain()
   }
+  return { status, stderr, reached }
 }
 
 /**
