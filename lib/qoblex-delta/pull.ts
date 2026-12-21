@@ -81,7 +81,9 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
     for (const summary of po.good_receipts ?? []) {
       // Draft receipts are listed without a detail read; an authorised one is read only when it could be after the cut-off.
       let detail: QxGoodsReceiptDetail | null = null
-      if (summary.status !== 'Draft' && after(summary.received_at, cutoff)) {
+      // No usable received_at in the summary: the detail is read too, so its authorized_at can be checked against the cut-off instead of the receipt silently dropping out.
+      const summaryDated = !!summary.received_at && !summary.received_at.startsWith('0001-') && !Number.isNaN(Date.parse(summary.received_at))
+      if (summary.status !== 'Draft' && (!summaryDated || after(summary.received_at, cutoff))) {
         detail = await client.get<QxGoodsReceiptDetail>(`/v1/purchase_orders/${po.id}/goods_receipt_notes/${summary.id}`)
       }
       receipts.push({ poId: po.id, poNumber: po.number ?? null, summary, detail })

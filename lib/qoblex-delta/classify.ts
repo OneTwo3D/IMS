@@ -9,9 +9,13 @@ import type { DeltaLine, DeltaRecord, DeltaSnapshot, QxAdjustmentItem, QxGoodsRe
  * Anything no rule recognises is report-only with `unrecognised: true`, never applied.
  */
 
-const SALE_REASON = /\b(sale|sales|order|fulfil|fulfill|dispatch|shipment|shipped|mintsoft|woo|shopify)\b/i // wms-connector-boundary-ok: 2026-12-21: matches the names of Qoblex-side integrations in Qoblex data, not a WMS connector
-const INTEGRATION_TEXT = /\b(mintsoft|woocommerce|woo commerce|shopify|integration|sale order|sales order)\b/i // wms-connector-boundary-ok: 2026-12-21: matches the names of Qoblex-side integrations in Qoblex data, not a WMS connector
-const INTEGRATION_NAME = /mintsoft|woo/i // wms-connector-boundary-ok: 2026-12-21: matches the names of Qoblex-side integrations in Qoblex data, not a WMS connector
+// ONE list of sales-integration names, shared by the adjustment rules (reason / comment text) and the PO rule (sync_summary.integration_name) so they cannot drift.
+const INTEGRATION_WORDS = 'mintsoft|woo ?commerce|woo|shopify' // wms-connector-boundary-ok: 2026-12-21: matches the names of Qoblex-side integrations in Qoblex data, not a WMS connector
+const SALE_REASON = new RegExp(`\\b(sale|sales|order|fulfil|fulfill|dispatch|shipment|shipped|${INTEGRATION_WORDS})\\b`, 'i')
+const INTEGRATION_TEXT = new RegExp(`\\b(${INTEGRATION_WORDS}|integration|sale order|sales order)\\b`, 'i')
+const INTEGRATION_NAME = new RegExp(INTEGRATION_WORDS, 'i')
+/** True when a PO's sync_summary.integration_name names a sales integration (Mintsoft, WooCommerce, Shopify). */
+export const isSalesIntegrationName = (name: string | null | undefined): boolean => !!name && INTEGRATION_NAME.test(name)
 /** Adjustment types the rules know. */
 const KNOWN_ADJUSTMENT_TYPES = new Set(['Simple'])
 
@@ -140,6 +144,24 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
     const base = { kind: 'purchase-order' as const, fingerprint, sourceId: String(po.id), number: s(po.number), revision: s(po.last_updated_at) ?? s(po.created_at), supplier, poNumber: s(po.number), currency: s(po.currency), location: po.shipping_location_id != null ? locName.get(po.shipping_location_id) ?? `unknown location ${po.shipping_location_id}` : null, lines: poLines(po) }
     const evidence: Record<string, unknown> = { type: po.type ?? null, status: po.status ?? null, receivingStatus: po.receiving_status ?? null, createdAt: po.created_at ?? null, lastUpdatedAt: po.last_updated_at ?? null, integration, hasDropShip: po.drop_ship_order != null, pricesIncludeVat: po.is_tax_inclusive === true, lineCount: (po.line_items ?? []).length, customLineCount: (po.custom_lines ?? []).length }
 
+    // The PO-level verdict is computed FIRST and governs its receipts: a receipt on an excluded or report-only PO is never applied, whatever the loop order.
+    const hasPoLines = base.lines.length > 0 && !base.lines.some((l) => l.sku === null || l.quantity === null)
+    const priceKnown = base.lines.every((l) => typeof l.cost === 'number' && Number.isFinite(l.cost))
+    type Verdict = { class: 'ignore-sale-or-integration' | 'report-only' | 'apply-new-po'; reason: string; unrecognised?: boolean }
+    let verdict: Verdict | null = null // null: a PO that existed at the cut-off and is not excluded (its receipts may apply to the IMS copy)
+    if (isSalesIntegrationName(integration)) verdict = { class: 'ignore-sale-or-integration', reason: 'PO synced from a sales integration (never copied)' }
+    else if (po.type === 'DropShipPo' || po.drop_ship_order != null) verdict = { class: 'report-only', reason: 'drop-ship PO raised for a sale order: not copied' }
+    else if (po.type === 'FreightPO') verdict = { class: 'report-only', reason: 'freight PO (landed cost only, no stock lines): costs are not copied' }
+    else if (po.type !== 'RegularPO') verdict = { class: 'report-only', unrecognised: true, reason: `unrecognised PO type ${JSON.stringify(po.type ?? null)}` }
+    else if (created) {
+      if (po.status === 'Draft') verdict = { class: 'report-only', reason: 'draft PO; copied once it is Open' }
+      else if (po.status !== 'Open' && po.status !== 'Closed') verdict = { class: 'report-only', unrecognised: true, reason: `unrecognised PO status ${JSON.stringify(po.status ?? null)}` }
+      else if (!hasPoLines) verdict = { class: 'report-only', reason: 'PO has no lines or a line has no SKU/quantity' }
+      else if (!priceKnown) verdict = { class: 'report-only', reason: 'line price unknown: a PO line has no numeric price, so it is never copied (a missing price is not a zero cost)' }
+      else if (po.supplier?.id == null || !base.supplier.name) verdict = { class: 'report-only', reason: 'PO has no supplier' }
+      else verdict = { class: 'apply-new-po', reason: 'PO created after the cut-off (supplier created too if IMS has none of that name)' }
+    }
+
     // Receipts (every PO in the window; a receipt is judged by ITS authorisation time, not the PO's).
     let latestReceiptAt = 0
     for (const r of receiptsByPo.get(po.id) ?? []) {
@@ -149,11 +171,16 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
         out.push({ class: 'report-only', kind: 'goods-receipt', sourceId: String(r.summary.id), number: s(r.summary.number), revision: s(dtl?.created_at), reason: 'draft goods receipt on a PO changed after the cut-off; copied once authorised', evidence: { poNumber: po.number ?? null, status: r.summary.status ?? null }, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? null : null, poNumber: s(po.number), lines: dtl ? receiptLines(dtl) : [] })
         continue
       }
+      if (t(authorizedAt) === null) {
+        out.push({ class: 'report-only', kind: 'goods-receipt', sourceId: String(r.summary.id), number: s(r.summary.number), revision: null, reason: 'goods receipt has no readable authorisation time, so it cannot be dated against the cut-off; not applied', evidence: { poNumber: po.number ?? null, status: r.summary.status ?? null }, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? null : null, poNumber: s(po.number), lines: dtl ? receiptLines(dtl) : [] })
+        continue
+      }
       if (!after(authorizedAt, snapshot.cutoff)) continue
       latestReceiptAt = Math.max(latestReceiptAt, t(authorizedAt) ?? 0)
       const rEvidence = { poNumber: po.number ?? null, poId: po.id, status: dtl?.status ?? r.summary.status ?? null, authorizedAt, locationId: r.summary.location_id ?? null, comments: null }
       const rBase = { kind: 'goods-receipt' as const, sourceId: String(r.summary.id), number: s(r.summary.number), revision: authorizedAt, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? `unknown location ${r.summary.location_id}` : null, poNumber: s(po.number), supplier, currency: s(po.currency), lines: dtl ? receiptLines(dtl) : [] }
-      if (integration && INTEGRATION_NAME.test(integration)) { out.push({ ...rBase, class: 'ignore-sale-or-integration', reason: 'goods receipt on a PO synced from a sales integration', evidence: { ...rEvidence, integration } }); continue }
+      if (verdict?.class === 'ignore-sale-or-integration') { out.push({ ...rBase, class: 'ignore-sale-or-integration', reason: 'goods receipt on a PO synced from a sales integration', evidence: { ...rEvidence, integration } }); continue }
+      if (verdict && verdict.class !== 'apply-new-po') { out.push({ ...rBase, class: 'report-only', ...(verdict.unrecognised ? { unrecognised: true } : {}), reason: `goods receipt on a PO that is report-only (${verdict.reason}); not applied`, evidence: { ...rEvidence, poVerdict: verdict.reason } }); continue }
       if (!dtl) { out.push({ ...rBase, class: 'report-only', reason: 'goods receipt detail was not read', evidence: rEvidence }); continue }
       if (dtl.status !== 'Authorized') { out.push({ ...rBase, class: 'report-only', unrecognised: true, reason: `unrecognised goods receipt status ${JSON.stringify(dtl.status ?? null)}`, evidence: rEvidence }); continue }
       if (rBase.lines.length === 0 || rBase.lines.some((l) => l.sku === null || l.quantity === null)) { out.push({ ...rBase, class: 'report-only', reason: 'goods receipt has no lines or a line has no SKU/quantity', evidence: rEvidence }); continue }
@@ -164,17 +191,8 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       out.push({ class: 'report-only', kind: 'supplier-return', sourceId: String(sr.id ?? ''), number: s(sr.number), revision: s(po.last_updated_at), reason: 'supplier return: never written automatically', evidence: { poNumber: po.number ?? null, status: sr.status ?? null }, poNumber: s(po.number), supplier, lines: [] })
     }
 
-    if (integration && INTEGRATION_NAME.test(integration)) { out.push({ ...base, class: 'ignore-sale-or-integration', reason: 'PO synced from a sales integration (never copied)', evidence }); continue }
-    if (created) {
-      if (po.type === 'DropShipPo' || po.drop_ship_order != null) out.push({ ...base, class: 'report-only', reason: 'drop-ship PO raised for a sale order: not copied', evidence })
-      else if (po.type === 'FreightPO') out.push({ ...base, class: 'report-only', reason: 'freight PO (landed cost only, no stock lines): costs are not copied', evidence })
-      else if (po.type !== 'RegularPO') out.push({ ...base, class: 'report-only', unrecognised: true, reason: `unrecognised PO type ${JSON.stringify(po.type ?? null)}`, evidence })
-      else if (po.status === 'Draft') out.push({ ...base, class: 'report-only', reason: 'draft PO; copied once it is Open', evidence })
-      else if (po.status !== 'Open' && po.status !== 'Closed') out.push({ ...base, class: 'report-only', unrecognised: true, reason: `unrecognised PO status ${JSON.stringify(po.status ?? null)}`, evidence })
-      else if (base.lines.length === 0 || base.lines.some((l) => l.sku === null || l.quantity === null)) out.push({ ...base, class: 'report-only', reason: 'PO has no lines or a line has no SKU/quantity', evidence })
-      else if (po.supplier?.id == null || !base.supplier.name) out.push({ ...base, class: 'report-only', reason: 'PO has no supplier', evidence })
-      else out.push({ ...base, class: 'apply-new-po', reason: 'PO created after the cut-off (supplier created too if IMS has none of that name)', evidence })
-    } else {
+    if (verdict) { out.push({ ...base, ...verdict, evidence }); continue }
+    {
       // Existed at the cut-off. Its receipts were handled above; any other change is report-only. A PO update within 10 minutes of the latest new receipt is that receipt's own bookkeeping.
       const updatedMs = t(po.last_updated_at) ?? 0
       const explained = latestReceiptAt > 0 && updatedMs <= latestReceiptAt + 10 * 60_000

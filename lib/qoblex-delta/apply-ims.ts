@@ -132,6 +132,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
 
       let po = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true } })
       if (!po) {
+        if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return refuse('a PO line has no numeric price: never copied with a zero cost')
         const wanted = rec.supplier.name.trim()
         const suppliers = await db.supplier.findMany({ where: { name: { equals: wanted, mode: 'insensitive' } }, select: { id: true } })
         if (suppliers.length > 1) return refuse(`IMS has ${suppliers.length} suppliers named ${JSON.stringify(wanted)}`)
@@ -156,14 +157,14 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
           pricesIncludeVat: rec.evidence.pricesIncludeVat === true,
           lines: rec.lines.map((l, index) => {
             const productId = products.ids.get(l.sku as string) as string
-            const gross = (l.quantity as number) * (l.cost ?? 0)
+            const gross = (l.quantity as number) * (l.cost as number)
             const pct = typeof l.discountPct === 'number' ? l.discountPct : 0
             return {
               productId,
               sku: l.sku as string,
               productName: nameById.get(productId) ?? (l.sku as string),
               qty: l.quantity as number,
-              unitCostForeign: l.cost ?? 0,
+              unitCostForeign: l.cost as number,
               sortOrder: index,
               discountStr: pct > 0 ? `${pct}%` : null,
               discountAmount: pct > 0 ? Math.round(gross * pct) / 100 : 0,

@@ -163,3 +163,69 @@ test('PULL keeps a pre-cutoff adjustment that is Authorized now only when it was
   assert.ok(!requested.includes('/v1/adjustments/1/items'))
   assert.ok(!requested.includes('/v1/adjustments/3/items'))
 })
+
+// ---- Codex round 2 -------------------------------------------------------------------------------------------------------------------------------
+const grn = (id: number, over: Record<string, unknown> = {}) => ({ id, status: 'Received', location_id: 1, received_at: AFTER, ...over })
+const grnDetail = { id: 9, number: 'G1', status: 'Authorized', location_id: 1, authorized_at: AFTER, line_items: [{ product_variant: { sku: 'S' }, quantity: 2, order_item: { id: 1 } }] }
+const withReceipt = (poOver: Record<string, unknown>, receiptOver: Record<string, unknown> = {}) => {
+  const s = base()
+  s.purchaseOrders = [po({ good_receipts: [grn(9)], ...poOver })]
+  s.receipts = [{ poId: 100, poNumber: 'PO1', summary: grn(9, receiptOver), detail: grnDetail }]
+  return classifySnapshot(s)
+}
+test('a Shopify-synced PO and its receipt are ignored, like Mintsoft and WooCommerce; the PO matcher is the adjustment matcher', () => {
+  for (const name of ['Shopify', 'shopify-app', 'Mintsoft', 'WooCommerce']) {
+    const out = withReceipt({ sync_summary: { integration_name: name } })
+    assert.deepEqual(out.map((r) => `${r.kind}:${r.class}`), ['goods-receipt:ignore-sale-or-integration', 'purchase-order:ignore-sale-or-integration'], name)
+  }
+  const s = base()
+  s.adjustments = [adj({ id: 1, reason: 'Shopify order' }), adj({ id: 2 }, { comments: 'from Shopify' })]
+  assert.deepEqual(classifySnapshot(s).map((r) => r.class), ['ignore-sale-or-integration', 'ignore-sale-or-integration'])
+})
+test('a PO line with an unknown price is report-only with a clear reason, and so is its receipt; never an apply', () => {
+  for (const price of [null, undefined]) {
+    const out = withReceipt({ line_items: [{ id: 1, product_variant: { sku: 'S' }, quantity: 2, price }] })
+    assert.deepEqual(out.map((r) => `${r.kind}:${r.class}`), ['goods-receipt:report-only', 'purchase-order:report-only'])
+    assert.match(out[1].reason, /line price unknown/)
+    assert.match(out[0].reason, /line price unknown/)
+  }
+  // a zero price that IS known is still a number and stays applicable
+  assert.equal(withReceipt({ line_items: [{ id: 1, product_variant: { sku: 'S' }, quantity: 2, price: 0 }] })[1].class, 'apply-new-po')
+})
+test('receipts on drop-ship, freight, unknown-type and draft POs are report-only, never apply-receipt', () => {
+  for (const over of [{ type: 'DropShipPo' }, { drop_ship_order: { id: 1 } }, { type: 'FreightPO' }, { type: 'Weird' }, { status: 'Draft' }, { created_at: BEFORE, type: 'DropShipPo' }, { created_at: BEFORE, type: 'FreightPO' }]) {
+    const out = withReceipt(over)
+    const receipt = out.find((r) => r.kind === 'goods-receipt')
+    assert.equal(receipt?.class, 'report-only', JSON.stringify(over))
+    assert.ok(!out.some((r) => r.class === 'apply-receipt' || r.class === 'apply-new-po'), JSON.stringify(over))
+  }
+})
+test('a receipt on a good new PO and on an old regular PO still applies', () => {
+  assert.deepEqual(withReceipt({}).map((r) => r.class), ['apply-receipt', 'apply-new-po'])
+  assert.equal(withReceipt({ created_at: BEFORE })[0].class, 'apply-receipt')
+})
+test('a receipt with no summary date but a detail authorised after the cut-off is judged on the detail; with no date at all it is report-only', () => {
+  assert.equal(withReceipt({ created_at: BEFORE }, { received_at: null })[0].class, 'apply-receipt')
+  const s = base()
+  s.purchaseOrders = [po({ created_at: BEFORE, good_receipts: [grn(9, { received_at: null })] })]
+  s.receipts = [{ poId: 100, poNumber: 'PO1', summary: grn(9, { received_at: null }), detail: { ...grnDetail, authorized_at: null } as never }]
+  const out = classifySnapshot(s).filter((r) => r.kind === 'goods-receipt')
+  assert.deepEqual(out.map((r) => r.class), ['report-only'])
+  assert.match(out[0].reason, /no readable authorisation time/)
+  // authorised before the cut-off per the detail: not a delta
+  s.receipts = [{ poId: 100, poNumber: 'PO1', summary: grn(9, { received_at: null }), detail: { ...grnDetail, authorized_at: BEFORE } }]
+  assert.deepEqual(classifySnapshot(s).filter((r) => r.kind === 'goods-receipt'), [])
+})
+test('PULL reads the receipt detail when the summary has no received_at (so authorized_at can be checked), but not for a dated pre-cutoff one or a draft', async () => {
+  const { pullDelta } = await import('../../lib/qoblex-delta/pull.ts')
+  const requested: string[] = []
+  const summaries = [grn(1, { received_at: null }), grn(2, { received_at: '0001-01-01T00:00:00Z' }), grn(3, { received_at: BEFORE }), grn(4, { received_at: AFTER }), grn(5, { status: 'Draft', received_at: null })]
+  const client = {
+    get: async (p: string) => { requested.push(p); return p === '/v1/account/locations' || p === '/v1/account/adjustment_reasons' ? [] : { id: 0, status: 'Authorized', authorized_at: AFTER, line_items: [] } },
+    getPaged: async (p: string) => ({ records: p === '/v1/purchase_orders' ? [po({ good_receipts: summaries })] : [], count: p === '/v1/purchase_orders' ? 1 : 0 }),
+  }
+  const snap = await pullDelta(client as never, { cutoff: CUTOFF })
+  const read = requested.filter((p) => p.includes('goods_receipt_notes')).map((p) => p.split('/').pop())
+  assert.deepEqual(read, ['1', '2', '4'])
+  assert.equal(snap.receipts.length, 5)
+})
