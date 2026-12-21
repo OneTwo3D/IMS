@@ -238,20 +238,14 @@ test('FREIGHT: a goods PO that is not in IMS skips the record with its reason an
   present = true
   assert.equal((await applyRecords([freightRec()], ports, CUT))[0].status, 'applied')
 })
-test('FREIGHT: a link-only copy is reported as applied with its no-revaluation reason', async () => {
-  const { ports } = fakePorts()
-  ports.applyFreightPurchaseOrder = async () => ({ ok: true, imsRef: 'F300', note: 'report-only valuation: fully received before the cut-off' })
-  const out = await applyRecords([freightRec()], ports, CUT)
-  assert.equal(out[0].status, 'applied')
-  assert.match(out[0].reason ?? '', /report-only valuation/)
-})
-test('FREIGHT port (source pins): writes through createFreightPo under the system actor, never revalues in link-only mode, and records the freight row and a link row per goods PO', () => {
+test('FREIGHT port (source pins): writes through createFreightPo under the system actor, and records the freight row and a link row per goods PO', () => {
   const port = read('lib/qoblex-delta/apply-ims.ts')
-  assert.match(port, /createFreightPo\(\{[\s\S]*?\}, system, \{ reference: rec\.number, fxRateAsOf: createdAt, skipRecalculation: plan\.mode === 'link-only' \}\)/)
+  assert.match(port, /createFreightPo\(\{[\s\S]*?\}, system, \{ reference: rec\.number, fxRateAsOf: createdAt \}\)/)
   assert.match(port, /is not in IMS yet`\)/)
   assert.match(port, /record\(tx, 'freight-po', rec\.sourceId, revision, rec\.number\)/)
   assert.match(port, /record\(tx, 'freight-link', rec\.sourceId, revision, [^\n]*, g\.id\)/)
   const action = body(read('app/actions/purchase-orders.ts'), 'createFreightPo')
   assert.match(action, /const sys = session === null \? systemOptions : undefined/)
-  assert.match(action, /if \(sys\?\.skipRecalculation\) return \{ po, landedResult: null \}/)
+  assert.doesNotMatch(action, /skipRecalculation/)
+  assert.doesNotMatch(port, /skipRecalculation|link-only/)
 })

@@ -129,19 +129,20 @@ function receiptLines(d: QxGoodsReceiptDetail): DeltaLine[] {
 }
 
 /**
- * Where a goods PO stood at the cut-off, from its goods receipts alone (the list returns each receipt's time; no detail read is needed):
+ * Where a goods PO stood at the cut-off, from its goods receipts, each dated by its authorisation time (the receipt detail's authorized_at, the same time the receipt sync uses; the list's received_at is editable and is not used):
  *   after-cutoff               created after the cut-off, or nothing was received on it before the cut-off: all of its goods arrive after it
  *   received-before-cutoff     received before the cut-off and nothing since, and it is fully received or closed: nothing more will arrive
  *   partly-received-at-cutoff  something received before the cut-off AND more received after it (or still to come)
- *   unknown                    a receipt with no readable time
+ *   unknown                    a receipt with no readable authorisation time
  */
-export function goodsPoCutoffState(goods: QxPurchaseOrder, cutoff: Date): GoodsPoCutoffState {
+export function goodsPoCutoffState(goods: QxPurchaseOrder, cutoff: Date, authorizedAtByReceiptId: ReadonlyMap<number, string | null | undefined> = new Map()): GoodsPoCutoffState {
   if (after(goods.created_at, cutoff)) return 'after-cutoff'
   const receipts = (goods.good_receipts ?? []).filter((r) => r.status !== 'Draft')
   let before = 0
   let later = 0
   for (const r of receipts) {
-    const ms = t(r.received_at)
+    // The receipt sync dates a receipt by its AUTHORISATION time; received_at is user-editable and proves nothing, so a receipt whose authorisation time is not known makes the state unknown.
+    const ms = t(authorizedAtByReceiptId.get(r.id))
     if (ms === null) return 'unknown'
     if (ms > cutoff.getTime()) later++
     else before++
@@ -159,7 +160,8 @@ function linkedGoodsOf(po: QxPurchaseOrder): Array<{ id: number; number: string 
 /**
  * Classifies a freight PO created after the cut-off. Returns the class and, for an apply class, how it is valued.
  * The valuation rules (owner ruling 2026-12-21):
- *   - every linked goods PO fully received before the cut-off: copy and link, but NO revaluation (the opening value came from Qoblex and may already include the freight): link-only
+ *   - a linked goods PO fully received before the cut-off: report-only (nothing written). The opening value came from Qoblex and may already include the freight, and a link would let a later receipt or cost
+ *     recalculation on that goods PO spread the cost over layers anyway (the landed-cost link is read by every landed-cost path and carries no "do not revalue" marker), so no link is made
  *   - one goods PO whose goods all arrive after the cut-off: copy, link and spread over what IMS receives (the engine's normal path): revalue
  *   - partly received at the cut-off, a mix, or several goods POs: report-only (nothing written). The landed-cost engine spreads a cost over a line's ORDERED quantity and applies a freight order IN FULL to every
  *     goods PO it is linked to, so it cannot spread over only the quantity received after the cut-off, and a link would still add the cost to a later receipt.
@@ -167,9 +169,11 @@ function linkedGoodsOf(po: QxPurchaseOrder): Array<{ id: number; number: string 
 function classifyFreight(po: QxPurchaseOrder, snapshot: DeltaSnapshot): { class: 'apply-freight-po' | 'report-only'; reason: string; freight?: FreightPlan; unrecognised?: boolean } {
   const links = linkedGoodsOf(po)
   if (links.length === 0) return { class: 'report-only', reason: 'freight PO linked to no goods PO in Qoblex (no LandedCost related order): not copied until it is linked' }
+  const authorizedAt = new Map<number, string | null | undefined>()
+  for (const r of snapshot.receipts) if (r.detail?.authorized_at) authorizedAt.set(r.summary.id, r.detail.authorized_at)
   const goodsPos = links.map((l) => {
     const goods = snapshot.linkedGoodsPos[String(l.id)]
-    return { id: String(l.id), number: l.number, goods, state: goods ? goodsPoCutoffState(goods, snapshot.cutoff) : ('unknown' as GoodsPoCutoffState) }
+    return { id: String(l.id), number: l.number, goods, state: goods ? goodsPoCutoffState(goods, snapshot.cutoff, authorizedAt) : ('unknown' as GoodsPoCutoffState) }
   })
   const states = goodsPos.map((g) => g.state)
   if (goodsPos.some((g) => !g.goods)) return { class: 'report-only', reason: 'a linked goods PO was not found in the Qoblex purchase order list' }
@@ -179,7 +183,9 @@ function classifyFreight(po: QxPurchaseOrder, snapshot: DeltaSnapshot): { class:
   if (po.is_tax_inclusive === true || (typeof po.tax_total === 'number' && po.tax_total !== 0)) return { class: 'report-only', reason: 'freight PO carries tax: its cost lines are not copied (IMS spreads the net cost)' }
   const costLines: FreightPlan['costLines'] = []
   for (const line of po.custom_lines ?? []) {
-    const gross = (line.quantity ?? 0) * (line.price ?? 0)
+    // A missing price or quantity is an unknown amount, never zero.
+    if (typeof line.quantity !== 'number' || !Number.isFinite(line.quantity) || typeof line.price !== 'number' || !Number.isFinite(line.price)) return { class: 'report-only', reason: `freight cost line ${JSON.stringify(s(line.name) ?? 'Freight')} has no numeric price or quantity: an unknown amount is not a zero cost, so the freight PO is not copied` }
+    const gross = line.quantity * line.price
     const pct = typeof line.discount === 'number' ? line.discount : 0
     const amount = Math.round(gross * (1 - pct / 100) * 10000) / 10000
     if (line.type !== 'LandedCost' || !Number.isFinite(amount)) return { class: 'report-only', unrecognised: true, reason: `unrecognised cost line type ${JSON.stringify(line.type ?? null)}` }
@@ -191,10 +197,8 @@ function classifyFreight(po: QxPurchaseOrder, snapshot: DeltaSnapshot): { class:
   if (po.supplier?.id == null || !s(po.supplier?.name)) return { class: 'report-only', reason: 'freight PO has no supplier' }
   const plan = (mode: FreightPlan['mode'], modeReason: string): FreightPlan => ({ mode, modeReason, goodsPos: goodsPos.map((g) => ({ id: g.id, number: g.number, state: g.state })), costLines })
   if (states.includes('unknown')) return { class: 'report-only', reason: 'a linked goods PO has a goods receipt with no readable time, so it cannot be told whether it was received before the cut-off' }
-  if (states.every((x) => x === 'received-before-cutoff')) {
-    return { class: 'apply-freight-po', reason: 'freight PO created after the cut-off, copied and linked WITHOUT revaluing any layer: the goods PO was fully received before the cut-off, so the opening value came from Qoblex and may already include it', freight: plan('link-only', 'report-only valuation: the goods PO was fully received before the cut-off; the opening value came from Qoblex and may already include this freight, so no layer was revalued') }
-  }
   if (states.includes('partly-received-at-cutoff')) return { class: 'report-only', reason: 'the goods PO was partly received at the cut-off: IMS spreads a cost over the ordered quantity and cannot spread it over only the units received after the cut-off, so it is not copied; a human decides' }
+  if (states.includes('received-before-cutoff') && goodsPos.length === 1) return { class: 'report-only', reason: 'the goods PO was fully received before the cut-off: the opening value came from Qoblex and may already include this freight, and a landed-cost link would let a later receipt or cost recalculation spread it over layers anyway, so it is not copied or linked; a human decides' }
   if (goodsPos.length > 1 || states.includes('received-before-cutoff')) return { class: 'report-only', reason: 'freight PO linked to several goods POs (or to a mix of received-before and received-after ones): IMS applies a freight order in full to each, so it would be counted more than once; a human decides' }
   return { class: 'apply-freight-po', reason: 'freight PO created after the cut-off on a goods PO whose goods all arrive after it: copied, linked and spread over the goods IMS receives', freight: plan('revalue', 'spread over the goods received in IMS (all after the cut-off)') }
 }

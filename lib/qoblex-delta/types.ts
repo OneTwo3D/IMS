@@ -109,10 +109,9 @@ export type GoodsPoCutoffState = 'after-cutoff' | 'received-before-cutoff' | 'pa
 /**
  * A freight PO to copy. `mode` is the valuation rule, decided from the goods PO's state at the cut-off:
  *   revalue    the goods PO's goods all arrive after the cut-off: copy, link and spread the cost over the layers IMS lays (the landed-cost engine's normal path)
- *   link-only  every goods PO it is linked to was fully received before the cut-off: copy and link, but DO NOT revalue a layer (the opening value came from Qoblex and may already include it)
  */
 export interface FreightPlan {
-  mode: 'revalue' | 'link-only'
+  mode: 'revalue'
   modeReason: string
   goodsPos: Array<{ id: string; number: string | null; state: GoodsPoCutoffState }>
   costLines: Array<{ description: string; amount: number }>

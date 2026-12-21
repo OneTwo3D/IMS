@@ -63,15 +63,20 @@ const freight = (over: Record<string, unknown> = {}, links: Array<{ id: number; 
   custom_lines: [{ id: 1, name: 'Shipping', quantity: 1, price: 40, discount: 0, type: 'LandedCost' }],
   related_orders: links.map((l) => ({ ...l, type: 'Purchase', status: 'Open', link_type: 'LandedCost', direction: 'Source' })), ...over,
 })
-const withFreight = (g: ReturnType<typeof goods>[], f = freight()) => {
+const withFreight = (g: ReturnType<typeof goods>[], f = freight(), authorizedAt: Record<number, string | null> = {}) => {
   const s = base()
   s.purchaseOrders = [f]
   s.linkedGoodsPos = Object.fromEntries(g.map((x) => [String(x.id), x])) as unknown as DeltaSnapshot['linkedGoodsPos']
+  // each goods receipt's detail carries the authorisation time (default: the same as its received_at); `authorizedAt` overrides it per receipt id
+  s.receipts = g.flatMap((x) => ((x.good_receipts ?? []) as Array<ReturnType<typeof GRN>>).filter((r) => r.status !== 'Draft').map((r) => ({ poId: x.id, poNumber: x.number, summary: r, detail: authorizedAt[r.id] === null ? null : { id: r.id, status: r.status, authorized_at: authorizedAt[r.id] ?? r.received_at } }))) as unknown as DeltaSnapshot['receipts']
   return classifySnapshot(s).filter((r) => r.kind === 'freight-po')[0]
 }
 
 test('FREIGHT: the goods PO state at the cut-off comes from its goods receipts', () => {
-  const st = (over: Record<string, unknown>) => goodsPoCutoffState(goods(over) as never, CUTOFF)
+  const st = (over: Record<string, unknown>) => {
+    const g = goods(over)
+    return goodsPoCutoffState(g as never, CUTOFF, new Map(((g.good_receipts ?? []) as Array<ReturnType<typeof GRN>>).map((r) => [r.id, r.received_at])))
+  }
   assert.equal(st({ created_at: AFTER, good_receipts: [GRN(1, AFTER)] }), 'after-cutoff')
   assert.equal(st({ created_at: BEFORE, good_receipts: [] , receiving_status: 'Pending' }), 'after-cutoff')
   assert.equal(st({ created_at: BEFORE, good_receipts: [GRN(1, AFTER)] }), 'after-cutoff')
@@ -90,12 +95,37 @@ test('FREIGHT case 1: a goods PO created after the cut-off: copied, linked, spre
   assert.deepEqual(r.freight?.costLines, [{ description: 'Shipping', amount: 40 }])
   assert.equal(r.supplier?.name, 'Acme')
 })
-test('FREIGHT case 2: the goods PO was fully received BEFORE the cut-off: copied and linked but never revalued (link-only), with the reason', () => {
+test('FREIGHT case 2: the goods PO was fully received BEFORE the cut-off: report-only, not copied and not linked (a link cannot be kept out of later landed-cost recalculations)', () => {
   const r = withFreight([goods({ created_at: BEFORE, good_receipts: [GRN(1, BEFORE)] })])
+  assert.equal(r.class, 'report-only')
+  assert.equal(r.freight, undefined)
+  assert.match(r.reason, /fully received before the cut-off.*may already include.*spread it over layers anyway/)
+})
+test('FREIGHT: a goods receipt is dated by its AUTHORISATION time, not the editable received_at (backdated before the cut-off, authorised after it)', () => {
+  const g = goods({ created_at: BEFORE, good_receipts: [GRN(1, BEFORE)] })
+  // received_at says before the cut-off, authorized_at says after: the receipt is applied by the receipt sync, so the goods PO is not opening stock
+  const r = withFreight([g], freight(), { 1: AFTER })
   assert.equal(r.class, 'apply-freight-po')
-  assert.equal(r.freight?.mode, 'link-only')
-  assert.match(r.freight?.modeReason ?? '', /fully received before the cut-off.*may already include/)
-  assert.match(r.reason, /WITHOUT revaluing any layer/)
+  assert.equal(r.freight?.mode, 'revalue')
+  assert.deepEqual(r.freight?.goodsPos.map((x) => x.state), ['after-cutoff'])
+  // received_at after the cut-off, authorised before it: counted as received before
+  const r2 = withFreight([goods({ created_at: BEFORE, good_receipts: [GRN(1, AFTER)] })], freight(), { 1: BEFORE })
+  assert.equal(r2.class, 'report-only')
+  assert.match(r2.reason, /fully received before the cut-off/)
+  // no detail (authorisation time unavailable): never guessed from received_at
+  const r3 = withFreight([g], freight(), { 1: null })
+  assert.equal(r3.class, 'report-only')
+  assert.match(r3.reason, /no readable time/)
+})
+test('FREIGHT: a cost line with no numeric price or quantity is report-only, never a zero amount', () => {
+  const after = goods({ created_at: AFTER, good_receipts: [GRN(1, AFTER)] })
+  for (const line of [{ price: null, quantity: 1 }, { price: 40, quantity: null }, { price: undefined, quantity: undefined }]) {
+    const r = withFreight([after], freight({ custom_lines: [{ id: 1, name: 'Shipping', discount: 0, type: 'LandedCost', ...line }] }))
+    assert.equal(r.class, 'report-only')
+    assert.equal(r.freight, undefined)
+    assert.match(r.reason, /no numeric price or quantity/)
+  }
+  assert.equal(withFreight([after], freight({ custom_lines: [{ id: 1, name: 'Free', quantity: 1, price: 0, discount: 0, type: 'LandedCost' }] })).class, 'apply-freight-po')
 })
 test('FREIGHT case 3: the goods PO was partly received at the cut-off: report-only, nothing written', () => {
   const r = withFreight([goods({ created_at: BEFORE, good_receipts: [GRN(1, BEFORE), GRN(2, AFTER)] })])
@@ -307,4 +337,9 @@ test('PULL reads the receipt detail when the summary has no received_at (so auth
   const read = requested.filter((p) => p.includes('goods_receipt_notes')).map((p) => p.split('/').pop())
   assert.deepEqual(read, ['1', '2', '3', '4'])
   assert.equal(snap.receipts.length, 5)
+})
+test('PULL (source pin): the receipt details of goods POs linked from a freight PO are read even when the goods PO is outside the window, so they are dated by authorisation time', () => {
+  const pull = readFileSync(path.join(process.cwd(), 'lib/qoblex-delta/pull.ts'), 'utf8')
+  assert.match(pull, /const inWindow = new Set\(purchaseOrders\.map/)
+  assert.match(pull, /for \(const goods of Object\.values\(linkedGoodsPos\)\)[\s\S]*?goods_receipt_notes\/\$\{summary\.id\}/)
 })

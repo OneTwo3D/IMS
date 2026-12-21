@@ -6731,12 +6731,11 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
 
 /**
  * What a SYSTEM actor (the Qoblex delta sync) may ask of a freight order beyond the operator form. Honoured ONLY under the real system-import capability: a
- * caller without it has these ignored, so a forged argument cannot skip the revaluation.
+ * caller without it has these ignored, so a forged argument cannot change the reference or the rate.
  *   reference           the order's own reference (a copied order keeps its Qoblex number) instead of a minted one; refused if it exists
  *   fxRateAsOf          price the order at the table rate of that instant (the Qoblex created time), like a copied goods order
- *   skipRecalculation   create the order and its links but do NOT revalue any layer (the goods were received before the cut-off; the opening value came from Qoblex)
  */
-export type CreateFreightPoSystemOptions = { reference?: string; fxRateAsOf?: Date; skipRecalculation?: boolean }
+export type CreateFreightPoSystemOptions = { reference?: string; fxRateAsOf?: Date }
 
 export async function createFreightPo(rawInput: CreateFreightPoInput, system?: SystemImportContext, systemOptions?: CreateFreightPoSystemOptions): Promise<{ success: boolean; po?: PoRow; error?: string }> {
   try {
@@ -6810,7 +6809,6 @@ export async function createFreightPo(rawInput: CreateFreightPoInput, system?: S
           },
           select: PO_SELECT,
         })
-        if (sys?.skipRecalculation) return { po, landedResult: null }
         const landedResult = await recalculateLandedCosts(tx, po.id, undefined, {
           triggeredById: session?.user.id ?? null,
           reason: 'freight_purchase_order_created',
@@ -6850,7 +6848,6 @@ export async function createFreightPo(rawInput: CreateFreightPoInput, system?: S
         primaryPoIds: input.primaryPoIds,
         costLineCount: input.costLines.length,
         landedCostAuditRunIds: landedResult?.auditRunIds ?? [],
-        ...(sys?.skipRecalculation ? { layersRevalued: false } : {}),
       },
     }, system))
     return { success: true, po: mapped }

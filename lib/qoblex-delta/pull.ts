@@ -98,6 +98,17 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
       receipts.push({ poId: po.id, poNumber: po.number ?? null, summary, detail })
     }
   }
+  // The linked goods POs outside the window: their receipts are dated by authorisation time too (the list's received_at is editable), so their details are read as well.
+  // These receipts are never classified as receipts of their own (only POs in the window are); they only date the goods PO for the freight rules.
+  const inWindow = new Set(purchaseOrders.map((po) => po.id))
+  for (const goods of Object.values(linkedGoodsPos)) {
+    if (inWindow.has(goods.id)) continue
+    for (const summary of goods.good_receipts ?? []) {
+      if (summary.status === 'Draft') continue
+      const detail = await client.get<QxGoodsReceiptDetail>(`/v1/purchase_orders/${goods.id}/goods_receipt_notes/${summary.id}`)
+      receipts.push({ poId: goods.id, poNumber: goods.number ?? null, summary, detail })
+    }
+  }
   log(`purchase_orders listed=${poList.count} kept=${purchaseOrders.length} receipts=${receipts.length}`)
   return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, linkedGoodsPos, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
 }

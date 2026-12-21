@@ -223,7 +223,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
           costLines: plan.costLines.map((l) => ({ description: l.description, amountForeign: l.amount, vatable: false, distributionMethod: 'BY_VALUE' })),
           primaryPoIds: goods.map((g) => g.id),
           notes: `Copied from Qoblex freight PO ${rec.number}`,
-        }, system, { reference: rec.number, fxRateAsOf: createdAt, skipRecalculation: plan.mode === 'link-only' })
+        }, system, { reference: rec.number, fxRateAsOf: createdAt })
         if (!made.success || !made.po) return fail(`could not create the freight purchase order: ${made.error ?? 'refused'}`)
         freight = { id: made.po.id, type: 'FREIGHT', asFreightFor: goods.map((g) => ({ primaryPoId: g.id })) }
       }
@@ -232,8 +232,8 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         await record(tx, 'freight-po', rec.sourceId, revision, rec.number)
         for (const [index, g] of plan.goodsPos.entries()) await record(tx, 'freight-link', rec.sourceId, revision, `${rec.number}->${goods[index].reference}`, g.id)
       }, { maxWait: 10_000, timeout: 60_000 })
-      await log('PURCHASE_ORDER', freight.id, 'qoblex_delta_freight_po', `Qoblex freight PO ${rec.number} copied and linked to ${goods.map((g) => g.reference).join(', ')} (${plan.mode === 'revalue' ? 'cost spread over the goods received in IMS' : 'NO layer revalued: ' + plan.modeReason})`, { qoblexId: rec.sourceId, mode: plan.mode, goodsPos: goods.map((g) => g.reference) })
-      return { ok: true, imsRef: rec.number, ...(plan.mode === 'link-only' ? { note: plan.modeReason } : {}) }
+      await log('PURCHASE_ORDER', freight.id, 'qoblex_delta_freight_po', `Qoblex freight PO ${rec.number} copied and linked to ${goods.map((g) => g.reference).join(', ')} (cost spread over the goods received in IMS)`, { qoblexId: rec.sourceId, mode: plan.mode, goodsPos: goods.map((g) => g.reference) })
+      return { ok: true, imsRef: rec.number }
     },
 
     async applyReceipt(rec, revision) {
