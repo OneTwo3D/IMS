@@ -18,6 +18,17 @@ If a changed migration intentionally uses one of the risky patterns below, add a
 
 Allowed marker patterns are `RENAME COLUMN`, `DROP COLUMN`, `ADD COLUMN NOT NULL`, and `NOT VALID`. Markers are per-pattern; a `RENAME COLUMN` marker does not suppress an unsafe `ADD COLUMN NOT NULL` in the same file. Avoid broad markers. The marker is a reviewer sign-off escape hatch, not a way to skip the rollout plan.
 
+## Expand-only marker (production deploy)
+
+The production blue/green deploy (`deploy/bin/deploy.sh`) keeps the previous release serving while the new one migrates, so it refuses (exit 3) any pending migration whose FIRST line is not the comment `-- expand-only`. `npm run check:migration-conventions` enforces the same rule in CI for every migration ADDED relative to the base branch (a migration renamed or copied into a new `prisma/migrations/<name>/migration.sql` path counts as added), so a missing marker fails the PR instead of forcing a maintenance deploy at release time. The first line is taken from the file as committed, untrimmed (as `head -n 1` would), so a leading blank line or space before the marker fails here as it does in the deploy. Existing migrations are not examined.
+
+```sql
+-- expand-only
+ALTER TABLE "products" ADD COLUMN "note" TEXT;
+```
+
+The recogniser is not duplicated: the check reads the `grep -Eq` pattern out of `LIST_MIGRATIONS_SCRIPT` in `deploy/bin/lib.sh`, which is the very script the deploy runs, so the two cannot drift. A migration that is genuinely contract (destructive) and will ship alone as a maintenance deploy (`--allow-contract-migration --maintenance`) carries a line `-- contract-migration: <reason>` instead; the deploy still treats it as non-expand-only.
+
 ## NOT NULL add-column
 
 Do not add a required column to an existing table with no default:

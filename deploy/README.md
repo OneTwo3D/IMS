@@ -501,7 +501,7 @@ the cron timer cannot overlap. When `/usr/local/bin/o3d-hc` exists the run is wr
 must work with the OLD code. Mark such a migration by making the FIRST line of its `migration.sql` the comment `-- expand-only`
 (additive: new nullable columns, new tables, new indexes, constraints added `NOT VALID`). `deploy.sh` lists the migrations the new image
 would apply (the image's `prisma/migrations` against `_prisma_migrations`, read only) and exits with status 3 BEFORE migrating if any
-pending one lacks the marker. A contract (destructive) migration ships on its own, after the release that needed the old shape is
+pending one lacks the marker. CI catches this earlier: `npm run check:migration-conventions` applies the same recogniser (it reads the pattern from `LIST_MIGRATIONS_SCRIPT` in `deploy/bin/lib.sh`) to every migration a PR adds, and accepts `-- contract-migration: <reason>` for a deliberate contract migration. A contract (destructive) migration ships on its own, after the release that needed the old shape is
 retired: `deploy.sh --allow-contract-migration --maintenance <sha>` stops the slots first, migrates, and starts the new release,
 accepting the downtime. The order is: nginx is switched to a maintenance response (503 with `Retry-After`, the holding page), which is
 verified through nginx; the nginx workers still proxying to the running slot are drained with the same wait and bound as a slot switch
