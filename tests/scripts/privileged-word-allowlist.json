@@ -2182,9 +2182,16 @@
   {
    "file": "scripts/deploy.sh",
    "line": "rm -f \"${LEGACY_STATE_DIR_CRON_BACKUP}\" || warn \"${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand.\"",
-   "count": 3,
+   "count": 1,
    "class": "single-inode",
    "reason": "non-recursive rm -f on one named path"
+  },
+  {
+   "file": "scripts/deploy.sh",
+   "line": "die \"A cutover fence is standing and the only crontab backup is at ${LEGACY_STATE_DIR_CRON_BACKUP}, inside ${APP_USER}'s own directory, where nothing in it can be authenticated. This run will not read it as root. Nothing has been stopped and nothing has been migrated, and the file has been left untouched. Check that its contents are the crontab you expect, then move it into place by hand:  install -o root -g root -m 0600 ${LEGACY_STATE_DIR_CRON_BACKUP} ${CRON_BACKUP}  (create $(dirname \"${CRON_BACKUP}\") as root:root 0700 first if it is missing), or delete it if it is not wanted, and re-run.\"",
+   "count": 1,
+   "class": "text",
+   "reason": "not run: the word is text or an argument (die message naming the operator's manual step)"
   },
   {
    "file": "scripts/lib/db-fence-protected.sh",
@@ -3680,9 +3687,16 @@
   {
    "file": "scripts/update.sh",
    "line": "rm -f \"${LEGACY_STATE_DIR_CRON_BACKUP}\" || warn \"${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand.\"",
-   "count": 3,
+   "count": 1,
    "class": "single-inode",
    "reason": "non-recursive rm -f on one named path"
+  },
+  {
+   "file": "scripts/update.sh",
+   "line": "die \"A cutover fence is standing and the only crontab backup is at ${LEGACY_STATE_DIR_CRON_BACKUP}, inside ${APP_USER}'s own directory, where nothing in it can be authenticated. This run will not read it as root. Nothing has been stopped and nothing has been migrated, and the file has been left untouched. Check that its contents are the crontab you expect, then move it into place by hand:  install -o root -g root -m 0600 ${LEGACY_STATE_DIR_CRON_BACKUP} ${CRON_BACKUP}  (create $(dirname \"${CRON_BACKUP}\") as root:root 0700 first if it is missing), or delete it if it is not wanted, and re-run.\"",
+   "count": 1,
+   "class": "text",
+   "reason": "not run: the word is text or an argument (die message naming the operator's manual step)"
   },
   {
    "file": "scripts/lib/cutover-namespace.sh",
@@ -3841,9 +3855,16 @@
   {
    "file": "scripts/install.sh",
    "line": "rm -f \"${LEGACY_STATE_DIR_CRON_BACKUP}\" || warn \"${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand.\"",
-   "count": 3,
+   "count": 1,
    "class": "single-inode",
    "reason": "non-recursive rm -f on one named path"
+  },
+  {
+   "file": "scripts/install.sh",
+   "line": "die \"A cutover fence is standing and the only crontab backup is at ${LEGACY_STATE_DIR_CRON_BACKUP}, inside ${APP_USER}'s own directory, where nothing in it can be authenticated. This run will not read it as root. Nothing has been stopped and nothing has been migrated, and the file has been left untouched. Check that its contents are the crontab you expect, then move it into place by hand:  install -o root -g root -m 0600 ${LEGACY_STATE_DIR_CRON_BACKUP} ${CRON_BACKUP}  (create $(dirname \"${CRON_BACKUP}\") as root:root 0700 first if it is missing), or delete it if it is not wanted, and re-run.\"",
+   "count": 1,
+   "class": "text",
+   "reason": "not run: the word is text or an argument (die message naming the operator's manual step)"
   }
  ]
 }

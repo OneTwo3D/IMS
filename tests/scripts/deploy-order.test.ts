@@ -5644,18 +5644,15 @@ for (const entry of R9_SCRIPTS) {
 // imported once, only while a fence is standing.
 // ---------------------------------------------------------------------------
 
-const CRON_RELOCATION_FUNCTIONS = [
-  'fsync_path', 'publish_durable_file', 'ensure_fence_marker_dir', 'import_relocated_cron_backup',
-]
+const CRON_RELOCATION_FUNCTIONS = ['import_relocated_cron_backup']
 const CRON_RELOCATION_LEGACY = [
   'LEGACY_APP_DIR="${CUTOVER_STATE_DIR}/appdata"',
   'LEGACY_STATE_DIR_CRON_BACKUP="${LEGACY_APP_DIR}/crontab-appuser.bak"',
   'mkdir -p "${LEGACY_APP_DIR}"',
-  'chown(){ :; }',
 ].join('\n')
 
 for (const entry of R9_SCRIPTS) {
-  test(`${entry.name} moves a crontab backup out of the application's directory while a fence is standing`, () => {
+  test(`${entry.name} stops with an operator instruction, and touches neither file, when a fence is standing and only the old crontab backup exists`, () => {
     const result = runR9(
       entry,
       CRON_RELOCATION_FUNCTIONS,
@@ -5663,14 +5660,35 @@ for (const entry of R9_SCRIPTS) {
         `printf '*/5 * * * * /usr/bin/true\\n' > "\${LEGACY_STATE_DIR_CRON_BACKUP}"`,
         'printf "phase=stopping\\n" > "${FENCE_FILE}"',
         'import_relocated_cron_backup',
-        'echo "CRON=$(cat "${CRON_BACKUP}" 2>/dev/null)"',
-        '[[ -e "${LEGACY_STATE_DIR_CRON_BACKUP}" ]] && echo OLD_REMAINS || echo OLD_GONE',
+        'echo REACHED',
+      ].join('\n'),
+      CRON_RELOCATION_LEGACY,
+    )
+    assert.notEqual(result.status, 0, result.stdout)
+    assert.ok(!/REACHED/.test(result.stdout), 'the run must not go on')
+    assert.match(result.stdout, /DIE:.*install -o root -g root -m 0600 .*appdata\/crontab-appuser\.bak .*crontab-appuser\.bak/s,
+      `the operator is told the exact manual step:\n${result.stdout}`)
+    assert.match(result.stdout, /Nothing has been stopped/)
+    assert.deepEqual(result.files.filter((f) => f === 'crontab-appuser.bak'), [], 'no root-owned backup is created from it')
+  })
+
+  test(`${entry.name} leaves the old crontab backup in place when the root-owned one exists`, () => {
+    const result = runR9(
+      entry,
+      CRON_RELOCATION_FUNCTIONS,
+      [
+        `printf '* * * * * old\\n' > "\${LEGACY_STATE_DIR_CRON_BACKUP}"`,
+        'printf "phase=stopping\\n" > "${FENCE_FILE}"',
+        `printf '*/5 * * * * real\\n' > "\${CRON_BACKUP}"`,
+        'import_relocated_cron_backup',
+        'echo "CRON=$(cat "${CRON_BACKUP}")"',
+        'echo "OLD=$(cat "${LEGACY_STATE_DIR_CRON_BACKUP}")"',
       ].join('\n'),
       CRON_RELOCATION_LEGACY,
     )
     assert.equal(result.status, 0, result.stdout)
-    assert.match(result.stdout, /CRON=\*\/5 \* \* \* \* \/usr\/bin\/true/, `the backup must arrive in the root-owned directory:\n${result.stdout}`)
-    assert.match(result.stdout, /OLD_GONE/, 'and nothing may be left at the old path for a later run to adopt')
+    assert.match(result.stdout, /CRON=\*\/5 \* \* \* \* real/, 'the root-owned copy is used')
+    assert.match(result.stdout, /OLD=\* \* \* \* \* old/, 'and the old file is not touched')
   })
 
   test(`${entry.name} never adopts a crontab backup found in the application's directory when no fence is standing`, () => {
@@ -5686,45 +5704,14 @@ for (const entry of R9_SCRIPTS) {
       CRON_RELOCATION_LEGACY,
     )
     assert.equal(result.status, 0, result.stdout)
-    assert.match(result.stdout, /NOT_ADOPTED/, `a planted file must not become the operator's original crontab:\n${result.stdout}`)
-    assert.match(result.stdout, /OLD_GONE/, 'and it is removed rather than left for the next run')
-  })
-
-  test(`${entry.name} keeps the root-owned crontab backup when an old one is also present`, () => {
-    const result = runR9(
-      entry,
-      CRON_RELOCATION_FUNCTIONS,
-      [
-        `printf '* * * * * planted\\n' > "\${LEGACY_STATE_DIR_CRON_BACKUP}"`,
-        'printf "phase=stopping\\n" > "${FENCE_FILE}"',
-        `printf '*/5 * * * * real\\n' > "\${CRON_BACKUP}"`,
-        'import_relocated_cron_backup',
-        'echo "CRON=$(cat "${CRON_BACKUP}")"',
-        '[[ -e "${LEGACY_STATE_DIR_CRON_BACKUP}" ]] && echo OLD_REMAINS || echo OLD_GONE',
-      ].join('\n'),
-      CRON_RELOCATION_LEGACY,
-    )
-    assert.equal(result.status, 0, result.stdout)
-    assert.match(result.stdout, /CRON=\*\/5 \* \* \* \* real/, 'the root-owned copy wins')
+    assert.match(result.stdout, /NOT_ADOPTED/)
     assert.match(result.stdout, /OLD_GONE/)
   })
 
-  test(`${entry.name} refuses a symlinked crontab backup at the old path while a fence is standing`, () => {
-    const result = runR9(
-      entry,
-      CRON_RELOCATION_FUNCTIONS,
-      [
-        'printf "secret\\n" > "${LEGACY_APP_DIR}/target"',
-        'ln -s "${LEGACY_APP_DIR}/target" "${LEGACY_STATE_DIR_CRON_BACKUP}"',
-        'printf "phase=stopping\\n" > "${FENCE_FILE}"',
-        'import_relocated_cron_backup',
-        'echo REACHED',
-      ].join('\n'),
-      CRON_RELOCATION_LEGACY,
-    )
-    assert.notEqual(result.status, 0, `a link must not be followed into a root-written backup:\n${result.stdout}`)
-    assert.ok(!/REACHED/.test(result.stdout), result.stdout)
-    assert.match(result.stdout, /DIE:.*not a regular file/)
+  test(`${entry.name} never reads the old crontab backup itself`, () => {
+    const body = shippedShellFunction(entry.source, 'import_relocated_cron_backup')
+    assert.ok(!/\b(cat|dd|publish_durable_file|cp|mv)\b/.test(body.replace(/^\s*#.*$/gm, '').replace(/"[^"]*"/g, '""')),
+      'a root-side read or copy of a file in the service account\'s directory is what this function exists to avoid')
   })
 }
 

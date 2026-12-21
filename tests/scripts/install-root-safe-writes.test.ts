@@ -1713,7 +1713,7 @@ const ENTRYPOINTS = ['scripts/install.sh', 'scripts/deploy.sh', 'scripts/update.
  *  root. */
 const SHIPPED_PUBLICATIONS: Readonly<Record<string, { readonly callSites: number, readonly targets: readonly string[] }>> = {
   'scripts/install.sh': {
-    callSites: 12,
+    callSites: 11,
     targets: [
       // owner decision C3: the root credential file install.sh records the admin URL in, root:root 0600.
       '${DB_ADMIN_CREDENTIAL_FILE}',
@@ -1728,17 +1728,15 @@ const SHIPPED_PUBLICATIONS: Readonly<Record<string, { readonly callSites: number
       '${DB_ADMIN_CREDENTIAL_DIR}/previous-app-env-20261008T120000Z-1234-0',
       // `$canonical`
       '${DB_FENCE_STATE}', '${CRON_BACKUP}', '${FENCE_FILE}',
-      // import_relocated_cron_backup(): the old crontab backup, republished beside the marker.
-      '${CRON_BACKUP}',
     ],
   },
   'scripts/deploy.sh': {
-    callSites: 5,
-    targets: ['${FENCE_FILE}', '${DB_ENV_SNAPSHOT_FILE}', '${DB_FENCE_STATE}', '${CRON_BACKUP}', '${CRON_BACKUP}'],
+    callSites: 4,
+    targets: ['${FENCE_FILE}', '${DB_ENV_SNAPSHOT_FILE}', '${DB_FENCE_STATE}', '${CRON_BACKUP}'],
   },
   'scripts/update.sh': {
-    callSites: 6,
-    targets: ['${FENCE_FILE}', '${DB_ENV_SNAPSHOT_FILE}', '${DB_FENCE_IDENTITY_FILE}', '${DB_FENCE_STATE}', '${CRON_BACKUP}', '${CRON_BACKUP}'],
+    callSites: 5,
+    targets: ['${FENCE_FILE}', '${DB_ENV_SNAPSHOT_FILE}', '${DB_FENCE_IDENTITY_FILE}', '${DB_FENCE_STATE}', '${CRON_BACKUP}'],
   },
 }
 

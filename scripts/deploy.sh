@@ -2124,14 +2124,15 @@ import_relocated_fence_marker() {
 # ${APP_USER} can neither plant, replace nor delete it: its PRESENCE is a fact this run (or a
 # previous privileged run) established, and its absence is too. A checkout older than this one kept
 # it at ${LEGACY_STATE_DIR_CRON_BACKUP}, inside the directory the installer hands to ${APP_USER},
-# so an installation fenced by one has its only copy of the schedule there.
+# so an installation fenced by one may have its only copy of the schedule there.
 #
-# It is imported ONLY when a fence is standing (a marker is already at ${FENCE_FILE}, which
-# import_relocated_fence_marker() has just published for a legacy one): without a fence that file
-# is a leftover or a plant, and is removed rather than ever adopted. When it IS imported it is read
-# with O_NOFOLLOW, so a link at that name is refused instead of followed, and republished durably
-# into the private directory. What it holds can only be installed into ${APP_USER}'s own crontab,
-# which that account can already write, so importing it is no escalation.
+# NOTHING IS READ FROM THE OLD PATH BY THIS RUN, AND NOTHING IS MOVED AUTOMATICALLY. The directory is
+# the service account's: a standing fence marker is no proof that the file in it was written by that
+# cutover, a hardlink or a FIFO can be put at the name, and a partial read would be published as
+# authoritative. So with a fence standing and only the old file present the run STOPS, before
+# anything is stopped, and tells the operator to inspect the file and move it by hand. Without a
+# fence the file is a leftover or a plant and is removed, never adopted. When the root-owned copy
+# exists it is the one used and the old file is left where it is, with a warning.
 import_relocated_cron_backup() {
   [[ -n "${LEGACY_STATE_DIR_CRON_BACKUP:-}" ]] || return 0
   [[ "${LEGACY_STATE_DIR_CRON_BACKUP}" != "${CRON_BACKUP}" ]] || return 0
@@ -2142,20 +2143,10 @@ import_relocated_cron_backup() {
     return 0
   fi
   if [[ -e "${CRON_BACKUP}" ]]; then
-    warn "A crontab backup is present at BOTH ${LEGACY_STATE_DIR_CRON_BACKUP} and ${CRON_BACKUP}. The one under $(dirname "${CRON_BACKUP}") is the authoritative one and is what this run uses; removing the other."
-    rm -f "${LEGACY_STATE_DIR_CRON_BACKUP}" || warn "${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand."
+    warn "A crontab backup is present at BOTH ${LEGACY_STATE_DIR_CRON_BACKUP} and ${CRON_BACKUP}. The one under $(dirname "${CRON_BACKUP}") is the authoritative one and is what this run uses; the other is left where it is, untouched and unused: remove it by hand once you have looked at it."
     return 0
   fi
-  if [[ -L "${LEGACY_STATE_DIR_CRON_BACKUP}" || ! -f "${LEGACY_STATE_DIR_CRON_BACKUP}" ]]; then
-    die "The crontab backup at ${LEGACY_STATE_DIR_CRON_BACKUP} is not a regular file, so it is not imported, and a cutover fence is standing that may have commented out ${APP_USER}'s crontab. Nothing has been stopped: read ${LEGACY_STATE_DIR_CRON_BACKUP} by hand, put the schedule back, remove it, and re-run."
-  fi
-  ensure_fence_marker_dir || die "Could not create $(dirname "${CRON_BACKUP}") owned by this run and private to it, so the crontab backup cannot be moved where only this run can replace it. Nothing has been stopped."
-  if ! ( set -o pipefail; dd if="${LEGACY_STATE_DIR_CRON_BACKUP}" iflag=nofollow status=none | publish_durable_file "${CRON_BACKUP}" ); then
-    die "The crontab backup at ${LEGACY_STATE_DIR_CRON_BACKUP} could not be republished durably at ${CRON_BACKUP}. Nothing has been stopped and nothing has been migrated."
-  fi
-  rm -f "${LEGACY_STATE_DIR_CRON_BACKUP}" || warn "${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand."
-  warn "Moved the crontab backup out of ${APP_USER}'s own directory: ${LEGACY_STATE_DIR_CRON_BACKUP} -> ${CRON_BACKUP}"
-  return 0
+  die "A cutover fence is standing and the only crontab backup is at ${LEGACY_STATE_DIR_CRON_BACKUP}, inside ${APP_USER}'s own directory, where nothing in it can be authenticated. This run will not read it as root. Nothing has been stopped and nothing has been migrated, and the file has been left untouched. Check that its contents are the crontab you expect, then move it into place by hand:  install -o root -g root -m 0600 ${LEGACY_STATE_DIR_CRON_BACKUP} ${CRON_BACKUP}  (create $(dirname "${CRON_BACKUP}") as root:root 0700 first if it is missing), or delete it if it is not wanted, and re-run."
 }
 
 # ensure_cutover_state_dirs(), acquire_cutover_lock() and the walk they are built on live in
