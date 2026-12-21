@@ -2,7 +2,7 @@
  * o3d-hpeg — WHAT AN OPERATOR DOES WITH AN EMAIL ROW PARKED AT THE SEND CAP.
  *
  * The drain parks a row (`PARKED_SEND_CAP`) when its claim has gone stale after it was already
- * reclaimed `EMAIL_MAX_STALE_RECLAIMS` times: the sender has been entered at least twice for it, and
+ * reclaimed `EMAIL_MAX_STALE_RECLAIMS` times: it has been claimed twice (up to two copies may have been sent), and
  * nothing in the table says whether either copy reached the customer. The drain never selects a parked
  * row again, and the partial unique index keeps a fresh row for the same reference from being queued
  * behind it (migration 20260918090100). Moving it on is a human decision, made after reading the mail
@@ -146,4 +146,41 @@ export function formatEmailAttemptHistory(events: readonly EmailOutboxAttemptRow
     '  attempt history (oldest first):',
     ...events.map((e) => `    ${e.createdAt.toISOString()}  ${e.event}${e.errorKind ? ` (${e.errorKind})` : ''}${e.providerMessageId ? `  message id ${e.providerMessageId}` : ''}  claim ${e.claimToken}`),
   ]
+}
+
+export type ParkedEmailCliArgs = { row: string | undefined; release: boolean; cancel: boolean; apply: boolean; history: boolean }
+
+const PARKED_EMAIL_CLI_FLAGS = new Set(['--row', '--release', '--cancel', '--apply', '--history'])
+
+/**
+ * Parse the command line of scripts/email-outbox-parked.ts, REFUSING what it does not understand rather than ignoring it: an unknown flag (a typo
+ * of `--apply` would otherwise read as a dry run, a typo of `--cancel` as a listing), a repeated flag, a stray positional argument, and a row id
+ * that is missing or looks like a flag (`--row --release` would take `--release` as the id). Every one of those failed safe before; they now say so.
+ */
+export function parseParkedEmailArgs(argv: readonly string[]): ParkedEmailCliArgs {
+  const seen = new Set<string>()
+  let row: string | undefined
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index]
+    if (!PARKED_EMAIL_CLI_FLAGS.has(token)) {
+      throw new Error(token.startsWith('-')
+        ? `unknown option ${token} (known: ${[...PARKED_EMAIL_CLI_FLAGS].join(', ')})`
+        : `unexpected argument "${token}": the row id follows --row`)
+    }
+    if (seen.has(token)) throw new Error(`${token} was given twice`)
+    seen.add(token)
+    if (token === '--row') {
+      const value = argv[index + 1]
+      if (value === undefined || value === '' || value.startsWith('-')) throw new Error('--row needs a row id')
+      row = value
+      index++
+    }
+  }
+  return {
+    row,
+    release: seen.has('--release'),
+    cancel: seen.has('--cancel'),
+    apply: seen.has('--apply'),
+    history: seen.has('--history'),
+  }
 }

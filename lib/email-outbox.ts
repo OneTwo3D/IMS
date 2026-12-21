@@ -222,7 +222,7 @@ type QueueEmailInput = {
  * undelivered row (PENDING or PROCESSING) exists, which is what the partial unique index refused the
  * second of. Returned rather than thrown so a caller can say so instead of reporting an error for a
  * duplicate click or a replayed outbox row. o3d-hpeg: the same answer comes back while the row is
- * PARKED_SEND_CAP, which is NOT queued — it is held for an operator after its sender was entered twice
+ * PARKED_SEND_CAP, which is NOT queued — it is held for an operator after it was claimed twice
  * — because a fresh row would send that email again; the index keeps a parked row's slot for that
  * reason.
  *
@@ -259,6 +259,8 @@ export type EmailOutboxRow = {
   staleReclaimCount: number
   /** When the drain entered the sender for this claim, or null when it never did. */
   sendEnteredAt?: Date | null
+  /** The last error / park reason, when the row carries one (a real row always does; some in-memory fixtures omit it). */
+  lastError?: string | null
 }
 
 /**
@@ -2422,6 +2424,8 @@ export async function processPendingEmailOutbox(
   type ClaimLoss =
     | { kind: 'held-by-another'; holder: string }
     | { kind: 'settled-by-another' }
+    /** The row reads PARKED_SEND_CAP: another worker's drain parked it while this one held a stale claim. `lastError` is the park's own text. */
+    | { kind: 'parked-by-another'; lastError: string | null }
     | { kind: 'settled-outcome-unknown' }
     | { kind: 'still-carries-this-claim' }
     | { kind: 'row-gone' }
@@ -2443,6 +2447,7 @@ export async function processPendingEmailOutbox(
     switch (loss.kind) {
       case 'held-by-another':
       case 'settled-by-another':
+      case 'parked-by-another':
         return true
       case 'settled-outcome-unknown':
       case 'still-carries-this-claim':
@@ -2470,6 +2475,11 @@ export async function processPendingEmailOutbox(
     const holder = typeof row.lockedBy === 'string' && row.lockedBy !== '' ? row.lockedBy : null
     if (holder === claim.token) return { kind: 'still-carries-this-claim' }
     if (holder !== null) return { kind: 'held-by-another', holder }
+    // A PARK clears the claim, so a parked row looks like "settled-by-another" unless the status is read. It is not a reclaim: nobody holds the row.
+    // This worker's own writes never park, so the status alone establishes it, whatever became of this worker's settlement write.
+    if (row.status === EMAIL_OUTBOX_PARKED_STATUS) {
+      return { kind: 'parked-by-another', lastError: typeof row.lastError === 'string' ? row.lastError : null }
+    }
     return smtp.settlementOutcomeUnknown ? { kind: 'settled-outcome-unknown' } : { kind: 'settled-by-another' }
   }
 
@@ -2489,6 +2499,9 @@ export async function processPendingEmailOutbox(
         return `the claim ${claim.token} was reclaimed by another worker ${when}: the row carries no claim `
           + 'at all now, and every write this worker issued came back, so none of them can be what '
           + 'released it'
+      case 'parked-by-another':
+        return `the claim ${claim.token} was PARKED by another worker ${when} (the row is ${EMAIL_OUTBOX_PARKED_STATUS}, held for an operator, and `
+          + 'nobody holds it now)'
       case 'settled-outcome-unknown':
         return `the claim ${claim.token} is no longer on the row and NO RECLAIM IS ESTABLISHED (${when}): `
           + 'this worker\'s OWN terminal write was issued and never answered, so that write may be what '
@@ -2527,6 +2540,8 @@ export async function processPendingEmailOutbox(
       case 'held-by-another':
       case 'settled-by-another':
         return 'A duplicate delivery is possible; the row was NOT re-armed.'
+      case 'parked-by-another':
+        return 'A duplicate delivery is possible; the row stays parked for an operator and was NOT re-armed.'
       case 'settled-outcome-unknown':
         return 'The sender WAS entered, so a message may be on the wire; whether a SECOND copy follows '
           + 'depends on whether any other worker ever held this row, which nothing here establishes. '
@@ -2536,6 +2551,35 @@ export async function processPendingEmailOutbox(
       case 'unreadable':
         return 'The sender WAS entered, so a message may be on the wire; a duplicate CANNOT be ruled '
           + 'in or out from here. The row was NOT re-armed.'
+    }
+  }
+
+  /**
+   * THIS COPY WAS DELIVERED, AFTER ITS ROW WAS PARKED. The parked row's own text says "check the provider log"; it does not say that one copy is
+   * already known to have gone out, which is what an operator deciding between release and cancel needs first. So the fact is written ON THE ROW
+   * (conditional on it still being PARKED_SEND_CAP, so a release or cancel that landed first is never overwritten) and as an activity entry keyed
+   * to the row. Best effort and after everything else: a failure here must never reach the row's `catch`.
+   */
+  const recordDeliveredAfterPark = async (claim: EmailClaim, parkedError: string | null): Promise<void> => {
+    const note = `DELIVERED after the park: the worker holding claim ${claim.token} completed its send successfully, so at least one copy HAS reached the mail server. `
+      + 'Releasing this row sends another copy.'
+    try {
+      await client.emailOutbox.updateMany({
+        where: { id: claim.id, status: EMAIL_OUTBOX_PARKED_STATUS },
+        data: { lastError: parkedError ? `${parkedError} ${note}` : note },
+      })
+      await log({
+        entityType: 'SYSTEM',
+        entityId: claim.id,
+        action: 'email_outbox_delivered_after_park',
+        tag: 'system',
+        level: 'WARNING',
+        description: `Email outbox row ${claim.id} was parked at the send cap, but the worker that held it before the park DELIVERED its copy afterwards. ${note}`,
+        metadata: { emailOutboxId: claim.id, claimToken: claim.token },
+        resolveUser: false,
+      })
+    } catch (noteError) {
+      console.error(`[email-outbox] row ${claim.id}: could not record that a copy was delivered after the park:`, noteError)
     }
   }
 
@@ -2559,6 +2603,7 @@ export async function processPendingEmailOutbox(
         + `${describeClaimLoss(claim, loss, 'after this one had ENTERED the sender')} (o3d-alnk). `
         + describeDuplicateRisk(loss),
       )
+      if (loss.kind === 'parked-by-another' && smtp.deliveredByAnswer) await recordDeliveredAfterPark(claim, loss.lastError)
       return
     }
     if (reclaimed) result.conflictedWithoutSend++
@@ -2662,7 +2707,7 @@ export async function processPendingEmailOutbox(
         ? `preparing it stalled or crashed the worker ${EMAIL_MAX_ATTEMPTS - 1} times before it was ever handed to the mail server, so nothing was sent. Check the document it builds. `
         : cap === 0
         ? 'the worker that claimed it stopped before recording the result, so the message may or may not have reached the recipient (outcome unknown). It was not re-sent, to avoid a duplicate. '
-        : `it had already been reclaimed ${cap} time(s) and its holder has gone stale again, so the sender has been entered at least twice for it and a copy may already have reached the customer. `)
+        : `it had already been reclaimed ${cap} time(s) and its holder has gone stale again, so it has been claimed twice and up to two copies may already have reached the customer. `)
         + 'It will not be sent automatically. Check the mail server or provider log, then release it '
         + `(tsx scripts/email-outbox-parked.ts --row ${email.id} --release --apply) or cancel it (--cancel --apply) (o3d-hpeg).`
       console.error(`[email-outbox] ${message}`)
@@ -2678,7 +2723,9 @@ export async function processPendingEmailOutbox(
           kind: email.kind,
           referenceType: email.referenceType,
           referenceId: email.referenceId,
-          staleReclaimCount: email.staleReclaimCount,
+          // The count the row is PARKED AT. The swept copy (`email.staleReclaimCount`) can read one less than the row does: a reclaim may land between the
+          // sweep and the park.
+          staleReclaimCount: preparationStalled ? email.staleReclaimCount : cap,
           cap,
         },
         resolveUser: false,

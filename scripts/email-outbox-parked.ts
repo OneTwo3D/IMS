@@ -3,8 +3,8 @@
  *
  * WHEN YOU NEED THIS. The activity log has an ERROR entry `email_outbox_parked_send_cap` naming an
  * email outbox row. That row's send was claimed, reclaimed once after its holder went stale, and then
- * went stale AGAIN, so the drain has stopped trying: the sender has been entered at least twice for
- * it, and a copy may already have reached the customer. Nothing sends it again until you decide.
+ * went stale AGAIN, so the drain has stopped trying: it has been claimed twice, so up to two copies
+ * may already have been sent to the customer. Nothing sends it again until you decide.
  *
  * WHAT TO DO
  *   1. List parked rows (read-only):
@@ -30,25 +30,14 @@ import { config } from 'dotenv'
 config({ path: '.env.local', quiet: true })
 config({ quiet: true })
 
-function hasFlag(name: string): boolean {
-  return process.argv.includes(`--${name}`)
-}
-
-function arg(name: string): string | undefined {
-  const index = process.argv.indexOf(`--${name}`)
-  return index >= 0 ? process.argv[index + 1] : undefined
-}
-
 async function main() {
   const { db } = await import('../lib/db')
-  const { listParkedEmails, resolveParkedEmail, listEmailAttemptHistory, formatEmailAttemptHistory } = await import('../lib/email-outbox-parked')
+  const { parseParkedEmailArgs, listParkedEmails, resolveParkedEmail, listEmailAttemptHistory, formatEmailAttemptHistory } = await import('../lib/email-outbox-parked')
   const client = db as unknown as Parameters<typeof listParkedEmails>[0]
 
-  const row = arg('row')
-  const release = hasFlag('release')
-  const cancel = hasFlag('cancel')
+  const { row, release, cancel, apply, history } = parseParkedEmailArgs(process.argv.slice(2))
 
-  if (hasFlag('history')) {
+  if (history) {
     if (!row) throw new Error('--history needs --row <id>')
     if (release || cancel) throw new Error('--history is read-only; do not combine it with --release or --cancel')
     console.log(formatEmailAttemptHistory(await listEmailAttemptHistory(client, row)).join('\n'))
@@ -89,7 +78,7 @@ async function main() {
   console.log(action === 'release'
     ? '  -> PENDING, available now: the next drain sends it ONCE.'
     : '  -> FAILED: it will not be sent; the reference is freed for a deliberate re-send.')
-  if (!hasFlag('apply')) {
+  if (!apply) {
     console.log('Dry run: nothing changed. Re-run with --apply to do it.')
     return
   }

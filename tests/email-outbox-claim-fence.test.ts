@@ -612,14 +612,14 @@ test('o3d-hpeg: successive reclaims are CAPPED — the third worker is refused, 
     client,
     now: () => T0,
     prepareQueuedEmail: noPrepare,
-    logActivity: noLog,
+    logActivity: async (entry: Record<string, unknown>) => { logged.push(entry) },
     async sendEmail() {
       deliveries.push('worker-A')
       workerB = await drain({
         client,
         now: () => T_RECLAIM,
         prepareQueuedEmail: noPrepare,
-        logActivity: noLog,
+        logActivity: async (entry: Record<string, unknown>) => { logged.push(entry) },
         async sendEmail() {
           deliveries.push('worker-B')
           countWhenCArrived = rows[0].staleReclaimCount
@@ -639,7 +639,8 @@ test('o3d-hpeg: successive reclaims are CAPPED — the third worker is refused, 
         },
       })
       bReclaimed = workerB.processed === 1
-      return { success: false, error: 'SMTP read timeout' }
+      // A's send SUCCEEDS, after its row was parked; B's (above) fails, so only A has a delivered copy to report.
+      return { success: true }
     },
   })
 
@@ -659,6 +660,16 @@ test('o3d-hpeg: successive reclaims are CAPPED — the third worker is refused, 
   assert.equal(rows[0].staleReclaimCount, 1, 'counted once, and the refusal did not count')
   assert.match(String((rows[0] as unknown as { lastError?: string }).lastError), /send cap/)
   assert.equal(workerA.sent + (workerB?.sent ?? 0), 0, 'neither stale holder could settle the parked row')
+
+  // THE TWO STALE HOLDERS DELIVERED AFTER THE PARK, AND THE ROW SAYS SO (a delivered copy must not be visible only on stderr). They are reported as
+  // parked, not as "reclaimed", and the note is on the parked row, conditional on it still being parked.
+  assert.equal(workerA.conflicted + (workerB?.conflicted ?? 0), 2, 'both refused settlements are counted')
+  const parkedError = String((rows[0] as unknown as { lastError?: string }).lastError)
+  assert.match(parkedError, /Parked at the send cap/, 'the original park reason is kept')
+  assert.equal(parkedError.match(/DELIVERED after the park/g)?.length, 1, 'one note, for the one delivered copy (B\'s send failed)')
+  const deliveredEntries = logged.filter((entry) => entry.action === 'email_outbox_delivered_after_park')
+  assert.equal(deliveredEntries.length, 1)
+  assert.equal(deliveredEntries[0].entityId, 'email-1')
 
   // AN OPERATOR IS TOLD, BY NAME.
   const parkedEntries = logged.filter((entry) => entry.action === 'email_outbox_parked_send_cap')
@@ -2493,10 +2504,10 @@ test('r33: `establishesAReclaim` decides every ClaimLoss kind, and the switch ca
   const arms = (answer: boolean) => [...decided].filter(([, value]) => value === answer).map(([kind]) => kind)
   assert.deepEqual(
     arms(true),
-    ['held-by-another', 'settled-by-another'],
-    'the outcomes counted as another worker holding or having held the claim have changed. Only two '
-    + 'readings establish that: someone else\'s token is on the row, or no token is and every write '
-    + 'this worker issued came back',
+    ['held-by-another', 'settled-by-another', 'parked-by-another'],
+    'the outcomes counted as another worker holding or having held the claim have changed. Only three '
+    + 'readings establish that: someone else\'s token is on the row, no token is and every write '
+    + 'this worker issued came back, or the row is PARKED_SEND_CAP (a park is another worker\'s write)',
   )
   assert.deepEqual(
     [...decided.keys()].sort(),
