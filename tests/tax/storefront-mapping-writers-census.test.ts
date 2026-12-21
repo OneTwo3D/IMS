@@ -30,6 +30,7 @@ type Declaration = { rule: Rule; token?: string; why: string }
 export const WRITERS: Readonly<Record<string, Declaration>> = {
   'lib/connectors/woocommerce/sync/taxes.ts': { rule: 'helper', why: 'the tax-rate import (upsert of the rate behind each WooCommerce id)' },
   'app/actions/wc-sync.ts': { rule: 'helper', why: 'the mapper\'s re-map (taxRateId) through the helper; the unlink deletes the row' },
+  'app/actions/tax-store-mapping.ts': { rule: 'helper', why: 'the store-rate mapping card: create through the helper (insert-if-absent), re-point through the helper, delete by id under the apply lock' },
   'lib/tax/tax-rekey.ts': { rule: 'clears-inline', token: 'storeIdentity: null', why: 'the re-key re-points every mapping of a retired IMS rate to its replacement' },
   'lib/tax/purchase-tax-import.ts': { rule: 'clears-inline', token: 'storeIdentity: null', why: 'a replaced rate\'s mappings move to its replacement in the same write' },
   'scripts/lib/woo-import-driver.ts': { rule: 'helper', why: 'the rehearsal fixture seeds two mappings' },

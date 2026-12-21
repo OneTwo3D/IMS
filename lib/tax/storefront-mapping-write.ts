@@ -103,8 +103,9 @@ function insertSql(key: { connector: string; externalTaxRateId: string }, fields
     RETURNING (xmax = 0) AS created`
 }
 
-function upsertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, guard: { taxRateId: string } | 'absent' | undefined, seenInStoreAt: Date | undefined): Prisma.Sql {
-  const seen = seenInStoreAt === undefined ? Prisma.sql`now()` : Prisma.sql`(${seenInStoreAt.toISOString()}::timestamptz AT TIME ZONE 'UTC')`
+function upsertSql(key: { connector: string; externalTaxRateId: string }, fields: StorefrontMappingFields, guard: { taxRateId: string } | 'absent' | undefined, seenInStoreAt: Date | null | undefined): Prisma.Sql {
+  if (seenInStoreAt === null && guard !== 'absent') throw new Error('a null seenInStoreAt (no store evidence) is only for the insert-if-absent write: an overwrite would erase real evidence')
+  const seen = seenInStoreAt === null ? Prisma.sql`NULL` : seenInStoreAt === undefined ? Prisma.sql`now()` : Prisma.sql`(${seenInStoreAt.toISOString()}::timestamptz AT TIME ZONE 'UTC')`
   return guard !== undefined && guard !== 'absent' ? guardedUpdateSql(key, fields, guard, seen) : insertSql(key, fields, guard === 'absent', seen)
 }
 
@@ -126,8 +127,8 @@ export async function upsertStorefrontTaxMapping(
    * TAX RATE ROW LOCK ORDER): this is where its one mapping row lock is taken.
    */
   guard?: { taxRateId: string } | 'absent',
-  /** When the store's rate list this write rests on was FETCHED (the importer passes it): stamped as last_seen_in_store_at instead of the write time, so an import whose list predates a writer DELETE cannot look like proof that the id is back. */
-  seenInStoreAt?: Date,
+  /** When the store's rate list this write rests on was FETCHED (the importer passes it): stamped as last_seen_in_store_at instead of the write time, so an import whose list predates a writer DELETE cannot look like proof that the id is back. `null` (only with the 'absent' guard) records NO store evidence: the operator typed the rate by hand. */
+  seenInStoreAt?: Date | null,
 ): Promise<{ created: boolean; applied: boolean }> {
   await lockStorefrontMappingWrites(tx)
   const rows = await tx.$queryRaw<Array<{ created: boolean }>>(upsertSql(key, fields, guard, seenInStoreAt))
