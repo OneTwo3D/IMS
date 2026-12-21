@@ -30,6 +30,11 @@ function readFileAtRef(ref, file) {
   return git(['show', `${ref}:${file}`])
 }
 
+/** The file exactly as committed (no trim): the expand-only check must see the first line as `head -n 1` does. */
+function readRawFileAtRef(ref, file) {
+  return execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' })
+}
+
 function changedFiles(baseRef, headRef) {
   let mergeBase
   try {
@@ -291,7 +296,8 @@ export function checkExpandOnlyMarker(source, file, pattern = loadDeployExpandOn
 
 function addedFiles(baseRef, headRef) {
   const mergeBase = git(['merge-base', baseRef, headRef])
-  return git(['diff', '--name-only', '--diff-filter=A', mergeBase, headRef])
+  // --no-renames: a migration renamed or copied into a new path shows as an add of that path, so it is examined too.
+  return git(['diff', '--no-renames', '--name-only', '--diff-filter=A', mergeBase, headRef])
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
@@ -400,7 +406,7 @@ function main() {
   const pattern = loadDeployExpandOnlyPattern()
   const expandFailures = addedFiles(resolvedBase, headRef)
     .filter((file) => /^prisma\/migrations\/[^/]+\/migration\.sql$/.test(file))
-    .map((file) => checkExpandOnlyMarker(readFileAtRef(headRef, file), file, pattern))
+    .map((file) => checkExpandOnlyMarker(readRawFileAtRef(headRef, file), file, pattern))
     .filter(Boolean)
 
   if (hasFailures || expandFailures.length > 0) {

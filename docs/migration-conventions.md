@@ -20,7 +20,7 @@ Allowed marker patterns are `RENAME COLUMN`, `DROP COLUMN`, `ADD COLUMN NOT NULL
 
 ## Expand-only marker (production deploy)
 
-The production blue/green deploy (`deploy/bin/deploy.sh`) keeps the previous release serving while the new one migrates, so it refuses (exit 3) any pending migration whose FIRST line is not the comment `-- expand-only`. `npm run check:migration-conventions` enforces the same rule in CI for every migration ADDED relative to the base branch, so a missing marker fails the PR instead of forcing a maintenance deploy at release time. Existing migrations are not examined.
+The production blue/green deploy (`deploy/bin/deploy.sh`) keeps the previous release serving while the new one migrates, so it refuses (exit 3) any pending migration whose FIRST line is not the comment `-- expand-only`. `npm run check:migration-conventions` enforces the same rule in CI for every migration ADDED relative to the base branch (a migration renamed or copied into a new `prisma/migrations/<name>/migration.sql` path counts as added), so a missing marker fails the PR instead of forcing a maintenance deploy at release time. The first line is taken from the file as committed, untrimmed (as `head -n 1` would), so a leading blank line or space before the marker fails here as it does in the deploy. Existing migrations are not examined.
 
 ```sql
 -- expand-only
