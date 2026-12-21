@@ -25,7 +25,7 @@ test('an unmapped rate id that carried tax is a problem, however the resolver su
 })
 
 test('an unmapped rate on a net amount with ZERO tax is still a problem (a 0% fallback would otherwise pass)', () => {
-  const problems = findWcRateMoneyProblems(order({ line_items: [item('Widget', '100.00', [{ id: 301, total: '0.00' }])] }), new Map([[301, { source: 'default' as const }]]))
+  const problems = findWcRateMoneyProblems(order({ line_items: [item('Widget', '100.00', [{ id: 301, total: '0.00' }])] }), new Map([[301, { source: 'default' as const, active: true }]]))
   assert.equal(problems.length, 1)
   assert.equal(problems[0].kind, 'unmapped')
 })
@@ -67,10 +67,9 @@ test('a rate named only on zero-value lines moved nothing and is not refused', (
   assert.deepEqual(findWcRateMoneyProblems(o, new Map()), [])
 })
 
-test('mapped and active, and only an explicit false counts as inactive', () => {
+test('mapped and active posts; only an explicit true does', () => {
   const o = order({ line_items: [item('Widget', '100.00', [{ id: 220, total: '19.00' }])] })
   assert.deepEqual(findWcRateMoneyProblems(o, new Map([[220, mapped('DE VAT')]])), [])
-  assert.deepEqual(findWcRateMoneyProblems(o, new Map([[220, { source: 'mapped' as const, taxRateName: 'DE VAT' }]])), [])
   assert.equal(describeWcRateMoneyRefusal('1', []), null)
 })
 
@@ -113,4 +112,12 @@ test('tax_lines moved money by cart tax alone and by shipping tax alone', () => 
   assert.deepEqual(ids(order({ tax_lines: [tl(31, '1.00', '0')] })), [31])
   assert.deepEqual(ids(order({ tax_lines: [tl(32, '0', '1.00')] })), [32], 'shipping tax alone')
   assert.deepEqual(ids(order({ tax_lines: [tl(33, '0', '0')] })), [])
+})
+
+test('a mapped rate whose active flag was not reported is not read as active', () => {
+  // Only an explicit `false` used to count as inactive, so a resolution that omitted the flag posted.
+  const o = order({ line_items: [item('Widget', '10.00', [{ id: 150, total: '0.00' }])] })
+  const unreported = new Map([[150, { source: 'mapped', taxRateName: 'Zero Rated VAT' } as unknown as WcRateResolution]])
+  assert.deepEqual(findWcRateMoneyProblems(o, unreported).map((p) => p.kind), ['inactive'])
+  assert.deepEqual(findWcRateMoneyProblems(o, new Map([[150, mapped('Zero Rated VAT')]])), [], 'CONTROL: an explicit true posts')
 })

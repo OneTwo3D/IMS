@@ -1673,9 +1673,11 @@ async function stageRefundAccountingReversals(
      * The active accounting connector that will receive the new reversal syncs. Scopes
      * the prior-reversal double-counting guard to that connector so a post-connector-
      * switch org doesn't subtract reversals posted to a different ledger. Resolved by the
-     * server-action layer (the unit-tested domain path passes none → no connector filter).
+     * server-action layer. REQUIRED, and `null` is the statement "no connector could be named" — the
+     * relief gates below read it as a ledger that cannot be tied to the relief's own, and refuse, instead
+     * of skipping the cross-ledger check the way an omitted optional did.
      */
-    activeConnector?: AccountingConnectorId
+    activeConnector: AccountingConnectorId | null
   },
 ): Promise<{
   accountingSyncs: RefundAccountingSyncRequest[]
@@ -2291,10 +2293,10 @@ async function stageRefundAccountingReversals(
           reason: `${record.subject} records £${record.recorded.toFixed(2)} of Allocated Inventory relief but names no journal, so whether that credit was ever raised — and in which ledger — cannot be established`,
         }
       }
-      if (params.activeConnector && record.connector && record.connector !== params.activeConnector) {
+      if (record.connector && record.connector !== params.activeConnector) {
         return {
           kind: 'unresolved',
-          reason: `${record.subject} credited Allocated Inventory on ${record.connector}, but this reversal would be raised on ${params.activeConnector} — relief in one ledger cannot be netted against a debit in another`,
+          reason: `${record.subject} credited Allocated Inventory on ${record.connector}, but this reversal would be raised on ${params.activeConnector ?? 'a ledger that cannot be named (no accounting connector is active)'} — relief in one ledger cannot be netted against a debit in another`,
         }
       }
       if (record.accountCode && record.accountCode !== settings.allocatedInventoryAccount) {
@@ -2328,10 +2330,10 @@ async function stageRefundAccountingReversals(
       // o3d-o97 r5: the ROW's own connector, not just the stamp beside the amount. The stamp is
       // written by the same statement as the figure and can only be as right as that writer was;
       // the row is the ledger's own record of which books it was raised into.
-      if (params.activeConnector && journal.connector && journal.connector !== params.activeConnector) {
+      if (journal.connector && journal.connector !== params.activeConnector) {
         return {
           kind: 'unresolved',
-          reason: `the journal that was to credit Allocated Inventory £${record.recorded.toFixed(2)} for ${record.subject} was raised on ${journal.connector}, but this reversal would be raised on ${params.activeConnector} — a credit in one set of books cannot be netted against a debit in another`,
+          reason: `the journal that was to credit Allocated Inventory £${record.recorded.toFixed(2)} for ${record.subject} was raised on ${journal.connector}, but this reversal would be raised on ${params.activeConnector ?? 'a ledger that cannot be named (no accounting connector is active)'} — a credit in one set of books cannot be netted against a debit in another`,
         }
       }
       // o3d-o97 r5 — AND NOW WHAT IT CREDITED, from its own lines. Group B's journal covers a WHOLE
@@ -3359,7 +3361,7 @@ async function stageRefundAccountingReversals(
       allocationBatchConnector: null,
       allocationBatchAccountCode: null,
     }, {
-      activeConnector: params.activeConnector ?? null,
+      activeConnector: params.activeConnector,
       allocatedInventoryAccount: settings.allocatedInventoryAccount,
     })
     // o3d-i0o6 r3 — `unattributed` IS A REFUSAL HERE TOO, AND SAYING SO IS THE HONEST HALF OF
@@ -6210,7 +6212,7 @@ export async function createSalesOrderRefund(
           costedShipmentsOnly: !txResult.so.revenueDeferredDate && txResult.costedShipmentsOnlyStaging,
           newStatus: txResult.newStatus,
           chargeback: input.chargeback,
-          activeConnector: input.activeAccountingConnector,
+          activeConnector: input.activeAccountingConnector ?? null,
         })
         // In transit: value the refund's document from the staged snapshot and record the journal that debited
         // Stock in Transit for it, in THIS commit (the one that persists the staged syncs below). If either
@@ -6977,7 +6979,7 @@ export async function retrySalesOrderRefundAccounting(
         so: refund.order,
         newStatus,
         chargeback: refund.chargeback,
-        activeConnector: input.activeAccountingConnector,
+        activeConnector: input.activeAccountingConnector ?? null,
         ...(costedOnlyRestage ? { costedShipmentsOnly: true } : {}),
       })
 

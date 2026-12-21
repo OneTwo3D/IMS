@@ -58,10 +58,10 @@ test('PAYMENT DELETION: a shadowed registration is UNDECIDED (never NOTHING), la
 })
 
 test('BILL PAYMENT SUPERSESSION: a shadowed supplier payment may have posted, so a second one is refused', () => {
-  const plan = planBillPaymentSupersession([{ id: 'p1', type: 'BILL_PAYMENT', ...shadow } as never])
+  const plan = planBillPaymentSupersession([{ id: 'p1', type: 'BILL_PAYMENT', connector: 'xero', ...shadow } as never])
   assert.equal(plan.proceed, false)
   assert.ok(!plan.proceed && plan.refusal === 'PAYMENT_MAY_HAVE_POSTED')
-  const control = planBillPaymentSupersession([{ id: 'p2', type: 'BILL_PAYMENT', ...orphanSweep } as never])
+  const control = planBillPaymentSupersession([{ id: 'p2', type: 'BILL_PAYMENT', connector: 'xero', ...orphanSweep } as never])
   assert.equal(control.proceed, true, 'CONTROL: the proven-pre-call row is ignored')
 })
 

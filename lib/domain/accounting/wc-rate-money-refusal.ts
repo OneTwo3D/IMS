@@ -27,8 +27,8 @@ import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 export type WcRateResolution = {
   source?: 'mapped' | 'default'
   taxRateName?: string | null
-  /** The IMS rate's `active` flag. Only an explicit `false` counts as inactive. */
-  active?: boolean
+  /** The IMS rate's `active` flag. Required: a resolution that does not say is not read as active (only an explicit `true` posts). */
+  active: boolean
 }
 
 export type WcRateMoneyUse = {
@@ -93,7 +93,7 @@ export function findWcRateMoneyProblems(
     const r = resolved.get(use.wcRateId)
     if (!r || r.source !== 'mapped') {
       problems.push({ wcRateId: use.wcRateId, kind: 'unmapped', where: use.where, taxRateName: null })
-    } else if (r.active === false) {
+    } else if (r.active !== true) {
       problems.push({ wcRateId: use.wcRateId, kind: 'inactive', where: use.where, taxRateName: r.taxRateName ?? null })
     }
   }

@@ -51,6 +51,7 @@ import { REVISION_BUMPING_CONNECTOR_WHERE } from '@/lib/domain/accounting/money-
  * refuse - so a fixture that omitted them would be asserting the fail-closed branch by accident.
  */
 const NO_EVIDENCE = {
+  connector: 'xero',
   externalTransactionId: null as string | null,
   settlementBasis: null as string | null,
   abandonedBeforeRemoteCall: null as boolean | null,
@@ -1194,4 +1195,15 @@ test('a never-claimed PENDING registration from an UNREGISTERED connector refuse
   assert.equal(ok.outcome, 'paid')
   assert.equal(planBillPaymentSupersession([{ ...PENDING_ROW, connector: 'quickbooks' }]).proceed, false)
   assert.equal(planBillPaymentSupersession([{ ...PENDING_ROW, connector: 'xero' }]).proceed, true)
+})
+
+test('a row that does not name its connector is UNKNOWN and refuses; it is not read as a registered connector\'s pre-call work', () => {
+  // The planner used to test `connector !== undefined && !registered`, so a row omitting the field
+  // was judged as live work and superseded (a second supplier payment queued). Absent must refuse.
+  const unnamed: Record<string, unknown> = { ...PENDING_ROW }
+  delete unnamed.connector
+  const plan = planBillPaymentSupersession([unnamed as never])
+  assert.equal(plan.proceed, false)
+  assert.equal(plan.proceed === false && plan.refusal, 'PAYMENT_MAY_HAVE_POSTED')
+  assert.equal(planBillPaymentSupersession([PENDING_ROW]).proceed, true, 'CONTROL: the same row naming xero is superseded')
 })

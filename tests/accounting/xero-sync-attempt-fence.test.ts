@@ -36,7 +36,7 @@ const accountingSyncLog = new Proxy({}, {
  * this file was silently taking the unreadable branch (the stub had no `salesOrder`, so the read
  * threw), and the "a live sale still settles" property could not have been observed at all.
  */
-let salesOrders: Map<string, { status: string }> | null = null
+let salesOrders: Map<string, { status: string; storeCreditForeign: number; storeCreditAssessment: string | null }> | null = null
 
 /**
  * o3d-e2mz r6: the ORDER of what the evidence write does, in one list — `lock`, then `read`, then the
@@ -137,7 +137,7 @@ function reset(rows: Parameters<typeof createSyncLogStore>[0]) {
   activity.length = 0
   orderLockLog.length = 0
   queryRawFailures = 0
-  salesOrders = new Map([['order-1', { status: 'PROCESSING' }]])
+  salesOrders = new Map([['order-1', { status: 'PROCESSING', storeCreditForeign: 0, storeCreditAssessment: null }]])
 }
 
 const POSTED_ROW = {

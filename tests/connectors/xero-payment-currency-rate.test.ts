@@ -137,7 +137,7 @@ const db = {
   salesOrder: {
     async findUnique() {
       return state.liveSalesOrder
-        ? { customerId: 'cust-1', status: 'CONFIRMED', cancelledAt: null, currency: state.ledgerCurrency, totalForeign: '1000', taxForeign: '0', pricesIncludeVat: false, shoppingLinks: [] }
+        ? { customerId: 'cust-1', status: 'CONFIRMED', cancelledAt: null, storeCreditForeign: 0, storeCreditAssessment: null, currency: state.ledgerCurrency, totalForeign: '1000', taxForeign: '0', pricesIncludeVat: false, shoppingLinks: [] }
         : null
     },
     async update() { return {} },

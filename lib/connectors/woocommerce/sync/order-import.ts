@@ -775,7 +775,7 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
   ]))
   const wcResolvedById = new Map<
     number,
-    { taxRateId: string | null; taxRateName: string | null; taxRateValue: number; accountingTaxType: string | null; reverseCharge: boolean; active?: boolean; source?: 'mapped' | 'default' }
+    { taxRateId: string | null; taxRateName: string | null; taxRateValue: number; accountingTaxType: string | null; reverseCharge: boolean; active: boolean; source?: 'mapped' | 'default' }
   >()
   for (const id of distinctWcRateIds) {
     wcResolvedById.set(id, await resolveWcTaxRateById(id))

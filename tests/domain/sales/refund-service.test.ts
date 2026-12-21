@@ -7400,6 +7400,21 @@ test("Group B's relief raised in ANOTHER LEDGER is not netted against this rever
   assert.match(String(state.refunds[0].allocationBasisUnresolved), /credited Allocated Inventory on xero/)
 })
 
+test("Group B's relief is NOT netted when no active connector can be named: the omitted connector refuses, it does not skip the ledger check", async () => {
+  // `params.activeConnector && ...` used to guard both relief gates, so a caller that could not name the
+  // active connector (none switched on) lost the cross-ledger check and the relief was netted on the
+  // recorded amount alone. Absent now reads as a ledger that cannot be tied to the relief's own.
+  const state = a2StagedWithJournaledShipment()
+  withRecordedA2Journal(state, { status: 'SYNCED' })
+  withRecordedGroupBRelief(state, { amount: 20, status: 'SYNCED', connector: 'xero' })
+
+  const result = await createSalesOrderRefund(createClient(state), { orderId: 'order-1', accountingSettings, ...monetaryFullRefund() })
+
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), null)
+  assert.match(String(state.refunds[0].allocationBasisUnresolved), /credited Allocated Inventory on xero, but this reversal would be raised on a ledger that cannot be named/)
+})
+
 test("a recorded relief of more than half a penny that names NO journal is refused (o3d-o97 r4)", async () => {
   // Group B stamps the journal id whenever its journal carried a CR Allocated line, so a recorded
   // £20 with no id cannot have come from that writer at all. It is not evidence of a credit, and it

@@ -186,7 +186,7 @@ function makeDbDouble(): Record<string, unknown> {
         }
       }
       if (key === 'salesOrder') {
-        return { findUnique: async () => ({ id: 'so-1', customerId: 'cust-1', status: 'PROCESSING' }), update: async () => ({}) }
+        return { findUnique: async () => ({ id: 'so-1', customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: 0, storeCreditAssessment: null }), update: async () => ({}) }
       }
       return permissive
     },

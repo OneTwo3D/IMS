@@ -224,7 +224,7 @@ function makeGuardTx() {
     salesOrder: {
       findUnique: async () => {
         guardState.statements.push('READ salesOrder')
-        return { customerId: 'cust-1', status: guardState.orderStatus }
+        return { customerId: 'cust-1', status: guardState.orderStatus, storeCreditForeign: 0, storeCreditAssessment: null }
       },
     },
     accountingSyncLog: {
@@ -251,7 +251,7 @@ mock.module('@/lib/db', {
           // If the guard ever reads the order OUTSIDE the transaction again, this fires and the
           // ordering assertions below cannot pass.
           guardState.statements.push('READ salesOrder OUTSIDE TRANSACTION')
-          return { customerId: 'cust-1', status: guardState.orderStatus }
+          return { customerId: 'cust-1', status: guardState.orderStatus, storeCreditForeign: 0, storeCreditAssessment: null }
         },
       },
     },
