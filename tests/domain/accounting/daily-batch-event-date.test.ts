@@ -13,7 +13,7 @@ import {
   utcDay,
   businessDay,
 } from '@/lib/domain/accounting/daily-batch-event-date'
-import { preBatchRefundedNetBase, revenueDeferralAmount, revenueDeferralGrossAmount, preBatchRefundAdjustments, preBatchRefundsNettedIntoStoredDeferral } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { preBatchRefundedNetBase, revenueDeferralAmount, revenueDeferralGrossAmount, preBatchRefundAdjustments, preBatchRefundDeferredParts, preBatchRefundsNettedIntoStoredDeferral } from '@/lib/domain/accounting/daily-batch-discount-fence'
 
 // ACC-H11: a daily-batch journal is dated by its EVENT, and an event in a locked period is never back-dated.
 // ACC-H13: a refund entered before the first batch run is netted out of the deferral.
@@ -125,11 +125,23 @@ const baseOrder = {
   taxRatePercent: 0,
   shoppingLinks: [],
   lines: [{ totalBase: 60 }, { totalBase: 40 }],
+  refunds: [] as Array<{ totalBase: number; totalsBasis: string | null }>,
 }
 
 test('no refund: the deferral is subtotal + shipping - discount, exactly as before', () => {
   assert.equal(revenueDeferralAmount(baseOrder), 110)
   assert.equal(revenueDeferralAmount({ ...baseOrder, refunds: [] }), 110)
+})
+
+test('refunds not loaded (undefined) refuses instead of reading as "no refunds"', () => {
+  const { refunds: _omitted, ...withoutRefunds } = baseOrder
+  assert.throws(() => revenueDeferralAmount(withoutRefunds as unknown as Parameters<typeof revenueDeferralAmount>[0]), /refunds were not loaded/)
+  assert.throws(() => revenueDeferralAmount({ ...baseOrder, refunds: null } as unknown as Parameters<typeof revenueDeferralAmount>[0]), /refunds were not loaded/)
+  assert.throws(() => preBatchRefundedNetBase(undefined as unknown as []), /refunds were not loaded/)
+  assert.throws(() => preBatchRefundAdjustments(undefined as unknown as []), /refunds were not loaded/)
+  assert.throws(() => preBatchRefundDeferredParts(undefined as unknown as [], 110, 0), /refunds were not loaded/)
+  assert.equal(preBatchRefundedNetBase([]), 0)
+  assert.deepEqual(preBatchRefundAdjustments([]), [])
 })
 
 test('a NET refund entered before the first run is netted out of the deferral (the 60 + 40 + 10 example)', () => {

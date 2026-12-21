@@ -48,6 +48,7 @@ function makeOrder(id: string, discountAmount: number) {
     pricesIncludeVat: false,
     taxRatePercent: 0,
     shoppingLinks: [{ connector: 'woocommerce' }],
+    refunds: [],
     lines: [{ totalBase: 100, taxRate: { rate: 0 } }],
   }
 }

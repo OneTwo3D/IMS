@@ -164,6 +164,7 @@ function makeTx(hooks: { onBackfillCount?: () => Promise<void> | void } = {}) {
           pricesIncludeVat: world.order.pricesIncludeVat,
           taxRatePercent: world.order.taxRatePercent,
           shoppingLinks: world.order.shoppingLinks,
+          refunds: [],
           lines: world.order.lines.map((line) => ({ totalBase: line.totalBase, taxRate: line.taxRate })),
         },
       ],
@@ -277,6 +278,7 @@ async function runBatchProducer(fence: Fence): Promise<{ staged: boolean; error:
     taxRatePercent: world.order.taxRatePercent,
     shoppingLinks: world.order.shoppingLinks,
     lines: world.order.lines.map((line) => ({ totalBase: line.totalBase, taxRate: line.taxRate })),
+    refunds: [],
   })
   const deferrals = [{ orderId: ORDER_ID, amount: snapshot }]
 
