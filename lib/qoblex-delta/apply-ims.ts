@@ -85,8 +85,14 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       return row ? { sourceKind: row.sourceKind, sourceId: row.sourceId, sourceRevision: row.sourceRevision, imsRef: row.imsRef } : null
     },
 
-    async recordObservation(sourceKind, sourceId, revision) {
-      await record(db, sourceKind, sourceId, revision, null)
+    async recordObservation(sourceKind, sourceId, revision, cutoff) {
+      // The cut-off the observation was made against is kept in ims_ref; a row bound to another cut-off is re-bound (it is only ever an observation, never an IMS write).
+      const imsRef = cutoff.toISOString()
+      await db.qoblexDeltaApplied.upsert({
+        where: { sourceKind_sourceId_lineKey: { sourceKind, sourceId, lineKey: '' } },
+        create: { sourceKind, sourceId, lineKey: '', sourceRevision: revision, imsRef, runId },
+        update: { sourceRevision: revision, imsRef, runId },
+      })
     },
 
     async applyAdjustment(rec, revision) {
@@ -262,15 +268,15 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
   }
 }
 
-/** The ids of pre-cutoff transfers recorded as not having left their source at the cut-off. */
-export async function readTransfersNotLeftAtCutoff(): Promise<Set<string>> {
-  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'transfer-at-cutoff' }, select: { sourceId: true } })
+/** The ids of pre-cutoff transfers recorded as not having left their source at THIS cut-off (an observation made against another cut-off is not valid). */
+export async function readTransfersNotLeftAtCutoff(cutoff: Date): Promise<Set<string>> {
+  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'transfer-at-cutoff', imsRef: cutoff.toISOString() }, select: { sourceId: true } })
   return new Set(rows.map((r) => r.sourceId))
 }
 
-/** The ids of pre-cutoff adjustments/stocktakes recorded as drafts at an earlier run. */
-export async function readAdjustmentDraftsSeen(): Promise<Set<string>> {
-  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'adjustment-draft-at-cutoff' }, select: { sourceId: true } })
+/** The ids of pre-cutoff adjustments/stocktakes recorded as drafts at an earlier run against THIS cut-off. */
+export async function readAdjustmentDraftsSeen(cutoff: Date): Promise<Set<string>> {
+  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'adjustment-draft-at-cutoff', imsRef: cutoff.toISOString() }, select: { sourceId: true } })
   return new Set(rows.map((r) => r.sourceId))
 }
 

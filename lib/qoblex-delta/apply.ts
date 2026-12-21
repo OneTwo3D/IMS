@@ -22,8 +22,8 @@ export interface ApplyPorts {
   applyNewPurchaseOrder(record: DeltaRecord, revision: string | null): Promise<PortResult>
   applyReceipt(record: DeltaRecord, revision: string | null): Promise<PortResult>
   applyTransfer(record: DeltaRecord, revision: string | null): Promise<PortResult>
-  /** Records an observation row (no IMS write). */
-  recordObservation(sourceKind: 'transfer-at-cutoff' | 'adjustment-draft-at-cutoff', sourceId: string, revision: string | null): Promise<void>
+  /** Records an observation row (no IMS write), bound to the cut-off it was observed against; an existing row bound to another cut-off is re-bound to this one. */
+  recordObservation(sourceKind: 'transfer-at-cutoff' | 'adjustment-draft-at-cutoff', sourceId: string, revision: string | null, cutoff: Date): Promise<void>
 }
 
 export type ApplyStatus = 'applied' | 'already-applied' | 'changed-after-apply' | 'skipped' | 'failed' | 'observed'
@@ -63,15 +63,19 @@ const PORT_BY_CLASS = {
   'apply-transfer': 'applyTransfer',
 } as const
 
-export async function applyRecords(records: DeltaRecord[], ports: ApplyPorts): Promise<ApplyOutcome[]> {
+/** An observation is valid for a run only when it was recorded against that run's cut-off (stored in the row's ims_ref as an ISO instant). */
+export const observationCutoffRef = (cutoff: Date): string => cutoff.toISOString()
+
+export async function applyRecords(records: DeltaRecord[], ports: ApplyPorts, cutoff: Date): Promise<ApplyOutcome[]> {
   const outcomes: ApplyOutcome[] = []
   const done = (r: DeltaRecord, status: ApplyStatus, reason: string | null, imsRef: string | null = null) => outcomes.push({ class: r.class, kind: r.kind, sourceId: r.sourceId, number: r.number, status, reason, imsRef })
 
   for (const r of records) {
     if (r.class === 'report-only' && r.notLeftAtCutoff === true && r.kind === 'transfer') {
       try {
-        if (!(await ports.findApplied('transfer-at-cutoff', r.sourceId))) {
-          await ports.recordObservation('transfer-at-cutoff', r.sourceId, r.revision)
+        const seen = await ports.findApplied('transfer-at-cutoff', r.sourceId)
+        if (!seen || seen.imsRef !== observationCutoffRef(cutoff)) {
+          await ports.recordObservation('transfer-at-cutoff', r.sourceId, r.revision, cutoff)
           done(r, 'observed', 'recorded as not having left its source at the cut-off')
         }
       } catch (error) {
@@ -83,8 +87,9 @@ export async function applyRecords(records: DeltaRecord[], ports: ApplyPorts): P
   for (const r of records) {
     if (r.class === 'report-only' && r.draftAtCutoff === true && r.kind === 'adjustment') {
       try {
-        if (!(await ports.findApplied('adjustment-draft-at-cutoff', r.sourceId))) {
-          await ports.recordObservation('adjustment-draft-at-cutoff', r.sourceId, r.revision)
+        const seen = await ports.findApplied('adjustment-draft-at-cutoff', r.sourceId)
+        if (!seen || seen.imsRef !== observationCutoffRef(cutoff)) {
+          await ports.recordObservation('adjustment-draft-at-cutoff', r.sourceId, r.revision, cutoff)
           done(r, 'observed', 'recorded as a draft at the cut-off, so its authorisation is reported')
         }
       } catch (error) {

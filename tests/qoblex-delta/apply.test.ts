@@ -11,6 +11,7 @@ import { QOBLEX_LOCATION_TO_WAREHOUSE_CODE, warehouseCodeForLocation } from '../
 import { QOBLEX_REASON_TABLE, reasonKey, reasonRule } from '../../lib/qoblex-delta/reasons.ts'
 import type { DeltaRecord } from '../../lib/qoblex-delta/types.ts'
 
+const CUT = new Date('2026-12-19T18:40:00Z')
 const rec = (over: Partial<DeltaRecord>): DeltaRecord => ({ class: 'apply-adjustment', kind: 'adjustment', sourceId: '1', number: '1', revision: '2026-12-20T09:00:00Z', reason: 'x', evidence: { createdAt: '2026-12-20T09:00:00Z' }, lines: [], ...over })
 
 function fakePorts(options: { fail?: Set<string>; skip?: Set<string>; throws?: Set<string>; prior?: AppliedRow[] } = {}) {
@@ -31,7 +32,7 @@ function fakePorts(options: { fail?: Set<string>; skip?: Set<string>; throws?: S
     applyNewPurchaseOrder: write('po'),
     applyReceipt: write('grn'),
     applyTransfer: write('tr'),
-    recordObservation: async (k, id) => { observed.push(`${k}:${id}`); table.set(`${k}:${id}`, { sourceKind: k, sourceId: id, sourceRevision: null, imsRef: null }) },
+    recordObservation: async (k, id, _rev, cutoff) => { observed.push(`${k}:${id}`); table.set(`${k}:${id}`, { sourceKind: k, sourceId: id, sourceRevision: null, imsRef: cutoff.toISOString() }) },
   }
   return { ports, calls, observed, table }
 }
@@ -46,7 +47,7 @@ test('every class is applied by its own port, new purchase orders first, then by
     rec({ class: 'report-only', kind: 'purchase-order', sourceId: '9' }),
     rec({ class: 'ignore-sale-or-integration', sourceId: '8' }),
   ]
-  const out = await applyRecords(records, ports)
+  const out = await applyRecords(records, ports, CUT)
   assert.deepEqual(calls, ['po:2', 'adj:3', 'grn:4', 'tr:5'])
   assert.deepEqual(out.map((o) => o.status), ['applied', 'applied', 'applied', 'applied'])
   assert.equal(applyOrder(records).length, 4)
@@ -55,9 +56,9 @@ test('every class is applied by its own port, new purchase orders first, then by
 test('EXACTLY ONCE: a second run over the same records applies nothing', async () => {
   const { ports, calls } = fakePorts()
   const records = [rec({ sourceId: '1' }), rec({ class: 'apply-new-po', kind: 'purchase-order', sourceId: '2', fingerprint: 'f1' }), rec({ class: 'apply-receipt', kind: 'goods-receipt', sourceId: '3' }), rec({ class: 'apply-transfer', kind: 'transfer', sourceId: '4' })]
-  assert.deepEqual((await applyRecords(records, ports)).map((o) => o.status), ['applied', 'applied', 'applied', 'applied'])
+  assert.deepEqual((await applyRecords(records, ports, CUT)).map((o) => o.status), ['applied', 'applied', 'applied', 'applied'])
   const before = calls.length
-  const second = await applyRecords(records, ports)
+  const second = await applyRecords(records, ports, CUT)
   assert.deepEqual(second.map((o) => o.status), ['already-applied', 'already-applied', 'already-applied', 'already-applied'])
   assert.equal(calls.length, before, 'no port write on the second run')
 })
@@ -68,7 +69,7 @@ test('a CHANGED revision of an applied record is reported, never applied again; 
     rec({ class: 'apply-transfer', kind: 'transfer', sourceId: '1', revision: 'new' }),
     rec({ class: 'apply-new-po', kind: 'purchase-order', sourceId: '2', revision: 'moved-by-a-receipt', fingerprint: 'same' }),
     rec({ class: 'apply-new-po', kind: 'purchase-order', sourceId: '3', revision: 'x', fingerprint: 'new-fp' }),
-  ], ports)
+  ], ports, CUT)
   // new purchase orders are applied (here: judged) first
   assert.deepEqual(out.map((o) => `${o.kind}:${o.sourceId}:${o.status}`), ['purchase-order:2:already-applied', 'purchase-order:3:changed-after-apply', 'transfer:1:changed-after-apply'])
   assert.equal(calls.length, 0)
@@ -78,29 +79,43 @@ test('a CHANGED revision of an applied record is reported, never applied again; 
 
 test('refusals: a skip or a failure or a throw holds back only that record, and nothing is recorded as applied for it', async () => {
   const { ports, table } = fakePorts({ skip: new Set(['1']), fail: new Set(['2']), throws: new Set(['3']) })
-  const out = await applyRecords([rec({ sourceId: '1' }), rec({ sourceId: '2' }), rec({ sourceId: '3' }), rec({ sourceId: '4' })], ports)
+  const out = await applyRecords([rec({ sourceId: '1' }), rec({ sourceId: '2' }), rec({ sourceId: '3' }), rec({ sourceId: '4' })], ports, CUT)
   assert.deepEqual(out.map((o) => o.status), ['skipped', 'failed', 'failed', 'applied'])
   assert.equal(out[0].reason, 'SKU not in IMS: X')
   assert.deepEqual([...table.keys()], ['adjustment:4'])
   // retried next run: the three that were held back are tried again, the applied one is not
-  const next = await applyRecords([rec({ sourceId: '1' }), rec({ sourceId: '4' })], ports)
+  const next = await applyRecords([rec({ sourceId: '1' }), rec({ sourceId: '4' })], ports, CUT)
   assert.deepEqual(next.map((o) => o.status), ['skipped', 'already-applied'])
 })
 
 test('a transfer seen not to have left its source at the cut-off is recorded once, as an observation', async () => {
   const { ports, observed } = fakePorts()
   const r = rec({ class: 'report-only', kind: 'transfer', sourceId: '77', notLeftAtCutoff: true })
-  assert.deepEqual((await applyRecords([r], ports)).map((o) => o.status), ['observed'])
-  assert.deepEqual((await applyRecords([r], ports)).map((o) => o.status), [])
+  assert.deepEqual((await applyRecords([r], ports, CUT)).map((o) => o.status), ['observed'])
+  assert.deepEqual((await applyRecords([r], ports, CUT)).map((o) => o.status), [])
   assert.deepEqual(observed, ['transfer-at-cutoff:77'])
 })
 
 test('a pre-cutoff draft adjustment is recorded once, as an observation, so its later authorisation is reported', async () => {
   const { ports, observed } = fakePorts()
   const r = rec({ class: 'report-only', kind: 'adjustment', sourceId: '827309', draftAtCutoff: true })
-  assert.deepEqual((await applyRecords([r], ports)).map((o) => o.status), ['observed'])
-  assert.deepEqual((await applyRecords([r], ports)).map((o) => o.status), [])
+  assert.deepEqual((await applyRecords([r], ports, CUT)).map((o) => o.status), ['observed'])
+  assert.deepEqual((await applyRecords([r], ports, CUT)).map((o) => o.status), [])
   assert.deepEqual(observed, ['adjustment-draft-at-cutoff:827309'])
+})
+
+test('an observation bound to ANOTHER cut-off is not valid: it is recorded again against the new cut-off (transfer and draft adjustment)', async () => {
+  const OTHER = new Date('2026-12-20T08:00:00Z')
+  const { ports, observed, table } = fakePorts({ prior: [
+    { sourceKind: 'transfer-at-cutoff', sourceId: '77', sourceRevision: null, imsRef: OTHER.toISOString() },
+    { sourceKind: 'adjustment-draft-at-cutoff', sourceId: '5', sourceRevision: null, imsRef: null },
+  ] })
+  const t = rec({ class: 'report-only', kind: 'transfer', sourceId: '77', notLeftAtCutoff: true })
+  const a = rec({ class: 'report-only', kind: 'adjustment', sourceId: '5', draftAtCutoff: true })
+  assert.deepEqual((await applyRecords([t, a], ports, CUT)).map((o) => o.status), ['observed', 'observed'])
+  assert.deepEqual(observed, ['transfer-at-cutoff:77', 'adjustment-draft-at-cutoff:5'])
+  assert.equal(table.get('transfer-at-cutoff:77')?.imsRef, CUT.toISOString())
+  assert.deepEqual((await applyRecords([t, a], ports, CUT)).map((o) => o.status), [], 'now bound to this cut-off, so nothing more to record')
 })
 
 test('REASON TABLE: the owner ruling, exactly, matched without regard to case or spacing', () => {

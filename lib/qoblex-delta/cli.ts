@@ -29,9 +29,9 @@ export interface DeltaDeps {
   /** Tests inject a ready client instead of the key/transport pair. */
   client?: QoblexClient
   /** Ids of pre-cutoff transfers IMS recorded as not having left their source at the cut-off. Production reads IMS (only when it is reachable). */
-  readNotLeft?: () => Promise<ReadonlySet<string>>
+  readNotLeft?: (cutoff: Date) => Promise<ReadonlySet<string>>
   /** Ids of pre-cutoff adjustments/stocktakes IMS recorded as drafts at an earlier run. Production reads IMS (only when it is reachable). */
-  readDraftsSeen?: () => Promise<ReadonlySet<string>>
+  readDraftsSeen?: (cutoff: Date) => Promise<ReadonlySet<string>>
   /** Tests inject the IMS ports; production builds them over the domain services. */
   ports?: ApplyPorts
   runId?: string
@@ -82,14 +82,14 @@ function parseArgs(argv: string[]): Args {
   return args
 }
 
-async function defaultReadNotLeft(): Promise<ReadonlySet<string>> {
+async function defaultReadNotLeft(cutoff: Date): Promise<ReadonlySet<string>> {
   const { readTransfersNotLeftAtCutoff } = await import('./apply-ims')
-  return readTransfersNotLeftAtCutoff()
+  return readTransfersNotLeftAtCutoff(cutoff)
 }
 
-async function defaultReadDraftsSeen(): Promise<ReadonlySet<string>> {
+async function defaultReadDraftsSeen(cutoff: Date): Promise<ReadonlySet<string>> {
   const { readAdjustmentDraftsSeen } = await import('./apply-ims')
-  return readAdjustmentDraftsSeen()
+  return readAdjustmentDraftsSeen(cutoff)
 }
 
 async function defaultReadCutoff(): Promise<Date | null> {
@@ -152,13 +152,13 @@ export async function runDeltaSyncCli(argv: string[], io: CliIo, deps: DeltaDeps
 
   let notLeft: ReadonlySet<string> = new Set()
   if (args.apply || cutoffSource === 'ims') {
-    try { notLeft = await (deps.readNotLeft ?? defaultReadNotLeft)() } catch (error) {
+    try { notLeft = await (deps.readNotLeft ?? defaultReadNotLeft)(cutoff) } catch (error) {
       if (args.apply) { io.stderr(`qoblex-delta-sync: the recorded transfer states could not be read from IMS (${error instanceof Error ? error.message.slice(0, 120) : 'error'}); nothing was requested\n`); return DELTA_EXIT_CODES.NO_CUTOFF }
     }
   }
   const draftsSeen = new Set<string>(args.draftIds.map((id) => id.trim()).filter((id) => id !== ''))
   if (args.apply || cutoffSource === 'ims') {
-    try { for (const id of await (deps.readDraftsSeen ?? defaultReadDraftsSeen)()) draftsSeen.add(id) } catch (error) {
+    try { for (const id of await (deps.readDraftsSeen ?? defaultReadDraftsSeen)(cutoff)) draftsSeen.add(id) } catch (error) {
       if (args.apply) { io.stderr(`qoblex-delta-sync: the recorded draft adjustments could not be read from IMS (${error instanceof Error ? error.message.slice(0, 120) : 'error'}); nothing was requested\n`); return DELTA_EXIT_CODES.NO_CUTOFF }
     }
   }
@@ -183,7 +183,7 @@ export async function runDeltaSyncCli(argv: string[], io: CliIo, deps: DeltaDeps
         const c = client
         ports = createImsPorts({ system: mintSystemImportContext({ runId, operator: 'qoblex-delta-sync' }), runId, fetchSupplier: (id) => c.get(`/v1/suppliers/${id}`) })
       }
-      outcomes = await applyRecords(records, ports)
+      outcomes = await applyRecords(records, ports, cutoff)
     } catch (error) {
       io.stderr(`qoblex-delta-sync: applying stopped (${error instanceof Error ? error.message.slice(0, 200) : 'error'}); records applied before it are recorded and are not applied again\n`)
       return DELTA_EXIT_CODES.APPLY_FAILED

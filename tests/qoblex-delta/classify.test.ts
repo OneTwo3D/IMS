@@ -216,7 +216,7 @@ test('a receipt with no summary date but a detail authorised after the cut-off i
   s.receipts = [{ poId: 100, poNumber: 'PO1', summary: grn(9, { received_at: null }), detail: { ...grnDetail, authorized_at: BEFORE } }]
   assert.deepEqual(classifySnapshot(s).filter((r) => r.kind === 'goods-receipt'), [])
 })
-test('PULL reads the receipt detail when the summary has no received_at (so authorized_at can be checked), but not for a dated pre-cutoff one or a draft', async () => {
+test('PULL reads the receipt detail when the summary has no received_at (so authorized_at can be checked), and for a dated pre-cutoff one too (received_at proves nothing about authorisation), but not for a draft', async () => {
   const { pullDelta } = await import('../../lib/qoblex-delta/pull.ts')
   const requested: string[] = []
   const summaries = [grn(1, { received_at: null }), grn(2, { received_at: '0001-01-01T00:00:00Z' }), grn(3, { received_at: BEFORE }), grn(4, { received_at: AFTER }), grn(5, { status: 'Draft', received_at: null })]
@@ -226,6 +226,6 @@ test('PULL reads the receipt detail when the summary has no received_at (so auth
   }
   const snap = await pullDelta(client as never, { cutoff: CUTOFF })
   const read = requested.filter((p) => p.includes('goods_receipt_notes')).map((p) => p.split('/').pop())
-  assert.deepEqual(read, ['1', '2', '4'])
+  assert.deepEqual(read, ['1', '2', '3', '4'])
   assert.equal(snap.receipts.length, 5)
 })
