@@ -164,7 +164,7 @@ function findings(file: string, source: string): { writes: string[], complaints:
   return { writes: writes.sort(), complaints }
 }
 
-const SOURCES = new Map(CENSUSED.map((file) => [file, readFileSync(join(REPO, file), 'utf8')] as const))
+const SOURCES = new Map<string, string>(CENSUSED.map((file) => [file, readFileSync(join(REPO, file), 'utf8')] as const))
 
 test('DB_FENCE_IDENTITY_ARGS: every write and every read in the entrypoints and the library is a known site', () => {
   for (const file of CENSUSED) {
