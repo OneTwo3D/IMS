@@ -404,6 +404,12 @@ export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise
   // unless that equals the shop address then (lib/connectors/woocommerce/erasure-request.ts). A shop address that cannot be validated binds to nothing, which refuses every send.
   const newErasurePassword = typeof data.wc_erasure_api_password === 'string' ? data.wc_erasure_api_password : ''
   if (newErasurePassword !== '' && !isMaskedSecret(newErasurePassword)) {
+    // GUARD: this reads the STORED wc_url, before any of the save ops run, and that is what makes the binding
+    // trustworthy. wc_url is owned by saveWcCredentials (a rebind there is gated, locked and wipes mappings) and
+    // must never become a field of the sync-settings form or a key in SYNC_SETTING_KEYS: if it did, one save could
+    // change the shop address and bind the password to the new address in the same batch, so the binding would
+    // follow the address instead of recording the one the password was entered for. Pinned by
+    // tests/wc-sync-settings-wc-url-guard.test.ts.
     const shop = validateWooCommerceBaseUrl((await getSettingValue('wc_url')) ?? '')
     const bound = shop.ok ? shop.normalizedUrl : ''
     ops.push(db.setting.upsert({
