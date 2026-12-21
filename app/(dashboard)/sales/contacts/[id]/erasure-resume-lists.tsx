@@ -21,7 +21,7 @@ export function ErasureResumeLists({ lists, currentId }: { lists: ResumeLists; c
         </ul>
       )}
       {lists.joined.length > 0 && (
-        <p className="text-xs text-muted-foreground">Records that joined are erased first when the request is resumed. A joined record that shares a mailbox with a spared record is held back instead, and is reported when the erasure finishes.</p>
+        <p className="text-xs text-muted-foreground">Records that joined are erased first when the request is resumed. A new record that shares a mailbox with a spared record is not listed here: it is held back (see below) and reported when the erasure finishes.</p>
       )}
       {lists.spared.length > 0 && (
         <div>

@@ -108,7 +108,13 @@ const savedDigests = (value: unknown): Record<string, string> => {
 /** The held-back ids of a run. `incomplete` is set when a reporting walk was cut short by MAX_CLUSTER_MEMBERS, so the list may miss records reachable only through a held one. */
 type HeldSet = Set<string> & { incomplete?: boolean }
 
-async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys: unknown }, held: HeldSet, userId: string | null): Promise<{ added: string[]; truncated: boolean }> {
+type GrowthRequest = { id: string; memberIds: string[]; excludedMemberIds: string[]; memberIdentityKeys: unknown }
+
+/**
+ * READ-ONLY: what a resume of this request would add (`found`) and hold back (`held`, with the ids already saved as held). Writes nothing. appendNewMembers saves the result; the
+ * Anonymise dialog (previewResumeGrowth) shows it, so the dialog and the resume apply the SAME spared-record walls and cannot drift apart.
+ */
+async function resolveGrowth(tx: Tx, request: GrowthRequest, held: HeldSet): Promise<{ found: Set<string>; alreadyHeld: Set<string>; truncated: boolean; saved: Record<string, string> }> {
   const known = new Set(request.memberIds)
   const excluded = new Set(request.excludedMemberIds)
   const saved = savedDigests(request.memberIdentityKeys)
@@ -162,6 +168,11 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
     const mine = await identityDigests(tx, [...found])
     for (const [id, d] of Object.entries(mine)) if (sparedDigests.includes(d)) { found.delete(id); held.add(id) }
   }
+  return { found, alreadyHeld, truncated, saved }
+}
+
+async function appendNewMembers(tx: Tx, request: GrowthRequest, held: HeldSet, userId: string | null): Promise<{ added: string[]; truncated: boolean }> {
+  const { found, alreadyHeld, truncated, saved } = await resolveGrowth(tx, request, held)
   // The held records are SAVED on the request (their ids and the hash of their email now), in this transaction, exactly like the spared ones: they stay held and protected on every
   // later click, and their email cannot be edited while the request is PENDING. The audit of what was held back is written HERE too, once per record and request, so a crash cannot
   // leave a held record unreported.
@@ -188,6 +199,13 @@ async function appendNewMembers(tx: Tx, request: { id: string; memberIds: string
     await tx.customerClusterErasure.update({ where: { id: request.id }, data: { ...(added.length > 0 ? { memberIds: [...added, ...request.memberIds] } : {}), memberIdentityKeys: { ...saved, ...heldKeys, ...(added.length > 0 ? await identityDigests(tx, added) : {}) } } })
   }
   return { added, truncated }
+}
+
+/** What the Anonymise dialog shows for a PENDING request: the live records a resume would erase that joined since it was saved, and every record it would hold back (already saved as held, plus any it would hold back now). Read-only. */
+export async function previewResumeGrowth(tx: Tx, request: GrowthRequest): Promise<{ joinedIds: string[]; heldIds: string[] }> {
+  const held: HeldSet = new Set<string>()
+  const { found } = await resolveGrowth(tx, request, held)
+  return { joinedIds: [...found].sort(), heldIds: [...held] }
 }
 
 async function planErasure(customerId: string, options: Options, held: HeldSet): Promise<Plan> {

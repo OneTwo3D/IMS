@@ -7,6 +7,7 @@ import { clusterOf } from '@/lib/domain/crm/cluster-resolver'
 import { loadCompanyGroup, type CompanyGroup } from '@/lib/domain/crm/company-group'
 import { mergeCustomers, unmergeCustomer } from '@/lib/domain/crm/merge-service'
 import { cancelClusterErasure, excludeClusterErasureMember } from '@/lib/domain/erasure/cluster-erasure-control'
+import { previewResumeGrowth } from '@/lib/domain/erasure/cluster-erasure'
 import { buildResumeLists, type ResumeLists } from '@/lib/domain/erasure/resume-lists'
 import { savedHeldIds } from '@/lib/domain/erasure/spared-identity'
 import { getSettingValue } from '@/lib/settings-store'
@@ -68,8 +69,10 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
   let pendingErasure: PendingErasureView | null = null
   if (pending) {
     // The saved members, the spared and held ones, and every live record of the person now (a record that joined since is in none of the saved lists).
-    const held = savedHeldIds(pending.memberIdentityKeys)
-    const wanted = [...new Set([...pending.memberIds, ...pending.excludedMemberIds, ...held, ...cluster.ids])]
+    // What the resume itself would do (same walls as the resume): a joined record sharing a spared record's mailbox is held, not erased.
+    const growth = await previewResumeGrowth(db, pending)
+    const held = [...new Set([...savedHeldIds(pending.memberIdentityKeys), ...growth.heldIds])]
+    const wanted = [...new Set([...pending.memberIds, ...pending.excludedMemberIds, ...held, ...growth.joinedIds])]
     const saved = await db.customer.findMany({ where: { id: { in: wanted } }, select: { id: true, firstName: true, lastName: true, email: true, gdprAnonymisedAt: true } })
     const savedById = new Map(saved.map((r) => [r.id, r]))
     const label = (r: { id: string; firstName: string; lastName: string; email: string | null }) => [`${r.firstName} ${r.lastName}`.trim(), r.email].filter(Boolean).join(' - ') || r.id
@@ -85,7 +88,8 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
         memberIds: pending.memberIds,
         excludedMemberIds: pending.excludedMemberIds,
         memberIdentityKeys: pending.memberIdentityKeys,
-        clusterIds: cluster.ids,
+        joinedIds: growth.joinedIds,
+        heldIds: growth.heldIds,
         currentId: customerId,
         people: new Map(saved.map((r) => [r.id, { label: label(r), erased: r.gdprAnonymisedAt !== null }] as const)),
       }),
