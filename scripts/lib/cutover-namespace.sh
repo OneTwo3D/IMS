@@ -76,18 +76,21 @@
 #
 # WHAT LIVES WHERE, AFTER THIS ROUND:
 #
-#   /etc/ims-cutover              root:root 0700   the fence MARKER, the DB identity snapshot
+#   /etc/ims-cutover              root:root 0700   the fence MARKER, the DB identity snapshot,
+#                                                  the crontab backup
 #   /etc/ims-cutover-recovery     root:root 0755   the protected fence artefact and its wrappers
 #   /etc/ims-cutover-state        root:root 0711   the shared cutover lock, and the directory
 #     ├── cutover.lock            root:root 0600     the connection-fence AUTHORITY lives in
 #     └── db-fence/               root:root 0755
 #         └── db-connect-fence.json  root:root 0644
-#   ${CUTOVER_STATE_DIR}          app-owned        the crontab backup, the crontab lock directory
+#   ${CUTOVER_STATE_DIR}          app-owned        the crontab lock directory
 #
-# The crontab backup is NOT moved by this round. It is its own finding, filed separately, and it
-# is a different shape: `publish_cron_backup()` never truncates and never dereferences, so what
-# is wrong there is that ABSENCE and PRESENCE at that name are both read as answers. Moving the
-# file does not fix that and this round does not pretend it does.
+# The crontab backup was NOT moved by that round and has since been: it is ${FENCE_MARKER_DIR}/
+# crontab-<user>.bak, beside the marker, because while it sat in ${CUTOVER_STATE_DIR} ABSENCE and
+# PRESENCE at that name were both authored by the account being defended against (a planted file
+# was adopted as the operator's verbatim original; a deleted one read as "no cron fence"). A
+# backup from an older checkout is imported once, only while a fence is standing, by
+# import_relocated_cron_backup() in each entrypoint.
 #
 # ---------------------------------------------------------------------------
 # AND EVERY OPERATION IS AIMED AT A DESCRIPTOR, NOT AT A NAME

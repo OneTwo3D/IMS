@@ -4628,7 +4628,7 @@ function runR9(
             // o3d-secops r23: and the connection-fence record it no longer imports. Naming it is
             // an edge like any other; a rig without it fails with "command not found" and every
             // "the import must succeed" assertion below would then pass for the wrong reason.
-            ? ['ensure_fence_marker_dir', 'import_relocated_fence_marker', 'warn_legacy_namespace_db_fence_state', name]
+            ? ['ensure_fence_marker_dir', 'import_relocated_fence_marker', 'import_relocated_cron_backup', 'warn_legacy_namespace_db_fence_state', name]
             : [name]))
         // o3d-secops r22: the namespace library's own edges. ensure_cutover_state_dirs() no longer
         // `mkdir -p`s anything — it walks to the directory and applies the owner and the mode to the
@@ -4751,7 +4751,7 @@ for (const entry of R9_SCRIPTS) {
     // empty crontab or leaves cron commented out for ever.
     const result = runR9(
       entry,
-      ['fsync_path', 'publish_cron_backup', 'fence_cron_locked', 'fence_cron'],
+      ['fsync_path', 'ensure_fence_marker_dir', 'publish_cron_backup', 'fence_cron_locked', 'fence_cron'],
       'fence_cron',
       [R9_BARRIER_SHIMS, 'DRY_RUN=false', 'step(){ :; }', 'header(){ :; }'].join('\n'),
     )
@@ -4991,7 +4991,10 @@ test('all three entrypoints resolve the cutover namespace from the same expressi
     // the same reason the marker left it in r20 — it is the application's own data directory, so
     // ${APP_USER} owns every name directly beneath it, and both of these were root-side targets.
     // ONE path everywhere is still the requirement; which shared parent it hangs off is the fix.
-    const root = key === 'CRON_BACKUP' ? /\$\{CUTOVER_STATE_DIR\}/ : /\$\{CUTOVER_ROOT_DIR\}/
+    // The crontab backup follows the marker into the root-owned /etc/ims-cutover (it was in
+    // ${CUTOVER_STATE_DIR}, which the service account owns: a file it plants there was adopted as
+    // the operator's original crontab).
+    const root = key === 'CRON_BACKUP' ? /\$\{FENCE_MARKER_DIR\}/ : /\$\{CUTOVER_ROOT_DIR\}/
     assert.match(values[0], root, `${key} must derive from a shared namespace, not a private directory`)
   }
 
@@ -5018,6 +5021,10 @@ test('all three entrypoints resolve the cutover namespace from the same expressi
     'and the marker must hang off it rather than spelling a second path')
   // AND THE PATH IT LEFT IS STILL NAMED, because an installation fenced before this round has its
   // marker there and a drop-in that asserts on it.
+  assert.match(assignment(R9_SCRIPTS[0].source, 'CRON_BACKUP'), /^"\$\{FENCE_MARKER_DIR\}\//,
+    'the crontab backup must hang off the root-owned marker directory, never the application-writable one')
+  assert.match(assignment(R9_SCRIPTS[0].source, 'LEGACY_STATE_DIR_CRON_BACKUP'), /\$\{CUTOVER_STATE_DIR\}/,
+    'the old backup path must still be named so an upgrade can import it')
   assert.match(assignment(R9_SCRIPTS[0].source, 'LEGACY_STATE_DIR_FENCE_FILE'), /\$\{CUTOVER_STATE_DIR\}/,
     'the pre-r20 marker path must still be derived from the shared namespace, or an upgrade cannot find it')
 
@@ -5030,7 +5037,7 @@ test('all three entrypoints resolve the cutover namespace from the same expressi
     const privatePaths = entry.source
       .split(/\r?\n/)
       .filter((line) => /^(CRON_BACKUP|DB_FENCE_STATE|DB_FENCE_DIR|LOCK_FILE)=/.test(line))
-      .filter((line) => !line.includes('${CUTOVER_STATE_DIR}') && !line.includes('${CUTOVER_ROOT_DIR}') && !line.includes('${DB_FENCE_DIR}'))
+      .filter((line) => !line.includes('${FENCE_MARKER_DIR}') && !line.includes('${CUTOVER_ROOT_DIR}') && !line.includes('${DB_FENCE_DIR}'))
     assert.deepEqual(privatePaths, [], `${entry.name} still resolves cutover state outside the shared namespace: ${privatePaths}`)
   }
 })
@@ -5627,6 +5634,97 @@ for (const entry of R9_SCRIPTS) {
     assert.equal(result.marker, null, 'and create no marker out of nothing')
     assert.match(result.stdout, /NO_CRON/, 'nor a crontab backup out of nothing')
     assert.match(result.stdout, /NO_DBSTATE/, 'nor a set of recorded grants out of nothing')
+  })
+}
+
+// ---------------------------------------------------------------------------
+// THE CRONTAB BACKUP'S PARENT. The backup used to sit in ${CUTOVER_STATE_DIR}, the application's own
+// directory, so a file it planted there was adopted unexamined and one it deleted read as "no cron
+// fence". It now lives beside the marker, and a backup an older checkout left at the old path is
+// imported once, only while a fence is standing.
+// ---------------------------------------------------------------------------
+
+const CRON_RELOCATION_FUNCTIONS = [
+  'fsync_path', 'publish_durable_file', 'ensure_fence_marker_dir', 'import_relocated_cron_backup',
+]
+const CRON_RELOCATION_LEGACY = [
+  'LEGACY_APP_DIR="${CUTOVER_STATE_DIR}/appdata"',
+  'LEGACY_STATE_DIR_CRON_BACKUP="${LEGACY_APP_DIR}/crontab-appuser.bak"',
+  'mkdir -p "${LEGACY_APP_DIR}"',
+  'chown(){ :; }',
+].join('\n')
+
+for (const entry of R9_SCRIPTS) {
+  test(`${entry.name} moves a crontab backup out of the application's directory while a fence is standing`, () => {
+    const result = runR9(
+      entry,
+      CRON_RELOCATION_FUNCTIONS,
+      [
+        `printf '*/5 * * * * /usr/bin/true\\n' > "\${LEGACY_STATE_DIR_CRON_BACKUP}"`,
+        'printf "phase=stopping\\n" > "${FENCE_FILE}"',
+        'import_relocated_cron_backup',
+        'echo "CRON=$(cat "${CRON_BACKUP}" 2>/dev/null)"',
+        '[[ -e "${LEGACY_STATE_DIR_CRON_BACKUP}" ]] && echo OLD_REMAINS || echo OLD_GONE',
+      ].join('\n'),
+      CRON_RELOCATION_LEGACY,
+    )
+    assert.equal(result.status, 0, result.stdout)
+    assert.match(result.stdout, /CRON=\*\/5 \* \* \* \* \/usr\/bin\/true/, `the backup must arrive in the root-owned directory:\n${result.stdout}`)
+    assert.match(result.stdout, /OLD_GONE/, 'and nothing may be left at the old path for a later run to adopt')
+  })
+
+  test(`${entry.name} never adopts a crontab backup found in the application's directory when no fence is standing`, () => {
+    const result = runR9(
+      entry,
+      CRON_RELOCATION_FUNCTIONS,
+      [
+        `printf '* * * * * planted\\n' > "\${LEGACY_STATE_DIR_CRON_BACKUP}"`,
+        'import_relocated_cron_backup',
+        '[[ -e "${CRON_BACKUP}" ]] && echo ADOPTED || echo NOT_ADOPTED',
+        '[[ -e "${LEGACY_STATE_DIR_CRON_BACKUP}" ]] && echo OLD_REMAINS || echo OLD_GONE',
+      ].join('\n'),
+      CRON_RELOCATION_LEGACY,
+    )
+    assert.equal(result.status, 0, result.stdout)
+    assert.match(result.stdout, /NOT_ADOPTED/, `a planted file must not become the operator's original crontab:\n${result.stdout}`)
+    assert.match(result.stdout, /OLD_GONE/, 'and it is removed rather than left for the next run')
+  })
+
+  test(`${entry.name} keeps the root-owned crontab backup when an old one is also present`, () => {
+    const result = runR9(
+      entry,
+      CRON_RELOCATION_FUNCTIONS,
+      [
+        `printf '* * * * * planted\\n' > "\${LEGACY_STATE_DIR_CRON_BACKUP}"`,
+        'printf "phase=stopping\\n" > "${FENCE_FILE}"',
+        `printf '*/5 * * * * real\\n' > "\${CRON_BACKUP}"`,
+        'import_relocated_cron_backup',
+        'echo "CRON=$(cat "${CRON_BACKUP}")"',
+        '[[ -e "${LEGACY_STATE_DIR_CRON_BACKUP}" ]] && echo OLD_REMAINS || echo OLD_GONE',
+      ].join('\n'),
+      CRON_RELOCATION_LEGACY,
+    )
+    assert.equal(result.status, 0, result.stdout)
+    assert.match(result.stdout, /CRON=\*\/5 \* \* \* \* real/, 'the root-owned copy wins')
+    assert.match(result.stdout, /OLD_GONE/)
+  })
+
+  test(`${entry.name} refuses a symlinked crontab backup at the old path while a fence is standing`, () => {
+    const result = runR9(
+      entry,
+      CRON_RELOCATION_FUNCTIONS,
+      [
+        'printf "secret\\n" > "${LEGACY_APP_DIR}/target"',
+        'ln -s "${LEGACY_APP_DIR}/target" "${LEGACY_STATE_DIR_CRON_BACKUP}"',
+        'printf "phase=stopping\\n" > "${FENCE_FILE}"',
+        'import_relocated_cron_backup',
+        'echo REACHED',
+      ].join('\n'),
+      CRON_RELOCATION_LEGACY,
+    )
+    assert.notEqual(result.status, 0, `a link must not be followed into a root-written backup:\n${result.stdout}`)
+    assert.ok(!/REACHED/.test(result.stdout), result.stdout)
+    assert.match(result.stdout, /DIE:.*not a regular file/)
   })
 }
 

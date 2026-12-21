@@ -2180,6 +2180,13 @@
    "reason": "not run: the word is text or an argument (run)"
   },
   {
+   "file": "scripts/deploy.sh",
+   "line": "rm -f \"${LEGACY_STATE_DIR_CRON_BACKUP}\" || warn \"${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand.\"",
+   "count": 3,
+   "class": "single-inode",
+   "reason": "non-recursive rm -f on one named path"
+  },
+  {
    "file": "scripts/lib/db-fence-protected.sh",
    "line": "# an `rm -rf`, ${DB_FENCE_PROBE_ARTEFACT_SHA256} was half of the equality that authenticated",
    "count": 1,
@@ -3671,6 +3678,13 @@
    "reason": "a comment by lexer state that quotes code in backticks or $( ); the strict rule reads it, and nothing on it runs"
   },
   {
+   "file": "scripts/update.sh",
+   "line": "rm -f \"${LEGACY_STATE_DIR_CRON_BACKUP}\" || warn \"${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand.\"",
+   "count": 3,
+   "class": "single-inode",
+   "reason": "non-recursive rm -f on one named path"
+  },
+  {
    "file": "scripts/lib/cutover-namespace.sh",
    "line": "# CODE CREATES. A directory the walk creates is `chmod 0700` on `.` — the inode it is standing in,",
    "count": 1,
@@ -3823,6 +3837,13 @@
    "count": 1,
    "class": "read-only",
    "reason": "read-only: find with no action that writes (presence probe for legacy invoice PDFs)"
+  },
+  {
+   "file": "scripts/install.sh",
+   "line": "rm -f \"${LEGACY_STATE_DIR_CRON_BACKUP}\" || warn \"${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand.\"",
+   "count": 3,
+   "class": "single-inode",
+   "reason": "non-recursive rm -f on one named path"
   }
  ]
 }

@@ -1,0 +1,3 @@
+### Crontab backup moved out of the application's directory (installer / update / deploy)
+- The crontab backup taken while the cron writers are fenced moved from the service's own state directory to the root-owned `/etc/ims-cutover` (beside the fence marker), so the service account can no longer plant, replace or delete it. A planted file was previously adopted unexamined as the operator's original crontab, and a deleted one made the next run believe no cron fence was standing.
+- An upgrade with a fence standing moves a backup left at the old path to the new one (read without following a symlink); with no fence standing a file at the old path is removed instead of adopted.

@@ -1662,7 +1662,11 @@ readonly FENCE_FILE="${FENCE_MARKER_DIR}/DEPLOY-FENCED"
 # clears the old one only AFTER a drop-in naming the new one has been written, reloaded and
 # verified. At every instant one of the two pairs is fencing the host.
 readonly LEGACY_STATE_DIR_FENCE_FILE="${CUTOVER_STATE_DIR}/DEPLOY-FENCED"
-readonly CRON_BACKUP="${CUTOVER_STATE_DIR}/crontab-${APP_USER}.bak"
+# Beside the marker, under the root-owned directory: ${CUTOVER_STATE_DIR} is the application's own and a backup
+# there can be planted, swapped or deleted by the account the fence defends against.
+readonly CRON_BACKUP="${FENCE_MARKER_DIR}/crontab-${APP_USER}.bak"
+# Where it used to live; imported once by import_relocated_cron_backup(), never adopted in place.
+readonly LEGACY_STATE_DIR_CRON_BACKUP="${CUTOVER_STATE_DIR}/crontab-${APP_USER}.bak"
 FENCE_DROPIN_DIR="/etc/systemd/system/${APP_NAME}.service.d"
 FENCE_DROPIN_FILE="${FENCE_DROPIN_DIR}/zz-deploy-fence.conf"
 # Under the root-owned parent since o3d-secops r22, and still owned by ${APP_USER} at 0700,
@@ -5815,6 +5819,45 @@ import_relocated_fence_marker() {
   return 0
 }
 
+# THE CRONTAB BACKUP LEFT THE APPLICATION'S DIRECTORY TOO (the finding the marker's relocation
+# left open). ${CRON_BACKUP} now lives beside the marker, under a root-owned 0700 directory, so
+# ${APP_USER} can neither plant, replace nor delete it: its PRESENCE is a fact this run (or a
+# previous privileged run) established, and its absence is too. A checkout older than this one kept
+# it at ${LEGACY_STATE_DIR_CRON_BACKUP}, inside the directory the installer hands to ${APP_USER},
+# so an installation fenced by one has its only copy of the schedule there.
+#
+# It is imported ONLY when a fence is standing (a marker is already at ${FENCE_FILE}, which
+# import_relocated_fence_marker() has just published for a legacy one): without a fence that file
+# is a leftover or a plant, and is removed rather than ever adopted. When it IS imported it is read
+# with O_NOFOLLOW, so a link at that name is refused instead of followed, and republished durably
+# into the private directory. What it holds can only be installed into ${APP_USER}'s own crontab,
+# which that account can already write, so importing it is no escalation.
+import_relocated_cron_backup() {
+  [[ -n "${LEGACY_STATE_DIR_CRON_BACKUP:-}" ]] || return 0
+  [[ "${LEGACY_STATE_DIR_CRON_BACKUP}" != "${CRON_BACKUP}" ]] || return 0
+  [[ -e "${LEGACY_STATE_DIR_CRON_BACKUP}" || -L "${LEGACY_STATE_DIR_CRON_BACKUP}" ]] || return 0
+  if [[ ! -e "${FENCE_FILE}" ]]; then
+    warn "A crontab backup is at ${LEGACY_STATE_DIR_CRON_BACKUP} but no cutover fence is standing, so it is not adopted. It is in ${APP_USER}'s own directory and nothing in it can be authenticated; removing it."
+    rm -f "${LEGACY_STATE_DIR_CRON_BACKUP}" || warn "${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand."
+    return 0
+  fi
+  if [[ -e "${CRON_BACKUP}" ]]; then
+    warn "A crontab backup is present at BOTH ${LEGACY_STATE_DIR_CRON_BACKUP} and ${CRON_BACKUP}. The one under $(dirname "${CRON_BACKUP}") is the authoritative one and is what this run uses; removing the other."
+    rm -f "${LEGACY_STATE_DIR_CRON_BACKUP}" || warn "${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand."
+    return 0
+  fi
+  if [[ -L "${LEGACY_STATE_DIR_CRON_BACKUP}" || ! -f "${LEGACY_STATE_DIR_CRON_BACKUP}" ]]; then
+    die "The crontab backup at ${LEGACY_STATE_DIR_CRON_BACKUP} is not a regular file, so it is not imported, and a cutover fence is standing that may have commented out ${APP_USER}'s crontab. Nothing has been stopped: read ${LEGACY_STATE_DIR_CRON_BACKUP} by hand, put the schedule back, remove it, and re-run."
+  fi
+  ensure_fence_marker_dir || die "Could not create $(dirname "${CRON_BACKUP}") owned by this run and private to it, so the crontab backup cannot be moved where only this run can replace it. Nothing has been stopped."
+  if ! ( set -o pipefail; dd if="${LEGACY_STATE_DIR_CRON_BACKUP}" iflag=nofollow status=none | publish_durable_file "${CRON_BACKUP}" ); then
+    die "The crontab backup at ${LEGACY_STATE_DIR_CRON_BACKUP} could not be republished durably at ${CRON_BACKUP}. Nothing has been stopped and nothing has been migrated."
+  fi
+  rm -f "${LEGACY_STATE_DIR_CRON_BACKUP}" || warn "${LEGACY_STATE_DIR_CRON_BACKUP} could not be removed; it is inert, remove it by hand."
+  warn "Moved the crontab backup out of ${APP_USER}'s own directory: ${LEGACY_STATE_DIR_CRON_BACKUP} -> ${CRON_BACKUP}"
+  return 0
+}
+
 # ensure_cutover_state_dirs(), acquire_cutover_lock() and the walk they are built on live in
 # lib/cutover-namespace.sh since o3d-secops r22 (Codex CRITICAL x2). They were three byte-identical
 # copies of a rule about where a privileged process may write, and the walk that would have made
@@ -6380,7 +6423,7 @@ remove_reboot_fence() {
 # published, and returns non-zero: a failed publish leaves nothing at ${CRON_BACKUP}.
 publish_cron_backup() {
   local content="$1" tmp readback mode
-  mkdir -p "$(dirname "${CRON_BACKUP}")" || return 1
+  ensure_fence_marker_dir || return 1
   tmp="$(mktemp "${CRON_BACKUP}.XXXXXX" 2>/dev/null)" || return 1
   if ! printf '%s\n' "${content}" > "${tmp}" 2>/dev/null; then rm -f "${tmp}"; return 1; fi
   if ! chmod 600 "${tmp}" 2>/dev/null; then rm -f "${tmp}"; return 1; fi
@@ -7373,6 +7416,7 @@ import_legacy_cutover_state() {
   # application's own data directory is not a property of the /var/lib/ims-deploy namespace, and the
   # early return below is: a host that never used the old deploy.sh would otherwise never look.
   import_relocated_fence_marker
+  import_relocated_cron_backup
   [[ "$LEGACY_CUTOVER_STATE_DIR" != "$CUTOVER_STATE_DIR" ]] || return 0
   [[ -d "$LEGACY_CUTOVER_STATE_DIR" ]] || return 0
   ensure_cutover_state_dirs || die "Could not create ${CUTOVER_STATE_DIR}; the cutover namespace is unusable. Nothing has been stopped."
