@@ -1,0 +1,1 @@
+- Internal: the Qoblex delta sync's new table migration now carries the `-- expand-only` marker, so the production zero-downtime deploy accepts it.
