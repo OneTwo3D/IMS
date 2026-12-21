@@ -1,0 +1,283 @@
+import type { Prisma } from '@/app/generated/prisma/client'
+import { db } from '@/lib/db'
+import { logActivity } from '@/lib/activity-log'
+import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
+import { withSystemActor, type SystemImportContext } from '@/lib/first-load/apply/system-import-capability'
+import type { ApiSupplier } from '../first-load/qoblex-api/native'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
+import { getFxRateToBase, isMissingFxRateError } from '@/lib/currencies/fx-lookup'
+import { receiptEventInstant } from './apply'
+import { reasonKey } from './reasons'
+import { warehouseCodeForLocation } from './locations'
+import type { AppliedRow, ApplyPorts, PortResult } from './apply'
+import type { DeltaRecord } from './types'
+
+/**
+ * The IMS side of the Qoblex delta sync: every write goes through the application's own domain services under a SYSTEM actor (the same capability the first-load
+ * apply uses), so costing, ledger, audit and the status rules behave as for an operator:
+ *
+ *   adjustment  applyStockAdjustment (one transaction per Qoblex adjustment, the exactly-once row in the same transaction)
+ *   new PO      createSupplier (when IMS has none of that name) + createPurchaseOrder + advancePoStatus(PO_SENT)
+ *   receipt     receivePurchaseOrder, at the order's cost, FX per event (refused on a missing rate), idempotency token = the Qoblex receipt
+ *   transfer    createTransfer + dispatchTransfer + receiveTransfer, resumable by its reference
+ *
+ * HELD OUTBOUND: the system actor queues no stock push (enqueueStockSync) and no cache refresh in any of those actions, and nothing here calls a connector. Nothing is
+ * written to Qoblex: this module never sees the Qoblex client except to READ a supplier.
+ */
+export interface ImsPortsContext {
+  system: SystemImportContext
+  runId: string
+  /** Reads one Qoblex supplier (GET only). */
+  fetchSupplier: (id: number) => Promise<ApiSupplier>
+}
+
+const TAG = 'qoblex-delta'
+const CODE_FOR = (location: string | null | undefined) => warehouseCodeForLocation(location)
+
+function isUniqueViolation(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'P2002'
+}
+
+export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
+  const { system, runId } = ctx
+  const refuse = (reason: string): PortResult => ({ ok: false, skip: true, reason })
+  const fail = (reason: string): PortResult => ({ ok: false, skip: false, reason })
+
+  async function record(client: Pick<Prisma.TransactionClient, 'qoblexDeltaApplied'>, kind: string, id: string, revision: string | null, imsRef: string | null): Promise<void> {
+    try {
+      await client.qoblexDeltaApplied.create({ data: { sourceKind: kind, sourceId: id, lineKey: '', sourceRevision: revision, imsRef, runId } })
+    } catch (error) {
+      // The row is the exactly-once guard: a concurrent run already wrote it. Inside a transaction this aborts it, which is the point (nothing was applied twice).
+      if (!isUniqueViolation(error)) throw error
+      throw new Error('the exactly-once row already exists: another run applied this record')
+    }
+  }
+
+  async function productsBySku(skus: Array<string | null>): Promise<{ ids: Map<string, string>; missing: string[] }> {
+    const wanted = [...new Set(skus.filter((s): s is string => !!s))]
+    const rows = await db.product.findMany({ where: { sku: { in: wanted } }, select: { id: true, sku: true } })
+    const ids = new Map(rows.map((p) => [p.sku, p.id]))
+    return { ids, missing: wanted.filter((s) => !ids.has(s)) }
+  }
+
+  async function warehouseId(location: string | null | undefined): Promise<{ id: string } | { error: string }> {
+    const code = CODE_FOR(location)
+    if (!code) return { error: `no IMS warehouse is mapped for the Qoblex location ${JSON.stringify(location ?? null)}` }
+    const w = await db.warehouse.findUnique({ where: { code }, select: { id: true } })
+    return w ? { id: w.id } : { error: `IMS has no warehouse with code ${code}` }
+  }
+
+  async function log(entityType: 'STOCK_ADJUSTMENT' | 'PURCHASE_ORDER' | 'STOCK_TRANSFER', entityId: string | null, action: string, description: string, metadata: object): Promise<void> {
+    await logActivity(withSystemActor({ entityType, entityId, action, tag: TAG, description, metadata }, system))
+  }
+
+  async function ensureSent(poId: string, status: string): Promise<string | null> {
+    if (status === 'PO_SENT' || status === 'SHIPPED' || status === 'PARTIALLY_RECEIVED') return null
+    if (status !== 'DRAFT' && status !== 'RFQ_SENT' && status !== 'QUOTE_RECEIVED') return `the IMS purchase order is ${status}, so it cannot be sent or received against`
+    const { advancePoStatus } = await import('@/app/actions/purchase-orders')
+    const sent = await advancePoStatus(poId, 'PO_SENT', undefined, system)
+    return sent.success ? null : `could not send the IMS purchase order: ${sent.error ?? 'refused'}`
+  }
+
+  return {
+    async findApplied(sourceKind, sourceId): Promise<AppliedRow | null> {
+      const row = await db.qoblexDeltaApplied.findUnique({ where: { sourceKind_sourceId_lineKey: { sourceKind, sourceId, lineKey: '' } } })
+      return row ? { sourceKind: row.sourceKind, sourceId: row.sourceId, sourceRevision: row.sourceRevision, imsRef: row.imsRef } : null
+    },
+
+    async recordObservation(sourceKind, sourceId, revision, cutoff) {
+      // The cut-off the observation was made against is kept in ims_ref; a row bound to another cut-off is re-bound (it is only ever an observation, never an IMS write).
+      const imsRef = cutoff.toISOString()
+      await db.qoblexDeltaApplied.upsert({
+        where: { sourceKind_sourceId_lineKey: { sourceKind, sourceId, lineKey: '' } },
+        create: { sourceKind, sourceId, lineKey: '', sourceRevision: revision, imsRef, runId },
+        update: { sourceRevision: revision, imsRef, runId },
+      })
+    },
+
+    async applyAdjustment(rec, revision) {
+      const wh = await warehouseId(rec.location)
+      if ('error' in wh) return refuse(wh.error)
+      const reasons = await db.adjustmentReason.findMany({ where: { active: true }, select: { id: true, name: true } })
+      const reason = reasons.find((r) => reasonKey(r.name) === reasonKey(rec.imsReason))
+      if (!reason) return refuse(`IMS has no active adjustment reason named ${JSON.stringify(rec.imsReason ?? null)}`)
+      const lines = rec.lines.filter((l) => (l.variance ?? 0) !== 0)
+      if (lines.length === 0) return refuse('every line of the adjustment has no quantity change')
+      const products = await productsBySku(lines.map((l) => l.sku))
+      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      const imsRef = `qoblex-adjustment-${rec.number ?? rec.sourceId}`
+      await db.$transaction(async (tx) => {
+        for (const [index, line] of lines.entries()) {
+          const qty = line.variance as number
+          await applyStockAdjustment({
+            tx,
+            productId: products.ids.get(line.sku as string) as string,
+            warehouseId: wh.id,
+            qty,
+            reasonId: reason.id,
+            note: `Qoblex adjustment ${rec.number ?? rec.sourceId}`,
+            // A positive line is booked at Qoblex's cost; a removal consumes FIFO as normal.
+            unitCostBase: qty > 0 && typeof line.cost === 'number' && line.cost >= 0 ? line.cost : undefined,
+            idempotencyToken: `qoblex-adj-${rec.sourceId}-${index}`,
+          })
+        }
+        await record(tx, 'adjustment', rec.sourceId, revision, imsRef)
+      }, { maxWait: 10_000, timeout: 120_000 })
+      await log('STOCK_ADJUSTMENT', null, 'qoblex_delta_adjustment', `Qoblex adjustment ${rec.number ?? rec.sourceId} copied (${lines.length} line(s) at ${rec.location ?? '?'})`, { qoblexId: rec.sourceId, reason: rec.imsReason, lines: lines.length })
+      return { ok: true, imsRef }
+    },
+
+    async applyNewPurchaseOrder(rec, revision) {
+      if (!rec.number || !rec.supplier?.name || rec.supplier.id == null || !rec.currency) return refuse('the purchase order has no number, supplier or currency')
+      const wh = rec.location ? await warehouseId(rec.location) : null
+      if (wh && 'error' in wh) return refuse(wh.error)
+      const products = await productsBySku(rec.lines.map((l) => l.sku))
+      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      const named = await db.product.findMany({ where: { id: { in: [...products.ids.values()] } }, select: { id: true, sku: true, name: true } })
+      const nameById = new Map(named.map((p) => [p.id, p.name]))
+
+      let po = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true } })
+      if (!po) {
+        if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return refuse('a PO line has no numeric price: never copied with a zero cost')
+        const wanted = rec.supplier.name.trim()
+        const suppliers = await db.supplier.findMany({ where: { name: { equals: wanted, mode: 'insensitive' } }, select: { id: true } })
+        if (suppliers.length > 1) return refuse(`IMS has ${suppliers.length} suppliers named ${JSON.stringify(wanted)}`)
+        let supplierId = suppliers[0]?.id
+        if (!supplierId) {
+          const q = await ctx.fetchSupplier(rec.supplier.id)
+          const { createSupplier } = await import('@/app/actions/suppliers')
+          const created = await createSupplier({ name: wanted, currency: rec.currency, email: q.default_email ?? undefined, contactName: q.primary_contact ?? undefined, phone: q.land_line_phone ?? undefined, vatNumber: q.tax_number ?? undefined, notes: 'Created by the Qoblex delta sync' }, system)
+          if (!created.success || !created.supplier) return fail(`could not create the supplier: ${created.error ?? 'refused'}`)
+          supplierId = created.supplier.id
+        }
+        const { createPurchaseOrder } = await import('@/app/actions/purchase-orders')
+        const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
+        const made = await createPurchaseOrder({
+          reference: rec.number,
+          supplierId,
+          currency: rec.currency,
+          fxRateAsOf: createdAt,
+          destinationWarehouseId: wh?.id,
+          notes: `Copied from Qoblex PO ${rec.number}`,
+          skipPreferredSupplierUpdate: true,
+          pricesIncludeVat: rec.evidence.pricesIncludeVat === true,
+          lines: rec.lines.map((l, index) => {
+            const productId = products.ids.get(l.sku as string) as string
+            const gross = (l.quantity as number) * (l.cost as number)
+            const pct = typeof l.discountPct === 'number' ? l.discountPct : 0
+            return {
+              productId,
+              sku: l.sku as string,
+              productName: nameById.get(productId) ?? (l.sku as string),
+              qty: l.quantity as number,
+              unitCostForeign: l.cost as number,
+              sortOrder: index,
+              discountStr: pct > 0 ? `${pct}%` : null,
+              discountAmount: pct > 0 ? Math.round(gross * pct) / 100 : 0,
+            }
+          }),
+        }, system)
+        if (!made.success || !made.po) return fail(`could not create the purchase order: ${made.error ?? 'refused'}`)
+        po = { id: made.po.id, status: 'DRAFT' }
+      }
+      const blocked = await ensureSent(po.id, po.status)
+      if (blocked) return fail(blocked)
+      await record(db, 'purchase-order', rec.sourceId, revision, rec.number)
+      await log('PURCHASE_ORDER', po.id, 'qoblex_delta_purchase_order', `Qoblex PO ${rec.number} copied as SENT`, { qoblexId: rec.sourceId, reference: rec.number })
+      return { ok: true, imsRef: rec.number }
+    },
+
+    async applyReceipt(rec, revision) {
+      if (!rec.poNumber) return refuse('the receipt names no purchase order')
+      const po = await db.purchaseOrder.findUnique({ where: { reference: rec.poNumber }, select: { id: true, status: true, currency: true, lines: { select: { id: true, productId: true } } } })
+      if (!po) return refuse(`purchase order ${rec.poNumber} is not in IMS yet`)
+      // FX per accounting event: the goods are valued at the spot rate of the RECEIPT EVENT, not of the run. No rate for that instant: refused, nothing received, retried next run.
+      const receiptAt = receiptEventInstant(rec)
+      if (!receiptAt) return refuse('the Qoblex receipt has no authorised or received time, so its exchange rate date is unknown')
+      const baseCurrency = (await resolveBaseCurrencyCode({ organisation: db.organisation })).toUpperCase()
+      if (po.currency.trim().toUpperCase() !== baseCurrency) {
+        try {
+          await getFxRateToBase(db, { currency: po.currency.trim().toUpperCase(), asOf: receiptAt, baseCurrency })
+        } catch (error) {
+          if (!isMissingFxRateError(error)) throw error
+          return refuse(`no ${po.currency} exchange rate at ${receiptAt.toISOString()} (the Qoblex receipt time): not received until the rate is in the exchange-rate table`)
+        }
+      }
+      const wh = await warehouseId(rec.location)
+      if ('error' in wh) return refuse(wh.error)
+      const products = await productsBySku(rec.lines.map((l) => l.sku))
+      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      // One IMS line per product on the order; a repeated product is ambiguous and is not guessed at.
+      const quantities = new Map<string, number>()
+      for (const l of rec.lines) {
+        const productId = products.ids.get(l.sku as string) as string
+        const matches = po.lines.filter((line) => line.productId === productId)
+        if (matches.length === 0) return refuse(`SKU ${l.sku} is not on IMS purchase order ${rec.poNumber}`)
+        if (matches.length > 1) return refuse(`SKU ${l.sku} is on more than one line of IMS purchase order ${rec.poNumber}: the receipt cannot be matched to a line`)
+        quantities.set(matches[0].id, (quantities.get(matches[0].id) ?? 0) + (l.quantity as number))
+      }
+      const blocked = await ensureSent(po.id, po.status)
+      if (blocked) return refuse(blocked)
+      const { receivePurchaseOrder } = await import('@/app/actions/purchase-orders')
+      const received = await receivePurchaseOrder(
+        po.id,
+        [...quantities.entries()].map(([poLineId, qtyReceived]) => ({ poLineId, qtyReceived, warehouseId: wh.id })),
+        `Qoblex goods receipt ${rec.number ?? rec.sourceId}`,
+        // The Qoblex receipt location is the truth, so a receipt at a warehouse other than the order's destination is confirmed; the token makes a retry of a committed receipt a no-op.
+        { confirmWarehouseDivergence: true, idempotencyToken: `qoblex-grn-${rec.sourceId}`, receiptAt, fxFromRateTableOnly: true },
+        system,
+      )
+      if (!received.success) return fail(`receipt refused: ${received.error ?? 'refused'}`)
+      await record(db, 'goods-receipt', rec.sourceId, revision, `${rec.poNumber}/${rec.number ?? rec.sourceId}`)
+      await log('PURCHASE_ORDER', po.id, 'qoblex_delta_receipt', `Qoblex goods receipt ${rec.number ?? rec.sourceId} copied onto ${rec.poNumber}`, { qoblexId: rec.sourceId, warnings: received.warnings ?? [] })
+      return { ok: true, imsRef: `${rec.poNumber}/${rec.number ?? rec.sourceId}` }
+    },
+
+    async applyTransfer(rec, revision) {
+      if (!rec.number) return refuse('the transfer has no number')
+      const from = await warehouseId(rec.fromLocation)
+      if ('error' in from) return refuse(from.error)
+      const to = await warehouseId(rec.toLocation)
+      if ('error' in to) return refuse(to.error)
+      const products = await productsBySku(rec.lines.map((l) => l.sku))
+      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      const reference = `QBX-${rec.number}`
+      const { createTransfer, dispatchTransfer, receiveTransfer } = await import('@/app/actions/transfers')
+      let transfer = await db.stockTransfer.findUnique({ where: { reference }, select: { id: true, status: true } })
+      if (!transfer) {
+        const lines = rec.lines.map((l) => ({ productId: products.ids.get(l.sku as string) as string, sku: l.sku as string, productName: l.sku as string, qty: l.quantity as number }))
+        const created = await createTransfer(from.id, to.id, lines, `Copied from Qoblex transfer ${rec.number}`, reference, undefined, system)
+        if (!created.success || !created.transfer) return fail(`could not create the transfer: ${created.message ?? 'refused'}`)
+        transfer = { id: created.transfer.id, status: 'DRAFT' }
+      }
+      if (transfer.status === 'DRAFT') {
+        const dispatched = await dispatchTransfer(transfer.id, system)
+        if (!dispatched.success) return fail(`could not dispatch the transfer: ${dispatched.message ?? 'refused'}`)
+        transfer.status = 'IN_TRANSIT'
+      }
+      if (transfer.status === 'IN_TRANSIT') {
+        const received = await receiveTransfer(transfer.id, system)
+        if (!received.success) return fail(`could not receive the transfer: ${received.message ?? 'refused'}`)
+        transfer.status = 'RECEIVED'
+      }
+      if (transfer.status !== 'RECEIVED') return fail(`the IMS transfer ${reference} is ${transfer.status}`)
+      await record(db, 'transfer', rec.sourceId, revision, reference)
+      await log('STOCK_TRANSFER', transfer.id, 'qoblex_delta_transfer', `Qoblex transfer ${rec.number} copied as ${reference}`, { qoblexId: rec.sourceId })
+      return { ok: true, imsRef: reference }
+    },
+  }
+}
+
+/** The ids of pre-cutoff transfers recorded as not having left their source at THIS cut-off (an observation made against another cut-off is not valid). */
+export async function readTransfersNotLeftAtCutoff(cutoff: Date): Promise<Set<string>> {
+  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'transfer-at-cutoff', imsRef: cutoff.toISOString() }, select: { sourceId: true } })
+  return new Set(rows.map((r) => r.sourceId))
+}
+
+/** The ids of pre-cutoff adjustments/stocktakes recorded as drafts at an earlier run against THIS cut-off. */
+export async function readAdjustmentDraftsSeen(cutoff: Date): Promise<Set<string>> {
+  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'adjustment-draft-at-cutoff', imsRef: cutoff.toISOString() }, select: { sourceId: true } })
+  return new Set(rows.map((r) => r.sourceId))
+}
+
+export type { DeltaRecord }

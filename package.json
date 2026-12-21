@@ -31,6 +31,7 @@
     "purchase-fx:non-ims-bills": "tsx scripts/purchase-fx-non-ims-bills.ts",
     "first-load:woo-snapshot": "tsx scripts/first-load-woo-snapshot.ts",
     "first-load:qoblex-snapshot": "tsx scripts/first-load-qoblex-snapshot.ts",
+    "qoblex-delta-sync": "tsx scripts/qoblex-delta-sync.ts",
     "first-load:lifecycle-review": "tsx scripts/first-load-lifecycle-review.ts",
     "first-load:mintsoft-archive": "tsx scripts/first-load-mintsoft-archive.ts",
     "first-load:apply": "tsx scripts/first-load-apply.ts",

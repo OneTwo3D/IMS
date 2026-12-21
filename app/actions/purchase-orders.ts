@@ -2450,9 +2450,12 @@ export async function advancePoStatus(
   id: string,
   targetStatus: 'PO_SENT' | 'RFQ_SENT' | 'QUOTE_RECEIVED' | 'SHIPPED' | 'CLOSED',
   payload?: { trackingNumber?: string; shippingProvider?: string; marginOverrideNote?: string },
+  system?: SystemImportContext,
 ): Promise<{ success: boolean; error?: string; notice?: string; warnings?: string[]; closedShort?: boolean }> {
   try {
-    const session = await requirePermission('purchasing.create')
+    // A system-actor context (the Qoblex delta sync) replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
+    let session: Awaited<ReturnType<typeof requirePermission>> | null = null
+    if (system?.systemImportToken !== SYSTEM_IMPORT) session = await requirePermission('purchasing.create')
     // Minimum gross margin (o3d-hqvrp.380): placing the order is the commitment, so it is checked inside the transaction below, under the
     // PO row lock, from the stored line costs and values read through that transaction.
     // o3d-d0gog: the close-short revaluation inside the transaction needs the chart; read it first, over the pool.
@@ -2471,7 +2474,8 @@ export async function advancePoStatus(
       const transition = validatePurchaseOrderStatusTransition(existing.status, targetStatus)
       if (!transition.success) throw new Error(transition.error)
       // The approval gate, under the row lock taken above: an approval, an edit or a threshold change cannot slip between this check and the status write.
-      if (targetStatus === 'PO_SENT') await assertPoApprovedForSend(tx, id)
+      // The approval gate does not judge a system actor: the order was placed with the supplier in the incumbent system, and this only mirrors it.
+      if (targetStatus === 'PO_SENT' && system?.systemImportToken !== SYSTEM_IMPORT) await assertPoApprovedForSend(tx, id)
 
       // Close: one operation at every stage. Nothing landed -> the order is retired; something landed -> close-short (the
       // received stock and its cost stay, the unreceived balance is dropped). A live warehouse ASN refuses. Read and written
@@ -2490,7 +2494,8 @@ export async function advancePoStatus(
         if (payload?.shippingProvider) data.shippingProvider = payload.shippingProvider
       }
 
-      if (targetStatus === 'PO_SENT' && existing.type === 'GOODS') {
+      // The minimum-margin guard is not applied to a system actor either (the order is already placed; the first-load import is not assessed for the same reason).
+      if (targetStatus === 'PO_SENT' && existing.type === 'GOODS' && session) {
         const stored = await tx.purchaseOrderLine.findMany({ where: { poId: id }, select: { productId: true, unitCostBase: true } })
         // Threshold, prices, categories and sales VAT all read through the transaction now that the PO row is locked: a price cut, a raised or removed
         // minimum or a tax change that committed earlier is seen, and nothing from before the lock is trusted.
@@ -2501,19 +2506,19 @@ export async function advancePoStatus(
       }
 
       await tx.purchaseOrder.update({ where: { id }, data })
-      const preferredSupplierUpdate = targetStatus === 'PO_SENT'
+      const preferredSupplierUpdate = targetStatus === 'PO_SENT' && session
         ? await updatePreferredSuppliersForPlacedPurchaseOrder(tx, id, now)
         : { productIds: [], updatedCount: 0 }
       return { existing, changed: true, preferredSupplierUpdate, retired: null as RetireOutcome | null }
     }, STOCK_TX_OPTIONS)
-    revalidatePath('/purchase-orders')
-    revalidatePath(`/purchase-orders/${id}`)
+    if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${id}`)
     const warnings: string[] = []
     if (result.changed && result.retired) {
       warnings.push(...await settleCloseShortRevaluation(result.retired.landedCostRecalc, result.retired, id))
     }
     if (result.changed) {
-      await logActivity({
+      await logActivity(withSystemActor({
         entityType: 'PURCHASE_ORDER',
         entityId: id,
         action: result.retired?.keptReceivedStock ? 'closed_short' : 'status_changed',
@@ -2530,12 +2535,12 @@ export async function advancePoStatus(
           preferredSupplierCandidateCount: result.preferredSupplierUpdate.productIds.length,
           ...(result.retired ? { keptReceivedStock: result.retired.keptReceivedStock, receivedQty: result.retired.landedQty, droppedQty: result.retired.droppedQty } : {}),
         },
-      })
+      }, system))
       const billedAheadWarning = result.retired ? describeBilledAhead(result.retired.billedAhead) : null
       if (billedAheadWarning && result.retired) {
         warnings.push(billedAheadWarning)
         try {
-          await logActivity({
+          await logActivity(withSystemActor({
             entityType: 'PURCHASE_ORDER',
             entityId: id,
             action: 'closed_billed_ahead_of_receipt',
@@ -2543,7 +2548,7 @@ export async function advancePoStatus(
             level: 'WARNING',
             description: `${result.retired.reference}: ${billedAheadWarning}`,
             metadata: { reference: result.retired.reference, lines: result.retired.billedAhead },
-          })
+          }, system))
         } catch (logError) {
           console.error('Failed to log billed-ahead warning:', logError)
         }
@@ -2559,13 +2564,13 @@ export async function advancePoStatus(
   } catch (e) {
     if (e instanceof MarginBlockedError) return { success: false, error: e.message }
     if (e instanceof PoApprovalRequiredError) {
-      await logActivity({
+      await logActivity(withSystemActor({
         entityType: 'PURCHASE_ORDER', entityId: id, action: 'send_refused_unapproved', tag: 'purchase', level: 'WARNING',
         description: `PO ${id} was not advanced to ${targetStatus}: it needs approval first`, metadata: { targetStatus },
-      }).catch(() => undefined)
+      }, system)).catch(() => undefined)
       return { success: false, error: e.message }
     }
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'PURCHASE_ORDER',
       entityId: id,
       action: 'status_changed',
@@ -2573,7 +2578,7 @@ export async function advancePoStatus(
       level: 'ERROR',
       description: `Failed to advance PO ${id} status: ${String(e)}`,
       metadata: null,
-    })
+    }, system))
     return { success: false, error: String(e) }
   }
 }
@@ -2886,10 +2891,20 @@ export async function receivePurchaseOrder(
   id: string,
   receiptLines: ReceiptLineInput[],
   notes?: string,
-  options?: { confirmWarehouseDivergence?: boolean; idempotencyToken?: string },
+  options?: {
+    confirmWarehouseDivergence?: boolean
+    idempotencyToken?: string
+    /** The instant of the receipt EVENT, whose exchange rate values the goods (the same as-of lookup an operator receipt dated then gets). Honoured ONLY for a system actor (the Qoblex delta sync, which copies a receipt Qoblex booked earlier); every other caller gets "now". */
+    receiptAt?: Date
+    /** Value the goods from the IMS's own exchange-rate table at the receipt instant ONLY: no Xero prepayment read, no prepayment lock read or written (the held-outbound rule). Honoured ONLY for a system actor; every other caller gets the full per-event FX behaviour. */
+    fxFromRateTableOnly?: boolean
+  },
+  system?: SystemImportContext,
 ): Promise<{ success: boolean; error?: string; warnings?: string[] }> {
   try {
-    const receiveSession = await requirePermission('purchasing.receive')
+    // A system-actor context (the Qoblex delta sync) replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
+    let receiveSession: Awaited<ReturnType<typeof requirePermission>> | null = null
+    if (system?.systemImportToken !== SYSTEM_IMPORT) receiveSession = await requirePermission('purchasing.receive')
     const po = await db.purchaseOrder.findUnique({
       where: { id },
       select: {
@@ -3034,13 +3049,14 @@ export async function receivePurchaseOrder(
     const alreadyCommitted = idempotencyToken
       ? await db.stockMovement.findFirst({ where: { idempotencyKey: { startsWith: `purchase-receipt:${idempotencyToken}:` } }, select: { id: true } })
       : null
-    if (!alreadyCommitted) {
+    const fxFromRateTableOnly = system?.systemImportToken === SYSTEM_IMPORT && options?.fxFromRateTableOnly === true
+    if (!alreadyCommitted && !fxFromRateTableOnly) {
       try {
         // MED-A: a manual receipt always asks Xero (an operator is waiting, and a prepayment may have been recorded a moment ago).
         purchaseFxChecks = await preparePurchaseReceiptFx([id], { cache: 'manual' })
       } catch (refusal) {
         if (!isPurchaseFxRefusalError(refusal)) throw refusal
-        await logActivity({
+        await logActivity(withSystemActor({
           entityType: 'PURCHASE_ORDER',
           entityId: id,
           action: 'purchase_receipt_fx_refused',
@@ -3048,11 +3064,11 @@ export async function receivePurchaseOrder(
           level: 'WARNING',
           description: `Receipt of ${po.reference} refused before it started: ${refusal.message}`,
           metadata: { transient: refusal.transient },
-        })
+        }, system))
         return { success: false, error: refusal.message }
       }
     }
-    const receiptInstant = new Date()
+    const receiptInstant = system?.systemImportToken === SYSTEM_IMPORT && options?.receiptAt instanceof Date && !Number.isNaN(options.receiptAt.getTime()) ? options.receiptAt : new Date()
     const receiptResult = await db.$transaction(async (tx) => {
       // Lock the PO row to prevent concurrent receipts from over-receiving
       await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${id} FOR UPDATE`
@@ -3133,7 +3149,7 @@ export async function receivePurchaseOrder(
 
       // Per-event FX: the goods unit cost at the locked rate, under the PO row lock (null = switch off or a base-currency order: the PO rate, as
       // before). Refuses (rolls back, nothing written) on a missing fx_rates rate, an unmapped variance account or a prepayment not read.
-      const fxValuation = await resolveReceiptFxValuation(tx, { poId: id, at: receiptInstant, checks: purchaseFxChecks })
+      const fxValuation = await resolveReceiptFxValuation(tx, { poId: id, at: receiptInstant, checks: purchaseFxChecks, tableRateOnly: fxFromRateTableOnly })
 
       // THE ONE ALLOCATION (landed-cost-allocation.ts): the same cost recalculation will compute for these
       // units, so a receipt followed by a recalculation with unchanged cost lines posts nothing. A negative
@@ -3496,8 +3512,8 @@ export async function receivePurchaseOrder(
     // submission crashed AFTER commit but before these ran, the retry self-heals them
     // (they're also covered by the daily reconcile, so a miss is transient either way).
     if ('alreadyApplied' in receiptResult) {
-      revalidatePath('/purchase-orders')
-      revalidatePath(`/purchase-orders/${id}`)
+      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
+      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${id}`)
       const replayProductIds = [
         ...new Set(
           linesWithQty
@@ -3514,7 +3530,8 @@ export async function receivePurchaseOrder(
       } catch (allocError) {
         console.error(allocError)
       }
-      try {
+      // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
+      if (system?.systemImportToken !== SYSTEM_IMPORT) try {
         await enqueueStockSync(replayProductIds, 'IMS_CHANGE')
       } catch (syncError) {
         console.error(syncError)
@@ -3522,12 +3539,12 @@ export async function receivePurchaseOrder(
       return { success: true }
     }
 
-    revalidatePath('/purchase-orders')
-    revalidatePath(`/purchase-orders/${id}`)
+    if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
+    if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${id}`)
     for (const freightPoId of receiptResult.freightPoIds) {
-      revalidatePath(`/purchase-orders/${freightPoId}`)
+      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${freightPoId}`)
     }
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'PURCHASE_ORDER',
       entityId: id,
       action: 'received',
@@ -3542,10 +3559,10 @@ export async function receivePurchaseOrder(
         newStatus: receiptResult.newStatus,
         ...(divergentLines.length > 0 ? { warehouseDivergence: divergentLines } : {}),
       },
-    })
+    }, system))
 
     // Log stock movement for the receipt
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'STOCK_ADJUSTMENT',
       entityId: id,
       action: 'purchase_receipt',
@@ -3553,7 +3570,7 @@ export async function receivePurchaseOrder(
       level: 'INFO',
       description: `Received ${linesWithQty.length} lines for PO ${po.reference} into ${warehouseNamesList}`,
       metadata: { reference: po.reference, lineCount: linesWithQty.length },
-    })
+    }, system))
 
     const receivedProductIds = [
       ...new Set(
@@ -3573,7 +3590,9 @@ export async function receivePurchaseOrder(
       console.error(allocError)
     }
 
-    try {
+    // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
+
+    if (system?.systemImportToken !== SYSTEM_IMPORT) try {
       await enqueueStockSync(receivedProductIds, 'IMS_CHANGE')
     } catch (syncError) {
       console.error(syncError)
@@ -3590,7 +3609,7 @@ export async function receivePurchaseOrder(
       })
       // The full text states amounts (the credit and the unabsorbed cost): the activity log keeps it, but a caller without inventory.prices
       // (Warehouse) is told only that it happened.
-      warnings.push(hasPermission(receiveSession.user.role, 'inventory.prices')
+      warnings.push(!receiveSession || hasPermission(receiveSession.user.role, 'inventory.prices')
         ? floorMessage
         : `PO ${po.reference}: a negative landed cost on this receipt was larger than the goods cost, so some lines were costed at zero. Ask a purchasing user to review the order.`)
     }
@@ -3600,7 +3619,7 @@ export async function receivePurchaseOrder(
     return warnings.length > 0 ? { success: true, warnings } : { success: true }
   } catch (e) {
     if (e instanceof ManualReceiptRefusedByLiveAsnError) return { success: false, error: e.message }
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'PURCHASE_ORDER',
       entityId: id,
       action: 'received',
@@ -3608,7 +3627,7 @@ export async function receivePurchaseOrder(
       level: 'ERROR',
       description: `Failed to receive PO ${id}: ${String(e)}`,
       metadata: null,
-    })
+    }, system))
     // Per-event FX refusals carry an operator remedy: return the message itself, not the error's class name.
     if (isPurchaseFxRefusalError(e) || isMissingFxRateError(e) || e instanceof LandedFloorCogsRefusal) return { success: false, error: e.message }
     return { success: false, error: String(e) }

@@ -35,10 +35,13 @@ const IMPORTERS: Record<string, string> = {
   'app/actions/import.ts': `import { SYSTEM_IMPORT, withSystemActor, withSystemOutcome, type SystemImportContext } from '${CAP}'\n`,
   'app/actions/suppliers.ts': `import { SYSTEM_IMPORT, withSystemActor, withSystemOutcome, type SystemImportContext } from '${CAP}'\n`,
   'app/actions/purchase-orders.ts': `import { SYSTEM_IMPORT, withSystemActor, type SystemImportContext } from '${CAP}'\n`,
+  'app/actions/transfers.ts': `import { SYSTEM_IMPORT, withSystemActor, type SystemImportContext } from '${CAP}'\n`,
 }
 const RUNNER: Record<string, string> = {
   'scripts/first-load-apply.ts': `import { mintSystemImportContext, SYSTEM_IMPORT } from '${CAP}'\n`,
   'scripts/lib/first-load-rehearse.ts': `import { REHEARSAL_DATABASE } from '@/lib/first-load/apply/cli'\n`,
+  'scripts/qoblex-delta-sync.ts': `import { mintSystemImportContext } from '${CAP}'\n`,
+  'lib/qoblex-delta/apply.ts': `import { mintSystemImportContext } from '${CAP}'\n`,
   'lib/first-load/apply/steps.ts': `import { mintSystemImportContext } from './system-import-capability'\n`,
   'tests/anything.test.ts': `import * as cap from '${CAP}'\nconst x = await import('${CAP}')\n`,
 }
@@ -51,7 +54,7 @@ function verdict(root: string) {
 test('the allowed importers pass, and the census saw them (precondition)', (t) => {
   const { violations, importers } = verdict(tree(t, { ...IMPORTERS, ...RUNNER }))
   console.log(`census saw ${importers.length} importer file(s): ${importers.join(', ')}`)
-  assert.equal(importers.length, 7, 'the three importer modules, the runner CLI, the rehearsal, a runner-tree file and a test')
+  assert.equal(importers.length, 10, 'the four importer modules, the runner CLI, the rehearsal, the Qoblex delta sync script and module, a runner-tree file and a test')
   assert.deepEqual(violations, [])
 })
 
