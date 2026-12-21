@@ -1657,7 +1657,7 @@ test('allocation passes invariant: reports absent, illegible and non-summing his
   const found = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
   assert.deepEqual(found.map((f) => f.orderId), ['absent', 'illegible', 'short', 'edge'])
   assert.ok(found.every((f) => f.severity === 'critical'))
-  assert.deepEqual(found.map((f) => (f.details as { reason: string }).reason), ['absent', 'illegible', 'does_not_sum', 'does_not_sum'])
+  assert.deepEqual(found.map((f) => (f.details as { reason: string }).reason), ['absent', 'illegible', 'short_of_amount', 'does_not_sum'])
   assert.equal((found[0].details as { population: string }).population, 'post_migration_bypassed_writer')
 })
 
@@ -1711,28 +1711,25 @@ test('allocation passes invariant: the loader reads every order with a positive 
   assert.deepEqual(wheres, [{ gt: 0 }, { gt: 0 }])
 })
 
-test('allocation passes invariant: a legacy debit incremented through the single writer is informational (legacy portion), not critical', () => {
+test('allocation passes invariant: a short legible history is a per-order warning on an old order (possible legacy portion) and critical on a new one; nothing is aggregated', () => {
   const rows = cleanRows()
   const old = { createdAt: new Date('2026-05-01T00:00:00.000Z'), inventoryAllocatedDate: new Date('2026-12-02T00:00:00.000Z') }
   rows.allocationDebitPassRows = [
-    // legacy 50 seeded before the column, then one writer pass of 5: history [5] against amount 55
     passRow({ id: 'legacy-inc', ...old, allocationBatchPasses: [onePass('5.0000')] }),
     passRow({ id: 'legacy-inc-2', ...old, allocationBatchAmount: 20, allocationBatchPasses: [onePass('5.0000'), onePass('5.0000')] }),
-    // sum ABOVE the amount is never legacy
     passRow({ id: 'over', ...old, allocationBatchPasses: [onePass('60.0000')] }),
-    // empty history is not a writer-produced history
     passRow({ id: 'empty', ...old, allocationBatchPasses: [] }),
-    // created after the cutoff: no legacy portion can exist
     passRow({ id: 'new-short', allocationBatchPasses: [onePass('5.0000')] }),
   ]
   const found = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
-  const info = found.filter((f) => f.severity === 'info')
-  assert.equal(info.length, 1)
-  const details = info[0].details as { population: string; count: number; totalShortfall: number; sampleOrderIds: string[] }
-  assert.equal(details.population, 'pre_migration_legacy_portion')
-  assert.equal(details.count, 2)
-  assert.equal(details.totalShortfall, 60)
-  assert.deepEqual(details.sampleOrderIds, ['legacy-inc', 'legacy-inc-2'])
+  assert.equal(found.filter((f) => f.severity === 'info').length, 0, 'no aggregate hides a short history')
+  assert.deepEqual(found.filter((f) => f.severity === 'warning').map((f) => f.orderId), ['legacy-inc', 'legacy-inc-2'])
+  const warn = found.find((f) => f.orderId === 'legacy-inc')!.details as { reason: string; shortfall: number; possibleLegacyPortion: boolean }
+  assert.equal(warn.reason, 'short_of_amount')
+  assert.equal(warn.shortfall, 50)
+  assert.equal(warn.possibleLegacyPortion, true)
   assert.deepEqual(found.filter((f) => f.severity === 'critical').map((f) => f.orderId), ['over', 'empty', 'new-short'])
-  assert.ok(!found.some((f) => f.severity === 'critical' && f.orderId?.startsWith('legacy')), 'the normal legacy-increment path is never critical')
+  const fresh = found.find((f) => f.orderId === 'new-short')!.details as { reason: string; possibleLegacyPortion: boolean }
+  assert.equal(fresh.reason, 'short_of_amount')
+  assert.equal(fresh.possibleLegacyPortion, false)
 })
