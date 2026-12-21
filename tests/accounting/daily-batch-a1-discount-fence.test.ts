@@ -76,6 +76,7 @@ function isA1Window(where: Record<string, unknown> | undefined): boolean {
 }
 
 const tx = {
+  $executeRaw: async () => 0,
   $queryRaw: async (...args: unknown[]) => {
     // The fence's bulk `SELECT … FOR UPDATE`. The STATEMENT is recorded, not merely the fact that
     // some raw query happened: re-reading without locking leaves the backfill free to commit its

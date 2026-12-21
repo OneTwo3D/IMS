@@ -135,6 +135,7 @@ const WRITERS = [
   { file: 'lib/connectors/xero/queue.ts', what: "Xero's own queue" },
   { file: 'lib/connectors/xero/sync-processor.ts', what: "Xero's follow-up enqueue" },
   { file: 'app/actions/xero-sync.ts', what: 'the Xero manual retry' },
+  { file: 'lib/connectors/xero/daily-sync.ts', what: "Xero's daily-batch enqueue (referenceType 'DailyBatch')" },
 ]
 
 for (const writer of WRITERS) {
@@ -142,5 +143,45 @@ for (const writer of WRITERS) {
     const source = await readFile(path.join(process.cwd(), writer.file), 'utf8')
     assert.match(source, /import \{ lockFollowUpScope \} from '@\/lib\/domain\/accounting\/followup-scope-lock'/)
     assert.match(source, /await lockFollowUpScope\(tx, \{/, `${writer.what} must take it inside a transaction`)
+  })
+}
+
+/**
+ * The daily-batch enqueue creates the DAILY_BATCH_* row AND its mirror in one transaction, and
+ * settlement of that row takes the scope lock before it reads siblings and voids the mirror. The
+ * lock therefore has to be taken by `createPendingSyncLog` itself, in that transaction, BEFORE the
+ * row is created and before the mirror is written; taken after, the settlement could slip in
+ * between and the pair would serialise nothing. The scope key must be the one settlement uses.
+ */
+const DAILY_BATCH_ENQUEUES = [
+  { file: 'lib/connectors/xero/daily-sync.ts', connector: 'XERO_CONNECTOR', create: 'createAccountingSyncLogRow(tx' },
+]
+
+for (const enqueue of DAILY_BATCH_ENQUEUES) {
+  test(`${enqueue.file}: createPendingSyncLog takes the scope lock first, for the DailyBatch scope (o3d-rznn)`, async () => {
+    const source = await readFile(path.join(process.cwd(), enqueue.file), 'utf8')
+    const start = source.indexOf('function createPendingSyncLog(')
+    assert.ok(start >= 0, 'createPendingSyncLog exists')
+    const body = source.slice(start)
+    const lockAt = body.indexOf('await lockFollowUpScope(tx, {')
+    const createAt = body.indexOf(enqueue.create)
+    const mirrorAt = body.indexOf('await mirrorAccountingSyncLogToEvent(tx')
+    assert.ok(lockAt >= 0 && createAt >= 0 && mirrorAt >= 0, 'lock, create and mirror are all present')
+    assert.ok(lockAt < createAt, 'the lock is taken before the sync row is created')
+    assert.ok(lockAt < mirrorAt, 'the lock is taken before the mirror is written')
+    const call = body.slice(lockAt, body.indexOf('})', lockAt) + 2)
+    assert.match(call, new RegExp(`connector: ${enqueue.connector}\\b`))
+    assert.match(call, /type: params\.type/)
+    assert.match(call, /referenceType: 'DailyBatch'/)
+    assert.match(call, /referenceId: params\.referenceId/)
+    // Nothing that takes another lock or reads/writes the sync tables may run ahead of it.
+    const before = body.slice(0, lockAt)
+    assert.doesNotMatch(before, /pg_advisory|\$queryRaw|\$executeRaw|accountingSyncLog\./)
+  })
+
+  test(`${enqueue.file}: the transaction client type carries $executeRaw, which the lock needs (o3d-rznn)`, async () => {
+    const source = await readFile(path.join(process.cwd(), enqueue.file), 'utf8')
+    const type = source.match(/type AccountingMirrorClient = [^\n]+/)?.[0] ?? ''
+    assert.match(type, /'\$executeRaw'/)
   })
 }

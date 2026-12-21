@@ -545,8 +545,8 @@ export async function settleAccountingSyncRow(
         //         lock. Fully unserialised, and closed by this.
         //       • 'Shipment' — the enqueue locks the shipment's ORDER, settlement locked nothing, so
         //         the two contended on nothing. Closed by this.
-        //       • 'DailyBatch' — closed on this side; see the residual note on lockFollowUpScope,
-        //         because the daily-batch enqueue does not take the scope lock yet (o3d-rznn).
+        //       • 'DailyBatch' — the daily-batch enqueue (createPendingSyncLog) takes the same scope
+        //         lock in its own transaction, so the two are ordered here as well.
         //
         //     TAKEN AFTER THE ORDER ROW LOCK AND BEFORE THE FENCE. After, because that is the order
         //     every enqueue writer takes the two in, and two transactions taking the same pair in

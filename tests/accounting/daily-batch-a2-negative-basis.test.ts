@@ -96,6 +96,7 @@ const tx = {
     },
   },
   activityLog: { create: async () => ({ id: 'activity-1' }) },
+  $executeRaw: async () => 0,
   $queryRaw: async (...args: unknown[]) => {
     const first = args[0]
     const text = first && typeof first === 'object' && 'sql' in (first as Record<string, unknown>)

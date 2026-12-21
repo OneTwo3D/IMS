@@ -229,6 +229,7 @@ const tx = {
   // `lockAllocationRecords` re-reads the rows it is about to write UNDER THE LOCK, and A2 refuses
   // when the quantity it planned from moved. Answering `[]` would make that refusal fire on the
   // SECOND pass of every scenario here, so the double returns what the rows actually hold.
+  $executeRaw: async () => 0,
   $queryRaw: async () => state.allocations.map((row) => ({ id: row.id, costLayerSnapshot: row.costLayerSnapshot })),
 }
 

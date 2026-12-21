@@ -128,6 +128,7 @@ const tx = {
     },
   },
   activityLog: { create: async () => ({ id: 'activity-1' }) },
+  $executeRaw: async () => 0,
   $queryRaw: async (...args: unknown[]) => {
     // Two call shapes reach here: `Prisma.sql` objects (the sales-order and cost-layer row locks)
     // and a plain tagged template. Both are flattened to their SQL text so the ORDER of the locks
