@@ -130,6 +130,42 @@ export function dbPoolConfig(): {
   }
 }
 
-export const db = globalForPrisma.prisma ?? createPrismaClient()
+/**
+ * THE CLIENT IS BUILT ON FIRST USE, NOT AT IMPORT.
+ *
+ * Composing the adapter composes the pool config, and that is where a non-ASCII `?schema=` is
+ * refused unless the startup probe has already settled a verdict (`instrumentation.ts`). `next build`
+ * evaluates this module in worker processes that never run `instrumentation.ts`, so building the
+ * client at import made a build on such a deployment fail even though nothing queries the database.
+ * Deferring construction to the first property access moves the refusal to the first real use — at
+ * run time, after `register()` has run the probe — and the verdict is unchanged: the same refusal
+ * fires from the same code, only later. An ASCII URL behaves exactly as before.
+ */
+let ownClient: PrismaClient | undefined
 
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = db
+function resolveDbClient(): PrismaClient {
+  // A client placed on the global before first use (dev HMR, or the invariant snapshot's transaction client) wins, as it did at import.
+  const existing = globalForPrisma.prisma ?? ownClient
+  if (existing) return existing
+  ownClient = createPrismaClient()
+  if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = ownClient
+  return ownClient
+}
+
+export const db: PrismaClient = new Proxy({} as PrismaClient, {
+  get(_target, prop) {
+    const client = resolveDbClient()
+    const value = Reflect.get(client, prop, client)
+    return typeof value === 'function' ? value.bind(client) : value
+  },
+  has(_target, prop) {
+    return Reflect.has(resolveDbClient(), prop)
+  },
+  ownKeys() {
+    return Reflect.ownKeys(resolveDbClient())
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(resolveDbClient(), prop)
+    return descriptor ? { ...descriptor, configurable: true } : undefined
+  },
+})
