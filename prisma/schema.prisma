@@ -7185,6 +7185,7 @@ model AllocatedLevelItem {
 /// (adjustment, goods-receipt, purchase-order, transfer) or an observation row ('transfer-at-cutoff': a transfer seen not to have left its source at the opening-stock
 /// cut-off). `lineKey` is '' for the record itself. `sourceRevision` is the Qoblex revision stamp (or, for a purchase order, a fingerprint of its lines) read when it was applied, so a
 /// record that changes afterwards is reported and not applied a second time. No customer data.
+/// Created by an expand-only migration (one new table, additive): safe for the zero-downtime production deploy.
 model QoblexDeltaApplied {
   id             String   @id @default(cuid())
   sourceKind     String   @map("source_kind")
