@@ -1,3 +1,4 @@
+import { Prisma } from '@/app/generated/prisma/client'
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
@@ -705,6 +706,7 @@ test('releaseOverallocations clears inventoryAllocatedBatchRef in the same updat
     inventoryAllocatedDate: null,
     inventoryAllocatedBatchRef: null,
     allocationBatchAmount: null,
+    allocationBatchPasses: Prisma.DbNull,
     // o3d-o97 r3: the journal ATTRIBUTION goes in the same update as the amount it describes —
     // which journal row carried the debit, on which ledger, to which account. An order that is no
     // longer staged must not keep describing a posting the next A2 run has not made.

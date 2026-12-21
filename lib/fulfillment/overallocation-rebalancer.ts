@@ -2,6 +2,7 @@ import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { revalidatePath } from 'next/cache'
 import { Prisma } from '@/app/generated/prisma/client'
+import { buildAllocationDebitUnstageUpdate } from '@/lib/domain/accounting/allocation-debit-passes'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import {
@@ -176,10 +177,7 @@ export async function releaseOverallocationsForItemInTx(
             data: {
               inventoryAllocatedDate: null,
               inventoryAllocatedBatchRef: null,
-              allocationBatchAmount: null,
-              allocationBatchSyncLogId: null,
-              allocationBatchConnector: null,
-              allocationBatchAccountCode: null,
+              ...buildAllocationDebitUnstageUpdate(),
             },
           })
         }
