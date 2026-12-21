@@ -17,7 +17,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
-import { resumeAnonymiseAllowed, type ResumeLists, type ResumePreviewState } from '@/lib/domain/erasure/resume-lists'
+import { resumeAnonymiseAllowed, type ResumeLists, type ResumePreviewState } from '@/lib/domain/erasure/resume-preview-state'
 import { ErasureResumeLists } from './erasure-resume-lists'
 
 

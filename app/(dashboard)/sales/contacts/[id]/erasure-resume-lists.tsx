@@ -1,4 +1,4 @@
-import type { ResumeLists } from '@/lib/domain/erasure/resume-lists'
+import type { ResumeLists } from '@/lib/domain/erasure/resume-preview-state'
 
 /**
  * What the resumed erasure of this person will do, record by record (shown in the Anonymise dialog when an erasure request is already open): the records that WILL be anonymised
