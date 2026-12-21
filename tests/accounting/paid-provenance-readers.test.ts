@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { createRepoGraph } from '../security/module-graph'
+import {
+  reversalScope,
+  reversalScopeOfSources,
+  type DetectorSeed,
+} from './paid-provenance-scope'
 import {
   balancedFrom,
   blankNonCode,
   productionSources,
   READ_OPS,
+  ROOT,
   topLevelProperty,
 } from './paid-provenance-scan'
 
@@ -22,9 +29,16 @@ import {
  * So this is the reader-side census, and the rule it states is deliberately narrow enough to be true
  * and wide enough to have caught the defect:
  *
- *   IN ANY FILE THAT DECIDES PAYMENT REVERSALS — discovered, not listed: a file is one iff it CALLS
+ *   IN ANY FILE THAT DECIDES PAYMENT REVERSALS — discovered, not listed: a file is one iff it REACHES
  *   `detectPaymentReversals` — every `salesOrder` READ whose `where` requires `paidAt` must name
  *   `unregisteredPaidAt` in its `select`.
+ *
+ * "REACHES", not "calls by that name". Scope used to be a textual direct-call regex, which an aliased
+ * import (`import { detectPaymentReversals as detect }`) or an indirect path (the connector reads the
+ * paid orders and hands them to a helper that calls the detector — only the helper matched) walked
+ * straight past, leaving the blind query unscanned. Scope is now resolved on the module graph
+ * (paid-provenance-scope.ts): aliases, namespace imports and re-export chains are followed, and a
+ * file that calls a wrapper of the detector, to any depth, is in scope too.
  *
  * WHY "DISCOVERED, NOT LISTED". A list of files passes for ever once written and says nothing about
  * the connector somebody adds next month, which is precisely the failure mode: one connector fixed, the next not. The scope follows the reversal detector itself, so a third connector's poller is in scope the
@@ -41,7 +55,7 @@ import {
  * tests/concurrency/paid-provenance-reversal.concurrent.test.ts.
  */
 
-const REVERSAL_DETECTOR = /(?<!function\s)\bdetectPaymentReversals\s*\(/
+const DETECTOR: DetectorSeed = { file: 'lib/domain/accounting/payment-reversal.ts', name: 'detectPaymentReversals' }
 
 export type ReadSite = {
   file: string
@@ -98,8 +112,18 @@ export function salesOrderReadSites(file: string, source: string): ReadSite[] {
   return sites
 }
 
+const sourceByFile = new Map(productionSources())
+
+const SCOPE = reversalScope(createRepoGraph(ROOT, ['app', 'lib']), DETECTOR)
+
+/** Every file in reach of the detector, direct or through a wrapper: the scope of the select rule. */
 function reversalDecidingSources(): Array<[string, string]> {
-  return productionSources().filter(([, source]) => REVERSAL_DETECTOR.test(blankNonCode(source)))
+  return SCOPE.reaching.map((file) => [file, sourceByFile.get(file) ?? ''])
+}
+
+/** Only the files that reference the detector itself: the ones that decide a verdict on its output. */
+function directDetectorSources(): Array<[string, string]> {
+  return SCOPE.direct.map((file) => [file, sourceByFile.get(file) ?? ''])
 }
 
 test('[o3d-psrx r3] the walk actually reaches the files this rule is about', () => {
@@ -179,7 +203,9 @@ test('[o3d-psrx r3] there is exactly one definition of each shared decision', ()
 })
 
 test('[o3d-psrx r3] every reversal-deciding file reaches its verdict through the shared gate', () => {
-  const offenders = reversalDecidingSources()
+  // Only files that reference the detector ITSELF: a file that merely calls a wrapper hands the orders
+  // over and decides nothing, so the gate belongs to the wrapper's file.
+  const offenders = directDetectorSources()
     .filter(([, source]) => !/\bzeroPaidIsProvenReversal\b/.test(blankNonCode(source)))
     .map(([file]) => file)
   assert.deepEqual(offenders, [],
@@ -281,6 +307,131 @@ test('[o3d-psrx r3] an unresolvable argument is reported, not waved through', ()
 test('[o3d-psrx r3] the reversal-detector scope ignores the declaration itself', () => {
   // lib/domain/accounting/payment-reversal.ts DECLARES detectPaymentReversals and decides nothing.
   // Scoring it in would put a file with no reversal reader into the census and weaken every count.
-  assert.equal(REVERSAL_DETECTOR.test('export function detectPaymentReversals<T extends X>('), false)
-  assert.equal(REVERSAL_DETECTOR.test('for (const o of detectPaymentReversals(paidOrders, ids)) {'), true)
+  assert.ok(!SCOPE.reaching.includes(DETECTOR.file), 'the declaring file must not be in scope')
+  assert.ok(SCOPE.direct.includes('lib/connectors/xero/payment-poller.ts'))
+})
+
+// ---------------------------------------------------------------------------
+// PROOF THE SCOPE CAN NOT BE WALKED AROUND. Each fixture is a pair or more of modules over
+// an in-memory graph, scored by the NEW scope and by the OLD textual regex, and the point of every
+// one is that the old regex scores the file holding the blind query as OUT of scope.
+// ---------------------------------------------------------------------------
+
+const OLD_REVERSAL_DETECTOR = /(?<!function\s)\bdetectPaymentReversals\s*\(/
+
+const DETECTOR_MODULE = `export function detectPaymentReversals<T>(orders: T[], ids: Set<string>): T[] { return orders }\n`
+const BLIND_QUERY = `export async function poll(db: any) {
+  const paid = await db.salesOrder.findMany({ where: { paidAt: { not: null } }, select: { id: true } })
+  return paid
+}\n`
+
+/** Fixture files inside the walk, as production files are: relative paths under lib/. */
+const D = 'lib/domain/accounting/payment-reversal.ts'
+
+function fixtureScope(files: Record<string, string>) {
+  return reversalScopeOfSources({ [D]: DETECTOR_MODULE, ...files }, DETECTOR)
+}
+
+function oldRegexScope(files: Record<string, string>): string[] {
+  return Object.entries(files)
+    .filter(([, src]) => OLD_REVERSAL_DETECTOR.test(blankNonCode(src)))
+    .map(([f]) => f)
+}
+
+test('[scope] a direct call is in scope, as before', () => {
+  const files = { 'lib/connectors/a/poller.ts':
+    `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n${BLIND_QUERY}\n`
+    + `export const run = (o: any[]) => detectPaymentReversals(o, new Set())\n` }
+  assert.deepEqual(fixtureScope(files).direct, ['lib/connectors/a/poller.ts'])
+  assert.deepEqual(oldRegexScope(files), ['lib/connectors/a/poller.ts'])
+})
+
+test('[scope] an ALIASED import is in scope, and the old regex missed it', () => {
+  const files = { 'lib/connectors/b/poller.ts':
+    `import { detectPaymentReversals as detect } from '@/lib/domain/accounting/payment-reversal'\n${BLIND_QUERY}\n`
+    + `export const run = (o: any[]) => detect(o, new Set())\n` }
+  assert.deepEqual(fixtureScope(files).reaching, ['lib/connectors/b/poller.ts'])
+  assert.deepEqual(oldRegexScope(files), [], 'the old regex scores the aliased call as out of scope')
+})
+
+test('[scope] a NAMESPACE import and a RE-EXPORT chain are in scope', () => {
+  const files = {
+    'lib/connectors/c/poller.ts':
+      `import * as reversal from '@/lib/domain/accounting/payment-reversal'\n${BLIND_QUERY}\n`
+      + `export const run = (o: any[]) => reversal.detectPaymentReversals(o, new Set())\n`,
+    'lib/connectors/d/barrel.ts':
+      `export { detectPaymentReversals as findReversals } from '@/lib/domain/accounting/payment-reversal'\n`,
+    'lib/connectors/d/poller.ts':
+      `import { findReversals } from './barrel'\n${BLIND_QUERY}\n`
+      + `export const run = (o: any[]) => findReversals(o, new Set())\n`,
+  }
+  const scope = fixtureScope(files)
+  assert.ok(scope.direct.includes('lib/connectors/c/poller.ts'), 'namespace member call')
+  assert.ok(scope.direct.includes('lib/connectors/d/poller.ts'), 'call through an aliased re-export')
+})
+
+test('[scope] INDIRECTION — the query in one module, the detector call in another — puts the QUERY module in scope', () => {
+  const files = {
+    'lib/connectors/e/reversals.ts':
+      `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export function findReversed(orders: any[], ids: Set<string>) { return detectPaymentReversals(orders, ids) }\n`,
+    'lib/connectors/e/poller.ts':
+      `import { findReversed } from './reversals'\n${BLIND_QUERY}\n`
+      + `export async function sweep(db: any) { return findReversed(await poll(db), new Set()) }\n`,
+  }
+  const scope = fixtureScope(files)
+  assert.ok(scope.reaching.includes('lib/connectors/e/poller.ts'), 'the connector holding the query must be in scope')
+  assert.deepEqual(scope.direct, ['lib/connectors/e/reversals.ts'], 'only the helper references the detector itself')
+  assert.deepEqual(oldRegexScope(files), ['lib/connectors/e/reversals.ts'],
+    'the old regex scopes ONLY the helper, so the blind query in poller.ts was never scanned')
+
+  // And the rule bites there: the query is found, blind, in the file the old census never read.
+  const blind = salesOrderReadSites('lib/connectors/e/poller.ts', files['lib/connectors/e/poller.ts'])
+    .filter((s) => s.filtersOnPaidAt && !s.selectsProvenance)
+  assert.equal(blind.length, 1)
+})
+
+test('[scope] indirection through a wrapper OF a wrapper, an arrow const, and an aliased wrapper import', () => {
+  const files = {
+    'lib/connectors/f/inner.ts':
+      `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export const inner = (o: any[]) => detectPaymentReversals(o, new Set())\n`,
+    'lib/connectors/f/middle.ts':
+      `import { inner as step } from './inner'\n`
+      + `export function middle(o: any[]) { return step(o) }\n`,
+    'lib/connectors/f/poller.ts':
+      `import * as m from './middle'\n${BLIND_QUERY}\n`
+      + `export const sweep = async (db: any) => m.middle(await poll(db))\n`,
+    'lib/connectors/f/unrelated.ts': `export const x = 1\n`,
+  }
+  const scope = fixtureScope(files)
+  assert.ok(scope.reaching.includes('lib/connectors/f/poller.ts'))
+  assert.ok(!scope.reaching.includes('lib/connectors/f/unrelated.ts'), 'unrelated files stay out')
+})
+
+test('[scope] the detector passed as a VALUE is a reference', () => {
+  const files = { 'lib/connectors/g/poller.ts':
+    `import { detectPaymentReversals as d } from '@/lib/domain/accounting/payment-reversal'\n${BLIND_QUERY}\n`
+    + `export const run = (run2: (f: unknown) => unknown) => run2(d)\n` }
+  assert.deepEqual(fixtureScope(files).direct, ['lib/connectors/g/poller.ts'])
+})
+
+test('[scope] a shadowing local of the same name is NOT the detector', () => {
+  const files = { 'lib/connectors/h/poller.ts':
+    `import { detectPaymentReversals as detect } from '@/lib/domain/accounting/payment-reversal'\n`
+    + `export function run(o: any[]) { const detect = (x: any[]) => x; return detect(o) }\n` }
+  assert.deepEqual(fixtureScope(files).reaching, [], 'the shadowing local resolves to nothing')
+})
+
+test('[scope] a DYNAMIC import of a module that reaches the detector puts the importer in scope', () => {
+  const files = {
+    'lib/connectors/i/reversals.ts':
+      `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export function findReversed(o: any[]) { return detectPaymentReversals(o, new Set()) }\n`,
+    'lib/connectors/i/poller.ts':
+      `${BLIND_QUERY}\nexport async function sweep(db: any) {\n`
+      + `  const { findReversed } = await import('./reversals')\n  return findReversed(await poll(db))\n}\n`,
+  }
+  assert.ok(fixtureScope(files).reaching.includes('lib/connectors/i/poller.ts'))
+  assert.deepEqual(oldRegexScope(files), ['lib/connectors/i/reversals.ts'])
 })
