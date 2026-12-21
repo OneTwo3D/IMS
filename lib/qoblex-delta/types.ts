@@ -117,6 +117,8 @@ export interface DeltaRecord {
   fingerprint?: string
   /** A transfer seen, by dates alone, not to have left its source location at the cut-off. Recorded when applying so a later completion can be copied. */
   notLeftAtCutoff?: boolean
+  /** An adjustment or stocktake created before the cut-off and still a draft. Recorded when applying so that its later authorisation (which Qoblex does not date) is recognised and reported. */
+  draftAtCutoff?: boolean
   location?: string | null
   fromLocation?: string | null
   toLocation?: string | null
@@ -137,5 +139,7 @@ export interface DeltaSnapshot {
   users: Record<string, QxUser>
   /** Ids of pre-cutoff transfers IMS has recorded as not having left their source at the cut-off. */
   transfersNotLeftAtCutoff: ReadonlySet<string>
+  /** Ids of pre-cutoff adjustments/stocktakes seen as drafts (recorded by an earlier --apply run, or given with --draft-id). One of them found Authorized now was authorised after it was first seen. */
+  adjustmentDraftsSeen: ReadonlySet<string>
   receipts: Array<{ poId: number; poNumber: string | null; summary: QxGoodsReceiptSummary; detail: QxGoodsReceiptDetail | null }>
 }

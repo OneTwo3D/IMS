@@ -95,6 +95,14 @@ test('a transfer seen not to have left its source at the cut-off is recorded onc
   assert.deepEqual(observed, ['transfer-at-cutoff:77'])
 })
 
+test('a pre-cutoff draft adjustment is recorded once, as an observation, so its later authorisation is reported', async () => {
+  const { ports, observed } = fakePorts()
+  const r = rec({ class: 'report-only', kind: 'adjustment', sourceId: '827309', draftAtCutoff: true })
+  assert.deepEqual((await applyRecords([r], ports)).map((o) => o.status), ['observed'])
+  assert.deepEqual((await applyRecords([r], ports)).map((o) => o.status), [])
+  assert.deepEqual(observed, ['adjustment-draft-at-cutoff:827309'])
+})
+
 test('REASON TABLE: the owner ruling, exactly, matched without regard to case or spacing', () => {
   const imsFor = (name: string) => { const rule = reasonRule(name); return rule?.kind === 'map' ? rule.imsReason : rule?.kind ?? null }
   assert.equal(imsFor('Manual Update'), 'Stock count correction')

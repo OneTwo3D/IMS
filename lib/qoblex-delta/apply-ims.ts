@@ -217,7 +217,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         [...quantities.entries()].map(([poLineId, qtyReceived]) => ({ poLineId, qtyReceived, warehouseId: wh.id })),
         `Qoblex goods receipt ${rec.number ?? rec.sourceId}`,
         // The Qoblex receipt location is the truth, so a receipt at a warehouse other than the order's destination is confirmed; the token makes a retry of a committed receipt a no-op.
-        { confirmWarehouseDivergence: true, idempotencyToken: `qoblex-grn-${rec.sourceId}`, receiptAt },
+        { confirmWarehouseDivergence: true, idempotencyToken: `qoblex-grn-${rec.sourceId}`, receiptAt, fxFromRateTableOnly: true },
         system,
       )
       if (!received.success) return fail(`receipt refused: ${received.error ?? 'refused'}`)
@@ -264,6 +264,12 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
 /** The ids of pre-cutoff transfers recorded as not having left their source at the cut-off. */
 export async function readTransfersNotLeftAtCutoff(): Promise<Set<string>> {
   const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'transfer-at-cutoff' }, select: { sourceId: true } })
+  return new Set(rows.map((r) => r.sourceId))
+}
+
+/** The ids of pre-cutoff adjustments/stocktakes recorded as drafts at an earlier run. */
+export async function readAdjustmentDraftsSeen(): Promise<Set<string>> {
+  const rows = await db.qoblexDeltaApplied.findMany({ where: { sourceKind: 'adjustment-draft-at-cutoff' }, select: { sourceId: true } })
   return new Set(rows.map((r) => r.sourceId))
 }
 

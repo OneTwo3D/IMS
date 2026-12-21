@@ -16,7 +16,7 @@ import { createQoblexClient } from '../../lib/first-load/qoblex-api/client.ts'
 const CUTOFF = new Date('2026-12-19T18:40:00Z')
 const AFTER = '2026-12-20T09:00:00Z'
 const BEFORE = '2026-12-18T09:00:00Z'
-const base = (): DeltaSnapshot => ({ cutoff: CUTOFF, locations: [{ id: 1, name: '1 MIL1', type: 'Warehouse' }], adjustmentReasons: ['Damaged units'], adjustments: [], transfers: [], purchaseOrders: [], receipts: [], users: { '7': { id: 7, is_virtual: false }, '9': { id: 9, is_virtual: true } }, transfersNotLeftAtCutoff: new Set<string>() })
+const base = (): DeltaSnapshot => ({ cutoff: CUTOFF, locations: [{ id: 1, name: '1 MIL1', type: 'Warehouse' }], adjustmentReasons: ['Damaged units'], adjustments: [], transfers: [], purchaseOrders: [], receipts: [], users: { '7': { id: 7, is_virtual: false }, '9': { id: 9, is_virtual: true } }, transfersNotLeftAtCutoff: new Set<string>(), adjustmentDraftsSeen: new Set<string>() })
 const item = (sku: string, variance: number) => ({ id: 1, product_variant: { sku }, quantity: 5, quantity_variance: variance, previous_quantity: 5 - variance, cost: 2, operation: 'Set' })
 const adj = (over: Record<string, unknown>, detail: Record<string, unknown> = {}, items = [item('A', 2)]) => ({ row: { id: 10, number: '10', created_at: AFTER, reason: 'Manual Update', status: 'Authorized', type: 'Simple', location: { id: 1, name: '1 MIL1' }, ...over }, detail: { id: 10, agents: [], comments: null, author_id: 7, ...detail }, items })
 const classes = (s: DeltaSnapshot) => classifySnapshot(s).map((r) => `${r.kind}:${r.class}`)
@@ -126,4 +126,40 @@ test('a transfer created before the cut-off is copied whole only if it is shown 
   assert.equal(out[0].notLeftAtCutoff, true)
   assert.equal(out[1].notLeftAtCutoff, undefined)
   assert.equal(out[2].evidence.stateAtCutoff, 'unknown')
+})
+
+test('a pre-cutoff draft seen earlier that is Authorized now is report-only "authorized after cut-off", never applied; an unseen authorised one is still not listed', () => {
+  const s = base()
+  s.adjustmentDraftsSeen = new Set(['827309'])
+  s.adjustments = [adj({ id: 827309, created_at: BEFORE }), adj({ id: 11, created_at: BEFORE })]
+  const out = classifySnapshot(s)
+  assert.equal(out.length, 1)
+  assert.equal(out[0].class, 'report-only')
+  assert.equal(out[0].sourceId, '827309')
+  assert.match(out[0].reason, /^authorized after cut-off — review/)
+  assert.equal(out[0].evidence.authorizedAfterCutoff, true)
+  assert.equal(out[0].lines.length, 1)
+})
+
+test('a pre-cutoff draft that is still a draft is flagged to be recorded as seen', () => {
+  const s = base()
+  s.adjustments = [adj({ id: 827309, status: 'Draft', created_at: BEFORE })]
+  const out = classifySnapshot(s)
+  assert.equal(out[0].class, 'report-only')
+  assert.equal(out[0].draftAtCutoff, true)
+})
+
+test('PULL keeps a pre-cutoff adjustment that is Authorized now only when it was seen as a draft, and reads its items', async () => {
+  const { pullDelta } = await import('../../lib/qoblex-delta/pull.ts')
+  const requested: string[] = []
+  const rows = [{ id: 1, created_at: BEFORE, status: 'Authorized' }, { id: 2, created_at: BEFORE, status: 'Authorized' }, { id: 3, created_at: BEFORE, status: 'Draft' }]
+  const client = {
+    get: async (p: string) => { requested.push(p); return p === '/v1/account/locations' || p === '/v1/account/adjustment_reasons' ? [] : { id: 0, author_id: null } },
+    getPaged: async (p: string) => { requested.push(p); return p === '/v1/adjustments' ? { records: rows, count: rows.length } : { records: [], count: 0 } },
+  }
+  const snap = await pullDelta(client as never, { cutoff: CUTOFF, adjustmentDraftsSeen: new Set(['2']) })
+  assert.deepEqual(snap.adjustments.map((a) => a.row.id), [2, 3])
+  assert.ok(requested.includes('/v1/adjustments/2/items'))
+  assert.ok(!requested.includes('/v1/adjustments/1/items'))
+  assert.ok(!requested.includes('/v1/adjustments/3/items'))
 })

@@ -23,7 +23,7 @@ export interface ApplyPorts {
   applyReceipt(record: DeltaRecord, revision: string | null): Promise<PortResult>
   applyTransfer(record: DeltaRecord, revision: string | null): Promise<PortResult>
   /** Records an observation row (no IMS write). */
-  recordObservation(sourceKind: 'transfer-at-cutoff', sourceId: string, revision: string | null): Promise<void>
+  recordObservation(sourceKind: 'transfer-at-cutoff' | 'adjustment-draft-at-cutoff', sourceId: string, revision: string | null): Promise<void>
 }
 
 export type ApplyStatus = 'applied' | 'already-applied' | 'changed-after-apply' | 'skipped' | 'failed' | 'observed'
@@ -73,6 +73,19 @@ export async function applyRecords(records: DeltaRecord[], ports: ApplyPorts): P
         if (!(await ports.findApplied('transfer-at-cutoff', r.sourceId))) {
           await ports.recordObservation('transfer-at-cutoff', r.sourceId, r.revision)
           done(r, 'observed', 'recorded as not having left its source at the cut-off')
+        }
+      } catch (error) {
+        done(r, 'failed', `could not record the observation: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  for (const r of records) {
+    if (r.class === 'report-only' && r.draftAtCutoff === true && r.kind === 'adjustment') {
+      try {
+        if (!(await ports.findApplied('adjustment-draft-at-cutoff', r.sourceId))) {
+          await ports.recordObservation('adjustment-draft-at-cutoff', r.sourceId, r.revision)
+          done(r, 'observed', 'recorded as a draft at the cut-off, so its authorisation is reported')
         }
       } catch (error) {
         done(r, 'failed', `could not record the observation: ${error instanceof Error ? error.message : String(error)}`)

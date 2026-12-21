@@ -30,6 +30,8 @@ export interface DeltaDeps {
   client?: QoblexClient
   /** Ids of pre-cutoff transfers IMS recorded as not having left their source at the cut-off. Production reads IMS (only when it is reachable). */
   readNotLeft?: () => Promise<ReadonlySet<string>>
+  /** Ids of pre-cutoff adjustments/stocktakes IMS recorded as drafts at an earlier run. Production reads IMS (only when it is reachable). */
+  readDraftsSeen?: () => Promise<ReadonlySet<string>>
   /** Tests inject the IMS ports; production builds them over the domain services. */
   ports?: ApplyPorts
   runId?: string
@@ -40,7 +42,7 @@ class UsageError extends Error {}
 
 export function usageText(): string {
   return [
-    'Usage: qoblex-delta-sync --out <new dir> [--since <ISO instant>] [--apply] [--run-id <id>] [--allow-origin <origin>]',
+    'Usage: qoblex-delta-sync --out <new dir> [--since <ISO instant>] [--apply] [--run-id <id>] [--draft-id <id>]... [--allow-origin <origin>]',
     '',
     'DRY RUN (the default): reads Qoblex (GET only) and writes delta-report.json and delta-report.csv. Nothing is written to Qoblex or IMS.',
     'With --apply it also copies every apply-* record into IMS through the domain services (system actor, outbound held), each at most once; needs the IMS database.',
@@ -48,6 +50,7 @@ export function usageText(): string {
     '  --since <ISO instant>   the window start (e.g. 2026-12-19T18:40:00Z). Without it the opening-stock cut-off is read from IMS (needs the database).',
     '  --apply                 write to IMS (see above). Without it nothing is written.',
     '  --run-id <id>           label for the run on the exactly-once rows and the activity log (default qoblex-delta-<timestamp>)',
+    '  --draft-id <id>         a pre-cutoff adjustment/stocktake known to have been a draft at the cut-off (e.g. 827309); repeatable. If it is Authorized now it is reported "authorized after cut-off" for review (never applied). Apply runs record every such draft they see.',
     `  --allow-origin <origin> an API origin other than ${DEFAULT_QOBLEX_ORIGIN} the key may be sent to; repeatable`,
     '',
     `Environment: ${QOBLEX_ENV_KEYS.url} (default ${DEFAULT_QOBLEX_ORIGIN}), ${QOBLEX_ENV_KEYS.key} (required). Neither is ever printed or written.`,
@@ -56,10 +59,10 @@ export function usageText(): string {
   ].join('\n')
 }
 
-interface Args { out: string | null; since: string | null; apply: boolean; runId: string | null; allowOrigins: string[]; help: boolean }
+interface Args { out: string | null; since: string | null; apply: boolean; runId: string | null; allowOrigins: string[]; draftIds: string[]; help: boolean }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { out: null, since: null, apply: false, runId: null, allowOrigins: [], help: false }
+  const args: Args = { out: null, since: null, apply: false, runId: null, allowOrigins: [], draftIds: [], help: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     const value = () => {
@@ -71,6 +74,7 @@ function parseArgs(argv: string[]): Args {
     else if (arg === '--out') args.out = value()
     else if (arg === '--since') args.since = value()
     else if (arg === '--allow-origin') args.allowOrigins.push(value())
+    else if (arg === '--draft-id') args.draftIds.push(value())
     else if (arg === '--apply') args.apply = true
     else if (arg === '--run-id') args.runId = value()
     else throw new UsageError(`unknown argument ${JSON.stringify(arg.split('=')[0])} (credentials are never accepted on the command line)`)
@@ -81,6 +85,11 @@ function parseArgs(argv: string[]): Args {
 async function defaultReadNotLeft(): Promise<ReadonlySet<string>> {
   const { readTransfersNotLeftAtCutoff } = await import('./apply-ims')
   return readTransfersNotLeftAtCutoff()
+}
+
+async function defaultReadDraftsSeen(): Promise<ReadonlySet<string>> {
+  const { readAdjustmentDraftsSeen } = await import('./apply-ims')
+  return readAdjustmentDraftsSeen()
 }
 
 async function defaultReadCutoff(): Promise<Date | null> {
@@ -147,9 +156,15 @@ export async function runDeltaSyncCli(argv: string[], io: CliIo, deps: DeltaDeps
       if (args.apply) { io.stderr(`qoblex-delta-sync: the recorded transfer states could not be read from IMS (${error instanceof Error ? error.message.slice(0, 120) : 'error'}); nothing was requested\n`); return DELTA_EXIT_CODES.NO_CUTOFF }
     }
   }
+  const draftsSeen = new Set<string>(args.draftIds.map((id) => id.trim()).filter((id) => id !== ''))
+  if (args.apply || cutoffSource === 'ims') {
+    try { for (const id of await (deps.readDraftsSeen ?? defaultReadDraftsSeen)()) draftsSeen.add(id) } catch (error) {
+      if (args.apply) { io.stderr(`qoblex-delta-sync: the recorded draft adjustments could not be read from IMS (${error instanceof Error ? error.message.slice(0, 120) : 'error'}); nothing was requested\n`); return DELTA_EXIT_CODES.NO_CUTOFF }
+    }
+  }
   let snapshot
   try {
-    snapshot = await pullDelta(client, { cutoff, transfersNotLeftAtCutoff: notLeft, log: (line) => io.stderr(`qoblex-delta-sync: ${line}\n`) })
+    snapshot = await pullDelta(client, { cutoff, transfersNotLeftAtCutoff: notLeft, adjustmentDraftsSeen: draftsSeen, log: (line) => io.stderr(`qoblex-delta-sync: ${line}\n`) })
   } catch (error) {
     if (error instanceof QoblexApiError || error instanceof QoblexInconsistentError || error instanceof QoblexReadOnlyError) {
       io.stderr(`qoblex-delta-sync: ${error.message}. Stopped at the first refusal; nothing was written.\n`)

@@ -643,7 +643,7 @@ export function goodsUnitCostsAtRate(
  */
 export async function resolveReceiptFxValuation(
   tx: ValuationClient,
-  params: { poId: string; at: Date; checks: PrepaymentChecks },
+  params: { poId: string; at: Date; checks: PrepaymentChecks; /** The system actor's policy (the Qoblex delta sync): the exchange-rate table at `at` is the only source; the lock and the Xero prepayment checks are neither consulted nor written. */ tableRateOnly?: boolean },
 ): Promise<ReceiptFxValuation | null> {
   if (!(await isPurchaseEventFxEnabled(tx))) return null
   const po = await tx.purchaseOrder.findUnique({
@@ -658,6 +658,23 @@ export async function resolveReceiptFxValuation(
   // MED-C: a blank mapping is configuration, not "not available yet": it does not resolve by waiting, so it is not transient.
   const accountsRefusal = await purchaseFxAccountsRefusal(tx)
   if (accountsRefusal) throw new PurchaseFxRefusalError(accountsRefusal)
+
+  if (params.tableRateOnly) {
+    const fx = await tableRateOrRefuse(tx, { currency, asOf: params.at, baseCurrency, reference: po.reference })
+    const tableRate = new Prisma.Decimal(fx.rate)
+    return {
+      source: PURCHASE_FX_SOURCE_FX_TABLE,
+      rateToBase: tableRate,
+      storedRateToBase: tableRate.toDecimalPlaces(8, Prisma.Decimal.ROUND_HALF_UP),
+      currency,
+      lockId: null,
+      goodsUnitCostBaseByLine: goodsUnitCostsAtRate(po, tableRate),
+      narration: `goods at the exchange-rate table rate ${tableRate.toString()} ${currency} per ${baseCurrency} (system receipt: no Xero read)`,
+      fallbackNotice: null,
+      poId: params.poId,
+      poReference: po.reference,
+    }
+  }
 
   const check = params.checks.get(params.poId)
   // MED-3: this order's own refusal, raised only now that a receipt really values its goods. It also stops an unused lock a re-read could not confirm.

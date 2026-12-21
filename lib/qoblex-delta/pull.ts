@@ -12,6 +12,8 @@ export interface PullOptions {
   cutoff: Date
   /** Ids of pre-cutoff transfers IMS recorded as not having left their source at the cut-off (empty without a database). */
   transfersNotLeftAtCutoff?: ReadonlySet<string>
+  /** Ids of pre-cutoff adjustments/stocktakes seen as drafts: one that is Authorized now is kept (with its detail) so it is reported as authorised after the cut-off. */
+  adjustmentDraftsSeen?: ReadonlySet<string>
   log?: (line: string) => void
 }
 
@@ -32,11 +34,13 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
   const adjustments: DeltaSnapshot['adjustments'] = []
   for (const row of adjList.records) {
     const inWindow = after(row.created_at, cutoff)
-    // A draft of any age is kept (its authorisation time is not exposed), without its detail.
-    if (!inWindow && !(row.status && row.status !== 'Authorized')) continue
+    // A draft of any age is kept (its authorisation time is not exposed, so a draft cannot be dated), without its detail. So is a pre-cutoff one we SAW as a draft that is Authorized now,
+    // with its items, so that it is reported for review instead of silently dropping out of the created_at filter.
+    const wasDraft = !inWindow && row.status === 'Authorized' && (options.adjustmentDraftsSeen?.has(String(row.id)) ?? false)
+    if (!inWindow && !wasDraft && !(row.status && row.status !== 'Authorized')) continue
     let detail: QxAdjustmentDetail | null = null
     let items: QxAdjustmentItem[] = []
-    if (inWindow) {
+    if (inWindow || wasDraft) {
       detail = await client.get<QxAdjustmentDetail>(`/v1/adjustments/${row.id}`)
       items = (await client.getPaged<QxAdjustmentItem>(`/v1/adjustments/${row.id}/items`, 'lines')).records
     }
@@ -84,5 +88,5 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
     }
   }
   log(`purchase_orders listed=${poList.count} kept=${purchaseOrders.length} receipts=${receipts.length}`)
-  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set() }
+  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
 }

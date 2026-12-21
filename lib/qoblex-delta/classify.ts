@@ -41,7 +41,9 @@ export function classifyAdjustments(snapshot: DeltaSnapshot): DeltaRecord[] {
     const evidence: Record<string, unknown> = { reason: row.reason ?? null, status: row.status ?? null, type: row.type ?? null, authorId: detail?.author_id ?? null, agents: (detail?.agents ?? []).map((a) => a.name ?? a.id ?? null), createdAt: row.created_at ?? null }
     if (!created) {
       // Created before the cut-off. Only a not-yet-authorised one can still change stock later (the API exposes no authorisation time).
-      if (row.status && row.status !== 'Authorized') out.push({ ...base, class: 'report-only', reason: `draft adjustment created before the cut-off (status ${row.status}); not applied: the API does not expose when it is authorised, so a human decides if it was authorised after the cut-off`, evidence })
+      if (row.status && row.status !== 'Authorized') out.push({ ...base, class: 'report-only', draftAtCutoff: true, reason: `draft adjustment created before the cut-off (status ${row.status}); not applied: the API does not expose when it is authorised, so a human decides if it was authorised after the cut-off. It is recorded when applying, so that its authorisation is reported`, evidence })
+      // A draft seen earlier that is Authorized now: authorised after it was first seen, so after the cut-off if it was a draft then. NEVER applied: the opening count may or may not already include it.
+      else if (row.status === 'Authorized' && snapshot.adjustmentDraftsSeen.has(String(row.id))) out.push({ ...base, class: 'report-only', reason: 'authorized after cut-off — review: created before the cut-off as a draft, now authorised; not applied because the opening count may or may not already include it', evidence: { ...evidence, authorizedAfterCutoff: true } })
       continue
     }
     const comments = s((d as { comments?: string | null }).comments)

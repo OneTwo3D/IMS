@@ -2896,6 +2896,8 @@ export async function receivePurchaseOrder(
     idempotencyToken?: string
     /** The instant of the receipt EVENT, whose exchange rate values the goods (the same as-of lookup an operator receipt dated then gets). Honoured ONLY for a system actor (the Qoblex delta sync, which copies a receipt Qoblex booked earlier); every other caller gets "now". */
     receiptAt?: Date
+    /** Value the goods from the IMS's own exchange-rate table at the receipt instant ONLY: no Xero prepayment read, no prepayment lock read or written (the held-outbound rule). Honoured ONLY for a system actor; every other caller gets the full per-event FX behaviour. */
+    fxFromRateTableOnly?: boolean
   },
   system?: SystemImportContext,
 ): Promise<{ success: boolean; error?: string; warnings?: string[] }> {
@@ -3047,7 +3049,8 @@ export async function receivePurchaseOrder(
     const alreadyCommitted = idempotencyToken
       ? await db.stockMovement.findFirst({ where: { idempotencyKey: { startsWith: `purchase-receipt:${idempotencyToken}:` } }, select: { id: true } })
       : null
-    if (!alreadyCommitted) {
+    const fxFromRateTableOnly = system?.systemImportToken === SYSTEM_IMPORT && options?.fxFromRateTableOnly === true
+    if (!alreadyCommitted && !fxFromRateTableOnly) {
       try {
         // MED-A: a manual receipt always asks Xero (an operator is waiting, and a prepayment may have been recorded a moment ago).
         purchaseFxChecks = await preparePurchaseReceiptFx([id], { cache: 'manual' })
@@ -3146,7 +3149,7 @@ export async function receivePurchaseOrder(
 
       // Per-event FX: the goods unit cost at the locked rate, under the PO row lock (null = switch off or a base-currency order: the PO rate, as
       // before). Refuses (rolls back, nothing written) on a missing fx_rates rate, an unmapped variance account or a prepayment not read.
-      const fxValuation = await resolveReceiptFxValuation(tx, { poId: id, at: receiptInstant, checks: purchaseFxChecks })
+      const fxValuation = await resolveReceiptFxValuation(tx, { poId: id, at: receiptInstant, checks: purchaseFxChecks, tableRateOnly: fxFromRateTableOnly })
 
       // THE ONE ALLOCATION (landed-cost-allocation.ts): the same cost recalculation will compute for these
       // units, so a receipt followed by a recalculation with unchanged cost lines posts nothing. A negative
