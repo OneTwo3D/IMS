@@ -47,7 +47,7 @@ test('the status CHECK allows DISCARDED and the discard closes a held event, whi
   const { db, event, cleanup } = await setup()
   t.after(cleanup)
   const { discardHeldUnknownAsnEventRow } = await import('@/lib/domain/wms/held-unknown-asn-discard')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const id = await event('a')
   const out = await discardHeldUnknownAsnEventRow(id)
   assert.equal(out.kind, 'discarded')

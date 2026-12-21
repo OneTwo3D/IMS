@@ -79,7 +79,7 @@ import { enqueueStockSync } from '@/lib/shopping'
 // o3d-6nd55: the align-up path credits PO-backed stock and lays a FIFO cost layer, so it is a
 // RECEIPT writer and owes the same journal, the same transit subledger row and — above all — the
 // same COST DEFINITION as the other two (the manual receipt in app/actions/purchase-orders.ts and
-// the WMS book-in in lib/domain/wms/booked-in-service.ts).
+// the WMS book-in in lib/connectors/mintsoft/sync/booked-in-service.ts).
 import { classifyStockEnqueueFailure, type StockEnqueueOutcome } from '@/lib/domain/integrations/stock-enqueue-failure'
 import {
   getAccountingSettings,
@@ -934,7 +934,7 @@ const ASN_SENT_TO_WAREHOUSE_WHERE = {
  * ever sets closedAt, so the closedAt: null filter above cannot change under this
  * transaction`. It was asserted from memory and it was wrong the day it was written:
  *       $ grep -rn 'closedAt' --include=*.ts app lib | grep -v generated
- *       → THREE writers — lib/domain/wms/booked-in-service.ts:1208 (the webhook
+ *       → THREE writers — lib/connectors/mintsoft/sync/booked-in-service.ts:1208 (the webhook
  *         book-in closes the header once every line is fully processed), and both
  *         ASN finalizers, app/actions/mintsoft-sync.ts:3294 and :4222 (a Mintsoft
  *         ASN that comes back already BOOKED_IN is stamped closed on creation).
@@ -2145,7 +2145,7 @@ export async function applyMintsoftAlignmentForProduct(params: {
         // order, and it queued NOTHING: no STOCK_RECEIPT journal and no transit subledger row.
         // `grep -n 'queueAccountingSync|STOCK_RECEIPT|recordTransitSubledger'` over this file
         // returned nothing at all. The manual receipt (app/actions/purchase-orders.ts:2064-2095) and
-        // — since o3d-8f0p6 — the WMS book-in (lib/domain/wms/booked-in-service.ts) both post, so
+        // — since o3d-8f0p6 — the WMS book-in (lib/connectors/mintsoft/sync/booked-in-service.ts) both post, so
         // the same physical arrival produced different books depending on the route it took. On the
         // live 3PL route this is not an edge: alignment snapshot credits are how an upward
         // Mintsoft/IMS delta is absorbed into an open ASN line (docs/mintsoft.md), i.e. a normal way

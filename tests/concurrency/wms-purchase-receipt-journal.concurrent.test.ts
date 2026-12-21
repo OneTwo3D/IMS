@@ -17,7 +17,7 @@ import { liveMintsoftBookedInAsnRef } from '@/tests/helpers/live-mintsoft-asn-re
  * The MANUAL receipt (app/actions/purchase-orders.ts) credits stock, lays FIFO cost
  * layers AND, in the same transaction, queues a STOCK_RECEIPT journal
  * (DR Inventory / CR Stock in Transit) plus the transit-clearing subledger row for
- * −value. The WMS webhook BOOK-IN (lib/domain/wms/booked-in-service.ts) did
+ * −value. The WMS webhook BOOK-IN (lib/connectors/mintsoft/sync/booked-in-service.ts) did
  * NEITHER: `grep -n 'queueAccountingSync|STOCK_RECEIPT|recordTransitSubledger'` over
  * that file returned nothing. So one physical event produced two different sets of
  * books depending on which route the goods arrived by.
@@ -527,7 +527,7 @@ async function runBookedInMultiPo(
   multi: Awaited<ReturnType<typeof seedTwoPoAsnViaRealCreate>>,
 ): Promise<{ status: string; eventId: string }> {
   const { db } = await import('@/lib/db')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const { liveMintsoftBookedInAsnRefMultiLine } = await import('@/tests/helpers/live-mintsoft-asn-ref')
   const event = await db.wmsInboundReceiptEvent.create({
     data: {
@@ -662,7 +662,7 @@ async function runBookedIn(
   bookedQty = seeded.qty,
 ): Promise<{ status: string; eventId: string }> {
   const { db } = await import('@/lib/db')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const event = await db.wmsInboundReceiptEvent.create({
     data: {
       connector: 'mintsoft', // wms-connector-boundary-ok: o3d-8f0p6: a test fixture row, not a core flow branch
@@ -864,7 +864,7 @@ test('o3d-8f0p6: a retried book-in does not post the STOCK_RECEIPT journal twice
     where: { id: first.eventId },
     data: { processedAt: null, processingStatus: 'PENDING' },
   })
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const remote = liveMintsoftBookedInAsnRef({
     externalAsnId: seeded.tag,
     externalLineId: seeded.externalAsnLineId,

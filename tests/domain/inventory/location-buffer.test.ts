@@ -234,7 +234,7 @@ test('the allocation services and the Mintsoft alignment read stock_levels witho
     'lib/fulfillment/backorder-allocator.ts',
     'lib/fulfillment/reallocation-sweep.ts',
     'lib/connectors/mintsoft/sync/stock-sync.ts',
-    'lib/domain/wms/booked-in-service.ts',
+    'lib/connectors/mintsoft/sync/booked-in-service.ts',
   ]) assert.ok(!/bufferQty/.test(readFileSync(`${cwd}${file}`, 'utf8')), `${file} must not read the channel buffer`)
 })
 

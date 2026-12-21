@@ -1581,7 +1581,7 @@ test('the effects mintsoft declares outside its guard are really outside it', ()
   // by moving the tail INSIDE the transaction, this one fails and says the entry is now wrong in the
   // other direction and owes a re-read.
   const repoRoot = path.resolve(__dirname, '..', '..', '..')
-  const source = readFileSync(path.join(repoRoot, 'lib/domain/wms/booked-in-service.ts'), 'utf8')
+  const source = readFileSync(path.join(repoRoot, 'lib/connectors/mintsoft/sync/booked-in-service.ts'), 'utf8')
 
   const processorAt = source.indexOf('export async function processBookedInEvent(')
   assert.ok(processorAt > 0, 'processBookedInEvent must exist, or this test is asking about nothing')

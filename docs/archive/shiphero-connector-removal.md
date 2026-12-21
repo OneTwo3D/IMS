@@ -658,7 +658,7 @@ had asked about*.
 
 ## Leaks that remain, deliberately
 
-- `lib/domain/wms/booked-in-service.ts` is Mintsoft's booked-in webhook processor
+- `lib/connectors/mintsoft/sync/booked-in-service.ts` is Mintsoft's booked-in webhook processor
   misfiled under the generic directory; it belongs under
   `lib/connectors/mintsoft/` (**o3d-c79v**). Its connector-agnostic half — the
   inbound-event processing lifecycle — was split out to

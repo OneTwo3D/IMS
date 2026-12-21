@@ -21,7 +21,7 @@ import {
   type BookedInDryRun,
   type BookedInDryRunWarningCode,
   WMS_RECEIPT_QTY_EPSILON,
-} from './asn-reconciliation'
+} from '@/lib/domain/wms/asn-reconciliation'
 import { loadManualReceiptPools, requireManualReceiptPool } from '@/lib/domain/wms/manual-receipt-pool'
 import { enqueueStockSync } from '@/lib/shopping'
 import { shouldEmitWarning } from '@/lib/domain/wms/warning-throttle'

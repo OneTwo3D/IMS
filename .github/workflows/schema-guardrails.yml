@@ -7,7 +7,7 @@ on:
     # `tests/db/**`) and a hand-picked seven of their subjects (`lib/db/**` plus six named files).
     # The two sets drifted, silently and by construction:
     #   * `lib/settings-store.ts` was not listed, and 22 of the 38 concurrency files import it;
-    #   * `lib/domain/wms/booked-in-service.ts` was not listed, and three concurrency files exist
+    #   * `lib/connectors/mintsoft/sync/booked-in-service.ts` was not listed, and three concurrency files exist
     #     only to pin it — o3d-h66s was covered solely because it happened to ADD a file under
     #     `tests/concurrency/`, which is an accident of a branch's shape, not a policy;
     #   * `lib/domain/accounting/posting-refusal-inbox.ts` was not listed, and o3d-j625's entire

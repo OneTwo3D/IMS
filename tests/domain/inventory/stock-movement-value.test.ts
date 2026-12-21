@@ -260,7 +260,7 @@ test('active stock movement writer files route reporting values through the help
     OPENING_STOCK: ['lib/domain/inventory/opening-stock.ts'],
     PRODUCTION_IN: ['app/actions/manufacturing.ts'],
     PRODUCTION_OUT: ['app/actions/manufacturing.ts'],
-    PURCHASE_RECEIPT: ['app/actions/purchase-orders.ts', 'lib/domain/wms/booked-in-service.ts'],
+    PURCHASE_RECEIPT: ['app/actions/purchase-orders.ts', 'lib/connectors/mintsoft/sync/booked-in-service.ts'],
     // PURCHASE_REVERSAL has NO active writer any more: cancelling a part-received order closes it short and reverses nothing.
     // The type stays in the enum and in STOCK_MOVEMENT_VALUE_SOURCE_BY_TYPE for rows already written.
     RETURN_INBOUND: ['lib/domain/sales/refund-service.ts'],
@@ -269,9 +269,9 @@ test('active stock movement writer files route reporting values through the help
       'lib/connectors/woocommerce/orders.ts',
       'lib/domain/sales/shipment-service.ts',
     ],
-    TRANSFER_IN: ['app/actions/transfers.ts', 'lib/domain/wms/booked-in-service.ts'],
+    TRANSFER_IN: ['app/actions/transfers.ts', 'lib/connectors/mintsoft/sync/booked-in-service.ts'],
     TRANSFER_OUT: ['app/actions/transfers.ts'],
-    WMS_RECEIPT_RECONCILIATION: ['lib/domain/wms/booked-in-service.ts'],
+    WMS_RECEIPT_RECONCILIATION: ['lib/connectors/mintsoft/sync/booked-in-service.ts'],
   }
 
   for (const [type, files] of Object.entries(writerFilesByType)) {
@@ -302,7 +302,7 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
     'app/actions/manufacturing.ts': 1,
     'app/actions/transfers.ts': 2,
     'lib/connectors/mintsoft/sync/stock-sync.ts': 1,
-    'lib/domain/wms/booked-in-service.ts': 2,
+    'lib/connectors/mintsoft/sync/booked-in-service.ts': 2,
   },
   // Reached via the from-consumed form, which delegates to the from-total form: eight.
   buildStockMovementValueFieldsFromConsumed: {
@@ -312,7 +312,7 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
     'app/actions/transfers.ts': 1,
     'lib/domain/inventory/stock-adjustment-apply.ts': 1,
     'lib/domain/sales/shipment-service.ts': 1,
-    'lib/domain/wms/booked-in-service.ts': 1,
+    'lib/connectors/mintsoft/sync/booked-in-service.ts': 1,
   },
   // The SIBLING, which enforces the same non-negative invariant independently and is NOT
   // reached through the from-total form at all: thirteen.
@@ -326,7 +326,7 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
     'lib/domain/inventory/opening-stock.ts': 1,
     'lib/domain/inventory/stock-adjustment-apply.ts': 1,
     'lib/domain/sales/refund-service.ts': 1,
-    'lib/domain/wms/booked-in-service.ts': 3,
+    'lib/connectors/mintsoft/sync/booked-in-service.ts': 3,
     'lib/domain/wms/retired-asn-credit-fold.ts': 1,
   },
 }

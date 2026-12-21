@@ -164,7 +164,7 @@ const sumValue = (rows: Array<{ remainingQty?: unknown; receivedQty: unknown; un
 test('approved transfer over-receipt: the excess is consumed from the source FIFO layers (spanning two) and received at that cost', SKIP, async () => {
   loadEnv()
   const seeded = await seed('ok', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
 
   // Unapproved: held for review, nothing written.
@@ -221,7 +221,7 @@ test('approved transfer over-receipt: a source that cannot cover the excess refu
   loadEnv()
   // Only 3 units on hand at the source; the excess is 5.
   const seeded = await seed('short', [OLD_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
 
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
@@ -242,7 +242,7 @@ test('approved transfer over-receipt: a source that cannot cover the excess refu
 test('a transfer delivered at the expected quantity is unchanged (source untouched)', SKIP, async () => {
   loadEnv()
   const seeded = await seed('exact', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const done = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY) })
   assert.equal(done.status, 'processed', JSON.stringify(done))
   const after = await state(seeded)
@@ -254,7 +254,7 @@ test('a transfer delivered at the expected quantity is unchanged (source untouch
 test('two concurrent approvals of the same event, and a concurrent second event, book the excess exactly once', SKIP, async () => {
   loadEnv()
   const seeded = await seed('race', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
   const second = await seeded.db.wmsInboundReceiptEvent.create({
@@ -282,7 +282,7 @@ test('two concurrent approvals of the same event, and a concurrent second event,
 test('a further excess on a later event books only the difference, costed from the next source layer units', SKIP, async () => {
   loadEnv()
   const seeded = await seed('grow', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY) })
   await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)))
   const later = await seeded.db.wmsInboundReceiptEvent.create({
@@ -305,7 +305,7 @@ test('a further excess on a later event books only the difference, costed from t
 test('stock reserved at the source is not available to the excess: the approval is refused', SKIP, async () => {
   loadEnv()
   const seeded = await seed('reserved', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
   await seeded.db.stockLevel.update({
     where: { productId_warehouseId: { productId: seeded.product.id, warehouseId: seeded.source.id } },
@@ -324,7 +324,7 @@ test('stock reserved at the source is not available to the excess: the approval 
 test('the warehouse booked MORE since the review: the approval is refused with a fresh review, then approves the new figure', SKIP, async () => {
   loadEnv()
   const seeded = await seed('drift', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn: async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY) }) // reviewed at +5
   const moreNow = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY + 2)
   const refused = await processBookedInEvent(seeded.event.id, await approveOpts(seeded, seeded.event.id, moreNow))
@@ -348,7 +348,7 @@ test('the warehouse booked MORE since the review: the approval is refused with a
 test('units of the same transfer line still in transit on another ASN row: the excess is not charged to the source (refused)', SKIP, async () => {
   loadEnv()
   const seeded = await seed('transit', [OLD_LAYER, NEW_LAYER], { splitRows: true })
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   // Row A expects 8 and the warehouse books 11 on it; row B (4 units, dispatched, still in transit) has nothing booked.
   const fetchRemoteAsn = async () => remote(seeded, 11, true)
   const held = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
@@ -368,7 +368,7 @@ test('an approval does not deadlock with a two-warehouse locker that is part-way
   // source (the `ORDER BY productId, warehouseId` walk) used to meet an approval that already held the source row and wanted the
   // destination one: a cycle. The approval now takes both rows in one sorted statement, so it waits for the locker instead.
   const seeded = await seed('lockorder', [OLD_LAYER, NEW_LAYER], { destFirst: true, destStock: 1 })
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const { db } = seeded
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
@@ -399,7 +399,7 @@ test('an approval does not deadlock with a two-warehouse locker that is part-way
 test('row A already credited by the dispatch snapshot, warehouse books 11 on it, row B (4) still in transit: refused (snapshot credit is not counted twice)', SKIP, async () => {
   loadEnv()
   const seeded = await seed('snapcredit', [OLD_LAYER, NEW_LAYER], { splitRows: true })
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   // Stock-sync alignment credited row A's 8 units from the snapshot: landed on the line is 8, row B's 4 are still outstanding.
   await seeded.db.wmsAsnLineMap.updateMany({ where: { asnMapId: seeded.asn.id, externalAsnLineId: '61001' }, data: { qtyAccountedViaSnapshot: '8.0000' } })
   const fetchRemoteAsn = async () => remote(seeded, 11, true)
@@ -416,7 +416,7 @@ test('row A already credited by the dispatch snapshot, warehouse books 11 on it,
 test('an approval that does not name the review, or names a superseded one, is refused with a fresh review (a recheck overwrote reviewDetails)', SKIP, async () => {
   loadEnv()
   const seeded = await seed('token', [OLD_LAYER, NEW_LAYER])
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const fetchRemoteAsn = async () => remote(seeded, EXPECTED_QTY + EXCESS_QTY)
   await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
   const shown = await approveOpts(seeded, seeded.event.id, fetchRemoteAsn) // the review the operator opened (+5)

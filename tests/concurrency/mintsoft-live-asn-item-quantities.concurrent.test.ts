@@ -197,7 +197,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedMappedAsn('credit')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const before = await stockAndLayers(seeded.db, seeded.product.id, seeded.warehouse.id)
     assert.deepEqual(before, { stockQty: 0, layerQty: 0 }, 'PRECONDITION: nothing booked in yet')
@@ -240,7 +240,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedMappedAsn('gap')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     // CONSTRUCTED: all 12 have ARRIVED at the warehouse, only 5 have been BOOKED INTO ITS STOCK.
     const outcome = await processBookedInEvent(seeded.event.id, {
@@ -275,7 +275,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedMappedAsn('unknown')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const fetchRemoteAsn = async () => remoteAsnFromLiveBody({
       tag: seeded.tag,
@@ -342,7 +342,7 @@ test(
      */
     loadEnv()
     const seeded = await seedMappedAsn('zero')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const outcome = await processBookedInEvent(seeded.event.id, {
       fetchRemoteAsn: async () => remoteAsnFromLiveBody({
@@ -383,7 +383,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedMappedAsn('delta')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const first = await processBookedInEvent(seeded.event.id, {
       fetchRemoteAsn: async () => remoteAsnFromLiveBody({
@@ -431,7 +431,7 @@ test(
      */
     loadEnv()
     const seeded = await seedMappedAsn('unknowndelta')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const first = await processBookedInEvent(seeded.event.id, {
       fetchRemoteAsn: async () => remoteAsnFromLiveBody({
@@ -486,7 +486,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedMappedAsn('noitem')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const outcome = await processBookedInEvent(seeded.event.id, {
       fetchRemoteAsn: async () => remoteAsnFromLiveBody({
@@ -582,7 +582,7 @@ test(
      */
     loadEnv()
     const { db } = await import('@/lib/db')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     await assertGuardIsArmed()
 

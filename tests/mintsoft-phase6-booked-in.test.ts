@@ -6,7 +6,7 @@ import {
   buildMintsoftWebhookRetryUpdate,
   buildMintsoftWebhookSweepWhere,
   WMS_INBOUND_EVENT_PROCESSING_STATUS,
-} from '../lib/domain/wms/booked-in-service.ts'
+} from '../lib/connectors/mintsoft/sync/booked-in-service.ts'
 import { resolveTransferLineLandedQty } from '../lib/domain/inventory/transfer-landed-quantity.ts'
 import {
   buildBookedInDryRun,

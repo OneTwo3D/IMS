@@ -4,7 +4,7 @@ import test from 'node:test'
 import { NextRequest } from 'next/server'
 
 import { createAdminWmsReceiptReviewHandlers } from '../../app/api/admin/wms/receipt-events/[id]/review/route.ts'
-import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '../../lib/domain/wms/booked-in-service.ts'
+import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '../../lib/domain/wms/inbound-event-status.ts'
 import { ADMIN_MUTATION_HEADER, ADMIN_MUTATION_HEADER_VALUE } from '../../lib/security/admin-mutation.ts'
 
 type MockEvent = {

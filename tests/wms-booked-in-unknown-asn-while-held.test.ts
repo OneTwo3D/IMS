@@ -35,7 +35,7 @@ const options = { fetchRemoteAsn: async () => null }
 
 test('an unmapped ASN while creation is held is reported as unknown, waits and is not dead-lettered even on a very late attempt', async () => {
   updates.length = 0; logs.length = 0; held = 'ASN creation is held on this installation'
-  const { processBookedInEvent, HELD_UNKNOWN_ASN_MARKER } = await import('../lib/domain/wms/booked-in-service')
+  const { processBookedInEvent, HELD_UNKNOWN_ASN_MARKER } = await import('../lib/connectors/mintsoft/sync/booked-in-service')
   const result = await processBookedInEvent('e1', options)
   assert.equal(result.status, 'pending', JSON.stringify(result))
   assert.match((result as { reason: string }).reason, new RegExp(HELD_UNKNOWN_ASN_MARKER))
@@ -52,7 +52,7 @@ test('an unmapped ASN while creation is held is reported as unknown, waits and i
 
 test('control: with creation live an unmapped ASN follows the ordinary ladder and dead-letters at the limit', async () => {
   updates.length = 0; logs.length = 0; held = null
-  const { processBookedInEvent } = await import('../lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('../lib/connectors/mintsoft/sync/booked-in-service')
   const result = await processBookedInEvent('e1', options)
   assert.equal(result.status, 'pending')
   assert.equal(updates[0]!.processingAttempts, 1001)
@@ -65,7 +65,7 @@ test('an event an operator DISCARDED is never worked again: not held, not ladder
   for (const notice of [held = 'ASN creation is held on this installation', held = null] as Array<string | null>) {
     held = notice
     eventRow.processingStatus = 'DISCARDED'
-    const { processBookedInEvent } = await import('../lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('../lib/connectors/mintsoft/sync/booked-in-service')
     const result = await processBookedInEvent('e1', options)
     assert.equal(result.status, 'duplicate')
     assert.equal(updates.length, 0, 'nothing is written for it')

@@ -339,7 +339,7 @@ async function seedDispatchedTransferWithOpenAsn(
 
 /** Drive the real webhook book-in for the whole seeded line. */
 async function runBookedIn(seeded: Awaited<ReturnType<typeof seedDispatchedTransferWithOpenAsn>>) {
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const event = await seeded.db.wmsInboundReceiptEvent.create({
     data: {
       connector: 'mintsoft', // wms-connector-boundary-ok: 6oyu.19: a test fixture row, not a core flow branch
@@ -1316,7 +1316,7 @@ async function seedPurchaseAsnWorld(label: string) {
 
   /** The real webhook book-in for one of those ASNs, for its whole quantity. */
   async function runBookedInFor(asn: Awaited<ReturnType<typeof addPurchaseOrderAsn>>) {
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const event = await db.wmsInboundReceiptEvent.create({
       data: {
         connector: 'mintsoft', // wms-connector-boundary-ok: 6oyu.19: a test fixture row, not a core flow branch
@@ -1792,7 +1792,7 @@ test(
     // WHAT ROUND 10 ASSERTED AND WHY IT WAS WRONG. The candidate query selects on
     // `asn.closedAt IS NULL`. Round 10 left `wms_asn_maps` out of the lock set on the
     // written grounds that "nothing in this codebase ever sets closedAt". Three paths
-    // do: lib/domain/wms/booked-in-service.ts:1208 closes the header once every line
+    // do: lib/connectors/mintsoft/sync/booked-in-service.ts:1208 closes the header once every line
     // is fully processed, and the two ASN finalizers (app/actions/mintsoft-sync.ts
     // :3294 and :4222) stamp it closed when Mintsoft returns an already-BOOKED_IN
     // ASN. So the predicate was mutable for the whole of alignment's transaction.
@@ -2067,7 +2067,7 @@ async function seedStaleBasisWorld(label: string) {
 
   /** The real webhook book-in for one of those ASNs, for its whole quantity. */
   async function bookIn(asn: Awaited<ReturnType<typeof addDispatchedTransferWithAsn>>) {
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const event = await db.wmsInboundReceiptEvent.create({
       data: {
         connector: 'mintsoft', // wms-connector-boundary-ok: 6oyu.19: a test fixture row, not a core flow branch

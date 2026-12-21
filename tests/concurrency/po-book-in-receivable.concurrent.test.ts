@@ -49,7 +49,7 @@ test.before(async () => {
 
 async function bookInEvent(asn: SeededAsn, line: SeededLine, expectedQty: number, bookedQty: number) {
   const { db } = await import('@/lib/db')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const event = await db.wmsInboundReceiptEvent.create({
     data: {
       connector: 'mintsoft', // wms-connector-boundary-ok: o3d-papk: a test fixture row, not a core flow branch

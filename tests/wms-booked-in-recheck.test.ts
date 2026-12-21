@@ -43,7 +43,7 @@ const store: {
 let nextRowId = 0
 
 mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} } })
-mock.module('@/lib/domain/wms/booked-in-service', {
+mock.module('@/lib/connectors/mintsoft/sync/booked-in-service', {
   namedExports: {
     WMS_INBOUND_EVENT_PROCESSING_STATUS: {
       pending: 'PENDING',

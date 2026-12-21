@@ -62,7 +62,7 @@ async function poLanded(line: SeededLine): Promise<number> {
 /** A booked-in event whose result is handed back WITH its event id, so a review can be approved afterwards. */
 async function openBookIn(asn: SeededAsn, line: SeededLine, expectedQty: number, bookedQty: number) {
   const { db } = await import('@/lib/db')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const event = await db.wmsInboundReceiptEvent.create({
     data: {
       connector: 'mintsoft', // wms-connector-boundary-ok: o3d-papk: a test fixture row, not a core flow branch
@@ -317,7 +317,7 @@ test(
     const { db } = await import('@/lib/db')
     const { applyMintsoftAlignmentForProduct } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
     const { receiveTransferPartial } = await import('@/app/actions/transfers')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const { loadTransferLineLandedQty } = await import('@/lib/domain/inventory/transfer-landed-quantity')
 
     const aligned = await applyMintsoftAlignmentForProduct({

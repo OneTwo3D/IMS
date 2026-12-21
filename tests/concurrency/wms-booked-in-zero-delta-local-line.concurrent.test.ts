@@ -284,7 +284,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedAsn('partial')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const [lineOne, lineTwo] = seeded.asnLines
     assert.ok(lineOne && lineTwo)
 
@@ -345,7 +345,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedAsn('settled')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const fetchRemoteAsn = async () => remoteAsn(seeded, [{ booked: EXPECTED_QTY }, { booked: EXPECTED_QTY }])
 
     const first = await processBookedInEvent(seeded.event.id, { fetchRemoteAsn })
@@ -421,7 +421,7 @@ test(
      */
     loadEnv()
     const seeded = await seedAsn('measuredzero', { lines: 1 })
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const line = seeded.asnLines[0]!
 
     const outcome = await processBookedInEvent(seeded.event.id, {
@@ -464,7 +464,7 @@ test(
   async () => {
     loadEnv()
     const seeded = await seedAsn('dangling-delta', { lines: 1, danglingLastLine: true })
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const line = seeded.asnLines[0]!
     assert.ok(line.dangling, 'PRECONDITION: this ASN line must name a non-existent transfer line')
     assert.equal(
@@ -512,7 +512,7 @@ test(
      */
     loadEnv()
     const seeded = await seedAsn('dangling-zero', { lines: 1, danglingLastLine: true })
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const line = seeded.asnLines[0]!
     assert.equal(
       await seeded.db.stockTransferLine.count({ where: { id: line.sourceLineId } }),
@@ -565,7 +565,7 @@ test(
      */
     loadEnv()
     const seeded = await seedAsn('aggregate', { lines: 2, danglingLastLine: true })
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
     const [healthy, dangling] = seeded.asnLines
     assert.ok(healthy && dangling)
     assert.equal(healthy.dangling, false, 'PRECONDITION: line 1 is healthy')

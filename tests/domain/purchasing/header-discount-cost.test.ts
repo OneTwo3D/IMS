@@ -56,7 +56,7 @@ test('a zero-qty line carries the discounted goods cost too', () => {
 test('every writer of a layer cost and both revaluation paths pass the header discount factor', () => {
   const files: Array<[string, number]> = [
     ['app/actions/purchase-orders.ts', 2],
-    ['lib/domain/wms/booked-in-service.ts', 1],
+    ['lib/connectors/mintsoft/sync/booked-in-service.ts', 1],
     ['lib/connectors/mintsoft/sync/stock-sync.ts', 1],
     ['lib/domain/purchasing/landed-cost-service.ts', 2],
   ]

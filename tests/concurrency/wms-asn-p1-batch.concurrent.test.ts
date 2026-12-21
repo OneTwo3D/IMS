@@ -107,7 +107,7 @@ async function newEvent(tag: string) {
 }
 
 async function runBookedIn(s: { tag: string; qty: number; externalAsnLineId: string; poLineId: string }, bookedQty: number, approveReview = false, eventId?: string) {
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const id = eventId ?? (await newEvent(s.tag)).id
   const remote = liveMintsoftBookedInAsnRef({
     externalAsnId: s.tag, externalLineId: s.externalAsnLineId, sourceLineId: s.poLineId, sku: s.tag, expectedQty: s.qty, bookedQty,

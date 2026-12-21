@@ -324,16 +324,6 @@ const ALLOWLIST = [
   'app/api/admin/wms/',
   'lib/cron-jobs/wms-mintsoft.ts',
   'lib/jobs/wms/process-mintsoft-',
-  // PR #680 (WMS connector removal) round 2 — ONE FILE THAT IS CONNECTOR-SPECIFIC DESPITE WHERE IT SITS.
-  //
-  // A named FILE, never its directory, and listed because its CONTENT is one warehouse's — not
-  // because it lives somewhere convenient. Removing the blanket exemptions on lib/domain/wms/ and
-  // the wms-* facades is what made it visible in the first place.
-  //
-  // booked-in-service.ts IS Mintsoft's booked-in webhook processor (it queries
-  // `connector: 'mintsoft'` and writes Mintsoft-worded receipts); it is misfiled under
-  // lib/domain/wms/ and belongs under lib/connectors/mintsoft/ — tracked in o3d-c79v.
-  'lib/domain/wms/booked-in-service.ts',
   // The companion-plugin probe of the legacy bridge plugin: a named FILE whose content is the bridge's own slug (`wc-mintsoft-sync`), a WooCommerce plugin
   // that is retired at switchover step M. It talks to the storefront, not to a warehouse API, and nothing generic imports its connector name.
   'lib/connectors/woocommerce/incumbent-plugins.ts',

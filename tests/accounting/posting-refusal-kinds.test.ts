@@ -358,7 +358,7 @@ const MANUAL_PRODUCERS: Record<string, Record<string, number>> = {
   stock_receipt_journal: {
     'app/actions/purchase-orders.ts': 1,
     'lib/connectors/mintsoft/sync/stock-sync.ts': 1,
-    'lib/domain/wms/booked-in-service.ts': 1,
+    'lib/connectors/mintsoft/sync/booked-in-service.ts': 1,
   },
   purchase_invoice: { 'app/actions/purchase-orders.ts': 1 },
   realised_fx_bill_payment: { 'app/actions/purchase-orders.ts': 1 },

@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { buildHeldUnknownAsnEventDiscardData, buildHeldUnknownAsnEventWhere } from '../lib/domain/wms/exception-inbox'
 import { HELD_UNKNOWN_ASN_MARKER, WMS_INBOUND_EVENT_PROCESSING_STATUS } from '../lib/domain/wms/inbound-event-status'
-import { buildMintsoftWebhookReplayForAsnWhere, buildMintsoftWebhookSweepWhere } from '../lib/domain/wms/booked-in-service'
+import { buildMintsoftWebhookReplayForAsnWhere, buildMintsoftWebhookSweepWhere } from '../lib/connectors/mintsoft/sync/booked-in-service'
 import { persistMintsoftWebhookEvent } from '../lib/connectors/mintsoft/webhook-events'
 
 test('the held list and the discard are keyed on the held shape: waiting, unprocessed, marker first', () => {

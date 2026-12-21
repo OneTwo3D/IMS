@@ -46,7 +46,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
  *     `purchase_orders` (2768), then rewrite that parent's `wms_asn_maps` and
  *     `wms_asn_line_maps` rows.
  *
- * The violator was lib/domain/wms/booked-in-service.ts, which locked
+ * The violator was lib/connectors/mintsoft/sync/booked-in-service.ts, which locked
  * `wms_asn_line_maps` first (its old line 378) and only then `purchase_orders` (623)
  * and `stock_transfers` (845). Against `receiveTransfer` that is a genuine cycle:
  * TRANSFER→ASN against ASN→TRANSFER, which PostgreSQL breaks by aborting one
@@ -113,7 +113,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
  *     · lib/domain/purchasing/cancellation-service.ts:117  o3d-nrl4 A: a FREIGHT cancellation takes the
  *                                                 whole revaluation scope (it recalculates landed cost);
  *                                                 a GOODS cancellation keeps the parent-only lock
- *     · lib/domain/wms/booked-in-service.ts       parent at step 2 (`assertParentIsLocked`), then
+ *     · lib/connectors/mintsoft/sync/booked-in-service.ts       parent at step 2 (`assertParentIsLocked`), then
  *                                                 lines (:1135)
  *     · lib/connectors/mintsoft/sync/stock-sync.ts  alignment — this helper, at step 2
  *
@@ -174,7 +174,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
  *   invoicing (:2919-2921) / invoice edit (:3305-3308)
  *       [purchase_invoices →] purchase_orders → [purchase_invoice_lines →] purchase_order_lines
  *       → freight_cost_lines
- *   WMS book-in (lib/domain/wms/booked-in-service.ts)
+ *   WMS book-in (lib/connectors/mintsoft/sync/booked-in-service.ts)
  *       wms_inbound_receipt_events → stock_transfers/purchase_orders → wms_asn_maps → wms_asn_line_maps
  *       → stock_levels → cost_layers → settings advisory + mapping rows
  *
