@@ -329,9 +329,26 @@ test('Xero: a legacy row still sees a digest-suffixed live log for its derived d
   salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: null, allocationBatchAmount: 80 }]
   syncLogs = [{ connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: 'A2-2026-07-21-deadbeef', status: 'SYNCED' }]
 
-  await runXeroSweep()
+  const refusals = await runXeroSweep()
 
   assert.deepEqual(created, [], 'the derived prefix probe must survive the persisted-ref change')
+  // `created` is [] whether the probe found the live log OR the row was refused as unattributed (a
+  // legacy row with no persisted reference is ALWAYS unattributed since o3d-i0o6 r4), so on its own
+  // that assertion cannot tell the two apart. The refusals can: a live-log skip emits none.
+  assert.deepEqual(refusals, [], 'skipped BECAUSE the wide probe found the live log, not because the row was refused')
+
+  // POSITIVE CONTROL — the same row with no vouching log must be refused. Without this, the empty
+  // refusals above would also be what a sweep that never looked at the row produces.
+  syncLogs = []
+  const control = await runXeroSweep()
+  assert.deepEqual(created, [])
+  assert.equal(control.length, 1, 'with no live log the same row is refused, so the assertion above CAN fail')
+  assert.match(control[0], /DAILY_BATCH_INVENTORY_ALLOC not recreated/)
+
+  // And a digest-suffixed log for ANOTHER date must not vouch for it (the probe is wide, not unbounded).
+  syncLogs = [{ connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: 'A2-2026-07-22-deadbeef', status: 'SYNCED' }]
+  const otherDate = await runXeroSweep()
+  assert.equal(otherDate.length, 1, 'a log on a different derived date does not vouch for the row')
 })
 
 test('Xero: a persisted-ref row is NOT vouched for by another batch\'s log on the stamp date (o3d-0qoo r1)', async () => {
@@ -446,10 +463,20 @@ test('Xero: a LEGACY row on the same date as a live digest-suffixed log is still
     { connector: 'xero', type: 'DAILY_BATCH_GROUP_B', referenceId: 'B-2026-07-20-cccccccc', status: 'PENDING' },
   ]
 
-  await runXeroSweep()
+  const refusals = await runXeroSweep()
 
   assert.deepEqual(created, [], 'a bucket with no known identity must keep the wide digest-prefix probe')
   assert.deepEqual(cogsMovements, [], 'and must not write a duplicate DISPATCH subledger row')
+  // The A2 row has no persisted reference, so it is unattributed and `created` stays [] whether or
+  // not the probe found its live log. Only the refusals separate "vouched for" from "refused".
+  assert.deepEqual(refusals, [], 'the A2 arm was skipped because its live log was found, not refused')
+
+  // POSITIVE CONTROL — drop only the A2 log: the A2 row must now be refused while the A1 and
+  // Group B arms (whose logs are still live) stay silent.
+  syncLogs = syncLogs.filter((log) => log.type !== 'DAILY_BATCH_INVENTORY_ALLOC')
+  const control = await runXeroSweep()
+  assert.equal(control.length, 1, 'without its live log the A2 row is refused, so the assertion above CAN fail')
+  assert.match(control[0], /DAILY_BATCH_INVENTORY_ALLOC not recreated/)
 })
 
 test('Xero: an UNPARSEABLE persisted ref still widens to the derived digest probe (o3d-0qoo r1)', async () => {
