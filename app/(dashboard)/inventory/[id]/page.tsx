@@ -9,6 +9,7 @@ import { getPendingHsProposalForProduct } from '@/app/actions/hs-proposals'
 import { ProductForm } from '@/components/inventory/product-form'
 import { HsProposalPanel } from '@/components/inventory/hs-proposal-panel'
 import { AdjustStockToggle } from '@/components/inventory/adjust-stock-toggle'
+import { StockTransferForm, TransferStockToggle } from '@/components/inventory/stock-transfer-form'
 import { LeaveEditLink } from '@/components/inventory/leave-edit-link'
 import { resolveProductPageEditMode } from '@/lib/inventory/product-page-mode'
 import { StockAdjustmentForm } from '@/components/inventory/stock-adjustment-form'
@@ -458,6 +459,20 @@ export default async function ProductDetailPage({
                 reasonCostRequired={reasonCostRequired}
               />
             </AdjustStockToggle>
+          )}
+
+          {/* Stock transfer: the same button pattern; creates a draft through the Transfers page's server action (which checks stock_control.transfer). */}
+          {product.type !== 'VARIABLE' && product.type !== 'NON_INVENTORY' && product.type !== 'KIT'
+            && warehouses.length >= 2 && !!session && hasPermission(session.user.role, 'stock_control.transfer') && (
+            <TransferStockToggle>
+              <StockTransferForm
+                productId={product.id}
+                sku={product.sku}
+                productName={product.name}
+                warehouses={warehouses}
+                stockLevels={product.stockByWarehouse.map((s) => ({ warehouseId: s.warehouseId, quantity: s.quantity, availableQty: s.availableQty }))}
+              />
+            </TransferStockToggle>
           )}
 
           {/* Product image */}
