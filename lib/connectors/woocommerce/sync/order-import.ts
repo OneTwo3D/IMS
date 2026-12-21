@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto'
 import { currentTaxRates, lockOrderNamedTaxRate, resolveLinesTaxRates } from '@/lib/tax/writable-tax-rate'
 import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { db } from '@/lib/db'
+import { findSalesDocumentTaxTypeProblems } from '@/lib/domain/accounting/sales-document-tax-types'
 import { resolveWcReceiptSettlementRate, parseWcGmtInstant } from './receipt-settlement-rate'
 import {
   ReceiptRegistrationNotRecorded as WcReceiptRegistrationNotRecorded,
@@ -673,8 +674,11 @@ export function resolveWcShippingTaxRate(input: {
     if (exportZero && reproducesTax(net, exportZero.taxRateValue, reportedTax, input.currency)) {
       return { taxType: exportZero.accountingTaxType, taxRateId: exportZero.taxRateId ?? null, rateValue: exportZero.taxRateValue, resolved: true, contributingRateCount: contributing.size }
     }
+    // Only a type the POSTER accepts on a shipping line (shipping can never be on `NONE`): the poster's own check is run on a shipping-only probe, so the two cannot drift. Otherwise the invoice would be released as resolved and then refused.
+    const postsOnShipping = (taxType: string | null) => findSalesDocumentTaxTypeProblems({ lines: [], shippingAmount: 1, shippingAccountCode: 'probe', shippingTaxType: taxType ?? undefined }).length === 0
     const zeroTypes = new Map((input.namedZeroRates ?? []).filter((rate) => rate.source === 'mapped' && rate.taxRateValue === 0).map((rate) => [rate.accountingTaxType, rate] as const))
-    if (zeroTypes.size === 1) {
+    // The tie is judged BEFORE the poster filter: two different 0% types on the goods are ambiguous whichever of them the poster would accept.
+    if (zeroTypes.size === 1 && postsOnShipping([...zeroTypes.values()][0].accountingTaxType)) {
       const only = [...zeroTypes.values()][0]
       return { taxType: only.accountingTaxType, taxRateId: only.taxRateId ?? null, rateValue: 0, resolved: true, contributingRateCount: contributing.size }
     }
