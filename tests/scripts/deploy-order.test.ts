@@ -5666,7 +5666,7 @@ for (const entry of R9_SCRIPTS) {
     )
     assert.notEqual(result.status, 0, result.stdout)
     assert.ok(!/REACHED/.test(result.stdout), 'the run must not go on')
-    assert.match(result.stdout, /DIE:.*install -o root -g root -m 0600 .*appdata\/crontab-appuser\.bak .*crontab-appuser\.bak/s,
+    assert.match(result.stdout, /DIE:[\s\S]*install -o root -g root -m 0600 [\s\S]*appdata\/crontab-appuser\.bak [\s\S]*crontab-appuser\.bak/,
       `the operator is told the exact manual step:\n${result.stdout}`)
     assert.match(result.stdout, /Nothing has been stopped/)
     assert.deepEqual(result.files.filter((f) => f === 'crontab-appuser.bak'), [], 'no root-owned backup is created from it')
