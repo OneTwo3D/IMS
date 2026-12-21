@@ -1,3 +1,0 @@
-### Storefront erasure password: a different path case is now a different storefront (CRM)
-- The check that the saved erasure application password belongs to the connected storefront lower-cased the whole address, so two storefronts that differ only in the case of the path (for example `/Store` and `/store`) counted as the same one. Scheme and host still compare ignoring case, and a trailing slash is still ignored, but the path now keeps its case.
-Docs: none — internal comparison fix; the erasure help page already says the request goes to the storefront the password was set for, and that stays true.

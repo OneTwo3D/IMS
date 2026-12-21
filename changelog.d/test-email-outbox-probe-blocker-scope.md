@@ -1,1 +1,0 @@
-Test-only: the email outbox claim-fence concurrency test now confirms the sweeper is waiting by asking PostgreSQL which backends the holder blocks, instead of matching any lock wait whose query mentions the table.
