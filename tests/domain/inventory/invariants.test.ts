@@ -2510,3 +2510,22 @@ test('pin census pages through more rows than one page', async () => {
   assert.equal(findings.length, 1)
   assert.equal((findings[0].details as { lineId: string }).lineId, 'l-02400')
 })
+
+test('evidence guard detail migration adds DETAIL/HINT without changing message or SQLSTATE', () => {
+  const migration = readFileSync(
+    'prisma/migrations/20261221130000_stock_movement_evidence_guard_detail/migration.sql',
+    'utf8',
+  )
+  assert.match(migration, /^-- expand-only/)
+  assert.match(migration, /CREATE OR REPLACE FUNCTION assert_stock_movement_reporting_evidence/)
+  assert.match(migration, /Inbound stock movement % \(%\) requires matching cost-layer evidence/)
+  assert.match(migration, /Outbound stock movement % \(%\) requires matching COGS evidence/)
+  assert.equal((migration.match(/USING ERRCODE = '23514'/g) ?? []).length, 2)
+  assert.equal((migration.match(/DETAIL = format\(/g) ?? []).length, 2)
+  assert.equal((migration.match(/HINT = /g) ?? []).length, 2)
+  assert.match(migration, /expected a cost_layers row/)
+  assert.match(migration, /expected at least one cogs_entries row/)
+  // Guard logic preserved from the prior definition.
+  assert.match(migration, /ABS\(cl\."receivedQty" - NEW\.qty\) <= 0\.0001/)
+  assert.match(migration, /NEW\.type IN \('SALE_DISPATCH', 'PRODUCTION_OUT', 'PURCHASE_REVERSAL'\)/)
+})
