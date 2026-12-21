@@ -1160,6 +1160,11 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   // else cannot have come from the single writer, which is a code defect and is critical, one finding per order. Orders with a null amount
   // (including the un-stage path, which nulls amount and history together) are out of scope.
   const preMigrationUnrecorded: AllocationDebitPassCheckRow[] = []
+  // A debit seeded before the column existed and then incremented through the single writer: the writer appends the new pass to an EMPTY
+  // history but adds its amount to the legacy debit, so the history is legible and non-empty yet short by exactly the legacy portion. Nothing
+  // in the history marks that seed, so the signal is: legible, non-empty, sum below the amount, and the order created before the cutoff
+  // (the legacy portion can only exist on such an order; later passes re-stamp inventoryAllocatedDate, so createdAt is the only stable date).
+  const legacySeededShort: Array<{ order: AllocationDebitPassCheckRow; shortfall: number }> = []
   for (const order of rows.allocationDebitPassRows ?? []) {
     const amount = decimalToNumber(order.allocationBatchAmount ?? 0)
     if (!(amount > 0)) continue
@@ -1170,6 +1175,11 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     const stagedAt = order.inventoryAllocatedDate ?? order.createdAt
     if (absent && stagedAt != null && new Date(stagedAt) < ALLOCATION_PASSES_MIGRATION_CUTOFF) {
       preMigrationUnrecorded.push(order)
+      continue
+    }
+    if (passes !== null && passes.length > 0 && recordedSum !== null && recordedSum < amount
+      && (order.createdAt == null || new Date(order.createdAt) < ALLOCATION_PASSES_MIGRATION_CUTOFF)) {
+      legacySeededShort.push({ order, shortfall: Math.round((amount - recordedSum) * 10000) / 10000 })
       continue
     }
     const label = order.orderNumber ?? order.externalOrderNumber ?? order.id
@@ -1186,6 +1196,20 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
         inventoryAllocatedDate: order.inventoryAllocatedDate,
         allocationBatchAmount: amount,
         passesSum: recordedSum,
+      },
+    })
+  }
+  if (legacySeededShort.length > 0) {
+    findings.push({
+      severity: 'info',
+      code: 'sales_order_allocation_passes_do_not_account_for_amount',
+      message: `${legacySeededShort.length} sales order(s) created before the pass history existed have a pass history that sums to less than the recorded A2 debit; the shortfall is the pre-migration portion, which is expected, bounded and never repairable by inference (a refund against one credits nothing automatically)`,
+      details: {
+        population: 'pre_migration_legacy_portion',
+        count: legacySeededShort.length,
+        totalShortfall: Math.round(legacySeededShort.reduce((sum, row) => sum + row.shortfall, 0) * 100) / 100,
+        sampleOrderIds: legacySeededShort.slice(0, ALLOCATION_PASSES_PRE_MIGRATION_SAMPLE).map((row) => row.order.id),
+        migrationCutoff: ALLOCATION_PASSES_MIGRATION_CUTOFF.toISOString(),
       },
     })
   }
