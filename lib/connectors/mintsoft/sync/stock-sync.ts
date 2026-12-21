@@ -856,6 +856,21 @@ type AlignmentCandidateSet = {
 }
 
 /**
+ * An ASN header that EXISTS at the warehouse, as far as this system can know: not a placeholder that was never
+ * sent. A `CREATE_PENDING` row with `remoteCreateAttemptedAt` still null is an unclaimed local reservation (a
+ * failed or never-attempted push leaves one): no request was ever made, so Mintsoft has no such ASN and a rise
+ * in its stock cannot be that ASN arriving. Crediting it would put units against an ASN the warehouse has never
+ * heard of. A `CREATE_PENDING` row that WAS claimed before stays in, because the creator demotes a stale
+ * `CREATE_IN_FLIGHT` row back to `CREATE_PENDING` when its push may have been accepted but not verified (the
+ * same reading lib/domain/wms/po-receipt-asn-guard.ts applies), and `CREATE_IN_FLIGHT` stays in for the same
+ * reason. Evaluated in the candidate query, i.e. after the step-3 header lock on the re-read, so a claim that
+ * lands between discovery and the lock is seen.
+ */
+const ASN_SENT_TO_WAREHOUSE_WHERE = {
+  NOT: { status: 'CREATE_PENDING', remoteCreateAttemptedAt: null },
+} satisfies Prisma.WmsAsnMapWhereInput
+
+/**
  * The open ASN lines that may absorb a positive Mintsoft delta for this product.
  *
  * PARENT STATUS IS PART OF USABILITY (6oyu.19, Codex round-7 HIGH-1). Cancelling a
@@ -951,6 +966,7 @@ async function getAlignmentCandidateLines(
         connector: 'mintsoft',
         warehouseId: binding.warehouseId,
         closedAt: null,
+        ...ASN_SENT_TO_WAREHOUSE_WHERE,
       },
       sourceType: {
         in: ['PURCHASE_ORDER_LINE', 'STOCK_TRANSFER_LINE'],
@@ -1594,7 +1610,7 @@ async function loadAlignmentPurchaseLineCost(
  */
 async function alignmentPurchaseOrderIds(binding: SyncBinding, productId: string): Promise<string[]> {
   const maps = await db.wmsAsnLineMap.findMany({
-    where: { productId, sourceType: 'PURCHASE_ORDER_LINE', asn: { connector: 'mintsoft', warehouseId: binding.warehouseId, closedAt: null } },
+    where: { productId, sourceType: 'PURCHASE_ORDER_LINE', asn: { connector: 'mintsoft', warehouseId: binding.warehouseId, closedAt: null, ...ASN_SENT_TO_WAREHOUSE_WHERE } },
     select: { sourceLineId: true, expectedQty: true, qtyAccountedViaSnapshot: true, lastProcessedReceivedQty: true },
   })
   const withRoom = maps.filter((map) => resolveWmsAsnLineResidualQty({ asnLineMapId: '', ...map }).qty.gt(0))

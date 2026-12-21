@@ -264,10 +264,16 @@ test(
 // C2 — A CREDITED PENDING RESERVATION IS RETIRED, NEVER DELETED OR RESIZED (o3d-papk, Codex H2)
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-/** A CREATE_PENDING reservation the way a failed push leaves one: pending ids, one row per line. */
+/**
+ * A CREATE_PENDING reservation the way a failed push leaves one: pending ids, one row per line, and CLAIMED
+ * (`remoteCreateAttemptedAt` set, as the claim does before every remote create and never clears). A failed push always
+ * went through the claim, and a never-claimed placeholder is deliberately not an alignment candidate. Pass
+ * `{ attempted: false }` for a FRESH, never-claimed reservation (the claim and stamp tests start from one).
+ */
 async function addPendingReservation(
   po: SeededPo,
   rows: Array<{ line: SeededLine; expectedQty: number }>,
+  opts: { attempted?: boolean } = {},
 ): Promise<{ asnId: string; externalAsnId: string }> {
   const { db } = await import('@/lib/db')
   const externalAsnId = `pending:${po.poId}:${Date.now()}-${randomUUID().slice(0, 8)}`
@@ -279,6 +285,7 @@ async function addPendingReservation(
       sourceId: po.poId,
       warehouseId: po.warehouseId,
       status: 'CREATE_PENDING',
+      ...(opts.attempted === false ? {} : { remoteCreateAttemptedAt: new Date() }),
       lines: {
         create: rows.map(({ line, expectedQty }) => ({
           externalAsnLineId: `pending:${line.poLineId}`,
@@ -358,6 +365,17 @@ async function seedCreditedReservation(label: string) {
   return { po, line, reservation }
 }
 
+/**
+ * A claimed reservation refuses a manual receipt by design (po-receipt-asn-guard: the warehouse may hold the ASN), so a test that
+ * wants the operator's manual receipt to land on top of an alignment credit models the reservation as it stood when it was credited
+ * UNCLAIMED, i.e. credit placed under the rule that preceded the never-claimed candidate guard. The credit is real (placed by the
+ * real alignment on a claimed row); only the stamp is cleared afterwards.
+ */
+async function unclaimCreditedReservation(asnId: string): Promise<void> {
+  const { db } = await import('@/lib/db')
+  await db.wmsAsnMap.update({ where: { id: asnId }, data: { remoteCreateAttemptedAt: null } })
+}
+
 // ── B1 / B5 — R2: the retry sizes by LANDED, retires the credited row and replaces it ──────────────────────────
 test(
   'B1 R2: a retry over a credited reservation retires it (closed, credit kept) and the wire quantity is the LANDED outstanding 4',
@@ -426,7 +444,8 @@ test(
   SKIP,
   async () => {
     const { createMintsoftPurchaseOrderAsn } = await loadModules()
-    const { po, line } = await seedCreditedReservation('b3')
+    const { po, line, reservation } = await seedCreditedReservation('b3')
+    await unclaimCreditedReservation(reservation.asnId)
     const manual = await receive(po, line, 4)
     assert.equal(manual.success, true, `PRECONDITION: the manual 4 is accepted (6 landed): ${manual.error}`)
     assert.equal(await landedOf(line), 10, 'PRECONDITION: landed is 10: nothing is outstanding')
@@ -850,7 +869,7 @@ test(
     const po = await seedPo('g1', [10])
     const line = po.lines[0]!
     await makeCreatable(po)
-    const reservation = await addPendingReservation(po, [{ line, expectedQty: 10 }])
+    const reservation = await addPendingReservation(po, [{ line, expectedQty: 10 }], { attempted: false })
     const before = await db.wmsAsnMap.findUniqueOrThrow({ where: { id: reservation.asnId }, select: { remoteCreateAttemptedAt: true } })
     assert.equal(before.remoteCreateAttemptedAt, null, 'PRECONDITION: a fresh reservation has never been claimed')
     nextExternalAsnId = `${uid()}-g1-remote`
@@ -914,7 +933,7 @@ test(
     const po = await seedPo('g3', [10])
     const line = po.lines[0]!
     await makeCreatable(po)
-    const reservation = await addPendingReservation(po, [{ line, expectedQty: 10 }])
+    const reservation = await addPendingReservation(po, [{ line, expectedQty: 10 }], { attempted: false })
     const before = await db.wmsAsnMap.findUniqueOrThrow({ where: { id: reservation.asnId }, select: { remoteCreateAttemptedAt: true, status: true } })
     assert.deepEqual({ stamped: before.remoteCreateAttemptedAt !== null, status: before.status }, { stamped: false, status: 'CREATE_PENDING' }, 'PRECONDITION: unstamped CREATE_PENDING')
     let inWindow: { stamped: boolean; status: string; manual: { success: boolean; error?: string } } | null = null

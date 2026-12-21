@@ -636,15 +636,15 @@ test(
         + `the only record of aligned units was deleted: ${diagnosis}`,
       )
 
-      // 3 — AND IT WAS THE LOCK. The alignment must have waited on the disposal's backend,
-      //     at the transfer row, on a row lock and not on the rig's advisory lock.
-      assert.equal(observation.kind, 'blocked', `nothing serialised the alignment against the disposal: ${diagnosis}`)
-      if (observation.kind === 'blocked') {
-        assert.match(observation.query, /stock_transfers/, `the alignment was blocked somewhere other than the transfer lock: ${diagnosis}`)
-        assert.equal(observation.ungrantedLockTypes.includes('advisory'), false, 'the alignment must not be waiting on the rig\'s advisory lock')
-      }
-      // And the consequence on this ordering: the reservation was deleted while
-      // uncredited, so the alignment found nothing to credit and put nothing into stock.
+      // 3 — THE RESERVATION IS NEVER-CLAIMED, SO ALIGNMENT DOES NOT SEE IT AT ALL. A reservation the discard can delete
+      //     is by construction unclaimed (CREATE_PENDING, remoteCreateAttemptedAt null: the disposal only touches those),
+      //     and a never-sent placeholder is not an alignment candidate. The window this test was written for (credit
+      //     committing between the disposal's credit read and its delete) therefore cannot open: the alignment finds no
+      //     candidate, takes no lock and credits nothing. It used to be closed by the alignment queueing on the transfer
+      //     lock; it is now closed one step earlier. A claimed row is never discarded, so the lock proof is not lost.
+      assert.notEqual(observation.kind, 'blocked', `the alignment must not even reach a lock on an unclaimed reservation: ${diagnosis}`)
+      assert.match(String(alignment.reason), /No open ASN line is available/, `the alignment must find no candidate: ${diagnosis}`)
+      // And the consequence: the reservation was deleted uncredited and nothing was put into stock.
       assert.equal(alignment.applied, false)
       assert.equal(Number(destinationStock.quantity), 0)
       assert.equal(creditRows.length, 0)
