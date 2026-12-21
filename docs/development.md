@@ -581,7 +581,7 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
   for its text. The verdict is read back from a file the reporter writes, so a reporter that did not load
   is a failure too. `tests/scripts/db-tier-census.test.ts` drives it over fixtures of each shape.
   **Two things it still does not do.** It does not prove the tests assert anything (see the last bullet),
-  and three skips are allowed, by exact test name with a per-file ceiling (`ALLOWED_SKIPS`), because the
+  and five skips are allowed, by exact test name with a per-file ceiling (`ALLOWED_SKIPS`), because the
   environment cannot run them: the two built-artifact legs of `startup-option-verdict-across-bundles` (no
   `.next` output here; the job that builds sets `IMS_REQUIRE_BUILD_ARTIFACT=1`, which turns them into
   failures) and the Unix-socket leg of `connection-schema-pinning` (CI's PostgreSQL is TCP-only; set
@@ -605,7 +605,8 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
 * **ENFORCED: `tests/concurrency/**` runs under the same census.** `npm run test:concurrency` is
   `node scripts/run-db-tier.mjs concurrency`: the wrapper sets `RUN_DB_CONCURRENCY_TESTS=1`, loads the
   scratch-database preload, runs every `*.test.ts` on disk under `tests/concurrency`, and the same reporter
-  fails the run if any file executed nothing or skipped a test (there is no allowed skip in this tier).
+  fails the run if any file executed nothing or skipped a test (the one named exception is the two
+  row-level-policy legs of `stamp-scratch-database.test.ts`, which skip under a superuser role such as CI's).
   Dropping the variable, renaming it, or losing the wrapper now fails the run instead of reporting skips
   inside a green job. `tests/scripts/db-tier-census.test.ts` asserts the script is exactly that string.
 * **NOT ENFORCED: that a gated file's tests are non-vacuous.** Only a mutation proves the tests
