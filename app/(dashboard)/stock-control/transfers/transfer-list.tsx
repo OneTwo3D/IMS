@@ -30,7 +30,8 @@ import {
   type TransferRow,
   type TransferLine,
 } from '@/app/actions/transfers'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { SkipGoodsInField, SkipGoodsInNote, qualifiesForSkipGoodsIn, type SkipGoodsInPair } from './skip-goods-in-field'
@@ -72,15 +73,13 @@ function StockCell({ entry, dim }: { entry: StockLevelEntry; dim?: boolean }) {
 function EditDraftForm({
   transfer,
   warehouses,
-  products,
-  stockLevels,
+  stockLevels: initialStockLevels,
   skipGoodsInPairs,
   onSaved,
   onCancel,
 }: {
   transfer: TransferRow
   warehouses: Warehouse[]
-  products: ProductRow[]
   stockLevels: StockLevels
   skipGoodsInPairs: SkipGoodsInPair[]
   onSaved: (t: TransferRow) => void
@@ -99,17 +98,12 @@ function EditDraftForm({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const searchResults = search.trim().length >= 1
-    ? products
-        .filter((p) =>
-          p.sku.toLowerCase().includes(search.toLowerCase()) ||
-          p.name.toLowerCase().includes(search.toLowerCase())
-        )
-        .filter((p) => !lines.some((l) => l.productId === p.id))
-        .slice(0, 8)
-    : []
+  // The search runs on the server (debounced); the stock of each match arrives with it and is kept for the lines.
+  const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8 })
+  const stockLevels = picker.stockLevels
+  const searchResults = picker.results.filter((p) => !lines.some((l) => l.productId === p.id))
 
-  function addProduct(p: ProductRow) {
+  function addProduct(p: PickerProduct) {
     setLines((prev) => [...prev, { key: nextKey, productId: p.id, sku: p.sku, productName: p.name, qty: 0 }])
     setNextKey((k) => k + 1)
     setSearch('')
@@ -576,7 +570,7 @@ function PartialReceiveDialog({
 function TransferCard({
   transfer: initial,
   warehouses,
-  products,
+  productImages,
   wmsAsnState,
   stockLevels,
   skipGoodsInPairs,
@@ -584,7 +578,7 @@ function TransferCard({
 }: {
   transfer: TransferRow
   warehouses: Warehouse[]
-  products: ProductRow[]
+  productImages: Record<string, string | null>
   wmsAsnState: WmsTransferAsnState | null
   stockLevels: StockLevels
   skipGoodsInPairs: SkipGoodsInPair[]
@@ -593,7 +587,7 @@ function TransferCard({
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const formatDate = (iso: string) => formatDateTime(iso, DATE_TIME_OPTS)
-  const imageMap = new Map(products.map((p) => [p.id, p.imageUrl]))
+  const imageMap = new Map(Object.entries(productImages))
   const [transfer, setTransfer] = useResyncedState(initial)
   const [expanded, setExpanded] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -804,7 +798,6 @@ function TransferCard({
             <EditDraftForm
               transfer={transfer}
               warehouses={warehouses}
-              products={products}
               stockLevels={stockLevels}
               skipGoodsInPairs={skipGoodsInPairs}
               onSaved={(updated) => { setTransfer(updated); onUpdated(updated); setEditing(false) }}
@@ -840,7 +833,7 @@ function TransferCard({
 type ListProps = {
   transfers: TransferRow[]
   warehouses: Warehouse[]
-  products: ProductRow[]
+  productImages: Record<string, string | null>
   wmsAsnStates: Record<string, WmsTransferAsnState>
   stockLevels: StockLevels
   skipGoodsInPairs: SkipGoodsInPair[]
@@ -850,7 +843,7 @@ type ListProps = {
 export function TransferList({
   transfers,
   warehouses,
-  products,
+  productImages,
   wmsAsnStates,
   stockLevels,
   skipGoodsInPairs,
@@ -892,7 +885,7 @@ export function TransferList({
                 key={transfer.id}
                 transfer={transfer}
                 warehouses={warehouses}
-                products={products}
+                productImages={productImages}
                 wmsAsnState={wmsAsnStates[transfer.id] ?? null}
                 stockLevels={stockLevels}
                 skipGoodsInPairs={skipGoodsInPairs}
@@ -919,7 +912,7 @@ export function TransferList({
                   key={t.id}
                   transfer={t}
                   warehouses={warehouses}
-                  products={products}
+                  productImages={productImages}
                   wmsAsnState={wmsAsnStates[t.id] ?? null}
                   stockLevels={stockLevels}
                   skipGoodsInPairs={skipGoodsInPairs}
@@ -946,7 +939,7 @@ export function TransferList({
 function MobileTransferCard({
   transfer: initial,
   warehouses,
-  products,
+  productImages,
   wmsAsnState,
   stockLevels,
   skipGoodsInPairs,
@@ -954,7 +947,7 @@ function MobileTransferCard({
 }: {
   transfer: TransferRow
   warehouses: Warehouse[]
-  products: ProductRow[]
+  productImages: Record<string, string | null>
   wmsAsnState: WmsTransferAsnState | null
   stockLevels: StockLevels
   skipGoodsInPairs: SkipGoodsInPair[]
@@ -963,7 +956,7 @@ function MobileTransferCard({
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const formatDate = (iso: string) => formatDateTime(iso, DATE_TIME_OPTS)
-  const imageMap = new Map(products.map((p) => [p.id, p.imageUrl]))
+  const imageMap = new Map(Object.entries(productImages))
   const [transfer, setTransfer] = useResyncedState(initial)
   const [expanded, setExpanded] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -1103,7 +1096,6 @@ function MobileTransferCard({
           <EditDraftForm
             transfer={transfer}
             warehouses={warehouses}
-            products={products}
             stockLevels={stockLevels}
             skipGoodsInPairs={skipGoodsInPairs}
             onSaved={(updated) => { setTransfer(updated); onUpdated(updated); setEditing(false) }}

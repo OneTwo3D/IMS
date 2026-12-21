@@ -45,7 +45,7 @@ To create a new order manually:
 
 1. Click **New Sales Order**
 2. Search for and select a customer
-3. Add products by searching your inventory
+3. Add products by searching your inventory (SKU, name, barcode or MPN across the whole catalogue; up to 20 matches; variable parents and non-inventory items are not offered)
 4. Set quantities, prices, and any discounts
 5. Add notes if needed
 6. Save the order

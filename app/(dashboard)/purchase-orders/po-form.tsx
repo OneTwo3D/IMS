@@ -21,7 +21,8 @@ import { previewPoLineMargins, type PoMarginPreview } from '@/app/actions/purcha
 import { updateProductListPrice } from '@/app/actions/product-list-price'
 import { parseDiscountInput as parseDiscount } from '@/lib/domain/purchasing/parse-discount'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, PurchaseUnitRow } from '@/app/actions/settings'
 import { ProductLink } from '@/components/inventory/product-link'
@@ -41,7 +42,8 @@ type Warehouse = { id: string; code: string; name: string; country?: string | nu
 
 type Props = {
   suppliers: SupplierRow[]
-  products: ProductRow[]
+  /** The products already on the order being edited (their tax category seeds the lines). The product search itself runs on the server. */
+  lineProducts?: PickerProduct[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
@@ -208,7 +210,7 @@ function trimPrice(p: string): string {
   return p.includes('.') ? p.replace(/0+$/, '').replace(/\.$/, '') : p
 }
 
-export function PoFormDialog({ suppliers, products, warehouses, currencies, taxRates: taxRatesProp, purchaseUnits, companyHomeCountry, onClose, existingPo, showMargin = false }: Props) {
+export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currencies, taxRates: taxRatesProp, purchaseUnits, companyHomeCountry, onClose, existingPo, showMargin = false }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const isEditMode = !!existingPo
@@ -372,7 +374,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
         : 1
       const displayQty = purchaseUnitId && l.purchaseUnitQty != null ? Number(l.purchaseUnitQty) : l.qty
       const displayUnitCost = purchaseUnitId ? preUnitCost * puFactor : preUnitCost
-      const product = products.find((p) => p.id === l.productId)
+      const product = lineProducts.find((p) => p.id === l.productId)
       const floorQty = Math.max(l.qtyReceived, l.qtyBilled, l.qtyReturned, 0)
       return {
         key: makeKey(),
@@ -402,6 +404,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
   })
   const [productSearch, setProductSearch] = useState('')
   const [showSearch, setShowSearch] = useState(false)
+  const productPicker = useProductPickerSearch('purchase-order', productSearch)
   const [lastPrices, setLastPrices] = useState<Record<string, { lastUnitCost: number; currency: string }>>({})
 
   const [error, setError] = useState('')
@@ -508,7 +511,7 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
     }
   }
 
-  function addProduct(p: ProductRow) {
+  function addProduct(p: PickerProduct) {
     if (lines.some((l) => l.productId === p.id)) return
     const productCategory = (p.taxCategory ?? 'STANDARD') as TaxCategory
     const resolved = resolveForCategory(productCategory)
@@ -766,11 +769,8 @@ export function PoFormDialog({ suppliers, products, warehouses, currencies, taxR
   }
   const baseMoney = (n: string) => formatMoney(Number(n), baseCurrency.symbol, baseCurrency.symbolPosition) // decimal-boundary-ok: display-only
 
-  const filteredProducts = products.filter((p) => {
-    if (!productSearch) return true
-    const q = productSearch.toLowerCase()
-    return p.sku.toLowerCase().includes(q) || p.name.toLowerCase().includes(q)
-  }).slice(0, 20)
+  // Server-side search (debounced), capped at 20 matches.
+  const filteredProducts = productPicker.results
 
   async function handleSubmit() {
     setError('')

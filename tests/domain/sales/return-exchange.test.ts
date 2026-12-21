@@ -163,5 +163,6 @@ test('the dialog sends no exchange unless the person switched it on, and the ord
   assert.match(client, /Confirm that the replacement items do not reach WooCommerce/)
   const page = await readFile('app/(dashboard)/sales/[id]/page.tsx', 'utf8')
   assert.match(page, /hasPermission\(session\.user\.role, 'sales\.refund'\)/)
-  assert.match(page, /exchangeOffer\?\.offered/)
+  assert.doesNotMatch(page, /listProducts/, 'the replacement search runs on the server, no catalogue is loaded by the page')
+  assert.match(client, /useProductPickerSearch\('exchange'/)
 })

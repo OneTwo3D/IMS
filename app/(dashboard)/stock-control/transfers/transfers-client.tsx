@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -13,32 +14,35 @@ import { TransferFormDialog } from './transfer-form'
 import type { SkipGoodsInPair } from './skip-goods-in-field'
 import { TransferList } from './transfer-list'
 import type { TransferRow } from '@/app/actions/transfers'
-import type { ProductRow } from '@/app/actions/products'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 
 type Warehouse = { id: string; code: string; name: string }
 
 type Props = {
   warehouses: Warehouse[]
-  products: ProductRow[]
+  productImages: Record<string, string | null>
   initialTransfers: TransferRow[]
   wmsAsnStates: Record<string, WmsTransferAsnState>
   stockLevels: Record<string, Record<string, StockLevelEntry>>
   skipGoodsInPairs: SkipGoodsInPair[]
 }
 
-export function TransfersClient({ warehouses, products, initialTransfers, wmsAsnStates, stockLevels, skipGoodsInPairs }: Props) {
+export function TransfersClient({ warehouses, productImages, initialTransfers, wmsAsnStates, stockLevels, skipGoodsInPairs }: Props) {
   const [transfers, setTransfers] = useResyncedState(initialTransfers)
   const [showCreate, setShowCreate] = useState(false)
+  const router = useRouter()
   const warehouseCount = warehouses.length
   const canCreateTransfer = warehouseCount >= 2
 
   function handleCreated(t: TransferRow) {
     setTransfers((prev) => [t, ...prev])
+    // The page no longer holds the whole catalogue, so a new transfer's products (images, stock) come from a fresh page load.
+    router.refresh()
   }
 
   function handleUpdated(t: TransferRow) {
     setTransfers((prev) => prev.map((x) => (x.id === t.id ? t : x)))
+    router.refresh()
   }
 
   return (
@@ -73,7 +77,7 @@ export function TransfersClient({ warehouses, products, initialTransfers, wmsAsn
       <TransferList
         transfers={transfers}
         warehouses={warehouses}
-        products={products}
+        productImages={productImages}
         wmsAsnStates={wmsAsnStates}
         stockLevels={stockLevels}
         skipGoodsInPairs={skipGoodsInPairs}
@@ -82,7 +86,6 @@ export function TransfersClient({ warehouses, products, initialTransfers, wmsAsn
       {showCreate && canCreateTransfer && (
         <TransferFormDialog
           warehouses={warehouses}
-          products={products}
           stockLevels={stockLevels}
           skipGoodsInPairs={skipGoodsInPairs}
           onCreated={handleCreated}

@@ -15,7 +15,8 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog'
 import { bulkAdjustStock, type BulkAdjustLine } from '@/app/actions/stock'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { AdjustmentReasonOption } from '@/app/actions/stock'
 import { getAdjustmentDefaultUnitCosts, type AdjustmentDefaultUnitCost } from '@/app/actions/stock'
 import { describeDefaultUnitCost } from '@/components/inventory/adjustment-default-cost'
@@ -26,7 +27,6 @@ type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
   warehouses: Warehouse[]
-  products: ProductRow[]
   reasons: AdjustmentReasonOption[]
   onClose: () => void
   /** o3d-0ypv9: switch `stock_adjustment_reason_cost_required`. Off (the default) renders the dialog exactly as before. */
@@ -46,7 +46,7 @@ type AdjLine = Omit<BulkAdjustLine, 'lineId' | 'qty' | 'note'> & {
   note: string
 }
 
-export function BulkAdjustmentDialog({ warehouses, products, reasons, onClose, reasonCostRequired = false }: Props) {
+export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostRequired = false }: Props) {
   const router = useRouter()
   const [lines, setLines] = useState<AdjLine[]>([])
   const [nextKey, setNextKey] = useState(0)
@@ -100,17 +100,11 @@ export function BulkAdjustmentDialog({ warehouses, products, reasons, onClose, r
     return () => { cancelled = true }
   }, [missingKey])
 
-  const searchResults = search.trim().length >= 1
-    ? products
-        .filter((p) =>
-          p.sku.toLowerCase().includes(search.toLowerCase()) ||
-          p.name.toLowerCase().includes(search.toLowerCase())
-        )
-        .filter((p) => !lines.some((l) => l.productId === p.id))
-        .slice(0, 8)
-    : []
+  // The search runs on the server (debounced): the page no longer loads the catalogue into the browser.
+  const picker = useProductPickerSearch('stock-adjustment', search, { limit: 8 })
+  const searchResults = picker.results.filter((p) => !lines.some((l) => l.productId === p.id))
 
-  function addProduct(p: ProductRow) {
+  function addProduct(p: PickerProduct) {
     setLines((prev) => [
       ...prev,
       { key: nextKey, productId: p.id, productSku: p.sku, productName: p.name, warehouseId: defaultWarehouseId, reasonId: reasons[0]?.id ?? '', qtyInput: '', note: '' },
@@ -136,7 +130,7 @@ export function BulkAdjustmentDialog({ warehouses, products, reasons, onClose, r
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
       setActiveIndex((i) => (i <= 0 ? searchResults.length - 1 : i - 1))
-    } else if (e.key === 'Enter' && activeIndex >= 0) {
+    } else if (e.key === 'Enter' && activeIndex >= 0 && searchResults[activeIndex]) {
       e.preventDefault()
       addProduct(searchResults[activeIndex])
     }
@@ -224,7 +218,7 @@ export function BulkAdjustmentDialog({ warehouses, products, reasons, onClose, r
                   ))}
                 </div>
               )}
-              {searchFocused && search.trim().length >= 1 && searchResults.length === 0 && (
+              {searchFocused && search.trim().length >= 1 && !picker.searching && searchResults.length === 0 && (
                 <div className="absolute z-20 top-full mt-1 w-full bg-background border border-border rounded-lg shadow-lg px-3 py-2 text-sm text-muted-foreground">No products found.</div>
               )}
             </div>
