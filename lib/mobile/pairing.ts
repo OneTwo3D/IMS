@@ -8,6 +8,7 @@ import { checkRateLimit, clearRateLimit } from '@/lib/security/rate-limit'
 
 export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 export const PAIRING_CODE_LENGTH = 10
+const PAIRING_CODE_PATTERN = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]+$/
 export const PAIRING_CODE_TTL_MS = 600_000
 export const PAIR_RATE_LIMIT = { max: 5, windowMs: 300_000 } as const
 /**
@@ -52,7 +53,7 @@ export function normalisePairingCode(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const code = raw.replace(/[\s-]/g, '').toUpperCase()
   if (code.length !== PAIRING_CODE_LENGTH) return null
-  return [...code].every((ch) => PAIRING_CODE_ALPHABET.includes(ch)) ? code : null
+  return PAIRING_CODE_PATTERN.test(code) ? code : null
 }
 
 const tooMany = () => new MobileApiError(429, 'rate_limited', 'Too many pairing attempts. Try again in a few minutes.')

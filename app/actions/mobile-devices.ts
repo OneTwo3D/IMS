@@ -37,7 +37,7 @@ export async function createPairingCode(): Promise<
     const issuer = await db.user.findUnique({ where: { id: session.user.id }, select: { sessionVersion: true } })
     if (!issuer) return { ok: false, message: 'Your account could not be found.' }
     await setAuthToken(pairingTokenKey(code), encodePairingGrant({ u: session.user.id, v: issuer.sessionVersion, t: Date.now() }), PAIRING_CODE_TTL_MS)
-    const qrDataUrl = await QRCode.toDataURL(JSON.stringify({ v: MOBILE_API_VERSION, url, code }), { margin: 1, width: 280 })
+    const qrDataUrl = await QRCode.toDataURL(JSON.stringify({ v: MOBILE_API_VERSION, url, code }), { width: 280 })
     await logActivity({
       entityType: 'USER', entityId: session.user.id, action: 'mobile_pairing_code_created', tag: 'auth',
       description: 'Created a scanner pairing code', userId: session.user.id,

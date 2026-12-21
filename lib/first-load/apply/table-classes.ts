@@ -90,6 +90,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   order_allocations: { kind: 'MUST_BE_EMPTY', reason: 'sales-order stock allocations' },
   organisations: { kind: 'CONFIG_ALLOWED', reason: 'the company record (base currency); seeded' },
   outbound_shadow_writes: { kind: 'MUST_BE_EMPTY', reason: 'outbound-write shadow record' },
+  mobile_devices: { kind: 'CONFIG_ALLOWED', reason: 'paired scanners: operator device credentials (token hash only), paired on the live system, never imported' },
   passkeys: { kind: 'CONFIG_ALLOWED', reason: 'operator login credentials' },
   payments: { kind: 'MUST_BE_EMPTY', reason: 'payments records: business data this runner never writes' },
   product_categories: { kind: 'RUNNER_WRITES', reason: 'categories created by the products importer' },
