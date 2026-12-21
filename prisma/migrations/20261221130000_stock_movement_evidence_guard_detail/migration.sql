@@ -60,7 +60,7 @@ BEGIN
             NEW.id, NEW.type, NEW."productId", COALESCE(NEW."toWarehouseId", '<null>'), NEW.qty,
             COALESCE(NEW."referenceType", '<null>'), COALESCE(NEW."referenceId", '<null>'),
             COALESCE(layers_for_product_warehouse, 0), COALESCE(layers_with_matching_qty, 0)),
-          HINT = 'Create the cost layer in the same transaction before the stock movement, and set referenceType/referenceId on the movement to the purchase order, production order or adjustment that owns the layer. An inbound movement needs a destination warehouse (toWarehouseId).';
+          HINT = 'Create the cost layer in the same transaction (the check runs at commit, so before or after the movement), and set referenceType/referenceId on the movement to the purchase order, production order or adjustment that owns the layer. An inbound movement needs a destination warehouse (toWarehouseId).';
     END IF;
   END IF;
 
@@ -94,7 +94,7 @@ BEGIN
           NEW.id, NEW.type, NEW."productId", COALESCE(NEW."fromWarehouseId", '<null>'),
           COALESCE(NEW."toWarehouseId", '<null>'), NEW.qty,
           COALESCE(NEW."referenceType", '<null>'), COALESCE(NEW."referenceId", '<null>')),
-        HINT = 'Write the cogs_entries row for this movement in the same transaction before the stock movement is inserted or updated.';
+        HINT = 'Write the cogs_entries row for this movement in the same transaction. The check runs at commit, so the row may be written before or after the movement.';
   END IF;
 
   RETURN NEW;
