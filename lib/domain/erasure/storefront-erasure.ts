@@ -360,7 +360,9 @@ export function createStorefrontErasureStep(userId: string | null) {
       // every address of this record completed in THIS request: the proof the erasure record is built from
       if (memberSent > 0) sentNow += 1
       // an order email or a storefront account that was not addressed leaves part of the person's data at the storefront: not a plain "erased"
-      summary.verdicts.set(m.id, plan.skipped > 0 || plan.skippedAccounts > 0 ? 'addresses-skipped' : kept ? 'propagated-items-kept' : 'propagated')
+      const addressesSkipped = plan.skipped > 0 || plan.skippedAccounts > 0
+      // both conditions can hold: neither may hide the other, so the combination has its own verdict
+      summary.verdicts.set(m.id, addressesSkipped && kept ? 'addresses-skipped-items-kept' : addressesSkipped ? 'addresses-skipped' : kept ? 'propagated-items-kept' : 'propagated')
     }
     if (asked > 0) summary.mode = 'storefront'
     return null

@@ -240,5 +240,6 @@ test('the propagated verdict label names the system it belongs to, not always th
   assert.equal(erasureVerdictLabel('warehouse', 'propagated'), 'Erased at the warehouse (request completed)')
   assert.ok(!/storefront/i.test(erasureVerdictLabel('accounting', 'propagated-items-kept')))
   assert.ok(!/storefront/i.test(erasureVerdictLabel('carrierPortal', 'addresses-skipped')))
+  assert.equal(erasureVerdictLabel('storefront', 'addresses-skipped-items-kept'), 'Partly erased at the storefront: some order addresses or storefront accounts were not sent, and the shop kept some data')
   for (const v of ERASURE_SYSTEM_VERDICTS) assert.notEqual(erasureVerdictLabel('warehouse', v), v, `no label for ${v}`)
 })

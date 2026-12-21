@@ -19,6 +19,7 @@ export function erasureVerdictLabel(system: string, verdict: string): string {
   const what = system === 'storefront' ? 'order addresses or storefront accounts' : 'data'
   if (verdict === 'propagated') return `Erased at ${at} (request completed)`
   if (verdict === 'addresses-skipped') return `Partly erased at ${at}: some ${what} were not sent`
+  if (verdict === 'addresses-skipped-items-kept') return `Partly erased at ${at}: some ${what} were not sent, and ${system === 'storefront' ? 'the shop' : 'the system'} kept some data`
   if (verdict === 'propagated-items-kept') return `Erased at ${at}, but ${system === 'storefront' ? 'the shop' : 'the system'} kept some data`
   return verdict
 }
