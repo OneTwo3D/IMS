@@ -48,7 +48,8 @@ import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import { resolveSalesOrderDeleteBlock } from '@/lib/domain/sales/order-delete-affordance'
 import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditScope } from '@/lib/domain/sales/order-edit-affordance'
-import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, type ExchangeCatalogueRow } from '@/lib/domain/sales/return-exchange'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
+import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
 import { SoFormDialog } from '../so-form'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
@@ -154,8 +155,6 @@ type Props = {
   editForm?: Omit<ComponentProps<typeof SoFormDialog>, 'order' | 'onClose' | 'warehouses' | 'currencies'>
   /** Whether the refund dialog may record an exchange for this order (null for a person who cannot refund). */
   exchangeOffer?: ReturnExchangeOffer | null
-  /** The replacement products the refund dialog searches; empty unless the exchange is offered. */
-  exchangeCatalogue?: ExchangeCatalogueRow[]
   /** o3d-ngmt.21: whether to offer deleting the synced invoice, or why not. Undefined = nothing to show. */
   invoiceDeleteState?: DocumentDeleteUiState
   /** SO-to-PO pegging: this order's live pegs. */
@@ -204,7 +203,7 @@ function moneyViewOrderOf(so: SoDetail): MoneyViewOrder & { fxRateToBase: number
 // ---------------------------------------------------------------------------
 // Refund dialog
 // ---------------------------------------------------------------------------
-function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, exchangeCatalogue, conditionCheck = false, onClose }: { order: SoDetail; warehouses: WarehouseInfo[]; returnReasons: ReturnReason[]; sym: string; exchangeOffer: ReturnExchangeOffer | null; exchangeCatalogue: ExchangeCatalogueRow[]; conditionCheck?: boolean; onClose: () => void }) {
+function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, conditionCheck = false, onClose }: { order: SoDetail; warehouses: WarehouseInfo[]; returnReasons: ReturnReason[]; sym: string; exchangeOffer: ReturnExchangeOffer | null; conditionCheck?: boolean; onClose: () => void }) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [reason, setReason] = useState('')
@@ -247,7 +246,11 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, ex
   const difference = exchangeOn && exchangePreview?.success && exchangePreview.replacementGross != null
     ? exchangeDifference({ replacementGross: exchangePreview.replacementGross, creditNoteGross: totalRefund.gross })
     : null
-  const exchangeMatches = exchangeSearch.trim().length < 2 ? [] : exchangeCatalogue.filter((p) => !exchangeLines.some((l) => l.productId === p.id) && `${p.sku} ${p.name}`.toLowerCase().includes(exchangeSearch.trim().toLowerCase())).slice(0, 8)
+  // The replacement search runs on the server (debounced, two characters or more), so the order page never loads the catalogue. The
+  // same rules as before apply: sellable stocked products, each starting at its price on this order's basis.
+  const exchangePicker = useProductPickerSearch('exchange', exchangeSearch.trim().length < 2 ? '' : exchangeSearch, { limit: 8 })
+  const exchangeMatches = buildExchangeCatalogue(exchangePicker.results, { pricesIncludeVat: order.pricesIncludeVat, taxRatePercent: order.taxRatePercent, fxRateToBase: order.fxRateToBase })
+    .filter((p) => !exchangeLines.some((l) => l.productId === p.id))
   function handleConfirm() {
     setError('')
     setWarning('')
@@ -1269,7 +1272,7 @@ function ShipmentsPanel({
 // ---------------------------------------------------------------------------
 // Main detail
 // ---------------------------------------------------------------------------
-export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, exchangeCatalogue = [], pegs = [], invoiceDeleteState }: Props) {
+export function SoDetailClient({ order: so, warehouses, returnReasons = [], returnConditionCheckEnabled = false, returnsInTransitEnabled = false, currencies, externalOrderLinks, wmsOrderStatus, wmsPushState, mergeCandidate, mergeHold = null, shopRefundDue, stockLevels, initialAllocations, initialShipments, fulfillmentRequirements, carriers, deliveryTrackingEnabled, accountingAvailable, accountingInvoiceUrlTemplate, accountingSyncEnabled, currentUserRole, rejectedAccountingSyncs, paidWithoutInvoice, quoteEmailEnabled = false, editForm, exchangeOffer = null, pegs = [], invoiceDeleteState }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -2622,7 +2625,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
       {/* Dialogs */}
       {deleteTarget && <DeleteRefundDialog refund={deleteTarget} onClose={() => setDeleteTarget(null)} />}
-      {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} exchangeCatalogue={exchangeCatalogue} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
+      {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
       {showNotes && <NotesDialog order={so} onClose={() => setShowNotes(false)} />}
       {showAddresses && editScope.scope === 'ADDRESS_NOTES' && <AddressesDialog order={so} onClose={() => setShowAddresses(false)} />}
       {showEdit && editForm && editScope.scope === 'FULL' && (

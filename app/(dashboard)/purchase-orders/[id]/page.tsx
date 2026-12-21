@@ -7,7 +7,7 @@ import { getRejectedAccountingDocumentUpdateWarnings } from '@/app/actions/accou
 import { getWmsPurchaseOrderAsnState } from '@/app/actions/wms-asn'
 import { unsupportedWmsAsnState } from '@/lib/connectors/wms/asn-types'
 import { getSuppliers } from '@/app/actions/suppliers'
-import { listProducts } from '@/app/actions/products'
+import { getPickerProductsByIds } from '@/app/actions/product-picker'
 import { getWarehouses } from '@/app/actions/stock'
 import { getCurrencies } from '@/app/actions/currencies'
 import { getTaxRates, getPurchaseUnits, getSetting } from '@/app/actions/settings'
@@ -41,10 +41,9 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
   const { id } = await params
   const session = await getSession()
   const showMargin = !!session && hasPermission(session.user.role, 'inventory.prices')
-  const [po, suppliers, productsResult, warehouses, currencies, taxRates, purchaseUnits, billUrlTemplate, organisation, carriersJson, accountingSettings, accountingAvailable, wmsAsnState, poEmailEnabled] = await Promise.all([
+  const [po, suppliers, warehouses, currencies, taxRates, purchaseUnits, billUrlTemplate, organisation, carriersJson, accountingSettings, accountingAvailable, wmsAsnState, poEmailEnabled] = await Promise.all([
     getPurchaseOrder(id),
     getSuppliers(),
-    listProducts({ pageSize: 1000, type: 'ALL', active: 'true' }),
     getWarehouses(),
     getCurrencies(true),
     getTaxRates(),
@@ -114,9 +113,9 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
       .map(([lineId, unit]) => [lineId, unit.toNumber()]))
     : undefined
 
-  const products = productsResult.products.filter(
-    (p) => !['VARIABLE', 'NON_INVENTORY', 'KIT'].includes(p.type) && (p.lifecycleStatus === 'ACTIVE' || p.lifecycleStatus === 'DRAFT'),
-  )
+  // Only the products on this order's lines are read (the edit dialog takes each line's tax category from them); the dialog's
+  // product search runs on the server as the user types.
+  const { products: lineProducts } = await getPickerProductsByIds({ ids: po.lines.map((l) => l.productId), withFigures: false })
 
   return (
     <div className="space-y-4">
@@ -126,7 +125,7 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
         </Link>
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>
       </div>
-      <PoDetailClient po={po} suppliers={suppliers} products={products} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} isAdmin={session?.user.role === 'ADMIN'} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} />
+      <PoDetailClient po={po} suppliers={suppliers} lineProducts={lineProducts} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} isAdmin={session?.user.role === 'ADMIN'} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} />
       {showPrepaymentFx && (
         <PoPrepaymentFxCard poId={po.id} poReference={po.reference} currency={po.currency} baseCurrency={baseCurrency} fx={prepaymentFx} canRead={!!session && hasPermission(session.user.role, 'purchasing.invoice')} />
       )}

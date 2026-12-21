@@ -5,7 +5,6 @@ import { Plus, Ship } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { PoListResult } from '@/app/actions/purchase-orders'
 import type { SupplierRow } from '@/app/actions/suppliers'
-import type { ProductRow } from '@/app/actions/products'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, PurchaseUnitRow } from '@/app/actions/settings'
 import { CsvBar } from '@/components/ui/csv-bar'
@@ -21,7 +20,6 @@ type GoodsPo = { id: string; reference: string; supplierName: string; totalForei
 type Props = {
   list: PoListResult
   suppliers: SupplierRow[]
-  products: ProductRow[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
@@ -32,7 +30,7 @@ type Props = {
   showMargin?: boolean
 }
 
-export function PurchaseOrdersClient({ list, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, goodsPos, companyHomeCountry, showMargin }: Props) {
+export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, taxRates, purchaseUnits, goodsPos, companyHomeCountry, showMargin }: Props) {
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
   const [showFreight, setShowFreight] = useState(false)
@@ -61,7 +59,6 @@ export function PurchaseOrdersClient({ list, suppliers, products, warehouses, cu
       {showCreate && (
         <PoFormDialog
           suppliers={suppliers}
-          products={products}
           warehouses={warehouses}
           currencies={currencies}
           taxRates={taxRates}

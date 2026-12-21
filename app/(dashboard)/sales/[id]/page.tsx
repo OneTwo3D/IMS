@@ -7,7 +7,7 @@ import { getReturnReasons } from '@/app/actions/return-reasons'
 import { getWarehouses, getScopedStockLevelMap, getAvgCogsMap } from '@/app/actions/stock'
 import { getCurrencies } from '@/app/actions/currencies'
 import { getSetting, getTaxRates, getUsers } from '@/app/actions/settings'
-import { listProducts } from '@/app/actions/products'
+import { getPickerProductsByIds } from '@/app/actions/product-picker'
 import { getCustomers } from '@/app/actions/customers'
 import { getOrganisation } from '@/app/actions/company'
 import { getOrderAllocations, getOrderFulfillmentRequirements, getOrderShipments } from '@/app/actions/allocation'
@@ -27,7 +27,6 @@ import { documentDeleteUiStates } from '@/lib/domain/accounting/document-delete-
 import { getCustomFieldCardData } from '@/app/actions/custom-fields'
 import { CustomFieldsCard } from '@/components/custom-fields/custom-fields-card'
 import { shouldWarnPaidWithoutInvoice } from '@/lib/domain/sales/paid-without-invoice'
-import { buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
 import { listOrderAttachments, canEditOrderAttachments, canViewOrderAttachments } from '@/lib/domain/order-attachments'
 import { OrderAttachmentsCard } from '@/components/orders/order-attachments-card'
 import { getSalesOrderPegs } from '@/app/actions/pegging'
@@ -95,18 +94,15 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   // The Send quote button exists only while the Settings switch is on (default off).
   const quoteEmailEnabled = so.isQuote ? await isSalesQuoteEmailEnabled() : false
   const customFields = await getCustomFieldCardData('SALES_ORDER', id)
-  const editForm = so.status === 'DRAFT' ? await loadEditFormData(session) : undefined
+  const editForm = so.status === 'DRAFT' ? await loadEditFormData(session, so) : undefined
   // o3d-ngmt.21: the Delete control for a synced invoice — shown only for a user who may process sales, with the switch on, and for a document that reached Xero.
   const invoiceDeleteState = (await documentDeleteUiStates('SALES_INVOICE', [so.id], hasPermission(session.user.role, 'sales.process')))[so.id]
 
   // The unproven cancelled invoice rows a verification could lift: offered to an Admin or Manager only (the action enforces the same).
   const verifyAbsentCandidates = (VERIFY_ABSENT_ROLES as readonly string[]).includes(session.user.role) ? await getVerifyAbsentCandidates(id) : []
 
-  // EXCHANGES INSIDE A RETURN: the refund dialog's replacement section. Asked only of a person who may refund; the catalogue is loaded only when the section is actually offered (switched on, permitted, no gate blocks it).
+  // EXCHANGES INSIDE A RETURN: the refund dialog's replacement section. Asked only of a person who may refund. The replacement search runs on the server as the person types, so no catalogue is loaded here.
   const exchangeOffer = hasPermission(session.user.role, 'sales.refund') ? await getReturnExchangeOffer(id) : null
-  const exchangeCatalogue = exchangeOffer?.offered
-    ? buildExchangeCatalogue((await listProducts({ pageSize: 1000, type: 'ALL', active: 'true' })).products, { pricesIncludeVat: so.pricesIncludeVat, taxRatePercent: so.taxRatePercent, fxRateToBase: so.fxRateToBase })
-    : []
 
   return (
     <div className="space-y-4">
@@ -144,7 +140,6 @@ export default async function SalesOrderDetailPage({ params }: Props) {
         quoteEmailEnabled={quoteEmailEnabled}
         editForm={editForm}
         exchangeOffer={exchangeOffer}
-        exchangeCatalogue={exchangeCatalogue}
         invoiceDeleteState={invoiceDeleteState}
         pegs={pegs}
       />
@@ -159,25 +154,20 @@ export default async function SalesOrderDetailPage({ params }: Props) {
   )
 }
 
-async function loadEditFormData(session: Awaited<ReturnType<typeof requireAuth>>) {
-  const [{ products }, warehouses, taxRates, customers, avgCogs, users, organisation] = await Promise.all([
-    listProducts({ pageSize: 1000, type: 'ALL', active: 'true' }),
-    getWarehouses(),
+async function loadEditFormData(session: Awaited<ReturnType<typeof requireAuth>>, so: NonNullable<Awaited<ReturnType<typeof getSalesOrder>>>) {
+  // Only the products already on the order are read here (tax category for the lines, stock and cost for the line table). The
+  // form's product search runs on the server as the user types, so the catalogue is never loaded into the page.
+  const lineProductIds = Array.from(new Set(so.lines.map((line) => line.productId).filter((productId): productId is string => Boolean(productId))))
+  const [{ products: lineProducts, stockLevels }, taxRates, customers, avgCogs, users, organisation] = await Promise.all([
+    getPickerProductsByIds({ ids: lineProductIds }),
     getTaxRates(),
     getCustomers(),
-    getAvgCogsMap(),
+    getAvgCogsMap(lineProductIds),
     getUsers(),
     getOrganisation(),
   ])
-  const stockable = products.filter(
-    (p) => !['VARIABLE', 'NON_INVENTORY'].includes(p.type) && (p.lifecycleStatus === 'ACTIVE' || p.lifecycleStatus === 'EOL'),
-  )
-  const stockLevels = await getScopedStockLevelMap({
-    productIds: stockable.map((product) => product.id),
-    warehouseIds: warehouses.map((warehouse) => warehouse.id),
-  })
   return {
-    products: stockable,
+    lineProducts,
     taxRates,
     customers,
     avgCogs,

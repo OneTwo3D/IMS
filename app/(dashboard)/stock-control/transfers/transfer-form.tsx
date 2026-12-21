@@ -16,7 +16,8 @@ import {
 import { createTransfer, type TransferRow } from '@/app/actions/transfers'
 import { SkipGoodsInField, qualifiesForSkipGoodsIn, type SkipGoodsInPair } from './skip-goods-in-field'
 import { ProductLink } from '@/components/inventory/product-link'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
@@ -25,7 +26,6 @@ type StockLevels = Record<string, Record<string, StockLevelEntry>>
 
 type Props = {
   warehouses: Warehouse[]
-  products: ProductRow[]
   stockLevels: StockLevels
   skipGoodsInPairs: SkipGoodsInPair[]
   onCreated: (t: TransferRow) => void
@@ -54,7 +54,7 @@ function StockCell({ entry, dim, label }: { entry: StockLevelEntry; dim?: boolea
   )
 }
 
-export function TransferFormDialog({ warehouses, products, stockLevels, skipGoodsInPairs, onCreated, onClose }: Props) {
+export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels, skipGoodsInPairs, onCreated, onClose }: Props) {
   const [fromId, setFromId] = useState(() => pickDefaultWarehouseId(warehouses))
   // The destination is the first active warehouse that is not the source (the flagged default when it is not the source).
   const [toId, setToId] = useState(() => pickDefaultWarehouseId(warehouses, pickDefaultWarehouseId(warehouses)))
@@ -68,21 +68,17 @@ export function TransferFormDialog({ warehouses, products, stockLevels, skipGood
   const [error, setError] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
 
+  // The search runs on the server (debounced); the stock of each match arrives with it and is kept for the lines.
+  const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8 })
+  const stockLevels = picker.stockLevels
+
   function stockAt(productId: string, warehouseId: string): StockLevelEntry {
     return stockLevels[productId]?.[warehouseId] ?? { total: 0, available: 0 }
   }
 
-  const searchResults = search.trim().length >= 1
-    ? products
-        .filter((p) =>
-          p.sku.toLowerCase().includes(search.toLowerCase()) ||
-          p.name.toLowerCase().includes(search.toLowerCase())
-        )
-        .filter((p) => !lines.some((l) => l.productId === p.id))
-        .slice(0, 8)
-    : []
+  const searchResults = picker.results.filter((p) => !lines.some((l) => l.productId === p.id))
 
-  function addProduct(p: ProductRow) {
+  function addProduct(p: PickerProduct) {
     setLines((prev) => [...prev, { key: nextKey, productId: p.id, sku: p.sku, productName: p.name, qty: 0 }])
     setNextKey((k) => k + 1)
     setSearch('')
@@ -172,7 +168,7 @@ export function TransferFormDialog({ warehouses, products, stockLevels, skipGood
                   ))}
                 </div>
               )}
-              {searchFocused && search.trim().length >= 1 && searchResults.length === 0 && (
+              {searchFocused && search.trim().length >= 1 && !picker.searching && searchResults.length === 0 && (
                 <div className="absolute z-20 top-full mt-1 w-full bg-background border border-border rounded-lg shadow-lg px-3 py-2 text-sm text-muted-foreground">
                   No products found.
                 </div>

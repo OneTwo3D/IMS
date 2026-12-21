@@ -4,7 +4,6 @@ import { useState } from 'react'
 import { Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { SoListResult } from '@/app/actions/sales'
-import type { ProductRow } from '@/app/actions/products'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow } from '@/app/actions/settings'
 import type { CustomerRow } from '@/app/actions/customers'
@@ -20,7 +19,6 @@ type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
   list: SoListResult
-  products: ProductRow[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
@@ -32,7 +30,7 @@ type Props = {
   companyHomeCountry?: string | null
 }
 
-export function SalesPageClient({ list, products, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry }: Props) {
+export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry }: Props) {
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
 
@@ -55,7 +53,6 @@ export function SalesPageClient({ list, products, warehouses, currencies, taxRat
       <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} />
       {showCreate && (
         <SoFormDialog
-          products={products}
           warehouses={warehouses}
           currencies={currencies}
           taxRates={taxRates}

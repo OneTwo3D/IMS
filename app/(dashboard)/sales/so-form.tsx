@@ -12,7 +12,8 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@
 import { createSalesOrder, updateSalesOrder, type SoDetail } from '@/app/actions/sales'
 import { DEFAULT_QUOTE_VALIDITY_DAYS, addDaysYmd, ymdInZone } from '@/lib/domain/sales/sales-quote'
 import { createCustomer, type CustomerRow, type AddressData } from '@/app/actions/customers'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, UserOption } from '@/app/actions/settings'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
@@ -31,11 +32,13 @@ import { defaultWarehouseId as pickDefaultWarehouseId } from '@/lib/warehouse-de
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
-  products: ProductRow[]
+  /** The products already on the order being edited (their tax category seeds the lines). The product search itself runs on the server. */
+  lineProducts?: PickerProduct[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
   customers: CustomerRow[]
+  /** Stock and average cost for the products already on the order; products added through the search bring their own. */
   stockLevels: Record<string, Record<string, StockLevelEntry>>
   avgCogs: Record<string, number> | null
   users: UserOption[]
@@ -149,7 +152,7 @@ function formatAddr(a: AddressData | null): string {
 }
 
 /** The form lines for a saved order. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited. */
-function editLinesFromOrder(order: SoDetail, products: ProductRow[], taxRates: TaxRateRow[], homeCountry: string | null): LineItem[] {
+function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null): LineItem[] {
   const selected = taxRates.find((t) => t.active && t.name === order.taxRateName)
   const orderDefault = { id: selected?.id ?? null, name: selected?.name ?? null, rate: selected?.rate ?? 0 }
   const country = (order.shippingAddress as { country?: string | null } | null)?.country
@@ -185,7 +188,7 @@ function editShippingFromOrder(order: SoDetail): number {
   return Math.round(gross * 100) / 100
 }
 
-export function SoFormDialog({ products, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, order, onClose }: Props) {
+export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRates, customers, stockLevels: initialStockLevels, avgCogs: initialAvgCogs, users, currentUserName, companyHomeCountry, order, onClose }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const baseCurrency = useBaseCurrency()
@@ -236,9 +239,13 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
   const [pricesIncludeVat, setPricesIncludeVat] = useState(order ? order.pricesIncludeVat : true)
 
   // Lines
-  const [lines, setLines] = useState<LineItem[]>(() => (order ? editLinesFromOrder(order, products, taxRates, companyHomeCountry ?? null) : []))
+  const [lines, setLines] = useState<LineItem[]>(() => (order ? editLinesFromOrder(order, lineProducts, taxRates, companyHomeCountry ?? null) : []))
   const [productSearch, setProductSearch] = useState('')
   const [showSearch, setShowSearch] = useState(false)
+  // Server-side search (debounced, capped at 20); stock and cost for each match arrive with it and are kept for the lines.
+  const productPicker = useProductPickerSearch('sales-order', productSearch, { stockLevels: initialStockLevels, avgCogs: initialAvgCogs })
+  const stockLevels = productPicker.stockLevels
+  const avgCogs = productPicker.avgCogs
 
   // Shipping, fees & discount
   // The order stores shipping (+ fees) NET and as one figure; the form shows it as entered (gross when prices include VAT) with no separate fee rows.
@@ -368,7 +375,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
     }
   }
 
-  function addProduct(p: ProductRow) {
+  function addProduct(p: PickerProduct) {
     if (lines.some((l) => l.productId === p.id)) return
     const resolved = resolveForCategory(p.taxCategory)
     const lineRate = resolved.taxRateValue
@@ -562,11 +569,7 @@ export function SoFormDialog({ products, warehouses, currencies, taxRates, custo
   const totalLineDiscounts = lines.reduce((s, l) => s + parseDiscount(l.discount, l.qty * l.unitPrice), 0)
   const totalAllDiscounts = totalLineDiscounts + orderDiscountAmount
 
-  const filteredProducts = products.filter((p) => {
-    if (!productSearch) return true
-    const q = productSearch.toLowerCase()
-    return p.sku.toLowerCase().includes(q) || p.name.toLowerCase().includes(q)
-  }).slice(0, 20)
+  const filteredProducts = productPicker.results
 
   function handleSubmit(isDraft: boolean = false, shopDesyncAcknowledged: boolean = false, asQuote: boolean = false) {
     setError('')

@@ -17,14 +17,12 @@ import {
 import { importAdjustmentsCsv, importOpeningStockCsv } from '@/app/actions/import'
 import { BulkAdjustmentDialog } from '../bulk-adjustment-form'
 import { AdjustmentHistory } from '../adjustment-history'
-import type { ProductRow } from '@/app/actions/products'
 import type { AdjustmentReasonOption, AdjustmentMovementRow } from '@/app/actions/stock'
 
 type Warehouse = { id: string; code: string; name: string }
 
 type Props = {
   warehouses: Warehouse[]
-  products: ProductRow[]
   reasons: AdjustmentReasonOption[]
   history: AdjustmentMovementRow[]
   /** o3d-0ypv9: switch `stock_adjustment_reason_cost_required` (off by default). */
@@ -117,7 +115,7 @@ function StockLevelsExportMenu({ warehouses }: { warehouses: Warehouse[] }) {
   )
 }
 
-export function StockAdjustmentsClient({ warehouses, products, reasons, history, reasonCostRequired = false }: Props) {
+export function StockAdjustmentsClient({ warehouses, reasons, history, reasonCostRequired = false }: Props) {
   const [showCreate, setShowCreate] = useState(false)
 
   return (
@@ -144,7 +142,6 @@ export function StockAdjustmentsClient({ warehouses, products, reasons, history,
       {showCreate && (
         <BulkAdjustmentDialog
           warehouses={warehouses}
-          products={products}
           reasons={reasons}
           reasonCostRequired={reasonCostRequired}
           onClose={() => setShowCreate(false)}

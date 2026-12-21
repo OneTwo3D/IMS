@@ -1,0 +1,77 @@
+import type { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
+
+/**
+ * The shared product-picker search: which products each picker may offer, and how a typed query matches. Pure, so the
+ * server action and its tests share one definition. Every picker (stock transfers, stock adjustments, purchase orders,
+ * sales orders, return exchanges) searches the catalogue on the server with one of these profiles; none of them loads the
+ * whole catalogue into the browser.
+ */
+
+/** The most rows one search returns. The pickers show a short list, so a longer one only costs payload. */
+export const PICKER_SEARCH_LIMIT = 20
+
+export type ProductPickerProfile = 'stock-transfer' | 'stock-adjustment' | 'purchase-order' | 'sales-order' | 'exchange'
+
+type ProfileRule = { excludeTypes: readonly ProductType[]; lifecycle: readonly ProductLifecycleStatus[] }
+
+const STOCKED_ONLY: readonly ProductType[] = ['VARIABLE', 'NON_INVENTORY', 'KIT']
+const SELLABLE: readonly ProductType[] = ['VARIABLE', 'NON_INVENTORY']
+
+/** The rules each picker had when it filtered a preloaded list: the type exclusions and the lifecycle statuses on offer. */
+export const PICKER_PROFILES: Readonly<Record<ProductPickerProfile, ProfileRule>> = {
+  'stock-transfer': { excludeTypes: STOCKED_ONLY, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
+  'stock-adjustment': { excludeTypes: STOCKED_ONLY, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
+  'purchase-order': { excludeTypes: STOCKED_ONLY, lifecycle: ['ACTIVE', 'DRAFT'] },
+  'sales-order': { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
+  exchange: { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
+}
+
+export function isPickerProfile(value: unknown): value is ProductPickerProfile {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PICKER_PROFILES, value)
+}
+
+const MAX_QUERY_LENGTH = 200
+const MAX_TOKENS = 6
+
+/** Whitespace-separated words of the query, lower-cased is left to the database (mode: insensitive). Empty for a blank query. */
+export function pickerQueryTokens(query: string): string[] {
+  return query.trim().slice(0, MAX_QUERY_LENGTH).split(/\s+/).filter(Boolean).slice(0, MAX_TOKENS)
+}
+
+/** The profile's own rules: right types, right lifecycle (so archived and discontinued products never appear). */
+export function pickerProfileWhere(profile: ProductPickerProfile): Prisma.ProductWhereInput {
+  const rule = PICKER_PROFILES[profile]
+  return {
+    type: { notIn: [...rule.excludeTypes] },
+    lifecycleStatus: { in: [...rule.lifecycle] },
+  }
+}
+
+/** Every word must match the SKU, name, barcode (GTIN) or MPN, case-insensitively. */
+export function buildPickerSearchWhere(profile: ProductPickerProfile, query: string): Prisma.ProductWhereInput {
+  const tokens = pickerQueryTokens(query)
+  return {
+    AND: [
+      pickerProfileWhere(profile),
+      ...tokens.map((token): Prisma.ProductWhereInput => ({
+        OR: [
+          { sku: { contains: token, mode: 'insensitive' } },
+          { name: { contains: token, mode: 'insensitive' } },
+          { barcode: { contains: token, mode: 'insensitive' } },
+          { mpn: { contains: token, mode: 'insensitive' } },
+        ],
+      })),
+    ],
+  }
+}
+
+/** The best matches: a SKU that starts with the whole query, or a barcode that equals it (a scanned code). Shown first. */
+export function buildPickerBestMatchWhere(profile: ProductPickerProfile, query: string): Prisma.ProductWhereInput {
+  const q = query.trim().slice(0, MAX_QUERY_LENGTH)
+  return {
+    AND: [
+      pickerProfileWhere(profile),
+      { OR: [{ sku: { startsWith: q, mode: 'insensitive' } }, { barcode: { equals: q, mode: 'insensitive' } }] },
+    ],
+  }
+}

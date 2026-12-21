@@ -884,13 +884,15 @@ export async function getScopedStockLevelMap(scope: StockLevelMapScope = {}): Pr
  * it is intentionally left as Number() math (4ve5: verified display-only, no drift
  * risk). Anything that posts to accounting must use the Decimal engine instead.
  */
-export async function getAvgCogsMap(): Promise<Record<string, number> | null> {
+export async function getAvgCogsMap(productIds?: string[]): Promise<Record<string, number> | null> {
   const session = await requireInternalUser()
   // Unit costs are the Gross Margin report's data: the sales-order form's COGS/margin estimate is for the roles
   // that may read that report. `null` tells the form to hide the estimate, not to show a zero cost.
   if (!canViewDashboardCostFigures(session.user.role)) return null
+  // `productIds` scopes the read to the products on screen (the pickers); an empty list reads nothing, no list reads every product.
+  if (productIds && productIds.length === 0) return {}
   const layers = await db.costLayer.findMany({
-    where: { remainingQty: { gt: 0 } },
+    where: { remainingQty: { gt: 0 }, ...(productIds ? { productId: { in: productIds } } : {}) },
     select: { productId: true, remainingQty: true, unitCostBase: true },
   })
   const totals: Record<string, { cost: number; qty: number }> = {}

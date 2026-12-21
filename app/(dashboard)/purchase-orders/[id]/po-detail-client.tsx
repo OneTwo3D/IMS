@@ -51,7 +51,7 @@ import type { RejectedAccountingDocumentUpdateWarning } from '@/lib/domain/accou
 import type { PurchaseOrderOverBillingSummary } from '@/lib/domain/purchasing/purchasing-reversal-alerts'
 import type { PrepaidReconciliationSummary } from '@/lib/domain/purchasing/prepaid-reconciliation'
 import type { SupplierRow } from '@/app/actions/suppliers'
-import type { ProductRow } from '@/app/actions/products'
+import type { PickerProduct } from '@/app/actions/product-picker'
 import type { CurrencyRow } from '@/app/actions/currencies'
 import type { TaxRateRow, PurchaseUnitRow } from '@/app/actions/settings'
 import { ProductLink } from '@/components/inventory/product-link'
@@ -77,7 +77,8 @@ type Warehouse = { id: string; code: string; name: string; availableForPurchaseO
 type Props = {
   po: PoDetail
   suppliers: SupplierRow[]
-  products: ProductRow[]
+  /** The products on this order's lines (the edit dialog seeds line tax from them); the dialog's product search runs on the server. */
+  lineProducts: PickerProduct[]
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
   taxRates: TaxRateRow[]
@@ -2103,7 +2104,7 @@ function RetirePoDialog({
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, products, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -2616,7 +2617,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, pr
       {editing && (
         <PoFormDialog
           suppliers={suppliers}
-          products={products}
+          lineProducts={lineProducts}
           warehouses={warehouses}
           currencies={currencies}
           taxRates={taxRates}
