@@ -790,7 +790,9 @@ test('the resume dialog lists and counts what the resume itself does: a joined a
   assert.deepEqual([view.pendingErasure.lists.joined, view.pendingErasure.lists.held], [[], []], 'getCustomerIdentity does not run the resume preview')
   assert.deepEqual(view.pendingErasure.lists.spared.map((m) => m.id), [x])
   // the dialog asks for the full lists when it opens
-  const lists = await getErasureResumeListsAction(p)
+  const full = await getErasureResumeListsAction(p)
+  assert.equal(full.open, true)
+  const lists = full.open ? full.lists : null
   assert.ok(lists)
   assert.ok(!lists.joined.some((m) => m.id === x2), 'the spared mailbox alias is NOT in the joined (will be anonymised) list')
   assert.ok(lists.held.some((m) => m.id === x2), 'it is listed as held back, as the resume will hold it')

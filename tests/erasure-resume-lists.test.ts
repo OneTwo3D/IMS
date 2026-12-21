@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildResumeLists } from '@/lib/domain/erasure/resume-lists'
+import { buildResumeLists, resumeAnonymiseAllowed } from '@/lib/domain/erasure/resume-lists'
 
 const people = new Map([
   ['a', { label: 'A', erased: false }],
@@ -68,4 +68,13 @@ test('resume dialog: on a spared or joined record\'s own page it does not promis
   const mine = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, joinedIds: ['a'], currentId: 'a', people })
   assert.equal(mine.resumableHere, true)
   assert.match(renderToStaticMarkup(createElement(ErasureResumeLists, { lists: mine, currentId: 'a' })), /Anonymise resumes it/)
+})
+
+test('resume gate: Anonymise stays off while the preview loads or has failed, is on when no erasure is open, and follows resumableHere once loaded', () => {
+  const lists = (resumableHere: boolean) => ({ ...buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, joinedIds: [], currentId: 'a', people }), resumableHere })
+  assert.equal(resumeAnonymiseAllowed({ status: 'loading' }), false)
+  assert.equal(resumeAnonymiseAllowed({ status: 'error' }), false, 'a failed preview never enables Anonymise')
+  assert.equal(resumeAnonymiseAllowed({ status: 'none' }), true, 'no open erasure: a first-time Anonymise is allowed')
+  assert.equal(resumeAnonymiseAllowed({ status: 'ready', lists: lists(true) }), true)
+  assert.equal(resumeAnonymiseAllowed({ status: 'ready', lists: lists(false) }), false)
 })

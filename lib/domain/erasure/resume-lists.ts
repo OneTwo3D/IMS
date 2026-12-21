@@ -40,3 +40,16 @@ export function buildResumeLists(input: {
   const joinedIds = input.joinedIds.filter((id) => !saved.has(id) && !spared.has(id) && !held.has(id))
   return { toErase: pick(input.memberIds), joined: pick(joinedIds), spared: pick(input.excludedMemberIds), held: pick(heldIds), resumableHere: input.memberIds.includes(input.currentId) && live(input.currentId) !== null }
 }
+
+/** What the dialog knows of the resume preview. `none`: no erasure is open (a first-time Anonymise needs no preview). */
+export type ResumePreviewState = { status: 'none' } | { status: 'loading' } | { status: 'error' } | { status: 'ready'; lists: ResumeLists }
+
+/**
+ * Whether Anonymise may be offered. While an erasure is open it is blocked until the FULL preview has loaded (a failed or pending preview never falls back to the page's lists, which have
+ * no joined records: the resume could erase records the operator was never shown), and then only on a record the request lists.
+ */
+export function resumeAnonymiseAllowed(state: ResumePreviewState): boolean {
+  if (state.status === 'none') return true
+  if (state.status === 'ready') return state.lists.resumableHere
+  return false
+}

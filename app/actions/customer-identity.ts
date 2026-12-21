@@ -101,22 +101,22 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
 
 /**
  * The resume lists WITH the resume's own preview (same read-only check and spared-record walls as the resume: previewResumeGrowth), for the Anonymise dialog when it opens. Not run on page load:
- * it walks the merge graph once per member. Same permission as getCustomerIdentity. Null when no erasure of this person is open.
+ * it walks the merge graph once per member. Same permission as getCustomerIdentity. `{ open: false }` when no erasure of this person is open (not a failure); a failure throws, and the dialog then blocks Anonymise.
  */
-export async function getErasureResumeListsAction(customerId: string): Promise<ResumeLists | null> {
+export async function getErasureResumeListsAction(customerId: string): Promise<{ open: false } | { open: true; lists: ResumeLists }> {
   await requirePermission('sales')
   const exists = await db.customer.findUnique({ where: { id: customerId }, select: { id: true } })
-  if (!exists) return null
+  if (!exists) return { open: false }
   const cluster = await clusterOf(db, customerId)
   const pending = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { hasSome: cluster.ids } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
-  if (!pending) return null
+  if (!pending) return { open: false }
   // What the resume itself would do: a joined record sharing a spared record's mailbox is held, not erased.
   const growth = await previewResumeGrowth(db, pending)
   const held = [...new Set([...savedHeldIds(pending.memberIdentityKeys), ...growth.heldIds])]
   const wanted = [...new Set([...pending.memberIds, ...pending.excludedMemberIds, ...held, ...growth.joinedIds])]
   const rows = await db.customer.findMany({ where: { id: { in: wanted } }, select: { id: true, firstName: true, lastName: true, email: true, gdprAnonymisedAt: true } })
   const label = (r: { id: string; firstName: string; lastName: string; email: string | null }) => [`${r.firstName} ${r.lastName}`.trim(), r.email].filter(Boolean).join(' - ') || r.id
-  return buildResumeLists({
+  return { open: true, lists: buildResumeLists({
     memberIds: pending.memberIds,
     excludedMemberIds: pending.excludedMemberIds,
     memberIdentityKeys: pending.memberIdentityKeys,
@@ -124,7 +124,7 @@ export async function getErasureResumeListsAction(customerId: string): Promise<R
     heldIds: growth.heldIds,
     currentId: customerId,
     people: new Map(rows.map((r) => [r.id, { label: label(r), erased: r.gdprAnonymisedAt !== null }] as const)),
-  })
+  }) }
 }
 
 /** The timeline of one customer, or of its whole cluster (`scope: 'person'`, the default). Keyset pagination: pass the previous page's `nextCursor`. */
