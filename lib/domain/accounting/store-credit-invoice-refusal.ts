@@ -29,11 +29,13 @@ export const STORE_CREDIT_INVOICE_WITHHELD_ACTION = 'wc_store_credit_invoice_wit
 
 /**
  * Is there store credit on this order? Fails CLOSED on a value that is not a number: an unreadable
- * amount is not "no credit". Absent / null counts as none (the column is NOT NULL DEFAULT 0, so that
- * only happens for a row shape that predates it).
+ * amount is not "no credit". `null` counts as none. `undefined` does NOT: it means the caller never read
+ * the column (a `select` that left it out), and an amount nobody read is not "no credit" — it used to
+ * wave the order through to an invoice stated at the full goods value.
  */
 export function orderCarriesStoreCredit(storeCreditForeign: unknown): boolean {
-  if (storeCreditForeign === null || storeCreditForeign === undefined) return false
+  if (storeCreditForeign === undefined) return true
+  if (storeCreditForeign === null) return false
   try {
     const amount = toDecimal(storeCreditForeign as string | number)
     return !amount.isFinite() || amount.gt(0)
@@ -50,7 +52,7 @@ export type StoreCreditBlock = 'CREDIT' | 'REVIEW'
  * or a conflict about credit, that the stored row does not account for) blocks like credit does. Fails closed on
  * an unreadable credit amount.
  */
-export function storeCreditBlock(order: { storeCreditForeign?: unknown; storeCreditAssessment?: unknown }): StoreCreditBlock | null {
+export function storeCreditBlock(order: { storeCreditForeign: unknown; storeCreditAssessment: unknown }): StoreCreditBlock | null {
   if (order.storeCreditAssessment === 'REVIEW_REQUIRED') return 'REVIEW'
   return orderCarriesStoreCredit(order.storeCreditForeign) ? 'CREDIT' : null
 }
@@ -123,7 +125,7 @@ export function storeCreditInvoiceDocumentRefusal(block: StoreCreditBlock = 'CRE
 }
 
 /** Throws the refusal when the order must not be given an invoice document; returns otherwise. */
-export function assertNoStoreCreditInvoiceDocument(order: { storeCreditForeign?: unknown; storeCreditAssessment?: unknown }): void {
+export function assertNoStoreCreditInvoiceDocument(order: { storeCreditForeign: unknown; storeCreditAssessment: unknown }): void {
   const block = storeCreditBlock(order)
   if (block) throw new Error(storeCreditInvoiceDocumentRefusal(block))
 }

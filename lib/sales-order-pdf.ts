@@ -45,8 +45,9 @@ export type SalesOrderPdfSource = {
   taxBase: unknown
   discountAmount: unknown
   /** Store credit, GROSS: a payment. Shown beside the Total on an order document, never on an invoice. */
-  storeCreditForeign?: unknown
-  storeCreditAssessment?: unknown
+  /** Required: the invoice-withholding gate reads these, and a loader that omitted them would read as "no store credit". */
+  storeCreditForeign: unknown
+  storeCreditAssessment: unknown
   invoiceNumber: string | null
   invoicedAt: Date | null
   paidAt: Date | null

@@ -7,6 +7,7 @@ import { claimHeldFrom } from '@/lib/domain/accounting/sync-claim-fence'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import {
   orderCarriesStoreCredit,
+  storeCreditBlock,
   storeCreditCreditNotePosterError,
   storeCreditFollowUpPosterError,
   storeCreditSettlementPlanMismatchError,
@@ -294,4 +295,13 @@ test('a DRAFT of a CANCELLED order is still retired by the guard, never posted',
   state.row = { customerId: 'cust-1', status: 'CANCELLED', storeCreditForeign: '12.0000', storeCreditAssessment: null }
   const result = await guardCancelledSalesOrderInvoice(ATTEMPT, 'SalesOrder', 'order-1', HELD, { planGross: null }, true)
   assert.equal(result.post, false)
+})
+
+test('a credit column nobody READ is not "no credit": absent refuses, null (the stored none) does not', () => {
+  // `undefined` is a select that left the column out. It used to read as no credit and waved the order
+  // through to an invoice stated at the full goods value.
+  assert.equal(orderCarriesStoreCredit(undefined), true)
+  assert.equal(storeCreditBlock({ storeCreditForeign: undefined, storeCreditAssessment: null }), 'CREDIT')
+  assert.equal(orderCarriesStoreCredit(null), false, 'CONTROL: an explicit null is still none')
+  assert.equal(storeCreditBlock({ storeCreditForeign: '0', storeCreditAssessment: null }), null, 'CONTROL: a read zero posts')
 })

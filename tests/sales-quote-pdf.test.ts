@@ -41,7 +41,7 @@ async function mockPdf() {
 }
 const BRANDING = { companyName: 'Acme', legalName: 'Acme Ltd', vatNumber: '', companyNumber: '', address: '', phone: '', email: '', website: '', salesEmail: 'sales@acme.test', purchasesEmail: '', supportEmail: '', logoUrl: null, documentLogoUrl: null, primaryColor: '#000000', accentColor: '#111111' }
 const ORDER = {
-  id: 'so-1', orderNumber: 'SO-Q-1', externalOrderNumber: null, customerName: 'Buyer', customerEmail: 'b@example.test', currency: 'GBP', pricesIncludeVat: false, shoppingLinks: [],
+  id: 'so-1', orderNumber: 'SO-Q-1', storeCreditForeign: 0, storeCreditAssessment: null, externalOrderNumber: null, customerName: 'Buyer', customerEmail: 'b@example.test', currency: 'GBP', pricesIncludeVat: false, shoppingLinks: [],
   billingAddress: null, shippingAddress: null, subtotalForeign: 100, shippingForeign: 0, shippingService: null, taxForeign: 20, taxRateName: 'VAT', taxRatePercent: 0.2, totalForeign: 120, totalBase: 120,
   taxBase: 20, discountAmount: 0, invoiceNumber: null, invoicedAt: null, paidAt: null, expectedDelivery: null, notes: null, createdAt: new Date('2026-11-18T10:00:00.000Z'),
   quoteValidUntil: new Date('2026-12-31T00:00:00.000Z'),

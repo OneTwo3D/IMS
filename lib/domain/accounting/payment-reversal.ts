@@ -786,8 +786,13 @@ export type BillPaymentSupersessionRow = LedgerStandingRow & {
    * connector's history) cannot be shown to be pre-call, and the retire below is restricted to
    * registered connectors, so the planner reads it as UNKNOWN and refuses up front rather than
    * planning a retirement the write would then decline.
+   *
+   * REQUIRED, and a row that does not name one is read as UNKNOWN. It used to be optional with
+   * `connector !== undefined && !registered` as the test, so a row that simply omitted the field
+   * read as a registered connector's pre-call work and was retired and superseded — an absent field
+   * answering the permissive way in a decision that queues a second supplier payment.
    */
-  connector?: string
+  connector: string
 }
 
 export type BillPaymentSupersessionPlan<T> =
@@ -831,7 +836,7 @@ export function planBillPaymentSupersession<T extends BillPaymentSupersessionRow
   if (inFlight.length > 0) return { proceed: false, refusal: 'PAYMENT_IN_FLIGHT', blocking: inFlight }
   const standings = rows.map((row) => ({
     row,
-    standing: row.connector !== undefined && !REGISTERED_ACCOUNTING_CONNECTOR_IDS.includes(row.connector)
+    standing: typeof row.connector !== 'string' || !REGISTERED_ACCOUNTING_CONNECTOR_IDS.includes(row.connector)
       ? ('UNKNOWN' as const)
       : ledgerStanding(row, { couldHaveReachedLedger: row.bodyCouldHavePosted }),
   }))
