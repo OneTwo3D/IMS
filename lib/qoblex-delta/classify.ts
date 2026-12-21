@@ -14,7 +14,7 @@ const INTEGRATION_WORDS = 'mintsoft|woo ?commerce|woo|shopify' // wms-connector-
 const SALE_REASON = new RegExp(`\\b(sale|sales|order|fulfil|fulfill|dispatch|shipment|shipped|${INTEGRATION_WORDS})\\b`, 'i')
 const INTEGRATION_TEXT = new RegExp(`\\b(${INTEGRATION_WORDS}|integration|sale order|sales order)\\b`, 'i')
 const INTEGRATION_NAME = new RegExp(INTEGRATION_WORDS, 'i')
-/** True when a PO's sync_summary.integration_name names a sales integration (Mintsoft, WooCommerce, Shopify). */
+/** True when a PO's sync_summary.integration_name names a sales integration (any of INTEGRATION_WORDS above). */
 export const isSalesIntegrationName = (name: string | null | undefined): boolean => !!name && INTEGRATION_NAME.test(name)
 /** Adjustment types the rules know. */
 const KNOWN_ADJUSTMENT_TYPES = new Set(['Simple'])
