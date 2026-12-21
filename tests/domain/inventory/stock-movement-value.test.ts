@@ -269,8 +269,8 @@ test('active stock movement writer files route reporting values through the help
       'lib/connectors/woocommerce/orders.ts',
       'lib/domain/sales/shipment-service.ts',
     ],
-    TRANSFER_IN: ['app/actions/transfers.ts', 'lib/connectors/mintsoft/sync/booked-in-service.ts'],
-    TRANSFER_OUT: ['app/actions/transfers.ts'],
+    TRANSFER_IN: ['lib/domain/inventory/transfer-execution.ts', 'lib/connectors/mintsoft/sync/booked-in-service.ts'],
+    TRANSFER_OUT: ['lib/domain/inventory/transfer-execution.ts'],
     WMS_RECEIPT_RECONCILIATION: ['lib/connectors/mintsoft/sync/booked-in-service.ts'],
   }
 
@@ -300,7 +300,8 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
   // Reached via the from-total form: six direct invocations.
   buildStockMovementValueFieldsFromTotal: {
     'app/actions/manufacturing.ts': 1,
-    'app/actions/transfers.ts': 2,
+    'app/actions/transfers.ts': 1,
+    'lib/domain/inventory/transfer-execution.ts': 1,
     'lib/connectors/mintsoft/sync/stock-sync.ts': 1,
     'lib/connectors/mintsoft/sync/booked-in-service.ts': 2,
   },
@@ -309,7 +310,7 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
     'app/actions/manufacturing.ts': 2,
     'app/actions/purchase-orders.ts': 1,
     'app/actions/stock.ts': 1,
-    'app/actions/transfers.ts': 1,
+    'lib/domain/inventory/transfer-execution.ts': 1,
     'lib/domain/inventory/stock-adjustment-apply.ts': 1,
     'lib/domain/sales/shipment-service.ts': 1,
     'lib/connectors/mintsoft/sync/booked-in-service.ts': 1,

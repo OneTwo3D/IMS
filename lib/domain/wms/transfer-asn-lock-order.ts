@@ -36,7 +36,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
  * Three of the four paths already took it, so it is the order with one violator
  * rather than three:
  *
- *   · app/actions/transfers.ts `receiveTransfer` — locks the transfer, then (since
+ *   · lib/domain/inventory/transfer-execution.ts `receiveTransferInTx` (called by `receiveTransfer`) — locks the transfer, then (since
  *     round 6) writes the line's `wms_asn_line_maps` rows through
  *     `absorbWmsSnapshotCreditIntoQtyReceived`.
  *   · app/actions/transfers.ts `cancelDispatchedTransfer` — locks the transfer and

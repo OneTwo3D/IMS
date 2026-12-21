@@ -88,7 +88,7 @@ const AUDITED: Record<string, Audited> = {
   },
   'lib/domain/inventory/transfer-landed-quantity.ts': {
     sites: 1, verdict: 'CALLER_LOCKS',
-    callers: [{ file: 'app/actions/transfers.ts', uses: 'lockWmsAsnLineMapsForTransferLines' }],
+    callers: [{ file: 'lib/domain/inventory/transfer-execution.ts', uses: 'lockWmsAsnLineMapsForTransferLines' }],
     why: 'absorbWmsSnapshotCreditIntoQtyReceived writes line rows that receiveTransfer locked (step 4) right after the transfer row (2a)',
   },
   'lib/domain/wms/watchdog-sweep.ts': {
