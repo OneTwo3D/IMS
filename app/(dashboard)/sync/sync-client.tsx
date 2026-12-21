@@ -31,6 +31,7 @@ import {
 import { receivedWithin, useNow } from '@/lib/react/use-now'
 import { parseWcSyncOrderStatuses } from '@/lib/connectors/woocommerce/order-status-filter'
 import { UnifiedTaxRateMapper } from '@/components/settings/unified-tax-rate-mapper'
+import { StoreTaxRateMappingCard } from '@/components/settings/store-tax-rate-mapping-card'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 
 type Props = {
@@ -1556,7 +1557,10 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
 
       {/* Tax Rates tab — audit-wrwr: unified WC/accounting/IMS mapper */}
       {tab === 'tax' && (
-        <UnifiedTaxRateMapper context="settings" wcConnected={wcConfigured} accountingConnected={accountingConnected} />
+        <div className="space-y-4">
+          <StoreTaxRateMappingCard />
+          <UnifiedTaxRateMapper context="settings" wcConnected={wcConfigured} accountingConnected={accountingConnected} />
+        </div>
       )}
 
       {/* Status Mapping tab */}

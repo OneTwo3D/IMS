@@ -20,6 +20,7 @@ const RATE_LOCK = /resolveWritableTaxRateIds?\(|lockTaxRateForEdit\(|FROM\s+tax_
 export const ORDERED: ReadonlyArray<{ file: string; from: string; span: number }> = [
   { file: 'lib/connectors/woocommerce/sync/taxes.ts', from: '2. Write the mapping', span: 1800 },
   { file: 'app/actions/wc-sync.ts', from: 'export async function updateShoppingTaxRateMapping', span: 1200 },
+  { file: 'app/actions/tax-store-mapping.ts', from: 'export async function createStoreTaxRateMapping', span: 1500 },
   { file: 'lib/tax/tax-rekey.ts', from: 'export async function runTaxRekey', span: 4200 },
   { file: 'lib/tax/purchase-tax-import.ts', from: 'export async function writePurchaseTaxImport', span: 2600 },
   { file: 'lib/tax/eu-vat-preflight.ts', from: 'export async function applyEuVatSeed', span: 9000 },
