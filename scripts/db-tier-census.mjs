@@ -74,6 +74,15 @@ export const ALLOWED_SKIPS = {
       'o3d-2k5r r20 (built server): the probe instrumentation runs lets the RUNTIME carry the schema',
     ],
   },
+  // The two row-level-security legs skip themselves (t.skip) when the connecting role is a superuser, which never
+  // evaluates a row-level policy. CI's service container connects as one; a developer's non-superuser role runs them.
+  'tests/concurrency/stamp-scratch-database.test.ts': {
+    ceiling: 2,
+    names: [
+      'MEDIUM-1: a row-level policy planted before the writer runs is neither executed nor trusted',
+      'MEDIUM-1: the guard refuses a users row hidden by a USING (false) policy',
+    ],
+  },
   // Needs a Unix-socket route to PostgreSQL. CI's service container is TCP-only, so there is none; the test
   // itself skips unless UNIX_SOCKET_DATABASE_URL names one, which a developer's local cluster can supply.
   'tests/db/connection-schema-pinning.test.ts': {

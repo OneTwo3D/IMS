@@ -128,6 +128,22 @@ test('package.json test:db runs the census wrapper and nothing else', () => {
   assert.equal(pkg.scripts['test:db'], 'node scripts/run-db-tier.mjs')
 })
 
+test('package.json test:concurrency runs the SAME census wrapper, on its own tier directory', () => {
+  // The concurrency tier used to be a bare `tsx --test` with RUN_DB_CONCURRENCY_TESTS=1 and no tripwire: drop the
+  // variable and every test skipped inside a green job. It now answers to the census like tests/db does.
+  const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { scripts: Record<string, string> }
+  assert.equal(pkg.scripts['test:concurrency'], 'node scripts/run-db-tier.mjs concurrency')
+  const wrapper = readFileSync(path.join(repoRoot, 'scripts', 'run-db-tier.mjs'), 'utf8')
+  assert.match(wrapper, /concurrency: \{\s*dir: 'tests\/concurrency'/)
+  assert.match(wrapper, /DB_TIER_DIR: tier\.dir/, 'the reporter must be told which directory it is judging')
+})
+
+test('the wrapper refuses an unknown tier', () => {
+  const run = spawnSync(process.execPath, [path.join(repoRoot, 'scripts', 'run-db-tier.mjs'), 'nonsense'], { encoding: 'utf8' })
+  assert.equal(run.status, 1)
+  assert.match(run.stderr, /unknown tier/)
+})
+
 test('the allowlist is by EXACT NAME with a per-file ceiling: it excuses no other skip and no file that executes nothing', () => {
   const file = '/r/tests/db/connection-schema-pinning.test.ts'
   const allowed = 'o3d-2k5r r24 (live): a Unix socket carries the pin, reports NO PEER, and is refused for it'
