@@ -767,6 +767,44 @@ test('a record SPARED after joining by the EMAIL rule (not a merge) is a wall to
   assert.equal(await db.activityLog.count({ where: { action: ERASURE_HELD_BACK_ACTION, entityId: x2 } }), 1, 'and an audit row says so')
 })
 
+test('the resume dialog lists and counts what the resume itself does: a joined alias of a spared record\'s mailbox is held back, not "will be anonymised"', { skip }, async (t) => {
+  const { db, RUN, customer, cleanup } = await setup()
+  t.after(cleanup)
+  const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
+  const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
+  const { getCustomerIdentity, getErasureResumeListsAction } = await import('@/app/actions/customer-identity')
+  const p = await customer('p', `shared.${RUN}@example.test`)
+  const x = await customer('x', `Shared.${RUN}+sales@example.test`)
+  const stop = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x].sort(), beforeMembers: async () => 'stop' })
+  assert.equal(stop.success, false)
+  const request = await db.customerClusterErasure.findFirstOrThrow({ where: { memberIds: { has: p } } })
+  assert.equal((await excludeClusterErasureMember(request.id, x, 'a different person on the same mailbox', userId)).success, true)
+  // an alias of the SPARED record's mailbox joins: it links to p directly, so the plain merged-records list shows it, but the resume holds it back
+  const x2 = await customer('x2', `SHARED.${RUN}+Other@Example.TEST`)
+  // and a genuine joiner (a different mailbox, merged into the person) that the resume WILL erase
+  const y = await customer('y', `y.${RUN}@example.test`)
+  await db.customerMergeEvent.create({ data: { kind: 'MERGE', source: 'OPERATOR', customerId: p < y ? p : y, otherCustomerId: p < y ? y : p, decidedByUserId: userId } })
+  // the page load does NOT run the resume's preview (a graph walk per member): even with a genuine joiner present its `joined` list is empty and nothing is held on the fly
+  const view = await getCustomerIdentity(p)
+  assert.ok(view?.pendingErasure)
+  assert.deepEqual([view.pendingErasure.lists.joined, view.pendingErasure.lists.held], [[], []], 'getCustomerIdentity does not run the resume preview')
+  assert.deepEqual(view.pendingErasure.lists.spared.map((m) => m.id), [x])
+  // the dialog asks for the full lists when it opens
+  const full = await getErasureResumeListsAction(p)
+  assert.equal(full.open, true)
+  const lists = full.open ? full.lists : null
+  assert.ok(lists)
+  assert.ok(!lists.joined.some((m) => m.id === x2), 'the spared mailbox alias is NOT in the joined (will be anonymised) list')
+  assert.ok(lists.held.some((m) => m.id === x2), 'it is listed as held back, as the resume will hold it')
+  assert.deepEqual(lists.spared.map((m) => m.id), [x])
+  // the dialog's list is the resume's: whatever it lists as joined is exactly what the resume then erases (besides the saved member)
+  const seen: string[][] = []
+  const resumed = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x, x2, y].sort(), beforeMembers: async (ids) => { seen.push([...ids]); return null } })
+  assert.equal(resumed.success, true, JSON.stringify(resumed))
+  assert.deepEqual([...(resumed as { erasedCustomerIds: string[] }).erasedCustomerIds].sort(), [p, ...lists.joined.map((m) => m.id)].sort(), 'the dialog listed exactly the records the resume erased')
+  assert.deepEqual((resumed as { heldBackCustomerIds?: string[] }).heldBackCustomerIds, lists.held.map((m) => m.id), 'and exactly the records it held back')
+})
+
 test('STOREFRONT guard against the real data: an order billing email at the shop, an IMS email edited after sparing and a held record with the same address each stop the shop step; nothing is sent or erased', { skip }, async (t) => {
   const { db, RUN, customer, order, cleanup } = await setup()
   t.after(cleanup)

@@ -132,12 +132,7 @@ export function CustomerIdentityPanel({ identity }: { identity: CustomerIdentity
               </li>
             ))}
           </ul>
-          {identity.pendingErasure.lists.joined.length > 0 && (
-            <div data-testid="pending-erasure-joined">
-              <p className="text-xs font-medium">Joined this person since the request was saved (the next Anonymise erases these first):</p>
-              <ul className="list-disc pl-5">{identity.pendingErasure.lists.joined.map((m) => <li key={m.id}>{m.label}</li>)}</ul>
-            </div>
-          )}
+          <p className="text-xs text-muted-foreground" data-testid="pending-erasure-joined-note">Records that joined this person since the request was saved are listed in the Anonymise dialog, which checks them the way the resume does.</p>
           {identity.pendingErasure.lists.spared.length > 0 && (
             <div data-testid="pending-erasure-spared">
               <p className="text-xs font-medium">Spared (excluded), not erased:</p>

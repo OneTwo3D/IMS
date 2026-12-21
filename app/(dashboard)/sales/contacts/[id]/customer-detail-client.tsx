@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useState, useTransition } from 'react'
+import { getErasureResumeListsAction } from '@/app/actions/customer-identity'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { ShieldAlert, Mail, Phone, Building2, FileText, MapPin, Loader2 } from 'lucide-react'
@@ -16,7 +17,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
-import type { ResumeLists } from '@/lib/domain/erasure/resume-lists'
+import { resumeAnonymiseAllowed, type ResumeLists, type ResumePreviewState } from '@/lib/domain/erasure/resume-preview-state'
 import { ErasureResumeLists } from './erasure-resume-lists'
 
 
@@ -28,9 +29,25 @@ function formatAddr(a: AddressData | null): string {
 
 export type ClusterMemberView = { id: string; fullName: string; email: string | null; anonymised?: boolean }
 
-function GdprDialog({ customer, clusterMembers: allMembers, resumeLists, onClose }: { customer: CustomerDetail; clusterMembers: ClusterMemberView[]; resumeLists: ResumeLists | null; onClose: () => void }) {
+function GdprDialog({ customer, clusterMembers: allMembers, resumeLists: pageLists, onClose }: { customer: CustomerDetail; clusterMembers: ClusterMemberView[]; resumeLists: ResumeLists | null; onClose: () => void }) {
   // Only LIVE members are shown and sent: the server's cluster never contains an erased record, so sending one would be refused every time.
   const clusterMembers = allMembers.filter((m) => !m.anonymised)
+  // The page's lists have no `joined` (the resume's check is too slow for a page load): the dialog asks for the full ones when it opens. Anonymise stays off until they have loaded;
+  // a failed check never falls back to the page's lists (the resume could erase records the operator was never shown): it shows an error and offers a retry.
+  const [preview, setPreview] = useState<ResumePreviewState>(pageLists ? { status: 'loading' } : { status: 'none' })
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!pageLists) return
+    let live = true
+    getErasureResumeListsAction(customer.id).then(
+      (r) => { if (live) setPreview(r.open ? { status: 'ready', lists: r.lists } : { status: 'none' }) },
+      () => { if (live) setPreview({ status: 'error' }) },
+    )
+    return () => { live = false }
+  }, [customer.id, pageLists, attempt])
+  const resumeLists = preview.status === 'ready' ? preview.lists : null
+  const listsLoading = preview.status === 'loading'
+  const anonymiseAllowed = resumeAnonymiseAllowed(preview)
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [confirmation, setConfirmation] = useState('')
@@ -71,8 +88,15 @@ function GdprDialog({ customer, clusterMembers: allMembers, resumeLists, onClose
           <p className="text-muted-foreground">
             The following data will be cleared: name, email, phone, company, tax number, billing/shipping addresses, notes, and all linked order customer details.
           </p>
+          {preview.status === 'error' && (
+            <div role="alert" className="space-y-2 rounded-md border border-destructive/40 p-3" data-testid="gdpr-resume-error">
+              <p className="text-sm font-medium text-destructive">Couldn&apos;t check who a resume would erase. Anonymise is off until this works.</p>
+              <Button type="button" variant="outline" size="sm" onClick={() => { setPreview({ status: 'loading' }); setAttempt((n) => n + 1) }}>Try again</Button>
+            </div>
+          )}
+          {listsLoading && <p className="text-sm text-muted-foreground" data-testid="gdpr-resume-loading">Checking who a resume would erase...</p>}
           {resumeLists && <ErasureResumeLists lists={resumeLists} currentId={customer.id} />}
-          {!resumeLists && clusterMembers.length > 1 && (
+          {!pageLists && clusterMembers.length > 1 && (
             <div role="note" className="space-y-1.5 rounded-md border border-destructive/40 p-3" data-testid="gdpr-cluster-members">
               <p className="text-sm font-medium text-destructive">
                 This customer is merged with {clusterMembers.length - 1} other record{clusterMembers.length - 1 === 1 ? '' : 's'} (the same person). All {clusterMembers.length} records and their orders will be anonymised:
@@ -99,7 +123,7 @@ function GdprDialog({ customer, clusterMembers: allMembers, resumeLists, onClose
         <DialogFooter>
           {warning ? <Button onClick={onClose}>Close</Button> : (<>
           <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-          <Button variant="destructive" onClick={handleAnonymise} disabled={isPending || !canConfirm || (resumeLists !== null && !resumeLists.resumableHere)}>
+          <Button variant="destructive" onClick={handleAnonymise} disabled={isPending || !canConfirm || !anonymiseAllowed}>
             {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
             Anonymise
           </Button>

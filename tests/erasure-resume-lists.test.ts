@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildResumeLists } from '@/lib/domain/erasure/resume-lists'
+import { buildResumeLists, resumeAnonymiseAllowed } from '@/lib/domain/erasure/resume-lists'
 
 const people = new Map([
   ['a', { label: 'A', erased: false }],
@@ -17,7 +17,7 @@ test('resume lists: the saved live records, the spared ones AND the records that
     memberIds: ['a', 'b'],
     excludedMemberIds: ['spared'],
     memberIdentityKeys: { 'heldEmail:held': 'x', 'sparedEmail:spared': 'y' },
-    clusterIds: ['a', 'spared', 'held', 'late', 'lateErased'],
+    joinedIds: ['a', 'spared', 'held', 'late', 'lateErased'],
     currentId: 'a',
     people,
   })
@@ -27,8 +27,14 @@ test('resume lists: the saved live records, the spared ones AND the records that
   assert.deepEqual(lists.joined.map((m) => m.id), ['late'], 'a live record that joined after the request was saved is listed; an erased one is not')
 })
 
+test('resume lists: a record the resume holds back is listed as held and never counted as joined, even if the caller also passes it as joined', () => {
+  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, joinedIds: ['late', 'held'], heldIds: ['held'], currentId: 'a', people })
+  assert.deepEqual(lists.joined.map((m) => m.id), ['late'])
+  assert.deepEqual(lists.held.map((m) => m.id), ['held'])
+})
+
 test('resume lists: nothing joined and nothing spared gives empty lists', () => {
-  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, clusterIds: ['a'], currentId: 'a', people })
+  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, joinedIds: ['a'], currentId: 'a', people })
   assert.deepEqual([lists.joined, lists.spared, lists.held], [[], [], []])
 })
 
@@ -36,7 +42,7 @@ test('resume dialog: renders the joined record under "will be anonymised" and th
   const { createElement } = await import('react')
   const { renderToStaticMarkup } = await import('react-dom/server')
   const { ErasureResumeLists } = await import('@/app/(dashboard)/sales/contacts/[id]/erasure-resume-lists')
-  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, clusterIds: ['a', 'spared', 'late'], currentId: 'a', people })
+  const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, joinedIds: ['a', 'spared', 'late'], currentId: 'a', people })
   const html = renderToStaticMarkup(createElement(ErasureResumeLists, { lists, currentId: 'a' }))
   const erase = /data-testid="gdpr-resume-erase">([\s\S]*?)<\/ul>/.exec(html)?.[1] ?? ''
   const spared = /data-testid="gdpr-resume-spared">([\s\S]*?)<\/ul>/.exec(html)?.[1] ?? ''
@@ -52,14 +58,23 @@ test('resume dialog: on a spared or joined record\'s own page it does not promis
   const { renderToStaticMarkup } = await import('react-dom/server')
   const { ErasureResumeLists } = await import('@/app/(dashboard)/sales/contacts/[id]/erasure-resume-lists')
   for (const currentId of ['spared', 'late']) {
-    const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, clusterIds: ['a', 'spared', 'late'], currentId, people })
+    const lists = buildResumeLists({ memberIds: ['a'], excludedMemberIds: ['spared'], memberIdentityKeys: {}, joinedIds: ['a', 'spared', 'late'], currentId, people })
     assert.equal(lists.resumableHere, false)
     const html = renderToStaticMarkup(createElement(ErasureResumeLists, { lists, currentId }))
     assert.match(html, /gdpr-resume-elsewhere/)
     assert.match(html, /Open one of the records listed below to resume it/)
     assert.doesNotMatch(html, /Anonymise resumes it/)
   }
-  const mine = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, clusterIds: ['a'], currentId: 'a', people })
+  const mine = buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, joinedIds: ['a'], currentId: 'a', people })
   assert.equal(mine.resumableHere, true)
   assert.match(renderToStaticMarkup(createElement(ErasureResumeLists, { lists: mine, currentId: 'a' })), /Anonymise resumes it/)
+})
+
+test('resume gate: Anonymise stays off while the preview loads or has failed, is on when no erasure is open, and follows resumableHere once loaded', () => {
+  const lists = (resumableHere: boolean) => ({ ...buildResumeLists({ memberIds: ['a'], excludedMemberIds: [], memberIdentityKeys: {}, joinedIds: [], currentId: 'a', people }), resumableHere })
+  assert.equal(resumeAnonymiseAllowed({ status: 'loading' }), false)
+  assert.equal(resumeAnonymiseAllowed({ status: 'error' }), false, 'a failed preview never enables Anonymise')
+  assert.equal(resumeAnonymiseAllowed({ status: 'none' }), true, 'no open erasure: a first-time Anonymise is allowed')
+  assert.equal(resumeAnonymiseAllowed({ status: 'ready', lists: lists(true) }), true)
+  assert.equal(resumeAnonymiseAllowed({ status: 'ready', lists: lists(false) }), false)
 })
