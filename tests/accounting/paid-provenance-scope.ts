@@ -52,6 +52,8 @@ function resolveSpecifier(files: Set<string>, from: string, spec: string): strin
   if (spec.startsWith('@/')) base = spec.slice(2)
   else if (spec.startsWith('.')) base = path.posix.normalize(path.posix.join(path.posix.dirname(from), spec))
   else return null
+  // An explicit extension (`./reversals.mjs`) names the file itself; check it before appending any.
+  if (files.has(base)) return base
   for (const ext of EXTENSIONS) {
     if (files.has(base + ext)) return base + ext
     if (files.has(`${base}/index${ext}`)) return `${base}/index${ext}`
@@ -103,6 +105,13 @@ function collectRefs(graph: ModuleGraph, file: string, fileSet: Set<string>): { 
         for (const arg of n.arguments ?? []) {
           if (ts.isIdentifier(arg) || ts.isPropertyAccessExpression(arg) || ts.isElementAccessExpression(arg)) consider(arg)
         }
+      } else if (ts.isVariableDeclaration(n) && n.initializer) {
+        // `export const findReversed = detectPaymentReversals` — an alias is a reference, and the
+        // declaration it creates is tainted through `holders`.
+        let init: ts.Expression = n.initializer
+        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isNonNullExpression(init)
+          || ts.isSatisfiesExpression(init)) init = init.expression
+        if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) consider(init)
       } else if (ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) {
         // `{ detect }` / `{ run: detect }` — stored in an object, called later.
         const value = ts.isPropertyAssignment(n) ? n.initializer : n.name
