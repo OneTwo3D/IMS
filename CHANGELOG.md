@@ -10,6 +10,81 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.6.0 - 2026-12-21
+
+### Mintsoft stock alignment no longer refuses a valid align-up when an ASN is claimed mid-sweep (inventory)
+- With per-event FX on, the align-up reads the Xero prepayment of each purchase order it might credit before taking its locks. That early read skipped ASNs that had not yet been sent to the warehouse, so an ASN claimed for creation a moment later was a valid candidate whose foreign-currency order had no FX check, and the alignment was refused until the next sweep. The early read now covers every open ASN line; whether a line may actually absorb the rise is still decided under the lock.
+
+Docs: none — internal ordering of a pre-lock read; operator-visible behaviour is unchanged apart from one fewer transient refusal.
+
+### `next build` no longer refuses a non-ASCII database schema (deployment)
+- While `next build` runs, the database client is now constructed on first use instead of when `lib/db` is imported, so build workers, which never run the startup probe, no longer fail on a `DATABASE_URL` naming a non-ASCII schema. At run time nothing changes: the client is still constructed at import and the refusal still fires there, after the startup probe has had its say.
+
+### CI refuses new migrations the production deploy would refuse (deploy)
+- `npm run check:migration-conventions` now also fails when a migration added by the PR does not have `-- expand-only` as the first line of its `migration.sql`, the same rule `deploy/bin/deploy.sh` applies while a release is serving. The recogniser is read from `deploy/bin/lib.sh`, so the two cannot drift. A deliberate contract migration carries `-- contract-migration: <reason>` instead. The first line is read untrimmed, so a leading blank line or space before the marker fails as the deploy would, and a migration renamed or copied into a new path is examined. Migrations already merged are not examined.
+
+Docs: docs/migration-conventions.md, deploy/README.md and CLAUDE.md describe the check.
+
+### Adjust stock and Transfer stock buttons sit side by side (inventory)
+- On a product's page the **Adjust stock** and **Transfer stock** buttons now share one row instead of being stacked full-width. Clicking one opens its form in place of the row; **Close** returns to the row. The forms and what they do are unchanged. Where only one is available the button stays full width.
+
+### Qoblex delta sync for the parallel run: dry-run classification and an exactly-once apply (inventory)
+- New command `npm run qoblex-delta-sync` reads every Qoblex stock adjustment, goods receipt, new purchase order and transfer created or changed after the opening-stock cut-off (from IMS, or `--since`) and classifies each one: copied, report only (with the reason) or ignored as a sale or integration movement (including anything written by a virtual Qoblex user). It writes a JSON and a CSV report and, by default, changes nothing. Only GET requests are ever sent to Qoblex.
+- With `--apply` it copies the records into IMS through the domain services (new suppliers and POs, goods receipts at Qoblex cost with FX per event, stock adjustments by an explicit reason table, transfers), each at most once, recorded in the new `qoblex_delta_applied` table. Outbound stays held: no stock push, no connector call. The purchase-order, transfer and supplier actions gained an optional system-actor context for this.
+- A Qoblex receipt copied by the sync is valued only from the IMS exchange-rate table at the receipt time: it never reads Xero or touches a prepayment lock, even with Xero sync on. A draft adjustment or stocktake seen before the cut-off is remembered (`--draft-id` names one by hand) and, once authorised, is reported as "authorized after cut-off — review" and never applied.
+- Delta sync review fixes: a Shopify-synced PO and its receipts are ignored like Mintsoft and WooCommerce (one shared integration matcher for POs and adjustments); a PO line with no numeric price makes the PO and its receipts report-only (never a zero cost); a receipt with no date in the PO summary has its detail read so it is checked against the cut-off; receipts on drop-ship, freight, integration or otherwise report-only POs are never applied.
+- Delta sync review fixes (round 3): every non-draft receipt on a PO in scope has its detail read, because the summary shows only `received_at`, so a receipt received before the cut-off but authorised after it is no longer dropped; the "transfer not left at cut-off" and "draft seen" observations are bound to the cut-off they were recorded against and ignored for a run with a different cut-off.
+
+Docs: docs/first-load-apply.md (Qoblex delta sync).
+
+### Map a store tax rate to an existing IMS tax rate from the Tax Rates tab (sync)
+- A new **Store rate mapping** card on Sync > Tax Rates lists the WooCommerce tax rates (read only) and lets an operator create, re-point or remove the mapping of a store rate id to an existing IMS tax rate, with no IMS tax rate created and nothing written to WooCommerce. Before this, a clean install could only get mappings through **Import from store**, which also created duplicate, untyped IMS rates.
+- When the store cannot be read (including a timeout, a network failure or missing credentials, which no longer abort the card's data load), the card still shows the mappings IMS holds and an **Add by rate id** form maps an id by hand. The IMS rate must exist, be active, not be replaced and not be purchase-only; each store rate id has one mapping; every change is audit-logged and needs the `sync` permission.
+
+Docs: help-docs/woocommerce.md (Tax Rates, Store rate mapping).
+
+### Move the Mintsoft booked-in processor into the Mintsoft connector (WMS)
+- `booked-in-service.ts` now lives under `lib/connectors/mintsoft/sync/` instead of the generic `lib/domain/wms/` layer; importers repointed and its named-file entry removed from the WMS connector boundary allowlist. No behaviour change.
+
+### Qoblex delta table migration carries the expand-only marker (deploy)
+- Internal: the Qoblex delta sync's new table migration now carries the `-- expand-only` marker, so the production zero-downtime deploy accepts it.
+
+### Crontab lock conflict names the lock that was held (deploy)
+
+- On a host mid-rollout, a conflict on the pre-relocation crontab lock was reported against the canonical lock path. `with_crontab_lock` now records the contended path in `CRONTAB_LOCK_CONFLICT_FILE`, and the install, deploy and update messages (and their fuser hint) name that path.
+
+Docs: none — operator-message wording fix in deploy scripts; no documented behaviour changes.
+
+### Email outbox claim-fence test confirms the sweeper is waiting by blocker pid (tests)
+Test-only: the email outbox claim-fence concurrency test now confirms the sweeper is waiting by asking PostgreSQL which backends the holder blocks, instead of matching any lock wait whose query mentions the table.
+
+### Stock-movement evidence guard errors now say what evidence was missing (inventory)
+- The database guard that refuses inbound movements without cost-layer evidence and outbound movements without COGS evidence now adds a DETAIL (movement, product, warehouse, reference, what was expected and found) and a HINT. The error message text and SQLSTATE are unchanged.
+
+### Erasure records: verdict label names its own system (settings)
+- The "erased" verdict label on the Erasure records page now names the system it belongs to (storefront, Xero, warehouse, carrier portal) instead of always saying "storefront".
+
+Docs: none — wording of a status label only; the help page describes the verdicts in general terms.
+
+### Database collation check on update (deployment)
+- `update.sh` now reads the database collation, ctype and locale provider and warns (never refuses) when the database is not in the C family, since only the void-mirror statement pins `COLLATE "C"` and everything else follows the database default. See "Database collation" in docs/installation.md.
+
+### Storefront erasure password: a different path case is now a different storefront (CRM)
+- The check that the saved erasure application password belongs to the connected storefront lower-cased the whole address, so two storefronts that differ only in the case of the path (for example `/Store` and `/store`) counted as the same one. Scheme and host still compare ignoring case, and a trailing slash is still ignored, but the path now keeps its case.
+Docs: none — internal comparison fix; the erasure help page already says the request goes to the storefront the password was set for, and that stays true.
+
+### CI: tests that assert on Markdown now run on Markdown-only changes (ci)
+- A change touching only Markdown, `docs/*` or `.gitignore` skips the Production Readiness `validate` job, which is where the unit tests that read `docs/`, `help-docs/` or other Markdown files ran, so such a change could break one with CI green. A new ungated `docs-subject-tests` job in `static-guards.yml` runs exactly those tests, found by scanning `tests/` (`scripts/docs-subject-tests.mjs`), so a new docs-asserting test is covered automatically.
+Docs: `docs/development.md` ("Documentation Updates") describes the job.
+Gate change: adds a new ungated docs-subject-tests job to static-guards.yml; the existing docs-required, env-var and changelog jobs are untouched, so no gate is weakened.
+
+### Erasure storefront verdict: end-to-end wiring tests (tests)
+
+- The concurrency tier now drives the operator's Anonymise through the real storefront step to the retained erasure record, instead of injecting the verdict: propagated, propagated-items-kept, addresses-skipped and not-attempted are each proven from what the step did.
+- New case: a customer anonymised outside the erasure flow that carries the same address neither blocks the erasure nor lowers its verdict, while a live customer with that address still refuses it before anything is sent.
+
+Docs: none — test-only change, no behaviour or operator text changed.
+
 ## 10.5.0 - 2026-12-21
 
 ### Delivered orders without a tracking number are now detected (delivery tracking)

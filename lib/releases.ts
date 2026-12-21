@@ -14,6 +14,25 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.6.0',
+    date: '2026-12-21',
+    title: 'Qoblex delta sync for the parallel run; map a store tax rate from the Tax Rates tab; deploy and CI safeguards',
+    summary: 'Minor release with two additive migrations (both expand-only) and no required operator action. A new Qoblex delta sync script classifies and, when asked, copies Qoblex stock changes into IMS exactly once during the parallel run, and the Tax Rates tab can map a store tax rate to an existing IMS tax rate. The mixed-warehouse push stays built and switched off.',
+    userMessage: 'IMS 10.6.0 lets you map a WooCommerce tax rate to an existing IMS tax rate from the Tax Rates tab, and puts the Adjust stock and Transfer stock buttons side by side on the product page.',
+    userHighlights: [
+      'Sync > Tax Rates: a Store rate mapping card lists the WooCommerce tax rates and lets you create, re-point or remove the mapping to an existing IMS tax rate, or add one by rate id when the store cannot be read.',
+      'Product page: the Adjust stock and Transfer stock buttons now share one row.',
+      'Inventory: the stock-movement evidence guard now says what evidence was missing, and Mintsoft stock alignment no longer refuses a valid align-up when an ASN is claimed mid-sweep.',
+      'Erasure records: the erased verdict label names its own system, and the saved erasure password now compares the storefront path with its case.',
+    ],
+    technicalHighlights: [
+      'Migrations: qoblex_delta_applied (new table, expand-only) and a CREATE OR REPLACE of the stock-movement evidence guard function (expand-only). Neither needs an operator step.',
+      'Qoblex delta sync: npm run qoblex-delta-sync classifies Qoblex adjustments, receipts, new purchase orders and transfers after the cut-off, dry-run by default, with an exactly-once apply recorded in qoblex_delta_applied; only GET requests are sent to Qoblex and outbound stays held.',
+      'Deploy and CI: new migrations must carry the expand-only marker (check:migration-conventions), next build accepts a non-ASCII database schema, the crontab lock conflict names the lock held, update warns when the database collation is not the C family, and tests that assert on Markdown run on Markdown-only changes.',
+      'The Mintsoft booked-in processor moved into the Mintsoft connector with no behaviour change; the mixed-warehouse push flag wms_mixed_warehouse_push_enabled is unchanged and still OFF.',
+    ],
+  },
+  {
     version: '10.5.0',
     date: '2026-12-21',
     title: 'Product pickers search the whole catalogue; Transfer stock on the product page; delivery and accounting safeguards',
