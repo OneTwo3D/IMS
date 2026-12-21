@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { applyOrder, applyRecords, revisionOf, type AppliedRow, type ApplyPorts, type PortResult } from '../../lib/qoblex-delta/apply.ts'
+import { applyOrder, applyRecords, receiptEventInstant, revisionOf, type AppliedRow, type ApplyPorts, type PortResult } from '../../lib/qoblex-delta/apply.ts'
 import { QOBLEX_LOCATION_TO_WAREHOUSE_CODE, warehouseCodeForLocation } from '../../lib/qoblex-delta/locations.ts'
 import { QOBLEX_REASON_TABLE, reasonKey, reasonRule } from '../../lib/qoblex-delta/reasons.ts'
 import type { DeltaRecord } from '../../lib/qoblex-delta/types.ts'
@@ -161,4 +161,28 @@ test('HELD OUTBOUND: the apply module reaches no connector and no outbound queue
   for (const forbidden of ['mintsoft', 'shiphero', 'woocommerce', 'xero', 'shopping', 'enqueueStockSync', 'connectorFetch', 'fetch\\(']) {
     assert.ok(!new RegExp(forbidden, 'i').test(source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')), `apply modules mention ${forbidden}`)
   }
+})
+
+test('RECEIPT FX is pinned to the receipt event: the Qoblex authorisation time, else its received time, else no receipt', () => {
+  assert.equal(receiptEventInstant(rec({ kind: 'goods-receipt', revision: '2026-12-20T10:00:00Z', evidence: { authorizedAt: '2026-12-20T09:30:00.123Z' } }))?.toISOString(), '2026-12-20T09:30:00.123Z')
+  assert.equal(receiptEventInstant(rec({ kind: 'goods-receipt', revision: '2026-12-20T10:00:00Z', evidence: {} }))?.toISOString(), '2026-12-20T10:00:00.000Z')
+  assert.equal(receiptEventInstant(rec({ kind: 'goods-receipt', revision: '0001-01-01T00:00:00', evidence: {} })), null)
+  assert.equal(receiptEventInstant(rec({ kind: 'goods-receipt', revision: null, evidence: {} })), null)
+  assert.equal(receiptEventInstant(rec({ kind: 'goods-receipt', revision: 'not a date', evidence: {} })), null)
+})
+
+test('RECEIPT FX: the action honours a receipt instant ONLY for a system actor, and the port refuses a missing rate for that instant', () => {
+  const action = body(read('app/actions/purchase-orders.ts'), 'receivePurchaseOrder')
+  assert.match(action, /const receiptInstant = system\?\.systemImportToken === SYSTEM_IMPORT && options\?\.receiptAt instanceof Date/)
+  assert.equal((action.match(/new Date\(\)/g) ?? []).length >= 1, true)
+  const port = read('lib/qoblex-delta/apply-ims.ts')
+  assert.match(port, /receiptAt = receiptEventInstant\(rec\)/)
+  assert.match(port, /getFxRateToBase\(db, \{[^}]*asOf: receiptAt/)
+  assert.match(port, /isMissingFxRateError\(error\)\) throw error\n\s*return refuse\(/)
+  assert.match(port, /idempotencyToken: `qoblex-grn-\$\{rec\.sourceId\}`, receiptAt/)
+})
+
+test('TABLE CLASS: the exactly-once table may hold rows during a resume or rehearsal (it grows after go-live)', async () => {
+  const { TABLE_CLASSES } = await import('../../lib/first-load/apply/table-classes.ts')
+  assert.equal(TABLE_CLASSES.qoblex_delta_applied?.kind, 'CONFIG_ALLOWED')
 })

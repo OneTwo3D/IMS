@@ -4,6 +4,9 @@ import { logActivity } from '@/lib/activity-log'
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
 import { withSystemActor, type SystemImportContext } from '@/lib/first-load/apply/system-import-capability'
 import type { ApiSupplier } from '../first-load/qoblex-api/native'
+import { resolveBaseCurrencyCode } from '@/lib/base-currency'
+import { getFxRateToBase, isMissingFxRateError } from '@/lib/currencies/fx-lookup'
+import { receiptEventInstant } from './apply'
 import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
 import type { AppliedRow, ApplyPorts, PortResult } from './apply'
@@ -179,8 +182,20 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
 
     async applyReceipt(rec, revision) {
       if (!rec.poNumber) return refuse('the receipt names no purchase order')
-      const po = await db.purchaseOrder.findUnique({ where: { reference: rec.poNumber }, select: { id: true, status: true, lines: { select: { id: true, productId: true } } } })
+      const po = await db.purchaseOrder.findUnique({ where: { reference: rec.poNumber }, select: { id: true, status: true, currency: true, lines: { select: { id: true, productId: true } } } })
       if (!po) return refuse(`purchase order ${rec.poNumber} is not in IMS yet`)
+      // FX per accounting event: the goods are valued at the spot rate of the RECEIPT EVENT, not of the run. No rate for that instant: refused, nothing received, retried next run.
+      const receiptAt = receiptEventInstant(rec)
+      if (!receiptAt) return refuse('the Qoblex receipt has no authorised or received time, so its exchange rate date is unknown')
+      const baseCurrency = (await resolveBaseCurrencyCode({ organisation: db.organisation })).toUpperCase()
+      if (po.currency.trim().toUpperCase() !== baseCurrency) {
+        try {
+          await getFxRateToBase(db, { currency: po.currency.trim().toUpperCase(), asOf: receiptAt, baseCurrency })
+        } catch (error) {
+          if (!isMissingFxRateError(error)) throw error
+          return refuse(`no ${po.currency} exchange rate at ${receiptAt.toISOString()} (the Qoblex receipt time): not received until the rate is in the exchange-rate table`)
+        }
+      }
       const wh = await warehouseId(rec.location)
       if ('error' in wh) return refuse(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
@@ -202,7 +217,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         [...quantities.entries()].map(([poLineId, qtyReceived]) => ({ poLineId, qtyReceived, warehouseId: wh.id })),
         `Qoblex goods receipt ${rec.number ?? rec.sourceId}`,
         // The Qoblex receipt location is the truth, so a receipt at a warehouse other than the order's destination is confirmed; the token makes a retry of a committed receipt a no-op.
-        { confirmWarehouseDivergence: true, idempotencyToken: `qoblex-grn-${rec.sourceId}` },
+        { confirmWarehouseDivergence: true, idempotencyToken: `qoblex-grn-${rec.sourceId}`, receiptAt },
         system,
       )
       if (!received.success) return fail(`receipt refused: ${received.error ?? 'refused'}`)

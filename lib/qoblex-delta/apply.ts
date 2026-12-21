@@ -34,6 +34,14 @@ export function revisionOf(record: DeltaRecord): string | null {
   return record.kind === 'purchase-order' ? record.fingerprint ?? null : record.revision
 }
 
+/** The instant a goods receipt was booked in Qoblex: its authorisation time, or its received_at when that is missing (the classification already chose between them). Null if neither reads as a date. */
+export function receiptEventInstant(record: DeltaRecord): Date | null {
+  const value = (record.evidence.authorizedAt ?? record.revision) as string | null | undefined
+  if (!value || value.startsWith('0001-')) return null
+  const at = new Date(value)
+  return Number.isNaN(at.getTime()) ? null : at
+}
+
 function eventTime(record: DeltaRecord): number {
   const e = record.evidence
   const value = (e.receivedAt ?? e.authorizedAt ?? e.createdAt ?? record.revision) as string | null | undefined

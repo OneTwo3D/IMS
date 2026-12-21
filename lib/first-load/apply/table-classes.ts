@@ -118,7 +118,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   mintsoft_suppliers: { kind: 'MUST_BE_EMPTY', reason: 'read-only cache of the warehouse supplier list: refreshed by the supplier sync, runtime state a first load starts empty' },
   refused_actions: { kind: 'MUST_BE_EMPTY', reason: 'refused-or-stalled action records: runtime state a first load starts empty' },
   xero_payment_matches: { kind: 'MUST_BE_EMPTY', reason: 'Xero customer-payment matching results: runtime state a first load starts empty' },
-  qoblex_delta_applied: { kind: 'MUST_BE_EMPTY', reason: 'exactly-once record of the Qoblex delta sync (parallel run): sync state, never written by a first load' },
+  qoblex_delta_applied: { kind: 'CONFIG_ALLOWED', reason: 'exactly-once state of the Qoblex delta sync (parallel run): the application\'s own operating log, ids and revision stamps only, no business data; it legitimately grows after go-live, so a resume or rehearsal that reads a database holding rows must not refuse' },
   return_expectation_lines: { kind: 'MUST_BE_EMPTY', reason: 'return expectations: goods a refund sent back that have not arrived' },
   return_expectations: { kind: 'MUST_BE_EMPTY', reason: 'return expectations: goods a refund sent back that have not arrived' },
   return_expectation_write_offs: { kind: 'MUST_BE_EMPTY', reason: 'operator write-offs of returns that never arrived: runtime state a first load starts empty' },

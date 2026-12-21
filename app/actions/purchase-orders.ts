@@ -2891,7 +2891,12 @@ export async function receivePurchaseOrder(
   id: string,
   receiptLines: ReceiptLineInput[],
   notes?: string,
-  options?: { confirmWarehouseDivergence?: boolean; idempotencyToken?: string },
+  options?: {
+    confirmWarehouseDivergence?: boolean
+    idempotencyToken?: string
+    /** The instant of the receipt EVENT, whose exchange rate values the goods (the same as-of lookup an operator receipt dated then gets). Honoured ONLY for a system actor (the Qoblex delta sync, which copies a receipt Qoblex booked earlier); every other caller gets "now". */
+    receiptAt?: Date
+  },
   system?: SystemImportContext,
 ): Promise<{ success: boolean; error?: string; warnings?: string[] }> {
   try {
@@ -3060,7 +3065,7 @@ export async function receivePurchaseOrder(
         return { success: false, error: refusal.message }
       }
     }
-    const receiptInstant = new Date()
+    const receiptInstant = system?.systemImportToken === SYSTEM_IMPORT && options?.receiptAt instanceof Date && !Number.isNaN(options.receiptAt.getTime()) ? options.receiptAt : new Date()
     const receiptResult = await db.$transaction(async (tx) => {
       // Lock the PO row to prevent concurrent receipts from over-receiving
       await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${id} FOR UPDATE`
