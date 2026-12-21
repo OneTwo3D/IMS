@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { config as loadDotenv } from 'dotenv'
+import { parseBlocks, stripDiagnostics } from './lib/prisma-drift-output.mjs'
 
 loadDotenv({ path: '.env.local', override: false, quiet: true })
 loadDotenv({ path: '.env', override: false, quiet: true })
@@ -26,6 +27,7 @@ function runPrismaDiff() {
         ...process.env,
         CHECKPOINT_DISABLE: '1',
         PRISMA_HIDE_UPDATE_MESSAGE: '1',
+        npm_config_update_notifier: 'false',
       },
     },
   )
@@ -46,42 +48,6 @@ function loadAllowlist() {
   } catch (error) {
     fail(`Unable to parse ${allowlistPath}.`, error instanceof Error ? error.message : String(error))
   }
-}
-
-function stripDiagnostics(output) {
-  return output
-    .split(/\r?\n/)
-    .filter((line) => {
-      const trimmed = line.trim()
-      if (!trimmed) return false
-      if (trimmed.startsWith('Loaded Prisma config from ')) return false
-      if (trimmed.startsWith('Prisma schema loaded from ')) return false
-      if (trimmed.startsWith('Datasource "')) return false
-      if (trimmed === 'No difference detected.') return false
-      return true
-    })
-}
-
-function parseBlocks(lines) {
-  const blocks = []
-  let current = null
-
-  for (const line of lines) {
-    if (!line.startsWith('  ')) {
-      current = { header: line.trim(), details: [] }
-      blocks.push(current)
-      continue
-    }
-
-    if (!current) {
-      current = { header: '(unscoped output)', details: [] }
-      blocks.push(current)
-    }
-
-    current.details.push(line.trim())
-  }
-
-  return blocks
 }
 
 function blockMatchesAllowlist(block, entry) {
