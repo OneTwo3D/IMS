@@ -19,6 +19,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { addMoney, roundQuantity, subtractMoney, toDecimal } from '@/lib/domain/math/decimal'
 import { buildStockMovementValueFields } from '@/lib/domain/inventory/stock-movement-value'
 import { PO_LANDED_QTY_EPSILON } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { lockWmsAsnLineMaps, lockWmsAsnMaps } from '@/lib/domain/wms/transfer-asn-lock-order'
 
 export type RetiredAsnCreditFoldLine = {
   asnLineMapId: string
@@ -27,11 +28,39 @@ export type RetiredAsnCreditFoldLine = {
   foldedQty: number
 }
 
+/**
+ * STEPS 3 AND 4 of the global lock order (lib/domain/wms/transfer-asn-lock-order.ts) for the retired ASN rows the fold
+ * writes: the closed headers of these PO lines (step 3), then their line rows (step 4), ascending.
+ *
+ * The caller must already hold the purchase order (step 2), which is what keeps the closed set stable while it is read:
+ * ASN creation and close-short both take that row first. A goods order's revaluation scope also holds the order's cost
+ * layers (step 6), so such a caller reaches this through the scope's `beforeCostLayerLocks` hook, BEFORE step 6, rather
+ * than letting the first `wms_asn_line_maps` UPDATE take the row lock implicitly after it. Re-locking a row this
+ * transaction already holds is a no-op, so the fold calls it again on entry.
+ */
+export async function lockRetiredAsnCreditRows(
+  tx: Prisma.TransactionClient,
+  poLineIds: readonly string[],
+): Promise<void> {
+  if (poLineIds.length === 0) return
+  const rows = await tx.wmsAsnLineMap.findMany({
+    where: {
+      sourceType: 'PURCHASE_ORDER_LINE',
+      sourceLineId: { in: [...poLineIds] },
+      asn: { closedAt: { not: null } },
+    },
+    select: { id: true, asnMapId: true },
+  })
+  await lockWmsAsnMaps(tx, rows.map((row) => row.asnMapId)) // step 3
+  await lockWmsAsnLineMaps(tx, rows.map((row) => row.id)) // step 4
+}
+
 export async function foldRetiredAsnCreditIntoPurchaseOrder(
   tx: Prisma.TransactionClient,
   input: { poId: string; reference: string; poLineIds: readonly string[] },
 ): Promise<{ lines: RetiredAsnCreditFoldLine[]; foldedQty: number }> {
   if (input.poLineIds.length === 0) return { lines: [], foldedQty: 0 }
+  await lockRetiredAsnCreditRows(tx, input.poLineIds)
   const rows = await tx.wmsAsnLineMap.findMany({
     where: {
       sourceType: 'PURCHASE_ORDER_LINE',

@@ -538,6 +538,13 @@ async function discoverLandedCostRevaluationScope(
 export async function lockLandedCostRevaluationScope(
   tx: LockClient,
   request: LandedCostRevaluationScopeRequest,
+  options: {
+    /**
+     * Runs after steps 2a-2d and before step 6. A caller that also writes `wms_asn_maps` / `wms_asn_line_maps` takes its
+     * steps 3 and 4 here: the cost layers are step 6, so locking those rows after this function returns would be 6 -> 3/4.
+     */
+    beforeCostLayerLocks?: () => Promise<void>
+  } = {},
 ): Promise<LandedCostRevaluationScope> {
   const planned = await discoverLandedCostRevaluationScope(tx, request)
 
@@ -557,6 +564,7 @@ export async function lockLandedCostRevaluationScope(
     heldPurchaseOrderIds: planned.purchaseOrderIds,
     heldCostLayerIds: underOrders.costLayerIds, // layers are not yet locked and may still be added
   })
+  await options.beforeCostLayerLocks?.() // 3, 4 (a caller that writes ASN rows)
   await lockCostLayersForRevaluation(tx, underOrders.costLayerIds) // 6
 
   // RE-DISCOVER #2, UNDER EVERY LOCK: whatever committed while the layers were being locked (a dispatch

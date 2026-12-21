@@ -35,7 +35,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { withholdPoDetailCosts, withholdPoRowCosts } from '@/lib/domain/purchasing/po-cost-visibility'
 import { findLiveAsnBlocks } from '@/lib/domain/wms/po-receipt-asn-guard'
-import { foldRetiredAsnCreditIntoPurchaseOrder } from '@/lib/domain/wms/retired-asn-credit-fold'
+import { foldRetiredAsnCreditIntoPurchaseOrder, lockRetiredAsnCreditRows } from '@/lib/domain/wms/retired-asn-credit-fold'
 // o3d-6nd55 r3: parent-then-children in one call, so no writer of these tables can invert the
 // order the WMS alignment relies on. See that module's census of every writer.
 import {
@@ -2401,8 +2401,16 @@ export async function reconcileRetiredAsnCredit(poId: string): Promise<{ success
     const result = await db.$transaction(async (tx) => {
       const probe = await tx.purchaseOrder.findUnique({ where: { id: poId }, select: { type: true } })
       if (!probe) throw new Error('PO not found')
-      if (probe.type === 'GOODS') await lockLandedCostRevaluationScope(tx, { primaryPoIds: [poId] })
-      else await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${poId} FOR UPDATE`
+      // The fold writes wms_asn_line_maps (steps 3/4), and a goods order's scope lock holds cost layers (step 6), so the ASN rows
+      // are taken inside the scope lock, before its layers; a non-goods order takes them in the fold itself, after the order row.
+      if (probe.type === 'GOODS') {
+        await lockLandedCostRevaluationScope(tx, { primaryPoIds: [poId] }, {
+          beforeCostLayerLocks: async () => {
+            const lines = await tx.purchaseOrderLine.findMany({ where: { poId }, select: { id: true } })
+            await lockRetiredAsnCreditRows(tx, lines.map((l) => l.id))
+          },
+        })
+      } else await lockPurchaseOrders(tx, [poId])
       const po = await tx.purchaseOrder.findUnique({ where: { id: poId }, select: { reference: true, lines: { select: { id: true } } } })
       if (!po) throw new Error('PO not found')
       const lineIds = po.lines.map((l) => l.id)
