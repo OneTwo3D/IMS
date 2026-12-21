@@ -73,8 +73,9 @@ export async function requestWooErasure(email: string): Promise<WooErasureOutcom
   // The password must belong to THIS storefront. An old password with no binding is refused (safe side) until it is entered again.
   const boundTo = (map.get(WC_ERASURE_PASSWORD_URL_KEY) ?? '').trim()
   if (!boundTo) return { status: 'not_configured', error: 'The storefront erasure password is not tied to a storefront (it was saved before that check existed). Enter the application password again and save (Sync > WooCommerce > Storefront erasure request). Nothing was sent.' }
+  // normalizedUrl already folds scheme and host to lower case (URL parsing) and drops a trailing slash; the path is case-sensitive, so no further lower-casing.
   const boundValidated = validateWooCommerceBaseUrl(boundTo)
-  if (!boundValidated.ok || boundValidated.normalizedUrl.toLowerCase() !== validated.normalizedUrl.toLowerCase()) {
+  if (!boundValidated.ok || boundValidated.normalizedUrl !== validated.normalizedUrl) {
     return { status: 'not_configured', error: 'The storefront erasure password was entered for a different storefront than the one IMS is connected to now. Enter the application password of this storefront again and save (Sync > WooCommerce > Storefront erasure request). Nothing was sent.' }
   }
 
