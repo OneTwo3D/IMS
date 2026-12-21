@@ -1020,6 +1020,18 @@ The IMS database must be **UTF8**. Migrations normalise text (the CRM identity k
   so a byte that is not valid in the source encoding has to be fixed first), point `DATABASE_URL`
   at it and re-run `update.sh`.
 
+#### Database collation
+
+IMS does not require a particular collation, but the application assumes byte (code point) text
+order and locale-free case folding. Only the void-mirror reconciliation statement pins
+`COLLATE "C"`; every other `lower()`, `upper()`, `ILIKE` and `ORDER BY` over text follows the
+database default. `update.sh` therefore reads `pg_database` (collation, ctype and, on PostgreSQL 15+,
+the locale provider) and prints a warning when the database is not in the C family (`C`, `POSIX`,
+`C.UTF-8` on libc or builtin; any ICU locale counts as not C). It never refuses and never changes
+the database. On a warning, prefer a database created with `LC_COLLATE` / `LC_CTYPE` of `C.UTF-8`
+(the same dump-and-restore as above); a managed cluster whose collation you cannot choose keeps
+working, and ordering over text can then differ from the byte order the code assumes.
+
 ### Redis
 - **Install Redis on this server** — install and configure a local Redis, or point at one you already run
 - **Redis URL** (default: `redis://localhost:6379`) — only asked when Redis is not installed here
