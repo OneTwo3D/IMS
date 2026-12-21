@@ -841,7 +841,7 @@ test('an order email that is not shaped like an address is counted as skipped (i
   assert.equal(step.verdictFor('c1'), 'addresses-skipped')
 })
 
-test('verdicts: two requests completed -> propagated, second one kept items -> propagated-items-kept; the same with an order email left out -> addresses-skipped; one address failing -> none', async () => {
+test('verdicts: two requests completed -> propagated, second one kept items -> propagated-items-kept; the same with an order email left out -> addresses-skipped; both a left-out address and kept items -> addresses-skipped-items-kept; one address failing -> none', async () => {
   const run = async (results: Array<() => Response>, orders: string[]) => {
     reset()
     shop()
@@ -858,7 +858,7 @@ test('verdicts: two requests completed -> propagated, second one kept items -> p
   const two = ['a+old@one.test']
   assert.deepEqual(await run([ok, ok], two), { error: null, verdict: 'propagated', sent: 2 })
   assert.deepEqual(await run([ok, kept], two), { error: null, verdict: 'propagated-items-kept', sent: 2 })
-  assert.deepEqual(await run([ok, kept], [...two, 'billing@elsewhere.test']), { error: null, verdict: 'addresses-skipped', sent: 2 }, 'a left-out address wins over items kept')
+  assert.deepEqual(await run([ok, kept], [...two, 'billing@elsewhere.test']), { error: null, verdict: 'addresses-skipped-items-kept', sent: 2 }, 'a left-out address AND kept items: both are recorded, neither hides the other')
   const failed = await run([ok, () => Response.json({}, { status: 500 })], two)
   assert.ok(failed.error)
   assert.equal(failed.verdict, undefined)
