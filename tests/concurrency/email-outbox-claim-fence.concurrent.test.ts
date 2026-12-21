@@ -592,6 +592,8 @@ test(
         let outcome: Awaited<ReturnType<typeof drainWith>>
         try {
           await holder.query('BEGIN')
+          // The holder is this helper's own private connection: its pid is the identity the probe below keys on.
+          const holderPid = (await holder.query('SELECT pg_backend_pid()::int AS pid')).rows[0].pid as number
           await holder.query('SELECT id FROM email_outbox WHERE id = $1 FOR UPDATE', [row.id])
 
           const workerB = drainWith(processPendingEmailOutbox, {
@@ -610,8 +612,11 @@ test(
           for (let tries = 0; tries < 200 && waiting === 0; tries++) {
             await new Promise((resolve) => setTimeout(resolve, 50))
             const probe = await lane.sql.query(
+              // Scoped by BLOCKER, not by table name: only a backend the lock manager says is waiting on THIS holder counts, so
+              // another concurrently-running file waiting on some email_outbox lock cannot satisfy it.
               `SELECT count(*)::int AS n FROM pg_stat_activity
-                WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%email_outbox%'`,
+                WHERE datname = current_database() AND wait_event_type = 'Lock' AND $1::int = ANY (pg_blocking_pids(pid))`,
+              [holderPid],
             )
             waiting = (probe.rows[0] as { n: number }).n
           }
