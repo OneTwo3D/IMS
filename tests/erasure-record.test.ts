@@ -123,7 +123,8 @@ test('a new record reads back its own retention block, and a malformed one is dr
 
 test('the records page labels every verdict the writer can produce, and the help page explains the retained verdict', () => {
   const page = readFileSync(new URL('../app/(dashboard)/settings/erasure/page.tsx', import.meta.url), 'utf8')
-  for (const v of ERASURE_SYSTEM_VERDICTS) assert.ok(page.includes(v), `no label for ${v}`)
+  const labels = readFileSync(new URL('../lib/domain/erasure/verdict-label.ts', import.meta.url), 'utf8')
+  for (const v of ERASURE_SYSTEM_VERDICTS) assert.ok(labels.includes(v), `no label for ${v}`)
   assert.ok(!page.includes('pending legal'))
   const help = readFileSync(new URL('../help-docs/erasure.md', import.meta.url), 'utf8')
   assert.ok(!/pending legal/i.test(help))
@@ -231,4 +232,13 @@ test('with a storefront history the retention is dated from the LATER of the pos
   assert.equal((await accountingRetentionInTx(ledger(), ['o'], [], erasedAt, true)).accounting?.retainUntil, '2033-03-31', 'runs from the erasure date, not the 2025 order')
   const later = mkLedger({ orders: [{ id: 'o', createdAt: D('2027-05-01T00:00:00Z') }], links: [woo('o')], fy: '03-31' })
   assert.equal((await accountingRetentionInTx(later, ['o'], [], erasedAt, true)).accounting?.retainUntil, '2034-03-31', 'a later document still wins')
+})
+
+test('the propagated verdict label names the system it belongs to, not always the storefront', async () => {
+  const { erasureVerdictLabel } = await import('../lib/domain/erasure/verdict-label.ts')
+  assert.equal(erasureVerdictLabel('storefront', 'propagated'), 'Erased at the storefront (request completed)')
+  assert.equal(erasureVerdictLabel('warehouse', 'propagated'), 'Erased at the warehouse (request completed)')
+  assert.ok(!/storefront/i.test(erasureVerdictLabel('accounting', 'propagated-items-kept')))
+  assert.ok(!/storefront/i.test(erasureVerdictLabel('carrierPortal', 'addresses-skipped')))
+  for (const v of ERASURE_SYSTEM_VERDICTS) assert.notEqual(erasureVerdictLabel('warehouse', v), v, `no label for ${v}`)
 })

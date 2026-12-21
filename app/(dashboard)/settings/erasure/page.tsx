@@ -3,27 +3,16 @@ import { authorizePage } from '@/lib/auth/server'
 import type { Metadata } from 'next'
 import Link from 'next/link'
 import { Card } from '@/components/ui/card'
+import { ERASURE_SYSTEM_LABEL as SYSTEM_LABEL, erasureVerdictLabel } from '@/lib/domain/erasure/verdict-label'
 import { listErasureRecords } from '@/lib/domain/erasure/erasure-record-view'
 
 export const metadata: Metadata = { title: 'Erasure records' }
 
-const VERDICT_LABEL: Record<string, string> = {
-  'erased-at-source': 'Erased at source',
-  'retained-legal-obligation': 'Kept by law (accounting records, six years)',
-  refused: 'Not written; handle by hand',
-  'not-technically-possible': 'Cannot be erased there',
-  'not-applicable': 'Nothing held',
-  'not-attempted': 'Not attempted',
-  propagated: 'Erased at the storefront (request completed)',
-  'addresses-skipped': 'Partly erased at the storefront: some order addresses or storefront accounts were not sent',
-  'propagated-items-kept': 'Erased at the storefront, but the shop kept some data',
-}
 const RETENTION_BASIS: Record<string, string> = {
   'financial-year-end': 'Six years from the end of the financial year of the latest posted document.',
   'document-date': 'Six years from the date of the latest posted document (the financial year end was not available).',
   'erasure-date': 'Six years from the erasure date (an earlier record; the documents\' dates were not kept, so this is never too early).',
 }
-const SYSTEM_LABEL: Record<string, string> = { storefront: 'Storefront', accounting: 'Accounting (Xero)', warehouse: 'Warehouse', carrierPortal: 'Carrier portal' }
 
 export default async function ErasureRecordsPage({ searchParams }: { searchParams?: Promise<Record<string, string | string[] | undefined>> } = {}) {
   // Page-level authorization, the FIRST statement so a denial performs no read (the dashboard layout establishes authentication only).
@@ -76,7 +65,7 @@ export default async function ErasureRecordsPage({ searchParams }: { searchParam
                   <div key={system} className="flex justify-between gap-4 border-b py-1">
                     <dt className="text-muted-foreground">{SYSTEM_LABEL[system] ?? system}</dt>
                     <dd className="text-right">
-                      {VERDICT_LABEL[verdict] ?? verdict}
+                      {erasureVerdictLabel(system, verdict)}
                       {system === 'accounting' && verdict === 'retained-legal-obligation' && r.retention?.accounting && (
                         <span className="block text-xs text-muted-foreground">
                           Xero keeps it until {r.retention.accounting.retainUntil}: delete it in Xero after that date.{' '}
