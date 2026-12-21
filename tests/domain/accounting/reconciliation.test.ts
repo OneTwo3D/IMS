@@ -2665,3 +2665,93 @@ test('o3d-gzfm R1: an earlier A2 pass that raised no journal by design has no ev
     0,
   )
 })
+
+// ---------------------------------------------------------------------------------------------
+// duplicate_external_reference across the page boundary. The sync-log page is `createdAt DESC
+// LIMIT n`, so a pair with one member off it was never reported. The duplicate question is now
+// asked over the whole eligible set, paged by reference with the open group carried across pages.
+// ---------------------------------------------------------------------------------------------
+
+type DupLog = ReturnType<typeof invoiceSyncLog> & { createdAt: number }
+
+function pagedSyncLogClient(all: DupLog[], newestPageCap: number) {
+  const byReference = [...all].sort((a, b) => (
+    a.connector.localeCompare(b.connector)
+    || a.externalTransactionId.localeCompare(b.externalTransactionId)
+    || a.id.localeCompare(b.id)
+  ))
+  const none = async () => []
+  return {
+    salesOrder: { findMany: none },
+    shipment: { findMany: none },
+    salesOrderRefund: { findMany: none },
+    accountingEvent: { findMany: none },
+    accountingEventLog: { findMany: none },
+    async $queryRaw() { return [] },
+    accountingSyncLog: {
+      async findMany(args: { orderBy: unknown; take: number; where: { AND?: Array<{ OR?: unknown[] }> } }) {
+        if (!Array.isArray(args.orderBy)) {
+          // The capped newest-first page: stands in for the 10,000-row cap at a size a test can build.
+          return [...all].sort((a, b) => b.createdAt - a.createdAt).slice(0, newestPageCap)
+        }
+        // Keyset page: the cursor is the third branch of the `OR` the collector adds after the first page.
+        const cursor = args.where.AND?.[2]?.OR?.[2] as
+          | { connector: string; externalTransactionId: string; id: { gt: string } }
+          | undefined
+        const rest = cursor
+          ? byReference.filter((log) => (
+              log.connector > cursor.connector
+              || (log.connector === cursor.connector && log.externalTransactionId > cursor.externalTransactionId)
+              || (log.connector === cursor.connector
+                && log.externalTransactionId === cursor.externalTransactionId
+                && log.id > cursor.id.gt)
+            ))
+          : byReference
+        return rest.slice(0, args.take)
+      },
+    },
+  }
+}
+
+test('a duplicate sync-log pair split across the capped page is still reported', async () => {
+  // Two creates sharing DUP-1 on different orders: one is the newest row, one the oldest, so with a
+  // page of 2 the pair is split by the cap.
+  const all: DupLog[] = [
+    { ...invoiceSyncLog('log-a', 'SALES_INVOICE', 'order-a', 'DUP-1'), createdAt: 1 },
+    { ...invoiceSyncLog('log-b', 'SALES_INVOICE', 'order-1', 'OK-1'), createdAt: 2 },
+    { ...invoiceSyncLog('log-c', 'SALES_INVOICE', 'order-2', 'OK-2'), createdAt: 3 },
+    { ...invoiceSyncLog('log-d', 'SALES_INVOICE', 'order-d', 'DUP-1'), createdAt: 4 },
+  ]
+  const client = pagedSyncLogClient(all, 2)
+  const rows = await collectAccountingReconciliationRows(client, { duplicateReferencePageSize: 2 })
+  assert.deepEqual(rows.syncLogs.map((log) => log.id).sort(), ['log-c', 'log-d'])
+
+  const found = duplicateReferenceFindings(rows, 'xero|DUP-1')
+  assert.equal(found.length, 1)
+  assert.deepEqual((found[0].details as { syncLogIds: string[] }).syncLogIds, ['log-a', 'log-d'])
+})
+
+test('a create and its revision straddling a keyset page boundary are still not a duplicate', async () => {
+  const all: DupLog[] = [
+    { ...invoiceSyncLog('log-1', 'SALES_INVOICE', 'order-1', 'AAA'), createdAt: 1 },
+    { ...invoiceSyncLog('log-2', 'SALES_INVOICE', 'order-2', 'INV-9'), createdAt: 2 },
+    { ...invoiceSyncLog('log-3', 'SALES_INVOICE_UPDATE', 'order-2', 'INV-9'), createdAt: 3 },
+    { ...invoiceSyncLog('log-4', 'SALES_INVOICE', 'order-3', 'ZZZ'), createdAt: 4 },
+  ]
+  const rows = await collectAccountingReconciliationRows(pagedSyncLogClient(all, 10), {
+    duplicateReferencePageSize: 2,
+  })
+  assert.deepEqual(rows.duplicateSyncLogReferences, [])
+})
+
+test('a duplicate group spanning three keyset pages is reported once with every member', async () => {
+  const all: DupLog[] = ['log-1', 'log-2', 'log-3', 'log-4', 'log-5'].map((id, i) => ({
+    ...invoiceSyncLog(id, 'SALES_INVOICE', `order-${i}`, 'DUP-2'),
+    createdAt: i,
+  }))
+  const rows = await collectAccountingReconciliationRows(pagedSyncLogClient(all, 10), {
+    duplicateReferencePageSize: 2,
+  })
+  assert.equal(rows.duplicateSyncLogReferences?.length, 1)
+  assert.deepEqual(rows.duplicateSyncLogReferences?.[0].logIds, ['log-1', 'log-2', 'log-3', 'log-4', 'log-5'])
+})

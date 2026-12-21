@@ -476,7 +476,16 @@ export type AccountingReconciliationRows = {
    * forgot the dataset.
    */
   unmirroredSyncLogs?: UnmirroredSyncLogs
+  /**
+   * The sync-log external references that are a real duplicate, decided over the WHOLE eligible set
+   * by `collectDuplicateSyncLogReferences` — not over the 10,000-row `syncLogs` page, where a pair
+   * with one member on the page and one off it was never seen. Optional because the pure-evaluator
+   * fixtures predate it; when absent the evaluator falls back to the `syncLogs` page it was given.
+   */
+  duplicateSyncLogReferences?: DuplicateSyncLogReference[]
 }
+
+export type DuplicateSyncLogReference = { reference: string; logIds: string[] }
 
 type AccountingReconciliationClient = {
   /**
@@ -1178,6 +1187,75 @@ function addExpectedSourceEventFinding(
   })
 }
 
+type DuplicateCandidateLog = Pick<
+  AccountingSyncLogRow,
+  'id' | 'connector' | 'type' | 'referenceType' | 'referenceId' | 'externalTransactionId'
+>
+
+/**
+ * Accumulates the sync logs sharing ONE external reference and decides whether they are a duplicate.
+ * Shared by the in-memory pass and the paged collector so both apply one rule.
+ *
+ * o3d-cvj9: a *_INVOICE_UPDATE sync log posts a REVISION of a document that already exists, and
+ * the connector returns the same external id it returned for the create — so a create plus its
+ * revisions legitimately share one external reference. Grouping the documents each reference is
+ * claimed by, and counting the CREATE rows separately, keeps both real duplicates reportable:
+ * one reference spanning two source documents, or one document posted by two create rows.
+ *
+ * o3d-cvj9 r2: and the FAMILY, because a shared source key is not the same thing as a shared
+ * document. `referenceType`/`referenceId` name the source row a sync log was raised from, and one
+ * source row can feed more than one kind of external document — so an exemption resting on the
+ * source key alone waves through pairings the mirror itself refuses (a sales invoice and a
+ * purchase bill are different ledger documents however their source rows are keyed, and
+ * `resolveDocumentRevisionExternalIdClaim` will not let one take the other's id). Requiring a
+ * single family makes reconciliation exempt EXACTLY what the mirror permits and no more.
+ */
+class SyncLogReferenceGroup {
+  private readonly logIds: string[] = []
+  private readonly documents = new Set<string>()
+  private readonly families = new Set<string>()
+  private creates = 0
+
+  add(log: DuplicateCandidateLog): void {
+    this.logIds.push(log.id)
+    this.documents.add(`${log.referenceType}\x00${log.referenceId}`)
+    // A type outside every revision family is its own family, so it can never be exempted as
+    // somebody else's revision — the fallback has to be the TYPE, not a shared "none" bucket.
+    this.families.add(accountingDocumentRevisionFamily(log.type) ?? `type\x00${log.type}`)
+    if (!isDocumentRevisionAccountingSyncType(log.type)) this.creates += 1
+  }
+
+  isDuplicate(): boolean {
+    if (this.logIds.length <= 1) return false
+    return !(this.documents.size <= 1 && this.families.size <= 1 && this.creates <= 1)
+  }
+
+  toReference(reference: string): DuplicateSyncLogReference {
+    return { reference, logIds: this.logIds }
+  }
+}
+
+function isUsableSyncLogReference(log: DuplicateCandidateLog): boolean {
+  return Boolean(log.connector.trim() && log.externalTransactionId?.trim())
+}
+
+function syncLogReferenceKey(log: DuplicateCandidateLog): string {
+  return `${log.connector}|${log.externalTransactionId}`
+}
+
+/** The duplicate references among rows already in memory — only complete if the rows are. */
+function duplicateSyncLogReferencesOf(logs: DuplicateCandidateLog[]): DuplicateSyncLogReference[] {
+  const groups = new Map<string, SyncLogReferenceGroup>()
+  for (const log of logs) {
+    if (!isUsableSyncLogReference(log)) continue
+    const key = syncLogReferenceKey(log)
+    const group = groups.get(key) ?? new SyncLogReferenceGroup()
+    group.add(log)
+    groups.set(key, group)
+  }
+  return [...groups].filter(([, group]) => group.isDuplicate()).map(([key, group]) => group.toReference(key))
+}
+
 function addRowCapFindings(
   findings: AccountingReconciliationFinding[],
   rows: AccountingReconciliationRows,
@@ -1530,23 +1608,8 @@ export function evaluateAccountingReconciliationRows(
   // purchase bill are different ledger documents however their source rows are keyed, and
   // `resolveDocumentRevisionExternalIdClaim` will not let one take the other's id). Requiring a
   // single family makes reconciliation exempt EXACTLY what the mirror permits and no more.
-  const syncLogReferences = new Map<
-    string,
-    { logIds: string[]; documents: Set<string>; families: Set<string>; creates: number }
-  >()
-  for (const log of rows.syncLogs) {
-    if (!log.connector.trim() || !log.externalTransactionId?.trim()) continue
-    const key = `${log.connector}|${log.externalTransactionId}`
-    const entry = syncLogReferences.get(key)
-      ?? { logIds: [], documents: new Set<string>(), families: new Set<string>(), creates: 0 }
-    entry.logIds.push(log.id)
-    entry.documents.add(`${log.referenceType}\x00${log.referenceId}`)
-    // A type outside every revision family is its own family, so it can never be exempted as
-    // somebody else's revision — the fallback has to be the TYPE, not a shared "none" bucket.
-    entry.families.add(accountingDocumentRevisionFamily(log.type) ?? `type\x00${log.type}`)
-    if (!isDocumentRevisionAccountingSyncType(log.type)) entry.creates += 1
-    syncLogReferences.set(key, entry)
-  }
+  const duplicateSyncLogReferences: DuplicateSyncLogReference[] = rows.duplicateSyncLogReferences
+    ?? duplicateSyncLogReferencesOf(rows.syncLogs)
 
   for (const [reference, eventIds] of eventReferences) {
     if (eventIds.length <= 1) continue
@@ -1562,17 +1625,15 @@ export function evaluateAccountingReconciliationRows(
     })
   }
 
-  for (const [reference, entry] of syncLogReferences) {
-    if (entry.logIds.length <= 1) continue
-    if (entry.documents.size <= 1 && entry.families.size <= 1 && entry.creates <= 1) continue
+  for (const { reference, logIds } of duplicateSyncLogReferences) {
     findings.push({
       severity: 'critical',
       code: 'duplicate_external_reference',
-      message: `External accounting reference ${reference} appears on ${entry.logIds.length} sync logs`,
+      message: `External accounting reference ${reference} appears on ${logIds.length} sync logs`,
       details: {
         externalReference: reference,
         accountingEventIds: [],
-        syncLogIds: entry.logIds,
+        syncLogIds: logIds,
       },
     })
   }
@@ -2161,9 +2222,92 @@ async function collectUnmirroredSyncLogs(
   }
 }
 
+/**
+ * `duplicate_external_reference` (sync-log side) FROM THE WHOLE ELIGIBLE SET, NOT A PAGE OF IT.
+ *
+ * The `syncLogs` page is `createdAt DESC LIMIT 10,000`, and a pair only reports if BOTH members are on
+ * it — a duplicate with one member off the page produced no finding at all, not an incomplete one.
+ *
+ * So the eligible rows (the page's own selection, without its LIMIT) are walked in pages ordered by
+ * the reference itself, (connector, externalTransactionId, id), with a keyset cursor. Equal
+ * references are therefore adjacent, a page boundary can fall inside a group, and the group simply
+ * carries over: a group is judged only when the reference changes or the rows run out. Memory is one
+ * page plus one group. The exemption stays where it was proved (`SyncLogReferenceGroup`).
+ */
+async function collectDuplicateSyncLogReferences(
+  client: AccountingReconciliationClient,
+  fromDate: Date,
+  pageSize: number = MAX_RECONCILIATION_ROWS,
+): Promise<DuplicateSyncLogReference[]> {
+  const eligible = {
+    OR: [
+      { status: { in: [...SYNC_LOG_WORK_OWED_STATUSES] } },
+      { status: { in: [...SYNC_LOG_WINDOWED_STATUSES] }, createdAt: { gte: fromDate } },
+      { AND: [SHADOWED_OBLIGATION_WHERE, { createdAt: { gte: fromDate } }] },
+    ],
+  }
+  const duplicates: DuplicateSyncLogReference[] = []
+  let group: SyncLogReferenceGroup | null = null
+  let groupKey = ''
+  const flush = () => {
+    if (group?.isDuplicate()) duplicates.push(group.toReference(groupKey))
+    group = null
+  }
+
+  let last: DuplicateCandidateLog | null = null
+  for (;;) {
+    const page: DuplicateCandidateLog[] = await client.accountingSyncLog.findMany({
+      where: {
+        AND: [
+          eligible,
+          { externalTransactionId: { not: null } },
+          ...(last
+            ? [{
+                OR: [
+                  { connector: { gt: last.connector } },
+                  { connector: last.connector, externalTransactionId: { gt: last.externalTransactionId } },
+                  {
+                    connector: last.connector,
+                    externalTransactionId: last.externalTransactionId,
+                    id: { gt: last.id },
+                  },
+                ],
+              }]
+            : []),
+        ],
+      },
+      orderBy: [{ connector: 'asc' }, { externalTransactionId: 'asc' }, { id: 'asc' }],
+      take: pageSize,
+      select: {
+        id: true,
+        connector: true,
+        type: true,
+        referenceType: true,
+        referenceId: true,
+        externalTransactionId: true,
+      },
+    })
+
+    for (const log of page) {
+      if (!isUsableSyncLogReference(log)) continue
+      const key = syncLogReferenceKey(log)
+      if (group && key !== groupKey) flush()
+      if (!group) {
+        group = new SyncLogReferenceGroup()
+        groupKey = key
+      }
+      group.add(log)
+    }
+    if (page.length < pageSize) break
+    last = page[page.length - 1]
+  }
+  flush()
+  return duplicates
+}
+
 export async function collectAccountingReconciliationRows(
   client: AccountingReconciliationClient = db as unknown as AccountingReconciliationClient,
-  options: { lookbackDays?: number; toDate?: Date } = {},
+  options: { lookbackDays?: number; toDate?: Date; duplicateReferencePageSize?: number } = {},
 ): Promise<AccountingReconciliationRows> {
   const fromDate = reconciliationLookbackDate(
     options.lookbackDays ?? DEFAULT_RECONCILIATION_LOOKBACK_DAYS,
@@ -2171,7 +2315,7 @@ export async function collectAccountingReconciliationRows(
   )
   const [
     salesOrders, shipments, refunds, syncLogs, accountingEvents, revisionClaimLogs, unmirroredSyncLogs,
-    voidMirrorContradictions,
+    voidMirrorContradictions, duplicateSyncLogReferences,
   ] = await Promise.all([
     client.salesOrder.findMany({
       where: {
@@ -2321,11 +2465,12 @@ export async function collectAccountingReconciliationRows(
     // collectVoidMirrorContradictions — because a page taken before the filter drops exactly the rows
     // this check exists to find.
     collectVoidMirrorContradictions(client),
+    collectDuplicateSyncLogReferences(client, fromDate, options.duplicateReferencePageSize),
   ])
 
   return {
     salesOrders, shipments, refunds, syncLogs, accountingEvents, revisionClaimLogs, unmirroredSyncLogs,
-    voidMirrorContradictions, historicalBatchCutoff: fromDate,
+    voidMirrorContradictions, duplicateSyncLogReferences, historicalBatchCutoff: fromDate,
   }
 }
 
