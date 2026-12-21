@@ -2151,6 +2151,86 @@ test('[crontab-lock-fence] where there is no PRE-RELOCATION lock, nothing is cre
   assert.doesNotMatch(run.stderr, /NOT excluded/)
 })
 
+/**
+ * Prepare both locks, then hold ONE of them from a separate process and run a read-modify-write.
+ * Reports which path with_crontab_lock says the conflict was about, and which one is really held.
+ */
+async function conflictProbe(namespaceRoot: string, legacyStateDir: string, hold: 'legacy' | 'canonical'): Promise<{
+  code: number | null
+  stdout: string
+  stderr: string
+}> {
+  return sh(`set -u
+die() { echo "DIE: $*" >&2; exit 1; }
+warn() { :; }
+APP_USER="$(id -un)"
+CUTOVER_ROOT_DIR='${namespaceRoot}'
+chown() { :; }
+IMS_CRONTAB_LOCK_WAIT_SECONDS=1
+source '${CRONTAB_LOCK_LIB}'
+source '${CUTOVER_NAMESPACE_LIB}'
+crontab_lock_paths "\${CUTOVER_ROOT_DIR}" '${legacyStateDir}'
+prepare_crontab_lock
+held="\${CRONTAB_${hold === 'legacy' ? 'LEGACY_' : ''}LOCK_FILE}"
+flock --exclusive "\${held}" sleep 5 &
+holder=$!
+sleep 0.5
+body() { echo "BODY-RAN"; }
+rc=0
+with_crontab_lock body || rc=$?
+kill "\${holder}" 2>/dev/null || true
+echo "RC=\${rc}"
+echo "CONFLICT_RC=\${CRONTAB_LOCK_CONFLICT}"
+echo "REPORTED=\${CRONTAB_LOCK_CONFLICT_FILE:-\${CRONTAB_LOCK_FILE}}"
+echo "HELD=\${held}"
+echo "LEGACY=\${CRONTAB_LEGACY_LOCK_FILE}"
+echo "CANONICAL=\${CRONTAB_LOCK_FILE}"
+`)
+}
+
+function kv(out: string, key: string): string {
+  const m = new RegExp(`^${key}=(.*)$`, 'm').exec(out)
+  return m ? m[1] : ''
+}
+
+test('[crontab-lock-fence] a conflict on the PRE-RELOCATION lock is reported against that path, not the canonical one', async () => {
+  const { namespaceRoot, legacy, legacyLockDir, legacyLock } = bridgeSandbox('conflict-legacy')
+  mkdirSync(legacyLockDir, { recursive: true, mode: 0o755 })
+  writeFileSync(legacyLock, '')
+  const run = await conflictProbe(namespaceRoot, legacy, 'legacy')
+  assert.equal(kv(run.stdout, 'RC'), kv(run.stdout, 'CONFLICT_RC'), `${run.stdout}${run.stderr}`)
+  assert.doesNotMatch(run.stdout, /BODY-RAN/, 'the body must not run without the lock')
+  assert.equal(kv(run.stdout, 'REPORTED'), kv(run.stdout, 'LEGACY'))
+  assert.equal(kv(run.stdout, 'REPORTED'), kv(run.stdout, 'HELD'))
+  assert.notEqual(kv(run.stdout, 'REPORTED'), kv(run.stdout, 'CANONICAL'))
+})
+
+test('[crontab-lock-fence] a conflict on the CANONICAL lock is reported against the canonical path, with or without a bridge', async () => {
+  const withBridge = bridgeSandbox('conflict-canonical-bridge')
+  mkdirSync(withBridge.legacyLockDir, { recursive: true, mode: 0o755 })
+  writeFileSync(withBridge.legacyLock, '')
+  const a = await conflictProbe(withBridge.namespaceRoot, withBridge.legacy, 'canonical')
+  assert.equal(kv(a.stdout, 'RC'), kv(a.stdout, 'CONFLICT_RC'), `${a.stdout}${a.stderr}`)
+  assert.equal(kv(a.stdout, 'REPORTED'), kv(a.stdout, 'CANONICAL'))
+  assert.equal(kv(a.stdout, 'REPORTED'), kv(a.stdout, 'HELD'))
+
+  const noBridge = bridgeSandbox('conflict-canonical-fresh')
+  const b = await conflictProbe(noBridge.namespaceRoot, noBridge.legacy, 'canonical')
+  assert.equal(kv(b.stdout, 'RC'), kv(b.stdout, 'CONFLICT_RC'), `${b.stdout}${b.stderr}`)
+  assert.equal(kv(b.stdout, 'REPORTED'), kv(b.stdout, 'CANONICAL'))
+})
+
+test('[crontab-lock-fence] no caller message names the canonical lock for a conflict without going through the conflict path', () => {
+  for (const f of ['scripts/install.sh', 'scripts/deploy.sh', 'scripts/update.sh']) {
+    const src = readFileSync(join(process.cwd(), f), 'utf8')
+    for (const line of src.split('\n')) {
+      if (/CRONTAB_LOCK_CONFLICT\b/.test(line) && /printf '[^']*%s/.test(line)) {
+        assert.match(line, /CRONTAB_LOCK_CONFLICT_FILE/, `${f}: ${line.slice(0, 120)}`)
+      }
+    }
+  }
+})
+
 // ---------------------------------------------------------------------------
 // 9d — AN UNREADABLE, UNSTATTABLE OR UNEXPECTED STATE REFUSES, ON BOTH SIDES
 //

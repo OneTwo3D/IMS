@@ -4452,7 +4452,7 @@ fence_cron() {
   local rc=0
   with_crontab_lock fence_cron_locked || rc=$?
   [[ "$rc" -eq 0 ]] || die \
-    "The ${APP_USER} crontab could not be fenced$(if [[ "$rc" -eq "$CRONTAB_LOCK_CONFLICT" ]]; then printf ' because another process held %s for %ss — the application is reconciling the crontab, or a process is wedged holding that lock' "$CRONTAB_LOCK_FILE" "$CRONTAB_LOCK_WAIT_SECONDS"; fi)${CRON_FENCE_REASON:+: ${CRON_FENCE_REASON}}. The crontab was NOT replaced and the original schedule is still whatever it was. Fencing it without that lock is the defect this protocol exists to prevent: a reconciliation committing between the snapshot and the replacement would be silently discarded. NOTHING HAS BEEN MIGRATED."
+    "The ${APP_USER} crontab could not be fenced$(if [[ "$rc" -eq "$CRONTAB_LOCK_CONFLICT" ]]; then printf ' because another process held %s for %ss — the application is reconciling the crontab, or a process is wedged holding that lock' "${CRONTAB_LOCK_CONFLICT_FILE:-$CRONTAB_LOCK_FILE}" "$CRONTAB_LOCK_WAIT_SECONDS"; fi)${CRON_FENCE_REASON:+: ${CRON_FENCE_REASON}}. The crontab was NOT replaced and the original schedule is still whatever it was. Fencing it without that lock is the defect this protocol exists to prevent: a reconciliation committing between the snapshot and the replacement would be silently discarded. NOTHING HAS BEEN MIGRATED."
 }
 
 fence_cron_locked() {
@@ -4527,7 +4527,7 @@ unfence_cron() {
   [[ "$rc" -ne "$CRONTAB_UNFENCE_DIVERGED" ]] || die \
     "The ${APP_USER} crontab is still FENCED (every line commented out) and this run will not decide what belongs in it: ${CRON_UNFENCE_REASON}. Neither candidate is safe to install without a human — the backup at ${CRON_BACKUP} would discard whatever rewrote the crontab, and undoing the fence in place would discard the lines listed above. Compare the two (crontab -u ${APP_USER} -l, against ${CRON_BACKUP}) and install the union by hand."
   [[ "$rc" -eq 0 ]] || die \
-    "The ${APP_USER} crontab is still FENCED (every line commented out) because this run could not take ${CRONTAB_LOCK_FILE}$(if [[ "$rc" -eq "$CRONTAB_LOCK_CONFLICT" ]]; then printf ' within %ss' "$CRONTAB_LOCK_WAIT_SECONDS"; fi). The application is up and the migration is complete; put the schedule back by hand once nothing is reconciling:  crontab -u ${APP_USER} ${CRON_BACKUP}"
+    "The ${APP_USER} crontab is still FENCED (every line commented out) because this run could not take ${CRONTAB_LOCK_CONFLICT_FILE:-${CRONTAB_LOCK_FILE}}$(if [[ "$rc" -eq "$CRONTAB_LOCK_CONFLICT" ]]; then printf ' within %ss' "$CRONTAB_LOCK_WAIT_SECONDS"; fi). The application is up and the migration is complete; put the schedule back by hand once nothing is reconciling:  crontab -u ${APP_USER} ${CRON_BACKUP}"
 }
 
 # NOT A BLIND RESTORE, AND THIS IS THE SITE THE FINDING NAMED (o3d-p9dq, Codex r27 HIGH #1).
@@ -4729,7 +4729,7 @@ resume_from_interrupted_arming() {
   fi
   if [[ -f "${CRON_BACKUP}" ]]; then
     with_crontab_lock resume_restore_cron_locked || die \
-      "The interrupted run had fenced the ${APP_USER} crontab and its backup at ${CRON_BACKUP} could not be restored under ${CRONTAB_LOCK_FILE}.${RESUME_CRON_DIVERGED:+ THE REASON IS NOT THE LOCK: }${RESUME_CRON_DIVERGED} Refusing to continue with the cron writers commented out: restore it by hand (crontab -u ${APP_USER} ${CRON_BACKUP}) and re-run. Nothing has been stopped."
+      "The interrupted run had fenced the ${APP_USER} crontab and its backup at ${CRON_BACKUP} could not be restored under ${CRONTAB_LOCK_CONFLICT_FILE:-${CRONTAB_LOCK_FILE}}.${RESUME_CRON_DIVERGED:+ THE REASON IS NOT THE LOCK: }${RESUME_CRON_DIVERGED} Refusing to continue with the cron writers commented out: restore it by hand (crontab -u ${APP_USER} ${CRON_BACKUP}) and re-run. Nothing has been stopped."
   fi
   release_db_connections || die \
     "A connection fence was standing over an UNTOUCHED schema and could not be released. Fix that before re-running; nothing has been stopped."
@@ -4836,7 +4836,7 @@ adopt_cron_fence() {
   local rc=0
   with_crontab_lock adopt_cron_fence_locked || rc=$?
   [[ "$rc" -eq 0 ]] || die \
-    "The ${APP_USER} crontab could not be re-fenced under ${CRONTAB_LOCK_FILE} while adopting the previous run's fence. Refusing to continue with cron writers that may be live over a schema the previous run may have moved."
+    "The ${APP_USER} crontab could not be re-fenced under ${CRONTAB_LOCK_CONFLICT_FILE:-${CRONTAB_LOCK_FILE}} while adopting the previous run's fence. Refusing to continue with cron writers that may be live over a schema the previous run may have moved."
 }
 
 adopt_cron_fence_locked() {
