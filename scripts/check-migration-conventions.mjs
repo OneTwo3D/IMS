@@ -2,7 +2,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const MIN_RATIONALE_LENGTH = 24
 
@@ -261,6 +261,42 @@ export function analyzeMigrationSql(source, file = 'migration.sql') {
   return { file, violations, markerErrors, acceptedMarkers }
 }
 
+// ---- Expand-only marker: the rule the production blue/green deploy enforces ---------------------------------
+// deploy/bin/deploy.sh refuses (exit 3) any pending migration whose FIRST line is not the `-- expand-only` comment while a release is
+// protected. The recogniser is the `grep -Eq` pattern inside LIST_MIGRATIONS_SCRIPT in deploy/bin/lib.sh; it is read from there, not
+// copied, so this check and the deploy cannot drift. A migration that is genuinely contract (destructive) must instead ship alone as
+// a maintenance deploy, and says so with a `-- contract-migration: <reason>` line, which CI accepts and deploy.sh does not treat as
+// expand-only (it still needs `--allow-contract-migration --maintenance`).
+const LIB_SH_URL = new URL('../deploy/bin/lib.sh', import.meta.url)
+const CONTRACT_MARKER_RE = /^[ \t]*--[ \t]*contract-migration:[ \t]*(.+\S)[ \t]*$/im
+
+export function loadDeployExpandOnlyPattern(libSource = readFileSync(fileURLToPath(LIB_SH_URL), 'utf8')) {
+  const line = libSource.split(/\r?\n/).find((l) => l.startsWith('LIST_MIGRATIONS_SCRIPT='))
+  const match = line?.match(/head -n 1 "\$n\/migration\.sql" \| grep -Eq "([^"]+)"/)
+  if (!match) {
+    throw new Error('Cannot find the expand-only grep pattern in LIST_MIGRATIONS_SCRIPT (deploy/bin/lib.sh); update scripts/check-migration-conventions.mjs together with it.')
+  }
+  // POSIX ERE -> JS: the only class used is [[:space:]].
+  return new RegExp(match[1].replace(/\[\[:space:\]\]/g, '[ \\t\\n\\v\\f\\r]'))
+}
+
+/** Returns a failure message for a NEW migration the production deploy would refuse, or null when it is acceptable. */
+export function checkExpandOnlyMarker(source, file, pattern = loadDeployExpandOnlyPattern()) {
+  // `head -n 1`: the first line, without its newline. A trailing CR is deliberately not stripped, matching grep.
+  const firstLine = source.split('\n', 1)[0]
+  if (pattern.test(firstLine)) return null
+  if (CONTRACT_MARKER_RE.test(source)) return null
+  return `${file}: the first line must be the comment \`-- expand-only\` (additive changes only), which the production deploy (deploy/bin/deploy.sh) requires of every migration while a release is serving. Fix: make \`-- expand-only\` the first line of this migration.sql. If the migration is genuinely contract (destructive) and will ship alone as a maintenance deploy (--allow-contract-migration --maintenance), add the line \`-- contract-migration: <reason>\` instead.`
+}
+
+function addedFiles(baseRef, headRef) {
+  const mergeBase = git(['merge-base', baseRef, headRef])
+  return git(['diff', '--name-only', '--diff-filter=A', mergeBase, headRef])
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+}
+
 function formatFailures(results) {
   const markerErrors = results.flatMap((result) => result.markerErrors)
   const violations = results.flatMap((result) => (
@@ -361,8 +397,22 @@ function main() {
   const results = migrationSqlFiles.map((file) => analyzeMigrationSql(readFileAtRef(headRef, file), file))
   const hasFailures = results.some((result) => result.violations.length > 0 || result.markerErrors.length > 0)
 
-  if (hasFailures) {
-    fail(formatFailures(results))
+  const pattern = loadDeployExpandOnlyPattern()
+  const expandFailures = addedFiles(resolvedBase, headRef)
+    .filter((file) => /^prisma\/migrations\/[^/]+\/migration\.sql$/.test(file))
+    .map((file) => checkExpandOnlyMarker(readFileAtRef(headRef, file), file, pattern))
+    .filter(Boolean)
+
+  if (hasFailures || expandFailures.length > 0) {
+    const messages = []
+    if (hasFailures) messages.push(formatFailures(results))
+    if (expandFailures.length > 0) {
+      messages.push(
+        'Migration expand-only guard failed: new migration(s) the production zero-downtime deploy would refuse.',
+        ...expandFailures.map((message) => `- ${message}`),
+      )
+    }
+    fail(messages.join('\n'))
   }
 
   for (const marker of results.flatMap((result) => result.acceptedMarkers)) {

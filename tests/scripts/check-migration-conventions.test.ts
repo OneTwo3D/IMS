@@ -6,6 +6,8 @@ import { test } from 'node:test'
 
 import {
   analyzeMigrationSql,
+  checkExpandOnlyMarker,
+  loadDeployExpandOnlyPattern,
   MIGRATION_PATTERNS,
   stripSqlCommentsAndLiterals,
 } from '@/scripts/check-migration-conventions.mjs'
@@ -150,7 +152,7 @@ function run(dir: string, env: Record<string, string>) {
   return { status: r.status, out: `${r.stdout}${r.stderr}` }
 }
 
-const RISKY = 'ALTER TABLE "products" DROP COLUMN "old";\n'
+const RISKY = '-- expand-only\nALTER TABLE "products" DROP COLUMN "old";\n'
 
 test('migration conventions: PULL-REQUEST path (origin/<base> vs HEAD) rejects a risky migration', (t) => {
   const { dir, base, g } = repoWithMigration(t, RISKY)
@@ -166,7 +168,7 @@ test('migration conventions: PUSH path (event.before as base) rejects a risky mi
   const r = run(dir, { CI: 'true', MIGRATION_CONVENTION_BASE_REF: base })
   assert.equal(r.status, 1, r.out)
   assert.match(r.out, /DROP COLUMN/)
-  const clean = repoWithMigration(t, 'ALTER TABLE "products" ADD COLUMN "n" TEXT;\n')
+  const clean = repoWithMigration(t, '-- expand-only\nALTER TABLE "products" ADD COLUMN "n" TEXT;\n')
   const ok = run(clean.dir, { CI: 'true', MIGRATION_CONVENTION_BASE_REF: clean.base })
   assert.equal(ok.status, 0, ok.out)
   assert.match(ok.out, /\(1 migration file\(s\) examined/, 'the pass must say how many migration files it examined')
@@ -201,7 +203,7 @@ test('migration conventions: a PUSH event payload alone (no env base) supplies t
   const bad = run(risky.dir, { CI: 'true', GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_PATH: payload(risky.dir, risky.base) })
   assert.equal(bad.status, 1, bad.out)
   assert.match(bad.out, /DROP COLUMN/)
-  const clean = repoWithMigration(t, 'ALTER TABLE "products" ADD COLUMN "n" TEXT;\n')
+  const clean = repoWithMigration(t, '-- expand-only\nALTER TABLE "products" ADD COLUMN "n" TEXT;\n')
   clean.g('update-ref', 'refs/remotes/origin/development', clean.head)
   const ok = run(clean.dir, { CI: 'true', GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_PATH: payload(clean.dir, clean.base) })
   assert.equal(ok.status, 0, ok.out)
@@ -210,4 +212,45 @@ test('migration conventions: a PUSH event payload alone (no env base) supplies t
   const none = run(risky.dir, { CI: 'true', GITHUB_EVENT_NAME: 'push' })
   assert.equal(none.status, 1, none.out)
   assert.match(none.out, /comparison range .* is empty/)
+})
+
+// ---- the expand-only marker, shared with deploy/bin/deploy.sh -------------------------------------------
+test('expand-only: the pattern is read from deploy/bin/lib.sh and accepts what the deploy accepts', () => {
+  const p = loadDeployExpandOnlyPattern()
+  for (const ok of ['-- expand-only', '-- expand-only because additive', '-- expand-only\t(x)']) assert.equal(p.test(ok), true, ok)
+  for (const bad of ['--expand-only', '-- Expand-only', '-- expand-onlyish', ' -- expand-only', '/* expand-only */', '']) assert.equal(p.test(bad), false, bad)
+  assert.throws(() => loadDeployExpandOnlyPattern('nothing here'), /Cannot find the expand-only grep pattern/)
+})
+
+test('expand-only: marker present passes; missing fails naming the file and the fix; a contract marker passes', () => {
+  const f = 'prisma/migrations/20990101000000_x/migration.sql'
+  assert.equal(checkExpandOnlyMarker('-- expand-only\nALTER TABLE a ADD COLUMN b TEXT;\n', f), null)
+  const msg = checkExpandOnlyMarker('ALTER TABLE a ADD COLUMN b TEXT;\n', f)
+  assert.ok(msg)
+  assert.match(msg, /prisma\/migrations\/20990101000000_x\/migration\.sql/)
+  assert.match(msg, /make `-- expand-only` the first line/)
+  // a marker that is not on the FIRST line is refused by the deploy, so it fails here too
+  assert.ok(checkExpandOnlyMarker('-- header\n-- expand-only\nSELECT 1;\n', f))
+  assert.equal(checkExpandOnlyMarker('ALTER TABLE a DROP COLUMN b;\n-- contract-migration: drops b after cutover\n', f), null)
+})
+
+test('expand-only: end to end, a NEW unmarked migration fails and an existing one is ignored', (t) => {
+  const bad = repoWithMigration(t, 'ALTER TABLE "products" ADD COLUMN "n" TEXT;\n')
+  const r = run(bad.dir, { CI: 'true', MIGRATION_CONVENTION_BASE_REF: bad.base })
+  assert.equal(r.status, 1, r.out)
+  assert.match(r.out, /20990101000000_x\/migration\.sql/)
+  assert.match(r.out, /expand-only/)
+  // an already-merged (modified, not added) unmarked migration is not flagged
+  const dir = createTempDirSync('ims-migconv-old-', t)
+  const g = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' }).trim()
+  g('init', '-q', '-b', 'development')
+  mkdirSync(join(dir, 'prisma/migrations/20200101000000_old'), { recursive: true })
+  writeFileSync(join(dir, 'prisma/migrations/20200101000000_old/migration.sql'), 'ALTER TABLE a ADD COLUMN b TEXT;\n')
+  g('add', '.')
+  g('commit', '-q', '-m', 'base')
+  const base = g('rev-parse', 'HEAD')
+  writeFileSync(join(dir, 'prisma/migrations/20200101000000_old/migration.sql'), 'ALTER TABLE a ADD COLUMN b TEXT;\n-- touched\n')
+  g('commit', '-qam', 'touch')
+  const ok = run(dir, { CI: 'true', MIGRATION_CONVENTION_BASE_REF: base })
+  assert.equal(ok.status, 0, ok.out)
 })
