@@ -58,7 +58,7 @@ function makeDbDouble(): Record<string, unknown> {
         // The sales order the invoice belongs to: readable and not cancelled, so the
         // cancelled-order guard lets the post through and the claim guard is the only thing
         // that can stop it.
-        case 'findUnique': return { id: 'so-1', customerId: 'cust-1', status: 'PROCESSING' }
+        case 'findUnique': return { id: 'so-1', customerId: 'cust-1', status: 'PROCESSING', storeCreditForeign: 0, storeCreditAssessment: null }
         case 'findFirst': return null
         default: return {}
       }
