@@ -15,14 +15,15 @@ test('Needs action links to the dashboard for the ADMIN and MANAGER roles (both 
   assert.deepEqual(zero.needsAction, { count: 0, href: '/dashboard' })
 })
 
-test('StatusPill is a labelled link carrying the count and a visible focus style', async () => {
+test('StatusPill is a link whose visible text is its name, with the count and a visible focus style', async () => {
   const { renderToStaticMarkup } = await import('react-dom/server')
   const { createElement } = await import('react')
   const { StatusPill } = await import('../../components/ui/status-badge.tsx')
   const html = renderToStaticMarkup(createElement(StatusPill, { tone: 'warning', count: 3, href: '/sales?status=ON_HOLD,PENDING_PAYMENT', label: 'Warnings' }))
   assert.match(html, /^<a /)
   assert.match(html, /href="\/sales\?status=ON_HOLD,PENDING_PAYMENT"/)
-  assert.match(html, /aria-label="3 Warnings"/)
+  assert.doesNotMatch(html, /aria-label/) // the visible text is the accessible name (axe label-content-name-mismatch)
+  assert.match(html, /3<\/b> <span[^>]*>Warnings<\/span>/)
   assert.match(html, /focus-visible:ring-2/)
 })
 

@@ -57,7 +57,6 @@ export function StatusPill({
   return (
     <Link
       href={href}
-      aria-label={`${count} ${word}`}
       className={cn(
         'inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[0.9375rem] font-bold ring-1 ring-inset ring-current hover:brightness-95 dark:hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
         TONE_CLASSES[shown].soft, className,
@@ -65,7 +64,7 @@ export function StatusPill({
       {...rest}
     >
       <Icon aria-hidden="true" focusable="false" className="size-4 shrink-0" />
-      <b className="font-extrabold tabular-nums">{count}</b>
+      <b className="font-extrabold tabular-nums">{count}</b>{' '}
       <span className="max-sm:sr-only">{word}</span>
     </Link>
   )
