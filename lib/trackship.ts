@@ -149,6 +149,8 @@ export async function markOrderDelivered(
 }
 
 const UNTRACKED_PAGE_SIZE = 200
+/** Untracked shipped orders are only checked this many days after dispatch; older ones stay SHIPPED unless handled by hand. */
+export const UNTRACKED_DELIVERY_CHECK_DAYS = 45
 
 /**
  * SHIPPED orders linked to a WooCommerce order that carry no tracking number (neither on the order nor on a shipped shipment). Paged by id so
@@ -156,13 +158,17 @@ const UNTRACKED_PAGE_SIZE = 200
  */
 async function findUntrackedShippedWooOrders(): Promise<Array<{ id: string; externalOrderNumber: string | null }>> {
   const out: Array<{ id: string; externalOrderNumber: string | null }> = []
+  const cutoff = new Date(Date.now() - UNTRACKED_DELIVERY_CHECK_DAYS * 24 * 60 * 60 * 1000)
   let cursor: string | undefined
   for (;;) {
     const page = await db.salesOrder.findMany({
       where: {
         status: 'SHIPPED',
         trackingNumber: null,
-        shipments: { none: { status: 'SHIPPED', trackingNumber: { not: null } } },
+        shipments: {
+          none: { status: 'SHIPPED', trackingNumber: { not: null } },
+          some: { status: 'SHIPPED', shippedAt: { gte: cutoff } },
+        },
         shoppingLinks: { some: { connector: 'woocommerce' } },
       },
       select: { id: true, externalOrderNumber: true },

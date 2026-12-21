@@ -11,7 +11,7 @@ type Order = {
   externalOrderNumber: string
   status: string
   trackingNumber: string | null
-  shipments: Array<{ status: string; trackingNumber: string | null }>
+  shipments: Array<{ status: string; trackingNumber: string | null; shippedAt?: Date }>
   wooId: number | null
 }
 
@@ -26,7 +26,7 @@ let findManyCalls = 0
 type Where = {
   status?: string
   trackingNumber?: null | { not: null }
-  shipments?: { none?: unknown }
+  shipments?: { none?: unknown; some?: { shippedAt?: { gte: Date } } }
   shoppingLinks?: { some?: unknown }
 }
 
@@ -39,6 +39,10 @@ function matches(o: Order, w: Record<string, unknown>): boolean {
   }
   if (where.shipments?.none) {
     if (o.shipments.some((s) => s.status === 'SHIPPED' && s.trackingNumber !== null)) return false
+  }
+  if (where.shipments?.some?.shippedAt) {
+    const gte = where.shipments.some.shippedAt.gte
+    if (!o.shipments.some((s) => s.status === 'SHIPPED' && s.shippedAt && s.shippedAt >= gte)) return false
   }
   if (where.shoppingLinks?.some && o.wooId === null) return false
   return true
@@ -106,6 +110,10 @@ mock.module('@/app/actions/sales', {
   },
 })
 
+const DAY = 24 * 60 * 60 * 1000
+const ago = (days: number) => new Date(Date.now() - days * DAY)
+function recent(days = 1) { return { status: 'SHIPPED', trackingNumber: null, shippedAt: ago(days) } }
+
 const realFetch = globalThis.fetch
 test.beforeEach(() => {
   source = 'woocommerce'
@@ -115,10 +123,10 @@ test.beforeEach(() => {
   findManyCalls = 0
   globalThis.fetch = (async (...a: unknown[]) => { trackShipCalls.push(a); throw new Error('no network') }) as typeof fetch
   orders = [
-    { id: 'a-del', externalOrderNumber: '1', status: 'SHIPPED', trackingNumber: null, shipments: [], wooId: 101 },
-    { id: 'b-notdel', externalOrderNumber: '2', status: 'SHIPPED', trackingNumber: null, shipments: [], wooId: 102 },
-    { id: 'c-completed', externalOrderNumber: '3', status: 'SHIPPED', trackingNumber: null, shipments: [], wooId: 103 },
-    { id: 'd-nonwoo', externalOrderNumber: '4', status: 'SHIPPED', trackingNumber: null, shipments: [], wooId: null },
+    { id: 'a-del', externalOrderNumber: '1', status: 'SHIPPED', trackingNumber: null, shipments: [recent()], wooId: 101 },
+    { id: 'b-notdel', externalOrderNumber: '2', status: 'SHIPPED', trackingNumber: null, shipments: [recent()], wooId: 102 },
+    { id: 'c-completed', externalOrderNumber: '3', status: 'SHIPPED', trackingNumber: null, shipments: [recent()], wooId: 103 },
+    { id: 'd-nonwoo', externalOrderNumber: '4', status: 'SHIPPED', trackingNumber: null, shipments: [recent()], wooId: null },
   ]
   wooStatus = new Map([[101, 'delivered'], [102, 'processing'], [103, 'completed']])
 })
@@ -142,7 +150,7 @@ test('Woo "completed" alone is not delivery evidence for an order without tracki
 })
 
 test('tracked orders keep the old behaviour (completed counts as delivered)', async () => {
-  orders = [{ id: 't1', externalOrderNumber: '9', status: 'SHIPPED', trackingNumber: 'RM1', shipments: [], wooId: 201 }]
+  orders = [{ id: 't1', externalOrderNumber: '9', status: 'SHIPPED', trackingNumber: 'RM1', shipments: [recent()], wooId: 201 }]
   wooStatus = new Map([[201, 'completed']])
   const { checkDeliveryStatus } = await import('@/lib/trackship')
   const result = await checkDeliveryStatus()
@@ -162,11 +170,23 @@ test('TrackShip source never sends a null tracking number and leaves untracked o
 
 test('the untracked read is paged', async () => {
   orders = Array.from({ length: 450 }, (_, i) => ({
-    id: `o${String(i).padStart(4, '0')}`, externalOrderNumber: String(i), status: 'SHIPPED', trackingNumber: null, shipments: [], wooId: 1000 + i,
+    id: `o${String(i).padStart(4, '0')}`, externalOrderNumber: String(i), status: 'SHIPPED', trackingNumber: null, shipments: [recent()], wooId: 1000 + i,
   }))
   wooStatus = new Map()
   const { checkDeliveryStatus } = await import('@/lib/trackship')
   const result = await checkDeliveryStatus()
   assert.equal(result.checked, 450)
   assert.ok(findManyCalls >= 4) // 1 tracked read + 3 pages of 200
+})
+
+test('an untracked order shipped 46 days ago is not read, one shipped 44 days ago is', async () => {
+  orders = [
+    { id: 'old', externalOrderNumber: '1', status: 'SHIPPED', trackingNumber: null, shipments: [recent(46)], wooId: 301 },
+    { id: 'fresh', externalOrderNumber: '2', status: 'SHIPPED', trackingNumber: null, shipments: [recent(44)], wooId: 302 },
+  ]
+  wooStatus = new Map([[301, 'delivered'], [302, 'delivered']])
+  const { checkDeliveryStatus } = await import('@/lib/trackship')
+  await checkDeliveryStatus()
+  assert.deepEqual(wooReads, ['302'])
+  assert.deepEqual(transitions, ['fresh'])
 })
