@@ -10,14 +10,36 @@ export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 export const PAIRING_CODE_LENGTH = 10
 export const PAIRING_CODE_TTL_MS = 600_000
 export const PAIR_RATE_LIMIT = { max: 5, windowMs: 300_000 } as const
-/** One shared flood cap across every caller, far above what real pairing needs, so it only bites when something is hammering the endpoint. */
+/**
+ * Shared caps that count FAILED attempts only (a valid code is never refused because of them, so a flood of bad guesses cannot
+ * lock real pairing out): one across every caller, and a smaller one for callers with no known client IP.
+ */
 export const PAIR_GLOBAL_RATE_LIMIT = { max: 300, windowMs: 300_000 } as const
+export const PAIR_NOIP_RATE_LIMIT = { max: 30, windowMs: 300_000 } as const
 export const DEVICE_NAME_MAX_LENGTH = 60
 
 export const pairingTokenKey = (code: string) => `mobile-pair:${hashMobileSecret(code)}`
 export const pairRateLimitKey = (ip: string) => `mobile-pair:${ip}`
 export const pairCodeRateLimitKey = (code: string) => `mobile-pair-code:${hashMobileSecret(code)}`
 export const PAIR_GLOBAL_RATE_LIMIT_KEY = 'mobile-pair-global'
+export const PAIR_NOIP_RATE_LIMIT_KEY = 'mobile-pair-noip'
+
+/** What a pairing code stores: who issued it, their sessionVersion and the instant, so a later logout or version bump voids it. */
+export type PairingCodeGrant = { u: string; v: number; t: number }
+
+export function encodePairingGrant(grant: PairingCodeGrant): string {
+  return JSON.stringify(grant)
+}
+
+function decodePairingGrant(value: string | null): PairingCodeGrant | null {
+  if (!value) return null
+  try {
+    const parsed = JSON.parse(value) as Partial<PairingCodeGrant>
+    return typeof parsed.u === 'string' && Number.isInteger(parsed.v) && typeof parsed.t === 'number' ? (parsed as PairingCodeGrant) : null
+  } catch {
+    return null
+  }
+}
 
 export function generatePairingCode(): string {
   let code = ''
@@ -36,17 +58,24 @@ export function normalisePairingCode(raw: unknown): string | null {
 const tooMany = () => new MobileApiError(429, 'rate_limited', 'Too many pairing attempts. Try again in a few minutes.')
 
 /**
- * Throttle before the body is read. Always counts against the global flood cap; counts against the caller's IP bucket only
- * when there IS a client IP. An unknown IP is NOT pooled into one shared bucket (that would let one attacker lock every
- * scanner out): such callers are held back by the per-code bucket in pairDevice and the global cap. Fail-closed.
+ * Throttle before the body is read: the caller's IP bucket, when there IS a client IP (an unknown IP is never pooled into one
+ * shared attempt bucket). The shared failure-only caps are applied in pairDevice, after the code has been checked. Fail-closed.
  */
 export async function limitPairAttempts(ip: string | null): Promise<void> {
+  if (!ip) return
+  const perIp = await checkRateLimit(pairRateLimitKey(ip), PAIR_RATE_LIMIT.max, PAIR_RATE_LIMIT.windowMs, { failClosed: true })
+  if (!perIp.allowed) throw tooMany()
+}
+
+/** A wrong or expired code: counts against the failure-only caps (no-IP bucket when the IP is unknown, and the global one), then 401, or 429 once a cap is spent. */
+async function refuseBadCode(ip: string | null | undefined): Promise<never> {
+  if (!ip) {
+    const noIp = await checkRateLimit(PAIR_NOIP_RATE_LIMIT_KEY, PAIR_NOIP_RATE_LIMIT.max, PAIR_NOIP_RATE_LIMIT.windowMs, { failClosed: true })
+    if (!noIp.allowed) throw tooMany()
+  }
   const global = await checkRateLimit(PAIR_GLOBAL_RATE_LIMIT_KEY, PAIR_GLOBAL_RATE_LIMIT.max, PAIR_GLOBAL_RATE_LIMIT.windowMs, { failClosed: true })
   if (!global.allowed) throw tooMany()
-  if (ip) {
-    const perIp = await checkRateLimit(pairRateLimitKey(ip), PAIR_RATE_LIMIT.max, PAIR_RATE_LIMIT.windowMs, { failClosed: true })
-    if (!perIp.allowed) throw tooMany()
-  }
+  throw new MobileApiError(401, 'unauthorized', 'The pairing code is invalid or has expired.')
 }
 
 export type PairResult = { token: string; deviceId: string; deviceName: string; apiVersion: number }
@@ -67,17 +96,22 @@ export async function pairDevice(input: { code: unknown; deviceName: unknown; ip
     const perCode = await checkRateLimit(pairCodeRateLimitKey(code), PAIR_RATE_LIMIT.max, PAIR_RATE_LIMIT.windowMs, { failClosed: true })
     if (!perCode.allowed) throw tooMany()
   }
-  const userId = code ? await consumeAuthToken(pairingTokenKey(code)) : null
-  const user = userId ? await db.user.findUnique({ where: { id: userId }, select: { id: true, active: true, role: true, sessionVersion: true } }) : null
-  if (!user || !user.active || user.role === 'SUPPLIER') {
-    throw new MobileApiError(401, 'unauthorized', 'The pairing code is invalid or has expired.')
+  const grant = code ? decodePairingGrant(await consumeAuthToken(pairingTokenKey(code))) : null
+  const user = grant ? await db.user.findUnique({ where: { id: grant.u }, select: { id: true, active: true, role: true, sessionVersion: true, forceLogoutAt: true } }) : null
+  // A code issued before a force logout, or before the issuer's sessionVersion moved (password, role, deactivation...), is void.
+  if (
+    !grant || !user || !user.active || user.role === 'SUPPLIER'
+    || user.sessionVersion !== grant.v
+    || (user.forceLogoutAt && user.forceLogoutAt.getTime() > grant.t)
+  ) {
+    return refuseBadCode(input.ip)
   }
 
-  // Only FAILED attempts count: a success clears the caller's failure streak (the global flood cap is left alone).
+  // Only FAILED attempts count: a success clears the caller's failure streak.
   if (input.ip) await clearRateLimit(pairRateLimitKey(input.ip))
   const token = randomBytes(32).toString('base64url')
   const device = await db.mobileDevice.create({
-    data: { name: deviceName, tokenHash: hashMobileSecret(token), userId: user.id, pairedSessionVersion: user.sessionVersion },
+    data: { name: deviceName, tokenHash: hashMobileSecret(token), userId: user.id, pairedSessionVersion: grant.v, createdAt: new Date(grant.t) },
     select: { id: true, name: true },
   })
   await logActivity({

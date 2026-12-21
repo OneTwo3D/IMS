@@ -10,7 +10,7 @@ import { setAuthToken } from '@/lib/auth/token-store'
 import { getPublicAppUrl } from '@/lib/public-app-url'
 import { MOBILE_API_VERSION } from '@/lib/mobile/device-auth'
 import { validateMobilePin } from '@/lib/mobile/pin-policy'
-import { generatePairingCode, pairingTokenKey, PAIRING_CODE_TTL_MS } from '@/lib/mobile/pairing'
+import { encodePairingGrant, generatePairingCode, pairingTokenKey, PAIRING_CODE_TTL_MS } from '@/lib/mobile/pairing'
 
 type FreshAuthFailure = { ok: false; success: false; message: string; code: 'fresh_auth_required'; reason: string }
 
@@ -34,7 +34,9 @@ export async function createPairingCode(): Promise<
       return { ok: false, message: 'Set the public app URL to an https address in Settings > Company before pairing a scanner.' }
     }
     const code = generatePairingCode()
-    await setAuthToken(pairingTokenKey(code), session.user.id, PAIRING_CODE_TTL_MS)
+    const issuer = await db.user.findUnique({ where: { id: session.user.id }, select: { sessionVersion: true } })
+    if (!issuer) return { ok: false, message: 'Your account could not be found.' }
+    await setAuthToken(pairingTokenKey(code), encodePairingGrant({ u: session.user.id, v: issuer.sessionVersion, t: Date.now() }), PAIRING_CODE_TTL_MS)
     const qrDataUrl = await QRCode.toDataURL(JSON.stringify({ v: MOBILE_API_VERSION, url, code }), { margin: 1, width: 280 })
     await logActivity({
       entityType: 'USER', entityId: session.user.id, action: 'mobile_pairing_code_created', tag: 'auth',

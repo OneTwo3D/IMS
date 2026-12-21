@@ -43,7 +43,7 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
   const operatorRoute = await import('../../app/api/mobile/v1/operator/route.ts')
   const { hashMobileSecret } = await import('../../lib/mobile/device-auth.ts')
   const { clearRateLimit } = await import('../../lib/security/rate-limit.ts')
-  const { pairRateLimitKey, pairCodeRateLimitKey, PAIR_GLOBAL_RATE_LIMIT_KEY, pairingTokenKey, PAIRING_CODE_ALPHABET } = await import('../../lib/mobile/pairing.ts')
+  const { pairRateLimitKey, pairCodeRateLimitKey, PAIR_GLOBAL_RATE_LIMIT_KEY, PAIR_NOIP_RATE_LIMIT_KEY, PAIR_GLOBAL_RATE_LIMIT, encodePairingGrant, pairingTokenKey, PAIRING_CODE_ALPHABET } = await import('../../lib/mobile/pairing.ts')
   const { pinRateLimitKey } = await import('../../lib/mobile/operator.ts')
 
   const tag = randomUUID().slice(0, 8)
@@ -55,7 +55,7 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
 
   t.after(async () => {
     await db.mobileDevice.deleteMany({ where: { userId: { in: [admin.id, other.id, manager.id] } } })
-    await db.oneTimeToken.deleteMany({ where: { key: { startsWith: 'mobile-pair:' }, value: { in: [admin.id, other.id, manager.id] } } })
+    await db.oneTimeToken.deleteMany({ where: { key: { startsWith: 'mobile-pair:' }, OR: [admin.id, other.id, manager.id].map((id) => ({ value: { contains: id } })) } })
     await db.activityLog.deleteMany({ where: { userId: { in: [admin.id, other.id, manager.id] } } })
     await db.user.deleteMany({ where: { id: { in: [admin.id, other.id, manager.id] } } })
   })
@@ -89,7 +89,8 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     if (user.role === 'ADMIN') code = (await newCode(user)).code
     else {
       code = 'KMNPQRSTUV'
-      await db.oneTimeToken.upsert({ where: { key: pairingTokenKey(code) }, create: { key: pairingTokenKey(code), value: user.id, expiresAt: new Date(Date.now() + 600_000) }, update: { value: user.id, expiresAt: new Date(Date.now() + 600_000) } })
+      const grant = encodePairingGrant({ u: user.id, v: (await db.user.findUniqueOrThrow({ where: { id: user.id } })).sessionVersion, t: Date.now() })
+      await db.oneTimeToken.upsert({ where: { key: pairingTokenKey(code) }, create: { key: pairingTokenKey(code), value: grant, expiresAt: new Date(Date.now() + 600_000) }, update: { value: grant, expiresAt: new Date(Date.now() + 600_000) } })
     }
     const { res, body } = await pair(code)
     assert.equal(res.status, 201)
@@ -104,6 +105,7 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     state.switchOn = true
     state.publicUrl = 'https://ims.example.test'
     await clearRateLimit(PAIR_GLOBAL_RATE_LIMIT_KEY)
+    await clearRateLimit(PAIR_NOIP_RATE_LIMIT_KEY)
     await clearRateLimit(pairRateLimitKey('203.0.113.9'))
     await clearRateLimit(pairCodeRateLimitKey('ABCDEFGHJK'))
     delete process.env.LEGACY_UNTRUSTED_FORWARDED_FOR
@@ -362,5 +364,41 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     await db.user.update({ where: { id: other.id }, data: { forceLogoutAt: new Date(Date.now() + 1000) } })
     assert.equal((await withDevice(fresh.token, operatorRoute, 'DELETE')).status, 401)
     await db.user.update({ where: { id: other.id }, data: { forceLogoutAt: null } })
+  })
+
+  await t.test('a pairing code issued before a sessionVersion bump or a force logout cannot pair afterwards', async () => {
+    const bumped = await newCode(other)
+    await db.user.update({ where: { id: other.id }, data: { sessionVersion: { increment: 1 } } })
+    assert.equal((await pair(bumped.code)).res.status, 401)
+
+    const forced = await newCode(other) // issued at the new version
+    await db.user.update({ where: { id: other.id }, data: { forceLogoutAt: new Date(Date.now() + 1000) } })
+    assert.equal((await pair(forced.code)).res.status, 401)
+
+    await db.user.update({ where: { id: other.id }, data: { forceLogoutAt: null } })
+    const ok = await newCode(other)
+    const { res, body } = await pair(ok.code)
+    assert.equal(res.status, 201)
+    const row = await db.mobileDevice.findUniqueOrThrow({ where: { id: body.deviceId as string } })
+    const user = await db.user.findUniqueOrThrow({ where: { id: other.id } })
+    assert.equal(row.pairedSessionVersion, user.sessionVersion)
+    assert.ok(Math.abs(row.createdAt.getTime() - Date.now()) < 60_000, 'baseline is the issue time')
+  })
+
+  await t.test('the shared failure caps never refuse a valid code: with them spent, a wrong code is 429 and a good one pairs', async () => {
+    const { checkRateLimit } = await import('../../lib/security/rate-limit.ts')
+    for (let i = 0; i < PAIR_GLOBAL_RATE_LIMIT.max; i += 1) await checkRateLimit(PAIR_GLOBAL_RATE_LIMIT_KEY, PAIR_GLOBAL_RATE_LIMIT.max, PAIR_GLOBAL_RATE_LIMIT.windowMs)
+    for (let i = 0; i < 30; i += 1) await checkRateLimit(PAIR_NOIP_RATE_LIMIT_KEY, 30, 300_000)
+    const { code } = await newCode()
+    assert.equal((await pair('ABCDEFGHJK')).res.status, 429)
+    assert.equal((await pair(code)).res.status, 201)
+  })
+
+  await t.test('a successful pairing does not count toward the shared caps', async () => {
+    const { code } = await newCode()
+    assert.equal((await pair(code)).res.status, 201)
+    const { checkRateLimit } = await import('../../lib/security/rate-limit.ts')
+    const probe = await checkRateLimit(PAIR_NOIP_RATE_LIMIT_KEY, 30, 300_000)
+    assert.equal(probe.remaining, 29, 'the probe is the first count in the no-IP bucket')
   })
 })
