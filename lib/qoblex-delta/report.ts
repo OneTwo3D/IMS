@@ -1,7 +1,7 @@
 import type { ApplyOutcome } from './apply'
 import type { DeltaClass, DeltaRecord } from './types'
 
-export const DELTA_CLASSES: DeltaClass[] = ['apply-adjustment', 'apply-receipt', 'apply-new-po', 'apply-transfer', 'report-only', 'ignore-sale-or-integration']
+export const DELTA_CLASSES: DeltaClass[] = ['apply-adjustment', 'apply-receipt', 'apply-new-po', 'apply-freight-po', 'apply-transfer', 'report-only', 'ignore-sale-or-integration']
 
 export interface DeltaReport {
   formatVersion: 1
@@ -31,7 +31,7 @@ export function buildReport(input: { mode?: 'dry-run' | 'apply'; runId?: string 
     counts[r.class]++
     byKind[r.kind] ??= {}
     byKind[r.kind][r.class] = (byKind[r.kind][r.class] ?? 0) + 1
-    if (r.class === 'apply-new-po' && r.supplier) {
+    if ((r.class === 'apply-new-po' || r.class === 'apply-freight-po') && r.supplier) {
       const key = `${r.supplier.id}`
       const entry = suppliers.get(key) ?? { id: r.supplier.id, name: r.supplier.name, poNumbers: [] }
       if (r.number) entry.poNumbers.push(r.number)

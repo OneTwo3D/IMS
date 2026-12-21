@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { reasonRule } from './reasons'
-import type { DeltaLine, DeltaRecord, DeltaSnapshot, QxAdjustmentItem, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail } from './types'
+import type { DeltaLine, DeltaRecord, DeltaSnapshot, FreightPlan, GoodsPoCutoffState, QxAdjustmentItem, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail } from './types'
 
 /**
  * PURE classification of Qoblex records read after the opening-stock cut-off. No I/O. The rules come from what the Qoblex API really returns (see the
@@ -128,6 +128,77 @@ function receiptLines(d: QxGoodsReceiptDetail): DeltaLine[] {
   return (d.line_items ?? []).map((l) => ({ sku: skuOf(l.product_variant), quantity: l.quantity ?? null, poLineId: l.order_item?.id ?? null }))
 }
 
+/**
+ * Where a goods PO stood at the cut-off, from its goods receipts alone (the list returns each receipt's time; no detail read is needed):
+ *   after-cutoff               created after the cut-off, or nothing was received on it before the cut-off: all of its goods arrive after it
+ *   received-before-cutoff     received before the cut-off and nothing since, and it is fully received or closed: nothing more will arrive
+ *   partly-received-at-cutoff  something received before the cut-off AND more received after it (or still to come)
+ *   unknown                    a receipt with no readable time
+ */
+export function goodsPoCutoffState(goods: QxPurchaseOrder, cutoff: Date): GoodsPoCutoffState {
+  if (after(goods.created_at, cutoff)) return 'after-cutoff'
+  const receipts = (goods.good_receipts ?? []).filter((r) => r.status !== 'Draft')
+  let before = 0
+  let later = 0
+  for (const r of receipts) {
+    const ms = t(r.received_at)
+    if (ms === null) return 'unknown'
+    if (ms > cutoff.getTime()) later++
+    else before++
+  }
+  if (before === 0) return 'after-cutoff'
+  if (later === 0 && (goods.receiving_status === 'FullyReceived' || goods.status === 'Closed')) return 'received-before-cutoff'
+  return 'partly-received-at-cutoff'
+}
+
+/** The goods POs a freight PO is spread over: its LandedCost related orders pointing at a goods PO (direction Source). */
+function linkedGoodsOf(po: QxPurchaseOrder): Array<{ id: number; number: string | null }> {
+  return (po.related_orders ?? []).filter((r) => r.link_type === 'LandedCost' && r.direction === 'Source' && r.id != null).map((r) => ({ id: r.id as number, number: s(r.number) }))
+}
+
+/**
+ * Classifies a freight PO created after the cut-off. Returns the class and, for an apply class, how it is valued.
+ * The valuation rules (owner ruling 2026-12-21):
+ *   - every linked goods PO fully received before the cut-off: copy and link, but NO revaluation (the opening value came from Qoblex and may already include the freight): link-only
+ *   - one goods PO whose goods all arrive after the cut-off: copy, link and spread over what IMS receives (the engine's normal path): revalue
+ *   - partly received at the cut-off, a mix, or several goods POs: report-only (nothing written). The landed-cost engine spreads a cost over a line's ORDERED quantity and applies a freight order IN FULL to every
+ *     goods PO it is linked to, so it cannot spread over only the quantity received after the cut-off, and a link would still add the cost to a later receipt.
+ */
+function classifyFreight(po: QxPurchaseOrder, snapshot: DeltaSnapshot): { class: 'apply-freight-po' | 'report-only'; reason: string; freight?: FreightPlan; unrecognised?: boolean } {
+  const links = linkedGoodsOf(po)
+  if (links.length === 0) return { class: 'report-only', reason: 'freight PO linked to no goods PO in Qoblex (no LandedCost related order): not copied until it is linked' }
+  const goodsPos = links.map((l) => {
+    const goods = snapshot.linkedGoodsPos[String(l.id)]
+    return { id: String(l.id), number: l.number, goods, state: goods ? goodsPoCutoffState(goods, snapshot.cutoff) : ('unknown' as GoodsPoCutoffState) }
+  })
+  const states = goodsPos.map((g) => g.state)
+  if (goodsPos.some((g) => !g.goods)) return { class: 'report-only', reason: 'a linked goods PO was not found in the Qoblex purchase order list' }
+  if (goodsPos.some((g) => g.goods?.type !== 'RegularPO')) return { class: 'report-only', unrecognised: true, reason: 'a linked order is not a regular goods PO' }
+  if (po.status === 'Draft') return { class: 'report-only', reason: 'draft freight PO; copied once it is Open' }
+  if (po.status !== 'Open' && po.status !== 'Closed') return { class: 'report-only', unrecognised: true, reason: `unrecognised freight PO status ${JSON.stringify(po.status ?? null)}` }
+  if (po.is_tax_inclusive === true || (typeof po.tax_total === 'number' && po.tax_total !== 0)) return { class: 'report-only', reason: 'freight PO carries tax: its cost lines are not copied (IMS spreads the net cost)' }
+  const costLines: FreightPlan['costLines'] = []
+  for (const line of po.custom_lines ?? []) {
+    const gross = (line.quantity ?? 0) * (line.price ?? 0)
+    const pct = typeof line.discount === 'number' ? line.discount : 0
+    const amount = Math.round(gross * (1 - pct / 100) * 10000) / 10000
+    if (line.type !== 'LandedCost' || !Number.isFinite(amount)) return { class: 'report-only', unrecognised: true, reason: `unrecognised cost line type ${JSON.stringify(line.type ?? null)}` }
+    costLines.push({ description: s(line.name) ?? 'Freight', amount })
+  }
+  if (costLines.length === 0) return { class: 'report-only', reason: 'freight PO has no cost lines' }
+  if (costLines.reduce((sum, l) => sum + l.amount, 0) < 0) return { class: 'report-only', reason: 'freight PO nets to a credit' }
+  if (!po.currency) return { class: 'report-only', reason: 'freight PO has no currency' }
+  if (po.supplier?.id == null || !s(po.supplier?.name)) return { class: 'report-only', reason: 'freight PO has no supplier' }
+  const plan = (mode: FreightPlan['mode'], modeReason: string): FreightPlan => ({ mode, modeReason, goodsPos: goodsPos.map((g) => ({ id: g.id, number: g.number, state: g.state })), costLines })
+  if (states.includes('unknown')) return { class: 'report-only', reason: 'a linked goods PO has a goods receipt with no readable time, so it cannot be told whether it was received before the cut-off' }
+  if (states.every((x) => x === 'received-before-cutoff')) {
+    return { class: 'apply-freight-po', reason: 'freight PO created after the cut-off, copied and linked WITHOUT revaluing any layer: the goods PO was fully received before the cut-off, so the opening value came from Qoblex and may already include it', freight: plan('link-only', 'report-only valuation: the goods PO was fully received before the cut-off; the opening value came from Qoblex and may already include this freight, so no layer was revalued') }
+  }
+  if (states.includes('partly-received-at-cutoff')) return { class: 'report-only', reason: 'the goods PO was partly received at the cut-off: IMS spreads a cost over the ordered quantity and cannot spread it over only the units received after the cut-off, so it is not copied; a human decides' }
+  if (goodsPos.length > 1 || states.includes('received-before-cutoff')) return { class: 'report-only', reason: 'freight PO linked to several goods POs (or to a mix of received-before and received-after ones): IMS applies a freight order in full to each, so it would be counted more than once; a human decides' }
+  return { class: 'apply-freight-po', reason: 'freight PO created after the cut-off on a goods PO whose goods all arrive after it: copied, linked and spread over the goods IMS receives', freight: plan('revalue', 'spread over the goods received in IMS (all after the cut-off)') }
+}
+
 export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
   const out: DeltaRecord[] = []
   const locName = new Map(snapshot.locations.map((l) => [l.id, l.name]))
@@ -147,11 +218,19 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
     // The PO-level verdict is computed FIRST and governs its receipts: a receipt on an excluded or report-only PO is never applied, whatever the loop order.
     const hasPoLines = base.lines.length > 0 && !base.lines.some((l) => l.sku === null || l.quantity === null)
     const priceKnown = base.lines.every((l) => typeof l.cost === 'number' && Number.isFinite(l.cost))
-    type Verdict = { class: 'ignore-sale-or-integration' | 'report-only' | 'apply-new-po'; reason: string; unrecognised?: boolean }
+    type Verdict = { class: 'ignore-sale-or-integration' | 'report-only' | 'apply-new-po' | 'apply-freight-po'; reason: string; unrecognised?: boolean }
+    let freightExtra: Partial<DeltaRecord> | null = null
     let verdict: Verdict | null = null // null: a PO that existed at the cut-off and is not excluded (its receipts may apply to the IMS copy)
     if (isSalesIntegrationName(integration)) verdict = { class: 'ignore-sale-or-integration', reason: 'PO synced from a sales integration (never copied)' }
     else if (po.type === 'DropShipPo' || po.drop_ship_order != null) verdict = { class: 'report-only', reason: 'drop-ship PO raised for a sale order: not copied' }
-    else if (po.type === 'FreightPO') verdict = { class: 'report-only', reason: 'freight PO (landed cost only, no stock lines): costs are not copied' }
+    else if (po.type === 'FreightPO' && created) {
+      const fv = classifyFreight(po, snapshot)
+      const freightFingerprint = createHash('sha256').update(JSON.stringify([po.status, po.currency, po.supplier?.id ?? null, (po.custom_lines ?? []).map((l) => [l.name ?? null, l.quantity ?? null, l.price ?? null, l.discount ?? null, l.type ?? null]), linkedGoodsOf(po).map((l) => l.id).sort((a, b) => a - b)])).digest('hex').slice(0, 16)
+      const goodsNumbers = fv.freight?.goodsPos.map((g) => g.number) ?? linkedGoodsOf(po).map((l) => l.number)
+      verdict = { class: fv.class, reason: fv.reason, ...(fv.unrecognised ? { unrecognised: true } : {}) }
+      freightExtra = { kind: 'freight-po' as const, fingerprint: freightFingerprint, lines: [], ...(fv.freight ? { freight: fv.freight } : {}), evidence: { ...evidence, goodsPoNumbers: goodsNumbers, freightMode: fv.freight?.mode ?? null, goodsPoStates: fv.freight?.goodsPos.map((g) => g.state) ?? null } }
+    }
+    else if (po.type === 'FreightPO') verdict = { class: 'report-only', reason: 'freight PO that existed at the cut-off: costs are not copied' }
     else if (po.type !== 'RegularPO') verdict = { class: 'report-only', unrecognised: true, reason: `unrecognised PO type ${JSON.stringify(po.type ?? null)}` }
     else if (created) {
       if (po.status === 'Draft') verdict = { class: 'report-only', reason: 'draft PO; copied once it is Open' }
@@ -180,7 +259,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       const rEvidence = { poNumber: po.number ?? null, poId: po.id, status: dtl?.status ?? r.summary.status ?? null, authorizedAt, locationId: r.summary.location_id ?? null, comments: null }
       const rBase = { kind: 'goods-receipt' as const, sourceId: String(r.summary.id), number: s(r.summary.number), revision: authorizedAt, location: r.summary.location_id != null ? locName.get(r.summary.location_id) ?? `unknown location ${r.summary.location_id}` : null, poNumber: s(po.number), supplier, currency: s(po.currency), lines: dtl ? receiptLines(dtl) : [] }
       if (verdict?.class === 'ignore-sale-or-integration') { out.push({ ...rBase, class: 'ignore-sale-or-integration', reason: 'goods receipt on a PO synced from a sales integration', evidence: { ...rEvidence, integration } }); continue }
-      if (verdict && verdict.class !== 'apply-new-po') { out.push({ ...rBase, class: 'report-only', ...(verdict.unrecognised ? { unrecognised: true } : {}), reason: `goods receipt on a PO that is report-only (${verdict.reason}); not applied`, evidence: { ...rEvidence, poVerdict: verdict.reason } }); continue }
+      if (verdict && verdict.class !== 'apply-new-po' && verdict.class !== 'apply-freight-po') { out.push({ ...rBase, class: 'report-only', ...(verdict.unrecognised ? { unrecognised: true } : {}), reason: `goods receipt on a PO that is report-only (${verdict.reason}); not applied`, evidence: { ...rEvidence, poVerdict: verdict.reason } }); continue }
       if (!dtl) { out.push({ ...rBase, class: 'report-only', reason: 'goods receipt detail was not read', evidence: rEvidence }); continue }
       if (dtl.status !== 'Authorized') { out.push({ ...rBase, class: 'report-only', unrecognised: true, reason: `unrecognised goods receipt status ${JSON.stringify(dtl.status ?? null)}`, evidence: rEvidence }); continue }
       if (rBase.lines.length === 0 || rBase.lines.some((l) => l.sku === null || l.quantity === null)) { out.push({ ...rBase, class: 'report-only', reason: 'goods receipt has no lines or a line has no SKU/quantity', evidence: rEvidence }); continue }
@@ -191,7 +270,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       out.push({ class: 'report-only', kind: 'supplier-return', sourceId: String(sr.id ?? ''), number: s(sr.number), revision: s(po.last_updated_at), reason: 'supplier return: never written automatically', evidence: { poNumber: po.number ?? null, status: sr.status ?? null }, poNumber: s(po.number), supplier, lines: [] })
     }
 
-    if (verdict) { out.push({ ...base, ...verdict, evidence }); continue }
+    if (verdict) { out.push({ ...base, ...verdict, evidence, ...(freightExtra ?? {}) } as DeltaRecord); continue }
     {
       // Existed at the cut-off. Its receipts were handled above; any other change is report-only. A PO update within 10 minutes of the latest new receipt is that receipt's own bookkeeping.
       const updatedMs = t(po.last_updated_at) ?? 0

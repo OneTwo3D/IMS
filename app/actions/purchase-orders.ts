@@ -6729,9 +6729,20 @@ export async function postSupplierCreditNote(id: string): Promise<{ success: boo
   }
 }
 
-export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{ success: boolean; po?: PoRow; error?: string }> {
+/**
+ * What a SYSTEM actor (the Qoblex delta sync) may ask of a freight order beyond the operator form. Honoured ONLY under the real system-import capability: a
+ * caller without it has these ignored, so a forged argument cannot skip the revaluation.
+ *   reference           the order's own reference (a copied order keeps its Qoblex number) instead of a minted one; refused if it exists
+ *   fxRateAsOf          price the order at the table rate of that instant (the Qoblex created time), like a copied goods order
+ *   skipRecalculation   create the order and its links but do NOT revalue any layer (the goods were received before the cut-off; the opening value came from Qoblex)
+ */
+export type CreateFreightPoSystemOptions = { reference?: string; fxRateAsOf?: Date; skipRecalculation?: boolean }
+
+export async function createFreightPo(rawInput: CreateFreightPoInput, system?: SystemImportContext, systemOptions?: CreateFreightPoSystemOptions): Promise<{ success: boolean; po?: PoRow; error?: string }> {
   try {
-    const session = await requirePermission('purchasing.create')
+    // A system-actor context replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
+    const session = system?.systemImportToken !== SYSTEM_IMPORT ? await requirePermission('purchasing.create') : null
+    const sys = session === null ? systemOptions : undefined
     // The boundary: shape, finiteness, the four distribution methods, an exchange rate above zero, and the
     // net-subtotal rule. See lib/domain/purchasing/freight-cost-lines.ts for what is accepted and why.
     const parsedInput = CreateFreightPoInputSchema.safeParse(rawInput)
@@ -6741,7 +6752,7 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
     const input = parsedInput.data
 
     // the table rate (a missing rate refuses; the base currency is 1), never a typed one
-    const fxRate = await resolvePurchaseOrderFxRateToBase(db, { currency: input.currency, baseCurrency: await getBaseCurrencyCode(), asOf: new Date() })
+    const fxRate = await resolvePurchaseOrderFxRateToBase(db, { currency: input.currency, baseCurrency: await getBaseCurrencyCode(), asOf: sys?.fxRateAsOf ?? new Date() })
     // The ONE row builder, shared with updateFreightPoCosts: the same input persists the same rows.
     const built = buildFreightCostLineRows(input.costLines, fxRate, input.taxRateValue ?? 0)
     // The payable TOTAL (net plus VAT), not only the sum of the lines, must not be negative.
@@ -6754,15 +6765,16 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
     // throws, or a lock timeout), the freight PO and its LandedCostLinks roll back
     // too, so we never leave 'linked but unapplied' freight with no retry path
     // (scjz.15). The cancellation path already recalcs in-tx; this matches it.
-    const freightPrefix = await readPoPrefix()
+    const freightPrefix = sys?.reference ? '' : await readPoPrefix()
+    if (sys?.reference && await db.purchaseOrder.findUnique({ where: { reference: sys.reference }, select: { id: true } })) return { success: false, error: `Purchase order ${sys.reference} already exists` }
     // o3d-d0gog: the chart for the revaluation inside the transaction, read before any transaction connection is held.
     const landedChart = await readLandedCostChartBeforeTx()
     // The reference is minted in a transaction of its own, committed first, so the numbering lock is never held across the landed-cost recalculation below (a failed create leaves a gap in the sequence).
     const { po, landedResult } = await retryWhenNumberTaken(async () => {
-    const freightReference = await makeReference(freightPrefix)
+    const freightReference = sys?.reference ?? await makeReference(freightPrefix)
     return db.$transaction(
       async (tx) => {
-        await claimDocumentNumber(tx, 'purchase_order', freightReference)
+        if (!sys?.reference) await claimDocumentNumber(tx, 'purchase_order', freightReference)
         // o3d-nrl4 PR A (closes o3d-t3mbr for this caller): this transaction used to lock NOTHING before
         // `recalculateLandedCosts` rewrote the primaries' lines, their cost layers and every snapshot
         // naming them. Lock the scope FIRST — before the freight order and its links are inserted, so
@@ -6797,8 +6809,9 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
           },
           select: PO_SELECT,
         })
+        if (sys?.skipRecalculation) return { po, landedResult: null }
         const landedResult = await recalculateLandedCosts(tx, po.id, undefined, {
-          triggeredById: session.user.id,
+          triggeredById: session?.user.id ?? null,
           reason: 'freight_purchase_order_created',
           scheduleAdjustmentJournals: true, // audit-grob durable backstop
           accountingSettings: landedChart,
@@ -6810,18 +6823,20 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
     })
 
     // Revalidate linked primary POs
-    for (const pid of landedResult.revalidatePoIds) {
-      revalidatePath(`/purchase-orders/${pid}`)
+    if (system?.systemImportToken !== SYSTEM_IMPORT) {
+      for (const pid of landedResult?.revalidatePoIds ?? []) {
+        revalidatePath(`/purchase-orders/${pid}`)
+      }
+      revalidatePath('/purchase-orders')
     }
-    revalidatePath('/purchase-orders')
     // The zero floor held a layer at 0.00 (a negative landed cost larger than the goods cost): the durable
     // WARNING is written now, AFTER the commit.
-    await logLandedCostCreditFloorActivities(landedResult)
+    if (landedResult) await logLandedCostCreditFloorActivities(landedResult)
     const mapped = mapPoRow(po)
     try {
-      await queueLandedCostAdjustmentJournals(landedResult)
+      if (landedResult) await queueLandedCostAdjustmentJournals(landedResult)
     } catch { /* Accounting queue errors should not block the main flow */ }
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'PURCHASE_ORDER',
       entityId: mapped.id,
       action: 'created',
@@ -6833,12 +6848,13 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
         supplierId: input.supplierId,
         primaryPoIds: input.primaryPoIds,
         costLineCount: input.costLines.length,
-        landedCostAuditRunIds: landedResult.auditRunIds,
+        landedCostAuditRunIds: landedResult?.auditRunIds ?? [],
+        ...(sys?.skipRecalculation ? { layersRevalued: false } : {}),
       },
-    })
+    }, system))
     return { success: true, po: mapped }
   } catch (e) {
-    await logActivity({
+    await logActivity(withSystemActor({
       entityType: 'PURCHASE_ORDER',
       entityId: null,
       action: 'created',
@@ -6846,7 +6862,7 @@ export async function createFreightPo(rawInput: CreateFreightPoInput): Promise<{
       level: 'ERROR',
       description: `Failed to create freight PO: ${String(e)}`,
       metadata: null,
-    })
+    }, system))
     // o3d-nrl4 PR A: a scope race rolled the whole creation back; the message tells the operator to retry.
     return { success: false, error: e instanceof LandedCostScopeRacedError ? e.message : String(e) }
   }
