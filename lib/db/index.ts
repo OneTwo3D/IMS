@@ -130,6 +130,84 @@ export function dbPoolConfig(): {
   }
 }
 
-export const db = globalForPrisma.prisma ?? createPrismaClient()
+/**
+ * THE CLIENT IS BUILT AT IMPORT, EXCEPT WHILE `next build` IS RUNNING.
+ *
+ * Composing the adapter composes the pool config, and that is where a non-ASCII `?schema=` is
+ * refused unless the startup probe has already settled a verdict (`instrumentation.ts`). `next build`
+ * evaluates this module in worker processes that never run `instrumentation.ts`, so building the
+ * client at import made a build on such a deployment fail even though nothing queries the database.
+ * `NEXT_PHASE` is set by `next build` before it forks those workers, so during the build, and only
+ * then, `db` is a lazy forwarding proxy and construction (and with it the refusal) waits for first use.
+ *
+ * Everywhere else `db` is the REAL client, constructed at import exactly as it always was. That is
+ * deliberate and not a missed simplification: a proxy at run time changed things that depended on `db`
+ * being the client itself — the reconciliation pack's one-snapshot binding proves `db === tx` and a
+ * proxy is never that; tests replace delegates on `db` and a proxy over an empty target violates the
+ * invariants of the property it reports; and the schema refusal moved from module evaluation (a 500
+ * the first time a route is loaded) to first query, which the built-server check no longer saw. An
+ * ASCII URL and every run-time process behave exactly as before.
+ */
+const deferConstruction = process.env.NEXT_PHASE === 'phase-production-build'
 
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = db
+let ownClient: PrismaClient | undefined
+
+function resolveDbClient(): PrismaClient {
+  // A client placed on the global before first use (dev HMR, or the invariant snapshot's transaction client) wins.
+  const existing = globalForPrisma.prisma ?? ownClient
+  if (existing) return existing
+  ownClient = createPrismaClient()
+  if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = ownClient
+  return ownClient
+}
+
+const eagerClient: PrismaClient | undefined = deferConstruction ? undefined : resolveDbClient()
+
+/**
+ * A transparent forwarding proxy: every operation reaches the real client, nothing is ever stored on
+ * the (empty) target, so none of the Proxy invariants about target properties can be tripped.
+ */
+function createLazyDbProxy(): PrismaClient {
+  return new Proxy({} as PrismaClient, {
+    get(_target, prop) {
+      const client = resolveDbClient()
+      const value = Reflect.get(client, prop, client)
+      return typeof value === 'function' ? value.bind(client) : value
+    },
+    set(_target, prop, value) {
+      return Reflect.set(resolveDbClient(), prop, value)
+    },
+    defineProperty(_target, prop, descriptor) {
+      return Reflect.defineProperty(resolveDbClient(), prop, descriptor)
+    },
+    deleteProperty(_target, prop) {
+      return Reflect.deleteProperty(resolveDbClient(), prop)
+    },
+    has(_target, prop) {
+      return Reflect.has(resolveDbClient(), prop)
+    },
+    ownKeys() {
+      return Reflect.ownKeys(resolveDbClient())
+    },
+    getPrototypeOf() {
+      return Reflect.getPrototypeOf(resolveDbClient())
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(resolveDbClient(), prop)
+      return descriptor ? { ...descriptor, configurable: true } : undefined
+    },
+  })
+}
+
+export const db: PrismaClient = eagerClient ?? createLazyDbProxy()
+
+/**
+ * The client `db` is actually forwarding to right now — `db` itself at run time, the proxy's current
+ * target during `next build`. For an IDENTITY check against a known client (the invariant snapshot's
+ * `=== tx`): comparing `db` would be comparing a proxy, which is never equal to anything it forwards to.
+ * It never reports a client `db` does not reach: at run time it IS `db`, so a module loaded before the
+ * binding still reports its own client and the check still fails.
+ */
+export function applicationDbTarget(): PrismaClient {
+  return eagerClient ?? resolveDbClient()
+}

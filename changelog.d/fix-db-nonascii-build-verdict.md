@@ -1,0 +1,2 @@
+### `next build` no longer refuses a non-ASCII database schema (deployment)
+- While `next build` runs, the database client is now constructed on first use instead of when `lib/db` is imported, so build workers, which never run the startup probe, no longer fail on a `DATABASE_URL` naming a non-ASCII schema. At run time nothing changes: the client is still constructed at import and the refusal still fires there, after the startup probe has had its say.
