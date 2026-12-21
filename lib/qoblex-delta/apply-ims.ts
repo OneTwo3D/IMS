@@ -11,6 +11,7 @@ import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
 import type { AppliedRow, ApplyPorts, PortResult } from './apply'
 import type { DeltaRecord } from './types'
+import { freightOrderMismatch } from './freight-verify'
 
 /**
  * The IMS side of the Qoblex delta sync: every write goes through the application's own domain services under a SYSTEM actor (the same capability the first-load
@@ -208,10 +209,14 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       }
       const wantedGoodsIds = goods.map((g) => g.id).sort()
       // Resumable: an order already created under this reference (a crash before the rows were written) is checked, never created twice.
-      let freight = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, type: true, asFreightFor: { select: { primaryPoId: true } } } })
+      let freight: { id: string; type: string; asFreightFor: Array<{ primaryPoId: string }> } | null = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, type: true, asFreightFor: { select: { primaryPoId: true } } } })
       if (freight) {
+        const existing = await db.purchaseOrder.findUniqueOrThrow({ where: { id: freight.id }, select: { currency: true, supplier: { select: { name: true } }, freightCostLines: { select: { description: true, amountForeign: true, sortOrder: true } } } })
         const linked = freight.asFreightFor.map((l) => l.primaryPoId).sort()
         if (freight.type !== 'FREIGHT' || linked.length !== wantedGoodsIds.length || linked.some((id, i) => id !== wantedGoodsIds[i])) return fail(`IMS already has an order ${rec.number} that is not this freight purchase order linked to the same goods`)
+        // The order was found by its reference alone: it is accepted as ours only if supplier, currency and cost lines are what the plan would have created.
+        const mismatch = freightOrderMismatch({ supplierName: existing.supplier?.name ?? null, currency: existing.currency, costLines: existing.freightCostLines }, plan, { supplierName: rec.supplier.name, currency: rec.currency })
+        if (mismatch) return fail(`IMS already has the order ${rec.number} but it differs from the Qoblex freight purchase order (${mismatch}); not recorded as synced, a person must reconcile it`)
       } else {
         const resolved = await resolveSupplier(rec)
         if ('failure' in resolved) return resolved.failure
