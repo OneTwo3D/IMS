@@ -427,7 +427,8 @@ test('WMS align-up: the alignment journals the floored credit (one reconcile per
   const w = await seedWorld('alignup')
   const po = await asWmsPo(w)
   const lineA = po.lines[0]!
-  await addAsn(po, lineA, { expectedQty: 4, status: 'CREATE_PENDING' })
+  // attempted: the push was claimed and failed, so the warehouse may hold the ASN (a never-claimed placeholder is not a candidate)
+  await addAsn(po, lineA, { expectedQty: 4, status: 'CREATE_PENDING', attempted: true })
   // The order's money receipt (B) is the evidence; the aligned units of A are floored.
   const { receivePurchaseOrder } = await import('@/app/actions/purchase-orders')
   assert.equal((await receivePurchaseOrder(w.poId, [{ poLineId: w.lineB, qtyReceived: 4, warehouseId: w.warehouseId }])).success, true)

@@ -60,7 +60,7 @@ test(
   async () => {
     const po = await seedPo('a2', [10])
     const line = po.lines[0]!
-    const asn = await addAsn(po, line, { expectedQty: 10, status: 'CREATE_PENDING' })
+    const asn = await addAsn(po, line, { expectedQty: 10, status: 'CREATE_PENDING', attempted: true })
 
     const aligned = await alignUp(po, line, { delta: 6, imsQty: 0 })
     const afterAlign = await snapshotOf(po, line)
@@ -70,6 +70,12 @@ test(
     assert.equal(afterAlign.qtyReceived, 0, 'PRECONDITION: alignment does not write qtyReceived (the defect)')
     assert.equal(afterAlign.credits.get(asn.asnLineMapId)?.snapshot, 6, 'PRECONDITION: the ASN row carries the 6-unit credit')
     assert.equal(afterAlign.layerCount, 1, 'PRECONDITION: alignment laid one cost layer')
+
+    // A claimed reservation refuses a manual receipt by design (po-receipt-asn-guard). This arm is about the receipt cap after a
+    // credit the alignment already placed, so the stamp is cleared once the credit exists: the row as it stood when it was credited
+    // unclaimed, under the rule that preceded the never-claimed candidate guard.
+    const { db } = await import('@/lib/db')
+    await db.wmsAsnMap.update({ where: { id: asn.asnId }, data: { remoteCreateAttemptedAt: null } })
 
     const tooMuch = await receive(po, line, 10)
     const afterTooMuch = await snapshotOf(po, line)
