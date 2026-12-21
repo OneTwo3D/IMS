@@ -22,7 +22,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
     db.organisation.findFirst({ select: { name: true, logoUrl: true, timezone: true } }),
     getIntegrationPluginState(),
     getBaseCurrencyDisplay(),
-    getShellStatusSummary(session.user.role, async () => (await getNeedsAttentionView()).total).catch(() => ({ needsAction: null, warnings: null, inProgress: null })),
+    getShellStatusSummary(session.user.role, () => getNeedsAttentionView()).catch(() => ({ needsAction: null, warnings: null, inProgress: null })),
   ])
 
   return (
