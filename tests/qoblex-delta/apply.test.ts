@@ -217,12 +217,12 @@ const freightRec = (over: Partial<DeltaRecord> = {}): DeltaRecord => rec({ class
 test('FREIGHT: applied after the receipts (its goods are in IMS by then), once, and an edit afterwards is reported, not applied', async () => {
   const { ports, calls } = fakePorts()
   const records = [freightRec(), rec({ class: 'apply-receipt', kind: 'goods-receipt', sourceId: '4', evidence: { authorizedAt: '2026-12-21T10:00:00Z' } }), rec({ class: 'apply-new-po', kind: 'purchase-order', sourceId: '2', fingerprint: 'f', evidence: { createdAt: '2026-12-22T11:00:00Z' } })]
-  assert.deepEqual((await applyRecords(records, ports)).map((o) => o.status), ['applied', 'applied', 'applied'])
+  assert.deepEqual((await applyRecords(records, ports, CUT)).map((o) => o.status), ['applied', 'applied', 'applied'])
   assert.deepEqual(calls, ['po:2', 'grn:4', 'frt:300'])
-  const again = await applyRecords(records, ports)
+  const again = await applyRecords(records, ports, CUT)
   assert.deepEqual(again.map((o) => o.status), ['already-applied', 'already-applied', 'already-applied'])
   assert.equal(calls.length, 3)
-  const edited = await applyRecords([freightRec({ fingerprint: 'fp2' })], ports)
+  const edited = await applyRecords([freightRec({ fingerprint: 'fp2' })], ports, CUT)
   assert.equal(edited[0].status, 'changed-after-apply')
   assert.equal(calls.length, 3)
 })
@@ -231,17 +231,17 @@ test('FREIGHT: a goods PO that is not in IMS skips the record with its reason an
   const { ports, table } = fakePorts()
   const inner = ports.applyFreightPurchaseOrder
   ports.applyFreightPurchaseOrder = async (r, revision) => (present ? inner(r, revision) : { ok: false, skip: true, reason: 'the goods purchase order G200 is not in IMS yet' })
-  const first = await applyRecords([freightRec()], ports)
+  const first = await applyRecords([freightRec()], ports, CUT)
   assert.equal(first[0].status, 'skipped')
   assert.match(first[0].reason ?? '', /not in IMS yet/)
   assert.equal(table.size, 0)
   present = true
-  assert.equal((await applyRecords([freightRec()], ports))[0].status, 'applied')
+  assert.equal((await applyRecords([freightRec()], ports, CUT))[0].status, 'applied')
 })
 test('FREIGHT: a link-only copy is reported as applied with its no-revaluation reason', async () => {
   const { ports } = fakePorts()
   ports.applyFreightPurchaseOrder = async () => ({ ok: true, imsRef: 'F300', note: 'report-only valuation: fully received before the cut-off' })
-  const out = await applyRecords([freightRec()], ports)
+  const out = await applyRecords([freightRec()], ports, CUT)
   assert.equal(out[0].status, 'applied')
   assert.match(out[0].reason ?? '', /report-only valuation/)
 })
