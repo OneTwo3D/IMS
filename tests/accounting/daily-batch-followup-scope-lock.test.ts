@@ -18,12 +18,13 @@ let s: Scratch
 before(async () => { s = await startScratch('dbfl') })
 after(async () => { await s?.stop() })
 
-const HOLD_MS = 600
 const SCOPE_TYPE = 'DAILY_BATCH_REVENUE_DEFERRAL' as const
+const POLL_TIMEOUT_MS = 15000
 
 test('the daily-batch enqueue waits for a transaction holding the same scope lock, and an unrelated batch does not', async () => {
   const { createPendingSyncLog } = await import('@/lib/connectors/xero/daily-sync')
-  const { lockFollowUpScope } = await import('@/lib/domain/accounting/followup-scope-lock')
+  const { lockFollowUpScope, followUpScopeLockId } = await import('@/lib/domain/accounting/followup-scope-lock')
+  const { ACCOUNTING_FOLLOWUP_SCOPE_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
   const ref = 'A1-2026-12-20-aaaa0001'
   const otherRef = 'A1-2026-12-20-bbbb0002'
   const scope = (referenceId: string) => ({ connector: 'xero', type: SCOPE_TYPE, referenceType: 'DailyBatch', referenceId })
@@ -34,26 +35,50 @@ test('the daily-batch enqueue waits for a transaction holding the same scope loc
     payload: { date: '2026-12-20', reference: `Revenue deferral ${referenceId}`, narration: 'scope lock probe', lines: [] },
   })
 
-  let holderCommittedAt = 0
-  let signalHeld!: () => void
-  const held = new Promise<void>((resolve) => { signalHeld = resolve })
+  // An ordered event log, not wall-clock deltas: what matters is the ORDER of these events.
+  const events: string[] = []
+  const latch = () => {
+    let open!: () => void
+    const promise = new Promise<void>((resolve) => { open = resolve })
+    return { promise, open }
+  }
+  const holderHasLock = latch()
+  const releaseHolder = latch()
+
   const holder = s.db.$transaction(async (tx) => {
     await lockFollowUpScope(tx, scope(ref))
-    signalHeld()
-    await new Promise((resolve) => setTimeout(resolve, HOLD_MS))
-    holderCommittedAt = Date.now()
-  }, { timeout: 20000 })
-  await held
+    events.push('holder-locked')
+    holderHasLock.open()
+    await releaseHolder.promise
+    events.push('holder-releasing')
+  }, { timeout: 60000 })
+  await holderHasLock.promise
 
-  let blockedDoneAt = 0
-  let otherDoneAt = 0
-  const blocked = s.db.$transaction((tx) => createPendingSyncLog(tx, params(ref)), { timeout: 20000 })
-    .then((id) => { blockedDoneAt = Date.now(); return id })
-  const other = s.db.$transaction((tx) => createPendingSyncLog(tx, params(otherRef)), { timeout: 20000 })
-    .then((id) => { otherDoneAt = Date.now(); return id })
-  const [, blockedId, otherId] = await Promise.all([holder, blocked, other])
+  const blocked = s.db.$transaction((tx) => createPendingSyncLog(tx, params(ref)), { timeout: 60000 })
+    .then((id) => { events.push('enqueue-done'); return id })
+  const other = s.db.$transaction((tx) => createPendingSyncLog(tx, params(otherRef)), { timeout: 60000 })
+    .then((id) => { events.push('other-done'); return id })
 
-  assert.ok(blockedDoneAt >= holderCommittedAt - 5, `the enqueue must have waited for the held scope lock (enqueue done ${blockedDoneAt}, holder committed ${holderCommittedAt})`)
-  assert.ok(otherDoneAt < holderCommittedAt, 'CONTROL: a different batch is a different scope and is not held up')
+  // Prove the enqueue is BLOCKED on this exact lock: PostgreSQL shows a not-granted advisory lock on the scope's key.
+  const waiting = async () => {
+    const rows = await s.sql<{ n: string }>(
+      `select count(*)::text as n from pg_locks where locktype = 'advisory' and not granted and classid = $1::oid and objid = $2::oid`,
+      [ACCOUNTING_FOLLOWUP_SCOPE_LOCK_NAMESPACE >>> 0, followUpScopeLockId(scope(ref)) >>> 0],
+    )
+    return Number(rows[0]!.n) > 0
+  }
+  const startedAt = Date.now()
+  while (!(await waiting())) {
+    assert.ok(Date.now() - startedAt < POLL_TIMEOUT_MS, 'the enqueue never queued on the scope lock (the lock is not taken)')
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  // CONTROL: the unrelated batch (a different scope) completes while the holder still holds its lock.
+  const otherId = await other
+  assert.ok(!events.includes('enqueue-done'), 'the enqueue must still be pending while the lock is held')
+
+  releaseHolder.open()
+  const [, blockedId] = await Promise.all([holder, blocked])
+
+  assert.deepEqual(events, ['holder-locked', 'other-done', 'holder-releasing', 'enqueue-done'])
   assert.equal(await s.db.accountingSyncLog.count({ where: { id: { in: [blockedId, otherId] }, referenceType: 'DailyBatch', status: 'PENDING' } }), 2, 'both rows were created')
 })
