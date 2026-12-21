@@ -157,6 +157,8 @@ export const DECLARATIONS = [
     reason: "Names the asserted document id in the operator-facing report of a suppressed enqueue." },
   { key: "lib/domain/accounting/reconciliation.ts::collectAccountingReconciliationRows::where-admits-synced#1", class: "DISPLAY",
     reason: "o3d-1e7sl (D6): the report's LOADER WINDOW (work owed, plus SYNCED/FAILED inside the lookback). It decides which rows the report can see, not what a row says about the ledger; every row is then read through workSlotStanding (syncLogHasLiveEvidence), and the select carries settlementBasis and abandonedBeforeRemoteCall so the row is a complete LedgerStandingRow." },
+  { key: "lib/domain/accounting/reconciliation.ts::collectDuplicateSyncLogReferences::where-id-not-null#1", class: "DISPLAY",
+    reason: "Loader window of the duplicate-reference check: it keeps only rows that carry an external reference so they can be grouped by it, over the same eligible set the capped report page reads. It decides which rows are grouped, not what a row says about the ledger; a group is judged only on how many documents, families and creates share the reference." },
   { key: "lib/domain/accounting/settlement-status.ts::settlementStatus::id-read#1", class: "DISPLAY",
     reason: "Names the payment id in the verdict detail." },
   { key: "lib/domain/accounting/settlement-status.ts::settlementStatus::cmp-cancelled#1", class: "DISPLAY",
