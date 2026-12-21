@@ -222,6 +222,16 @@ test('lockLandedCostRevaluationScope takes transfers, then orders with their cos
   assert.ok(!scope.transferIds.includes('t-x'), 'an unrelated transfer is not locked')
 })
 
+test('lockLandedCostRevaluationScope runs beforeCostLayerLocks after the order rows and before the cost layers (steps 3/4 sit between 2 and 6)', async () => {
+  const world: ScopeWorld = { links: ['po-a'], rootLayers: ['l-1'], outputs: {}, transfers: {} }
+  const { client, log } = scopeClient(world)
+  await lockLandedCostRevaluationScope(client as never, { primaryPoIds: ['po-a'] }, {
+    beforeCostLayerLocks: async () => { log.push('hook') },
+  })
+  const seq = log.filter((e) => e === 'hook' || e.startsWith('lock:')).map((e) => (e === 'hook' ? e : e.split(':')[1]))
+  assert.deepEqual(seq, ['purchase_orders', 'purchase_order_lines', 'freight_cost_lines', 'hook', 'cost_layers'])
+})
+
 test('lockLandedCostRevaluationScope refuses a TRANSFER that appears while it queues for the orders — before taking any layer (o3d-nrl4 A)', async () => {
   const world: ScopeWorld = { links: ['po-a'], rootLayers: ['l-1'], outputs: {}, transfers: { 't-1': ['l-1'] } }
   const raced = scopeClient(world, (table) => { if (table === 'freight_cost_lines') world.transfers['t-2'] = ['l-1'] })
