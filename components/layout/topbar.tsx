@@ -123,6 +123,7 @@ const SECTION_TITLES: Array<{ prefix: string; title: string }> = [
   { prefix: '/settings/accounting', title: 'Accounting Settings' },
   { prefix: '/settings/system', title: 'System Settings' },
   { prefix: '/settings/users', title: 'User Management' },
+  { prefix: '/settings/devices', title: 'Scanners' },
   { prefix: '/settings/backup', title: 'Backup & Restore' },
   { prefix: '/settings/erasure', title: 'Erasure records' },
   { prefix: '/settings', title: 'Settings' },

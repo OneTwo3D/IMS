@@ -18,6 +18,7 @@ import {
 } from '@/lib/auth/session-gates'
 import { loginPathForSessionInvalidReason, sessionAccessDenial } from '@/lib/auth/session-state'
 import { isAuthorizationDenial } from '@/lib/auth/session-gates'
+import { currentMobileSession } from '@/lib/mobile/principal'
 
 export type { Permission }
 export type { AuthSession } from '@/lib/auth/session-gates'
@@ -37,6 +38,10 @@ export {
  * Use in Server Components and Route Handlers that require authentication.
  */
 export async function requireAuth(): Promise<AuthSession> {
+  // Inside a /api/mobile/v1 handler the paired scanner is the principal (lib/mobile/route.ts); it has no cookie session.
+  const mobile = currentMobileSession()
+  if (mobile) return mobile
+
   const session = await auth()
 
   // The three checks themselves live in lib/auth/session-state.ts, shared with
@@ -197,6 +202,9 @@ export async function requireFreshPermission(
  * thing here as at every other gate.
  */
 export async function getSession(): Promise<AuthSession | null> {
+  const mobile = currentMobileSession()
+  if (mobile) return mobile
+
   const session = await auth()
   if (sessionAccessDenial(session?.user)) return null
   return session as AuthSession

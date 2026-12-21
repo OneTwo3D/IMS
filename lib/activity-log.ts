@@ -1,6 +1,7 @@
 import { db } from '@/lib/db'
 import { auth } from '@/lib/auth'
 import { cache } from 'react'
+import { currentMobileSession } from '@/lib/mobile/principal'
 import type { ActivityEntityType, ActivityLogLevel, Prisma } from '@/app/generated/prisma/client'
 
 type LogParams = {
@@ -23,13 +24,16 @@ const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi
 const KEY_VALUE_SECRET_PATTERN = /\b(password|passphrase|secret|token|api[_-]?key|authorization|consumer[_-]?secret|client[_-]?secret|refresh[_-]?token|access[_-]?token|private[_-]?key)(\s*[:=]\s*)(["']?)[^"',&\s;)]+/gi
 const URL_SECRET_QUERY_PATTERN = /([?&](?:password|passphrase|secret|token|api[_-]?key|authorization|consumer[_-]?secret|client[_-]?secret|refresh[_-]?token|access[_-]?token|private[_-]?key)=)[^&#\s]+/gi
 
-const getCachedSession = cache(async () => {
+const getCachedCookieSession = cache(async () => {
   try {
     return await auth()
   } catch {
     return null
   }
 })
+
+// A mobile handler's entries are attributed to the paired scanner's user; the principal is per request, so it is read before the cache.
+const getCachedSession = async () => currentMobileSession() ?? (await getCachedCookieSession())
 
 export function redactActivityLogText(value: string): string {
   return value

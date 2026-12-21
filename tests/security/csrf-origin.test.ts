@@ -58,7 +58,7 @@ test('every policy route that is not cookie-authenticated is exempt and every ot
   for (const [pattern, entry] of Object.entries(apiRouteAuthPolicy)) {
     const concrete = pattern.replace(/\[\.\.\.[^\]]+\]/g, 'a/b').replace(/\[[^\]]+\]/g, 'x')
     assert.ok(resolveApiRouteAccess(concrete), `${pattern} resolves`)
-    const exempt = ['public-webhook', 'cron-secret', 'xero-oauth', 'internal-dev-only'].includes(entry.access)
+    const exempt = ['public-webhook', 'cron-secret', 'xero-oauth', 'internal-dev-only', 'mobile-device'].includes(entry.access)
     assert.equal(csrfOriginCheckApplies('POST', concrete), !exempt, `${pattern} (${entry.access})`)
   }
 })
