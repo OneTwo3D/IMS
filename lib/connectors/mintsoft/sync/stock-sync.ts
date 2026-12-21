@@ -1608,14 +1608,21 @@ async function loadAlignmentPurchaseLineCost(
  * a closed/cancelled order, or a PO line already fully received offers none, so asking Xero about it would spend the request budget shared with the
  * other integrations for an order no unit can land on.
  */
-async function alignmentPurchaseOrderIds(binding: SyncBinding, productId: string): Promise<string[]> {
-  const maps = await db.wmsAsnLineMap.findMany({
-    where: { productId, sourceType: 'PURCHASE_ORDER_LINE', asn: { connector: 'mintsoft', warehouseId: binding.warehouseId, closedAt: null, ...ASN_SENT_TO_WAREHOUSE_WHERE } },
+export async function alignmentPurchaseOrderIds(
+  binding: Pick<SyncBinding, 'warehouseId'>,
+  productId: string,
+  reader: Pick<typeof db, 'wmsAsnLineMap' | 'purchaseOrderLine'> = db,
+): Promise<string[]> {
+  const maps = await reader.wmsAsnLineMap.findMany({
+    // Deliberately NOT filtered by ASN_SENT_TO_WAREHOUSE_WHERE: this read is unlocked, so an ASN claimed for a remote create AFTER it but BEFORE the locked
+    // candidate discovery (where that filter does apply) is a real candidate. Filtering here would leave its order out of the FX checks and refuse a valid
+    // alignment. Membership here is only "price this order's prepayment", never eligibility; eligibility comes from the locked discovery.
+    where: { productId, sourceType: 'PURCHASE_ORDER_LINE', asn: { connector: 'mintsoft', warehouseId: binding.warehouseId, closedAt: null } },
     select: { sourceLineId: true, expectedQty: true, qtyAccountedViaSnapshot: true, lastProcessedReceivedQty: true },
   })
   const withRoom = maps.filter((map) => resolveWmsAsnLineResidualQty({ asnLineMapId: '', ...map }).qty.gt(0))
   if (withRoom.length === 0) return []
-  const lines = await db.purchaseOrderLine.findMany({
+  const lines = await reader.purchaseOrderLine.findMany({
     where: { id: { in: [...new Set(withRoom.map((map) => map.sourceLineId))] } },
     select: { poId: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
   })
