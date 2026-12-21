@@ -772,7 +772,7 @@ test('the resume dialog lists and counts what the resume itself does: a joined a
   t.after(cleanup)
   const { eraseCustomerClusterPersonalData } = await import('@/lib/domain/erasure/cluster-erasure')
   const { excludeClusterErasureMember } = await import('@/lib/domain/erasure/cluster-erasure-control')
-  const { getCustomerIdentity } = await import('@/app/actions/customer-identity')
+  const { getCustomerIdentity, getErasureResumeListsAction } = await import('@/app/actions/customer-identity')
   const p = await customer('p', `shared.${RUN}@example.test`)
   const x = await customer('x', `Shared.${RUN}+sales@example.test`)
   const stop = await eraseCustomerClusterPersonalData(p, { trigger: 'ON_REQUEST', userId, expectedMemberIds: [p, x].sort(), beforeMembers: async () => 'stop' })
@@ -784,8 +784,13 @@ test('the resume dialog lists and counts what the resume itself does: a joined a
   // and a genuine joiner (a different mailbox, merged into the person) that the resume WILL erase
   const y = await customer('y', `y.${RUN}@example.test`)
   await db.customerMergeEvent.create({ data: { kind: 'MERGE', source: 'OPERATOR', customerId: p < y ? p : y, otherCustomerId: p < y ? y : p, decidedByUserId: userId } })
+  // the page load does NOT run the resume's preview (a graph walk per member): even with a genuine joiner present its `joined` list is empty and nothing is held on the fly
   const view = await getCustomerIdentity(p)
-  const lists = view?.pendingErasure?.lists
+  assert.ok(view?.pendingErasure)
+  assert.deepEqual([view.pendingErasure.lists.joined, view.pendingErasure.lists.held], [[], []], 'getCustomerIdentity does not run the resume preview')
+  assert.deepEqual(view.pendingErasure.lists.spared.map((m) => m.id), [x])
+  // the dialog asks for the full lists when it opens
+  const lists = await getErasureResumeListsAction(p)
   assert.ok(lists)
   assert.ok(!lists.joined.some((m) => m.id === x2), 'the spared mailbox alias is NOT in the joined (will be anonymised) list')
   assert.ok(lists.held.some((m) => m.id === x2), 'it is listed as held back, as the resume will hold it')

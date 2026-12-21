@@ -69,8 +69,9 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
   let pendingErasure: PendingErasureView | null = null
   if (pending) {
     // The saved members, the spared and held ones, and every live record of the person now (a record that joined since is in none of the saved lists).
-    // What the resume itself would do (same walls as the resume): a joined record sharing a spared record's mailbox is held, not erased.
-    const growth = await previewResumeGrowth(db, pending)
+    // The page load does NOT run the resume's preview (one graph walk per member: too slow for a request near the member limit): `joined` stays empty here and the Anonymise dialog
+    // asks getErasureResumeListsAction when it opens.
+    const growth = { joinedIds: [] as string[], heldIds: [] as string[] }
     const held = [...new Set([...savedHeldIds(pending.memberIdentityKeys), ...growth.heldIds])]
     const wanted = [...new Set([...pending.memberIds, ...pending.excludedMemberIds, ...held, ...growth.joinedIds])]
     const saved = await db.customer.findMany({ where: { id: { in: wanted } }, select: { id: true, firstName: true, lastName: true, email: true, gdprAnonymisedAt: true } })
@@ -96,6 +97,34 @@ export async function getCustomerIdentity(customerId: string): Promise<CustomerI
     }
   }
   return { customerId, members, truncated: cluster.truncated, company, canMerge: (MERGE_ROLES as readonly string[]).includes(session.user.role), pendingErasure }
+}
+
+/**
+ * The resume lists WITH the resume's own preview (same read-only check and spared-record walls as the resume: previewResumeGrowth), for the Anonymise dialog when it opens. Not run on page load:
+ * it walks the merge graph once per member. Same permission as getCustomerIdentity. Null when no erasure of this person is open.
+ */
+export async function getErasureResumeListsAction(customerId: string): Promise<ResumeLists | null> {
+  await requirePermission('sales')
+  const exists = await db.customer.findUnique({ where: { id: customerId }, select: { id: true } })
+  if (!exists) return null
+  const cluster = await clusterOf(db, customerId)
+  const pending = await db.customerClusterErasure.findFirst({ where: { status: 'PENDING', memberIds: { hasSome: cluster.ids } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
+  if (!pending) return null
+  // What the resume itself would do: a joined record sharing a spared record's mailbox is held, not erased.
+  const growth = await previewResumeGrowth(db, pending)
+  const held = [...new Set([...savedHeldIds(pending.memberIdentityKeys), ...growth.heldIds])]
+  const wanted = [...new Set([...pending.memberIds, ...pending.excludedMemberIds, ...held, ...growth.joinedIds])]
+  const rows = await db.customer.findMany({ where: { id: { in: wanted } }, select: { id: true, firstName: true, lastName: true, email: true, gdprAnonymisedAt: true } })
+  const label = (r: { id: string; firstName: string; lastName: string; email: string | null }) => [`${r.firstName} ${r.lastName}`.trim(), r.email].filter(Boolean).join(' - ') || r.id
+  return buildResumeLists({
+    memberIds: pending.memberIds,
+    excludedMemberIds: pending.excludedMemberIds,
+    memberIdentityKeys: pending.memberIdentityKeys,
+    joinedIds: growth.joinedIds,
+    heldIds: growth.heldIds,
+    currentId: customerId,
+    people: new Map(rows.map((r) => [r.id, { label: label(r), erased: r.gdprAnonymisedAt !== null }] as const)),
+  })
 }
 
 /** The timeline of one customer, or of its whole cluster (`scope: 'person'`, the default). Keyset pagination: pass the previous page's `nextCursor`. */
