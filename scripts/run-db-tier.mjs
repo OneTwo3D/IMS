@@ -16,10 +16,32 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tierFiles } from './db-tier-census.mjs'
 
+// `node scripts/run-db-tier.mjs` runs tests/db (npm run test:db); `node scripts/run-db-tier.mjs concurrency` runs
+// tests/concurrency (npm run test:concurrency) under the SAME census: that tier gates every test on
+// RUN_DB_CONCURRENCY_TESTS and had no tripwire at all, so a dropped variable skipped it inside a green job.
+const TIERS = {
+  db: {
+    dir: 'tests/db',
+    imports: ['./tests/no-outbound-network.cjs'],
+    env: { RUN_DB_RETENTION_TESTS: '1', REQUIRE_DB_RETENTION_TESTS: '1' },
+  },
+  concurrency: {
+    dir: 'tests/concurrency',
+    imports: ['./tests/no-outbound-network.cjs', './tests/concurrency/scratch-database-preload.mts'],
+    env: { RUN_DB_CONCURRENCY_TESTS: '1' },
+  },
+}
+const tierName = process.argv[2] ?? 'db'
+const tier = TIERS[tierName]
+if (!tier || process.argv.length > 3) {
+  console.error(`db-tier: unknown tier ${JSON.stringify(process.argv.slice(2).join(' '))} (expected one of: ${Object.keys(TIERS).join(', ')})`)
+  process.exit(1)
+}
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const files = tierFiles(repoRoot)
+const files = tierFiles(repoRoot, tier.dir)
 if (files.length === 0) {
-  console.error('db-tier: no tests/db/**/*.test.ts files found')
+  console.error(`db-tier: no ${tier.dir}/**/*.test.ts files found`)
   process.exit(1)
 }
 
@@ -33,7 +55,7 @@ const result = spawnSync(
     '--test',
     '--test-concurrency=1',
     '--experimental-test-module-mocks',
-    '--import', './tests/no-outbound-network.cjs',
+    ...tier.imports.flatMap((file) => ['--import', file]),
     '--test-reporter=spec', '--test-reporter-destination=stdout',
     '--test-reporter=./scripts/db-tier-census.mjs', '--test-reporter-destination=stdout',
     ...files,
@@ -43,9 +65,9 @@ const result = spawnSync(
     stdio: 'inherit',
     env: {
       ...process.env,
-      RUN_DB_RETENTION_TESTS: '1',
-      REQUIRE_DB_RETENTION_TESTS: '1',
+      ...tier.env,
       DB_TIER_ROOT: repoRoot,
+      DB_TIER_DIR: tier.dir,
       DB_TIER_CENSUS_OUT: verdictFile,
     },
   },

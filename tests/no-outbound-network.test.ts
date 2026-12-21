@@ -326,12 +326,14 @@ test('a child that is NOT Node and exists to move bytes is refused at the spawn 
 test('all three test scripts load the trap', () => {
   const root = process.cwd()
   const scripts = (JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts
-  for (const name of ['test:unit', 'test:concurrency']) {
-    assert.match(scripts[name] ?? '', /--import\s+\.\/tests\/no-outbound-network\.cjs/, `${name} must --import the trap`)
-  }
-  // test:db is the census wrapper, which owns the runner arguments (scripts/run-db-tier.mjs).
+  assert.match(scripts['test:unit'] ?? '', /--import\s+\.\/tests\/no-outbound-network\.cjs/, 'test:unit must --import the trap')
+  // test:db and test:concurrency are the census wrapper, which owns the runner arguments (scripts/run-db-tier.mjs).
   assert.equal(scripts['test:db'], 'node scripts/run-db-tier.mjs', 'test:db runs the wrapper')
-  assert.match(readFileSync(path.join(root, 'scripts', 'run-db-tier.mjs'), 'utf8'), /'--import',\s*'\.\/tests\/no-outbound-network\.cjs'/, 'test:db (the wrapper) must --import the trap')
+  assert.equal(scripts['test:concurrency'], 'node scripts/run-db-tier.mjs concurrency', 'test:concurrency runs the wrapper')
+  const wrapper = readFileSync(path.join(root, 'scripts', 'run-db-tier.mjs'), 'utf8')
+  // Both tiers' import lists name the trap, and every tier's argument list is built from them.
+  assert.equal((wrapper.match(/imports: \['\.\/tests\/no-outbound-network\.cjs'/g) ?? []).length, 2, 'each tier (db, concurrency) must --import the trap')
+  assert.match(wrapper, /tier\.imports\.flatMap\(\(file\) => \['--import', file\]\)/, 'the wrapper must pass each tier import as --import')
 })
 
 // ---------------------------------------------------------------------------

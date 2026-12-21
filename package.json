@@ -40,7 +40,7 @@
     "repair:duplicate-bom": "tsx scripts/deactivate-duplicate-bom.ts",
     "db:stamp-scratch": "tsx scripts/stamp-scratch-database.ts",
     "db:unstamp-scratch": "tsx scripts/stamp-scratch-database.ts --unstamp",
-    "test:concurrency": "RUN_DB_CONCURRENCY_TESTS=1 tsx --test --test-concurrency=1 --experimental-test-module-mocks --import ./tests/no-outbound-network.cjs --import ./tests/concurrency/scratch-database-preload.mts \"tests/concurrency/**/*.test.ts\"",
+    "test:concurrency": "node scripts/run-db-tier.mjs concurrency",
     "test:db": "node scripts/run-db-tier.mjs",
     "docs:workflows": "tsx scripts/generate-workflow-docs.ts",
     "docs:workflows:check": "tsx scripts/generate-workflow-docs.ts --check",

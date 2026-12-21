@@ -136,7 +136,7 @@ reached a listener on this machine's own routable address while that sentence wa
 Two tiers want a real, migrated PostgreSQL, and these are the invocations that give them one:
 
 ```bash
-npm run test:concurrency   # RUN_DB_CONCURRENCY_TESTS=1                            -> tests/concurrency/**
+npm run test:concurrency   # scripts/run-db-tier.mjs concurrency: RUN_DB_CONCURRENCY_TESTS=1 + skip census -> tests/concurrency/**
 npm run test:db            # scripts/run-db-tier.mjs: tests/db/** + the skip census (RUN_/REQUIRE_DB_RETENTION_TESTS=1)
 ```
 
@@ -602,10 +602,12 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
   `paths-ignore: ["**/*.md"]` and refuse any surviving `paths:` allowlist, because `paths` and
   `paths-ignore` on the same event make the workflow invalid and an invalid workflow does not run at
   all. That says nothing about the job inside it still doing anything.
-* **NOT ENFORCED: `tests/concurrency/**`.** Dropping `RUN_DB_CONCURRENCY_TESTS` from
-  `test:concurrency` would silently skip that whole tier exactly as `RUN_DB_RETENTION_TESTS` did.
-  That tier has no `REQUIRE_` counterpart in any file, so it does not even have the one-pair tripwire
-  `tests/db` has.
+* **ENFORCED: `tests/concurrency/**` runs under the same census.** `npm run test:concurrency` is
+  `node scripts/run-db-tier.mjs concurrency`: the wrapper sets `RUN_DB_CONCURRENCY_TESTS=1`, loads the
+  scratch-database preload, runs every `*.test.ts` on disk under `tests/concurrency`, and the same reporter
+  fails the run if any file executed nothing or skipped a test (there is no allowed skip in this tier).
+  Dropping the variable, renaming it, or losing the wrapper now fails the run instead of reporting skips
+  inside a green job. `tests/scripts/db-tier-census.test.ts` asserts the script is exactly that string.
 * **NOT ENFORCED: that a gated file's tests are non-vacuous.** Only a mutation proves the tests
   behind a gate assert anything.
 

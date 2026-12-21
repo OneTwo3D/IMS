@@ -46,10 +46,14 @@ test('every test file in tests/concurrency imports the scratch-database setup FI
 })
 
 test('npm run test:concurrency preloads the scratch-database barrier for the whole tier', () => {
+  // test:concurrency is the census wrapper (scripts/run-db-tier.mjs concurrency), which owns the runner
+  // arguments: the gate variable, the --import preload and the file list (every *.test.ts on disk).
   const script = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).scripts['test:concurrency'] as string
-  assert.match(script, /RUN_DB_CONCURRENCY_TESTS=1/, 'the tier must be switched on by the script')
-  assert.match(script, /--import \.\/tests\/concurrency\/scratch-database-preload\.mts/, `the preload is missing: ${script}`)
-  assert.match(script, /tests\/concurrency\/\*\*\/\*\.test\.ts/, 'the preload must cover the whole tier glob')
+  assert.equal(script, 'node scripts/run-db-tier.mjs concurrency', 'test:concurrency runs the census wrapper')
+  const wrapper = readFileSync(join(REPO, 'scripts', 'run-db-tier.mjs'), 'utf8')
+  assert.match(wrapper, /RUN_DB_CONCURRENCY_TESTS: '1'/, 'the tier must be switched on by the wrapper')
+  assert.match(wrapper, /'\.\/tests\/concurrency\/scratch-database-preload\.mts'/, 'the preload is missing from the wrapper')
+  assert.match(wrapper, /dir: 'tests\/concurrency'/, 'the wrapper must cover the whole tier directory')
 })
 
 test('the preload and the setup share one marker key', () => {
