@@ -10,6 +10,144 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.5.0 - 2026-12-21
+
+### Delivered orders without a tracking number are now detected (delivery tracking)
+- With the WooCommerce delivery source, shipped orders that have no tracking number are now checked too: a WooCommerce status of `delivered` (including one set by hand) moves the order to Delivered. For these orders only `delivered` counts, not `completed`. The TrackShip API source still needs a tracking number and is unchanged. WooCommerce is only read. Orders shipped more than 45 days ago without tracking are no longer checked.
+
+### Prisma drift check ignores npm update notices (deploy)
+
+- `scripts/check-prisma-drift.mjs` no longer reports npm's own `npm notice` / `npm warn` stderr lines (for example the "New major version of npm available" notice) as schema drift, and runs the Prisma child with the npm update notifier off. Real drift and any other unrecognised output still fail the check. The output parsing now lives in `scripts/lib/prisma-drift-output.mjs` with unit tests.
+
+Docs: none — internal deploy-check bugfix; the check's documented usage and exit behaviour are unchanged.
+
+### Built-server startup test waits for the complete log (tests)
+- `askBuiltServer()` in the startup-option verdict test no longer snapshots the server log after a fixed 500 ms sleep. It stops the server and waits for the child to close, so both pipes are at end-of-file, before returning the log. The negative assertion on the log can no longer pass on a partial log.
+
+Docs: none — test-only change to a test helper, no operator-visible behaviour.
+
+### CSV export formula guard no longer confuses two different values (exports)
+- The formula guard prefixes an apostrophe to text starting with `=`, `+`, `-`, `@`, tab or carriage return. Stored text that already began with an apostrophe followed by such a character (for example `'=x`) exported identically to the unquoted value (`=x`). It now gets one extra apostrophe (`''=x`), so every stored value has a distinct exported form. Plain text, numbers and apostrophes not followed by those characters are unchanged; the product CSV round-trip still recognises untouched cells.
+
+Docs: updated help-docs/products.md (the guard and the extra apostrophe).
+
+### Daily-batch recreate tests: legacy A2 probe tests can now fail (accounting)
+
+- Two legacy A2 recreate tests asserted only an empty `created` list, which was empty whether the wide derived-digest probe found a live log or the row was refused as unattributed. They now assert the returned refusals too and carry a positive control (no live log, or a log on another date, yields a refusal).
+
+Docs: none — test-only change, no behaviour or operator-visible change.
+
+### Cron cadence in the docs is checked against the schedule (tests)
+- New test `tests/cron/doc-cadence-matches-registry.test.ts` reads every cron table in `help-docs/settings.md`, `help-docs/xero-sync.md` and `docs/installation.md` and fails when a stated cadence differs from the job's default schedule in the registry, or when `help-docs/settings.md` omits a registered job. No schedule changed.
+
+Docs: none — test-only change; the three tables already matched the registry, so no help-docs text was corrected.
+
+### Header status pills are clearly clickable (app shell)
+- Each header pill now shows a visible keyboard focus ring; *Needs action* jumps straight to the dashboard's Needs attention card instead of just opening the page.
+
+### Daily-batch enqueue now takes the accounting follow-up scope lock (accounting)
+- The daily-batch journal enqueue (`createPendingSyncLog`, Xero; the sealed QuickBooks archive is untouched) takes the follow-up scope lock for its `DailyBatch` scope, inside the same transaction and before the sync row and its mirror are written. Settlement of a daily-batch row already took that lock, so the two are now ordered instead of one side waiting on a lock nothing else held.
+- Docs: none — internal concurrency ordering between two background accounting writers; no operator-visible behaviour or setting changes.
+
+### WooCommerce import: untaxed shipping no longer holds an invoice whose goods name a 0% rate (sales sync)
+
+- On an order whose goods lines name one mapped 0% rate that the invoice poster accepts on a shipping line (for example Zero Rated; a rate on `NONE` such as rate 182 "Taxes & Duties" is not covered, the poster refuses `NONE` on shipping, so that order stays held) and whose order default is a taxed rate, shipping that WooCommerce charged no tax on and that names no rate of its own now takes that 0% rate, instead of the invoice being held as not reconciling to the order.
+- Unchanged: an unmapped or inactive rate that moved money, a real tax amount that does not reproduce, two different 0% types on the goods (ambiguous), and the export-order Zero Rated shipping rule still hold or resolve exactly as before.
+
+Docs: none — a false-positive hold on an import path is removed; no operator screen, setting or workflow changes.
+
+### Sync page WMS connector id derivation is now unit-tested (sync)
+- The /sync page's lists of offered and ambiguous WMS connectors now come from one small exported function instead of inline code, with tests covering none, one, several enabled and unavailable connectors. No change to what the page shows.
+
+Docs: none — internal refactor; the /sync page behaves exactly as before.
+
+### Un-staging an order's inventory allocation debit now clears its pass history too (accounting)
+- Three places that un-stage an order's recorded allocation debit (the allocation rewrite, the blanket reset, and the over-allocation rebalancer) cleared the recorded amount but left the per-pass history behind. They now clear amount, history and journal attribution together through one shared helper, so the history can no longer disagree with the figure it must sum to. Not reachable today (these paths only run when the recorded debit is zero); this removes a latent trap. One consequence: the order delete guard no longer sees journal ids from passes cleared this way.
+
+Docs: none — internal consistency fix on paths that only run when the recorded debit is zero; no operator-visible behaviour.
+
+### Every writer of the WMS ASN tables is checked against the global lock order (WMS)
+- Audited every writer of `wms_asn_maps` and `wms_asn_line_maps` against the transfer/ASN lock order. All but one already took their locks in order or needed none. The exception was reconciling the credit on a retired ASN for a goods purchase order: it held the order's cost layers and then took the ASN line rows implicitly on its first update. It now takes the closed ASN headers and line rows inside the revaluation scope lock, before the cost layers, and a non-goods order takes them on entry.
+- A new test lists every writer with its verdict and exact write count, so a new writer that skips the ordering helpers fails CI.
+
+Docs: none — internal lock-ordering change and a test; no operator-visible behaviour changes.
+
+### Fence identity arguments are now covered by a census (tests)
+- A new test, `tests/scripts/fence-identity-args-census.test.ts`, confines `DB_FENCE_IDENTITY_ARGS` — the argv handed to the fence helper and baked into the root-owned release and refence wrappers. It pins every writer (clear, the one four-element build, the save/restore pair), requires every read to be a quoted argument to a named fence helper, requires the wrapper writer to bake each element with `printf '%q'`, and checks that no other file under `scripts/` names it. A new assignment, indirect rewrite or non-fence consumer fails the test. It also runs `resolve_db_identity()` from `deploy.sh` and `update.sh` against hostile `DATABASE_URL` values and requires a refusal or exactly four fixed-prefix words. No script behaviour changes.
+
+Docs: none — test-only change, no operator-visible behaviour.
+
+### Concurrency test tier can no longer silently skip (developer tooling)
+- `npm run test:concurrency` now runs through the same skip census as `test:db`: if any concurrency test file executes nothing or skips a test (for example because the gate variable was dropped), the run fails instead of reporting skips in a green CI job. No operator-visible change.
+
+### Accounting check now reports orders whose A2 debit the recorded passes do not account for (accounting)
+- New check `sales_order_allocation_passes_do_not_account_for_amount`. It reports every sales order with a recorded Allocated Inventory (A2) debit whose per-pass history is missing, unreadable, or does not sum to the recorded amount (half a penny tolerance). Such an order cannot be proved, so a refund or reversal against it credits nothing, and until now that was only seen when a refund happened to touch it.
+- Orders staged before the pass history existed with no history at all are counted in one informational finding with a total and a sample of order ids. An older order whose history is short of the amount (possibly a legacy debit incremented since) is a warning of its own. Anything else is critical: something wrote the debit without going through the single A2 writer.
+
+### Accounting reconciliation now reports a duplicate external reference even when its sync logs fall on different sides of the 10,000-row page (accounting)
+- The duplicate-reference check read only the newest 10,000 sync-log rows and needed both members of a pair on that page, so a real duplicate document with one member off the page produced no finding. The check now walks the whole eligible set in pages ordered by the reference and carries an open group across page boundaries, keeping the existing create-plus-revision exemption unchanged.
+
+Docs: none — the finding already exists and is documented; only the rows it can see change.
+
+### Paid-provenance reader census follows aliased and indirect detector paths (tests)
+
+- The census that checks every reversal-deciding `salesOrder` read selects `unregisteredPaidAt` now finds its scope by resolving `detectPaymentReversals` on the module graph instead of matching the call text. Aliased imports, namespace imports, re-export chains, the detector passed as a value, dynamic imports and callers of a wrapper (to any depth) are in scope, so a connector that hands its paid-order query to a helper can no longer escape it.
+- Added fixtures proving an aliased import and a query-in-one-module / detector-in-another layout are caught and would have escaped the old regex.
+
+Docs: none — test-only change to a source census; no operator-visible behaviour.
+
+### A payment request with no payment date is refused, not dated today (accounting)
+- A queued invoice whose payload asks for a payment but carries no `_paymentDate` used to be registered as paid on the day the sweep ran. It is now refused with the existing "payload field cannot be read" message naming `_paymentDate`, the obligation stays pending, and nothing is queued with a guessed date. The WooCommerce importer always writes the date alongside a payment request, so no current order is affected.
+
+Docs: none — no current producer emits the refused state, so there is no operator-visible change in normal use.
+
+### Stock alignment no longer credits an ASN that was never created at Mintsoft (inventory)
+- The Mintsoft stock sync's align-up treated every open ASN line as a place to absorb a rise in warehouse stock, including a reservation left `CREATE_PENDING` by a push that failed or was never attempted. Units could be credited against an ASN Mintsoft has never heard of. Such never-sent reservations are now skipped, both when choosing the lines and when listing the purchase orders to price. A reservation that was claimed before (the warehouse may hold it) and one in flight still count. A rise with no other open ASN line stays an open discrepancy, as before.
+
+Docs: docs/architecture.md (Mintsoft stock sync paragraph).
+
+### Test clusters no longer survive a SIGKILLed test runner (tests)
+- A throwaway Postgres cluster started by a unit test is now watched by a small detached process that stops that cluster and removes its directory if the runner that started it is killed without a chance to clean up (for example by the out-of-memory killer). Previously such clusters ran on indefinitely, held RAM-disk space and fed the next out-of-memory kill. A new regression test kills a real runner with SIGKILL and checks that its cluster is gone, and that a live runner's cluster is left alone.
+
+Docs: updated the test-cleanup paragraph in docs/development.md.
+
+### Paid-provenance reader census scope follows variable aliases and explicit-extension dynamic imports (accounting tests)
+- The census scope walk now treats `export const findReversed = detectPaymentReversals` (identifier or member-access initializer) as a reference, so callers of the alias are scanned. A dynamic `import('./reversals.mjs')` with an explicit extension now resolves instead of dropping the edge. Test-only change.
+
+Docs: none — test tooling only; no operator-visible behaviour.
+
+### Email outbox send cap: a delivered copy after the park is now visible, and the wording is accurate (Email)
+- When the worker that held an email before it was parked at the send cap goes on to deliver its copy, the parked row's error text now says a copy was delivered, and an activity entry (`email_outbox_delivered_after_park`) is written for the row. The log line says the claim was parked, not "reclaimed by another worker".
+- The park's activity metadata records the count the row is parked at, and the wording says the email was "claimed twice; up to two copies may have been sent" instead of "entered the sender twice".
+- `scripts/email-outbox-parked.ts` now refuses unknown or repeated flags, a stray argument, and a missing or flag-shaped row id, instead of ignoring them.
+- Tests: the check that a row just reclaimed by another worker is never parked is now deterministic (it fails if the staleness check is removed from the park), and a release is pinned to keep the reclaim count.
+
+Docs: help-docs/documents-email.md (parked emails; the cancel bullet is scoped to the one row).
+
+### Four accounting checks no longer read an omitted input as the permissive answer (accounting)
+- A bill-payment registration row that did not name its connector was treated as a registered connector's pre-call work and superseded, queuing a second supplier payment; it now counts as unknown and refuses.
+- An order whose store-credit column was never read (a query that left it out) was treated as carrying no store credit and could be invoiced at the full goods value; it now counts as carrying credit and is withheld. An explicit stored none still posts.
+- A WooCommerce tax rate whose active flag was not reported was treated as active; only an explicit active rate now posts.
+- When no accounting connector could be named, a refund's Allocated Inventory relief was netted against the reversal without its cross-ledger check; it is now held as unresolved, naming the ledger it cannot tie to.
+
+Docs: none — the affected inputs are always supplied by the production callers; this closes the case where a future or narrowed caller omits them.
+
+### TOTP concurrency regression test no longer flakes at a 30 second step boundary (tests)
+- The "concurrent submissions of one code" database test minted its code and verified it in separate instants; a run landing on a step boundary (:00 / :30) legitimately saw every submission as `invalid`. The test now waits out the boundary before minting. No production code changed: verification pins its clock per call and the unique-key claim already lets exactly one concurrent submission win.
+
+Docs: none — test-only change, no behaviour or operator-visible change.
+
+### Product pickers search the whole catalogue (stock, purchasing, sales)
+- The product search in the stock transfer dialog, the transfer draft editor, the bulk stock adjustment dialog, the purchase order form, the sales order form and the return exchange dialog only searched the first 1000 products the page had loaded, so most of a 2000-product catalogue could not be found by SKU. Every picker now searches on the server as you type (SKU, name, barcode or MPN, any capitals, up to 20 matches, each picker keeping its own product-type and status rules), and the pages no longer load the product list at all. Stock, price, tax category and cost arrive for the products you pick.
+- Product page: a **Transfer stock** button next to **Adjust stock** creates a draft transfer for that product between two warehouses, showing the stock in each warehouse. It uses the Transfers page's own create action and permission.
+
+Docs: help-docs/stock-control.md, help-docs/inventory.md, help-docs/purchasing.md, help-docs/sales.md.
+
+### Daily batch revenue deferral refuses when an order's refunds were not loaded (accounting)
+- The Group A1 deferral treated an order whose refunds were missing from the query as having no refunds, so it would have posted the Unearned Revenue deferral at gross for an order refunded before the batch ran. The refunds list is now required, and the deferral helpers refuse with an operator-facing reason when it is absent. An order with an empty refunds list still defers as before. Every current caller already loads refunds, so nothing changes today; this closes the door on a future select that forgets them.
+
+Docs: none — internal guard; no user-visible behaviour changes (every production caller already loads refunds).
+
 ## 10.4.0 - 2026-12-20
 
 ### Operator actions

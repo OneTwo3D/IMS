@@ -14,6 +14,29 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.5.0',
+    date: '2026-12-21',
+    title: 'Product pickers search the whole catalogue; Transfer stock on the product page; delivery and accounting safeguards',
+    summary: 'Minor release with no migration and no required operator action. Product pickers now search the whole catalogue on the server, the product page gains a Transfer stock action, shipped Woo orders without tracking can be detected as delivered, and a set of accounting, reconciliation and test-tooling safeguards land. The mixed-warehouse push stays built and switched off.',
+    userMessage: 'IMS 10.5.0 lets you find any product by SKU in the stock, purchasing and sales pickers, and adds a Transfer stock button to the product page.',
+    userHighlights: [
+      'Products: the pickers in the stock transfer dialog, transfer draft editor, bulk stock adjustment, purchase order form, sales order form and return exchange dialog search the whole catalogue as you type (SKU, name, barcode or MPN).',
+      'Product page: a Transfer stock button next to Adjust stock creates a draft transfer for that product between two warehouses and shows the stock in each.',
+      'Delivery tracking: with the WooCommerce delivery source, shipped orders without a tracking number move to Delivered when WooCommerce says delivered.',
+      'Header: status pills show a keyboard focus ring and Needs action jumps to the dashboard Needs attention card.',
+      'Exports: the CSV formula guard no longer exports two different stored values identically.',
+      'Warehouse: stock alignment no longer credits an ASN that was never created at Mintsoft.',
+      'WooCommerce: untaxed shipping on an order whose goods name one 0% rate takes that rate instead of holding the invoice.',
+    ],
+    technicalHighlights: [
+      'No migration in this release; the mixed-warehouse push flag wms_mixed_warehouse_push_enabled is unchanged and still OFF.',
+      'Accounting: a new reconciliation check reports orders whose A2 debit the recorded passes do not account for; payment requests with no payment date are refused; four checks no longer treat an omitted input as the permissive answer; the daily-batch deferral refuses when refunds were not loaded; the daily-batch enqueue takes the follow-up scope lock.',
+      'Reconciliation: the duplicate external reference check now walks the whole sync-log set in pages.',
+      'WMS: every writer of the ASN tables is checked against the global lock order and the one out-of-order writer is fixed.',
+      'Tests and deploy tooling: fence identity argv census, concurrency tier under the skip census, Postgres orphan-cluster reaper, cron cadence doc check, and a Prisma drift check that ignores npm notices.',
+    ],
+  },
+  {
     version: '10.4.0',
     date: '2026-12-20',
     title: 'Unpaid shop orders wait for payment; profit leaves out historical orders; mixed-warehouse safeguards',

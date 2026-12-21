@@ -1,3 +1,0 @@
-### Daily-batch enqueue now takes the accounting follow-up scope lock (accounting)
-- The daily-batch journal enqueue (`createPendingSyncLog`, Xero; the sealed QuickBooks archive is untouched) takes the follow-up scope lock for its `DailyBatch` scope, inside the same transaction and before the sync row and its mirror are written. Settlement of a daily-batch row already took that lock, so the two are now ordered instead of one side waiting on a lock nothing else held.
-- Docs: none — internal concurrency ordering between two background accounting writers; no operator-visible behaviour or setting changes.

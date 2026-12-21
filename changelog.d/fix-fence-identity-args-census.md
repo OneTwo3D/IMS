@@ -1,4 +1,0 @@
-### Fence identity arguments are now covered by a census (tests)
-- A new test, `tests/scripts/fence-identity-args-census.test.ts`, confines `DB_FENCE_IDENTITY_ARGS` — the argv handed to the fence helper and baked into the root-owned release and refence wrappers. It pins every writer (clear, the one four-element build, the save/restore pair), requires every read to be a quoted argument to a named fence helper, requires the wrapper writer to bake each element with `printf '%q'`, and checks that no other file under `scripts/` names it. A new assignment, indirect rewrite or non-fence consumer fails the test. It also runs `resolve_db_identity()` from `deploy.sh` and `update.sh` against hostile `DATABASE_URL` values and requires a refusal or exactly four fixed-prefix words. No script behaviour changes.
-
-Docs: none — test-only change, no operator-visible behaviour.
