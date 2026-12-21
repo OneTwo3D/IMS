@@ -935,6 +935,7 @@ test('re-run: the decoder is bounded, and a value still decodable at the bound i
 
 /** Environment variables read by the code that a re-run deliberately does NOT carry, each with the reason. */
 const NOT_CARRIED: Record<string, string> = {
+  NEXT_PHASE: 'set by Next.js itself during next build (never in the env file); lib/db defers client construction only in that phase, so there is nothing to carry',
   IMS_DEPLOY_DIR: 'operator-side, read by the readiness gate (as ims) and the root snapshot helper to find deploy/current; absent = /srv/ims/deploy, so a drop is harmless and no secret is involved',
   IMS_FRONT_URL: 'operator-side, read by the readiness gate and the root snapshot helper: the loopback front URL whose X-IMS-Slot header names the serving slot; absent = http://127.0.0.1:3000, no secret',
   IMS_REHEARSAL_TRUSTED_ACCOUNTS: 'operator-side tuning of the readiness gate: comma separated accounts (default ims) whose rehearsal reports it believes; absent = the default, so a drop is harmless and no secret is involved',
