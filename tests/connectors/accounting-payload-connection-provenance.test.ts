@@ -394,7 +394,7 @@ const db = {
   product: { async findUnique() { return null }, async update() { return {} }, async updateMany() { return { count: 0 } } },
   purchaseInvoice: { async findUnique() { return null }, async update() { return {} } },
   salesOrder: {
-    async findUnique() { return state.liveSalesOrder ? { customerId: 'cust-1', status: 'CONFIRMED' } : null },
+    async findUnique() { return state.liveSalesOrder ? { customerId: 'cust-1', status: 'CONFIRMED', storeCreditForeign: 0, storeCreditAssessment: null } : null },
     async update() { return {} },
   },
   salesOrderRefund: { async findUnique() { return null }, async update() { return {} } },
