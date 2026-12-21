@@ -6741,7 +6741,8 @@ export type CreateFreightPoSystemOptions = { reference?: string; fxRateAsOf?: Da
 export async function createFreightPo(rawInput: CreateFreightPoInput, system?: SystemImportContext, systemOptions?: CreateFreightPoSystemOptions): Promise<{ success: boolean; po?: PoRow; error?: string }> {
   try {
     // A system-actor context replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
-    const session = system?.systemImportToken !== SYSTEM_IMPORT ? await requirePermission('purchasing.create') : null
+    let session: Awaited<ReturnType<typeof requirePermission>> | null = null
+    if (system?.systemImportToken !== SYSTEM_IMPORT) session = await requirePermission('purchasing.create')
     const sys = session === null ? systemOptions : undefined
     // The boundary: shape, finiteness, the four distribution methods, an exchange rate above zero, and the
     // net-subtotal rule. See lib/domain/purchasing/freight-cost-lines.ts for what is accepted and why.
