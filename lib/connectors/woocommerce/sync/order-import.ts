@@ -581,6 +581,12 @@ export function resolveWcShippingTaxRate(input: {
    */
   exportZeroRate?: WcResolvedRateForDocument | null
   /**
+   * The MAPPED 0% rates the order's goods lines name (WooCommerce rate 182 "Taxes & Duties", for one). Used only when WooCommerce charged NO tax on the shipping, the shipping line names no rate of its own and the
+   * order default does not reproduce that: the one 0% rate the order's own lines name then stands in for the rate the shipping line left out, rather than the invoice being held as unreconciled.
+   * Two different accounting types among them is the ambiguous case and stays unresolved. Absent: nothing changes.
+   */
+  namedZeroRates?: ReadonlyArray<WcResolvedRateForDocument>
+  /**
    * The ORDER currency (o3d-cyn r4). It sets the minor unit every comparison below is measured in —
    * "reproduces the tax Woo charged" means "to within one amount either system can post", and that
    * amount is a yen in JPY and a fils in KWD, not a penny everywhere.
@@ -656,6 +662,15 @@ export function resolveWcShippingTaxRate(input: {
       rateValue: input.orderDefault.taxRateValue,
       resolved: true,
       contributingRateCount: contributing.size,
+    }
+  }
+  // UNTAXED SHIPPING THAT NAMES NO RATE, ON AN ORDER WHOSE DEFAULT IS A TAXED RATE: the goods lines name ONE mapped 0% rate (rate 182 "Taxes & Duties"), so that rate is the answer, not a reason to hold the invoice.
+  // Only when WooCommerce charged no shipping tax and the shipping line named nothing; two different 0% types among the goods rates is a tie and stays unresolved.
+  if (reportedTax.eq(0) && named.size === 0) {
+    const zeroTypes = new Map((input.namedZeroRates ?? []).filter((rate) => rate.source === 'mapped' && rate.taxRateValue === 0).map((rate) => [rate.accountingTaxType, rate] as const))
+    if (zeroTypes.size === 1) {
+      const only = [...zeroTypes.values()][0]
+      return { taxType: only.accountingTaxType, taxRateId: only.taxRateId ?? null, rateValue: 0, resolved: true, contributingRateCount: contributing.size }
     }
   }
   return {
@@ -871,7 +886,12 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     }
     return resolved
   })
-  return { wcResolvedById, exportZeroRate, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
+  // The MAPPED 0% rates the goods lines name through their own WooCommerce rate id (a reverse-charge rate is not one: it is swapped, not a plain 0%).
+  const namedZeroRates: WcResolvedRateForDocument[] = mappedLines.flatMap((l, idx) => {
+    const resolved = lineTaxResolved[idx]
+    return lineSources[idx] === 'woo-rate' && resolved && resolved.taxRateValue === 0 && !resolved.reverseCharge ? [resolved] : []
+  })
+  return { wcResolvedById, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }
 
 export type WcOrderTaxResolution = Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>
@@ -907,6 +927,7 @@ export async function resolveWcInvoiceTaxTypes(params: {
     rateById: wcResolvedById,
     orderDefault: { accountingTaxType, taxRateValue, taxRateId: orderDefaultTaxRateId },
     exportZeroRate: resolution.exportZeroRate,
+    namedZeroRates: resolution.namedZeroRates,
     currency: params.currency,
   })
   const lineIds = mappedLines.map((_, idx) => params.lineRateIds?.[idx] ?? lineTaxResolved[idx]?.taxRateId)
@@ -2221,7 +2242,7 @@ async function markHeldInvoiceOrderChanged(orderId: string, rowId: string, what:
  * The importer's own reconciliation of the document it builds with the order: the shipping tax resolved, every component's tax compared with what WooCommerce charged, and rates that moved money but are unmapped or inactive.
  * ONE function for the import and for the re-evaluation of a held invoice stamped `_taxUnreconciled`, so a hold is only released when the very test that stamped it now passes.
  */
-function reconcileWcDocumentWithOrder(
+export function reconcileWcDocumentWithOrder(
   wcOrder: WcFullOrder,
   mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>,
   resolution: Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>,
@@ -2236,6 +2257,7 @@ function reconcileWcDocumentWithOrder(
     rateById: wcResolvedById,
     orderDefault: { accountingTaxType, taxRateValue, taxRateId: orderDefaultTaxRateId },
     exportZeroRate: resolution.exportZeroRate,
+    namedZeroRates: resolution.namedZeroRates,
     currency,
   })
   const documentTaxReconciliation = reconcileWcDocumentTax([
@@ -2411,7 +2433,7 @@ async function heldUntreatedTotalDifference(payload: Record<string, unknown>, wc
   const resolution = await resolveWcOrderTaxResolution(wcOrder, mappedLines)
   const shippingTax = resolveWcShippingTaxRate({
     shippingLines: wcOrder.shipping_lines, shippingNetForeign: mapWcShipping(wcOrder).shippingForeign, rateById: resolution.wcResolvedById,
-    orderDefault: { accountingTaxType: resolution.accountingTaxType, taxRateValue: resolution.taxRateValue, taxRateId: resolution.orderDefaultTaxRateId }, exportZeroRate: resolution.exportZeroRate, currency,
+    orderDefault: { accountingTaxType: resolution.accountingTaxType, taxRateValue: resolution.taxRateValue, taxRateId: resolution.orderDefaultTaxRateId }, exportZeroRate: resolution.exportZeroRate, namedZeroRates: resolution.namedZeroRates, currency,
   })
   const num = (v: unknown): number => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)) ? Number(v) : Number.NaN
   const reconcilable = lines.map((raw, idx) => {
