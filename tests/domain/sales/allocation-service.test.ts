@@ -3498,6 +3498,7 @@ test('resetAllocationAccountingIfStaged clears inventoryAllocatedBatchRef in the
     inventoryAllocatedDate: null,
     inventoryAllocatedBatchRef: null,
     allocationBatchAmount: null,
+    allocationBatchPasses: Prisma.DbNull,
     // o3d-o97 r3: the journal ATTRIBUTION goes in the same update as the amount it describes —
     // which journal row carried the debit, on which ledger, to which account.
     allocationBatchSyncLogId: null,
@@ -3726,6 +3727,7 @@ test('o3d-xlk7: the same rebuild DOES release the stamp once A2 recorded a debit
     inventoryAllocatedDate: null,
     inventoryAllocatedBatchRef: null,
     allocationBatchAmount: null,
+    allocationBatchPasses: Prisma.DbNull,
     allocationBatchSyncLogId: null,
     allocationBatchConnector: null,
     allocationBatchAccountCode: null,

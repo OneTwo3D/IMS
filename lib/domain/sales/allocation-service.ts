@@ -87,7 +87,7 @@ import {
   type SerializedCostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
 import { businessDateYmd } from '@/lib/business-date'
-import { parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
+import { buildAllocationDebitUnstageUpdate, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { destinationAndOperationForSyncType, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 
@@ -2136,10 +2136,7 @@ export async function resetAllocationAccountingIfStaged(
         data: {
           inventoryAllocatedDate: null,
           inventoryAllocatedBatchRef: null,
-          allocationBatchAmount: null,
-          allocationBatchSyncLogId: null,
-          allocationBatchConnector: null,
-          allocationBatchAccountCode: null,
+          ...buildAllocationDebitUnstageUpdate(),
         },
       })
       return
@@ -2229,13 +2226,10 @@ export async function resetAllocationAccountingIfStaged(
         // REFUNDED un-stage in refund-service.ts for why a ref without a stamp is worse than neither.
         inventoryAllocatedDate: null,
         inventoryAllocatedBatchRef: null,
-        allocationBatchAmount: null,
-        // o3d-o97 r3: the journal attribution goes with the amount it describes. Leaving a sync log
-        // id, connector and account code behind on an order that is no longer staged would leave
-        // them describing a posting the next A2 run has not made yet.
-        allocationBatchSyncLogId: null,
-        allocationBatchConnector: null,
-        allocationBatchAccountCode: null,
+        // o3d-o97 r3: the journal attribution and the pass history go with the amount they describe.
+        // Leaving any of them behind on an order that is no longer staged would leave them describing
+        // a posting the next A2 run has not made yet.
+        ...buildAllocationDebitUnstageUpdate(),
       },
     })
   }

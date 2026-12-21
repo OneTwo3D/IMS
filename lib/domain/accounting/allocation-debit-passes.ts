@@ -40,6 +40,7 @@
  * that wrote them. What they are no longer allowed to do is stand in for the history.
  */
 
+import { Prisma } from '@/app/generated/prisma/client'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { addMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { parseDailyBatchReference } from '@/lib/domain/accounting/daily-batch-reference'
@@ -175,6 +176,34 @@ export function buildAllocationDebitOrderUpdate(input: {
     allocationBatchSyncLogId: input.syncLogId,
     allocationBatchConnector: input.syncLogId ? input.connector : null,
     allocationBatchAccountCode: input.syncLogId ? input.accountCode : null,
+  }
+}
+
+/**
+ * The un-stage companion of {@link buildAllocationDebitOrderUpdate}: the order-level A2 debit record
+ * CLEARED, as ONE value so the columns cannot be cleared separately.
+ *
+ * `allocationBatchAmount` and `allocationBatchPasses` are one fact -- the builder above derives the
+ * next amount from the recorded amount AND the next history from the recorded history, and every
+ * reader requires the history to sum to the amount. Clearing the amount and leaving the history
+ * makes the next pass record `0 + new` beside `[old..., new]`, which never sums, so the order reads
+ * as unattributed for the rest of its life. Every writer that un-stages an order spreads this into
+ * its update. The history is cleared with the amount, so the order delete guard no longer unions the
+ * journal ids of passes that were cleared with it.
+ */
+export function buildAllocationDebitUnstageUpdate(): {
+  allocationBatchAmount: null
+  allocationBatchPasses: typeof Prisma.DbNull
+  allocationBatchSyncLogId: null
+  allocationBatchConnector: null
+  allocationBatchAccountCode: null
+} {
+  return {
+    allocationBatchAmount: null,
+    allocationBatchPasses: Prisma.DbNull,
+    allocationBatchSyncLogId: null,
+    allocationBatchConnector: null,
+    allocationBatchAccountCode: null,
   }
 }
 
