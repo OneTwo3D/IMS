@@ -1,0 +1,2 @@
+### Delivered orders without a tracking number are now detected (delivery tracking)
+- With the WooCommerce delivery source, shipped orders that have no tracking number are now checked too: a WooCommerce status of `delivered` (including one set by hand) moves the order to Delivered. For these orders only `delivered` counts, not `completed`. The TrackShip API source still needs a tracking number and is unchanged. WooCommerce is only read.

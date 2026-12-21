@@ -148,6 +148,35 @@ export async function markOrderDelivered(
   return { delivered: false }
 }
 
+const UNTRACKED_PAGE_SIZE = 200
+
+/**
+ * SHIPPED orders linked to a WooCommerce order that carry no tracking number (neither on the order nor on a shipped shipment). Paged by id so
+ * each read is bounded however many there are.
+ */
+async function findUntrackedShippedWooOrders(): Promise<Array<{ id: string; externalOrderNumber: string | null }>> {
+  const out: Array<{ id: string; externalOrderNumber: string | null }> = []
+  let cursor: string | undefined
+  for (;;) {
+    const page = await db.salesOrder.findMany({
+      where: {
+        status: 'SHIPPED',
+        trackingNumber: null,
+        shipments: { none: { status: 'SHIPPED', trackingNumber: { not: null } } },
+        shoppingLinks: { some: { connector: 'woocommerce' } },
+      },
+      select: { id: true, externalOrderNumber: true },
+      orderBy: { id: 'asc' },
+      take: UNTRACKED_PAGE_SIZE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    })
+    out.push(...page)
+    if (page.length < UNTRACKED_PAGE_SIZE) break
+    cursor = page[page.length - 1].id
+  }
+  return out
+}
+
 // Check delivery status for all shipped orders
 // ---------------------------------------------------------------------------
 
@@ -180,6 +209,10 @@ export async function checkDeliveryStatus(): Promise<{ checked: number; delivere
     },
   })
 
+  // Orders IMS shipped without a tracking number (the dispatch does not require one). Only the shopping-connector source can see them: the
+  // storefront status is read, and a staff-set Woo `delivered` is the evidence. TrackShip itself cannot be asked without a number.
+  const untrackedOrders = useShoppingConnector ? await findUntrackedShippedWooOrders() : []
+
   let checked = 0
   let delivered = 0
   /** Lookups TrackShip refused or could not answer, and orders that could not be marked delivered. PRESENT ONLY WHEN NON-ZERO in the result. */
@@ -188,11 +221,16 @@ export async function checkDeliveryStatus(): Promise<{ checked: number; delivere
   // Hoisted: the transition module is loaded once, not per delivered order.
   const { applySalesOrderStatusTransition } = await import('@/app/actions/sales')
 
-  for (const order of shippedOrders) {
+  const candidates = [
+    ...shippedOrders.map((o) => ({ ...o, untracked: false })),
+    ...untrackedOrders.map((o) => ({ ...o, trackingNumber: null, shippingService: null, shipments: [], untracked: true })),
+  ]
+
+  for (const order of candidates) {
     let isDelivered = false
 
     if (useShoppingConnector) {
-      const result = await getOrderDeliveryStatus(order.id)
+      const result = await getOrderDeliveryStatus(order.id, order.untracked ? { strictDeliveredOnly: true } : {})
       if (result?.status === 'delivered') isDelivered = true
       checked++
     } else if (deliverySource === 'trackship') {

@@ -572,13 +572,13 @@ export async function pushFxRatesToConnectors(): Promise<FxRatePushConnectorResu
   }))
 }
 
-export async function getOrderDeliveryStatus(orderId: string): Promise<DeliveryStatus | null> {
+export async function getOrderDeliveryStatus(orderId: string, opts: { strictDeliveredOnly?: boolean } = {}): Promise<DeliveryStatus | null> {
   const connectors = await listConfiguredShoppingConnectorIds()
   for (const connector of connectors) {
     switch (connector) {
       case 'woocommerce': {
         const { getWcDeliveryStatusForSalesOrder } = await import('@/lib/connectors/woocommerce/delivery')
-        const status = await getWcDeliveryStatusForSalesOrder(orderId)
+        const status = await getWcDeliveryStatusForSalesOrder(orderId, opts)
         if (status) return status
         break
       }
