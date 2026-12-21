@@ -1,4 +1,5 @@
 -- expand-only
+-- prisma-schema-scope-ok: db-native trigger function | reason: Prisma schema cannot represent trigger functions; this only adds DETAIL/HINT to the guard
 -- Add DETAIL/HINT to the stock_movements reporting-evidence guard so a refusal says what evidence
 -- was expected and what was found. CREATE OR REPLACE of the function only: the guard logic, the
 -- message text and the SQLSTATE (23514) are unchanged from 20260617140000, so callers and tests
