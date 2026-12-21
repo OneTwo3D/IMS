@@ -487,3 +487,31 @@ test('[round 12 HIGH 2] the settings screen offers no switch for an unavailable 
   assert.equal(listed.some((plugin) => isAcme(plugin.id)), true)
   assert.deepEqual(catalogue.listAvailableWmsConnectorIds().sort(), ['mintsoft', ACME_WMS_ID].sort())
 })
+
+test('[sync page] the available and ambiguous WMS id lists are derived, not supplied', async () => {
+  const catalogue = await import('../lib/domain/integrations/plugin-catalog.ts')
+
+  // none
+  assert.deepEqual(catalogue.deriveSyncPageWmsConnectorIds({ kind: 'none' }), {
+    availableWmsConnectorIds: ['mintsoft', ACME_WMS_ID],
+    ambiguousWmsConnectorIds: [],
+  })
+  // one enabled: not ambiguous
+  assert.deepEqual(
+    catalogue.deriveSyncPageWmsConnectorIds({ kind: 'one', id: 'mintsoft' }).ambiguousWmsConnectorIds,
+    [],
+  )
+  // several enabled: the ambiguous ids are exactly the enabled ones
+  assert.deepEqual(
+    catalogue.deriveSyncPageWmsConnectorIds({ kind: 'ambiguous', ids: ['mintsoft', ACME_WMS_ID as never] }),
+    { availableWmsConnectorIds: ['mintsoft', ACME_WMS_ID], ambiguousWmsConnectorIds: ['mintsoft', ACME_WMS_ID] },
+  )
+  // unavailable connector: left out of the available list, still reported as ambiguous when enabled
+  await withUnavailableAcme(async () => {
+    assert.deepEqual(catalogue.deriveSyncPageWmsConnectorIds({ kind: 'none' }).availableWmsConnectorIds, ['mintsoft'])
+    assert.deepEqual(
+      catalogue.deriveSyncPageWmsConnectorIds({ kind: 'ambiguous', ids: ['mintsoft', ACME_WMS_ID as never] }),
+      { availableWmsConnectorIds: ['mintsoft'], ambiguousWmsConnectorIds: ['mintsoft', ACME_WMS_ID] },
+    )
+  })
+})

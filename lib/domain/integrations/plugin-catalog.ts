@@ -27,6 +27,7 @@ import {
   type IntegrationPluginState,
   type NonWmsIntegrationPluginId,
 } from '@/lib/integration-plugin-keys'
+import type { WmsConnectorResolution } from '@/lib/connectors/wms/enabled-connector'
 import { isWmsConnectorId, type WmsConnectorId } from '@/lib/connectors/wms/types'
 
 export type IntegrationPluginDescriptor = {
@@ -84,6 +85,23 @@ export function isIntegrationPluginAvailable(id: IntegrationPluginId): boolean {
 /** Every WMS connector this build offers — what the /sync Integrations grid may open. */
 export function listAvailableWmsConnectorIds(): WmsConnectorId[] {
   return wmsConnectorRegistry.list().filter((def) => def.available).map((def) => def.id)
+}
+
+/**
+ * The two WMS id lists the /sync page hands down to the Integrations grid and the WMS panel.
+ * Pure over the resolution plus the registry's own `available` flags, so the derivation is
+ * testable without rendering the page.
+ *
+ * `ambiguousWmsConnectorIds` is empty unless MORE THAN ONE WMS connector is enabled.
+ */
+export function deriveSyncPageWmsConnectorIds(resolution: WmsConnectorResolution): {
+  availableWmsConnectorIds: WmsConnectorId[]
+  ambiguousWmsConnectorIds: WmsConnectorId[]
+} {
+  return {
+    availableWmsConnectorIds: listAvailableWmsConnectorIds(),
+    ambiguousWmsConnectorIds: resolution.kind === 'ambiguous' ? [...resolution.ids] : [],
+  }
 }
 
 /** Shown to an operator who tries to switch on something this build does not offer. */
