@@ -8,9 +8,9 @@ import test, { mock } from 'node:test'
 // sign-in is in tests/db/mobile-pairing.test.ts.
 // ---------------------------------------------------------------------------
 
-type FakeUser = { id: string; email: string; name: string; role: string; active: boolean; sessionVersion: number; supplierId: string | null }
+type FakeUser = { id: string; email: string; name: string; role: string; active: boolean; sessionVersion: number; supplierId: string | null; forceLogoutAt: Date | null }
 type FakeDevice = {
-  id: string; name: string; tokenHash: string; userId: string; revokedAt: Date | null; lastSeenAt: Date | null
+  id: string; name: string; tokenHash: string; userId: string; revokedAt: Date | null; createdAt: Date; pairedSessionVersion: number | null; lastSeenAt: Date | null
   operatorUserId: string | null; operatorSessionVersion: number | null; operatorSeenAt: Date | null
 }
 
@@ -65,12 +65,12 @@ async function modules() {
 }
 
 function user(id: string, role: string, extra: Partial<FakeUser> = {}): FakeUser {
-  return { id, email: `${id}@example.test`, name: `User ${id}`, role, active: true, sessionVersion: 1, supplierId: null, ...extra }
+  return { id, email: `${id}@example.test`, name: `User ${id}`, role, active: true, sessionVersion: 1, supplierId: null, forceLogoutAt: null, ...extra }
 }
 
 function device(id: string, token: string, userId: string, extra: Partial<FakeDevice> = {}): FakeDevice {
   return {
-    id, name: `Scanner ${id}`, tokenHash: '', userId, revokedAt: null, lastSeenAt: null,
+    id, name: `Scanner ${id}`, tokenHash: '', userId, revokedAt: null, createdAt: new Date(Date.now() - 3600_000), pairedSessionVersion: 1, lastSeenAt: null,
     operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null, ...extra,
     // filled in by seed()
     ...{ _token: token } as object,
@@ -185,8 +185,10 @@ test('operator session ends after 30 minutes idle and when the operator\'s sessi
   state.devices[0].operatorSeenAt = new Date()
   state.users.get('admin1')!.sessionVersion = 2
   const bumped = await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`)
-  assert.equal(bumped?.operator, null)
+  assert.equal(bumped, null, 'the paired user\'s own version moved on, so the whole device is refused')
 
+  state.users.get('admin1')!.sessionVersion = 1
+  Object.assign(state.devices[0], { operatorSessionVersion: 5, operatorSeenAt: new Date() }) // the stored operator version no longer matches
   const needsOperator = route.mobileRoute({ operator: true }, async () => ({ ok: true }))
   const res = await needsOperator(request(TOKEN_A), noParams)
   assert.equal(res.status, 403)
@@ -285,4 +287,52 @@ test('handler results: undefined is 204, a Response passes through, MobileApiErr
   assert.equal(res.status, 409)
   assert.deepEqual(await res.json(), { error: { code: 'conflict', message: 'nope' } })
   assert.equal(res.headers.get('cache-control'), 'no-store')
+})
+
+test('a paired user whose sessionVersion moved on since pairing, or who was force-logged-out after pairing, is refused', async () => {
+  const { deviceAuth } = await modules()
+  assert.ok(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`))
+
+  state.users.get('admin1')!.sessionVersion = 2 // password / role / email / active change
+  assert.equal(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`), null)
+
+  state.users.get('admin2')!.forceLogoutAt = new Date(Date.now() - 7200_000) // before pairing: irrelevant
+  assert.ok(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_B}`))
+  state.users.get('admin2')!.forceLogoutAt = new Date() // after pairing
+  assert.equal(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_B}`), null)
+})
+
+test('a device with no recorded pairing version, or whose paired user is now a SUPPLIER, is refused', async () => {
+  const { deviceAuth } = await modules()
+  state.devices[0].pairedSessionVersion = null
+  assert.equal(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`), null)
+  state.users.get('admin2')!.role = 'SUPPLIER'
+  assert.equal(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_B}`), null)
+})
+
+test('the device role is the lesser of WAREHOUSE and the paired user\'s current role', async () => {
+  const { deviceAuth } = await modules()
+  const roleFor = async (role: string) => {
+    state.users.get('admin1')!.role = role
+    return (await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`))?.session.user.role
+  }
+  assert.equal(await roleFor('ADMIN'), 'WAREHOUSE')
+  assert.equal(await roleFor('MANAGER'), 'WAREHOUSE')
+  assert.equal(await roleFor('WAREHOUSE'), 'WAREHOUSE')
+  assert.equal(await roleFor('READONLY'), 'READONLY')
+  assert.equal(await roleFor('FINANCE'), 'READONLY')
+})
+
+test('an operator session ends when the operator was force-logged-out after last use', async () => {
+  const { deviceAuth } = await modules()
+  const seenAt = new Date(Date.now() - 60_000)
+  // admin2 signed in on admin1's device (the stored operator may differ from the pairer if the data says so)
+  Object.assign(state.devices[0], { operatorUserId: 'admin2', operatorSessionVersion: 1, operatorSeenAt: seenAt })
+  state.users.get('admin2')!.forceLogoutAt = new Date(seenAt.getTime() - 1000)
+  assert.ok((await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`))?.operator, 'a force logout before the last use does not end it')
+  state.devices[0].operatorSeenAt = seenAt
+  state.users.get('admin2')!.forceLogoutAt = new Date(seenAt.getTime() + 1000)
+  const ctx = await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`)
+  assert.ok(ctx, 'the device itself is still valid')
+  assert.equal(ctx.operator, null)
 })

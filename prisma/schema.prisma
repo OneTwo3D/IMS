@@ -433,6 +433,8 @@ model MobileDevice {
   tokenHash              String    @unique @map("token_hash")
   /// Who paired it. The device acts as role WAREHOUSE under this user's identity until a PIN sign-in.
   userId                 String    @map("user_id")
+  /// The paired user's sessionVersion when the device was paired. A later change (password, role, deactivation...) bumps the user's version and ends the device with it. Null reads as "stale": the token is refused.
+  pairedSessionVersion   Int?      @map("paired_session_version")
   lastSeenAt             DateTime? @map("last_seen_at")
   revokedAt              DateTime? @map("revoked_at")
   operatorUserId         String?   @map("operator_user_id")

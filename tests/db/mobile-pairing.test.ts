@@ -43,7 +43,7 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
   const operatorRoute = await import('../../app/api/mobile/v1/operator/route.ts')
   const { hashMobileSecret } = await import('../../lib/mobile/device-auth.ts')
   const { clearRateLimit } = await import('../../lib/security/rate-limit.ts')
-  const { pairRateLimitKey, pairingTokenKey, PAIRING_CODE_ALPHABET } = await import('../../lib/mobile/pairing.ts')
+  const { pairRateLimitKey, pairCodeRateLimitKey, PAIR_GLOBAL_RATE_LIMIT_KEY, pairingTokenKey, PAIRING_CODE_ALPHABET } = await import('../../lib/mobile/pairing.ts')
   const { pinRateLimitKey } = await import('../../lib/mobile/operator.ts')
 
   const tag = randomUUID().slice(0, 8)
@@ -79,8 +79,8 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     assert.ok(result.ok, JSON.stringify(result))
     return result as { ok: true; code: string; qrDataUrl: string; expiresAt: string }
   }
-  const pair = async (code: string, deviceName = 'Zebra TC52') => {
-    const res = await post(pairRoute, { code, deviceName })
+  const pair = async (code: string, deviceName = 'Zebra TC52', headers: Record<string, string> = {}) => {
+    const res = await post(pairRoute, { code, deviceName }, headers)
     return { res, body: (await res.json()) as Record<string, unknown> }
   }
   const pairedDevice = async (user = admin) => {
@@ -103,7 +103,10 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
   t.beforeEach(async () => {
     state.switchOn = true
     state.publicUrl = 'https://ims.example.test'
-    await clearRateLimit(pairRateLimitKey(null))
+    await clearRateLimit(PAIR_GLOBAL_RATE_LIMIT_KEY)
+    await clearRateLimit(pairRateLimitKey('203.0.113.9'))
+    await clearRateLimit(pairCodeRateLimitKey('ABCDEFGHJK'))
+    delete process.env.LEGACY_UNTRUSTED_FORWARDED_FOR
   })
 
   await t.test('createPairingCode: 10 characters from the alphabet, QR content exact, https required', async () => {
@@ -178,13 +181,37 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     assert.equal((await pair(code)).res.status, 201, 'the refused calls did not consume the code')
   })
 
-  await t.test('pair is rate limited: the 6th wrong code from one IP within 5 minutes is 429', async () => {
-    for (let i = 0; i < 5; i += 1) assert.equal((await pair('ABCDEFGHJK')).res.status, 401)
-    const sixth = await pair('ABCDEFGHJK')
+  await t.test('pair is rate limited per client IP: the 6th wrong code from one IP within 5 minutes is 429', async () => {
+    process.env.LEGACY_UNTRUSTED_FORWARDED_FOR = '1'
+    const fromIp = { 'x-forwarded-for': '203.0.113.9' }
+    const wrong = ['ABCDEFGHJK', 'BCDEFGHJKL', 'CDEFGHJKLM', 'DEFGHJKLMN', 'EFGHJKLMNP']
+    for (const code of wrong) assert.equal((await pair(code, 'x', fromIp)).res.status, 401)
+    const sixth = await pair('FGHJKLMNPQ', 'x', fromIp)
     assert.equal(sixth.res.status, 429)
     assert.equal((sixth.body.error as { code: string }).code, 'rate_limited')
     const { code } = await newCode()
-    assert.equal((await pair(code)).res.status, 429, 'a valid code is refused too until the window ends')
+    assert.equal((await pair(code, 'x', fromIp)).res.status, 429, 'a valid code is refused too until the window ends')
+    assert.equal((await pair(code, 'x', { 'x-forwarded-for': '203.0.113.77' })).res.status, 201, 'another IP is unaffected')
+  })
+
+  await t.test('only failed attempts count: a success clears the caller\'s streak', async () => {
+    process.env.LEGACY_UNTRUSTED_FORWARDED_FOR = '1'
+    const fromIp = { 'x-forwarded-for': '203.0.113.9' }
+    for (const code of ['ABCDEFGHJK', 'BCDEFGHJKL', 'CDEFGHJKLM', 'DEFGHJKLMN']) assert.equal((await pair(code, 'x', fromIp)).res.status, 401)
+    const { code } = await newCode()
+    assert.equal((await pair(code, 'x', fromIp)).res.status, 201)
+    for (const wrong of ['EFGHJKLMNP', 'FGHJKLMNPQ', 'GHJKLMNPQR', 'HJKLMNPQRS', 'JKLMNPQRST']) assert.equal((await pair(wrong, 'x', fromIp)).res.status, 401)
+  })
+
+  await t.test('an unknown IP does not share one bucket: other codes keep pairing, the same wrong code is throttled', async () => {
+    // no forwarded header and no trusted proxy: getClientIp is null
+    for (let i = 0; i < 5; i += 1) assert.equal((await pair('ABCDEFGHJK')).res.status, 401)
+    assert.equal((await pair('ABCDEFGHJK')).res.status, 429, 'the same code over and over')
+    for (const wrong of ['BCDEFGHJKL', 'CDEFGHJKLM', 'DEFGHJKLMN', 'EFGHJKLMNP', 'FGHJKLMNPQ', 'GHJKLMNPQR', 'HJKLMNPQRS']) {
+      assert.equal((await pair(wrong)).res.status, 401, 'different codes are not pooled into the exhausted bucket')
+    }
+    const { code } = await newCode()
+    assert.equal((await pair(code)).res.status, 201)
   })
 
   await t.test('createPairingCode and revokeMobileDevice need a fresh ADMIN session', async () => {
@@ -320,5 +347,20 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     as(admin)
     await actions.setMobilePin('864209')
     assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: deviceId } })).operatorUserId, null)
+  })
+
+  await t.test('a password / role change after pairing ends the device (sessionVersion), as does a force logout', async () => {
+    const { token, deviceId } = await pairedDevice(other)
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: deviceId } })).pairedSessionVersion, (await db.user.findUniqueOrThrow({ where: { id: other.id } })).sessionVersion)
+    assert.equal((await withDevice(token, operatorRoute, 'DELETE')).status, 204)
+
+    await db.user.update({ where: { id: other.id }, data: { sessionVersion: { increment: 1 } } })
+    assert.equal((await withDevice(token, operatorRoute, 'DELETE')).status, 401)
+
+    const fresh = await pairedDevice(other)
+    assert.equal((await withDevice(fresh.token, operatorRoute, 'DELETE')).status, 204)
+    await db.user.update({ where: { id: other.id }, data: { forceLogoutAt: new Date(Date.now() + 1000) } })
+    assert.equal((await withDevice(fresh.token, operatorRoute, 'DELETE')).status, 401)
+    await db.user.update({ where: { id: other.id }, data: { forceLogoutAt: null } })
   })
 })

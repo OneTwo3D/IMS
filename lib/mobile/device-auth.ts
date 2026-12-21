@@ -9,6 +9,16 @@ export const DEVICE_ROLE = 'WAREHOUSE'
 /** `lastSeenAt` is written at most this often. */
 const LAST_SEEN_WRITE_INTERVAL_MS = 60_000
 
+/**
+ * The role a device acts as before PIN sign-in: the lesser of WAREHOUSE and the paired user's CURRENT role, so demoting the
+ * person also narrows their scanner. ADMIN, MANAGER and WAREHOUSE hold at least the warehouse powers, so they get WAREHOUSE;
+ * READONLY stays READONLY; FINANCE is not comparable with WAREHOUSE, so it is capped to the stricter READONLY.
+ */
+export function deviceRoleFor(userRole: string): string {
+  if (userRole === 'ADMIN' || userRole === 'MANAGER' || userRole === DEVICE_ROLE) return DEVICE_ROLE
+  return 'READONLY'
+}
+
 export function hashMobileSecret(secret: string): string {
   return createHash('sha256').update(secret).digest('hex')
 }
@@ -44,15 +54,22 @@ export async function authenticateDevice(authorization: string | null, now: Date
       id: true,
       name: true,
       revokedAt: true,
+      createdAt: true,
+      pairedSessionVersion: true,
       lastSeenAt: true,
       operatorUserId: true,
       operatorSessionVersion: true,
       operatorSeenAt: true,
-      user: { select: { id: true, email: true, name: true, active: true, supplierId: true } },
-      operator: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, supplierId: true } },
+      user: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, forceLogoutAt: true } },
+      operator: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, forceLogoutAt: true } },
     },
   })
   if (!device || device.revokedAt || !device.user.active) return null
+  // The same two signals the web session uses (lib/auth/session-state.ts): the user's sessionVersion moved on since pairing
+  // (password, role, email or active change), or an administrator forced a logout after the device was paired.
+  if (device.user.role === 'SUPPLIER') return null
+  if (device.pairedSessionVersion === null || device.user.sessionVersion !== device.pairedSessionVersion) return null
+  if (device.user.forceLogoutAt && device.user.forceLogoutAt.getTime() > device.createdAt.getTime()) return null
 
   const operator = device.operator
   const operatorLive = Boolean(
@@ -61,6 +78,7 @@ export async function authenticateDevice(authorization: string | null, now: Date
     && operator.role !== 'SUPPLIER'
     && device.operatorSeenAt
     && device.operatorSessionVersion === operator.sessionVersion
+    && !(operator.forceLogoutAt && operator.forceLogoutAt.getTime() > device.operatorSeenAt.getTime())
     && now.getTime() - device.operatorSeenAt.getTime() <= OPERATOR_IDLE_MS,
   )
 
@@ -81,7 +99,7 @@ export async function authenticateDevice(authorization: string | null, now: Date
       id: actingUser.id,
       email: actingUser.email,
       name: actingUser.name,
-      role: operatorLive && operator ? operator.role : DEVICE_ROLE,
+      role: operatorLive && operator ? operator.role : deviceRoleFor(device.user.role),
       // The device token is the second factor, so there is no TOTP to ask for; and no sessionAuthTime, so every step-up
       // (`requireFreshAuth` and friends) refuses a scanner.
       supplierId: null,

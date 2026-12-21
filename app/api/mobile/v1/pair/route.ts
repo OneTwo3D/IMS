@@ -14,9 +14,10 @@ export async function POST(req: Request): Promise<Response> {
   try {
     const refusal = await mobileGate(req, { versionHeaderRequired: false })
     if (refusal) return refusal
-    await limitPairAttempts(getClientIp(req.headers))
+    const ip = getClientIp(req.headers)
+    await limitPairAttempts(ip)
     const body = await readMobileJson(req, 2048)
-    return mobileJson(await pairDevice({ code: body.code, deviceName: body.deviceName }), 201)
+    return mobileJson(await pairDevice({ code: body.code, deviceName: body.deviceName, ip }), 201)
   } catch (error) {
     return mobileErrorFrom(error)
   }
