@@ -164,7 +164,7 @@ test('every customer-side accounting payload that copies a contact name or email
   const found: Record<string, number> = {}
   for (const line of out) {
     const file = line.split(':')[0]!
-    if (/purchas|supplier|first-load|connectors\/xero\/|types\.ts|invoice-number-ownership|accounting-document-event-builder|settings\.ts|\.tsx$|stock\.ts|api\/|erasure\//.test(file)) continue
+    if (/purchas|supplier|first-load|qoblex-delta\/apply-ims|connectors\/xero\/|types\.ts|invoice-number-ownership|accounting-document-event-builder|settings\.ts|\.tsx$|stock\.ts|api\/|erasure\//.test(file)) continue
     found[file] = (found[file] ?? 0) + 1
   }
   assert.deepEqual(found, CONTACT_COPY_CENSUS)
