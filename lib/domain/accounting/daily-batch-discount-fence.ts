@@ -103,8 +103,12 @@ type DeferralInputs = {
   taxRatePercent: Prisma.Decimal | number | null
   shoppingLinks: Array<ShoppingLinkBasis>
   lines: Array<{ totalBase: Prisma.Decimal | number | null; taxRate?: { rate: Prisma.Decimal | number | null } | null }>
-  /** Optional so fixtures that predate the netting still type-check; absent means "no refunds". */
-  refunds?: Array<{ id?: string; totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; refundedAt?: Date | null }>
+  /**
+   * REQUIRED: the order's live refunds, `[]` when there are none. An absent value must never read as "no
+   * refunds" - the deferral would post at gross for an order that was refunded before the batch ran - so the
+   * deferral helpers below refuse (`requirePreBatchRefunds`) when it arrives undefined from untyped data.
+   */
+  refunds: Array<{ id?: string; totalBase: Prisma.Decimal | number | null; totalsBasis: string | null; refundedAt?: Date | null }>
 }
 
 /**
@@ -149,12 +153,23 @@ export function revenueDeferralGrossAmount(order: DeferralInputs): number {
   )
 }
 
+/**
+ * Fail closed when an order's refunds were not loaded. `[]` is a real "no refunds"; `undefined`/`null` means the
+ * caller's select left refunds out, and netting nothing would post the deferral at gross.
+ */
+function requirePreBatchRefunds(refunds: DeferralInputs['refunds'] | null | undefined): DeferralInputs['refunds'] {
+  if (!Array.isArray(refunds)) {
+    throw new Error('Revenue deferral refused: the order\'s refunds were not loaded, so the deferral cannot be netted for refunds entered before the batch. Reload the order with its refunds (an empty list when it has none) and retry.')
+  }
+  return refunds
+}
+
 export type PreBatchRefundAdjustment = { refundId: string | null; amount: number; refundedAt: Date | null }
 
 /** The NET refunds `preBatchRefundedNetBase` subtracts, one per refund, so each can be journalled on its own date. */
 export function preBatchRefundAdjustments(refunds: DeferralInputs['refunds']): PreBatchRefundAdjustment[] {
   const adjustments: PreBatchRefundAdjustment[] = []
-  for (const refund of refunds ?? []) {
+  for (const refund of requirePreBatchRefunds(refunds)) {
     if (refund.totalsBasis !== 'NET') continue
     const amount = roundToGlPrecisionNumber(Number(refund.totalBase ?? 0))
     if (!(amount > 0)) continue
@@ -181,7 +196,7 @@ export function preBatchRefundAdjustments(refunds: DeferralInputs['refunds']): P
  */
 export function preBatchRefundedNetBase(refunds: DeferralInputs['refunds']): number {
   let total = 0
-  for (const refund of refunds ?? []) {
+  for (const refund of requirePreBatchRefunds(refunds)) {
     if (refund.totalsBasis !== 'NET') continue
     total += Number(refund.totalBase ?? 0)
   }
