@@ -7,6 +7,6 @@ import { getShellStatusSummary } from '@/lib/shell/status-summary'
 export async function GET() {
   const session = await requireApiAuth()
   if (session instanceof NextResponse) return session
-  const summary = await getShellStatusSummary(session.user.role, async () => (await getNeedsAttentionView()).total)
+  const summary = await getShellStatusSummary(session.user.role, () => getNeedsAttentionView())
   return NextResponse.json(summary, { headers: { 'Cache-Control': 'no-store' } })
 }

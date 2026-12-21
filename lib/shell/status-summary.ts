@@ -24,6 +24,11 @@ export const WARNING_STATUSES = ['ON_HOLD', 'PENDING_PAYMENT'] as const
 export const IN_PROGRESS_STATUSES = ['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] as const
 /** Jumps straight to the dashboard's Needs attention card (id set on the card), so the click visibly lands on the items. */
 export const NEEDS_ACTION_HREF = '/dashboard#needs-attention'
+/** The count is the sum of the card's rows. When only one category has rows, link straight to its list; otherwise to the card that lists them all. */
+export function needsActionHref(rows: readonly { href: string; count: number }[]): string {
+  const nonEmpty = rows.filter((r) => r.count > 0)
+  return nonEmpty.length === 1 ? nonEmpty[0].href : NEEDS_ACTION_HREF
+}
 export const SHELL_SUMMARY_TTL_MS = 60_000
 
 const orderCounts = createTtlCache(async () => {
@@ -39,21 +44,21 @@ export function ordersHref(statuses: readonly string[]): string {
   return `/sales?status=${statuses.join(',')}`
 }
 
-/** `loadNeedsAttentionTotal` is injected (the caller passes the permission-checked server action). */
+/** `loadNeedsAttention` is injected (the caller passes the permission-checked server action). */
 export async function getShellStatusSummary(
   role: string,
-  loadNeedsAttentionTotal: () => Promise<number>,
+  loadNeedsAttention: () => Promise<{ total: number; rows: readonly { href: string; count: number }[] }>,
 ): Promise<ShellStatusSummary> {
   if (!hasPermission(role, 'internal')) return { needsAction: null, warnings: null, inProgress: null }
   const canSales = hasPermission(role, 'sales')
   // The same test the Needs attention loader uses: a role that cannot act on sync rows or company-level reviews has nothing to count.
   const canAttention = hasPermission(role, 'dashboard') && (hasPermission(role, 'sync') || hasPermission(role, 'settings.company'))
   const [needs, orders] = await Promise.all([
-    canAttention ? loadNeedsAttentionTotal().catch(() => null) : Promise.resolve(null),
+    canAttention ? loadNeedsAttention().catch(() => null) : Promise.resolve(null),
     canSales ? orderCounts.get().catch(() => null) : Promise.resolve(null),
   ])
   return {
-    needsAction: needs === null ? null : { count: needs, href: NEEDS_ACTION_HREF },
+    needsAction: needs === null ? null : { count: needs.total, href: needsActionHref(needs.rows) },
     warnings: orders ? { count: orders.warnings, href: ordersHref(WARNING_STATUSES) } : null,
     inProgress: orders ? { count: orders.inProgress, href: ordersHref(IN_PROGRESS_STATUSES) } : null,
   }
