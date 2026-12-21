@@ -8,12 +8,16 @@ const FORMULA_PREFIX = /^[=+\-@\t\r]/
 const NUMERIC_LITERAL = /^-?\d+(?:\.\d+)?$/
 
 /**
- * True when the exporter writes `value` with a leading apostrophe (the formula guard in `escapeField`). A round-trip
- * importer uses it to tell an unedited cell the guard changed from one an operator typed, by comparing against what the
- * download held; it must never strip an apostrophe on its own, because text such as `'=SUM(1)` is exported as it is.
+ * True when the exporter writes `value` with an extra leading apostrophe (the guard in `escapeField`). That is the case
+ * for a value starting with a formula character, and for one starting with apostrophes followed by a formula
+ * character: without the second case `'=x` (stored) and `=x` (stored) would both export as `'=x`. With it the encoding
+ * is injective, so one extra leading apostrophe can always be removed on the way back. A round-trip importer compares
+ * against what the download held (its hash) to tell an unedited guarded cell from one an operator typed; it must
+ * never strip an apostrophe on its own.
  */
 export function csvFormulaGuardApplies(value: string): boolean {
-  return FORMULA_PREFIX.test(value) && !NUMERIC_LITERAL.test(value)
+  const rest = value.replace(/^'+/, '')
+  return FORMULA_PREFIX.test(rest) && !NUMERIC_LITERAL.test(rest)
 }
 
 /** Escape a single value for CSV output */
@@ -23,7 +27,7 @@ export function escapeField(value: unknown): string {
   // CSV injection mitigation — see OWASP "Formula Injection".
   // Preserve plain numeric literals so exported quantity/currency fields
   // remain re-importable without carrying a leading apostrophe.
-  if (FORMULA_PREFIX.test(str) && !NUMERIC_LITERAL.test(str)) str = "'" + str
+  if (csvFormulaGuardApplies(str)) str = "'" + str
   // Quote if contains comma, quote, newline
   if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
     return '"' + str.replace(/"/g, '""') + '"'

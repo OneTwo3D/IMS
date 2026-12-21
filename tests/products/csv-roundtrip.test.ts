@@ -528,7 +528,7 @@ test('REGRESSION (formula guard): stored text is only unguarded when the downloa
   const products = stored.map((description, i) => product(`F${i}`, { description }))
   const file = download(products, ['description'])
   const cells = parseCsv(file).map((r) => r.description)
-  assert.deepEqual(cells, ["'=SUM(1)", "'=SUM(1)", "'-10% off", "'-10% off", "'quoted", "'+44 now", "'@home"])
+  assert.deepEqual(cells, ["'=SUM(1)", "''=SUM(1)", "'-10% off", "''-10% off", "'quoted", "'+44 now", "'@home"])
   const store = new FakeStore(products)
   const dry = await preview(store, file)
   assert.equal(dry.changedProducts, 0, JSON.stringify(dry.diffs))
