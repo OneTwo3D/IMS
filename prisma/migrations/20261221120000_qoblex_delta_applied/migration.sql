@@ -1,3 +1,4 @@
+-- expand-only
 -- Exactly-once record for the Qoblex delta sync (parallel run only). EXPAND-ONLY / ADDITIVE: one new table, nothing existing is changed, no backfill, no foreign key, nothing reads it
 -- until the code that ships with it runs; safe to apply before that code is deployed, and a build from before it simply ignores the table.
 CREATE TABLE "qoblex_delta_applied" (
