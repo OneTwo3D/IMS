@@ -52,6 +52,20 @@ test('auth hardening against a real database', { skip }, async (t) => {
   const { passwordResetTokenKey } = await import('../../lib/auth/password-reset.ts')
   const bcrypt = (await import('bcryptjs')).default
 
+  /**
+   * A TOTP code is only valid inside its own 30 s step (otplib's default tolerance is 0), and `verifyTotpCodeOnce` pins
+   * its clock when it is CALLED. A code minted in the last milliseconds of a step and verified just after the boundary is
+   * rightly `invalid`, which made "exactly one wins" fail with zero winners when a CI run happened to land on :00 / :30.
+   * So wait out the boundary before minting: the code and every verification of it then sit inside one step.
+   */
+  const generateInsideOneStep = async (secret: string) => {
+    const stepMs = 30_000
+    const marginMs = 3_000
+    const intoStep = Date.now() % stepMs
+    if (stepMs - intoStep < marginMs) await new Promise((resolve) => setTimeout(resolve, stepMs - intoStep + 50))
+    return generate({ secret })
+  }
+
   const tag = randomUUID().slice(0, 8)
   const mkUser = (suffix: string) => db.user.create({
     data: { email: `p2g-${tag}-${suffix}@example.test`, name: `P2G ${suffix}`, passwordHash: 'x', role: 'ADMIN', active: true },
@@ -64,7 +78,7 @@ test('auth hardening against a real database', { skip }, async (t) => {
 
   await t.test('TOTP: a code verifies once, replays are refused, users are independent', async () => {
     const secret = generateSecret()
-    const code = await generate({ secret })
+    const code = await generateInsideOneStep(secret)
     assert.equal(await verifyTotpCodeOnce({ userId: alice.id, secret, code }), 'ok')
     assert.equal(await verifyTotpCodeOnce({ userId: alice.id, secret, code }), 'replayed')
     assert.equal(await verifyTotpCodeOnce({ userId: alice.id, secret, code: '000000' === code ? '111111' : '000000' }), 'invalid')
@@ -74,7 +88,7 @@ test('auth hardening against a real database', { skip }, async (t) => {
 
   await t.test('TOTP: concurrent submissions of one code - exactly one wins', async () => {
     const secret = generateSecret()
-    const code = await generate({ secret })
+    const code = await generateInsideOneStep(secret)
     const outcomes = await Promise.all(Array.from({ length: 6 }, () => verifyTotpCodeOnce({ userId: carol.id, secret, code })))
     assert.equal(outcomes.filter((o) => o === 'ok').length, 1)
     assert.equal(outcomes.filter((o) => o === 'replayed').length, 5)
