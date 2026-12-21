@@ -1,10 +1,9 @@
 'use client'
 
-import { useState, type ReactNode } from 'react'
+import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { ArrowLeftRight, Loader2 } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
@@ -13,33 +12,6 @@ import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } fr
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 export type TransferStockLevel = { warehouseId: string; quantity: string; availableQty: string }
-
-/** Keeps the stock transfer form out of the way until someone asks for it (same pattern as the Adjust stock button). */
-export function TransferStockToggle({ children }: { children: ReactNode }) {
-  const [open, setOpen] = useState(false)
-  if (!open) {
-    return (
-      <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => setOpen(true)}>
-        <ArrowLeftRight className="h-3.5 w-3.5 mr-1.5" />
-        Transfer stock
-      </Button>
-    )
-  }
-  return (
-    <Card className="p-4">
-      <div className="flex items-center justify-between mb-3">
-        <h2 className="text-sm font-semibold flex items-center gap-2">
-          <ArrowLeftRight className="h-4 w-4" />
-          Transfer Stock
-        </h2>
-        <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>
-          Close
-        </Button>
-      </div>
-      {children}
-    </Card>
-  )
-}
 
 /**
  * Transfers one product between two warehouses from the product page. It creates a draft transfer through the same
