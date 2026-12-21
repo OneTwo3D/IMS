@@ -6,13 +6,18 @@
  * still there:
  *   - a harness that never stops its cluster and exits: the cluster is stopped, the directory removed, the run FAILS;
  *   - a harness killed with SIGTERM mid-run: the cluster is stopped and the directory removed;
- *   - a harness that stops its own cluster: the run passes.
+ *   - a harness that stops its own cluster: the run passes;
+ *   - a harness killed with SIGKILL, which no handler can catch: the watchdog the cluster started stops it and removes its
+ *     directory, and meanwhile (runner alive) leaves it alone.
  */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
+
+import { pgBinDir } from './real-postgres-cluster'
 
 const FIXTURE = 'tests/scripts/fixtures/starts-a-cluster-and-waits.fixture.ts'
 const ARGS = ['--import', './tests/temp-dir-sentinel.ts', '--import', 'tsx', FIXTURE]
@@ -53,4 +58,45 @@ test('a harness that stops its own cluster passes', () => {
   const data = /DATA=(.+)/.exec(run.stdout)?.[1]
   assert.ok(data, run.stderr)
   assert.equal(alive(data), false)
+})
+
+test('a harness killed with SIGKILL leaves no running cluster, and a live runner keeps its cluster', async () => {
+  // A SIGKILLed child cannot remove its own private TMPDIR or the scratch root it made, so give it a directory this test removes.
+  const mine = mkdtempSync(join(tmpdir(), 'sigkill-child-'))
+  let child: ReturnType<typeof spawn> | undefined
+  let data: string | undefined
+  try {
+    const started = spawn(process.execPath, ARGS, { env: { ...process.env, TMPDIR: mine, CLUSTER_FIXTURE_MODE: 'wait' }, stdio: ['ignore', 'pipe', 'pipe'] })
+    child = started
+    const dataDir = await new Promise<string>((resolve, reject) => {
+      let out = ''
+      started.stdout!.on('data', (chunk) => {
+        out += String(chunk)
+        const m = /DATA=(.+)/.exec(out)
+        if (m) resolve(m[1]!)
+      })
+      started.on('exit', () => reject(new Error(`fixture exited early: ${out}`)))
+    })
+    data = dataDir
+    assert.equal(alive(data), true, 'precondition: the cluster is running')
+    // The watchdog polls every second: three seconds with the runner alive must not disturb a live cluster.
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    assert.equal(alive(data), true, 'a cluster whose runner is alive must not be stopped by the watchdog')
+    const exited = new Promise<void>((resolve) => started.on('exit', () => resolve()))
+    started.kill('SIGKILL')
+    await exited
+    const deadline = Date.now() + 30_000
+    while (alive(data) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(alive(data), false, 'the postmaster must be stopped after its runner was SIGKILLed')
+    while (existsSync(dirname(data)) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(existsSync(dirname(data)), false, 'the cluster directory (data, socket, log) must be removed')
+  } finally {
+    child?.kill('SIGKILL')
+    // Never leave one behind if an assertion above failed: stop exactly the cluster this test started.
+    if (data !== undefined) {
+      if (alive(data)) spawnSync(join(pgBinDir(), 'pg_ctl'), ['-D', data, '-m', 'fast', '-w', 'stop'], { stdio: 'ignore' })
+      rmSync(dirname(dirname(data)), { recursive: true, force: true })
+    }
+    rmSync(mine, { recursive: true, force: true })
+  }
 })

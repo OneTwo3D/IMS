@@ -18,7 +18,7 @@
  * shipping, one layer down.
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -221,10 +221,10 @@ export function cloneCluster(root: string, source: Cluster, name: string, port: 
  */
 const RUNNING = Symbol.for('ims.test.runningClusters')
 type Running = { data: string; stop(): void }
+const guardedProcess = (): boolean => (globalThis as unknown as Record<symbol, boolean | undefined>)[Symbol.for('ims.test.sentinel')] === true
 const running = (): Set<Running> => {
   // Only a test process (one that loaded tests/temp-dir-sentinel.ts) gets the backstop: a shipped script that merely imports this module must keep its own teardown, exit code and output.
-  const guarded = (globalThis as unknown as Record<symbol, boolean | undefined>)[Symbol.for('ims.test.sentinel')] === true
-  if (!guarded) return new Set()
+  if (!guardedProcess()) return new Set()
   const holder = globalThis as unknown as Record<symbol, Set<Running> | undefined>
   if (holder[RUNNING] === undefined) {
     holder[RUNNING] = new Set()
@@ -252,6 +252,54 @@ const running = (): Set<Running> => {
     }
   }
   return holder[RUNNING]!
+}
+
+/**
+ * A SIGKILLED RUNNER CANNOT CLEAN UP, SO A SEPARATE PROCESS WATCHES FOR IT.
+ *
+ * The exit/signal backstop above cannot run when the runner is SIGKILLed (the OOM killer's signal): pg_ctl daemonises the
+ * postmaster, so the cluster is re-parented to init and outlives the runner for ever, holding its RAM-disk directory.
+ * Nothing in the dying process can fix that, so each cluster gets a tiny detached `sh` watchdog in its own session. It
+ * polls once a second and acts on exactly two facts:
+ *   - the cluster's own `postmaster.pid` is gone: it was stopped normally, so the watchdog exits and touches nothing;
+ *   - the runner that started the cluster is gone (no such pid, or the pid now has a different start time, i.e. it was
+ *     reused): `pg_ctl -D <that data directory> -m fast stop`, then removes `<root>/<name>` (data, socket, log) only if the stop succeeded and the postmaster is gone.
+ * It only ever names the one data directory this module created, and it checks that directory's own pid file first, so
+ * another run's live cluster (whose runner is alive) and any Postgres the tests did not create are never touched. It is
+ * started only in a test process (see running()), like the rest of the backstop.
+ */
+const WATCHDOG = [
+  'runner=$1; stamp=$2; data=$3; pgctl=$4',
+  'stamp_of() { sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f20; }',
+  'while :; do',
+  '  [ -f "$data/postmaster.pid" ] || exit 0',
+  '  [ "$(stamp_of "$runner")" = "$stamp" ] || break',
+  '  sleep 1',
+  'done',
+  '[ -f "$data/postmaster.pid" ] || exit 0',
+  'pid=$(head -n 1 "$data/postmaster.pid" 2>/dev/null)',
+  '"$pgctl" -D "$data" -m fast -w -t 60 stop >/dev/null 2>&1 || exit 0',
+  '# Remove the directory only after a successful stop AND once the postmaster is demonstrably gone; otherwise leave it.',
+  '[ ! -f "$data/postmaster.pid" ] || exit 0',
+  '[ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || exit 0',
+  '[ "$(basename "$data")" = data ] && rm -rf "$(dirname "$data")"',
+  'exit 0',
+].join('\n')
+
+function watchRunner(data: string, pgctl: string): void {
+  let stamp = ''
+  try {
+    stamp = readFileSync('/proc/self/stat', 'utf8').replace(/^[\s\S]*\) /, '').split(' ')[19] ?? ''
+  } catch {
+    return
+  }
+  if (stamp === '') return
+  const child = spawn('/bin/sh', ['-c', WATCHDOG, 'ims-cluster-watchdog', String(process.pid), stamp, data, pgctl], {
+    detached: true,
+    stdio: 'ignore',
+    env: toolEnv(),
+  })
+  child.unref()
 }
 
 /** pg_ctl-start a data directory that already exists, however it came to exist. */
@@ -294,5 +342,6 @@ function bringUp(root: string, name: string, data: string, socket: string, port:
   const registered = running()
   const handle: Running = { data, stop: () => cluster.stop() }
   registered.add(handle)
+  if (guardedProcess()) watchRunner(data, join(bin, 'pg_ctl'))
   return cluster
 }
