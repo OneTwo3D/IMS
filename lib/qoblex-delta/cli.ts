@@ -1,0 +1,150 @@
+/**
+ * `qoblex-delta-sync` (DRY RUN ONLY in this version): reads what changed in Qoblex after the opening-stock cut-off and classifies every record as
+ * something IMS would apply (adjustment, goods receipt, new PO, transfer), report only, or ignore (a sale or an integration). It writes a JSON and a
+ * CSV report into a new directory and NOTHING else: no request but GET reaches Qoblex (enforced in the shared client) and IMS is not written.
+ * The cut-off is read from IMS the way the storefront order import reads it, or given with --since to run without a database.
+ *
+ * CREDENTIALS come from the environment (QOBLEX_API_KEY, QOBLEX_API_URL) and are never printed or written.
+ */
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from '../first-load/qoblex-api/client'
+import { DEFAULT_QOBLEX_ORIGIN, QOBLEX_ENV_KEYS } from '../first-load/qoblex-api/cli'
+import { classifySnapshot } from './classify'
+import { pullDelta } from './pull'
+import { buildReport, reportCsv } from './report'
+
+export interface CliIo { stdout: (text: string) => void; stderr: (text: string) => void }
+export interface DeltaDeps {
+  env?: Record<string, string | undefined>
+  transport?: QoblexTransport
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+  minIntervalMs?: number
+  /** The recorded opening-stock instant, or null when absent. Production reads IMS; tests inject. */
+  readCutoff?: () => Promise<Date | null>
+  /** Tests inject a ready client instead of the key/transport pair. */
+  client?: QoblexClient
+}
+
+export const DELTA_EXIT_CODES = { OK: 0, REFUSED: 1, USAGE: 2, CREDENTIALS: 3, OUTPUT_FAILED: 4, NO_CUTOFF: 6 } as const
+class UsageError extends Error {}
+
+export function usageText(): string {
+  return [
+    'Usage: qoblex-delta-sync --out <new dir> [--since <ISO instant>] [--allow-origin <origin>]',
+    '',
+    'DRY RUN: reads Qoblex (GET only) and writes delta-report.json and delta-report.csv. Nothing is written to Qoblex or IMS.',
+    '  --out <dir>             output directory; must not exist or must be empty (mode 700; files 600)',
+    '  --since <ISO instant>   the window start (e.g. 2026-12-19T18:40:00Z). Without it the opening-stock cut-off is read from IMS (needs the database).',
+    `  --allow-origin <origin> an API origin other than ${DEFAULT_QOBLEX_ORIGIN} the key may be sent to; repeatable`,
+    '',
+    `Environment: ${QOBLEX_ENV_KEYS.url} (default ${DEFAULT_QOBLEX_ORIGIN}), ${QOBLEX_ENV_KEYS.key} (required). Neither is ever printed or written.`,
+    'Exit codes: 0 ok, 1 Qoblex refused or the data moved, 2 usage, 3 credentials, 4 output directory, 6 no cut-off on record (and no --since).',
+    '',
+  ].join('\n')
+}
+
+interface Args { out: string | null; since: string | null; allowOrigins: string[]; help: boolean }
+
+function parseArgs(argv: string[]): Args {
+  const args: Args = { out: null, since: null, allowOrigins: [], help: false }
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    const value = () => {
+      const next = argv[++i]
+      if (next === undefined || next.startsWith('--')) throw new UsageError(`${arg} needs a value`)
+      return next
+    }
+    if (arg === '--help' || arg === '-h') args.help = true
+    else if (arg === '--out') args.out = value()
+    else if (arg === '--since') args.since = value()
+    else if (arg === '--allow-origin') args.allowOrigins.push(value())
+    else if (arg === '--apply') throw new UsageError('--apply is not implemented in this version: the sync is dry-run only')
+    else throw new UsageError(`unknown argument ${JSON.stringify(arg.split('=')[0])} (credentials are never accepted on the command line)`)
+  }
+  return args
+}
+
+async function defaultReadCutoff(): Promise<Date | null> {
+  const { readOpeningStockCutoff } = await import('@/lib/connectors/woocommerce/sync/opening-stock-cutoff')
+  return readOpeningStockCutoff()
+}
+
+export async function runDeltaSyncCli(argv: string[], io: CliIo, deps: DeltaDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env
+  const now = deps.now ?? (() => Date.now())
+  let args: Args
+  try { args = parseArgs(argv) } catch (error) {
+    if (error instanceof UsageError) { io.stderr(`qoblex-delta-sync: ${error.message}\n`); return DELTA_EXIT_CODES.USAGE }
+    throw error
+  }
+  if (args.help) { io.stdout(usageText()); return DELTA_EXIT_CODES.OK }
+  if (!args.out) { io.stderr('qoblex-delta-sync: --out is required\n'); return DELTA_EXIT_CODES.USAGE }
+  const out = path.resolve(args.out)
+  try {
+    if (existsSync(out) && (!lstatSync(out).isDirectory() || readdirSync(out).length > 0)) throw new Error('it exists and is not an empty directory')
+  } catch (error) {
+    io.stderr(`qoblex-delta-sync: the output directory is unusable (${error instanceof Error ? error.message : String(error)}); nothing was requested\n`)
+    return DELTA_EXIT_CODES.OUTPUT_FAILED
+  }
+
+  let cutoff: Date | null
+  let cutoffSource: 'ims' | '--since'
+  if (args.since !== null) {
+    const parsed = new Date(args.since)
+    if (Number.isNaN(parsed.getTime()) || !/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(args.since) || !/(Z|[+-]\d{2}:?\d{2})$/.test(args.since)) {
+      io.stderr('qoblex-delta-sync: --since must be an ISO instant with a zone, e.g. 2026-12-19T18:40:00Z\n')
+      return DELTA_EXIT_CODES.USAGE
+    }
+    cutoff = parsed
+    cutoffSource = '--since'
+  } else {
+    try { cutoff = await (deps.readCutoff ?? defaultReadCutoff)() } catch (error) {
+      io.stderr(`qoblex-delta-sync: the cut-off could not be read from IMS (${error instanceof Error ? error.message.slice(0, 120) : 'error'}); nothing was requested\n`)
+      return DELTA_EXIT_CODES.NO_CUTOFF
+    }
+    if (cutoff === null) { io.stderr('qoblex-delta-sync: IMS has no opening-stock cut-off on record; pass --since. Nothing was requested.\n'); return DELTA_EXIT_CODES.NO_CUTOFF }
+    cutoffSource = 'ims'
+  }
+
+  let client = deps.client
+  if (!client) {
+    const apiKey = (env[QOBLEX_ENV_KEYS.key] ?? '').trim()
+    if (apiKey === '') { io.stderr(`qoblex-delta-sync: ${QOBLEX_ENV_KEYS.key} is not set. Nothing was requested.\n`); return DELTA_EXIT_CODES.CREDENTIALS }
+    let baseUrl: string
+    try {
+      baseUrl = normaliseBaseUrl((env[QOBLEX_ENV_KEYS.url] ?? '').trim() || DEFAULT_QOBLEX_ORIGIN)
+      const allowed = new Set([DEFAULT_QOBLEX_ORIGIN, ...args.allowOrigins.map((o) => new URL(o).origin)])
+      if (!allowed.has(new URL(baseUrl).origin)) throw new Error(`the API origin ${new URL(baseUrl).origin} is not on the allowlist; pass --allow-origin if it is the one you mean`)
+    } catch (error) {
+      io.stderr(`qoblex-delta-sync: ${error instanceof Error ? error.message : 'unusable API URL'}. Nothing was requested.\n`)
+      return DELTA_EXIT_CODES.CREDENTIALS
+    }
+    client = createQoblexClient({ baseUrl, apiKey, transport: deps.transport, sleep: deps.sleep, now: deps.now, minIntervalMs: deps.minIntervalMs })
+  }
+
+  let snapshot
+  try {
+    snapshot = await pullDelta(client, { cutoff, log: (line) => io.stderr(`qoblex-delta-sync: ${line}\n`) })
+  } catch (error) {
+    if (error instanceof QoblexApiError || error instanceof QoblexInconsistentError || error instanceof QoblexReadOnlyError) {
+      io.stderr(`qoblex-delta-sync: ${error.message}. Stopped at the first refusal; nothing was written.\n`)
+      return DELTA_EXIT_CODES.REFUSED
+    }
+    throw error
+  }
+  const report = buildReport({ records: classifySnapshot(snapshot), cutoff, cutoffSource, generatedAt: new Date(now()), requests: client.requestCount(), locations: snapshot.locations, adjustmentReasons: snapshot.adjustmentReasons })
+  try {
+    mkdirSync(out, { recursive: true, mode: 0o700 })
+    for (const [name, body] of [['delta-report.json', JSON.stringify(report, null, 2) + '\n'], ['delta-report.csv', reportCsv(report)]] as const) {
+      writeFileSync(path.join(out, name), body, { mode: 0o600 })
+      chmodSync(path.join(out, name), 0o600)
+    }
+  } catch (error) {
+    io.stderr(`qoblex-delta-sync: writing the report failed (${error instanceof Error ? error.message.slice(0, 120) : 'error'})\n`)
+    return DELTA_EXIT_CODES.OUTPUT_FAILED
+  }
+  io.stdout(`qoblex-delta-sync dry run: cut-off ${report.cutoff} (${cutoffSource}), ${report.requests} requests\n${Object.entries(report.counts).map(([k, v]) => `  ${k}: ${v}`).join('\n')}\n  unclassifiable: ${report.unclassifiable.length}\nreport: ${path.join(out, 'delta-report.json')}\n`)
+  return DELTA_EXIT_CODES.OK
+}

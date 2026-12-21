@@ -607,3 +607,18 @@ It passes only when **all** of these hold:
 - **The migration order is Prisma's order on a fresh deploy** (an underscore sorts before a digit; a test re-measures it on every run). A database upgraded release by release can have applied a same-day migration in another order; it is refused with MIGRATIONS_OUT_OF_ORDER (fail closed), and the remedy is a reinstall or a restore.
 - **`npm run validate:db` is not run by the command.** It regenerates the Prisma client in the checkout and is a scratch-database step; the verification checks the migration table, the stock identities and the invariant report directly instead.
 - **A rehearsal is bound to the schema (the hash of its ordered migration list) and to the code commit and source tree, not to the build artefact or the `.env`.** The record names a clean checkout's commit and tree, and the apply refuses any other (or a dirty one). Ignored files (`.env`, `.next`, `node_modules`) are outside that identity: a different dependency set under the same commit is not detected. (This is the apply command's own rehearsal record; the readiness gate's separate first-install rehearsal report is additionally bound to the serving container's release sha (its `.next/BUILD_ID` is reported) and to a non-secret configuration freshness digest: docs/installation.md, "How it feeds the go/no-go gate".)
+
+## Qoblex delta sync (dry run)
+
+During the parallel run Qoblex keeps changing after the opening stock was taken. `npm run qoblex-delta-sync -- --out <new dir> [--since <ISO instant>]` reads what changed since then and writes `delta-report.json` and `delta-report.csv`. It is a read-only dry run: only GET requests reach Qoblex (the shared client refuses every other method) and nothing is written to IMS. The window starts at the recorded opening-stock cut-off (read from IMS the way the storefront order import reads it); `--since` overrides it so the command can run without a database. Credentials come from `QOBLEX_API_KEY` / `QOBLEX_API_URL` in the environment and are never printed.
+
+Each record gets one class:
+
+- `apply-adjustment`: an authorised adjustment or stocktake created after the cut-off.
+- `apply-receipt`: a goods receipt authorised after the cut-off, including on a PO that already existed at the cut-off.
+- `apply-new-po`: a regular Open or Closed PO created after the cut-off (its supplier is listed under `newSuppliers`).
+- `apply-transfer`: a transfer created and received after the cut-off.
+- `report-only`: needs a human, with the reason: drafts, transfers or POs that existed at the cut-off and changed after it, supplier returns, freight and drop-ship POs, missing SKUs, and anything no rule recognises (`unrecognised: true`, also listed under `unclassifiable`).
+- `ignore-sale-or-integration`: stock movements raised by a sale or an integration, with the evidence that decided it. Sales and integration stock-outs are never copied: IMS takes stock out from its own orders.
+
+Qoblex does not expose when an adjustment was authorised, so an adjustment that was still a draft is always listed as report-only.

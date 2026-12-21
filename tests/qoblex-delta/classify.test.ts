@@ -1,0 +1,100 @@
+/**
+ * Qoblex delta sync (dry run): the classification of records read after the opening-stock cut-off, and the read-only guarantee of the command.
+ * Every record is invented; the transport is injected, so nothing leaves the process.
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { classifySnapshot } from '../../lib/qoblex-delta/classify.ts'
+import { runDeltaSyncCli } from '../../lib/qoblex-delta/cli.ts'
+import { buildReport, reportCsv } from '../../lib/qoblex-delta/report.ts'
+import type { DeltaSnapshot } from '../../lib/qoblex-delta/types.ts'
+import { createQoblexClient } from '../../lib/first-load/qoblex-api/client.ts'
+
+const CUTOFF = new Date('2026-12-19T18:40:00Z')
+const AFTER = '2026-12-20T09:00:00Z'
+const BEFORE = '2026-12-18T09:00:00Z'
+const base = (): DeltaSnapshot => ({ cutoff: CUTOFF, locations: [{ id: 1, name: '1 MIL1', type: 'Warehouse' }], adjustmentReasons: ['Damaged units'], adjustments: [], transfers: [], purchaseOrders: [], receipts: [] })
+const item = (sku: string, variance: number) => ({ id: 1, product_variant: { sku }, quantity: 5, quantity_variance: variance, previous_quantity: 5 - variance, cost: 2, operation: 'Set' })
+const adj = (over: Record<string, unknown>, detail: Record<string, unknown> = {}, items = [item('A', 2)]) => ({ row: { id: 10, number: '10', created_at: AFTER, reason: 'Manual Update', status: 'Authorized', type: 'Simple', location: { id: 1, name: '1 MIL1' }, ...over }, detail: { id: 10, agents: [], comments: null, author_id: 7, ...detail }, items })
+const classes = (s: DeltaSnapshot) => classifySnapshot(s).map((r) => `${r.kind}:${r.class}`)
+
+test('an authorised adjustment after the cut-off is applied; one before it is not listed', () => {
+  const s = base()
+  s.adjustments = [adj({}), adj({ id: 11, created_at: BEFORE })]
+  assert.deepEqual(classes(s), ['adjustment:apply-adjustment'])
+})
+test('an adjustment with an agent, a sale reason or an integration comment is ignored with its evidence', () => {
+  const s = base()
+  s.adjustments = [adj({ id: 1 }, { agents: [{ id: 1, name: 'Mintsoft' }] }), adj({ id: 2, reason: 'Sale' }), adj({ id: 3 }, { comments: 'created by WooCommerce integration' })]
+  const out = classifySnapshot(s)
+  assert.deepEqual(out.map((r) => r.class), ['ignore-sale-or-integration', 'ignore-sale-or-integration', 'ignore-sale-or-integration'])
+  assert.equal(out[1].evidence.matchedReasonKeyword, 'Sale')
+  assert.equal(out[2].evidence.matchedCommentKeyword, 'WooCommerce')
+})
+test('a draft adjustment, an unknown type and a missing SKU are report-only; a draft before the cut-off is kept as a watch item', () => {
+  const s = base()
+  s.adjustments = [adj({ id: 1, status: 'Draft' }), adj({ id: 2, type: 'Weird' }), adj({ id: 3 }, {}, [item('', 1)]), adj({ id: 4, status: 'Draft', created_at: BEFORE })]
+  const out = classifySnapshot(s)
+  assert.deepEqual(out.map((r) => r.class), ['report-only', 'report-only', 'report-only', 'report-only'])
+  assert.equal(out[1].unrecognised, true)
+})
+test('transfers: created+received after the cut-off applies, pre-cut-off ones changed after it are report-only', () => {
+  const s = base()
+  const t = (over: Record<string, unknown>) => ({ row: { id: 1, number: 'TR-1', status: 'Received', created_at: AFTER, updated_at: AFTER, received_at: AFTER, source_location: { name: 'A' }, destination_location: { name: 'B' }, ...over }, detail: { id: 1, has_been_in_transit: true, comments: null, line_items: [{ product_variant: { sku: 'S' }, quantity: 3 }] } })
+  s.transfers = [t({}), t({ id: 2, created_at: BEFORE }), t({ id: 3, status: 'Draft', received_at: null }), t({ id: 4, created_at: BEFORE, updated_at: BEFORE })]
+  assert.deepEqual(classes(s), ['transfer:apply-transfer', 'transfer:report-only', 'transfer:report-only'])
+})
+const po = (over: Record<string, unknown>) => ({ id: 100, number: 'PO1', created_at: AFTER, last_updated_at: AFTER, status: 'Open', receiving_status: 'Pending', type: 'RegularPO', currency: 'GBP', shipping_location_id: 1, supplier: { id: 5, name: 'Acme' }, line_items: [{ id: 1, product_variant: { sku: 'S' }, quantity: 2, price: 3 }], custom_lines: [], good_receipts: [], supplier_returns: null, drop_ship_order: null, sync_summary: { integration_name: null }, ...over })
+test('purchase orders: new regular PO applies; draft, freight, drop-ship and unknown types are report-only', () => {
+  const s = base()
+  s.purchaseOrders = [po({}), po({ id: 2, status: 'Draft' }), po({ id: 3, type: 'FreightPO', line_items: [] }), po({ id: 4, type: 'DropShipPo' }), po({ id: 5, type: 'X' })]
+  assert.deepEqual(classes(s), ['purchase-order:apply-new-po', 'purchase-order:report-only', 'purchase-order:report-only', 'purchase-order:report-only', 'purchase-order:report-only'])
+  assert.equal(classifySnapshot(s)[4].unrecognised, true)
+})
+test('a receipt authorised after the cut-off on an OLD PO applies, and the PO update it caused is not reported as an edit; any other edit is', () => {
+  const s = base()
+  const detail = { id: 9, number: 'G1', status: 'Authorized', location_id: 1, authorized_at: AFTER, line_items: [{ product_variant: { sku: 'S' }, quantity: 2, order_item: { id: 1 } }] }
+  s.purchaseOrders = [po({ created_at: BEFORE, good_receipts: [{ id: 9, status: 'Received', location_id: 1, received_at: AFTER }] }), po({ id: 101, created_at: BEFORE })]
+  s.receipts = [{ poId: 100, poNumber: 'PO1', summary: { id: 9, status: 'Received', location_id: 1, received_at: AFTER }, detail }]
+  assert.deepEqual(classes(s), ['goods-receipt:apply-receipt', 'purchase-order:report-only'])
+})
+test('a PO synced from a sales integration is ignored; supplier returns are report-only', () => {
+  const s = base()
+  s.purchaseOrders = [po({ sync_summary: { integration_name: 'Mintsoft' } }), po({ id: 2, supplier_returns: [{ id: 1, status: 'Authorized' }] })]
+  assert.deepEqual(classes(s), ['purchase-order:ignore-sale-or-integration', 'supplier-return:report-only', 'purchase-order:apply-new-po'])
+})
+test('the report counts classes, lists new suppliers once and the CSV neutralises formulas', () => {
+  const s = base()
+  s.purchaseOrders = [po({}), po({ id: 2, number: '=cmd' })]
+  const report = buildReport({ records: classifySnapshot(s), cutoff: CUTOFF, cutoffSource: '--since', generatedAt: new Date(), requests: 3, locations: s.locations, adjustmentReasons: [] })
+  assert.equal(report.counts['apply-new-po'], 2)
+  assert.equal(report.newSuppliers.length, 1)
+  assert.match(reportCsv(report), /'=cmd/)
+})
+
+test('the command never sends anything but GET and writes only the two report files', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'qoblex-delta-'))
+  try {
+    const methods: string[] = []
+    const transport = async (url: string, init: { method: string }) => {
+      methods.push(init.method)
+      const p = new URL(url).pathname
+      const body = p.endsWith('/locations') ? [{ id: 1, name: '1 MIL1', type: 'Warehouse' }] : p.endsWith('/adjustment_reasons') ? [] : { lines: [], count: 0 }
+      return new Response(JSON.stringify(body), { status: 200 })
+    }
+    const client = createQoblexClient({ baseUrl: 'https://api.qoblex.com', apiKey: 'k', transport, sleep: async () => {}, minIntervalMs: 0 })
+    const out = path.join(dir, 'out')
+    let stdout = ''
+    const code = await runDeltaSyncCli(['--out', out, '--since', '2026-12-19T18:40:00Z'], { stdout: (x) => { stdout += x }, stderr: () => {} }, { client })
+    assert.equal(code, 0)
+    assert.ok(methods.length > 0 && methods.every((m) => m === 'GET'))
+    assert.equal(JSON.parse(readFileSync(path.join(out, 'delta-report.json'), 'utf8')).mode, 'dry-run')
+    assert.match(stdout, /apply-adjustment: 0/)
+    // a non-GET can not even be asked of the client
+    assert.equal(await runDeltaSyncCli(['--out', path.join(dir, 'x'), '--apply'], { stdout: () => {}, stderr: () => {} }), 2)
+    assert.equal(await runDeltaSyncCli(['--out', path.join(dir, 'y')], { stdout: () => {}, stderr: () => {} }, { readCutoff: async () => null }), 6)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
