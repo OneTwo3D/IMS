@@ -147,9 +147,10 @@ type JournalLinePayload = {
   /** Marks a warranty-account line (the COGS sub-ledger cross-check reads it). */
   _warranty?: boolean
 }
-type AccountingMirrorClient = Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'accountingEvent' | 'accountingEventLog' | 'integrationOutbox' | 'activityLog'>
+type AccountingMirrorClient = Pick<Prisma.TransactionClient, 'accountingSyncLog' | 'accountingEvent' | 'accountingEventLog' | 'integrationOutbox' | 'activityLog' | '$executeRaw'>
 
 import { XERO_DAILY_BATCH_LOCK_KEY } from '@/lib/db/advisory-locks'
+import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
 import { refreshXeroBooksLockDate } from '@/lib/connectors/xero/books-lock-date'
 import { businessDateYmd } from '@/lib/business-date'
 import { groupByPostingDate, isOnOrBeforeLock, laterDay, lockBlocksRun, lockBlocksRunMessage, lockedJournalSkipMessage, lockedPeriodNarration, parseBatchDay, businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
@@ -520,6 +521,11 @@ export async function createPendingSyncLog(
   // An identifier cannot exist unless the row was created, and resolving it reads that row's status —
   // which is what stops a queued journal being read as a posted one. The two changes are independent:
   // this stamps whose ledger the batch was composed for, that records which row carries it.
+  // The follow-up scope lock, FIRST in this transaction and before anything is read or written: settlement of a DailyBatch
+  // row takes the same lock (accounting-settlement.ts) before it reads siblings and voids the shared mirror, so the enqueue
+  // below and that settlement are ordered rather than racing. The batch's own pinned lock is a session lock taken before any
+  // transaction opens, so it is always held first; nothing else is taken ahead of this one.
+  await lockFollowUpScope(tx, { connector: XERO_CONNECTOR, type: params.type, referenceType: 'DailyBatch', referenceId: params.referenceId })
   const payload = stampAccountingPayloadConnection(
     params.payload,
     await activeAccountingIdProvenance(XERO_CONNECTOR),

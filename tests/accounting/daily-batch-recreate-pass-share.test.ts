@@ -248,6 +248,7 @@ const tx = {
     create: async ({ data }: { data: { type: string; referenceType?: string; referenceId: string; payload: unknown } }) => createLog(data),
   },
   activityLog: { create: async () => ({ id: 'activity-1' }) },
+  $executeRaw: async () => 0,
   $queryRaw: async () => state.allocations.map((row) => ({ id: row.id, costLayerSnapshot: row.costLayerSnapshot })),
 }
 

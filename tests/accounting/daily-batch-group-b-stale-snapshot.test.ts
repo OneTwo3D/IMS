@@ -110,6 +110,7 @@ function shipmentRow() {
 const tx = {
   // The lock. THE STATEMENT is recorded, not merely that some raw query happened, and the flip is tied
   // to the cost-layer lock specifically — the point in the real run where the batch waited.
+  $executeRaw: async () => 0,
   $queryRaw: async (...args: unknown[]) => {
     const statement = (args[0] as { sql?: string; text?: string; strings?: string[] } | undefined) ?? {}
     const sql = statement.sql ?? statement.text ?? (statement.strings ?? []).join('?')

@@ -85,6 +85,7 @@ const tx = {
     findMany: async ({ where }: { where: { syncLogId: { in: string[] } } }) => confirmedIds.filter((id) => where.syncLogId.in.includes(id)).map((syncLogId) => ({ syncLogId })),
   },
   activityLog: { create: async () => ({ id: 'activity-1' }) },
+  $executeRaw: async () => 0,
   $queryRaw: async () => [],
 }
 

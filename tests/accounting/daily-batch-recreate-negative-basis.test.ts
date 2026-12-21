@@ -28,6 +28,7 @@ const tx = {
   },
   salesOrder: { update: async () => ({}) },
   activityLog: { create: async () => ({ id: 'activity-1' }) },
+  $executeRaw: async () => 0,
 }
 
 // ACC-H11: the batch imports the Xero books lock date at the start of a run; offline, and not what this file tests.

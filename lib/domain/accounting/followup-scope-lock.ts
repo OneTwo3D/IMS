@@ -39,13 +39,11 @@
  * serialised nothing at all; widening the gate is what makes taking it mean something. Ordinary
  * queue traffic that is neither (PDFs, emails, attachments, storefront notes) still pays nothing.
  *
- * RESIDUAL, recorded rather than implied (o3d-rznn). Widening the gate makes the lock MEANINGFUL
- * for a type only where every writer in the scope takes it. The daily-batch enqueue
- * (`createPendingSyncLog` in both connectors' daily-sync.ts) creates a DAILY_BATCH_* row and its
- * mirror without taking this, because its transaction client is typed without `$executeRaw`. So for
- * `referenceType='DailyBatch'` the lock is currently taken by settlement alone. That is not a
- * regression — it is the pre-o3d-11rf state for those types, and the daily sync holds its own pinned
- * per-connector batch lock — but it is not yet serialisation, and o3d-rznn is where it is tracked.
+ * DAILY BATCHES. The daily-batch enqueue (`createPendingSyncLog` in the Xero daily-sync; the QuickBooks one is
+ * sealed in archive/ and not built) creates a DAILY_BATCH_* row and its mirror in one transaction and takes this lock first,
+ * for `referenceType='DailyBatch'`, so it is ordered against a settlement of that row like every other
+ * enqueue writer. The daily sync's own pinned per-connector batch lock is a session lock taken before any
+ * transaction opens, so it is always held ahead of this one.
  *
  * DERIVED, NOT RESTATED. The mirrored set is read from `isMirrorableAccountingSyncType` rather than
  * copied here, because a mirrored type added there and forgotten here would be a document whose
