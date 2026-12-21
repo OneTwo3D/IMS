@@ -1046,7 +1046,7 @@ test('[o3d-batch-ret r10] every OTHER field this path reads is refused when pres
   }
 })
 
-test('[o3d-batch-ret r10] CONTROL: an ABSENT method or date still takes its documented default', async () => {
+test('[o3d-batch-ret r10] CONTROL: an ABSENT method still takes its documented default', async () => {
   // Without this, the test above passes on a build that refuses every payload that omits an optional
   // field — and the WooCommerce importer writes `wcOrder.payment_method || undefined` and
   // `wcOrder.date_paid_gmt || undefined`, which JSON DROPS, so absence is the ordinary case and
@@ -1055,7 +1055,8 @@ test('[o3d-batch-ret r10] CONTROL: an ABSENT method or date still takes its docu
   // EACH ARM PROVES THE DEFAULT WAS TAKEN, not merely that nothing refused:
   //   • an absent `_paymentMethod` resolves to `''`, so the row reaches the MAPPING refusal naming an
   //     empty method — readable, and a different refusal from the payload one;
-  //   • an absent `_paymentDate` is registered as today, read off the queued row.
+  //   • `_paymentDate` USED TO BE A SECOND ARM HERE (absent → today) and is not any more: it no longer
+  //     has a default to take. Its absence arm is a refusal, walked by the test at the foot of this file.
   //
   // `currency` USED TO BE THE THIRD ARM HERE and is not any more (o3d-batch-ret r12): it no longer
   // HAS a default to take, because the value it would have taken — the IMS base currency — is only
@@ -1067,19 +1068,12 @@ test('[o3d-batch-ret r10] CONTROL: an ABSENT method or date still takes its docu
   // MUTATION THAT KILLS IT: make `payloadPaymentMethod` or `payloadPaymentDate` answer
   // `unreadableField(...)` for an ABSENT key — each arm then produces a
   // `payment_payload_unreadable` refusal instead of the outcome asserted here.
-  const today = new Date().toISOString().slice(0, 10)
   const absences: Array<{ what: string; drop: string; expected: string[]; assertRow: Record<string, string> | null }> = [
     {
       what: 'no `_paymentMethod` key at all',
       drop: '_paymentMethod',
       expected: ['INVOICE_PDF'],
       assertRow: null,
-    },
-    {
-      what: 'no `_paymentDate` key at all',
-      drop: '_paymentDate',
-      expected: ['INVOICE_PAYMENT', 'INVOICE_PDF'],
-      assertRow: { paymentDate: today },
     },
   ]
   for (const { what, drop, expected, assertRow } of absences) {
@@ -1373,4 +1367,34 @@ test('[o3d-j625 r4] CONTROL: a mapped account that IS in the chart is carried in
   assert.ok(payment, 'the payment is queued')
   assert.equal((payment.payload as Record<string, unknown>).bankAccountId, 'BANK-1', 'the CONFIRMED id is the one the poster will send')
   assert.deepEqual(paymentRefusals(), [])
+})
+
+test('an ABSENT _paymentDate on a payload that asks for a payment REFUSES instead of dating the receipt today', async () => {
+  // ROUTE: the real `repairXeroBackReferences` over a SYNCED SALES_INVOICE whose payload asks for a payment and
+  // has NO `_paymentDate` key. The observable is that no INVOICE_PAYMENT row is queued, the operator gets the
+  // `field` refusal naming `_paymentDate`, and the obligation marker survives.
+  //
+  // MUTATION THAT KILLS IT: restore `if (!declaresField(payload, '_paymentDate')) return { value: <today> }` in
+  // `payloadPaymentDate`. The row is then queued dated today and every assertion below fails.
+  reset({ 'card:GBP': 'BANK-1' })
+  const payload: Record<string, unknown> = {
+    invoiceNumber: 'INV-1',
+    currency: 'GBP',
+    _registerPayment: true,
+    _paymentMethod: 'card',
+    _paymentAmount: 120,
+  }
+  assert.ok(!Object.hasOwn(payload, '_paymentDate'), 'PRECONDITION: the key really is absent')
+  store = createSyncLogStore([syncLogRow({ ...SALES_CANDIDATE, payload })])
+
+  await (await loadSweep())()
+
+  assert.equal(salesOrders.get('order-1')?.accountingInvoiceId, 'XERO-INV-1', 'PRECONDITION: the repair really ran')
+  assert.deepEqual(followUpTypes(), ['INVOICE_PDF'], 'no INVOICE_PAYMENT row is queued with a guessed date')
+  const refusal = paymentRefusals()
+  assert.equal(refusal.length, 1, 'the operator is told once')
+  assert.equal(refusal[0].metadata?.reason, 'payment_payload_unreadable')
+  assert.match(refusal[0].description, /`_paymentDate` is absent/)
+  assert.match(refusal[0].description, /AN UNREADABLE FIELD IS NOT ITS DEFAULT/)
+  assert.notEqual(marker(), null, 'the obligation marker SURVIVES')
 })

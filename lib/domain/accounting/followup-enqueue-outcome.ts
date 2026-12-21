@@ -45,7 +45,7 @@
  * all: it advertises a branch that never runs and describes a refusal an operator will never see.
  * See the header on `slot_lost`, which was exactly that.
  */
-import { businessDateOfStamp, businessDateYmd } from '@/lib/business-date'
+import { businessDateOfStamp } from '@/lib/business-date'
 
 export type FollowUpEnqueueDeclineReason =
   /** `planFollowUpEnqueue` refused: several FAILED rows for this scope under DIFFERENT tokens. */
@@ -466,16 +466,17 @@ function unreadableField(field: string, value: unknown, expectation: string): { 
  *     it. The default is therefore withdrawn rather than re-argued: see
  *     {@link payloadPaymentCurrency}. o3d-emus restores it by persisting the verified remote base.
  *
- *   `_paymentDate` absent → TODAY.              INHERITED. Nothing derives it; its whole warrant is
- *     that both connectors have always done it, and unlike `''` it is a guess at a value that really
- *     exists (the day the money moved) — the `field` refusal clause says so itself, "a date read as
- *     today dates the receipt wrongly in the ledger". What keeps it from being a live defect is that
- *     the only writer of these keys cannot produce it: `_registerPayment` is
- *     `!!wcOrder.date_paid_gmt && …` while `_paymentDate` is `wcOrder.date_paid_gmt || undefined`,
- *     so a payload that ASKS for a payment always carries the date. It is reachable only from a
- *     payload written by some future producer, and it is filed rather than changed here — refusing
- *     it would refuse historical rows for a state no current writer emits, which is a larger change
- *     than this finding, and it must not be made on the way past. o3d-pi9n.
+ *   `_paymentDate` absent → NO DEFAULT AT ALL; it REFUSES. It was TODAY, and INHERITED: nothing derived
+ *     it, its whole warrant was that both connectors had always done it, and unlike `''` it is a
+ *     guess at a value that really exists (the day the money moved) — the `field` refusal clause says
+ *     so itself, "a date read as today dates the receipt wrongly in the ledger". The payload carries
+ *     nothing the day could be derived from (its invoice date is the document's, not the payment's),
+ *     so the default is withdrawn rather than re-argued, as `currency`'s was. It costs nothing today:
+ *     `_registerPayment` is `!!wcOrder.date_paid_gmt && …` while `_paymentDate` is
+ *     `wcOrder.date_paid_gmt || undefined`, so the only writer cannot ask for a payment without the
+ *     date. What it refuses is a payload some other producer, or an older persisted row, wrote asking
+ *     for a payment with no day; the operator sees the refusal and the payload is rebuilt, rather than
+ *     the receipt being dated whenever the sweep happened to run.
  */
 
 /**
@@ -611,14 +612,15 @@ const LEDGER_DATE = /^\d{4}-\d{2}-\d{2}$/
  * the entry after the ledger write — and a present string was sliced with no validation at all, so
  * `"20/08/2026"` was handed to the ledger as the day `"20/08/2026"`.
  *
- * Absence keeps the default: a payment whose date was not recorded is registered today, which is
- * what both connectors have always done. A present value must be a string whose first ten characters
- * are a real calendar day — `2026-13-45` parses to `NaN` and is refused rather than sent.
+ * Absence REFUSES: the day the money moved is a real fact this payload did not record, and today is
+ * only the day the sweep ran. This path is reached only when a payment was asked for. A present value
+ * must be a string whose first ten characters are a real calendar day — `2026-13-45` parses to `NaN`
+ * and is refused rather than sent.
  */
 function payloadPaymentDate(payload: Record<string, unknown>): PayloadField<string> {
-  // The business (London) day, the day the invoice it settles is dated on.
-  const today = businessDateYmd(new Date())
-  if (!declaresField(payload, '_paymentDate')) return { value: today }
+  if (!declaresField(payload, '_paymentDate')) {
+    return { detail: '`_paymentDate` is absent, so the day the payment was received is not recorded and is not guessed' }
+  }
   const value = payload._paymentDate
   if (typeof value !== 'string') {
     return unreadableField('_paymentDate', value, 'which is not a date string')
