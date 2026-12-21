@@ -274,7 +274,37 @@ export type AccountingInvariantRows = {
    * Optional for pure-evaluator fixtures; the DB loader always reads it.
    */
   strandedInvoiceBasisDeferrals?: StrandedInvoiceBasisDeferralRow[]
+  /**
+   * Every order with a recorded A2 debit above zero, for `sales_order_allocation_passes_do_not_account_for_amount`. Optional for pure-evaluator
+   * fixtures (absent = not checked); the DB loader always reads it.
+   */
+  allocationDebitPassRows?: AllocationDebitPassCheckRow[]
 }
+
+/**
+ * One order whose recorded A2 debit (`allocationBatchAmount` > 0) is checked against its pass history. Loaded on its own terms (every
+ * order, any status, no retention window): a debit the passes do not account for is unprovable for the life of the order.
+ */
+export type AllocationDebitPassCheckRow = {
+  id: string
+  orderNumber: string | null
+  externalOrderNumber: string | null
+  status: string
+  createdAt: Date | string | null
+  inventoryAllocatedDate: Date | string | null
+  allocationBatchAmount: DecimalLike | null
+  allocationBatchPasses: unknown
+}
+
+/**
+ * The deploy of the migration that added `SalesOrder.allocationBatchPasses` (its migration timestamp). An order whose pass history is
+ * NULL and whose debit was staged BEFORE this instant predates the column: expected, bounded, never repairable by inference. After it,
+ * every writer goes through `buildAllocationDebitOrderUpdate`, so NULL (or a history that does not sum) is a writer that bypassed it.
+ */
+export const ALLOCATION_PASSES_MIGRATION_CUTOFF = new Date('2026-09-11T09:00:00.000Z')
+/** The history must sum to the recorded amount within half a penny. */
+export const ALLOCATION_PASSES_SUM_TOLERANCE = 0.005
+const ALLOCATION_PASSES_PRE_MIGRATION_SAMPLE = 50
 
 export type StrandedInvoiceBasisDeferralRow = OpenDeferralInputs & {
   id: string
@@ -1124,6 +1154,56 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     })
   }
 
+  // THE A2 DEBIT THE RECORDED PASSES DO NOT ACCOUNT FOR. The proof refuses (fails closed, GBP 0.00 credited) unless the passes sum to the
+  // recorded amount, but that refusal is only seen when a refund or orphan reversal touches the order, possibly months later. Two populations,
+  // two repairs: a NULL history staged before the migration is expected and bounded (ONE info finding, counted, never per order); anything
+  // else cannot have come from the single writer, which is a code defect and is critical, one finding per order. Orders with a null amount
+  // (including the un-stage path, which nulls amount and history together) are out of scope.
+  const preMigrationUnrecorded: AllocationDebitPassCheckRow[] = []
+  for (const order of rows.allocationDebitPassRows ?? []) {
+    const amount = decimalToNumber(order.allocationBatchAmount ?? 0)
+    if (!(amount > 0)) continue
+    const passes = parseAllocationDebitPasses(order.allocationBatchPasses)
+    const recordedSum = passes ? sumAllocationDebitPasses(passes) : null
+    if (recordedSum !== null && Math.abs(recordedSum - amount) <= ALLOCATION_PASSES_SUM_TOLERANCE) continue
+    const absent = order.allocationBatchPasses == null
+    const stagedAt = order.inventoryAllocatedDate ?? order.createdAt
+    if (absent && stagedAt != null && new Date(stagedAt) < ALLOCATION_PASSES_MIGRATION_CUTOFF) {
+      preMigrationUnrecorded.push(order)
+      continue
+    }
+    const label = order.orderNumber ?? order.externalOrderNumber ?? order.id
+    const reason = absent ? 'absent' : passes === null ? 'illegible' : 'does_not_sum'
+    findings.push({
+      severity: 'critical',
+      code: 'sales_order_allocation_passes_do_not_account_for_amount',
+      orderId: order.id,
+      message: `Sales order ${label} records an A2 debit of £${amount.toFixed(2)} but its pass history ${reason === 'absent' ? 'is absent' : reason === 'illegible' ? 'is illegible' : `sums to £${(recordedSum ?? 0).toFixed(2)}`}, so the debit cannot be proved and any refund or reversal against it will be refused — something wrote the amount without going through the single A2 writer`,
+      details: {
+        population: 'post_migration_bypassed_writer',
+        reason,
+        status: order.status,
+        inventoryAllocatedDate: order.inventoryAllocatedDate,
+        allocationBatchAmount: amount,
+        passesSum: recordedSum,
+      },
+    })
+  }
+  if (preMigrationUnrecorded.length > 0) {
+    findings.push({
+      severity: 'info',
+      code: 'sales_order_allocation_passes_do_not_account_for_amount',
+      message: `${preMigrationUnrecorded.length} sales order(s) staged before the pass history existed record an A2 debit with no pass history; expected and bounded, never repairable by inference (a refund against one credits nothing automatically)`,
+      details: {
+        population: 'pre_migration_no_history',
+        count: preMigrationUnrecorded.length,
+        totalAllocationBatchAmount: Math.round(preMigrationUnrecorded.reduce((sum, order) => sum + decimalToNumber(order.allocationBatchAmount ?? 0), 0) * 100) / 100,
+        sampleOrderIds: preMigrationUnrecorded.slice(0, ALLOCATION_PASSES_PRE_MIGRATION_SAMPLE).map((order) => order.id),
+        migrationCutoff: ALLOCATION_PASSES_MIGRATION_CUTOFF.toISOString(),
+      },
+    })
+  }
+
   // o3d-2sm1 — A REVERSAL THAT WAS STAGED AND NEVER SENT, NAMED WHERE SOMEONE SEES IT — AND, IN ITS
   // OWN WORDS, THE ROWS THAT CANNOT SAY WHICH THEY ARE.
   //
@@ -1467,6 +1547,29 @@ export async function collectAccountingInvariantRows(
     cursor = page[page.length - 1].id
   }
   await stampAllocationDebitStanding(client, strandedInvoiceBasisDeferrals)
+  // Every order with a recorded A2 debit, any status and age, in id-ordered pages: the check is about the order's own columns, not the sync-log window.
+  const allocationDebitPassRows: AllocationDebitPassCheckRow[] = []
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrder.findMany({
+      where: { allocationBatchAmount: { gt: 0 } },
+      select: {
+        id: true,
+        orderNumber: true,
+        externalOrderNumber: true,
+        status: true,
+        createdAt: true,
+        inventoryAllocatedDate: true,
+        allocationBatchAmount: true,
+        allocationBatchPasses: true,
+      },
+      orderBy: { id: 'asc' },
+      take: STRANDED_DEFERRAL_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    }) as unknown as AllocationDebitPassCheckRow[]
+    allocationDebitPassRows.push(...page)
+    if (page.length < STRANDED_DEFERRAL_PAGE) break
+    cursor = page[page.length - 1].id
+  }
   const [salesOrders, postedShipments, syncLogs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds] = await Promise.all([
     client.salesOrder.findMany({
       where: {
@@ -1689,7 +1792,7 @@ export async function collectAccountingInvariantRows(
       durablyShadowedBatchRefs = []
     }
   }
-  return { salesOrders, postedShipments, syncLogs, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, historicalBatchCutoff: retentionCutoff }
+  return { salesOrders, postedShipments, syncLogs, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPassRows, historicalBatchCutoff: retentionCutoff }
 }
 
 /**
