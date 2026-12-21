@@ -57,8 +57,9 @@ export function StatusPill({
   return (
     <Link
       href={href}
+      aria-label={`${count} ${word}`}
       className={cn(
-        'inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[0.9375rem] font-bold ring-1 ring-inset ring-current hover:brightness-95 dark:hover:brightness-110',
+        'inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[0.9375rem] font-bold ring-1 ring-inset ring-current hover:brightness-95 dark:hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
         TONE_CLASSES[shown].soft, className,
       )}
       {...rest}

@@ -22,6 +22,8 @@ export type ShellStatusSummary = {
 
 export const WARNING_STATUSES = ['ON_HOLD', 'PENDING_PAYMENT'] as const
 export const IN_PROGRESS_STATUSES = ['PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING'] as const
+/** Jumps straight to the dashboard's Needs attention card (id set on the card), so the click visibly lands on the items. */
+export const NEEDS_ACTION_HREF = '/dashboard#needs-attention'
 export const SHELL_SUMMARY_TTL_MS = 60_000
 
 const orderCounts = createTtlCache(async () => {
@@ -51,7 +53,7 @@ export async function getShellStatusSummary(
     canSales ? orderCounts.get().catch(() => null) : Promise.resolve(null),
   ])
   return {
-    needsAction: needs === null ? null : { count: needs, href: '/dashboard' },
+    needsAction: needs === null ? null : { count: needs, href: NEEDS_ACTION_HREF },
     warnings: orders ? { count: orders.warnings, href: ordersHref(WARNING_STATUSES) } : null,
     inProgress: orders ? { count: orders.inProgress, href: ordersHref(IN_PROGRESS_STATUSES) } : null,
   }
