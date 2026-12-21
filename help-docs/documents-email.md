@@ -194,7 +194,7 @@ the job's next run, not immediately.
   (`email_outbox_parked_send_cap`) naming the row, the document and the recipient, and the run's
   summary line counts it.
 
-  A parked email has entered the sender twice, so the customer **may** already have one copy or two.
+  A parked email has been claimed twice, so up to two copies may already have been sent and the customer **may** already have one copy or two. If a delivered copy turns up after the park, the email's error text and the activity log (`email_outbox_delivered_after_park`) say so: do not release it then.
   Nothing in IMS can tell which, so check with the recipient or in your mail provider's sent log before
   you act. Then an administrator with shell access runs one of these on the server (they are dry runs
   until `--apply` is added):
@@ -202,8 +202,8 @@ the job's next run, not immediately.
   - `npx tsx scripts/email-outbox-parked.ts` lists every parked email.
   - `npx tsx scripts/email-outbox-parked.ts --row <id> --release --apply` puts it back in the queue for
     one more send. Use this only if you have established that it did not arrive.
-  - `npx tsx scripts/email-outbox-parked.ts --row <id> --cancel --apply` marks it failed, so nothing
-    more is sent. It also frees the document's place, so the email button can queue a fresh copy.
+  - `npx tsx scripts/email-outbox-parked.ts --row <id> --cancel --apply` marks it failed, so this row sends nothing more. (A separate copy can still be queued by something that
+    queues the same document again, such as an invoice email replayed by accounting sync.) It also frees the document's place, so the email button can queue a fresh copy.
 
   Each action is written to the activity log. A released email keeps its count: if that send also
   stays unfinished for fifteen minutes, the next run parks it again without taking it back. A release

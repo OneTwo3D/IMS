@@ -568,30 +568,28 @@ test(
         assert.equal(after.status, 'SENT')
       })
 
-      await t.test('o3d-hpeg: a reclaim that landed after the sweep is SEEN by the statement — the sweeper is refused and parks the row', async () => {
-        // THE INTERLEAVING A CAP ON THE SWEPT COPY WOULD MISS. B sweeps the stale row while its count
-        // is 0 and then blocks on the row lock this test holds. Inside that lock, C's reclaim lands
-        // (count 0 -> 1, a new claim instant that is itself stale by B's clock) and commits. B's
-        // reclaim is then re-evaluated against the committed row: with the cap in its WHERE it matches
-        // nothing and B parks the row; with a cap checked on B's swept copy it would reclaim a second
-        // time and enter the sender.
+      // B sweeps a stale row at count 0, then blocks on the row lock this helper holds; C's reclaim lands inside that lock and commits at `claimedAtByC`.
+      // Returns what B did and the row afterwards. The PRECONDITION (B really is waiting on the lock) is asserted here, so neither caller can pass
+      // without the window having been open.
+      const sweepThenReclaimInLock = async (label: string, claimedAtByC: (t0: Date, tB: Date) => Date) => {
         const { processPendingEmailOutbox } = await import('@/lib/email-outbox')
         const { default: pg } = await import('pg')
         const t0 = new Date(Date.now() - 60 * 60_000)
-        const tC = new Date(t0.getTime() + RECLAIM_AFTER_MS)
         const tB = new Date(t0.getTime() + 40 * 60_000)
+        const tC = claimedAtByC(t0, tB)
         const deliveries: string[] = []
         await lane.db.emailOutbox.deleteMany({})
         const row = await lane.db.emailOutbox.create({
           data: {
-            kind: 'PURCHASE_ORDER', toEmail: FIXTURE_RECIPIENT, subject: 'cap stale-read probe', html: 'queued',
-            referenceType: 'SalesOrder', referenceId: `cap-stale-${randomUUID().slice(0, 8)}`,
+            kind: 'PURCHASE_ORDER', toEmail: FIXTURE_RECIPIENT, subject: `cap ${label} probe`, html: 'queued',
+            referenceType: 'SalesOrder', referenceId: `cap-${label}-${randomUUID().slice(0, 8)}`,
             status: 'PROCESSING', processingStartedAt: t0, lockedBy: 'holder-A', sendEnteredAt: t0, availableAt: new Date(t0.getTime() - 60_000),
           },
         })
 
         const holder = new pg.Client({ connectionString: lane.database.url })
         await holder.connect()
+        let outcome: Awaited<ReturnType<typeof drainWith>>
         try {
           await holder.query('BEGIN')
           await holder.query('SELECT id FROM email_outbox WHERE id = $1 FOR UPDATE', [row.id])
@@ -626,20 +624,47 @@ test(
             [row.id, tC],
           )
           await holder.query('COMMIT')
-
-          const outcome = await workerB
-          assert.deepEqual(deliveries, [], 'B entered the sender after C\'s reclaim: the cap was not checked by the statement')
-          assert.equal(outcome.processed, 0)
-          assert.equal(outcome.parked, 1, 'B found the row at the cap and parked it')
+          outcome = await workerB
         } finally {
           await holder.query('ROLLBACK').catch(() => undefined)
           await holder.end().catch(() => undefined)
         }
-
         const after = await lane.db.emailOutbox.findUniqueOrThrow({ where: { id: row.id } })
+        return { outcome, deliveries, after, tB, tC }
+      }
+
+      await t.test('o3d-hpeg: a reclaim that landed after the sweep is SEEN by the statement — the sweeper is refused and parks the row', async () => {
+        // THE INTERLEAVING A CAP ON THE SWEPT COPY WOULD MISS. B sweeps the stale row while its count
+        // is 0 and then blocks on the row lock. Inside that lock, C's reclaim lands (count 0 -> 1, a
+        // new claim instant that is itself stale by B's clock) and commits. B's reclaim is then
+        // re-evaluated against the committed row: with the cap in its WHERE it matches nothing and B
+        // parks the row; with a cap checked on B's swept copy it would reclaim a second time and
+        // enter the sender.
+        const { outcome, deliveries, after } = await sweepThenReclaimInLock('stale-read', (t0) => new Date(t0.getTime() + RECLAIM_AFTER_MS))
+        assert.deepEqual(deliveries, [], 'B entered the sender after C\'s reclaim: the cap was not checked by the statement')
+        assert.equal(outcome.processed, 0)
+        assert.equal(outcome.parked, 1, 'B found the row at the cap and parked it')
         assert.equal(after.status, 'PARKED_SEND_CAP')
         assert.equal(after.staleReclaimCount, 1, 'one reclaim, ever — B\'s refused attempt did not count')
         assert.equal(after.lockedBy, null)
+      })
+
+      await t.test('o3d-hpeg: a row legitimately reclaimed after the sweep is NOT parked — the park statement checks staleness too', async () => {
+        // THE ONLY TEST OF THE PARK'S STALENESS PREDICATE, and it is deterministic. The previous test's
+        // in-lock reclaim is itself stale by B's clock, so it cannot tell a park that checks
+        // `processingStartedAt < staleCutoff` from one that does not. Here C's reclaim uses a FRESH
+        // claim time (B's own clock): B's reclaim is refused by the cap (count is 1 now), and B's PARK
+        // must be refused too, because C legitimately holds the row and is about to send. Without the
+        // staleness check in the park statement B parks C's in-flight row: C's successful send is then
+        // fenced out and the row stays parked though delivered, and a release sends another copy.
+        const { outcome, deliveries, after, tB, tC } = await sweepThenReclaimInLock('fresh-reclaim', (_t0, tB) => tB)
+        assert.equal(tC.getTime(), tB.getTime(), 'PRECONDITION: C\'s claim time is fresh by B\'s clock')
+        assert.equal(outcome.parked, 0, 'B parked a row that C had just legitimately reclaimed')
+        assert.equal(outcome.processed, 0, 'B did not reclaim it either: the cap refused it')
+        assert.deepEqual(deliveries, [], 'B never entered the sender')
+        assert.equal(after.status, 'PROCESSING', 'C keeps the row')
+        assert.equal(after.lockedBy, 'worker-C')
+        assert.equal(after.staleReclaimCount, 1)
       })
 
       await t.test('o3d-hpeg: a first claim does not count, and a normal send is unaffected', async () => {
