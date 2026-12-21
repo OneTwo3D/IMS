@@ -5272,10 +5272,22 @@ else
 fi
 pin_migration_window "The database encoding check"
 [[ "${db_encoding_rc}" -eq 0 ]] || die "The database encoding check exited ${db_encoding_rc}: ${db_encoding_out}. Nothing has been stopped and nothing has been migrated."
+# The probe prints the encoding verdict, then the collation verdict (advisory, like the first).
+db_collation_out=""
+if [[ "${db_encoding_out}" == *$'\n'* ]]; then
+  db_collation_out="${db_encoding_out##*$'\n'}"
+  db_encoding_out="${db_encoding_out%%$'\n'*}"
+fi
 case "${db_encoding_out}" in
   UTF8) success "The database is UTF8." ;;
   NOT_UTF8\ *) warn "THE DATABASE IS ENCODED ${db_encoding_out#NOT_UTF8 }, NOT UTF8. Migrations that normalise text (the CRM identity key uses normalize(..., NFC)) fail on a non-UTF8 database. This run goes on; see docs/installation.md, 'Database encoding' for the dump-and-restore into a UTF8 database." ;;
   ?*) warn "The database encoding could not be checked (${db_encoding_out}); expecting UTF8, see docs/installation.md, 'Database encoding'." ;;
+esac
+# THE DATABASE COLLATION. Statements that do not pin COLLATE "C" fold case and order text by the
+# database default, and the application assumes C. WARNS only; see docs/installation.md.
+case "${db_collation_out}" in
+  NON_C\ *) warn "THE DATABASE COLLATION IS NOT C (${db_collation_out#NON_C }). Text ordering and case folding in statements that do not pin COLLATE \"C\" follow it, and the application assumes byte order. This run goes on; see docs/installation.md, 'Database collation'." ;;
+  UNKNOWN\ *) warn "The database collation could not be checked (${db_collation_out#UNKNOWN }); see docs/installation.md, 'Database collation'." ;;
 esac
 
 if ! $SKIP_BUILD; then
