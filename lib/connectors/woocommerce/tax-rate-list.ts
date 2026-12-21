@@ -22,7 +22,18 @@ export function toStoreRateLite(r: WcTaxRateRow): StoreRateLite {
   }
 }
 
+export const WC_TAX_RATE_READ_FAILED = 'The WooCommerce tax rates could not be read (the store did not answer). Check the WooCommerce connection and try again.'
+
+/** Never rejects: a timeout, a network failure or missing credentials come back as the error-shaped result (fixed text, no credential details). */
 export async function fetchWcStoreTaxRates(): Promise<{ rates: StoreRateLite[]; error: string | null }> {
+  try {
+    return await walkWcStoreTaxRates()
+  } catch {
+    return { rates: [], error: WC_TAX_RATE_READ_FAILED }
+  }
+}
+
+async function walkWcStoreTaxRates(): Promise<{ rates: StoreRateLite[]; error: string | null }> {
   const rates: StoreRateLite[] = []
   let ended = false
   for (let page = 1; page <= MAX_PAGES; page++) {

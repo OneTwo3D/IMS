@@ -13,6 +13,7 @@ const state = {
   log: [] as string[],
   audit: [] as Array<Record<string, unknown>>,
   taxRateCreates: 0,
+  storeThrows: false,
 }
 
 mock.module('@/lib/auth', {
@@ -20,7 +21,7 @@ mock.module('@/lib/auth', {
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 mock.module('@/lib/connectors/woocommerce/tax-rate-list', {
-  namedExports: { fetchWcStoreTaxRates: async () => { state.log.push('store-read'); return { rates: [{ externalTaxRateId: '112', name: 'UK VAT 20%', country: 'GB', ratePct: 20, taxClass: null }], error: null } } },
+  namedExports: { fetchWcStoreTaxRates: async () => { state.log.push('store-read'); if (state.storeThrows) throw new Error('boom: secret-token-123'); return { rates: [{ externalTaxRateId: '112', name: 'UK VAT 20%', country: 'GB', ratePct: 20, taxClass: null }], error: null } } },
 })
 
 const isTemplate = (x: unknown): x is TemplateStringsArray => Array.isArray(x) && 'raw' in (x as object)
@@ -180,4 +181,19 @@ test('the data read lists the store rates with the mappings and only selectable 
   assert.equal(data.storeError, null)
   assert.equal(data.rows.length, 1)
   assert.equal(data.rows[0]!.mapping?.taxRateId, 'uk')
+})
+
+test('a store read that throws still returns the held mappings and the IMS rate options, with a fixed error text', async () => {
+  const { createStoreTaxRateMapping, getStoreTaxRateMappingData } = await import('@/app/actions/tax-store-mapping')
+  await createStoreTaxRateMapping(input())
+  state.storeThrows = true
+  try {
+    const data = await getStoreTaxRateMappingData()
+    assert.ok(data.storeError)
+    assert.doesNotMatch(data.storeError!, /secret-token|boom/)
+    assert.equal(data.rows.length, 1)
+    assert.equal(data.rows[0]!.mapping?.taxRateId, 'uk')
+  } finally {
+    state.storeThrows = false
+  }
 })

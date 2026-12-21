@@ -49,7 +49,8 @@ function failure(e: unknown): StoreMappingResult {
 export async function getStoreTaxRateMappingData(): Promise<StoreMappingData> {
   await requirePermission('sync')
   const [store, mappings, rates] = await Promise.all([
-    fetchWcStoreTaxRates(),
+    // A store read that throws must not lose the held mappings and IMS rate options: fall back to the error-shaped result (no detail from the failure is shown).
+    fetchWcStoreTaxRates().catch(() => ({ rates: [], error: 'The WooCommerce tax rates could not be read (the store did not answer).' })),
     db.shoppingTaxRateMapping.findMany({ where: { connector: STORE_CONNECTOR }, include: { taxRate: { select: { name: true } } } }),
     db.taxRate.findMany({
       where: { active: true, replacedById: null, reverseCharge: false, usedFor: { not: 'PURCHASE' } },
