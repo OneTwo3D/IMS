@@ -121,7 +121,7 @@ test('REAL BUILDERS: the payload each exported producer builds carries the decla
 const INLINE_SITES: Array<{ types: string[]; file: string; pattern: RegExp }> = [
   { types: ['STOCK_RECEIPT'], file: 'app/actions/purchase-orders.ts', pattern: /date: businessDateYmd\(new Date\(\)\),\n\s*reference: `Receipt: \$\{po\.reference\}`/ },
   { types: ['STOCK_RECEIPT'], file: 'lib/connectors/mintsoft/sync/stock-sync.ts', pattern: /date: businessDateYmd\(now\),\n\s*reference: `Receipt: \$\{purchaseCost\.poReference\}`/ },
-  { types: ['STOCK_RECEIPT'], file: 'lib/domain/wms/booked-in-service.ts', pattern: /date: businessDateYmd\(now\),\n\s*reference: `Receipt: \$\{po\.reference\}`/ },
+  { types: ['STOCK_RECEIPT'], file: 'lib/connectors/mintsoft/sync/booked-in-service.ts', pattern: /date: businessDateYmd\(now\),\n\s*reference: `Receipt: \$\{po\.reference\}`/ },
   { types: ['STOCK_RECEIPT'], file: 'lib/domain/sales/return-expectation-receipt.ts', pattern: /date: businessDateYmd\(params\.arrivedAt\),\n\s*reference: `Return received: \$\{params\.expectation\.reference\}`/ },
   { types: ['INVENTORY_ADJUSTMENT'], file: 'lib/domain/sales/return-expectation-writeoff-journal.ts', pattern: /date: params\.journalDate,\n\s*reference: `Return written off: \$\{params\.expectation\.reference\}`/ },
   { types: ['INVENTORY_ADJUSTMENT'], file: 'app/actions/purchase-orders.ts', pattern: /date: businessDateYmd\(new Date\(\)\),\n\s*reference: returnRef,/ },

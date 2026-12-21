@@ -144,7 +144,7 @@ Safe, and thoroughly so. `recreateTransferCostLayersFromSnapshotSlice`
 applied at `:573`) refuses to run at all unless the client is demonstrably inside a transaction
 with no savepoint open over it — so the refusal cannot be reduced to a skip by a caller that
 catches it. All four call sites pass through it (`app/actions/transfers.ts:764` and `:1346`,
-`lib/domain/wms/booked-in-service.ts:1106`, `lib/connectors/mintsoft/sync/stock-sync.ts:1472`) and
+`lib/connectors/mintsoft/sync/booked-in-service.ts:1106`, `lib/connectors/mintsoft/sync/stock-sync.ts:1472`) and
 **neither `NegativeCostSnapshotEntryError` nor `UncostedBookedQuantityError` is referenced anywhere
 outside the helper**, so nothing catches either. It commits nothing, so it cannot leave unlayered
 stock.
@@ -192,7 +192,7 @@ it** — does not exist at this head. Re-verified at file:line for this revision
 3. The `scjz.5` £0 balancing layer is the helper's `BALANCE_AT_ZERO_COST` policy measured against
    `bookedQty`, not against the slice, so it can no longer count a declined entry as covered.
    Three call sites take it (`app/actions/transfers.ts:772` and `:1354`,
-   `lib/domain/wms/booked-in-service.ts:1114`); WMS stock-sync alignment takes `REFUSE`
+   `lib/connectors/mintsoft/sync/booked-in-service.ts:1114`); WMS stock-sync alignment takes `REFUSE`
    (`lib/connectors/mintsoft/sync/stock-sync.ts:1481`) because it is free not to book.
 
 **So `o3d-eiuo` does not need full negative-basis support.** The narrower correct answer is: it

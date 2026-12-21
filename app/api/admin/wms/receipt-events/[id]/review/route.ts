@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { logActivity } from '@/lib/activity-log'
 import { requireApiFreshAdmin } from '@/lib/auth/server'
 import { db } from '@/lib/db'
-import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/booked-in-service'
+import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
 import { processMintsoftBookedInEvent } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
 import { requireAdminMutationHeader } from '@/lib/security/admin-mutation'
 

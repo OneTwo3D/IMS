@@ -17,7 +17,7 @@ test('a receipt value that rounds to a penny or more posts the rounded amount', 
 })
 
 test('both receipt writers gate the journal on the rounded amount', () => {
-  for (const file of ['app/actions/purchase-orders.ts', 'lib/domain/wms/booked-in-service.ts']) {
+  for (const file of ['app/actions/purchase-orders.ts', 'lib/connectors/mintsoft/sync/booked-in-service.ts']) {
     const src = readFileSync(file, 'utf8')
     assert.match(src, /receiptJournalAmount\(/, `${file} must use receiptJournalAmount`)
     assert.doesNotMatch(src, /(totalReceiptValue|receiptValueBase)\.gt\(0\)/, `${file} must not gate on the unrounded value`)

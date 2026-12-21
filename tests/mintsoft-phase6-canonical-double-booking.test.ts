@@ -21,7 +21,7 @@ import { reconcileBookedInQuantities, resolveManualReceiptPool } from '../lib/do
  *    lastProcessedReceivedQty)` (stock-sync-helpers.ts:192-199). The aligned qty
  *    is added to stock and to qtyAccountedViaSnapshot; lastProcessedReceivedQty
  *    and the local line's qtyReceived are NOT touched by alignment.
- *  - Booked-in callback (lib/domain/wms/booked-in-service.ts): stock +=
+ *  - Booked-in callback (lib/connectors/mintsoft/sync/booked-in-service.ts): stock +=
  *    reconciled.stockQtyToAdd; qtyAccountedViaReceipt and lastProcessedReceivedQty
  *    += newlyProcessedQty; the local line's qtyReceived += reconciled.qtyReceived.
  */

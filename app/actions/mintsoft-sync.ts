@@ -84,7 +84,7 @@ import {
 } from '@/lib/connectors/mintsoft/sync/returns-sync'
 import { interpretMintsoftWireAsnStatus } from '@/lib/connectors/mintsoft/api/asn-status'
 import { enqueueMintsoftBookedInRecheckForAsn, fetchMintsoftAsnStateForClose, replayMintsoftBookedInEventsForAsn } from '@/lib/jobs/wms/process-mintsoft-booked-in-event'
-import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/booked-in-service'
+import { WMS_INBOUND_EVENT_PROCESSING_STATUS } from '@/lib/domain/wms/inbound-event-status'
 import {
   hasOutstandingQty,
   loadTransferLineOutstandingQty,

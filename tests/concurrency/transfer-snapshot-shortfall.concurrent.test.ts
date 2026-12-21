@@ -276,7 +276,7 @@ test(
   async () => {
     loadEnv()
     const { db, tag, product, destination, asn, transferLineId } = await seedUnderCostedDispatch('webhook')
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const event = await db.wmsInboundReceiptEvent.create({
       data: {
@@ -337,7 +337,7 @@ test(
     loadEnv()
     const { db, tag, product, destination, asn, transferLineId } =
       await seedUnderCostedDispatch('webhookfull', LINE_QTY)
-    const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+    const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
 
     const event = await db.wmsInboundReceiptEvent.create({
       data: {

@@ -364,7 +364,7 @@ test('census: every writer of a PO-derived layer cost takes it from the one allo
   const expected: Array<[string, RegExp, number]> = [
     // The PO detail preview AND the manual receipt.
     ['app/actions/purchase-orders.ts', /\bcomputeLandedCostForPendingLines\(/g, 2],
-    ['lib/domain/wms/booked-in-service.ts', /\bcomputeLandedCostForPendingLines\(/g, 1],
+    ['lib/connectors/mintsoft/sync/booked-in-service.ts', /\bcomputeLandedCostForPendingLines\(/g, 1],
     ['lib/connectors/mintsoft/sync/stock-sync.ts', /\bcomputeLandedCostForPendingLines\(/g, 1],
     // The wrapper plus both revaluation paths.
     ['lib/domain/purchasing/landed-cost-service.ts', /\ballocateLandedCost\(/g, 3],
@@ -382,10 +382,10 @@ test('census: every writer of a PO-derived layer cost takes it from the one allo
     .filter((file) => !file.endsWith('landed-cost-allocation.ts'))
   assert.deepEqual(importers.sort(), [
     'app/actions/purchase-orders.ts',
+    'lib/connectors/mintsoft/sync/booked-in-service.ts',
     'lib/connectors/mintsoft/sync/stock-sync.ts',
     'lib/domain/purchasing/landed-cost-service.ts',
     'lib/domain/purchasing/landed-floor-cogs.ts',
-    'lib/domain/wms/booked-in-service.ts',
   ])
 })
 

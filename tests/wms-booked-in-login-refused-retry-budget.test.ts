@@ -35,7 +35,7 @@ mock.module('@/lib/domain/wms/mutation-audit', { namedExports: { recordWmsMutati
 
 test('a login refusal does not consume the retry budget and raises the key-expired warning', async () => {
   updates.length = 0; logs.length = 0; attempts = 7
-  const { processBookedInEvent } = await import('../lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('../lib/connectors/mintsoft/sync/booked-in-service')
   const result = await processBookedInEvent('e1', {
     fetchRemoteAsn: async () => { throw new Error(`Mintsoft request failed with status 401 ${MINTSOFT_POLL_NEEDS_KEY_TEXT}`) },
   })
@@ -54,7 +54,7 @@ test('a login refusal does not consume the retry budget and raises the key-expir
 
 test('control: an ordinary failure still counts an attempt and dead-letters at the limit', async () => {
   updates.length = 0; logs.length = 0; attempts = 7
-  const { processBookedInEvent } = await import('../lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('../lib/connectors/mintsoft/sync/booked-in-service')
   const result = await processBookedInEvent('e1', { fetchRemoteAsn: async () => { throw new Error('boom') } })
   assert.equal(result.status, 'failed')
   assert.equal(updates[0]!.processingAttempts, 8)

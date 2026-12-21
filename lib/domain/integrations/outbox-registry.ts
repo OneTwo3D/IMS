@@ -605,7 +605,7 @@ export const INTEGRATION_OUTBOX_REGISTRY = defineOutboxRegistry({
     //
     // What round 2 said about the GUARDED part is right, and is kept because it is still the reason
     // the guarded part needs no more than this: `processBookedInEvent`
-    // (lib/domain/wms/booked-in-service.ts) reads the WMS with a GET only, takes
+    // (lib/connectors/mintsoft/sync/booked-in-service.ts) reads the WMS with a GET only, takes
     // `SELECT ... FOR UPDATE` on `wms_inbound_receipt_events`, re-reads `processedAt` inside the
     // same transaction, and applies a DELTA over each line's `lastProcessedReceivedQty`. Another
     // worker BLOCKS on the row lock and then returns `duplicate` with nothing left to book in, and

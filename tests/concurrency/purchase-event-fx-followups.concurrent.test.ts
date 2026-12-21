@@ -489,7 +489,7 @@ test('MED-3: one order\'s ambiguous prepayment refuses the alignment ONLY if tha
 
 async function bookInEvent(asn: fixtures.SeededAsn, line: fixtures.SeededLine, expectedQty: number, bookedQty: number) {
   const { db } = await import('@/lib/db')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const event = await db.wmsInboundReceiptEvent.create({
     data: { connector: 'mintsoft', externalEventId: `${uid()}-evt`, externalAsnId: asn.externalAsnId, payload: { asnId: asn.externalAsnId } }, // wms-connector-boundary-ok: test fixture row
     select: { id: true },

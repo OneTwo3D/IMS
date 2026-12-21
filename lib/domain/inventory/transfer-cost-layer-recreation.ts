@@ -6,7 +6,7 @@
  *
  *   1. manual receipt              app/actions/transfers.ts  (applyTransferLineReceipt)
  *   2. dispatch cancellation       app/actions/transfers.ts  (cancelDispatchedTransfer)
- *   3. WMS webhook receipt         lib/domain/wms/booked-in-service.ts
+ *   3. WMS webhook receipt         the connector's sync/booked-in-service.ts
  *   4. WMS stock-sync alignment    the active WMS connector's sync/stock-sync.ts
  *
  * All four wrote the same three lines by hand, and two of them wrote only two of

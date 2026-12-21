@@ -123,7 +123,7 @@ export async function lockIntegrationPluginSelection(
  *   · `saveXeroSettings` (app/actions/xero-sync.ts) — the ONLY writer of these two rows. They are not
  *     in `lib/domain/settings/writable-setting-keys.ts`, so `setSetting`/`setSettings` THROW on them
  *     rather than writing, and the other `xero_*` writers touch credentials, not the mapping.
- *   · the WMS book-in receipt path (lib/domain/wms/booked-in-service.ts), before it reads the codes.
+ *   · the WMS book-in receipt path (the connector's sync/booked-in-service.ts), before it reads the codes.
  *   · `queueAccountingSyncTx`, via `pinnedLedgerIsServicedUnderLock`, for the plugin rows. It runs
  *     INSIDE the receipt transaction, which already holds this advisory lock by then, so its
  *     acquisition is a no-op re-entry rather than a second ordering.

@@ -568,7 +568,7 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
   o3d-fuls0 the trigger is `paths-ignore: ["**/*.md"]` rather than an allowlist of subjects: the
   allowlist named the tests and a hand-picked seven of their subjects, and the two sets drifted —
   `lib/settings-store.ts` was absent while 22 of 38 concurrency files import it, and
-  `lib/domain/wms/booked-in-service.ts` was absent while three concurrency files exist only to pin
+  `lib/connectors/mintsoft/sync/booked-in-service.ts` was absent while three concurrency files exist only to pin
   it. A doc-only pull request still skips the job, because `paths-ignore` skips a run only when
   every changed file matches; a PR touching a doc **and** a line of code runs it.
 * **ENFORCED: every file in `tests/db/` ran, and none was skipped (o3d-dzsd, o3d-7zes).** `test:db` is

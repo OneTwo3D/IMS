@@ -58,7 +58,7 @@ type Audited =
   | { sites: number; verdict: 'SINGLE_STATEMENT' | 'NOT_APPLICABLE'; why: string }
 
 const AUDITED: Record<string, Audited> = {
-  'lib/domain/wms/booked-in-service.ts': {
+  'lib/connectors/mintsoft/sync/booked-in-service.ts': {
     sites: 4, verdict: 'LOCKED', uses: ['lockStockTransfers', 'lockPurchaseOrders', 'lockWmsAsnMaps', 'lockWmsAsnLineMaps'],
     why: 'the booked-in transaction takes the parents (2), the header (3) and every line row (4) before its first write',
   },

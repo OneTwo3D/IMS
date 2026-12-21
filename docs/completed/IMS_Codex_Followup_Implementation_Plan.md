@@ -1867,7 +1867,7 @@ Prevent newly added large files from becoming the next architecture bottleneck.
 Move business logic out of connector/webhook files into:
 
 ```text
-lib/domain/wms/booked-in-service.ts
+lib/connectors/mintsoft/sync/booked-in-service.ts
 lib/domain/wms/asn-reconciliation.ts
 lib/jobs/wms/process-mintsoft-booked-in-event.ts
 ```
@@ -1891,7 +1891,7 @@ Implement PR 11.1.
 Base branch: development.
 
 Refactor Mintsoft booked-in processing into domain and job modules:
-lib/domain/wms/booked-in-service.ts
+lib/connectors/mintsoft/sync/booked-in-service.ts
 lib/domain/wms/asn-reconciliation.ts
 lib/jobs/wms/process-mintsoft-booked-in-event.ts
 

@@ -15,7 +15,7 @@ The cost-layer half of that guard is not satisfied by *any* matching layer: the 
 | `PRODUCTION_IN` | `'ProductionOrder'` / the production-order id | a layer with `production_order_id` equal to that id |
 | inbound `ADJUSTMENT` | anything | a layer with `adjustment_movement_id` equal to the movement's own id |
 
-Both purchase-receipt writers obey this: the manual receipt (`app/actions/purchase-orders.ts`) and the WMS webhook book-in (`lib/domain/wms/booked-in-service.ts`). The WMS one used to write `referenceType: 'WmsAsnMap'` instead, so every purchase-order-backed book-in with units to credit died at COMMIT with SQLSTATE 23514 and moved no stock (o3d-gles, pre-existing since PR #581). Its ASN linkage is carried by `idempotencyKey` (`PURCHASE_RECEIPT:wmsAsnLine:<asnLineMapId>:receipt:<receiptEventId>`) and by the external ASN id in `note`. `TRANSFER_IN` is not covered by the guard and still references the ASN map.
+Both purchase-receipt writers obey this: the manual receipt (`app/actions/purchase-orders.ts`) and the WMS webhook book-in (`lib/connectors/mintsoft/sync/booked-in-service.ts`). The WMS one used to write `referenceType: 'WmsAsnMap'` instead, so every purchase-order-backed book-in with units to credit died at COMMIT with SQLSTATE 23514 and moved no stock (o3d-gles, pre-existing since PR #581). Its ASN linkage is carried by `idempotencyKey` (`PURCHASE_RECEIPT:wmsAsnLine:<asnLineMapId>:receipt:<receiptEventId>`) and by the external ASN id in `note`. `TRANSFER_IN` is not covered by the guard and still references the ASN map.
 
 ## Deploy Recovery
 

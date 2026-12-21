@@ -38,7 +38,7 @@ the schema.
 - `app/api/webhooks/mintsoft/asn-booked-in/route.ts`
 - `app/api/e2e/mintsoft/**` (test mocks), `app/api/export/mintsoft-sync/[jobId]/route.ts`
 - `lib/cron-jobs/wms-mintsoft.ts` (registers 5 jobs with `module: 'mintsoft'`); `lib/cron-jobs/index.ts` hard-imports `./wms-mintsoft` → generalise to a per-binding cron loader. → sub-issue (medium)
-- `lib/domain/integrations/outbox-registry.ts`, `lib/domain/wms/booked-in-service.ts`, `lib/jobs/wms/process-mintsoft-booked-in-event.ts` (connector-specific handlers; orchestration already generic)
+- `lib/domain/integrations/outbox-registry.ts`, `lib/connectors/mintsoft/sync/booked-in-service.ts`, `lib/jobs/wms/process-mintsoft-booked-in-event.ts` (connector-specific handlers; orchestration already generic)
 - `lib/ops/health.ts`, `lib/ops/rollout-readiness.ts` (per-connector probes — auto-discover from enabled bindings)
 - `lib/security/route-auth-policy.ts`, `lib/security/public-route-security-policy.ts` (per-route policies for the ingress endpoints above)
 - `app/api/admin/wms/receipt-events/[id]/review/route.ts` (already under generic `/api/admin/wms/`)

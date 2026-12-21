@@ -66,7 +66,7 @@ function dryRunOverRemote(remote: WmsAsnRef, options: {
   const remoteLine = remote.lines.find((line) => line.sourceLineId === LIVE_ASN_SOURCE_LINE_ID)
   const resolved = resolveRemoteBookedInQuantity(remoteLine)
   const lastProcessedReceivedQty = options.lastProcessedReceivedQty ?? 0
-  // THE PRODUCTION EXPRESSION from lib/domain/wms/booked-in-service.ts, so this test and the service
+  // THE PRODUCTION EXPRESSION from lib/connectors/mintsoft/sync/booked-in-service.ts, so this test and the service
   // cannot drift: a refusal pins the line to what is already processed, otherwise the booked quantity.
   const currentRemoteReceivedQty = resolved.refusal
     ? lastProcessedReceivedQty

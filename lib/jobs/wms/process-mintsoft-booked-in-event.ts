@@ -14,7 +14,7 @@ import {
   WMS_INBOUND_EVENT_PROCESSING_STATUS,
   processBookedInEvent,
   type ProcessMintsoftBookedInResult,
-} from '@/lib/domain/wms/booked-in-service'
+} from '@/lib/connectors/mintsoft/sync/booked-in-service'
 
 const DEFAULT_WEBHOOK_SWEEPER_PAGE_SIZE = 250
 const MINTSOFT_USE_BULK_ASN_LOOKUP_ENV = 'MINTSOFT_USE_BULK_ASN_LOOKUP'

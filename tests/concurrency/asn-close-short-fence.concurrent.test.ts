@@ -206,7 +206,7 @@ test('a booking that arrives after the ASN was closed short is parked for review
   loadEnv()
   const { db } = await import('@/lib/db')
   const { closeMintsoftAsnShort } = await import('@/app/actions/mintsoft-sync')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const s = await partialAsn('LATE')
   remoteBooked.set(s.tag, 6)
   const closed = await closeMintsoftAsnShort(s.tag, 'supplier will not send the rest')
@@ -298,7 +298,7 @@ test('an event is still inserted when the ASN header lock outlasts the ingestion
 test('a late booking on a transfer ASN that was closed is not parked as a short close', SKIP, async () => {
   loadEnv()
   const { db } = await import('@/lib/db')
-  const { processBookedInEvent } = await import('@/lib/domain/wms/booked-in-service')
+  const { processBookedInEvent } = await import('@/lib/connectors/mintsoft/sync/booked-in-service')
   const s = await partialAsn('XFER')
   await db.wmsAsnMap.update({ where: { id: s.asnMapId }, data: { closedAt: new Date(), sourceType: 'STOCK_TRANSFER' } })
   const event = await db.wmsInboundReceiptEvent.create({
