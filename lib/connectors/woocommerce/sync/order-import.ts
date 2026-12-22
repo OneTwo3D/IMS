@@ -1,7 +1,7 @@
 /**
  * WooCommerce → IMS order import.
  */
-import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, isExportDestination, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, eligibleExportZeroRates, isExportDestination, pickExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { readReturnConditionCheckEnabled, sellableWarehouseWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 import { recordPaidStateChange } from '@/lib/domain/sales/paid-history'
 
@@ -487,6 +487,9 @@ export type WcResolvedRateForDocument = {
   source?: 'mapped' | 'default'
 }
 
+/** The ZERORATEDOUTPUT rate untaxed export shipping posts on, and whether it is the only eligible one IMS holds. */
+export type WcExportZeroRate = WcResolvedRateForDocument & { soleEligible?: boolean }
+
 export type WcShippingTaxResolution = {
   /** The accounting tax type to send on the shipping line. */
   taxType: string | null
@@ -579,8 +582,9 @@ export function resolveWcShippingTaxRate(input: {
   /**
    * Set only for an order whose destination is outside the UK and the EU (lib/tax/export-shipping-zero-rate.ts): the ZERORATEDOUTPUT 0% rate that UNTAXED shipping posts on.
    * Used only when WooCommerce charged no tax on the shipping and the choice would otherwise be a default or a tie between 0% rates. Absent: nothing changes.
+   * A tie between 0% rates that does NOT include this type is taken by it only when `soleEligible` says IMS holds exactly one eligible export zero rate.
    */
-  exportZeroRate?: WcResolvedRateForDocument | null
+  exportZeroRate?: WcExportZeroRate | null
   /**
    * The MAPPED 0% rates the order's goods lines name (WooCommerce rate 182 "Taxes & Duties", for one). Used only when WooCommerce charged NO tax on the shipping, the shipping line names no rate of its own and the
    * order default does not reproduce that: the one 0% rate the order's own lines name then stands in for the rate the shipping line left out, rather than the invoice being held as unreconciled.
@@ -627,7 +631,9 @@ export function resolveWcShippingTaxRate(input: {
   // or the order default standing in for a rate the line does not name; a single rate the line itself names is left alone.
   const exportZero = input.exportZeroRate
   if (exportZero && reportedTax.eq(0) && reproducesTax(net, exportZero.taxRateValue, reportedTax, input.currency)) {
-    const tied = distinctTypes.size > 1 && distinctTypes.has(exportZero.accountingTaxType)
+    // A tie that does not name the export type is taken only when every tied rate is 0% and there is exactly one eligible export zero rate to take.
+    const tied = distinctTypes.size > 1
+      && (distinctTypes.has(exportZero.accountingTaxType) || (exportZero.soleEligible === true && matching.every((rate) => rate.taxRateValue === 0)))
     const defaultStandsIn = distinctTypes.size === 0 && reproducesTax(net, input.orderDefault.taxRateValue, reportedTax, input.currency)
     if (tied || defaultStandsIn) {
       return { taxType: exportZero.accountingTaxType, taxRateId: exportZero.taxRateId ?? null, rateValue: exportZero.taxRateValue, resolved: true, contributingRateCount: contributing.size }
@@ -817,14 +823,14 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     : null
 
   // The ZERORATEDOUTPUT 0% rate untaxed shipping posts on when the destination is outside the UK and the EU (lib/tax/export-shipping-zero-rate.ts). Not read for any other destination.
-  let exportZeroRate: WcResolvedRateForDocument | null = null
+  let exportZeroRate: WcExportZeroRate | null = null
   if (isExportDestination(destCountry)) {
     const rows = await db.taxRate.findMany({
       where: { active: true, accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
       select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
     })
     const picked = pickExportZeroRate(rows.map((r) => ({ ...r, rate: Number(r.rate) })))
-    if (picked) exportZeroRate = { taxRateId: picked.id, accountingTaxType: picked.accountingTaxType, taxRateValue: picked.rate, source: 'mapped' }
+    if (picked) exportZeroRate = { taxRateId: picked.id, accountingTaxType: picked.accountingTaxType, taxRateValue: picked.rate, source: 'mapped', soleEligible: eligibleExportZeroRates(rows.map((r) => ({ ...r, rate: Number(r.rate) }))).length === 1 }
   }
 
   const orderDefaultCtx = {

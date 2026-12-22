@@ -71,30 +71,20 @@ export function evaluateSubledgerCrossCheck(input: {
   journalCount: number
   ledgerRowCount: number
   unreadableJournalCount: number
-  compactedJournalCount?: number
-  notLiveJournalCount?: number
-  notLiveNet?: number
-  preCutInJournalCount?: number
-  otherAccountJournalCount?: number
+  compactedJournalCount: number
+  notLiveJournalCount: number
+  notLiveNet: number
+  preCutInJournalCount: number
+  otherAccountJournalCount: number
 }): SubledgerCrossCheck {
-  const compactedJournalCount = input.compactedJournalCount ?? 0
-  const notLiveJournalCount = input.notLiveJournalCount ?? 0
-  const notLiveNet = input.notLiveNet ?? 0
-  const preCutInJournalCount = input.preCutInJournalCount ?? 0
-  const otherAccountJournalCount = input.otherAccountJournalCount ?? 0
   // The sub-ledger holds a row for every journal that was queued, whether or not it later posted, so the ledger side is compared with
   // the live journals PLUS the not-live ones that are reported beside them.
-  const delta = Math.round((input.ledgerNet - (input.queuedNet + notLiveNet)) * 1_000_000) / 1_000_000
+  const delta = Math.round((input.ledgerNet - (input.queuedNet + input.notLiveNet)) * 1_000_000) / 1_000_000
   // Each journal is posted at 2dp and each row recorded at up to 6dp, so half a penny per posting is the rounding the two can differ by.
-  const tolerance = Math.round((0.005 * (input.journalCount + notLiveJournalCount + input.ledgerRowCount) + 0.01) * 100) / 100
-  const inconclusive = otherAccountJournalCount > 0
+  const tolerance = Math.round((0.005 * (input.journalCount + input.notLiveJournalCount + input.ledgerRowCount) + 0.01) * 100) / 100
+  const inconclusive = input.otherAccountJournalCount > 0
   return {
     ...input,
-    compactedJournalCount,
-    notLiveJournalCount,
-    notLiveNet,
-    preCutInJournalCount,
-    otherAccountJournalCount,
     delta,
     tolerance,
     inconclusive,

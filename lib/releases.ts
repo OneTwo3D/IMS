@@ -17,7 +17,7 @@ export const RELEASES: AppRelease[] = [
     version: '10.9.0',
     date: '2026-12-22',
     title: 'Scanner app download, staff PINs and scrap reasons; WooCommerce orders paid straight to completed; safer repeats',
-    summary: 'Minor release with one additive, expand-only migration and no required operator action. Staff sign in on a scanner with their own PIN, the scanner app can be downloaded from Settings > Scanners once it is put on the server, scrap lists leave out reasons that only add stock, and WooCommerce orders that go straight to completed are released. The scanner API stays switched off by default.',
+    summary: 'Minor release with two additive, expand-only migrations and no required operator action. Staff sign in on a scanner with their own PIN, the scanner app can be downloaded from Settings > Scanners once it is put on the server, scrap lists leave out reasons that only add stock, and WooCommerce orders that go straight to completed are released. The scanner API stays switched off by default.',
     userMessage: 'IMS 10.9.0 lets every internal user set a scanner PIN on their Profile page, and lists only fitting reasons when you scrap stock.',
     userHighlights: [
       'Scanners: every internal user can set a PIN on their Profile page and sign in with it on any paired scanner. What is done is recorded in their name.',
@@ -29,7 +29,7 @@ export const RELEASES: AppRelease[] = [
       'A barcode can no longer be given to two products in its 12-digit and 13-digit spellings.',
     ],
     technicalHighlights: [
-      'Migration: stock adjustment reasons get a direction (default Both; "Found stock" becomes Adds stock).',
+      'Migrations: shipments get an accounting release-only flag (default off), and stock adjustment reasons get a direction (default Both; "Found stock" becomes Adds stock).',
       'Accounting daily batch: deferred revenue of orders with nothing to ship is released once, dated by the completion, including orders already left that way.',
       'Quick moves, bulk adjustments and scanner writes: a repeat finishes follow-up work an interruption left open and books nothing more; two requests with one requestId cannot both book.',
       'Qoblex delta sync: resumed documents are compared with the current Qoblex document before anything is booked, and a receipt is booked on the line its order line became.',

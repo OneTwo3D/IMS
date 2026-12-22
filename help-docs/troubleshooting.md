@@ -163,7 +163,7 @@ The card shows only categories your role may act on, and its counts are cached f
 
 ### Xero: an export order is held because its shipping could not be given one 0% tax type
 - A WooCommerce order sent outside the UK and the EU, with no tax charged on the shipping, could match two active 0% rates (for example "Taxes & Duties" on No VAT and "Zero Rated (0%)" on ZERORATEDOUTPUT). IMS now posts that untaxed shipping on the active 0% rate whose Xero type is **ZERORATEDOUTPUT**. UK and EU orders are not changed, and neither is shipping that WooCommerce taxed or that names a single rate itself.
-- This needs an active, non-reverse-charge 0% rate with the Xero type ZERORATEDOUTPUT. Without one, the shipping resolves as before and the order stays held.
+- This needs an active, non-reverse-charge 0% rate with the Xero type ZERORATEDOUTPUT. Without one, the shipping resolves as before and the order stays held. When the two or more 0% rates the shipping line names do not include ZERORATEDOUTPUT (for example No VAT and Exempt), IMS uses the ZERORATEDOUTPUT rate only if exactly one active rate qualifies; with several it keeps the order held.
 - A held order is rebuilt when WooCommerce touches it again (a webhook redelivery, the modified-order poll, or an edit or note on the order); the rebuilt invoice then posts normally.
 
 ### "N tax rates differ from the live Xero definition" (amber banner)

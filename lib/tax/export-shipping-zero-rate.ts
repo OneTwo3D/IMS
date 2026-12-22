@@ -35,13 +35,17 @@ export type ExportZeroRateCandidate = {
   countryCode: string | null
 }
 
+export function eligibleExportZeroRates<T extends ExportZeroRateCandidate>(rates: readonly T[]): T[] {
+  return rates.filter((r) => r.active && !r.reverseCharge && Math.abs(r.rate) < 1e-9 && (r.accountingTaxType ?? '').trim() === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)
+}
+
 /**
  * The one rate untaxed export shipping posts on: an active, non-reverse-charge 0% rate whose Xero type is ZERORATEDOUTPUT.
  * Several such rows (the store's 0% rates share the one Xero type) are told apart without a guess: global (no country) first,
  * then the UK one, then the lowest id. Null when IMS holds none (the shipping resolution then behaves exactly as before).
  */
 export function pickExportZeroRate<T extends ExportZeroRateCandidate>(rates: readonly T[]): T | null {
-  const matching = rates.filter((r) => r.active && !r.reverseCharge && Math.abs(r.rate) < 1e-9 && (r.accountingTaxType ?? '').trim() === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)
+  const matching = eligibleExportZeroRates(rates)
   if (matching.length === 0) return null
   const rank = (r: T): number => ((r.countryCode ?? '').trim() === '' ? 0 : r.countryCode!.trim().toUpperCase() === 'GB' ? 1 : 2)
   return [...matching].sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0]
