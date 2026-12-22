@@ -2254,7 +2254,7 @@ async function collectDuplicateSyncLogReferences(
     group = null
   }
 
-  const readAfter = (position: Record<string, unknown>[], take: number): Promise<DuplicateCandidateLog[]> =>
+  const readDuplicateCandidatesAfter = (position: Record<string, unknown>[], take: number): Promise<DuplicateCandidateLog[]> =>
     client.accountingSyncLog.findMany({
       where: { AND: [eligible, { externalTransactionId: { not: null } }, ...position] },
       orderBy: [{ connector: 'asc' }, { externalTransactionId: 'asc' }, { id: 'asc' }],
@@ -2275,13 +2275,13 @@ async function collectDuplicateSyncLogReferences(
   let last: DuplicateCandidateLog | null = null
   for (;;) {
     const page: DuplicateCandidateLog[] = last
-      ? await readAfter([
+      ? await readDuplicateCandidatesAfter([
           { connector: last.connector, externalTransactionId: { gte: last.externalTransactionId } },
           { OR: [{ externalTransactionId: { gt: last.externalTransactionId } }, { id: { gt: last.id } }] },
         ], pageSize)
-      : await readAfter([], pageSize)
+      : await readDuplicateCandidatesAfter([], pageSize)
     if (last && page.length < pageSize) {
-      page.push(...await readAfter([{ connector: { gt: last.connector } }], pageSize - page.length))
+      page.push(...await readDuplicateCandidatesAfter([{ connector: { gt: last.connector } }], pageSize - page.length))
     }
 
     for (const log of page) {
