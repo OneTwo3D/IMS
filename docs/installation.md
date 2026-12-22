@@ -2604,10 +2604,9 @@ The recorder pages the open orders exactly as the import does (`status=processin
 
 In replay mode the fake store serves the recorded orders and answers the page past the last exactly as the real store did; IMS is given one product per recorded catalogue SKU (stock on every other SKU, so some orders allocate and some wait), one FX rate per foreign-currency order at the rate the store stamped on it, and **no tax-rate mapping except those in a `--tax-map` file**, so any other real rate id reaches IMS's own resolver and the run is RED for the substituted rate. Give it the mappings the deployment will hold, keyed by the recorded WooCommerce rate id, with the IMS rate's name; `ratePct` creates a rate the seed does not hold, and `accountingTaxType` sets the accounting type (match the deployment, or a hold the deployment would have can be missed):
 
-```json
-{ "112": { "name": "UK Standard Rate (20%)" }, "182": { "name": "Taxes & Duties", "ratePct": 0, "accountingTaxType": "NONE" } }
-```
- `--accounting xero` switches the connector on in the throwaway database as settings only (no credential, no network; the outbound hold would refuse a send) to show what the import queues. The report gains a **Recorded-store evidence** section with seven numbered points, counts only, each marked VERIFIED, PARTLY (with the stated limit) or NOT-VERIFIABLE-HERE; a point is never a silent pass.
+For example `{"112": {"name": "UK Standard Rate (20%)"}, "182": {"name": "Taxes & Duties", "ratePct": 0, "accountingTaxType": "NONE"}}`.
+
+`--accounting xero` switches the connector on in the throwaway database as settings only (no credential, no network; the outbound hold would refuse a send) to show what the import queues. The report gains a **Recorded-store evidence** section with seven numbered points, counts only, each marked VERIFIED, PARTLY (with the stated limit) or NOT-VERIFIABLE-HERE; a point is never a silent pass.
 
 What a replay still cannot show: refunds embedded in a payload, bundle or composite products and coupons (only if the recording holds an order with them: the report counts them), whether the real first load will hold every SKU, the real invoice-number format (the value is replaced; the import needs it present, and holds the invoice when it is absent), and the WooCommerce tax-rate writer (`woo:tax-plan`), which writes to the store and is never run here. `scripts/copy-tax-rates.ts` copies IMS rates between IMS databases; it is not a WooCommerce rate copy.
 

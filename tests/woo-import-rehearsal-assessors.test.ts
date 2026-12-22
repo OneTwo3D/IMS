@@ -407,7 +407,7 @@ test('invoices and tax rates: a store-credit order without an invoice number is 
   for (const marker of [STORE_CREDIT_NOT_RELEASABLE_GATE, 'wc_store_credit_invoice_withheld']) {
     const result = assessInvoicesAndTaxRates({ logs: [waiting(7), log(marker, 7), waiting(8)], ordersExamined: 2 })
     assert.equal(result.assessment.ok, false, marker)
-    assert.match(result.assessment.failures.join('; '), /held for good.*order\(s\) 7\. IMS will NOT release.*by hand/, marker)
+    assert.match(result.assessment.failures.join('; '), /held for good.*order\(s\) 7\. BEFORE acting on this: check whether.*IMS will NOT release.*by hand/, marker)
     assert.deepEqual(result.notReleasable, [7])
     assert.deepEqual(result.heldOrders, [7])
     assert.deepEqual(result.awaitingNumber, [8], 'only the order without store credit releases on its own')

@@ -15,6 +15,7 @@
  * The rehearsal reuses the fresh-install rehearsal's step, teardown and guard types so the two reports
  * read the same way.
  */
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import {
   REHEARSAL_EXIT,
   type Assessment,
@@ -431,8 +432,9 @@ export const INVOICE_AWAITING_NUMBER_ACTION = 'sales_invoice_number_unavailable'
 /** The exceptions-row gate the import records for a store-credit order whose invoice is parked without a number: IMS never releases it. */
 export const STORE_CREDIT_NOT_RELEASABLE_GATE = 'SC_HELD_INVOICE_NOT_RELEASABLE'
 
-export const STORE_CREDIT_NOT_RELEASABLE_GUIDANCE =
-  'IMS will NOT release these invoices, even once WooCommerce numbers the order: post each by hand in the accounting system once the number exists, with the store credit settled, and mark its sync row handled on Sync > Sync exceptions.'
+export const STORE_CREDIT_NOT_RELEASABLE_GUIDANCE = withLedgerCheck(
+  'IMS will NOT release these invoices, even once WooCommerce numbers the order: post each by hand in the accounting system once the number exists, with the store credit settled, and mark its sync row handled on Sync > Sync exceptions.',
+)
 
 export type TaxLogFact = { action: string; externalOrderId: number | null; externalTaxRateId: number | null }
 
