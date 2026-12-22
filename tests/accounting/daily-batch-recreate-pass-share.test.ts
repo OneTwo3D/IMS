@@ -678,7 +678,8 @@ function scheduleDailyBatchOn(connector: 'xero' | null): void {
 // by `connector`, still computes a per-ledger share from the pass history, and still reports a
 // foreign share nobody is scheduled to rebuild — and with rows stamped by a connector this build no
 // longer registers possibly surviving in a database, that reporting path is what an operator would
-// meet. It is UNTESTED until a second connector is registered.
+// meet. The writers' half is UNTESTED until a second connector is registered; the sweep's read of the other
+// ledger's journal is covered by a seeded row in daily-batch-recreate-persisted-ref.test.ts.
 //
 // What is KEPT below and above: every case that needs one ledger only — the rounded-to-zero rule, the
 // rebuild-re-points-the-evidence rule, and the retention-window bucket rules.

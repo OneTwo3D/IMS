@@ -56,6 +56,7 @@ function matchesRef(value: string, condition: RefCondition | undefined): boolean
  * "no live log" — the direction that double-posts a journal).
  */
 type LogWhere = {
+  id?: { in?: string[] }
   connector?: string
   type?: string
   status?: { in?: string[] }
@@ -63,7 +64,28 @@ type LogWhere = {
   OR?: Array<{ referenceId?: RefCondition }>
 }
 
+/**
+ * A seeded row's identity: its own id, or one minted once per row object. It does not depend on which
+ * query returned the row or where it stood in the result, and it cannot collide with the `log-N` ids
+ * that `create` hands out.
+ */
+const seededIds = new WeakMap<SyncLogRow, string>()
+let seededIdCount = 0
+function logIdOf(row: SyncLogRow): string {
+  if (row.id !== undefined) return row.id
+  let id = seededIds.get(row)
+  if (!id) {
+    id = `seeded-${++seededIdCount}`
+    seededIds.set(row, id)
+  }
+  return id
+}
+
+/** Every `where` the sweep has asked `accountingSyncLog.findMany` for, in order. */
+const logQueries: LogWhere[] = []
+
 function matchesLog(row: SyncLogRow, where: LogWhere): boolean {
+  if (where.id?.in && !where.id.in.includes(logIdOf(row))) return false
   if (where.connector && row.connector !== where.connector) return false
   if (where.type && row.type !== where.type) return false
   if (where.status?.in && !where.status.in.includes(row.status)) return false
@@ -105,7 +127,7 @@ mock.module('@/lib/connectors/xero/books-lock-date', {
 mock.module('@/lib/db', {
   namedExports: {
     db: {
-      setting: { findUnique: async () => null },
+      setting: { findUnique: async () => null, findMany: async () => [] },
       // o3d-19gy: the daily batch stamps the connection it was composed against onto each queued
       // payload, so the double has to have one — a batch built against no connection would be a
       // different scenario from the one these tests are about.
@@ -127,15 +149,17 @@ mock.module('@/lib/db', {
           syncLogs.filter((row) => matchesLog(row, where)).length,
         // o3d-o97 r6: the Xero sweep no longer filters by status in the query — it READS the rows
         // and judges them, so a cancelled row can no longer vanish from the probe's result set.
-        findMany: async ({ where }: { where: LogWhere }) =>
-          syncLogs.filter((row) => matchesLog(row, where)).map((row, index) => ({
-            id: row.id ?? `log-${index}`,
+        findMany: async ({ where }: { where: LogWhere }) => {
+          logQueries.push(where)
+          return syncLogs.filter((row) => matchesLog(row, where)).map((row) => ({
+            id: logIdOf(row),
             referenceId: row.referenceId,
             status: row.status,
             externalTransactionId: row.externalTransactionId ?? null,
             abandonedBeforeRemoteCall: row.abandonedBeforeRemoteCall ?? null,
             settlementBasis: row.settlementBasis ?? null,
-          })),
+          }))
+        },
       },
       $transaction: async (fn: (client: unknown) => Promise<unknown>) => fn(tx),
     },
@@ -184,6 +208,7 @@ function reset() {
   created.length = 0
   cogsMovements.length = 0
   repointed.length = 0
+  logQueries.length = 0
 }
 
 /** A batch that started 2026-07-20 and stamped this row after UTC midnight. */
@@ -200,14 +225,16 @@ const XERO_B_REF = 'B-2026-07-20-1a2b3c4d'
  * now asks that history how much of the cumulative figure THIS batch carried, so a fixture that
  * carries an amount and no history is not a row either writer can produce — it is a pre-column row,
  * and those have their own tests below.
+ *
+ * A pass names the journal of the batch it ran under, so two batches never share a `syncLogId`.
  */
 function a2Passes(
-  connector: 'xero',
+  connector: 'xero' | 'quickbooks',
   ...entries: Array<{ amount: number; batchRef: string | null; syncLogId?: string | null }>
 ): Array<Record<string, unknown>> {
   return entries.map((entry, index) => ({
     amount: entry.amount.toFixed(4),
-    syncLogId: entry.syncLogId === undefined ? `a2-log-${index + 1}` : entry.syncLogId,
+    syncLogId: entry.syncLogId === undefined ? `a2-journal-${entry.batchRef ?? 'unbatched'}-${index + 1}` : entry.syncLogId,
     connector,
     accountCode: '631',
     batchRef: entry.batchRef,
@@ -225,6 +252,10 @@ function a2Passes(
  * fixture in this file described that connector's batch with passes written by the Xero writer. That is a
  * row neither writer can produce, and it is exactly the state the ledger filter refuses, so those
  * fixtures would have measured the refusal instead of the behaviour they are about.
+ *
+ * WHAT THIS HELPER CANNOT SHOW. Its one pass is all of the row's amount, so the batch's share and the
+ * row's running total are the same number, and nothing in this file that uses it tells the two apart.
+ * daily-batch-recreate-pass-share.test.ts is where share against cumulative is proved.
  */
 function onePass(
   batchRef: string,
@@ -241,7 +272,7 @@ function onePass(
 test('Xero: a midnight-crossing A1/A2/B row whose log is live under the PERSISTED ref is NOT recreated (o3d-0qoo)', async () => {
   reset()
   salesOrderRows.a1 = [{ revenueDeferredDate: STAMP_NEXT_DAY, revenueDeferredBatchRef: XERO_A1_REF, unearnedRevenueAmount: 120 }]
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
+  salesOrderRows.a2 = [{ id: 'so-a2-1', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
   shipmentRows = [{ id: 'ship-1', shipmentJournalDate: STAMP_NEXT_DAY, shipmentJournalBatchRef: XERO_B_REF, revenueRecognizedAmount: 60, cogsBatchAmount: 40 }]
   // The batches ARE in the ledger — under their own 2026-07-20 identity, not the stamp's.
   syncLogs = [
@@ -327,7 +358,7 @@ test('Xero: a legacy A2 row with a cumulative amount and no pass history is REFU
 
 test('Xero: a legacy row still sees a digest-suffixed live log for its derived date (scjz.37, o3d-0qoo)', async () => {
   reset()
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: null, allocationBatchAmount: 80 }]
+  salesOrderRows.a2 = [{ id: 'so-a2-2', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: null, allocationBatchAmount: 80 }]
   syncLogs = [{ connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: 'A2-2026-07-21-deadbeef', status: 'SYNCED' }]
 
   const refusals = await runXeroSweep()
@@ -434,8 +465,8 @@ test('Xero: a SPLIT Group B batch recreates only the missing half, with only its
 test('Xero: a SPLIT A2 batch recreates only the missing half (o3d-0qoo r1)', async () => {
   reset()
   salesOrderRows.a2 = [
-    { inventoryAllocatedDate: new Date('2026-07-20T09:00:00.000Z'), inventoryAllocatedBatchRef: 'A2-2026-07-20-aaaaaaaa', allocationBatchAmount: 80, allocationBatchPasses: onePass('A2-2026-07-20-aaaaaaaa', 80, 'xero') },
-    { inventoryAllocatedDate: new Date('2026-07-20T19:00:00.000Z'), inventoryAllocatedBatchRef: 'A2-2026-07-20-bbbbbbbb', allocationBatchAmount: 15, allocationBatchPasses: onePass('A2-2026-07-20-bbbbbbbb', 15, 'xero') },
+    { id: 'so-a2-3', inventoryAllocatedDate: new Date('2026-07-20T09:00:00.000Z'), inventoryAllocatedBatchRef: 'A2-2026-07-20-aaaaaaaa', allocationBatchAmount: 80, allocationBatchPasses: onePass('A2-2026-07-20-aaaaaaaa', 80, 'xero') },
+    { id: 'so-a2-4', inventoryAllocatedDate: new Date('2026-07-20T19:00:00.000Z'), inventoryAllocatedBatchRef: 'A2-2026-07-20-bbbbbbbb', allocationBatchAmount: 15, allocationBatchPasses: onePass('A2-2026-07-20-bbbbbbbb', 15, 'xero') },
   ]
   syncLogs = [{ connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: 'A2-2026-07-20-aaaaaaaa', status: 'PENDING' }]
 
@@ -444,6 +475,10 @@ test('Xero: a SPLIT A2 batch recreates only the missing half (o3d-0qoo r1)', asy
   assert.equal(created.length, 1)
   assert.equal(created[0].referenceId, 'A2-2026-07-20-bbbbbbbb')
   assert.match(String(created[0].payload.narration), /1 order\(s\), £15\.00/)
+  // The evidence is re-pointed on the missing half's order only, and at the journal just minted.
+  assert.deepEqual(repointed.map((write) => write.id), [(salesOrderRows.a2[1] as { id: string }).id])
+  const [pass] = repointed[0].data.allocationBatchPasses as Array<{ syncLogId: string }>
+  assert.equal(pass.syncLogId, 'log-1')
 })
 
 // --- The mirror image: the scjz.37 digest probe must SURVIVE for derived identities ---
@@ -456,7 +491,7 @@ test('Xero: a LEGACY row on the same date as a live digest-suffixed log is still
   // double-post a journal already in the ledger, which is the failure the narrowing must
   // not cause.
   salesOrderRows.a1 = [{ revenueDeferredDate: new Date('2026-07-20T09:00:00.000Z'), revenueDeferredBatchRef: null, unearnedRevenueAmount: 120 }]
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: new Date('2026-07-20T09:00:00.000Z'), inventoryAllocatedBatchRef: null, allocationBatchAmount: 80 }]
+  salesOrderRows.a2 = [{ id: 'so-a2-5', inventoryAllocatedDate: new Date('2026-07-20T09:00:00.000Z'), inventoryAllocatedBatchRef: null, allocationBatchAmount: 80 }]
   shipmentRows = [{ id: 'ship-legacy', shipmentJournalDate: new Date('2026-07-20T09:00:00.000Z'), shipmentJournalBatchRef: null, revenueRecognizedAmount: 60, cogsBatchAmount: 40 }]
   syncLogs = [
     { connector: 'xero', type: 'DAILY_BATCH_REVENUE_DEFERRAL', referenceId: 'A1-2026-07-20-aaaaaaaa', status: 'SYNCED' },
@@ -569,7 +604,7 @@ test('o3d-o97 r3: a FULLY REFUNDED order never has its A2 journal recreated', as
   ] as const) {
     reset()
     salesOrderRows.a2 = [{
-      inventoryAllocatedDate: STAMP_NEXT_DAY,
+      id: 'so-a2-6', inventoryAllocatedDate: STAMP_NEXT_DAY,
       inventoryAllocatedBatchRef: ref,
       allocationBatchAmount: 80,
       allocationBatchPasses: onePass(ref, 80, label),
@@ -586,7 +621,7 @@ test('o3d-o97 r3: a FULLY REFUNDED order never has its A2 journal recreated', as
   // partially-refunded order still gets its missing journal rebuilt, for the full £80.
   reset()
   salesOrderRows.a2 = [{
-    inventoryAllocatedDate: STAMP_NEXT_DAY,
+    id: 'so-a2-7', inventoryAllocatedDate: STAMP_NEXT_DAY,
     inventoryAllocatedBatchRef: XERO_A2_REF,
     allocationBatchAmount: 80,
     allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero'),
@@ -623,7 +658,7 @@ test('o3d-o97 r3: a FULLY REFUNDED order never has its A2 journal recreated', as
 
 test('Xero: a CANCELLED A2 log blocks the rebuild and is REPORTED, not silently skipped (o3d-o97 r6)', async () => {
   reset()
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
+  salesOrderRows.a2 = [{ id: 'so-a2-8', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
   // Cancelled with NO record of why: the row does not say the remote call was never made, so it may
   // already be in the ledger.
   syncLogs = [{ connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: XERO_A2_REF, status: 'CANCELLED', id: 'log-a2-J' }]
@@ -651,7 +686,7 @@ test('Xero: a CANCELLED Group B log blocks the rebuild AND its DISPATCH subledge
 
 test('Xero: a CANCELLED log the orphan sweep recorded as PRE-CALL is still rebuilt, for its own amount (o3d-o97 r6)', async () => {
   reset()
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
+  salesOrderRows.a2 = [{ id: 'so-a2-9', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
   // `abandonedBeforeRemoteCall` is written ONLY by cancelOrphanedRowsUnderLock, whose predicate is
   // `status = 'PENDING'` — provably pre-call, nothing was sent. That is positive evidence, so the
   // journal genuinely is in no ledger and the batch may be raised.
@@ -668,7 +703,7 @@ test('Xero: a CANCELLED log the orphan sweep recorded as PRE-CALL is still rebui
 
 test('Xero: an external transaction id outranks a pre-call claim written over the top of it (o3d-o97 r6)', async () => {
   reset()
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
+  salesOrderRows.a2 = [{ id: 'so-a2-10', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
   // The id exists only because the remote call RETURNED, so it is the ledger's own receipt. A row
   // that carries one and also claims to be pre-call is contradicting itself, and the receipt wins.
   syncLogs = [{
@@ -717,7 +752,7 @@ test('Xero: one cancelled split blocks only ITS half — the other half still re
 
 test('o3d-jit6 r2#2: a SYNCED row settled BY HAND blocks the rebuild and is REPORTED, not silently skipped', async () => {
   reset()
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
+  salesOrderRows.a2 = [{ id: 'so-a2-11', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
   syncLogs = [{
     connector: 'xero',
     type: 'DAILY_BATCH_INVENTORY_ALLOC',
@@ -745,7 +780,7 @@ test('o3d-jit6 r2#2: a SYNCED row the CONNECTOR wrote is still a silent skip', a
   // start reporting itself every day — a report every run for a batch that is genuinely fine is how a
   // real refusal stops being read.
   reset()
-  salesOrderRows.a2 = [{ inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
+  salesOrderRows.a2 = [{ id: 'so-a2-12', inventoryAllocatedDate: STAMP_NEXT_DAY, inventoryAllocatedBatchRef: XERO_A2_REF, allocationBatchAmount: 80, allocationBatchPasses: onePass(XERO_A2_REF, 80, 'xero') }]
   syncLogs = [{
     connector: 'xero',
     type: 'DAILY_BATCH_INVENTORY_ALLOC',
@@ -810,7 +845,7 @@ test('o3d-i0o6 r4: an A2 batch worth less than a PENNY is not rebuilt as a £0.0
   ] as const) {
     reset()
     salesOrderRows.a2 = [{
-      inventoryAllocatedDate: STAMP_NEXT_DAY,
+      id: 'so-a2-13', inventoryAllocatedDate: STAMP_NEXT_DAY,
       inventoryAllocatedBatchRef: ref,
       allocationBatchAmount: 0.004,
       allocationBatchPasses: onePass(ref, 0.004, label),
@@ -821,4 +856,34 @@ test('o3d-i0o6 r4: an A2 batch worth less than a PENNY is not rebuilt as a £0.0
     assert.deepEqual(created, [], `${label}: a batch worth £0.00 must raise no journal`)
     assert.deepEqual(refusals, [], `${label}: and nothing is refused — the history answered clearly`)
   }
+})
+
+test('Xero: a pass on another ledger has its journal looked up BY ID, and only that one', async () => {
+  // A row stamped by a connector this build no longer registers can survive in a database. Its batch is
+  // never rebuilt here, but the sweep reads its journal to say what stands, across every connector.
+  reset()
+  const foreignRef = 'A2-2026-07-19-0f0f0f0f'
+  salesOrderRows.a2 = [{
+    id: 'so-two-ledgers',
+    orderNumber: 'SO-TWO-LEDGERS',
+    inventoryAllocatedDate: STAMP_NEXT_DAY,
+    inventoryAllocatedBatchRef: XERO_A2_REF,
+    allocationBatchAmount: 105,
+    allocationBatchPasses: [
+      ...a2Passes('quickbooks', { amount: 25, batchRef: foreignRef, syncLogId: 'other-ledger-journal' }),
+      ...a2Passes('xero', { amount: 80, batchRef: XERO_A2_REF, syncLogId: 'this-ledger-journal' }),
+    ],
+  }]
+  syncLogs = [
+    { id: 'this-ledger-journal', connector: 'xero', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: XERO_A2_REF, status: 'SYNCED' },
+    { id: 'other-ledger-journal', connector: 'quickbooks', type: 'DAILY_BATCH_INVENTORY_ALLOC', referenceId: foreignRef, status: 'FAILED' },
+  ]
+
+  const refusals = await runXeroSweep()
+
+  assert.deepEqual(created, [])
+  assert.deepEqual(logQueries.filter((where) => where.id), [{ id: { in: ['other-ledger-journal'] } }],
+    'one read, narrowed to the foreign journals named by the passes')
+  assert.equal(refusals.length, 1)
+  assert.match(refusals[0], /FAILED/)
 })

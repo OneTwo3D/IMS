@@ -1297,6 +1297,10 @@ const UNSUBSTITUTED_NORMALISATION = (value: string) => COLLAPSE_EXPRESSION(`lowe
  */
 const PINNED_UNSUBSTITUTED_FOLD = (value: string) => {
   const stripped = FOLD_EXPRESSION(value).replace(`replace(replace(${value}, $2, $3), $4, $5)`, value)
+  // A string `.replace` whose pattern is absent changes nothing, and a fold that substituted by other
+  // means (`translate`, say) would then pass the two checks below with its substitutions still in it.
+  assert.notEqual(stripped, FOLD_EXPRESSION(value),
+    `the substitution pair to strip was not found in the fold, which reads: ${stripped}`)
   assert.ok(!stripped.includes('replace('),
     `the substitutions really were stripped from the fold, leaving: ${stripped}`)
   assert.ok(stripped.includes(COLLATION_PIN),
@@ -1323,13 +1327,19 @@ async function caseMappingContext(tx: Tx) {
 /**
  * o3d-11rf r13 — AN UNDEMONSTRABLE HISTORICAL DEFECT IS ANNOUNCED, NOT SKIPPED AND NOT FAILED.
  *
+ * PER CHARACTER, so that a part that cannot be demonstrated is announced too: on a UTF-8 ctype the old
+ * spelling is still wrong about U+0130 and no longer about U+212A.
+ *
  * On an ICU database the pre-r11 spelling agrees with JavaScript on both characters, so there is no
  * old defect left to measure there. That must not fail (the query is fine and is proved fine by the
  * pinned-unsubstituted rival above) and it must not pass in silence either, because a reader of a
  * green log would otherwise believe the historical evidence was collected. Same three channels as
  * `skipUnprovenLocaleHalf`, without the skip: the test goes on to prove the property that does hold.
  */
-function announceUndemonstrable(what: string, context: string) {
+function announceUndemonstrable(what: string, characters: readonly string[], context: string) {
+  if (characters.length === 0) return
+  const labels = CASE_FOLD_CHARACTERS.filter((c) => characters.includes(c.character)).map((c) => c.label)
+  what = `${what} on ${labels.join(' and ')}`
   const message = `${what} cannot be demonstrated on this database (${context}): its own lower() `
     + 'already agrees with JavaScript on those characters. The pinned-but-unsubstituted rival was '
     + 'used instead, which fails identically on every ctype, so the property IS proved here — only '
@@ -1535,15 +1545,23 @@ test('o3d-11rf r11: a KELVIN SIGN and a DOTTED CAPITAL I derive the SAME keys in
     assert.ok(observed && typeof observed.unpinnedFold === 'string',
       `${label} — what the unpinned fold does here was measured`)
   }
-  if (historicallyWrong.length === 0) {
-    announceUndemonstrable('the pre-r11 unpinned fold defect', context)
-  } else {
-    for (const fixture of historicallyWrong) {
-      assert.ok(CASE_FOLD_CHARACTERS.some((c) => fixture.token.includes(c.character)),
-        `the pre-r11 spelling is wrong here only about the substituted characters, not ${fixture.label} `
-        + `(${context})`)
-    }
+  // AND IT IS WRONG ONLY THROUGH THAT ONE CHARACTER. Each fixture's old derivation must be exactly what
+  // follows from what the unpinned fold was measured to do to the fixture's own substituted character,
+  // with everything else in the token (already lower case ASCII) left alone and then collapsed.
+  for (const fixture of fixtures) {
+    const folded = folds.find((row) => row.v === fixture.character)!.unpinnedFold
+    const explained = fixture.token.split(fixture.character).join(folded)
+      .replace(/[^a-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '') || null
+    assert.equal(derivations.find((row) => row.v === fixture.token)?.before, explained,
+      `${fixture.label} — the pre-r11 spelling derives something its lower() of the substituted `
+      + `character does not account for (${context})`)
   }
+  announceUndemonstrable(
+    'the pre-r11 unpinned fold defect',
+    CASE_FOLD_CHARACTERS.map((c) => c.character)
+      .filter((character) => !historicallyWrong.some((fixture) => fixture.character === character)),
+    context,
+  )
 
   assert.deepEqual(
     findings.filter((f) => f.code === CONTRADICTION).map((f) => f.accountingEventId).sort(),
@@ -1714,7 +1732,12 @@ test('o3d-11rf r11: the SQL per-part normalisation IS the TypeScript one, on eve
       `the pre-r11 spelling is wrong only about the substituted characters, never about ${character} `
       + `(${context})`)
   }
-  if (historical.rivalCharacters.length === 0) announceUndemonstrable('the pre-r11 unpinned fold defect', context)
+  announceUndemonstrable(
+    'the pre-r11 unpinned fold defect',
+    CASE_FOLD_CHARACTERS.map((c) => c.character)
+      .filter((character) => !historical.rivalCharacters.includes(JSON.stringify(character))),
+    context,
+  )
 
   for (const { character, label } of CASE_FOLD_CHARACTERS) {
     const [alone] = await Promise.resolve([typescriptPart(character)])
@@ -1725,7 +1748,7 @@ test('o3d-11rf r11: the SQL per-part normalisation IS the TypeScript one, on eve
 /**
  * o3d-11rf r12 (Codex r12, HIGH) — AND THE CLOSURE ABOVE WAS UNDER ONE LOCALE.
  *
- * r11 walked all 1,114,111 code points and proved the SQL per-part normalisation IS the TypeScript
+ * r11 walked all 1,112,063 code points and proved the SQL per-part normalisation IS the TypeScript
  * one. It walked them on THIS estate's database. `lower()` resolves the COLLATION of its argument,
  * which for a bare column is whatever the database was created with, so the proof was conditional on
  * a property of the installation that nothing in IMS enforced — and the r11 tests above used to SAY
