@@ -137,6 +137,90 @@ test('the gate also asks the connector\'s own read classification: a path the al
   assert.equal(mintsoftReadHopRefusal(base, { ...hop, url: new URL('https://api.example.test/api/Product/StockLevels?WarehouseId=6') }, (_method, path) => (path.endsWith('StockLevels') ? { class: 'write', label: 'x' } : { class: 'read', label: 'y' })), 'path')
 })
 
+test('NO mintsoft_client_id (production has none; the connector\'s stock read does not need it): credentials read with a null client, the key and address still required, a malformed id still refused', async () => {
+  const previous = process.env.SETTINGS_ENCRYPTION_KEY
+  process.env.SETTINGS_ENCRYPTION_KEY = 'k'.repeat(32)
+  try {
+    const mode: Row = { key: 'mintsoft_auth_mode', value: 'api_key' }
+    const key: Row = { key: 'mintsoft_static_api_key', value: encryptSettingValue('mintsoft_static_api_key', KEY) }
+    const expected = { ok: true, value: { baseUrl: 'https://api.example.test', apiKey: KEY, clientId: null } }
+    assert.deepEqual(await readMintsoftPackCredentials(dbDouble([mode, key]), {}), expected)
+    assert.deepEqual(await readMintsoftPackCredentials(dbDouble([mode, key, { key: 'mintsoft_client_id', value: '  ' }]), {}), expected, 'blank is not configured')
+    assert.deepEqual(await readMintsoftPackCredentials(dbDouble([mode, key, { key: 'mintsoft_client_id', value: '89a' }]), {}), { ok: false, reason: 'SOURCE_UNREADABLE' })
+    assert.deepEqual(await readMintsoftPackCredentials(dbDouble([mode]), {}), { ok: false, reason: 'VENDOR_AUTH_REFUSED' }, 'the key is still required')
+    assert.deepEqual(await readMintsoftPackCredentials(dbDouble([mode, key], []), {}), { ok: false, reason: 'SOURCE_UNREADABLE' }, 'the connection address is still required')
+  } finally {
+    if (previous === undefined) delete process.env.SETTINGS_ENCRYPTION_KEY
+    else process.env.SETTINGS_ENCRYPTION_KEY = previous
+  }
+})
+
+test('WITHOUT a configured client the rows must still name ONE client (stock and product rows); a mixed or invalid ClientId is unreadable', async () => {
+  const good = PROBE_WH6[0]!
+  const second = PROBE_WH6[1]!
+  const noClient = (rig: Rig) => createMintsoftReadPort({ readCredentials: async () => ({ ok: true, value: { baseUrl: rig.base, apiKey: KEY, clientId: null } }), env: E2E })
+  const cases: Array<[string, unknown[], boolean]> = [
+    ['one client', [good, second], true], ['two clients', [good, { ...second, ClientId: good.ClientId + 1 }], false],
+    ['no ClientId on a stock row', [{ ...good, ClientId: undefined }], false], ['ClientId a string', [{ ...good, ClientId: String(good.ClientId) }], false], ['ClientId zero', [{ ...good, ClientId: 0 }], false],
+  ]
+  for (const [label, body, readable] of cases) {
+    const rig = await double((_req, res) => json(res, body))
+    assert.equal((await noClient(rig).stockLevels('6')).ok, readable, label)
+  }
+  const page = async (rows: unknown[]) => noClient(await double((_req, res) => json(res, rows))).productPage(1, 100)
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', Bundle: false }])).ok, false, 'a product row that names no client has no identity')
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: null, Bundle: false }])).ok, false, 'a null client likewise')
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', ClientId: 89, Bundle: false }])).ok, true)
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', ClientId: 90, Bundle: false }])).ok, false, 'two clients')
+})
+
+// [mutation: the pinned client kept per response instead of per port; the pin taken before the response passed]
+test('WITHOUT a configured client ONE client is held for the whole port: across warehouses, pages, stock and product reads, and concurrent reads; a refused response pins nothing', async () => {
+  const good = PROBE_WH6[0]!
+  const other = good.ClientId + 1
+  // The client each answer names, by request order.
+  const portAnswering = async (clients: number[], clientId: string | null = null) => {
+    let next = 0
+    const rig = await double((req, res) => {
+      const client = clients[next++]!
+      const url = new URL(req.url!, 'http://x')
+      json(res, url.pathname.endsWith('/StockLevels')
+        ? [{ ...good, WarehouseId: Number(url.searchParams.get('WarehouseId')), ClientId: client }]
+        : [{ ID: 1, SKU: 'A', ClientId: client, Bundle: false }])
+    })
+    return createMintsoftReadPort({ readCredentials: async () => ({ ok: true, value: { baseUrl: rig.base, apiKey: KEY, clientId } }), env: E2E })
+  }
+  let port = await portAnswering([good.ClientId, other, good.ClientId])
+  assert.equal((await port.stockLevels('6')).ok, true)
+  assert.deepEqual(await port.stockLevels('5'), { ok: false, reason: 'SOURCE_UNREADABLE' }, 'another warehouse, another client')
+  assert.equal((await port.stockLevels('5')).ok, true, 'the retry names the pinned client')
+  port = await portAnswering([good.ClientId, other])
+  assert.equal((await port.productPage(1, 100)).ok, true)
+  assert.equal((await port.productPage(2, 100)).ok, false, 'another page, another client')
+  port = await portAnswering([good.ClientId, other])
+  assert.equal((await port.stockLevels('6')).ok, true)
+  assert.equal((await port.productPage(1, 100)).ok, false, 'stock then product')
+  port = await portAnswering([other, good.ClientId])
+  assert.equal((await port.productPage(1, 100)).ok, true)
+  assert.equal((await port.stockLevels('6')).ok, false, 'product then stock')
+  port = await portAnswering([good.ClientId, other])
+  const both = await Promise.all([port.stockLevels('6'), port.stockLevels('5')])
+  assert.deepEqual(both.map((r) => r.ok).sort(), [false, true], 'concurrent first reads cannot each pin their own')
+  // A response refused for another reason pins nothing.
+  let first = true
+  const rig = await double((_req, res) => {
+    json(res, first ? [{ ...good, ClientId: other }, { ...PROBE_WH6[1]!, ClientId: other, Bundle: 'no' }] : [good])
+    first = false
+  })
+  const fresh = createMintsoftReadPort({ readCredentials: async () => ({ ok: true, value: { baseUrl: rig.base, apiKey: KEY, clientId: null } }), env: E2E })
+  assert.equal((await fresh.stockLevels('6')).ok, false)
+  assert.equal((await fresh.stockLevels('6')).ok, true)
+  // Configured: unchanged. Each response is judged against the configured id alone, and a product row may name no client.
+  port = await portAnswering([other, Number(CLIENT)], CLIENT)
+  assert.equal((await port.stockLevels('6')).ok, false)
+  assert.equal((await port.productPage(1, 100)).ok, true)
+})
+
 // [mutation: the hopGate not handed to the seam / refuseRedirects removed]
 test('the seam is handed the gate and refuses redirects: a POST or /api/Auth hop is refused through the gate it was given', async () => {
   let seamOptions: Parameters<typeof import('../../lib/security/connector-fetch.ts').connectorFetch>[2] | undefined
@@ -294,7 +378,7 @@ test('the Mintsoft credentials: settings rows and the connection in a READ ONLY 
     }
     const bad: Array<[string, Row[] | Error, Row[] | undefined, string | undefined, string]> = [
       ['no key', [rows[0]!, rows[2]!], undefined, undefined, 'VENDOR_AUTH_REFUSED'], ['a blank key', [rows[0]!, { key: 'mintsoft_static_api_key', value: '   ' }, rows[2]!], undefined, undefined, 'VENDOR_AUTH_REFUSED'],
-      ['no client id', [rows[0]!, rows[1]!], undefined, undefined, 'SOURCE_UNREADABLE'], ['a client id of zero', [rows[0]!, rows[1]!, { key: 'mintsoft_client_id', value: '0' }], undefined, undefined, 'SOURCE_UNREADABLE'],
+      ['a client id of zero', [rows[0]!, rows[1]!, { key: 'mintsoft_client_id', value: '0' }], undefined, undefined, 'SOURCE_UNREADABLE'],
       ['a client id with letters', [rows[0]!, rows[1]!, { key: 'mintsoft_client_id', value: '89a' }], undefined, undefined, 'SOURCE_UNREADABLE'], ['a repeated row', [...rows, rows[0]!], undefined, undefined, 'SOURCE_UNREADABLE'],
       ['a row for another key', [...rows, { key: 'mintsoft_password', value: 'x' }], undefined, undefined, 'SOURCE_UNREADABLE'], ['a value that is not text', [rows[0]!, { key: 'mintsoft_static_api_key', value: 5 }, rows[2]!], undefined, undefined, 'SOURCE_UNREADABLE'],
       ['ciphertext that does not decrypt', [rows[0]!, { key: 'mintsoft_static_api_key', value: 'enc:setting:v1:AAAA' }, rows[2]!], undefined, undefined, 'SOURCE_UNREADABLE'],
