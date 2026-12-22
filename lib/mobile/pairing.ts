@@ -13,10 +13,15 @@ export const PAIRING_CODE_TTL_MS = 600_000
 export const PAIR_RATE_LIMIT = { max: 5, windowMs: 300_000 } as const
 /**
  * Shared caps that count FAILED attempts only (a valid code is never refused because of them, so a flood of bad guesses cannot
- * lock real pairing out): one across every caller, and a smaller one for callers with no known client IP.
+ * lock real pairing out through them): one across every caller, and a smaller one for callers with no known client IP.
  */
 export const PAIR_GLOBAL_RATE_LIMIT = { max: 300, windowMs: 300_000 } as const
 export const PAIR_NOIP_RATE_LIMIT = { max: 30, windowMs: 300_000 } as const
+/**
+ * Hard cap on EVERY well-formed code (right or wrong) from callers with no known client IP, taken before the code is looked up,
+ * so their guesses stop being evaluated once it is spent. Above the failure cap, so a valid code still pairs after that one is.
+ */
+export const PAIR_NOIP_ATTEMPT_LIMIT = { max: 60, windowMs: 300_000 } as const
 export const DEVICE_NAME_MAX_LENGTH = 60
 
 export const pairingTokenKey = (code: string) => `mobile-pair:${hashMobileSecret(code)}`
@@ -24,6 +29,7 @@ export const pairRateLimitKey = (ip: string) => `mobile-pair:${ip}`
 export const pairCodeRateLimitKey = (code: string) => `mobile-pair-code:${hashMobileSecret(code)}`
 export const PAIR_GLOBAL_RATE_LIMIT_KEY = 'mobile-pair-global'
 export const PAIR_NOIP_RATE_LIMIT_KEY = 'mobile-pair-noip'
+export const PAIR_NOIP_ATTEMPT_LIMIT_KEY = 'mobile-pair-noip-attempts'
 
 /** What a pairing code stores: who issued it, their sessionVersion and the instant, so a later logout or version bump voids it. */
 export type PairingCodeGrant = { u: string; v: number; t: number }
@@ -59,8 +65,8 @@ export function normalisePairingCode(raw: unknown): string | null {
 const tooMany = () => new MobileApiError(429, 'rate_limited', 'Too many pairing attempts. Try again in a few minutes.')
 
 /**
- * Throttle before the body is read: the caller's IP bucket, when there IS a client IP (an unknown IP is never pooled into one
- * shared attempt bucket). The shared failure-only caps are applied in pairDevice, after the code has been checked. Fail-closed.
+ * Throttle before the body is read: the caller's IP bucket, when there IS a client IP. The shared caps are applied in
+ * pairDevice: the hard cap for an unknown IP before the code is looked up, the failure-only ones after. Fail-closed.
  */
 export async function limitPairAttempts(ip: string | null): Promise<void> {
   if (!ip) return
@@ -96,6 +102,10 @@ export async function pairDevice(input: { code: unknown; deviceName: unknown; ip
   if (code) {
     const perCode = await checkRateLimit(pairCodeRateLimitKey(code), PAIR_RATE_LIMIT.max, PAIR_RATE_LIMIT.windowMs, { failClosed: true })
     if (!perCode.allowed) throw tooMany()
+    if (!input.ip) {
+      const attempts = await checkRateLimit(PAIR_NOIP_ATTEMPT_LIMIT_KEY, PAIR_NOIP_ATTEMPT_LIMIT.max, PAIR_NOIP_ATTEMPT_LIMIT.windowMs, { failClosed: true })
+      if (!attempts.allowed) throw tooMany()
+    }
   }
   const grant = code ? decodePairingGrant(await consumeAuthToken(pairingTokenKey(code))) : null
   const user = grant ? await db.user.findUnique({ where: { id: grant.u }, select: { id: true, active: true, role: true, sessionVersion: true, forceLogoutAt: true } }) : null

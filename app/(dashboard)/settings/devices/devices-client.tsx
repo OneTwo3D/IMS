@@ -5,12 +5,11 @@ import { useRouter } from 'next/navigation'
 import { Loader2, QrCode } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
-import { createPairingCode, revokeMobileDevice, setMobileDeviceRequirePin, setMobilePin } from '@/app/actions/mobile-devices'
+import { createPairingCode, revokeMobileDevice, setMobileDeviceRequirePin } from '@/app/actions/mobile-devices'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
+import { ScannerPinForm } from '@/components/profile/scanner-pin'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 
 type DeviceRow = { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean }
@@ -24,8 +23,6 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
   const [pairing, setPairing] = useState<Pairing | null>(null)
   const [secondsLeft, setSecondsLeft] = useState(0)
   const [error, setError] = useState('')
-  const [pin, setPin] = useState('')
-  const [pinMessage, setPinMessage] = useState('')
   const [pinOffDevice, setPinOffDevice] = useState<DeviceRow | null>(null)
 
   useEffect(() => {
@@ -61,13 +58,6 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
     const result = await runFresh(() => setMobileDeviceRequirePin(id, requirePin))
     if (!result.ok) setError('Could not change the PIN setting.')
     router.refresh()
-  })
-
-  const onSetPin = () => startTransition(async () => {
-    setPinMessage('')
-    const result = await runFresh(() => setMobilePin(pin))
-    if (result.ok) { setPin(''); setPinMessage('PIN saved.') }
-    else setPinMessage('message' in result && result.message ? result.message : 'Could not save the PIN.')
   })
 
   const expired = pairing !== null && secondsLeft === 0
@@ -163,16 +153,7 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
         </Table>
       </section>
 
-      <section className="max-w-sm space-y-3">
-        <h2 className="text-lg font-medium">Set scanner PIN</h2>
-        <p className="text-sm text-muted-foreground">
-          With a PIN you can sign in on a scanner you paired and act with your own role instead of the scanner default (Warehouse). A scanner with &quot;Ask for a PIN&quot; off ignores PIN sign-in. 6 to 12 digits, not all the same and not a straight run. Setting a new PIN signs you out of scanners.
-        </p>
-        <Label htmlFor="mobile-pin">New PIN</Label>
-        <Input id="mobile-pin" type="password" inputMode="numeric" autoComplete="new-password" value={pin} onChange={(event) => setPin(event.target.value)} />
-        <Button onClick={onSetPin} disabled={pending || pin.length === 0}>Save PIN</Button>
-        {pinMessage && <p role="status" className="text-sm">{pinMessage}</p>}
-      </section>
+      <ScannerPinForm />
     </div>
   )
 }
