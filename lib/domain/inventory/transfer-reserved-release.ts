@@ -24,7 +24,7 @@ export class TransferNeedsReservedConfirmation extends Error {
     super(
       `${warning.shortfalls.map((s) => `Insufficient stock for ${s.sku}: ${toDecimal(s.onHand).sub(s.reserved).toString()} available, ${s.requested} requested`).join('; ')}. `
       + `The other units are on hand but reserved for order(s) ${[...new Set(warning.releases.map((r) => r.orderRef))].join(', ')}: confirm releasing those reservations to transfer them.`
-      + [...new Set(warning.releases.filter((r) => r.sentToWarehouse).map((r) => r.orderRef))].map((ref) => ` ${sentToWarehouseLine(ref)}`).join(''),
+      + [...new Set(warning.releases.filter((r) => r.sentToWarehouse).map((r) => r.orderRef))].map((ref) => ` ${sentToWarehouseLine(ref)}`).join(''), // wms-connector-boundary-ok: 2026-12-22: order references and fixed English only
     )
     this.name = 'TransferNeedsReservedConfirmation'
   }
