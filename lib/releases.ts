@@ -14,6 +14,30 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.9.0',
+    date: '2026-12-22',
+    title: 'Scanner app download, staff PINs and scrap reasons; WooCommerce orders paid straight to completed; safer repeats',
+    summary: 'Minor release with one additive, expand-only migration and no required operator action. Staff sign in on a scanner with their own PIN, the scanner app can be downloaded from Settings > Scanners once it is put on the server, scrap lists leave out reasons that only add stock, and WooCommerce orders that go straight to completed are released. The scanner API stays switched off by default.',
+    userMessage: 'IMS 10.9.0 lets every internal user set a scanner PIN on their Profile page, and lists only fitting reasons when you scrap stock.',
+    userHighlights: [
+      'Scanners: every internal user can set a PIN on their Profile page and sign in with it on any paired scanner. What is done is recorded in their name.',
+      'Settings > Scanners: download the scanner app, or show a QR code to install it on a device. The link works for 15 minutes.',
+      'Stock adjustment reasons have a stock effect (Settings > Inventory). Scrap lists leave out reasons that only add stock.',
+      'WooCommerce orders that go straight from pending to completed with a paid date are released and completed. Orders with nothing to ship are marked Shipped without a shipment.',
+      'Transfers: after a dispatch releases reserved units, waiting orders are allocated from other warehouses straight away. Outstanding quantities allow for units the warehouse has already booked in.',
+      'Purchase orders: changing "Prices incl. VAT" is refused once goods, a bill or a warehouse notice exist.',
+      'A barcode can no longer be given to two products in its 12-digit and 13-digit spellings.',
+    ],
+    technicalHighlights: [
+      'Migration: stock adjustment reasons get a direction (default Both; "Found stock" becomes Adds stock).',
+      'Accounting daily batch: deferred revenue of orders with nothing to ship is released once, dated by the completion, including orders already left that way.',
+      'Quick moves, bulk adjustments and scanner writes: a repeat finishes follow-up work an interruption left open and books nothing more; two requests with one requestId cannot both book.',
+      'Qoblex delta sync: resumed documents are compared with the current Qoblex document before anything is booked, and a receipt is booked on the line its order line became.',
+      'WooCommerce import rehearsal: --vat-settings, stricter recording, and store-credit and IOSS data kept. Existing recordings must be made again to use this.',
+      'The scanner app is published by copying its release APK into scanner-app under UPLOAD_STORAGE_DIR; see docs/ops/goods-in-cambridge-rollout.md.',
+    ],
+  },
+  {
     version: '10.8.0',
     date: '2026-12-22',
     title: 'Hourly stock checks run every hour; interrupted stock and receipt bookings finish on a repeat; scanner API',

@@ -10,6 +10,94 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.9.0 - 2026-12-22
+
+### Fixed
+
+- Stock difference alerts offer the possible mis-booking hint only between two variants of one product, or when exactly one SKU is short and exactly one is over by that quantity.
+- Stock difference alert lines are listed by size of difference, largest first.
+- The Mintsoft stock check takes its firing time as soon as the scheduled job calls it, so a slow start no longer makes the next hourly firing skip.
+
+### Runbooks: goods-in rollout and the production tools checkout (documentation)
+- New runbook for setting up the Cambridge goods-in warehouse and switching on the scanner API.
+- The deployment guide now says how to update the checkout that operators run scripts from, including regenerating the database client.
+
+### Purchase order amendments, new-order freight figure and transfer outstanding quantities
+- Amending a purchase order that goods, a bill or a warehouse ASN have touched now refuses a changed "Prices incl. VAT" with a message. Before, the lines were calculated with the new setting while the order kept the old one. Existing orders are not changed.
+- A new purchase order's freight figure and total count only the additional costs above zero, which are the ones stored as cost lines.
+- The transfer screen's outstanding quantities (goods-in notice dialog and Receive Partial) now allow for units the warehouse stock sync has already booked in. If part of what was entered had already been received, a message says how much was outstanding.
+
+### Fixed
+- **Qoblex delta sync.** A transfer or new purchase order resumed after an interrupted run is now compared with the current Qoblex document before it is dispatched, received, sent or recorded as synced; any difference fails and needs a person to reconcile it. A matching purchase order already received or closed is recorded instead of being refused on every run, as is a matching freight order whose goods order has since been closed. A booked goods receipt whose Qoblex document can no longer be matched now fails instead of being skipped.
+
+### WooCommerce orders that go straight from pending to completed
+
+- An order held as Pending payment that WooCommerce reports as completed, with a paid date, is now released and completed instead of being refused on every retry.
+- A completed WooCommerce order with nothing physical on it (non-inventory products and fees only) is now marked Shipped without a shipment, including one that was already Processing.
+- With no paid date the order stays held; it is listed once under Sync > Exceptions instead of being retried.
+
+### Product import count, removed pictures and a ledger link
+
+- The manual WooCommerce product import no longer reports a total smaller than what it imported (for example "Imported 802 of 2 product(s)"). The total is the one for the whole run, not for its last request.
+- Removing a product or variation picture in WooCommerce now clears the image in IMS, when that image is the one the import took from WooCommerce. Images entered in IMS are kept.
+- In the stock movement ledger, the reference of a stock transfer receipt booked in by the warehouse now links to the transfer.
+
+### Fixed
+
+- WooCommerce import rehearsal: a recorded store now keeps what a replay needs to judge store-credit orders (legacy `coupon_data` and `smart_coupons_contribution`, with coupon codes replaced) and IOSS / DDP orders (the plugin's VAT account and conversion record). Record the store again to use this.
+- WooCommerce import rehearsal: the recorder now keeps only listed or strictly shaped values; product names, shipping and fee titles, tax labels and payment method titles are replaced by fixed words.
+- WooCommerce import rehearsal: `--tax-map` entries that split one IMS rate's fields are applied together, and tax rate ids named only on item, shipping or fee lines are counted in the findings.
+- WooCommerce import rehearsal: new `--vat-settings <file>` gives a replay the deployment's EU VAT settings, so scheme orders are no longer always held.
+
+### Fixed
+
+- After a transfer dispatch releases reserved units, the released and other waiting orders are allocated from stock in other warehouses straight away (oldest first) instead of waiting for the reallocation sweep. Orders held by an open "Stock moved" task are left alone and are no longer logged as allocation failures.
+- "Awaiting payment" now shows on an order with several shop links when any imported link exists, matching the refusal to fulfil it.
+- Clicking "Needs action" while already on the dashboard refreshes the page first, so the Needs attention card is there and up to date.
+
+### Scanners: set your own PIN from Profile; limit on pairing guesses without a client address
+- Every internal user can set their own scanner PIN on the Profile page. Only administrators can pair a scanner.
+- Pairing requests with no known client IP now have a hard limit: at most 60 well-formed codes are looked up in five minutes, then `429 rate_limited`, also for a correct code.
+
+### Tests
+
+- The census of the database fence identity arguments now requires the fence helper to be the command that receives them, so a different command on the same line, after `;`, `&&`, `||`, `|` or `&`, or inside a substitution, is reported.
+- Database concurrency fixtures no longer truncate their unique tags and warehouse codes in a way that cut off the random part.
+
+### A repeated quick move finishes lost follow-up work (Goods in and scanner)
+
+- If the server stopped after a quick move was saved but before reservations were released or allocated and the store stock sync was queued, sending the same move again now does that work, from current stock. It moves nothing and writes no second Activity log entry for the move; the scanner's replies are unchanged.
+- Sending the same bulk stock adjustment again no longer writes a second "Bulk adjusted" Activity log entry.
+- A repeated scanner move or write-off no longer does follow-up work while the mobile API is switched off, or (write-off) while a needed PIN sign-in is missing or expired. It still answers success; the scheduled reallocation sweep and daily stock reconcile catch the work up.
+
+### One barcode on one product in either spelling; one scanner request, one booking
+
+- A UPC-A code and its leading-zero EAN-13 form can no longer be given to two products by the product editor, either CSV import, the WooCommerce import or the Mintsoft barcode backfill. The row or field is refused and reported; no existing barcode is cleared, and products that already share one can still be edited.
+- A scanner move, write-off and purchase receipt sent at the same moment with the same `requestId` can no longer both be booked: one succeeds and the other gets `409 conflict`.
+
+### Fixed
+- **Qoblex delta sync.** A purchase order the sync creates keeps which line each Qoblex order line became, so a goods receipt is booked on the right line when the order carries the same SKU twice. Orders IMS already held are matched by SKU as before, and a repeated SKU is still refused there. The check of an existing freight order now compares amounts as exact decimals.
+
+### Scanners: every internal user can sign in with their own PIN
+- Any active internal user (every role except Supplier) with a scanner PIN can sign in on any paired scanner, chosen by name. The scanner then acts with that user's own current role, and what is done is recorded in their name. Before, only the PIN of the person who paired the scanner was accepted. Pairing and the "Ask for a PIN" switch stay with administrators.
+- Scanner API: `GET /operator` lists who can sign in (id and name), and `POST /operator` takes an optional `userId`. Without it the PIN of the person who paired the scanner is checked, as before.
+- Wrong PINs: 5 per scanner and 10 per user in five minutes. A successful sign-in no longer resets the count.
+
+### Scrap lists offer only reasons that reduce stock (stock control, scanner)
+- Each stock adjustment reason now has a stock effect (Reduces stock, Adds stock or Both), set under Settings > Inventory. Existing reasons are Both, except one called "Found stock", which is set to Adds stock.
+- The "why scrap it" list on the Goods in page and on the handheld scanner leaves out reasons that only add stock, and a write-off using one is refused. The scanner app needs no change.
+
+### Download the scanner app from Settings > Scanners (mobile)
+- The page shows the newest Android scanner app put on the server, with its version and size, and a Download button. The same permission as the page is needed.
+- To publish a version, copy the release APK into `scanner-app` under `UPLOAD_STORAGE_DIR`; see "Publishing the scanner app" in the goods-in rollout runbook.
+
+### Download the scanner app with a QR code (mobile)
+- **Show QR code** under Settings > Scanners > Scanner app lets a device download the app by scanning with its camera, without signing in. The link works for 15 minutes and serves only the newest scanner app. The public app URL must be an https address.
+
+### Deferred revenue of orders with nothing to ship
+
+- An order with only gift cards, services or fees completes without a shipment, so its deferred revenue stayed in Unearned Revenue. The accounting daily batch now releases it once, dated by the completion, including orders already left that way.
+
 ## 10.8.0 - 2026-12-22
 
 ### Allocation pass history check and duplicate-reference scan (accounting)
