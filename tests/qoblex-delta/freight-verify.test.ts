@@ -77,3 +77,9 @@ test('PORT (source pin): a mismatch fails before the exactly-once rows are writt
   assert.ok(check < src.indexOf("record(tx, 'freight-po'"))
   assert.match(src.slice(check, check + 500), /if \(mismatch\) return fail\(/)
 })
+
+test('amounts that differ past the precision of a double are reported', () => {
+  const large = { costLines: [{ description: 'Sea freight', amount: 10_000_000_000_000 }] }
+  const have = existing({ costLines: [line('Sea freight', '10000000000000.0001', '8000000000000.0000', 0)] })
+  assert.match(freightOrderMismatch(have, large, wanted) ?? '', /^cost line 1 amount/)
+})

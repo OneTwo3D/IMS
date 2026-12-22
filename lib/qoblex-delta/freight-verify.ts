@@ -1,4 +1,5 @@
 import { buildFreightCostLineRows, type FreightCostLineInput } from '@/lib/domain/purchasing/freight-cost-lines'
+import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import type { FreightPlan } from './types'
 
 type Stored = { toString(): string } | number | string
@@ -29,11 +30,11 @@ export function freightCostLineInputs(plan: Pick<FreightPlan, 'costLines'>): Fre
   return plan.costLines.map((l) => ({ description: l.description, amountForeign: l.amount, vatable: false, distributionMethod: 'BY_VALUE' }))
 }
 
-/** Both sides at the column's precision (Decimal(18,4), the FX rate Decimal(18,8)). */
+/** Both sides at the column's precision (Decimal(18,4), the FX rate Decimal(18,8)), compared as decimals: a double does not hold every digit of the column. */
 function sameNumber(have: Stored, want: Stored, places: number): boolean {
-  const a = Number(have.toString())
-  const b = Number(want.toString())
-  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 0.5 * 10 ** -places
+  const a = toDecimal(have.toString())
+  const b = toDecimal(want.toString())
+  return a.isFinite() && b.isFinite() && roundQuantity(a, places).equals(roundQuantity(b, places))
 }
 
 /**
