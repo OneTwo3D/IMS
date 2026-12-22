@@ -1204,13 +1204,14 @@ const FENCE_MIGRATION_SQL = normaliseForByteComparison(readFileSync(
  * region is a fixed file in this repository: nothing in it legitimately varies between runs, machines
  * or environments. So it is compared BYTE FOR BYTE against a pinned copy, and the class of defect ends.
  *
- * WHAT THIS COSTS, STATED PLAINLY. Every edit to the migration before `BEGIN` — including a comment, a
- * typo fix, or a word of the HINT — fails this test until `tests/fixtures/…-pre-transaction.sql` is
- * updated in the same commit. That is the intended friction: this is the region whose contents decide
- * whether anything can run outside the all-or-nothing transaction, and the diff is exactly what a
- * reviewer should be made to read. The pin ENDS MID-LINE, with no trailing newline (the region stops at
- * the `\n` before `BEGIN;`); the fixture's README says so, and the assertion below names it, because a
- * tool that appends one would otherwise produce a diff whose last line looks identical.
+ * WHAT THIS COSTS, STATED PLAINLY. Every edit to the migration — including a comment, a typo fix, or a
+ * word of the HINT, inside the transaction as much as before it — fails this test until
+ * `tests/fixtures/email-outbox-claim-fence-migration.sql` is updated in the same commit. That is the
+ * intended friction: this file decides whether anything can run outside the all-or-nothing transaction,
+ * and the diff is exactly what a reviewer should be made to read. The migration ends at its final
+ * `COMMIT;` with no trailing newline, and so does the pin; the fixture's README says so, and the
+ * assertion below names it, because a tool that appends one would otherwise produce a diff whose last
+ * line looks identical.
  *
  * AND UPDATING THE PIN IS NOT THE ONLY THING A HINT EDIT MUST SATISFY (r41 LOW 2 — r40 said "there is
  * no wording rule left to satisfy", and that is FALSE). With the pin resynced, the recovery-order test
@@ -1226,12 +1227,12 @@ const FENCE_MIGRATION_SQL = normaliseForByteComparison(readFileSync(
  * paragraph. The source is now normalised once, at the read. No whitespace collapsing, no comment
  * handling, no quote handling — those are the passes that produced the three findings above.
  *
- * WHAT THIS DOES NOT ESTABLISH. It says nothing about whether the refusal's SQL is CORRECT — only that
- * it is unchanged. The rest of the FILE is covered separately: the statements INSIDE the transaction are
- * asserted by name below (and driven against a real database by tests/concurrency), and everything after
- * the line that CLOSES the transaction must be empty — a partition this paragraph once described as
- * "before" and "inside" only, which read as complete while an appended `CREATE TABLE` after the
- * terminator passed every test in this file (r41 MEDIUM 1, executed).
+ * WHAT THIS DOES NOT ESTABLISH. It says nothing about whether the migration's SQL is CORRECT — only that
+ * it is unchanged. The statements INSIDE the transaction are also asserted by name below (and driven
+ * against a real database by tests/concurrency), and everything after the line that CLOSES the
+ * transaction must be empty — a partition this paragraph once described as "before" and "inside" only,
+ * which read as complete while an appended `CREATE TABLE` after the terminator passed every test in this
+ * file (r41 MEDIUM 1, executed).
  *
  * AND "EXHAUSTIVELY BY POSITION" WAS THE WRONG CLAIM (r42 MEDIUM 1). The three slices do partition every
  * byte of the file, and r41 offered that as completeness. It is not: partitioning says nothing about
@@ -1242,7 +1243,8 @@ const FENCE_MIGRATION_SQL = normaliseForByteComparison(readFileSync(
  *
  * SO THE PIN WAS WIDENED TO THE WHOLE FILE RATHER THAN THE SCAN BEING SHARPENED (r42). The first fix
  * written for this was a line-anchored regex — "exactly one line closes a transaction" — and it was
- * measured before it was trusted. It fails on a closer that is not at the start of its line:
+ * measured before it was trusted. It fails on any closer its line pattern does not anchor, for example
+ * one that is not at the start of its line:
  * `UPDATE ...; COMMIT; CREATE TABLE evil;` on ONE line is invisible to it, the payload commits on its
  * own, the tail is still empty and the prefix pin is untouched. That is the same defect in its fourth
  * spelling, and it is what a regex over this file will keep being. The region before `BEGIN;` was
@@ -1254,7 +1256,13 @@ const FENCE_MIGRATION_SQL = normaliseForByteComparison(readFileSync(
  * the property hold — the byte pin is — and their false-failure modes are known and measured: a
  * `COMMIT;`-shaped line inside a block comment, inside a multi-line string literal, or inside a
  * dollar-quoted body is COUNTED (all three go red; a false failure is the safe direction and the price
- * of not parsing), while a `-- COMMIT;` line is ignored, as it is by the server.
+ * of not parsing), while a `-- COMMIT;` line is not matched (the pattern allows only spaces and tabs
+ * before the keyword), as the server ignores it too.
+ *
+ * ITS BLIND SPOT IS WIDER THAN "NOT AT THE START OF ITS LINE". The pattern needs the keyword after
+ * nothing but spaces and tabs AND a `;` as the last thing on the line, so it also misses a closer with a
+ * trailing comment that does not itself end in `;` (`END; -- close early`), and one preceded by any
+ * other whitespace, such as a form feed. Those matter only when the pin has been resynced.
  */
 const MIGRATION_FIXTURE = fileURLToPath(
   new URL('./fixtures/email-outbox-claim-fence-migration.sql', import.meta.url),
@@ -1298,6 +1306,44 @@ const FENCE_MIGRATION_BYTES = normaliseBytes(readFileSync(
 ))
 
 
+/**
+ * Where two byte strings that are NOT equal first differ, for a human. A whole-file `assert.equal` prints
+ * an unreadable diff, so the first differing LINE is shown with its neighbours.
+ *
+ * THE POSITION COMES FROM THE BYTES, NOT FROM THE DECODED TEXT. Two different invalid UTF-8 bytes both
+ * decode to U+FFFD, so a line diff of the decoded strings finds no difference at all and used to report
+ * a line past the end of the file, with identical context on both sides. When the text around the
+ * position looks the same, the differing bytes are printed in hex instead.
+ */
+function describeByteDifference(actual: Buffer, pinned: Buffer): string {
+  let offset = 0
+  while (offset < actual.length && offset < pinned.length && actual[offset] === pinned[offset]) offset += 1
+  // `\n` is never part of a multi-byte UTF-8 sequence, so counting it in the shared prefix gives the line.
+  const at = actual.subarray(0, offset).filter((byte) => byte === 0x0a).length
+  const actualLines = actual.toString('utf8').split('\n')
+  const pinnedLines = pinned.toString('utf8').split('\n')
+  const context = (lines: string[]) => lines.slice(Math.max(0, at - 2), at + 3)
+    .map((line, index) => `${Math.max(1, at - 1) + index}: ${line}`).join('\n')
+  const hex = (bytes: Buffer) => bytes.subarray(offset, offset + 8).toString('hex') || '(end of file)'
+  const bytesOnly = actualLines[at] === pinnedLines[at]
+    ? `\n\nThe decoded text of that line is the same on both sides; the BYTES differ at offset ${offset}: `
+      + `pinned ${hex(pinned)}, migration ${hex(actual)}.`
+    : ''
+  return `First difference at line ${at + 1}.${bytesOnly}\n\n--- pinned\n${context(pinnedLines)}`
+    + `\n\n+++ migration\n${context(actualLines)}`
+}
+
+test('the pin failure message locates a difference that only the bytes show', () => {
+  const invalid = (byte: number) => Buffer.concat([Buffer.from('one\nA'), Buffer.from([byte]), Buffer.from('B\nthree')])
+  const bytesOnly = describeByteDifference(invalid(0xff), invalid(0xfe))
+  assert.match(bytesOnly, /^First difference at line 2\./)
+  assert.match(bytesOnly, /offset 5: pinned fe420a7468726565, migration ff420a7468726565\./)
+
+  const textual = describeByteDifference(Buffer.from('one\ntwo'), Buffer.from('one\ntoo'))
+  assert.match(textual, /^First difference at line 2\./)
+  assert.doesNotMatch(textual, /BYTES differ/, 'a difference the text shows needs no hex')
+})
+
 test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)', () => {
   const begin = FENCE_MIGRATION_SQL.indexOf('\nBEGIN;')
   assert.ok(begin > 0, 'the migration no longer has an explicit BEGIN')
@@ -1307,12 +1353,14 @@ test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)'
   // exactly as COMMIT does — left `commit` pointing at the real terminator further down: the payload
   // after `END;` sat INSIDE `[begin, commit)`, the tail was still empty, and the pin was untouched.
   //
-  // THIS SCAN IS NOT WHAT CLOSES THAT HOLE — THE WHOLE-FILE PIN IS. Measured, this line-anchored regex
-  // misses a closer that is not at the start of its line (`UPDATE ...; COMMIT; CREATE TABLE evil;`), and
+  // THIS SCAN IS NOT WHAT CLOSES THAT HOLE — THE WHOLE-FILE PIN IS. This line-anchored regex misses any
+  // closer it does not anchor: one that is not at the start of its line
+  // (`UPDATE ...; COMMIT; CREATE TABLE evil;`), one followed by a trailing comment that does not end in
+  // `;` (`END; -- close early`), or one behind whitespace other than spaces and tabs (a form feed). And
   // it counts a `COMMIT;`-shaped line inside a block comment, a multi-line literal or a dollar-quoted
   // body (all false failures — the safe direction). It is kept because when the pin fails it is useful
-  // to be told WHICH hazard is present; it is not kept as evidence of anything. Comment lines are
-  // excluded by their leading `--`, and nothing else here is interpreted.
+  // to be told WHICH hazard is present; it is not kept as evidence of anything. A `--` comment line
+  // cannot match, since only spaces and tabs may precede the keyword, and nothing here is interpreted.
   //
   // AND THE RESIDUAL IS STATED RATHER THAN PAPERED OVER, because it was measured: an author who plants
   // `UPDATE ...; COMMIT; CREATE TABLE evil;` on one line AND resyncs the pin in the same commit passes
@@ -1323,7 +1371,6 @@ test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)'
   // is resynced, which is why the scan stays.
   const TRANSACTION_TERMINATOR = /^[ \t]*(?:COMMIT|END)\b[^\n]*;[ \t]*$/gim
   const terminators = [...FENCE_MIGRATION_SQL.slice(begin).matchAll(TRANSACTION_TERMINATOR)]
-    .filter((match) => !match[0].trimStart().startsWith('--'))
   assert.equal(
     terminators.length,
     1,
@@ -1346,10 +1393,10 @@ test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)'
   // legitimately, so the honest assertion is that it is UNCHANGED, byte for byte, and the diff below is
   // what a reviewer reads when it is not. See the block over `MIGRATION_FIXTURE` for the full
   // history and for what this costs.
-  const beforeTransaction = FENCE_MIGRATION_SQL
+  const wholeMigration = FENCE_MIGRATION_SQL
   const pinned = normaliseForByteComparison(readFileSync(MIGRATION_FIXTURE, 'utf8'))
   // …and the same file as RAW BYTES, which is what the comparison below actually uses.
-  const beforeTransactionBytes = FENCE_MIGRATION_BYTES
+  const wholeMigrationBytes = FENCE_MIGRATION_BYTES
   const pinnedBytes = normaliseBytes(readFileSync(MIGRATION_FIXTURE))
 
   // A pin that had been emptied, truncated to the comment preamble, or reduced to the DO block alone
@@ -1359,21 +1406,20 @@ test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)'
     `the pinned migration text is ${pinned.length} characters, which is not this file — a short or `
     + 'emptied pin would certify whatever the migration happens to say',
   )
-  // AND IT ENDS THE WAY THE REGION ENDS (r41 LOW 4; DERIVED in r42 LOW 3). The region normally stops at
-  // the `\n` before `BEGIN;`, so the pin normally has no trailing newline, and an editor that appends one
-  // would otherwise fail with a diff whose last line looks identical. r41 asserted that ABSOLUTELY, which
-  // made the two assertions jointly unsatisfiable the moment a blank line sat before `BEGIN;`: the region
-  // then legitimately ends with `\n`, this fired, and doing what it said broke the byte comparison. It is
-  // derived from the region instead.
+  // AND IT ENDS THE WAY THE MIGRATION ENDS (r41 LOW 4; DERIVED in r42 LOW 3). The migration stops at its
+  // final `COMMIT;`, so the pin normally has no trailing newline, and an editor that appends one would
+  // otherwise fail with a diff whose last line looks identical. It is derived from the migration rather
+  // than asserted absolutely, so that this and the byte comparison can never be unsatisfiable together.
   assert.equal(
     pinned.endsWith('\n'),
-    beforeTransaction.endsWith('\n'),
-    beforeTransaction.endsWith('\n')
+    wholeMigration.endsWith('\n'),
+    wholeMigration.endsWith('\n')
       ? 'the migration ends with a newline and the pinned copy does not — append one to '
         + 'tests/fixtures/email-outbox-claim-fence-migration.sql'
       : 'the pinned copy has gained a trailing newline that the migration does not have. The migration '
         + 'ends mid-line, at its final COMMIT;, so strip the final newline from '
-        + 'tests/fixtures/email-outbox-claim-fence-migration.sql (the README beside it says so)',
+        + 'tests/fixtures/email-outbox-claim-fence-migration.sql (see '
+        + 'tests/fixtures/email-outbox-claim-fence-migration.README.md)',
   )
   for (const landmark of ['-- o3d-alnk-sql-block: refuse-ambiguous-processing', 'RAISE EXCEPTION',
     'USING DETAIL =', 'HINT =', 'END\n$$;', '-- o3d-alnk-sql-block-end', '\nBEGIN;',
@@ -1392,23 +1438,14 @@ test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)'
   // on-disk `41 FF 42` and `41 FE 42` compared EQUAL. Both files are now read as buffers and normalised
   // on bytes, so two files that differ on disk cannot compare equal here. The decoded strings above are
   // kept only for the human-readable diff.
-  if (!beforeTransactionBytes.equals(pinnedBytes)) {
-    // A 13 000-character `assert.equal` prints an unreadable diff, so the first differing LINE is
-    // located and shown with its neighbours. The assertion itself is still the byte comparison.
-    const actualLines = beforeTransaction.split('\n')
-    const pinnedLines = pinned.split('\n')
-    let at = 0
-    while (at < actualLines.length && at < pinnedLines.length && actualLines[at] === pinnedLines[at]) at += 1
-    const context = (lines: string[]) => lines.slice(Math.max(0, at - 2), at + 3)
-      .map((line, index) => `${Math.max(1, at - 1) + index}: ${line}`).join('\n')
+  if (!wholeMigrationBytes.equals(pinnedBytes)) {
     assert.fail(
       'THIS MIGRATION HAS CHANGED. What runs before its transaction opens runs OUTSIDE the all-or-nothing '
       + 'block, and a transaction closed early (COMMIT or END, in any spelling, anywhere on a line) makes '
       + 'everything after it commit on its own — so the whole file is pinned rather than parsed. If the '
       + 'change is deliberate, read it as a reviewer would and copy the file into '
       + 'tests/fixtures/email-outbox-claim-fence-migration.sql in the same commit.'
-      + `\n\nFirst difference at line ${at + 1}.\n\n--- pinned\n${context(pinnedLines)}`
-      + `\n\n+++ migration\n${context(actualLines)}`,
+      + `\n\n${describeByteDifference(wholeMigrationBytes, pinnedBytes)}`,
     )
   }
 
@@ -1437,11 +1474,10 @@ test('the migration changes NOTHING before its transaction begins (o3d-alnk r6)'
   // said "opened and closed" and counted `^COMMIT;$`, which is what `END;` walked past. Closing is
   // counted above, by the spelling-insensitive scan.)
   //
-  // r42 LOW 6: counted over the WHOLE file, comment lines excluded by their leading `--` and nothing
-  // else interpreted. A future comment that puts `BEGIN;` alone on a line fails this — closed, with a
+  // r42 LOW 6: counted over the WHOLE file and nothing is interpreted (a `--` comment line cannot match,
+  // since only spaces and tabs may precede the keyword). A future comment that puts `BEGIN;` alone on a line fails this — closed, with a
   // message that names the lines it counted rather than asserting what they mean.
   const opens = [...FENCE_MIGRATION_SQL.matchAll(/^[ \t]*BEGIN\b[^\n]*;[ \t]*$/gim)]
-    .filter((match) => !match[0].trimStart().startsWith('--'))
   assert.equal(
     opens.length, 1,
     `the migration opens a transaction ${opens.length} times, not once: `
@@ -1558,6 +1594,21 @@ test('r37/r38: the refusal gives all five recovery steps in order, and its one k
     + '`|| \'…\'` or a `|| $d$…$d$` is concatenated by the server but INVISIBLE to the reader below, which '
     + 'captures only the first literal — so every step check would certify text the operator never sees '
     + '(r42 MEDIUM 2). Keep the remedy one literal ending `\';`',
+  )
+
+  // AND THE LITERAL HAS ITS LINE TO ITSELF. The HINT is a very long line of prose, and a payload put after
+  // its closing `';` on that same line (`'; END IF; END $$; CREATE TABLE ...; SELECT $$;`) leaves `remedy`
+  // byte-identical and lands where a reader of the diff is least likely to see it. With the pin resynced,
+  // nothing else here refuses it. So the `;` must end the line, the block's `END IF;` must be the next
+  // one, and nothing but indentation may precede `HINT`.
+  assert.ok(
+    /^;\n[ \t]*END IF;\n/.test(afterLiteral),
+    'the HINT literal\'s closing `\';` must end its line, with `END IF;` on the next: what follows the '
+    + `literal is ${JSON.stringify(afterLiteral.slice(0, 80))}`,
+  )
+  assert.match(
+    refusal.slice(0, hint.index), /\n[ \t]*$/,
+    'the HINT assignment must start its own line, so nothing runs on the same line as the remedy',
   )
 
   // r42 LOW 7: the backslash ban stays — with standard_conforming_strings off it decides where the
