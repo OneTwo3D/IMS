@@ -107,6 +107,14 @@ export async function processWcCompletion(
     return { kind: 'fulfilled' }
   }
 
+  // A completion of an order held unpaid for which the store gives no paid time: redelivering the same payload meets the same answer, so it is acknowledged and
+  // listed on Sync > Exceptions once instead of being retried. A later delivery that carries the paid time releases and completes it.
+  const unpaidHeld = applied.refusal === 'order_not_ready_to_ship' && approved?.status === 'PENDING_PAYMENT' && !wcOrder.date_paid_gmt
+  const refusedPermanently = applied.permanent || unpaidHeld
+  const error = unpaidHeld
+    ? `${applied.error} WooCommerce gives no paid date for this order, so IMS did not release it. Once it is paid, update the order in WooCommerce to send it again.`
+    : applied.error
+
   // The WooCommerce twin of the WMS dispatch sweep's failure counter. That path increments
   // WmsOrderPushLink.dispatchFailureCount, dead-letters at DISPATCH_MAX_CONSECUTIVE_FAILURES and
   // notifies admins; this path has no link row to count on, so the record is an activity row on the
@@ -119,13 +127,13 @@ export async function processWcCompletion(
     tag: 'sync',
     level: 'WARNING',
     description: `A WooCommerce order marked completed did not become an IMS shipment (${applied.refusal}): `
-      + `${applied.error}`,
+      + `${error}`,
     metadata: {
       externalOrderId: wcOrder.id,
       wcStatus: wcOrder.status,
       refusal: applied.refusal,
-      permanent: applied.permanent,
-      error: applied.error,
+      permanent: refusedPermanently,
+      error,
     },
     resolveUser: false,
   })
@@ -133,15 +141,15 @@ export async function processWcCompletion(
   // o3d-ymgc: a PERMANENT refusal is acknowledged, so the delivery is retired and nothing brings the order back. It gets a
   // durable QUARANTINED row on Sync > Exceptions (cleared when the order is fulfilled or completed). A TRANSIENT refusal retries to the
   // webhook inbox's dead-letter, which the inbox already surfaces, so it raises nothing here. A failed write must not change the verdict.
-  let permanent = applied.permanent
-  if (applied.permanent) {
+  let permanent = refusedPermanently
+  if (refusedPermanently) {
     try {
       await recordWcCompletionRefusal({
         orderId,
         externalOrderId: wcOrder.id,
         wcStatus: wcOrder.status,
         refusal: applied.refusal,
-        error: applied.error,
+        error,
         eventAt: wcEventInstant(wcOrder),
       })
     } catch (error) {
@@ -152,5 +160,5 @@ export async function processWcCompletion(
     }
   }
 
-  return { kind: 'refused', error: applied.error, permanent, refusal: applied.refusal }
+  return { kind: 'refused', error, permanent, refusal: applied.refusal }
 }
