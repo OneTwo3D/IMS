@@ -35,6 +35,7 @@ mock.module('@/lib/activity-log', {
   namedExports: {
     logActivity: async (p: { action: string; entityId?: string | null }) => { activity.push(p) },
     logActivityPersisted: async () => true,
+    logActivityInTransaction: async (_tx: unknown, p: { action: string; entityId?: string | null }) => { activity.push(p) },
   },
 })
 

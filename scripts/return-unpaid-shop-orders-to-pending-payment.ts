@@ -7,7 +7,7 @@
 //
 //   tsx scripts/return-unpaid-shop-orders-to-pending-payment.ts            # dry run
 //   tsx scripts/return-unpaid-shop-orders-to-pending-payment.ts --apply    # write
-//   --limit <n>                                                            # at most n orders per run
+//   --limit <n>                                                            # move at most n orders per run (blocked ones are listed, not counted)
 
 import { db } from '../lib/db/index'
 import { correctUnpaidShopOrders } from '../lib/domain/sales/unpaid-order-correction'

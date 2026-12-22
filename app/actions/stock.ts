@@ -4,7 +4,7 @@ import { revalidatePath } from 'next/cache'
 import { cache } from 'react'
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { logActivity } from '@/lib/activity-log'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { canViewDashboardCostFigures } from '@/lib/security/dashboard-cost-redaction'
 import { wcFetch } from '@/lib/connectors/woocommerce/api'
@@ -80,7 +80,7 @@ export async function adjustStock(
   _prev: AdjustmentFormState,
   formData: FormData
 ): Promise<AdjustmentFormState> {
-  await requirePermission('stock_control.adjust')
+  const session = await requirePermission('stock_control.adjust')
   const parsed = adjustSchema.safeParse({
     productId: formData.get('productId'),
     warehouseId: formData.get('warehouseId'),
@@ -102,7 +102,6 @@ export async function adjustStock(
   // the payload inside applyStockAdjustment.
   const idempotencyToken = (formData.get('idempotencyToken') || '').toString().trim() || undefined
 
-  let logSku = ''
   let logWarehouseName = ''
   let replayed = false
 
@@ -125,27 +124,26 @@ export async function adjustStock(
         // Goods in: one request key books at most once, even if a retry carries different content.
         tokenBooksOnce: formData.get('idempotencyScope') === 'request',
       })
-      logSku = applied.productSku
       logWarehouseName = applied.warehouseName
       replayed = applied.replayed === true
+      // Commits or rolls back with the booking: a repeat writes nothing, so an entry written afterwards could be lost for good.
+      if (!replayed) {
+        await logActivityInTransaction(tx, {
+          userId: session.user.id,
+          entityType: 'STOCK_ADJUSTMENT',
+          entityId: productId,
+          action: 'adjusted',
+          tag: 'stock',
+          description: `Adjusted stock for ${applied.productSku}: ${qtyNum} units at ${applied.warehouseName}`,
+        })
+      }
     }, STOCK_TX_OPTIONS)
 
     revalidatePath(`/inventory/${productId}`)
     revalidatePath('/stock-control')
     // Run on a repeat too: the first attempt may have stopped after its commit, before this.
     await runStockAdjustmentFollowUps({ productId, warehouseId, qty: qtyNum, warehouseName: logWarehouseName })
-    // Nothing was written now, so there is nothing to log again.
-    if (replayed) return { success: true, replayed: true }
-
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      entityId: productId,
-      action: 'adjusted',
-      tag: 'stock',
-      description: `Adjusted stock for ${logSku}: ${qtyNum} units at ${logWarehouseName}`,
-    })
-
-    return { success: true }
+    return replayed ? { success: true, replayed: true } : { success: true }
   } catch (e) {
     const message = toInventoryConstraintMessage(e, 'Failed to save adjustment. Please try again.')
     console.error(e)
@@ -217,7 +215,7 @@ export async function bulkAdjustStock(
   lines: BulkAdjustLine[],
   idempotencyToken?: string,
 ): Promise<BulkAdjustFormState> {
-  await requirePermission('stock_control.adjust')
+  const session = await requirePermission('stock_control.adjust')
 
   // rfdl: validate every line (parity with single adjustStock). Reject non-finite
   // qty, negative unitCostBase, and missing/non-string ids before any write.
@@ -241,12 +239,10 @@ export async function bulkAdjustStock(
     && valid[0].qty < 0
     && (await getSettingValue('stock_adjustment_release_reserved')) === 'true'
 
-  // The lines this call booked; on a repeat of the submission there are none.
-  let booked: typeof valid = []
-
   try {
     await db.$transaction(async (tx) => {
-      booked = []
+      // The lines this call booked; on a repeat of the submission there are none.
+      const booked: typeof valid = []
       for (const line of valid) {
         const applied = await applyStockAdjustment({
           tx,
@@ -269,6 +265,22 @@ export async function bulkAdjustStock(
           idempotencyToken: idempotencyToken ? `${idempotencyToken}.${line.lineId}` : undefined,
         })
         if (!applied.replayed) booked.push(line)
+      }
+      // In the booking's transaction, so it cannot be lost after the commit.
+      if (booked.length > 0) {
+        await logActivityInTransaction(tx, {
+          userId: session.user.id,
+          entityType: 'STOCK_ADJUSTMENT',
+          action: 'bulk_adjusted',
+          tag: 'stock',
+          description: `Bulk adjusted stock for ${booked.length} products`,
+          // 27f9: record per-line detail so a bulk adjustment is auditable line-by-line
+          // (which product/warehouse/qty), not just an opaque "N products" summary.
+          metadata: {
+            lineCount: booked.length,
+            lines: booked.map((l) => ({ productId: l.productId, warehouseId: l.warehouseId, qty: l.qty, reasonId: l.reasonId || null })),
+          },
+        })
       }
     }, STOCK_TX_OPTIONS)
 
@@ -314,22 +326,6 @@ export async function bulkAdjustStock(
     } catch (syncError) {
       await logStockSideEffectFailure('stock_sync_enqueue', syncError)
     }
-
-    // Nothing was written now, so there is nothing to log again.
-    if (booked.length === 0) return { success: true, count: valid.length }
-
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      action: 'bulk_adjusted',
-      tag: 'stock',
-      description: `Bulk adjusted stock for ${booked.length} products`,
-      // 27f9: record per-line detail so a bulk adjustment is auditable line-by-line
-      // (which product/warehouse/qty), not just an opaque "N products" summary.
-      metadata: {
-        lineCount: booked.length,
-        lines: booked.map((l) => ({ productId: l.productId, warehouseId: l.warehouseId, qty: l.qty, reasonId: l.reasonId || null })),
-      },
-    })
 
     return { success: true, count: valid.length }
   } catch (e) {

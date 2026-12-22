@@ -1,7 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { claimRequestId } from '@/lib/domain/inventory/request-claim'
-import { logActivity } from '@/lib/activity-log'
+import { logActivityInTransaction } from '@/lib/activity-log'
 import { enqueueStockSync } from '@/lib/shopping'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
 import { releaseOverallocations } from '@/lib/fulfillment/overallocation-rebalancer'
@@ -149,7 +149,8 @@ export async function runQuickMoveFollowUps(move: {
   }
 }
 
-export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult> {
+/** `actor.userId` is who the move's activity entry is attributed to. */
+export async function quickMove(input: QuickMoveInput, actor: { userId: string | null } = { userId: null }): Promise<QuickMoveResult> {
   const requestKey = typeof input.requestKey === 'string' ? input.requestKey.trim() : ''
   if (!requestKey) return { ok: false, code: 'refused', message: 'A request key is required.' }
   if (!input.fromWarehouseId || !input.toWarehouseId) return { ok: false, code: 'refused', message: 'Choose both warehouses.' }
@@ -216,6 +217,16 @@ export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult>
         })
         await dispatchTransferInTx(tx, transfer.id)
         await receiveTransferInTx(tx, transfer.id)
+        // Commits or rolls back with the move: a repeat writes nothing, so an entry written afterwards could be lost for good.
+        await logActivityInTransaction(tx, {
+          userId: actor.userId,
+          entityType: 'STOCK_TRANSFER',
+          entityId: transfer.id,
+          action: 'quick_moved',
+          tag: 'stock',
+          description: `Quick move ${transfer.reference}: ${lines.length} product(s) moved in one step`,
+          metadata: { reference: transfer.reference, fromWarehouseId: input.fromWarehouseId, toWarehouseId: input.toWarehouseId, lines: lines.length },
+        })
         return { id: transfer.id, reference: transfer.reference }
       }, STOCK_TX_OPTIONS)
       break
@@ -236,14 +247,6 @@ export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult>
   if (!created) return { ok: false, code: 'refused', message: 'Failed to move stock.' }
 
   await followUps({ transferId: created.id, reference: created.reference })
-  await logActivity({
-    entityType: 'STOCK_TRANSFER',
-    entityId: created.id,
-    action: 'quick_moved',
-    tag: 'stock',
-    description: `Quick move ${created.reference}: ${lines.length} product(s) moved in one step`,
-    metadata: { reference: created.reference, fromWarehouseId: input.fromWarehouseId, toWarehouseId: input.toWarehouseId, lines: lines.length },
-  })
 
   return { ok: true, transferId: created.id, reference: created.reference, replayed: false }
 }

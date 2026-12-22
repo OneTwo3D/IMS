@@ -95,7 +95,7 @@ test('repeated stock adjustment: follow-ups', { skip }, async (t) => {
     for (const [key, value] of Object.entries(fields)) data.set(key, value)
     return data
   }
-  /** What the action commits, without anything after it: the process stopped here. */
+  /** The booking alone, with nothing after it: the process stopped here. The action's entry is left out, so a count shows what a repeat writes. */
   const commitOnly = (input: { productId: string; warehouseId: string; qty: number; idempotencyToken: string; reasonId?: string; tokenBooksOnce?: boolean }) =>
     db.$transaction((tx) => applyStockAdjustment({ tx, ...input }))
   const repeat = (productId: string, warehouseId: string, qty: number, token: string) =>

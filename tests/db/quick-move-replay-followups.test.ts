@@ -10,6 +10,7 @@ import test, { mock } from 'node:test'
  *   2. the same through the scanner, answering as documented
  *   3. a repeated scanner move or write-off does no work while the API is off or a needed PIN session has expired
  *   4. a repeated bulk adjustment writes its Activity log entry once
+ *   5. the Activity log entry of an adjustment, bulk adjustment and quick move is committed with its booking, once per booking
  * GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
@@ -18,7 +19,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 }
 
 const synced: string[][] = []
-const session = { user: { id: null, role: 'ADMIN' } }
+const session = { user: { id: null as string | null, role: 'ADMIN' } }
 mock.module('@/lib/auth', { namedExports: { auth: async () => null } })
 mock.module('@/lib/auth/server', {
   namedExports: {
@@ -29,14 +30,16 @@ mock.module('@/lib/auth/server', {
   },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
-mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async (ids: string[]) => { synced.push(ids) } } })
+/** Set to look at the database at the first step after a commit. */
+const afterCommit: { look: (() => Promise<void>) | null } = { look: null }
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async (ids: string[]) => { synced.push(ids); await afterCommit.look?.() } } })
 
 test('repeated quick move and bulk adjustment: follow-ups and logging', { skip }, async (t) => {
   const { mobileFixtures } = await import('../helpers/mobile-api-fixtures.ts')
   const fx = await mobileFixtures()
   const { db, run, call, setSwitch, mkDevice, signIn, mkWarehouse, mkProduct, qtyAt } = fx
   const { quickMove } = await import('@/lib/domain/inventory/quick-move')
-  const { bulkAdjustStock } = await import('@/app/actions/stock')
+  const { adjustStock, bulkAdjustStock } = await import('@/app/actions/stock')
   const { dispatchTransferInTx, receiveTransferInTx } = await import('@/lib/domain/inventory/transfer-execution')
   const { applyStockAdjustment } = await import('@/lib/domain/inventory/stock-adjustment-apply')
   const moves = await import('../../app/api/mobile/v1/moves/route.ts')
@@ -222,5 +225,78 @@ test('repeated quick move and bulk adjustment: follow-ups and logging', { skip }
     assert.equal(await qtyAt(product.id, from.id), 2)
     const entries = await db.activityLog.findMany({ where: bulkLogs(product.id), orderBy: { createdAt: 'asc' } })
     assert.deepEqual(entries.map((e) => (e.metadata as { lineCount: number }).lineCount), [1, 1])
+  })
+
+  /** How many matching entries exist when the first follow-up step after the commit runs (a process stopping there keeps exactly those). */
+  const loggedAtCommit = async (where: object, write: () => Promise<unknown>) => {
+    let seen: number | null = null
+    afterCommit.look = async () => { seen ??= await db.activityLog.count({ where }) }
+    try {
+      await write()
+    } finally {
+      afterCommit.look = null
+    }
+    return seen
+  }
+
+  await t.test('the entry is committed with the booking, and a repeat adds none', async () => {
+    const { from, to, product } = await seed('atomic')
+
+    const form = new FormData()
+    for (const [key, value] of Object.entries({ productId: product.id, warehouseId: from.id, qty: '-1', idempotencyToken: randomUUID() })) form.set(key, value)
+    const adjusted = { entityId: product.id, action: 'adjusted' }
+    assert.equal(await loggedAtCommit(adjusted, () => adjustStock({}, form)), 1)
+    assert.deepEqual(await adjustStock({}, form), { success: true, replayed: true })
+    assert.equal(await db.activityLog.count({ where: adjusted }), 1)
+
+    const lines = [{ productId: product.id, warehouseId: from.id, reasonId: '', qty: -1, lineId: 'a' }]
+    assert.equal(await loggedAtCommit(bulkLogs(product.id), () => bulkAdjustStock(lines, randomUUID())), 1)
+
+    const input = { requestKey: randomUUID(), fromWarehouseId: from.id, toWarehouseId: to.id, lines: [{ productId: product.id, qty: 1 }] }
+    const moved = { action: 'quick_moved', metadata: { path: ['fromWarehouseId'], equals: from.id } }
+    assert.equal(await loggedAtCommit(moved, () => quickMove(input)), 1)
+    const replay = await quickMove(input)
+    assert.ok(replay.ok && replay.replayed)
+    assert.equal(await db.activityLog.count({ where: moved }), 1)
+  })
+
+  await t.test('an entry that cannot be written rolls the booking back', async () => {
+    const { from, to, product } = await seed('rollback')
+    const before = await bookings(product.id)
+    const form = new FormData()
+    for (const [key, value] of Object.entries({ productId: product.id, warehouseId: from.id, qty: '-1', idempotencyToken: randomUUID() })) form.set(key, value)
+    // A user that does not exist: the entry's foreign key refuses the row.
+    session.user.id = `${run}-nobody`
+    try {
+      assert.equal((await adjustStock({}, form)).success, undefined)
+      const lines = [{ productId: product.id, warehouseId: from.id, reasonId: '', qty: -1, lineId: 'a' }]
+      assert.equal((await bulkAdjustStock(lines, randomUUID())).success, undefined)
+    } finally {
+      session.user.id = null
+    }
+    const move = await quickMove(
+      { requestKey: randomUUID(), fromWarehouseId: from.id, toWarehouseId: to.id, lines: [{ productId: product.id, qty: 1 }] },
+      { userId: `${run}-nobody` },
+    )
+    assert.equal(move.ok, false)
+    assert.equal(await bookings(product.id), before)
+    assert.equal(await qtyAt(product.id, from.id), 5)
+  })
+
+  await t.test('a scanner move and write-off write one entry each, none on a repeat', async () => {
+    const { from, to, product } = await seed('scan-log')
+    const reason = await db.adjustmentReason.create({ data: { name: `${run} broken` } })
+    reasonIds.push(reason.id)
+    const device = await mkDevice()
+    await signIn(device.deviceId, device.user.id)
+    const common = { productId: product.id, qty: 1, fromWarehouseId: from.id }
+    const move = { ...common, requestId: randomUUID(), toWarehouseId: to.id }
+    const scrap = { ...common, requestId: randomUUID(), scrap: true, reasonId: reason.id }
+    for (const body of [move, scrap, move, scrap]) {
+      const res = await call(moves.POST, device.token, { body })
+      assert.equal(res.status, 200)
+    }
+    assert.equal(await db.activityLog.count({ where: { action: 'quick_moved', metadata: { path: ['fromWarehouseId'], equals: from.id } } }), 1)
+    assert.equal(await db.activityLog.count({ where: { entityId: product.id, action: 'adjusted' } }), 1)
   })
 })

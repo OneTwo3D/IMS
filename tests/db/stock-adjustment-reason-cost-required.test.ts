@@ -35,7 +35,7 @@ mock.module('@/lib/auth/server', {
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => undefined, pushProductMetadata: async () => ({ success: true }) } })
-mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => undefined, logActivityInTransaction: async () => undefined } })
 mock.module('@/lib/fulfillment/backorder-allocator', { namedExports: { allocateBackordersForProducts: async () => undefined } })
 
 const SWITCH = 'stock_adjustment_reason_cost_required'

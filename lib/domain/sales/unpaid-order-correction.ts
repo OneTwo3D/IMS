@@ -40,19 +40,35 @@ const CANDIDATE_WHERE = {
   shipments: { none: {} },
 } satisfies Prisma.SalesOrderWhereInput
 
+const PAGE_SIZE = 100
+
+async function* candidateRows(db: Db, ids: string[]) {
+  for (let start = 0; start < ids.length; start += PAGE_SIZE) {
+    yield* await db.salesOrder.findMany({
+      where: { ...CANDIDATE_WHERE, id: { in: ids.slice(start, start + PAGE_SIZE) } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true, status: true, orderNumber: true, externalOrderNumber: true,
+        ...DEMOTION_FACTS_SELECT,
+        _count: { select: { allocations: true, shipments: true } },
+      },
+    })
+  }
+}
+
 export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean; limit?: number }): Promise<UnpaidCorrectionResult> {
-  const rows = await db.salesOrder.findMany({
+  // Ids only: the details are read a page at a time below, so a limited run stops without loading every candidate's relations.
+  const ids = (await db.salesOrder.findMany({
     where: CANDIDATE_WHERE,
-    orderBy: { createdAt: 'asc' },
-    ...(options.limit ? { take: options.limit } : {}),
-    select: {
-      id: true, status: true, orderNumber: true, externalOrderNumber: true,
-      ...DEMOTION_FACTS_SELECT,
-      _count: { select: { allocations: true, shipments: true } },
-    },
-  })
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true },
+  })).map((row) => row.id)
   const result: UnpaidCorrectionResult = { candidates: [], moved: [], skipped: [] }
-  for (const row of rows) {
+  // `limit` counts orders moved (dry run: that would move). It is applied here, not in the query: a blocked order stays a candidate
+  // for good, so counting it would let the oldest blocked ones fill every limited run.
+  let taken = 0
+  for await (const row of candidateRows(db, ids)) {
+    if (options.limit && taken >= options.limit) break
     const candidate: UnpaidCorrectionCandidate = {
       id: row.id,
       reference: row.externalOrderNumber ?? row.orderNumber ?? row.id,
@@ -62,7 +78,7 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
     result.candidates.push(candidate)
     const skip = demotionBlocker(demotionFactsOf(row))
     if (skip) { result.skipped.push({ ...candidate, reason: skip }); continue }
-    if (!options.apply) continue
+    if (!options.apply) { taken++; continue }
     const moved = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, row.id)
       // The skip conditions are re-read under the lock too: a push, hold, shipment or outside-IMS settlement recorded since the scan stops the move.
@@ -86,7 +102,7 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
       })
       return true
     })
-    if (moved) result.moved.push(candidate)
+    if (moved) { result.moved.push(candidate); taken++ }
   }
   return result
 }
