@@ -156,6 +156,7 @@ test('the newest order gives way, only as far as needed; a changed set of orders
 test('an order already sent to the warehouse, or with a committed shipment, is not released: refused by name and nothing changed', { skip }, async () => {
   const w = await world()
   const sent = await fixture(w, [1])
+  const seen = await fixture(w, [1])
   const picked = await fixture(w, [1])
   try {
     await w.db.wmsOrderPushLink.create({ data: { orderId: sent.orders[0].id, connector: 'mintsoft', state: 'SYNCED', externalOrderId: '991', externalOrderNumber: 'MS-991' } })
@@ -164,12 +165,18 @@ test('an order already sent to the warehouse, or with a committed shipment, is n
     assert.match(refused.message ?? '', new RegExp(`order ${sent.orders[0].ref} \\(already sent to the warehouse as MS-991\\)`))
     assert.deepEqual(await sent.state(), { onHand: 10, reserved: 1, allocated: [1] })
 
+    await w.db.wmsOrderStatusSnapshot.create({ data: { orderId: seen.orders[0].id, connector: 'mintsoft', connectorLabel: 'Mintsoft', externalOrderId: '992', externalOrderNumber: 'MS-992', status: 'NEW', statusLabel: 'New' } })
+    const bridged = await w.actions.createTransfer(seen.from.id, seen.to.id, seen.line(10))
+    assert.match(bridged.message ?? '', /already sent to the warehouse as Mintsoft MS-992/)
+    assert.deepEqual(await seen.state(), { onHand: 10, reserved: 1, allocated: [1] })
+
     await w.db.shipment.create({ data: { orderId: picked.orders[0].id, warehouseId: picked.from.id, status: 'PICKING', lines: { create: { lineId: picked.orders[0].lineId, productId: picked.product.id, qty: 1 } } } })
     const committed = await w.actions.createTransfer(picked.from.id, picked.to.id, picked.line(10))
     assert.match(committed.message ?? '', /picked, packed or shipped shipment/)
     assert.deepEqual(await picked.state(), { onHand: 10, reserved: 1, allocated: [1] })
   } finally {
     await sent.cleanup()
+    await seen.cleanup()
     await picked.cleanup()
   }
 })

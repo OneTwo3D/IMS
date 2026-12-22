@@ -3,6 +3,7 @@ import { db } from '@/lib/db'
 import { releaseReservationsForRemovalInTx } from '@/lib/fulfillment/overallocation-rebalancer'
 import { lockSalesOrder, lockStockLevels } from '@/lib/domain/sales/allocation-service'
 import { provesNoRemoteWmsCall } from '@/lib/domain/wms/order-push-sweep'
+import { findOrderWarehouseShadowRecords, warehouseCreateObligationUnrecorded } from '@/lib/connectors/wms/producer-seam'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import type { ConfirmedRelease, ReservedRelease, ReservedShortfall, ReservedStockPolicy, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 
@@ -59,9 +60,10 @@ async function findShortfalls(tx: Prisma.TransactionClient, warehouseId: string,
 }
 
 /**
- * Orders the warehouse system may already be picking from `warehouseId`, with the reference to name. Positive evidence only: a push link that does not
- * prove nothing was sent, or a warehouse order seen by the status sweep (orders sent by the store's own bridge). A cancelled push link means the
- * warehouse order was withdrawn; a mixed-warehouse push for ANOTHER warehouse did not send this warehouse's units.
+ * Orders the warehouse system may already be picking from `warehouseId`, with the reference to name: a push link that does not prove nothing was sent,
+ * or a warehouse order seen by the status sweep (orders sent by the store's own bridge). A cancelled push link means the warehouse order was
+ * withdrawn; a mixed-warehouse push for ANOTHER warehouse did not send this warehouse's units. For a warehouse a warehouse system serves, the same
+ * two shadow rules as the order delete guard apply: while writes to it are held, "no push link" does not prove nothing was sent.
  */
 async function loadWarehouseHeldOrders(tx: Prisma.TransactionClient, orderIds: string[], warehouseId: string): Promise<Map<string, string>> {
   const held = new Map<string, string>()
@@ -84,6 +86,17 @@ async function loadWarehouseHeldOrders(tx: Prisma.TransactionClient, orderIds: s
   for (const snapshot of snapshots) {
     if (!snapshot.externalOrderId || settled.has(snapshot.orderId) || held.has(snapshot.orderId)) continue
     held.set(snapshot.orderId, `${snapshot.connectorLabel} ${snapshot.externalOrderNumber || snapshot.externalOrderId}`)
+  }
+  if (await tx.externalWmsBinding.findFirst({ where: { warehouseId, active: true }, select: { id: true } })) {
+    const linked = new Set(links.map((link) => link.orderId))
+    for (const orderId of orderIds) {
+      if (held.has(orderId) || linked.has(orderId)) continue
+      if ((await findOrderWarehouseShadowRecords(tx, orderId)).length > 0) {
+        held.set(orderId, 'a held push that the store bridge may have sent')
+      } else if (await warehouseCreateObligationUnrecorded(tx as never, orderId)) {
+        held.set(orderId, 'a paid order whose warehouse writes are held, so the store bridge may have sent it')
+      }
+    }
   }
   return held
 }
