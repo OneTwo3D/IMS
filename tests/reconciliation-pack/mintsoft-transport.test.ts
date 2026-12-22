@@ -168,8 +168,57 @@ test('WITHOUT a configured client the rows must still name ONE client (stock and
     assert.equal((await noClient(rig).stockLevels('6')).ok, readable, label)
   }
   const page = async (rows: unknown[]) => noClient(await double((_req, res) => json(res, rows))).productPage(1, 100)
-  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', Bundle: false }])).ok, true, 'a product row that names no client is read as ours')
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', Bundle: false }])).ok, false, 'a product row that names no client has no identity')
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: null, Bundle: false }])).ok, false, 'a null client likewise')
+  assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', ClientId: 89, Bundle: false }])).ok, true)
   assert.equal((await page([{ ID: 1, SKU: 'A', ClientId: 89, Bundle: false }, { ID: 2, SKU: 'B', ClientId: 90, Bundle: false }])).ok, false, 'two clients')
+})
+
+// [mutation: the pinned client kept per response instead of per port; the pin taken before the response passed]
+test('WITHOUT a configured client ONE client is held for the whole port: across warehouses, pages, stock and product reads, and concurrent reads; a refused response pins nothing', async () => {
+  const good = PROBE_WH6[0]!
+  const other = good.ClientId + 1
+  // The client each answer names, by request order.
+  const portAnswering = async (clients: number[], clientId: string | null = null) => {
+    let next = 0
+    const rig = await double((req, res) => {
+      const client = clients[next++]!
+      const url = new URL(req.url!, 'http://x')
+      json(res, url.pathname.endsWith('/StockLevels')
+        ? [{ ...good, WarehouseId: Number(url.searchParams.get('WarehouseId')), ClientId: client }]
+        : [{ ID: 1, SKU: 'A', ClientId: client, Bundle: false }])
+    })
+    return createMintsoftReadPort({ readCredentials: async () => ({ ok: true, value: { baseUrl: rig.base, apiKey: KEY, clientId } }), env: E2E })
+  }
+  let port = await portAnswering([good.ClientId, other, good.ClientId])
+  assert.equal((await port.stockLevels('6')).ok, true)
+  assert.deepEqual(await port.stockLevels('5'), { ok: false, reason: 'SOURCE_UNREADABLE' }, 'another warehouse, another client')
+  assert.equal((await port.stockLevels('5')).ok, true, 'the retry names the pinned client')
+  port = await portAnswering([good.ClientId, other])
+  assert.equal((await port.productPage(1, 100)).ok, true)
+  assert.equal((await port.productPage(2, 100)).ok, false, 'another page, another client')
+  port = await portAnswering([good.ClientId, other])
+  assert.equal((await port.stockLevels('6')).ok, true)
+  assert.equal((await port.productPage(1, 100)).ok, false, 'stock then product')
+  port = await portAnswering([other, good.ClientId])
+  assert.equal((await port.productPage(1, 100)).ok, true)
+  assert.equal((await port.stockLevels('6')).ok, false, 'product then stock')
+  port = await portAnswering([good.ClientId, other])
+  const both = await Promise.all([port.stockLevels('6'), port.stockLevels('5')])
+  assert.deepEqual(both.map((r) => r.ok).sort(), [false, true], 'concurrent first reads cannot each pin their own')
+  // A response refused for another reason pins nothing.
+  let first = true
+  const rig = await double((_req, res) => {
+    json(res, first ? [{ ...good, ClientId: other }, { ...PROBE_WH6[1]!, ClientId: other, Bundle: 'no' }] : [good])
+    first = false
+  })
+  const fresh = createMintsoftReadPort({ readCredentials: async () => ({ ok: true, value: { baseUrl: rig.base, apiKey: KEY, clientId: null } }), env: E2E })
+  assert.equal((await fresh.stockLevels('6')).ok, false)
+  assert.equal((await fresh.stockLevels('6')).ok, true)
+  // Configured: unchanged. Each response is judged against the configured id alone, and a product row may name no client.
+  port = await portAnswering([other, Number(CLIENT)], CLIENT)
+  assert.equal((await port.stockLevels('6')).ok, false)
+  assert.equal((await port.productPage(1, 100)).ok, true)
 })
 
 // [mutation: the hopGate not handed to the seam / refuseRedirects removed]
