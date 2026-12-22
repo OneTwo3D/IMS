@@ -165,10 +165,12 @@ async function findUntrackedShippedWooOrders(): Promise<Array<{ id: string; exte
       where: {
         status: 'SHIPPED',
         trackingNumber: null,
-        shipments: {
-          none: { status: 'SHIPPED', trackingNumber: { not: null } },
-          some: { status: 'SHIPPED', shippedAt: { gte: cutoff } },
-        },
+        shipments: { none: { status: 'SHIPPED', trackingNumber: { not: null } } },
+        // Dated by the shipments; the order's own shippedAt stands in only when no shipped shipment carries a date (or there is no shipment row).
+        OR: [
+          { shipments: { some: { status: 'SHIPPED', shippedAt: { gte: cutoff } } } },
+          { shippedAt: { gte: cutoff }, shipments: { none: { status: 'SHIPPED', shippedAt: { not: null } } } },
+        ],
         shoppingLinks: { some: { connector: 'woocommerce' } },
       },
       select: { id: true, externalOrderNumber: true },

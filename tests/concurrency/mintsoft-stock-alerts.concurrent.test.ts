@@ -304,6 +304,75 @@ test('a failure after the run and its alert have committed does not report the r
   assert.equal((await t.notifications()).length, 1)
 })
 
+test('a commit whose acknowledgement is lost is re-read and the run is not reported FAILED', SKIP, async () => {
+  const t = await seed((email) => [email])
+  await t.product('SHORT', 'SIMPLE', 10)
+  t.feed({ SHORT: 0 })
+  await t.run()
+
+  const real = t.db.$transaction.bind(t.db) as (...args: unknown[]) => Promise<unknown>
+  const original = t.db.$transaction
+  let lost = 0
+  Object.assign(t.db, {
+    $transaction: async (...args: unknown[]) => {
+      const result = await real(...args)
+      if (lost === 0 && await t.db.wmsStockAlertState.count({ where: { warehouseId: t.warehouseId, alertedAt: { not: null } } }) > 0) {
+        lost += 1
+        throw new Error('Connection terminated unexpectedly')
+      }
+      return result
+    },
+  })
+  let result: Awaited<ReturnType<typeof t.run>>
+  try {
+    result = await t.run('SUCCEEDED')
+  } finally {
+    Object.assign(t.db, { $transaction: original })
+  }
+  assert.equal(lost, 1, 'the acknowledgement was dropped')
+  assert.equal(result.errors, 0)
+  assert.equal(result.notifiedUsers, 1)
+  const job = await t.db.wmsSyncJob.findUniqueOrThrow({ where: { id: result.jobId! } })
+  assert.deepEqual([job.status, job.errors], ['SUCCEEDED', 0])
+  const binding = await t.db.externalWmsBinding.findUniqueOrThrow({ where: { id: t.bindingId } })
+  assert.equal(binding.lastStockSyncStatus, 'SUCCEEDED')
+  assert.equal((await t.notifications()).length, 1, 'sent once')
+  await t.run()
+  assert.equal((await t.notifications()).length, 1)
+})
+
+test('a failed alert whose PARTIAL completion loses its acknowledgement is still reported PARTIAL', SKIP, async () => {
+  const t = await seed((email) => [email])
+  await t.product('A', 'SIMPLE', 5)
+  t.feed({ A: 4 })
+  await t.run()
+
+  const delegate = t.db.wmsSyncJob
+  const real = delegate.updateMany
+  let lost = 0
+  Object.assign(delegate, {
+    updateMany: async (args: Parameters<typeof real>[0]) => {
+      const result = await real.call(delegate, args)
+      if (lost === 0 && args.data.status === 'PARTIAL') {
+        lost += 1
+        throw new Error('Connection terminated unexpectedly')
+      }
+      return result
+    },
+  })
+  try {
+    await t.withTrigger('email_outbox', `NEW."toEmail" = '${t.email}'`, `RAISE EXCEPTION 'boom'`, async () => {
+      const result = await t.run('PARTIAL')
+      assert.equal(result.errors, 1)
+    })
+  } finally {
+    Object.assign(delegate, { updateMany: real })
+  }
+  assert.equal(lost, 1, 'the acknowledgement was dropped')
+  const binding = await t.db.externalWmsBinding.findUniqueOrThrow({ where: { id: t.bindingId } })
+  assert.equal(binding.lastStockSyncStatus, 'PARTIAL')
+})
+
 test('a surplus in an unconfirmed Align To WMS preview that fits an open ASN waits out the receipt grace', SKIP, async () => {
   const t = await seed((email) => [email], 'ALIGN_TO_WMS')
   await t.product('A', 'SIMPLE', 0)

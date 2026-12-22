@@ -11,7 +11,8 @@ type Order = {
   externalOrderNumber: string
   status: string
   trackingNumber: string | null
-  shipments: Array<{ status: string; trackingNumber: string | null; shippedAt?: Date }>
+  shipments: Array<{ status: string; trackingNumber: string | null; shippedAt?: Date | null }>
+  shippedAt?: Date | null
   wooId: number | null
 }
 
@@ -26,8 +27,19 @@ let findManyCalls = 0
 type Where = {
   status?: string
   trackingNumber?: null | { not: null }
-  shipments?: { none?: unknown; some?: { shippedAt?: { gte: Date } } }
+  shippedAt?: { gte: Date }
+  shipments?: { none?: ShipmentWhere; some?: ShipmentWhere }
   shoppingLinks?: { some?: unknown }
+  OR?: Array<Record<string, unknown>>
+}
+type ShipmentWhere = { status: string; trackingNumber?: { not: null }; shippedAt?: { gte?: Date; not?: null } }
+
+function shipmentMatches(s: Order['shipments'][number], w: ShipmentWhere): boolean {
+  if (s.status !== w.status) return false
+  if (w.trackingNumber && s.trackingNumber === null) return false
+  if (w.shippedAt?.not === null && !s.shippedAt) return false
+  if (w.shippedAt?.gte && !(s.shippedAt && s.shippedAt >= w.shippedAt.gte)) return false
+  return true
 }
 
 function matches(o: Order, w: Record<string, unknown>): boolean {
@@ -37,13 +49,11 @@ function matches(o: Order, w: Record<string, unknown>): boolean {
     if (where.trackingNumber === null && o.trackingNumber !== null) return false
     if ((where.trackingNumber as { not: null } | null)?.not === null && o.trackingNumber === null) return false
   }
-  if (where.shipments?.none) {
-    if (o.shipments.some((s) => s.status === 'SHIPPED' && s.trackingNumber !== null)) return false
-  }
-  if (where.shipments?.some?.shippedAt) {
-    const gte = where.shipments.some.shippedAt.gte
-    if (!o.shipments.some((s) => s.status === 'SHIPPED' && s.shippedAt && s.shippedAt >= gte)) return false
-  }
+  if (where.shippedAt && !(o.shippedAt && o.shippedAt >= where.shippedAt.gte)) return false
+  const { none, some } = where.shipments ?? {}
+  if (none && o.shipments.some((s) => shipmentMatches(s, none))) return false
+  if (some && !o.shipments.some((s) => shipmentMatches(s, some))) return false
+  if (where.OR && !where.OR.some((branch) => matches(o, branch))) return false
   if (where.shoppingLinks?.some && o.wooId === null) return false
   return true
 }
@@ -189,4 +199,21 @@ test('an untracked order shipped 46 days ago is not read, one shipped 44 days ag
   await checkDeliveryStatus()
   assert.deepEqual(wooReads, ['302'])
   assert.deepEqual(transitions, ['fresh'])
+})
+
+test('the order shippedAt stands in only when no shipped shipment carries a date', async () => {
+  const undated = { status: 'SHIPPED', trackingNumber: null, shippedAt: null }
+  orders = [
+    { id: 'no-row', externalOrderNumber: '1', status: 'SHIPPED', trackingNumber: null, shippedAt: ago(2), shipments: [], wooId: 401 },
+    { id: 'undated', externalOrderNumber: '2', status: 'SHIPPED', trackingNumber: null, shippedAt: ago(2), shipments: [undated], wooId: 402 },
+    { id: 'no-row-old', externalOrderNumber: '3', status: 'SHIPPED', trackingNumber: null, shippedAt: ago(46), shipments: [], wooId: 403 },
+    { id: 'no-date', externalOrderNumber: '4', status: 'SHIPPED', trackingNumber: null, shippedAt: null, shipments: [undated], wooId: 404 },
+    // The dated shipment decides, even against a recent order date.
+    { id: 'dated-old', externalOrderNumber: '5', status: 'SHIPPED', trackingNumber: null, shippedAt: ago(1), shipments: [recent(46)], wooId: 405 },
+  ]
+  wooStatus = new Map([401, 402, 403, 404, 405].map((id) => [id, 'delivered']))
+  const { checkDeliveryStatus } = await import('@/lib/trackship')
+  await checkDeliveryStatus()
+  assert.deepEqual(wooReads.sort(), ['401', '402'])
+  assert.deepEqual(transitions.sort(), ['no-row', 'undated'])
 })
