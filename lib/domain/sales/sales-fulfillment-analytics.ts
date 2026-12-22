@@ -26,7 +26,6 @@ import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import {
-  creditPlacement,
   marginFigureBoundDecimal,
   netLinearFigureBoundDecimal,
   refundTotalsBasis,
@@ -44,7 +43,6 @@ import {
   refundLinesRaisedInPeriodWhere,
   unplacedCreditInterval,
   type CreditBuckets,
-  type UnplacedCreditInterval,
 } from '@/lib/domain/sales/refund-credit-buckets'
 import {
   REFUND_BASIS_NOTICE_CUSTOMER_MIX,
@@ -1587,8 +1585,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     arExposure: new Prisma.Decimal(0),
     credits: emptyCredits(),
     unpaidCredits: emptyCredits(),
-    profitCredits: emptyCredits(),
-    // The ex-VAT credit of the CAPTURED rows only: the population `netRevenueExVat` below sums.
+    // The ex-VAT credit of the CAPTURED rows only: the population `netRevenueExVat` and `grossProfit` sum.
     capturedProfitCredits: emptyCredits(),
     profitExcludedOrders: 0,
     costCapturedRows: 0,
@@ -1603,7 +1600,6 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     period_.arExposure = period_.arExposure.add(group.arExposure.sub(comparableCredit(group.unpaidCredits, 'GROSS')))
     mergeCredits(period_.credits, group.credits)
     mergeCredits(period_.unpaidCredits, group.unpaidCredits)
-    mergeCredits(period_.profitCredits, group.profitCredits)
     period_.profitExcludedOrders += group.profitExcludedOrderCount
     if (group.costEvidence === 'complete' && group.profitOrderIds.size > 0) {
       period_.costCapturedRows += 1
@@ -1686,10 +1682,6 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
     basisComplete: creditBasisComplete(period_.capturedProfitCredits, 'NET'),
     unplacedCredit: unplacedCreditInterval(period_.capturedProfitCredits, 'NET'),
   })
-  const totalGrossProfitBound = netLinearFigureBoundDecimal({
-    basisComplete: creditBasisComplete(period_.profitCredits, 'NET'),
-    unplacedCredit: unplacedCreditInterval(period_.profitCredits, 'NET'),
-  })
   const totalArExposureBound = netLinearFigureBoundDecimal({
     basisComplete: creditBasisComplete(period_.unpaidCredits, 'GROSS'),
     unplacedCredit: unplacedCreditInterval(period_.unpaidCredits, 'GROSS'),
@@ -1709,8 +1701,8 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       // The period profit sums the CAPTURED rows only, which is why the count travels with it: a
       // total over a subset that does not say it is a subset is the withheld-figure defect again,
       // one level up.
-      grossProfitBase: boundedMoneyString(period_.grossProfit, baseCurrency, totalGrossProfitBound),
-      grossProfitBaseBound: totalGrossProfitBound,
+      grossProfitBase: boundedMoneyString(period_.grossProfit, baseCurrency, totalExVatBound),
+      grossProfitBaseBound: totalExVatBound,
       costCapturedRows: String(period_.costCapturedRows),
       profitExcludedOrders: String(period_.profitExcludedOrders),
       // Travels beside the count it is NOT part of: an inconsistent customer is withheld like an

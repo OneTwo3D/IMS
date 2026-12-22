@@ -198,6 +198,16 @@ test('customer mix: the ex-VAT net revenue footer carries the mark of the orders
   assert.equal(await footerCell(excluded, 'netRevenueExVat'), '100')
 })
 
+test('customer mix: a credit on an uncosted customer does not mark or round the profit total', async () => {
+  // c2 is not costed, so neither its profit nor its negative credit is in the total: 10.006 - 3 is exact.
+  const report = await customerReport(
+    [domainOrder({ id: 'o1', customerId: 'c1', totalBase: '10.006' }), domainOrder({ id: 'o2', customerId: 'c2', totalBase: '50' })],
+    [{ orderId: 'o2', totalBase: '-1', totalsBasis: 'GROSS' }],
+    { o1: '3' },
+  )
+  assert.deepEqual([report.totals.grossProfitBase, report.totals.grossProfitBaseBound], ['7.01', 'exact'])
+})
+
 test('gross margin: revenue, profit and a marked margin % are rounded toward their marks', async () => {
   const { getMarginAnalyticsReport } = await import('@/lib/domain/sales/sales-fulfillment-analytics')
   const report = async (lineBase: string, credit: string) => getMarginAnalyticsReport(WINDOW, {
