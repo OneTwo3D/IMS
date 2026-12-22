@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { getAllCronJobs } from '@/lib/cron-jobs'
@@ -11,9 +11,19 @@ import { getAllCronJobs } from '@/lib/cron-jobs'
  *
  * Tables are allowed to be partial: help-docs/settings.md is the full list (checked for completeness below), the Xero
  * table in help-docs/xero-sync.md and the installer table in docs/installation.md list only the jobs they discuss.
- * A row whose cadence is not a fixed schedule (retired, a range such as "Every 15-30 min", a dash) is skipped.
+ *
+ * NOTHING IS SKIPPED BY ITS SHAPE. The only rows not compared are the endpoints named in NOT_REGISTRY_ENDPOINTS. Every
+ * other row must name a registered job and state its cadence in one of the spellings `canonicalFromDoc` reads in full, so
+ * a mistyped endpoint or wording such as "Twice daily at 02:00 and 14:00" fails instead of passing unread.
  */
 const DOC_FILES = ['help-docs/settings.md', 'help-docs/xero-sync.md', 'docs/installation.md'] as const
+
+/** Endpoints with no registry default to compare with. A variable or retired cadence is allowed for these alone. */
+const NOT_REGISTRY_ENDPOINTS: Readonly<Record<string, string>> = {
+  'accounting-fx-revaluation': 'retired: answers a skip and is not in the Scheduler',
+  'email-outbox': "scheduled from the server's own cron",
+  'hs-classify': "scheduled from the server's own cron, at a variable cadence",
+}
 
 /** Canonical cadence: "every 5 min", "hourly:15", "daily:03:00". Null when the text is not a fixed schedule. */
 function canonicalFromCron(expr: string): string | null {
@@ -29,21 +39,25 @@ function canonicalFromCron(expr: string): string | null {
   return null
 }
 
+/**
+ * The WHOLE cell must be read: a cadence, optionally "once switched on", optionally one note in brackets. A note may not
+ * state another time or cadence; a cron expression quoted in it must say the same thing as the words.
+ */
 function canonicalFromDoc(cell: string): string | null {
   const text = cell.replace(/\*\*/g, '').trim()
-  let m = /^every (\d+) ?min(?:ute)?s?\b(?!\s*-)/i.exec(text)
-  if (m && !/^every \d+-\d+/i.test(text)) return `every ${Number(m[1])} min`
-  m = /^hourly(?: \(?at :(\d{2})\)?)?/i.exec(text)
-  if (m) {
-    const explicit = /`(\d+) \* \* \* \*`/.exec(text)
-    const minute = m[1] ?? /\(at :(\d{2})\)/.exec(text)?.[1] ?? explicit?.[1] ?? '0'
-    return `hourly:${Number(minute)}`
-  }
-  m = /^daily(?: at| \()\s*(\d{2}:\d{2})/i.exec(text)
-  if (m) return `daily:${m[1]}`
-  m = /^(\d{2}:\d{2})\b/.exec(text)
-  if (m) return `daily:${m[1]}`
-  return null
+  const parts = /^(every (\d+) ?min(?:ute)?s?|hourly(?: at :(\d{2})| \(at :(\d{2})\))?|daily(?: at (\d{2}:\d{2})| \((\d{2}:\d{2})(?: by default)?\))|(\d{2}:\d{2}))(?: once switched on)?(?: \(([^()]*)\))?$/i.exec(text)
+  if (!parts) return null
+  const [, , every, at, bracketedAt, dailyAt, dailyBracketed, bare, note = ''] = parts
+  const cron = /`([^`]*)`/.exec(note)?.[1]
+  if (/\d:\d\d|:\d\d|\b(?:every|hourly|daily|twice|weekly|monthly)\b/i.test(note.replace(/`[^`]*`/g, ''))) return null
+  const minute = at ?? bracketedAt
+  let stated: string
+  if (every) stated = `every ${Number(every)} min`
+  else if (dailyAt ?? dailyBracketed ?? bare) stated = `daily:${dailyAt ?? dailyBracketed ?? bare}`
+  // "Hourly" with no minute takes it from the quoted expression, else the top of the hour.
+  else if (minute === undefined && cron !== undefined && canonicalFromCron(cron)?.startsWith('hourly:')) stated = canonicalFromCron(cron)!
+  else stated = `hourly:${Number(minute ?? 0)}`
+  return cron === undefined || canonicalFromCron(cron) === stated ? stated : null
 }
 
 type DocRow = { file: string; slug: string; cadenceCell: string }
@@ -54,8 +68,9 @@ function rowsOf(file: string): DocRow[] {
   for (const line of text.split('\n')) {
     if (!line.startsWith('|')) continue
     const cells = line.split('|').slice(1, -1).map((cell) => cell.trim())
-    const endpointIndex = cells.findIndex((cell) => /^`\/api\/cron\/[a-z0-9-]+`$/.test(cell))
+    const endpointIndex = cells.findIndex((cell) => /^`\/api\/cron\//.test(cell))
     if (endpointIndex === -1) continue
+    // The whole rest of the cell, so a mistyped or decorated endpoint is an unknown one rather than no row at all.
     const slug = cells[endpointIndex].replace(/^`\/api\/cron\//, '').replace(/`$/, '')
     rows.push({ file, slug, cadenceCell: cadenceColumn(file, cells) })
   }
@@ -87,24 +102,59 @@ test('cadence helpers normalise the documented spellings', () => {
   assert.equal(canonicalFromCron('30 5 * * *'), 'daily:05:30')
 })
 
+/** What is wrong with a table's rows. */
+function problemsIn(rows: DocRow[]): string[] {
+  const problems: string[] = []
+  for (const { file, slug, cadenceCell } of rows) {
+    if (Object.hasOwn(NOT_REGISTRY_ENDPOINTS, slug)) continue
+    const job = registry.get(slug)
+    if (!job) {
+      problems.push(`${slug}: ${file} names an endpoint that is neither a registered job nor exempted by name`)
+      continue
+    }
+    const stated = canonicalFromDoc(cadenceCell)
+    const actual = canonicalFromCron(job.defaultSchedule)
+    if (stated === null) problems.push(`${slug}: ${file} says "${cadenceCell}", which is not a recognised fixed cadence`)
+    else if (stated !== actual) problems.push(`${slug}: ${file} says "${cadenceCell}" (${stated}), registry is ${job.defaultSchedule} (${actual})`)
+  }
+  return problems
+}
+
+test('the guard rejects wording it cannot read and endpoints it does not know', () => {
+  const row = (slug: string, cadenceCell: string) => problemsIn([{ file: 'x.md', slug, cadenceCell }])
+  assert.equal(registry.get('accounting-daily-batch')?.defaultSchedule, '0 2 * * *', 'precondition')
+  assert.deepEqual(row('accounting-daily-batch', 'Daily at 02:00'), [])
+  for (const cell of [
+    'Twice daily at 02:00 and 14:00',
+    'Daily at 02:00 and 14:00',
+    'Daily at 02:00 (and 14:00)',
+    'Daily at 02:00 (`0 14 * * *`)',
+    'Every 15-30 min',
+    'Weekly',
+    '—',
+    '',
+  ]) {
+    assert.match(row('accounting-daily-batch', cell).join(), /not a recognised fixed cadence/, cell)
+  }
+  assert.match(row('accounting-daily-bach', 'Daily at 02:00').join(), /neither a registered job nor exempted/)
+  assert.deepEqual(row('hs-classify', 'Every 15-30 min'), [])
+})
+
+test('every exemption names a live endpoint the registry does not schedule', () => {
+  const documented = new Set(DOC_FILES.flatMap((file) => rowsOf(file).map((row) => row.slug)))
+  for (const slug of Object.keys(NOT_REGISTRY_ENDPOINTS)) {
+    assert.ok(existsSync(new URL(`../../app/api/cron/${slug}`, import.meta.url)), `${slug}: no such route`)
+    assert.ok(!registry.has(slug), `${slug} is a registered job and must be compared`)
+    assert.ok(documented.has(slug), `${slug}: no table names it any more`)
+  }
+})
+
 for (const file of DOC_FILES) {
   test(`${file}: every stated cron cadence matches the registry default`, () => {
     const rows = rowsOf(file)
-    assert.ok(rows.length >= 4, `expected cron rows in ${file}, found ${rows.length}`)
-    const mismatches: string[] = []
-    let compared = 0
-    for (const row of rows) {
-      const job = registry.get(row.slug)
-      const stated = canonicalFromDoc(row.cadenceCell)
-      // Endpoints scheduled from the server's own cron are not registry jobs and have no default to compare.
-      if (!job) continue
-      if (stated === null) continue
-      compared += 1
-      const actual = canonicalFromCron(job.defaultSchedule)
-      if (stated !== actual) mismatches.push(`${row.slug}: ${file} says "${row.cadenceCell}" (${stated}), registry is ${job.defaultSchedule} (${actual})`)
-    }
+    const compared = rows.filter((row) => registry.has(row.slug)).length
     assert.ok(compared >= 3, `compared too few rows in ${file}: ${compared}`)
-    assert.deepEqual(mismatches, [])
+    assert.deepEqual(problemsIn(rows), [])
   })
 }
 
