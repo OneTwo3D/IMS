@@ -86,12 +86,13 @@ export function mobileErrorFrom(error: unknown): Response {
 /**
  * How a write route recognises a request it has already carried out. `parse` validates the body; `committed` answers with the
  * ORIGINAL success for a request that already committed, throws a 409 for the same requestId with other content, and returns
- * null when nothing was done under it.
+ * null when nothing was done under it. `writesAllowed` is false while the API is off or a needed PIN session is missing: then it
+ * may still acknowledge, but must not do any work.
  */
 export type MobileWrite<I, P> = {
   maxBytes?: number
   parse: (body: Record<string, unknown>, params: P) => I
-  committed: (input: I, ctx: DeviceContext, params: P) => Promise<unknown>
+  committed: (input: I, ctx: DeviceContext, params: P, gate: { writesAllowed: boolean }) => Promise<unknown>
 }
 
 export type MobileRouteOptions<I, P> = {
@@ -138,10 +139,15 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
       const write = options.write
       let input = undefined as I
       let findCommitted: (() => Promise<unknown>) | null = null
+      const pinMissing = (parsed: I) => {
+        const needsOperator = typeof options.operator === 'function' ? options.operator(parsed) : options.operator
+        return Boolean(needsOperator && ctx.requirePin && !ctx.operator)
+      }
       try {
         if (write) {
           input = write.parse(await readMobileJson(req, write.maxBytes), params)
-          findCommitted = () => runAsMobilePrincipal(ctx.session, () => write.committed(input, ctx, params))
+          const gate = { writesAllowed: !off && !pinMissing(input) }
+          findCommitted = () => runAsMobilePrincipal(ctx.session, () => write.committed(input, ctx, params, gate))
           const earlier = await findCommitted()
           if (earlier !== null) return respond(earlier)
         }
@@ -152,8 +158,7 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
       }
       if (off) return refusal!
 
-      const needsOperator = typeof options.operator === 'function' ? options.operator(input) : options.operator
-      if (needsOperator && ctx.requirePin && !ctx.operator) {
+      if (pinMissing(input)) {
         return mobileErrorResponse(403, 'pin_required', 'Sign in with your PIN to do this.')
       }
 

@@ -161,12 +161,25 @@ test('[db] a replayed adjustment with the flag on releases nothing and writes no
   })
 })
 
-test('[db] two CONCURRENT submissions of one adjustment release once: the loser rolls back, claiming the key first (PR 1017 r2 MEDIUM 3)', { skip }, async () => {
+test('[db] two CONCURRENT submissions of one adjustment release once: the loser rolls back, claiming the key first (PR 1017 r2 MEDIUM 3)', { skip }, async (t) => {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
   const { db } = await import('../../lib/db')
   // Committed fixture (two real transactions must see it); unique suffixes keep it apart from every other test.
   const fx = await db.$transaction((tx: Tx) => seedReservedStock(tx))
+  t.after(async () => {
+    const movements = await db.stockMovement.findMany({ where: { productId: fx.a }, select: { id: true } })
+    await db.orderAllocation.deleteMany({ where: { orderId: fx.orderId } })
+    await db.activityLog.deleteMany({ where: { entityId: { in: [fx.orderId, fx.a, ...movements.map((m) => m.id)] } } })
+    await db.salesOrderLine.deleteMany({ where: { orderId: fx.orderId } })
+    await db.salesOrder.delete({ where: { id: fx.orderId } })
+    await db.cogsEntry.deleteMany({ where: { movementId: { in: movements.map((m) => m.id) } } })
+    await db.stockMovement.deleteMany({ where: { productId: fx.a } })
+    await db.costLayer.deleteMany({ where: { productId: fx.a } })
+    await db.stockLevel.deleteMany({ where: { productId: fx.a } })
+    await db.product.delete({ where: { id: fx.a } })
+    await db.warehouse.delete({ where: { id: fx.wh } })
+  })
   const token = `tok-${randomUUID()}`
   const submit = () => db.$transaction(
     (tx: Tx) => applyStockAdjustment({ tx, productId: fx.a, warehouseId: fx.wh, qty: -4, note: 'damaged', releaseReservedForRemoval: true, idempotencyToken: token }),
