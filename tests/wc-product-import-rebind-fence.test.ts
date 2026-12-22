@@ -468,7 +468,7 @@ test('the bulk import passes the page version to every product (o3d-mlc7)', asyn
   )
   assert.match(
     source,
-    /syncWcProductToIms\(product, pageVersion\)/,
+    /syncWcProductToIms\(product, pageVersion, skippedSkus\)/,
     'every product must be imported under the version its page was fetched at, or a payload '
       + 'from the previous store is written with no check able to see it',
   )

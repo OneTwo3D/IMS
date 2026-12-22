@@ -14,10 +14,9 @@ const state = { activity: [] as Row[], failWrites: false }
 mock.module('@/lib/activity-log', {
   namedExports: {
     logActivity: async () => {},
-    logActivityPersisted: async (entry: Row) => {
-      if (state.failWrites) return false
+    logActivityInTransaction: async (_tx: unknown, entry: Row) => {
+      if (state.failWrites) throw new Error('activity log unavailable')
       state.activity.push({ ...entry })
-      return true
     },
   },
 })
@@ -29,24 +28,21 @@ mock.module('@/lib/settings-store', {
   },
 })
 
-mock.module('@/lib/db', {
-  namedExports: {
-    db: {
-      setting: { findUnique: async () => null, upsert: async () => ({}) },
-      shoppingOrderLink: { findUnique: async () => null },
-      wcWithdrawalSuppression: { upsert: async () => ({}), findUnique: async () => null },
-      activityLog: {
-        findFirst: async ({ where }: { where: Row & { metadata: { path: string[]; equals: unknown } } }) =>
-          state.activity.find((row) =>
-            row.action === where.action
-            && row.entityType === where.entityType
-            && row.entityId === where.entityId
-            && row.metadata?.[where.metadata.path[0]] === where.metadata.equals,
-          ) ?? null,
-      },
-    },
+// The transaction and the per-order lock are exercised against Postgres in tests/db/wc-withdrawal-warning-once.test.ts.
+const client = {
+  setting: { findUnique: async () => null, upsert: async () => ({}) },
+  shoppingOrderLink: { findUnique: async () => null },
+  wcWithdrawalSuppression: { upsert: async () => ({}), findUnique: async () => null },
+  activityLog: {
+    findMany: async ({ where }: { where: Row }) =>
+      state.activity.filter((row) =>
+        row.action === where.action && row.entityType === where.entityType && row.entityId === where.entityId),
   },
-})
+  $executeRaw: async () => 0,
+  $transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => fn(client),
+}
+
+mock.module('@/lib/db', { namedExports: { db: client } })
 
 async function skip(status: string) {
   const { shouldSkipUnlinkedWithdrawalImport } = await import('@/lib/connectors/woocommerce/sync/withdrawal')
@@ -84,6 +80,18 @@ test('a failed warning write is not treated as told, so the next pass retries', 
   assert.deepEqual(await skip('pending-wdraw'), { suppress: true })
   assert.equal(warnings().length, 0)
   state.failWrites = false
+  await skip('pending-wdraw')
+  assert.equal(warnings().length, 1)
+})
+
+test('the same status in its wc- form, or an older row that stored it that way, does not warn again', async () => {
+  state.activity = []
+  state.failWrites = false
+  await skip('pending-wdraw')
+  await skip('wc-pending-wdraw')
+  assert.equal(warnings().length, 1)
+
+  state.activity = [{ entityType: 'SYNC', entityId: '179009', action: 'wc_withdrawal_order_not_imported', metadata: { wcStatus: 'wc-pending-wdraw' } }]
   await skip('pending-wdraw')
   assert.equal(warnings().length, 1)
 })

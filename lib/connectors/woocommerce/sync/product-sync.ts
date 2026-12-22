@@ -13,7 +13,7 @@ import { after } from 'next/server'
 import { db } from '@/lib/db'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValue } from '@/lib/settings-store'
-import { isWcProductPullExcluded, loadWcProductPullExclusions, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
+import { isWcProductPullExcluded, loadWcProductPullExclusions, normaliseExcludedSku, wcProductPullExclusionsStillHold, type WcProductPullExclusions } from './product-pull-exclusions'
 import {
   MAX_PERMANENT_CONFLICT_REATTEMPTS,
   MAX_STORED_PERMANENT_CONFLICTS,
@@ -907,6 +907,8 @@ async function persistMappingIfVersionMatches(
  *   4. Re-read the version inside that transaction and abandon the import if it moved — the
  *      same contract stock sync already honours.
  */
+type ExcludedVariationCounter = { count: number; skus?: Set<string> }
+
 /** Thrown inside the write transaction to abandon it (nothing has been written yet) when the parent SKU is excluded from the pull. */
 class WcProductPullExcludedSignal extends Error {
   constructor() {
@@ -926,13 +928,15 @@ export async function syncWcProductToIms(
    * under; a mismatch means the payload is stale and none of it may be written.
    */
   observedVersion?: string,
+  /** Collects (normalised) every SKU not created because it is on the pull-exclusion list, whatever this call then returns. */
+  skippedSkus?: Set<string>,
 ): Promise<{ success: boolean; error?: string; permanent?: boolean; /** The parent was not created because its SKU is on the operator's pull-exclusion list. */ excluded?: boolean; /** Variations not created because their SKU is on that list. */ excludedVariations?: number }> {
   try {
     const sku = asTrimmedString(wcProduct.sku)
     if (!sku) return { success: true } // skip products without SKU
     // The operator's "never create these" list (wc_product_pull_excluded_skus). Read once per product, before the lock set.
     const pullExclusions = await loadWcProductPullExclusions()
-    const excludedVariationCounter = { count: 0 }
+    const excludedVariationCounter: ExcludedVariationCounter = { count: 0, skus: skippedSkus }
 
     // Fence step 1 (o3d-mlc7): credentials and settings version snapshotted TOGETHER under
     // the advisory lock, before a single remote read. Taking them separately would let a
@@ -1335,7 +1339,10 @@ export async function syncWcProductToIms(
           productSku = existing.sku
         } else {
           // The pull never CREATES an excluded product (its variations are never reached); an existing row took the branch above and is still updated.
-          if (isWcProductPullExcluded(pullExclusions, sku)) throw new WcProductPullExcludedSignal()
+          if (isWcProductPullExcluded(pullExclusions, sku)) {
+            skippedSkus?.add(normaliseExcludedSku(sku))
+            throw new WcProductPullExcludedSignal()
+          }
           const created = await tx.product.create({
             data: {
               sku,
@@ -2007,7 +2014,7 @@ async function applyVariations(
   /** The operator's pull-exclusion list: a variation on it is never CREATED (an existing row is still updated). */
   pullExclusions: WcProductPullExclusions,
   /** Counts the variations skipped by that list, for the caller's per-run line. */
-  excludedVariationCounter: { count: number },
+  excludedVariationCounter: ExcludedVariationCounter,
   /** The variation's GTIN, or null (and a warning) when another product has its other spelling. */
   storableGtin: (code: string, productId: string | null, rowSku: string) => Promise<string | null>,
 ): Promise<WcProductStructureConflict[]> {
@@ -2262,6 +2269,7 @@ async function applyVariations(
     } else {
       if (isWcProductPullExcluded(pullExclusions, sku)) {
         excludedVariationCounter.count++
+        excludedVariationCounter.skus?.add(normaliseExcludedSku(sku))
         continue
       }
       const created = await tx.product.create({
@@ -2770,8 +2778,10 @@ export async function syncAllWcProducts(
   const cursorKey = mode === 'poll' ? 'last_wc_product_sync_at' : 'last_wc_product_reconcile_at'
   // The cursor this run may commit is fixed before its first WooCommerce read (see read-cursor.ts).
   const readStartedAtMs = Date.now()
-  // The never-create list this pull starts with: if a SKU leaves it before the cursor commit below, the cursor is not written (see wcProductPullExclusionsStillHold).
+  // The never-create list this pull starts with, and every SKU the run skips (which may have been added to the list mid-pull): if any of them
+  // leaves the list before the cursor commit below, the cursor is not written (see wcProductPullExclusionsStillHold).
   const startExclusions = await loadWcProductPullExclusions()
+  const skippedSkus = new Set<string>()
   let totalProducts = 0
   let processedProducts = 0
 
@@ -2844,7 +2854,7 @@ export async function syncAllWcProducts(
         conflictDelta.remove.push({ id: entry.id, at: new Date().toISOString() })
         continue
       }
-      const retried = await syncWcProductToIms(fetchedProduct, retryVersion)
+      const retried = await syncWcProductToIms(fetchedProduct, retryVersion, skippedSkus)
       if (retried.success) {
         result.synced++
         conflictDelta.remove.push({ id: entry.id, at: new Date().toISOString() })
@@ -2916,7 +2926,7 @@ export async function syncAllWcProducts(
     }
     // Rows are handled right after the page they came with, so this is the version that page was fetched at (o3d-mlc7).
     const pageVersion = latestPageVersion
-    const r = await syncWcProductToIms(product, pageVersion)
+    const r = await syncWcProductToIms(product, pageVersion, skippedSkus)
     processedProducts++
     if (r.success && r.excluded) {
       // On the operator's never-create list and not in IMS: counted as skipped, never an error, so it cannot hold the cursor.
@@ -3158,7 +3168,7 @@ export async function syncAllWcProducts(
       }
       // A SKU taken off the never-create list while this pull ran was skipped by it, so the pull's position must not stand: leave the cursors
       // as the save left them (absent) and the next pull is a full walk.
-      if (!(await wcProductPullExclusionsStillHold(tx as unknown as Parameters<typeof wcProductPullExclusionsStillHold>[0], startExclusions))) return
+      if (!(await wcProductPullExclusionsStillHold(tx as unknown as Parameters<typeof wcProductPullExclusionsStillHold>[0], new Set([...startExclusions, ...skippedSkus])))) return
       // Never behind what is stored (only sweeps write it; the product webhook keeps its own stamp).
       await advancePullCursor(tx, cursorKey, cursorAt)
       // A clean reconcile reads every product the poll would (status=any), so the poll cursor follows it:

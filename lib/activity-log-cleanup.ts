@@ -1,5 +1,6 @@
 import { db } from '@/lib/db'
 import { expectedDisposableDatabaseMarker } from '@/lib/disposable-database-marker'
+import { WC_WITHDRAWAL_NOT_IMPORTED_ACTION } from '@/lib/connectors/woocommerce/order-status-filter'
 import { DIRECT_CREATE_PENDING_ACTION } from '@/lib/fulfillment/pre-fulfilment-reallocation'
 import { KEPT_UNRECORDED_POSTED_DOCUMENT_ACTIONS } from '@/lib/domain/accounting/unrecorded-posted-document'
 import { WC_REFUND_PARK_RECOVERED_ACTION } from '@/lib/domain/sales/refund-park-recovery'
@@ -106,6 +107,9 @@ const RETAINED_ACTIONS = [
   // The resolution records the clock compares a stamp with (a stamp counts only if it is later than the latest of them): kept with the
   // stamp, or an aged-out resolution lets an old stamp restart the clock of a later hold. Spread from the one place they are named.
   ...PENDING_CHARGEBACK_RESOLUTION_ACTIONS,
+  // The "told the operator once" record of a withdrawn shop order that was not imported: the order is re-offered every sweep, so ageing the
+  // row out repeats the warning. Bounded: one row per order and withdrawal status.
+  WC_WITHDRAWAL_NOT_IMPORTED_ACTION,
 ]
 
 /**

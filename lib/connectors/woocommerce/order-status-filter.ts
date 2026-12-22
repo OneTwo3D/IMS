@@ -38,6 +38,12 @@ export const WC_SYNC_ORDER_STATUSES_SETTING_KEY = 'wc_sync_order_statuses'
 export type WcOrderPullRoute = 'initial' | 'poll' | 'reconcile' | 'manual_reconcile'
 
 /**
+ * The warning that a withdrawn shop order was not imported. Its activity rows are the record that the operator has been told, so retention
+ * keeps them (lib/activity-log-cleanup.ts): one row per order and withdrawal status.
+ */
+export const WC_WITHDRAWAL_NOT_IMPORTED_ACTION = 'wc_withdrawal_order_not_imported'
+
+/**
  * WooCommerce reports `processing`, but a setting may be entered as
  * `wc-processing`. NB startsWith + slice, never lstrip-style character
  * stripping, which would turn "withdrawn" into "ithdrawn".
