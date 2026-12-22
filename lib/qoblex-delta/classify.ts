@@ -181,6 +181,8 @@ function classifyFreight(po: QxPurchaseOrder, snapshot: DeltaSnapshot): { class:
   if (po.status === 'Draft') return { class: 'report-only', reason: 'draft freight PO; copied once it is Open' }
   if (po.status !== 'Open' && po.status !== 'Closed') return { class: 'report-only', unrecognised: true, reason: `unrecognised freight PO status ${JSON.stringify(po.status ?? null)}` }
   if (po.is_tax_inclusive === true || (typeof po.tax_total === 'number' && po.tax_total !== 0)) return { class: 'report-only', reason: 'freight PO carries tax: its cost lines are not copied (IMS spreads the net cost)' }
+  // Only a known numeric zero is tax-free: an absent or non-numeric tax_total is unknown, never zero.
+  if (po.tax_total !== 0) return { class: 'report-only', reason: 'freight PO has no numeric tax total: unknown tax is not zero tax, so it is not copied' }
   const costLines: FreightPlan['costLines'] = []
   for (const line of po.custom_lines ?? []) {
     // A missing price or quantity is an unknown amount, never zero.
