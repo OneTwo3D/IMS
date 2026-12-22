@@ -1,7 +1,12 @@
 'use server'
 
-import type { Prisma } from '@/app/generated/prisma/client'
-import { NO_SHIPMENT_RELEASE_ORDER_WHERE } from '@/lib/domain/accounting/no-shipment-release'
+import { Prisma } from '@/app/generated/prisma/client'
+import {
+  NO_SHIPMENT_RELEASABLE_ORDER_WHERE,
+  NO_SHIPMENT_RELEASE_ORDER_WHERE,
+  NO_SHIPMENT_RELEASE_SELECTION_ORDER,
+} from '@/lib/domain/accounting/no-shipment-release'
+import { revenueDeferralAmount } from '@/lib/domain/accounting/daily-batch-discount-fence'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
 import { db } from '@/lib/db'
@@ -30,7 +35,14 @@ import {
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
 import { ALLOCATED_OPENING_REFERENCE_PREFIX } from '@/lib/domain/accounting/allocated-opening-journal'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
-import { takeDailyBatchWindow, resolveXeroDailyBatchLimit } from '@/lib/connectors/xero/daily-sync'
+import {
+  takeDailyBatchWindow,
+  resolveXeroDailyBatchLimit,
+  A1_PAID_ORDER_WHERE,
+  A1_PAID_ORDER_SELECTION_ORDER,
+  A2_ELIGIBLE_ORDER,
+  A2_ORDER_SELECTION_ORDER,
+} from '@/lib/connectors/xero/daily-sync'
 import {
   addMoney,
   multiplyMoney,
@@ -174,16 +186,39 @@ export async function getXeroDailyBatchPreview(
   return { ...value, cachedFor: Math.round(PREVIEW_TTL_MS / 1000) }
 }
 
+/** The order fields Group B reads. */
+const PREVIEW_B_ORDER_SELECT = {
+  orderNumber: true,
+  externalOrderNumber: true,
+  status: true,
+  refundStatus: true,
+  totalBase: true,
+  unearnedRevenueAmount: true,
+  revenueDeferralUnwoundAmount: true,
+  lines: {
+    select: {
+      id: true,
+      productId: true,
+      qty: true,
+      totalBase: true,
+      // o3d-kouj: the recipe this line was allocated from — see lib/connectors/xero/daily-sync.ts.
+      fulfillmentRequirements: true,
+    },
+  },
+  shipments: {
+    select: {
+      id: true,
+      status: true,
+      shipmentJournalDate: true,
+      revenueRecognizedAmount: true,
+    },
+  },
+} satisfies Prisma.SalesOrderSelect
+
 async function computePreview(): Promise<DailyBatchPreview> {
   // --- A1: paid orders awaiting revenue deferral ---
   const a1Orders = await db.salesOrder.findMany({
-    where: {
-      paidAt: { not: null },
-      revenueDeferredDate: null,
-      accountingInvoiceId: { not: null },
-      status: { notIn: ['CANCELLED', 'DRAFT'] },
-      refundStatus: { not: 'FULL' },
-    },
+    where: A1_PAID_ORDER_WHERE,
     select: {
       id: true,
       orderNumber: true,
@@ -191,8 +226,11 @@ async function computePreview(): Promise<DailyBatchPreview> {
       totalBase: true,
       taxBase: true,
     },
-    orderBy: { paidAt: 'asc' },
+    orderBy: A1_PAID_ORDER_SELECTION_ORDER,
   })
+  // The orders this run's A1 takes: the paid window first, then unpaid-invoice orders in the slots left over.
+  const batchLimit = resolveXeroDailyBatchLimit()
+  const a1RunIds = a1Orders.slice(0, batchLimit).map((order) => order.id)
   // unpaid-invoice deferral: with `xero_defer_unpaid_invoiced_revenue_enabled` on, unpaid orders whose AUTHORISED invoice was posted after
   // switch-on are deferred too; listed after the paid ones. Off, nothing is added.
   let invoiceBasisError: string | null = null
@@ -202,6 +240,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
     const unpaid = await readUnpaidInvoiceBasisPreviewOrders(db, invoiceBasisSwitch.since)
     invoiceBasisError = unpaid.error
     a1Orders.push(...unpaid.rows)
+    a1RunIds.push(...unpaid.orderedIds.filter((id) => !a1RunIds.includes(id)).slice(0, batchLimit - a1RunIds.length))
   }
 
   const a1 = {
@@ -289,34 +328,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
   // shipment, would mark an order's true-up as final while live Xero splits its
   // shipments across XERO_DAILY_BATCH_LIMIT runs and defers it — overstating the
   // next batch's revenue (scjz.68/.69 parity).
-  const bBatchLimit = resolveXeroDailyBatchLimit()
-  const bOrderSelect = {
-    orderNumber: true,
-    externalOrderNumber: true,
-    status: true,
-    refundStatus: true,
-    totalBase: true,
-    unearnedRevenueAmount: true,
-    revenueDeferralUnwoundAmount: true,
-    lines: {
-      select: {
-        id: true,
-        productId: true,
-        qty: true,
-        totalBase: true,
-        // o3d-kouj: the recipe this line was allocated from — see lib/connectors/xero/daily-sync.ts.
-        fulfillmentRequirements: true,
-      },
-    },
-    shipments: {
-      select: {
-        id: true,
-        status: true,
-        shipmentJournalDate: true,
-        revenueRecognizedAmount: true,
-      },
-    },
-  } satisfies Prisma.SalesOrderSelect
+  const bBatchLimit = batchLimit
   const bWindow = takeDailyBatchWindow(await db.shipment.findMany({
     where: {
       status: 'SHIPPED',
@@ -342,18 +354,13 @@ async function computePreview(): Promise<DailyBatchPreview> {
           line: { select: { id: true, qty: true, totalBase: true } },
         },
       },
-      order: { select: bOrderSelect },
+      order: { select: PREVIEW_B_ORDER_SELECT },
     },
     orderBy: { createdAt: 'asc' },
     take: bBatchLimit + 1,
   }), bBatchLimit).rows
   // The release records the run itself makes for orders with nothing to ship (recordNoShipmentReleases) do not exist yet.
-  const bReleaseOrders = await db.salesOrder.findMany({
-    where: NO_SHIPMENT_RELEASE_ORDER_WHERE,
-    select: { id: true, ...bOrderSelect },
-    orderBy: [{ shippedAt: 'asc' }, { id: 'asc' }],
-    take: bBatchLimit,
-  })
+  const bReleaseOrders = await previewNoShipmentReleaseOrders(a1RunIds, bBatchLimit)
   const bShipments = [
     ...bWindow,
     ...bReleaseOrders.map(({ id, ...order }) => (
@@ -626,6 +633,67 @@ async function computePreview(): Promise<DailyBatchPreview> {
     groupA2: a2,
     groupB: b,
   }
+}
+
+/**
+ * The orders the next run records a release for: those already through A1 and A2, plus those the same run takes
+ * through them first (`a1RunIds` are deferred by its A1, and A2 then stamps them and any older deferred backlog, up to
+ * its own limit). For the latter the amount released is the one A1 is about to store.
+ */
+async function previewNoShipmentReleaseOrders(a1RunIds: string[], limit: number) {
+  const a2Backlog = (await db.salesOrder.findMany({
+    where: A2_ELIGIBLE_ORDER,
+    select: { id: true },
+    orderBy: A2_ORDER_SELECTION_ORDER,
+    take: limit,
+  })).map((order) => order.id)
+  // Orders A1 defers on this run join the back of A2's queue.
+  const newlyStamped = a2Backlog.length < limit && a1RunIds.length > 0
+    ? (await db.salesOrder.findMany({
+        where: { id: { in: a1RunIds }, status: A2_ELIGIBLE_ORDER.status, refundStatus: A2_ELIGIBLE_ORDER.refundStatus },
+        select: { id: true },
+        orderBy: { id: 'asc' },
+        take: limit - a2Backlog.length,
+      })).map((order) => order.id)
+    : []
+  const toDefer = newlyStamped.length > 0
+    ? await db.salesOrder.findMany({
+        where: { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: newlyStamped } },
+        select: {
+          id: true,
+          fxRateToBase: true,
+          subtotalBase: true,
+          shippingBase: true,
+          discountAmount: true,
+          pricesIncludeVat: true,
+          taxRatePercent: true,
+          shoppingLinks: { select: { connector: true, handLinked: true } },
+          refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
+          lines: { select: { totalBase: true, taxRate: { select: { rate: true } } } },
+        },
+      })
+    : []
+  const newDeferrals = new Map(toDefer
+    .map((order) => [order.id, revenueDeferralAmount(order)] as const)
+    .filter(([, amount]) => amount > 0))
+
+  // One read, so the run's own selection order and limit apply across all three kinds.
+  const orders = await db.salesOrder.findMany({
+    where: {
+      OR: [
+        NO_SHIPMENT_RELEASE_ORDER_WHERE,
+        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: a2Backlog }, unearnedRevenueAmount: { gt: 0 } },
+        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: [...newDeferrals.keys()] } },
+      ],
+    },
+    select: { ...PREVIEW_B_ORDER_SELECT, id: true },
+    orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
+    take: limit,
+  })
+  return orders.map((order) => {
+    const deferral = newDeferrals.get(order.id)
+    return deferral === undefined ? order : { ...order, unearnedRevenueAmount: new Prisma.Decimal(deferral) }
+  })
 }
 
 /**

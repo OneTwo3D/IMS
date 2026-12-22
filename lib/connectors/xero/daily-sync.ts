@@ -109,7 +109,7 @@ import {
   type DailyBatchRecreateBucket,
 } from '@/lib/domain/accounting/daily-batch-reference'
 import { resolveScheduledDailyBatchSweep } from '@/lib/domain/accounting/daily-batch-sweep-schedule'
-import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, unwindReversesAllocatedDebit, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, invoiceBasisIdsInBatchOrder, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, unwindReversesAllocatedDebit, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
 import { recordNoShipmentReleases } from '@/lib/domain/accounting/no-shipment-release'
 import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import { isFullyShippedTerminalStatus, recognizeShipmentRevenue } from '@/lib/domain/accounting/revenue-recognition'
@@ -606,19 +606,33 @@ export async function createPendingSyncLog(
   return log.id
 }
 
+/** The paid orders Group A1 defers, and the order it takes them in. Shared with the preview. */
+export const A1_PAID_ORDER_WHERE = {
+  paidAt: { not: null },
+  revenueDeferredDate: null,
+  accountingInvoiceId: { not: null },
+  status: { notIn: ['CANCELLED', 'DRAFT'] },
+  refundStatus: { not: 'FULL' },
+} satisfies Prisma.SalesOrderWhereInput
+
+export const A1_PAID_ORDER_SELECTION_ORDER: Prisma.SalesOrderOrderByWithRelationInput[] = [
+  { paidAt: 'asc' },
+  { id: 'asc' },
+]
+
 /**
  * The orders Group A2 may reclassify. Held as one constant because it is asked TWICE — once to
  * pick candidates, once again under their row locks — and the second ask is the one that
  * authorises the posting, so the two must not be able to drift apart (o3d-0i5y r9).
  */
-const A2_ELIGIBLE_ORDER: Prisma.SalesOrderWhereInput = {
+export const A2_ELIGIBLE_ORDER = {
   revenueDeferredDate: { not: null },
   inventoryAllocatedDate: null,
   status: { in: ['ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED'] },
   refundStatus: { not: 'FULL' },
-}
+} satisfies Prisma.SalesOrderWhereInput
 
-const A2_ORDER_SELECTION_ORDER: Prisma.SalesOrderOrderByWithRelationInput[] = [
+export const A2_ORDER_SELECTION_ORDER: Prisma.SalesOrderOrderByWithRelationInput[] = [
   { revenueDeferredDate: 'asc' },
   { id: 'asc' },
 ]
@@ -3221,15 +3235,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         },
     } satisfies Prisma.SalesOrderSelect
     const orderWindow = takeDailyBatchWindow(await db.salesOrder.findMany({
-      where: {
-        paidAt: { not: null },
-        revenueDeferredDate: null,
-        accountingInvoiceId: { not: null },
-        status: { notIn: ['CANCELLED', 'DRAFT'] },
-        refundStatus: { not: 'FULL' },
-      },
+      where: A1_PAID_ORDER_WHERE,
       select: a1Select,
-      orderBy: [{ paidAt: 'asc' }, { id: 'asc' }],
+      orderBy: A1_PAID_ORDER_SELECTION_ORDER,
       take: batchLimit + 1,
     }), batchLimit)
     // unpaid-invoice deferral: with `xero_defer_unpaid_invoiced_revenue_enabled` on, the slots the paid window left are given to
@@ -3246,10 +3254,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         const proofs = await findProvenInvoiceBasisCandidates(db, invoiceBasisSwitch.since)
         // An order already in the paid window is never also taken here (a payment landing between the two reads).
         const paidWindowIds = new Set(orderWindow.rows.map((row) => row.id))
-        const provenIds = [...proofs.keys()].filter((id) => !paidWindowIds.has(id)).sort((a, b) => {
-          const byDay = (proofs.get(a) as InvoiceBasisProof).eventAt.getTime() - (proofs.get(b) as InvoiceBasisProof).eventAt.getTime()
-          return byDay !== 0 ? byDay : (a < b ? -1 : a > b ? 1 : 0)
-        })
+        const provenIds = invoiceBasisIdsInBatchOrder(proofs).filter((id) => !paidWindowIds.has(id))
         const slots = batchLimit - orderWindow.rows.length
         const chosen = provenIds.slice(0, slots)
         const picked: Array<(typeof orderWindow.rows)[number]> = []

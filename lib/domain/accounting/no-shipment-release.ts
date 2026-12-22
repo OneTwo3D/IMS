@@ -29,20 +29,30 @@ export const NOTHING_TO_SHIP_ORDER_WHERE = {
 } satisfies Prisma.SalesOrderWhereInput
 
 /**
- * The orders owed a release record: completed, deferred (and past Group A2, which Group B requires), still holding a
- * deferred amount, with no shipment of any kind. A fully refunded order is reversed by its refund, and a deferral being
- * unwound because its invoice is gone is left to the unwind.
+ * What a release needs apart from the A1 and A2 stamps: completed, nothing to ship, no shipment of any kind. A fully
+ * refunded order is reversed by its refund, and a deferral being unwound because its invoice is gone is left to the unwind.
+ * The batch preview also uses this for the orders the same run will defer and stamp first.
  */
-export const NO_SHIPMENT_RELEASE_ORDER_WHERE = {
+export const NO_SHIPMENT_RELEASABLE_ORDER_WHERE = {
   ...NOTHING_TO_SHIP_ORDER_WHERE,
   status: { in: [...FULLY_SHIPPED_TERMINAL_STATUSES] },
   refundStatus: { not: 'FULL' },
-  revenueDeferredDate: { not: null },
-  inventoryAllocatedDate: { not: null },
-  unearnedRevenueAmount: { gt: 0 },
   revenueDeferralUnwindOwedAt: null,
   shipments: { none: {} },
 } satisfies Prisma.SalesOrderWhereInput
+
+/** The orders owed a release record: releasable, deferred (and past Group A2, which Group B requires), still holding a deferred amount. */
+export const NO_SHIPMENT_RELEASE_ORDER_WHERE = {
+  ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE,
+  revenueDeferredDate: { not: null },
+  inventoryAllocatedDate: { not: null },
+  unearnedRevenueAmount: { gt: 0 },
+} satisfies Prisma.SalesOrderWhereInput
+
+export const NO_SHIPMENT_RELEASE_SELECTION_ORDER: Prisma.SalesOrderOrderByWithRelationInput[] = [
+  { shippedAt: 'asc' },
+  { id: 'asc' },
+]
 
 /** The day a release record is dated: the completion, or, where none was recorded, the payment (else the order's creation). */
 export function noShipmentCompletionInstant(order: { shippedAt: Date | null; paidAt: Date | null; createdAt: Date }): Date {
@@ -60,7 +70,7 @@ export async function recordNoShipmentReleases(
   const candidates = await tx.salesOrder.findMany({
     where: NO_SHIPMENT_RELEASE_ORDER_WHERE,
     select: { id: true },
-    orderBy: [{ shippedAt: 'asc' }, { id: 'asc' }],
+    orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
     take: limit + 1,
   })
   const ids = candidates.slice(0, limit).map((order) => order.id).sort()
