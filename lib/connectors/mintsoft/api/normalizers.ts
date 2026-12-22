@@ -208,7 +208,7 @@ export function normalizeMintsoftStockLine(value: unknown, index = 0): WmsStockL
     throw new Error(`Mintsoft StockLevels ${where}: Level (available ${available}) exceeds TotalStockLevel (on hand ${onHand}); the two fields no longer mean what the connector assumes`)
   }
 
-  return { sku, onHand, available, raw: record }
+  return { sku, onHand, available, ...(record.Bundle === true ? { isBundle: true } : {}), raw: record }
 }
 
 /** Normalise a whole StockLevels response, failing closed on any unreadable row or duplicate SKU. */

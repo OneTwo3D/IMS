@@ -14,6 +14,7 @@ import { classifyUnresolvedWmsSku } from '@/lib/domain/wms/stock-sync-helpers'
 import { createCostLayer } from '@/lib/cost-layers'
 import { recreateTransferCostLayersFromSnapshotSlice } from '@/lib/domain/inventory/transfer-cost-layer-recreation'
 import { notify } from '@/lib/notifications'
+import { recordStockDifferencesAndAlert, type StockDifference } from '@/lib/connectors/mintsoft/sync/stock-alerts'
 import { getWmsConnector } from '@/lib/connectors/wms/registry'
 import {
   alignDownEvidenceWindowMinutes,
@@ -603,7 +604,16 @@ async function upsertDiscrepancy(params: {
   })
 }
 
-async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string, sku: string) {
+/** A shortfall fully covered by units Mintsoft has despatched and IMS has not yet recorded as shipped is timing, not missing stock. */
+async function describeDespatchInFlight(binding: SyncBinding, productId: string, delta: number, runStartedAt: Date): Promise<string | null> {
+  if (delta >= 0) return null
+  const { holds } = await loadInFlightDispatch(db, { productId, warehouseId: binding.warehouseId, now: new Date(), runStartedAt })
+  const despatched = holds.filter((hold) => hold.reason === 'despatched_at_wms')
+  const units = despatched.reduce((sum, hold) => sum + hold.qty, 0)
+  return units >= -delta ? `Despatched at Mintsoft and not yet shipped in IMS: ${describeInFlightHolds(despatched)}` : null
+}
+
+async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string | null, sku: string) {
   const now = new Date()
 
   await db.wmsStockDiscrepancy.updateMany({
@@ -612,7 +622,7 @@ async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string,
       warehouseId: binding.warehouseId,
       status: 'OPEN',
       OR: [
-        { productId },
+        ...(productId ? [{ productId }] : []),
         { sku },
       ],
       category: {
@@ -3125,15 +3135,6 @@ async function notifyBindingRecipients(binding: SyncBinding, title: string, mess
   return users.length
 }
 
-async function notifyThresholdBreaches(binding: SyncBinding, breachCount: number): Promise<number> {
-  if (breachCount === 0) return 0
-  return notifyBindingRecipients(
-    binding,
-    'Mintsoft stock discrepancies detected',
-    `${binding.warehouse.code}: ${breachCount} stock discrepancy${breachCount === 1 ? '' : 'ies'} exceeded the configured threshold.`,
-  )
-}
-
 async function updateBindingSyncState(bindingId: string, status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED') {
   await db.externalWmsBinding.update({
     where: { id: bindingId },
@@ -3313,6 +3314,7 @@ export async function runStockSyncForBinding(
             id: true,
             sku: true,
             name: true,
+            type: true,
           },
         })
       : []
@@ -3344,6 +3346,7 @@ export async function runStockSyncForBinding(
         product: {
           select: {
             sku: true,
+            name: true,
           },
         },
       },
@@ -3362,6 +3365,7 @@ export async function runStockSyncForBinding(
             product: {
               select: {
                 sku: true,
+                name: true,
               },
             },
           },
@@ -3381,11 +3385,15 @@ export async function runStockSyncForBinding(
         product: {
           select: {
             sku: true,
+            name: true,
           },
         },
       },
     })
 
+    // Every difference this run finds, for the operator alert (sent once the run has completed its checks).
+    const differences: StockDifference[] = []
+    const unevaluatedSkus = new Set<string>()
     const logRows: Array<Prisma.WmsSyncLogCreateManyInput> = []
     // PER-RUN CIRCUIT BREAKER (align-down only): what WOULD the run write off, in total? Over the limits, every align-down of this run holds.
     let alignDownBreaker: (AlignDownBreakerVerdict & { candidateCount: number; totalValue: number; candidateProductIds: Set<string>; candidateKey: string; limitsKey: string }) | null = null
@@ -3447,6 +3455,30 @@ export async function runStockSyncForBinding(
 
       try {
         const product = productBySku.get(line.sku)
+        // NOTHING TO COMPARE: a Mintsoft bundle's quantity is derived from its components, and a non-inventory product is not tracked. IMS
+        // holds no stock for either, so a difference is noise. A row IMS DOES hold stock for is still compared.
+        const holdsNoImsStock = !product || Number(stockLevelByProductId.get(product.id)?.quantity ?? 0) === 0
+        const notCompared = !holdsNoImsStock
+          ? null
+          : line.isBundle ? 'BUNDLE_NOT_COMPARED' : product?.type === 'NON_INVENTORY' ? 'NON_INVENTORY_NOT_COMPARED' : null
+        if (notCompared) {
+          counters.skipped += 1
+          await resolveOpenDiscrepancies(binding, product?.id ?? null, line.sku)
+          if (product) {
+            await db.wmsStockSnapshot.deleteMany({ where: { connector: 'mintsoft', warehouseId: binding.warehouseId, productId: product.id } })
+          }
+          logRows.push({
+            jobId: job.id,
+            sku: line.sku,
+            productId: product?.id ?? null,
+            action: 'noop',
+            wmsQty: line.onHand,
+            delta: null,
+            reason: notCompared,
+            payload: (line.raw ?? {}) as Prisma.InputJsonValue,
+          })
+          continue
+        }
         if (!product) {
           counters.mismatched += 1
           // productBySku is built from an unfiltered Product-by-SKU lookup, so a miss
@@ -3465,6 +3497,10 @@ export async function runStockSyncForBinding(
               ? `Mintsoft holds stock for SKU ${line.sku}, which has no matching IMS product. Create or import the product in IMS.`
               : 'Mintsoft returned a stock line with no SKU, so it cannot be resolved to an IMS product. Fix the product record in Mintsoft.',
           })
+
+          if (category === 'MISSING_IN_IMS') {
+            differences.push({ productId: null, sku: line.sku, name: null, imsQty: null, wmsQty: line.onHand, timing: null })
+          }
 
           logRows.push({
             jobId: job.id,
@@ -3641,6 +3677,10 @@ export async function runStockSyncForBinding(
         if (hasMintsoftThresholdBreach(imsQty, wmsQty, thresholds)) {
           thresholdBreaches += 1
         }
+        differences.push({
+          productId: product.id, sku: product.sku, name: product.name, imsQty, wmsQty,
+          timing: timingConflict ?? await describeDespatchInFlight(binding, product.id, delta, runStartedAt),
+        })
 
         logRows.push({
           jobId: job.id,
@@ -3656,6 +3696,7 @@ export async function runStockSyncForBinding(
         })
       } catch (error) {
         counters.errors += 1
+        unevaluatedSkus.add(line.sku)
         logRows.push({
           jobId: job.id,
           sku: line.sku,
@@ -3685,6 +3726,9 @@ export async function runStockSyncForBinding(
       })),
     })
 
+    const productNames = new Map(
+      [...missingSnapshotRows, ...missingSnapshotStockLevels, ...additionalStockLevels].map((row) => [row.productId, row.product.name]),
+    )
     for (const candidate of missingCandidates) {
       await refreshLease()
       counters.totalChecked += 1
@@ -3706,6 +3750,14 @@ export async function runStockSyncForBinding(
       if (hasMintsoftThresholdBreach(candidate.imsQty, 0, thresholds)) {
         thresholdBreaches += 1
       }
+      differences.push({
+        productId: candidate.productId,
+        sku: candidate.sku,
+        name: productNames.get(candidate.productId) ?? null,
+        imsQty: candidate.imsQty,
+        wmsQty: 0,
+        timing: await describeDespatchInFlight(binding, candidate.productId, -candidate.imsQty, runStartedAt),
+      })
 
       logRows.push({
         jobId: job.id,
@@ -3728,7 +3780,24 @@ export async function runStockSyncForBinding(
 
     await refreshLease(true)
     if (binding.stockSyncMode === 'ALIGN_TO_WMS') await resolveClearedUnlinkedBlocks()
-    let notifiedUsers = await notifyThresholdBreaches(binding, thresholdBreaches)
+    // The alert never fails the run: nothing it wrote survives a failure, so the next run sends it.
+    let notifiedUsers = 0
+    try {
+      notifiedUsers = (await recordStockDifferencesAndAlert({
+        warehouseId: binding.warehouseId,
+        warehouseCode: binding.warehouse.code,
+        reportRecipients: binding.reportRecipients,
+        thresholds: binding.discrepancyThresholds,
+        differences,
+        unevaluatedSkus,
+      })).notifiedUsers
+    } catch (alertError) {
+      await logActivity({
+        entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_stock_alert_failed', level: 'ERROR',
+        description: `The stock difference alert for ${binding.warehouse.code} could not be recorded and will be retried on the next run: ${alertError instanceof Error ? alertError.message : String(alertError)}`,
+        metadata: { bindingId: binding.id, jobId: job.id }, resolveUser: false,
+      })
+    }
     // Align-down is held on every run while the schedule is unreadable (the job summary carries the reason each time), but the WARNING row is written
     // once per EPISODE: when the previous run already recorded the same unreadable schedule, it is the same episode and the row would only repeat.
     const previousScheduleUnreadable = (previousJob?.summary as { alignDownRearm?: { scheduleUnreadable?: boolean } } | null)?.alignDownRearm?.scheduleUnreadable === true
