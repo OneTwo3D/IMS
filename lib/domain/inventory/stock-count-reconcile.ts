@@ -16,7 +16,69 @@ export async function materialiseStockRowsTx(tx: Prisma.TransactionClient, wareh
   await tx.stockLevel.createMany({ data: productIds.map((productId) => ({ productId, warehouseId, quantity: 0 })), skipDuplicates: true })
 }
 
-export type CountLineInput = { lineId: string; countedQty: number | null }
+/** `loadedQty`, when sent, is the figure the page showed for the line: see assertLoadedFiguresCurrent. */
+export type CountLineInput = { lineId: string; countedQty: number | null; loadedQty?: number | null }
+
+/** The count is not the one the caller was looking at. Nothing was written. */
+export class StockCountChangedError extends Error {}
+
+const at4 = (value: Prisma.Decimal | number) => new Prisma.Decimal(value).toDecimalPlaces(4)
+const sameAt4 = (a: Prisma.Decimal | number | null, b: Prisma.Decimal | number | null) =>
+  a == null || b == null ? a == null && b == null : at4(a).eq(at4(b))
+
+/**
+ * Refuses a write over a figure the caller never saw (the handheld scanner or another tab saved it since the page loaded).
+ * Call under the count row lock, before persisting. A line without `loadedQty` is not checked, and writing the figure the
+ * line already holds changes nothing, so neither is a conflict.
+ */
+export function assertLoadedFiguresCurrent(
+  counts: CountLineInput[],
+  lines: Array<{ id: string; sku: string; countedQty: Prisma.Decimal | null }>,
+  nothing: 'saved' | 'reconciled' | 'posted',
+): void {
+  const byId = new Map(lines.map((l) => [l.id, l]))
+  const stale: string[] = []
+  for (const c of counts) {
+    if (c.loadedQty === undefined) continue
+    const line = byId.get(c.lineId)
+    if (!line) {
+      stale.push('a line that is no longer on the count')
+      continue
+    }
+    if (sameAt4(line.countedQty, c.loadedQty) || sameAt4(line.countedQty, c.countedQty)) continue
+    stale.push(`${line.sku} (now ${line.countedQty == null ? 'no figure' : Number(line.countedQty)}, this page had ${c.loadedQty == null ? 'no figure' : c.loadedQty})`)
+  }
+  if (stale.length === 0) return
+  throw new StockCountChangedError(
+    `Nothing was ${nothing}: ${stale.length} line(s) were counted elsewhere since this page loaded: ${stale.join('; ')}. `
+    + 'The page now shows the saved figures. Type a figure again where yours should replace it.',
+  )
+}
+
+export type ShownCountLine = { lineId: string; countedQty: number | null; reconciledQty: number | null }
+
+/**
+ * Authorising books every counted line, also ones the page did not change, so the whole count has to be the one the page showed:
+ * the same counted figure and the same reconcile stamp on every line, and no counted line the page did not have.
+ */
+export function assertCountAsShown(
+  shown: ShownCountLine[],
+  lines: Array<{ id: string; sku: string; countedQty: Prisma.Decimal | null; reconciledQty: Prisma.Decimal | null }>,
+): void {
+  const byId = new Map(shown.map((l) => [l.lineId, l]))
+  const changed = lines.filter((l) => {
+    const seen = byId.get(l.id) ?? { countedQty: null, reconciledQty: null }
+    const sameStamp = l.reconciledQty == null || seen.reconciledQty == null
+      ? l.reconciledQty == null && seen.reconciledQty == null
+      : new Prisma.Decimal(l.reconciledQty).eq(new Prisma.Decimal(seen.reconciledQty))
+    return !sameStamp || !sameAt4(l.countedQty, seen.countedQty)
+  })
+  if (changed.length === 0) return
+  throw new StockCountChangedError(
+    `Nothing was posted: this count changed since this page loaded (counted or reconciled elsewhere): ${changed.map((l) => l.sku).join(', ')}. `
+    + 'Check the figures now shown, then authorise again.',
+  )
+}
 
 /**
  * Persist counted quantities + reported variance for a count's lines, in-tx.
@@ -86,11 +148,12 @@ export async function reconcileCountTx(
   await tx.$queryRaw`SELECT id FROM stock_counts WHERE id = ${countId} FOR UPDATE`
   const count = await tx.stockCount.findUnique({
     where: { id: countId },
-    select: { status: true, warehouseId: true, lines: { select: { id: true, expectedQty: true, countedQty: true } } },
+    select: { status: true, warehouseId: true, lines: { select: { id: true, sku: true, expectedQty: true, countedQty: true } } },
   })
   if (!count) throw new Error('Stock count not found.')
   if (count.status === 'COMPLETED' || count.status === 'CANCELLED') throw new Error('This stock count can no longer be reconciled.')
   if (counts && counts.length > 0) {
+    assertLoadedFiguresCurrent(counts, count.lines, 'reconciled')
     await persistCountsTx(
       tx,
       counts,

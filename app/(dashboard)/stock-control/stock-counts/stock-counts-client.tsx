@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, useTransition } from 'react'
-import { useResyncedState } from '@/lib/react/use-render-sync'
+import { useRenderSync, useResyncedState } from '@/lib/react/use-render-sync'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { ClipboardCheck, ChevronDown, ChevronUp, Ban, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -38,7 +38,8 @@ import {
   type VarianceTab,
 } from '@/lib/domain/inventory/stock-count-triage'
 import {
-  countDraftKey, findLineForScan, parseCountDraft, serialiseCountDraft, stockCountStatusLabel, unsavedCountEntries,
+  changedCountLines, countDraftKey, findLineForScan, initialCountFields, parseCountDraft, resyncCountFields, serialiseCountDraft,
+  stockCountStatusLabel, unsavedCountEntries,
 } from '@/lib/domain/inventory/stock-count-floor'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { formatMoney } from '@/lib/utils'
@@ -172,6 +173,7 @@ export function StockCountsClient({
                   onVarianceTab={setVarianceTab}
                   onVarianceSort={setVarianceSort}
                   onChanged={refresh}
+                  onStale={() => router.refresh()}
                 />
               ))}
             </TableBody>
@@ -284,7 +286,7 @@ function NewCountDialog({ warehouses, onClose, onCreated }: { warehouses: Wareho
 }
 
 function StockCountRowView({
-  count, reasons, expanded, onToggle, onChanged, threshold, varianceTab, varianceSort, onVarianceTab, onVarianceSort, reasonCostRequired, costVisible,
+  count, reasons, expanded, onToggle, onChanged, onStale, threshold, varianceTab, varianceSort, onVarianceTab, onVarianceSort, reasonCostRequired, costVisible,
 }: {
   count: StockCountRow
   reasons: AdjustmentReasonOption[]
@@ -293,6 +295,8 @@ function StockCountRowView({
   expanded: boolean
   onToggle: () => void
   onChanged: (message?: string) => void
+  /** Fetch the saved figures again without clearing this row's message. */
+  onStale: () => void
   threshold: SmallVarianceThreshold
   varianceTab: VarianceTab
   varianceSort: VarianceSort
@@ -300,9 +304,18 @@ function StockCountRowView({
   onVarianceSort: (sort: VarianceSort) => void
 }) {
   const editable = count.status === 'DRAFT' || count.status === 'IN_PROGRESS'
-  const [countsByLine, setCountsByLine] = useState<Record<string, string>>(
-    () => Object.fromEntries(count.lines.map((l) => [l.id, l.countedQty == null ? '' : String(l.countedQty)])),
-  )
+  // What is typed, with the saved figure it was typed over. Fresh figures (after a refresh) replace every line the person did
+  // not change; `replaced` names lines where an unsaved figure gave way to one saved elsewhere.
+  const [fields, setFields] = useState(() => initialCountFields(count.lines))
+  const [replaced, setReplaced] = useState<string[]>([])
+  useRenderSync([count.lines], () => {
+    const next = resyncCountFields(fields, count.lines)
+    setFields(next.fields)
+    if (next.replaced.length > 0) setReplaced(next.replaced)
+  })
+  const countsByLine = fields.typed
+  const setCountsByLine = (update: (prev: Record<string, string>) => Record<string, string>) =>
+    setFields((cur) => ({ ...cur, typed: update(cur.typed) }))
   const [reasonId, setReasonId] = useState('')
   // Floor counting: blind mode hides the book figure; unsaved counts survive a refresh in this browser.
   const [blind, setBlind] = useState(false)
@@ -325,11 +338,12 @@ function StockCountRowView({
   // Restore typed-but-unsaved counts (localStorage, keyed by count id) once the count is open for counting.
   useEffect(() => {
     if (!expanded || !editable || draftChecked) return
-    let restored: Record<string, string> = {}
-    try { restored = parseCountDraft(window.localStorage.getItem(countDraftKey(count.id)), count.lines) } catch { /* storage unavailable: nothing to restore */ }
-    const n = Object.keys(restored).length
+    let draft: ReturnType<typeof parseCountDraft> = { restored: {}, dropped: [] }
+    try { draft = parseCountDraft(window.localStorage.getItem(countDraftKey(count.id)), count.lines) } catch { /* storage unavailable: nothing to restore */ }
+    const n = Object.keys(draft.restored).length
     // eslint-disable-next-line react-hooks/set-state-in-effect -- one-off hydration from browser storage, which does not exist on the server render
-    if (n > 0) { setCountsByLine((prev) => ({ ...prev, ...restored })); setRestoredCount(n) }
+    if (n > 0) { setFields((cur) => ({ ...cur, typed: { ...cur.typed, ...draft.restored } })); setRestoredCount(n) }
+    if (draft.dropped.length > 0) setReplaced(draft.dropped)
     setDraftChecked(true)
   }, [expanded, editable, draftChecked, count.id, count.lines])
 
@@ -338,29 +352,34 @@ function StockCountRowView({
     if (!draftChecked) return
     try {
       const key = countDraftKey(count.id)
-      const stored = editable ? serialiseCountDraft(unsavedCountEntries(countsByLine, count.lines)) : null
+      const stored = editable ? serialiseCountDraft(unsavedCountEntries(fields, count.lines)) : null
       if (stored == null) window.localStorage.removeItem(key)
       else window.localStorage.setItem(key, stored)
     } catch { /* storage full or blocked: counting still works, it just is not kept */ }
-  }, [draftChecked, countsByLine, count.id, count.lines, editable])
+  }, [draftChecked, fields, count.id, count.lines, editable])
 
-  function run(fn: () => Promise<{ success?: boolean; message?: string; drift?: typeof drift }>, okMsg?: string) {
+  function run(fn: () => Promise<{ success?: boolean; message?: string; drift?: typeof drift; changedElsewhere?: boolean }>, okMsg?: string) {
     setLocalError(null)
     setDrift([])
+    setReplaced([])
     startTransition(async () => {
       const res = await fn()
       if (res.success) {
         setDrift(res.drift ?? [])
         onChanged(okMsg)
-      } else setLocalError(res.message ?? 'Action failed.')
+      } else {
+        setLocalError(res.message ?? 'Action failed.')
+        if (res.changedElsewhere) onStale()
+      }
     })
   }
 
   // 6oyu.3: posting against a WMS-synced (notification-only) warehouse returns
   // requiresWmsAcknowledgement — surface the warning and re-submit confirmed.
-  function runPost(build: (acknowledgeWmsWarning: boolean) => Promise<{ success?: boolean; message?: string; requiresWmsAcknowledgement?: boolean; drift?: typeof drift }>, okMsg: string) {
+  function runPost(build: (acknowledgeWmsWarning: boolean) => Promise<{ success?: boolean; message?: string; requiresWmsAcknowledgement?: boolean; drift?: typeof drift; changedElsewhere?: boolean }>, okMsg: string) {
     setLocalError(null)
     setDrift([])
+    setReplaced([])
     startTransition(async () => {
       let res = await build(false)
       if (res.requiresWmsAcknowledgement) {
@@ -373,6 +392,8 @@ function StockCountRowView({
         const base = res.message ?? 'Action failed.'
         setLocalError(drifted.length > 0 && !base.includes('Refresh reconciliation') ? base + RECONCILE_AGAIN_SUFFIX : base)
         setDrift(drifted)
+        // A drift refusal saved what was typed, and a stale page was refused: either way, show what is saved now.
+        if (drifted.length > 0 || res.changedElsewhere) onStale()
       }
     })
   }
@@ -465,12 +486,10 @@ function StockCountRowView({
     })
   }
 
-  function buildCounts() {
-    return count.lines.map((l) => {
-      const raw = countsByLine[l.id]
-      return { lineId: l.id, countedQty: raw === '' || raw == null ? null : Number(raw) }
-    })
-  }
+  // Only the lines the person changed, each with the figure the page loaded: a figure saved since (by the scanner) is never
+  // overwritten by the one this page still shows.
+  const buildCounts = () => changedCountLines(fields, count.lines)
+  const buildShown = () => count.lines.map((l) => ({ lineId: l.id, countedQty: l.countedQty, reconciledQty: l.reconciledQty }))
 
   return (
     <>
@@ -517,6 +536,11 @@ function StockCountRowView({
             {restoredCount > 0 && (
               <p role="status" className="text-sm text-amber-800 dark:text-amber-300 mb-2">
                 Restored {restoredCount} unsaved count{restoredCount === 1 ? '' : 's'} from this browser. Click <span className="font-medium">Save counts</span> to keep {restoredCount === 1 ? 'it' : 'them'}.
+              </p>
+            )}
+            {editable && replaced.length > 0 && (
+              <p role="status" className="text-sm text-amber-800 dark:text-amber-300 mb-2">
+                Not kept, because the line was counted elsewhere since you typed: {count.lines.filter((l) => replaced.includes(l.id)).map((l) => l.sku).join(', ')}. The saved figure is shown; type yours again if it should replace it.
               </p>
             )}
             {editable && (
@@ -674,7 +698,7 @@ function StockCountRowView({
                   onClick={() => {
                     if (!confirm('Post this stock count? Variances will be booked as stock adjustments (creating/consuming FIFO layers). This cannot be undone.')) return
                     // Atomic: the counts are persisted inside the post transaction.
-                    runPost((acknowledgeWmsWarning) => postStockCount({ countId: count.id, reasonId: reasonId || undefined, counts: buildCounts(), acknowledgeWmsWarning }), 'Stock count posted.')
+                    runPost((acknowledgeWmsWarning) => postStockCount({ countId: count.id, reasonId: reasonId || undefined, counts: buildCounts(), shown: buildShown(), acknowledgeWmsWarning }), 'Stock count posted.')
                   }}
                 >
                   Authorise and post variances

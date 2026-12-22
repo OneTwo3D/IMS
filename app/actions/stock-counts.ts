@@ -10,7 +10,7 @@ import { canViewStockValue } from '@/lib/security/stock-position-policy'
 import { enqueueStockSync } from '@/lib/shopping'
 import { isOperationalProductStatus } from '@/lib/products/lifecycle'
 import { classifyStockCountWmsPolicy, computeStockCountPostings, describeStockCountDrift, detectStockCountDrift, isMatchedStockCountLine, makeStockCountReference, type StockCountDrift } from '@/lib/domain/inventory/stock-count'
-import { materialiseStockRowsTx, persistCountsTx, readCountLinesTx, reconcileCountTx } from '@/lib/domain/inventory/stock-count-reconcile'
+import { StockCountChangedError, assertCountAsShown, assertLoadedFiguresCurrent, materialiseStockRowsTx, persistCountsTx, readCountLinesTx, reconcileCountTx } from '@/lib/domain/inventory/stock-count-reconcile'
 import { getSettingValues, type SettingValueReadClient } from '@/lib/settings-store'
 import {
   NO_SMALL_VARIANCE,
@@ -88,6 +88,8 @@ export type StockCountResult = {
   requiresWmsAcknowledgement?: boolean
   /** Authorising refused because on-hand moved since the lines were reconciled (or they never were). Nothing was posted; counts are kept. */
   drift?: StockCountDrift[]
+  /** Refused because the count is not the one the page loaded (scanner or another tab). Nothing was written; reload. */
+  changedElsewhere?: boolean
 }
 
 const COUNT_SELECT = {
@@ -267,7 +269,14 @@ const countedQtySchema = z.number()
 const countLineInputSchema = z.object({
   lineId: z.string().min(1),
   countedQty: countedQtySchema.nullable(),
+  /** The figure the page showed for this line; a saved figure that is no longer it refuses the write. */
+  loadedQty: z.number().nullable().optional(),
 })
+
+/** The refusal of a write over figures the page never saw. */
+function changedElsewhere(e: unknown): StockCountResult | null {
+  return e instanceof StockCountChangedError ? { message: e.message, changedElsewhere: true } : null
+}
 
 const saveSchema = z.object({
   countId: z.string().min(1),
@@ -284,9 +293,10 @@ export async function saveStockCountCounts(input: unknown): Promise<StockCountRe
   try {
     await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM stock_counts WHERE id = ${countId} FOR UPDATE`
-      const count = await tx.stockCount.findUnique({ where: { id: countId }, select: { status: true, lines: { select: { id: true, expectedQty: true, countedQty: true } } } })
+      const count = await tx.stockCount.findUnique({ where: { id: countId }, select: { status: true, lines: { select: { id: true, sku: true, expectedQty: true, countedQty: true } } } })
       if (!count) throw new Error('Stock count not found.')
       if (count.status === 'COMPLETED' || count.status === 'CANCELLED') throw new Error('This stock count can no longer be edited.')
+      assertLoadedFiguresCurrent(counts, count.lines, 'saved')
       const expectedById = new Map(count.lines.map((l) => [l.id, Number(l.expectedQty)]))
       const previousCountedById = new Map(count.lines.map((l) => [l.id, l.countedQty == null ? null : Number(l.countedQty)]))
       await persistCountsTx(tx, counts, expectedById, previousCountedById)
@@ -297,6 +307,8 @@ export async function saveStockCountCounts(input: unknown): Promise<StockCountRe
     revalidatePath('/stock-control/stock-counts')
     return { success: true }
   } catch (e) {
+    const stale = changedElsewhere(e)
+    if (stale) return stale
     console.error(e)
     return { message: e instanceof Error ? e.message : 'Failed to save counts.' }
   }
@@ -338,6 +350,8 @@ export async function reconcileStockCount(input: unknown): Promise<StockCountRes
     })
     return { success: true, ...(refreshed.length > 0 ? { drift: refreshed } : {}) }
   } catch (e) {
+    const stale = changedElsewhere(e)
+    if (stale) return stale
     console.error(e)
     return { message: e instanceof Error ? e.message : 'Failed to reconcile the stock count.' }
   }
@@ -532,6 +546,8 @@ const postSchema = z.object({
   // Optional final counts persisted within the post transaction so save+post is
   // atomic (Codex: a concurrent save can't slip between a separate save and post).
   counts: z.array(countLineInputSchema).optional(),
+  // What the page showed for every line. Refused when the count is no longer that.
+  shown: z.array(z.object({ lineId: z.string().min(1), countedQty: z.number().nullable(), reconciledQty: z.number().nullable() })).optional(),
 })
 
 /**
@@ -547,7 +563,7 @@ export async function postStockCount(input: unknown): Promise<StockCountResult> 
   await requirePermission('stock_control.adjust')
   const parsed = postSchema.safeParse(input)
   if (!parsed.success) return { message: parsed.error.issues[0]?.message ?? 'Invalid post request.' }
-  const { countId, reasonId, counts } = parsed.data
+  const { countId, reasonId, counts, shown } = parsed.data
 
   let affectedProductIds: string[] = []
   // A holder, not a bare `let`: the assignment happens in a callback TypeScript cannot see.
@@ -593,6 +609,8 @@ export async function postStockCount(input: unknown): Promise<StockCountResult> 
       const expectedById = new Map(count.lines.map((l) => [l.id, Number(l.expectedQty)]))
       // Atomic save+post: persist any final counts within this transaction.
       const previousCountedById = new Map(count.lines.map((l) => [l.id, l.countedQty == null ? null : Number(l.countedQty)]))
+      if (counts && counts.length > 0) assertLoadedFiguresCurrent(counts, count.lines, 'posted')
+      if (shown) assertCountAsShown(shown, count.lines)
       if (counts && counts.length > 0) await persistCountsTx(tx, counts, expectedById, previousCountedById)
 
       // Read after the persist: a figure changed by this very call has lost its stamp.
@@ -695,6 +713,8 @@ export async function postStockCount(input: unknown): Promise<StockCountResult> 
     if (e instanceof WmsAcknowledgementRequired) {
       return { requiresWmsAcknowledgement: true, message: e.message }
     }
+    const stale = changedElsewhere(e)
+    if (stale) return stale
     console.error(e)
     return { message: e instanceof Error ? e.message : 'Failed to post the stock count.' }
   }
