@@ -105,7 +105,7 @@ The scanner app can continue any open count of a warehouse that IMS manages itse
 - **A save sets the figure** (it does not add to it) and is compared with stock on hand at that moment. The line is stamped the same way **Reconcile** stamps it. A product that is not yet on the count is added to it, also on a whole-location or rolling count.
 - Saving on the scanner books no stock.
 
-**Two people on one count.** This page shows the figures as they were when it loaded. **Save counts**, **Reconcile** and **Authorise and post variances** send only the figures you changed, and IMS refuses them, saying which products, if one of those lines was counted elsewhere in the meantime; the page then shows the saved figures so you can type yours again where it should replace them. Authorising is also refused if any line of the count was counted or reconciled elsewhere since the page loaded, so you never post a figure you have not seen.
+**Two people on one count.** This page shows the figures as they were when it loaded. **Save counts**, **Reconcile** and **Authorise and post variances** send only the figures you changed, and IMS refuses them, saying which products, if one of those lines was counted elsewhere in the meantime; the page then shows the saved figures so you can type yours again where it should replace them. Authorising is also refused if any line of the count was counted or reconciled elsewhere, or a counted line was removed, since the page loaded, so you never post a count you have not seen.
 
 ### Triage the variances: tabs, sorting and bulk accept
 

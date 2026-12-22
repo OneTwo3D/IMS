@@ -79,4 +79,22 @@ test('a stale Stock Counts page cannot overwrite figures saved since it loaded',
     assert.equal((await db.stockCount.findUniqueOrThrow({ where: { id: f.countId } })).status, 'IN_PROGRESS')
     assert.equal((await postStockCount({ countId: f.countId, shown: await shownNow(f.countId) })).success, true)
   })
+
+  await t.test('authorise is refused when a counted line the page showed was removed; a removed line without a figure is not a conflict', async () => {
+    const counted = await seed()
+    assert.equal((await reconcileStockCount({ countId: counted.countId, counts: [{ lineId: counted.first.id, countedQty: 8 }, { lineId: counted.second.id, countedQty: 10 }] })).success, true)
+    const shown = await shownNow(counted.countId)
+    await db.stockCountLine.delete({ where: { id: counted.first.id } })
+    const res = await postStockCount({ countId: counted.countId, shown })
+    assert.equal(res.success, undefined, JSON.stringify(res))
+    assert.equal(res.changedElsewhere, true)
+    assert.match(res.message ?? '', /Nothing was posted.*1 counted line\(s\) removed from the count/)
+    assert.equal((await db.stockCount.findUniqueOrThrow({ where: { id: counted.countId } })).status, 'IN_PROGRESS')
+
+    const blank = await seed()
+    assert.equal((await reconcileStockCount({ countId: blank.countId, counts: [{ lineId: blank.second.id, countedQty: 10 }] })).success, true)
+    const shownBlank = await shownNow(blank.countId)
+    await db.stockCountLine.delete({ where: { id: blank.first.id } })
+    assert.equal((await postStockCount({ countId: blank.countId, shown: shownBlank })).success, true)
+  })
 })

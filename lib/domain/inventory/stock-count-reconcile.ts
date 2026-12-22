@@ -59,7 +59,7 @@ export type ShownCountLine = { lineId: string; countedQty: number | null; reconc
 
 /**
  * Authorising books every counted line, also ones the page did not change, so the whole count has to be the one the page showed:
- * the same counted figure and the same reconcile stamp on every line, and no counted line the page did not have.
+ * the same counted figure and the same reconcile stamp on every line, no counted line the page did not have, and none it had gone.
  */
 export function assertCountAsShown(
   shown: ShownCountLine[],
@@ -73,9 +73,12 @@ export function assertCountAsShown(
       : new Prisma.Decimal(l.reconciledQty).eq(new Prisma.Decimal(seen.reconciledQty))
     return !sameStamp || !sameAt4(l.countedQty, seen.countedQty)
   })
-  if (changed.length === 0) return
+  const onCount = new Set(lines.map((l) => l.id))
+  const removed = shown.filter((l) => l.countedQty != null && !onCount.has(l.lineId)).length
+  if (changed.length === 0 && removed === 0) return
+  const what = [...changed.map((l) => l.sku), ...(removed > 0 ? [`${removed} counted line(s) removed from the count`] : [])]
   throw new StockCountChangedError(
-    `Nothing was posted: this count changed since this page loaded (counted or reconciled elsewhere): ${changed.map((l) => l.sku).join(', ')}. `
+    `Nothing was posted: this count changed since this page loaded (counted, reconciled or removed elsewhere): ${what.join(', ')}. `
     + 'Check the figures now shown, then authorise again.',
   )
 }
