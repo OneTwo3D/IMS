@@ -1041,7 +1041,10 @@ export async function queueAccountingSync(params: {
     }
     default: {
       const unregisteredConnector: never = connector
-      return unregisteredConnector
+      // Only reachable where a test has added a route: see ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES, which is empty.
+      const additional = ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES[unregisteredConnector as string]
+      if (!additional) return unregisteredConnector
+      routed = { ...await additional.queue({ ...params, pinnedLedger: params.connector }), connector }
     }
   }
   // o3d-j625 r4 — AND A POSTING THAT IS NOW QUEUED IS NO LONGER OUTSTANDING.
@@ -1084,6 +1087,18 @@ async function getAccountingPostingContext(type: AccountingSyncType): Promise<{
 }
 
 /**
+ * A TEST'S SECOND CONNECTOR, AND NOTHING ELSE. EMPTY in the application, which never writes to it (`Readonly`).
+ *
+ * Xero's queue and posting mode are wired in the two enqueues' own code above and below. This is the one place the test-only
+ * connector (tests/helpers/fictitious-accounting-connector.ts) can supply its own, so that routing can be driven with two
+ * ledgers. A real connector does NOT register here: it gets its own arm in the facade's queue switch, which stays exhaustive.
+ */
+export const ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES: Readonly<Partial<Record<string, {
+  queue(params: Parameters<typeof queueAccountingSync>[0] & { pinnedLedger?: AccountingConnectorInfo['id'] }): Promise<ConnectorEnqueueOutcome>
+  postingMode(type: AccountingSyncType): Promise<string | null>
+}>>> = {}
+
+/**
  * THE SAME VERDICT, FOR A CONNECTOR THE CALLER NAMES (o3d-2sm1 r9, Codex HIGH).
  *
  * Identical to {@link getAccountingPostingContext} except that it does not resolve the active
@@ -1107,6 +1122,11 @@ async function getAccountingPostingContextFor(connector: string, type: Accountin
     const postingMode = settingKey ? String(settings[settingKey as keyof typeof settings] ?? '') : 'submitted'
     if (!postingMode || postingMode === 'off') return null
     return { connector, postingMode }
+  }
+  // `Object.hasOwn`, because `connector` is an arbitrary stored string and `constructor` is not a connector.
+  if (Object.hasOwn(ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES, connector)) {
+    const postingMode = await ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES[connector]!.postingMode(type)
+    return postingMode === null ? null : { connector: connector as AccountingConnectorInfo['id'], postingMode }
   }
 
   // An id this build does not know is NOT "enabled by default" — it gets no posting context. This is

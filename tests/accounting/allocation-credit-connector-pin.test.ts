@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
 import { INTEGRATION_PLUGIN_IDS, INTEGRATION_PLUGIN_SETTING_KEYS } from '@/lib/integration-plugin-keys'
+import { ACME_LEDGER, ACME_LEDGER_ID, registerAcmeLedger, routeAcmeLedger } from '../helpers/fictitious-accounting-connector.ts'
+
+registerAcmeLedger()
 
 /**
  * o3d-i0o6 r3 (Codex round 2, HIGH 1) — THE FACADE ENQUEUE TAKES THE PIN TOO, BECAUSE THAT IS THE
@@ -36,7 +39,7 @@ import { INTEGRATION_PLUGIN_IDS, INTEGRATION_PLUGIN_SETTING_KEYS } from '@/lib/i
  *      resolution by simply not passing the parameter, which is what makes the pin safe to add.
  */
 
-const queued: Array<{ queue: 'xero'; type: string; referenceId: string }> = []
+const queued: Array<{ queue: 'xero' | typeof ACME_LEDGER; type: string; referenceId: string }> = []
 let enabledPlugins: string[] = ['xero']
 let xeroSyncEnabled = 'true'
 
@@ -177,23 +180,24 @@ test('o3d-i0o6 r3: a pinned enqueue whose connector does not post this type writ
   assert.deepEqual(queued, [], 'it did NOT fall back to the active connector')
 })
 
-test('o3d-i0o6 r3: an UNPINNED enqueue still resolves the active connector, exactly as before', async () => {
-  // With one registered connector, "the enqueue followed the active connector rather than a constant"
-  // is unobservable here, so the case asserts what remains: an unpinned enqueue takes its connector
-  // from the resolution and reports it. The requirement that removed the second resolution is
-  // `chartConnector` being mandatory on the request (a tsc error to omit).
+test("an UNPINNED enqueue is answered by its CHART'S connector", async () => {
   reset()
-  enabledPlugins = ['xero']
+  enabledPlugins = [ACME_LEDGER]
 
-  const { queueAccountingSync } = await import('@/lib/accounting')
-  // o3d-j625 r2: "unpinned AND unchartered" no longer exists — `chartConnector` is required, so there
-  // is no caller left that makes the enqueue resolve the connector for itself. What "unpinned" now
-  // means is exactly this: no PROOF about a ledger, but still a statement about whose account codes are
-  // in the payload, and the row follows that statement.
-  const outcome = await queueAccountingSync({ ...REQUEST, chartConnector: 'xero' })
+  const { queueAccountingSync, ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES } = await import('@/lib/accounting')
+  routeAcmeLedger(ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES, {
+    queue: async (params) => {
+      queued.push({ queue: ACME_LEDGER, type: params.type, referenceId: params.referenceId })
+      return { queued: true }
+    },
+    postingMode: async () => 'submitted',
+  })
+  // "Unpinned" means no PROOF about a ledger, but still a statement about whose account codes are in the payload, and the
+  // row follows that statement — to the second connector, not to the shipped one.
+  const outcome = await queueAccountingSync({ ...REQUEST, chartConnector: ACME_LEDGER_ID })
 
-  assert.equal(outcome.connector, 'xero')
-  assert.deepEqual(queued.map((row) => row.queue), ['xero'])
+  assert.equal(outcome.connector, ACME_LEDGER_ID)
+  assert.deepEqual(queued.map((row) => row.queue), [ACME_LEDGER])
 })
 
 // ---------------------------------------------------------------------------------------------

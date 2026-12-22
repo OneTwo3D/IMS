@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
+import { ACME_LEDGER, ACME_LEDGER_ID, registerAcmeLedger } from '../helpers/fictitious-accounting-connector.ts'
+
+registerAcmeLedger()
+
+type Ledger = 'xero' | typeof ACME_LEDGER
+
 /**
  * o3d-i0o6 r4 (Codex round 3, HIGH 1) — A MISSING BATCH LOG REBUILT FROM THE CUMULATIVE AMOUNT
  * POSTS THE SAME DEBIT TWICE.
@@ -70,7 +76,7 @@ const state = {
   allocations: [] as AllocRow[],
   syncLogs: [] as SyncLog[],
   unitCostByProduct: {} as Record<string, number>,
-  /** The connector whose writer is under test, so the created logs carry the right stamp. */
+  /** The connector stamped on the logs the Xero writer and sweep create through `tx`. */
   connector: 'xero' as const,
   /**
    * o3d-i0o6 r6: the rows `resolveScheduledDailyBatchSweep` reads — the SAME two the cron route
@@ -78,7 +84,7 @@ const state = {
    * rather than by a boolean the test hands the sweep.
    */
   settings: {} as Record<string, string>,
-  enabledPlugins: [] as Array<'xero'>,
+  enabledPlugins: [] as Ledger[],
 }
 
 function newOrder(id: string): OrderRow {
@@ -405,6 +411,8 @@ mock.module('@/lib/db/pinned-advisory-lock', {
  */
 const CHART = {
   xero: { sales: '200', unearned: '830', inventory: '630', allocated: '631', moved: '632', cogs: '310' },
+  // A DIFFERENT CHART, so "which ledger's account" is never answered by coincidence.
+  [ACME_LEDGER]: { sales: '400', unearned: '930', inventory: '730', allocated: '731', moved: '732', cogs: '510' },
 } as const
 
 mock.module('@/lib/connectors/xero/settings', {
@@ -423,7 +431,7 @@ mock.module('@/lib/connectors/xero/settings', {
 })
 mock.module('@/lib/integration-plugins', {
   namedExports: {
-    isIntegrationPluginEnabled: async (id: 'xero') => state.enabledPlugins.includes(id),
+    isIntegrationPluginEnabled: async (id: Ledger) => state.enabledPlugins.includes(id),
   },
 })
 mock.module('@/lib/base-currency', { namedExports: { getBaseCurrencyCode: async () => 'GBP' } })
@@ -646,17 +654,21 @@ for (const connector of ['xero'] as const) {
 // o3d-i0o6 r5 (Codex round 4, HIGH 1 and HIGH 2)
 // ---------------------------------------------------------------------------
 
-/** Switch the writer/ledger under test WITHOUT discarding what the previous connector wrote. */
-function switchConnector(connector: 'xero'): void {
-  state.connector = connector
-}
-
 /**
  * o3d-i0o6 r6: arrange the rows that decide WHOSE daily-batch sweep the cron runs, and let the real
- * `resolveScheduledDailyBatchSweep` read them — the same function the cron route itself now calls.
+ * `resolveScheduledDailyBatchSweep` read them — the same function the cron route itself calls.
  * `null` is "no accounting plugin enabled", i.e. no sweep runs at all.
  */
-function scheduleDailyBatchOn(connector: 'xero' | null): void {
+async function scheduleDailyBatchOn(connector: Ledger | null): Promise<void> {
+  const { DAILY_BATCH_SWEEPS } = await import('@/lib/domain/accounting/daily-batch-sweep-schedule')
+  if (!DAILY_BATCH_SWEEPS.some((sweep) => sweep.connector === ACME_LEDGER_ID)) {
+    ;(DAILY_BATCH_SWEEPS as Array<(typeof DAILY_BATCH_SWEEPS)[number]>).push({
+      connector: ACME_LEDGER_ID,
+      label: 'Acme Ledger',
+      batchEnabledKey: `${ACME_LEDGER}_daily_batch_enabled`,
+      syncEnabledKey: `${ACME_LEDGER}_sync_enabled`,
+    })
+  }
   state.enabledPlugins = connector ? [connector] : []
   state.settings = connector
     ? { [`${connector}_daily_batch_enabled`]: 'true', [`${connector}_sync_enabled`]: 'true' }
@@ -664,25 +676,242 @@ function scheduleDailyBatchOn(connector: 'xero' | null): void {
 }
 
 // ---------------------------------------------------------------------------------------------
-// THE CROSS-LEDGER RULES ARE NOT COVERED HERE.
+// THE CROSS-LEDGER RULES, with the fictitious second ledger (tests/helpers/fictitious-accounting-connector.ts).
+//
+// A sweep does NOT rebuild another ledger's batch into its own accounts (the duplicate-debit rule); pounds
+// in a ledger no scheduled sweep will rebuild are REPORTED rather than silently zeroed; an EARLIER batch is
+// found from the pass history whichever ledger it was on. The one sweep that exists is Xero's, so it is the
+// sweep under test throughout; the other ledger's passes are written by `runAcmeA2` below.
 // ---------------------------------------------------------------------------------------------
-//
-// The recreate sweep's cross-ledger rules — a sweep does NOT rebuild another ledger's batch into its
-// own accounts (the duplicate-debit rule); a batch whose pounds are in a ledger no scheduled sweep
-// will rebuild is REPORTED rather than silently zeroed; an EARLIER batch whose journal went missing
-// is rebuilt by its own ledger's sweep and REPORTED by the other's — need two REGISTERED accounting
-// connectors: one to write the foreign pass and one whose sweep runs. This build registers one, and
-// the fixtures RUN the writers rather than fabricate rows, which is why they were trustworthy.
-//
-// THE RULES THEMSELVES ARE STILL IN THE CODE. `recreateMissingDailyBatchLogs` still filters live logs
-// by `connector`, still computes a per-ledger share from the pass history, and still reports a
-// foreign share nobody is scheduled to rebuild — and with rows stamped by a connector this build no
-// longer registers possibly surviving in a database, that reporting path is what an operator would
-// meet. The writers' half is UNTESTED until a second connector is registered; the sweep's read of the other
-// ledger's journal is covered by a seeded row in daily-batch-recreate-persisted-ref.test.ts.
-//
-// What is KEPT below and above: every case that needs one ledger only — the rounded-to-zero rule, the
-// rebuild-re-points-the-evidence rule, and the retention-window bucket rules.
+
+/**
+ * The OTHER ledger's Group A2 pass: the increment over what each allocation already records, journalled
+ * under the fictitious connector. NOT the Xero writer relabelled: it values the rows itself and records
+ * the pass through the SHARED `buildAllocationDebitOrderUpdate`, which is what every A2 writer uses.
+ */
+async function runAcmeA2(): Promise<void> {
+  const [{ buildAllocationDebitOrderUpdate }, { parseCostLayerSnapshot, serializeCostLayerSnapshot }, { buildDailyBatchReferenceId }] =
+    await Promise.all([
+      import('@/lib/domain/accounting/allocation-debit-passes'),
+      import('@/lib/cost-layer-snapshots'),
+      import('@/lib/connectors/xero/daily-sync'),
+    ])
+  const orders = state.orders.filter((order) => order.inventoryAllocatedDate === null)
+  assert.equal(orders.length, 1, 'the Acme pass is written for one order per scenario')
+  const [order] = orders
+  const now = new Date()
+  const date = now.toISOString().slice(0, 10)
+  let passValue = 0
+  for (const alloc of state.allocations.filter((row) => row.orderId === order.id)) {
+    const recorded = parseCostLayerSnapshot(alloc.costLayerSnapshot)
+    const qty = alloc.qty - recorded.reduce((sum, entry) => sum + Number(entry.qty), 0)
+    const unitCost = state.unitCostByProduct[alloc.productId] ?? 0
+    passValue += qty * unitCost
+    alloc.costLayerSnapshot = serializeCostLayerSnapshot([
+      ...recorded,
+      { costLayerId: `layer-${alloc.productId}`, qty, unitCostBase: unitCost, postedUnitCostBase: unitCost, orderAllocationId: alloc.id, source: 'allocation' },
+    ])
+    alloc.allocationBatchAmount = (alloc.allocationBatchAmount ?? 0) + qty * unitCost
+  }
+  const referenceId = buildDailyBatchReferenceId('A2', date, [order.id])
+  logSeq += 1
+  const syncLogId = `a2-log-${logSeq}`
+  state.syncLogs.push({
+    id: syncLogId,
+    type: 'DAILY_BATCH_INVENTORY_ALLOC',
+    referenceType: 'DailyBatch',
+    referenceId,
+    status: 'PENDING',
+    connector: ACME_LEDGER,
+    payload: { date, lines: [{ accountCode: CHART[ACME_LEDGER].allocated, debit: passValue }, { accountCode: CHART[ACME_LEDGER].inventory, credit: passValue }] },
+  })
+  Object.assign(order, buildAllocationDebitOrderUpdate({
+    existingAmount: order.allocationBatchAmount,
+    existingPasses: order.allocationBatchPasses,
+    passAmount: passValue,
+    syncLogId,
+    connector: ACME_LEDGER,
+    accountCode: CHART[ACME_LEDGER].allocated,
+    batchRef: referenceId,
+    at: now,
+  }), { inventoryAllocatedDate: now, inventoryAllocatedBatchRef: referenceId })
+}
+
+type RecordedPass = { connector: string; batchRef: string; amount: string; syncLogId: string }
+const recordedPasses = (): RecordedPass[] => state.orders[0].allocationBatchPasses as RecordedPass[]
+
+/** A REAL LEDGER SWITCH: £50 on one ledger, a declared rewrite adds two units, £25 on the other. */
+async function twoLedgersUnderTwoBatches(
+  first: Ledger,
+  second: Ledger,
+): Promise<{ dayOneRef: string; dayTwoRef: string }> {
+  reset('xero')
+  mock.timers.enable({ apis: ['Date'], now: DAY_ONE })
+  let dayOneRef: string
+  let dayTwoRef: string
+  try {
+    state.unitCostByProduct = { 'prod-1': 12.5 }
+    state.orders = [newOrder('order-1')]
+    state.allocations = [
+      { id: 'alloc-1', orderId: 'order-1', lineId: 'line-1', productId: 'prod-1', warehouseId: 'wh-1', qty: 4, costLayerSnapshot: null, allocationBatchAmount: null },
+    ]
+    await (first === 'xero' ? runA2(1) : runAcmeA2())
+    dayOneRef = state.orders[0].inventoryAllocatedBatchRef as string
+    state.syncLogs[0].status = 'SYNCED'
+
+    await declaredRewrite('order-1', 6)
+    assert.equal(state.orders[0].inventoryAllocatedDate, null, 'the stamp came off')
+
+    mock.timers.setTime(DAY_TWO.getTime())
+    await (second === 'xero' ? runA2(1) : runAcmeA2())
+    dayTwoRef = state.orders[0].inventoryAllocatedBatchRef as string
+  } finally {
+    mock.timers.reset()
+  }
+
+  assert.notEqual(dayTwoRef, dayOneRef, 'day two is a different batch')
+  state.syncLogs.filter((log) => log.referenceId === dayTwoRef).forEach((log) => { log.status = 'SYNCED' })
+  assert.deepEqual(state.syncLogs.map((log) => log.connector), [first, second], 'one journal per ledger')
+  assert.deepEqual(recordedPasses().map((pass) => pass.connector), [first, second], 'one pass per ledger')
+  assert.deepEqual(recordedPasses().map((pass) => Number(pass.amount)), [50, 25])
+  return { dayOneRef, dayTwoRef }
+}
+
+const journalFor = (index: number): string => recordedPasses()[index].syncLogId
+const loseJournal = (id: string): void => { state.syncLogs = state.syncLogs.filter((log) => log.id !== id) }
+
+function debitOn(log: SyncLog, account: string): number | undefined {
+  return (log.payload as { lines: Array<{ accountCode?: string; debit?: number }> })
+    .lines.find((line) => line.accountCode === account && line.debit != null)?.debit
+}
+
+test("XERO's sweep does NOT rebuild another ledger's batch into Xero accounts", async () => {
+  const { dayTwoRef } = await twoLedgersUnderTwoBatches('xero', ACME_LEDGER)
+  await scheduleDailyBatchOn('xero')
+  const before = state.syncLogs.length
+
+  const refusals = await runRecreate()
+
+  assert.equal(state.syncLogs.length, before, 'Xero raised NOTHING for a batch whose pounds are in the other ledger')
+  assert.deepEqual(state.syncLogs.filter((log) => log.referenceId === dayTwoRef).map((log) => log.connector), [ACME_LEDGER])
+  assert.deepEqual(refusals, [], "nor is it reported: the batch is somebody else's AND IT IS THERE")
+})
+
+test('and the CONTROL — Xero still rebuilds its OWN share after a switch from the other ledger', async () => {
+  // The narrowing must not become a blanket refusal, and the share is this batch's, never the cumulative £75.
+  const { dayTwoRef } = await twoLedgersUnderTwoBatches(ACME_LEDGER, 'xero')
+  loseJournal(journalFor(1))
+  await scheduleDailyBatchOn('xero')
+
+  const refusals = await runRecreate()
+
+  assert.deepEqual(refusals, [])
+  const rebuilt = state.syncLogs.filter((log) => log.referenceId === dayTwoRef)
+  assert.equal(rebuilt.length, 1, 'the genuinely missing Xero batch is rebuilt')
+  assert.equal(rebuilt[0].connector, 'xero')
+  assert.equal(debitOn(rebuilt[0], CHART.xero.allocated), 25, 'for ITS OWN share, not the cumulative debit')
+})
+
+test('a batch whose pounds are in a ledger NO scheduled sweep will rebuild is REPORTED, not zeroed', async () => {
+  const { dayTwoRef } = await twoLedgersUnderTwoBatches('xero', ACME_LEDGER)
+  loseJournal(journalFor(1))
+  await scheduleDailyBatchOn('xero')
+  const before = state.syncLogs.length
+
+  const refusals = await runRecreate()
+
+  assert.equal(state.syncLogs.length, before, "Xero still raises NOTHING: another ledger's pounds are not its to post")
+  assert.equal(refusals.length, 1, `but it says so: ${JSON.stringify(refusals)}`)
+  assert.match(refusals[0], /debited to Allocated Inventory on acme-ledger/, 'naming the ledger the pounds are in')
+  assert.ok(refusals[0].includes('£25.00'), `and the pounds: ${refusals[0]}`)
+  assert.ok(refusals[0].includes(dayTwoRef), 'and the batch')
+  assert.match(refusals[0], /the daily batch runs xero's sweep, not acme-ledger's/, 'and why nobody is coming for it')
+})
+
+test("and it stays QUIET when that ledger's own sweep is the one the cron runs", async () => {
+  // The same abandoned journal and the same Xero sweep, run by hand while the CRON is scheduled on the other
+  // ledger: its own sweep will rebuild it, so reporting it here would be noise.
+  await twoLedgersUnderTwoBatches('xero', ACME_LEDGER)
+  loseJournal(journalFor(1))
+  await scheduleDailyBatchOn(ACME_LEDGER)
+  const before = state.syncLogs.length
+
+  const refusals = await runRecreate()
+
+  assert.equal(state.syncLogs.length, before, 'still nothing rebuilt into Xero')
+  assert.deepEqual(refusals, [])
+})
+
+test("an EARLIER batch whose journal went missing is rebuilt by its own ledger's sweep", async () => {
+  const { dayOneRef, dayTwoRef } = await twoLedgersUnderTwoBatches('xero', ACME_LEDGER)
+  const lostJournalId = journalFor(0)
+  loseJournal(lostJournalId)
+  // NOT VACUOUS: the order is stamped with the day-TWO batch, so only the pass history names R1.
+  assert.equal(state.orders[0].inventoryAllocatedBatchRef, dayTwoRef)
+  await scheduleDailyBatchOn('xero')
+
+  const refusals = await runRecreate()
+
+  const rebuilt = state.syncLogs.filter((log) => log.referenceId === dayOneRef)
+  assert.equal(rebuilt.length, 1, `the earlier batch IS rebuilt: ${JSON.stringify(refusals)}`)
+  assert.equal(rebuilt[0].connector, 'xero', 'in the ledger whose pass carried those pounds')
+  assert.equal(debitOn(rebuilt[0], CHART.xero.allocated), 50, 'for ITS OWN share, never the cumulative figure')
+  assert.deepEqual(refusals, [])
+  assert.equal(recordedPasses()[0].syncLogId, rebuilt[0].id, 'the day-one pass names the journal that now carries it')
+  assert.notEqual(recordedPasses()[1].syncLogId, rebuilt[0].id, 'and the day-two pass is untouched')
+  assert.equal(state.orders[0].inventoryAllocatedBatchRef, dayTwoRef, 'and the stamp is left alone')
+})
+
+test("and ANOTHER ledger's earlier batch is REPORTED instead of ignored", async () => {
+  const { dayOneRef } = await twoLedgersUnderTwoBatches(ACME_LEDGER, 'xero')
+  loseJournal(journalFor(0))
+  await scheduleDailyBatchOn('xero')
+  const before = state.syncLogs.length
+
+  const refusals = await runRecreate()
+
+  assert.equal(state.syncLogs.length, before, "Xero raises NOTHING for a batch whose pounds are the other ledger's")
+  const report = refusals.filter((line) => line.includes(dayOneRef))
+  assert.equal(report.length, 1, `but it reports it: ${JSON.stringify(refusals)}`)
+  assert.match(report[0], /debited to Allocated Inventory on acme-ledger/)
+  assert.ok(report[0].includes('£50.00'), report[0])
+})
+
+for (const status of ['FAILED', 'CANCELLED'] as const) {
+  test(`a foreign journal that is ${status} is reported as AMBIGUOUS, not as absent`, async () => {
+    const { dayTwoRef } = await twoLedgersUnderTwoBatches('xero', ACME_LEDGER)
+    const row = state.syncLogs.find((log) => log.id === journalFor(1))
+    assert.ok(row, 'precondition: the journal the foreign pass names is on record')
+    row.status = status
+    await scheduleDailyBatchOn('xero')
+    const before = state.syncLogs.length
+
+    const refusals = await runRecreate()
+
+    assert.equal(state.syncLogs.length, before)
+    const report = refusals.filter((line) => line.includes(dayTwoRef))
+    assert.equal(report.length, 1, `it is still reported: ${JSON.stringify(refusals)}`)
+    assert.ok(report[0].includes('£25.00'))
+    assert.match(report[0], /did NOT settle in IMS/)
+    assert.match(report[0], /whose row is on record but is not SYNCED/)
+    assert.match(report[0], /CHECK acme-ledger FIRST/)
+    assert.ok(!/that journal is NOT on record/.test(report[0]), 'claiming it absent is what licenses a duplicate')
+  })
+}
+
+test('THE CONTROL — a foreign journal that is genuinely GONE is reported as not on record', async () => {
+  const { dayTwoRef } = await twoLedgersUnderTwoBatches('xero', ACME_LEDGER)
+  loseJournal(journalFor(1))
+  await scheduleDailyBatchOn('xero')
+
+  const refusals = await runRecreate()
+
+  const report = refusals.filter((line) => line.includes(dayTwoRef))
+  assert.equal(report.length, 1, `still reported: ${JSON.stringify(refusals)}`)
+  assert.match(report[0], /that journal is NOT on record/)
+  assert.match(report[0], /post it there by hand/)
+  assert.ok(!/did NOT settle in IMS/.test(report[0]), 'an absent row is not an ambiguous one')
+})
 
 /**
  * o3d-i0o6 r5 (HIGH 2) — THE REBUILT JOURNAL IS THE ONE THE EVIDENCE NAMES AFTERWARDS.
@@ -809,8 +1038,7 @@ async function twoXeroBatchesMonthsApart(): Promise<{ oldRef: string; newRef: st
 
 test('o3d-i0o6 r7: a historical batch OUTSIDE the retention window is not rebuilt', async () => {
   const { oldRef } = await twoXeroBatchesMonthsApart()
-  scheduleDailyBatchOn('xero')
-  switchConnector('xero')
+  await scheduleDailyBatchOn('xero')
   // Six months of sync-log retention. The January batch is older than that, so its absent log is
   // indistinguishable from one data-retention pruned AFTER it posted.
   state.settings.retention_sync_logs_months = '6'
@@ -832,8 +1060,7 @@ test('o3d-i0o6 r7: THE CONTROL — with retention disabled the same historical b
   // is the sweep's to rebuild. Without this control the test above would pass for a fix that simply
   // stopped reading the history at all — which is M4, and it must stay separately killable.
   const { oldRef } = await twoXeroBatchesMonthsApart()
-  scheduleDailyBatchOn('xero')
-  switchConnector('xero')
+  await scheduleDailyBatchOn('xero')
   state.settings.retention_sync_logs_months = '0'
 
   const refusals = await runRecreate()
