@@ -155,4 +155,74 @@ test('qoblex delta: resuming a committed receipt', { skip }, async (t) => {
     assert.equal(await appliedRows(other), 0)
     assert.equal((await state(po.id)).receipts, 1)
   })
+
+  /** A purchase order of one product on two lines, copied by the sync itself, and receipts that name the Qoblex order line. */
+  const copyTwinOrder = async () => {
+    serial += 1
+    const sku = `${run}-twin${serial}`
+    const product = await db.product.create({ data: { sku, name: sku, type: 'SIMPLE' } })
+    const [first, second] = [randomInt(1, 2 ** 31), randomInt(1, 2 ** 31)]
+    const sourceId = String(randomInt(1, 2 ** 47))
+    const order: DeltaRecord = {
+      class: 'apply-new-po', kind: 'purchase-order', sourceId, number: `${run}-TWIN${serial}`, revision: '2026-12-20T09:00:00Z', fingerprint: 'f1', reason: 'test', evidence: {},
+      supplier: { id: 1, name: supplier.name }, currency, location: CBG,
+      lines: [{ sku, quantity: 10, cost: 2, poLineId: first }, { sku, quantity: 6, cost: 3, poLineId: second }],
+    }
+    const outcome = await apply(order)
+    assert.equal(outcome.status, 'applied', outcome.reason ?? '')
+    const po = await db.purchaseOrder.findUniqueOrThrow({ where: { reference: order.number as string } })
+    const on = (entries: Array<[number | null, number]>) => receipt(po.reference, [], { lines: entries.map(([poLineId, quantity]) => ({ sku, quantity, poLineId })) })
+    return { order, po, product, first, second, on }
+  }
+  const unit = async (productId: string) => (await db.costLayer.findMany({ where: { productId }, orderBy: { createdSeq: 'asc' } })).map((l) => [Number(l.receivedQty), Number(l.unitCostBase)])
+
+  await t.test('two lines of one SKU are received on the line each receipt names, partly, resumed and repeated without booking twice', async () => {
+    const { po, product, first, second, on } = await copyTwinOrder()
+    const partial = on([[second, 2]])
+    assert.equal((await apply(partial)).status, 'applied')
+    assert.deepEqual((await state(po.id)).received, [0, 2])
+    assert.equal((await apply(partial)).status, 'already-applied')
+    assert.deepEqual((await state(po.id)).received, [0, 2])
+
+    const both = on([[first, 4], [second, 1]])
+    await bookThenLoseTheRow(both)
+    assert.deepEqual((await state(po.id)).received, [4, 3])
+    // The same quantities on each other's lines are not what was booked.
+    const swapped = await apply({ ...both, lines: [{ ...both.lines[0], poLineId: second }, { ...both.lines[1], poLineId: first }] })
+    assert.equal(swapped.status, 'failed', JSON.stringify(swapped))
+    assert.match(swapped.reason ?? '', /lines, quantities or warehouse differ/)
+    await resumes({ ...both, lines: [...both.lines].reverse() }, po.id)
+    assert.equal((await state(po.id)).status, 'PARTIALLY_RECEIVED')
+
+    // The rest, each at its own line's cost; the line id chosen decides, not the quantity still outstanding.
+    assert.equal((await apply(on([[first, 6], [second, 3]]))).status, 'applied')
+    assert.deepEqual((await state(po.id)).received, [10, 6])
+    assert.equal((await state(po.id)).status, 'RECEIVED')
+    assert.deepEqual((await unit(product.id)).map(([, cost]) => cost).sort(), [2, 2, 3, 3, 3])
+  })
+
+  await t.test('two lines of one SKU are refused when the receipt line cannot be told: no line id, an unknown one, or an order with no kept ids', async () => {
+    const { order, po, first, on } = await copyTwinOrder()
+    for (const record of [on([[null, 1]]), on([[first + 2 ** 32, 1]])]) {
+      const outcome = await apply(record)
+      assert.equal(outcome.status, 'skipped', JSON.stringify(outcome))
+      assert.match(outcome.reason ?? '', /more than one line/)
+    }
+    // What IMS holds for an order it did not get from the sync.
+    await db.qoblexDeltaApplied.deleteMany({ where: { sourceKind: 'po-line', sourceId: { in: order.lines.map((l) => String(l.poLineId)) } } })
+    await db.qoblexDeltaApplied.deleteMany({ where: { sourceKind: 'purchase-order', sourceId: order.sourceId } })
+    assert.equal((await apply(order)).status, 'applied')
+    assert.equal(await db.qoblexDeltaApplied.count({ where: { sourceKind: 'po-line', sourceId: String(first) } }), 0)
+    assert.equal((await apply(on([[first, 1]]))).status, 'skipped')
+    assert.equal((await state(po.id)).receipts, 0)
+  })
+
+  await t.test('the line ids are kept in the transaction that creates the order, so a run that stops after it keeps them', async () => {
+    const { order, po, first, on } = await copyTwinOrder()
+    await db.qoblexDeltaApplied.deleteMany({ where: { sourceKind: 'purchase-order', sourceId: order.sourceId } })
+    await db.purchaseOrder.update({ where: { id: po.id }, data: { status: 'DRAFT' } })
+    assert.equal((await apply(order)).status, 'applied')
+    assert.equal((await apply(on([[first, 1]]))).status, 'applied')
+    assert.deepEqual((await state(po.id)).received, [1, 0])
+  })
 })
