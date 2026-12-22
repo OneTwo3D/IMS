@@ -9,6 +9,8 @@ import { evaluateSubledgerCrossCheck } from '@/lib/domain/accounting/subledger-j
 import { inventoryGlVarianceFromSnapshot } from '@/lib/domain/inventory/inventory-costing-reports'
 import { toDecimal } from '@/lib/domain/math/decimal'
 
+const NO_OTHER_JOURNALS = { compactedJournalCount: 0, notLiveJournalCount: 0, notLiveNet: 0, preCutInJournalCount: 0, otherAccountJournalCount: 0 }
+
 // ACC-M7: a residue that is within the per-day limit every day is a recurring error, not rounding.
 test('ACC-M7: a sweep that takes the trailing swept total past the cap is a flag, not a sweep', () => {
   const day = evaluateAccountGlReconciliation({ subledgerValue: 100.9, glBalance: 100 })
@@ -53,13 +55,17 @@ test('ACC-M9: the manufacturing reclass is a recordable COGS sub-ledger source',
 
 // ACC-M8: the independent cross-check.
 test('ACC-M8: a sub-ledger that missed a queued journal disagrees with the queue; matching totals agree', () => {
-  const missing = evaluateSubledgerCrossCheck({ ledgerNet: 100, queuedNet: 130, journalCount: 3, ledgerRowCount: 2, unreadableJournalCount: 0 })
+  const missing = evaluateSubledgerCrossCheck({ ...NO_OTHER_JOURNALS, ledgerNet: 100, queuedNet: 130, journalCount: 3, ledgerRowCount: 2, unreadableJournalCount: 0 })
   assert.equal(missing.agrees, false)
   assert.equal(missing.delta, -30)
-  const rounding = evaluateSubledgerCrossCheck({ ledgerNet: 100.004, queuedNet: 100, journalCount: 1, ledgerRowCount: 1, unreadableJournalCount: 0 })
+  const rounding = evaluateSubledgerCrossCheck({ ...NO_OTHER_JOURNALS, ledgerNet: 100.004, queuedNet: 100, journalCount: 1, ledgerRowCount: 1, unreadableJournalCount: 0 })
   assert.equal(rounding.agrees, true)
-  const unreadable = evaluateSubledgerCrossCheck({ ledgerNet: 100, queuedNet: 100, journalCount: 1, ledgerRowCount: 1, unreadableJournalCount: 1 })
+  const unreadable = evaluateSubledgerCrossCheck({ ...NO_OTHER_JOURNALS, ledgerNet: 100, queuedNet: 100, journalCount: 1, ledgerRowCount: 1, unreadableJournalCount: 1 })
   assert.equal(unreadable.agrees, false, 'an unreadable journal cannot be called agreeing')
+  // Every counter must be passed: one a caller forgets would read as zero and hide what it counts. Checked by tsc.
+  // @ts-expect-error otherAccountJournalCount is required
+  const forgotten: Parameters<typeof evaluateSubledgerCrossCheck>[0] = { compactedJournalCount: 0, notLiveJournalCount: 0, notLiveNet: 0, preCutInJournalCount: 0, ledgerNet: 0, queuedNet: 0, journalCount: 0, ledgerRowCount: 0, unreadableJournalCount: 0 }
+  assert.ok(forgotten)
 })
 
 // ACC-M10: Allocated Inventory is part of the GL on-hand value.
