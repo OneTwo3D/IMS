@@ -69,6 +69,8 @@ export function planStockAlerts(input: {
   unevaluatedSkus: ReadonlySet<string>
   thresholds: unknown
   now: Date
+  /** When the open discrepancy rows first saw a SKU, by subject key: a difference older than its alert state keeps its real date. */
+  firstSeen?: ReadonlyMap<string, Date>
 }): { next: StockAlertState[]; removeKeys: string[]; due: DueStockAlert[] } {
   const thresholds = parseMintsoftThresholds(input.thresholds as Parameters<typeof parseMintsoftThresholds>[0])
   const limited = thresholds.absoluteDelta != null || thresholds.percentDelta != null
@@ -88,7 +90,7 @@ export function planStockAlerts(input: {
       sku: difference.sku,
       delta,
       consecutiveRuns: (continued?.consecutiveRuns ?? 0) + 1,
-      firstSeenAt: continued?.firstSeenAt ?? input.now,
+      firstSeenAt: continued?.firstSeenAt ?? (before ? input.now : input.firstSeen?.get(subjectKey) ?? input.now),
       lastSeenAt: input.now,
       alertedDelta: continued?.alertedDelta ?? null,
       alertedAt: continued?.alertedAt ?? null,
@@ -183,7 +185,15 @@ export async function recordStockDifferencesAndAlert(input: {
   return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`wms-stock-alert:${input.warehouseId}`}))::text`
     const rows = await tx.wmsStockAlertState.findMany({ where: { connector, warehouseId: input.warehouseId } })
+    const openRows = await tx.wmsStockDiscrepancy.findMany({
+      where: { connector, warehouseId: input.warehouseId, status: 'OPEN' },
+      select: { productId: true, sku: true, firstSeenAt: true },
+      orderBy: { firstSeenAt: 'desc' },
+    })
+    // Newest first, so the oldest row of a SKU is the one that stays in the map.
+    const firstSeen = new Map(openRows.map((row) => [subjectKeyOf({ productId: row.productId, sku: row.sku ?? '' }), row.firstSeenAt]))
     const plan = planStockAlerts({
+      firstSeen,
       states: rows.map((row) => ({
         subjectKey: row.subjectKey,
         sku: row.sku,

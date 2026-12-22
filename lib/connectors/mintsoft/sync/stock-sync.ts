@@ -619,7 +619,14 @@ async function describeDespatchInFlight(binding: SyncBinding, productId: string,
   }
 }
 
-async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string | null, sku: string) {
+/** Why a row is not compared; written on the open discrepancy rows it closes. */
+const NOT_COMPARED_NOTES = {
+  BUNDLE_NOT_COMPARED: 'Closed by Mintsoft stock sync: a Mintsoft bundle is not compared, its quantity is derived from its components.',
+  NON_INVENTORY_NOT_COMPARED: 'Closed by Mintsoft stock sync: a non-inventory product is not compared.',
+  UNKNOWN_SKU_WITHOUT_STOCK: 'Closed by Mintsoft stock sync: the SKU is not in IMS and Mintsoft holds none of it.',
+} as const
+
+async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string | null, sku: string, note = 'Resolved by Mintsoft stock sync') {
   const now = new Date()
 
   await db.wmsStockDiscrepancy.updateMany({
@@ -638,7 +645,7 @@ async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string 
     data: {
       status: 'RESOLVED',
       resolvedAt: now,
-      resolvedNote: 'Resolved by Mintsoft stock sync',
+      resolvedNote: note,
     },
   })
 }
@@ -3461,15 +3468,19 @@ export async function runStockSyncForBinding(
 
       try {
         const product = productBySku.get(line.sku)
-        // NOTHING TO COMPARE: a Mintsoft bundle's quantity is derived from its components, and a non-inventory product is not tracked. IMS
-        // holds no stock for either, so a difference is noise. A row IMS DOES hold stock for is still compared.
+        // NOTHING TO COMPARE: a Mintsoft bundle's quantity is derived from its components, a non-inventory product is not tracked, and a SKU
+        // IMS does not know with none on hand (old, renamed or parent SKUs) is no stock at all. IMS holds no stock for any of them, so a
+        // difference is noise. A row IMS DOES hold stock for is still compared.
         const holdsNoImsStock = !product || Number(stockLevelByProductId.get(product.id)?.quantity ?? 0) === 0
-        const notCompared = !holdsNoImsStock
+        const notCompared: keyof typeof NOT_COMPARED_NOTES | null = !holdsNoImsStock
           ? null
-          : line.isBundle ? 'BUNDLE_NOT_COMPARED' : product?.type === 'NON_INVENTORY' ? 'NON_INVENTORY_NOT_COMPARED' : null
+          : line.isBundle ? 'BUNDLE_NOT_COMPARED'
+          : product?.type === 'NON_INVENTORY' ? 'NON_INVENTORY_NOT_COMPARED'
+          : !product && line.onHand === 0 && line.sku.trim() !== '' ? 'UNKNOWN_SKU_WITHOUT_STOCK'
+          : null
         if (notCompared) {
           counters.skipped += 1
-          await resolveOpenDiscrepancies(binding, product?.id ?? null, line.sku)
+          await resolveOpenDiscrepancies(binding, product?.id ?? null, line.sku, NOT_COMPARED_NOTES[notCompared])
           if (product) {
             await db.wmsStockSnapshot.deleteMany({ where: { connector: 'mintsoft', warehouseId: binding.warehouseId, productId: product.id } })
           }
@@ -3591,6 +3602,8 @@ export async function runStockSyncForBinding(
               await resolveOpenDiscrepancies(binding, product.id, product.sku)
             } else {
               counters.alignmentPreviews += 1
+              // A preview changed nothing: the difference is still there for the alert.
+              differences.push({ productId: product.id, sku: product.sku, name: product.name, imsQty, wmsQty, timing: null })
             }
             logRows.push({
               jobId: job.id,

@@ -1,6 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
-import test, { mock } from 'node:test'
+import test, { after, mock } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { config } from 'dotenv'
 import * as realRegistryNs from '@/lib/connectors/wms/registry'
@@ -39,6 +39,14 @@ mock.module('@/lib/mailer', {
 })
 
 let responseBody: unknown = []
+// A leftover user row makes the scratch guard refuse every later test file on this database.
+const createdUserIds: string[] = []
+after(async () => {
+  if (createdUserIds.length === 0) return
+  const { db } = await import('@/lib/db')
+  await db.emailOutbox.deleteMany({ where: { referenceType: 'WmsStockAlert' } })
+  await db.user.deleteMany({ where: { id: { in: createdUserIds } } })
+})
 mock.module('@/lib/connectors/wms/registry', {
   namedExports: { ...realRegistryNs, getWmsConnector: () => ({ id: 'mintsoft', fetchStockLevels: async () => normalizeMintsoftStockLevels(responseBody) }) },
 })
@@ -51,6 +59,7 @@ async function seed(recipients: (email: string) => string[]) {
   const uid = randomUUID().replace(/-/g, '').slice(0, 12)
   const email = `alerts-${uid}@example.test`
   const user = await db.user.create({ data: { email, name: 'Stock', passwordHash: 'x' }, select: { id: true } })
+  createdUserIds.push(user.id)
   const warehouse = await db.warehouse.create({ data: { code: `AL-${uid}`, name: 'alert wh', type: 'STANDARD' }, select: { id: true } })
   const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: uid, active: true }, select: { id: true } })
   const binding = await db.externalWmsBinding.create({
@@ -129,6 +138,42 @@ test('one alert for new differences; bundles and untracked products are ignored;
   assert.equal((await t.notifications()).length, 2)
   await t.run()
   assert.ok((await t.notifications())[2].message.includes(`${t.uid}-NEWSKU `), 'resolved, then returned')
+})
+
+test('noise rows already open are closed with a note, and the backlog of real differences goes out as ONE alert', SKIP, async () => {
+  const t = await seed((email) => [email])
+  await t.product('KITB', 'KIT', null)
+  await t.product('R1', 'SIMPLE', 5)
+  await t.product('R2', 'SIMPLE', 8)
+  const firstSeenAt = new Date('2026-01-02T03:00:00Z')
+  const row = (sku: string, category: 'MISSING_IN_IMS' | 'QTY_MISMATCH', productId: string | null) => ({
+    connector: 'mintsoft', warehouseId: t.warehouseId, productId, sku: `${t.uid}-${sku}`, category, firstSeenAt,
+  })
+  await t.db.wmsStockDiscrepancy.createMany({
+    data: [row('OLD', 'MISSING_IN_IMS', null), row('KITB', 'QTY_MISMATCH', t.productIds.KITB), row('R1', 'QTY_MISMATCH', t.productIds.R1)],
+  })
+  const feed = { OLD: 0, NEVERSEEN: 0, HELD: 2, KITB: 7, R1: 4, R2: 6 }
+
+  t.feed(feed, ['KITB'])
+  await t.run()
+  const rows = await t.db.wmsStockDiscrepancy.findMany({ where: { warehouseId: t.warehouseId } })
+  const of = (sku: string) => rows.filter((r) => r.sku === `${t.uid}-${sku}`)
+  assert.equal(of('OLD')[0].status, 'RESOLVED')
+  assert.match(of('OLD')[0].resolvedNote ?? '', /not in IMS and Mintsoft holds none/)
+  assert.equal(of('KITB')[0].status, 'RESOLVED')
+  assert.match(of('KITB')[0].resolvedNote ?? '', /bundle/)
+  assert.equal(of('NEVERSEEN').length, 0)
+  assert.equal(of('HELD')[0].status, 'OPEN')
+  assert.equal(of('R1')[0].status, 'OPEN')
+
+  await t.run()
+  const notifications = await t.notifications()
+  assert.equal(notifications.length, 1, 'one alert, not one per SKU')
+  assert.equal((await t.mails()).length, 1)
+  assert.match(notifications[0].title, /3 SKUs/)
+  for (const sku of ['HELD', 'R1', 'R2']) assert.ok(notifications[0].message.includes(`${t.uid}-${sku} `), sku)
+  const state = await t.db.wmsStockAlertState.findFirstOrThrow({ where: { warehouseId: t.warehouseId, subjectKey: t.productIds.R1 } })
+  assert.deepEqual(state.firstSeenAt, firstSeenAt, 'keeps the date the discrepancy was first seen')
 })
 
 test('with no recipients nothing is marked as alerted, and adding one sends it', SKIP, async () => {
