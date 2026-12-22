@@ -1,5 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 import type { WmsAsnRef } from '@/lib/connectors/wms/types'
@@ -65,8 +66,8 @@ function loadEnv() {
 const UNIT_COST = 7
 
 function uniqueTag(label: string): string {
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
-  return `FENCE${label}${process.pid}${uid}`.replace(/[^A-Z0-9]/g, '').slice(0, 28)
+  // Entropy first and never truncated: nothing that reads the tag limits its width.
+  return `${randomUUID().replace(/-/g, '').toUpperCase()}FENCE${label}`.replace(/[^A-Z0-9]/g, '')
 }
 
 async function seed(label: string, qty: number, opts: { asnStatus?: 'OPEN' | 'PARTIALLY_BOOKED_IN'; received?: number } = {}) {
@@ -75,7 +76,7 @@ async function seed(label: string, qty: number, opts: { asnStatus?: 'OPEN' | 'PA
   const received = opts.received ?? 0
   const total = qty * UNIT_COST
   const product = await db.product.create({ data: { sku: tag, name: tag, type: 'SIMPLE', countryOfOrigin: 'CN' }, select: { id: true } })
-  const warehouse = await db.warehouse.create({ data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await db.warehouse.create({ data: { code: tag, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   await db.stockLevel.create({ data: { productId: product.id, warehouseId: warehouse.id, quantity: String(received), reservedQty: '0' } })
   const supplier = await db.supplier.create({ data: { name: `${tag} supplier`, currency: 'GBP' }, select: { id: true } })
   const po = await db.purchaseOrder.create({

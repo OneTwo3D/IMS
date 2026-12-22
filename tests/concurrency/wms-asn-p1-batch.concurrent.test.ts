@@ -1,5 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 import { liveMintsoftBookedInAsnRef } from '@/tests/helpers/live-mintsoft-asn-ref'
@@ -49,8 +50,8 @@ function loadEnv() {
 const UNIT_COST = 7
 
 function uniqueTag(label: string): string {
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
-  return `P1ASN${label}${process.pid}${uid}`.replace(/[^A-Z0-9]/g, '').slice(0, 28)
+  // Entropy first and never truncated: nothing that reads the tag limits its width.
+  return `${randomUUID().replace(/-/g, '').toUpperCase()}P1ASN${label}`.replace(/[^A-Z0-9]/g, '')
 }
 
 async function seed(label: string, qty: number, opts: { asnStatus?: 'OPEN' | 'PARTIALLY_BOOKED_IN'; received?: number } = {}) {
@@ -59,7 +60,7 @@ async function seed(label: string, qty: number, opts: { asnStatus?: 'OPEN' | 'PA
   const received = opts.received ?? 0
   const total = qty * UNIT_COST
   const product = await db.product.create({ data: { sku: tag, name: tag, type: 'SIMPLE', countryOfOrigin: 'CN' }, select: { id: true } })
-  const warehouse = await db.warehouse.create({ data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await db.warehouse.create({ data: { code: tag, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   await db.stockLevel.create({ data: { productId: product.id, warehouseId: warehouse.id, quantity: String(received), reservedQty: '0' } })
   const supplier = await db.supplier.create({ data: { name: `${tag} supplier`, currency: 'GBP' }, select: { id: true } })
   const po = await db.purchaseOrder.create({
@@ -227,7 +228,7 @@ test('o3d-hqvrp.118: a live allocation is in flight unless its status snapshot i
   const { loadInFlightDispatch } = await import('@/lib/connectors/mintsoft/sync/in-flight-dispatch')
   const tag = uniqueTag('INFL')
   const product = await db.product.create({ data: { sku: tag, name: tag, type: 'SIMPLE' }, select: { id: true } })
-  const warehouse = await db.warehouse.create({ data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await db.warehouse.create({ data: { code: tag, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const now = new Date()
   const runStartedAt = new Date(now.getTime() - 60_000)
   const minutesAgo = (m: number) => new Date(now.getTime() - m * 60_000)

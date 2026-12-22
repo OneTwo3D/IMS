@@ -1,6 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import { withLiveAsnsSetAside } from './po-landed-fixtures'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 import * as realAccountingNs from '@/lib/accounting'
@@ -202,8 +203,8 @@ const INVENTORY_ACCOUNT = '630'
 const TRANSIT_ACCOUNT = '631'
 
 function uniqueTag(label: string): string {
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
-  return `JRNL${label}${process.pid}${uid}`.replace(/[^A-Z0-9]/g, '').slice(0, 28)
+  // Entropy first and never truncated: nothing that reads the tag limits its width.
+  return `${randomUUID().replace(/-/g, '').toUpperCase()}JRNL${label}`.replace(/[^A-Z0-9]/g, '')
 }
 
 /**
@@ -257,7 +258,7 @@ async function seedPurchaseBackedAsn(label: string, qty: number, alignmentCredit
     select: { id: true },
   })
   const warehouse = await db.warehouse.create({
-    data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' },
+    data: { code: tag, name: `${tag} wh`, type: 'STANDARD' },
     select: { id: true },
   })
   await db.stockLevel.create({
@@ -370,7 +371,7 @@ async function seedPurchaseBackedAsnViaRealCreate(
     select: { id: true },
   })
   const warehouse = await db.warehouse.create({
-    data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' },
+    data: { code: tag, name: `${tag} wh`, type: 'STANDARD' },
     select: { id: true },
   })
   await db.stockLevel.create({
@@ -452,14 +453,14 @@ async function seedTwoPoAsnViaRealCreate(label: string, qtyEach: number, unitCos
   const { createPurchaseOrder } = await import('@/app/actions/purchase-orders')
   const tag = uniqueTag(label)
   const warehouse = await db.warehouse.create({
-    data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' },
+    data: { code: tag, name: `${tag} wh`, type: 'STANDARD' },
     select: { id: true },
   })
   const supplier = await db.supplier.create({ data: { name: `${tag} supplier`, currency: 'GBP' }, select: { id: true } })
 
   const made: Array<{ poId: string; poLineId: string; productId: string; sku: string }> = []
   for (const suffix of ['A', 'B']) {
-    const sku = `${tag}${suffix}`.slice(0, 28)
+    const sku = `${tag}${suffix}`
     const product = await db.product.create({
       data: { sku, name: `o3d-8f0p6 ${label}${suffix}`, type: 'SIMPLE', countryOfOrigin: 'CN' },
       select: { id: true },
@@ -574,11 +575,11 @@ async function seedTransferBackedAsn(label: string, qty: number): Promise<Seeded
     select: { id: true },
   })
   const source = await db.warehouse.create({
-    data: { code: `S${tag.slice(-9)}`, name: `${tag} src`, type: 'STANDARD' },
+    data: { code: `S${tag}`, name: `${tag} src`, type: 'STANDARD' },
     select: { id: true },
   })
   const destination = await db.warehouse.create({
-    data: { code: `D${tag.slice(-9)}`, name: `${tag} dst`, type: 'STANDARD' },
+    data: { code: `D${tag}`, name: `${tag} dst`, type: 'STANDARD' },
     select: { id: true },
   })
   // The SOURCE layer the dispatch consumed: its value already sits in inventory, which is

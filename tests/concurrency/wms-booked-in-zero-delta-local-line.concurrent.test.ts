@@ -1,5 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
@@ -78,15 +79,15 @@ type SeedOptions = {
 async function seedAsn(label: string, options: SeedOptions = {}) {
   const lineCount = options.lines ?? 2
   const { db } = await import('@/lib/db')
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
+  const uid = randomUUID().replace(/-/g, '').toUpperCase()
   const tag = `H66S-${label}-${process.pid}-${uid}`
 
   const source = await db.warehouse.create({
-    data: { code: `HS${uid}`.slice(0, 12), name: `${tag} source`, type: 'STANDARD' },
+    data: { code: `HS${uid}`, name: `${tag} source`, type: 'STANDARD' },
     select: { id: true },
   })
   const warehouse = await db.warehouse.create({
-    data: { code: `HD${uid}`.slice(0, 12), name: `${tag} dest`, type: 'STANDARD' },
+    data: { code: `HD${uid}`, name: `${tag} dest`, type: 'STANDARD' },
     select: { id: true },
   })
 
