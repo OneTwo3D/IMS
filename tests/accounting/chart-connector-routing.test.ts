@@ -2,6 +2,10 @@ import { isLockedPluginSelectionRead, lockedPluginSelectionRows } from '../helpe
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
+import { ACME_LEDGER, ACME_LEDGER_ID, registerAcmeLedger, routeAcmeLedger } from '../helpers/fictitious-accounting-connector.ts'
+
+registerAcmeLedger()
+
 /**
  * o3d-j625 — ONE CONNECTOR'S ROW MUST NOT CARRY ANOTHER CONNECTOR'S ACCOUNT CODES.
  *
@@ -120,9 +124,9 @@ mock.module('@/lib/connectors/xero/settings', {
 // --------------------------------------------------------------------------------------------
 
 /** Rows the facade routed, with the queue they went to and the codes they carried. */
-const routed: Array<{ queue: 'xero'; type: string; salesAccount: unknown }> = []
+const routed: Array<{ queue: 'xero' | typeof ACME_LEDGER; type: string; salesAccount: unknown }> = []
 
-function recordRouted(queue: 'xero') {
+function recordRouted(queue: 'xero' | typeof ACME_LEDGER) {
   return async (params: { type: string; payload: Record<string, unknown> }) => {
     const lines = params.payload.lines as Array<{ accountCode?: unknown }> | undefined
     routed.push({ queue, type: params.type, salesAccount: lines?.[0]?.accountCode })
@@ -133,7 +137,13 @@ function recordRouted(queue: 'xero') {
 mock.module('@/lib/connectors/xero/queue', {
   namedExports: { queueXeroSync: recordRouted('xero') },
 })
-// o3d-j625 r12: and the second connector's QUEUE mock, for the same reason. There is one connector queue.
+
+/** The fictitious second connector's route: it records like Xero's queue, and posts every type. */
+async function accounting() {
+  const facade = await import('@/lib/accounting')
+  routeAcmeLedger(facade.ADDITIONAL_ACCOUNTING_ENQUEUE_ROUTES, { queue: recordRouted(ACME_LEDGER), postingMode: async () => 'submitted' })
+  return facade
+}
 
 /** Activity records written by the facade. */
 const activity: Array<{ action: string; description: string; metadata?: Record<string, unknown> }> = []
@@ -242,40 +252,28 @@ function salesInvoiceRequest(salesAccount: string) {
 // --------------------------------------------------------------------------------------------
 
 /**
- * o3d-j625 r12 (merging o3d-remove-parked-connectors) — WHAT THIS CONTROL IS NOW, AND WHAT IT LOST.
- *
- * It used to produce the mis-attributed row itself: a caller naming another connector while the payload carried
- * Xero's `X-SALES`, so the row went to that connector's queue with a Xero code on it. That demonstrated the
- * thing this mechanism does NOT prove — every enqueue is ATTRIBUTED, never that the attribution is TRUE —
- * and it needed TWO ROUTABLE CONNECTORS to exist. With one registered connector, `chartConnector` cannot
- * name a queue other than the active one (it is typed to the registry), so that demonstration is gone.
- *
- * WHAT IT STILL DOES, which is the half the rest of the file depends on: it establishes that this fixture
- * CAN write a row at all. Without that, every "nothing was written" assertion below could be passing
- * because the fixture is incapable of writing. Filed rather than faked: the attribution-is-not-truth
- * demonstration is recoverable from `git show da093f85:tests/accounting/chart-connector-routing.test.ts`,
- * and it is what a second registered connector would restore.
+ * THE CONTROL PRODUCES THE DEFECT ITSELF: a row in the second connector's queue carrying Xero's `X-SALES`. It demonstrates the
+ * thing this mechanism does NOT prove — every enqueue is ATTRIBUTED, never that the attribution is TRUE — and it is what the
+ * "nothing was written" assertions below depend on: this fixture can write a row, including a wrong one.
  */
-test('[o3d-j625] THE RIG CAN WRITE: an attributed enqueue is observable through this fixture', async () => {
+test('THE RIG CAN SEE THE DEFECT: codes from one chart, sent under another connector\u2019s name, ARE written there', async () => {
   reset(['xero'])
-  const { getAccountingSettings, queueAccountingSync } = await import('@/lib/accounting')
+  const { getAccountingSettings, queueAccountingSync } = await accounting()
 
-  // The chart read. `getAccountingSettings` resolved the active connector for itself and answered with
-  // XERO's codes.
+  // The chart read. `getAccountingSettings` resolved the active connector for itself and answered with XERO's codes.
   const settings = await getAccountingSettings()
   assert.equal(settings.salesAccount, 'X-SALES', 'precondition: the chart read resolved Xero')
   assert.equal(settings.connector, 'xero', 'precondition: and the chart says so')
 
+  // The switch commits, and the caller names the connector it did NOT read its codes from.
+  enabledPlugins = [ACME_LEDGER]
   const outcome = await queueAccountingSync({
     ...salesInvoiceRequest(settings.salesAccount),
-    chartConnector: 'xero',
+    chartConnector: ACME_LEDGER_ID,
   })
 
   assert.equal(outcome.queued, true)
-  assert.equal(routed.length, 1, 'the fixture writes a row when the enqueue is attributed — so a later '
-    + '"nothing was written" assertion is about the refusal and not about the fixture')
-  assert.equal(routed[0].queue, 'xero', 'the row is written under the connector the call NAMED')
-  assert.equal(routed[0].salesAccount, 'X-SALES', 'carrying the code the chart read gave it')
+  assert.deepEqual(routed.map((row) => [row.queue, row.salesAccount]), [[ACME_LEDGER, 'X-SALES']])
 })
 
 test('[o3d-j625 r2] an UNCHARTERED enqueue — reachable only by a cast now — is REFUSED, not resolved again', async () => {
@@ -349,16 +347,16 @@ test('[o3d-j625] it is not "always refuse": with the chart still active the row 
   assert.equal(routed[0].salesAccount, 'X-SALES', 'the codes and the queue are the same connector’s')
 })
 
-// o3d-j625 r12 (merging o3d-remove-parked-connectors) — REMOVED, no subject.
-//
-// '[o3d-j625] a second connector's chart routes to that connector's queue — the rule is about agreement, not about
-// Xero' asserted that the rule generalises: a SECOND connector's chart routes to that connector's queue,
-// so the mechanism is about chart-and-queue AGREEMENT and not about Xero specifically. One registered
-// connector cannot express it, and the case immediately above proves the agreement for the one there is.
-// The generalisation is now type-checked only (everything is keyed by `AccountingConnectorId`) — the
-// registry says so itself: "do not read a green suite as evidence that a second accounting connector would
-// work". Verbatim at
-// `git show da093f85:tests/accounting/chart-connector-routing.test.ts`.
+test("a second connector's chart routes to that connector's queue \u2014 the rule is about agreement, not about Xero", async () => {
+  reset([ACME_LEDGER])
+  const { queueAccountingSync } = await accounting()
+
+  const outcome = await queueAccountingSync({ ...salesInvoiceRequest('ACME-SALES'), chartConnector: ACME_LEDGER_ID })
+
+  assert.equal(outcome.queued, true)
+  assert.equal(outcome.connector, ACME_LEDGER_ID)
+  assert.deepEqual(routed.map((row) => [row.queue, row.salesAccount]), [[ACME_LEDGER, 'ACME-SALES']])
+})
 
 test('[o3d-j625] a chart read while NO connector was on writes nothing, even though one has since come on', async () => {
   reset([])
@@ -388,27 +386,7 @@ test('[o3d-j625] a chart read while NO connector was on writes nothing, even tho
   assert.equal(outcome.connector, null)
 })
 
-// SECOND-CONNECTOR SEAM (test-only, no production change).
-//
-// The registry holds one connector, so "two ledgers that disagree" has no routable subject in the types.
-// These cases recover it at the BOUNDARY: a synthetic second id is cast in where a registry id is typed, and
-// where the case needs it to be ACTIVE it is pushed onto the live `ACCOUNTING_CONNECTORS` array for the
-// duration of the case (the facade walks that array to resolve the active connector, and the plugin mock
-// above answers from `enabledPlugins`). Nothing routes to a second QUEUE — that would need a production
-// seam — so every case here is one that is decided BEFORE the queue switch.
-const SECOND_LEDGER = 'second-ledger-test-only'
-type RoutableId = Parameters<typeof import('@/lib/accounting').queueAccountingSync>[0]['chartConnector']
-
-async function withSecondLedgerRegistered<T>(body: () => Promise<T>): Promise<T> {
-  const { ACCOUNTING_CONNECTORS } = await import('@/lib/connectors/accounting-registry')
-  const registry = ACCOUNTING_CONNECTORS as unknown as Array<{ id: string; label: string; available: boolean }>
-  registry.push({ id: SECOND_LEDGER, label: 'Second ledger (test)', available: true })
-  try {
-    return await body()
-  } finally {
-    registry.splice(registry.findIndex((entry) => entry.id === SECOND_LEDGER), 1)
-  }
-}
+// TWO LEDGERS THAT DISAGREE, with the fictitious second connector registered (tests/helpers/fictitious-accounting-connector.ts).
 
 test('[o3d-j625] a chart and a PIN that name different ledgers are refused, not reconciled', async () => {
   reset(['xero'])
@@ -419,7 +397,7 @@ test('[o3d-j625] a chart and a PIN that name different ledgers are refused, not 
     // The proof says these pounds belong in Xero's books; the payload is written in the other ledger's
     // account numbers. Honouring either one writes the other one's mistake.
     connector: 'xero',
-    chartConnector: SECOND_LEDGER as unknown as RoutableId,
+    chartConnector: ACME_LEDGER_ID,
   })
 
   assert.equal(routed.length, 0)
@@ -434,78 +412,69 @@ test('[o3d-j625] the same disagreement, the other way round (pin to the second l
 
   const outcome = await queueAccountingSync({
     ...salesInvoiceRequest('X-SALES'),
-    connector: SECOND_LEDGER as unknown as 'xero',
+    connector: ACME_LEDGER_ID,
     chartConnector: 'xero',
   })
 
   assert.equal(routed.length, 0)
   assert.equal(outcome.queued, false)
   assert.equal(outcome.reason, 'refused')
-  assert.equal(outcome.connector, SECOND_LEDGER)
+  assert.equal(outcome.connector, ACME_LEDGER)
 })
 
 test('[o3d-j625] the refusal is RECORDED, and names the connector it was refused in favour of', async () => {
-  await withSecondLedgerRegistered(async () => {
-    reset(['xero'])
-    const { getAccountingSettings, queueAccountingSync } = await import('@/lib/accounting')
-    const settings = await getAccountingSettings()
-    assert.equal(settings.connector, 'xero', 'precondition: the chart is Xero’s')
-    // The switch commits: Xero off, the second ledger on.
-    enabledPlugins = [SECOND_LEDGER]
+  reset(['xero'])
+  const { getAccountingSettings, queueAccountingSync } = await import('@/lib/accounting')
+  const settings = await getAccountingSettings()
+  assert.equal(settings.connector, 'xero', 'precondition: the chart is Xero’s')
+  // The switch commits: Xero off, the second ledger on.
+  enabledPlugins = [ACME_LEDGER]
 
-    const outcome = await queueAccountingSync({
-      ...salesInvoiceRequest(settings.salesAccount),
-      chartConnector: settings.connector,
-    })
-
-    assert.equal(routed.length, 0)
-    assert.equal(outcome.queued, false)
-    assert.equal(outcome.reason, 'refused')
-    const refusals = activity.filter((entry) => entry.action === 'accounting_enqueue_refused_retired_chart')
-    assert.equal(refusals.length, 1, `the refusal must leave a record. Activity: ${JSON.stringify(activity)}`)
-    assert.match(refusals[0].description, /NOTHING WAS QUEUED/)
-    assert.match(refusals[0].description, /still OUTSTANDING/)
-    assert.match(refusals[0].description, /SALES_INVOICE for SalesOrder order-1/)
-    assert.equal(refusals[0].metadata?.chartConnector, 'xero')
-    // The half that decides what an operator does next: what IS active now.
-    assert.equal(
-      refusals[0].metadata?.activeConnector,
-      SECOND_LEDGER,
-      'the refusal must name the connector that is active NOW, not only the retired chart',
-    )
-    assert.match(
-      refusals[0].description,
-      new RegExp(`active accounting connector is now ${SECOND_LEDGER}`),
-      `the description must name both ends of the switch. Got: ${refusals[0].description}`,
-    )
+  const outcome = await queueAccountingSync({
+    ...salesInvoiceRequest(settings.salesAccount),
+    chartConnector: settings.connector,
   })
+
+  assert.equal(routed.length, 0)
+  assert.equal(outcome.queued, false)
+  assert.equal(outcome.reason, 'refused')
+  const refusals = activity.filter((entry) => entry.action === 'accounting_enqueue_refused_retired_chart')
+  assert.equal(refusals.length, 1, `the refusal must leave a record. Activity: ${JSON.stringify(activity)}`)
+  assert.match(refusals[0].description, /NOTHING WAS QUEUED/)
+  assert.match(refusals[0].description, /still OUTSTANDING/)
+  assert.match(refusals[0].description, /SALES_INVOICE for SalesOrder order-1/)
+  assert.equal(refusals[0].metadata?.chartConnector, 'xero')
+  // The half that decides what an operator does next: what IS active now.
+  assert.equal(
+    refusals[0].metadata?.activeConnector,
+    ACME_LEDGER,
+    'the refusal must name the connector that is active NOW, not only the retired chart',
+  )
+  assert.match(
+    refusals[0].description,
+    new RegExp(`active accounting connector is now ${ACME_LEDGER}`),
+    `the description must name both ends of the switch. Got: ${refusals[0].description}`,
+  )
 })
 
 test('[o3d-j625] a chart naming the second ledger is refused while Xero is the active connector (agreement is not about Xero)', async () => {
-  await withSecondLedgerRegistered(async () => {
-    reset(['xero'])
-    const { queueAccountingSync } = await import('@/lib/accounting')
+  reset(['xero'])
+  const { queueAccountingSync } = await import('@/lib/accounting')
 
-    const outcome = await queueAccountingSync({
-      ...salesInvoiceRequest('SECOND-SALES'),
-      chartConnector: SECOND_LEDGER as unknown as RoutableId,
-    })
-
-    assert.equal(routed.length, 0, 'codes written for another ledger must never reach the active ledger’s queue')
-    assert.equal(outcome.queued, false)
-    assert.equal(outcome.reason, 'refused')
-    assert.equal(outcome.connector, SECOND_LEDGER, 'the answer names the chart it was given')
-    assert.equal(
-      activity.find((entry) => entry.action === 'accounting_enqueue_refused_retired_chart')?.metadata?.activeConnector,
-      'xero',
-    )
+  const outcome = await queueAccountingSync({
+    ...salesInvoiceRequest('SECOND-SALES'),
+    chartConnector: ACME_LEDGER_ID,
   })
-})
 
-// STILL NOT COVERED, and why: anything that needs a row to be ROUTED to a second connector's queue (the
-// old "rig can see the defect" controls, and "a second connector's chart routes to that connector's
-// queue"). The facade's queue switch is exhaustive over the one registered id; reaching a second queue
-// would need a production seam, which this change deliberately does not add.
+  assert.equal(routed.length, 0, 'codes written for another ledger must never reach the active ledger’s queue')
+  assert.equal(outcome.queued, false)
+  assert.equal(outcome.reason, 'refused')
+  assert.equal(outcome.connector, ACME_LEDGER, 'the answer names the chart it was given')
+  assert.equal(
+    activity.find((entry) => entry.action === 'accounting_enqueue_refused_retired_chart')?.metadata?.activeConnector,
+    'xero',
+  )
+})
 
 test('[o3d-j625 r2] and when NOTHING is active, the refusal says that rather than naming a connector', async () => {
   // The other end of MEDIUM 2: `activeConnector` is nullable, and a record whose only statement about
@@ -598,26 +567,21 @@ const TX_REQUEST = {
   unlockedOrderScopeReason: 'test harness: the order guard is doubled to a non-order scope',
 }
 
-test('[o3d-j625] the in-transaction rig can write a row too', async () => {
+test('the in-transaction rig can see the defect too: Xero codes written under the second connector', async () => {
   reset(['xero'])
-  const { getAccountingSettings, queueAccountingSyncTx } = await import('@/lib/accounting')
+  const { getAccountingSettings, queueAccountingSyncTx } = await accounting()
   const settings = await getAccountingSettings()
 
-  // The same control, and the same reason for its shape, as the facade one above: a row that must be
-  // OBSERVABLE for the refusal assertions below to mean anything. o3d-j625 r12: it used to be a
-  // MIS-ATTRIBUTED row (the second connector's queue carrying Xero's `X-INV`), which one registered
-  // connector cannot express — see the note on the facade control. What remains, and what the refusal
-  // assertions actually need, is that this fixture inserts when the enqueue is attributed.
+  // The same control as the facade one above: the row the refusal assertions below say is NOT written must be writable.
+  enabledPlugins = [ACME_LEDGER]
   const control = await queueAccountingSyncTx(transactionDouble() as never, {
     ...TX_REQUEST,
     payload: { lines: [{ accountCode: settings.inventoryAccount, debit: 10 }, { accountCode: settings.cogsAccount, credit: 10 }] },
-    chartConnector: 'xero',
+    chartConnector: ACME_LEDGER_ID,
   })
 
   assert.equal(control, true)
-  assert.equal(insertedInTx.length, 1)
-  assert.equal(insertedInTx[0].connector, 'xero', 'the row goes to the connector the call NAMED')
-  assert.equal(insertedInTx[0].salesAccount, 'X-INV', 'carrying the chart read\'s inventory account')
+  assert.deepEqual(insertedInTx.map((row) => [row.connector, row.salesAccount]), [[ACME_LEDGER, 'X-INV']])
 })
 
 test('[o3d-j625 r2] the in-transaction enqueue REFUSES an unchartered request as well', async () => {

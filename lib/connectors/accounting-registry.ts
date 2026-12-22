@@ -7,10 +7,11 @@ import type { MissingTaxRatePreviewResult } from '@/lib/tax/generate-missing-tax
  * definition list, the definition lookup and the factory below are all still driven by the registry
  * rather than by a Xero literal, so a second connector is a registration plus a factory entry.
  *
- * WHAT A UNION OF ONE COSTS, stated rather than implied: nothing drives the accounting seam with a
- * second id any more, because there is no second id. The genericity of everything keyed by
- * `AccountingConnectorId` is type-checked, not tested. Do not read a green suite as evidence that a
- * second accounting connector would work.
+ * WHAT A UNION OF ONE COSTS, stated rather than implied: only PARTS of the accounting seam are driven with a
+ * second id, by the test-only connector in tests/helpers/fictitious-accounting-connector.ts (enqueue routing,
+ * the chart and pin refusals, the cross-ledger daily-batch rules, the payment-reversal evidence read). The rest
+ * of what is keyed by `AccountingConnectorId` is type-checked, not tested. Do not read a green suite as evidence
+ * that a second accounting connector would work.
  */
 export type AccountingConnectorId = 'xero'
 

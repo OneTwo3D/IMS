@@ -34,8 +34,10 @@ export type DailyBatchSweepSchedule =
  * In route order, which is load-bearing: the first ENABLED plugin decides, whether or not its own
  * batch/sync switches then turn the run into a skip. A plugin that is enabled but switched off does
  * NOT hand the tick to the next one.
+ *
+ * Exported so a test can schedule the test-only second connector; `ReadonlyArray`, and nothing in the application writes to it.
  */
-const DAILY_BATCH_SWEEPS: ReadonlyArray<{
+export const DAILY_BATCH_SWEEPS: ReadonlyArray<{
   connector: DailyBatchSweepConnector
   label: string
   batchEnabledKey: string
