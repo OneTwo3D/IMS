@@ -235,14 +235,22 @@ export function alignDownEvidenceWindowMinutes(syncFrequencyMinutes: number, cro
   return Math.min(3 * Math.max(1, syncFrequencyMinutes) + gapMinutes, ALIGN_DOWN_EVIDENCE_WINDOW_CAP_MINUTES)
 }
 
+/**
+ * How early a run may count as due: a cron firing is never exactly on the second, so an hourly cron can arrive 3,597 s after the previous one.
+ * Always under one minute (the finest cron step) and at most a tenth of the frequency, so a short frequency cannot run in an extra cron slot.
+ */
+export const STOCK_SYNC_DUE_TOLERANCE_MS = 45_000
+
+/** `lastStockSyncAt` is when the last run STARTED (the cron firing for a scheduled run), so a run's own duration does not push the next one back. */
 export function isMintsoftBindingDue(
   lastStockSyncAt: Date | null,
   syncFrequencyMinutes: number,
   now: Date = new Date(),
 ): boolean {
   if (!lastStockSyncAt) return true
-  const dueAt = lastStockSyncAt.getTime() + (Math.max(1, syncFrequencyMinutes) * 60_000)
-  return now.getTime() >= dueAt
+  const intervalMs = Math.max(1, syncFrequencyMinutes) * 60_000
+  const toleranceMs = Math.min(STOCK_SYNC_DUE_TOLERANCE_MS, intervalMs / 10)
+  return now.getTime() >= lastStockSyncAt.getTime() + intervalMs - toleranceMs
 }
 
 /**

@@ -5616,6 +5616,7 @@ model ExternalWmsBinding {
   /// Where returns polled for this binding are staged and (by default) restocked. Null = the binding's own warehouse. Only the returns
   /// inbox reads it (inbox row warehouse, restock default, 3PL write-off route); stock sync, align-down and dispatch never do.
   returnsWarehouseId   String?
+  /// When the last stock sync run started (for a scheduled run: when its cron firing arrived). The cron due rule counts from it.
   lastStockSyncAt      DateTime?
   lastStockSyncStatus  WmsSyncJobStatus?
   /// q66in.4.6: last sync that completed its checks (SUCCEEDED/PARTIAL) — the
