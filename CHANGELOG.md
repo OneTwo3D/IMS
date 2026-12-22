@@ -10,6 +10,53 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.8.0 - 2026-12-22
+
+### Allocation pass history check and duplicate-reference scan (accounting)
+
+- The allocation pass history check now judges each page of orders as it reads it instead of holding every order with an allocation debit in memory.
+- It no longer uses the order creation date as the staging date. An older order with a recorded debit, no pass history and no staging date is now its own critical finding that says the staging time cannot be established, instead of being counted as expected pre-migration data.
+- The warning for a short history on an older order no longer states that the single writer was bypassed; it names both possible explanations.
+- The reconciliation duplicate-reference check now has a matching index on accounting sync logs and each of its pages seeks to where the last one ended, instead of sorting the whole set again.
+
+### WooCommerce import rehearsal and recorder
+
+- `rehearse:woo-import` is now RED when a sales invoice is held or a tax rate is substituted, even if every order imports with the right total. A new `--tax-map` option gives a recorded-store replay the tax mappings the deployment will hold.
+- `record:woo-store` no longer refuses a recording because a county repeats the city or an address line. The county / state is now recorded only when it is a known region code, and blank otherwise.
+- `record:woo-store` keeps the discount type of a coupon, so a replay no longer refuses orders that used one. The coupon code and id are still replaced.
+
+### Stock difference alerts: only completed checks count (warehouse)
+
+- Stock difference alerts are recorded only when the stock sync completes: a run that ends FAILED no longer counts as a sighting or as an alert already sent.
+- A surplus previewed by an unconfirmed Align To WMS binding that may be awaiting its receipt on an open ASN now waits 24 hours before it is alerted, like any other.
+
+### Woo import rehearsal tax map (operations)
+
+- `npm run rehearse:woo-import -- --tax-map` now carries `reportingCategory`, `schemePostingTaxType` and `reverseCharge` to the rehearsal's tax rates, refuses unknown or contradictory values, and lists in the report's findings any of them left out that a held or queued invoice verdict could depend on.
+
+### Scanner API: lookup, barcodes, goods-in, moves and purchase receiving
+- New endpoints under `/api/mobile/v1`: `meta`, `lookup`, `products/changes`, `products/:id`, `products/:id/barcode`, `goods-in`, `moves`, `pos/expected`, `pos/:id` and `pos/:id/receive`. The API stays off until `mobile_api_enabled` is switched on.
+- A repeated write with the same `requestId` answers the original success and books nothing more; with different content it is refused.
+- A repeated stock write-off does not write the Activity log a second time.
+- The scanner does not receive purchase orders going to a warehouse run by an external warehouse system.
+- A write-off sent by request (Goods in and the scanner) records its reason id in the Activity log, and a repeat must name the same reason.
+- `POST /operator` is refused while the scanner's PIN switch is off.
+
+### An hourly Mintsoft stock check runs every hour (warehouse)
+
+- Mintsoft stock sync: a binding set to 60 minutes now runs on every hourly cron firing. The due check counted from when the previous run finished, so the next firing came a few seconds too early and the check ran every second hour. It now counts from when the run started (for a scheduled run, when the cron fired), with a tolerance of at most 45 seconds for cron jitter. **Last Sync** on a binding shows that start time.
+
+### A repeated stock adjustment finishes lost follow-up work (stock control)
+
+- If the server stopped after a stock adjustment was saved but before reservations were released or allocated and the store stock sync was queued, sending the same adjustment again now does that work, from current stock. It books nothing and writes no second Activity log entry for the adjustment. This covers the single adjustment and the stock write-off (Goods in and the scanner); the scanner's replies are unchanged.
+
+### Qoblex delta sync finishes an interrupted goods receipt (inventory)
+
+- Qoblex delta sync: a goods receipt that was booked in IMS but not marked as synced (the run stopped in between) is now recognised on the next run and marked as synced without booking it again, also when it completed the purchase order. If the booked receipt no longer matches Qoblex (order, lines, quantities or warehouse), the record fails and asks for a person to reconcile it.
+
+### CI: database regression job limit raised to 45 minutes
+- The job normally takes 27 to 29 minutes and its limit was 30, so a slow runner failed it without any test failing.
+
 ## 10.7.0 - 2026-12-22
 
 ### WooCommerce sync settings: a code comment and a test now pin that the shop address stays out of the sync-settings form (the storefront erasure password binding reads the stored address)
