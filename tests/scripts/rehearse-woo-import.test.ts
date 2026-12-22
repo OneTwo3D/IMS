@@ -6,7 +6,7 @@ import { freePort, startCluster } from './real-postgres-cluster'
 import { scratchRoot } from '../helpers/scratch-root'
 import { type TestContext, test } from 'node:test'
 
-import { WOO_IMPORT_EXIT, WOO_STEP_CATALOGUE, type WooStepId } from '@/lib/ops/woo-import-rehearsal'
+import { WOO_IMPORT_EXIT, WOO_STEP_CATALOGUE, parseTaxMap, type WooStepId } from '@/lib/ops/woo-import-rehearsal'
 import { processIsAlive, processesNaming, verifyPublishedReport } from '@/scripts/rehearse-first-install'
 import { parseWooImportArgs, readDeploymentStatusSetting, runWooImportRehearsal, type WooRehearsalHooks, type WooRehearsalOptions } from '@/scripts/rehearse-woo-import'
 import { validateRecording } from '@/lib/ops/woo-recording'
@@ -35,7 +35,7 @@ function scratchParent(t: TestContext): string {
 
 const runDirsIn = (parent: string): string[] => readdirSync(parent).filter((name) => name.startsWith('ims-rehearsal-'))
 
-async function rehearse(t: TestContext, options: { only?: ReadonlySet<WooStepId>; hooks?: WooRehearsalHooks; storeFaults?: WooRehearsalOptions['storeFaults']; seedUsdRate?: boolean; deploymentStatuses?: WooRehearsalOptions['deploymentStatuses']; recording?: WooRehearsalOptions['recording']; accounting?: WooRehearsalOptions['accounting'] } = {}) {
+async function rehearse(t: TestContext, options: { only?: ReadonlySet<WooStepId>; hooks?: WooRehearsalHooks; storeFaults?: WooRehearsalOptions['storeFaults']; seedUsdRate?: boolean; deploymentStatuses?: WooRehearsalOptions['deploymentStatuses']; recording?: WooRehearsalOptions['recording']; accounting?: WooRehearsalOptions['accounting']; taxMap?: WooRehearsalOptions['taxMap'] } = {}) {
   const parent = scratchParent(t)
   const outcome = await runWooImportRehearsal({ parentDir: parent, reportDir: join(parent, 'reports'), log: () => undefined, ...options })
   assert.ok(outcome.report, `the rehearsal produced a report (refusal: ${outcome.refusal})`)
@@ -50,6 +50,18 @@ function step(report: { steps: Array<{ id: unknown; required: boolean; status: s
 
 function redSteps(report: { steps: Array<{ id: unknown; required: boolean; status: string }> }): string[] {
   return report.steps.filter((s) => s.required && s.status !== 'passed').map((s) => String(s.id))
+}
+
+/** The --tax-map the committed recording needs: every rate id of its tax table. */
+function recordedTaxMap() {
+  return parseTaxMap({
+    '112': { name: 'UK Standard Rate (20%)' },
+    '150': { name: 'Zero Rated (0%)' },
+    '182': { name: 'Taxes & Duties', ratePct: 0, accountingTaxType: 'NONE' },
+    '220': { name: 'DE VAT', ratePct: 19 },
+    '226': { name: 'FR VAT', ratePct: 20 },
+    '244': { name: 'SE VAT', ratePct: 25 },
+  }, recordedFixture().taxRates)
 }
 
 function assertTornDown(parent: string, outcome: Awaited<ReturnType<typeof rehearse>>['outcome']): void {
@@ -164,8 +176,11 @@ test('GREEN: every step passes; counts are exact; the stamp appears only on the 
   const findings = report.findings.map((f) => f.code).sort()
   assert.deepEqual(findings, [
     'imported-short-orders-outside-processing-are-not-allocated-when-stock-lands',
+    'invoices-held-waiting-for-an-invoice-number',
     'lines-without-product-are-never-allocatable',
   ])
+  // The deliberately unmapped order's substitution and hold are declared by the fixture, so they are counted and excused.
+  assert.equal(step(report, 'invoices-and-tax-rates').detail.declaredByFixtures, 2)
   // The review findings: nothing is excused from the count, and the not-allocated orders are named, not implied to allocate.
   assert.equal(step(report, 'short-after-landing').status, 'passed')
   assert.deepEqual(report.stillShortAfterLanding!.notExpectedToAllocate.map((r) => `${r.externalOrderId}:${r.imsStatus}`), ['5003:ON_HOLD', '5015:PENDING_PAYMENT'])
@@ -333,9 +348,12 @@ test('ARM (store answers 400 for a page past the end): the pass fails closed, an
 // RECORDED STORE (REPLAY). The committed fixture is a hand-reduced, personal-data-free recording of the real store's open orders (tests/fixtures/woo-import/recorded-open-orders.json).
 const recordedFixture = () => validateRecording(JSON.parse(readFileSync(join(REPO_CWD, 'tests/fixtures/woo-import/recorded-open-orders.json'), 'utf8')))
 
-test('RECORDED: replaying the recorded store is GREEN, answers the seven points with counts, and queues invoices only when the connector is on', { timeout: TIMEOUT }, async (t) => {
-  const { report, parent, outcome } = await rehearse(t, { recording: recordedFixture(), accounting: 'xero' })
-  assert.deepEqual(redSteps(report), [], 'every required step passes on the recorded store')
+test('RECORDED: replaying the recorded store answers the seven points with counts, and queues invoices only when the connector is on', { timeout: TIMEOUT }, async (t) => {
+  const { report, parent, outcome } = await rehearse(t, { recording: recordedFixture(), accounting: 'xero', taxMap: recordedTaxMap() })
+  // The tax map leaves nothing substituted. With the connector on, the EU VAT treatment refuses the three EU orders (their rates are not scheme rates), and a held invoice is RED.
+  assert.deepEqual(redSteps(report), ['invoices-and-tax-rates'])
+  assert.equal(report.verdict, 'RED')
+  assert.equal(step(report, 'invoices-and-tax-rates').reason, 'invoice held or not queued (wc_invoice_eu_vat_treatment_refused), 3 time(s): order(s) 900002, 900003, 900005')
   assert.equal(report.store.kind, 'recorded-replay')
   assert.equal(report.tallies.fetchedFromStore, 6)
   assert.equal(report.tallies.ordersInIms, 6)
@@ -352,17 +370,46 @@ test('RECORDED: replaying the recorded store is GREEN, answers the seven points 
   assert.equal(points.get(3)!.facts.ordersWithoutCustomer, 0)
   // 4: goods lines resolve by SKU (variations by their own SKU); the line with no product has no link.
   assert.equal(points.get(4)!.facts.recordedLinesWithoutProductId, 1)
-  // 5: no mapping was made, so the real rate ids are unmapped and logged.
-  assert.equal(points.get(5)!.facts.wooRateMappingsInIms, 0)
-  // 6: with the connector on, a SALES_INVOICE row is queued for each PROCESSING order (not for the pending-payment one).
-  assert.deepEqual(points.get(6)!.facts.accountingQueueByTypeStatus, { 'SALES_INVOICE/PENDING': 5 })
+  // 5: the six rates of the --tax-map file are mapped, so nothing was substituted.
+  assert.equal(points.get(5)!.facts.wooRateMappingsInIms, 6)
+  // 6: with the connector on, a SALES_INVOICE row is queued for each PROCESSING order whose invoice is not held (not for the three refused EU ones, nor the pending-payment one).
+  assert.deepEqual(points.get(6)!.facts.accountingQueueByTypeStatus, { 'SALES_INVOICE/PENDING': 2 })
   // 7: the default selection (processing alone) would leave the pending order out.
   assert.equal(points.get(7)!.facts.openOrdersLeftOutByTheDefault, 1)
   assertTornDown(parent, outcome)
 })
 
-test('RECORDED: without --accounting the queue is empty and point 6 says it cannot be verified (never a pass)', { timeout: TIMEOUT }, async (t) => {
-  const { report } = await rehearse(t, { recording: recordedFixture(), only: new Set<WooStepId>([...PREREQS, 'rehearsal-import']) })
+test('ARM (store credit without an invoice number): the exceptions row the import records makes the run RED and names the order for posting by hand', { timeout: TIMEOUT }, async (t) => {
+  // The row is written as the import writes it, against one imported order (every synthetic order already lacks an invoice number).
+  const hooks: WooRehearsalHooks = {
+    afterFirstPass: async (client) => {
+      const inserted = await client.query(`insert into refused_actions (id, entity_type, entity_id, action, gate, permanence, severity)
+        select 'rehearsal-test-row', 'SALES_ORDER', l."orderId", 'XERO_STORE_CREDIT_SETTLEMENT', 'SC_HELD_INVOICE_NOT_RELEASABLE', 'PERMANENT', 'MEDIUM'
+          from shopping_order_links l where l.connector = 'woocommerce' and l."externalOrderId" = '5001'`)
+      assert.equal(inserted.rowCount, 1)
+    },
+  }
+  const { report } = await rehearse(t, { hooks, only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'invoices-and-tax-rates']) })
+  assert.deepEqual(redSteps(report), ['invoices-and-tax-rates'])
+  assert.match(step(report, 'invoices-and-tax-rates').reason ?? '', /held for good.*order\(s\) 5001\. /)
+  const finding = (code: string) => report.findings.find((f) => f.code === code)!
+  assert.deepEqual(finding('store-credit-invoices-that-must-be-posted-by-hand').orders, ['5001'])
+  assert.equal(finding('invoices-held-waiting-for-an-invoice-number').orders.includes('5001'), false)
+})
+
+test('ARM (recorded store with no tax mapping): every order imports, but substituted rates and held invoices make the run RED', { timeout: TIMEOUT }, async (t) => {
+  const { report } = await rehearse(t, { recording: recordedFixture(), only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'pass-complete', 'invoices-and-tax-rates']) })
+  assert.deepEqual(redSteps(report), ['invoices-and-tax-rates'])
+  assert.equal(report.verdict, 'RED')
+  const reason = step(report, 'invoices-and-tax-rates').reason ?? ''
+  assert.match(reason, /tax rate substituted \(wc_tax_rate_unmapped\).*WooCommerce tax rate id\(s\) 112, 182, 220, 226, 244/)
+  assert.match(reason, /invoice held or not queued \(wc_invoice_tax_does_not_reconcile\).*900001/)
+})
+
+test('RECORDED: with the tax map and without --accounting the replay is GREEN; the queue is empty and point 6 says it cannot be verified (never a pass)', { timeout: TIMEOUT }, async (t) => {
+  const { report } = await rehearse(t, { recording: recordedFixture(), taxMap: recordedTaxMap() })
+  assert.deepEqual(redSteps(report), [], 'every required step passes on the recorded store')
+  assert.equal(report.verdict, 'GREEN')
   const six = report.recorded!.points.find((p) => p.point === 6)!
   assert.equal(six.verdict, 'not-verifiable-here')
   assert.deepEqual(six.facts.accountingQueueByTypeStatus, {})

@@ -280,6 +280,17 @@ export const WC_UNMODELLED_CREDIT_META_KEYS: readonly string[] = [
 /** Words that mean store credit, wherever they appear on a coupon line that is not a cleanly typed genuine discount. */
 const CREDIT_WORDS = /smart[_ -]?coupon|store[_ -]?credit|gift[_ -]?(?:card|cert)|giftcard|wallet/i
 
+/** Do a coupon line's code or records say store credit / gift card / wallet? Also asked by the rehearsal recorder, which must not lose that evidence when it redacts. */
+export function wcCouponTextSaysStoreCredit(code: string, meta: unknown): boolean {
+  return CREDIT_WORDS.test(`${code} ${JSON.stringify(meta ?? [])}`)
+}
+
+/** An unmodelled credit record (WC_UNMODELLED_CREDIT_META_KEYS) says nothing only when it is a readable zero. */
+export function isReadableZeroCreditRecord(value: unknown): boolean {
+  const readable = parseStrictMoney(value === '' ? 0 : value)
+  return readable !== null && readable.isZero()
+}
+
 function parseMoney(value: unknown): Decimal | null {
   if (value === null || value === undefined || value === '') return toDecimal(0)
   try {
@@ -339,8 +350,7 @@ function classifyOne(line: WcCouponLine, contributionCodes: Set<string>, problem
     return { ...base, kind: 'DISCOUNT', discountType: typeLabel, unknownReason: null, creditConflict: false }
   }
   // 5. Not a cleanly typed genuine discount: credit words anywhere on the line are evidence.
-  const text = `${code} ${JSON.stringify(line.meta_data ?? [])}`
-  if (CREDIT_WORDS.test(text)) return problem(`the code or records of "${code}" say store credit / gift card / wallet, but its type does not (${describeSources})`, typeLabel)
+  if (wcCouponTextSaysStoreCredit(code, line.meta_data)) return problem(`the code or records of "${code}" say store credit / gift card / wallet, but its type does not (${describeSources})`, typeLabel)
   // 6. No type at all is a missing discount_type: not provably a discount. When a type record IS present but carries no type (a null
   //    type slot, e.g. a loyalty-points voucher) and nothing above found credit evidence, the line is UNKNOWN, not a conflict:
   //    the allocation path decides (carried as a discount when Woo put it on the lines, refused when money is left off them).
@@ -431,8 +441,8 @@ export function classifyWcCouponLines(couponLines: WcCouponLine[], orderMeta?: W
   }
   for (const key of WC_UNMODELLED_CREDIT_META_KEYS) {
     for (const entry of (orderMeta ?? []).filter((m) => m.key === key)) {
-      const readable = parseStrictMoney(entry.value === '' ? 0 : entry.value)
-      if (readable !== null && readable.isZero()) continue
+      if (isReadableZeroCreditRecord(entry.value)) continue
+      const readable = parseStrictMoney(entry.value)
       problems.push({
         code: key,
         why: readable === null

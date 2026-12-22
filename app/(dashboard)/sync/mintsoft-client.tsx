@@ -173,6 +173,9 @@ export function MintsoftClient({ data, configured }: Props) {
   // corrections, and deactivating the binding.
   const [bindingDialog, setBindingDialog] = useState<{ kind: 'go-live' | 'deactivate' | 'reactivate'; binding: MintsoftBindingRow } | null>(null)
   const [bindingDialogError, setBindingDialogError] = useState<string | null>(null)
+  // Recipients and thresholds of an EXISTING binding (the create dialog cannot save one).
+  const [alertEdit, setAlertEdit] = useState<{ binding: MintsoftBindingRow; recipients: string; absoluteDelta: string; percentDelta: string } | null>(null)
+  const [alertEditError, setAlertEditError] = useState<string | null>(null)
   const [isRestockDialogOpen, setIsRestockDialogOpen] = useState(false)
   const [label, setLabel] = useState(data.connection.label)
   const [baseUrl, setBaseUrl] = useState(data.connection.baseUrl)
@@ -463,6 +466,50 @@ export function MintsoftClient({ data, configured }: Props) {
         return
       }
       flashSaved('Mintsoft binding re-activated (stock sync mode unchanged)')
+      router.refresh()
+    })
+  }
+
+  function openAlertEdit(binding: MintsoftBindingRow) {
+    setAlertEditError(null)
+    setAlertEdit({
+      binding,
+      recipients: binding.reportRecipients.join('\n'),
+      absoluteDelta: binding.discrepancyThresholds?.absoluteDelta?.toString() ?? '',
+      percentDelta: binding.discrepancyThresholds?.percentDelta?.toString() ?? '',
+    })
+  }
+
+  // saveMintsoftBinding replaces the whole binding: every other value is the row's own, including the align-down limits stored beside the thresholds.
+  function handleSaveAlerts() {
+    if (!alertEdit) return
+    const { binding } = alertEdit
+    setAlertEditError(null)
+    startTransition(async () => {
+      const result = await saveMintsoftBinding({
+        id: binding.id,
+        warehouseId: binding.warehouseId,
+        externalWarehouseId: binding.externalWarehouseId,
+        active: binding.active,
+        stockSyncMode: binding.stockSyncMode as 'DISABLED' | 'NOTIFICATION_ONLY' | 'ALIGN_TO_WMS',
+        stockMasterSystem: binding.stockMasterSystem as 'IMS' | 'WMS',
+        bundleSyncDirection: binding.bundleSyncDirection as 'DISABLED' | 'IMS_TO_WMS' | 'WMS_TO_IMS',
+        returnsMode: binding.returnsMode as 'DISABLED' | 'POLL' | 'WEBHOOK',
+        syncFrequencyMinutes: binding.syncFrequencyMinutes,
+        discrepancyThresholds: {
+          ...(binding.discrepancyThresholds ?? {}),
+          absoluteDelta: alertEdit.absoluteDelta.trim() ? Number(alertEdit.absoluteDelta) : null,
+          percentDelta: alertEdit.percentDelta.trim() ? Number(alertEdit.percentDelta) : null,
+        },
+        reportRecipients: alertEdit.recipients.split(/[\n,]/).map((recipient) => recipient.trim()).filter(Boolean),
+        alignDownReasonId: binding.stockSyncMode === 'ALIGN_TO_WMS' ? binding.alignDownReasonId : null,
+      })
+      if (!result.success) {
+        setAlertEditError(result.error ?? 'Failed to save the alert settings')
+        return
+      }
+      setAlertEdit(null)
+      flashSaved('Stock alert settings saved')
       router.refresh()
     })
   }
@@ -834,7 +881,21 @@ export function MintsoftClient({ data, configured }: Props) {
                     {formatThresholdSummary(binding.discrepancyThresholds)}
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">
-                    {binding.reportRecipients.length > 0 ? binding.reportRecipients.join(', ') : 'None'}
+                    {binding.reportRecipients.length > 0 ? binding.reportRecipients.join(', ') : (
+                      <span className="font-medium text-destructive" role="alert">None: nobody is told about stock differences.</span>
+                    )}
+                    <div className="mt-1">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => openAlertEdit(binding)}
+                        disabled={isPending}
+                        aria-label={`Edit stock alerts for ${binding.warehouseCode}`}
+                      >
+                        Edit alerts
+                      </Button>
+                    </div>
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">{binding.lastStockSyncAt ?? 'Never'}</TableCell>
                   <TableCell className="text-xs">
@@ -1235,6 +1296,44 @@ export function MintsoftClient({ data, configured }: Props) {
       ) : null}
       {error ? <p className="text-sm text-destructive">{error}</p> : null}
 
+      <Dialog open={alertEdit != null} onOpenChange={(open) => { if (!open) setAlertEdit(null) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Stock alerts for {alertEdit?.binding.warehouseCode}</DialogTitle>
+            <DialogDescription>
+              An alert is sent when a stock difference is new or has grown. With both thresholds blank, every difference counts.
+              {alertEdit?.binding.stockSyncMode === 'ALIGN_TO_WMS' ? ' These thresholds also limit automatic corrections: changing them switches live corrections back to a dry run.' : ''}
+            </DialogDescription>
+          </DialogHeader>
+          {alertEdit ? (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label className="text-xs" htmlFor="alert-recipients">Report Recipients</Label>
+                <Textarea
+                  id="alert-recipients"
+                  rows={4}
+                  placeholder="Comma or newline separated email addresses"
+                  value={alertEdit.recipients}
+                  onChange={(event) => setAlertEdit({ ...alertEdit, recipients: event.target.value })}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs" htmlFor="alert-absolute">Absolute Delta Threshold</Label>
+                <Input id="alert-absolute" inputMode="decimal" value={alertEdit.absoluteDelta} onChange={(event) => setAlertEdit({ ...alertEdit, absoluteDelta: event.target.value })} />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs" htmlFor="alert-percent">Percent Delta Threshold</Label>
+                <Input id="alert-percent" inputMode="decimal" value={alertEdit.percentDelta} onChange={(event) => setAlertEdit({ ...alertEdit, percentDelta: event.target.value })} />
+              </div>
+              {alertEditError ? <p className="text-sm text-destructive" role="alert">{alertEditError}</p> : null}
+            </div>
+          ) : null}
+          <DialogFooter showCloseButton>
+            <Button type="button" onClick={handleSaveAlerts} disabled={isPending}>Save</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ConfirmDialog
         open={bindingDialog?.kind === 'go-live'}
         onOpenChange={(open) => { if (!open) setBindingDialog(null) }}
@@ -1432,7 +1531,7 @@ export function MintsoftClient({ data, configured }: Props) {
           <DialogHeader>
             <DialogTitle>Add Mintsoft Warehouse Binding</DialogTitle>
             <DialogDescription>
-              Create a notification-only Mintsoft warehouse binding with discrepancy thresholds and in-app notification recipients.
+              Create a notification-only Mintsoft warehouse binding with discrepancy thresholds and alert recipients.
             </DialogDescription>
           </DialogHeader>
 
@@ -1598,7 +1697,7 @@ export function MintsoftClient({ data, configured }: Props) {
                 rows={4}
               />
               <p className="text-xs text-muted-foreground">
-                Matching IMS users will receive in-app warnings when a discrepancy exceeds the configured threshold.
+                These addresses are emailed, and matching IMS users are also warned in the app, when a stock difference is new or has grown. With none, nobody is told.
               </p>
             </div>
           </div>

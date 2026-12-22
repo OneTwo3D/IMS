@@ -9,12 +9,13 @@
  *   - the operator text, in one place (the owner decision, what the rehearsal does and does not prove);
  *   - the step catalogue;
  *   - the assessors: R9 (exact order count, value per order), R4 (reservations equal allocations), the
- *     read-only proof, the stamp, idempotency, the resolved status list and the OD-4 landing;
+ *     read-only proof, the stamp, idempotency, the resolved status list, the OD-4 landing, and held invoices or substituted tax rates;
  *   - the report and its Markdown.
  *
  * The rehearsal reuses the fresh-install rehearsal's step, teardown and guard types so the two reports
  * read the same way.
  */
+import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import {
   REHEARSAL_EXIT,
   type Assessment,
@@ -75,6 +76,7 @@ export type WooStepId =
   | 'status-selection'
   | 'deployment-statuses'
   | 'pass-complete'
+  | 'invoices-and-tax-rates'
   | 'no-stamp-on-rehearsal'
   | 'r9-orders'
   | 'r4-reservations'
@@ -99,6 +101,7 @@ export const WOO_STEP_CATALOGUE: readonly WooStepDefinition[] = [
   { id: 'status-selection', title: 'SIMULATED configuration check: the status list the rehearsal itself configured resolves to the owner decision', prerequisite: false },
   { id: 'deployment-statuses', title: 'Deployment: the target installation\'s wc_sync_order_statuses resolves to the owner decision (NOT CHECKED unless --check-deployment-statuses is given)', prerequisite: false },
   { id: 'pass-complete', title: 'The pass judges itself COMPLETE on its own terms (no unread page, no truncated read, no unrecorded refusal)', prerequisite: false },
+  { id: 'invoices-and-tax-rates', title: 'No sales invoice was held for tax or store credit, and no tax rate was substituted', prerequisite: false },
   { id: 'no-stamp-on-rehearsal', title: 'A rehearsal wrote neither the completion stamp nor the sync cursor', prerequisite: false },
   { id: 'r9-orders', title: 'R9: exact order count in the selected statuses; value within tolerance per order', prerequisite: false },
   { id: 'r4-reservations', title: 'R4: reserved quantity equals the sum of allocations, per stock row', prerequisite: false },
@@ -408,6 +411,120 @@ export function assessPassComplete(pass: PassFacts): Assessment {
   if (pass.unrecordedRefusals > 0) failures.push(`${pass.unrecordedRefusals} refusal(s) could not be recorded`)
   if (pass.errors.length > 0) failures.push(`${pass.errors.length} per-order error(s): ${pass.errors.slice(0, 3).join(' | ')}`)
   return { ok: failures.length === 0, failures }
+}
+
+/** Activity-log actions the import writes when it HOLDS or cannot queue a sales invoice. */
+export const HELD_INVOICE_ACTIONS = [
+  'wc_invoice_tax_does_not_reconcile',
+  'wc_invoice_eu_vat_treatment_refused',
+  'wc_invoice_reverse_charge_swap_not_set',
+  'wc_store_credit_invoice_withheld',
+  'sales_invoice_not_queued',
+  'sales_invoice_accounting_queue_failed',
+] as const
+
+/** Activity-log actions the import writes when it uses a tax rate other than the one WooCommerce charged. */
+export const SUBSTITUTED_TAX_ACTIONS = ['wc_tax_rate_unmapped', 'wc_tax_rate_unresolvable', 'tax_rate_fallback'] as const
+
+/** An invoice waiting for its WooCommerce invoice number is released on its own once the number exists: reported, never RED. */
+export const INVOICE_AWAITING_NUMBER_ACTION = 'sales_invoice_number_unavailable'
+
+/** The exceptions-row gate the import records for a store-credit order whose invoice is parked without a number: IMS never releases it. */
+export const STORE_CREDIT_NOT_RELEASABLE_GATE = 'SC_HELD_INVOICE_NOT_RELEASABLE'
+
+export const STORE_CREDIT_NOT_RELEASABLE_GUIDANCE = withLedgerCheck(
+  'IMS will NOT release these invoices, even once WooCommerce numbers the order: post each by hand in the accounting system once the number exists, with the store credit settled, and mark its sync row handled on Sync > Sync exceptions.',
+)
+
+export type TaxLogFact = { action: string; externalOrderId: number | null; externalTaxRateId: number | null }
+
+export type InvoiceTaxResult = { assessment: Assessment; heldOrders: number[]; substitutedRateIds: number[]; substitutedOrders: number[]; awaitingNumber: number[]; notReleasable: number[]; expected: number }
+
+/**
+ * A rehearsal in which invoices are held, or IMS's own rate stands in for the store's, is not a clean rehearsal even though every order imported
+ * with the right total. Only what a fixture DECLARES is excused (the synthetic store holds one deliberately unmapped order); a recording declares nothing.
+ */
+export function assessInvoicesAndTaxRates(input: {
+  logs: readonly TaxLogFact[]
+  ordersExamined: number
+  /** `<action>:<external order id>` of the holds a fixture declares. */
+  expectedHolds?: ReadonlySet<string>
+  /** WooCommerce rate ids a fixture declares unmapped. */
+  expectedUnmappedRateIds?: ReadonlySet<number>
+}): InvoiceTaxResult {
+  const unique = (values: Array<number | null>): number[] => [...new Set(values.filter((v): v is number => v !== null))].sort((a, b) => a - b)
+  const isHeld = (action: string) => (HELD_INVOICE_ACTIONS as readonly string[]).includes(action)
+  const isSubstituted = (action: string) => (SUBSTITUTED_TAX_ACTIONS as readonly string[]).includes(action)
+  const excused = (log: TaxLogFact) =>
+    (isHeld(log.action) && log.externalOrderId !== null && (input.expectedHolds?.has(`${log.action}:${log.externalOrderId}`) ?? false))
+    || (log.action === 'wc_tax_rate_unmapped' && log.externalTaxRateId !== null && (input.expectedUnmappedRateIds?.has(log.externalTaxRateId) ?? false))
+  const relevant = input.logs.filter((log) => isHeld(log.action) || isSubstituted(log.action))
+  const bad = relevant.filter((log) => !excused(log))
+  const failures: string[] = []
+  if (input.ordersExamined === 0) failures.push('no imported order was examined, so "none was held" proves nothing')
+  for (const action of [...new Set(bad.map((log) => log.action))].sort()) {
+    const of = bad.filter((log) => log.action === action)
+    const orders = unique(of.map((log) => log.externalOrderId))
+    const rates = unique(of.map((log) => log.externalTaxRateId))
+    const named = [
+      orders.length > 0 ? `order(s) ${orders.slice(0, 10).join(', ')}${orders.length > 10 ? ', ...' : ''}` : '',
+      rates.length > 0 ? `WooCommerce tax rate id(s) ${rates.join(', ')}` : '',
+    ].filter(Boolean).join('; ')
+    failures.push(`${isHeld(action) ? 'invoice held or not queued' : 'tax rate substituted'} (${action}), ${of.length} time(s)${named ? `: ${named}` : ''}`)
+  }
+  // A store-credit order without a number is parked for good. The exceptions row says so with settlement on; with it off only the withheld log does.
+  const ordersWith = (action: string) => unique(input.logs.filter((log) => log.action === action).map((log) => log.externalOrderId))
+  const awaiting = ordersWith(INVOICE_AWAITING_NUMBER_ACTION)
+  const withheld = new Set(ordersWith('wc_store_credit_invoice_withheld'))
+  const notReleasable = unique([...ordersWith(STORE_CREDIT_NOT_RELEASABLE_GATE), ...awaiting.filter((id) => withheld.has(id))])
+  if (notReleasable.length > 0) failures.push(`invoice held for good: store credit and no invoice number, order(s) ${notReleasable.slice(0, 10).join(', ')}${notReleasable.length > 10 ? ', ...' : ''}. ${STORE_CREDIT_NOT_RELEASABLE_GUIDANCE}`)
+  return {
+    assessment: { ok: failures.length === 0, failures },
+    heldOrders: unique([...bad.filter((log) => isHeld(log.action)).map((log) => log.externalOrderId), ...notReleasable]),
+    substitutedRateIds: unique(bad.filter((log) => isSubstituted(log.action)).map((log) => log.externalTaxRateId)),
+    substitutedOrders: unique(bad.filter((log) => isSubstituted(log.action)).map((log) => log.externalOrderId)),
+    awaitingNumber: awaiting.filter((id) => !notReleasable.includes(id)),
+    notReleasable,
+    expected: relevant.length - bad.length,
+  }
+}
+
+/** One `--tax-map` entry: how the throwaway database maps one recorded WooCommerce rate id, with the store's own description of that rate. */
+export type TaxMapEntry = {
+  externalTaxRateId: string
+  imsRateName: string
+  /** Given: the IMS rate is created when the seed does not hold it (and must agree with it when it does). */
+  ratePct?: number
+  accountingTaxType?: string
+  externalName: string
+  externalCountry: string | null
+  externalRatePct: string
+  externalClass: string | null
+}
+
+/** Parse a `--tax-map` file, `{"<WooCommerce rate id>": {"name": "<IMS rate>", "ratePct"?: 20, "accountingTaxType"?: "..."}}`, against the recorded tax table. Throws on anything else. */
+export function parseTaxMap(value: unknown, recordedRates: ReadonlyArray<{ id: number; name: string; country: string; rate: string; class: string }>): TaxMapEntry[] {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('the tax map must be an object of WooCommerce rate id to {name, ratePct?, accountingTaxType?}')
+  return Object.entries(value as Record<string, unknown>).map(([id, raw]) => {
+    const rate = recordedRates.find((r) => String(r.id) === id)
+    if (!rate) throw new Error(`the tax map names WooCommerce rate id ${id}, which the recording's tax table does not hold`)
+    const entry = (raw ?? {}) as { name?: unknown; ratePct?: unknown; accountingTaxType?: unknown }
+    const unknown = Object.keys(entry).filter((key) => !['name', 'ratePct', 'accountingTaxType'].includes(key))
+    if (unknown.length > 0) throw new Error(`the tax map entry for rate id ${id} has unknown key(s): ${unknown.join(', ')}`)
+    if (typeof entry.name !== 'string' || entry.name.trim() === '') throw new Error(`the tax map entry for rate id ${id} needs a "name"`)
+    if (entry.ratePct !== undefined && !(typeof entry.ratePct === 'number' && Number.isFinite(entry.ratePct) && entry.ratePct >= 0 && entry.ratePct < 100)) throw new Error(`the tax map entry for rate id ${id} has a "ratePct" that is not a percentage`)
+    if (entry.accountingTaxType !== undefined && (typeof entry.accountingTaxType !== 'string' || entry.accountingTaxType === '')) throw new Error(`the tax map entry for rate id ${id} has an empty or non-text "accountingTaxType"`)
+    return {
+      externalTaxRateId: id,
+      imsRateName: entry.name,
+      ...(entry.ratePct !== undefined ? { ratePct: entry.ratePct as number } : {}),
+      ...(entry.accountingTaxType !== undefined ? { accountingTaxType: entry.accountingTaxType as string } : {}),
+      externalName: rate.name,
+      externalCountry: rate.country || null,
+      externalRatePct: rate.rate,
+      externalClass: rate.class || null,
+    }
+  })
 }
 
 /** The second pass imports nothing and creates nothing. */

@@ -88,6 +88,7 @@ async function clearTransactionScope(guards: ResetGuards) {
   await db.wmsReturnsInbox.deleteMany({})
   await db.wmsInboundReceiptEvent.deleteMany({})
   await db.wmsStockDiscrepancy.deleteMany({})
+  await db.wmsStockAlertState.deleteMany({})
   await db.wmsStockSnapshot.deleteMany({})
   await db.wmsSyncLog.deleteMany({})
   await db.wmsSyncJob.deleteMany({})

@@ -4,6 +4,7 @@ import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
 import { parseRecordArgs } from '@/scripts/record-woo-store'
 
@@ -157,4 +158,143 @@ test('the recorder requires --env-file and --out', () => {
   const ok = parseRecordArgs(['--env-file', '/a/b.env', '--out', '/c/d.json', '--statuses', 'processing,on-hold'])
   assert.ok(!('error' in ok))
   if (!('error' in ok)) assert.deepEqual(ok.statuses, ['processing', 'on-hold'])
+})
+
+/** One redacted recording of one order, serialised as the recorder writes it, after `edit` has set up the raw payload. */
+function recordOne(edit: (order: WcFullOrder) => void, after: (redacted: WcFullOrder) => void = () => undefined): () => void {
+  const ctx = newRedactionContext(900_000)
+  const raw = personal(1, 5)
+  edit(raw)
+  const redacted = redactOrder(ctx, raw, 0)
+  after(redacted)
+  const text = `${JSON.stringify(recording([redacted], []), null, 2)}\n`
+  return () => assertNoPersonalData(ctx, text)
+}
+
+const stateOf = (country: string, state: string): string => {
+  const raw = personal(1, 5)
+  raw.billing.country = country
+  raw.billing.state = state
+  return redactOrder(newRedactionContext(900_000), raw, 0).billing.state ?? ''
+}
+
+test('state: a county that repeats the town records without failing, and no typed text is kept', () => {
+  for (const [city, state] of [['Surrey', 'Surrey'], ['SURREY', 'surrey'], ['Derby', 'Derbyshire']] as const) {
+    let recorded: unknown[] = []
+    assert.doesNotThrow(recordOne((o) => { o.billing.city = city; o.billing.state = state; o.shipping.city = city; o.shipping.state = state }, (r) => { recorded = [r.billing.state, r.shipping.state] }), `${city} / ${state}`)
+    assert.deepEqual(recorded, ['', ''])
+  }
+})
+
+test('state: a village or house name typed in address_1 and again as the state is removed', () => {
+  for (const name of ['Little Snoring', 'Rose Cottage', 'Cornwall']) {
+    let redacted: WcFullOrder | undefined
+    assert.doesNotThrow(recordOne((o) => { o.billing.address_1 = name; o.billing.state = name; o.shipping.address_2 = name; o.shipping.state = name }, (r) => { redacted = r }), name)
+    assert.doesNotMatch(JSON.stringify(redacted), new RegExp(name, 'i'))
+  }
+  // Text that appears ONLY in the state is dropped too, in any country, and a code is not a code outside its own country.
+  for (const [country, state] of [['GB', 'Little Snoring'], ['US', 'Little Snoring'], ['PT', 'Rose Cottage'], ['GB', 'CA'], ['FR', 'PT-30']] as const) assert.equal(stateOf(country, state), '', `${country} ${state}`)
+})
+
+test('state: region codes from the fixed list survive', () => {
+  for (const [country, code] of [['PT', 'PT-30'], ['PT', 'PT-20'], ['US', 'CA'], ['CA', 'QC'], ['AU', 'NSW'], ['ES', 'TF']] as const) assert.equal(stateOf(country, code), code)
+  assert.equal(stateOf('us', ' ny '), 'NY')
+  assert.equal(stateOf('GB', ''), '')
+})
+
+test('scan: a personal value left anywhere in the output fails, the state included', () => {
+  for (const value of ['Little Snoring', 'Smalltown', REAL_SURNAME, '12 Private Lane', 'ZZ1 9ZZ', '+33 1 23 45 67 89', REAL_EMAIL]) {
+    const edit = (o: WcFullOrder) => { if (value === 'Little Snoring') o.billing.address_1 = value }
+    assert.throws(recordOne(edit, (r) => { r.shipping_lines[0]!.method_title = `Courier ${value}` }), /personal data survived redaction/, value)
+    assert.throws(recordOne(edit, (r) => { r.billing.state = value }), /personal data survived redaction/, `${value} in the state`)
+    assert.throws(recordOne(edit, (r) => { r.billing.city = value }), /personal data survived redaction/, `${value} in the city`)
+  }
+  // A value that JSON escapes is still found.
+  assert.throws(recordOne((o) => { o.billing.company = 'The "Quoted" Company' }, (r) => { r.shipping_lines[0]!.method_title = 'The "Quoted" Company' }), /personal data survived redaction/)
+})
+
+function couponOrder(info: unknown, type = 'string'): WcFullOrder {
+  const raw = personal(1, 5)
+  raw.coupon_lines = [{ id: 11, code: 'JANE-DOE-10', discount: '1.00', discount_tax: '0.20', meta_data: [{ id: 1, key: 'coupon_info', value: type === 'string' ? JSON.stringify(info) : info }, { id: 2, key: 'gift_to', value: REAL_EMAIL }] }] as WcFullOrder['coupon_lines']
+  return raw
+}
+const redactedInfo = (info: unknown, type = 'string') => {
+  const ctx = newRedactionContext(900_000)
+  const out = redactOrder(ctx, couponOrder(info, type), 0)
+  assertNoPersonalData(ctx, JSON.stringify([out]))
+  return { out, value: (out.coupon_lines[0] as unknown as { meta_data: Array<{ value: unknown }> }).meta_data[0]!.value }
+}
+
+test('coupon_info: the type and amount survive, the id and code are replaced, nothing else is kept', () => {
+  const { out, value } = redactedInfo([4711, 'jane-doe-10', 'percent', 10, true, { email: REAL_EMAIL }])
+  const line = out.coupon_lines[0] as unknown as { id: number; code: string; meta_data: Array<{ key: string; value: unknown }> }
+  assert.equal(value, JSON.stringify([line.id, line.code, 'percent', 10]))
+  assert.equal(line.meta_data[1]!.value, 'redacted')
+  assert.doesNotMatch(JSON.stringify(out.coupon_lines), /jane|doe|4711|real-shop/i)
+  // WooCommerce writes a null type for a fixed-cart coupon; store credit stays store credit; an array stays an array.
+  assert.equal(redactedInfo([1, 'x', null, '5.00']).value, JSON.stringify([line.id, line.code, null, '5.00']))
+  assert.deepEqual(redactedInfo([1, 'x', 'smart_coupon', 50], 'array').value, [line.id, line.code, 'smart_coupon', 50])
+  // Text in the type or amount slot never survives.
+  assert.equal(redactedInfo([1, 'x', REAL_EMAIL, REAL_EMAIL]).value, JSON.stringify([line.id, line.code, 'unrecognised_type', 0]))
+  assert.equal(redactedInfo([1, 'x', `gift_card for ${REAL_NAME}`, 1]).value, JSON.stringify([line.id, line.code, 'store_credit', 1]))
+  assert.equal(redactedInfo([1, 'x', { name: REAL_NAME }, 1]).value, JSON.stringify([line.id, line.code, 0, 1]))
+  // Anything that is not the array is blanked, so the importer still refuses it as unreadable.
+  for (const junk of [{ discount_type: 'percent' }, REAL_EMAIL, [1, REAL_EMAIL]]) assert.equal(redactedInfo(junk).value, 'redacted')
+})
+
+test('coupon_info: kept only on coupon lines, and the classifier reads the recording as it read the original', () => {
+  const raw = couponOrder([4711, 'jane-doe-10', 'percent', 10])
+  raw.line_items[0]!.meta_data.push({ id: 99, key: 'coupon_info', value: JSON.stringify([1, REAL_EMAIL, 'percent', 1]) })
+  const out = redactOrder(newRedactionContext(900_000), raw, 0)
+  assert.equal(out.line_items[0]!.meta_data.at(-1)!.value, 'redacted')
+  for (const [type, kind] of [['percent', 'DISCOUNT'], ['smart_coupon', 'STORE_CREDIT'], [null, 'UNKNOWN'], ['loyalty_points', 'UNKNOWN']] as const) {
+    const before = couponOrder([1, 'save', type, 1])
+    const after = redactOrder(newRedactionContext(900_000), before, 0)
+    const classify = (o: WcFullOrder) => classifyWcCouponLines(o.coupon_lines, [], o.fee_lines).lines[0]!.kind
+    // The original carries the extra e-mail meta; it says nothing about credit, so both read alike.
+    assert.equal(classify(before), kind, String(type))
+    assert.equal(classify(after), kind, String(type))
+  }
+})
+
+test('coupon verdict: the redacted coupon classifies as the original did, store-credit evidence included, with no original text left', () => {
+  type Meta = Array<{ id: number; key: string; value: unknown }>
+  const info = (type: unknown, id = 1): Meta[number] => ({ id, key: 'coupon_info', value: JSON.stringify([77, 'zz-code', type, 1]) })
+  const cases: Array<[string, string, Meta, 'DISCOUNT' | 'STORE_CREDIT' | 'UNKNOWN', boolean]> = [
+    // label, code, meta, verdict, refused outright (credit conflict)
+    ['known discount', 'save-doerington', [info('percent')], 'DISCOUNT', false],
+    ['known discount with a credit word in its code', 'giftcard-doerington', [info('fixed_cart')], 'DISCOUNT', false],
+    ['known store credit', 'sc-doerington', [info('smart_coupon')], 'STORE_CREDIT', false],
+    ['credit-evidence unknown type', 'save-doerington', [info('giftcard')], 'UNKNOWN', true],
+    ['credit-evidence unknown type with text', 'save-doerington', [info('Doerington wallet')], 'UNKNOWN', true],
+    ['plain unknown', 'save-doerington', [info('loyalty_points')], 'UNKNOWN', false],
+    ['no type', 'save-doerington', [info(null)], 'UNKNOWN', false],
+    ['evidence only in the code', 'store-credit-doerington', [info('loyalty_points')], 'UNKNOWN', true],
+    ['evidence only in the code, no type', 'wallet-doerington', [info(null)], 'UNKNOWN', true],
+    ['evidence only in another record', 'save-doerington', [info(null), { id: 2, key: 'note', value: 'Doerington gift card' }], 'UNKNOWN', true],
+    ['two records naming different unknown types', 'save-doerington', [info('alpha'), info('beta', 2)], 'UNKNOWN', true],
+  ]
+  for (const [label, code, meta, kind, refused] of cases) {
+    const raw = personal(1, 5)
+    raw.coupon_lines = [{ id: 11, code, discount: '1.00', discount_tax: '0.00', meta_data: meta }] as WcFullOrder['coupon_lines']
+    const out = redactOrder(newRedactionContext(900_000), raw, 0)
+    const verdict = (o: WcFullOrder) => {
+      const line = classifyWcCouponLines(o.coupon_lines, [], []).lines[0]!
+      return { kind: line.kind, refused: line.creditConflict }
+    }
+    assert.deepEqual(verdict(raw), { kind, refused }, `${label}: original`)
+    assert.deepEqual(verdict(out), { kind, refused }, `${label}: redacted`)
+    assert.doesNotMatch(JSON.stringify(out.coupon_lines), /doerington|giftcard|wallet|zz-code|loyalty|alpha|beta/i, label)
+  }
+})
+
+test('unmodelled store-credit order records stay refused after redaction, and a zero stays accepted', () => {
+  for (const [value, refused] of [[10, true], ['10.00', true], ['Doerington', true], [0, false], ['0.00', false], ['', false]] as const) {
+    const raw = personal(1, 5)
+    raw.coupon_lines = []
+    raw.meta_data = [{ id: 1, key: '_woo_wallet_used', value }] as WcFullOrder['meta_data']
+    const out = redactOrder(newRedactionContext(900_000), raw, 0)
+    for (const order of [raw, out]) assert.equal(classifyWcCouponLines([], order.meta_data, []).signalProblems.length > 0, refused, JSON.stringify(value))
+    assert.doesNotMatch(JSON.stringify(out.meta_data), /doerington|10/i)
+  }
 })

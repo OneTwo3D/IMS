@@ -2674,6 +2674,18 @@ test('o3d-gzfm R1: an earlier A2 pass that raised no journal by design has no ev
 
 type DupLog = ReturnType<typeof invoiceSyncLog> & { createdAt: number }
 
+/** The small subset of Prisma `where` the keyset position uses: equality, `gt`, `gte` and `OR`. Anything else throws. */
+function matchesPosition(log: DupLog, clause: Record<string, unknown>): boolean {
+  return Object.entries(clause).every(([field, condition]) => {
+    if (field === 'OR') return (condition as Record<string, unknown>[]).some((branch) => matchesPosition(log, branch))
+    const value = log[field as 'id' | 'connector' | 'externalTransactionId']
+    if (typeof condition === 'string') return value === condition
+    const { gt, gte, ...other } = condition as { gt?: string; gte?: string }
+    assert.deepEqual(other, {}, `unexpected condition on ${field}`)
+    return gt !== undefined ? value > gt : value >= (gte as string)
+  })
+}
+
 function pagedSyncLogClient(all: DupLog[], newestPageCap: number) {
   const byReference = [...all].sort((a, b) => (
     a.connector.localeCompare(b.connector)
@@ -2689,24 +2701,13 @@ function pagedSyncLogClient(all: DupLog[], newestPageCap: number) {
     accountingEventLog: { findMany: none },
     async $queryRaw() { return [] },
     accountingSyncLog: {
-      async findMany(args: { orderBy: unknown; take: number; where: { AND?: Array<{ OR?: unknown[] }> } }) {
+      async findMany(args: { orderBy: unknown; take: number; where: { AND?: Array<Record<string, unknown>> } }) {
         if (!Array.isArray(args.orderBy)) {
           // The capped newest-first page: stands in for the 10,000-row cap at a size a test can build.
           return [...all].sort((a, b) => b.createdAt - a.createdAt).slice(0, newestPageCap)
         }
-        // Keyset page: the cursor is the third branch of the `OR` the collector adds after the first page.
-        const cursor = args.where.AND?.[2]?.OR?.[2] as
-          | { connector: string; externalTransactionId: string; id: { gt: string } }
-          | undefined
-        const rest = cursor
-          ? byReference.filter((log) => (
-              log.connector > cursor.connector
-              || (log.connector === cursor.connector && log.externalTransactionId > cursor.externalTransactionId)
-              || (log.connector === cursor.connector
-                && log.externalTransactionId === cursor.externalTransactionId
-                && log.id > cursor.id.gt)
-            ))
-          : byReference
+        // Keyset page: apply the position clauses the collector adds after `eligible` and the not-null one.
+        const rest = byReference.filter((log) => (args.where.AND ?? []).slice(2).every((clause) => matchesPosition(log, clause)))
         return rest.slice(0, args.take)
       },
     },
@@ -2754,4 +2755,23 @@ test('a duplicate group spanning three keyset pages is reported once with every 
   })
   assert.equal(rows.duplicateSyncLogReferences?.length, 1)
   assert.deepEqual(rows.duplicateSyncLogReferences?.[0].logIds, ['log-1', 'log-2', 'log-3', 'log-4', 'log-5'])
+})
+
+test('the keyset walk seeks past its cursor and crosses from one connector to the next without losing or repeating a row', async () => {
+  // Two connectors, and references that sort BEFORE the first connector's cursor on the second: a single lower bound on the reference would drop them.
+  const log = (id: string, connector: string, reference: string, createdAt: number): DupLog => (
+    { ...invoiceSyncLog(id, 'SALES_INVOICE', `order-${id}`, reference), connector, createdAt }
+  )
+  const all: DupLog[] = [
+    log('a1', 'quickbooks', 'MMM', 1), log('a2', 'quickbooks', 'ZZZ', 2), log('a3', 'quickbooks', 'ZZZ', 3),
+    log('b1', 'xero', 'AAA', 4), log('b2', 'xero', 'AAA', 5), log('b3', 'xero', 'BBB', 6),
+  ]
+  for (const pageSize of [1, 2, 3, 4, 6]) {
+    const rows = await collectAccountingReconciliationRows(pagedSyncLogClient(all, 10), { duplicateReferencePageSize: pageSize })
+    assert.deepEqual(
+      rows.duplicateSyncLogReferences?.map((entry) => entry.logIds),
+      [['a2', 'a3'], ['b1', 'b2']],
+      `page size ${pageSize}`,
+    )
+  }
 })

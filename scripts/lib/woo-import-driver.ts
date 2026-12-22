@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs'
 import { db } from '@/lib/db'
 import { upsertStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
 import { serializeSettingValue } from '@/lib/settings-store'
+import type { TaxMapEntry } from '@/lib/ops/woo-import-rehearsal'
 
 const FIXTURE_SKUS = {
   stocked: 'REH-A-STOCKED',
@@ -38,8 +39,8 @@ const OPENING_STOCK: Record<string, { qty: number; unitCost: number }> = {
 /**
  * RECORDED-STORE MODE (REHEARSAL_RECORDING names a sanitised recording of the real store, scripts/record-woo-store.ts). The IMS side is then
  * built FROM the recording instead of the synthetic fixtures: one IMS product per recorded catalogue SKU (the catalogue the first load would
- * hold), stock for each, one FX rate per recorded order at that order's own rate, and NO hand-made tax mapping: the real WooCommerce rate ids
- * resolve through IMS's own resolver, which is what the report then counts.
+ * hold), stock for each, one FX rate per recorded order at that order's own rate, and no tax mapping but those of an operator's --tax-map file
+ * (REHEARSAL_TAX_MAP): any other real WooCommerce rate id resolves through IMS's own resolver, which is what the report then counts.
  */
 type RecordedOrderForDriver = { status: string; currency: string; date_created_gmt: string; meta_data: Array<{ key: string; value: unknown }> }
 type RecordingForDriver = { orders: RecordedOrderForDriver[]; catalogue: Array<{ sku: string }> }
@@ -55,6 +56,22 @@ export function recordedSkus(recording: RecordingForDriver): string[] {
 }
 
 const RECORDED_OPENING_QTY = 1000
+
+/** Write the operator's --tax-map mappings, creating an IMS rate the seed does not hold. */
+async function applyTaxMap(entries: TaxMapEntry[]): Promise<void> {
+  for (const entry of entries) {
+    let rate = await db.taxRate.findFirst({ where: { name: entry.imsRateName, active: true } })
+    if (!rate) {
+      if (entry.ratePct === undefined) throw new Error(`no active IMS tax rate is named "${entry.imsRateName}" in a seeded database; give "ratePct" to create it`)
+      rate = await db.taxRate.create({ data: { name: entry.imsRateName, rate: (entry.ratePct / 100).toFixed(4), type: 'VAT', countryCode: entry.externalCountry, isDefault: false, accountingTaxType: entry.accountingTaxType ?? null } })
+    } else {
+      if (entry.ratePct !== undefined && Math.abs(Number(rate.rate) * 100 - entry.ratePct) > 0.001) throw new Error(`IMS tax rate "${entry.imsRateName}" is ${Number(rate.rate) * 100}%, the tax map says ${entry.ratePct}%`)
+      if (entry.accountingTaxType !== undefined) rate = await db.taxRate.update({ where: { id: rate.id }, data: { accountingTaxType: entry.accountingTaxType } })
+    }
+    const taxRateId = rate.id
+    await db.$transaction((tx) => upsertStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: entry.externalTaxRateId }, { externalName: entry.externalName, externalCountry: entry.externalCountry, externalRatePct: entry.externalRatePct, externalClass: entry.externalClass, taxRateId }))
+  }
+}
 
 /** The accounting connector to switch on in the throwaway database (a DATABASE SETTING only: nothing is sent, the outbound hold refuses any send). */
 async function enableAccounting(connector: string): Promise<void> {
@@ -118,7 +135,8 @@ async function prepare(): Promise<void> {
     await db.$transaction(async (tx) => { await lockStockLevelRow(tx, products[sku]!, warehouse.id) })
   }
 
-  // WooCommerce tax-rate ids 1 and 2 are mapped; 99 deliberately is not. A recorded store maps NOTHING: its real rate ids resolve through IMS itself.
+  // WooCommerce tax-rate ids 1 and 2 are mapped; 99 deliberately is not. A recorded store maps only what --tax-map names.
+  if (recording && process.env.REHEARSAL_TAX_MAP) await applyTaxMap(JSON.parse(process.env.REHEARSAL_TAX_MAP) as TaxMapEntry[])
   if (!recording) {
   const standard = await db.taxRate.findFirstOrThrow({ where: { name: 'UK Standard Rate (20%)' } })
   const reduced = await db.taxRate.findFirstOrThrow({ where: { name: 'UK Reduced Rate (5%)' } })
