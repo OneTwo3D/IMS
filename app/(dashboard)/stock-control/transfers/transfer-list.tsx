@@ -249,7 +249,7 @@ function WmsTransferAsnDialog({
   const [error, setError] = useState('')
   const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
-  const outstandingLines = transfer.lines.filter((line) => line.qty > line.qtyReceived)
+  const outstandingLines = transfer.lines.filter((line) => line.outstandingQty > 0)
   const hasOpenAsn = wmsAsnState.existingAsns.some((asn) => asn.closedAt == null)
 
   function handleConfirm() {
@@ -362,7 +362,7 @@ function WmsTransferAsnDialog({
                   <TableCell>
                     <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
                   </TableCell>
-                  <TableCell className="text-right tabular-nums font-medium">{line.qty - line.qtyReceived}</TableCell>
+                  <TableCell className="text-right tabular-nums font-medium">{line.outstandingQty}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
@@ -474,11 +474,12 @@ function PartialReceiveDialog({
 }: {
   transfer: TransferRow
   onClose: () => void
-  onReceived: () => void
+  /** `notice` is set when the server took less than was entered. */
+  onReceived: (notice?: string) => void
 }) {
-  const outstanding = transfer.lines.filter((line) => Number(line.qty) > Number(line.qtyReceived))
+  const outstanding = transfer.lines.filter((line) => line.outstandingQty > 0)
   const [qtys, setQtys] = useState<Record<string, string>>(() =>
-    Object.fromEntries(outstanding.map((line) => [line.id, String(Number(line.qty) - Number(line.qtyReceived))])),
+    Object.fromEntries(outstanding.map((line) => [line.id, String(line.outstandingQty)])),
   )
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -486,7 +487,7 @@ function PartialReceiveDialog({
   async function submit() {
     setError(null)
     for (const line of outstanding) {
-      const remaining = Number(line.qty) - Number(line.qtyReceived)
+      const remaining = line.outstandingQty
       const entered = Number(qtys[line.id])
       if (Number.isFinite(entered) && entered > remaining) {
         setError(`${line.sku}: cannot receive more than the ${remaining} remaining.`)
@@ -505,7 +506,7 @@ function PartialReceiveDialog({
     const res = await receiveTransferPartial(transfer.id, lineDeltas, crypto.randomUUID())
     setSubmitting(false)
     if (res.success) {
-      onReceived()
+      onReceived(res.message)
       onClose()
     } else {
       setError(res.message ?? 'Failed to receive.')
@@ -534,7 +535,7 @@ function PartialReceiveDialog({
             </TableHeader>
             <TableBody>
               {outstanding.map((line) => {
-                const remaining = Number(line.qty) - Number(line.qtyReceived)
+                const remaining = line.outstandingQty
                 return (
                   <TableRow key={line.id}>
                     <TableCell className="text-xs">{line.sku} — {line.productName}</TableCell>
@@ -834,7 +835,7 @@ function TransferCard({
         <PartialReceiveDialog
           transfer={transfer}
           onClose={() => setShowPartialDialog(false)}
-          onReceived={() => router.refresh()}
+          onReceived={(notice) => { setActionError(notice ?? null); router.refresh() }}
         />
       )}
     </>
@@ -1140,7 +1141,7 @@ function MobileTransferCard({
         <PartialReceiveDialog
           transfer={transfer}
           onClose={() => setShowPartialDialog(false)}
-          onReceived={() => router.refresh()}
+          onReceived={(notice) => { setActionError(notice ?? null); router.refresh() }}
         />
       )}
     </MobileRecordCard>
