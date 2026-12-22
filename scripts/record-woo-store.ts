@@ -26,6 +26,7 @@ import {
   assertNoPersonalData,
   newRedactionContext,
   redactOrder,
+  redactSku,
 } from '../lib/ops/woo-recording.ts'
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
@@ -104,6 +105,7 @@ async function main(argv: readonly string[]): Promise<number> {
     raw.push(...(r.body as WcFullOrder[]))
   }
 
+  const ctx = newRedactionContext()
   const catalogue: RecordedCatalogueEntry[] = []
   const seen = new Set<string>()
   for (const order of raw) {
@@ -114,7 +116,7 @@ async function main(argv: readonly string[]): Promise<number> {
       const route = line.variation_id ? `products/${line.product_id}/variations/${line.variation_id}` : `products/${line.product_id}`
       const r = await get<{ sku?: string; type?: string; status?: string; manage_stock?: boolean | string; stock_quantity?: number | null }>(route)
       console.error(`${line.variation_id ? 'variation' : 'product'}: HTTP ${r.status}`)
-      if (r.body) catalogue.push({ productId: line.product_id, variationId: line.variation_id, sku: String(r.body.sku ?? ''), type: String(r.body.type ?? (line.variation_id ? 'variation' : 'simple')), status: String(r.body.status ?? ''), manageStock: r.body.manage_stock === true, stockQuantity: r.body.stock_quantity ?? null })
+      if (r.body) catalogue.push({ productId: line.product_id, variationId: line.variation_id, sku: redactSku(ctx, String(r.body.sku ?? '')), type: String(r.body.type ?? (line.variation_id ? 'variation' : 'simple')), status: String(r.body.status ?? ''), manageStock: r.body.manage_stock === true, stockQuantity: r.body.stock_quantity ?? null })
     }
   }
 
@@ -126,7 +128,6 @@ async function main(argv: readonly string[]): Promise<number> {
     for (const t of r.body) taxRates.push({ id: Number(t.id), country: String(t.country ?? ''), state: String(t.state ?? ''), rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
   }
 
-  const ctx = newRedactionContext()
   const orders = raw.map((order, index) => redactOrder(ctx, order, index))
   const recording: WooRecording = { schemaVersion: 1, recordedAt: new Date().toISOString(), method: 'GET-only', statuses: args.statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates }
   const serialised = `${JSON.stringify(recording, null, 2)}\n`

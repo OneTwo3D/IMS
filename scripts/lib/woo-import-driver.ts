@@ -22,7 +22,8 @@ import { readFileSync } from 'node:fs'
 import { db } from '@/lib/db'
 import { upsertStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
 import { serializeSettingValue } from '@/lib/settings-store'
-import { taxMapContradiction, type TaxMapEntry } from '@/lib/ops/woo-import-rehearsal'
+import { taxMapByRate, taxMapContradiction, type TaxMapEntry } from '@/lib/ops/woo-import-rehearsal'
+import { wooVatSettingRows, type WooVatSettings } from '@/lib/ops/woo-vat-settings'
 
 const FIXTURE_SKUS = {
   stocked: 'REH-A-STOCKED',
@@ -58,7 +59,7 @@ export function recordedSkus(recording: RecordingForDriver): string[] {
 const RECORDED_OPENING_QTY = 1000
 
 /** The rate columns the --tax-map file states for this entry. A non-scheme category leaves no scheme posting type behind. */
-function statedTaxFields(entry: TaxMapEntry): { accountingTaxType?: string; reportingCategory?: string | null; schemePostingTaxType?: string | null; reverseCharge?: boolean } {
+function statedTaxFields(entry: Partial<TaxMapEntry>): { accountingTaxType?: string; reportingCategory?: string | null; schemePostingTaxType?: string | null; reverseCharge?: boolean } {
   const { accountingTaxType, reportingCategory, reverseCharge } = entry
   const schemePostingTaxType = entry.schemePostingTaxType !== undefined ? entry.schemePostingTaxType : reportingCategory !== undefined ? null : undefined
   return {
@@ -71,23 +72,45 @@ function statedTaxFields(entry: TaxMapEntry): { accountingTaxType?: string; repo
 
 /** Write the operator's --tax-map mappings, creating an IMS rate the seed does not hold. */
 async function applyTaxMap(entries: TaxMapEntry[]): Promise<void> {
-  for (const entry of entries) {
-    let rate = await db.taxRate.findFirst({ where: { name: entry.imsRateName, active: true } })
+  // Several WooCommerce ids may name one IMS rate and split its fields between them, so each rate is written once, from all of them together.
+  for (const [name, { entries: named, fields }] of taxMapByRate(entries)) {
+    let rate = await db.taxRate.findFirst({ where: { name, active: true } })
     if (!rate) {
-      if (entry.ratePct === undefined) throw new Error(`no active IMS tax rate is named "${entry.imsRateName}" in a seeded database; give "ratePct" to create it`)
-      rate = await db.taxRate.create({ data: { name: entry.imsRateName, rate: (entry.ratePct / 100).toFixed(4), type: 'VAT', countryCode: entry.externalCountry, isDefault: false, ...statedTaxFields(entry) } })
+      if (fields.ratePct === undefined) throw new Error(`no active IMS tax rate is named "${name}" in a seeded database; give "ratePct" to create it`)
+      rate = await db.taxRate.create({ data: { name, rate: (fields.ratePct / 100).toFixed(4), type: 'VAT', countryCode: named[0]!.externalCountry, isDefault: false, ...statedTaxFields(fields) } })
     } else {
-      if (entry.ratePct !== undefined && Math.abs(Number(rate.rate) * 100 - entry.ratePct) > 0.001) throw new Error(`IMS tax rate "${entry.imsRateName}" is ${Number(rate.rate) * 100}%, the tax map says ${entry.ratePct}%`)
-      const stated = statedTaxFields(entry)
+      if (fields.ratePct !== undefined && Math.abs(Number(rate.rate) * 100 - fields.ratePct) > 0.001) throw new Error(`IMS tax rate "${name}" is ${Number(rate.rate) * 100}%, the tax map says ${fields.ratePct}%`)
+      const stated = statedTaxFields(fields)
       if (Object.keys(stated).length > 0) rate = await db.taxRate.update({ where: { id: rate.id }, data: stated })
     }
     // The file was judged alone; the row it lands on (a seeded one keeps what the file does not say) is judged here.
     const contradiction = taxMapContradiction({ ratePct: Number(rate.rate) * 100, accountingTaxType: rate.accountingTaxType, reportingCategory: rate.reportingCategory, schemePostingTaxType: rate.schemePostingTaxType, reverseCharge: rate.reverseCharge })
-    const judged = entry.reportingCategory !== undefined || entry.schemePostingTaxType !== undefined || entry.reverseCharge !== undefined
-    if (judged && contradiction !== null) throw new Error(`the tax map makes IMS tax rate "${entry.imsRateName}" contradictory: ${contradiction}`)
+    const judged = fields.reportingCategory !== undefined || fields.schemePostingTaxType !== undefined || fields.reverseCharge !== undefined
+    if (judged && contradiction !== null) throw new Error(`the tax map makes IMS tax rate "${name}" contradictory: ${contradiction}`)
     const taxRateId = rate.id
-    await db.$transaction((tx) => upsertStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: entry.externalTaxRateId }, { externalName: entry.externalName, externalCountry: entry.externalCountry, externalRatePct: entry.externalRatePct, externalClass: entry.externalClass, taxRateId }))
+    for (const entry of named) {
+      await db.$transaction((tx) => upsertStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: entry.externalTaxRateId }, { externalName: entry.externalName, externalCountry: entry.externalCountry, externalRatePct: entry.externalRatePct, externalClass: entry.externalClass, taxRateId }))
+    }
   }
+}
+
+/**
+ * The deployment's VAT settings (--vat-settings), written into the throwaway database: the settings rows, and a Xero tax-rate list proven as the hourly job
+ * stores one. The list needs an organisation to belong to, so a row that is no credential names one: nothing can be sent with it, and the hold refuses any send.
+ */
+async function applyVatSettings(settings: WooVatSettings): Promise<void> {
+  for (const [key, value] of wooVatSettingRows(settings)) await upsertSetting(key, value)
+  const tenantId = 'rehearsal-organisation'
+  await db.accountingToken.create({ data: { connector: 'xero', accessToken: 'rehearsal-not-a-token', expiresAt: new Date(0), tenantId } })
+  const { replaceXeroTaxRateList } = await import('@/lib/connectors/xero/tax-rate-store')
+  const { TAX_RATE_DRIFT_LAST_CHECKED_SETTING } = await import('@/lib/connectors/xero/tax-rate-drift-sweeper')
+  const fetchedAt = new Date()
+  await db.$transaction((tx) => replaceXeroTaxRateList(tx, {
+    tenantId,
+    fetchedAt,
+    rows: settings.xeroTaxRates.map((rate) => ({ taxType: rate.taxType, name: rate.taxType, status: 'ACTIVE' as const, reportTaxType: null, effectiveRate: rate.ratePct.toFixed(6), displayTaxRate: rate.ratePct.toFixed(6), components: [], canApply: { assets: false, equity: false, expenses: false, liabilities: false, revenue: true } })),
+  }))
+  await upsertSetting(TAX_RATE_DRIFT_LAST_CHECKED_SETTING, fetchedAt.toISOString())
 }
 
 /** The accounting connector to switch on in the throwaway database (a DATABASE SETTING only: nothing is sent, the outbound hold refuses any send). */
@@ -191,6 +214,7 @@ async function prepare(): Promise<void> {
   await upsertSetting('wc_sync_order_statuses', JSON.stringify(statuses))
 
   if (process.env.REHEARSAL_ACCOUNTING) await enableAccounting(process.env.REHEARSAL_ACCOUNTING)
+  if (process.env.REHEARSAL_VAT_SETTINGS) await applyVatSettings(JSON.parse(process.env.REHEARSAL_VAT_SETTINGS) as WooVatSettings)
 
   emit({ phase: 'prepare', warehouseId: warehouse.id, products, openingStock })
 }

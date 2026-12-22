@@ -17,6 +17,7 @@
  */
 import { NO_VAT_TAX_TYPE, SCHEME_CATEGORIES, TAX_TYPE_RE } from '@/lib/tax/eu-vat-seed'
 import { VAT_REPORTING_CATEGORIES } from '@/lib/tax/reporting-categories'
+import type { WooVatSettings } from '@/lib/ops/woo-vat-settings'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import {
   REHEARSAL_EXIT,
@@ -569,7 +570,7 @@ export function parseTaxMap(value: unknown, recordedRates: ReadonlyArray<{ id: n
 type TaxMapRateFields = Pick<TaxMapEntry, 'ratePct' | 'accountingTaxType' | 'reportingCategory' | 'schemePostingTaxType' | 'reverseCharge'>
 
 /** What the file says about each IMS rate it names, over every entry naming it. */
-function taxMapByRate(entries: readonly TaxMapEntry[]): Map<string, { entries: TaxMapEntry[]; fields: TaxMapRateFields; conflicts: string[] }> {
+export function taxMapByRate(entries: readonly TaxMapEntry[]): Map<string, { entries: TaxMapEntry[]; fields: TaxMapRateFields; conflicts: string[] }> {
   const out = new Map<string, { entries: TaxMapEntry[]; fields: TaxMapRateFields; conflicts: string[] }>()
   for (const entry of entries) {
     const shared = out.get(entry.imsRateName) ?? { entries: [], fields: {}, conflicts: [] }
@@ -584,20 +585,44 @@ function taxMapByRate(entries: readonly TaxMapEntry[]): Map<string, { entries: T
   return out
 }
 
-export type TaxMapFindingOrder = { id: number; tax_lines: ReadonlyArray<{ rate_id?: number; tax_total?: string; shipping_tax_total?: string }> }
+type TaxedLines = ReadonlyArray<{ total_tax?: string; taxes?: ReadonlyArray<{ id?: number; total?: string }> }>
+export type TaxMapFindingOrder = {
+  id: number
+  tax_lines: ReadonlyArray<{ rate_id?: number; tax_total?: string; shipping_tax_total?: string }>
+  line_items?: TaxedLines
+  shipping_lines?: TaxedLines
+  fee_lines?: TaxedLines
+  meta_data?: ReadonlyArray<{ key: string; value: unknown }>
+}
+
+/** Every WooCommerce rate id an order names where the importer looks for one (its tax lines, the first rate of each item and fee line, every rate of a shipping line), and whether it charged tax there. */
+export function orderTaxRateUse(order: TaxMapFindingOrder): Map<number, boolean> {
+  const use = new Map<number, boolean>()
+  const see = (id: number | undefined, charged: boolean) => { if (typeof id === 'number' && id > 0) use.set(id, charged || (use.get(id) ?? false)) }
+  for (const line of order.tax_lines) see(line.rate_id, Number(line.tax_total ?? 0) !== 0 || Number(line.shipping_tax_total ?? 0) !== 0)
+  const read = [...[...(order.line_items ?? []), ...(order.fee_lines ?? [])].flatMap((line) => (line.taxes ?? []).slice(0, 1)), ...(order.shipping_lines ?? []).flatMap((line) => line.taxes ?? [])]
+  for (const tax of read) see(tax.id, Number(tax.total ?? 0) !== 0)
+  return use
+}
+
+/** The recorder's own placeholder in a field the EU VAT treatment reads: the order's recorded value was not kept. */
+const unkeptPluginRecord = (order: TaxMapFindingOrder): boolean =>
+  (order.meta_data ?? []).some((meta) => (meta.key.startsWith('_o3d_ioss_') && meta.key !== '_o3d_ioss_reason' && meta.value === 'redacted'))
 
 /**
  * What the report must say about a `--tax-map` replay's held/queued verdict, for the rates the recorded orders carry: (1) fields the file leaves out, which the
  * verdict could depend on (the replay then ran on the seeded value, or none); (2) rates it marks reverse-charge or scheme, whose verdict also rests on deployment
- * settings the throwaway database does not have. `reverseCharge` can matter for any rate on an order; the scheme fields only where the rate charged tax.
+ * settings the throwaway database has only when `--vat-settings` gives them; (3) scheme orders whose recording did not keep what the storefront plugin wrote.
+ * `reverseCharge` can matter for any rate on an order; the scheme fields only where the rate charged tax.
  */
-export function taxMapFindings(entries: readonly TaxMapEntry[], orders: readonly TaxMapFindingOrder[]): Array<{ code: string; text: string; orders: string[] }> {
+export function taxMapFindings(entries: readonly TaxMapEntry[], orders: readonly TaxMapFindingOrder[], vatSettings?: WooVatSettings): Array<{ code: string; text: string; orders: string[] }> {
   const findings: Array<{ code: string; text: string; orders: string[] }> = []
+  const uses = orders.map((order) => ({ order, use: orderTaxRateUse(order) }))
   for (const [name, shared] of taxMapByRate(entries)) {
     for (const entry of shared.entries) {
       const id = Number(entry.externalTaxRateId)
-      const onOrder = orders.filter((order) => order.tax_lines.some((line) => line.rate_id === id))
-      const charged = onOrder.filter((order) => order.tax_lines.some((line) => line.rate_id === id && (Number(line.tax_total ?? 0) !== 0 || Number(line.shipping_tax_total ?? 0) !== 0)))
+      const onOrder = uses.filter(({ use }) => use.has(id)).map(({ order }) => order)
+      const charged = uses.filter(({ use }) => use.get(id) === true).map(({ order }) => order)
       const { reportingCategory, schemePostingTaxType, reverseCharge } = shared.fields
       const missing: string[] = []
       const affected = new Set<number>()
@@ -613,12 +638,19 @@ export function taxMapFindings(entries: readonly TaxMapEntry[], orders: readonly
       if (missing.length > 0) {
         findings.push({ code: 'tax-map-fields-missing', text: `${label}: the --tax-map file does not say ${missing.join(', ')}. If the deployment's rate sets any of them, the held or queued verdict of these orders is NOT evidence: add the field(s) and run again.`, orders: [...affected].sort((a, b) => a - b).map(String) })
       }
+      const scheme = isSchemeCategoryValue(reportingCategory)
+      const proven = new Set((vatSettings?.xeroTaxRates ?? []).map((rate) => rate.taxType))
       const needs = [
-        ...(reverseCharge === true ? ['the reverse-charge sales tax type setting'] : []),
-        ...(isSchemeCategoryValue(reportingCategory) ? ['the IOSS and DDP VAT account settings, the stored Xero tax-rate list and the storefront plugin\'s recorded VAT account (which the recorder does not keep)'] : []),
+        ...(reverseCharge === true && vatSettings?.reverseChargeSalesTaxType === undefined ? ['the reverse-charge sales tax type setting'] : []),
+        ...(scheme && vatSettings === undefined ? ['the IOSS and DDP VAT account settings or the stored Xero tax-rate list'] : []),
+        ...(scheme && vatSettings !== undefined && typeof schemePostingTaxType === 'string' && !proven.has(schemePostingTaxType) ? [`the scheme posting type ${schemePostingTaxType} in "xeroTaxRates"`] : []),
       ]
       if (needs.length > 0 && onOrder.length > 0) {
-        findings.push({ code: 'tax-map-verdict-needs-settings', text: `${label}: the replay's database does not have ${needs.join(' or ')}, so a held invoice on these orders does not show that the deployment would hold it.`, orders: onOrder.map((order) => String(order.id)) })
+        findings.push({ code: 'tax-map-verdict-needs-settings', text: `${label}: the replay's database does not have ${needs.join(' or ')}, so a held invoice on these orders does not show that the deployment would hold it (give them with --vat-settings).`, orders: onOrder.map((order) => String(order.id)) })
+      }
+      const unkept = scheme ? charged.filter(unkeptPluginRecord) : []
+      if (unkept.length > 0) {
+        findings.push({ code: 'recording-lacks-plugin-record', text: `${label}: the recording did not keep what the storefront plugin wrote on these orders (an older recording, or a value that is not of the expected shape), so their held verdict is NOT evidence: record the store again.`, orders: unkept.map((order) => String(order.id)) })
       }
     }
   }

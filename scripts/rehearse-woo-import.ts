@@ -143,6 +143,7 @@ import {
   withClient,
   writeExclusive,
 } from './rehearse-first-install.ts'
+import { type WooVatSettings, parseWooVatSettings } from '../lib/ops/woo-vat-settings.ts'
 import { type WooRecording, censusRecording, recordedPastEnd, validateRecording } from '../lib/ops/woo-recording.ts'
 import { startFakeWooCommerce, type FakeWooCommerce } from '../tests/helpers/fake-woocommerce.ts'
 import { SKU_STOCKED, SKU_UNSTOCKED, SKU_PLENTY, wooFixtureOrders, type FixtureOrder } from '../tests/fixtures/woo-import/orders.ts'
@@ -189,6 +190,8 @@ export type WooRehearsalOptions = {
   accounting?: 'xero'
   /** Recorded mode only: the WooCommerce tax-rate mappings the deployment will hold, written into the throwaway database before the import. */
   taxMap?: readonly TaxMapEntry[]
+  /** Recorded mode with `accounting` only: the deployment's EU VAT settings, written into the throwaway database before the import. */
+  vatSettings?: WooVatSettings
   /** Fake-store fault injection (a test models a store that fails a page). */
   /** Seed a GBP-to-USD rate (default true). A dedicated arm leaves it out: the USD order then cannot import. */
   seedUsdRate?: boolean
@@ -477,6 +480,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
       envEntries.REHEARSAL_LANDING = JSON.stringify(skus.map((sku) => ({ sku, qty: 50, unitCost: 5 })))
       if (options.accounting) envEntries.REHEARSAL_ACCOUNTING = options.accounting
       if (options.taxMap) envEntries.REHEARSAL_TAX_MAP = JSON.stringify(options.taxMap)
+      if (options.vatSettings && options.accounting) envEntries.REHEARSAL_VAT_SETTINGS = JSON.stringify(options.vatSettings)
     }
     {
       const fd = openSync(state.envFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
@@ -760,7 +764,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
             left join shopping_order_links l on l."orderId" = x.entity_id and l.connector = 'woocommerce'
            where x.gate = $2 and x.entity_type = 'SALES_ORDER'`, [[...HELD_INVOICE_ACTIONS, ...SUBSTITUTED_TAX_ACTIONS, INVOICE_AWAITING_NUMBER_ACTION], STORE_CREDIT_NOT_RELEASABLE_GATE])
           .then((r) => r.rows.map((row) => ({ action: String(row.action), externalOrderId: row.externalOrderId === null ? null : Number(row.externalOrderId), externalTaxRateId: row.externalTaxRateId === null ? null : Number(row.externalTaxRateId) }))))
-        if (options.taxMap && recording) findings.push(...taxMapFindings(options.taxMap, recording.orders))
+        if (options.taxMap && recording) findings.push(...taxMapFindings(options.taxMap, recording.orders, options.accounting ? options.vatSettings : undefined))
         const result = assessInvoicesAndTaxRates({
           logs,
           ordersExamined: importedFacts.length,
@@ -1066,7 +1070,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
 // Command line.
 // ---------------------------------------------------------------------------------------------
 
-export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <dir>] [--report-dir <dir>] [--check-deployment-statuses <env file>] [--recorded <recording.json> [--accounting xero] [--tax-map <file>]]
+export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <dir>] [--report-dir <dir>] [--check-deployment-statuses <env file>] [--recorded <recording.json> [--accounting xero] [--tax-map <file>] [--vat-settings <file>]]
 
   --recorded <file>   REPLAY a recording of the real store (made read-only by npm run record:woo-store, personal data already
                       replaced) instead of the synthetic fixtures. The report then answers the points the synthetic run left
@@ -1078,6 +1082,10 @@ export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <
                       "reportingCategory": "...", "schemePostingTaxType": "...", "reverseCharge": false}}. Without them a
                       recorded store's tax rates are substituted and the run is RED. A field left out that the
                       held/queued verdict could depend on is listed in the report's findings.
+  --vat-settings <file>  with --accounting xero: the deployment's EU VAT settings, as JSON with no secret in it:
+                      {"salesAccount": "...", "shippingAccount": "...", "iossAccount": "...", "ddpAccount": "...", "xeroTaxRates": [{"taxType": "...", "ratePct": 0}],
+                      optional "discountAccount", "regimeMode", "feeAccount", "roundingAccount", "giftCardFlagCutIn",
+                      "reverseChargeSalesTaxType"}. Without them every IOSS / DDP order is held.
 
   --check-deployment-statuses <env file>  a mode-600 file holding DATABASE_URL=... of the DEPLOYMENT to check. Its
                       wc_sync_order_statuses is READ (one read-only transaction, nothing written) and judged against the
@@ -1119,18 +1127,19 @@ export async function readDeploymentStatusSetting(databaseUrl: string): Promise<
   })
 }
 
-export function parseWooImportArgs(argv: readonly string[]): { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; taxMap?: string; help: boolean } | { error: string } {
-  const out: { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; taxMap?: string; help: boolean } = { help: false }
+export function parseWooImportArgs(argv: readonly string[]): { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; taxMap?: string; vatSettings?: string; help: boolean } | { error: string } {
+  const out: { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; taxMap?: string; vatSettings?: string; help: boolean } = { help: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') out.help = true
-    else if (arg === '--root' || arg === '--report-dir' || arg === '--check-deployment-statuses' || arg === '--recorded' || arg === '--accounting' || arg === '--tax-map') {
+    else if (arg === '--root' || arg === '--report-dir' || arg === '--check-deployment-statuses' || arg === '--recorded' || arg === '--accounting' || arg === '--tax-map' || arg === '--vat-settings') {
       const value = argv[i + 1]
       if (!value || value.startsWith('--')) return { error: `${arg} needs a value` }
       if (arg === '--root') out.root = value
       else if (arg === '--report-dir') out.reportDir = value
       else if (arg === '--recorded') out.recorded = value
       else if (arg === '--tax-map') out.taxMap = value
+      else if (arg === '--vat-settings') out.vatSettings = value
       else if (arg === '--accounting') {
         if (value !== 'xero') return { error: '--accounting supports only xero' }
         out.accounting = 'xero'
@@ -1197,7 +1206,28 @@ async function main(): Promise<number> {
       return WOO_IMPORT_EXIT.REFUSED
     }
   }
-  const outcome = await runWooImportRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, deploymentStatuses, recording, accounting: parsed.accounting, taxMap })
+  let vatSettings: WooVatSettings | undefined
+  if (parsed.vatSettings !== undefined) {
+    if (!recording || !parsed.accounting) {
+      console.error('Refused: --vat-settings needs --recorded and --accounting xero')
+      return WOO_IMPORT_EXIT.REFUSED
+    }
+    let json: unknown
+    try {
+      json = JSON.parse(readFileSync(path.resolve(parsed.vatSettings), 'utf8'))
+    } catch {
+      // The parser's own message quotes the text it choked on, which in a file given by mistake could be a credential.
+      console.error(`Refused: --vat-settings ${parsed.vatSettings}: it cannot be read as JSON`)
+      return WOO_IMPORT_EXIT.REFUSED
+    }
+    try {
+      vatSettings = parseWooVatSettings(json)
+    } catch (error) {
+      console.error(`Refused: --vat-settings ${parsed.vatSettings}: ${error instanceof Error ? error.message : String(error)}`)
+      return WOO_IMPORT_EXIT.REFUSED
+    }
+  }
+  const outcome = await runWooImportRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, deploymentStatuses, recording, accounting: parsed.accounting, taxMap, vatSettings })
   if (outcome.report === null) {
     console.error(`Refused: ${outcome.refusal}`)
     return outcome.exitCode

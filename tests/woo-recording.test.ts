@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { RECORDED_FEE_KINDS, assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
+import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
+import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
 import { parseRecordArgs } from '@/scripts/record-woo-store'
 
@@ -46,15 +48,37 @@ test('redaction: no personal value survives anywhere in the serialised order, an
   for (const needle of [REAL_EMAIL, REAL_NAME, REAL_SURNAME, 'Doerington', '12 Private Lane', 'Smalltown', 'ZZ1 9ZZ', '+33 1 23', '203.0.113.77', 'PrivateAgent', 'pi_3PrivateTransaction', 'SECRETKEY', 'neighbour', 'private_ebay_handle', 'FR12345678901', 'JANE-DOE', 'INV-Doerington', 'abcdef0123456789', 'shop.example']) {
     assert.ok(!text.toLowerCase().includes(needle.toLowerCase()), `${needle} survived`)
   }
-  // The scan is the backstop for a field the redactor keeps on purpose: a shipping title that names the address is REFUSED, not stored.
+  // The scan is the backstop for a field the redactor keeps on purpose: a SKU that spells the town is REFUSED, not stored.
   const leaky = personal(4714, 5)
-  leaky.shipping_lines[0]!.method_title = 'Courier to 12 Private Lane'
+  leaky.line_items[0]!.sku = 'Smalltown'
   const leakyCtx = newRedactionContext(900_000)
   const leakyOut = JSON.stringify(redactOrder(leakyCtx, leaky, 0))
   assert.throws(() => assertNoPersonalData(leakyCtx, leakyOut), /personal data survived redaction/)
   // The control: put one personal value back and the scan REFUSES.
   assert.throws(() => assertNoPersonalData(ctx, `${text} ${REAL_EMAIL}`), /personal data survived redaction/)
   assert.throws(() => assertNoPersonalData(ctx, `${text} 12 Private Lane`), /personal data survived redaction/)
+})
+
+test('an empty currency or total in a VAT record stays empty', () => {
+  const order = personal(4730, 0)
+  order.meta_data.push({ id: 90, key: 'vat_compliance_vat_paid', value: { by_rates: { 7: { name: 'x' } }, total: null, currency: null } } as never)
+  const kept = redactOrder(newRedactionContext(900_000), order, 0).meta_data.find((m) => m.key === 'vat_compliance_vat_paid')!.value
+  assert.deepEqual(kept, { by_rates: { recorded: 1 }, total: null, currency: null })
+})
+
+test('an unusual SKU gets its own replacement, the same on every order and in the catalogue', () => {
+  const ctx = newRedactionContext(900_000)
+  const skuOf = (sku: string, index: number) => {
+    const order = personal(4720 + index, 0)
+    order.line_items[0]!.sku = sku
+    return redactOrder(ctx, order, index).line_items[0]!.sku
+  }
+  const first = skuOf('Nozzle 0.4 mm', 0)
+  assert.match(first, /^redacted-sku-[0-9a-f]+$/)
+  assert.notEqual(skuOf('Nozzle: 0.6 mm', 1), first, 'two products stay two products')
+  assert.equal(skuOf('Nozzle 0.4 mm', 2), first)
+  assert.equal(redactSku(ctx, 'Nozzle 0.4 mm'), first, 'the catalogue entry still matches the order line')
+  assert.equal(redactSku(ctx, 'SKU-1'), 'SKU-1')
 })
 
 test('redaction keeps what the import and the money arithmetic need, and renumbers the ids', () => {
@@ -296,5 +320,193 @@ test('unmodelled store-credit order records stay refused after redaction, and a 
     const out = redactOrder(newRedactionContext(900_000), raw, 0)
     for (const order of [raw, out]) assert.equal(classifyWcCouponLines([], order.meta_data, []).signalProblems.length > 0, refused, JSON.stringify(value))
     assert.doesNotMatch(JSON.stringify(out.meta_data), /doerington|10/i)
+  }
+})
+
+/** What must never reach a recording: the customer's own data, their coupon code, and numbers and text of the kind that identify them. */
+const PLANTED = [REAL_NAME, REAL_SURNAME, 'Jane Doerington', REAL_EMAIL, '+33 1 23 45 67 89', '33123456789', '203.0.113.77', 'ZZ1 9ZZ', '12 Private Lane', 'JANE-DOE-10', 'Please ring Jane before noon'] as const
+
+type Loose = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
+const orderMeta = (key: string, value: unknown) => (o: Loose) => { o.meta_data.push({ id: 90, key, value }) }
+const couponMeta = (key: string, value: unknown) => (o: Loose) => { o.coupon_lines[0].meta_data.push({ id: 91, key, value }) }
+const itemMeta = (key: string, value: unknown) => (o: Loose) => { o.line_items[0].meta_data.push({ id: 92, key, value }) }
+const fee = { id: 12, name: 'Fee', total: '1.00', total_tax: '0.00', taxes: [], meta_data: [] }
+
+/** Every field a recording keeps a value in, each with a way to put a planted value there. */
+const PLANTS: Array<[string, (v: string) => (o: Loose) => void]> = [
+  ['coupon_data.discount_type', (v) => couponMeta('coupon_data', { discount_type: v })],
+  ['coupon_data rest', (v) => couponMeta('coupon_data', { discount_type: 'percent', id: v, code: v, amount: v, description: v, email_restrictions: [v], [v]: v })],
+  ['coupon_data as text', (v) => couponMeta('coupon_data', JSON.stringify({ discount_type: 'percent', description: v }))],
+  ['coupon_data junk', (v) => couponMeta('coupon_data', v)],
+  ['contribution code', (v) => orderMeta('smart_coupons_contribution', { [v]: '1.00' })],
+  ['contribution amount', (v) => orderMeta('smart_coupons_contribution', { 'JANE-DOE-10': v })],
+  ['contribution junk', (v) => orderMeta('smart_coupons_contribution', v)],
+  ['contribution list', (v) => orderMeta('smart_coupons_contribution', [v])],
+  ['coupon base amount', (v) => couponMeta('discount_amount_base_currency', v)],
+  ['coupon base tax', (v) => couponMeta('discount_amount_tax_base_currency', v)],
+  ...['_o3d_ioss_vat_account', '_o3d_ioss_fx_rate', '_o3d_ioss_fx_pair', '_o3d_ioss_threshold_value', '_o3d_ioss_status', '_o3d_ioss_reason', 'vat_compliance_vat_paid', 'is_vat_exempt', 'is_gift', '_base_currency_exchange_rate', '_wclc_eas_fees_folded']
+    .map((key): [string, (v: string) => (o: Loose) => void] => [key, (v) => orderMeta(key, v)]),
+  ['vat record total', (v) => orderMeta('vat_compliance_vat_paid', { by_rates: { [v]: v }, total: v, currency: 'EUR', note: v })],
+  ['vat record currency', (v) => orderMeta('vat_compliance_vat_paid', JSON.stringify({ by_rates: v, total: '1', currency: v }))],
+  ...['_o3d_is_voucher', '_o3d_is_voucher_for', '_wclc_fee', '_wclc_fee_kind', '_reduced_stock', '_line_total_base_currency', 'pa_size']
+    .map((key): [string, (v: string) => (o: Loose) => void] => [`item ${key}`, (v) => itemMeta(key, v)]),
+  ['meta key', (v) => orderMeta(v, 1)],
+  ...['name', 'sku', 'tax_class', 'parent_name', 'global_unique_id', 'total', 'price', 'quantity', 'product_id', 'subtotal'].map((key): [string, (v: string) => (o: Loose) => void] => [`line ${key}`, (v) => (o) => { o.line_items[0][key] = v }]),
+  ['line image', (v) => (o) => { o.line_items[0].image = { id: 1, src: v } }],
+  ['line taxes', (v) => (o) => { o.line_items[0].taxes = [{ id: v, total: v, subtotal: v, note: v }] }],
+  ...['method_title', 'method_id', 'instance_id', 'tax_status'].map((key): [string, (v: string) => (o: Loose) => void] => [`shipping ${key}`, (v) => (o) => { o.shipping_lines[0][key] = v }]),
+  ...['name', 'amount', 'tax_class', 'note'].map((key): [string, (v: string) => (o: Loose) => void] => [`fee ${key}`, (v) => (o) => { o.fee_lines = [{ ...fee, [key]: v }] }]),
+  ...['label', 'rate_code', 'tax_total', 'rate_id'].map((key): [string, (v: string) => (o: Loose) => void] => [`tax line ${key}`, (v) => (o) => { o.tax_lines[0][key] = v }]),
+  ['tax line meta', (v) => (o) => { o.tax_lines[0].meta_data = [{ id: 1, key: 'note', value: v, display_value: v }] }],
+  ...['discount', 'discount_type', 'nominal_amount'].map((key): [string, (v: string) => (o: Loose) => void] => [`coupon ${key}`, (v) => (o) => { o.coupon_lines[0][key] = v }]),
+  ['country', (v) => (o) => { o.shipping.country = v }],
+  ['refund total', (v) => (o) => { o.refunds = [{ id: 1, total: v, reason: v }] }],
+  ...['status', 'currency', 'version', 'total', 'date_created', 'date_paid_gmt', 'payment_method', 'payment_method_title', 'created_via', 'lang', 'currency_symbol', 'store_credit_used', 'some_plugin_number', 'some_plugin_text']
+    .map((key): [string, (v: string) => (o: Loose) => void] => [`order ${key}`, (v) => (o) => { o[key] = v }]),
+  ['order number-typed plugin field', (v) => (o) => { o.some_plugin_phone = Number(v.replace(/\D/g, '') || 0) }],
+]
+
+test('privacy: personal data planted in every kept field is removed, or the recording is refused', () => {
+  let removed = 0
+  let refused = 0
+  for (const [field, plant] of PLANTS) {
+    for (const value of PLANTED) {
+      // A SKU is the shop's own catalogue code and may be all digits, so its shape cannot tell one from a typed phone number; a customer does not write it.
+      if (field === 'line sku' && value === '33123456789') continue
+      const ctx = newRedactionContext(900_000, Buffer.alloc(32, 7))
+      const raw = personal(1, 5)
+      plant(value)(raw as unknown as Loose)
+      const text = JSON.stringify(redactOrder(ctx, raw, 0))
+      try {
+        assertNoPersonalData(ctx, text)
+      } catch (error) {
+        assert.match(String(error), /survived redaction/, `${field} <- ${value}`)
+        refused += 1
+        continue
+      }
+      removed += 1
+      // Accepted by the scan: then no part of the planted value is in the file.
+      for (const needle of [value, ...value.split(/[ @-]/).filter((part) => /^(jane|doerington|private|ring)$/i.test(part)), value.replace(/\D/g, '').length >= 8 ? value.replace(/\D/g, '') : value]) {
+        assert.ok(!text.toLowerCase().includes(needle.toLowerCase()), `${field} <- ${value}: ${needle} is in the recording`)
+      }
+    }
+  }
+  assert.ok(removed > 500 && refused < removed, `${removed} removed, ${refused} refused`)
+})
+
+test('privacy: an original coupon code left anywhere is refused, as a whole word only', () => {
+  const ctx = newRedactionContext(900_000)
+  const raw = personal(1, 5)
+  raw.coupon_lines = [{ id: 1, code: 'ship', discount: '1', discount_tax: '0', meta_data: [] }] as WcFullOrder['coupon_lines']
+  raw.meta_data.push({ id: 2, key: 'smart_coupons_contribution', value: { 'orphan-gift-77': 1 } } as WcFullOrder['meta_data'][number])
+  const text = JSON.stringify(redactOrder(ctx, raw, 0))
+  assertNoPersonalData(ctx, text) // "ship" inside "shipping" is not the code
+  for (const code of ['ship', 'orphan-gift-77']) assert.throws(() => assertNoPersonalData(ctx, `${text} "${code.toUpperCase()}"`), /a coupon code survived redaction/, code)
+})
+
+test('store credit: legacy coupon_data and smart_coupons_contribution classify as the original did, with the codes replaced', () => {
+  const verdict = (o: WcFullOrder) => {
+    const c = classifyWcCouponLines(o.coupon_lines, o.meta_data, [], { orderCurrency: o.currency, baseCurrency: 'GBP' })
+    return { kinds: c.lines.map((l) => l.kind), conflict: c.lines.map((l) => l.creditConflict), problems: c.signalProblems.length, credit: c.creditGross.toString() }
+  }
+  const data = (type: unknown) => ({ id: 1, key: 'coupon_data', value: { id: 4711, code: 'jane-doe-10', discount_type: type, description: `for ${REAL_EMAIL}` } })
+  const base = (amount: string) => [{ id: 2, key: 'discount_amount_base_currency', value: amount }, { id: 3, key: 'discount_amount_tax_base_currency', value: '0' }]
+  type Case = [string, Array<{ code: string; meta: unknown[] }>, unknown, string[]]
+  const cases: Case[] = [
+    ['credit typed by coupon_data alone', [{ code: 'jane-doe-10', meta: [data('smart_coupon')] }], undefined, ['STORE_CREDIT']],
+    ['discount typed by coupon_data alone', [{ code: 'jane-doe-10', meta: [data('percent')] }], undefined, ['DISCOUNT']],
+    ['credit listed by the contribution map', [{ code: 'Jane-Doe-10', meta: [data('smart_coupon')] }], { 'jane-doe-10': '12' }, ['STORE_CREDIT']],
+    ['contribution map as text, foreign currency', [{ code: 'jane-doe-10', meta: base('10.00') }], JSON.stringify({ 'jane-doe-10': 10 }), ['STORE_CREDIT']],
+    ['contribution disagrees with the type', [{ code: 'jane-doe-10', meta: [data('percent')] }], { 'jane-doe-10': '12' }, ['UNKNOWN']],
+    ['contribution amount disagrees', [{ code: 'jane-doe-10', meta: [data('smart_coupon')] }], { 'jane-doe-10': '5' }, ['STORE_CREDIT']],
+    ['contribution for no coupon line', [{ code: 'jane-doe-10', meta: [data('percent')] }], { 'other-doerington': '12' }, ['DISCOUNT']],
+    ['unreadable contribution amount', [{ code: 'jane-doe-10', meta: [data('smart_coupon')] }], { 'jane-doe-10': REAL_SURNAME }, ['STORE_CREDIT']],
+    ['empty contribution', [{ code: 'jane-doe-10', meta: [data('percent')] }], {}, ['DISCOUNT']],
+    ['contribution that is not a map', [{ code: 'jane-doe-10', meta: [data('percent')] }], 'Jane', ['DISCOUNT']],
+    ['coupon_data with no type', [{ code: 'jane-doe-10', meta: [data(undefined)] }], undefined, ['UNKNOWN']],
+    ['credit words only in the code, two lines sharing it', [{ code: 'giftcard-doe', meta: [data('loyalty')] }, { code: 'giftcard-doe', meta: [] }], { 'giftcard-doe': '24' }, ['STORE_CREDIT', 'STORE_CREDIT']],
+  ]
+  for (const [label, coupons, contribution, kinds] of cases) {
+    const raw = personal(1, 5)
+    raw.coupon_lines = coupons.map((c, i) => ({ id: i + 1, code: c.code, discount: '10.00', discount_tax: '2.00', meta_data: c.meta })) as WcFullOrder['coupon_lines']
+    if (contribution !== undefined) raw.meta_data.push({ id: 80, key: 'smart_coupons_contribution', value: contribution } as WcFullOrder['meta_data'][number])
+    const ctx = newRedactionContext(900_000)
+    const out = redactOrder(ctx, raw, 0)
+    const text = JSON.stringify(out)
+    assertNoPersonalData(ctx, text)
+    assert.deepEqual(verdict(out), verdict(raw), label)
+    if (label !== 'credit words only in the code, two lines sharing it') assert.deepEqual(verdict(out).kinds, kinds, label)
+    assert.doesNotMatch(text, /jane|doe-10|doerington|4711|giftcard-doe/i, label)
+  }
+})
+
+test('scheme facts: the recording gives the EU VAT resolver the same facts as the order did', () => {
+  const raw = personal(1, 5)
+  raw.shipping.country = 'DE'
+  raw.meta_data = [
+    { id: 1, key: '_o3d_ioss_vat_account', value: '822' },
+    { id: 2, key: '_o3d_ioss_fx_rate', value: '1.17' },
+    { id: 3, key: '_o3d_ioss_fx_pair', value: 'GBP>EUR' },
+    { id: 4, key: '_o3d_ioss_threshold_value', value: '23.40' },
+    { id: 5, key: '_o3d_ioss_reason', value: `kept for ${REAL_NAME} [FX meta already present and different from this decision; left unchanged: x]` },
+    { id: 6, key: 'vat_compliance_vat_paid', value: { by_rates: { 226: { note: REAL_EMAIL } }, total: 2.8, currency: 'EUR' } },
+    { id: 7, key: 'is_vat_exempt', value: 'no' },
+  ] as WcFullOrder['meta_data']
+  const ctx = newRedactionContext(900_000)
+  const out = redactOrder(ctx, raw, 0)
+  assertNoPersonalData(ctx, JSON.stringify(out))
+  const facts = (o: WcFullOrder) => {
+    const f = readWcEuVatFacts(o)
+    return { account: f.pluginVatAccount, fx: f.pluginFx, conflict: f.pluginFxConflict, record: f.vatRecord, exempt: f.vatExempt, unreadable: f.unreadable, rateTax: f.rateTax, goods: f.goodsLines.map((g) => g.total) }
+  }
+  assert.deepEqual(facts(out), facts(raw))
+  assert.equal(facts(out).account, '822')
+  // A value of the wrong shape stays present and unreadable: it never turns into "not recorded".
+  raw.meta_data[0]!.value = REAL_EMAIL
+  raw.meta_data[1]!.value = REAL_NAME
+  const bad = readWcEuVatFacts(redactOrder(newRedactionContext(900_000), raw, 0))
+  assert.equal(bad.pluginVatAccount, 'redacted')
+  assert.equal(bad.pluginFx.state, 'incomplete')
+})
+
+test('lines: what the import reads survives, free text becomes fixed words', () => {
+  const raw = personal(1, 5) as unknown as Loose
+  raw.fee_lines = [{ ...fee, name: `Wallet of ${REAL_NAME}`, total: '-1.00' }, { ...fee, name: `Gift wrap for ${REAL_NAME}`, meta_data: [{ id: 1, key: '_wclc_fee', value: 'yes' }, { id: 2, key: '_wclc_fee_kind', value: 'duty_fee' }] }]
+  const out = redactOrder(newRedactionContext(900_000), raw as unknown as WcFullOrder, 0) as unknown as Loose
+  assert.deepEqual(out.fee_lines.map((f: Loose) => [f.name, f.total]), [['Fee (store credit)', '-1.00'], ['Fee', '1.00']])
+  assert.deepEqual(out.fee_lines[1].meta_data.map((m: Loose) => m.value), ['yes', 'duty_fee'])
+  assert.equal(out.line_items[0].name, 'Recorded product 10')
+  assert.equal(out.shipping_lines[0].method_title, 'Shipping')
+  assert.equal(out.shipping_lines[0].method_id, 'flat')
+  assert.equal(out.tax_lines[0].rate_id, 226)
+  assert.equal(out.tax_lines[0].tax_total, '2.00')
+  assert.equal(out.payment_method_title, 'stripe_cc')
+  assert.deepEqual(RECORDED_FEE_KINDS, [...WCLC_FEE_KINDS])
+})
+
+test('privacy: a field named like a built-in object member is redacted like any other unknown field', () => {
+  const names = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'toLocaleString', '__proto__', '__defineGetter__']
+  // Built from text, so that `__proto__` is an own field as it is in a payload read from the store.
+  const own = (name: string, value: unknown): Loose => JSON.parse(`{${JSON.stringify(name)}:${JSON.stringify(value)}}`) as Loose
+  const put = (target: Loose, name: string, value: unknown) => Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true })
+  const secret = 'Zebedee Quillfeather'
+  for (const name of names) {
+    for (const value of [secret, { note: secret }, [secret]]) {
+      const raw = personal(1, 5) as unknown as Loose
+      put(raw, name, value)
+      put(raw.line_items[0], name, value)
+      put(raw.shipping_lines[0], name, value)
+      put(raw.tax_lines[0], name, value)
+      put(raw.coupon_lines[0], name, value)
+      raw.meta_data.push({ id: 70, key: name, value }, { id: 71, key: 'vat_compliance_vat_paid', value: own(name, value) })
+      raw.line_items[0].meta_data.push({ id: 72, key: name, value })
+      raw.coupon_lines[0].meta_data.push({ id: 73, key: 'coupon_data', value: { discount_type: 'percent', ...own(name, value) } }, { id: 74, key: 'coupon_data', value: own('discount_type', own(name, value)) })
+      raw.meta_data.push({ id: 75, key: 'smart_coupons_contribution', value: own(name, value) })
+      raw.billing.country = name
+      const out = redactOrder(newRedactionContext(900_000), raw as unknown as WcFullOrder, 0) as unknown as Loose
+      assert.doesNotMatch(JSON.stringify(out), /zebedee|quillfeather/i, name)
+      // Nothing was smuggled onto a prototype either.
+      for (const object of [out, out.line_items[0], out.shipping_lines[0], out.tax_lines[0], out.coupon_lines[0]]) assert.equal(Object.getPrototypeOf(object), Object.prototype, name)
+    }
   }
 })
