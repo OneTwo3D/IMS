@@ -4,6 +4,7 @@ import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
 import { parseRecordArgs } from '@/scripts/record-woo-store'
 
@@ -157,4 +158,98 @@ test('the recorder requires --env-file and --out', () => {
   const ok = parseRecordArgs(['--env-file', '/a/b.env', '--out', '/c/d.json', '--statuses', 'processing,on-hold'])
   assert.ok(!('error' in ok))
   if (!('error' in ok)) assert.deepEqual(ok.statuses, ['processing', 'on-hold'])
+})
+
+/** One redacted recording of one order, serialised as the recorder writes it, after `edit` has set up the raw payload. */
+function recordOne(edit: (order: WcFullOrder) => void, after: (redacted: WcFullOrder) => void = () => undefined): () => void {
+  const ctx = newRedactionContext(900_000)
+  const raw = personal(1, 5)
+  edit(raw)
+  const redacted = redactOrder(ctx, raw, 0)
+  after(redacted)
+  const text = `${JSON.stringify(recording([redacted], []), null, 2)}\n`
+  return () => assertNoPersonalData(ctx, text)
+}
+
+test('scan: a state that repeats the city or a bare address line is not a leak', () => {
+  for (const [city, state] of [['Surrey', 'Surrey'], ['SURREY', 'surrey'], ['Derby', 'Derbyshire'], ['York', 'North York'], ['St. Albans (City)', 'St. Albans (City)']] as const) {
+    assert.doesNotThrow(recordOne((o) => { o.billing.city = city; o.billing.state = state; o.shipping.city = city; o.shipping.state = state }), `${city} / ${state}`)
+  }
+  assert.doesNotThrow(recordOne((o) => { o.billing.address_2 = 'Cornwall'; o.billing.state = 'Cornwall' }))
+  assert.doesNotThrow(recordOne((o) => { o.shipping.address_1 = 'Cornwall'; o.shipping.state = 'Cornwall' }))
+  // The city of one order's billing, typed as the county of its shipping.
+  assert.doesNotThrow(recordOne((o) => { o.billing.city = 'Norfolk'; o.shipping.city = 'Cromer'; o.shipping.state = 'Norfolk' }))
+})
+
+test('scan: names, company, e-mail, phone, street lines and postcodes still fail when they are in the state', () => {
+  const leaks: Array<[string, (o: WcFullOrder) => void]> = [
+    ['first name', (o) => { o.billing.first_name = 'Janet'; o.billing.state = 'Janet' }],
+    ['surname', (o) => { o.billing.state = REAL_SURNAME }],
+    ['surname that contains the city', (o) => { o.billing.last_name = 'Yorke'; o.billing.city = 'York'; o.billing.state = 'Yorke' }],
+    ['a name that is also the city', (o) => { o.billing.first_name = 'Kent'; o.billing.city = 'Kent'; o.billing.state = 'Kent' }],
+    ['company', (o) => { o.billing.state = 'Doerington Engineering' }],
+    ['e-mail', (o) => { o.billing.state = REAL_EMAIL }],
+    ['phone', (o) => { o.billing.state = '+33 1 23 45 67 89' }],
+    ['postcode', (o) => { o.billing.state = 'ZZ1 9ZZ' }],
+    ['street line', (o) => { o.billing.state = '12 Private Lane' }],
+    ['street line without a number', (o) => { o.billing.address_1 = 'Private Lane'; o.billing.state = 'Private Lane' }],
+    ['house name', (o) => { o.billing.address_1 = 'Rose Cottage'; o.billing.state = 'Rose Cottage' }],
+    ['numbered street holding the city', (o) => { o.billing.city = 'York'; o.billing.address_1 = '1 York Road'; o.billing.state = '1 York Road' }],
+    ['city and surname together', (o) => { o.billing.state = `Smalltown ${REAL_SURNAME}` }],
+    ['city with other text', (o) => { o.billing.city = 'Kent'; o.billing.address_2 = 'Orchard Road'; o.billing.state = 'Orchard Road Kent' }],
+  ]
+  for (const [label, edit] of leaks) assert.throws(recordOne(edit), /personal data survived redaction/, label)
+})
+
+test('scan: a city, name, street, postcode, phone or e-mail anywhere else still fails', () => {
+  for (const value of ['Smalltown', REAL_SURNAME, '12 Private Lane', 'ZZ1 9ZZ', '+33 1 23 45 67 89', REAL_EMAIL]) {
+    assert.throws(recordOne(() => undefined, (r) => { r.shipping_lines[0]!.method_title = `Courier ${value}` }), /personal data survived redaction/, value)
+    assert.throws(recordOne((o) => { o.billing.state = 'Smalltown' }, (r) => { r.billing.city = value }), /personal data survived redaction/, `${value} in the city field`)
+  }
+  // A value that JSON escapes is still found.
+  assert.throws(recordOne((o) => { o.billing.company = 'The "Quoted" Company' }, (r) => { r.shipping_lines[0]!.method_title = 'The "Quoted" Company' }), /personal data survived redaction/)
+})
+
+function couponOrder(info: unknown, type = 'string'): WcFullOrder {
+  const raw = personal(1, 5)
+  raw.coupon_lines = [{ id: 11, code: 'JANE-DOE-10', discount: '1.00', discount_tax: '0.20', meta_data: [{ id: 1, key: 'coupon_info', value: type === 'string' ? JSON.stringify(info) : info }, { id: 2, key: 'gift_to', value: REAL_EMAIL }] }] as WcFullOrder['coupon_lines']
+  return raw
+}
+const redactedInfo = (info: unknown, type = 'string') => {
+  const ctx = newRedactionContext(900_000)
+  const out = redactOrder(ctx, couponOrder(info, type), 0)
+  assertNoPersonalData(ctx, JSON.stringify([out]))
+  return { out, value: (out.coupon_lines[0] as unknown as { meta_data: Array<{ value: unknown }> }).meta_data[0]!.value }
+}
+
+test('coupon_info: the type and amount survive, the id and code are replaced, nothing else is kept', () => {
+  const { out, value } = redactedInfo([4711, 'jane-doe-10', 'percent', 10, true, { email: REAL_EMAIL }])
+  const line = out.coupon_lines[0] as unknown as { id: number; code: string; meta_data: Array<{ key: string; value: unknown }> }
+  assert.equal(value, JSON.stringify([line.id, line.code, 'percent', 10]))
+  assert.equal(line.meta_data[1]!.value, 'redacted')
+  assert.doesNotMatch(JSON.stringify(out.coupon_lines), /jane|doe|4711|real-shop/i)
+  // WooCommerce writes a null type for a fixed-cart coupon; store credit stays store credit; an array stays an array.
+  assert.equal(redactedInfo([1, 'x', null, '5.00']).value, JSON.stringify([line.id, line.code, null, '5.00']))
+  assert.deepEqual(redactedInfo([1, 'x', 'smart_coupon', 50], 'array').value, [line.id, line.code, 'smart_coupon', 50])
+  // Text in the type or amount slot never survives.
+  assert.equal(redactedInfo([1, 'x', REAL_EMAIL, REAL_EMAIL]).value, JSON.stringify([line.id, line.code, 'unrecognised_type', 0]))
+  assert.equal(redactedInfo([1, 'x', `gift_card for ${REAL_NAME}`, 1]).value, JSON.stringify([line.id, line.code, 'store_credit', 1]))
+  assert.equal(redactedInfo([1, 'x', { name: REAL_NAME }, 1]).value, JSON.stringify([line.id, line.code, 0, 1]))
+  // Anything that is not the array is blanked, so the importer still refuses it as unreadable.
+  for (const junk of [{ discount_type: 'percent' }, REAL_EMAIL, [1, REAL_EMAIL]]) assert.equal(redactedInfo(junk).value, 'redacted')
+})
+
+test('coupon_info: kept only on coupon lines, and the classifier reads the recording as it read the original', () => {
+  const raw = couponOrder([4711, 'jane-doe-10', 'percent', 10])
+  raw.line_items[0]!.meta_data.push({ id: 99, key: 'coupon_info', value: JSON.stringify([1, REAL_EMAIL, 'percent', 1]) })
+  const out = redactOrder(newRedactionContext(900_000), raw, 0)
+  assert.equal(out.line_items[0]!.meta_data.at(-1)!.value, 'redacted')
+  for (const [type, kind] of [['percent', 'DISCOUNT'], ['smart_coupon', 'STORE_CREDIT'], [null, 'UNKNOWN'], ['loyalty_points', 'UNKNOWN']] as const) {
+    const before = couponOrder([1, 'save', type, 1])
+    const after = redactOrder(newRedactionContext(900_000), before, 0)
+    const classify = (o: WcFullOrder) => classifyWcCouponLines(o.coupon_lines, [], o.fee_lines).lines[0]!.kind
+    // The original carries the extra e-mail meta; it says nothing about credit, so both read alike.
+    assert.equal(classify(before), kind, String(type))
+    assert.equal(classify(after), kind, String(type))
+  }
 })

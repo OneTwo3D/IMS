@@ -29,6 +29,11 @@ import {
   type ImportedOrderFact,
   type PassFacts,
   type StoreOrderFact,
+  assessInvoicesAndTaxRates,
+  parseTaxMap,
+  HELD_INVOICE_ACTIONS,
+  SUBSTITUTED_TAX_ACTIONS,
+  INVOICE_AWAITING_NUMBER_ACTION,
 } from '@/lib/ops/woo-import-rehearsal'
 
 const REPO = process.cwd()
@@ -364,4 +369,32 @@ test('the docs name the npm script and every step title in the catalogue', () =>
 test('the package.json script exists and points at the script', () => {
   const pkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as { scripts: Record<string, string> }
   assert.equal(pkg.scripts['rehearse:woo-import'], 'tsx scripts/rehearse-woo-import.ts')
+})
+
+test('invoices and tax rates: a held invoice or a substituted rate is RED unless a fixture declares that very one', () => {
+  const log = (action: string, externalOrderId: number | null, externalTaxRateId: number | null = null) => ({ action, externalOrderId, externalTaxRateId })
+  const ok = (logs: ReturnType<typeof log>[], extra: object = {}) => assessInvoicesAndTaxRates({ logs, ordersExamined: 3, ...extra }).assessment
+  assert.equal(ok([]).ok, true)
+  for (const action of HELD_INVOICE_ACTIONS) assert.match(ok([log(action, 7)]).failures[0] ?? '', /invoice held or not queued .*order\(s\) 7/, action)
+  for (const action of SUBSTITUTED_TAX_ACTIONS) assert.match(ok([log(action, null, 99)]).failures[0] ?? '', /tax rate substituted .*rate id\(s\) 99/, action)
+  const declared = { expectedHolds: new Set(['wc_invoice_tax_does_not_reconcile:7']), expectedUnmappedRateIds: new Set([99]) }
+  assert.equal(ok([log('wc_invoice_tax_does_not_reconcile', 7), log('wc_tax_rate_unmapped', null, 99)], declared).ok, true)
+  assert.equal(ok([log('wc_invoice_tax_does_not_reconcile', 8)], declared).ok, false, 'another order is not excused')
+  assert.equal(ok([log('wc_invoice_eu_vat_treatment_refused', 7)], declared).ok, false, 'another kind of hold is not excused')
+  assert.equal(ok([log('wc_tax_rate_unmapped', null, 112)], declared).ok, false, 'another rate is not excused')
+  assert.equal(ok([log('wc_tax_rate_unresolvable', null, 99)], declared).ok, false, 'a line recorded at 0% is never excused')
+  const waiting = assessInvoicesAndTaxRates({ logs: [log(INVOICE_AWAITING_NUMBER_ACTION, 7)], ordersExamined: 3 })
+  assert.equal(waiting.assessment.ok, true)
+  assert.deepEqual(waiting.awaitingNumber, [7])
+  assert.equal(assessInvoicesAndTaxRates({ logs: [], ordersExamined: 0 }).assessment.ok, false)
+})
+
+test('parseTaxMap takes only rate ids the recording holds, with a name and nothing unknown', () => {
+  const rates = [{ id: 182, name: 'Taxes & Duties', country: '', rate: '0.0000', class: 'standard' }]
+  assert.deepEqual(parseTaxMap({ 182: { name: 'Duty', ratePct: 0 } }, rates), [{ externalTaxRateId: '182', imsRateName: 'Duty', ratePct: 0, externalName: 'Taxes & Duties', externalCountry: null, externalRatePct: '0.0000', externalClass: 'standard' }])
+  assert.throws(() => parseTaxMap({ 7: { name: 'x' } }, rates), /does not hold/)
+  assert.throws(() => parseTaxMap({ 182: {} }, rates), /needs a "name"/)
+  assert.throws(() => parseTaxMap({ 182: { name: 'x', rate: 1 } }, rates), /unknown key/)
+  assert.throws(() => parseTaxMap({ 182: { name: 'x', ratePct: '20' } }, rates), /ratePct/)
+  assert.throws(() => parseTaxMap([], rates), /must be an object/)
 })

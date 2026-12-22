@@ -15,10 +15,16 @@
  *   - unknown top-level strings: placeholders (a plugin that adds a field cannot leak through it).
  *
  * `assertNoPersonalData` then searches the finished JSON for every personal value it was given and THROWS if one survived,
- * which is what makes the redaction a checked property and not a hope.
+ * which is what makes the redaction a checked property and not a hope. The one field the search reads differently is the
+ * billing / shipping `state`, which is kept on purpose: a county that repeats the city or an address line is not a leak
+ * (see `maskPlaceNamesInStates`).
+ *
+ * A coupon line's `coupon_info` is rebuilt, not copied: the importer needs its discount type to tell a discount from store
+ * credit (see `redactCouponInfo`).
  */
 import { createHmac, randomBytes } from 'node:crypto'
 
+import { WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE } from '../connectors/woocommerce/sync/coupon-classification.ts'
 import type { WcFullOrder } from '../connectors/woocommerce/sync/types.ts'
 
 export const WOO_RECORDING_SCHEMA = 1
@@ -58,20 +64,33 @@ export type RedactionContext = {
   salt: Buffer
   /** Every personal string seen, for the final scan. */
   personal: Set<string>
+  /** Lower-cased city values, and address lines that read as a bare place name: what a `state` may legitimately repeat. */
+  cities: Set<string>
+  addressPlaces: Set<string>
+  /** Lower-cased values of every OTHER personal field: a value seen here is never excused in a `state`. */
+  notPlaces: Set<string>
   orderIdBase: number
   customerIds: Map<number, number>
   emails: Map<string, string>
 }
 
 export function newRedactionContext(orderIdBase = 900_000, salt: Buffer = randomBytes(32)): RedactionContext {
-  return { salt, personal: new Set(), orderIdBase, customerIds: new Map(), emails: new Map() }
+  return { salt, personal: new Set(), cities: new Set(), addressPlaces: new Set(), notPlaces: new Set(), orderIdBase, customerIds: new Map(), emails: new Map() }
 }
 
-const noteAndRemember = (ctx: RedactionContext, value: unknown): void => {
+/** An address line with a number or one of these words is a dwelling or a street, never a county. */
+const DWELLING_OR_STREET = /\d|\b(house|cottage|flat|apartment|apt|unit|lodge|farm|barn|villa|bungalow|manor|hall|court|road|rd|street|st|lane|ln|avenue|ave|drive|close|way|terrace|crescent|place|mews|row)\b/i
+
+const noteAndRemember = (ctx: RedactionContext, value: unknown, field = ''): void => {
   if (typeof value !== 'string') return
   const trimmed = value.trim()
   // Very short values ("GB", "1", "A") would make the scan meaningless noise; the fields that matter are longer.
-  if (trimmed.length >= 4) ctx.personal.add(trimmed)
+  if (trimmed.length < 4) return
+  ctx.personal.add(trimmed)
+  const lower = trimmed.toLowerCase()
+  if (field === 'city' && !/\d/.test(lower)) ctx.cities.add(lower)
+  else if ((field === 'address_1' || field === 'address_2') && !DWELLING_OR_STREET.test(lower)) ctx.addressPlaces.add(lower)
+  else ctx.notPlaces.add(lower)
 }
 
 function hashed(ctx: RedactionContext, kind: string, value: string): string {
@@ -80,7 +99,7 @@ function hashed(ctx: RedactionContext, kind: string, value: string): string {
 
 function redactAddress(ctx: RedactionContext, address: Record<string, unknown> | undefined, orderId: number): Record<string, unknown> {
   const a = address ?? {}
-  for (const key of ['first_name', 'last_name', 'company', 'address_1', 'address_2', 'city', 'postcode', 'phone', 'email']) noteAndRemember(ctx, a[key])
+  for (const key of ['first_name', 'last_name', 'company', 'address_1', 'address_2', 'city', 'postcode', 'phone', 'email']) noteAndRemember(ctx, a[key], key)
   const out: Record<string, unknown> = {
     first_name: 'Customer',
     last_name: `Recorded${orderId}`,
@@ -123,6 +142,31 @@ const KEPT_TOP_STRINGS = new Set([
   'payment_method', 'payment_method_title', 'created_via', 'date_created', 'date_modified', 'date_completed', 'date_paid',
   'date_created_gmt', 'date_modified_gmt', 'date_completed_gmt', 'date_paid_gmt', 'lang', 'currency_symbol',
 ])
+
+/** Coupon discount types that are kept verbatim: the ones the importer's classifier knows by name. */
+const KEPT_COUPON_TYPES: ReadonlySet<string> = new Set([...WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE])
+
+/**
+ * `coupon_info` is WooCommerce's `[id, code, discount_type, amount]` (a JSON string). It is REBUILT from those four slots: the coupon id and
+ * code are replaced, the type is kept only when the importer knows it (any other text becomes a fixed word that classifies the same way),
+ * the amount only when it is a plain non-negative number, and anything after the fourth slot is dropped. A value that is not such an array
+ * becomes the ordinary placeholder, which the importer refuses as unreadable.
+ */
+function redactCouponInfo(value: unknown, couponId: number, code: string): Json {
+  let parsed: unknown = value
+  if (typeof value === 'string') {
+    try { parsed = JSON.parse(value) } catch { return placeholderOfType(value) }
+  }
+  if (!Array.isArray(parsed) || parsed.length < 3) return placeholderOfType(value)
+  const [, , type, amount] = parsed as unknown[]
+  const keptType: Json = type === null || type === '' ? type
+    : typeof type !== 'string' ? 0
+      : KEPT_COUPON_TYPES.has(type) ? type
+        : /smart[_ -]?coupon|store[_ -]?credit|gift[_ -]?(?:card|cert)|wallet/i.test(type) ? 'store_credit' : 'unrecognised_type'
+  const rebuilt: Json[] = [couponId, code, keptType]
+  if (parsed.length > 3) rebuilt.push((typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) || (typeof amount === 'string' && /^\d+(\.\d+)?$/.test(amount)) ? (amount as Json) : 0)
+  return typeof value === 'string' ? JSON.stringify(rebuilt) : rebuilt
+}
 
 function redactLine<T extends Record<string, unknown>>(line: T, id: number): T {
   const out: Record<string, unknown> = { ...line, id }
@@ -174,8 +218,14 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
   const lines = (list: unknown, kind: 'line' | 'shipping' | 'fee' | 'coupon' | 'refund'): Json[] =>
     (Array.isArray(list) ? list : []).map((entry) => {
       const item = redactLine(entry as Record<string, unknown>, (nextLineId += 1)) as Record<string, unknown>
-      item.meta_data = redactMeta(ctx, item.meta_data, keepItemMeta)
-      if (kind === 'coupon') item.code = `COUPON${nextLineId}`
+      const rawMeta = item.meta_data
+      item.meta_data = redactMeta(ctx, rawMeta, keepItemMeta)
+      if (kind === 'coupon') {
+        const code = `COUPON${nextLineId}`
+        item.code = code
+        item.meta_data = (item.meta_data as Array<{ key: string; value: Json }>).map((m, i) =>
+          m.key === 'coupon_info' ? { ...m, value: redactCouponInfo((rawMeta as Array<{ value?: unknown }>)[i]?.value, nextLineId, code) } : m)
+      }
       if (kind === 'refund') { item.reason = ''; item.refund_total = item.refund_total ?? item.total }
       return item as Json
     })
@@ -188,13 +238,53 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
   return out as unknown as WcFullOrder
 }
 
+/**
+ * The billing / shipping `state` is kept in the recording on purpose, and many shoppers type their town or a neighbouring address line there
+ * too ("Kent" / "Kent", city "Derby" in "Derbyshire"). So, for the search only, a place name is removed from a `state` - and only when the
+ * state holds no digit and none of the other personal values (a name, company, e-mail, phone, postcode, street line). A city is removed where
+ * it stands as a word or before "shire"; an address line only when the whole state is that line. Every other field is searched unchanged.
+ */
+function maskPlaceNamesInStates(ctx: RedactionContext, document: unknown): void {
+  const root = document as { orders?: unknown } | null
+  const orders = Array.isArray(document) ? document : Array.isArray(root?.orders) ? root.orders : []
+  const others = [...ctx.personal].map((v) => v.toLowerCase()).filter((v) => !ctx.cities.has(v) || ctx.notPlaces.has(v))
+  for (const order of orders as Array<Record<string, unknown> | null>) {
+    for (const side of ['billing', 'shipping']) {
+      const address = order?.[side] as { state?: unknown } | null | undefined
+      if (!address || typeof address.state !== 'string') continue
+      let state = address.state.trim().toLowerCase()
+      if (state === '' || /\d/.test(state)) continue
+      if (ctx.addressPlaces.has(state) && !ctx.notPlaces.has(state) && !others.some((v) => v !== state && state.includes(v))) {
+        address.state = ''
+        continue
+      }
+      if (others.some((v) => state.includes(v))) continue
+      for (const city of [...ctx.cities].sort((a, b) => b.length - a.length)) {
+        if (ctx.notPlaces.has(city)) continue
+        const escaped = city.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        state = state.replace(new RegExp(`(?<!\\p{L})${escaped}(?=shire(?!\\p{L})|(?!\\p{L}))`, 'gu'), ' ')
+      }
+      address.state = state
+    }
+  }
+}
+
 /** Throws when ANY personal value seen while redacting is still present in the serialised recording. */
 export function assertNoPersonalData(ctx: RedactionContext, serialised: string): void {
-  const hay = serialised.toLowerCase()
+  let searched = serialised
+  try {
+    const document: unknown = JSON.parse(serialised)
+    maskPlaceNamesInStates(ctx, document)
+    searched = JSON.stringify(document)
+  } catch {
+    // Not JSON: searched as it is, with nothing masked.
+  }
+  const hay = searched.toLowerCase()
   for (const needle of ctx.personal) {
     // Product catalogue words are not personal, and a customer note or a name that is also a public word cannot be separated here:
-    // the scan errs on the side of refusing.
-    if (hay.includes(needle.toLowerCase())) throw new Error(`personal data survived redaction (a ${needle.length}-character value; refusing to store the recording)`)
+    // the scan errs on the side of refusing. A value with a quote, backslash or line break appears ESCAPED in JSON, so both forms are sought.
+    const plain = needle.toLowerCase()
+    if (hay.includes(plain) || hay.includes(JSON.stringify(plain).slice(1, -1))) throw new Error(`personal data survived redaction (a ${needle.length}-character value; refusing to store the recording)`)
   }
 }
 
