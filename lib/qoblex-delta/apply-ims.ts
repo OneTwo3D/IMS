@@ -11,6 +11,7 @@ import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
 import type { AppliedRow, ApplyPorts, PortResult } from './apply'
 import type { DeltaRecord } from './types'
+import { freightOrderMismatch } from './freight-verify'
 
 /**
  * The IMS side of the Qoblex delta sync: every write goes through the application's own domain services under a SYSTEM actor (the same capability the first-load
@@ -43,9 +44,9 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
   const refuse = (reason: string): PortResult => ({ ok: false, skip: true, reason })
   const fail = (reason: string): PortResult => ({ ok: false, skip: false, reason })
 
-  async function record(client: Pick<Prisma.TransactionClient, 'qoblexDeltaApplied'>, kind: string, id: string, revision: string | null, imsRef: string | null): Promise<void> {
+  async function record(client: Pick<Prisma.TransactionClient, 'qoblexDeltaApplied'>, kind: string, id: string, revision: string | null, imsRef: string | null, lineKey = ''): Promise<void> {
     try {
-      await client.qoblexDeltaApplied.create({ data: { sourceKind: kind, sourceId: id, lineKey: '', sourceRevision: revision, imsRef, runId } })
+      await client.qoblexDeltaApplied.create({ data: { sourceKind: kind, sourceId: id, lineKey, sourceRevision: revision, imsRef, runId } })
     } catch (error) {
       // The row is the exactly-once guard: a concurrent run already wrote it. Inside a transaction this aborts it, which is the point (nothing was applied twice).
       if (!isUniqueViolation(error)) throw error
@@ -77,6 +78,20 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     const { advancePoStatus } = await import('@/app/actions/purchase-orders')
     const sent = await advancePoStatus(poId, 'PO_SENT', undefined, system)
     return sent.success ? null : `could not send the IMS purchase order: ${sent.error ?? 'refused'}`
+  }
+
+  /** The IMS supplier of a Qoblex PO: the one of that name, or a new one created from the Qoblex supplier. More than one of the name is refused (ambiguous). */
+  async function resolveSupplier(rec: DeltaRecord): Promise<{ id: string } | { failure: PortResult }> {
+    const supplier = rec.supplier as { id: number | null; name: string | null }
+    const wanted = (supplier.name as string).trim()
+    const suppliers = await db.supplier.findMany({ where: { name: { equals: wanted, mode: 'insensitive' } }, select: { id: true } })
+    if (suppliers.length > 1) return { failure: refuse(`IMS has ${suppliers.length} suppliers named ${JSON.stringify(wanted)}`) }
+    if (suppliers[0]) return { id: suppliers[0].id }
+    const q = await ctx.fetchSupplier(supplier.id as number)
+    const { createSupplier } = await import('@/app/actions/suppliers')
+    const created = await createSupplier({ name: wanted, currency: rec.currency as string, email: q.default_email ?? undefined, contactName: q.primary_contact ?? undefined, phone: q.land_line_phone ?? undefined, vatNumber: q.tax_number ?? undefined, notes: 'Created by the Qoblex delta sync' }, system)
+    if (!created.success || !created.supplier) return { failure: fail(`could not create the supplier: ${created.error ?? 'refused'}`) }
+    return { id: created.supplier.id }
   }
 
   return {
@@ -139,17 +154,9 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       let po = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true } })
       if (!po) {
         if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return refuse('a PO line has no numeric price: never copied with a zero cost')
-        const wanted = rec.supplier.name.trim()
-        const suppliers = await db.supplier.findMany({ where: { name: { equals: wanted, mode: 'insensitive' } }, select: { id: true } })
-        if (suppliers.length > 1) return refuse(`IMS has ${suppliers.length} suppliers named ${JSON.stringify(wanted)}`)
-        let supplierId = suppliers[0]?.id
-        if (!supplierId) {
-          const q = await ctx.fetchSupplier(rec.supplier.id)
-          const { createSupplier } = await import('@/app/actions/suppliers')
-          const created = await createSupplier({ name: wanted, currency: rec.currency, email: q.default_email ?? undefined, contactName: q.primary_contact ?? undefined, phone: q.land_line_phone ?? undefined, vatNumber: q.tax_number ?? undefined, notes: 'Created by the Qoblex delta sync' }, system)
-          if (!created.success || !created.supplier) return fail(`could not create the supplier: ${created.error ?? 'refused'}`)
-          supplierId = created.supplier.id
-        }
+        const resolved = await resolveSupplier(rec)
+        if ('failure' in resolved) return resolved.failure
+        const supplierId = resolved.id
         const { createPurchaseOrder } = await import('@/app/actions/purchase-orders')
         const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
         const made = await createPurchaseOrder({
@@ -184,6 +191,53 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       if (blocked) return fail(blocked)
       await record(db, 'purchase-order', rec.sourceId, revision, rec.number)
       await log('PURCHASE_ORDER', po.id, 'qoblex_delta_purchase_order', `Qoblex PO ${rec.number} copied as SENT`, { qoblexId: rec.sourceId, reference: rec.number })
+      return { ok: true, imsRef: rec.number }
+    },
+
+    async applyFreightPurchaseOrder(rec, revision) {
+      const plan = rec.freight
+      if (!plan || !rec.number || !rec.supplier?.name || rec.supplier.id == null || !rec.currency) return refuse('the freight purchase order has no number, supplier, currency or plan')
+      // Every goods PO it is linked to must already be in IMS, exactly once and still open to cost: otherwise nothing is written and it is retried next run.
+      const goods: Array<{ id: string; reference: string }> = []
+      for (const g of plan.goodsPos) {
+        if (!g.number) return refuse('a linked goods PO has no number')
+        const found = await db.purchaseOrder.findMany({ where: { reference: g.number }, select: { id: true, type: true, status: true } })
+        if (found.length === 0) return refuse(`the goods purchase order ${g.number} is not in IMS yet`)
+        if (found.length > 1 || found[0].type !== 'GOODS') return refuse(`the order ${g.number} in IMS is not a single goods purchase order, so the link is ambiguous`)
+        if (found[0].status === 'CLOSED' || found[0].status === 'CANCELLED') return refuse(`the goods purchase order ${g.number} is ${found[0].status} in IMS, so it can no longer take landed cost`)
+        goods.push({ id: found[0].id, reference: g.number })
+      }
+      const wantedGoodsIds = goods.map((g) => g.id).sort()
+      // Resumable: an order already created under this reference (a crash before the rows were written) is checked, never created twice.
+      let freight: { id: string; type: string; asFreightFor: Array<{ primaryPoId: string }> } | null = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, type: true, asFreightFor: { select: { primaryPoId: true } } } })
+      if (freight) {
+        const existing = await db.purchaseOrder.findUniqueOrThrow({ where: { id: freight.id }, select: { currency: true, supplier: { select: { name: true } }, freightCostLines: { select: { description: true, amountForeign: true, sortOrder: true } } } })
+        const linked = freight.asFreightFor.map((l) => l.primaryPoId).sort()
+        if (freight.type !== 'FREIGHT' || linked.length !== wantedGoodsIds.length || linked.some((id, i) => id !== wantedGoodsIds[i])) return fail(`IMS already has an order ${rec.number} that is not this freight purchase order linked to the same goods`)
+        // The order was found by its reference alone: it is accepted as ours only if supplier, currency and cost lines are what the plan would have created.
+        const mismatch = freightOrderMismatch({ supplierName: existing.supplier?.name ?? null, currency: existing.currency, costLines: existing.freightCostLines }, plan, { supplierName: rec.supplier.name, currency: rec.currency })
+        if (mismatch) return fail(`IMS already has the order ${rec.number} but it differs from the Qoblex freight purchase order (${mismatch}); not recorded as synced, a person must reconcile it`)
+      } else {
+        const resolved = await resolveSupplier(rec)
+        if ('failure' in resolved) return resolved.failure
+        const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
+        const { createFreightPo } = await import('@/app/actions/purchase-orders')
+        const made = await createFreightPo({
+          supplierId: resolved.id,
+          currency: rec.currency,
+          costLines: plan.costLines.map((l) => ({ description: l.description, amountForeign: l.amount, vatable: false, distributionMethod: 'BY_VALUE' })),
+          primaryPoIds: goods.map((g) => g.id),
+          notes: `Copied from Qoblex freight PO ${rec.number}`,
+        }, system, { reference: rec.number, fxRateAsOf: createdAt })
+        if (!made.success || !made.po) return fail(`could not create the freight purchase order: ${made.error ?? 'refused'}`)
+        freight = { id: made.po.id, type: 'FREIGHT', asFreightFor: goods.map((g) => ({ primaryPoId: g.id })) }
+      }
+      // The freight row and one link row per goods PO, together: either all are recorded or none.
+      await db.$transaction(async (tx) => {
+        await record(tx, 'freight-po', rec.sourceId, revision, rec.number)
+        for (const [index, g] of plan.goodsPos.entries()) await record(tx, 'freight-link', rec.sourceId, revision, `${rec.number}->${goods[index].reference}`, g.id)
+      }, { maxWait: 10_000, timeout: 60_000 })
+      await log('PURCHASE_ORDER', freight.id, 'qoblex_delta_freight_po', `Qoblex freight PO ${rec.number} copied and linked to ${goods.map((g) => g.reference).join(', ')} (cost spread over the goods received in IMS)`, { qoblexId: rec.sourceId, mode: plan.mode, goodsPos: goods.map((g) => g.reference) })
       return { ok: true, imsRef: rec.number }
     },
 

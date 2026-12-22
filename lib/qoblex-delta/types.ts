@@ -59,6 +59,8 @@ export interface QxPoLine {
   discount?: number | null
 }
 export interface QxGoodsReceiptSummary { id: number; number?: string | null; status?: string | null; location_id?: number | null; received_at?: string | null }
+export interface QxRelatedOrder { id?: number | null; number?: string | null; type?: string | null; status?: string | null; link_type?: string | null; direction?: string | null }
+export interface QxCustomLine { id?: number | null; name?: string | null; quantity?: number | null; price?: number | null; discount?: number | null; type?: string | null }
 export interface QxPurchaseOrder {
   id: number
   number?: string | null
@@ -74,9 +76,12 @@ export interface QxPurchaseOrder {
   supplier?: { id?: number | null; name?: string | null } | null
   supplier_reference?: string | null
   line_items?: QxPoLine[] | null
-  custom_lines?: unknown[] | null
+  custom_lines?: QxCustomLine[] | null
   good_receipts?: QxGoodsReceiptSummary[] | null
   supplier_returns?: Array<{ id?: number | null; number?: string | null; status?: string | null }> | null
+  /** Returned only with `expand=related_orders`. On a FREIGHT PO an entry with link_type LandedCost and direction Source is the goods PO the freight is spread over. */
+  related_orders?: QxRelatedOrder[] | null
+  tax_total?: number | null
   drop_ship_order?: unknown
   sync_summary?: { integration_name?: string | null } | null
 }
@@ -93,10 +98,24 @@ export interface QxGoodsReceiptDetail {
 
 export interface QxUser { id: number; name?: string | null; is_virtual?: boolean | null; is_deleted?: boolean | null }
 
-export type DeltaClass = 'apply-adjustment' | 'apply-receipt' | 'apply-new-po' | 'apply-transfer' | 'report-only' | 'ignore-sale-or-integration'
-export type DeltaKind = 'adjustment' | 'goods-receipt' | 'purchase-order' | 'transfer' | 'supplier-return'
+export type DeltaClass = 'apply-adjustment' | 'apply-receipt' | 'apply-new-po' | 'apply-freight-po' | 'apply-transfer' | 'report-only' | 'ignore-sale-or-integration'
+export type DeltaKind = 'adjustment' | 'goods-receipt' | 'purchase-order' | 'freight-po' | 'transfer' | 'supplier-return'
 
 export interface DeltaLine { sku: string | null; quantity: number | null; variance?: number | null; previous?: number | null; cost?: number | null; discountPct?: number | null; poLineId?: number | null }
+
+/** Where a goods PO stood at the cut-off, judged from its goods receipts (Qoblex data only). */
+export type GoodsPoCutoffState = 'after-cutoff' | 'received-before-cutoff' | 'partly-received-at-cutoff' | 'unknown'
+
+/**
+ * A freight PO to copy. `mode` is the valuation rule, decided from the goods PO's state at the cut-off:
+ *   revalue    the goods PO's goods all arrive after the cut-off: copy, link and spread the cost over the layers IMS lays (the landed-cost engine's normal path)
+ */
+export interface FreightPlan {
+  mode: 'revalue'
+  modeReason: string
+  goodsPos: Array<{ id: string; number: string | null; state: GoodsPoCutoffState }>
+  costLines: Array<{ description: string; amount: number }>
+}
 
 export interface DeltaRecord {
   class: DeltaClass
@@ -126,6 +145,8 @@ export interface DeltaRecord {
   poNumber?: string | null
   currency?: string | null
   lines: DeltaLine[]
+  /** A freight PO (`apply-freight-po`): what to copy and how it is valued. */
+  freight?: FreightPlan
 }
 
 export interface DeltaSnapshot {
@@ -135,6 +156,8 @@ export interface DeltaSnapshot {
   adjustments: Array<{ row: QxAdjustmentListRow; detail: QxAdjustmentDetail | null; items: QxAdjustmentItem[] }>
   transfers: Array<{ row: QxTransferListRow; detail: QxTransferDetail | null }>
   purchaseOrders: QxPurchaseOrder[]
+  /** Every goods PO a freight PO in the window is linked to (by Qoblex id), whatever its age: its receipts decide how the freight is valued. */
+  linkedGoodsPos: Record<string, QxPurchaseOrder>
   /** Qoblex users by id, read once each (GET /v1/users/{id}); a user that could not be read is absent. */
   users: Record<string, QxUser>
   /** Ids of pre-cutoff transfers IMS has recorded as not having left their source at the cut-off. */

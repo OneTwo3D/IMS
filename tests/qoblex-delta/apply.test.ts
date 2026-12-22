@@ -31,6 +31,7 @@ function fakePorts(options: { fail?: Set<string>; skip?: Set<string>; throws?: S
     applyAdjustment: write('adj'),
     applyNewPurchaseOrder: write('po'),
     applyReceipt: write('grn'),
+    applyFreightPurchaseOrder: write('frt'),
     applyTransfer: write('tr'),
     recordObservation: async (k, id, _rev, cutoff) => { observed.push(`${k}:${id}`); table.set(`${k}:${id}`, { sourceKind: k, sourceId: id, sourceRevision: null, imsRef: cutoff.toISOString() }) },
   }
@@ -159,7 +160,7 @@ function body(source: string, name: string): string {
 test('HELD OUTBOUND: in every action the sync calls, each stock-push enqueue and cache refresh is skipped for the system actor, and every permission check is', () => {
   const guard = /system\?\.systemImportToken !== SYSTEM_IMPORT/
   const targets: Array<[string, string[]]> = [
-    ['app/actions/purchase-orders.ts', ['receivePurchaseOrder', 'advancePoStatus']],
+    ['app/actions/purchase-orders.ts', ['receivePurchaseOrder', 'advancePoStatus', 'createFreightPo']],
     ['app/actions/transfers.ts', ['createTransfer', 'dispatchTransfer', 'receiveTransfer']],
     ['app/actions/suppliers.ts', ['createSupplier']],
   ]
@@ -208,4 +209,43 @@ test('RECEIPT FX: the action honours a receipt instant ONLY for a system actor, 
 test('TABLE CLASS: the exactly-once table may hold rows during a resume or rehearsal (it grows after go-live)', async () => {
   const { TABLE_CLASSES } = await import('../../lib/first-load/apply/table-classes.ts')
   assert.equal(TABLE_CLASSES.qoblex_delta_applied?.kind, 'CONFIG_ALLOWED')
+})
+
+// ---- freight POs ----------------------------------------------------------------------------------------------------------------------------------------------------
+const freightRec = (over: Partial<DeltaRecord> = {}): DeltaRecord => rec({ class: 'apply-freight-po', kind: 'freight-po', sourceId: '300', number: 'F300', fingerprint: 'fp1', evidence: { createdAt: '2026-12-20T11:00:00Z' }, ...over })
+
+test('FREIGHT: applied after the receipts (its goods are in IMS by then), once, and an edit afterwards is reported, not applied', async () => {
+  const { ports, calls } = fakePorts()
+  const records = [freightRec(), rec({ class: 'apply-receipt', kind: 'goods-receipt', sourceId: '4', evidence: { authorizedAt: '2026-12-21T10:00:00Z' } }), rec({ class: 'apply-new-po', kind: 'purchase-order', sourceId: '2', fingerprint: 'f', evidence: { createdAt: '2026-12-22T11:00:00Z' } })]
+  assert.deepEqual((await applyRecords(records, ports, CUT)).map((o) => o.status), ['applied', 'applied', 'applied'])
+  assert.deepEqual(calls, ['po:2', 'grn:4', 'frt:300'])
+  const again = await applyRecords(records, ports, CUT)
+  assert.deepEqual(again.map((o) => o.status), ['already-applied', 'already-applied', 'already-applied'])
+  assert.equal(calls.length, 3)
+  const edited = await applyRecords([freightRec({ fingerprint: 'fp2' })], ports, CUT)
+  assert.equal(edited[0].status, 'changed-after-apply')
+  assert.equal(calls.length, 3)
+})
+test('FREIGHT: a goods PO that is not in IMS skips the record with its reason and it is retried (and applied) on the next run', async () => {
+  let present = false
+  const { ports, table } = fakePorts()
+  const inner = ports.applyFreightPurchaseOrder
+  ports.applyFreightPurchaseOrder = async (r, revision) => (present ? inner(r, revision) : { ok: false, skip: true, reason: 'the goods purchase order G200 is not in IMS yet' })
+  const first = await applyRecords([freightRec()], ports, CUT)
+  assert.equal(first[0].status, 'skipped')
+  assert.match(first[0].reason ?? '', /not in IMS yet/)
+  assert.equal(table.size, 0)
+  present = true
+  assert.equal((await applyRecords([freightRec()], ports, CUT))[0].status, 'applied')
+})
+test('FREIGHT port (source pins): writes through createFreightPo under the system actor, and records the freight row and a link row per goods PO', () => {
+  const port = read('lib/qoblex-delta/apply-ims.ts')
+  assert.match(port, /createFreightPo\(\{[\s\S]*?\}, system, \{ reference: rec\.number, fxRateAsOf: createdAt \}\)/)
+  assert.match(port, /is not in IMS yet`\)/)
+  assert.match(port, /record\(tx, 'freight-po', rec\.sourceId, revision, rec\.number\)/)
+  assert.match(port, /record\(tx, 'freight-link', rec\.sourceId, revision, [^\n]*, g\.id\)/)
+  const action = body(read('app/actions/purchase-orders.ts'), 'createFreightPo')
+  assert.match(action, /const sys = session === null \? systemOptions : undefined/)
+  assert.doesNotMatch(action, /skipRecalculation/)
+  assert.doesNotMatch(port, /skipRecalculation|link-only/)
 })

@@ -74,8 +74,18 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
   }
   log(`users read=${authorIds.size}`)
 
-  const poList = await client.getPaged<QxPurchaseOrder>('/v1/purchase_orders', 'lines', { expand: 'supplier,grns,line_items.product_variant' })
+  const poList = await client.getPaged<QxPurchaseOrder>('/v1/purchase_orders', 'lines', { expand: 'supplier,grns,line_items.product_variant,related_orders' })
   const purchaseOrders = poList.records.filter((po) => after(po.created_at, cutoff) || after(po.last_updated_at, cutoff))
+  // The goods POs a freight PO in the window is linked to (read from the same walk: no extra request), of any age.
+  const byId = new Map(poList.records.map((po) => [po.id, po]))
+  const linkedGoodsPos: DeltaSnapshot['linkedGoodsPos'] = {}
+  for (const po of purchaseOrders) {
+    if (po.type !== 'FreightPO') continue
+    for (const related of po.related_orders ?? []) {
+      const goods = related.id != null ? byId.get(related.id) : undefined
+      if (goods) linkedGoodsPos[String(goods.id)] = goods
+    }
+  }
   const receipts: DeltaSnapshot['receipts'] = []
   for (const po of purchaseOrders) {
     for (const summary of po.good_receipts ?? []) {
@@ -88,6 +98,17 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
       receipts.push({ poId: po.id, poNumber: po.number ?? null, summary, detail })
     }
   }
+  // The linked goods POs outside the window: their receipts are dated by authorisation time too (the list's received_at is editable), so their details are read as well.
+  // These receipts are never classified as receipts of their own (only POs in the window are); they only date the goods PO for the freight rules.
+  const inWindow = new Set(purchaseOrders.map((po) => po.id))
+  for (const goods of Object.values(linkedGoodsPos)) {
+    if (inWindow.has(goods.id)) continue
+    for (const summary of goods.good_receipts ?? []) {
+      if (summary.status === 'Draft') continue
+      const detail = await client.get<QxGoodsReceiptDetail>(`/v1/purchase_orders/${goods.id}/goods_receipt_notes/${summary.id}`)
+      receipts.push({ poId: goods.id, poNumber: goods.number ?? null, summary, detail })
+    }
+  }
   log(`purchase_orders listed=${poList.count} kept=${purchaseOrders.length} receipts=${receipts.length}`)
-  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
+  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, linkedGoodsPos, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
 }

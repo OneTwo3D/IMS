@@ -11,7 +11,7 @@ import type { DeltaClass, DeltaRecord } from './types'
  *   - A port that throws or refuses fails that one record only; nothing else is held back and nothing is half-recorded as applied.
  *   - Transfers seen not to have left their source at the cut-off are RECORDED (an observation row), so a later completion can be copied.
  */
-export type PortResult = { ok: true; imsRef: string } | { ok: false; skip: boolean; reason: string }
+export type PortResult = { ok: true; imsRef: string; /** Reported as the outcome's reason although it was applied (e.g. a freight PO copied without revaluing a layer). */ note?: string } | { ok: false; skip: boolean; reason: string }
 
 export interface AppliedRow { sourceKind: string; sourceId: string; sourceRevision: string | null; imsRef: string | null }
 
@@ -21,6 +21,8 @@ export interface ApplyPorts {
   applyAdjustment(record: DeltaRecord, revision: string | null): Promise<PortResult>
   applyNewPurchaseOrder(record: DeltaRecord, revision: string | null): Promise<PortResult>
   applyReceipt(record: DeltaRecord, revision: string | null): Promise<PortResult>
+  /** A freight PO: creates it, links it to its goods PO(s) and (mode `revalue` only) spreads its cost; records the freight row and one link row per goods PO. */
+  applyFreightPurchaseOrder(record: DeltaRecord, revision: string | null): Promise<PortResult>
   applyTransfer(record: DeltaRecord, revision: string | null): Promise<PortResult>
   /** Records an observation row (no IMS write), bound to the cut-off it was observed against; an existing row bound to another cut-off is re-bound to this one. */
   recordObservation(sourceKind: 'transfer-at-cutoff' | 'adjustment-draft-at-cutoff', sourceId: string, revision: string | null, cutoff: Date): Promise<void>
@@ -31,7 +33,7 @@ export interface ApplyOutcome { class: DeltaClass; kind: DeltaRecord['kind']; so
 
 /** The revision stored for a record: a PO's fingerprint of its lines (its last_updated_at moves with every receipt), the revision stamp for everything else. */
 export function revisionOf(record: DeltaRecord): string | null {
-  return record.kind === 'purchase-order' ? record.fingerprint ?? null : record.revision
+  return record.kind === 'purchase-order' || record.kind === 'freight-po' ? record.fingerprint ?? null : record.revision
 }
 
 /** The instant a goods receipt was booked in Qoblex: its authorisation time, or its received_at when that is missing (the classification already chose between them). Null if neither reads as a date. */
@@ -49,10 +51,10 @@ function eventTime(record: DeltaRecord): number {
   return Number.isNaN(ms) ? 0 : ms
 }
 
-/** Applies in dependency order: new POs, then adjustments, receipts and transfers by event time (ties: Qoblex id). */
+/** Applies in dependency order: new POs, then adjustments, receipts and transfers by event time (ties: Qoblex id), freight POs last (their goods POs and the receipts on them are in IMS by then). */
 export function applyOrder(records: DeltaRecord[]): DeltaRecord[] {
   const apply = records.filter((r) => r.class.startsWith('apply-'))
-  const rank = (r: DeltaRecord) => (r.class === 'apply-new-po' ? 0 : 1)
+  const rank = (r: DeltaRecord) => (r.class === 'apply-new-po' ? 0 : r.class === 'apply-freight-po' ? 2 : 1)
   return [...apply].sort((a, b) => rank(a) - rank(b) || eventTime(a) - eventTime(b) || Number(a.sourceId) - Number(b.sourceId))
 }
 
@@ -60,6 +62,7 @@ const PORT_BY_CLASS = {
   'apply-adjustment': 'applyAdjustment',
   'apply-new-po': 'applyNewPurchaseOrder',
   'apply-receipt': 'applyReceipt',
+  'apply-freight-po': 'applyFreightPurchaseOrder',
   'apply-transfer': 'applyTransfer',
 } as const
 
@@ -108,7 +111,7 @@ export async function applyRecords(records: DeltaRecord[], ports: ApplyPorts, cu
         continue
       }
       const result = await ports[PORT_BY_CLASS[r.class as keyof typeof PORT_BY_CLASS]](r, revision)
-      if (result.ok) done(r, 'applied', null, result.imsRef)
+      if (result.ok) done(r, 'applied', result.note ?? null, result.imsRef)
       else done(r, result.skip ? 'skipped' : 'failed', result.reason)
     } catch (error) {
       // The message of an action refusal names a SKU, a reference or an amount, never a person; nothing is half-recorded because the ports record the row only after the write.

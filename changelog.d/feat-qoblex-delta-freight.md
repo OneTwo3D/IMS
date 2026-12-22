@@ -1,0 +1,6 @@
+### Qoblex delta sync copies freight POs and links them to their goods PO (inventory)
+- `qoblex-delta-sync --apply` now also copies each Qoblex freight PO created after the opening-stock cut-off as an IMS FREIGHT purchase order linked to the goods PO it is spread over (read from the Qoblex `related_orders` landed-cost link). When the goods PO was fully received before the cut-off, partly received at it, or linked to several goods POs, it is report-only and nothing is written or linked (the opening value came from Qoblex and may already include the freight, and a landed-cost link cannot be kept out of later revaluations); goods receipts are dated by authorisation time, and a freight cost line without a price or quantity is report-only; when the goods PO is not in IMS yet it is skipped and retried next run. Each freight PO and each link is applied once, and a later edit in Qoblex is reported, not re-applied. Outbound stays held.
+- A resumed freight PO (the order already exists under its reference) is recorded as synced only when its supplier, currency and cost lines match the Qoblex order; otherwise it is reported with the mismatched field and not recorded.
+- The freight purchase order action (`createFreightPo`) gained an optional system-actor context for this; the operator form is unchanged.
+
+Docs: docs/first-load-apply.md (Qoblex delta sync, Freight POs).
