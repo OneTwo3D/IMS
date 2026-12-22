@@ -12,12 +12,12 @@
  */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 
-import { pgBinDir } from './real-postgres-cluster'
+import { pgBinDir, WATCHDOG } from './real-postgres-cluster'
 
 const FIXTURE = 'tests/scripts/fixtures/starts-a-cluster-and-waits.fixture.ts'
 const ARGS = ['--import', './tests/temp-dir-sentinel.ts', '--import', 'tsx', FIXTURE]
@@ -99,4 +99,44 @@ test('a harness killed with SIGKILL leaves no running cluster, and a live runner
     }
     rmSync(mine, { recursive: true, force: true })
   }
+})
+
+/**
+ * The watchdog's removal rule, driven on the shipped script with a stand-in `pg_ctl` (it only removes the pid file, as a
+ * successful stop does) and a runner that does not exist. The "postmaster" is a real process in the state under test.
+ */
+async function runWatchdogOver(script: string): Promise<{ state: string; removed: boolean }> {
+  const root = mkdtempSync(join(tmpdir(), 'watchdog-rule-'))
+  // The shell prints its child's pid and then becomes a `sleep`, which never reaps: a child that has exited stays a zombie.
+  const parent = spawn('/bin/sh', ['-c', `${script} & echo $!; exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
+  let pid = 0
+  try {
+    pid = await new Promise<number>((resolve) => parent.stdout!.once('data', (chunk) => resolve(Number(String(chunk).trim()))))
+    const stateOf = () => readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^[\s\S]*\) /, '')[0]!
+    const wanted = script === 'true' ? 'Z' : 'S'
+    const deadline = Date.now() + 10_000
+    while (stateOf() !== wanted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    const data = join(root, 'pg', 'data')
+    mkdirSync(data, { recursive: true })
+    writeFileSync(join(data, 'postmaster.pid'), `${pid}\n`)
+    const pgctl = join(root, 'pg_ctl')
+    writeFileSync(pgctl, '#!/bin/sh\nrm "$2/postmaster.pid"\n', { mode: 0o755 })
+    const state = stateOf()
+    const run = spawnSync('/bin/sh', ['-c', WATCHDOG, 'watchdog', '999999999', '1', data, pgctl], { timeout: 20_000 })
+    assert.equal(run.status, 0)
+    assert.equal(existsSync(join(data, 'postmaster.pid')), false, 'precondition: the stand-in stop ran')
+    return { state, removed: !existsSync(join(root, 'pg')) }
+  } finally {
+    if (pid > 0 && script !== 'true') process.kill(pid, 'SIGKILL')
+    parent.kill('SIGKILL')
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+test('the watchdog removes the directory of a stopped postmaster that is left as a zombie', async () => {
+  assert.deepEqual(await runWatchdogOver('true'), { state: 'Z', removed: true })
+})
+
+test('the watchdog keeps the directory while the process named by the pid file is still running', async () => {
+  assert.deepEqual(await runWatchdogOver('sleep 60'), { state: 'S', removed: false })
 })
