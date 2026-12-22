@@ -557,16 +557,21 @@ export interface HeldSessionOptions {
  * nothing about the timeout it is named for. `Infinity` and `NaN` are worse and quieter: node
  * clamps both to 1ms with a runtime warning nobody reads, so a test that meant "never time out"
  * gets "time out immediately" and a test that meant "wait a long time" gets the same. A negative
- * value is clamped the same way. Every one of those is a guard that appears to be exercised and is
+ * value is clamped the same way, and so is a finite one above node's timer ceiling. Every one of
+ * those is a guard that appears to be exercised and is
  * not, which is precisely the defect class this file was written to close, so they are refused at
  * the boundary by name rather than being allowed to produce a green run.
  */
+/** The longest delay node's timers honour; anything above it is clamped to 1ms. */
+const MAX_TIMER_MS = 2_147_483_647
+
 function boundMs(name: string, value: number | undefined, fallback: number): number {
   if (value === undefined) return fallback
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > MAX_TIMER_MS) {
     throw new TypeError(
-      `holdSession: ${name} must be a positive, finite number of milliseconds, not ${String(value)} `
-      + '— a zero, negative, NaN or Infinite bound does not lengthen or disable the guard, it fires it at once',
+      `holdSession: ${name} must be a positive, finite number of milliseconds no greater than ${MAX_TIMER_MS}, `
+      + `not ${String(value)} — a zero, negative, NaN, Infinite or over-large bound does not lengthen or `
+      + 'disable the guard, it fires it at once',
     )
   }
   return value

@@ -399,6 +399,8 @@ test('holdSession refuses a bound that would silently disable the guard it names
     ['negative', -1],
     ['NaN', Number.NaN],
     ['Infinity', Number.POSITIVE_INFINITY],
+    // Finite, and clamped to 1ms all the same.
+    ['above the timer ceiling', 2_147_483_648],
   ]
   for (const [label, value] of vacuous) {
     await assert.rejects(
@@ -412,4 +414,14 @@ test('holdSession refuses a bound that would silently disable the guard it names
       `a ${label} watchdog bound must be refused by name`,
     )
   }
+})
+
+test('holdSession accepts a bound of exactly the timer ceiling', { timeout: 15_000 }, async () => {
+  await withStandInPsql(LATE_WRITER, async () => {
+    const held = await holdSession(STAND_IN_CLUSTER, 'imsuser', 'a-password', 'one_two_inventory', {
+      handshakeMs: 2_147_483_647,
+      watchdogMs: 2_147_483_647,
+    })
+    assert.match((await held.finish()).stdout, /still-authenticated/)
+  })
 })
