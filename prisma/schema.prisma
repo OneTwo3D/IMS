@@ -559,6 +559,13 @@ model DocumentTemplate {
   @@map("document_templates")
 }
 
+/// Which way a reason may move stock. Scrap lists offer only reasons that can reduce it.
+enum AdjustmentReasonDirection {
+  REDUCES
+  ADDS
+  BOTH
+}
+
 /// Configurable reasons for stock adjustments, each optionally linked to an accounting account.
 /// accountCode is connector-agnostic: it is the account code in whichever accounting system
 /// (Xero today) is currently active.
@@ -566,6 +573,7 @@ model AdjustmentReason {
   id              String   @id @default(cuid())
   name            String
   accountCode     String?  @map("account_code")
+  direction       AdjustmentReasonDirection @default(BOTH)
   sortOrder       Int      @default(0)
   active          Boolean  @default(true)
   createdAt       DateTime @default(now())

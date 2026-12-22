@@ -57,7 +57,7 @@ When adjustment reasons are configured, a single adjustment requires one (a bulk
 - Sample / promotional use
 - Opening stock
 
-Adjustment reasons are **configurable in Settings**. You can add, rename, or remove reasons to match your business processes.
+Adjustment reasons are **configurable in Settings**. You can add, rename, or remove reasons to match your business processes. Each reason has a **Stock effect** (**Reduces stock**, **Adds stock** or **Both**) that decides only whether the scrap lists (Goods in and the handheld scanner) offer it; stock adjustments, counts and imports list every active reason.
 
 ### Xero Account Mapping
 
@@ -136,7 +136,7 @@ The **Goods in** page is for the person at the bench who sorts what has just arr
 
 - **Not enough stock.** If someone else has reserved or moved the units since the list loaded, the move is refused with the quantity available and nothing is moved.
 - **Pressing twice is safe.** Each press carries a one-off key. If the reply is lost and you press again, the stock moves once and both presses report success.
-- **Scrap.** **Scrap** writes the quantity off. **A reason is required** (the active stock adjustment reasons), and a note is optional. It needs the stock adjust permission.
+- **Scrap.** **Scrap** writes the quantity off. **A reason is required** (the active stock adjustment reasons that can reduce stock: those set to **Reduces stock** or **Both** in Settings > Inventory, so a reason such as "Found stock" is not offered), and a note is optional. The handheld scanner offers the same list. It needs the stock adjust permission.
 - The page works on a phone-width screen.
 
 A warehouse run by a 3PL cannot be used here: use a normal [warehouse transfer](#warehouse-transfers) so the warehouse system is told what to expect.

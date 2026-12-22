@@ -54,7 +54,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `PUT /products/:id/barcode` | `{ barcode, moveFromProductId?, requestId? }` | `{ barcode, warning?, requestId? }` |
 | `GET /goods-in` | | `{ warehouse: { id, code, name } \| null, items: GoodsInItem[] }` |
 | `POST /moves` | `{ requestId, productId, qty, fromWarehouseId, toWarehouseId }` | `{ requestId, reference, replayed }` |
-| `POST /moves` | `{ requestId, scrap: true, productId, qty, fromWarehouseId, reasonId, note? }` | `{ requestId, replayed }` |
+| `POST /moves` | `{ requestId, scrap: true, productId, qty, fromWarehouseId, reasonId, note? }` | `{ requestId, replayed }`; a `reasonId` that is inactive or only adds stock is `422 refused` (a `requestId` already booked still replays) |
 | `GET /pos/expected` | | `{ items: ExpectedPo[] }`: goods orders sent, shipped or partly received, into warehouses the IMS runs itself; earliest expected first, undated last |
 | `GET /pos/:id` | | `PoForReceipt` |
 | `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |

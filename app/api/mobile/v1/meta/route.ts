@@ -1,6 +1,7 @@
 import packageJson from '@/package.json'
 import { getGoodsInTargets } from '@/app/actions/goods-in'
 import { db } from '@/lib/db'
+import { SCRAP_REASON_WHERE } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { hasPermission } from '@/lib/permissions'
 import { getGoodsInWarehouse } from '@/lib/domain/inventory/goods-in-warehouse'
 import { mobileRoute } from '@/lib/mobile/route'
@@ -12,7 +13,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
   const [goodsIn, moveTargets, scrapReasons] = await Promise.all([
     getGoodsInWarehouse(),
     hasPermission(ctx.session.user.role, 'stock_control') ? getGoodsInTargets() : Promise.resolve([]),
-    db.adjustmentReason.findMany({ where: { active: true }, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+    db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
   ])
   return {
     apiVersion: 1,

@@ -6,6 +6,8 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
 import { adjustStock } from '@/app/actions/stock'
+import { ADDS_ONLY_SCRAP_REFUSAL, canReduceStock, SCRAP_REASON_WHERE } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { quickMove, type QuickMoveInput, type QuickMoveResult } from '@/lib/domain/inventory/quick-move'
 import {
   GOODS_IN_WAREHOUSE_KEY,
@@ -73,6 +75,12 @@ export async function moveStock(input: QuickMoveInput): Promise<QuickMoveResult>
   return result
 }
 
+/** The reasons the Goods in page offers for a write-off: active ones that can reduce stock. */
+export async function getScrapReasons(): Promise<{ id: string; name: string }[]> {
+  await requirePermission('stock_control')
+  return db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })
+}
+
 const scrapSchema = z.object({
   requestKey: z.string().min(1).max(100),
   productId: z.string().min(1),
@@ -96,6 +104,12 @@ export async function scrapStock(input: {
   if (!parsed.success) return { ok: false, code: 'refused', message: parsed.error.issues[0]?.message ?? 'Invalid scrap request.' }
   const { requestKey, productId, warehouseId, qty, reasonId, note } = parsed.data
   if (!reasonId.trim()) return { ok: false, code: 'refused', message: 'Choose a reason.' }
+  const reason = await db.adjustmentReason.findUnique({ where: { id: reasonId }, select: { direction: true } })
+  if (reason && !canReduceStock(reason.direction)) {
+    // A request already booked is answered by adjustStock as a replay (or a conflict), whatever the reason says now.
+    const booked = await db.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestKey) }, select: { id: true } })
+    if (!booked) return { ok: false, code: 'refused', message: ADDS_ONLY_SCRAP_REFUSAL }
+  }
 
   const formData = new FormData()
   formData.set('productId', productId)

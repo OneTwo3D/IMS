@@ -1,8 +1,7 @@
 import type { Metadata } from 'next'
 import { AccessDenied } from '@/components/auth/access-denied'
 import { authorizePage } from '@/lib/auth/server'
-import { getActiveAdjustmentReasons } from '@/app/actions/stock'
-import { getGoodsInContents, getGoodsInTargets } from '@/app/actions/goods-in'
+import { getGoodsInContents, getGoodsInTargets, getScrapReasons } from '@/app/actions/goods-in'
 import { GoodsInClient } from './goods-in-client'
 
 export const metadata: Metadata = { title: 'Goods in' }
@@ -14,7 +13,7 @@ export default async function GoodsInPage() {
   const [contents, targets, reasons] = await Promise.all([
     getGoodsInContents(),
     getGoodsInTargets(),
-    getActiveAdjustmentReasons(),
+    getScrapReasons(),
   ])
 
   return <GoodsInClient initialContents={contents} targets={targets} reasons={reasons} />
