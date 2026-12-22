@@ -697,6 +697,72 @@ test(
         assert.equal(after.staleReclaimCount, 0, 'a first claim is not a reclaim')
       })
 
+      await t.test('two stale holders that both deliver after the park each leave their note on the row', async () => {
+        const { processPendingEmailOutbox } = await import('@/lib/email-outbox')
+        const client = laneHarnessClient(lane)
+        const t0 = new Date('2026-09-10T12:00:00.000Z')
+        const id = `two-notes-${randomUUID()}`
+        await seed(lane, `two-notes-${randomUUID()}`, [{ id, status: 'PENDING', createdAt: t0 }], t0)
+        const logged: string[] = []
+
+        /** One drain whose sender, if entered, holds until released. */
+        const worker = (at: Date) => {
+          let entered!: () => void
+          let release!: () => void
+          const sending = new Promise<void>((resolve) => { entered = resolve })
+          const released = new Promise<void>((resolve) => { release = resolve })
+          const done = drainWith(processPendingEmailOutbox, {
+            client,
+            now: () => at,
+            prepareQueuedEmail: noPrepare,
+            logActivity: async (entry) => { logged.push(entry.action) },
+            async sendEmail() {
+              entered()
+              await released
+              return { success: true }
+            },
+          })
+          return { sending, release, done }
+        }
+
+        const a = worker(t0)
+        await a.sending
+        const b = worker(new Date(t0.getTime() + RECLAIM_AFTER_MS))
+        await b.sending
+        const c = await worker(new Date(t0.getTime() + 2 * RECLAIM_AFTER_MS)).done
+        assert.equal(c.parked, 1, 'PRECONDITION: the third drain parked the row while A and B still hold stale claims')
+
+        // Hold the row so that BOTH workers read the park text before either note is written: their note UPDATEs queue on this lock.
+        await lane.sql.query('BEGIN')
+        try {
+          await lane.sql.query('SELECT 1 FROM "email_outbox" WHERE id = $1 FOR NO KEY UPDATE', [id])
+          a.release()
+          b.release()
+          const deadline = Date.now() + 20_000
+          for (;;) {
+            // The stats view is a snapshot held for the transaction: clear it, or the count never moves.
+            await lane.sql.query('SELECT pg_stat_clear_snapshot()')
+            const waiting = await lane.sql.query(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%email_outbox%'`,
+            )
+            if (waiting.rows[0].n === 2) break
+            assert.ok(Date.now() < deadline, `both note writes should be waiting on the row lock; saw ${waiting.rows[0].n}`)
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          }
+        } finally {
+          await lane.sql.query('COMMIT')
+        }
+        await Promise.all([a.done, b.done])
+
+        const row = await lane.db.emailOutbox.findUniqueOrThrow({ where: { id } })
+        const lastError = String(row.lastError)
+        assert.equal(row.status, 'PARKED_SEND_CAP')
+        assert.match(lastError, /^Parked at the send cap/, 'the park text stays in front')
+        assert.equal(lastError.match(/DELIVERED after the park/g)?.length, 2, `one note per delivered copy: ${lastError}`)
+        assert.equal(logged.filter((action) => action === 'email_outbox_delivered_after_park').length, 2)
+      })
+
       await t.test('o3d-hpeg: a PARKED row still holds its reference — a second row for it is refused', async () => {
         const { queueEmail } = await import('@/lib/email-outbox')
         const reference = `cap-slot-${randomUUID().slice(0, 8)}`

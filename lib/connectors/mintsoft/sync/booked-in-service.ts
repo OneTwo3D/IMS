@@ -211,8 +211,31 @@ function formatReceiptReference(externalAsnId: string, poReference: string): str
   return `MS-${normalizedAsnId}-${poReference}`.slice(0, 100)
 }
 
-async function markEventFailed(eventId: string, error: string): Promise<void> {
-  await scheduleWebhookRetry(eventId, 'failed', error)
+/** The event's state as this run found it, before it did any work. */
+type SeenEventState = { processingStatus: string; processingAttempts: number }
+
+/**
+ * Every retry-state write goes through here, and only lands on an event that is still as this run found it: not processed, with
+ * the same status and attempt count. Nothing claims an event, so the sweeper, a re-check and an approval can work one at once; a
+ * write that was keyed on the id alone could mark a processed event as failed, undo a review or a dead-letter, or put a
+ * discarded event back on the schedule. A LOST RACE WRITES NOTHING: whoever moved the row has recorded its own outcome, and
+ * every state it can have left is terminal, waits for an operator, or is picked up again. So two runs that fail side by side
+ * spend one attempt, not two.
+ */
+async function writeEventRetryState(
+  eventId: string,
+  seen: SeenEventState,
+  data: Partial<WebhookRetryUpdate>,
+): Promise<void> {
+  const written = await db.wmsInboundReceiptEvent.updateMany({
+    where: { id: eventId, processedAt: null, processingStatus: seen.processingStatus, processingAttempts: seen.processingAttempts },
+    data,
+  })
+  if (written.count === 0) console.warn(`[mintsoft-booked-in] event ${eventId}: retry state not written, another run moved the event on`)
+}
+
+async function markEventFailed(eventId: string, seen: SeenEventState, error: string): Promise<void> {
+  await scheduleWebhookRetry(eventId, seen, 'failed', error)
 }
 
 /** How long an event waits after a no-login refusal before the sweeper tries again. */
@@ -224,18 +247,12 @@ export const LOGIN_REFUSED_RETRY_DELAY_MS = 30 * 60 * 1000
  * perfectly processable once a key exists. The event stays in the retry ladder at its current attempt count and
  * is tried again later; an operator-visible warning says what to do.
  */
-/** The one guard every write to an event's state carries: an event an operator DISCARDED is never moved again (compare-and-set on the status). */
-const NOT_DISCARDED = { processingStatus: { not: WMS_INBOUND_EVENT_PROCESSING_STATUS.discarded } } as const
-
-async function markEventLoginRefused(eventId: string, message: string, now = new Date()): Promise<void> {
-  await db.wmsInboundReceiptEvent.updateMany({
-    where: { id: eventId, ...NOT_DISCARDED },
-    data: {
-      processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
-      nextRetryAt: new Date(now.getTime() + LOGIN_REFUSED_RETRY_DELAY_MS),
-      deadLetteredAt: null,
-      lastError: message,
-    },
+async function markEventLoginRefused(eventId: string, seen: SeenEventState, message: string, now = new Date()): Promise<void> {
+  await writeEventRetryState(eventId, seen, {
+    processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
+    nextRetryAt: new Date(now.getTime() + LOGIN_REFUSED_RETRY_DELAY_MS),
+    deadLetteredAt: null,
+    lastError: message,
   })
 }
 
@@ -246,15 +263,12 @@ export { HELD_UNKNOWN_ASN_MARKER }
 /** How long an event for an unknown ASN waits (creation held) before the sweeper looks again. It spends none of the retry ladder. */
 export const HELD_UNKNOWN_ASN_RETRY_DELAY_MS = 6 * 60 * 60 * 1000
 
-async function markEventUnknownAsnHeld(eventId: string, message: string, now = new Date()): Promise<void> {
-  await db.wmsInboundReceiptEvent.updateMany({
-    where: { id: eventId, ...NOT_DISCARDED },
-    data: {
-      processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
-      nextRetryAt: new Date(now.getTime() + HELD_UNKNOWN_ASN_RETRY_DELAY_MS),
-      deadLetteredAt: null,
-      lastError: message,
-    },
+async function markEventUnknownAsnHeld(eventId: string, seen: SeenEventState, message: string, now = new Date()): Promise<void> {
+  await writeEventRetryState(eventId, seen, {
+    processingStatus: WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
+    nextRetryAt: new Date(now.getTime() + HELD_UNKNOWN_ASN_RETRY_DELAY_MS),
+    deadLetteredAt: null,
+    lastError: message,
   })
 }
 
@@ -288,8 +302,8 @@ async function endFxWaitEpisode(eventId: string): Promise<void> {
   })
 }
 
-async function markEventPending(eventId: string, reason: string): Promise<void> {
-  await scheduleWebhookRetry(eventId, 'pending', normalizePendingReason(reason))
+async function markEventPending(eventId: string, seen: SeenEventState, reason: string): Promise<void> {
+  await scheduleWebhookRetry(eventId, seen, 'pending', normalizePendingReason(reason))
 }
 
 function reviewErrorMessage(dryRun: BookedInDryRun): string {
@@ -411,20 +425,11 @@ export function buildMintsoftWebhookReplayForAsnWhere(externalAsnId: string) {
 
 async function scheduleWebhookRetry(
   eventId: string,
+  seen: SeenEventState,
   kind: WebhookRetryKind,
   message: string,
 ): Promise<void> {
-  const event = await db.wmsInboundReceiptEvent.findUnique({
-    where: { id: eventId },
-    select: {
-      processingAttempts: true,
-    },
-  })
-
-  await db.wmsInboundReceiptEvent.updateMany({
-    where: { id: eventId, ...NOT_DISCARDED },
-    data: buildMintsoftWebhookRetryUpdate(kind, message, event?.processingAttempts ?? 0),
-  })
+  await writeEventRetryState(eventId, seen, buildMintsoftWebhookRetryUpdate(kind, message, seen.processingAttempts))
 }
 
 export async function processBookedInEvent(
@@ -438,6 +443,7 @@ export async function processBookedInEvent(
       externalAsnId: true,
       processedAt: true,
       processingStatus: true,
+      processingAttempts: true,
     },
   })
 
@@ -461,7 +467,7 @@ export async function processBookedInEvent(
 
   if (!event.externalAsnId) {
     const error = 'Webhook payload did not include an ASN id'
-    await markEventFailed(event.id, error)
+    await markEventFailed(event.id, event, error)
     return {
       status: 'failed',
       eventId: event.id,
@@ -2370,7 +2376,7 @@ export async function processBookedInEvent(
       const pendingReason = normalizePendingReason(processed.pendingReason ?? `ASN ${event.externalAsnId ?? 'unknown'} is not mapped yet`)
       await endFxWaitEpisode(event.id)
       if (processed.heldUnknownAsn) {
-        await markEventUnknownAsnHeld(event.id, pendingReason)
+        await markEventUnknownAsnHeld(event.id, event, pendingReason)
         if (shouldEmitWarning(`mintsoft-booked-in-unknown-asn-held:${event.id}`)) await logActivity({
           entityType: 'SYNC',
           entityId: event.id,
@@ -2388,7 +2394,7 @@ export async function processBookedInEvent(
           reason: pendingReason,
         }
       }
-      await markEventPending(event.id, pendingReason)
+      await markEventPending(event.id, event, pendingReason)
       return {
         status: 'pending',
         eventId: event.id,
@@ -2457,7 +2463,7 @@ export async function processBookedInEvent(
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Mintsoft booked-in processing failed'
     if (isWmsLoginRefusal(error)) {
-      await markEventLoginRefused(event.id, message)
+      await markEventLoginRefused(event.id, event, message)
       // One warning per event per hour: the retry is spaced, but an operator needs to see it, not a row per try.
       if (shouldEmitWarning(`mintsoft-booked-in-key-expired:${event.id}`)) await logActivity({
         entityType: 'SYNC',
@@ -2499,7 +2505,7 @@ export async function processBookedInEvent(
       })
     }
     if (fxWait && !fxWait.capped) {
-      await markEventLoginRefused(event.id, message)
+      await markEventLoginRefused(event.id, event, message)
       if (shouldEmitWarning(`mintsoft-booked-in-fx-waiting:${event.id}`)) await logActivity({
         entityType: 'SYNC',
         entityId: event.id,
@@ -2518,7 +2524,7 @@ export async function processBookedInEvent(
         transientFxRefusal: true,
       }
     }
-    await markEventFailed(event.id, message)
+    await markEventFailed(event.id, event, message)
     await logActivity({
       entityType: 'SYNC',
       entityId: event.id,

@@ -18,8 +18,8 @@ mock.module('@/lib/db', {
       wmsInboundReceiptEvent: {
         findUnique: async (args: { select: Record<string, boolean> }) =>
           args.select.processedAt
-            ? { id: 'e1', externalAsnId: 'ASN-1', processedAt: null }
-            : { processingAttempts: attempts },
+            ? { id: 'e1', externalAsnId: 'ASN-1', processedAt: null, processingStatus: 'PENDING', processingAttempts: attempts }
+            : null,
         update: async ({ data }: { data: Record<string, unknown> }) => { updates.push(data); return {} },
         // Step 3b (MED-6): a failure for another reason ends the episode of waits on the purchase rate (a no-op here: nothing was waiting).
         updateMany: async ({ data, where }: { data: Record<string, unknown>; where?: Record<string, unknown> }) => { if (where && 'processingStatus' in where) updates.push(data); return { count: 1 } },
