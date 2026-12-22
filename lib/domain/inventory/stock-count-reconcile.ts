@@ -1,6 +1,6 @@
 /**
  * Writing and stamping stock count lines, inside the caller's transaction. Shared by the Stock Counts page actions
- * (app/actions/stock-counts.ts) and the handheld scanner's line save (stock-count-scan.ts).
+ * (app/actions/stock-counts.ts) and the handheld scanner's line save (lib/mobile/stock-counts.ts).
  * Lock order everywhere: the count row, then the warehouse's stock-level rows.
  */
 import { Prisma } from '@/app/generated/prisma/client'
