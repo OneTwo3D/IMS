@@ -72,7 +72,7 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
   const searchRef = useRef<HTMLInputElement>(null)
 
   // The search runs on the server (debounced); the stock of each match arrives with it and is kept for the lines.
-  const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8 })
+  const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8, excludeIds: lines.map((l) => l.productId) })
   const stockLevels = picker.stockLevels
 
   function stockAt(productId: string, warehouseId: string): StockLevelEntry {

@@ -55,7 +55,7 @@ export function PoMarginThresholdSetting({ initial, categories }: Props) {
   }
 
   async function searchProducts() {
-    setProductMatches(await searchProductsForMarginOverride(productQuery))
+    setProductMatches(await searchProductsForMarginOverride(productQuery, productRows.map((r) => r.id)))
   }
 
   const rowEditor = (rows: OverrideRow[], setRows: (r: OverrideRow[]) => void, noun: string) => (

@@ -248,7 +248,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
     : null
   // The replacement search runs on the server (debounced, two characters or more), so the order page never loads the catalogue. The
   // same rules as before apply: sellable stocked products, each starting at its price on this order's basis.
-  const exchangePicker = useProductPickerSearch('exchange', exchangeSearch.trim().length < 2 ? '' : exchangeSearch, { limit: 8 })
+  const exchangePicker = useProductPickerSearch('exchange', exchangeSearch.trim().length < 2 ? '' : exchangeSearch, { limit: 8, excludeIds: exchangeLines.map((l) => l.productId) })
   const exchangeMatches = buildExchangeCatalogue(exchangePicker.results, { pricesIncludeVat: order.pricesIncludeVat, taxRatePercent: order.taxRatePercent, fxRateToBase: order.fxRateToBase })
     .filter((p) => !exchangeLines.some((l) => l.productId === p.id))
   function handleConfirm() {

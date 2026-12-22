@@ -101,7 +101,7 @@ export function BulkAdjustmentDialog({ warehouses, reasons, onClose, reasonCostR
   }, [missingKey])
 
   // The search runs on the server (debounced): the page no longer loads the catalogue into the browser.
-  const picker = useProductPickerSearch('stock-adjustment', search, { limit: 8 })
+  const picker = useProductPickerSearch('stock-adjustment', search, { limit: 8, excludeIds: lines.map((l) => l.productId) })
   const searchResults = picker.results.filter((p) => !lines.some((l) => l.productId === p.id))
 
   function addProduct(p: PickerProduct) {

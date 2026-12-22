@@ -9,6 +9,7 @@ import { ProductForm } from '@/components/inventory/product-form'
 import { HsProposalPanel } from '@/components/inventory/hs-proposal-panel'
 import { StockActions } from '@/components/inventory/stock-actions'
 import { StockTransferForm } from '@/components/inventory/stock-transfer-form'
+import { canOfferProductTransfer } from '@/lib/inventory/transfer-offer'
 import { LeaveEditLink } from '@/components/inventory/leave-edit-link'
 import { resolveProductPageEditMode } from '@/lib/inventory/product-page-mode'
 import { StockAdjustmentForm } from '@/components/inventory/stock-adjustment-form'
@@ -448,8 +449,12 @@ export default async function ProductDetailPage({
                 reasonCostRequired={reasonCostRequired}
               />
             ) : null}
-            transferForm={product.type !== 'VARIABLE' && product.type !== 'NON_INVENTORY' && product.type !== 'KIT'
-              && warehouses.length >= 2 && !!session && hasPermission(session.user.role, 'stock_control.transfer') ? (
+            transferForm={canOfferProductTransfer({
+              type: product.type,
+              lifecycleStatus: product.lifecycleStatus,
+              warehouseCount: warehouses.length,
+              mayTransfer: !!session && hasPermission(session.user.role, 'stock_control.transfer'),
+            }) ? (
               <StockTransferForm
                 productId={product.id}
                 sku={product.sku}
