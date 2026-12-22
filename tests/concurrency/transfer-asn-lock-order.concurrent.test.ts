@@ -2284,3 +2284,97 @@ test(
     )
   },
 )
+
+// ---------------------------------------------------------------------------
+// THE RETIRED-ASN CREDIT FOLD (`reconcileRetiredAsnCredit`, goods orders).
+//
+// The fold holds the order's cost layers (step 6) through the landed-cost revaluation scope and writes
+// `wms_asn_line_maps` (step 4). It once took the layers first and the line rows implicitly on its first
+// UPDATE, a 6 -> 4 inversion. The counter-party below is a session taking the global order the way a
+// receipt does: the ASN header (3) and line row (4), then the order's cost layer (6). It is a raw
+// session rather than the real alignment or book-in because those take the purchase order row first,
+// which the fold also holds, so they could not reach the ASN rows while the fold is under way.
+// ---------------------------------------------------------------------------
+
+test(
+  'the retired-ASN credit fold QUEUES behind a holder of the ASN rows that then takes the cost layer, instead of deadlocking',
+  { skip: !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1' },
+  async () => {
+    const databaseUrl = loadEnv()
+    const world = await seedPurchaseAsnWorld('retired')
+    const { db, product, warehouse } = world
+    const { reconcileRetiredAsnCredit } = await import('@/app/actions/purchase-orders')
+
+    // What an alignment leaves on an ASN that was then retired: units on the shelf with a cost layer,
+    // credited to the ASN line, `qtyReceived` still zero, the header closed.
+    const order = await world.addPurchaseOrderAsn('retired', LINE_QTY)
+    const layer = await db.costLayer.create({
+      data: {
+        productId: product.id,
+        warehouseId: warehouse.id,
+        receivedQty: `${LINE_QTY}.000000`,
+        remainingQty: `${LINE_QTY}.000000`,
+        unitCostBase: UNIT_COST,
+        poLineId: order.poLineId,
+      },
+      select: { id: true },
+    })
+    await db.stockLevel.update({
+      where: { productId_warehouseId: { productId: product.id, warehouseId: warehouse.id } },
+      data: { quantity: { increment: LINE_QTY } },
+      select: { productId: true },
+    })
+    await db.wmsAsnLineMap.update({
+      where: { id: order.asnLineMapId },
+      data: { qtyAccountedViaSnapshot: `${LINE_QTY}.0000` },
+    })
+    await db.wmsAsnMap.update({ where: { id: order.asnId }, data: { closedAt: new Date() } })
+
+    const holder = await rawSession(databaseUrl)
+    const probe = await rawSession(databaseUrl)
+    try {
+      const holderPid = await backendPid(holder)
+      await holder.query('BEGIN')
+      await holder.query('SELECT id FROM wms_asn_maps WHERE id = $1 FOR UPDATE', [order.asnId]) // 3
+      await holder.query('SELECT id FROM wms_asn_line_maps WHERE id = $1 FOR UPDATE', [order.asnLineMapId]) // 4
+
+      let folded: Awaited<ReturnType<typeof reconcileRetiredAsnCredit>> | null = null
+      const folding = reconcileRetiredAsnCredit(order.poId).then((result) => { folded = result })
+
+      await waitForBlockedBackend(probe, {
+        blockedBy: [holderPid],
+        waitingOn: /wms_asn_(line_)?maps/i,
+        describe: 'retired-ASN fold tripwire',
+      })
+
+      // THE SECOND HALF OF THE CYCLE. If the fold already holds the layer, this closes it and
+      // PostgreSQL aborts one of the two with 40P01.
+      let holderError: unknown = null
+      try {
+        await holder.query('SELECT id FROM cost_layers WHERE id = $1 FOR UPDATE', [layer.id]) // 6
+        await holder.query('COMMIT')
+      } catch (error) {
+        holderError = error
+        await holder.query('ROLLBACK')
+      }
+      await folding
+
+      assert.equal(
+        holderError,
+        null,
+        `the session holding the ASN rows could not take the cost layer: ${String(holderError)}`,
+      )
+      const outcome = folded as Awaited<ReturnType<typeof reconcileRetiredAsnCredit>> | null
+      assert.equal(outcome?.success, true, `the fold must queue and then succeed: ${JSON.stringify(outcome)}`)
+      assert.equal(outcome?.foldedQty, LINE_QTY)
+      const line = await db.purchaseOrderLine.findUniqueOrThrow({
+        where: { id: order.poLineId },
+        select: { qtyReceived: true },
+      })
+      assert.equal(Number(line.qtyReceived), LINE_QTY, 'the credit was folded into the received quantity')
+    } finally {
+      await holder.end().catch(() => {})
+      await probe.end().catch(() => {})
+    }
+  },
+)
