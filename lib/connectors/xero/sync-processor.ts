@@ -3122,6 +3122,7 @@ async function reportUnrecordedXeroWrite(input: {
  * row can re-arm it. So:
  *  - the row holds the id: hand the job back, and the next attempt takes the already-posted short-circuit;
  *  - no id, and the row is seen FAILED: bury the job, which an operator's retry of the row re-arms.
+ *  - no id, and the row is seen SYNCED: the record committed and only its acknowledgement was lost, so the job is done.
  * Anything else stays locked and nothing is sent. Best-effort: the database has just been refusing writes.
  */
 async function releaseOutboxJobAfterUnrecordedWrite(job: IntegrationOutboxRow, syncLogId: string, externalId: string | undefined): Promise<void> {
@@ -3132,6 +3133,8 @@ async function releaseOutboxJobAfterUnrecordedWrite(job: IntegrationOutboxRow, s
       await deferOutboxWithoutSpendingAnAttempt(db, job, `Xero accepted ${externalId}; IMS still has to finish recording it`, 0)
     } else if (row?.status === 'FAILED') {
       await markXeroOutboxPermanent(job, row.errorMessage ?? `Xero accepted accounting sync log ${syncLogId} and returned no id`)
+    } else if (row?.status === 'SYNCED') {
+      await markXeroOutboxSuccess(job)
     }
   } catch (error) {
     console.error(`[xero-sync] outbox job ${job.id} for sync log ${syncLogId} could not be released; it stays locked`, error)
@@ -5454,7 +5457,7 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
           //    and the burial is safe to attempt because nothing here says the pool is unavailable.
           //  • pool-exhausted / record-failed (o3d-xl63 r3): the record would not go in. The
           //    ROW says what happens next: seen to hold the id, the job is handed back; seen FAILED with
-          //    no id, it is buried (releaseOutboxJobAfterUnrecordedWrite). Otherwise it stays locked:
+          //    no id, it is buried; seen SYNCED with no id, it is done (releaseOutboxJobAfterUnrecordedWrite). Otherwise it stays locked:
           //    `accounting.post` is `unsafe-to-replay`, so a locked job is never reclaimed.
           if (persisted.reason === 'not-recorded') {
             await markXeroOutboxPermanent(job, persisted.evidence)

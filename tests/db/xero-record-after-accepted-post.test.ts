@@ -154,6 +154,29 @@ for (const outbox of ['true', 'false']) {
     assert.equal(await jobStatusOf(d, row.id), outbox === 'true' ? 'SUCCEEDED' : null, 'the job is not left locked: a locked accounting.post job is never reclaimed')
   })
 
+  test(`NO ID AND ACKNOWLEDGEMENT LOST EVERY TIME, outbox runner ${outbox}: the row stays SYNCED, its job is done and nothing is sent again`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    useRunner(t, outbox, d, tag)
+    t.after(async () => { returnNoId = false })
+    posts = 0
+    returnNoId = true
+    const row = await seed(d, `${tag}-noidack`)
+    const ack = loseAcknowledgement(d, 3)
+    try {
+      await d.processor.processPendingXeroSync()
+    } finally {
+      ack.restore()
+    }
+    assert.equal(ack.lost(), 3)
+    const sync = await syncOf(d, row.id)
+    assert.equal(sync.status, 'SYNCED', String(sync.errorMessage))
+    assert.equal(sync.externalTransactionId, null)
+    assert.equal(await jobStatusOf(d, row.id), outbox === 'true' ? 'SUCCEEDED' : null, 'the committed record finishes the job')
+    await d.processor.processPendingXeroSync()
+    assert.equal(posts, 1)
+  })
+
   test(`DETERMINISTIC ERROR, outbox runner ${outbox}: the id is saved, nothing is posted again, and the row ends FAILED saying Xero holds it`, { skip }, async (t) => {
     const d = await deps()
     const tag = tagOf()
