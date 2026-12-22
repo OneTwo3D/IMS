@@ -166,7 +166,7 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
       <section className="max-w-sm space-y-3">
         <h2 className="text-lg font-medium">Set scanner PIN</h2>
         <p className="text-sm text-muted-foreground">
-          With a PIN you can sign in on a scanner you paired and act with your own role instead of the scanner default (Warehouse). A scanner with "Ask for a PIN" off ignores PIN sign-in. 6 to 12 digits, not all the same and not a straight run. Setting a new PIN signs you out of scanners.
+          With a PIN you can sign in on a scanner you paired and act with your own role instead of the scanner default (Warehouse). A scanner with &quot;Ask for a PIN&quot; off ignores PIN sign-in. 6 to 12 digits, not all the same and not a straight run. Setting a new PIN signs you out of scanners.
         </p>
         <Label htmlFor="mobile-pin">New PIN</Label>
         <Input id="mobile-pin" type="password" inputMode="numeric" autoComplete="new-password" value={pin} onChange={(event) => setPin(event.target.value)} />
