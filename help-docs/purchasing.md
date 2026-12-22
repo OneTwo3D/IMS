@@ -154,7 +154,7 @@ An order can be edited from **Draft** through **Partially Received**: click **Ed
 |---|---|
 | Notes, supplier reference, expected delivery | Always editable. |
 | Destination warehouse | Editable unless a warehouse ASN is open (book it in or retire it first). |
-| Supplier, currency, exchange rate, VAT rate | Fixed. Receipts, bills and ASNs were costed and posted in them. To change them, return or close the order and raise a new one. |
+| Supplier, currency, exchange rate, VAT rate, **Prices incl. VAT** | Fixed. Receipts, bills and ASNs were costed and posted in them. To change them, return or close the order and raise a new one. |
 | A line that has been received, billed or returned | Keeps its price, discount and VAT, and cannot be removed. Its quantity cannot go below what was received, billed or returned. |
 | Quantity on any other line | Editable (an increase is always allowed). To drop the quantity still due on a part-received line, set it to the quantity received. |
 | A line with an open warehouse ASN | Its quantity cannot be reduced and it cannot be removed until the ASN is booked in or retired. |

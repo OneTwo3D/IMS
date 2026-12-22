@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -124,4 +125,10 @@ test('an alignment credit a webhook has since ABSORBED is not counted twice (Cod
   assert.equal(line.landed.qtyNumber, 40)
   const { plan } = planTransferPartialReceipt([line], [{ lineId: 'l1', qty: 100 }])
   assert.deepEqual(plan, [{ lineId: 'l1', receiveQty: 60 }])
+})
+
+test('the transfer list reads the outstanding quantity from the server and never subtracts qtyReceived itself', () => {
+  const source = readFileSync('app/(dashboard)/stock-control/transfers/transfer-list.tsx', 'utf8')
+  assert.doesNotMatch(source, /qty\)?\s*(-|>(?!=))\s*(Number\()?line\.qtyReceived/)
+  assert.match(source, /const remaining = line\.outstandingQty/)
 })

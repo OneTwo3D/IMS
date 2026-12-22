@@ -284,6 +284,22 @@ test('a live ASN refuses Close, Cancel, a line reduction, a removal and a wareho
   assert.equal(up.success, true, String(up.error))
   assert.deepEqual((await poState(po)).lines.map((l) => l.qty).sort(), [12, 7].sort())
 
+  // "Prices incl. VAT" is fixed once the order is amended in place: an ASN alone is enough (no line is received or billed).
+  const stored = async () => db.purchaseOrder.findUniqueOrThrow({
+    where: { id: po.poId },
+    select: { pricesIncludeVat: true, subtotalForeign: true, taxForeign: true, totalForeign: true, lines: { select: { unitCostForeign: true, totalForeign: true, taxForeign: true }, orderBy: { id: 'asc' } } },
+  })
+  const before = await stored()
+  const flip = await updatePurchaseOrder(po.poId, editFor(po, [{ qty: 12, price: 3 }, { qty: 7, price: 3 }], { pricesIncludeVat: true }))
+  assert.equal(flip.success, false)
+  assert.match(flip.error ?? '', /"Prices incl\. VAT" cannot be changed/)
+  assert.deepEqual(await stored(), before, 'the refused amend moved nothing')
+  // An omitted flag means the stored one, on a VAT-inclusive order too.
+  await db.purchaseOrder.update({ where: { id: po.poId }, data: { pricesIncludeVat: true } })
+  const omitted = await updatePurchaseOrder(po.poId, editFor(po, [{ qty: 12 }, { qty: 7 }], { pricesIncludeVat: undefined }))
+  assert.equal(omitted.success, true, String(omitted.error))
+  assert.equal((await stored()).pricesIncludeVat, true)
+
   // Retire the ASN (closedAt set): the order can now be closed.
   await db.wmsAsnMap.update({ where: { id: asn.asnId }, data: { closedAt: new Date() } })
   const closed = await advancePoStatus(po.poId, 'CLOSED')
@@ -318,6 +334,33 @@ for (const status of ['RFQ_SENT', 'QUOTE_RECEIVED', 'PO_SENT', 'SHIPPED'] as con
     assert.equal(Number(row.totalForeign), 90)
   })
 }
+
+test('a new order counts only the additional costs it stores (above zero) in its freight figure and totals', SKIP, async () => {
+  const { createPurchaseOrder } = await actions()
+  const { db } = await import('@/lib/db')
+  const seeded = await seedPo('cr-freight', [1])
+  const { supplierId } = await db.purchaseOrder.findUniqueOrThrow({ where: { id: seeded.poId }, select: { supplierId: true } })
+  const reference = `${seeded.tag}-freight`
+  const cost = (amountForeign: number) => ({ description: `cost ${amountForeign}`, amountForeign, vatable: true, distributionMethod: 'BY_VALUE' as const })
+  const created = await createPurchaseOrder({
+    reference,
+    supplierId,
+    currency: 'GBP',
+    pricesIncludeVat: false,
+    taxRateValue: 0.2,
+    additionalCosts: [cost(10), cost(-4), cost(0)],
+    lines: [{ productId: seeded.lines[0]!.productId, sku: seeded.lines[0]!.sku, productName: 'x', qty: 2, unitCostForeign: 5 }],
+  })
+  assert.equal(created.success, true, String(created.error))
+  const row = await db.purchaseOrder.findUniqueOrThrow({
+    where: { reference },
+    select: { subtotalForeign: true, taxForeign: true, totalForeign: true, directFreightForeign: true, directFreightBase: true, freightCostLines: { select: { amountForeign: true } } },
+  })
+  assert.deepEqual(row.freightCostLines.map((c) => Number(c.amountForeign)), [10])
+  assert.equal(Number(row.directFreightForeign), 10)
+  assert.equal(Number(row.directFreightBase), 10)
+  assert.equal(Number(row.totalForeign), Number(row.subtotalForeign) + Number(row.taxForeign) + 10)
+})
 
 test('terminal and fully-received orders cannot be edited', SKIP, async () => {
   const { updatePurchaseOrder } = await actions()
@@ -699,7 +742,10 @@ test('an amend refuses a currency change and keeps the stored VAT convention', S
   const currency = await updatePurchaseOrder(po.poId, editFor(po, [{ qty: 100 }, { qty: 10 }], { currency: 'USD' }))
   assert.equal(currency.success, false)
   assert.match(currency.error ?? '', /supplier, currency, exchange rate and VAT cannot be changed/)
-  const ok = await updatePurchaseOrder(po.poId, editFor(po, [{ qty: 100 }, { qty: 12 }], { pricesIncludeVat: false }))
+  const convention = await updatePurchaseOrder(po.poId, editFor(po, [{ qty: 100 }, { qty: 12 }], { pricesIncludeVat: false }))
+  assert.equal(convention.success, false)
+  assert.match(convention.error ?? '', /"Prices incl\. VAT" cannot be changed/)
+  const ok = await updatePurchaseOrder(po.poId, editFor(po, [{ qty: 100 }, { qty: 12 }], { pricesIncludeVat: true }))
   assert.equal(ok.success, true, String(ok.error))
   const row = await db.purchaseOrder.findUniqueOrThrow({ where: { id: po.poId }, select: { pricesIncludeVat: true } })
   assert.equal(row.pricesIncludeVat, true, 'the VAT convention the receipts were costed under is not rewritten by an amend')
@@ -745,7 +791,7 @@ test('a return on an order stranded in PARTIALLY_RETURNED by an older return reo
 // UNCHANGED SAVE OF A VAT-INCLUSIVE, HEADER-DISCOUNTED ORDER AFTER RECEIPT
 // ───────────────────────────────────────────────────────────────────────────────────────────────
 
-test('an unchanged save of a VAT-inclusive, header-discounted order after receipt leaves every money field identical (net-price request and gross-price request)', SKIP, async () => {
+test('an unchanged save of a VAT-inclusive, header-discounted order after receipt leaves every money field identical; a request with the other VAT setting is refused', SKIP, async () => {
   const { updatePurchaseOrder } = await actions()
   const { db } = await import('@/lib/db')
   const po = await seedPo('ed-incl-disc', [2])
@@ -775,15 +821,17 @@ test('an unchanged save of a VAT-inclusive, header-discounted order after receip
   const before = await money()
   assert.match(before, /"totalForeign":"108"/, 'precondition: 120 gross less 12 gross discount is 108')
 
-  // The form as it was before (net prices, convention flag false) and as it is now (gross prices, the stored flag).
+  // Net prices with the flag turned off are refused; the form sends gross prices with the stored flag.
   const netRequest = { currency: 'GBP', pricesIncludeVat: false, taxRateValue: 0.2, taxRateName: 'Test VAT 20', orderDiscountForeign: 12, orderDiscountStr: '12',
     lines: [{ poLineId: line.poLineId, productId: line.productId, sku: line.sku, productName: 'incl', qty: 2, unitCostForeign: 50 }] } as Edit
   const grossRequest = { ...netRequest, pricesIncludeVat: true, lines: [{ ...netRequest.lines![0]!, unitCostForeign: 60 }] } as Edit
-  for (const request of [netRequest, grossRequest]) {
-    const result = await updatePurchaseOrder(po.poId, request)
-    assert.equal(result.success, true, String(result.error))
-    assert.equal(await money(), before, 'every stored money field, header and line, is unchanged by an unchanged save')
-  }
+  const refused = await updatePurchaseOrder(po.poId, netRequest)
+  assert.equal(refused.success, false)
+  assert.match(refused.error ?? '', /"Prices incl\. VAT" cannot be changed/)
+  assert.equal(await money(), before)
+  const result = await updatePurchaseOrder(po.poId, grossRequest)
+  assert.equal(result.success, true, String(result.error))
+  assert.equal(await money(), before, 'every stored money field, header and line, is unchanged by an unchanged save')
 })
 
 test('a discounted received line whose quantity is raised: the stored discount scales, the reloaded form price is the entered one, an unchanged re-save is accepted, and the export shows the scaled discount', SKIP, async () => {
