@@ -173,7 +173,7 @@ export function StockCountsClient({
                   onVarianceTab={setVarianceTab}
                   onVarianceSort={setVarianceSort}
                   onChanged={refresh}
-                  onStale={() => router.refresh()}
+                  onStale={() => { setNotice(null); router.refresh() }}
                 />
               ))}
             </TableBody>

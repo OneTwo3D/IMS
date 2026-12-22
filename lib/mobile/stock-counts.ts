@@ -147,7 +147,8 @@ async function startingLinesTx(tx: Prisma.TransactionClient, warehouseId: string
     await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${warehouseId} ORDER BY "productId", "warehouseId" FOR UPDATE`
   }
   const levels = await tx.stockLevel.findMany({
-    where: { warehouseId, ...(productIds ? { productId: { in: productIds } } : {}) },
+    // Again under the lock: a picked product that sold out in between is not asked for.
+    where: { warehouseId, ...(productIds ? { productId: { in: productIds }, quantity: { gt: 0 } } : {}) },
     select: { productId: true, quantity: true, product: { select: { sku: true, lifecycleStatus: true } } },
     orderBy: { product: { sku: 'asc' } },
   })
