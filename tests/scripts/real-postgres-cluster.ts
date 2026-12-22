@@ -264,11 +264,13 @@ const running = (): Set<Running> => {
  *   - the cluster's own `postmaster.pid` is gone: it was stopped normally, so the watchdog exits and touches nothing;
  *   - the runner that started the cluster is gone (no such pid, or the pid now has a different start time, i.e. it was
  *     reused): `pg_ctl -D <that data directory> -m fast stop`, then removes `<root>/<name>` (data, socket, log) only if the stop succeeded and the postmaster is gone.
+ *     Gone includes a zombie (`/proc` state Z): where PID 1 does not reap orphans the stopped postmaster stays in the process
+ *     table and `kill -0` keeps succeeding, though it has exited.
  * It only ever names the one data directory this module created, and it checks that directory's own pid file first, so
  * another run's live cluster (whose runner is alive) and any Postgres the tests did not create are never touched. It is
  * started only in a test process (see running()), like the rest of the backstop.
  */
-const WATCHDOG = [
+export const WATCHDOG = [
   'runner=$1; stamp=$2; data=$3; pgctl=$4',
   'stamp_of() { sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f20; }',
   'while :; do',
@@ -281,7 +283,8 @@ const WATCHDOG = [
   '"$pgctl" -D "$data" -m fast -w -t 60 stop >/dev/null 2>&1 || exit 0',
   '# Remove the directory only after a successful stop AND once the postmaster is demonstrably gone; otherwise leave it.',
   '[ ! -f "$data/postmaster.pid" ] || exit 0',
-  '[ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || exit 0',
+  'state_of() { sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f1; }',
+  '[ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || [ "$(state_of "$pid")" = Z ] || exit 0',
   '[ "$(basename "$data")" = data ] && rm -rf "$(dirname "$data")"',
   'exit 0',
 ].join('\n')

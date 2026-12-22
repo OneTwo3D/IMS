@@ -58,6 +58,8 @@ const state = {
   checks: [] as Array<Record<string, unknown>>,
   /** Runs while a ledger is being read: where a concurrent worker moves rows between the confirmation and the write. */
   duringProbe: null as null | (() => void),
+  /** Runs once, after the next findMany has taken its snapshot: a row that moves between a read and the write. */
+  afterNextFindMany: null as null | (() => void),
 }
 
 const SELECTABLE = new Set(['id', 'type', 'referenceType', 'referenceId', 'payload', 'status', 'connector', 'attemptRevision'])
@@ -108,9 +110,13 @@ function syncLogClient(txLabel: string) {
       const hit = state.rows.filter((row) => matches(row, where))
       if (orderBy) hit.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
       state.events.push({ kind: 'findMany', detail: hit.map((row) => row.id).join(','), tx: txLabel })
-      return hit.map((row) => Object.fromEntries(
+      const snapshot = hit.map((row) => Object.fromEntries(
         Object.keys(select).map((field) => [field, (row as unknown as Record<string, unknown>)[field]]),
       ))
+      const after = state.afterNextFindMany
+      state.afterNextFindMany = null
+      after?.()
+      return snapshot
     },
     updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
       const hit = state.rows.filter((row) => matches(row, where))
@@ -242,6 +248,7 @@ function seed(connector: string) {
   state.probes = new Map()
   state.probeCalls = []
   state.history = []
+  state.afterNextFindMany = null
 }
 
 const statusOf = (id: string) => state.rows.find((r) => r.id === id)?.status
@@ -760,3 +767,92 @@ for (const noRow of [undefined, null]) test(`xero: "Retry All" (row id ${noRow})
   assert.match(String(result.error), /failed after you confirmed/)
   assert.equal(statusOf('p0'), 'FAILED')
 })
+
+/**
+ * THE RETRY OF A FOLLOW-UP UNDER THE PRODUCER-SIDE HOLD. A bill attachment and an invoice note carry no date of their own: their
+ * business-event time is the dated row they were raised from, found through `sourceEntryId`. Both places the retry asks the hold
+ * (the selected candidates, and the row that turned FAILED after the candidate read) must hand that resolved date to the decision.
+ * Without it every follow-up reads as undated and is refused for good.
+ */
+const HOLD_ENV = {
+  PRODUCER_HOLD_ENFORCED_DESTINATIONS: 'xero,woocommerce',
+  XERO_WRITE_ALLOWED_TENANT: '4f7f0c6e-1111-4222-8333-944455556666',
+  XERO_WRITES_LIVE_FROM: '2026-01-01T00:00:00Z',
+  WC_WRITEBACK_ALLOWED_ORIGIN: 'https://shop.example.test',
+  WC_WRITES_LIVE_FROM: '2026-01-01T00:00:00Z',
+}
+
+async function underHold<T>(fn: () => Promise<T>): Promise<T> {
+  const saved = Object.keys(HOLD_ENV).map((key) => [key, process.env[key]] as const)
+  Object.assign(process.env, HOLD_ENV)
+  try { return await fn() } finally {
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value }
+  }
+}
+
+type ChainLink = { id: string; type: string; status: string; payload: Record<string, unknown> }
+
+const FOLLOW_UP_CHAINS: Array<{ type: string; referenceType: string; chain: (date: string) => ChainLink[] }> = [
+  {
+    type: 'BILL_ATTACHMENT',
+    referenceType: 'PurchaseInvoice',
+    chain: (date) => [
+      { id: 'bill', type: 'PURCHASE_INVOICE', status: 'SYNCED', payload: { date } },
+      { id: 'follow-up', type: 'BILL_ATTACHMENT', status: 'FAILED', payload: { accountingInvoiceId: 'xero-bill', sourceEntryId: 'bill' } },
+    ],
+  },
+  {
+    type: 'WC_INVOICE_NOTE',
+    referenceType: 'SalesOrder',
+    chain: (date) => [
+      { id: 'invoice', type: 'SALES_INVOICE', status: 'SYNCED', payload: { date } },
+      { id: 'pdf', type: 'INVOICE_PDF', status: 'SYNCED', payload: { sourceEntryId: 'invoice' } },
+      { id: 'follow-up', type: 'WC_INVOICE_NOTE', status: 'FAILED', payload: { sourceEntryId: 'pdf' } },
+    ],
+  },
+]
+
+function seedChain(followUp: (typeof FOLLOW_UP_CHAINS)[number], date: string) {
+  seed('xero')
+  state.rows = followUp.chain(date).map((link) => ({
+    ...link, connector: 'xero', referenceType: followUp.referenceType, referenceId: 'doc-1',
+    // Created after the live-from instant, so the writer-side cut-off does not decide any case here.
+    createdAt: new Date('2026-03-01T00:00:00Z'), attemptRevision: 1,
+  }))
+}
+
+const RETRY_PATHS: Array<{ path: string; run: (retry: RetryFn) => ReturnType<RetryFn> }> = [
+  { path: 'the per-row retry', run: (retry) => retry('follow-up') },
+  { path: 'Retry All', run: (retry) => retry() },
+  {
+    path: 'the per-row retry of a row that failed after the candidate read',
+    run: (retry) => {
+      const target = state.rows.find((r) => r.id === 'follow-up')!
+      target.status = 'PROCESSING'
+      state.afterNextFindMany = () => { target.status = 'FAILED' }
+      return retry('follow-up')
+    },
+  },
+]
+
+for (const followUp of FOLLOW_UP_CHAINS) {
+  for (const { path, run } of RETRY_PATHS) {
+    test(`xero: under the producer hold, ${path} of a ${followUp.type} is judged by its dated parent`, async () => {
+      const retry = await load(ACTIONS[0])
+      await underHold(async () => {
+        seedChain(followUp, '2026-05-30')
+        const live = await run(retry)
+        assert.equal(live.error, undefined)
+        assert.equal(live.reset, 1, 'the parent is after the live-from instant, so the follow-up is re-queued')
+        assert.equal(statusOf('follow-up'), 'PENDING')
+
+        // CONTROL: the hold really is in force on this path. A parent before the live-from instant holds the follow-up.
+        seedChain(followUp, '2025-12-31')
+        const held = await run(retry)
+        assert.equal(held.reset, 0)
+        assert.equal(held.success, false)
+        assert.equal(statusOf('follow-up'), 'FAILED')
+      })
+    })
+  }
+}

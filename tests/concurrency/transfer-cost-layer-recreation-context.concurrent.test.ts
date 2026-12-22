@@ -37,8 +37,8 @@ function probeSku(label: string) {
 }
 
 /**
- * A short collision-free token for `warehouses.code`, which is UNIQUE and only 20
- * characters wide.
+ * A short collision-free token for `warehouses.code`, which is UNIQUE and plain TEXT: it has no width
+ * limit, so nothing here is truncated.
  *
  * The code used to be `probeSku(label).slice(0, 20)`. `Date.now()` is thirteen
  * digits whose LEADING digits do not change for years, so for any label long enough
@@ -50,7 +50,7 @@ function probeSku(label: string) {
  */
 function probeCode() {
   const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`
-  return `R6C${uid}`.toUpperCase().slice(0, 20)
+  return `R6C${uid}`.toUpperCase()
 }
 
 /** A product + warehouse + one source cost layer to build snapshot slices against. */

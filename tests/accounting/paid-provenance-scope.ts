@@ -25,6 +25,10 @@ import { createSourceGraph, type Declaration, type ModuleGraph } from '../securi
  *   * the top-level declaration that holds the reference becomes tainted in its turn, so a caller of a
  *     wrapper of a wrapper is in scope too.
  *
+ * A top-level ALIAS (`export const findReversed = detectPaymentReversals`) is the detector under
+ * another name, not a use of it: declaring one puts the file in `reaching` only, while whoever calls
+ * or passes the alias is referencing the detector and is `direct`.
+ *
  * Unresolvable names are not guessed at: the graph answers null for anything it cannot follow, which
  * here means "not reachable", so the census can only be wider than the text match, never narrower.
  * A dynamic `import('./helper')` of a module holding a tainted declaration counts as reaching it (the
@@ -35,13 +39,14 @@ import { createSourceGraph, type Declaration, type ModuleGraph } from '../securi
 export type DetectorSeed = { file: string; name: string }
 
 export type ReversalScope = {
-  /** Files that reference the detector itself — directly, aliased, through a namespace or a re-export. */
+  /** Files that use the detector itself — directly, aliased, through a namespace or a re-export. Declaring an alias is not a use. */
   direct: string[]
   /** `direct` plus every file that reaches the detector through a wrapper, to any depth. */
   reaching: string[]
 }
 
-type Ref = { file: string; holders: string[]; target: Declaration }
+/** `alias`: the reference is the whole initializer of a top-level `const alias = ...`. */
+type Ref = { file: string; holders: string[]; target: Declaration; alias?: string }
 /** `await import('./x')` / `import('./x').then(...)`: the module is reachable but no single name is. */
 type DynamicRef = { file: string; holders: string[]; targetFile: string }
 
@@ -90,9 +95,9 @@ function collectRefs(graph: ModuleGraph, file: string, fileSet: Set<string>): { 
   const dynamic: DynamicRef[] = []
   for (const statement of sf.statements) {
     const holders = declaredNames(statement)
-    const consider = (expr: ts.Expression): void => {
+    const consider = (expr: ts.Expression, alias?: string): void => {
       const target = graph.resolveCallTarget(file, expr)
-      if (target) refs.push({ file, holders, target })
+      if (target) refs.push({ file, holders, target, alias })
     }
     const visit = (n: ts.Node): void => {
       if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) {
@@ -111,7 +116,9 @@ function collectRefs(graph: ModuleGraph, file: string, fileSet: Set<string>): { 
         let init: ts.Expression = n.initializer
         while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isNonNullExpression(init)
           || ts.isSatisfiesExpression(init)) init = init.expression
-        if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) consider(init)
+        if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) {
+          consider(init, n.parent.parent === statement && ts.isIdentifier(n.name) ? n.name.text : undefined)
+        }
       } else if (ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) {
         // `{ detect }` / `{ run: detect }` — stored in an object, called later.
         const value = ts.isPropertyAssignment(n) ? n.initializer : n.name
@@ -133,10 +140,24 @@ export function reversalScope(graph: ModuleGraph, seed: DetectorSeed): ReversalS
   const direct = new Set<string>()
   const reaching = new Set<string>()
 
-  for (const r of refs) {
-    if (r.target.file === seed.file && r.target.name === seed.name) {
-      direct.add(r.file)
+  // The detector's own name plus every top-level alias of it, and of those aliases.
+  const detectorNames = new Set<string>(tainted)
+  const aliasFiles = new Set<string>()
+  for (let grew = true; grew;) {
+    grew = false
+    for (const r of refs) {
+      if (r.alias === undefined || !detectorNames.has(`${r.target.file}::${r.target.name}`)) continue
+      const key = `${r.file}::${r.alias}`
+      if (!detectorNames.has(key)) { detectorNames.add(key); aliasFiles.add(r.file); grew = true }
     }
+  }
+  for (const r of refs) {
+    if (r.alias === undefined && detectorNames.has(`${r.target.file}::${r.target.name}`)) direct.add(r.file)
+  }
+  // The name a dynamic import binds is not followed, so importing an alias's module that way counts as
+  // using the detector: otherwise neither file would be held to the direct rule.
+  for (const d of dynamicRefs) {
+    if (aliasFiles.has(d.targetFile)) direct.add(d.file)
   }
 
   let changed = true

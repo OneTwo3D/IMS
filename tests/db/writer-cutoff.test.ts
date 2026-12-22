@@ -462,7 +462,7 @@ test('RETIREMENT is idempotent and honest about a second sibling: a mirror is le
 })
 
 async function seedLinkedOrder(d: Deps, tag: string, paidAt: Date, link: Record<string, unknown>) {
-  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`.slice(0, 20), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const order = await d.db.salesOrder.create({
     data: {
       orderNumber: `WCO-${tag}`, status: 'PROCESSING', paidAt, shipFromWarehouseId: warehouse.id, customerName: 'Pat Example', customerEmail: 'pat@example.com',
@@ -933,7 +933,7 @@ test('SERVER IDENTITY on a real connection: it is readable by an ordinary role, 
 
 const MS_ENV_KEYS = ['PRODUCER_HOLD_ENFORCED_DESTINATIONS', 'MINTSOFT_WRITE_ALLOWED', 'MINTSOFT_WRITES_LIVE_FROM']
 async function seedMintsoftOrder(d: Deps, tag: string, paidAt: Date) {
-  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`.slice(0, 20), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const connection = await d.db.wmsConnection.create({ data: { connector: 'mintsoft', label: tag, active: true }, select: { id: true } })
   const binding = await d.db.externalWmsBinding.create({
     data: { connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${tag}`, active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date() },

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import test, { mock } from 'node:test'
+import ts from 'typescript'
 
 import {
   PREFERENCE_KEYS_BY_SCREEN,
@@ -11,6 +12,8 @@ import {
 } from '@/lib/domain/settings/writable-setting-keys'
 import { RESERVED_SETTING_KEYS } from '@/lib/domain/settings/reserved-setting-keys'
 import { WC_SETTINGS_VERSION_KEY } from '@/lib/connectors/woocommerce/sync-lock'
+import { WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY } from '@/lib/connectors/woocommerce/sync/product-pull-exclusions'
+import { WC_STOCK_BASELINE_KEY } from '@/lib/connectors/woocommerce/sync/stock-held-orders'
 
 // ---------------------------------------------------------------------------
 // Codex r20 HIGH — the generic settings writer's guard was the wrong SHAPE.
@@ -51,16 +54,23 @@ const state = {
   permissions: [] as string[],
   /** Transactions opened. A refusal must not open one. */
   transactions: 0,
+  /** Key lists the settings store was asked for, in order. */
+  reads: [] as string[][],
 }
 
 function reset() {
   state.writes = []
   state.permissions = []
   state.transactions = 0
+  state.reads = []
 }
 
 const txClient = {
   setting: {
+    findMany: async ({ where }: { where: { key: { in: string[] } } }) => {
+      state.reads.push([...where.key.in])
+      return []
+    },
     upsert: async ({ where, create }: { where: { key: string }; create: { key: string; value: string } }) => {
       state.writes.push(`${where.key}=${create.value}`)
       return { key: where.key, value: create.value }
@@ -92,6 +102,7 @@ mock.module('@/lib/auth/server', {
     requireInternalUser: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
     requireAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
     requireFreshAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+    requireFreshPermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
     freshAuthFailureResult: () => null,
   },
 })
@@ -128,15 +139,50 @@ async function bothWritersRefuse(key: string, why: string) {
   assert.deepEqual(state.permissions, [], `${key}: setSetting refused on its OWN line, before delegating`)
 }
 
-/** Quoted string literals inside a named `const NAME = [...]` / `new Set([...])` block of a source file. */
-function keysInSourceConst(file: string, name: string): string[] {
-  const source = readFileSync(join(REPO, file), 'utf8')
-  const start = source.indexOf(`const ${name}`)
-  assert.notEqual(start, -1, `${file} no longer declares ${name} — this test was reading a list that has moved`)
-  const open = source.indexOf('[', start)
-  const close = source.indexOf(']', open)
-  assert.ok(open !== -1 && close > open, `${file}: ${name} is not the array literal this test assumes`)
-  return [...source.slice(open, close).matchAll(/'([^']+)'/g)].map((m) => m[1])
+/**
+ * The keys wc-sync.ts's `SYNC_SETTING_KEYS` RESOLVES to, read off the shipped `getWcSyncSettings`, which
+ * asks the settings store for exactly that list plus the version key. Read as values, not as source
+ * text, so a key declared through a constant, a spread or a double-quoted string is seen like any
+ * other. It cannot be imported: a 'use server' module may only export async functions.
+ */
+async function wcSyncSettingKeys(): Promise<string[]> {
+  const { getWcSyncSettings } = await import('@/app/actions/wc-sync')
+  state.reads = []
+  const settings = await getWcSyncSettings()
+  const read = state.reads.find((list) => list.includes('wc_sync_enabled'))
+  assert.ok(read, 'the settings read asked for the sync keys')
+  assert.ok(read.includes(WC_SETTINGS_VERSION_KEY), 'precondition: this is the SYNC_SETTING_KEYS read')
+  // A key supplied by the environment is not asked of the database, so it is added back from the report of it.
+  const keys = new Set([...read, ...Object.keys(settings.envOverrides)])
+  keys.delete(WC_SETTINGS_VERSION_KEY)
+  return [...keys]
+}
+
+/**
+ * The members of wc-sync.ts's `MACHINE_MANAGED_SYNC_KEYS`, which no shipped read exposes. Parsed, and
+ * FAILS on any member that is not a plain string (either quote): a constant or a spread cannot be
+ * resolved from the text and must not be silently dropped.
+ */
+function literalKeysInSourceSet(file: string, name: string, source = readFileSync(join(REPO, file), 'utf8')): string[] {
+  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+  let members: ts.NodeArray<ts.Expression> | undefined
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(parsed) === name) {
+      const init = node.initializer
+      const list = init && ts.isNewExpression(init) ? init.arguments?.[0] : init
+      if (list && ts.isArrayLiteralExpression(list)) members = list.elements
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(parsed)
+  assert.ok(members, `${file}: ${name} is not declared as the array or Set literal this test assumes`)
+  return members.map((member) => {
+    assert.ok(
+      ts.isStringLiteralLike(member),
+      `${file}: ${name} has a member this test cannot resolve: ${member.getText(parsed)}`,
+    )
+    return member.text
+  })
 }
 
 /** Source with `//` and block comments removed, so a key NAMED in prose is not read as a use. */
@@ -168,6 +214,15 @@ test('wc_initial_import_completed cannot be set through either generic writer', 
   assert.ok(settingKeyWriteRefusal('wc_initial_import_completed'))
 })
 
+test('the sync-key readers see keys a source-text scan for single quotes missed', async () => {
+  const keys = await wcSyncSettingKeys()
+  // Both are declared in SYNC_SETTING_KEYS through imported constants.
+  assert.ok(keys.includes(WC_PRODUCT_PULL_EXCLUDED_SKUS_KEY))
+  assert.ok(keys.includes(WC_STOCK_BASELINE_KEY))
+  assert.deepEqual(literalKeysInSourceSet('x.ts', 'N', 'const N = new Set([\'a_b\', "c_d"])'), ['a_b', 'c_d'])
+  assert.throws(() => literalKeysInSourceSet('x.ts', 'N', 'const N = new Set([SOME_KEY])'), /cannot resolve: SOME_KEY/)
+})
+
 // ---------------------------------------------------------------------------
 // 2. Completion flags and sync cursors — driven from wc-sync.ts's OWN lists.
 // ---------------------------------------------------------------------------
@@ -176,8 +231,8 @@ test('every WooCommerce sync setting is refused, driven from wc-sync.ts rather t
   // `MACHINE_MANAGED_SYNC_KEYS` is the list the r19 denylist missed. Reading it from the source that
   // owns it means a cursor added there is covered here without this file changing — which is the
   // property the denylist never had.
-  const machineManaged = keysInSourceConst('app/actions/wc-sync.ts', 'MACHINE_MANAGED_SYNC_KEYS')
-  const allSyncKeys = keysInSourceConst('app/actions/wc-sync.ts', 'SYNC_SETTING_KEYS')
+  const machineManaged = literalKeysInSourceSet('app/actions/wc-sync.ts', 'MACHINE_MANAGED_SYNC_KEYS')
+  const allSyncKeys = await wcSyncSettingKeys()
 
   assert.ok(machineManaged.includes('wc_initial_import_completed'), 'the flag is still declared machine-managed')
   assert.ok(machineManaged.includes('last_wc_order_sync_at'), 'the order cursor is still declared machine-managed')
@@ -325,7 +380,7 @@ test('the allowlist names exactly the screens that call a generic settings write
       const rel = relative(REPO, full)
       if (rel === 'app/actions/settings.ts') continue
       const source = readFileSync(full, 'utf8')
-      for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'@\/app\/actions\/settings'/g)) {
+      for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]@\/app\/actions\/settings['"]/g)) {
         const bindings = match[1].split(',').map((b) => b.split(' as ')[0].trim())
         if (bindings.includes('setSetting') || bindings.includes('setSettings')) importers.push(rel)
       }
@@ -445,7 +500,7 @@ test('no system-managed key has leaked onto the allowlist', async () => {
   const owned = new Set<string>([
     ...schedulerKeys,
     ...RESERVED_SETTING_KEYS,
-    ...keysInSourceConst('app/actions/wc-sync.ts', 'SYNC_SETTING_KEYS'),
+    ...(await wcSyncSettingKeys()),
     'wc_url',
     'wc_consumer_key',
     'wc_consumer_secret',

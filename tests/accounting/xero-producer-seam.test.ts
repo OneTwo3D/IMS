@@ -134,6 +134,10 @@ test('the business-event date is the ONE declared field: a date without a time i
     ['no fallback to an invoice date', { invoiceDate: '2026-05-28' }, 'date', undefined],
     ['unreadable declared date does not fall through', { paymentDate: 'soon', date: '2026-05-30' }, 'paymentDate', undefined],
     ['impossible date', { date: '2026-13-45' }, 'date', undefined],
+    // Text a JavaScript Date would parse, after the cut-off used here, but not the ISO form a producer writes: never a business-event date.
+    ['written-out date', { date: 'May 30, 2026' }, 'date', undefined],
+    ['day-month-year', { paymentDate: '30 May 2026' }, 'paymentDate', undefined],
+    ['slashed date and time', { date: '05/30/2026 10:15' }, 'date', undefined],
     ['not a string', { date: 20260530 }, 'date', undefined],
     ['no date', { amount: 5 }, 'date', undefined],
     ['null payload', null, 'date', undefined],

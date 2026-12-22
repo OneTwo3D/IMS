@@ -193,7 +193,7 @@ async function awaitAdvisoryLockWaiter(deps: Deps, expected = 1): Promise<number
  */
 async function ownWarehouse(deps: Deps, ns: string): Promise<{ id: string; code: string }> {
   return await deps.db.warehouse.create({
-    data: { code: sku(ns, 'WH').slice(0, 20), name: `${TAG}${ns} probe warehouse` },
+    data: { code: sku(ns, 'WH'), name: `${TAG}${ns} probe warehouse` },
     select: { id: true, code: true },
   })
 }

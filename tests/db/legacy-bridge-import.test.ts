@@ -49,7 +49,7 @@ test('after the import the push sweep creates zero orders for bridge-created ord
   const d = await deps()
   const tag = `lbi${randomUUID().slice(0, 8)}`
   const base = 7_000_000 + Math.floor(Math.random() * 900_000)
-  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`.slice(0, 20), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const connection = await d.db.wmsConnection.create({ data: { connector: 'mintsoft', label: tag, active: true }, select: { id: true } })
   const binding = await d.db.externalWmsBinding.create({
     data: { connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${tag}`, active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date() },
@@ -174,7 +174,7 @@ test('a CANCELLED order with a trusted Mintsoft id is imported SYNCED and IMS\'s
   const d = await deps()
   const tag = `lbc${randomUUID().slice(0, 8)}`
   const base = 7_900_000 + Math.floor(Math.random() * 90_000)
-  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`.slice(0, 20), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const mk = async (i: number, status: 'CANCELLED' | 'PROCESSING') => {
     const wcId = base + i
     const order = await d.db.salesOrder.create({

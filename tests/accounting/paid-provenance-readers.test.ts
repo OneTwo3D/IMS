@@ -447,7 +447,9 @@ test('[scope] an identifier-initializer alias of the detector taints its callers
     'lib/connectors/j/unrelated.ts': `export const x = 1\n`,
   }
   const scope = fixtureScope(files)
-  assert.ok(scope.direct.includes('lib/connectors/j/reversals.ts'))
+  // The alias module decides nothing; the caller through the alias is the one using the detector.
+  assert.deepEqual(scope.direct, ['lib/connectors/j/poller.ts'])
+  assert.ok(scope.reaching.includes('lib/connectors/j/reversals.ts'))
   assert.ok(scope.reaching.includes('lib/connectors/j/poller.ts'))
   assert.ok(!scope.reaching.includes('lib/connectors/j/unrelated.ts'))
 })
@@ -461,7 +463,36 @@ test('[scope] a member-access initializer alias of the detector taints its calle
       `import { findReversed } from './reversals'\n${BLIND_QUERY}\n`
       + `export const sweep = async (db: any) => findReversed(await poll(db), new Set())\n`,
   }
+  assert.deepEqual(fixtureScope(files).direct, ['lib/connectors/k/poller.ts'])
   assert.ok(fixtureScope(files).reaching.includes('lib/connectors/k/poller.ts'))
+})
+
+test('[scope] a module that declares an alias AND calls the detector stays direct', () => {
+  const imports = `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+  for (const body of [
+    `export const findReversed = detectPaymentReversals\nexport const run = (o: any[]) => detectPaymentReversals(o, new Set())\n`,
+    // Calling through its own alias is calling the detector.
+    `const findReversed = detectPaymentReversals\nexport const run = (o: any[]) => findReversed(o, new Set())\n`,
+    // A local alias inside a function is a use, not a module-level rename.
+    `export function run(o: any[]) { const find = detectPaymentReversals\n return find(o, new Set()) }\n`,
+  ]) {
+    assert.deepEqual(fixtureScope({ 'lib/connectors/m/reversals.ts': imports + body }).direct,
+      ['lib/connectors/m/reversals.ts'], body)
+  }
+})
+
+test('[scope] an alias of an alias is followed, and a dynamic import of an alias module is direct', () => {
+  const files = {
+    'lib/connectors/n/first.ts':
+      `import { detectPaymentReversals } from '@/lib/domain/accounting/payment-reversal'\n`
+      + `export const first = detectPaymentReversals\n`,
+    'lib/connectors/n/second.ts': `import { first } from './first'\nexport const second = first\n`,
+    'lib/connectors/n/poller.ts':
+      `import { second } from './second'\n${BLIND_QUERY}\nexport const sweep = (o: any[]) => second(o, new Set())\n`,
+    'lib/connectors/n/lazy.ts':
+      `export async function sweep(o: any[]) { const { first } = await import('./first')\n return first(o, new Set()) }\n`,
+  }
+  assert.deepEqual(fixtureScope(files).direct, ['lib/connectors/n/lazy.ts', 'lib/connectors/n/poller.ts'])
 })
 
 test('[scope] a dynamic import with an explicit extension resolves', () => {
