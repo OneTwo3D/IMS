@@ -135,6 +135,33 @@ test('[db] AR aging: leaving settled orders unread changes nothing in the report
   }
   assert.ok((await report('1998-06-30', 1000, true)).rows.length >= 10, 'the comparison is over a report with rows in it')
 
+  await t.test('an order that cannot be in the report is not a candidate, one that may be is', async () => {
+    const { arAgingCandidateOrderIds } = await import('../../lib/domain/finance/ar-aging-candidates.ts')
+    const add = async (name: string, data: { status?: 'DRAFT' | 'CANCELLED'; accountingInvoiceId?: string | null; invoiceNumber?: string; invoicedAt?: Date | null; paidAt?: Date; createdAt?: Date }) => {
+      const order = await db.salesOrder.create({
+        data: {
+          orderNumber: `${run}-c-${name}`, status: 'PROCESSING', accountingInvoiceId: `inv-${randomUUID()}`, currency: 'GBP', fxRateToBase: '1',
+          subtotalForeign: '100', totalForeign: '100', subtotalBase: '100', taxBase: '0', totalBase: '100', createdAt: at, invoicedAt: at, ...data,
+        },
+        select: { id: true },
+      })
+      ids.push(order.id)
+      return order.id
+    }
+    const later = new Date('1998-07-01T00:00:00.000Z')
+    const never = [
+      await add('draft', { status: 'DRAFT' }), await add('cancelled', { status: 'CANCELLED' }), await add('uninvoiced', { accountingInvoiceId: null }),
+      await add('invoiced later', { invoicedAt: later }), await add('paid later', { invoicedAt: null, paidAt: later }), await add('ordered later', { invoicedAt: null, createdAt: later }),
+    ]
+    const may = [
+      await add('open', {}), await add('invoice number only', { accountingInvoiceId: null, invoiceNumber: `${run}-n` }),
+      await add('last instant', { invoicedAt: new Date(later.getTime() - 1) }),
+    ]
+    const found = new Set(await arAgingCandidateOrderIds(db, { asOf: new Date(later.getTime() - 1), afterId: '', take: 100000 }))
+    assert.deepEqual(never.filter((id) => found.has(id)), [])
+    assert.deepEqual(may.filter((id) => !found.has(id)), [])
+  })
+
   await t.test('settled history is not loaded', async () => {
     const loaded = new Set<string>()
     const client = {

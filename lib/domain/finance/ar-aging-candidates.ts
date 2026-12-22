@@ -1,4 +1,5 @@
 import type { db } from '@/lib/db'
+import { INVOICED_BASIS_EXCLUDED_STATUSES } from '@/lib/domain/sales/invoiced-revenue-basis'
 
 export type RawQueryClient = Pick<typeof db, '$queryRaw'>
 
@@ -18,7 +19,9 @@ export type RawQueryClient = Pick<typeof db, '$queryRaw'>
  * With those, receipts equal the invoice and the balance is nil and exact. A change to `receivableBalance` or to what the report counts
  * must be reflected here; tests/db/ar-aging-settled-filter.test.ts compares the report with and without this filter.
  *
- * Not restricted to invoiced orders: the caller applies the report's own cohort condition to these ids.
+ * Orders that cannot be in the report at all are left out first, so no history is looked up for them: draft and cancelled ones, ones
+ * with no invoice reference, and ones dated after the cutoff. That is deliberately LOOSER than `invoicedInPeriodWhere` (it does not ask
+ * where an invoice number came from); the caller still applies that condition to these ids.
  */
 export async function arAgingCandidateOrderIds(
   client: RawQueryClient,
@@ -30,6 +33,9 @@ export async function arAgingCandidateOrderIds(
     SELECT o.id
     FROM sales_orders o
     WHERE o.id > ${params.afterId}
+      AND o.status::text <> ALL(${[...INVOICED_BASIS_EXCLUDED_STATUSES]}::text[])
+      AND (o.accounting_invoice_id IS NOT NULL OR o."invoiceNumber" IS NOT NULL)
+      AND COALESCE(o."invoicedAt", o."paidAt", o."createdAt") <= (${asOf}::timestamptz AT TIME ZONE 'UTC')
       AND NOT COALESCE(
         (o."invoicedAt" IS NOT NULL OR o."paidAt" IS NOT NULL)
         AND o."totalBase" >= 0 AND o."totalBase" <> 'NaN'
