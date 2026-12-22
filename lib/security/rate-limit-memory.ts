@@ -26,6 +26,12 @@ export class MemoryRateLimitBackend implements RateLimitBackend {
     return { allowed: true, retryAfterSec: 0, remaining: Math.max(0, max - live.length) }
   }
 
+  async release(key: string): Promise<void> {
+    const arr = this.buckets.get(key)
+    arr?.pop()
+    if (arr && arr.length === 0) this.buckets.delete(key)
+  }
+
   async clear(key: string): Promise<void> {
     this.buckets.delete(key)
   }

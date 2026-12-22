@@ -9,6 +9,8 @@ export type RateLimitResult = {
 export type RateLimitBackend = {
   check(key: string, max?: number, windowMs?: number): Promise<RateLimitResult>
   clear(key: string): Promise<void>
+  /** Takes the newest count back out of a bucket. */
+  release(key: string): Promise<void>
 }
 
 export type RateLimitBackendName = 'memory' | 'redis'
@@ -108,12 +110,25 @@ export async function clearRateLimit(key: string): Promise<void> {
   }
 }
 
+/**
+ * Give one count back: for a bucket that counts FAILURES, whose count had to be taken before the outcome was known. The
+ * other counts stay, unlike `clearRateLimit`. If it fails, the count stays.
+ */
+export async function releaseRateLimit(key: string): Promise<void> {
+  try {
+    const backend = await getRateLimitBackend()
+    await backend.release(key)
+  } catch (error) {
+    await logRateLimitBackendFailure('release', error)
+  }
+}
+
 export function resetRateLimitBackendForTests(): void {
   backendPromise = null
   backendSignature = null
 }
 
-async function logRateLimitBackendFailure(operation: 'check' | 'clear', error: unknown): Promise<void> {
+async function logRateLimitBackendFailure(operation: 'check' | 'clear' | 'release', error: unknown): Promise<void> {
   try {
     const { logActivity } = await import('@/lib/activity-log')
     await logActivity({

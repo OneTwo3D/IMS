@@ -7,7 +7,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 - The setting `mobile_api_enabled` (default off) turns the whole API on. While it is off every address answers `404`, with the one exception under [Repeating a write](#repeating-a-write).
 - Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
-- A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own role.
+- A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
 - While the scanner's "Ask for a PIN" switch is on, a write-off and a barcode change need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
 - Responses never contain costs, prices or customer data. Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
 
@@ -45,7 +45,8 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | Method and path | Request | Response |
 |---|---|---|
 | `POST /pair` | `{ code, deviceName }` | `201 { token, deviceId, deviceName, apiVersion }` |
-| `POST /operator` | `{ pin }` | `{ operator: { name, role, expiresAt } }` |
+| `GET /operator` | | `{ operators: [{ id, name }] }` |
+| `POST /operator` | `{ pin, userId? }` | `{ operator: { name, role, expiresAt } }` |
 | `DELETE /operator` | | `204` |
 | `GET /meta` | | `Meta` |
 | `GET /lookup?code=` | | `{ matchedBy: "barcode" \| "sku" \| "mpn" \| null, matches: ProductCard[] }` (no match: empty list) |
@@ -66,6 +67,22 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 `syncedAt` goes back to the start of the oldest database transaction still open when the page was read, and at least 5 seconds, so a change that commits late is sent next time. While another database role has a session on the IMS database, whose transaction start PostgreSQL does not show, it goes back at least 15 minutes. Such a role's transaction that stays open longer than that while changing products could still be missed.
 
 `GET /pos/:id` and `POST /pos/:id/receive` refuse (`422 refused`) an order whose destination is a warehouse run by an external warehouse system; `GET /pos/expected` leaves such orders out. A receipt already committed is still acknowledged.
+
+## PIN sign-in
+
+`GET /operator` lists who can sign in: every active internal user (any role except Supplier) with a scanner PIN, sorted by name. It carries the id and the name only. It is empty while the scanner's "Ask for a PIN" switch is off, and needs no PIN sign-in itself.
+
+`POST /operator` checks `pin` against one user: `userId` from the list, or without `userId` the person who paired the scanner. Omit the field for that; `null`, an empty string, a non-string or more than 64 characters is `400 invalid`. A new sign-in replaces the one before it.
+
+An unknown user, an inactive one, a Supplier, one without a PIN and a wrong PIN all answer `401 unauthorized` "Incorrect PIN.". A failed sign-in leaves an existing sign-in in place.
+
+Two limits count wrong PINs, each over a sliding five minutes: 5 per scanner for all users together, and 10 per user for all scanners together. Past either one the answer is `429 rate_limited`, also for a correct PIN. A successful sign-in does not reset the count.
+
+The sign-in ends with `DELETE /operator`, after 30 minutes without a request, when the user sets a new PIN, has their password, e-mail or role changed or is deactivated, when the scanner is revoked and when the switch is turned off. The scanner then acts as before the sign-in, with the capped role of the person who paired it, and `GET /meta` shows `operator: null`. If the person who paired the scanner is deactivated, or their password or role changes, the device token itself stops working (`401`).
+
+Repeating a write answers as before whoever is signed in by then (see [Repeating a write](#repeating-a-write)).
+
+Compatibility: `userId` and `GET /operator` are additions. A request without `userId` checks the same PIN as before; the one difference is that a successful sign-in no longer resets the wrong-PIN count.
 
 ## Shapes
 

@@ -33,7 +33,7 @@ The date your account was created is shown under your name on your profile (**Jo
 
 ### Scanner PIN
 
-Every internal user (not a Supplier) can set their own scanner PIN under **Set scanner PIN** on the profile page: 6 to 12 digits, not all the same digit and not a straight run. It needs a recent sign-in, signs you out of any scanner, and is recorded in the Activity log. A scanner accepts only the PIN of the person who paired it, and only administrators can pair one. See [Settings](settings.md#scanners-settings-scanners).
+Every internal user (not a Supplier) can set their own scanner PIN under **Set scanner PIN** on the profile page: 6 to 12 digits, not all the same digit and not a straight run. It needs a recent sign-in, signs you out of any scanner, and is recorded in the Activity log. With it you can sign in on any scanner an administrator has paired; you then act with your own role, and what you do is recorded in your name. See [Settings](settings.md#scanners-settings-scanners).
 
 
 ## Changing Your Password
@@ -157,7 +157,7 @@ The list shows each user's name, email, role, linked supplier, status (Active or
 
 Safeguards: you cannot change your own role away from Administrator, deactivate yourself or delete yourself, and at least one active Administrator must always remain. Changing a user's role, email, active status, linked supplier or password signs that user out everywhere, so they sign in again with the new access. The role list under the table (**Role Permissions**) summarises what each role is for. Creating, changing and deleting users asks you to confirm it is you (see above), and each change is recorded in the Activity log under the `auth` tag. Role assignment is validated on both client and server to prevent privilege escalation.
 
-**Scanners.** A handheld scanner is paired under the name of the administrator who pairs it, acts as a Warehouse user, and can be revoked at any time on **Settings > Scanners**. Any internal user can set their own scanner PIN on their [Profile](#your-profile) page without access to the Scanners page; a scanner accepts only the PIN of the person who paired it, so today it has an effect only for an administrator who has paired a scanner. An administrator can switch off **Ask for a PIN** for one scanner; anyone holding it can then book and scrap stock in the pairing person's name. If the person who paired a scanner is deactivated, their scanners stop working immediately. See [Settings](settings.md#scanners-settings-scanners).
+**Scanners.** A handheld scanner is paired under the name of the administrator who pairs it, acts as a Warehouse user, and can be revoked at any time on **Settings > Scanners**. Any internal user can set their own scanner PIN on their [Profile](#your-profile) page without access to the Scanners page, and can then sign in with it on any paired scanner, chosen by name, acting with their own role (also where that allows less than Warehouse). An administrator can switch off **Ask for a PIN** for one scanner; anyone holding it can then book and scrap stock in the pairing person's name. If the person who paired a scanner is deactivated, their scanners stop working immediately. See [Settings](settings.md#scanners-settings-scanners).
 
 
 ## Roles and what each can do
