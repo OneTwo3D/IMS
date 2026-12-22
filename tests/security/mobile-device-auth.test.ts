@@ -11,7 +11,7 @@ import test, { mock } from 'node:test'
 type FakeUser = { id: string; email: string; name: string; role: string; active: boolean; sessionVersion: number; supplierId: string | null; forceLogoutAt: Date | null }
 type FakeDevice = {
   id: string; name: string; tokenHash: string; userId: string; revokedAt: Date | null; createdAt: Date; pairedSessionVersion: number | null; lastSeenAt: Date | null
-  operatorUserId: string | null; operatorSessionVersion: number | null; operatorSeenAt: Date | null
+  operatorUserId: string | null; operatorSessionVersion: number | null; operatorSeenAt: Date | null; requirePin: boolean
 }
 
 const state = {
@@ -71,7 +71,7 @@ function user(id: string, role: string, extra: Partial<FakeUser> = {}): FakeUser
 function device(id: string, token: string, userId: string, extra: Partial<FakeDevice> = {}): FakeDevice {
   return {
     id, name: `Scanner ${id}`, tokenHash: '', userId, revokedAt: null, createdAt: new Date(Date.now() - 3600_000), pairedSessionVersion: 1, lastSeenAt: null,
-    operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null, ...extra,
+    operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null, requirePin: true, ...extra,
     // filled in by seed()
     ...{ _token: token } as object,
   }
@@ -335,4 +335,65 @@ test('an operator session ends when the operator was force-logged-out after last
   const ctx = await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`)
   assert.ok(ctx, 'the device itself is still valid')
   assert.equal(ctx.operator, null)
+})
+
+/** A route that needs an operator session and the scrap permission. */
+async function scrapRoute() {
+  const { route, server } = await modules()
+  return route.mobileRoute({ operator: true }, async (_req, ctx) => {
+    const session = await server.requirePermission('stock_control.adjust')
+    return { id: session.user.id, role: session.user.role, deviceId: ctx.deviceId, requirePin: ctx.requirePin, operator: ctx.operator }
+  })
+}
+
+test('PIN off: an operator route runs without an operator session, as the paired user on that device; back on is pin_required at once', async () => {
+  const handler = await scrapRoute()
+  assert.equal((await handler(request(TOKEN_A), noParams)).status, 403, 'on by default')
+
+  state.devices[0].requirePin = false
+  const off = await handler(request(TOKEN_A), noParams)
+  assert.equal(off.status, 200)
+  assert.deepEqual(await off.json(), { id: 'admin1', role: 'WAREHOUSE', deviceId: 'dev1', requirePin: false, operator: null })
+  assert.equal((await handler(request(TOKEN_B), noParams)).status, 403, 'the switch is per device')
+
+  state.devices[0].requirePin = true
+  const on = await handler(request(TOKEN_A), noParams)
+  assert.equal(on.status, 403)
+  assert.equal(((await on.json()) as { error: { code: string } }).error.code, 'pin_required')
+})
+
+test('PIN off: a leftover operator session is ignored and its idle clock is not moved', async () => {
+  const { deviceAuth } = await modules()
+  const seenAt = new Date(Date.now() - 60_000)
+  Object.assign(state.devices[0], { requirePin: false, operatorUserId: 'admin2', operatorSessionVersion: 1, operatorSeenAt: seenAt })
+  const ctx = await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`)
+  assert.equal(ctx?.operator, null)
+  assert.equal(ctx?.session.user.id, 'admin1')
+  assert.equal(ctx?.session.user.role, 'WAREHOUSE', 'not the operator\'s ADMIN')
+  assert.equal(state.devices[0].operatorSeenAt, seenAt)
+})
+
+test('PIN off: the role cap follows the paired user\'s current role, and deactivation, force logout and a version bump still refuse', async () => {
+  const handler = await scrapRoute()
+  state.devices[0].requirePin = false
+  const paired = state.users.get('admin1')!
+
+  for (const role of ['READONLY', 'FINANCE']) {
+    paired.role = role
+    const res = await handler(request(TOKEN_A), noParams)
+    assert.equal(res.status, 403, role)
+    assert.equal(((await res.json()) as { error: { code: string } }).error.code, 'forbidden')
+  }
+  paired.role = 'SUPPLIER'
+  assert.equal((await handler(request(TOKEN_A), noParams)).status, 401)
+
+  paired.role = 'ADMIN'
+  paired.active = false
+  assert.equal((await handler(request(TOKEN_A), noParams)).status, 401)
+  paired.active = true
+  paired.forceLogoutAt = new Date()
+  assert.equal((await handler(request(TOKEN_A), noParams)).status, 401)
+  paired.forceLogoutAt = null
+  paired.sessionVersion = 2
+  assert.equal((await handler(request(TOKEN_A), noParams)).status, 401)
 })

@@ -80,7 +80,7 @@ export function mobileErrorFrom(error: unknown): Response {
 
 /**
  * Wraps a `/api/mobile/v1` handler: master switch (404), API version (426), device token (401), optional operator session
- * (403 pin_required), then runs the handler as the device's principal so the server actions it calls see the device's session.
+ * (403 pin_required, unless the device's requirePin switch is off), then runs the handler as the device's principal so the server actions it calls see the device's session.
  *
  * The handler returns the JSON body (200), `undefined` (204), or a `Response` for any other status.
  */
@@ -95,7 +95,7 @@ export function mobileRoute<P = Record<string, never>>(
 
       const ctx = await authenticateDevice(req.headers.get('authorization'))
       if (!ctx) return mobileErrorResponse(401, 'unauthorized', 'The device token is missing, unknown or revoked.')
-      if (options.operator && !ctx.operator) {
+      if (options.operator && ctx.requirePin && !ctx.operator) {
         return mobileErrorResponse(403, 'pin_required', 'Sign in with your PIN to do this.')
       }
 

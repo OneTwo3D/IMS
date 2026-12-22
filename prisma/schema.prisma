@@ -431,7 +431,7 @@ model MobileDevice {
   id                     String    @id @default(cuid())
   name                   String
   tokenHash              String    @unique @map("token_hash")
-  /// Who paired it. The device acts as role WAREHOUSE under this user's identity until a PIN sign-in.
+  /// Who paired it. The device acts as role WAREHOUSE (or less, see deviceRoleFor) under this user's identity until a PIN sign-in.
   userId                 String    @map("user_id")
   /// The paired user's sessionVersion when the device was paired. A later change (password, role, deactivation...) bumps the user's version and ends the device with it. Null reads as "stale": the token is refused.
   pairedSessionVersion   Int?      @map("paired_session_version")
@@ -440,6 +440,8 @@ model MobileDevice {
   operatorUserId         String?   @map("operator_user_id")
   operatorSessionVersion Int?      @map("operator_session_version")
   operatorSeenAt         DateTime? @map("operator_seen_at")
+  /// "Ask for a PIN". Off: no operator sign-in is asked for or honoured; the device keeps its capped role.
+  requirePin             Boolean   @default(true) @map("require_pin")
   createdAt              DateTime  @default(now()) @map("created_at")
 
   user     User  @relation("MobileDeviceOwner", fields: [userId], references: [id], onDelete: Cascade)

@@ -334,6 +334,45 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     assert.equal((await withDevice(token, operatorRoute, 'POST', { pin: '482915' })).status, 401)
   })
 
+  await t.test('requirePin: defaults on; only a fresh ADMIN changes it; each change is logged and ends the operator session', async () => {
+    as(admin)
+    await actions.setMobilePin('482915')
+    const { token, deviceId } = await pairedDevice(admin)
+    const row = () => db.mobileDevice.findUniqueOrThrow({ where: { id: deviceId } })
+    const changes = () => db.activityLog.findMany({ where: { action: 'mobile_device_require_pin_changed', userId: admin.id }, orderBy: { createdAt: 'asc' } })
+    assert.equal((await row()).requirePin, true)
+
+    as(admin, false)
+    const stale = await actions.setMobileDeviceRequirePin(deviceId, false)
+    assert.equal((stale as { code?: string }).code, 'fresh_auth_required')
+    as(manager)
+    await assert.rejects(actions.setMobileDeviceRequirePin(deviceId, false))
+    assert.equal((await row()).requirePin, true)
+    assert.equal((await changes()).length, 0)
+
+    assert.equal((await withDevice(token, operatorRoute, 'POST', { pin: '482915' })).status, 200)
+    as(admin)
+    assert.deepEqual(await actions.setMobileDeviceRequirePin(deviceId, false), { ok: true })
+    assert.deepEqual(await actions.setMobileDeviceRequirePin(deviceId, false), { ok: true }, 'no change, no second log entry')
+    let current = await row()
+    assert.deepEqual([current.requirePin, current.operatorUserId, current.operatorSeenAt], [false, null, null])
+    assert.equal((await actions.listMobileDevices()).find((d) => d.id === deviceId)?.requirePin, false)
+
+    // A sign-in while the switch is off must not carry over when it is switched back on.
+    assert.equal((await withDevice(token, operatorRoute, 'POST', { pin: '482915' })).status, 200)
+    as(admin)
+    assert.deepEqual(await actions.setMobileDeviceRequirePin(deviceId, true), { ok: true })
+    current = await row()
+    assert.deepEqual([current.requirePin, current.operatorUserId, current.operatorSeenAt], [true, null, null])
+
+    const logged = await changes()
+    assert.deepEqual(logged.map((entry) => (entry.metadata as { requirePin: unknown }).requirePin), [{ from: true, to: false }, { from: false, to: true }])
+    assert.equal((logged[0].metadata as { deviceId: string }).deviceId, deviceId)
+
+    await actions.revokeMobileDevice(deviceId)
+    assert.deepEqual(await actions.setMobileDeviceRequirePin(deviceId, false), { ok: false }, 'a revoked scanner is left alone')
+  })
+
   await t.test('a deactivated paired user: the next request is 401', async () => {
     const { token } = await pairedDevice(other)
     await db.user.update({ where: { id: other.id }, data: { active: false } })

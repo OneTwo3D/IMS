@@ -27,6 +27,8 @@ export type DeviceContext = {
   deviceId: string
   deviceName: string
   session: AuthSession
+  /** The device's "Ask for a PIN" switch. While false, routes never answer pin_required and `operator` is always null. */
+  requirePin: boolean
   operator: { name: string; role: string; expiresAt: string } | null
 }
 
@@ -43,6 +45,7 @@ function bearerToken(authorization: string | null): string | null {
  * caller which one it was. The device acts as role WAREHOUSE under the paired user's identity; while an operator session is
  * live (PIN signed in, not idle for more than OPERATOR_IDLE_MS, and the operator's sessionVersion unchanged) it acts as the
  * operator's own role instead, and every request inside that window moves the idle clock forward.
+ * With the device's requirePin switch off, any stored operator session is ignored: the device always acts with its capped role.
  */
 export async function authenticateDevice(authorization: string | null, now: Date = new Date()): Promise<DeviceContext | null> {
   const token = bearerToken(authorization)
@@ -60,6 +63,7 @@ export async function authenticateDevice(authorization: string | null, now: Date
       operatorUserId: true,
       operatorSessionVersion: true,
       operatorSeenAt: true,
+      requirePin: true,
       user: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, forceLogoutAt: true } },
       operator: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, forceLogoutAt: true } },
     },
@@ -73,7 +77,8 @@ export async function authenticateDevice(authorization: string | null, now: Date
 
   const operator = device.operator
   const operatorLive = Boolean(
-    operator
+    device.requirePin
+    && operator
     && operator.active
     && operator.role !== 'SUPPLIER'
     && device.operatorSeenAt
@@ -112,6 +117,7 @@ export async function authenticateDevice(authorization: string | null, now: Date
     deviceId: device.id,
     deviceName: device.name,
     session,
+    requirePin: device.requirePin,
     operator: operatorLive && operator
       ? { name: operator.name, role: operator.role, expiresAt: new Date(now.getTime() + OPERATOR_IDLE_MS).toISOString() }
       : null,

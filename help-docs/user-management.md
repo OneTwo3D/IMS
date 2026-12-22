@@ -152,7 +152,7 @@ The list shows each user's name, email, role, linked supplier, status (Active or
 
 Safeguards: you cannot change your own role away from Administrator, deactivate yourself or delete yourself, and at least one active Administrator must always remain. Changing a user's role, email, active status, linked supplier or password signs that user out everywhere, so they sign in again with the new access. The role list under the table (**Role Permissions**) summarises what each role is for. Creating, changing and deleting users asks you to confirm it is you (see above), and each change is recorded in the Activity log under the `auth` tag. Role assignment is validated on both client and server to prevent privilege escalation.
 
-**Scanners.** A handheld scanner is paired under the name of the administrator who pairs it, acts as a Warehouse user, and can be revoked at any time on **Settings > Scanners**. Any internal user can set a scanner PIN there to act with their own role on a scanner they paired. If the person who paired a scanner is deactivated, their scanners stop working immediately. See [Settings](settings.md#scanners-settings-scanners).
+**Scanners.** A handheld scanner is paired under the name of the administrator who pairs it, acts as a Warehouse user, and can be revoked at any time on **Settings > Scanners**. Any internal user can set a scanner PIN there to act with their own role on a scanner they paired. An administrator can switch off **Ask for a PIN** for one scanner; anyone holding it can then book and scrap stock in the pairing person's name. If the person who paired a scanner is deactivated, their scanners stop working immediately. See [Settings](settings.md#scanners-settings-scanners).
 
 
 ## Roles and what each can do
