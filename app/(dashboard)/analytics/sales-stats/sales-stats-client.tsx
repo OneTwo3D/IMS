@@ -16,7 +16,7 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { filterAndSortRows, presentColumns, presentColumnKeys, sanitiseSavedView, resolveSavedViewTab, ownedSavedViews, foreignSavedViewNotice } from '@/lib/analytics/table-filter-sort'
-import { boundSuffix, boundDisclosureSentence, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
+import { boundSuffix, boundDisclosureSentence, receivableBoundPrefix, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import { historicalOrdersNote } from '@/lib/analytics/historical-orders'
 
 type Tab = 'products' | 'shipments' | 'details' | 'invoices' | 'refunds' | 'aging'
@@ -675,10 +675,10 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       if (key === 'refundsTotal') return <span className="tabular-nums text-xs font-mono text-orange-600">{v > 0 ? fmtBase(v) : '—'}</span>
       if (key === 'dueAmount') return <span className={`tabular-nums text-xs font-mono ${v > 0.01 || row.dueBound === 'indeterminate' ? 'text-orange-600 font-medium' : ''}`}>{v > 0.01 || row.dueBound === 'indeterminate' ? `${row.dueBound === 'indeterminate' ? '≈ ' : row.dueBound === 'upper' ? '≤ ' : ''}${fmtBase(v)}` : '—'}</span>
       if (key === 'avgDso') return <span className="tabular-nums text-xs text-muted-foreground">{v > 0 ? `${v}d` : '—'}</span>
-      if (key === 'overdue0_30') return <span className="tabular-nums text-xs font-mono">{v > 0 ? fmtBase(v) : '—'}</span>
-      if (key === 'overdue31_60') return <span className={`tabular-nums text-xs font-mono ${v > 0 ? 'text-orange-600' : ''}`}>{v > 0 ? fmtBase(v) : '—'}</span>
-      if (key === 'overdue61_90') return <span className={`tabular-nums text-xs font-mono ${v > 0 ? 'text-orange-600 font-medium' : ''}`}>{v > 0 ? fmtBase(v) : '—'}</span>
-      if (key === 'overdue91plus') return <span className={`tabular-nums text-xs font-mono ${v > 0 ? 'text-destructive font-medium' : ''}`}>{v > 0 ? fmtBase(v) : '—'}</span>
+      if (key === 'overdue0_30') return <span className="tabular-nums text-xs font-mono">{v > 0 ? `${receivableBoundPrefix(row.dueBound)}${fmtBase(v)}` : '—'}</span>
+      if (key === 'overdue31_60') return <span className={`tabular-nums text-xs font-mono ${v > 0 ? 'text-orange-600' : ''}`}>{v > 0 ? `${receivableBoundPrefix(row.dueBound)}${fmtBase(v)}` : '—'}</span>
+      if (key === 'overdue61_90') return <span className={`tabular-nums text-xs font-mono ${v > 0 ? 'text-orange-600 font-medium' : ''}`}>{v > 0 ? `${receivableBoundPrefix(row.dueBound)}${fmtBase(v)}` : '—'}</span>
+      if (key === 'overdue91plus') return <span className={`tabular-nums text-xs font-mono ${v > 0 ? 'text-destructive font-medium' : ''}`}>{v > 0 ? `${receivableBoundPrefix(row.dueBound)}${fmtBase(v)}` : '—'}</span>
     }
 
     // Default

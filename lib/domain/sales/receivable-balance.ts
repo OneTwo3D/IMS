@@ -73,6 +73,8 @@ export type ReceivableStatus = 'outstanding' | 'credit' | 'settled'
 export type ReceivableBalance = {
   /** Signed: positive owed to us, negative owed to the customer. Rounded to 2 places. */
   balance: number
+  /** `balance` before any rounding. For a SUM published with `≤`: add these, then round up once. */
+  rawBalance: number
   /** `balance` as printed beside `bound`: rounded UP under `upper`, so the `≤` holds. Equal to `balance` otherwise. */
   markedBalance: number
   status: ReceivableStatus
@@ -130,5 +132,5 @@ export function receivableBalance(order: ReceivableOrder, asOf: Date): Receivabl
   const balance = round2(rawBalance)
   const markedBalance = bound === 'upper' ? roundScaledForBound(rawBalance * 100, 100, bound) : balance
   const status: ReceivableStatus = balance > MONEY_EPSILON ? 'outstanding' : balance < -MONEY_EPSILON ? 'credit' : 'settled'
-  return { balance, markedBalance, status, bound, invoiceGross: round2(invoiceGross), credits: creditResult.credit, receipts: round2(receipts) }
+  return { balance, rawBalance, markedBalance, status, bound, invoiceGross: round2(invoiceGross), credits: creditResult.credit, receipts: round2(receipts) }
 }

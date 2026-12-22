@@ -19,6 +19,7 @@ import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { resolveColumnVisibility } from './column-visibility'
+import { receivableBoundPrefix } from '@/lib/domain/sales/derived-figure-bound'
 
 // ---------------------------------------------------------------------------
 // Column definitions
@@ -374,7 +375,7 @@ export function ContactsClient({ initialCustomers, initialSearch = '' }: Props) 
       case 'shippingAddress': return formatAddr(c.shippingAddress)
       case 'orders': return c.orderCount
       case 'lifetimeValue': return c.lifetimeValueBase > 0 ? `${c.lifetimeValueIndeterminate ? '≈ ' : c.lifetimeValueUpperBound ? '≤ ' : ''}${fmtBase(c.lifetimeValueBase)}` : '—'
-      case 'currentYearSales': return c.currentYearSalesBase > 0 ? `${c.lifetimeValueIndeterminate ? '≈ ' : c.lifetimeValueUpperBound ? '≤ ' : ''}${fmtBase(c.currentYearSalesBase)}` : '—'
+      case 'currentYearSales': return c.currentYearSalesBase > 0 ? `${receivableBoundPrefix(c.currentYearSalesBound)}${fmtBase(c.currentYearSalesBase)}` : '—'
       case 'lastOrder': return fmtDate(c.lastOrderAt)
       case 'status':
         return (

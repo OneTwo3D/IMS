@@ -270,7 +270,7 @@ test('sales statistics: rows and summary are rounded toward their marks', async 
   assert.deepEqual(await read(), { row: [10.01, 7.01, 10.01, 70], summary: [10.01, 7.01, 10.01, 70], bounds: ['exact', 'exact', 'exact', 'exact'] })
 })
 
-test('sales statistics: an upper-bounded balance is rounded up in Invoices and Aging; overdue buckets are not moved', async () => {
+test('sales statistics: an upper-bounded balance is rounded up in Invoices and Aging; overdue buckets print the same figure', async () => {
   const { receivableBalance } = await import('@/lib/domain/sales/receivable-balance')
   const bounded = receivableBalance(actionOrder(10.004, 0, [[1, 'UNKNOWN']]), new Date())
   assert.deepEqual([bounded.bound, bounded.balance, bounded.markedBalance], ['upper', 10, 10.01])
@@ -278,7 +278,7 @@ test('sales statistics: an upper-bounded balance is rounded up in Invoices and A
   ACTION_ORDERS = [actionOrder(10.004, 0, [[1, 'UNKNOWN']])]
   const { getCustomerAging, getInvoiceStats } = await import('@/app/actions/sales-stats')
   const aging = (await getCustomerAging())[0]!
-  assert.deepEqual([aging.dueAmount, aging.dueBound, aging.overdue0_30], [10.01, 'upper', 10])
+  assert.deepEqual([aging.dueAmount, aging.dueBound, aging.overdue0_30], [10.01, 'upper', 10.01])
   const invoice = (await getInvoiceStats())[0]!
   assert.deepEqual([invoice.balance, invoice.balanceBound], [10.01, 'upper'])
 })

@@ -19,6 +19,7 @@ import { formatMoney } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/status-badge'
 import { resumeAnonymiseAllowed, type ResumeLists, type ResumePreviewState } from '@/lib/domain/erasure/resume-preview-state'
 import { ErasureResumeLists } from './erasure-resume-lists'
+import { receivableBoundPrefix } from '@/lib/domain/sales/derived-figure-bound'
 
 
 
@@ -222,7 +223,7 @@ export function CustomerDetailClient({ customer, clusterMembers = [], resumeList
               {recentYears.map((year) => (
                 <div key={year} className="flex justify-between items-baseline">
                   <span className="text-xs text-muted-foreground">{year}</span>
-                  <span className="text-sm font-medium tabular-nums">{customer.lifetimeValueIndeterminate ? '≈ ' : customer.lifetimeValueUpperBound ? '≤ ' : ''}{fmtBase(customer.annualTurnoverBase[year] ?? 0)}</span>
+                  <span className="text-sm font-medium tabular-nums">{receivableBoundPrefix(customer.annualTurnoverBound[year] ?? 'exact')}{fmtBase(customer.annualTurnoverBase[year] ?? 0)}</span>
                 </div>
               ))}
             </div>

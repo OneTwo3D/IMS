@@ -692,12 +692,14 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
     const { balance: signedBalance, markedBalance, bound: dueBound } = receivableBalance(o, new Date(now))
     const balance = Math.max(0, signedBalance)
     const ageDays = Math.round((now - invoicedPeriodDate(o).getTime()) / 86400000)
+    // A bucket holds this one order's balance, so it carries the same bound as `dueAmount` and prints the same figure.
+    const dueAmount = Math.max(0, markedBalance)
     let o0 = 0, o31 = 0, o61 = 0, o91 = 0
     if (balance > 0.01) {
-      if (ageDays > 90) o91 = balance
-      else if (ageDays > 60) o61 = balance
-      else if (ageDays > 30) o31 = balance
-      else o0 = balance
+      if (ageDays > 90) o91 = dueAmount
+      else if (ageDays > 60) o61 = dueAmount
+      else if (ageDays > 30) o31 = dueAmount
+      else o0 = dueAmount
     }
     // Membership is decided on the nearest-rounded balance. An indeterminate zero balance (an unplaceable credit valued at 0) is
     // possibly owed, not settled: keep it, flagged by dueBound.
@@ -711,9 +713,9 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
       refundsTotal: credits.refundsTotal,
       netTotal: credits.netTotal,
       netTotalBasis: credits.basis,
-      dueAmount: Math.max(0, markedBalance), dueBound, avgDso: ageDays,
-      overdue0_30: Math.round(o0 * 100) / 100, overdue31_60: Math.round(o31 * 100) / 100,
-      overdue61_90: Math.round(o61 * 100) / 100, overdue91plus: Math.round(o91 * 100) / 100,
+      dueAmount, dueBound, avgDso: ageDays,
+      overdue0_30: o0, overdue31_60: o31,
+      overdue61_90: o61, overdue91plus: o91,
     }
   }).filter((row) => row !== null)
 }
