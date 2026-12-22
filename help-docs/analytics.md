@@ -38,6 +38,8 @@ A role that is not allowed a report does not see it in the Analytics menu and is
 
 To keep large reports responsive, the underlying data fetch is capped per report, and the cap depends on the report family: **50,000 source rows** for Sales, Purchasing, Finance, Replenishment (reorder, backorder, component shortage) and Manufacturing reports, and **100,000 source rows** for Inventory Health (aging, dead stock, slow stock) and Inventory Costing (COGS, inventory turnover). If your date range or filters select more than that, the report is **not computed**. A red banner at the top of the page says "This report hit its row limit (<the report's limit> rows); narrow the date range or filters", the summary tiles show a dash instead of a figure, and the table says "Report not computed". It never shows zeros or "No rows" for a report that was refused. The CSV button gives the same refusal as a file, not an error: a normal download (HTTP 200) with the report's usual column headings and one row whose first cell reads `REPORT NOT COMPUTED` and whose next cell carries the same message, with no data rows and no totals. It is never a file of zeros. Scripts can detect it from the `X-IMS-Report-Not-Computed: 1` response header (the row limit is in `X-IMS-Report-Row-Limit` and in the `X-IMS-Export-Metadata` header).
 
+On **AR Aging** only invoices that still owe something count toward the limit, so a long history of settled invoices does not stop the report.
+
 The cap applies before any aggregation, so a report that displays "120 supplier rows" might still hit it if those 120 rows roll up from millions of PO lines — narrow by date in that case.
 
 ## Stock Position Reports

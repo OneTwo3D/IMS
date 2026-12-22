@@ -83,7 +83,7 @@ export type AllocatedLevelBreakdown = {
   /** £ of opening journal(s) recorded but not (yet) visible in the balance (queued, failed, or dated after it): informational, not added. */
   openingJournalNotYetInLedger: number
   /** After the switch: open shadow A2 debits no opening journal covers (null when none). The Group B reliefs on these orders will credit an account holding no matching debit. */
-  openingJournalMissing: { orderCount: number; amount: number; recorded: boolean; /** Where the recorded opening journal stands, when one is recorded (it counts as covering only once posted). */ recordState?: OpeningRecordState } | null
+  openingJournalMissing: { orderCount: number; amount: number; recorded: boolean; /** Where the recorded opening journal stands, when one is recorded (it counts as covering only once posted). */ recordState?: OpeningRecordState; /** The journal has posted and covers these orders, but is not in the balance being checked: nothing to apply, a newer balance will hold it. */ awaitingNewerBalance?: true } | null
 }
 
 export type AllocatedLevelInputs = {
@@ -416,9 +416,13 @@ async function scanOpeningJournals(input: { client: typeof db; connector: string
     recorded: records.length > 0,
     ...(records.length > 0 ? { recordState: openingRecordStateOf(records, byId) } : {}),
   })
+  // Missing from THIS balance is not the same as missing: a confirmed journal posted after the balance was read (or dated after its date) may cover every one of these orders.
+  const confirmedOutsideBalance = logs.some((log) => ledgerStanding(log as never) === 'CONFIRMED_POSTED' && !journalVisibleInBalance(log as never, input))
+  const awaitingNewerBalance = expectation.kind === 'missing' && confirmedOutsideBalance
+    && openingJournalExpectation({ switchOn: true, plan: await planAllocatedOpening(client as never), recorded: true }).kind === 'none'
   return {
     visible: round2(visible.toNumber()), visibleOrderCount: visibleOrders, notYetInLedger: round2(notYet.toNumber()), ambiguous, asserted,
-    missing: expectation.kind === 'missing' ? { orderCount: expectation.orderCount, amount: expectation.amount, recorded: expectation.recorded, ...(expectation.recordState ? { recordState: expectation.recordState } : {}) } : null,
+    missing: expectation.kind === 'missing' ? { orderCount: expectation.orderCount, amount: expectation.amount, recorded: expectation.recorded, ...(expectation.recordState ? { recordState: expectation.recordState } : {}), ...(awaitingNewerBalance ? { awaitingNewerBalance: true as const } : {}) } : null,
   }
 }
 

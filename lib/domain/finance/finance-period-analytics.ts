@@ -24,6 +24,8 @@ const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
 const MAX_PAGE_SIZE = 500
 const SOURCE_ROW_LIMIT = 50000
+/** Orders read per page by the AR aging scan, which keeps only the ones still owing. */
+const AR_SCAN_PAGE_SIZE = 2000
 const DEFAULT_PERIOD_DAYS = 30
 
 type FindManyDelegate = {
@@ -53,6 +55,8 @@ export type FinanceAnalyticsDeps = {
   now?: () => Date
   accountingSettings?: () => Promise<{ accountsReceivableAccount: string; accountsPayableAccount: string; realisedFxGainLossAccount: string }>
   baseCurrency?: () => Promise<string>
+  /** Test seam: the AR aging row limit and scan page size. */
+  arScan?: { rowLimit?: number; pageSize?: number }
 }
 
 export type FinanceAnalyticsFilters = {
@@ -1023,7 +1027,7 @@ export async function getArAgingReport(
   const buckets = bucketResult.buckets
   const asOf = window.dateTo
   const asOfExclusive = window.dateToExclusive
-  const orders = await client.salesOrder.findMany({
+  const query = {
     where: {
       // No `archived` condition: archiving only hides orders from operational lists (see INVOICED_ORDER_WHERE).
       // Invoiced basis (shared with the revenue reports), dated by the same invoice date as the period
@@ -1049,9 +1053,10 @@ export async function getArAgingReport(
       payments: { select: { amount: true, currency: true, paidAt: true, refundId: true, settlementRateToBase: true } },
       refunds: { where: { deletedAt: null, refundedAt: { lt: asOfExclusive } }, select: { ...REFUND_TURNOVER_SELECT.select, refundedAt: true } },
     },
-    take: SOURCE_ROW_LIMIT + 1,
-  }) as SalesOrderAgingRow[]
-  assertSourceLimit(orders.length, SOURCE_ROW_LIMIT, 'AR aging source rows')
+    orderBy: { id: 'asc' as const },
+    take: options.deps?.arScan?.pageSize ?? AR_SCAN_PAGE_SIZE,
+  }
+  const rowLimit = options.deps?.arScan?.rowLimit ?? SOURCE_ROW_LIMIT
 
   const byCustomer = new Map<string, {
     partyId: string | null
@@ -1069,17 +1074,24 @@ export async function getArAgingReport(
   }>()
   let unplacedCreditOrders = 0
   let uncertainSettledOrders = 0
+  let approximateDateOrders = 0
+  let listedOrders = 0
+  let creditBalanceBase = new Prisma.Decimal(0)
   const asOfInclusive = new Date(asOfExclusive.getTime() - 1)
-  const balances = new Map<string, ReturnType<typeof receivableBalance>>()
-  for (const order of orders) {
+  // Read in pages so settled history does not count toward the row limit. Settled is receivableBalance's decision, which no database
+  // condition reproduces exactly, so every invoiced order is read and only the ones still owing are kept.
+  const addOrder = (order: SalesOrderAgingRow) => {
     // ONE arithmetic for every receivables screen: see receivable-balance.ts.
     const result = receivableBalance(order, asOfInclusive)
-    balances.set(order.id, result)
+    if (invoicedPeriodDateIsApproximate(order)) approximateDateOrders += 1
     if (result.bound !== 'exact') unplacedCreditOrders += 1
+    if (result.status === 'credit') creditBalanceBase = creditBalanceBase.add(toDecimal(result.balance).abs())
     // A zero balance with an indeterminate bound is NOT settled: an unplaceable credit was valued at 0, so something may still be owed.
     // Keep it as an explicitly uncertain row (and count it in the notice) instead of dropping it.
     const uncertainSettled = result.status === 'settled' && result.bound === 'indeterminate'
-    if (result.status !== 'outstanding' && !uncertainSettled) continue
+    if (result.status !== 'outstanding' && !uncertainSettled) return
+    listedOrders += 1
+    assertSourceLimit(listedOrders, rowLimit, 'AR aging source rows')
     if (uncertainSettled) uncertainSettledOrders += 1
     const outstanding = toDecimal(uncertainSettled ? 0 : result.balance)
     const key = order.customerId ?? order.customerEmail ?? order.customerName ?? 'unknown'
@@ -1104,7 +1116,7 @@ export async function getArAgingReport(
     if (uncertainSettled) {
       row.documentIds.add(order.id)
       row.uncertainDocumentIds!.add(order.id)
-      continue
+      return
     }
     const dueDate = order.paymentDueAt ?? invoicedPeriodDate(order)
     const bucket = bucketAmount(ageDays(asOf, dueDate), outstanding, buckets)
@@ -1118,12 +1130,17 @@ export async function getArAgingReport(
     const lastPayment = order.payments.filter((payment) => payment.refundId == null && payment.paidAt.getTime() < asOfExclusive.getTime()).sort((a, b) => b.paidAt.getTime() - a.paidAt.getTime())[0]
     if (lastPayment && (!row.lastPaymentDate || lastPayment.paidAt.getTime() > row.lastPaymentDate.getTime())) row.lastPaymentDate = lastPayment.paidAt
   }
+  // By id value, not by a row cursor: a cursor on an order deleted meanwhile returns an empty page and would end the scan early.
+  let lastId: string | undefined
+  for (;;) {
+    const where = lastId ? { AND: [query.where, { id: { gt: lastId } }] } : query.where
+    const page = await client.salesOrder.findMany({ ...query, where }) as SalesOrderAgingRow[]
+    for (const order of page) addOrder(order)
+    if (page.length < query.take) break
+    lastId = page[page.length - 1]!.id
+  }
   const rows = agingRowsFromAccumulators(byCustomer, baseCurrency)
   const outstandingBase = rows.reduce((total, row) => total.add(row.outstandingBase), new Prisma.Decimal(0))
-  const creditBalanceBase = orders.reduce((total, order) => {
-    const result = balances.get(order.id)!
-    return result.status === 'credit' ? total.add(toDecimal(result.balance).abs()) : total
-  }, new Prisma.Decimal(0))
   return report(rows, filters, window, generatedAt, {
     outstandingBase: moneyString(outstandingBase, baseCurrency),
     creditBalanceBase: moneyString(creditBalanceBase, baseCurrency),
@@ -1135,7 +1152,7 @@ export async function getArAgingReport(
     'Customer credit balances are excluded from aging buckets and surfaced in totals.creditBalanceBase.',
     `Bucket boundaries are configurable through bucket1Days/bucket2Days/bucket3Days and currently use ${buckets[0]}/${buckets[1]}/${buckets[2]} days.`,
     ...bucketResult.notices,
-    ...approximateDateNotice(orders as Array<{ invoicedAt?: Date | null; paidAt?: Date | null }>),
+    ...approximateDateNoticeForCount(approximateDateOrders),
     ...(uncertainSettledOrders > 0 ? [`${uncertainSettledOrders} order${uncertainSettledOrders === 1 ? ' nets' : 's net'} to a zero balance only because a credit could not be placed (its value counted as 0), so something may still be owed; ${uncertainSettledOrders === 1 ? 'it is' : 'they are'} listed as uncertain documents with no aged amount rather than treated as settled.`] : []),
     ...(unplacedCreditOrders > 0 ? [`${unplacedCreditOrders} order${unplacedCreditOrders === 1 ? ' carries a credit' : 's carry credits'} whose basis or amount could not be established exactly; ${unplacedCreditOrders === 1 ? 'its' : 'their'} outstanding balance is an upper bound or only approximate.`] : []),
   ], options.paginate !== false)
@@ -1548,7 +1565,10 @@ export async function getCurrencySummaryReport(
 
 /** A notice when some invoiced orders are dated by their order date because no invoice or paid date is stored. */
 function approximateDateNotice(orders: Array<{ invoicedAt?: Date | null; paidAt?: Date | null }>): string[] {
-  const count = orders.filter(invoicedPeriodDateIsApproximate).length
+  return approximateDateNoticeForCount(orders.filter(invoicedPeriodDateIsApproximate).length)
+}
+
+function approximateDateNoticeForCount(count: number): string[] {
   return count === 0 ? [] : [`${count} invoiced order${count === 1 ? ' is' : 's are'} dated by the order date because no invoice date or paid date is stored for ${count === 1 ? 'it' : 'them'}; the period they fall in is approximate.`]
 }
 
