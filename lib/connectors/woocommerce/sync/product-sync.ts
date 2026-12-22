@@ -70,6 +70,7 @@ import {
 import { bumpFulfillmentGraphVersions } from '@/lib/products/component-graph-edit-guard'
 import { Prisma } from '@/app/generated/prisma/client'
 import { WC_PRODUCT_PUSH_RECORD_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
+import { barcodeTwinMessage, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { runWithWcAttemptFence } from '../attempt-fence'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import type { WcFullProduct, WcVariation, SyncResult } from './types'
@@ -1002,7 +1003,7 @@ export async function syncWcProductToIms(
     )
 
     // --- Local writes: all of them, in ONE transaction ---
-    const { syncedProductId, syncedSku, customsWarnings: importWarnings, tradeChanges, wasUpdate, structureConflicts } = await db.$transaction(
+    const { syncedProductId, syncedSku, customsWarnings: importWarnings, barcodeWarnings, tradeChanges, wasUpdate, structureConflicts } = await db.$transaction(
       async (tx: Prisma.TransactionClient) => {
         // Fence step 3 (o3d-mlc7): the settings lock comes FIRST, before any per-SKU lock.
         // Both families are taken inside this transaction, so a fixed order between them is
@@ -1036,6 +1037,16 @@ export async function syncWcProductToIms(
         // — applyVariations already makes one per variant.
         for (const lockId of lockIds) {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(${WC_PRODUCT_WRITE_LOCK_NAMESPACE}::int4, ${lockId}::int4)`
+        }
+        // Every GTIN this transaction may write, at once and before the first row write (lib/products/barcode-lock.ts).
+        await lockProductBarcodes(tx, [gtin, ...variations.map((v) => asTrimmedString(v.global_unique_id))])
+        const barcodeWarnings: string[] = []
+        /** The GTIN to store, or null when another product has its other spelling: the rest of the row is still synced. */
+        const storableGtin = async (code: string, productId: string | null, rowSku: string): Promise<string | null> => {
+          const twin = await findBarcodeTwin(tx, code, productId)
+          if (!twin) return code
+          barcodeWarnings.push(`${rowSku}: GTIN not stored, ${barcodeTwinMessage(code, twin)}`)
+          return null
         }
 
         // The child question follows this lookup as its own index-scoped statement: see
@@ -1103,6 +1114,8 @@ export async function syncWcProductToIms(
           // legacy SIMPLE-with-children row was being priced and marked SYNCED. It costs no
           // query at all: the count came back with the row above (r5).
           const existingHasChildren = imsRowHasChildren(existing)
+          // GTIN — only set if IMS field is currently null/empty.
+          const parentBarcode = gtin && !existing.barcode ? await storableGtin(gtin, existing.id, existing.sku) : null
           parentWrite = decideConnectorParentWrite({
             row: existing,
             incoming: productType,
@@ -1172,8 +1185,7 @@ export async function syncWcProductToIms(
               }
             }
 
-            // GTIN — only set if IMS field is currently null/empty
-            if (gtin && !existing.barcode) updateData.barcode = gtin
+            if (parentBarcode) updateData.barcode = parentBarcode
 
             for (const change of changes) {
               updateData[change.field] = change.to
@@ -1325,7 +1337,7 @@ export async function syncWcProductToIms(
               name: wcProduct.name,
               description: description || null,
               imageUrl,
-              barcode: gtin,
+              barcode: gtin ? await storableGtin(gtin, null, sku) : gtin,
               weight,
               depthCm,
               widthCm,
@@ -1416,6 +1428,7 @@ export async function syncWcProductToIms(
                 : null,
               pullExclusions,
               excludedVariationCounter,
+              storableGtin,
             ),
           )
         }
@@ -1457,6 +1470,7 @@ export async function syncWcProductToIms(
           syncedProductId: productId,
           syncedSku: productSku,
           customsWarnings,
+          barcodeWarnings,
           tradeChanges: changes,
           wasUpdate: Boolean(existing),
           structureConflicts,
@@ -1484,6 +1498,18 @@ export async function syncWcProductToIms(
         tag: 'sync',
         level: 'WARNING',
         description: `WooCommerce customs data needs attention: ${importWarnings.slice(0, 10).join('; ')}${importWarnings.length > 10 ? `; +${importWarnings.length - 10} more` : ''}`,
+        resolveUser: false,
+      })
+    }
+
+    if (barcodeWarnings.length > 0) {
+      await logActivity({
+        entityType: 'PRODUCT',
+        entityId: syncedProductId,
+        action: 'wc_gtin_conflict',
+        tag: 'sync',
+        level: 'WARNING',
+        description: `WooCommerce GTIN not stored: ${barcodeWarnings.slice(0, 10).join('; ')}${barcodeWarnings.length > 10 ? `; +${barcodeWarnings.length - 10} more` : ''}`,
         resolveUser: false,
       })
     }
@@ -1977,6 +2003,8 @@ async function applyVariations(
   pullExclusions: WcProductPullExclusions,
   /** Counts the variations skipped by that list, for the caller's per-run line. */
   excludedVariationCounter: { count: number },
+  /** The variation's GTIN, or null (and a warning) when another product has its other spelling. */
+  storableGtin: (code: string, productId: string | null, rowSku: string) => Promise<string | null>,
 ): Promise<WcProductStructureConflict[]> {
   const conflicts: WcProductStructureConflict[] = []
   const variationContent: Array<{ productId: string; source: Parameters<typeof storeWcProductContent>[2] }> = []
@@ -2156,7 +2184,10 @@ async function applyVariations(
       if (parentCategoryId != null) updateData.categoryId = parentCategoryId
       if (salesPriceBase !== null) updateData.salesPriceBase = salesPriceBase
       if (salePriceUpdate !== undefined) updateData.salePriceBase = salePriceUpdate
-      if (gtin && !existing.barcode) updateData.barcode = gtin
+      if (gtin && !existing.barcode) {
+        const storable = await storableGtin(gtin, existing.id, existing.sku)
+        if (storable) updateData.barcode = storable
+      }
       // Same policy as the parent: a WC value replaces a differing IMS one, an absent one never clears it.
       for (const change of resolveWcTradeFieldUpdates(
         {
@@ -2232,7 +2263,7 @@ async function applyVariations(
           name: variantName,
           description: description || null,
           imageUrl,
-          barcode: gtin,
+          barcode: gtin ? await storableGtin(gtin, null, sku) : gtin,
           weight,
           depthCm,
           widthCm,

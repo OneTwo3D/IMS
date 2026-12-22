@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { barcodeLockKey } from '@/lib/products/barcode-lock'
 import { Prisma } from '@/app/generated/prisma/client'
 import type { ProductLifecycleStatus } from '@/app/generated/prisma/client'
 import type { Permission } from '@/lib/permissions'
@@ -347,14 +348,14 @@ export function planProductCsvChunk(input: PlanChunkInput): RowOutcome[] {
       })
     }
     for (const [barcode, owner] of claimedBarcodes) {
-      const earlier = input.state.seenBarcodes.get(barcode)
+      const earlier = input.state.seenBarcodes.get(barcodeLockKey(barcode))
       if (earlier !== undefined && earlier !== owner) problems.push(`barcode "${barcode}" is also given to ${earlier} in this file`)
     }
     if (problems.length > 0) {
       outcomes.push({ kind: 'error', line, sku, message: `Row ${line} (${sku}): ${problems.join('; ')}. Nothing was changed for this product` })
       continue
     }
-    for (const [barcode, owner] of claimedBarcodes) input.state.seenBarcodes.set(barcode, owner)
+    for (const [barcode, owner] of claimedBarcodes) input.state.seenBarcodes.set(barcodeLockKey(barcode), owner)
     outcomes.push(changes.length === 0 ? { kind: 'unchanged', line, sku } : { kind: 'change', line, sku, product, changes })
   }
   return outcomes

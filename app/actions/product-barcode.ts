@@ -3,7 +3,6 @@
 import { revalidatePath } from 'next/cache'
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { PRODUCT_BARCODE_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
@@ -11,6 +10,7 @@ import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
 import { isAnyWmsConnectorEnabled, scheduleWmsProductSync } from '@/lib/domain/wms/product-sync-dispatch'
 import { uniqueViolationTargetsField } from '@/lib/db/prisma-unique-violation'
 import { barcodeVariants, gtinCheck, normaliseScan } from '@/lib/products/scan-code'
+import { lockProductBarcodes } from '@/lib/products/barcode-lock'
 
 export type SetBarcodeResult =
   | { ok: true; barcode: string; warning?: string }
@@ -59,8 +59,7 @@ export async function setProductBarcode(input: { productId: string; barcode: str
   try {
     const outcome = await db.$transaction(async (tx) => {
       // FIRST, before any read: two claims of one code (in either spelling) run one after the other.
-      const [lockKey] = barcodeVariants(code).slice().sort()
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PRODUCT_BARCODE_LOCK_NAMESPACE}::int4, hashtext(${lockKey})::int4)`
+      await lockProductBarcodes(tx, [code])
       const product = await tx.product.findUnique({ where: { id: productId }, select: ownerSelect })
       if (!product) return { result: { ok: false, code: 'refused', message: 'Product not found.' } as SetBarcodeResult, changes: [] }
       if (product.barcode === code) return { result: success, changes: [] }

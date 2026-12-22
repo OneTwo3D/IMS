@@ -38,6 +38,8 @@ import { isAvailableForPurchaseOrders, restrictedDestinationMessage, warehouseLa
 import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { FxTableBusyError, FxTableLockLostError, withFxTableHeldStill, type FxTableGuard } from '@/lib/currencies/fx-table-lock'
 import { lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
+import { barcodeTwinMessage, findBarcodeTwin, lockProductBarcodes, type BarcodeTwin } from '@/lib/products/barcode-lock'
+import { barcodeVariants } from '@/lib/products/scan-code'
 import { COMPONENT_GRAPH_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
 import {
   bumpFulfillmentGraphVersions,
@@ -516,8 +518,9 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         const barcode = hasCsvValue(row, 'barcode') ? row['barcode']!.trim() : undefined
         const mpn = hasCsvValue(row, 'mpn', 'MPN') ? readCsvValue(row, 'mpn', 'MPN').trim() : undefined
       if (barcode) {
-        const barcodeOwner = barcodeToId.get(barcode)
-        if (barcodeOwner && barcodeOwner !== existingId) {
+        // A product keeping its own barcode is not judged; a new one is refused in either spelling.
+        const spellings = existingId && productIdToBarcode.get(existingId) === barcode ? [barcode] : barcodeVariants(barcode)
+        if (spellings.some((spelling) => (barcodeToId.get(spelling) ?? existingId) !== existingId)) {
           result.errors.push(`Row ${lineNum} (${sku}): barcode "${barcode}" is already in use`)
           result.skipped++
           continue
@@ -592,7 +595,10 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
         // Carried as the transaction's RETURN value rather than a closure assignment, which
         // TypeScript cannot narrow through.
         type EffectiveStructure = { type: ProductType; parentId: string | null }
-        type RenameOutcome = { conflict: 'moved' | 'taken' | 'structure' | 'in-flight-sales' } | { conflict: null; structure: EffectiveStructure }
+        type RenameOutcome =
+          | { conflict: 'moved' | 'taken' | 'structure' | 'in-flight-sales' }
+          | { conflict: 'barcode-twin'; twin: BarcodeTwin }
+          | { conflict: null; structure: EffectiveStructure }
         let effectiveStructure: EffectiveStructure | null = null
         if (!preview) {
           let resolvedCategoryId: string | null = null
@@ -608,15 +614,21 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
             // claims another, so it belongs in the write protocol exactly as the create does.
             // Both skus are locked; the helper collapses them when the sku is unchanged.
             await lockProductSkusForWrite(tx, [sku, existingProduct.sku])
+            if (barcode) await lockProductBarcodes(tx, [barcode])
 
             // Re-read under the locks. `existingProduct` is a PRE-LOCK snapshot, and this row
             // depends on it twice over: to choose the lock set, and — because an omitted CSV
             // column means "preserve current" — to supply the defaults below.
             const current = await tx.product.findUnique({
               where: { id: existingProduct.id },
-              select: { sku: true, type: true, parentId: true },
+              select: { sku: true, type: true, parentId: true, barcode: true },
             })
             if (!current) return { conflict: 'moved' as const }
+
+            if (barcode && current.barcode !== barcode) {
+              const twin = await findBarcodeTwin(tx, barcode, existingProduct.id)
+              if (twin) return { conflict: 'barcode-twin' as const, twin }
+            }
 
             // The lock set was chosen for the snapshot's sku. It still covers this product
             // when a concurrent writer merely performed the rename this row wanted anyway —
@@ -747,6 +759,11 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               + 'so the row was skipped. Dispatch, deallocate or cancel those orders and re-run; already '
               + 'shipped, completed, delivered or cancelled orders do not block',
             )
+            result.skipped++
+            continue
+          }
+          if (outcome.conflict === 'barcode-twin') {
+            result.errors.push(`Row ${lineNum} (${sku}): ${barcodeTwinMessage(barcode!, outcome.twin)} — the row was not written`)
             result.skipped++
             continue
           }
@@ -883,6 +900,12 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               // the whole import over one contended row.
               if (taken) return null
 
+              if (barcode) {
+                await lockProductBarcodes(tx, [barcode])
+                const twin = await findBarcodeTwin(tx, barcode, null)
+                if (twin) return { twin }
+              }
+
               if (parentIdToWrite) {
                 const parent = await tx.product.findUnique({
                   where: { id: parentIdToWrite },
@@ -909,6 +932,11 @@ async function importProductsCsvInner(formData: FormData, system?: SystemImportC
               ? `Row ${lineNum} (${sku}): its parent stopped being a variable product while the import was running — not created`
               : `Row ${lineNum} (${sku}): its parent was renamed while the import was running — re-run to pick it up`,
           )
+          result.skipped++
+          continue
+        }
+        if (created && 'twin' in created) {
+          result.errors.push(`Row ${lineNum} (${sku}): ${barcodeTwinMessage(barcode!, created.twin)} — not created`)
           result.skipped++
           continue
         }

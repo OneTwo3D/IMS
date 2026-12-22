@@ -32,6 +32,7 @@ import {
 import { blocksClearingInvalidOrigin } from '@/lib/products/country-of-origin'
 import { productSchema } from '@/lib/products/product-schema'
 import { buildProductListWhere } from '@/lib/products/list-filter'
+import { ProductBarcodeTwinError, findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
 import { ProductSkuTakenError, ProductStructureChangedError, lockProductSkusForWrite } from '@/lib/products/sku-write-lock'
 import { COMPONENT_GRAPH_WRITE_LOCK_KEY } from '@/lib/db/advisory-locks'
 // o3d-zzgp: every incoming-stock badge below asks "how much of this transfer line is
@@ -801,6 +802,12 @@ export async function createProduct(
     const raced = await tx.product.findUnique({ where: { sku: data.sku }, select: { id: true } })
     if (raced) throw new ProductSkuTakenError(data.sku)
 
+    if (data.barcode) {
+      await lockProductBarcodes(tx, [data.barcode])
+      const twin = await findBarcodeTwin(tx, data.barcode, null)
+      if (twin) throw new ProductBarcodeTwinError(data.barcode, twin)
+    }
+
     const categoryId = await resolveProductCategoryIdByName(data.categoryName, { client: tx })
     return tx.product.create({
       data: {
@@ -845,6 +852,7 @@ export async function createProduct(
     // The lock turned a P2002 race into a clean, reportable outcome — surface it exactly as
     // the pre-transaction check does, so the form behaves identically either way.
     if (error instanceof ProductSkuTakenError) return { errors: { sku: ['SKU already exists'] } }
+    if (error instanceof ProductBarcodeTwinError) return { errors: { barcode: [error.message] } }
     throw error
   }
 
@@ -1001,6 +1009,15 @@ export async function updateProduct(
     })
     if (skuTaken) throw new ProductSkuTakenError(data.sku)
 
+    // Before any row is written. Only a CHANGED barcode is judged: a product that already shares one with its other spelling
+    // stays editable.
+    if (data.barcode) {
+      await lockProductBarcodes(tx, [data.barcode])
+      const stored = await tx.product.findUnique({ where: { id }, select: { barcode: true } })
+      const twin = stored?.barcode === data.barcode ? null : await findBarcodeTwin(tx, data.barcode, id)
+      if (twin) throw new ProductBarcodeTwinError(data.barcode, twin)
+    }
+
     // Re-validated under the lock, against `tx`. This is the worse half of the defect: the
     // validation ran before the transaction and `type` / `parentId` were then written
     // UNCONDITIONALLY, so a WooCommerce import committing in between was overwritten with
@@ -1153,6 +1170,7 @@ export async function updateProduct(
     if (error instanceof ProductSkuTakenError) {
       return { errors: { sku: ['SKU already in use by another product'] } }
     }
+    if (error instanceof ProductBarcodeTwinError) return { errors: { barcode: [error.message] } }
     // Before the ProductStructureChangedError branch: this is not a stale-read conflict and
     // reloading will not help, so it must not be told to reload.
     if (error instanceof ComponentGraphInFlightSalesError) {

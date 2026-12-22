@@ -1,4 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
+import { barcodeTwinMessage, lockProductBarcodes } from '@/lib/products/barcode-lock'
+import { barcodeVariants } from '@/lib/products/scan-code'
 import type { db as appDb } from '@/lib/db'
 import { buildProductCategoryPathMap } from '@/lib/products/categories'
 import { deriveLegacyActiveFromLifecycleStatus } from '@/lib/products/lifecycle'
@@ -41,7 +43,12 @@ export interface ProductCsvStore {
   /** barcode -> id of the product that holds it. */
   findBarcodeOwners(barcodes: readonly string[]): Promise<Map<string, string>>
   /** One transaction. Throws if the batch could not be written, in which case none of it was. */
-  writeBatch(updates: readonly PlannedUpdate[], columns: readonly ProductCsvColumn[], options?: { markWarehouse?: boolean }): Promise<{ written: number; staleIds: string[] }>
+  writeBatch(updates: readonly PlannedUpdate[], columns: readonly ProductCsvColumn[], options?: { markWarehouse?: boolean }): Promise<{
+    written: number
+    staleIds: string[]
+    /** Rows not written because another product holds the barcode they wanted, in either spelling. */
+    barcodeConflicts?: Array<{ id: string; message: string }>
+  }>
 }
 
 export type ProductCsvDb = Pick<typeof appDb, 'product' | 'supplier' | 'productCategory' | '$transaction'>
@@ -185,15 +192,44 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
 
     async findBarcodeOwners(barcodes) {
       if (barcodes.length === 0) return new Map()
-      const rows = await client.product.findMany({ where: { barcode: { in: [...barcodes] } }, select: { id: true, barcode: true } })
-      return new Map(rows.map((row) => [row.barcode as string, row.id]))
+      const rows = await client.product.findMany({ where: { barcode: { in: barcodes.flatMap(barcodeVariants) } }, select: { id: true, barcode: true } })
+      const owners = new Map(rows.map((row) => [row.barcode as string, row.id]))
+      // The holder of a code in either spelling; the exact spelling first.
+      return new Map(barcodes.flatMap((code) => {
+        const owner = barcodeVariants(code).map((spelling) => owners.get(spelling)).find(Boolean)
+        return owner ? [[code, owner] as const] : []
+      }))
     },
 
     async writeBatch(updates, columns, options) {
       if (updates.length === 0) return { written: 0, staleIds: [] }
-      const sql = buildBatchUpdateSql(updates, columns)
+      const barcodeOf = (update: PlannedUpdate) => {
+        const value = update.changes.find((change) => change.column === 'barcode')?.value
+        return typeof value === 'string' && value ? value : null
+      }
+      let barcodeConflicts: Array<{ id: string; message: string }> = []
       const returned = await client.$transaction(async (tx) => {
-        const rows = await tx.$queryRaw<Array<{ id: string }>>(sql)
+        barcodeConflicts = []
+        const wanted = updates.map(barcodeOf).filter((code): code is string => code !== null)
+        if (wanted.length > 0) {
+          // All the batch's codes, before any row is written.
+          await lockProductBarcodes(tx, wanted)
+          const holders = await tx.product.findMany({
+            where: { barcode: { in: wanted.flatMap(barcodeVariants) } },
+            select: { id: true, sku: true, barcode: true },
+          })
+          for (const update of updates) {
+            const code = barcodeOf(update)
+            if (!code) continue
+            const spellings = barcodeVariants(code)
+            const holder = holders.find((row) => row.id !== update.id && spellings.includes(row.barcode as string))
+            if (holder) barcodeConflicts.push({ id: update.id, message: barcodeTwinMessage(code, { id: holder.id, sku: holder.sku, barcode: holder.barcode as string }) })
+          }
+        }
+        const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))
+        const allowed = updates.filter((update) => !refused.has(update.id))
+        if (allowed.length === 0) return []
+        const rows = await tx.$queryRaw<Array<{ id: string }>>(buildBatchUpdateSql(allowed, columns))
         // The sync the edit owes, recorded in the SAME transaction: the edit and the obligation commit or roll back together,
         // and nothing is pushed to a vendor from here. The product-sync-marks cron drains these in small batches.
         if (rows.length > 0) await tx.$executeRaw(buildSyncMarkSql(rows.map((row) => row.id), options?.markWarehouse === true))
@@ -201,7 +237,12 @@ export function createProductCsvStore(client: ProductCsvDb): ProductCsvStore {
       }, { timeout: 60_000, maxWait: 10_000 })
       const written = new Set(returned.map((row) => row.id))
       // A row the statement did not return was edited by someone else since the plan read it (or deleted): not written.
-      return { written: written.size, staleIds: updates.filter((update) => !written.has(update.id)).map((update) => update.id) }
+      const refused = new Set(barcodeConflicts.map((conflict) => conflict.id))
+      return {
+        written: written.size,
+        staleIds: updates.filter((update) => !written.has(update.id) && !refused.has(update.id)).map((update) => update.id),
+        barcodeConflicts,
+      }
     },
   }
 }
