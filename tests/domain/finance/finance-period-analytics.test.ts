@@ -32,12 +32,13 @@ const settings = async () => ({
   realisedFxGainLossAccount: '610',
 })
 
-/** A salesOrder stand-in that pages by the id cursor, as the database does. */
+/** A salesOrder stand-in that pages by id, as the database does. */
 function pagedOrders(orders: Array<{ id: string }>): FinanceAnalyticsClient['salesOrder'] {
   return {
     findMany: async (args?: unknown) => {
-      const { take, cursor } = args as { take: number; cursor?: { id: string } }
-      const from = cursor ? orders.findIndex((o) => o.id === cursor.id) + 1 : 0
+      const { take, where } = args as { take: number; where: { AND?: Array<{ id?: { gt?: string } }> } }
+      const after = where.AND?.find((c) => c.id?.gt)?.id?.gt
+      const from = after ? orders.findIndex((o) => o.id === after) + 1 : 0
       return orders.slice(from, from + take)
     },
   }

@@ -1130,12 +1130,14 @@ export async function getArAgingReport(
     const lastPayment = order.payments.filter((payment) => payment.refundId == null && payment.paidAt.getTime() < asOfExclusive.getTime()).sort((a, b) => b.paidAt.getTime() - a.paidAt.getTime())[0]
     if (lastPayment && (!row.lastPaymentDate || lastPayment.paidAt.getTime() > row.lastPaymentDate.getTime())) row.lastPaymentDate = lastPayment.paidAt
   }
-  let cursor: string | undefined
+  // By id value, not by a row cursor: a cursor on an order deleted meanwhile returns an empty page and would end the scan early.
+  let lastId: string | undefined
   for (;;) {
-    const page = await client.salesOrder.findMany({ ...query, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}) }) as SalesOrderAgingRow[]
+    const where = lastId ? { AND: [query.where, { id: { gt: lastId } }] } : query.where
+    const page = await client.salesOrder.findMany({ ...query, where }) as SalesOrderAgingRow[]
     for (const order of page) addOrder(order)
     if (page.length < query.take) break
-    cursor = page[page.length - 1]!.id
+    lastId = page[page.length - 1]!.id
   }
   const rows = agingRowsFromAccumulators(byCustomer, baseCurrency)
   const outstandingBase = rows.reduce((total, row) => total.add(row.outstandingBase), new Prisma.Decimal(0))

@@ -40,8 +40,6 @@ To keep large reports responsive, the underlying data fetch is capped per report
 
 On **AR Aging** only invoices that still owe something count toward the limit, so a long history of settled invoices does not stop the report.
 
-On **AR Aging** only invoices that still owe something count toward the limit, so a long history of settled invoices does not stop the report.
-
 The cap applies before any aggregation, so a report that displays "120 supplier rows" might still hit it if those 120 rows roll up from millions of PO lines — narrow by date in that case.
 
 ## Stock Position Reports
