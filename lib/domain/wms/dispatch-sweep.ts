@@ -3033,8 +3033,9 @@ export async function readWmsDeltaCursors(
  * different questions in the first place, so the reset lives here, beside the fence it arms, and
  * `saveMintsoftOrderDispatchSettings` calls it.
  *
- * The caller MUST already hold the five dispatch setting rows `FOR UPDATE` — that lock is what makes
- * the read-then-increment below a serialized chain rather than a race between two resets. It is not
+ * The caller MUST already hold the connector's delta scope lock — Mintsoft's five dispatch setting
+ * rows `FOR UPDATE`, or `defaultWmsDeltaScopeLock` for a connector that declares none. That lock is what
+ * makes the read-then-increment below a serialized chain rather than a race between two resets. It is not
  * re-taken here, because taking it twice in one transaction would say the ordering is this
  * function's to establish when it is the caller's.
  */
