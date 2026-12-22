@@ -14,6 +14,26 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.8.0',
+    date: '2026-12-22',
+    title: 'Hourly stock checks run every hour; interrupted stock and receipt bookings finish on a repeat; scanner API',
+    summary: 'Minor release with additive, expand-only migrations and no required operator action. The hourly Mintsoft stock check now runs every hour, a repeated stock adjustment or resumed Qoblex receipt completes work an interruption left open without booking twice, and the scanner API is complete. The scanner API is built, switched off.',
+    userMessage: 'IMS 10.8.0 runs the Mintsoft stock check every hour as set, so stock difference alerts reach you sooner.',
+    userHighlights: [
+      'Mintsoft stock check: a check set to every 60 minutes now runs every hour. It ran every second hour before. Last Sync shows when the check started.',
+      'Stock difference alerts: a check that fails part-way no longer counts as one of the two checks an alert needs.',
+      'Stock adjustments and write-offs: repeating one that was interrupted finishes the remaining work and never books the stock twice.',
+      'Scanner API: look up items, attach barcodes, move or scrap goods-in stock and receive purchase orders from a handheld scanner. Built, switched off.',
+    ],
+    technicalHighlights: [
+      'Scanner API under /api/mobile/v1 (docs/mobile-api.md) still answers 404 while mobile_api_enabled is off (the default). Repeated writes with the same requestId book nothing more.',
+      'Qoblex delta sync: a goods receipt that was booked but not marked as synced is recognised by its token and recorded; if the Qoblex receipt has changed since, it fails for a person to reconcile.',
+      'Accounting invariants: the allocation pass history check works page by page and reports an unknown staging time as its own finding; the duplicate-reference check has a matching index.',
+      'Woo import rehearsal: held invoices and substituted tax rates make a run RED, and --tax-map carries the reporting category, scheme posting type and reverse charge.',
+      'CI: the database regression job limit is 45 minutes instead of 30.',
+    ],
+  },
+  {
     version: '10.7.0',
     date: '2026-12-22',
     title: 'Move reserved stock after a warning; stock difference alerts; Goods in page; Qoblex freight orders',
