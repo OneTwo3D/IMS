@@ -5,6 +5,8 @@ import path from 'node:path'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import ts from 'typescript'
+
 import {
   createRepoGraph,
   guardWriteSurface,
@@ -609,8 +611,8 @@ export async function wipeEverything(id: string) {
 const ARCHIVED_CONNECTOR_REASON =
   'ARCHIVED, and unreachable by construction Next mints a server '
   + 'action when it COMPILES a module carrying the directive, and it compiles only what the module '
-  + 'graph rooted at app/ reaches. Nothing under app/, lib/, components/ or scripts/ imports anything '
-  + 'under archive/ — asserted below, by a walk, not by inspection — and archive/ is excluded from '
+  + 'graph rooted at app/ reaches. Nothing under app/, lib/, components/ or scripts/, and no '
+  + 'repository-root module, imports anything under archive/ — asserted below, by a walk, not by inspection — and archive/ is excluded from '
   + 'tsconfig and eslint besides. See archive/connectors/README.md.'
 
 const USE_SERVER_OUTSIDE_SCAN_ROOTS: Record<string, string> = {
@@ -649,49 +651,83 @@ test('every outside-the-roots exemption states a reason', () => {
  * them — which is a claim about the IMPORT GRAPH, not about a directory name. A single import of an
  * archived module from live code would pull it into Next's graph and mint its actions, with the
  * exemption above still cheerfully saying it publishes nothing. So the claim is checked here, by
- * walking the live roots for any specifier that reaches `archive/`.
+ * walking the live roots and the repository-root modules (Next compiles `proxy.ts`, `next.config.ts`
+ * and `instrumentation.ts` from there) for any specifier that reaches `archive/`.
  *
- * NOT VACUOUS: the walk asserts it read a non-trivial number of files before concluding.
+ * The specifiers are read from the SYNTAX TREE, so an import spelled inside a comment or a string is
+ * not one. That is why this file can name and plant such imports without exempting itself.
+ *
+ * NOT VACUOUS: the walk asserts it read a non-trivial number of files before concluding, and the
+ * planted tree below shows every covered location turning it red.
  */
-test('no live module imports anything from archive/ — which is what makes the exemption above true', () => {
-  const roots = ['app', 'lib', 'components', 'scripts', 'prisma', 'types']
-  const offenders: string[] = []
-  let scanned = 0
+const ARCHIVE_GUARD_ROOTS = ['app', 'lib', 'components', 'scripts', 'prisma', 'types', 'e2e', 'tests']
+const MODULE_FILE = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/
 
+/** Every module specifier `source` loads: import, re-export, `import x = require`, `import()`, `require()`. */
+function moduleSpecifiers(fileName: string, source: string): string[] {
+  const found: string[] = []
+  const add = (node: ts.Node | undefined): void => {
+    if (!node) return
+    if (ts.isStringLiteralLike(node)) found.push(node.text)
+    // `import(`../archive/${name}`)`: the fixed head is what says where it reaches.
+    else if (ts.isTemplateExpression(node)) found.push(node.head.text)
+  }
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) add(node.moduleSpecifier)
+    else if (ts.isExternalModuleReference(node)) add(node.expression)
+    else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) add(node.argument.literal)
+    else if (
+      ts.isCallExpression(node)
+      && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+        || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+    ) add(node.arguments[0])
+    ts.forEachChild(node, visit)
+  }
+  visit(ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, false))
+  return found
+}
+
+/** The repository-root modules (not recursive) and everything under `ARCHIVE_GUARD_ROOTS`. */
+function archiveImporters(repoRoot: string): { offenders: string[]; scanned: string[] } {
+  const offenders: string[] = []
+  const scanned: string[] = []
+  const check = (rel: string): void => {
+    scanned.push(rel)
+    const source = readFileSync(join(repoRoot, rel), 'utf8')
+    // `archive` as a whole path segment: '@/archive/…', '../archive/…', 'archive/…'.
+    if (moduleSpecifiers(rel, source).some((specifier) => /(^|\/)archive\//.test(specifier))) offenders.push(rel)
+  }
   const walk = (dir: string): void => {
     let entries: string[]
     try {
-      entries = readdirSync(join(ROOT, dir))
+      entries = readdirSync(join(repoRoot, dir))
     } catch {
       return
     }
     for (const entry of entries) {
       const rel = `${dir}/${entry}`
-      if (statSync(join(ROOT, rel)).isDirectory()) {
+      if (statSync(join(repoRoot, rel)).isDirectory()) {
         if (entry === 'node_modules' || entry === 'generated') continue
         walk(rel)
         continue
       }
-      if (!/\.(ts|tsx|js|jsx|mjs|cjs|mts)$/.test(entry)) continue
-      scanned += 1
-      const source = readFileSync(join(ROOT, rel), 'utf8')
-      // ANY specifier that resolves into the archive, however it is spelled — '@/archive/…',
-      // '../archive/…', 'archive/…' — and in ANY of the three import forms. The first draft of this
-      // check matched `from '…'` and `import('…')` only, and a MUTATION found the hole: a bare
-      // side-effect import (`import '@/archive/…/settings'`) has no `from` and no parentheses, pulls
-      // the module into the graph exactly the same way, and passed. `require('…')` is included for
-      // the same reason.
-      const reachesArchive = new RegExp(
-        String.raw`(?:from\s*|\bimport\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)['"][^'"]*\barchive/`,
-      )
-      if (reachesArchive.test(source)) {
-        offenders.push(rel)
-      }
+      if (MODULE_FILE.test(entry)) check(rel)
     }
   }
-  for (const root of roots) walk(root)
+  for (const entry of readdirSync(repoRoot, { withFileTypes: true })) {
+    if (entry.isFile() && MODULE_FILE.test(entry.name)) check(entry.name)
+  }
+  for (const root of ARCHIVE_GUARD_ROOTS) walk(root)
+  return { offenders: offenders.sort(), scanned }
+}
 
-  assert.ok(scanned > 200, `the walk must actually read the tree — it scanned ${scanned} files`)
+test('no live module imports anything from archive/ — which is what makes the exemption above true', () => {
+  const { offenders, scanned } = archiveImporters(ROOT)
+
+  assert.ok(scanned.length > 200, `the walk must actually read the tree — it scanned ${scanned.length} files`)
+  for (const rootModule of ['proxy.ts', 'next.config.ts', 'instrumentation.ts']) {
+    assert.ok(scanned.includes(rootModule), `the walk must read the repository-root module ${rootModule}`)
+  }
   assert.deepEqual(
     offenders, [],
     'A live module imports from archive/. That pulls an archived module into Next\'s compile graph, '
@@ -699,4 +735,37 @@ test('no live module imports anything from archive/ — which is what makes the 
     + 'says those modules publish nothing. Either revive the connector properly (git mv it back) or '
     + 'delete the import.',
   )
+})
+
+test('the archive-import guard reaches repository-root modules, e2e/ and tests/, in every import form', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'o3d-archive-guard-'))
+  try {
+    const plant = (rel: string, source: string): void => {
+      mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true })
+      writeFileSync(path.join(tmp, rel), source)
+    }
+    const planted: Record<string, string> = {
+      'proxy.ts': "import '@/archive/a'\n",
+      'next.config.mjs': "export * from './archive/a'\n",
+      'instrumentation.cts': "import a = require('./archive/a')\n",
+      'e2e/a.spec.ts': "const a = require('../archive/a')\n",
+      'tests/deep/a.test.ts': "const a = await import('../../archive/a')\n",
+      'tests/b.ts': 'const a = await import(`@/archive/${name}`)\n',
+      'types/c.ts': "export type A = typeof import('archive/a')\n",
+      'lib/d.ts': "import { a } from '@/archive/a'\n",
+    }
+    for (const [rel, source] of Object.entries(planted)) plant(rel, source)
+    // None of these loads anything from the archive.
+    plant('lib/quiet.ts', [
+      "// import '@/archive/a'",
+      "const text = \"import '@/archive/a'\"",
+      "import route from '@/app/api/cron/product-lifecycle-archive/route'",
+      '',
+    ].join('\n'))
+    plant('archive/self.ts', "import '@/archive/a'\n")
+
+    assert.deepEqual(archiveImporters(tmp).offenders, Object.keys(planted).sort())
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })

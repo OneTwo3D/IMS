@@ -529,7 +529,7 @@ What is worth carrying instead of a number is the property the number was there 
 tiers are COLLECTED by `test:unit`, so every one of these 46 skips, and every skip in
 `tests/concurrency/**`, is reported as `# SKIP` inside a run that still exits 0.
 
-Two qualifications on the row for `startup-option-verdict-across-bundles`, both read out of the file
+Three qualifications on the row for `startup-option-verdict-across-bundles`, all read out of the file
 rather than measured, because the workspace this was counted in already held a build:
 
 * Of its four tests, two are unconditional, one needs `.next/BUILD_ID` to exist, and one needs both
@@ -537,6 +537,9 @@ rather than measured, because the workspace this was counted in already held a b
   run `npm run build` reports 2/2, and the extra skip is the build, not the database. A workspace
   whose `.next` is present but STALE is a third state: both build-reading tests then execute and can
   fail, which is what o3d-2g5y records against a `test:unit` baseline.
+* With a build present, the test that starts the built server also needs a `CRON_SECRET` of at least
+  32 characters, exported or in `.env` / `.env.local`: it boots with `NODE_ENV=production`, which
+  refuses to start without one. This one is a **failure**, not a skip, and the message names it.
 * `IMS_REQUIRE_BUILD_ARTIFACT=1` turns every skip in that file into a failure. `test:db` does not set
   it; `.github/workflows/production-readiness.yml` does, in the step that runs straight after
   `npm run build`. So that one file is the only member of the tier whose skips are refused anywhere,
