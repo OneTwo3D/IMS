@@ -9,7 +9,8 @@ import { requirePermission } from '@/lib/auth/server'
 import { canViewStockValue } from '@/lib/security/stock-position-policy'
 import { enqueueStockSync } from '@/lib/shopping'
 import { isOperationalProductStatus } from '@/lib/products/lifecycle'
-import { classifyStockCountWmsPolicy, computeStockCountPostings, describeStockCountDrift, detectStockCountDrift, makeStockCountReference, type StockCountDrift, type StockCountLineForPost } from '@/lib/domain/inventory/stock-count'
+import { classifyStockCountWmsPolicy, computeStockCountPostings, describeStockCountDrift, detectStockCountDrift, isMatchedStockCountLine, makeStockCountReference, type StockCountDrift } from '@/lib/domain/inventory/stock-count'
+import { materialiseStockRowsTx, persistCountsTx, readCountLinesTx, reconcileCountTx } from '@/lib/domain/inventory/stock-count-reconcile'
 import { getSettingValues, type SettingValueReadClient } from '@/lib/settings-store'
 import {
   NO_SMALL_VARIANCE,
@@ -37,16 +38,6 @@ import {
 } from '@/lib/domain/inventory/stock-count-plan'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 30000 }
-
-/**
- * Make sure a stock row exists for every product about to be read and posted against, so the FOR UPDATE that follows locks it.
- * A prepared count may hold a product with no stock row; without a row to lock, a receipt could create it between the live
- * read and the adjustment, and the adjustment would then add to the receipt instead of replacing the book figure.
- * INSERT ... ON CONFLICT DO NOTHING (skipDuplicates): an existing row is left as it is.
- */
-async function materialiseStockRowsTx(tx: Prisma.TransactionClient, warehouseId: string, productIds: string[]): Promise<void> {
-  await tx.stockLevel.createMany({ data: productIds.map((productId) => ({ productId, warehouseId, quantity: 0 })), skipDuplicates: true })
-}
 
 export type StockCountLineRow = {
   id: string
@@ -283,37 +274,6 @@ const saveSchema = z.object({
   counts: z.array(countLineInputSchema),
 })
 
-type CountLineInput = z.infer<typeof countLineInputSchema>
-
-/**
- * Persist counted quantities + reported variance for a count's lines, in-tx.
- *
- * A line whose counted quantity CHANGES loses its reconcile stamp: the variance the operator reviewed was
- * for the earlier figure, so the line has to be reconciled again before the count can be authorised. A line
- * re-submitted with the figure it already holds keeps its stamp (saving the form is not a new count).
- */
-async function persistCountsTx(
-  tx: Prisma.TransactionClient,
-  counts: CountLineInput[],
-  expectedById: Map<string, number>,
-  previousCountedById: Map<string, number | null>,
-): Promise<void> {
-  for (const c of counts) {
-    if (!expectedById.has(c.lineId)) continue
-    const variance = c.countedQty == null
-      ? null
-      : new Prisma.Decimal(c.countedQty).sub(expectedById.get(c.lineId)!).toDecimalPlaces(4).toNumber()
-    const previous = previousCountedById.get(c.lineId) ?? null
-    const unchanged = previous === null
-      ? c.countedQty === null
-      : c.countedQty !== null && new Prisma.Decimal(previous).toDecimalPlaces(4).eq(new Prisma.Decimal(c.countedQty).toDecimalPlaces(4))
-    await tx.stockCountLine.update({
-      where: { id: c.lineId },
-      data: { countedQty: c.countedQty, variance, ...(unchanged ? {} : { reconciledQty: null }) },
-    })
-  }
-}
-
 /** Enter/clear counted quantities on a count's lines (DRAFT/IN_PROGRESS only). */
 export async function saveStockCountCounts(input: unknown): Promise<StockCountResult> {
   await requirePermission('stock_control.adjust')
@@ -349,93 +309,6 @@ const reconcileSchema = z.object({
   // Refresh only these lines; absent = every counted line.
   lineIds: z.array(z.string().min(1)).optional(),
 })
-
-/** A counted line as the in-lock reconcile sees it: its saved counted figure and the live on-hand just read under the stock lock. */
-type ReconcileCandidate = { lineId: string; countedQty: number; liveOnHand: number }
-
-/**
- * THE ONE ACCEPT PATH. Stamps, under the count lock and the stock-level locks, the on-hand each COUNTED line is
- * being reconciled against, and refreshes the line's book figure and variance to it. Both the operator's own
- * Reconcile and the bulk accept run this, so a bulk-accepted line is written exactly as a single accept writes it.
- *
- * `eligible`, when given, is evaluated per line AFTER the live on-hand was read under lock; a line it refuses is
- * left untouched and reported back as excluded. The bulk accept uses it to re-validate every line at commit time.
- * Writes no stock movement and no ledger entry.
- */
-async function reconcileCountTx(
-  tx: Prisma.TransactionClient,
-  input: { countId: string; counts?: CountLineInput[]; lineIds?: string[]; eligible?: (c: ReconcileCandidate) => boolean },
-): Promise<{ refreshed: StockCountDrift[]; accepted: string[]; excluded: string[] }> {
-  const { countId, counts, lineIds, eligible } = input
-  await tx.$queryRaw`SELECT id FROM stock_counts WHERE id = ${countId} FOR UPDATE`
-  const count = await tx.stockCount.findUnique({
-    where: { id: countId },
-    select: { status: true, warehouseId: true, lines: { select: { id: true, productId: true, sku: true, expectedQty: true, countedQty: true, reconciledQty: true } } },
-  })
-  if (!count) throw new Error('Stock count not found.')
-  if (count.status === 'COMPLETED' || count.status === 'CANCELLED') throw new Error('This stock count can no longer be reconciled.')
-  const expectedById = new Map(count.lines.map((l) => [l.id, Number(l.expectedQty)]))
-  const previousCountedById = new Map(count.lines.map((l) => [l.id, l.countedQty == null ? null : Number(l.countedQty)]))
-  if (counts && counts.length > 0) await persistCountsTx(tx, counts, expectedById, previousCountedById)
-  const providedById = new Map((counts ?? []).map((c) => [c.lineId, c.countedQty]))
-  const wanted = lineIds ? new Set(lineIds) : null
-
-  const counted = count.lines
-    .map((l) => ({
-      lineId: l.id,
-      productId: l.productId,
-      sku: l.sku,
-      countedQty: providedById.has(l.id) ? providedById.get(l.id)! : (l.countedQty == null ? null : Number(l.countedQty)),
-      // A changed figure was un-stamped by persistCountsTx just above; the row read here predates that.
-      reconciledQty: providedById.has(l.id) && providedById.get(l.id) !== previousCountedById.get(l.id)
-        ? null
-        : (l.reconciledQty == null ? null : Number(l.reconciledQty)),
-    }))
-    .filter((l): l is typeof l & { countedQty: number } => l.countedQty != null && (wanted === null || wanted.has(l.lineId)))
-  if (counted.length === 0 && !eligible) throw new Error('Count at least one line before reconciling.')
-
-  const productIds = counted.map((l) => l.productId)
-  if (productIds.length > 0) {
-    await materialiseStockRowsTx(tx, count.warehouseId, productIds)
-    await tx.$queryRaw`SELECT id FROM stock_levels WHERE "warehouseId" = ${count.warehouseId} AND "productId" = ANY(${productIds}::text[]) ORDER BY "productId", "warehouseId" FOR UPDATE`
-  }
-  const levels = productIds.length > 0
-    ? await tx.stockLevel.findMany({ where: { warehouseId: count.warehouseId, productId: { in: productIds } }, select: { productId: true, quantity: true } })
-    : []
-  const liveBook = new Map(levels.map((l) => [l.productId, new Prisma.Decimal(l.quantity)]))
-
-  const accepted: string[] = []
-  const excluded: string[] = []
-  const toWrite = counted.filter((l) => {
-    if (!eligible) return true
-    const ok = eligible({ lineId: l.lineId, countedQty: l.countedQty, liveOnHand: (liveBook.get(l.productId) ?? new Prisma.Decimal(0)).toNumber() })
-    ;(ok ? accepted : excluded).push(l.lineId)
-    return ok
-  })
-  if (!eligible) accepted.push(...toWrite.map((l) => l.lineId))
-
-  // What moved since the previous stamp (for the operator); a never-stamped line is not "moved".
-  const refreshed = detectStockCountDrift(toWrite, new Map([...liveBook].map(([k, v]) => [k, v.toNumber()]))).filter((d) => d.earlierOnHand != null)
-
-  for (const l of toWrite) {
-    const live = liveBook.get(l.productId) ?? new Prisma.Decimal(0)
-    await tx.stockCountLine.update({
-      where: { id: l.lineId },
-      data: {
-        reconciledQty: live,
-        expectedQty: live.toDecimalPlaces(4),
-        variance: new Prisma.Decimal(l.countedQty).sub(live).toDecimalPlaces(4),
-      },
-    })
-  }
-  if (toWrite.length > 0) {
-    await tx.stockCount.update({
-      where: { id: countId },
-      data: { reconciledAt: new Date(), ...(count.status === 'DRAFT' ? { status: 'IN_PROGRESS' as const, startedAt: new Date() } : {}) },
-    })
-  }
-  return { refreshed, accepted, excluded }
-}
 
 /**
  * Reconcile a stock count: stamp, under the stock-level lock, the on-hand each COUNTED line is being
@@ -721,24 +594,21 @@ export async function postStockCount(input: unknown): Promise<StockCountResult> 
       // Atomic save+post: persist any final counts within this transaction.
       const previousCountedById = new Map(count.lines.map((l) => [l.id, l.countedQty == null ? null : Number(l.countedQty)]))
       if (counts && counts.length > 0) await persistCountsTx(tx, counts, expectedById, previousCountedById)
-      const providedById = new Map((counts ?? []).map((c) => [c.lineId, c.countedQty]))
 
-      const countedLines: Array<StockCountLineForPost & { countedQty: number; reconciledQty: number | null }> = count.lines
-        .map((l) => {
-          const countedQty = providedById.has(l.id)
-            ? providedById.get(l.id)!
-            : (l.countedQty == null ? null : Number(l.countedQty))
-          // A figure changed by this very call was un-stamped by persistCountsTx; the row read above predates it.
-          const countChangedNow = providedById.has(l.id) && providedById.get(l.id) !== previousCountedById.get(l.id)
-          return {
-            lineId: l.id, productId: l.productId, sku: l.sku, expectedQty: Number(l.expectedQty), countedQty,
-            reconciledQty: countChangedNow || l.reconciledQty == null ? null : Number(l.reconciledQty),
-          }
-        })
-        .filter((l): l is StockCountLineForPost & { countedQty: number; reconciledQty: number | null } => l.countedQty != null)
+      // Read after the persist: a figure changed by this very call has lost its stamp.
+      const countedRows = (await readCountLinesTx(tx, countId)).filter((l) => l.countedQty != null)
 
       // Codex: never COMPLETE an empty post (no lines counted).
-      if (countedLines.length === 0) throw new Error('Count at least one line before posting.')
+      if (countedRows.length === 0) throw new Error('Count at least one line before posting.')
+
+      // A matched line is finished: it books nothing, and a later movement neither blocks the count nor is reversed by it
+      // (a posting targets the LIVE book, so posting it would put a later sale back into stock).
+      const countedLines = countedRows
+        .filter((l) => !isMatchedStockCountLine(l))
+        .map((l) => ({
+          lineId: l.id, productId: l.productId, sku: l.sku, expectedQty: Number(l.expectedQty), countedQty: Number(l.countedQty),
+          reconciledQty: l.reconciledQty == null ? null : Number(l.reconciledQty),
+        }))
 
       // Read the LIVE book per counted product under lock.
       const productIds = countedLines.map((l) => l.productId)
@@ -752,7 +622,7 @@ export async function postStockCount(input: unknown): Promise<StockCountResult> 
       const liveBook = new Map(levels.map((l) => [l.productId, Number(l.quantity)]))
 
       // THE AUTHORISE GUARD. The live on-hand just read, under the stock-level lock, must still be the
-      // figure each counted line was reconciled against. If it moved (a receipt landed, an order shipped, the
+      // figure each counted line that did not match was reconciled against. If it moved (a receipt landed, an order shipped, the
       // WMS stock sync ran) or the line was never reconciled, nothing is posted: the transaction returns
       // normally so the counts this call saved are kept, and the operator reconciles again or investigates.
       const drift = detectStockCountDrift(countedLines, liveBook)
