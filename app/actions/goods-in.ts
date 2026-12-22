@@ -63,10 +63,10 @@ const moveSchema = z.object({
 
 /** Move stock between two of our own warehouses in one step (see lib/domain/inventory/quick-move.ts). */
 export async function moveStock(input: QuickMoveInput): Promise<QuickMoveResult> {
-  await requirePermission('stock_control.transfer')
+  const session = await requirePermission('stock_control.transfer')
   const parsed = moveSchema.safeParse(input)
   if (!parsed.success) return { ok: false, code: 'refused', message: parsed.error.issues[0]?.message ?? 'Invalid move.' }
-  const result = await quickMove(parsed.data)
+  const result = await quickMove(parsed.data, { userId: session.user.id })
   if (result.ok) {
     revalidatePath('/stock-control/goods-in')
     revalidatePath('/stock-control/transfers')

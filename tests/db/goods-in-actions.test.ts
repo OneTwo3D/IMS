@@ -34,7 +34,7 @@ mock.module('@/lib/auth/server', {
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
 mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => undefined } })
 mock.module('@/lib/activity-log', {
-  namedExports: { logActivity: async () => undefined, logActivityPersisted: async () => true },
+  namedExports: { logActivity: async () => undefined, logActivityPersisted: async () => true, logActivityInTransaction: async () => undefined },
 })
 
 async function setup() {

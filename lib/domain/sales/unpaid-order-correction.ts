@@ -44,7 +44,6 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
   const rows = await db.salesOrder.findMany({
     where: CANDIDATE_WHERE,
     orderBy: { createdAt: 'asc' },
-    ...(options.limit ? { take: options.limit } : {}),
     select: {
       id: true, status: true, orderNumber: true, externalOrderNumber: true,
       ...DEMOTION_FACTS_SELECT,
@@ -52,7 +51,11 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
     },
   })
   const result: UnpaidCorrectionResult = { candidates: [], moved: [], skipped: [] }
+  // `limit` counts orders moved (dry run: that would move). It is applied here, not in the query: a blocked order stays a candidate
+  // for good, so counting it would let the oldest blocked ones fill every limited run.
+  let taken = 0
   for (const row of rows) {
+    if (options.limit && taken >= options.limit) break
     const candidate: UnpaidCorrectionCandidate = {
       id: row.id,
       reference: row.externalOrderNumber ?? row.orderNumber ?? row.id,
@@ -62,7 +65,7 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
     result.candidates.push(candidate)
     const skip = demotionBlocker(demotionFactsOf(row))
     if (skip) { result.skipped.push({ ...candidate, reason: skip }); continue }
-    if (!options.apply) continue
+    if (!options.apply) { taken++; continue }
     const moved = await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, row.id)
       // The skip conditions are re-read under the lock too: a push, hold, shipment or outside-IMS settlement recorded since the scan stops the move.
@@ -86,7 +89,7 @@ export async function correctUnpaidShopOrders(db: Db, options: { apply: boolean;
       })
       return true
     })
-    if (moved) result.moved.push(candidate)
+    if (moved) { result.moved.push(candidate); taken++ }
   }
   return result
 }

@@ -228,6 +228,29 @@ test('e) the correction script moves unpaid shop orders in ALLOCATED/PROCESSING 
   } finally { for (const fx of all) await destroy(d, fx) }
 })
 
+test('a limited run is not used up by blocked candidates', { skip }, async () => {
+  const d = await deps()
+  const all: Fx[] = []
+  try {
+    // oldest first: blocked, then two that can move
+    for (let i = 0; i < 3; i++) all.push(await fixture(d, { shop: true, paid: false, status: 'ALLOCATED' }))
+    const [blocked, first, second] = all
+    for (const [i, fx] of all.entries()) await d.db.salesOrder.update({ where: { id: fx.orderId }, data: { createdAt: new Date(Date.UTC(2000, 0, i + 1)) } })
+    await d.db.salesOrder.update({ where: { id: blocked.orderId }, data: { withdrawalHoldAt: new Date() } })
+
+    const dry = await d.correction.correctUnpaidShopOrders(d.db as never, { apply: false, limit: 1 })
+    assert.deepEqual(dry.candidates.map((c) => c.id), [blocked.orderId, first.orderId])
+    assert.deepEqual(dry.skipped.map((c) => c.id), [blocked.orderId])
+
+    const run1 = await d.correction.correctUnpaidShopOrders(d.db as never, { apply: true, limit: 1 })
+    assert.deepEqual(run1.moved.map((c) => c.id), [first.orderId])
+    assert.equal(await statusOf(d, second.orderId), 'ALLOCATED', 'the limit holds')
+    const run2 = await d.correction.correctUnpaidShopOrders(d.db as never, { apply: true, limit: 1 })
+    assert.deepEqual(run2.moved.map((c) => c.id), [second.orderId])
+    assert.equal(await statusOf(d, blocked.orderId), 'ALLOCATED')
+  } finally { for (const fx of all) await destroy(d, fx) }
+})
+
 test('c) an operator move to Picking / Shipped is refused for an unpaid shop order; the same move on a paid order is untouched', { skip }, async () => {
   const d = await deps()
   const { applySalesOrderStatusTransition } = await import('../../app/actions/sales.ts')
