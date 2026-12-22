@@ -1812,6 +1812,16 @@ safe**, whichever side of the line it lands on. What does the work instead:
   row by hand** — it does not need re-posting. If even that write fails, the log line says
   `"recorded": false` and names itself as the only record; grep the service log for the marker and
   reconcile the document in Xero manually.
+- **A database error after Xero has accepted is never treated as a rejected post.** If the record's
+  transaction starts and then fails, IMS tries it up to three times, then takes the route in the bullet
+  above. A row that holds the Xero id can later run out of retries and show as **failed**; its message
+  then begins `Xero accepted this document (id …)`, the accounting event is not marked failed, and
+  retrying the entry posts nothing. On the queued path the waiting job is released so that a later run
+  can finish the row.
+- **If Xero returned no id and the record would not save**, the row is marked **failed** at once and is
+  not sent again by itself. Check Xero first. If the document is there, record its id with **Settle** on
+  the accounting sync log; if it is not, **Retry** the entry. For an email, PDF, attachment or order note
+  there is no id to record: the message says what to check, and retrying repeats the step.
 - **If that record is lost anyway** (the post landed, the process died before recording it), nothing
   prevents a duplicate — IMS does not query Xero before re-posting a payment. It is then *detected*,
   not prevented, by the settlement status on the order/PO (`over-settled`, `awaiting ledger`), the
