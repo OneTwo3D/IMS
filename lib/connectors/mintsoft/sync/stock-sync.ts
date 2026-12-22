@@ -650,6 +650,30 @@ async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string 
   })
 }
 
+/** OUTSTANDING on a PO line is `qty - LANDED` (alignment lands units without writing qtyReceived); an order that expects nothing more (CANCELLED, CLOSED) has none. */
+async function outstandingPurchaseLineQty(lineId: string): Promise<number> {
+  const poLine = await db.purchaseOrderLine.findUnique({
+    where: { id: lineId },
+    select: { id: true, qty: true, qtyReceived: true, po: { select: { status: true } } },
+  })
+  if (!poLine) return 0
+  return requirePoLineOutstandingQty(
+    await loadPurchaseOrderLineOutstandingQty(db, [{ id: poLine.id, qty: poLine.qty, qtyReceived: poLine.qtyReceived, poStatus: poLine.po.status }]),
+    poLine.id,
+  ).qtyNumber
+}
+
+/** OUTSTANDING on a transfer line, on the same rules: `qty - LANDED`, and none unless the transfer is one an ASN receipt may still be booked against. */
+async function outstandingTransferLineQty(lineId: string): Promise<number> {
+  const line = await db.stockTransferLine.findUnique({
+    where: { id: lineId },
+    select: { id: true, qty: true, qtyReceived: true, transfer: { select: { status: true } } },
+  })
+  if (!line || !isTransferUsableForWmsReceipt(line.transfer.status)) return 0
+  const landed = requireLandedQty(await loadTransferLineLandedQty(db, [line]), line.id)
+  return transferLineOutstandingQty(line.qty, landed).toNumber()
+}
+
 // Exported for tests/concurrency/po-landed-quantity.concurrent.test.ts (o3d-papk A8): it is the align-down
 // receipt-timing guard and is otherwise reachable only through a sweep that calls the live Mintsoft API.
 export async function detectReceiptTimingConflict(
@@ -683,30 +707,11 @@ export async function detectReceiptTimingConflict(
   })
 
   for (const candidate of candidates) {
-    if (candidate.sourceType !== 'PURCHASE_ORDER_LINE') continue
-
-    const poLine = await db.purchaseOrderLine.findUnique({
-      where: { id: candidate.sourceLineId },
-      select: {
-        id: true,
-        qty: true,
-        qtyReceived: true,
-        po: { select: { status: true } },
-      },
-    })
-    if (!poLine) continue
-
-    // o3d-papk: OUTSTANDING is `qty - LANDED` (alignment lands units without writing qtyReceived), and an
-    // order that expects nothing more (CANCELLED, CLOSED) has none.
-    const outstandingReceipt = requirePoLineOutstandingQty(
-      await loadPurchaseOrderLineOutstandingQty(db, [{
-        id: poLine.id,
-        qty: poLine.qty,
-        qtyReceived: poLine.qtyReceived,
-        poStatus: poLine.po.status,
-      }]),
-      poLine.id,
-    ).qtyNumber
+    // A transfer ASN is receipt timing exactly as a PO ASN is: the warehouse books the units in before IMS receives them. (The align-down side,
+    // getOpenAsnPendingQty, already counts both.)
+    const outstandingReceipt = candidate.sourceType === 'STOCK_TRANSFER_LINE'
+      ? await outstandingTransferLineQty(candidate.sourceLineId)
+      : await outstandingPurchaseLineQty(candidate.sourceLineId)
     const remainingExpected = Number(candidate.expectedQty) - Number(candidate.lastProcessedReceivedQty)
     if (outstandingReceipt > 0 && remainingExpected > 0 && delta <= remainingExpected) {
       return `Open ASN ${candidate.asn.externalAsnId} still has ${formatQuantity(remainingExpected)} pending receipt`

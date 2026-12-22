@@ -505,6 +505,49 @@ test(
   },
 )
 
+test(
+  'A8 transfer: an open ASN for a transfer line still outstanding is a receipt-timing conflict, on the same LANDED and status rules as a PO line',
+  SKIP,
+  async () => {
+    const { detectReceiptTimingConflict } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
+    const { db } = await import('@/lib/db')
+    const seedTransfer = async (label: string, opts: { status: 'IN_TRANSIT' | 'CANCELLED'; viaSnapshot?: number }) => {
+      const id = `${uid()}-a8t-${label}`
+      const product = await db.product.create({ data: { sku: id, name: id, type: 'SIMPLE' }, select: { id: true } })
+      const source = await db.warehouse.create({ data: { code: `${id}S`, name: `${id} source`, type: 'STANDARD' }, select: { id: true } })
+      const destination = await db.warehouse.create({ data: { code: `${id}D`, name: `${id} dest`, type: 'STANDARD' }, select: { id: true } })
+      const transfer = await db.stockTransfer.create({
+        data: {
+          reference: id, fromWarehouseId: source.id, toWarehouseId: destination.id, status: opts.status, dispatchedAt: new Date(),
+          lines: { create: [{ productId: product.id, sku: id, productName: id, qty: '10.0000', qtyReceived: '0.0000' }] },
+        },
+        select: { id: true, lines: { select: { id: true } } },
+      })
+      await db.wmsAsnMap.create({
+        data: {
+          connector: 'mintsoft', // wms-connector-boundary-ok: a test fixture row, not a core flow branch
+          externalAsnId: id, sourceType: 'STOCK_TRANSFER', sourceId: transfer.id, warehouseId: destination.id, status: 'OPEN',
+          lines: {
+            create: [{
+              externalAsnLineId: `${id}-1`, sourceType: 'STOCK_TRANSFER_LINE', sourceLineId: transfer.lines[0]!.id, productId: product.id, sku: id,
+              expectedQty: '10.0000', ...(opts.viaSnapshot ? { qtyAccountedViaSnapshot: `${opts.viaSnapshot}.0000` } : {}),
+            }],
+          },
+        },
+      })
+      return { productId: product.id, binding: { warehouseId: destination.id } as never }
+    }
+
+    const open = await seedTransfer('open', { status: 'IN_TRANSIT' })
+    assert.match(String(await detectReceiptTimingConflict(open.binding, open.productId, 3)), /still has 10 pending receipt/, 'an outstanding transfer with an open ASN IS a timing conflict')
+    const landed = await seedTransfer('landed', { status: 'IN_TRANSIT', viaSnapshot: 10 })
+    assert.equal(await detectReceiptTimingConflict(landed.binding, landed.productId, 3), null, 'a fully landed transfer line is not "still due in"')
+    const cancelled = await seedTransfer('cancel', { status: 'CANCELLED' })
+    assert.equal(await detectReceiptTimingConflict(cancelled.binding, cancelled.productId, 3), null, 'a cancelled transfer expects nothing')
+    console.log('# A8 transfer: evaluated 3 transfer lines (1 outstanding, 1 fully landed, 1 cancelled)')
+  },
+)
+
 // ───────────────────────────────────────────────────────────────────────────────────────────────
 // C3 — THE ALIGNMENT ADVANCES THE ORDER'S STATUS FROM WHAT HAS LANDED (Codex MEDIUM)
 // ───────────────────────────────────────────────────────────────────────────────────────────────
