@@ -3237,7 +3237,7 @@ export async function closeMintsoftAsnShort(
 
 /**
  * RETIRE A PURCHASE-ORDER ASN RESERVATION THAT NOTHING ELSE CAN RECONCILE (no active binding, or Mintsoft disabled), so the goods
- * can be received by hand. See `lib/domain/wms/stuck-asn-reservation.ts`. Same permission as close short beside it; and, as there,
+ * can be received by hand. See `lib/connectors/mintsoft/stuck-asn-reservation.ts`. Same permission as close short beside it; and, as there,
  * proceeding without the warehouse's answer is administrator only.
  */
 export async function retireMintsoftPurchaseOrderAsnReservation(
