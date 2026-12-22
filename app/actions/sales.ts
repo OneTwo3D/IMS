@@ -3405,16 +3405,27 @@ async function queueRefundAccountingActions(input: {
     chartConnector: settings.connector,
     payload,
   })
-  // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now.
-  const enqueueCreditNoteRow = async (payload: Record<string, unknown>): Promise<AccountingEnqueueOutcome> => input.creditNoteFenceSkipped
-    ? { queued: false, reason: 'not-configured', connector: settings.connector }
-    : await sendCreditNoteRow(payload)
+  const uncheckedVatReason = 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.'
+  const recordUncheckedVat = async () => {
+    await logActivity({ entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_credit_note_vat_unchecked', tag: 'accounting', level: 'WARNING', description: uncheckedVatReason, metadata: { refundId: input.refundId } })
+      .catch(() => { /* the unmet obligation is what the ledger acts on; logging must not throw */ })
+  }
+  // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now. They are read once more at the point a row would have been queued:
+  // switched on since the ledger's own reading, the credit note is owed, so the outcome is a refusal (the obligation stays unmet and Retry Accounting picks it up), never the no-op that settles it.
+  const enqueueCreditNoteRow = async (payload: Record<string, unknown>): Promise<AccountingEnqueueOutcome> => {
+    if (!input.creditNoteFenceSkipped) return await sendCreditNoteRow(payload)
+    if (settings.connector && await isAccountingSyncTypeEnabledFor(settings.connector, 'CREDIT_NOTE')) {
+      await recordUncheckedVat()
+      return { queued: false, reason: 'refused', connector: settings.connector }
+    }
+    return { queued: false, reason: 'not-configured', connector: settings.connector }
+  }
   const switchedOnAfterFenceSkipped = input.creditNoteFenceSkipped === true && ledger.willPost('CREDIT_NOTE')
 
   // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
   // The accounts are the ones read ONCE above for this very payload.
   const treatedOutcome: TreatedCreditNoteOutcome = switchedOnAfterFenceSkipped
-    ? { kind: 'refused', reason: 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.' }
+    ? { kind: 'refused', reason: uncheckedVatReason }
     : couponShape.shape === 'unresolved'
     // Nothing is read or queued: the obligation stays unmet and a retry after the invoice rows are settled rebuilds the credit note.
     ? { kind: 'refused', reason: couponShapeUnresolvedRefusal('The credit note', couponShape.reason) }
@@ -3439,8 +3450,7 @@ async function queueRefundAccountingActions(input: {
   } else if (creditNoteTreatment.kind === 'refused' && creditNoteTreatment.code !== 'hand_post') {
     // Nothing is queued and the obligation stays unmet: the refund stays marked for retry, and a retry after the cause is fixed rebuilds the credit note.
     if (switchedOnAfterFenceSkipped) {
-      await logActivity({ entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_credit_note_vat_unchecked', tag: 'accounting', level: 'WARNING', description: creditNoteTreatment.reason, metadata: { refundId: input.refundId } })
-        .catch(() => { /* the unmet obligation is what the ledger acts on; logging must not throw */ })
+      await recordUncheckedVat()
     } else {
       await recordCreditNoteTreatmentRefusal({ orderId: input.orderId, refundId: input.refundId, reason: creditNoteTreatment.reason })
     }

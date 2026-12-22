@@ -544,7 +544,11 @@ test(
     assert.equal(await detectReceiptTimingConflict(landed.binding, landed.productId, 3), null, 'a fully landed transfer line is not "still due in"')
     const cancelled = await seedTransfer('cancel', { status: 'CANCELLED' })
     assert.equal(await detectReceiptTimingConflict(cancelled.binding, cancelled.productId, 3), null, 'a cancelled transfer expects nothing')
-    console.log('# A8 transfer: evaluated 3 transfer lines (1 outstanding, 1 fully landed, 1 cancelled)')
+    // 9 of 10 landed while the ASN still says 10: only 1 unit can still arrive, so a larger surplus is a real difference.
+    const partly = await seedTransfer('part', { status: 'IN_TRANSIT', viaSnapshot: 9 })
+    assert.equal(await detectReceiptTimingConflict(partly.binding, partly.productId, 5), null, 'more than the transfer can still receive is not timing')
+    assert.match(String(await detectReceiptTimingConflict(partly.binding, partly.productId, 1)), /still has 1 pending receipt/)
+    console.log('# A8 transfer: evaluated 4 transfer lines (1 outstanding, 1 fully landed, 1 cancelled, 1 partly landed)')
   },
 )
 

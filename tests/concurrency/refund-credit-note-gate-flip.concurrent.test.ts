@@ -20,6 +20,8 @@ const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
 const CREDIT_NOTE_KEY = 'xero_sync_credit_note'
 
 let switchOnAfterTransaction = false
+/** The later window: after the obligation ledger has read "posting is off", before the credit note would be queued. */
+let switchOnAfterLedgerOpened = false
 
 async function load() {
   config({ path: '.env.local', quiet: true })
@@ -40,6 +42,17 @@ async function load() {
       ...real,
       createSalesOrderRefund: (...args: Parameters<typeof real.createSalesOrderRefund>) => flip(real.createSalesOrderRefund(...args)),
       retrySalesOrderRefundAccounting: (...args: Parameters<typeof real.retrySalesOrderRefundAccounting>) => flip(real.retrySalesOrderRefundAccounting(...args)),
+    },
+  })
+  const realLedger = await import('../../lib/domain/sales/refund-accounting-obligations.ts')
+  mock.module('../../lib/domain/sales/refund-accounting-obligations.ts', {
+    namedExports: {
+      ...realLedger,
+      openRefundAccountingObligationLedger: async (...args: Parameters<typeof realLedger.openRefundAccountingObligationLedger>) => {
+        const ledger = await realLedger.openRefundAccountingObligationLedger(...args)
+        if (switchOnAfterLedgerOpened) await db.setting.update({ where: { key: CREDIT_NOTE_KEY }, data: { value: 'draft' } })
+        return ledger
+      },
     },
   })
   const [actions, bypass, { getBaseCurrencyCode }] = await Promise.all([
@@ -107,7 +120,20 @@ test('a credit note switched on mid-refund is not queued without its VAT check: 
   assert.equal(now.creditNotes, 0)
   assert.equal(now.accountingRetryRequired, true)
 
+  // Switched on later still, after the ledger read "off": the credit note is owed all the same.
+  await switchOff()
   switchOnAfterTransaction = false
+  switchOnAfterLedgerOpened = true
+  const unchecked = () => db.activityLog.count({ where: { entityId: order.id, action: 'refund_credit_note_vat_unchecked' } })
+  const recordedBefore = await unchecked()
+  const racedLate = await deps.retry(now.id)
+  assert.equal(racedLate.success, false, 'a switch after the ledger was opened must not settle the credit note')
+  now = await state()
+  assert.equal(now.creditNotes, 0)
+  assert.equal(now.accountingRetryRequired, true)
+  assert.equal(await unchecked(), recordedBefore + 1, 'and the operator is told once')
+  switchOnAfterLedgerOpened = false
+
   const retried = await deps.retry(now.id)
   assert.equal(retried.success, true, retried.error)
   now = await state()

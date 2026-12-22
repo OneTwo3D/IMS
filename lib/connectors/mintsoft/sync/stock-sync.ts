@@ -712,7 +712,9 @@ export async function detectReceiptTimingConflict(
     const outstandingReceipt = candidate.sourceType === 'STOCK_TRANSFER_LINE'
       ? await outstandingTransferLineQty(candidate.sourceLineId)
       : await outstandingPurchaseLineQty(candidate.sourceLineId)
-    const remainingExpected = Number(candidate.expectedQty) - Number(candidate.lastProcessedReceivedQty)
+    // A transfer line can receive no more than it still has outstanding, whatever the ASN's own figure says.
+    const asnRemaining = Number(candidate.expectedQty) - Number(candidate.lastProcessedReceivedQty)
+    const remainingExpected = candidate.sourceType === 'STOCK_TRANSFER_LINE' ? Math.min(asnRemaining, outstandingReceipt) : asnRemaining
     if (outstandingReceipt > 0 && remainingExpected > 0 && delta <= remainingExpected) {
       return `Open ASN ${candidate.asn.externalAsnId} still has ${formatQuantity(remainingExpected)} pending receipt`
     }
