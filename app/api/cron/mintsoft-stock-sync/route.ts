@@ -37,13 +37,14 @@ export async function GET(request: Request) {
     },
   })
 
+  const firedAt = new Date()
   const dueBindings = bindings.filter((binding) => (
-    isMintsoftBindingDue(binding.lastStockSyncAt, binding.syncFrequencyMinutes)
+    isMintsoftBindingDue(binding.lastStockSyncAt, binding.syncFrequencyMinutes, firedAt)
   ))
 
   const results = []
   for (const binding of dueBindings) {
-    results.push(await withMintsoftNoLogin(() => runStockSyncForBinding(binding.id, 'cron')))
+    results.push(await withMintsoftNoLogin(() => runStockSyncForBinding(binding.id, 'cron', { firedAt })))
   }
 
   const body = {

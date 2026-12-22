@@ -89,6 +89,24 @@ test('IMS on-hand == Mintsoft TotalStockLevel: the sync finds NO discrepancy and
   }
 })
 
+test('lastStockSyncAt records when the run started (or its cron firing), not when it finished', SKIP, async () => {
+  loadEnv()
+  const { runStockSyncForBinding } = await import('@/lib/connectors/mintsoft/sync/stock-sync')
+  const s = await seed('due', (row) => row.TotalStockLevel)
+  responseBody = s.rows
+  const binding = () => s.db.externalWmsBinding.findUniqueOrThrow({ where: { id: s.bindingId }, select: { lastStockSyncAt: true, lastStockSyncSuccessAt: true } })
+
+  const first = await runStockSyncForBinding(s.bindingId, 'test')
+  const job = await s.db.wmsSyncJob.findUniqueOrThrow({ where: { id: first.jobId! }, select: { startedAt: true, finishedAt: true } })
+  const own = await binding()
+  assert.equal(own.lastStockSyncAt?.getTime(), job.startedAt.getTime())
+  assert.ok(own.lastStockSyncSuccessAt!.getTime() >= job.finishedAt!.getTime(), 'the success anchor stays the finish time')
+
+  const firedAt = new Date(Date.now() - 120_000)
+  await runStockSyncForBinding(s.bindingId, 'cron', { firedAt })
+  assert.equal((await binding()).lastStockSyncAt?.getTime(), firedAt.getTime())
+})
+
 test('IMS holding AVAILABLE (Level) is now the discrepancy: reported against on-hand with the on-hand wmsValue', SKIP, async () => {
   loadEnv()
   const { runStockSyncForBinding } = await import('@/lib/connectors/mintsoft/sync/stock-sync')

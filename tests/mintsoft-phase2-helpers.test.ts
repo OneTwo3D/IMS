@@ -778,3 +778,23 @@ test('planMintsoftAlignmentAllocations: a transfer-line id and a PO-line id neve
   assert.deepEqual(plan.allocations, [{ asnLineMapId: 'asn-t', qty: 2 }, { asnLineMapId: 'asn-p', qty: 5 }])
   assert.equal(plan.unallocatedQty, 0)
 })
+
+test('isMintsoftBindingDue allows cron jitter without letting any frequency run in an extra cron slot', () => {
+  const start = Date.parse('2026-12-22T08:00:05.000Z')
+  const dueAfter = (seconds: number, minutes: number) =>
+    stockSyncHelpers.isMintsoftBindingDue(new Date(start), minutes, new Date(start + seconds * 1000))
+
+  // Hourly: the next firing a few seconds early is due; half an hour, or a whole minute early, is not.
+  assert.equal(dueAfter(3597, 60), true)
+  assert.equal(dueAfter(3555, 60), true)
+  assert.equal(dueAfter(3554, 60), false)
+  assert.equal(dueAfter(3540, 60), false)
+  assert.equal(dueAfter(1800, 60), false)
+  // Every minute and every five minutes: the tolerance stays well inside the interval.
+  assert.equal(dueAfter(30, 1), false)
+  assert.equal(dueAfter(53, 1), false)
+  assert.equal(dueAfter(58, 1), true)
+  assert.equal(dueAfter(150, 5), false)
+  assert.equal(dueAfter(240, 5), false)
+  assert.equal(dueAfter(298, 5), true)
+})

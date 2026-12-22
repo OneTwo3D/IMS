@@ -3148,11 +3148,12 @@ async function notifyBindingRecipients(binding: SyncBinding, title: string, mess
   return users.length
 }
 
-async function updateBindingSyncState(bindingId: string, status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED') {
+async function updateBindingSyncState(bindingId: string, status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED', scheduleAnchorAt: Date) {
   await db.externalWmsBinding.update({
     where: { id: bindingId },
     data: {
-      lastStockSyncAt: new Date(),
+      // The run's START, which the cron due rule counts from. The success anchor below stays the finish time.
+      lastStockSyncAt: scheduleAnchorAt,
       lastStockSyncStatus: status,
       // Only a run that actually completed its checks heals the watchdog's
       // stale-sync alert and advances its staleness anchor (Codex r4/r5: a
@@ -3213,6 +3214,7 @@ async function updateBindingSyncStateIfCurrent(
   status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED',
   jobId: string,
   leaseToken: string,
+  scheduleAnchorAt: Date,
 ): Promise<boolean> {
   const job = await db.wmsSyncJob.findFirst({
     where: {
@@ -3229,13 +3231,17 @@ async function updateBindingSyncStateIfCurrent(
     return false
   }
 
-  await updateBindingSyncState(bindingId, status)
+  await updateBindingSyncState(bindingId, status, scheduleAnchorAt)
   return true
 }
 
 export async function runStockSyncForBinding(
   bindingId: string,
   triggeredBy: string,
+  options: {
+    /** When the scheduled run was fired. The cron runs bindings one after another, so a later binding starts after its firing. */
+    firedAt?: Date
+  } = {},
 ): Promise<MintsoftStockSyncResult> {
   const reservation = await reserveStockSyncJob(bindingId, triggeredBy)
   if (!reservation.binding) {
@@ -3279,6 +3285,7 @@ export async function runStockSyncForBinding(
 
   const job = { id: reservation.jobId! }
   const leaseToken = reservation.leaseToken!
+  const scheduleAnchorAt = options.firedAt ?? (reservation.startedAt as Date)
 
   const counters = {
     totalChecked: 0,
@@ -3893,7 +3900,7 @@ export async function runStockSyncForBinding(
     }
     const summary = buildSummary()
     // The run is completed and its alert is committed: a failure from here must not report it FAILED.
-    await updateBindingSyncStateIfCurrent(binding.id, status, job.id, leaseToken).catch((error) => console.error(error))
+    await updateBindingSyncStateIfCurrent(binding.id, status, job.id, leaseToken, scheduleAnchorAt).catch((error) => console.error(error))
 
     await logActivity({
       entityType: 'SYSTEM',
@@ -3940,7 +3947,7 @@ export async function runStockSyncForBinding(
       alignmentCorrections: counters.corrected,
       alignmentPreviews: counters.alignmentPreviews,
     }, leaseToken)
-    await updateBindingSyncStateIfCurrent(binding.id, 'FAILED', job.id, leaseToken)
+    await updateBindingSyncStateIfCurrent(binding.id, 'FAILED', job.id, leaseToken, scheduleAnchorAt)
 
     await logActivity({
       entityType: 'SYSTEM',
