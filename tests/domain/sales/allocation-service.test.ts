@@ -3542,7 +3542,7 @@ test('resetAllocationAccountingIfStaged KEEPS the stamp and the recorded debit w
   assert.equal((activityLogs[0] as { action: string }).action, 'allocation_accounting_stage_retained')
   assert.match(
     String((activityLogs[0] as { description: string }).description),
-    /Group A2 debited Allocated Inventory £40\.00 for this order under journal a2-log-1 \(SYNCED\)/,
+    /Group A2 debited Allocated Inventory £40\.00 in total for this order; its latest pass is under journal a2-log-1 \(SYNCED\), and any earlier pass may be under another journal/,
   )
 })
 

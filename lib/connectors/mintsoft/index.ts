@@ -9,7 +9,7 @@ import { createMintsoftAsn, createMintsoftBundle, deleteMintsoftProduct, fetchMi
 import { fetchMintsoftOrderList, fetchMintsoftOrderStatus, fetchMintsoftOrderParts, fetchMintsoftPartItems, probeMintsoftOrderPresence } from './api/orders'
 import { addMintsoftOrderComment, readMintsoftOrderItemRefs, readMintsoftOwnOrderItemRefs, cancelMintsoftOrder, holdMintsoftOrderForMerge, findMintsoftMergedSurvivor, pushMintsoftOrder, resolveMintsoftPushInput, removeMintsoftOrderItems, reconcileMintsoftAmbiguousCreate, probeMintsoftOrderAmendable, updateMintsoftOrder, verifyMintsoftPushedOrder } from './api/order-push'
 import { createMintsoftSupplier, fetchMintsoftSuppliers } from './api/suppliers'
-import { parseMintsoftPositiveId } from './settings/schema'
+import { MintsoftAuthModeError, MINTSOFT_AUTH_MODES, parseMintsoftPositiveId } from './settings/schema'
 import { getSettingValue } from '@/lib/settings-store'
 
 const CONNECTOR = 'Mintsoft'
@@ -33,7 +33,21 @@ export class MintsoftConnector implements WmsConnector {
   }
 
   async validateConnection(): Promise<WmsConnectionCheck> {
-    const configured = await this.isConfigured()
+    // Resolving `isConfigured()` reads the settings and can throw (a malformed auth mode, an unreadable row), and this method answers
+    // with a result, never a rejection.
+    let configured: boolean
+    try {
+      configured = await this.isConfigured()
+    } catch (error) {
+      // Neither message carries the stored value or the underlying error: a key pasted into the auth mode field, or a database
+      // address, must not reach the screen.
+      return {
+        success: false,
+        error: error instanceof MintsoftAuthModeError
+          ? `Mintsoft auth mode is not recognised (expected ${MINTSOFT_AUTH_MODES.join(' or ')}). Correct the stored setting or MINTSOFT_AUTH_MODE.`
+          : 'Mintsoft connection settings could not be read',
+      }
+    }
     if (!configured) {
       return {
         success: false,

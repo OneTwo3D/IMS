@@ -6,10 +6,16 @@ let postResult: { data: unknown; error?: string; held?: true } = { data: { id: 7
 let putResult: { data: unknown; error?: string; held?: true } = { data: {} }
 const logged: string[] = []
 const markers: unknown[] = []
+let posts = 0
+/** null: the header arrives (one page). Otherwise the pages a store that sends no X-WP-TotalPages header answers with. */
+let headerlessPages: ((page: number) => unknown[]) | null = null
 mock.module('@/lib/connectors/woocommerce/api', {
   namedExports: {
-    wcFetch: async () => ({ data: [], totalPages: 1 }),
-    wcPost: async () => postResult,
+    // As the real wcFetch answers for an absent header: totalPages defaults to 1, and totalPagesPresent says it was not sent.
+    wcFetch: async (_path: string, params: Record<string, string>) => headerlessPages
+      ? { data: headerlessPages(Number(params.page)), totalPages: 1, totalPagesPresent: false }
+      : { data: [], totalPages: 1, totalPagesPresent: true },
+    wcPost: async () => { posts += 1; return postResult },
     wcPut: async () => putResult,
   },
 })
@@ -33,7 +39,7 @@ mock.module('@/lib/db', {
 })
 
 async function run() {
-  logged.length = 0; markers.length = 0
+  logged.length = 0; markers.length = 0; posts = 0
   const { pushInvoiceNoteToWc } = await import('@/lib/connectors/woocommerce/sync/invoice-note')
   return pushInvoiceNoteToWc('o1')
 }
@@ -67,4 +73,41 @@ test('hold refusal on both -> failure, no marker', async () => {
   const r = await run()
   assert.equal(r.success, false)
   assert.equal(markers.length, 0)
+})
+
+const ours = { id: 999, note: 'Accounting invoice: <a href="https://x.test/INV1">View Invoice</a>', customer_note: false }
+const filler = (from: number, count: number) => Array.from({ length: count }, (_, i) => ({ id: from + i, note: `filler ${from + i}`, customer_note: false }))
+
+test('no page-count header: a note beyond page one is found and adopted, not posted again', async () => {
+  postResult = { data: { id: 7 } }; putResult = { data: {} }
+  // A store (or proxy) that pages but sends no header, capping pages below the size asked for.
+  const all = [...filler(1, 25), ours]
+  headerlessPages = (page) => all.slice((page - 1) * 10, page * 10)
+  const r = await run()
+  headerlessPages = null
+  assert.deepEqual(r, { success: true })
+  assert.equal(posts, 0)
+  assert.equal(markers.length, 1)
+})
+
+test('no page-count header: an empty page, or the same notes again, ends the read and the note is posted once', async () => {
+  postResult = { data: { id: 7 } }; putResult = { data: {} }
+  const paged = filler(1, 3)
+  for (const pages of [(page: number) => (page === 1 ? paged : []), () => filler(1, 150), () => []]) {
+    headerlessPages = pages
+    const r = await run()
+    headerlessPages = null
+    assert.deepEqual(r, { success: true })
+    assert.equal(posts, 1)
+  }
+})
+
+test('no page-count header: a read that never ends posts nothing', async () => {
+  postResult = { data: { id: 7 } }; putResult = { data: {} }
+  headerlessPages = (page) => filler(page * 1000, 100)
+  const r = await run()
+  headerlessPages = null
+  assert.equal(r.success, false)
+  assert.match(r.error ?? '', /more than 20 pages/)
+  assert.equal(posts, 0)
 })

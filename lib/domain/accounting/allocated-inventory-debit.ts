@@ -148,7 +148,7 @@ export async function resolveStagedAllocationDebit(
   if (!order.allocationBatchSyncLogId) {
     return {
       standing: true,
-      reason: `Group A2 staged this order for ${amountLabel} and named no journal, so whether that debit reached a ledger cannot be established`,
+      reason: `Group A2 staged this order for ${amountLabel} (the total of its passes) and the latest pass named no journal, so whether that debit reached a ledger cannot be established`,
     }
   }
   const journal = await client.accountingSyncLog.findUnique({
@@ -159,7 +159,7 @@ export async function resolveStagedAllocationDebit(
   if (!journal) {
     return {
       standing: true,
-      reason: `the Group A2 journal carrying this order's ${amountLabel} debit is no longer on record (retention), so whether it reached a ledger cannot be established`,
+      reason: `the journal of this order's latest Group A2 pass is no longer on record (retention), so whether the ${amountLabel} debit (the total of its passes) reached a ledger cannot be established`,
     }
   }
   if (isShadowedObligation({
@@ -172,7 +172,7 @@ export async function resolveStagedAllocationDebit(
     // answer as a CANCELLED row: nothing is cleared), but it is described as what it is, and it does not claim IMS ever tried to reach a ledger.
     return {
       standing: true,
-      reason: `the Group A2 journal carrying this order's ${amountLabel} debit was recorded as a SHADOW (IMS did not send it: writes to the ledger are held on this installation), which does not say whether the ledger's owner posted it, so that debit cannot be treated as un-posted`,
+      reason: `the journal of this order's latest Group A2 pass was recorded as a SHADOW (IMS did not send it: writes to the ledger are held on this installation), which does not say whether the ledger's owner posted it, so the ${amountLabel} debit (the total of its passes) cannot be treated as un-posted`,
     }
   }
   if (journal.status === 'CANCELLED') {
@@ -186,11 +186,12 @@ export async function resolveStagedAllocationDebit(
     // stamp standing here is the state a human resolves, not a state a sweep resolves behind them.
     return {
       standing: true,
-      reason: `the Group A2 journal carrying this order's ${amountLabel} debit is recorded CANCELLED, which says the row was abandoned and not that the ledger was never reached, so that debit cannot be treated as un-posted`,
+      reason: `the journal of this order's latest Group A2 pass is recorded CANCELLED, which says the row was abandoned and not that the ledger was never reached, so the ${amountLabel} debit (the total of its passes) cannot be treated as un-posted`,
     }
   }
   return {
     standing: true,
-    reason: `Group A2 debited Allocated Inventory ${amountLabel} for this order under journal ${order.allocationBatchSyncLogId} (${journal.status})`,
+    // The amount is the running total of every A2 pass, and the journal id is the latest pass's only: say both as what they are.
+    reason: `Group A2 debited Allocated Inventory ${amountLabel} in total for this order; its latest pass is under journal ${order.allocationBatchSyncLogId} (${journal.status}), and any earlier pass may be under another journal`,
   }
 }

@@ -748,7 +748,7 @@ test('releaseOverallocations KEEPS the A2 stamp and its recorded debit when the 
   assert.equal(stageRetainedEntries().length, 1)
   assert.match(
     String(stageRetainedEntries()[0].description),
-    /Group A2 debited Allocated Inventory £40\.00 for this order under journal a2-log-1 \(SYNCED\)/,
+    /Group A2 debited Allocated Inventory £40\.00 in total for this order; its latest pass is under journal a2-log-1 \(SYNCED\), and any earlier pass may be under another journal/,
   )
   assert.equal(state.allocationUpdates.length, 1, 'the pins this pass changed are still cleared')
 })
@@ -781,7 +781,7 @@ test('releaseOverallocations KEEPS the A2 stamp when the journal is CANCELLED to
   assert.equal(stageRetainedEntries().length, 1)
   assert.match(
     String(stageRetainedEntries()[0].description),
-    /£40\.00 debit is recorded CANCELLED, which says the row was abandoned and not that the ledger was never reached/,
+    /latest Group A2 pass is recorded CANCELLED, which says the row was abandoned and not that the ledger was never reached/,
   )
   assert.equal(state.allocationUpdates.length, 1, 'the pins this pass changed are still cleared')
 })
