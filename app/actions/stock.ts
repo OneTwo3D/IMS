@@ -71,6 +71,8 @@ export type AdjustmentFormState = {
   errors?: Record<string, string[]>
   message?: string
   success?: boolean
+  /** The same submission had already been booked; nothing was written now. */
+  replayed?: boolean
 }
 
 // applyOpeningStock (an internal transaction-scoped helper) was relocated to
@@ -122,6 +124,7 @@ export async function adjustStock(
 
   let logSku = ''
   let logWarehouseName = ''
+  let replayed = false
 
   // o3d-hqvrp.80 (flag, off by default): a removal into reserved stock releases the newest orders'
   // allocations in the same transaction instead of being refused.
@@ -144,10 +147,13 @@ export async function adjustStock(
       })
       logSku = applied.productSku
       logWarehouseName = applied.warehouseName
+      replayed = applied.replayed === true
     }, STOCK_TX_OPTIONS)
 
     revalidatePath(`/inventory/${productId}`)
     revalidatePath('/stock-control')
+    // Nothing was written now, so there is nothing to release, allocate, push or log again.
+    if (replayed) return { success: true, replayed: true }
 
     if (qtyNum > 0) {
       try {

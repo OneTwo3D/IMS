@@ -1,0 +1,86 @@
+# Scanner API (`/api/mobile/v1`)
+
+The API the handheld scanner app uses. The app is built against these shapes: change them only together with the app.
+
+## Switch, versioning, authentication
+
+- The setting `mobile_api_enabled` (default off) turns the whole API on. While it is off every address answers `404`, with the one exception under [Repeating a write](#repeating-a-write).
+- Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
+- Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
+- A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own role.
+- While the scanner's "Ask for a PIN" switch is on, a write-off and a barcode change need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
+- Responses never contain costs, prices or customer data. Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
+
+## Errors
+
+Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A barcode conflict adds `error.owner`.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | `invalid` | The request is not valid |
+| 401 | `unauthorized` | Device token, pairing code or PIN not accepted |
+| 403 | `pin_required`, `forbidden` | Sign in with the PIN; or the role may not do this |
+| 404 | `not_found` | No such thing, or the API is off |
+| 409 | `conflict` | The `requestId` was already used for a different request; or the barcode belongs to another product |
+| 409 | `pin_not_required` | PIN sign-in on a scanner that does not ask for one |
+| 422 | `refused` | The IMS refused; `message` is its own text. Nothing was booked |
+| 426 | `unsupported_version` | Wrong or missing `X-Api-Version` |
+| 429 | `rate_limited` | Too many attempts |
+| 500 | `server_error` | Something failed. Repeat the same request with the same `requestId` |
+
+## Repeating a write
+
+A stock write (`POST /moves`, `POST /pos/:id/receive`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+
+If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
+
+A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
+
+## Endpoints
+
+| Method and path | Request | Response |
+|---|---|---|
+| `POST /pair` | `{ code, deviceName }` | `201 { token, deviceId, deviceName, apiVersion }` |
+| `POST /operator` | `{ pin }` | `{ operator: { name, role, expiresAt } }` |
+| `DELETE /operator` | | `204` |
+| `GET /meta` | | `Meta` |
+| `GET /lookup?code=` | | `{ matchedBy: "barcode" \| "sku" \| "mpn" \| null, matches: ProductCard[] }` (no match: empty list) |
+| `GET /products/changes?since=&cursor=` | both optional | `{ items: CatalogueItem[], nextCursor: string \| null, syncedAt }`, 500 a page |
+| `GET /products/:id` | | `ProductCard` |
+| `PUT /products/:id/barcode` | `{ barcode, moveFromProductId?, requestId? }` | `{ barcode, warning?, requestId? }` |
+| `GET /goods-in` | | `{ warehouse: { id, code, name } \| null, items: GoodsInItem[] }` |
+| `POST /moves` | `{ requestId, productId, qty, fromWarehouseId, toWarehouseId }` | `{ requestId, reference, replayed }` |
+| `POST /moves` | `{ requestId, scrap: true, productId, qty, fromWarehouseId, reasonId, note? }` | `{ requestId, replayed }` |
+| `GET /pos/expected` | | `{ items: ExpectedPo[] }`: goods orders sent, shipped or partly received, into warehouses the IMS runs itself; earliest expected first, undated last |
+| `GET /pos/:id` | | `PoForReceipt` |
+| `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |
+
+`lookup` searches barcode, then SKU, then MPN, and returns the first kind that matches. A 12-digit UPC-A code and its 13-digit EAN-13 form are the same barcode.
+
+`products/changes` without `since` returns the whole catalogue, archived products included (`active: false`). Keep the `syncedAt` of the first page and send it as the next `since`; a product may come twice. Deleted products are not reported.
+
+## Shapes
+
+```ts
+type CatalogueItem = { id: string; sku: string; name: string; barcode: string | null; mpn: string | null; imageUrl: string | null; active: boolean }
+type ProductCard = CatalogueItem & {
+  hsCode: string | null
+  stock: { warehouseId: string; code: string; name: string; qty: string; available: string }[]
+  openPos: { id: string; reference: string; supplier: string; qtyOpen: string; expectedDelivery: string | null }[]
+}
+type Meta = {
+  apiVersion: 1; serverVersion: string
+  device: { id: string; name: string }
+  operator: { name: string; role: string; expiresAt: string } | null  // null while pinRequired is false
+  pinRequired: boolean
+  goodsInWarehouseId: string | null
+  moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
+  scrapReasons: { id: string; name: string }[]
+}
+type GoodsInItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string; available: string }
+type ExpectedPo = { id: string; reference: string; supplier: string; status: string; expectedDelivery: string | null; trackingNumber: string | null; linesOpen: number }
+type PoForReceipt = ExpectedPo & {
+  destinationWarehouseId: string
+  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string }[]
+}
+```

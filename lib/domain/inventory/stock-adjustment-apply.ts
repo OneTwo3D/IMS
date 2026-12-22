@@ -157,6 +157,34 @@ export type AppliedStockAdjustment = {
   movementId: string
   productSku: string
   warehouseName: string
+  /** True when this token had already been booked and nothing was written now: the caller skips its side effects. */
+  replayed?: boolean
+}
+
+/** The note a movement is given: the reason's name, with the free text after it. */
+function adjustmentMovementNote(reasonName: string | null, note: string | null | undefined): string | null {
+  return reasonName ? (note ? `${reasonName}: ${note}` : reasonName) : note || null
+}
+
+/**
+ * Whether the movement booked under a token-only key is this same request (product, warehouse, direction, quantity, reason and
+ * note). A reason renamed or removed since the booking cannot be compared by name, so only the free text is compared then: a
+ * repeat of a committed request must never be refused because of what happened to the reason afterwards.
+ */
+export async function isSameRequestOnceAdjustment(
+  tx: Pick<Prisma.TransactionClient, 'adjustmentReason'>,
+  existing: { productId: string; fromWarehouseId: string | null; toWarehouseId: string | null; qty: Prisma.Decimal; note: string | null; createdAt: Date },
+  request: { productId: string; warehouseId: string; qty: number; reasonId?: string; note?: string | null },
+): Promise<boolean> {
+  if (existing.productId !== request.productId) return false
+  if ((request.qty > 0 ? existing.toWarehouseId : existing.fromWarehouseId) !== request.warehouseId) return false
+  if (!roundQuantity(toDecimal(existing.qty), 6).equals(roundQuantity(toDecimal(Math.abs(request.qty).toString()), 6))) return false
+  const reason = request.reasonId
+    ? await tx.adjustmentReason.findUnique({ where: { id: request.reasonId }, select: { name: true, updatedAt: true } })
+    : null
+  if ((existing.note ?? null) === adjustmentMovementNote(reason?.name ?? null, request.note)) return true
+  const reasonChangedSince = Boolean(request.reasonId) && (!reason || reason.updatedAt > existing.createdAt)
+  return reasonChangedSince && (!request.note || Boolean(existing.note?.endsWith(`: ${request.note}`)))
 }
 
 export async function applyStockAdjustment({
@@ -195,37 +223,17 @@ export async function applyStockAdjustment({
     : null
   const absQty = Math.abs(qty).toString()
 
-  let reasonName: string | null = note || null
-  let accountCode: string | null = null
-  // o3d-0ypv9: what the switch-on checks below need to know about the reason. Unused with the switch off.
-  let resolvedReason: { name: string; active: boolean | undefined } | null = null
-
-  if (reasonId) {
-    const reason = await tx.adjustmentReason.findUnique({
-      where: { id: reasonId },
-      select: { name: true, accountCode: true, active: true },
-    })
-    if (reason) {
-      reasonName = note ? `${reason.name}: ${note}` : reason.name
-      accountCode = reason.accountCode
-      resolvedReason = { name: reason.name, active: reason.active }
-    }
-  }
-
   // The key is unique, so a plain read answers "was this already applied?" without the stock-level lock.
   const findReplayedAdjustment = async (): Promise<AppliedStockAdjustment | null> => {
     if (!idempotencyKey) return null
     const existing = await tx.stockMovement.findUnique({
       where: { idempotencyKey },
-      select: { id: true, productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true },
+      select: { id: true, productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true, createdAt: true },
     })
     if (!existing) return null
     // A token-only key does not carry the content, so compare it with what was booked.
     if (tokenBooksOnce) {
-      const same = existing.productId === productId
-        && (isAddition ? existing.toWarehouseId : existing.fromWarehouseId) === warehouseId
-        && roundQuantity(toDecimal(existing.qty), 6).equals(roundQuantity(toDecimal(absQty), 6))
-        && (existing.note ?? null) === reasonName
+      const same = await isSameRequestOnceAdjustment(tx, existing, { productId, warehouseId, qty, reasonId, note })
       if (!same) {
         const booked = await tx.product.findUnique({ where: { id: existing.productId }, select: { sku: true } })
         throw new Error(
@@ -242,6 +250,7 @@ export async function applyStockAdjustment({
       movementId: existing.id,
       productSku: product?.sku ?? productId,
       warehouseName: warehouse?.name ?? warehouseId,
+      replayed: true,
     }
   }
 
@@ -257,6 +266,23 @@ export async function applyStockAdjustment({
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`stock-adjustment-key:${idempotencyKey}`}, 0))`
     const replay = await findReplayedAdjustment()
     if (replay) return replay
+  }
+
+  let reasonName: string | null = note || null
+  let accountCode: string | null = null
+  // o3d-0ypv9: what the switch-on checks below need to know about the reason. Unused with the switch off.
+  let resolvedReason: { name: string; active: boolean | undefined } | null = null
+
+  if (reasonId) {
+    const reason = await tx.adjustmentReason.findUnique({
+      where: { id: reasonId },
+      select: { name: true, accountCode: true, active: true },
+    })
+    if (reason) {
+      reasonName = note ? `${reason.name}: ${note}` : reason.name
+      accountCode = reason.accountCode
+      resolvedReason = { name: reason.name, active: reason.active }
+    }
   }
 
   // o3d-0ypv9 (switch `stock_adjustment_reason_cost_required`, off by default): read through this transaction, AFTER the replay

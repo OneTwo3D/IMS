@@ -43,6 +43,46 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Authenticated by the paired device token (mobileRoute) rather than the session cookie; PIN sign-in is rate limited per device.',
   },
+  '/api/mobile/v1/meta': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); what the scanner needs to start: warehouses, reasons, operator.',
+  },
+  '/api/mobile/v1/lookup': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); product lookup by scan.',
+  },
+  '/api/mobile/v1/products/changes': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); catalogue sync.',
+  },
+  '/api/mobile/v1/products/[id]': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); one product card.',
+  },
+  '/api/mobile/v1/products/[id]/barcode': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); barcode attach; needs the operator PIN session.',
+  },
+  '/api/mobile/v1/goods-in': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); goods-in contents.',
+  },
+  '/api/mobile/v1/moves': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); stock moves and write-offs; a write-off needs the operator PIN session.',
+  },
+  '/api/mobile/v1/pos/expected': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); orders waiting to be received.',
+  },
+  '/api/mobile/v1/pos/[id]': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); one order for receiving.',
+  },
+  '/api/mobile/v1/pos/[id]/receive': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); goods receipt.',
+  },
   '/api/admin/inventory/invariants': {
     access: 'admin',
     reason: 'Inventory invariant report is restricted through requireApiAdmin.',

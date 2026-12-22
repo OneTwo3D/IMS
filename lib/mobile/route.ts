@@ -9,6 +9,7 @@ export type MobileErrorCode =
   | 'invalid'
   | 'unauthorized'
   | 'pin_required'
+  | 'pin_not_required'
   | 'forbidden'
   | 'not_found'
   | 'conflict'
@@ -18,7 +19,7 @@ export type MobileErrorCode =
   | 'server_error'
 
 export class MobileApiError extends Error {
-  constructor(readonly status: number, readonly code: MobileErrorCode, message: string) {
+  constructor(readonly status: number, readonly code: MobileErrorCode, message: string, readonly details: Record<string, unknown> = {}) {
     super(message)
     this.name = 'MobileApiError'
   }
@@ -30,8 +31,8 @@ export function mobileJson(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: NO_STORE })
 }
 
-export function mobileErrorResponse(status: number, code: MobileErrorCode, message: string, headers: Record<string, string> = {}): Response {
-  return Response.json({ error: { code, message } }, { status, headers: { ...NO_STORE, ...headers } })
+export function mobileErrorResponse(status: number, code: MobileErrorCode, message: string, details: Record<string, unknown> = {}): Response {
+  return Response.json({ error: { code, message, ...details } }, { status, headers: NO_STORE })
 }
 
 /** Reads a small JSON object body, or throws 400 invalid. */
@@ -67,7 +68,7 @@ export async function mobileGate(req: Request, options: { versionHeaderRequired:
 
 /** Maps anything a handler throws to the one error body. Never echoes the text of an unexpected error. */
 export function mobileErrorFrom(error: unknown): Response {
-  if (error instanceof MobileApiError) return mobileErrorResponse(error.status, error.code, error.message)
+  if (error instanceof MobileApiError) return mobileErrorResponse(error.status, error.code, error.message, error.details)
   if (isAuthorizationDenial(error)) return mobileErrorResponse(403, 'forbidden', 'Your role may not do this.')
   if (error instanceof ZodError) return mobileErrorResponse(400, 'invalid', 'The request is not valid.')
   const digest = (error as { digest?: unknown } | null)?.digest
@@ -79,31 +80,82 @@ export function mobileErrorFrom(error: unknown): Response {
 }
 
 /**
+ * How a write route recognises a request it has already carried out. `parse` validates the body; `committed` answers with the
+ * ORIGINAL success for a request that already committed, throws a 409 for the same requestId with other content, and returns
+ * null when nothing was done under it.
+ */
+export type MobileWrite<I, P> = {
+  maxBytes?: number
+  parse: (body: Record<string, unknown>, params: P) => I
+  committed: (input: I, ctx: DeviceContext, params: P) => Promise<unknown>
+}
+
+export type MobileRouteOptions<I, P> = {
+  /** Needs an operator PIN session (only while the device's requirePin switch is on). A function decides from the parsed body. */
+  operator?: boolean | ((input: I) => boolean)
+  write?: MobileWrite<I, P>
+}
+
+/**
  * Wraps a `/api/mobile/v1` handler: master switch (404), API version (426), device token (401), optional operator session
  * (403 pin_required, unless the device's requirePin switch is off), then runs the handler as the device's principal so the server actions it calls see the device's session.
  *
+ * A route with `write` answers a request that already committed with its original success BEFORE every refusal that depends on
+ * state (the master switch, the PIN session, permissions, the order's status, stock): the scanner that lost the first reply
+ * must never be told "not booked" for something that was. Only the version and device-token checks come first. The same
+ * question is asked again when the handler refuses, so two copies of one request racing each other also both succeed.
+ *
  * The handler returns the JSON body (200), `undefined` (204), or a `Response` for any other status.
  */
-export function mobileRoute<P = Record<string, never>>(
-  options: { operator?: boolean },
-  handler: (req: Request, ctx: DeviceContext, params: P) => Promise<unknown>,
+export function mobileRoute<P = Record<string, never>, I = undefined>(
+  options: MobileRouteOptions<I, P>,
+  handler: (req: Request, ctx: DeviceContext, params: P, input: I) => Promise<unknown>,
 ): (req: Request, route: { params: Promise<P> }) => Promise<Response> {
   return async (req, route) => {
-    try {
-      const refusal = await mobileGate(req, { versionHeaderRequired: true })
-      if (refusal) return refusal
-
-      const ctx = await authenticateDevice(req.headers.get('authorization'))
-      if (!ctx) return mobileErrorResponse(401, 'unauthorized', 'The device token is missing, unknown or revoked.')
-      if (options.operator && ctx.requirePin && !ctx.operator) {
-        return mobileErrorResponse(403, 'pin_required', 'Sign in with your PIN to do this.')
-      }
-
-      const params = (route?.params ? await route.params : {}) as P
-      const result = await runAsMobilePrincipal(ctx.session, () => handler(req, ctx, params))
+    const respond = (result: unknown) => {
       if (result instanceof Response) return result
       if (result === undefined) return new Response(null, { status: 204, headers: NO_STORE })
       return mobileJson(result)
+    }
+    try {
+      const refusal = await mobileGate(req, { versionHeaderRequired: true })
+      // While the API is off a write is still looked at, so that a committed one can be acknowledged; anything else stays 404.
+      const off = refusal?.status === 404
+      if (refusal && !(off && options.write)) return refusal
+
+      const ctx = await authenticateDevice(req.headers.get('authorization'))
+      if (!ctx) return off ? refusal! : mobileErrorResponse(401, 'unauthorized', 'The device token is missing, unknown or revoked.')
+
+      const params = (route?.params ? await route.params : {}) as P
+      const write = options.write
+      let input = undefined as I
+      let findCommitted: (() => Promise<unknown>) | null = null
+      try {
+        if (write) {
+          input = write.parse(await readMobileJson(req, write.maxBytes), params)
+          findCommitted = () => runAsMobilePrincipal(ctx.session, () => write.committed(input, ctx, params))
+          const earlier = await findCommitted()
+          if (earlier !== null) return respond(earlier)
+        }
+      } catch (error) {
+        // While off, nothing but a committed request is acknowledged to exist.
+        if (off && !(error instanceof MobileApiError && error.status === 409)) return refusal!
+        throw error
+      }
+      if (off) return refusal!
+
+      const needsOperator = typeof options.operator === 'function' ? options.operator(input) : options.operator
+      if (needsOperator && ctx.requirePin && !ctx.operator) {
+        return mobileErrorResponse(403, 'pin_required', 'Sign in with your PIN to do this.')
+      }
+
+      try {
+        return respond(await runAsMobilePrincipal(ctx.session, () => handler(req, ctx, params, input)))
+      } catch (error) {
+        const committed = findCommitted ? await findCommitted() : null
+        if (committed !== null) return respond(committed)
+        throw error
+      }
     } catch (error) {
       return mobileErrorFrom(error)
     }
