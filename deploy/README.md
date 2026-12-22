@@ -448,6 +448,40 @@ four paths are container paths under `/var/lib/onetwoinventory`, the mount of th
 creates. `FILE_SCAN_MODE=disabled` until the host runs `clamd` (see "Upload malware scanning"). **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
 must be in the backup set**: stored invoice PDFs are retained for 6 years, and a database backup does not contain them.
 
+### Tools checkout on the production host
+
+Production runs the application from the image, but operators run scripts (`npm run ...`, hand-installed cron jobs) from a separate
+checkout, `/opt/ims/IMS`, owned by `ims`. A release does not update the image and that checkout together: move the checkout after
+each release. The Prisma client in `app/generated/prisma` is generated, not committed, so moving the commit leaves the old client in
+place, and a script that uses a new model fails with `Cannot read properties of undefined (reading 'findMany')`.
+
+Pick a time when no script is running from the checkout (`npm ci` replaces `node_modules`). Everything runs as `ims`, never as root:
+files that root creates in the checkout stop `ims` from updating it later.
+
+```bash
+cd /opt/ims/IMS
+sha=$(cut -d' ' -f1 /srv/ims/deploy/current)                  # the released commit
+E='env HOME=/tmp/ims-home NPM_CONFIG_CACHE=/tmp/ims-npm'
+old=$(runuser -u ims -- $E git rev-parse HEAD)
+runuser -u ims -- $E git fetch origin
+runuser -u ims -- $E git checkout --detach "$sha"
+runuser -u ims -- $E git diff --quiet "$old" HEAD -- package-lock.json || runuser -u ims -- $E npm ci
+runuser -u ims -- $E npx prisma generate                       # always, also after npm ci
+```
+
+If `npm ci` fails or is interrupted, run it again by hand: a repeat of the block sees no lockfile change and skips it.
+
+Check (the commit matches, every model has its generated file, and nothing generated belongs to root; only the commit line prints
+when all is well):
+
+```bash
+[ "$(runuser -u ims -- $E git rev-parse HEAD)" = "$sha" ] && echo "at $sha"
+for m in $(grep -oP '^model \K\w+' prisma/schema.prisma); do [ -f "app/generated/prisma/models/$m.ts" ] || echo "stale client: $m is missing"; done
+find app/generated/prisma node_modules -maxdepth 2 -user root | head
+```
+
+To go back, repeat the block with the previous commit in `sha`.
+
 ### Upload malware scanning (host clamd)
 
 The runtime image carries only the ClamAV client `clamdscan`. The daemon and the signature database live on the host, and `run_slot` in
