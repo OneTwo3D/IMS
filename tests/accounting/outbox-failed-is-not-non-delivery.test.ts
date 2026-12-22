@@ -264,6 +264,6 @@ test('ROUND 9: the record describes FAILED as missing confirmation, and calls NO
   assert.doesNotMatch(description, /ONE FAILED PATH IS CONCLUSIVE/)
   assert.doesNotMatch(description, /EVERY OTHER FAILED ROW IS AMBIGUOUS/)
   assert.doesNotMatch(description, /that copy was never sent/)
-  assert.match(description, /o3d-ch0h/, 'and the durable per-attempt outcome that would settle it is filed')
+  assert.match(description, /IMS keeps no per-attempt outcome/, 'and it says why a final error cannot settle it')
   assert.match(description, /lastError/, 'the operator still has to read the field the claim was made from')
 })

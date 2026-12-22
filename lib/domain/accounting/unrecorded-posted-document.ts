@@ -1211,7 +1211,7 @@ export const NON_DOCUMENT_INCIDENT_WORDING: Readonly<Record<
         )
         + ' A FAILED ROW IS NOT PROOF THAT NOTHING WENT, '
         + 'whatever its lastError says: IMS keeps no per-attempt outcome, so a row\'s final error '
-        + 'cannot be read backwards into its history (o3d-ch0h).',
+        + 'cannot be read backwards into its history.',
       needs: [],
     },
     WC_INVOICE_NOTE: {
