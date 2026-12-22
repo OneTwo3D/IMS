@@ -56,6 +56,8 @@ const state = {
   history: [] as Array<{ metadata: unknown }>,
   /** Operator ledger checks the store double returns, as recorded rows. */
   checks: [] as Array<Record<string, unknown>>,
+  /** Runs while a ledger is being read: where a concurrent worker moves rows between the confirmation and the write. */
+  duringProbe: null as null | (() => void),
 }
 
 const SELECTABLE = new Set(['id', 'type', 'referenceType', 'referenceId', 'payload', 'status', 'connector', 'attemptRevision'])
@@ -197,6 +199,7 @@ mock.module('@/lib/connectors/accounting-settlement-probe', {
     probeLedgerSettlement: async (connector: string, target: { type: string; payload: unknown }) => {
       const key = settlementProbeKey(target)
       state.probeCalls.push(`${connector} ${key}`)
+      state.duringProbe?.()
       return state.probes.get(key) ?? { ok: true, provedComplete: true, records: [] }
     },
   },
@@ -273,16 +276,19 @@ type RetryFn = (entryId?: string) => Promise<{ success: boolean; reset: number; 
  */
 async function load(action: (typeof ACTIONS)[number]): Promise<RetryFn> {
   const mod = await import(action.module) as Record<string, unknown>
-  const impl = mod[action.fn] as (entryId?: string, expectedAttemptRevision?: number, bulk?: { confirmed: true; rowIds: string[] }) => ReturnType<RetryFn>
+  const impl = mod[action.fn] as (entryId?: string, expectedAttemptRevision?: number, bulk?: { confirmed: true; rowIds: string[]; attemptRevisions: Record<string, number> }) => ReturnType<RetryFn>
   // The bulk form now needs the operator's confirmation of the rows reviewed; the wrapper supplies
   // exactly the rows that are FAILED at call time, which is what the confirmation dialog would show.
-  return (entryId?: string) => impl(
-    entryId,
-    entryId === undefined ? undefined : state.rows.find((row) => row.id === entryId)?.attemptRevision,
-    entryId === undefined
-      ? { confirmed: true, rowIds: state.rows.filter((row) => row.status === 'FAILED' && row.connector === action.connector).map((row) => row.id) }
-      : undefined,
-  )
+  return (entryId?: string) => {
+    const failed = state.rows.filter((row) => row.status === 'FAILED' && row.connector === action.connector)
+    return impl(
+      entryId,
+      entryId === undefined ? undefined : state.rows.find((row) => row.id === entryId)?.attemptRevision,
+      entryId === undefined
+        ? { confirmed: true, rowIds: failed.map((row) => row.id), attemptRevisions: Object.fromEntries(failed.map((row) => [row.id, row.attemptRevision])) }
+        : undefined,
+    )
+  }
 }
 
 for (const action of ACTIONS) {
@@ -717,4 +723,39 @@ test('xero: the per-row retry honours an operator ledger check for THIS attempt 
     assert.equal(statusOf('f1'), 'FAILED', 'no check for this attempt and receipt: unchanged, refused')
   }
   state.checks = []
+})
+
+// The ledger reads take time. What the operator confirmed is compared again in the write itself.
+test('xero: "Retry All" leaves a row that failed again, and one that newly failed, during the ledger reads FAILED and says so', async () => {
+  seed('xero')
+  const retry = await load(ACTIONS[0])
+  state.duringProbe = () => {
+    state.duringProbe = null
+    // b1 was claimed, tried and failed again: same id, same status, a later attempt.
+    state.rows.find((r) => r.id === 'b1')!.attemptRevision += 1
+    state.rows.push(row({ id: 'late', connector: 'xero', type: 'INVOICE_PDF', referenceType: 'SalesOrder', referenceId: 'so-late', status: 'FAILED', payload: payload('inv-late') }))
+  }
+
+  const result = await retry() as { success: boolean; reset: number; changed?: number }
+
+  assert.equal(statusOf('b1'), 'FAILED', 'a later attempt than the one confirmed is not re-queued')
+  assert.equal(statusOf('late'), 'FAILED')
+  assert.equal(statusOf('c1'), 'PENDING', 'control: an unchanged confirmed row is still re-queued')
+  assert.equal(result.success, true)
+  assert.equal(result.changed, 2)
+})
+
+test('xero: "Retry All" whose only rows changed during the ledger reads reports failure, not success', async () => {
+  seedBacklog(1)
+  const retry = await load(ACTIONS[0])
+  state.duringProbe = () => { state.rows[0]!.attemptRevision += 1 }
+
+  const result = await retry() as { success: boolean; reset: number; changed?: number; error?: string }
+  state.duringProbe = null
+
+  assert.equal(result.success, false)
+  assert.equal(result.reset, 0)
+  assert.equal(result.changed, 1)
+  assert.match(String(result.error), /failed after you confirmed/)
+  assert.equal(statusOf('p0'), 'FAILED')
 })

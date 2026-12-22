@@ -5,7 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { useRenderSync } from '@/lib/react/use-render-sync'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { getFailedAccountingSyncSummary, retryFailedAccountingSync } from '@/app/actions/accounting-sync'
-import { notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
+import { changedSinceConfirmedMessage, notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
 import { accountingRetryDuplicateCaution } from '@/lib/domain/accounting/idempotency-retention'
 
 import { ACCOUNTING_CONNECTORS } from '@/lib/connectors/accounting-registry'
@@ -17,10 +17,9 @@ function registeredConnectorLabel(connector: string): string {
 }
 
 /** Outcome sentence shared by every "Retry all failed" button, so a partial refusal never reads as success. */
-export function describeRetryAllOutcome(result: { reset: number; refused?: number; notAttempted?: number }): string {
-  const rest = result.notAttempted
-    ? ` ${notAttemptedMessage(result.notAttempted)}`
-    : ''
+export function describeRetryAllOutcome(result: { reset: number; refused?: number; notAttempted?: number; changed?: number }): string {
+  const rest = (result.notAttempted ? ` ${notAttemptedMessage(result.notAttempted)}` : '')
+    + (result.changed ? ` ${changedSinceConfirmedMessage(result.changed)}` : '')
   return describeRetryAllCore(result) + rest
 }
 
@@ -50,8 +49,8 @@ export function RetryAllFailedDialog({
   connector: string | null
   onDone: (message: string, success: boolean) => void
 }) {
-  const [rowIds, setRowIds] = useState<string[] | null>(null)
-  const count = rowIds === null ? null : rowIds.length
+  const [reviewed, setReviewed] = useState<{ rowIds: string[]; attemptRevisions: Record<string, number> } | null>(null)
+  const count = reviewed === null ? null : reviewed.rowIds.length
   const [loadError, setLoadError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
@@ -59,7 +58,7 @@ export function RetryAllFailedDialog({
   // Each time the dialog opens, start from a clean slate (set in the render that opens it), then load the summary.
   useRenderSync([open], () => {
     if (open) {
-      setRowIds(null)
+      setReviewed(null)
       setLoadError(null)
       setError(null)
     }
@@ -68,7 +67,7 @@ export function RetryAllFailedDialog({
     if (!open) return
     let cancelled = false
     getFailedAccountingSyncSummary()
-      .then((summary) => { if (!cancelled) setRowIds(summary.failedRowIds ?? []) })
+      .then((summary) => { if (!cancelled) setReviewed({ rowIds: summary.failedRowIds ?? [], attemptRevisions: summary.failedRowAttemptRevisions ?? {} }) })
       .catch(() => { if (!cancelled) setLoadError('Could not load the number of failed rows. Close this dialog and try again.') })
     return () => { cancelled = true }
   }, [open])
@@ -77,11 +76,11 @@ export function RetryAllFailedDialog({
   const caution = accountingRetryDuplicateCaution(connector)
 
   async function confirm() {
-    if (rowIds === null) return
+    if (reviewed === null) return
     setPending(true)
     setError(null)
     try {
-      const result = await retryFailedAccountingSync(undefined, undefined, { confirmed: true, rowIds })
+      const result = await retryFailedAccountingSync(undefined, undefined, { confirmed: true, ...reviewed })
       if (result.success) {
         onOpenChange(false)
         onDone(describeRetryAllOutcome(result), true)

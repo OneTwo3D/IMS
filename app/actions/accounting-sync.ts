@@ -215,6 +215,8 @@ export type FailedAccountingSyncSummary = {
   failedCount: number
   /** The ids behind failedCount: what a bulk retry is confirmed against. */
   failedRowIds?: string[]
+  /** The attempt each of those rows is at, by id: confirmed with the ids. */
+  failedRowAttemptRevisions?: Record<string, number>
 }
 
 /**
@@ -227,12 +229,17 @@ export type FailedAccountingSyncSummary = {
 export async function getFailedAccountingSyncSummary(): Promise<FailedAccountingSyncSummary> {
   await requireInternalUser()
   const connector = await getActiveConnector()
-  if (!connector) return { connector: null, failedCount: 0, failedRowIds: [] }
+  if (!connector) return { connector: null, failedCount: 0, failedRowIds: [], failedRowAttemptRevisions: {} }
   const failedRows = await db.accountingSyncLog.findMany({
     where: { connector, status: 'FAILED' },
-    select: { id: true },
+    select: { id: true, attemptRevision: true },
   })
-  return { connector, failedCount: failedRows.length, failedRowIds: failedRows.map((row) => row.id) }
+  return {
+    connector,
+    failedCount: failedRows.length,
+    failedRowIds: failedRows.map((row) => row.id),
+    failedRowAttemptRevisions: Object.fromEntries(failedRows.map((row) => [row.id, row.attemptRevision])),
+  }
 }
 
 
@@ -743,7 +750,7 @@ export async function retryFailedAccountingSync(
   entryId?: string,
   expectedAttemptRevision?: number,
   bulkConfirmation?: BulkRetryConfirmation,
-): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; error?: string; code?: string }> {
+): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; changed?: number; error?: string; code?: string }> {
   await requirePermission('sync')
   // The bulk confirmation is enforced inside the connector's retry, which every caller reaches.
   const connector = await getActiveAccountingConnector()

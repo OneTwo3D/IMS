@@ -68,9 +68,9 @@ let betweenReadAndWrite: (() => void) | null = null
 const bindingUpdates: unknown[] = []
 const db = {
   accountingSyncLog: {
-    // The confirmation check reads ids only; the candidate query carries an `id: { in }` filter or a row id.
+    // The confirmation check and the after-write recount select ids and revisions; the candidate query carries an `id: { in }` filter or a row id.
     findMany: async (args: { where: Record<string, unknown>; select: Record<string, unknown> }) => {
-      if (Object.keys(args.select).length === 1 && args.select.id === true) return failedIds.map((id) => ({ id }))
+      if (Object.keys(args.select).join() === 'id,attemptRevision') return failedIds.map((id) => ({ id, attemptRevision: 1 }))
       candidateQueries.push(args.where)
       return []
     },
@@ -174,6 +174,8 @@ test('deleteBackup still checks the admin gate first: an unauthorised caller is 
 // ---------------------------------------------------------------------------------------------
 // Xero "Retry all failed": enforced in the retry implementation, so EVERY entry point is covered
 // ---------------------------------------------------------------------------------------------
+/** What the dialog sends: the ids reviewed, each at the attempt it was at (1 for every row of this double). */
+const reviewed = (rowIds: string[]) => ({ confirmed: true, rowIds, attemptRevisions: Object.fromEntries(rowIds.map((id) => [id, 1])) })
 type Retry = (entryId?: string, rev?: number, confirmation?: never) => Promise<{ success: boolean; reset: number; error?: string; code?: string }>
 async function entryPoints(): Promise<Array<[string, Retry]>> {
   const wrapper = (await import('@/app/actions/accounting-sync')).retryFailedAccountingSync as unknown as Retry
@@ -187,7 +189,7 @@ test('every bulk entry point refuses without a confirmation of the reviewed rows
   reset()
   failedIds = ['a', 'b']
   for (const [name, retry] of await entryPoints()) {
-    for (const confirmation of [undefined, { confirmed: true }, { confirmed: false, rowIds: ['a', 'b'] }, { confirmed: true, rowIds: 'a,b' }, { confirmed: true, rowIds: ['a', ''] }]) {
+    for (const confirmation of [undefined, { confirmed: true }, { confirmed: false, rowIds: ['a', 'b'] }, { confirmed: true, rowIds: 'a,b' }, { confirmed: true, rowIds: ['a', ''] }, { confirmed: true, rowIds: ['a', 'b'] }, { confirmed: true, rowIds: ['a', 'b'], attemptRevisions: { a: 1 } }]) {
       const result = await retry(undefined, undefined, confirmation as never)
       assert.equal(result.success, false, `${name} ${JSON.stringify(confirmation)}`)
       assert.equal(result.code, CONFIRMATION_REQUIRED_CODE, name)
@@ -214,14 +216,21 @@ test('the confirmation is bound to the reviewed ROWS: a swap between read and re
   // Same COUNT as the review, one row replaced — a count check would have let this through.
   failedIds = ['a', 'c']
   for (const [name, retry] of await entryPoints()) {
-    const result = await retry(undefined, undefined, { confirmed: true, rowIds: ['a', 'b'] } as never)
+    const result = await retry(undefined, undefined, reviewed(['a', 'b']) as never)
     assert.equal(result.success, false, name)
     assert.match(result.error ?? '', /changed since you reviewed/, name)
+  }
+  // Same ids, but one row was tried again and failed again since the review.
+  failedIds = ['a', 'b']
+  for (const [name, retry] of await entryPoints()) {
+    const result = await retry(undefined, undefined, { confirmed: true, rowIds: ['a', 'b'], attemptRevisions: { a: 1, b: 0 } } as never)
+    assert.equal(result.success, false, name)
+    assert.match(result.error ?? '', /tried again since you reviewed/, name)
   }
   // A row that failed after the review is also a change.
   failedIds = ['a', 'b', 'c']
   const [, direct] = (await entryPoints())[1]!
-  assert.equal((await direct(undefined, undefined, { confirmed: true, rowIds: ['a', 'b'] } as never)).success, false)
+  assert.equal((await direct(undefined, undefined, reviewed(['a', 'b']) as never)).success, false)
   assert.deepEqual(candidateQueries, [])
 })
 
@@ -231,7 +240,7 @@ test('a matching confirmation proceeds, scoped to exactly the confirmed ids; the
   for (const [name, retry] of await entryPoints()) {
     candidateQueries.length = 0
     gates.length = 0
-    const result = await retry(undefined, undefined, { confirmed: true, rowIds: ['b', 'a'] } as never)
+    const result = await retry(undefined, undefined, reviewed(['b', 'a']) as never)
     assert.equal(result.success, true, name)
     assert.deepEqual(gates[0], { kind: 'permission', arg: 'sync' }, name)
     assert.equal(candidateQueries.length, 1, name)
@@ -390,7 +399,7 @@ test('a confirmation naming MORE rows than are failed now is refused, and a null
   reset()
   failedIds = ['a', 'b']
   for (const [name, retry] of await entryPoints()) {
-    const superset = await retry(undefined, undefined, { confirmed: true, rowIds: ['a', 'b', 'c'] } as never)
+    const superset = await retry(undefined, undefined, reviewed(['a', 'b', 'c']) as never)
     assert.equal(superset.success, false, name)
     // A JavaScript caller can pass null for "no id"; it must not skip the bulk guard.
     const viaNull = await retry(null as never, undefined, undefined)

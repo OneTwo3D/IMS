@@ -9,6 +9,8 @@ import {
 } from '@/lib/connectors/xero/tax-rate-drift-sweeper'
 import type { ImsTaxRateProfile } from '@/lib/connectors/xero/tax-rate-drift'
 import type { XeroTaxRate } from '@/lib/connectors/xero/tax-rates'
+import { computeSingleRateDrift } from '@/lib/connectors/xero/tax-rate-drift'
+import type { NormalisedXeroTaxRate } from '@/lib/connectors/xero/tax-rate-list'
 
 function imsProfile(taxRateId: string, name: string, components: Array<{ name: string; rate: number }>) {
   const profile: ImsTaxRateProfile = {
@@ -182,4 +184,57 @@ test('with IMS tax rates: Xero is called exactly once', async () => {
   // of the drift tests above, not of the gate this test covers.
   assert.equal(xeroCalls, 1)
   assert.equal(result.checked, 1)
+})
+
+function taxType(code: string, effectiveRate: string | null, extra: Partial<NormalisedXeroTaxRate> = {}): NormalisedXeroTaxRate {
+  return {
+    taxType: code,
+    name: `${code} as Xero names it`,
+    status: 'ACTIVE',
+    reportTaxType: 'OUTPUT',
+    effectiveRate,
+    displayTaxRate: effectiveRate,
+    components: [],
+    canApply: { assets: true, equity: true, expenses: true, liabilities: true, revenue: true },
+    ...extra,
+  }
+}
+
+test('single rate: matched by code, so another name and the same percentage is not drift', () => {
+  for (const [rate, stated] of [['0.2', '20.000000'], ['0', '0.000000'], ['0.077', '7.700000']] as const) {
+    const { result, lines } = computeSingleRateDrift({ name: 'UK Standard Rate', taxType: 'OUTPUT2', rate }, [taxType('OUTPUT2', stated)])
+    assert.deepEqual(result, { status: 'equal' })
+    assert.deepEqual(lines, [])
+  }
+  // Only the display rate stated.
+  const only = computeSingleRateDrift({ name: 'x', taxType: 'T', rate: '0.2' }, [taxType('T', null, { displayTaxRate: '20.000000' })])
+  assert.deepEqual(only.result, { status: 'equal' })
+})
+
+test('single rate: a changed percentage, a non-ACTIVE type, a missing code and an unstated rate are drift', () => {
+  const rate = { name: 'DE VAT', taxType: 'TAX001', rate: '0.19' }
+  assert.deepEqual(computeSingleRateDrift(rate, [taxType('TAX001', '20.000000')]).lines, ['Tax type TAX001 rate: IMS 19%, Xero 20%'])
+  assert.deepEqual(computeSingleRateDrift(rate, [taxType('TAX001', '19.000000', { status: 'DELETED' })]).lines, ['Tax type TAX001 is DELETED in Xero, not ACTIVE'])
+  assert.equal(computeSingleRateDrift(rate, [taxType('TAX002', '19.000000')]).result.status, 'missing-on-xero')
+  assert.equal(computeSingleRateDrift(rate, [taxType('TAX001', null)]).result.status, 'mismatch')
+})
+
+test('sweep with only single rates: they are compared, counted, recorded and put in the snapshot', async () => {
+  const { deps, recorded, checkedAt } = makeDeps([], [])
+  let byNameCalls = 0
+  const result = await sweepTaxRateDrift({
+    ...deps,
+    fetchXeroTaxRates: async () => { byNameCalls++; return [] },
+    loadImsSingleRates: async () => [
+      { taxRateId: 's1', rate: { name: 'UK Standard Rate', taxType: 'OUTPUT2', rate: '0.2' } },
+      { taxRateId: 's2', rate: { name: 'DE VAT', taxType: 'TAX001', rate: '0.19' } },
+    ],
+    fetchXeroTaxTypes: async () => [taxType('OUTPUT2', '20.000000'), taxType('TAX001', '7.000000')],
+  })
+  assert.equal(result.checked, 2)
+  assert.equal(result.drifted, 1)
+  assert.equal(byNameCalls, 0)
+  assert.deepEqual(recorded.map((r) => r.taxRateId), ['s2'])
+  assert.deepEqual(buildDriftSnapshot(result).map((entry) => [entry.taxRateId, entry.status]), [['s2', 'mismatch']])
+  assert.equal(checkedAt.length, 1)
 })

@@ -10,3 +10,8 @@ export const MAX_LEDGER_FETCHES_PER_RETRY = 40
 export function notAttemptedMessage(count: number): string {
   return `${count} failed row${count === 1 ? ' was' : 's were'} not attempted: to check ${count === 1 ? 'it' : 'them'} against the ledger and re-queue what is safe, run Retry All again.`
 }
+
+/** Rows that are failed now but were not, at that attempt, part of what the operator confirmed for a bulk retry. */
+export function changedSinceConfirmedMessage(changed: number): string {
+  return `${changed} row(s) failed after you confirmed and were left failed. Reload the sync log to review them.`
+}

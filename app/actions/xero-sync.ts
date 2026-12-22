@@ -21,7 +21,7 @@ import { ledgerCheckScopeForPost } from '@/lib/domain/accounting/operator-ledger
 import { loadOperatorLedgerChecks } from '@/lib/domain/accounting/operator-ledger-check-store'
 import type { LedgerSettlementProbe } from '@/lib/domain/accounting/ledger-settlement-evidence'
 import { probeLedgerSettlement, settlementProbeKey } from '@/lib/connectors/accounting-settlement-probe'
-import { MAX_LEDGER_FETCHES_PER_RETRY, notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
+import { changedSinceConfirmedMessage, MAX_LEDGER_FETCHES_PER_RETRY, notAttemptedMessage } from '@/lib/domain/accounting/retry-not-attempted'
 import { isDailyShapedRateLimit, isRateLimitError } from '@/lib/connectors/xero/deferral'
 import { lockFollowUpScope } from '@/lib/domain/accounting/followup-scope-lock'
 import { NO_LIVE_RECEIPTS, loadLiveReceipts } from '@/lib/domain/accounting/payment-identity'
@@ -714,11 +714,10 @@ async function logAttemptFenceRefusal(
  * tied to an attempt cannot be shown to be about the row it will hit.
  *
  * BULK ("Retry All", no entryId) takes the o3d-0m56 guard — it is the path that most needs it, since
- * unguarded it re-queues every ambiguous scope at once, each row under its own token — and is
- * deliberately NOT attempt-fenced: it is not a judgement about any particular attempt, only
- * "re-queue whatever is failed now", and every row it touches goes FAILED -> PENDING, a status change
- * a later fenced decision already detects (STATUS_MOVED). Getting back to FAILED requires a claim,
- * which mints a new revision, so a stale decision cannot survive the round trip either.
+ * unguarded it re-queues every ambiguous scope at once, each row under its own token. It also resets
+ * only the rows the operator confirmed, each still at the attempt revision confirmed (compared IN the
+ * write, because the ledger reads in between take time). Rows that failed, or failed again, after the
+ * confirmation are left FAILED and counted back to the caller as `changed`.
  */
 /** Rows a previous manual retry refused, from the activity record (both warning kinds carry `syncLogIds`). Best effort: unreadable means no ordering preference. */
 async function loadPreviouslyRefusedRowIds(): Promise<Set<string>> {
@@ -744,7 +743,7 @@ export async function retryFailedXeroSync(
   entryId?: string,
   expectedAttemptRevision?: number,
   bulkConfirmation?: BulkRetryConfirmation,
-): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; error?: string; code?: string }> {
+): Promise<{ success: boolean; reset: number; refused?: number; notAttempted?: number; changed?: number; error?: string; code?: string }> {
   try {
     await requireSyncPermission()
 
@@ -756,10 +755,12 @@ export async function retryFailedXeroSync(
     // The bulk form re-sends every failed document, so it is allowed only for the exact rows the
     // operator reviewed. Enforced HERE, in the implementation every caller reaches.
     let confirmedRowIds: string[] | undefined
+    let confirmedRevisions = new Map<string, number>()
     if (entryId === undefined || entryId === null) {
       const check = await checkBulkRetryConfirmation(db, 'xero', bulkConfirmation)
       if (!check.ok) return { success: false, reset: 0, code: check.code, error: check.error }
       confirmedRowIds = check.rowIds
+      confirmedRevisions = check.attemptRevisions
     }
 
     // o3d-e2mz PREFLIGHT, before the o3d-0m56 machinery: both are cheap point reads, and a request
@@ -804,12 +805,30 @@ export async function retryFailedXeroSync(
       where: entryId
         ? { id: entryId, connector: 'xero', status: 'FAILED' as const }
         : { connector: 'xero', status: 'FAILED' as const, id: { in: confirmedRowIds ?? [] } },
-      select: { id: true, type: true, referenceType: true, referenceId: true, payload: true, createdAt: true },
+      select: { id: true, type: true, referenceType: true, referenceId: true, payload: true, createdAt: true, attemptRevision: true },
       // OLDEST FIRST, and load-bearing: when only one row of a scope may be revived,
       // selectRevivableCandidates keeps the oldest postable one — the request a shared token
       // would return from the remote.
       orderBy: { createdAt: 'asc' },
     })
+    // A confirmed row already at a later attempt is not probed: the write below would refuse it anyway.
+    if (entryId === undefined) candidates = candidates.filter((row) => row.attemptRevision === confirmedRevisions.get(row.id))
+
+    /**
+     * BULK only, after the writes: the rows FAILED now that this click did not re-queue and the operator
+     * did not confirm at their present attempt. Best effort, because the re-queue has already committed.
+     */
+    const resetIds = new Set<string>()
+    const countChangedSinceConfirmed = async (): Promise<number> => {
+      if (entryId !== undefined) return 0
+      try {
+        const failed = await db.accountingSyncLog.findMany({ where: { connector: 'xero', status: 'FAILED' }, select: { id: true, attemptRevision: true } })
+        return failed.filter((row) => !resetIds.has(row.id) && confirmedRevisions.get(row.id) !== row.attemptRevision).length
+      } catch (error) {
+        console.warn(`[xero] could not re-check the failed rows after Retry All: ${String(error)}`)
+        return 0
+      }
+    }
     if (candidates.length === 0) {
       // A BULK sweep with nothing failed is a genuine no-op. A PER-ROW request is not: the operator
       // asked about a specific row, and the candidate query is filtered to `status: FAILED`, so
@@ -817,7 +836,10 @@ export async function retryFailedXeroSync(
       // Returning success/0 here would report a refusal as a no-op — the o3d-e2mz defect wearing the
       // o3d-0m56 filter. The fence is run precisely to produce the reason: its CAS cannot match, and
       // it reads the row to say whether the STATUS or the ATTEMPT moved.
-      if (entryId === undefined || expectedAttemptRevision === undefined) return { success: true, reset: 0 }
+      if (entryId === undefined || expectedAttemptRevision === undefined) {
+        const changed = await countChangedSinceConfirmed()
+        return changed > 0 ? { success: false, reset: 0, changed, error: changedSinceConfirmedMessage(changed) } : { success: true, reset: 0 }
+      }
       // THE PRODUCER-SIDE HOLD: this fence CAS can still land (the row may have failed since the candidate read above), and it
       // writes PENDING, so the decision is asked on the row's own type and payload BEFORE the write. Held: the row stays FAILED.
       const lateRow = await db.accountingSyncLog.findUnique({ where: { id: entryId }, select: { type: true, referenceType: true, referenceId: true, payload: true, createdAt: true } })
@@ -1047,9 +1069,8 @@ export async function retryFailedXeroSync(
         // same status. `allowedIds` holds at most one id here: the candidate query is filtered to
         // `entryId`.
         //
-        // The bulk path keeps the plain updateMany, deliberately (see the header): it makes no claim
-        // about any particular attempt, and fencing it would refuse every row that has never been
-        // fence-claimed while giving nothing back.
+        // The bulk path compares each row with the revision confirmed for it, in the write (a row that was
+        // never claimed is confirmed and compared at revision 0).
         // Canonical lock order (order row, then sync rows), the cancellation's: the orders of the invoices being revived are locked BEFORE any of the rows are written.
         if (allowedIds.length > 0) await lockOrdersOfInvoiceRows(tx as never, { id: { in: allowedIds } })
         let result: { count: number }
@@ -1076,9 +1097,11 @@ export async function retryFailedXeroSync(
           }
         } else {
           result = await tx.accountingSyncLog.updateMany({
-            where: { id: { in: allowedIds }, connector: 'xero', status: 'FAILED' },
+            where: { id: { in: allowedIds }, connector: 'xero', status: 'FAILED', OR: allowedIds.map((id) => ({ id, attemptRevision: confirmedRevisions.get(id) })) },
             data: { status: 'PENDING', retryCount: 0, errorMessage: null, processingStartedAt: null },
           })
+          // Which rows a partial count covers is not known, but a re-queued row is no longer FAILED, so the recount below does not see it.
+          if (result.count === allowedIds.length) for (const id of allowedIds) resetIds.add(id)
         }
         // A revived FAILED sales invoice is queued again, so it counts as an invoice again.
         if (result.count > 0) await recomputeInvoicingStateForSyncLogs(tx as never, { id: { in: allowedIds } })
@@ -1136,8 +1159,16 @@ export async function retryFailedXeroSync(
       })
     }
 
+    const changed = await countChangedSinceConfirmed()
+    const changedPart = changed > 0 ? { changed } : {}
+    const withChanged = (message: string) => (changed > 0 ? `${message} ${changedSinceConfirmedMessage(changed)}` : message)
+
     if (reset === 0 && refusedIds.size === 0 && notAttempted > 0) {
-      return { success: false, reset: 0, notAttempted, error: notAttemptedMessage(notAttempted) }
+      return { success: false, reset: 0, notAttempted, ...changedPart, error: withChanged(notAttemptedMessage(notAttempted)) }
+    }
+
+    if (reset === 0 && refusedIds.size === 0 && changed > 0) {
+      return { success: false, reset: 0, changed, error: changedSinceConfirmedMessage(changed) }
     }
 
     if (reset === 0 && refusedIds.size > 0) {
@@ -1150,7 +1181,8 @@ export async function retryFailedXeroSync(
         reset: 0,
         refused: refusedIds.size,
         ...(notAttempted > 0 ? { notAttempted } : {}),
-        error: [...refusals].sort()[0] ?? 'Nothing to retry',
+        ...changedPart,
+        error: withChanged([...refusals].sort()[0] ?? 'Nothing to retry'),
       }
     }
 
@@ -1160,11 +1192,12 @@ export async function retryFailedXeroSync(
       tag: 'sync',
       description: `Reset ${reset} failed Xero sync entry/entries for retry`
         + (refusedIds.size > 0 ? `; left ${refusedIds.size} failed, each with a recorded reason` : '')
-        + (notAttempted > 0 ? `; ${notAttemptedMessage(notAttempted)}` : ''),
-      metadata: { reset, refused: refusedIds.size, notAttempted },
+        + (notAttempted > 0 ? `; ${notAttemptedMessage(notAttempted)}` : '')
+        + (changed > 0 ? `; ${changedSinceConfirmedMessage(changed)}` : ''),
+      metadata: { reset, refused: refusedIds.size, notAttempted, changed },
     })
     revalidatePath('/sync')
-    return { success: true, reset, ...(refusedIds.size > 0 ? { refused: refusedIds.size } : {}), ...(notAttempted > 0 ? { notAttempted } : {}) }
+    return { success: true, reset, ...(refusedIds.size > 0 ? { refused: refusedIds.size } : {}), ...(notAttempted > 0 ? { notAttempted } : {}), ...changedPart }
   } catch (e) {
     return { success: false, reset: 0, error: String(e) }
   }

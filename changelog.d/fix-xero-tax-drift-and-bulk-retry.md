@@ -1,0 +1,3 @@
+### Xero tax-rate drift check and Retry All (accounting)
+- The hourly tax-rate drift check now compares tax rates that have no components: each is matched by its accounting tax type code and flagged when Xero has no type with that code, the type is not active, or its percentage differs. Names are not compared for these rates; reverse-charge rates and rates without a code are not compared. It still only alerts. Before this, a set of rates without components was not compared at all.
+- "Retry all failed" now re-queues each row only at the attempt you confirmed. A row that fails, or fails again, after you confirm is left failed and reported.
