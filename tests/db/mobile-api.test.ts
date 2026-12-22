@@ -208,10 +208,15 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
   await t.test('a refused move is 422 refused with the IMS message; bad input is 400 invalid', async () => {
     const p = await mkProduct('short', { warehouseId: goodsIn.id, qty: 5, reserved: 3 })
     const body = { requestId: randomUUID(), productId: p.id, qty: 4, fromWarehouseId: goodsIn.id, toWarehouseId: shelf.id }
-    const refused = await call(moves.POST, device.token, { body })
-    assert.deepEqual([refused.status, refused.body.error.code], [422, 'refused'])
-    assert.match(refused.body.error.message, /2 available/)
-    assert.deepEqual(keys(refused.body), ['error'])
+    try {
+      const refused = await call(moves.POST, device.token, { body })
+      assert.deepEqual([refused.status, refused.body.error.code], [422, 'refused'])
+      assert.match(refused.body.error.message, /2 available/)
+      assert.deepEqual(keys(refused.body), ['error'])
+    } finally {
+      // A reservation with no order behind it breaks the stock invariant for every later file on this database.
+      await db.stockLevel.updateMany({ where: { productId: p.id }, data: { reservedQty: 0 } })
+    }
     for (const bad of [{ ...body, qty: 0 }, { ...body, qty: -1 }, { ...body, requestId: 'abc' }]) {
       const res = await call(moves.POST, device.token, { body: bad })
       assert.deepEqual([res.status, res.body.error.code], [400, 'invalid'])
