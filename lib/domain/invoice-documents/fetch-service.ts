@@ -24,8 +24,8 @@
  *    1 day, 7 days and then every 30 days (the fetch state's next time), and a changed one is promoted by the rule above.
  *  - FAIL CLOSED. The document is selected only from an unambiguous ledger answer (see claim-selection.ts), and a voided
  *    document is the customer's only on a cancelled order.
- *  - BOUNDED. A document the ledger does not hold yet is retried on a widening schedule; a missing one is
- *    escalated after a long time and an ambiguous one at once. Neither is retried by the sweep again until
+ *  - BOUNDED. A document the ledger does not hold yet is retried on a widening schedule; a missing one (or one it returns without
+ *    a Type) is escalated after a long time and an ambiguous one at once. Neither is retried by the sweep again until
  *    a person acts.
  */
 
@@ -58,7 +58,7 @@ export const INVOICE_DOCUMENT_LEASE_MS = 10 * 60_000
 
 export type DocumentClaimsResult =
   | { ok: true; claims: DocumentClaim[]; /** The organisation and connection that answered: the download must be built from the same. */ connection?: RequiredXeroConnection }
-  | { ok: false; error: string; unaskable?: boolean; /** The ledger refused or is rate-limited: the sweep stops. */ stop?: boolean }
+  | { ok: false; error: string; unaskable?: boolean; /** The ledger refused or is rate-limited: the sweep stops. */ stop?: boolean; /** A document came back without a Type: retried, then escalated like a missing one. */ untyped?: boolean }
 
 export type DocumentDownloadResult = { ok: true; buffer: Buffer } | { ok: false; error: string; stop: boolean }
 
@@ -337,7 +337,11 @@ async function ensureUnderLease(
     if (isRecheck) await withdrawStored('invoice_document_withdrawn', `The ${input.kind === 'INVOICE' ? 'invoice' : 'credit note'} stored for this order no longer matches it in the ledger and is no longer shown to the customer: ${reason}`)
     return needsAttention(reason)
   }
-  const missing = (reason: string) => (!isRecheck && shouldEscalateMissing(firstSeenAt, now) ? needsAttention(reason) : defer(reason, 'waiting'))
+  const escalationDue = !isRecheck && shouldEscalateMissing(firstSeenAt, now)
+  const missing = (reason: string) => (escalationDue ? needsAttention(reason) : defer(reason, 'waiting'))
+  // A document the ledger returns without a Type is refused (it can never be shown to a customer). It stays a failure while it is
+  // retried, and after the same long time as a missing document it asks for a person rather than retrying for ever.
+  const untypedAnswer = (reason: string) => (escalationDue ? needsAttention(reason) : defer(reason, 'failed'))
 
   if (!number) return missing(`${label}: the order carries no number for this document yet`)
   if (sharedByOthers > 0) {
@@ -352,6 +356,7 @@ async function ensureUnderLease(
     const reason = `${label}: ${lookup.error}`
     // A number the ledger's filter cannot express will never come right by waiting.
     if (lookup.unaskable) return needsAttention(reason)
+    if (lookup.untyped) return untypedAnswer(reason)
     return defer(reason, 'failed', lookup.stop === true)
   }
 
@@ -379,7 +384,11 @@ async function ensureUnderLease(
   // selection and the order evidence again; otherwise the bytes are discarded and the next pass starts again.
   const recheck = input.kind === 'INVOICE' ? await deps.lookupInvoiceClaims(number) : await deps.lookupCreditNoteClaims(number)
   if (!(await renewLease(subjectKey, token, deps.now()))) throw new LeaseLost()
-  if (!recheck.ok) return defer(`${label}: the document could not be re-read after the download, so its bytes are discarded: ${recheck.error}`, 'failed', recheck.stop === true)
+  if (!recheck.ok) {
+    const reason = `${label}: the document could not be re-read after the download, so its bytes are discarded: ${recheck.error}`
+    if (recheck.untyped) return untypedAnswer(reason)
+    return defer(reason, 'failed', recheck.stop === true)
+  }
   if (lookup.connection && (recheck.connection?.tenantId !== lookup.connection.tenantId || (recheck.connection?.connectionGeneration ?? null) !== lookup.connection.connectionGeneration)) {
     return defer(`${label}: the Xero connection changed between the lookup and the re-read, so the downloaded bytes are discarded`, 'failed')
   }

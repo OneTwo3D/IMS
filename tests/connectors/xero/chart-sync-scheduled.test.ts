@@ -10,6 +10,8 @@ import test, { mock } from 'node:test'
  */
 
 let accountsBody: unknown = { Accounts: [] }
+let captured: { tenantId: string; connectionGeneration: string | null } | null = null
+let answeredBy = { tenantId: 't', connectionGeneration: 'g' }
 let upserts: string[] = []
 let updateData: Array<Record<string, unknown>> = []
 let deactivations = 0
@@ -18,13 +20,14 @@ let stamps: string[] = []
 mock.module('@/lib/db', { namedExports: { db: {} } })
 mock.module('@/lib/connectors/xero/api', {
   namedExports: {
-    xeroGet: async () => ({ ok: true, data: accountsBody }),
+    xeroGet: async () => ({ ok: true, data: accountsBody, ...answeredBy }),
     xeroGetCached: async () => ({ ok: true, data: {} }),
   },
 })
 mock.module('@/lib/connectors/xero/connection-fence', {
   namedExports: {
-    captureXeroConnection: async () => ({ tenantId: 't', connectionGeneration: 'g' }),
+    captureXeroConnection: async () => captured,
+    XERO_CONNECTION_CHANGED_MESSAGE: 'connection changed',
     withXeroConnectionFence: async (_c: unknown, fn: (tx: unknown) => Promise<unknown>) => ({
       ok: true,
       value: await fn({
@@ -40,7 +43,30 @@ mock.module('@/lib/connectors/xero/connection-fence', {
 
 const chart = (ids: string[]) => ({ Accounts: ids.map((id) => ({ AccountID: id, Code: id, Name: `n-${id}`, Type: 'BANK', TaxType: 'NONE', Status: 'ACTIVE', Class: 'ASSET' })) })
 
-test.beforeEach(() => { upserts = []; updateData = []; deactivations = 0; stamps = [] })
+test.beforeEach(() => {
+  upserts = []; updateData = []; deactivations = 0; stamps = []
+  captured = { tenantId: 't', connectionGeneration: 'g' }
+  answeredBy = { tenantId: 't', connectionGeneration: 'g' }
+})
+
+test('a chart is stored only when a connection was captured and it is the one that answered', async () => {
+  const { syncChartOfAccounts } = await import('../../../lib/connectors/xero/accounts.ts')
+  accountsBody = chart(['a1'])
+  const cases: Array<[string, typeof captured, typeof answeredBy]> = [
+    // disconnected, another organisation connects for the GET, disconnects again: the fence reads null both times
+    ['nothing captured', null, { tenantId: 'other', connectionGeneration: 'g2' }],
+    ['another organisation answered', captured, { tenantId: 'other', connectionGeneration: 'g' }],
+    ['another consent answered', captured, { tenantId: 't', connectionGeneration: 'g2' }],
+  ]
+  for (const [label, before, answer] of cases) {
+    captured = before
+    answeredBy = answer
+    for (const recordScheduledSuccess of [true, false]) {
+      assert.deepEqual(await syncChartOfAccounts({ recordScheduledSuccess }), { synced: 0, errors: ['connection changed'] }, label)
+    }
+    assert.deepEqual({ upserts, deactivations, stamps }, { upserts: [], deactivations: 0, stamps: [] }, `${label}: nothing written`)
+  }
+})
 
 test('scheduled: an empty response is a failed run - nothing written, no stamp', async () => {
   const { syncChartOfAccounts } = await import('../../../lib/connectors/xero/accounts.ts')

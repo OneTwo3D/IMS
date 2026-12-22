@@ -61,7 +61,7 @@ Paid orders, store-credit orders and cancelled orders are fetched the same way, 
 
 ## Waiting, backoff, attention
 
-A document the ledger does not hold yet is retried after 10 minutes, 30 minutes, 2 hours, 6 hours, then daily. Missing for 14 days, ambiguous in the ledger, or an unaskable number: the fetch state becomes **needs attention**, an `invoice_document_needs_attention` WARNING is written to the activity log for the order, and the sweep does not retry it. The cron run result reports the totals (`needsAttentionTotal`, `pendingTotal`).
+A document the ledger does not hold yet is retried after 10 minutes, 30 minutes, 2 hours, 6 hours, then daily. Missing for 14 days, still returned by the ledger without a document Type after 14 days (the document is refused, so it never reaches the customer), ambiguous in the ledger, or an unaskable number: the fetch state becomes **needs attention**, an `invoice_document_needs_attention` WARNING is written to the activity log for the order, and the sweep does not retry it. The cron run result reports the totals (`needsAttentionTotal`, `pendingTotal`).
 
 ## Retention and backup
 

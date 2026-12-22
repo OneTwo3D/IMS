@@ -1,7 +1,7 @@
 import { db } from '@/lib/db'
 
 export type InvoiceDocumentHealth = {
-  /** Documents that need a person (ambiguous in the ledger, or a number the ledger filter cannot express). */
+  /** Documents that need a person (see "Waiting, backoff, attention" in docs/invoice-documents.md). */
   needsAttention: number
   /** Documents still being waited for (not issued in the ledger yet, or a retryable failure). */
   pending: number
