@@ -32,17 +32,47 @@ const settings = async () => ({
   realisedFxGainLossAccount: '610',
 })
 
-test('AR aging report throws a typed source-scan error at the source row cap', async () => {
-  const client: FinanceAnalyticsClient = {
-    ...unusedClient(),
-    salesOrder: {
-      findMany: async () => Array.from({ length: 50001 }, (_, index) => ({ id: `so-${index}` })),
+/** A salesOrder stand-in that pages by the id cursor, as the database does. */
+function pagedOrders(orders: Array<{ id: string }>): FinanceAnalyticsClient['salesOrder'] {
+  return {
+    findMany: async (args?: unknown) => {
+      const { take, cursor } = args as { take: number; cursor?: { id: string } }
+      const from = cursor ? orders.findIndex((o) => o.id === cursor.id) + 1 : 0
+      return orders.slice(from, from + take)
     },
   }
+}
 
+function agingOrder(id: string, paid: string) {
+  const invoicedAt = new Date('2026-05-01T00:00:00.000Z')
+  return {
+    id, customerId: 'customer-1', customerName: 'Customer A', customerEmail: 'a@example.com', createdAt: invoicedAt, invoicedAt,
+    paymentDueAt: null, paidAt: null, totalBase: decimal('100'),
+    payments: [{ amount: decimal(paid), paidAt: new Date('2026-05-02T00:00:00.000Z'), refundId: null }],
+  }
+}
+
+function arAging(orders: Array<{ id: string }>, arScan: { rowLimit: number; pageSize: number }) {
+  return getArAgingReport({}, {
+    deps: { client: { ...unusedClient(), salesOrder: pagedOrders(orders) }, now: () => new Date('2026-06-30T00:00:00.000Z'), baseCurrency: async () => 'GBP', arScan },
+  })
+}
+
+test('AR aging row limit counts only orders still owing, so settled history does not refuse the report', async () => {
+  const settled = Array.from({ length: 7 }, (_, index) => agingOrder(`a-settled-${index}`, '100'))
+  const orders = [...settled, agingOrder('b-owing', '40'), agingOrder('c-credit', '130'), agingOrder('d-owing', '0')]
+
+  const report = await arAging(orders, { rowLimit: 2, pageSize: 3 })
+
+  assert.equal(report.totals.outstandingBase, '160')
+  assert.equal(report.totals.creditBalanceBase, '30')
+  assert.equal(report.rows[0]?.documentCount, 2)
+})
+
+test('AR aging report throws a typed source-scan error when the orders still owing pass the row limit', async () => {
   await assert.rejects(
-    getArAgingReport({}, { deps: { client, now: () => new Date('2026-06-30T00:00:00.000Z') } }),
-    (error: unknown) => error instanceof SourceScanTooLargeError && /AR aging source rows exceed 50,000/.test(error.message),
+    arAging([agingOrder('so-1', '0'), agingOrder('so-2', '0'), agingOrder('so-3', '0')], { rowLimit: 2, pageSize: 2 }),
+    (error: unknown) => error instanceof SourceScanTooLargeError && /AR aging source rows exceed 2;/.test(error.message),
   )
 })
 

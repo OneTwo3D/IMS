@@ -741,11 +741,25 @@ test('opening journal: coverage is judged against the balance being checked - a 
     posted = [shadowRow('a-sh'), syncRow('open-1', { externalTransactionId: 'J-1', ...rowExtra })]
     const r = await load()
     assert.ok(r.available && r.level, label)
-    assert.deepEqual(r.level.breakdown.openingJournalMissing, { orderCount: 1, amount: 100, recorded: true, recordState: 'posted' }, `${label}: that balance holds no opening debit`)
+    assert.deepEqual(r.level.breakdown.openingJournalMissing, { orderCount: 1, amount: 100, recorded: true, recordState: 'posted', awaitingNewerBalance: true }, `${label}: that balance holds no opening debit`)
     assert.equal(r.level.breakdown.openingJournal, 0, label)
     const finding = (await inv()).allocatedInventoryReconciliationFindings(r, null).find((f) => f.code === 'allocated_inventory_opening_journal_missing')
     assert.ok(finding, label)
+    assert.match(finding.message, /has posted, but it is not in the balance being checked.*wait for a newer Xero balance snapshot/, label)
+    assert.doesNotMatch(finding.message, /apply it|dry run|allocated:opening-journal/, label)
   }
+})
+
+test('opening journal: a journal posted after the balance was read does not hide an order it does not cover', async () => {
+  reset(); snaps = [snap('2026-07-10', '0')]
+  orderRows = [lorder('sh', '100'), lorder('late', '50')]
+  openingRecords = [{ id: 'j1', referenceId: 'A2OPEN-x', amountBase: '100', orderCount: 1, syncLogId: 'open-1' }]; openingCoverage = [{ orderId: 'sh', journalId: 'j1' }]
+  posted = [shadowRow('a-sh'), shadowRow('a-late'), syncRow('open-1', { externalTransactionId: 'J-1', syncedAt: at('2026-07-12T09:00:00Z'), payload: { date: '2026-07-09' } })]
+  const r = await load()
+  assert.ok(r.available && r.level)
+  assert.deepEqual(r.level.breakdown.openingJournalMissing, { orderCount: 2, amount: 150, recorded: true, recordState: 'posted' })
+  const finding = (await inv()).allocatedInventoryReconciliationFindings(r, null).find((f) => f.code === 'allocated_inventory_opening_journal_missing')
+  assert.match(finding!.message, /dry run of/)
 })
 
 test('opening journal: a journal posted before the balance was read and dated on or before it covers its orders in that balance', async () => {
