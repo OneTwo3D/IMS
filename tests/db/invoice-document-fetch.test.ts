@@ -1068,3 +1068,38 @@ test('the REAL reset lock reports a lost pinned connection through assertHeld', 
   }).catch(() => { /* releasing a lost lock may report it */ })
   assert.equal(threw, true, 'a lost session lock stops the reset')
 })
+
+for (const [label, arm] of [['the lookup', 'lookup'], ['the re-read after the download', 'reread']] as const) {
+  test(`a Type-less answer to ${label} is retried, then needs a person after 14 days, with the review signal and nothing stored`, { skip }, async () => {
+    const { db, service } = await setup()
+    const { order } = await seedOrder(db)
+    try {
+      const { lookupInvoiceDocumentClaims } = await import('../../lib/connectors/xero/invoice-document-source')
+      const untyped = (number: string) => lookupInvoiceDocumentClaims(number, {
+        get: (async () => ({ ok: true, status: 200, tenantId: 'tenant-A', data: { Invoices: [{ InvoiceID: 'x', InvoiceNumber: number, Status: 'AUTHORISED', Total: 100, CurrencyCode: 'GBP', Reference: order.orderNumber }] } })) as never,
+      })
+      let lookups = 0
+      let now = new Date()
+      const deps: Deps = {
+        ...depsFor(order, { downloads: { n: 0 } }),
+        // In the 'reread' arm every first read is typed and every second one is not.
+        lookupInvoiceClaims: async (number) => (arm === 'reread' && ++lookups % 2 === 1 ? { ok: true, claims: [ledgerClaim(order, number)] } : untyped(number)),
+        now: () => now,
+      }
+      const run = () => service.ensureInvoiceDocument({ orderId: order.id, kind: 'INVOICE', ignoreBackoff: true }, deps)
+      assert.equal((await run()).status, 'failed')
+      now = new Date(now.getTime() + 13 * 86_400_000)
+      assert.equal((await run()).status, 'failed')
+      now = new Date(now.getTime() + 2 * 86_400_000)
+      const last = await run()
+      assert.equal(last.status, 'needs-attention')
+      assert.match(last.status === 'needs-attention' ? last.reason : '', /explicit sales-invoice Type/)
+      const state = await db.invoiceDocumentFetchState.findFirstOrThrow({ where: { orderId: order.id } })
+      assert.equal(state.status, 'NEEDS_ATTENTION')
+      assert.equal(await db.activityLog.count({ where: { entityId: order.id, action: 'invoice_document_needs_attention' } }), 1)
+      assert.equal(await db.salesOrderInvoiceDocument.count({ where: { orderId: order.id } }), 0)
+    } finally {
+      await cleanup(db, order.id)
+    }
+  })
+}

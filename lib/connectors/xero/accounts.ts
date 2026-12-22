@@ -8,7 +8,7 @@ import { xeroGet, xeroGetCached } from './api'
 import { refreshXeroBooksLockDate } from './books-lock-date'
 import { getSettingValue } from '@/lib/settings-store'
 import { XERO_CHART_OF_ACCOUNTS_LAST_SUCCESS_SETTING } from '@/lib/ops/read-sync-liveness-constants'
-import { captureXeroConnection, withXeroConnectionFence } from './connection-fence'
+import { captureXeroConnection, withXeroConnectionFence, XERO_CONNECTION_CHANGED_MESSAGE } from './connection-fence'
 
 const XERO_CONNECTOR = 'xero'
 
@@ -27,10 +27,12 @@ type AccountingAccountResponse = {
 export type XeroChartAccount = AccountingAccountResponse['Accounts'][number]
 
 /** GET the current chart of accounts (read only). */
-export async function fetchXeroChartOfAccounts(): Promise<{ ok: true; accounts: XeroChartAccount[] } | { ok: false; error: string }> {
+export async function fetchXeroChartOfAccounts(): Promise<
+  { ok: true; accounts: XeroChartAccount[]; tenantId?: string; connectionGeneration: string | null } | { ok: false; error: string }
+> {
   const res = await xeroGet<AccountingAccountResponse>('Accounts')
   if (!res.ok || !res.data || !Array.isArray(res.data.Accounts)) return { ok: false, error: res.error ?? 'Failed to fetch accounts' }
-  return { ok: true, accounts: res.data.Accounts }
+  return { ok: true, accounts: res.data.Accounts, tenantId: res.tenantId, connectionGeneration: res.connectionGeneration ?? null }
 }
 
 /**
@@ -125,6 +127,11 @@ export async function syncChartOfAccounts(
   const connection = await captureXeroConnection()
   const fetched = await fetchXeroChartOfAccounts()
   if (!fetched.ok) return { synced: 0, errors: [fetched.error] }
+  // The fence alone cannot see "nothing bound, B answers, nothing bound": it reads null both times. So there must have been a
+  // connection to capture, and the one that ANSWERED must be it.
+  if (!connection || fetched.tenantId !== connection.tenantId || fetched.connectionGeneration !== connection.connectionGeneration) {
+    return { synced: 0, errors: [XERO_CONNECTION_CHANGED_MESSAGE] }
+  }
   const scheduled = options.recordScheduledSuccess === true
   // A scheduled run never writes from a response that cannot be a real chart. EVERY field the upsert uses is checked for EVERY row
   // before anything is written: one malformed row rejects the whole response (nothing stored, stamp not advanced, run fails).

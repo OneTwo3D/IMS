@@ -54,7 +54,12 @@ async function loadDepsOnce() {
   mock.module('@/lib/connectors/xero/api', {
     namedExports: {
       ...realApi,
-      xeroGet: async (path: string) => ({ ok: true, status: 200, data: await fetchHook(path) }),
+      // Answers as the connection bound when the request is made, as the real transport reports it.
+      xeroGet: async (path: string) => {
+        const { db } = await import('../../lib/db/index.ts')
+        const row = await db.accountingToken.findUnique({ where: { connector: 'xero' }, select: { tenantId: true, connectionGeneration: true } })
+        return { ok: true, status: 200, data: await fetchHook(path), tenantId: row?.tenantId, connectionGeneration: row?.connectionGeneration ?? null }
+      },
       xeroGetCached: async (path: string) => ({ ok: true, status: 200, data: await fetchHook(path) }),
     },
   })

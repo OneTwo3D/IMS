@@ -16,7 +16,7 @@ import { lookupXeroInvoiceNumberClaim } from './invoice-number-claim'
 
 export type DocumentClaimsLookup =
   | { ok: true; claims: DocumentClaim[]; /** The organisation and connection that answered: the download must be built from the same. */ connection?: RequiredXeroConnection }
-  | { ok: false; error: string; unaskable?: boolean; /** The ledger refused or is rate-limited: the sweep should stop, not try the next order. */ stop?: boolean }
+  | { ok: false; error: string; unaskable?: boolean; /** The ledger refused or is rate-limited: the sweep should stop, not try the next order. */ stop?: boolean; /** A document came back without a Type: retried, then escalated like a missing one. */ untyped?: boolean }
 
 export type DocumentPdfDownload =
   | { ok: true; buffer: Buffer }
@@ -43,7 +43,7 @@ export async function lookupInvoiceDocumentClaims(
   // (ACCREC) may be selected, so an answer with an untyped row is refused here rather than guessed at.
   const untyped = lookup.claims.filter((claim) => claim.type !== SALES_INVOICE_TYPE)
   if (untyped.length > 0) {
-    return { ok: false, error: `the ledger returned ${untyped.length} document(s) under this number without an explicit sales-invoice Type (${SALES_INVOICE_TYPE}), so none can be chosen for a customer` }
+    return { ok: false, untyped: true, error: `the ledger returned ${untyped.length} document(s) under this number without an explicit sales-invoice Type (${SALES_INVOICE_TYPE}), so none can be chosen for a customer` }
   }
   return {
     ok: true,
@@ -118,7 +118,7 @@ export async function lookupSalesCreditNoteDocumentClaims(
     if (!number || number.toLowerCase() !== wanted.toLowerCase()) continue
     const type = asString(row?.Type)
     // A different type is not a claim on this number; a MISSING type cannot be told apart from one, so the answer is refused (see the invoice lookup).
-    if (type === undefined) return { ok: false, error: `a credit note under number ${wanted} came back without an explicit Type (${SALES_CREDIT_NOTE_TYPE}), so none can be chosen for a customer` }
+    if (type === undefined) return { ok: false, untyped: true, error: `a credit note under number ${wanted} came back without an explicit Type (${SALES_CREDIT_NOTE_TYPE}), so none can be chosen for a customer` }
     if (type.toUpperCase() !== SALES_CREDIT_NOTE_TYPE) continue
     const documentId = asString(row?.CreditNoteID)
     if (!documentId) return { ok: false, error: `a document holds credit note number ${wanted} but the lookup returned no CreditNoteID` }

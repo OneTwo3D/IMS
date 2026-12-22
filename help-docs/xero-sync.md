@@ -2746,7 +2746,7 @@ settles expire normally.
 | `/api/cron/accounting-payment-poll` | Every 15 min | Detect paid invoices and bills in the active accounting connector |
 | `/api/cron/accounting-payment-reconcile` | Daily (03:00) | Backlog sweep: check every locally-linked invoice/bill against its current Xero status by id (report-only unless `xero_payment_reconcile_apply` is set to `true`) |
 | `/api/cron/accounting-fx-revaluation` | **Retired** (do not schedule) | Answers a successful skip and does nothing: Xero revalues open foreign balances itself (see *Unrealised FX* below). Remove it from the server's crontab if it is still there |
-| `/api/cron/xero-chart-sync` | Daily (00:30 by default) | Refresh the stored Xero chart of accounts (read-only) before the balance snapshot |
+| `/api/cron/xero-chart-sync` | Daily (00:30 by default) | Refresh the stored Xero chart of accounts (read-only) before the balance snapshot. Its last-success time means Xero answered and every row returned was valid, not that the list was complete |
 | `/api/cron/account-balance-snapshot` | Daily (01:00 by default) | Snapshot Xero account balances for period reporting |
 | `/api/cron/xero-tax-rate-drift` | Hourly | Read the full Xero tax-rate list into the tax-rate master store (rows, header and read-sync stamp in one transaction) and record IMS-vs-Xero tax-rate drift |
 
