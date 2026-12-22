@@ -41,6 +41,10 @@ export type SettingsCliOptions = {
   stockAdjustment?: import('@/lib/domain/inventory/stock-adjustment-switch-on').StockAdjustmentSwitchOnDeps
 }
 
+const NO_DATABASE_URL = 'DATABASE_URL is not set in this command\'s environment, so there is no database to connect to. Nothing was read or written. '
+  + '--env-file does not load that environment (settings:set only reads it to check the purchase_event_fx_rates_enabled turn-on; settings:get does not accept it). '
+  + 'Load the installation env file into the shell and run the command again: (set -a; . <env file>; set +a; npm run settings:get -- --key <key>).'
+
 export async function runSettingsCli(options: SettingsCliOptions): Promise<number> {
   const stdout = options.stdout ?? console
   const stderr = options.stderr ?? console
@@ -80,6 +84,13 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     reason = (values.reason ?? '').trim()
     if (!by || by.length > SWITCH_BY_MAX || by.includes('@')) { stderr.error(`--by must be a name (1-${SWITCH_BY_MAX} characters, not an e-mail address).`); return 3 }
     if (!reason || reason.length > SWITCH_REASON_MAX) { stderr.error(`--reason is required (1-${SWITCH_REASON_MAX} characters).`); return 3 }
+  }
+
+  // --env-file never loads a file into this command (it is only read for one switch's turn-on check), so without the variable there is no database.
+  // Said here because the failed connection further down can only report an error class.
+  if (!options.db && !process.env.DATABASE_URL) {
+    stderr.error(NO_DATABASE_URL)
+    return 3
   }
 
   try {

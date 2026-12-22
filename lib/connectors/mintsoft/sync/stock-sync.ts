@@ -3209,6 +3209,21 @@ class StockSyncLeaseLostError extends Error {
   }
 }
 
+/** This worker's own committed completion of the job, or null when there is none (still RUNNING, FAILED, or unreadable). */
+async function readOwnCompletion(jobId: string, leaseToken: string): Promise<{ status: 'SUCCEEDED' | 'PARTIAL'; errors: number; notifiedUsers: number } | null> {
+  try {
+    const job = await db.wmsSyncJob.findFirst({
+      where: { id: jobId, AND: [{ summary: { path: ['leaseToken'], equals: leaseToken } }] },
+      select: { status: true, errors: true, summary: true },
+    })
+    if (!job || (job.status !== 'SUCCEEDED' && job.status !== 'PARTIAL')) return null
+    return { status: job.status, errors: job.errors, notifiedUsers: (job.summary as { notifiedUsers?: number } | null)?.notifiedUsers ?? 0 }
+  } catch (error) {
+    console.error(error)
+    return null
+  }
+}
+
 async function updateBindingSyncStateIfCurrent(
   bindingId: string,
   status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED',
@@ -3887,16 +3902,38 @@ export async function runStockSyncForBinding(
       })
     } catch (alertError) {
       if (alertError instanceof StockSyncLeaseLostError) throw alertError
-      // The transaction rolled back (if its commit did land, the job is no longer RUNNING and the completion below is refused).
-      notifiedUsers = notifiedBeforeAlert
-      counters.errors += 1
-      status = 'PARTIAL'
-      await complete()
-      await logActivity({
-        entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_stock_alert_failed', level: 'ERROR',
-        description: `The stock difference alert for ${binding.warehouse.code} could not be recorded and will be retried on the next run: ${alertError instanceof Error ? alertError.message : String(alertError)}`,
-        metadata: { bindingId: binding.id, jobId: job.id }, resolveUser: false,
-      })
+      // A commit can land and only its acknowledgement be lost: read the job before reporting a failure.
+      const completedStatus = status
+      const alertErrors = counters.errors
+      let committed = await readOwnCompletion(job.id, leaseToken)
+      if (!committed) {
+        const notifiedByAlert = notifiedUsers
+        notifiedUsers = notifiedBeforeAlert
+        counters.errors += 1
+        status = 'PARTIAL'
+        try {
+          await complete()
+        } catch (completionError) {
+          // Either this completion or the alert transaction's commit (in flight at the first read) did land.
+          committed = await readOwnCompletion(job.id, leaseToken)
+          if (!committed) throw completionError
+          notifiedUsers = notifiedByAlert
+        }
+      }
+      // The alert transaction is what committed when the job carries what it wrote rather than the fallback's one extra error.
+      const alertCommitted = committed != null && committed.status === completedStatus && committed.errors === alertErrors
+      if (committed) {
+        status = committed.status
+        counters.errors = committed.errors
+        notifiedUsers = committed.notifiedUsers
+      }
+      if (!alertCommitted) {
+        await logActivity({
+          entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_stock_alert_failed', level: 'ERROR',
+          description: `The stock difference alert for ${binding.warehouse.code} could not be recorded and will be retried on the next run: ${alertError instanceof Error ? alertError.message : String(alertError)}`,
+          metadata: { bindingId: binding.id, jobId: job.id }, resolveUser: false,
+        })
+      }
     }
     const summary = buildSummary()
     // The run is completed and its alert is committed: a failure from here must not report it FAILED.

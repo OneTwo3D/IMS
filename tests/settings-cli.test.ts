@@ -853,3 +853,27 @@ test('writeSwitch: the re-assertion audit row needs the command to have run the 
   assert.deepEqual(r3, { ok: false, error: 'tx check refused' })
   assert.equal(refused.audits.length, 0)
 })
+
+test('with no database URL in the environment it says so, instead of a bare error class, and quotes nothing from the --env-file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'settings-cli-nourl-'))
+  const file = join(dir, 'ims.env')
+  writeFileSync(file, 'DATABASE_URL=postgresql://u:SECRETVALUE@127.0.0.1:5432/x\n', { mode: 0o600 })
+  const saved = process.env.DATABASE_URL
+  delete process.env.DATABASE_URL
+  try {
+    for (const [mode, argv] of [
+      ['get', ['--key', 'mobile_api_enabled']],
+      ['set', ['--key', 'mobile_api_enabled', '--value', 'true', '--by', 'ops', '--reason', 'r', '--env-file', file]],
+    ] as const) {
+      const errors: string[] = []
+      const code = await runSettingsCli({ mode, argv: [...argv], stderr: { error: (line: string) => { errors.push(line) } }, stdout: { log: () => {} } })
+      assert.equal(code, 3)
+      assert.match(errors.join('\n'), /DATABASE_URL is not set/)
+      assert.match(errors.join('\n'), /--env-file does not load/)
+      assert.doesNotMatch(errors.join('\n'), /SECRETVALUE/)
+    }
+  } finally {
+    if (saved !== undefined) process.env.DATABASE_URL = saved
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
