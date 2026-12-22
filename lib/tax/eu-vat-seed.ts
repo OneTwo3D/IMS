@@ -52,7 +52,7 @@ export type SeedProblem = { code: string; detail: string }
 /** The tax types a scheme rate's own posting must never be (it posts on the zero-rated type) and a plain rate's may be. */
 export const NO_VAT_TAX_TYPE = 'NONE'
 
-const TAX_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+export const TAX_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
 
 /** Structural validation of a seed. Returns every problem; an empty list means the declaration is internally consistent. */
 export function validateEuVatSeed(seed: EuVatSeed): SeedProblem[] {

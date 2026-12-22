@@ -3,6 +3,7 @@ import { Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Input } from '@/components/ui/input'
+import { VAT_REPORTING_CATEGORIES } from '@/lib/tax/reporting-categories'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
@@ -25,7 +26,6 @@ export type FinanceAnalyticsFilterValues = {
   vatReportingCategory?: string
 }
 
-export const VAT_REPORTING_CATEGORIES = ['DOMESTIC', 'REVERSE_CHARGE', 'EC_SALES', 'OSS'] as const
 const VAT_REPORTING_CATEGORY_LABELS: Record<typeof VAT_REPORTING_CATEGORIES[number], string> = {
   DOMESTIC: 'Domestic',
   REVERSE_CHARGE: 'Reverse charge',

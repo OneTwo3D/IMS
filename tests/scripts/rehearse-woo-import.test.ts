@@ -6,7 +6,7 @@ import { freePort, startCluster } from './real-postgres-cluster'
 import { scratchRoot } from '../helpers/scratch-root'
 import { type TestContext, test } from 'node:test'
 
-import { WOO_IMPORT_EXIT, WOO_STEP_CATALOGUE, parseTaxMap, type WooStepId } from '@/lib/ops/woo-import-rehearsal'
+import { WOO_IMPORT_EXIT, WOO_STEP_CATALOGUE, parseTaxMap, renderWooImportMarkdown, type WooStepId } from '@/lib/ops/woo-import-rehearsal'
 import { processIsAlive, processesNaming, verifyPublishedReport } from '@/scripts/rehearse-first-install'
 import { parseWooImportArgs, readDeploymentStatusSetting, runWooImportRehearsal, type WooRehearsalHooks, type WooRehearsalOptions } from '@/scripts/rehearse-woo-import'
 import { validateRecording } from '@/lib/ops/woo-recording'
@@ -413,6 +413,79 @@ test('RECORDED: with the tax map and without --accounting the replay is GREEN; t
   const six = report.recorded!.points.find((p) => p.point === 6)!
   assert.equal(six.verdict, 'not-verifiable-here')
   assert.deepEqual(six.facts.accountingQueueByTypeStatus, {})
+})
+
+/** The recorded map with one rate id remapped; `null` leaves the other entries as they are. */
+function recordedTaxMapWith(id: string, entry: Record<string, unknown>) {
+  const base = Object.fromEntries(recordedTaxMap().map((e) => [e.externalTaxRateId, { name: e.imsRateName, ...(e.ratePct !== undefined ? { ratePct: e.ratePct } : {}), ...(e.accountingTaxType !== undefined ? { accountingTaxType: e.accountingTaxType } : {}) }]))
+  return parseTaxMap({ ...base, [id]: entry }, recordedFixture().taxRates)
+}
+
+/** The recording with its GB order turned into a sale that charged no VAT (the shape a reverse-charge rate takes). */
+function zeroTaxGbRecording() {
+  const recording = recordedFixture()
+  const order = recording.orders.find((o) => o.id === 900001)! as unknown as Record<string, unknown> & {
+    line_items: Array<Record<string, unknown> & { taxes: Array<Record<string, unknown>> }>
+    shipping_lines: Array<Record<string, unknown> & { taxes: Array<Record<string, unknown>> }>
+    tax_lines: Array<Record<string, unknown>>
+    meta_data: Array<{ key: string; value: unknown }>
+  }
+  // Only the reverse-charge rate: a second 0% code on the same line would leave the shipping code undecidable.
+  const reverseChargeOnly = (tax: Record<string, unknown>) => tax.id === 112
+  Object.assign(order, { total: '18.32', total_tax: '0.00', cart_tax: '0.00', shipping_tax: '0.00' })
+  for (const line of order.line_items) Object.assign(line, { total_tax: '0.00', subtotal_tax: '0.00', taxes: line.taxes.filter(reverseChargeOnly).map((t) => ({ ...t, total: '0.00', subtotal: '0.00' })) })
+  for (const line of order.shipping_lines) Object.assign(line, { total_tax: '0.00', taxes: line.taxes.filter(reverseChargeOnly).map((t) => ({ ...t, total: '0.00' })) })
+  for (const line of order.tax_lines) Object.assign(line, { tax_total: '0.00', shipping_tax_total: '0.00', rate_percent: 0 })
+  for (const meta of order.meta_data) {
+    if (meta.key === '_order_total_base_currency') meta.value = '18.32'
+    if (meta.key === '_order_tax_base_currency' || meta.key === '_order_shipping_tax_base_currency') meta.value = '0'
+  }
+  return recording
+}
+
+/** Replay with the connector on and return the report plus what was logged against one order's invoice. */
+async function replayOrder(t: TestContext, orderId: number, recording: WooRehearsalOptions['recording'], taxMap: WooRehearsalOptions['taxMap']) {
+  let held: string[] = []
+  const hooks: WooRehearsalHooks = {
+    afterFirstPass: async (client) => {
+      const rows = await client.query(`select a.action, a.description from activity_logs a join shopping_order_links l on l."orderId" = a."entityId" and l.connector = 'woocommerce'
+        where l."externalOrderId" = $1 and a.action like 'wc_invoice%'`, [String(orderId)])
+      held = rows.rows.map((row) => `${row.action}: ${row.description}`)
+    },
+  }
+  const { report } = await rehearse(t, { recording, taxMap, hooks, accounting: 'xero', only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'invoices-and-tax-rates']) })
+  const warnings = (code: string) => report.findings.filter((f) => f.code === code && f.orders.includes(String(orderId)))
+  return { report, held, missing: warnings('tax-map-fields-missing'), needsSettings: warnings('tax-map-verdict-needs-settings') }
+}
+
+test('RECORDED (reverse-charge rate): mapped fully its order is held for the unset swap; with the flag left out it is queued and the report says why that is not evidence', { timeout: TIMEOUT }, async (t) => {
+  const rate = { name: 'Reverse charge (test)', ratePct: 0, accountingTaxType: 'ZERORATEDOUTPUT' }
+  const full = await replayOrder(t, 900001, zeroTaxGbRecording(), recordedTaxMapWith('112', { ...rate, reverseCharge: true, reportingCategory: 'REVERSE_CHARGE' }))
+  assert.equal(full.held.length, 1, full.held.join(' | '))
+  assert.match(full.held[0]!, /^wc_invoice_reverse_charge_swap_not_set: /)
+  assert.deepEqual(full.missing, [])
+  assert.equal(full.needsSettings.length, 1)
+
+  const bare = await replayOrder(t, 900001, zeroTaxGbRecording(), recordedTaxMapWith('112', rate))
+  assert.deepEqual(bare.held, [])
+  assert.equal(bare.missing.length, 1)
+  assert.match(bare.missing[0]!.text, /does not say reverseCharge,/)
+  assert.match(renderWooImportMarkdown(bare.report), /tax-map-fields-missing.*id 112/)
+})
+
+test('RECORDED (scheme rate): mapped fully its order is judged as a scheme sale; with the fields left out it is judged as an off-scheme one and the report says so', { timeout: TIMEOUT }, async (t) => {
+  const rate = { name: 'DE IOSS (test)', ratePct: 19, accountingTaxType: 'TAX019' }
+  const full = await replayOrder(t, 900003, recordedFixture(), recordedTaxMapWith('220', { ...rate, reportingCategory: 'IOSS', schemePostingTaxType: 'TAX131', reverseCharge: false }))
+  assert.equal(full.held.length, 1, full.held.join(' | '))
+  // Past the scheme-rate checks: what is missing now is the plugin's recorded account, not the rate.
+  assert.match(full.held[0]!, /\(plugin_account_missing\)/)
+  assert.deepEqual(full.missing, [])
+  assert.equal(full.needsSettings.length, 1)
+
+  const bare = await replayOrder(t, 900003, recordedFixture(), recordedTaxMapWith('220', rate))
+  assert.match(bare.held.join(' | '), /\(eu_rated_not_on_scheme\)/)
+  assert.equal(bare.missing.length, 1)
+  assert.match(bare.missing[0]!.text, /does not say reverseCharge, reportingCategory, schemePostingTaxType\./)
 })
 
 test('ARM (recorded store answered 400 past the end): the replayed 400 fails the pass closed', { timeout: TIMEOUT }, async (t) => {

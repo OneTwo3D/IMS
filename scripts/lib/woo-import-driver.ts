@@ -22,7 +22,7 @@ import { readFileSync } from 'node:fs'
 import { db } from '@/lib/db'
 import { upsertStorefrontTaxMapping } from '@/lib/tax/storefront-mapping-write'
 import { serializeSettingValue } from '@/lib/settings-store'
-import type { TaxMapEntry } from '@/lib/ops/woo-import-rehearsal'
+import { taxMapContradiction, type TaxMapEntry } from '@/lib/ops/woo-import-rehearsal'
 
 const FIXTURE_SKUS = {
   stocked: 'REH-A-STOCKED',
@@ -57,17 +57,34 @@ export function recordedSkus(recording: RecordingForDriver): string[] {
 
 const RECORDED_OPENING_QTY = 1000
 
+/** The rate columns the --tax-map file states for this entry. A non-scheme category leaves no scheme posting type behind. */
+function statedTaxFields(entry: TaxMapEntry): { accountingTaxType?: string; reportingCategory?: string | null; schemePostingTaxType?: string | null; reverseCharge?: boolean } {
+  const { accountingTaxType, reportingCategory, reverseCharge } = entry
+  const schemePostingTaxType = entry.schemePostingTaxType !== undefined ? entry.schemePostingTaxType : reportingCategory !== undefined ? null : undefined
+  return {
+    ...(accountingTaxType !== undefined ? { accountingTaxType } : {}),
+    ...(reportingCategory !== undefined ? { reportingCategory } : {}),
+    ...(schemePostingTaxType !== undefined ? { schemePostingTaxType } : {}),
+    ...(reverseCharge !== undefined ? { reverseCharge } : {}),
+  }
+}
+
 /** Write the operator's --tax-map mappings, creating an IMS rate the seed does not hold. */
 async function applyTaxMap(entries: TaxMapEntry[]): Promise<void> {
   for (const entry of entries) {
     let rate = await db.taxRate.findFirst({ where: { name: entry.imsRateName, active: true } })
     if (!rate) {
       if (entry.ratePct === undefined) throw new Error(`no active IMS tax rate is named "${entry.imsRateName}" in a seeded database; give "ratePct" to create it`)
-      rate = await db.taxRate.create({ data: { name: entry.imsRateName, rate: (entry.ratePct / 100).toFixed(4), type: 'VAT', countryCode: entry.externalCountry, isDefault: false, accountingTaxType: entry.accountingTaxType ?? null } })
+      rate = await db.taxRate.create({ data: { name: entry.imsRateName, rate: (entry.ratePct / 100).toFixed(4), type: 'VAT', countryCode: entry.externalCountry, isDefault: false, ...statedTaxFields(entry) } })
     } else {
       if (entry.ratePct !== undefined && Math.abs(Number(rate.rate) * 100 - entry.ratePct) > 0.001) throw new Error(`IMS tax rate "${entry.imsRateName}" is ${Number(rate.rate) * 100}%, the tax map says ${entry.ratePct}%`)
-      if (entry.accountingTaxType !== undefined) rate = await db.taxRate.update({ where: { id: rate.id }, data: { accountingTaxType: entry.accountingTaxType } })
+      const stated = statedTaxFields(entry)
+      if (Object.keys(stated).length > 0) rate = await db.taxRate.update({ where: { id: rate.id }, data: stated })
     }
+    // The file was judged alone; the row it lands on (a seeded one keeps what the file does not say) is judged here.
+    const contradiction = taxMapContradiction({ ratePct: Number(rate.rate) * 100, accountingTaxType: rate.accountingTaxType, reportingCategory: rate.reportingCategory, schemePostingTaxType: rate.schemePostingTaxType, reverseCharge: rate.reverseCharge })
+    const judged = entry.reportingCategory !== undefined || entry.schemePostingTaxType !== undefined || entry.reverseCharge !== undefined
+    if (judged && contradiction !== null) throw new Error(`the tax map makes IMS tax rate "${entry.imsRateName}" contradictory: ${contradiction}`)
     const taxRateId = rate.id
     await db.$transaction((tx) => upsertStorefrontTaxMapping(tx, { connector: 'woocommerce', externalTaxRateId: entry.externalTaxRateId }, { externalName: entry.externalName, externalCountry: entry.externalCountry, externalRatePct: entry.externalRatePct, externalClass: entry.externalClass, taxRateId }))
   }
