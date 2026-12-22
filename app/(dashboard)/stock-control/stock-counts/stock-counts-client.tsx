@@ -19,6 +19,7 @@ import {
   reconcileStockCount,
   bulkAcceptStockCountLines,
   saveStockCountSmallVarianceThreshold,
+  saveStockCountRollingSize,
   postStockCount,
   cancelStockCount,
   type StockCountRow,
@@ -61,6 +62,7 @@ export function StockCountsClient({
   initialOpenCountId,
   reasonCostRequired = false,
   costVisible = false,
+  rollingSize,
 }: {
   initialCounts: StockCountRow[]
   warehouses: Warehouse[]
@@ -73,6 +75,8 @@ export function StockCountsClient({
   reasonCostRequired?: boolean
   /** inventory.prices: shows the Est. value column and the value sort; the server sends no unit cost to other roles. */
   costVisible?: boolean
+  /** Setting: how many products a rolling count started on the scanner asks for. */
+  rollingSize: number
 }) {
   const router = useRouter()
   const pathname = usePathname()
@@ -125,6 +129,8 @@ export function StockCountsClient({
         <Button size="sm" onClick={() => { setError(null); setNotice(null); setShowNew(true) }} disabled={warehouses.length === 0}>New count</Button>
         </div>
       </div>
+
+      <RollingSizeSetting key={rollingSize} size={rollingSize} onSaved={() => refresh('Products per rolling count saved.')} />
 
       {notice && <p className="text-sm text-green-700 dark:text-green-400">{notice}</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}
@@ -180,6 +186,30 @@ export function StockCountsClient({
           onCreated={(count) => { setCounts((prev) => [count, ...prev]); setExpandedId(count.id); setShowNew(false) }}
         />
       )}
+    </div>
+  )
+}
+
+function RollingSizeSetting({ size, onSaved }: { size: number; onSaved: () => void }) {
+  const [value, setValue] = useState(String(size))
+  const [error, setError] = useState<string | null>(null)
+  const [pending, startTransition] = useTransition()
+
+  function save() {
+    setError(null)
+    startTransition(async () => {
+      const res = await saveStockCountRollingSize({ size: value })
+      if (res.success) onSaved()
+      else setError(res.message ?? 'The rolling count size could not be saved.')
+    })
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <label htmlFor="rolling-size" className="text-muted-foreground">Products per rolling count (scanner)</label>
+      <Input id="rolling-size" type="number" min={1} max={100} step={1} value={value} onChange={(e) => setValue(e.target.value)} className="h-7 w-20 text-right text-xs font-mono" />
+      <Button size="sm" variant="outline" disabled={pending || value === String(size)} onClick={save}>Save</Button>
+      {error && <span className="text-destructive">{error}</span>}
     </div>
   )
 }

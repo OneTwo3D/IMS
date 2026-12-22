@@ -17,6 +17,7 @@ import {
   parseSmallVarianceThreshold,
   type SmallVarianceThreshold,
 } from '@/lib/domain/inventory/stock-count-triage'
+import { ROLLING_SIZE_KEY, parseRollingSize, readRollingSizeValue } from '@/lib/domain/inventory/stock-count-rolling-size'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
@@ -518,6 +519,33 @@ export async function saveStockCountSmallVarianceThreshold(input: unknown): Prom
   } catch (e) {
     console.error(e)
     return { message: e instanceof Error ? e.message : 'Failed to save the threshold.' }
+  }
+}
+
+/** How many products a rolling count started on a scanner asks for. */
+export async function getStockCountRollingSize(): Promise<number> {
+  await requirePermission('stock_control.adjust')
+  const values = await getSettingValues([ROLLING_SIZE_KEY])
+  return readRollingSizeValue(values.get(ROLLING_SIZE_KEY))
+}
+
+export async function saveStockCountRollingSize(input: unknown): Promise<StockCountResult & { rollingSize?: number }> {
+  await requirePermission('stock_control.adjust')
+  const parsed = parseRollingSize((input as { size?: unknown } | null)?.size)
+  if (!parsed.ok) return { message: parsed.message }
+  const size = parsed.value
+  try {
+    await db.setting.upsert({ where: { key: ROLLING_SIZE_KEY }, create: { key: ROLLING_SIZE_KEY, value: String(size) }, update: { value: String(size) } })
+    revalidatePath('/stock-control/stock-counts')
+    await logActivity({
+      entityType: 'STOCK_COUNT', action: 'rolling_size_set', tag: 'stock',
+      description: `Set the stock count products per rolling count to ${size}`,
+      metadata: { size },
+    })
+    return { success: true, rollingSize: size }
+  } catch (e) {
+    console.error(e)
+    return { message: 'The rolling count size could not be saved. Try again.' }
   }
 }
 

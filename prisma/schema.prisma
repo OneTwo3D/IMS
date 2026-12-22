@@ -187,6 +187,13 @@ enum StockCountStatus {
   CANCELLED
 }
 
+/// What a stock count was started as. NULL on a count row means "read `prepared`": true = CHOSEN, false = WHOLE.
+enum StockCountKind {
+  ROLLING
+  WHOLE
+  CHOSEN
+}
+
 enum ProductionOrderType {
   ASSEMBLY
   DISASSEMBLY
@@ -3376,11 +3383,16 @@ model StockCount {
   reconciledAt DateTime?
   /// True when the operator chose the product list before counting started (a prepared stocktake); false = whole-warehouse snapshot.
   prepared    Boolean          @default(false)
+  /// ROLLING, WHOLE or CHOSEN. NULL on rows from before the column (or written by the previous release): see `prepared`.
+  kind        StockCountKind?
+  /// The scanner's request id of the POST that started this count: a repeat answers with this count.
+  requestId   String?          @unique
   createdAt   DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
 
   warehouse   Warehouse        @relation(fields: [warehouseId], references: [id])
   lines       StockCountLine[]
+  lineSaves   StockCountLineSave[]
 
   @@index([warehouseId])
   @@map("stock_counts")
@@ -3405,6 +3417,24 @@ model StockCountLine {
   @@index([productId])
   @@index([sku(ops: raw("gin_trgm_ops"))], type: Gin, map: "stock_count_lines_sku_trgm_idx")
   @@map("stock_count_lines")
+}
+
+/// One line save from a scanner, kept so that a repeat of the same request id answers what the first one did.
+model StockCountLineSave {
+  id        String   @id @default(cuid())
+  requestId String   @unique
+  countId   String
+  productId String
+  qty       Decimal  @db.Decimal(12, 4)
+  /// Whether the figure equalled on-hand at the moment of the save.
+  matches   Boolean
+  userId    String?
+  createdAt DateTime @default(now())
+
+  count     StockCount @relation(fields: [countId], references: [id], onDelete: Cascade)
+
+  @@index([countId])
+  @@map("stock_count_line_saves")
 }
 
 // ---------------------------------------------------------------------------
