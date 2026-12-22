@@ -16,7 +16,7 @@ import { isSourceScanTooLargeError } from '@/lib/security/source-scan-error'
 
 const EXPORT_COLUMNS: Record<string, string[]> = {
   'vat': ['side', 'jurisdiction', 'taxRateName', 'accountingTaxType', 'ratePct', 'lineCount', 'taxableBase', 'taxBase'],
-  'ar-aging': ['partyName', 'contact', 'documentCount', 'current', 'bucket1', 'bucket2', 'bucket3', 'bucket4', 'outstandingBase', 'lastPaymentDate'],
+  'ar-aging': ['partyName', 'contact', 'documentCount', 'current', 'bucket1', 'bucket2', 'bucket3', 'bucket4', 'outstandingBase', 'lastPaymentDate', 'currentBound', 'bucket1Bound', 'bucket2Bound', 'bucket3Bound', 'bucket4Bound', 'outstandingBound'],
   'ap-aging': ['partyName', 'contact', 'documentCount', 'current', 'bucket1', 'bucket2', 'bucket3', 'bucket4', 'outstandingBase', 'lastPaymentDate'],
   'currency-summary': ['currency', 'salesDocumentCount', 'salesForeign', 'salesBase', 'arOutstandingForeign', 'arOutstandingBase', 'arOutstandingBound', 'purchaseDocumentCount', 'purchasesForeign', 'purchasesBase', 'apOutstandingForeign', 'apOutstandingBase'],
   'grir': ['supplierName', 'poReference', 'poStatus', 'receivedNotBilledBase', 'receivedNotBilledQty', 'billedNotReceivedBase', 'billedNotReceivedQty', 'creditNotesBase', 'netBase', 'priceVarianceBase', 'fxVarianceBase', 'oldestOpenDate', 'ageDays'],

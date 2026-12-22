@@ -261,10 +261,10 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/(dashboard)/sales/contacts/[id]/customer-detail-client.tsx',
-    figures: ['annualTurnoverBase', 'totalTurnoverBase'],
+    figures: ['annualTurnoverBase', 'annualTurnoverBound', 'totalTurnoverBase'],
     treatment: 'basis-aware',
     reason:
-      'Customer turnover: invoiced orders only, VAT-inclusive, refunds netted per order in gross terms (customer-turnover.ts). Where a credit cannot be placed exactly the card shows \u2264 via lifetimeValueUpperBound.',
+      'Customer turnover: invoiced orders only, VAT-inclusive, refunds netted per order in gross terms (customer-turnover.ts). Where a credit cannot be placed exactly a figure shows \u2264 or \u2248: all time via lifetimeValueUpperBound / lifetimeValueIndeterminate, each year via annualTurnoverBound from that year\u2019s orders.',
   },
   {
     file: 'app/(dashboard)/sales/so-list-client.tsx',
@@ -303,14 +303,14 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/customers.ts',
-    figures: ['annualTurnoverBase', 'revenueOrders', 'totalTurnoverBase'],
+    figures: ['annualTurnoverBase', 'annualTurnoverBound', 'revenueOrders', 'totalTurnoverBase', 'turnoverOrders'],
     treatment: 'basis-aware',
     reason:
       'Customer lifetime value and turnover count only invoiced orders (invoiced-revenue-basis.ts) and net each order\u2019s refunds through customer-turnover.ts, which subtracts only a credit on one proven basis and otherwise leaves the order total and sets lifetimeValueUpperBound so the screens show \u2264.',
   },
   {
     file: 'lib/domain/sales/customer-turnover.ts',
-    figures: ['orderTurnoverBase', 'turnover'],
+    figures: ['orderTurnoverBase', 'sumTurnover', 'turnover', 'weakestTurnoverBound'],
     treatment: 'basis-aware',
     reason:
       'The per-order turnover helper behind the customer figures, VAT-inclusive throughout: a GROSS credit comes off as it stands, a NET credit comes off as its gross equivalent from the sales line\u2019s STORED net and tax (never the current tax rate, which can be edited after the sale), and only when every credit line names a sales line with stored amounts and the lines add up to the credit, and anything else comes off nothing and flags the sum as an upper bound.',

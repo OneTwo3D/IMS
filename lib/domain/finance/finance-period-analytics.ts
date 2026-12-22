@@ -8,12 +8,13 @@ import { db } from '@/lib/db'
 import { isMissingFxRateError, selectFxRateFromRows } from '@/lib/currencies/fx-lookup'
 import { getFxSourceRegime, type FxSourceRegime } from '@/lib/currencies/fx-source-regime'
 import { billNetPayableBase, billNetPayableForeign, type NetPayableLine } from '@/lib/domain/purchasing/bill-net-payable'
-import { multiplyMoney, roundMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { currencyMinorUnit, multiplyMoney, roundMoney, roundQuantity, toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { dateOnly, utcCalendarDayDelta } from '@/lib/domain/math/date-window'
 import { londonPeriod, type LondonPeriod } from '@/lib/domain/math/london-period'
 import type { PageInfo } from '@/lib/domain/inventory/stock-position-reports'
-import { REFUND_TURNOVER_SELECT, type TurnoverRefund } from '@/lib/domain/sales/customer-turnover'
+import { REFUND_TURNOVER_SELECT, weakestTurnoverBound, type TurnoverBound, type TurnoverRefund } from '@/lib/domain/sales/customer-turnover'
 import { receivableBalance } from '@/lib/domain/sales/receivable-balance'
+import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
 import { salesInvoiceDocumentDateWhere } from '@/lib/domain/accounting/document-date'
 import { invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { PAID_EVENTS_SELECT } from '@/lib/domain/sales/paid-history'
@@ -92,6 +93,8 @@ export type VatReportTotals = {
 
 export type ArAgingReportTotals = {
   outstandingBase: string
+  /** `exact`, `upper` (≤) or `indeterminate` (≈): the weakest bound of any order on the rows `outstandingBase` sums. */
+  outstandingBound: string
   creditBalanceBase: string
   bucket1Days: string
   bucket2Days: string
@@ -137,7 +140,7 @@ export type GrirReportTotals = {
 export const FINANCE_ANALYTICS_EMPTY_TOTALS = {
   grir: { receivedNotBilledBase: '0', billedNotReceivedBase: '0', creditNotesBase: '0', netBase: '0', priceVarianceBase: '0', fxVarianceBase: '0', orderCount: '0' } satisfies GrirReportTotals,
   vat: { taxableBase: '0', salesTaxBase: '0', purchaseTaxBase: '0', taxBase: '0' } satisfies VatReportTotals,
-  arAging: { outstandingBase: '0', creditBalanceBase: '0', bucket1Days: '30', bucket2Days: '60', bucket3Days: '90' } satisfies ArAgingReportTotals,
+  arAging: { outstandingBase: '0', outstandingBound: 'exact', creditBalanceBase: '0', bucket1Days: '30', bucket2Days: '60', bucket3Days: '90' } satisfies ArAgingReportTotals,
   apAging: { outstandingBase: '0', bucket1Days: '30', bucket2Days: '60', bucket3Days: '90' } satisfies ApAgingReportTotals,
   currencySummary: { salesBase: '0', arOutstandingBase: '0', purchasesBase: '0', apOutstandingBase: '0', arOutstandingBound: 'exact' } satisfies CurrencySummaryReportTotals,
   fxGainLoss: { gainLossBase: '0', gainsBase: '0', lossesBase: '0', rowCount: '0', unconvertedCount: '0' } satisfies FxGainLossReportTotals,
@@ -170,6 +173,13 @@ export type AgingReportRow = {
   bucket4: string
   outstandingBase: string
   lastPaymentDate: string | null
+  /** AR only: the bound on each money figure above, from exactly the orders that figure sums. */
+  currentBound?: TurnoverBound
+  bucket1Bound?: TurnoverBound
+  bucket2Bound?: TurnoverBound
+  bucket3Bound?: TurnoverBound
+  bucket4Bound?: TurnoverBound
+  outstandingBound?: TurnoverBound
 }
 
 /** One purchase order's open GR/IR (goods received, not invoiced) balance. Amounts are base currency; `netBase` is credit-positive (an accrual owed). */
@@ -229,7 +239,7 @@ export type CurrencySummaryReportRow = {
   arOutstandingForeign: string
   arOutstandingBase: string
   /** `exact`, `upper` (≤) or `indeterminate` (≈): the weakest bound of any receivable in the two AR figures. */
-  arOutstandingBound: 'exact' | 'upper' | 'indeterminate'
+  arOutstandingBound: TurnoverBound
   purchaseDocumentCount: number
   purchasesForeign: string
   purchasesBase: string
@@ -540,6 +550,38 @@ function bucketConfig(filters: FinanceAnalyticsFilters): { buckets: [number, num
 
 function ageDays(asOf: Date, dueDate: Date): number {
   return utcCalendarDayDelta(dueDate, asOf)
+}
+
+type AgingBucket = 'current' | 'bucket1' | 'bucket2' | 'bucket3' | 'bucket4'
+
+function agingBucket(age: number, buckets: [number, number, number]): AgingBucket {
+  if (age <= 0) return 'current'
+  if (age <= buckets[0]) return 'bucket1'
+  if (age <= buckets[1]) return 'bucket2'
+  if (age <= buckets[2]) return 'bucket3'
+  return 'bucket4'
+}
+
+/** A receivable sum's unrounded value and the weakest bound of the orders in it. */
+type ReceivableMark = { raw: Prisma.Decimal; bound: TurnoverBound }
+
+function emptyMark(): ReceivableMark {
+  return { raw: new Prisma.Decimal(0), bound: 'exact' }
+}
+
+function addToMark(mark: ReceivableMark, raw: DecimalInput, bound: TurnoverBound): void {
+  mark.raw = mark.raw.add(toDecimal(raw))
+  mark.bound = weakestTurnoverBound([mark.bound, bound])
+}
+
+/**
+ * A receivable sum as printed beside its mark. Under `upper` (≤) the unrounded sum is rounded UP, once, to
+ * the currency's minor unit. Otherwise it is the sum of the per-order balances, rounded to nearest.
+ */
+function markedMoneyString(nearest: DecimalInput, mark: ReceivableMark, currency: string): string {
+  if (mark.bound !== 'upper') return moneyString(nearest, currency)
+  const scale = 10 ** currencyMinorUnit(currency).decimalPlaces()
+  return moneyString(roundScaledForBound(mark.raw.mul(scale).toNumber(), scale, mark.bound), currency)
 }
 
 function bucketAmount(age: number, amount: Prisma.Decimal, buckets: [number, number, number]) {
@@ -999,23 +1041,38 @@ function agingRowsFromAccumulators(
     bucket4: Prisma.Decimal
     outstandingBase: Prisma.Decimal
     lastPaymentDate: Date | null
+    /** AR only. Absent (AP) means unmarked figures, rounded to nearest. */
+    marks?: Record<AgingBucket | 'outstandingBase', ReceivableMark>
   }>,
   baseCurrency: string,
 ): AgingReportRow[] {
-  return [...accumulators.values()].map((row) => ({
-    partyId: row.partyId,
-    partyName: row.partyName,
-    contact: row.contact,
-    documentCount: row.documentIds.size,
-    ...(row.uncertainDocumentIds ? { uncertainDocumentCount: row.uncertainDocumentIds.size } : {}),
-    current: moneyString(row.current, baseCurrency),
-    bucket1: moneyString(row.bucket1, baseCurrency),
-    bucket2: moneyString(row.bucket2, baseCurrency),
-    bucket3: moneyString(row.bucket3, baseCurrency),
-    bucket4: moneyString(row.bucket4, baseCurrency),
-    outstandingBase: moneyString(row.outstandingBase, baseCurrency),
-    lastPaymentDate: row.lastPaymentDate ? dateOnly(row.lastPaymentDate) : null,
-  })).sort((a, b) => toDecimal(b.outstandingBase).cmp(toDecimal(a.outstandingBase)) || a.partyName.localeCompare(b.partyName))
+  return [...accumulators.values()].map((row) => {
+    const money = (key: AgingBucket | 'outstandingBase') => row.marks
+      ? markedMoneyString(row[key], row.marks[key], baseCurrency)
+      : moneyString(row[key], baseCurrency)
+    return {
+      partyId: row.partyId,
+      partyName: row.partyName,
+      contact: row.contact,
+      documentCount: row.documentIds.size,
+      ...(row.uncertainDocumentIds ? { uncertainDocumentCount: row.uncertainDocumentIds.size } : {}),
+      current: money('current'),
+      bucket1: money('bucket1'),
+      bucket2: money('bucket2'),
+      bucket3: money('bucket3'),
+      bucket4: money('bucket4'),
+      outstandingBase: money('outstandingBase'),
+      lastPaymentDate: row.lastPaymentDate ? dateOnly(row.lastPaymentDate) : null,
+      ...(row.marks ? {
+        currentBound: row.marks.current.bound,
+        bucket1Bound: row.marks.bucket1.bound,
+        bucket2Bound: row.marks.bucket2.bound,
+        bucket3Bound: row.marks.bucket3.bound,
+        bucket4Bound: row.marks.bucket4.bound,
+        outstandingBound: row.marks.outstandingBase.bound,
+      } : {}),
+    }
+  }).sort((a, b) => toDecimal(b.outstandingBase).cmp(toDecimal(a.outstandingBase)) || a.partyName.localeCompare(b.partyName))
 }
 
 export async function getArAgingReport(
@@ -1074,7 +1131,10 @@ export async function getArAgingReport(
     bucket4: Prisma.Decimal
     outstandingBase: Prisma.Decimal
     lastPaymentDate: Date | null
+    marks: Record<AgingBucket | 'outstandingBase', ReceivableMark>
   }>()
+  // Over every listed order: the total's figure and mark come from exactly the orders the rows sum.
+  const totalMark = emptyMark()
   let unplacedCreditOrders = 0
   let uncertainSettledOrders = 0
   let approximateDateOrders = 0
@@ -1113,9 +1173,14 @@ export async function getArAgingReport(
         bucket4: new Prisma.Decimal(0),
         outstandingBase: new Prisma.Decimal(0),
         lastPaymentDate: null,
+        marks: { current: emptyMark(), bucket1: emptyMark(), bucket2: emptyMark(), bucket3: emptyMark(), bucket4: emptyMark(), outstandingBase: emptyMark() },
       }
       byCustomer.set(key, row)
     }
+    // An uncertain document adds no amount, but what is owed on this row is then only approximate.
+    const raw = uncertainSettled ? 0 : result.rawBalance
+    addToMark(row.marks.outstandingBase, raw, result.bound)
+    addToMark(totalMark, raw, result.bound)
     if (uncertainSettled) {
       row.documentIds.add(order.id)
       row.uncertainDocumentIds!.add(order.id)
@@ -1129,6 +1194,7 @@ export async function getArAgingReport(
     row.bucket3 = row.bucket3.add(bucket.bucket3)
     row.bucket4 = row.bucket4.add(bucket.bucket4)
     row.outstandingBase = row.outstandingBase.add(outstanding)
+    addToMark(row.marks[agingBucket(ageDays(asOf, dueDate), buckets)], raw, result.bound)
     row.documentIds.add(order.id)
     const lastPayment = order.payments.filter((payment) => payment.refundId == null && payment.paidAt.getTime() < asOfExclusive.getTime()).sort((a, b) => b.paidAt.getTime() - a.paidAt.getTime())[0]
     if (lastPayment && (!row.lastPaymentDate || lastPayment.paidAt.getTime() > row.lastPaymentDate.getTime())) row.lastPaymentDate = lastPayment.paidAt
@@ -1150,7 +1216,8 @@ export async function getArAgingReport(
   const rows = agingRowsFromAccumulators(byCustomer, baseCurrency)
   const outstandingBase = rows.reduce((total, row) => total.add(row.outstandingBase), new Prisma.Decimal(0))
   return report(rows, filters, window, generatedAt, {
-    outstandingBase: moneyString(outstandingBase, baseCurrency),
+    outstandingBase: markedMoneyString(outstandingBase, totalMark, baseCurrency),
+    outstandingBound: totalMark.bound,
     creditBalanceBase: moneyString(creditBalanceBase, baseCurrency),
     bucket1Days: String(buckets[0]),
     bucket2Days: String(buckets[1]),
@@ -1162,7 +1229,7 @@ export async function getArAgingReport(
     ...bucketResult.notices,
     ...approximateDateNoticeForCount(approximateDateOrders),
     ...(uncertainSettledOrders > 0 ? [`${uncertainSettledOrders} order${uncertainSettledOrders === 1 ? ' nets' : 's net'} to a zero balance only because a credit could not be placed (its value counted as 0), so something may still be owed; ${uncertainSettledOrders === 1 ? 'it is' : 'they are'} listed as uncertain documents with no aged amount rather than treated as settled.`] : []),
-    ...(unplacedCreditOrders > 0 ? [`${unplacedCreditOrders} order${unplacedCreditOrders === 1 ? ' carries a credit' : 's carry credits'} whose basis or amount could not be established exactly; ${unplacedCreditOrders === 1 ? 'its' : 'their'} outstanding balance is an upper bound or only approximate.`] : []),
+    ...(unplacedCreditOrders > 0 ? [`${unplacedCreditOrders} order${unplacedCreditOrders === 1 ? ' carries a credit' : 's carry credits'} whose basis or amount could not be established exactly; ${unplacedCreditOrders === 1 ? 'its' : 'their'} outstanding balance is an upper bound or only approximate. The figures including ${unplacedCreditOrders === 1 ? 'it are' : 'them are'} marked ≤ (at most) or ≈ (approximate).`] : []),
   ], options.paginate !== false)
 }
 
@@ -1462,7 +1529,8 @@ export async function getCurrencySummaryReport(
     salesBase: Prisma.Decimal
     arOutstandingForeign: Prisma.Decimal
     arOutstandingBase: Prisma.Decimal
-    arOutstandingBound: 'exact' | 'upper' | 'indeterminate'
+    arForeignMark: ReceivableMark
+    arBaseMark: ReceivableMark
     purchaseDocumentIds: Set<string>
     purchasesForeign: Prisma.Decimal
     purchasesBase: Prisma.Decimal
@@ -1481,7 +1549,8 @@ export async function getCurrencySummaryReport(
         salesBase: new Prisma.Decimal(0),
         arOutstandingForeign: new Prisma.Decimal(0),
         arOutstandingBase: new Prisma.Decimal(0),
-        arOutstandingBound: 'exact',
+        arForeignMark: emptyMark(),
+        arBaseMark: emptyMark(),
         purchaseDocumentIds: new Set(),
         purchasesForeign: new Prisma.Decimal(0),
         purchasesBase: new Prisma.Decimal(0),
@@ -1508,12 +1577,11 @@ export async function getCurrencySummaryReport(
     if (result.status === 'outstanding') {
       const balance = toDecimal(result.balance)
       row.arOutstandingBase = row.arOutstandingBase.add(balance)
-      if (result.bound !== 'exact') {
-        boundedOrders += 1
-        // Weakest wins: indeterminate (≈) over upper (≤) over exact.
-        if (result.bound === 'indeterminate' || row.arOutstandingBound === 'exact') row.arOutstandingBound = result.bound
-      }
-      row.arOutstandingForeign = row.arOutstandingForeign.add(totalBase.gt(0) ? balance.mul(totalForeign).div(totalBase) : new Prisma.Decimal(0))
+      if (result.bound !== 'exact') boundedOrders += 1
+      const toForeign = (base: Prisma.Decimal) => totalBase.gt(0) ? base.mul(totalForeign).div(totalBase) : new Prisma.Decimal(0)
+      row.arOutstandingForeign = row.arOutstandingForeign.add(toForeign(balance))
+      addToMark(row.arBaseMark, result.rawBalance, result.bound)
+      addToMark(row.arForeignMark, toForeign(toDecimal(result.rawBalance)), result.bound)
     }
   }
 
@@ -1535,9 +1603,9 @@ export async function getCurrencySummaryReport(
     salesDocumentCount: row.salesDocumentIds.size,
     salesForeign: moneyString(row.salesForeign, row.currency),
     salesBase: moneyString(row.salesBase, baseCurrency),
-    arOutstandingForeign: moneyString(row.arOutstandingForeign, row.currency),
-    arOutstandingBase: moneyString(row.arOutstandingBase, baseCurrency),
-    arOutstandingBound: row.arOutstandingBound,
+    arOutstandingForeign: markedMoneyString(row.arOutstandingForeign, row.arForeignMark, row.currency),
+    arOutstandingBase: markedMoneyString(row.arOutstandingBase, row.arBaseMark, baseCurrency),
+    arOutstandingBound: row.arBaseMark.bound,
     purchaseDocumentCount: row.purchaseDocumentIds.size,
     purchasesForeign: moneyString(row.purchasesForeign, row.currency),
     purchasesBase: moneyString(row.purchasesBase, baseCurrency),
@@ -1557,12 +1625,15 @@ export async function getCurrencySummaryReport(
     apOutstandingBase: new Prisma.Decimal(0),
   })
 
+  const arTotalMark = emptyMark()
+  for (const row of rowsByCurrency.values()) addToMark(arTotalMark, row.arBaseMark.raw, row.arBaseMark.bound)
+
   return report(rows, filters, window, generatedAt, {
     salesBase: moneyString(totals.salesBase, baseCurrency),
-    arOutstandingBase: moneyString(totals.arOutstandingBase, baseCurrency),
+    arOutstandingBase: markedMoneyString(totals.arOutstandingBase, arTotalMark, baseCurrency),
     purchasesBase: moneyString(totals.purchasesBase, baseCurrency),
     apOutstandingBase: moneyString(totals.apOutstandingBase, baseCurrency),
-    arOutstandingBound: rows.some((r) => r.arOutstandingBound === 'indeterminate') ? 'indeterminate' : rows.some((r) => r.arOutstandingBound === 'upper') ? 'upper' : 'exact',
+    arOutstandingBound: arTotalMark.bound,
   }, [
     'Currency summary groups invoiced sales orders and purchase invoices by their document currency, preserving foreign-currency totals alongside base equivalents.',
     'AR outstanding is estimated per sales order from same-currency non-refund payments; AP outstanding is full invoice value until PurchaseInvoice.paidAt because supplier partial payments are not modelled.',

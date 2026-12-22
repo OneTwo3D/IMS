@@ -8,7 +8,7 @@ import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { eraseCustomerClusterPersonalData } from '@/lib/domain/erasure/cluster-erasure'
 import { openWarehouseOrdersWarning } from '@/lib/domain/erasure/warehouse-obligations'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
-import { orderTurnoverBase, REFUND_TURNOVER_SELECT } from '@/lib/domain/sales/customer-turnover'
+import { orderTurnoverBase, REFUND_TURNOVER_SELECT, sumTurnover, type TurnoverBound } from '@/lib/domain/sales/customer-turnover'
 import { emailChangeRefusedByOpenErasure, EMAIL_EDIT_REFUSED_ERROR, CONTACT_CHANGED_ERROR, CSV_CONTACT_CHANGED_NOTE } from '@/lib/domain/erasure/cluster-erasure-control'
 import { createStorefrontErasureStep } from '@/lib/domain/erasure/storefront-erasure'
 import { toIsoCountryCode } from '@/lib/countries'
@@ -55,6 +55,8 @@ export type CustomerRow = {
   /** True when an unplaced credit is zero or negative, so the figure could be higher or lower (shown as \u2248). */
   lifetimeValueIndeterminate: boolean
   currentYearSalesBase: number
+  /** The mark on `currentYearSalesBase`, from this year's orders only. */
+  currentYearSalesBound: TurnoverBound
   lastOrderAt: string | null
   createdAt: string
   gdprAnonymisedAt: string | null
@@ -137,8 +139,10 @@ function mapCustomer(c: {
   // Turnover: the shared invoiced basis, refunds netted (customer-turnover.ts).
   const revenueOrders = (c.salesOrders ?? []).flatMap((o) => {
     const t = orderTurnoverBase(o)
-    return t ? [{ createdAt: o.createdAt, value: t.value, bound: t.bound }] : []
+    return t ? [{ createdAt: o.createdAt, ...t }] : []
   })
+  const lifetime = sumTurnover(revenueOrders)
+  const thisYear = sumTurnover(revenueOrders.filter((o) => o.createdAt.getFullYear() === currentYear))
   const lastOrder = c.salesOrders?.length
     ? c.salesOrders.reduce((latest, o) => (o.createdAt > latest ? o.createdAt : latest), c.salesOrders[0].createdAt)
     : null
@@ -157,12 +161,11 @@ function mapCustomer(c: {
     notes: c.notes,
     active: c.active,
     orderCount: c._count.salesOrders,
-    lifetimeValueBase: revenueOrders.reduce((sum, o) => sum + o.value, 0),
-    lifetimeValueUpperBound: revenueOrders.some((o) => o.bound === 'upper') && !revenueOrders.some((o) => o.bound === 'indeterminate'),
-    lifetimeValueIndeterminate: revenueOrders.some((o) => o.bound === 'indeterminate'),
-    currentYearSalesBase: revenueOrders
-      .filter((o) => o.createdAt.getFullYear() === currentYear)
-      .reduce((sum, o) => sum + o.value, 0),
+    lifetimeValueBase: lifetime.value,
+    lifetimeValueUpperBound: lifetime.bound === 'upper',
+    lifetimeValueIndeterminate: lifetime.bound === 'indeterminate',
+    currentYearSalesBase: thisYear.value,
+    currentYearSalesBound: thisYear.bound,
     lastOrderAt: lastOrder?.toISOString() ?? null,
     createdAt: c.createdAt.toISOString(),
     gdprAnonymisedAt: c.gdprAnonymisedAt?.toISOString() ?? null,
@@ -215,6 +218,8 @@ export type CustomerDetail = CustomerRow & {
   orders: CustomerOrderRow[]
   totalTurnoverBase: number
   annualTurnoverBase: Record<string, number>
+  /** The mark on each year's figure, from that year's orders only. */
+  annualTurnoverBound: Record<string, TurnoverBound>
 }
 
 export async function getCustomerDetail(id: string): Promise<CustomerDetail | null> {
@@ -260,14 +265,17 @@ export async function getCustomerDetail(id: string): Promise<CustomerDetail | nu
 
   // Turnover: the shared invoiced basis with refunds netted (customer-turnover.ts); drafts, cancelled
   // and un-invoiced orders are listed above but do not count.
-  let totalTurnoverBase = 0
-  const annualTurnoverBase: Record<string, number> = {}
-  for (const so of c.salesOrders) {
+  const turnoverOrders = c.salesOrders.flatMap((so) => {
     const t = orderTurnoverBase(so)
-    if (!t) continue
-    totalTurnoverBase += t.value
-    const year = so.createdAt.getFullYear().toString()
-    annualTurnoverBase[year] = (annualTurnoverBase[year] ?? 0) + t.value
+    return t ? [{ year: so.createdAt.getFullYear().toString(), ...t }] : []
+  })
+  const totalTurnoverBase = sumTurnover(turnoverOrders).value
+  const annualTurnoverBase: Record<string, number> = {}
+  const annualTurnoverBound: Record<string, TurnoverBound> = {}
+  for (const year of new Set(turnoverOrders.map((o) => o.year))) {
+    const annual = sumTurnover(turnoverOrders.filter((o) => o.year === year))
+    annualTurnoverBase[year] = annual.value
+    annualTurnoverBound[year] = annual.bound
   }
 
   return {
@@ -275,6 +283,7 @@ export async function getCustomerDetail(id: string): Promise<CustomerDetail | nu
     orders,
     totalTurnoverBase,
     annualTurnoverBase,
+    annualTurnoverBound,
   }
 }
 

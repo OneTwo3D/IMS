@@ -1,5 +1,6 @@
 import type { ShoppingLinkBasis } from '@/lib/domain/sales/imported-woo-link'
 import { isInvoicedOrder } from '@/lib/domain/sales/invoiced-revenue-basis'
+import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
 
 /**
  * One order's contribution to a customer's turnover: VAT-INCLUSIVE, like every other report's
@@ -106,8 +107,32 @@ export function orderTurnoverBase(order: {
   shoppingLinks?: ReadonlyArray<ShoppingLinkBasis>
   totalBase: unknown
   refunds?: TurnoverRefund[]
-}): { value: number; complete: boolean; bound: TurnoverBound } | null {
+}): { value: number; rawValue: number; complete: boolean; bound: TurnoverBound } | null {
   if (!isInvoicedOrder(order)) return null
   const { credit, bound } = refundCreditsAsGross(order.refunds)
-  return { value: round2(Number(order.totalBase) - credit), complete: bound === 'exact', bound }
+  const rawValue = Number(order.totalBase) - credit
+  return { value: round2(rawValue), rawValue, complete: bound === 'exact', bound }
+}
+
+/** The bound on a sum: `indeterminate` if any part is, else `upper` if any part is, else `exact`. */
+export function weakestTurnoverBound(bounds: Iterable<TurnoverBound>): TurnoverBound {
+  let weakest: TurnoverBound = 'exact'
+  for (const bound of bounds) {
+    if (bound === 'indeterminate') return bound
+    if (bound === 'upper') weakest = bound
+  }
+  return weakest
+}
+
+/**
+ * The turnover of exactly the orders given, with the mark those orders earn. An `upper` sum is taken from
+ * the unrounded values and rounded UP once, so the printed `≤` holds; otherwise it is the sum of the
+ * per-order values, unchanged.
+ */
+export function sumTurnover(orders: ReadonlyArray<{ value: number; rawValue: number; bound: TurnoverBound }>): { value: number; bound: TurnoverBound } {
+  const bound = weakestTurnoverBound(orders.map((o) => o.bound))
+  const value = bound === 'upper'
+    ? roundScaledForBound(orders.reduce((sum, o) => sum + o.rawValue, 0) * 100, 100, bound)
+    : orders.reduce((sum, o) => sum + o.value, 0)
+  return { value, bound }
 }

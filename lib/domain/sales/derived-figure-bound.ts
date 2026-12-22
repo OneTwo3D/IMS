@@ -80,6 +80,16 @@ export function boundSuffix(bound: DerivedFigureBound): string {
 }
 
 /**
+ * The same marks printed BEFORE a receivable or turnover figure: `≤`, or `≈` where the direction could
+ * not be established, and nothing when exact. These figures are never a `≥`.
+ */
+export function receivableBoundPrefix(bound: 'exact' | 'upper' | 'indeterminate'): string {
+  if (bound === 'upper') return '≤ '
+  if (bound === 'indeterminate') return '≈ '
+  return ''
+}
+
+/**
  * o3d-poka: THE TOOLTIP NOTE of a bridge/chart row. Every verdict has a sentence; `lower` used to fall
  * through to the empty string and so printed an amount with no relation at all. Empty ONLY for `exact`.
  */
