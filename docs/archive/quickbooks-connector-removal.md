@@ -155,10 +155,27 @@ This is the honest cost. Each item is a place where a test that used to distingu
    the pass history, and a report for a foreign share nobody is scheduled to rebuild — and they are
    now UNTESTED. With `quickbooks`-stamped rows surviving in development databases, that reporting
    path is what an operator will actually meet.
-3. **`tests/accounting/followup-obligation-writers.test.ts` lost 28 cases** — the entire o3d-peh1 /
-   o3d-qn21 / o3d-0bfh r5 block, which ran on QuickBooks *because* its catch treated every follow-up
-   exception as best-effort and fell through to `succeeded++`. None of those properties is
-   Xero-specific; a follow-up asks for them to be re-established against the Xero processor.
+3. **`tests/accounting/followup-obligation-writers.test.ts` lost 28 cases**, which ran on QuickBooks
+   because its follow-up handling counted every exception as best-effort. Their properties have since
+   been checked against the Xero processor. One did NOT hold there: a database error after Xero had
+   accepted a document was recorded as a failed post. That is fixed.
+   - **Proven again, on both Xero runners** (same test file unless said): a refused follow-up is not a
+     success, and the parent returns to pending with its id and obligation; once the refusal clears it
+     settles and queues the follow-up once, posting nothing more; a refused or failing follow-up never
+     records a posted document as a failed post; a record that fails after a successful post is
+     re-driven, keeps the id and is not sent again; a row that names a document is never mirrored
+     FAILED, while a rejected post still is. The real-database cases (a lost COMMIT acknowledgement, a
+     deterministic write error) are in `tests/db/xero-record-after-accepted-post.test.ts`.
+   - **Already proven by other Xero tests:** the release is fenced on the claimed generation; the
+     back-reference sweep recovers a crash after the marker commits; the backlog's ageing of failed rows.
+   - **No Xero equivalent:** "a plain follow-up failure stays best-effort" (Xero counts it failed and
+     retries); the backlog listing of a connector that has no repair sweep (Xero has one, so its rows
+     are excluded); and the escalation wording that promises, or withholds, a deduplicated replay of a
+     QuickBooks Request-Id. What Xero's message says for an email, PDF, attachment or order note whose
+     record fails is now asserted.
+   - **Still open, as behaviour rather than missing tests:** such a step has no id to keep. On the
+     direct runner it runs again after the claim goes stale, up to the retry limit; on the queued runner
+     the entry stays processing and is never re-run or listed as failed.
 4. **`tests/accounting/daily-batch-recreate-persisted-ref.test.ts` lost 14 cases** — the twin of every
    Xero case. Their own comment is the reason they existed: "a refusal that exists on one connector
    and not the other is how the two sweeps drift back apart."

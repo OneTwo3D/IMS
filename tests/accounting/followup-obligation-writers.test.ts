@@ -1642,3 +1642,109 @@ for (const [runner, run] of RUNNERS) {
     assert.doesNotMatch(String(subject().errorMessage), /Xero accepted this document|second document/)
   })
 }
+
+// ---------------------------------------------------------------------------
+// A REFUSED FOLLOW-UP IS NOT A SETTLED PARENT, AND A POSTED PARENT IS NOT A FAILED POST.
+//
+// Re-established against the Xero processor: these properties were last asserted through the archived
+// second connector. The refusal is produced by the real enqueue, not by a stubbed verdict: the
+// follow-up's only existing row is FAILED and carries no attempt revision, and an attachment creates
+// no ledger document, so the enqueue will not revive it.
+// ---------------------------------------------------------------------------
+
+/** A FAILED bill-attachment row the enqueue refuses to revive while its attempt revision is 0. */
+function unrevivableAttachment(): SyncRow {
+  return { ...blankRow(), id: 'old-attachment', type: 'BILL_ATTACHMENT', externalTransactionId: null, status: 'FAILED' }
+}
+
+/** An operator has dealt with it: the row now names an attempt, so the next enqueue may revive it. */
+function clearTheRefusal() {
+  const row = state.syncRows.find((candidate) => candidate.id === 'old-attachment')
+  assert.ok(row)
+  row.attemptRevision = 1
+}
+
+const attachments = () => state.syncRows.filter((row) => row.type === 'BILL_ATTACHMENT')
+const queuedAttachments = () => attachments().filter((row) => row.status === 'PENDING')
+const mirrorFailures = () => state.mirror.filter((entry) => entry.status === 'FAILED')
+const refusalsReported = () => state.activities.filter((entry) => entry.action === 'xero_followup_enqueue_refused')
+
+for (const [runner, run] of RUNNERS) {
+  test(`${runner}: a refused follow-up is not counted succeeded, and the parent goes back to unsettled with its id and obligation`, async () => {
+    reset()
+    state.syncRows = [freshRow(), unrevivableAttachment()]
+
+    const result = await run()
+
+    assert.equal(result.succeeded, 0, 'nothing was queued, so nothing about this entry is finished')
+    assert.equal(result.failed, 1)
+    assert.equal(queuedAttachments().length, 0, 'the refusal is real')
+    assert.ok(refusalsReported().length > 0, 'and it is on record as a refusal')
+    assert.equal(subject().status, 'PENDING', 'claimable again')
+    assert.equal(subject().retryCount, 1)
+    assert.equal(subject().processingStartedAt, null)
+    assert.equal(subject().externalTransactionId, 'XBILL-1', 'post evidence survives')
+    assert.ok(subject().backReferenceFollowUpsPendingAt instanceof Date, 'the follow-up is still owed')
+    assert.equal(state.bills[0].accountingInvoiceId, 'XBILL-1')
+    assert.deepEqual(mirrorFailures(), [])
+  })
+
+  test(`${runner}: once the refusal clears the parent settles, queues the follow-up once and posts nothing more`, async () => {
+    reset()
+    state.syncRows = [freshRow(), unrevivableAttachment()]
+    await run()
+    clearTheRefusal()
+
+    const second = await run()
+
+    assert.equal(billPosts, 1, 'no second document')
+    assert.ok(second.succeeded >= 1)
+    assert.equal(subject().status, 'SYNCED')
+    assert.equal(queuedAttachments().length + attachments().filter((row) => row.status === 'SYNCED').length, 1)
+    assert.equal(attachments().length, 1, 'revived, not duplicated')
+    assert.equal(subject().backReferenceFollowUpsPendingAt, null, 'released only now')
+  })
+
+  for (const [kind, arrange] of [
+    ['refused', () => { state.syncRows.push(unrevivableAttachment()) }],
+    ['failing', () => { state.failFollowUpsFor.add('log-1') }],
+  ] as const) {
+    test(`${runner}: a ${kind} follow-up on an already-posted row out of retries is FAILED but never a failed post`, async () => {
+      reset()
+      state.syncRows = [{ ...blankRow(), retryCount: 4 }]
+      arrange()
+
+      const result = await run()
+
+      assert.equal(result.failed, 1)
+      assert.equal(billPosts, 0)
+      assert.equal(subject().status, 'FAILED', 'the retry budget still ends')
+      assert.equal(subject().retryCount, 5)
+      assert.match(String(subject().errorMessage), /follow-up work failed after connector post/)
+      assert.equal(subject().externalTransactionId, 'XBILL-1')
+      assert.ok(subject().backReferenceFollowUpsPendingAt instanceof Date)
+      assert.equal(queuedAttachments().length, 0)
+      assert.ok(state.mirror.length > 0, 'the mirror was written, so the next assertion is about real writes')
+      assert.deepEqual(mirrorFailures(), [])
+      assert.ok(state.activities.some((entry) => entry.action === 'xero_followup_error'))
+    })
+
+    // THE SNAPSHOT THE RUNNER HOLDS STILL SAYS "NO ID" HERE: the row got its id in this very run.
+    test(`${runner}: a ${kind} follow-up straight after a fresh post, out of retries, never reaches the failed-post record`, async () => {
+      reset()
+      state.syncRows = [{ ...freshRow(), retryCount: 4 }]
+      arrange()
+
+      const result = await run()
+
+      assert.equal(billPosts, 1)
+      assert.equal(result.failed, 1)
+      assert.equal(result.succeeded, 0)
+      assert.equal(subject().status, 'FAILED')
+      assert.match(String(subject().errorMessage), /follow-up work failed after connector post/)
+      assert.equal(subject().externalTransactionId, 'XBILL-1')
+      assert.ok(subject().backReferenceFollowUpsPendingAt instanceof Date)
+      assert.deepEqual(mirrorFailures(), [])
+    })
+  }
+}
