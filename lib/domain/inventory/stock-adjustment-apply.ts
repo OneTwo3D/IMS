@@ -12,7 +12,8 @@ import {
 } from '@/lib/domain/inventory/stock-movement-value'
 import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey, requestOnceStockChangeMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { claimRequestId } from '@/lib/domain/inventory/request-claim'
-import { ADDS_ONLY_SCRAP_REFUSAL, canReduceStock, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { SCANNER_STOCK_WAREHOUSE_REFUSAL, SCRAP_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/stock-level-change'
+import { ADDS_ONLY_SCRAP_REFUSAL, canAddStock, canReduceStock, INACTIVE_REASON_REFUSAL, REDUCES_ONLY_ADD_REFUSAL, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { businessDateYmd } from '@/lib/business-date'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -309,13 +310,27 @@ export async function applyStockAdjustment({
   // o3d-0ypv9: what the switch-on checks below need to know about the reason. Unused with the switch off.
   let resolvedReason: { name: string; active: boolean | undefined } | null = null
 
-  // A token-only booking is a write-off (scrapStock, the scanner). The caller checked the reason's direction before this
-  // transaction, so judge it again here and hold the row until commit: a settings change then waits for this booking, or is
-  // seen by it. FOR SHARE, so write-offs under one reason do not wait for each other. After the replay check above.
-  if (tokenBooksOnce && reasonId && qty < 0) {
-    const [held] = await tx.$queryRaw<Array<{ direction: AdjustmentReasonDirection }>>`
-      SELECT direction::text AS direction FROM adjustment_reasons WHERE id = ${reasonId} FOR SHARE`
-    if (held && !canReduceStock(held.direction)) throw new Error(ADDS_ONLY_SCRAP_REFUSAL)
+  // A token-only booking is a scanner write-off or stock change (scrapStock, changeStockLevel). Their checks ran before this
+  // transaction, so they are made again here and the rows are held until commit: a settings change then waits for this booking,
+  // or is seen by it. After the replay check above, so a booked request is still answered. Other bookings have none of these rules.
+  // Lock order: the reason, then the warehouse, then sales_orders, then stock_levels. FOR SHARE, so bookings do not wait for each other.
+  if (idempotencyToken && tokenBooksOnce && reasonId) {
+    const [held] = await tx.$queryRaw<Array<{ active: boolean; direction: AdjustmentReasonDirection }>>`
+      SELECT active, direction::text AS direction FROM adjustment_reasons WHERE id = ${reasonId} FOR SHARE`
+    if (!held?.active) throw new Error(INACTIVE_REASON_REFUSAL)
+    if (isAddition ? !canAddStock(held.direction) : !canReduceStock(held.direction)) {
+      throw new Error(isAddition ? REDUCES_ONLY_ADD_REFUSAL : ADDS_ONLY_SCRAP_REFUSAL)
+    }
+  }
+  // The warehouse, as the pre-checks of both (countWarehouses). The WMS binding save locks this row too, because the foreign key of a
+  // binding alone does not conflict with FOR SHARE. The binding is read after the lock, so a save that was waited for is seen.
+  if (idempotencyToken && tokenBooksOnce) {
+    const [held] = await tx.$queryRaw<Array<{ active: boolean }>>`SELECT active FROM warehouses WHERE id = ${warehouseId} FOR SHARE`
+    const external = await tx.externalWmsBinding.findFirst({
+      where: { active: true, OR: [{ warehouseId }, { returnsWarehouseId: warehouseId }] },
+      select: { id: true },
+    })
+    if (!held?.active || external) throw new Error(levelChange ? SCANNER_STOCK_WAREHOUSE_REFUSAL : SCRAP_WAREHOUSE_REFUSAL)
   }
 
   if (reasonId) {

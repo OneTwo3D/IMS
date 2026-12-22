@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { moveStock, scrapStock } from '@/app/actions/goods-in'
 import { db } from '@/lib/db'
-import { ADDS_ONLY_SCRAP_REFUSAL, canReduceStock } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { ADDS_ONLY_SCRAP_REFUSAL, canReduceStock, INACTIVE_REASON_REFUSAL } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { findCommittedQuickMove, runQuickMoveFollowUps } from '@/lib/domain/inventory/quick-move'
 import { isSameRequestOnceAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
 import { runStockAdjustmentFollowUps } from '@/lib/domain/inventory/stock-adjustment-followups'
@@ -96,7 +96,7 @@ export const POST = mobileRoute<Record<string, never>, Input>(
     const { requestId } = input
     if (input.scrap) {
       const reason = await db.adjustmentReason.findUnique({ where: { id: input.reasonId }, select: { active: true, direction: true } })
-      if (!reason?.active) throw new MobileApiError(422, 'refused', 'Choose an active adjustment reason.')
+      if (!reason?.active) throw new MobileApiError(422, 'refused', INACTIVE_REASON_REFUSAL)
       if (!canReduceStock(reason.direction)) throw new MobileApiError(422, 'refused', ADDS_ONLY_SCRAP_REFUSAL)
       const result = await scrapStock({
         requestKey: requestId,

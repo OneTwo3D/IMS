@@ -6,8 +6,8 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
 import { adjustStock } from '@/app/actions/stock'
-import { ADDS_ONLY_SCRAP_REFUSAL, canAddStock, canReduceStock, SCRAP_REASON_WHERE } from '@/lib/domain/inventory/adjustment-reason-direction'
-import { stockLevelQtySchema } from '@/lib/domain/inventory/stock-level-change'
+import { ADDS_ONLY_SCRAP_REFUSAL, canAddStock, canReduceStock, INACTIVE_REASON_REFUSAL, REDUCES_ONLY_ADD_REFUSAL, SCRAP_REASON_WHERE } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { SCANNER_STOCK_WAREHOUSE_REFUSAL, SCRAP_WAREHOUSE_REFUSAL, stockLevelQtySchema } from '@/lib/domain/inventory/stock-level-change'
 import { isStockCountableProductType } from '@/lib/domain/inventory/stock-count-plan'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { countWarehouses } from '@/lib/mobile/stock-counts'
@@ -108,11 +108,12 @@ export async function scrapStock(input: {
   if (!parsed.success) return { ok: false, code: 'refused', message: parsed.error.issues[0]?.message ?? 'Invalid scrap request.' }
   const { requestKey, productId, warehouseId, qty, reasonId, note } = parsed.data
   if (!reasonId.trim()) return { ok: false, code: 'refused', message: 'Choose a reason.' }
-  const reason = await db.adjustmentReason.findUnique({ where: { id: reasonId }, select: { direction: true } })
-  if (reason && !canReduceStock(reason.direction)) {
-    // A request already booked is answered by adjustStock as a replay (or a conflict), whatever the reason says now.
-    const booked = await db.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestKey) }, select: { id: true } })
-    if (!booked) return { ok: false, code: 'refused', message: ADDS_ONLY_SCRAP_REFUSAL }
+  // A request already booked is answered by adjustStock as a replay (or a conflict), whatever has changed since.
+  const booked = await db.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestKey) }, select: { id: true } })
+  if (!booked) {
+    if (!(await countWarehouses()).some((w) => w.id === warehouseId)) return { ok: false, code: 'refused', message: SCRAP_WAREHOUSE_REFUSAL }
+    const reason = await db.adjustmentReason.findUnique({ where: { id: reasonId }, select: { direction: true } })
+    if (reason && !canReduceStock(reason.direction)) return { ok: false, code: 'refused', message: ADDS_ONLY_SCRAP_REFUSAL }
   }
 
   const formData = new FormData()
@@ -166,7 +167,7 @@ export async function changeStockLevel(input: {
   if (!booked) {
     if (difference.isZero()) return refuse('The new stock figure is the same as the old one, so there is nothing to change.')
     if (!(await countWarehouses()).some((w) => w.id === warehouseId)) {
-      return refuse('The stock of this warehouse cannot be changed with a scanner: it is not active, or an external warehouse system runs it.')
+      return refuse(SCANNER_STOCK_WAREHOUSE_REFUSAL)
     }
     const product = await db.product.findUnique({ where: { id: productId }, select: { sku: true, type: true } })
     if (!product) return { ok: false, code: 'not_found', message: 'This product does not exist.' }
@@ -175,10 +176,10 @@ export async function changeStockLevel(input: {
       return refuse(`${product.sku} holds no stock of its own (a kit, a parent of variants or a non-inventory item), so it cannot be changed.`)
     }
     const reason = await db.adjustmentReason.findUnique({ where: { id: reasonId }, select: { active: true, direction: true } })
-    if (!reason?.active) return refuse('Choose an active adjustment reason.')
+    if (!reason?.active) return refuse(INACTIVE_REASON_REFUSAL)
     if (difference.isPositive() ? !canAddStock(reason.direction) : !canReduceStock(reason.direction)) {
       return refuse(difference.isPositive()
-        ? 'That adjustment reason only reduces stock. Choose a reason that adds stock.'
+        ? REDUCES_ONLY_ADD_REFUSAL
         : ADDS_ONLY_SCRAP_REFUSAL)
     }
   }

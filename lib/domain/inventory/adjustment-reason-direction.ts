@@ -24,3 +24,5 @@ export function canAddStock(direction: AdjustmentReasonDirection): boolean {
 export const SCRAP_REASON_WHERE = { active: true, direction: { in: ADJUSTMENT_REASON_DIRECTIONS.filter(canReduceStock) } }
 
 export const ADDS_ONLY_SCRAP_REFUSAL = 'That adjustment reason only adds stock. Choose a reason that reduces stock.'
+export const REDUCES_ONLY_ADD_REFUSAL = 'That adjustment reason only reduces stock. Choose a reason that adds stock.'
+export const INACTIVE_REASON_REFUSAL = 'Choose an active adjustment reason.'
