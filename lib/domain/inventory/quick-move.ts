@@ -108,6 +108,11 @@ async function answerFromExisting(input: QuickMoveInput, lines: Array<{ productI
   return { ok: true, transferId: existing.id, reference: existing.reference, replayed: true }
 }
 
+/** The answer a request already committed under this key gets (replay or conflict), or null when nothing was moved under it. Reads only. */
+export async function findCommittedQuickMove(input: QuickMoveInput): Promise<QuickMoveResult | null> {
+  return answerFromExisting({ ...input, requestKey: input.requestKey.trim() }, normaliseLines(input.lines))
+}
+
 export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult> {
   const requestKey = typeof input.requestKey === 'string' ? input.requestKey.trim() : ''
   if (!requestKey) return { ok: false, code: 'refused', message: 'A request key is required.' }

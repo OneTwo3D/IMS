@@ -162,7 +162,7 @@ test('goods-in actions', { skip }, async (t) => {
     reasonIds.push(reason.id)
     const input = { requestKey: randomUUID(), productId: p.id, warehouseId: gi.id, qty: 2, reasonId: reason.id }
     assert.deepEqual(await scrapStock(input), { ok: true })
-    assert.deepEqual(await scrapStock(input), { ok: true })
+    assert.deepEqual(await scrapStock(input), { ok: true, replayed: true })
     assert.equal(await level(p.id, gi.id), 3)
   })
 
@@ -239,8 +239,9 @@ test('goods-in actions', { skip }, async (t) => {
     reasonIds.push(reason.id)
     const input = { requestKey: randomUUID(), productId: p.id, warehouseId: gi.id, qty: 2, reasonId: reason.id, note: 'broken' }
     const [first, second] = await Promise.all([scrapStock(input), scrapStock(input)])
-    assert.deepEqual([first, second], [{ ok: true }, { ok: true }])
-    assert.deepEqual(await scrapStock(input), { ok: true })
+    // One of the two books; the other is told it is a replay.
+    assert.deepEqual([first, second].sort((a, b) => Number('replayed' in a) - Number('replayed' in b)), [{ ok: true }, { ok: true, replayed: true }])
+    assert.deepEqual(await scrapStock(input), { ok: true, replayed: true })
     for (const changed of [{ qty: 3 }, { note: 'other' }, { qty: 100 }]) {
       const result = await scrapStock({ ...input, ...changed })
       assert.equal(result.ok, false)

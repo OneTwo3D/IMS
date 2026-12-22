@@ -8,6 +8,7 @@ import { assertNoPendingDeletion, pendingDeletionError, PendingDocumentDeletionE
 import { type MoneyLike, assertPoApprovedForSend, PoApprovalRequiredError, approvalSpendBase, CLEARED_APPROVAL, editInvalidatesApproval, evaluatePoApproval, PO_APPROVAL_FACTS_SELECT, PO_APPROVAL_SELF_MESSAGE, PO_APPROVAL_CREATOR_UNKNOWN_MESSAGE, PO_APPROVAL_STATUSES_OPEN_FOR_APPROVAL, PO_APPROVAL_THRESHOLD_SETTING_KEY, approverIsRequester, readApprovalThreshold, validateApprovalThresholdInput } from '@/lib/domain/purchasing/po-approval'
 import { effectiveLineEta, parseLineEtaInput } from '@/lib/domain/purchasing/line-eta'
 import { assertNoLiveAsnForReceipt, ManualReceiptRefusedByLiveAsnError } from '@/lib/domain/wms/po-receipt-asn-guard'
+import { manualReceiptKey, matchCommittedPoReceipt } from '@/lib/domain/purchasing/receipt-replay'
 import { resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
 import { billTaxCodeDisagreementMessage, billTaxCodeDisagreements, inactiveBillRatesMessage, inactiveOrderRateMessage, inactiveOrderRateName, resolveOrderRateTaxCode, type OrderRateCandidate } from '@/lib/domain/purchasing/order-rate-tax-code'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -2887,6 +2888,8 @@ export async function updatePoLineNote(
   }
 }
 
+const PO_RECEIPT_TOKEN_CONFLICT = 'This request was already used for a different receipt. Nothing was booked.'
+
 export async function receivePurchaseOrder(
   id: string,
   receiptLines: ReceiptLineInput[],
@@ -2898,9 +2901,13 @@ export async function receivePurchaseOrder(
     receiptAt?: Date
     /** Value the goods from the IMS's own exchange-rate table at the receipt instant ONLY: no Xero prepayment read, no prepayment lock read or written (the held-outbound rule). Honoured ONLY for a system actor; every other caller gets the full per-event FX behaviour. */
     fxFromRateTableOnly?: boolean
+    /** A token already used for a DIFFERENT receipt (another order, other lines or quantities) is refused as a conflict instead of answered as booked. */
+    bindTokenToPayload?: boolean
+    /** Leave amounts out of the warnings whatever the caller's role (the scanner API never carries costs). */
+    withholdCosts?: boolean
   },
   system?: SystemImportContext,
-): Promise<{ success: boolean; error?: string; warnings?: string[] }> {
+): Promise<{ success: boolean; error?: string; warnings?: string[]; code?: 'conflict' }> {
   try {
     // A system-actor context (the Qoblex delta sync) replaces the session check; anything that is not the real capability takes the permission check, so a forged argument fails closed.
     let receiveSession: Awaited<ReturnType<typeof requirePermission>> | null = null
@@ -2946,6 +2953,57 @@ export async function receivePurchaseOrder(
       },
     })
     if (!po) return { success: false, error: 'PO not found' }
+
+    // opys: duplicate submission of a receipt that already committed. Skip the DB write and the (duplicate) activity log, but still
+    // run the best-effort, idempotent catch-up effects: if the first submission crashed AFTER commit but before these ran, the
+    // retry self-heals them (they're also covered by the daily reconcile, so a miss is transient either way).
+    const answerAlreadyApplied = async (lines: ReceiptLineInput[]): Promise<{ success: true }> => {
+      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
+      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${id}`)
+      const replayProductIds = [
+        ...new Set(
+          lines
+            .map((rl) => po.lines.find((line) => line.id === rl.poLineId)?.productId)
+            .filter((value): value is string => !!value),
+        ),
+      ]
+      try {
+        await allocateBackordersForProducts(replayProductIds, {
+          source: 'purchase_receipt',
+          referenceId: id,
+          referenceLabel: `PO receipt ${po.reference}`,
+        })
+      } catch (allocError) {
+        console.error(allocError)
+      }
+      // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
+      if (system?.systemImportToken !== SYSTEM_IMPORT) try {
+        await enqueueStockSync(replayProductIds, 'IMS_CHANGE')
+      } catch (syncError) {
+        console.error(syncError)
+      }
+      return { success: true }
+    }
+    // A committed token is answered BEFORE any refusal that depends on state: the first submission may have completed the order
+    // or taken the outstanding quantity, and its retry must still be told it was booked.
+    if (options?.idempotencyToken) {
+      const earlier = z.array(ReceiptLineInputSchema).safeParse(receiptLines)
+      if (earlier.success) {
+        const lines = earlier.data.filter((rl) => rl.qtyReceived > 0)
+        if (options.bindTokenToPayload) {
+          const match = await matchCommittedPoReceipt(db, { token: options.idempotencyToken, poId: id, lines })
+          if (match === 'same') return await answerAlreadyApplied(lines)
+          if (match === 'conflict') return { success: false, code: 'conflict', error: PO_RECEIPT_TOKEN_CONFLICT }
+        } else {
+          const committed = await db.stockMovement.findFirst({
+            where: { idempotencyKey: { startsWith: `purchase-receipt:${options.idempotencyToken}:` }, referenceId: id },
+            select: { id: true },
+          })
+          if (committed) return await answerAlreadyApplied(lines)
+        }
+      }
+    }
+
     if (!['PO_SENT', 'SHIPPED', 'PARTIALLY_RECEIVED'].includes(po.status)) {
       return { success: false, error: 'PO cannot be received in its current status' }
     }
@@ -3084,7 +3142,13 @@ export async function receivePurchaseOrder(
           where: { idempotencyKey: { startsWith: `purchase-receipt:${idempotencyToken}:` } },
           select: { id: true },
         })
-        if (priorReceipt) return { alreadyApplied: true as const }
+        if (priorReceipt) {
+          if (options?.bindTokenToPayload
+            && await matchCommittedPoReceipt(tx, { token: idempotencyToken, poId: id, lines: linesWithQty }) !== 'same') {
+            return { tokenConflict: true as const }
+          }
+          return { alreadyApplied: true as const }
+        }
       }
 
       // AUTHORITATIVE live-ASN refusal, read under the purchase_orders row lock taken above (ASN creation and the booked-in
@@ -3214,6 +3278,8 @@ export async function receivePurchaseOrder(
           poId: id,
           reference: receiptRef,
           notes: notes || null,
+          // Ties the receipt to the request that booked it, so a repeat is matched against this receipt and no other.
+          ...(idempotencyToken ? { externalKey: manualReceiptKey(idempotencyToken) } : {}),
           ...(fxValuation ? { fxRateToBase: fxValuation.storedRateToBase, fxRateSource: fxValuation.source } : {}),
           lines: {
             create: linesWithQty.map((rl) => ({
@@ -3506,38 +3572,9 @@ export async function receivePurchaseOrder(
       })
     }
 
-    // opys: duplicate submission detected under the lock — the receipt was already
-    // booked by the first submission. Skip the DB write and the (duplicate) activity
-    // log, but still run the best-effort, idempotent catch-up effects: if the first
-    // submission crashed AFTER commit but before these ran, the retry self-heals them
-    // (they're also covered by the daily reconcile, so a miss is transient either way).
-    if ('alreadyApplied' in receiptResult) {
-      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
-      if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${id}`)
-      const replayProductIds = [
-        ...new Set(
-          linesWithQty
-            .map((rl) => po.lines.find((line) => line.id === rl.poLineId)?.productId)
-            .filter((value): value is string => !!value),
-        ),
-      ]
-      try {
-        await allocateBackordersForProducts(replayProductIds, {
-          source: 'purchase_receipt',
-          referenceId: id,
-          referenceLabel: `PO receipt ${po.reference}`,
-        })
-      } catch (allocError) {
-        console.error(allocError)
-      }
-      // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
-      if (system?.systemImportToken !== SYSTEM_IMPORT) try {
-        await enqueueStockSync(replayProductIds, 'IMS_CHANGE')
-      } catch (syncError) {
-        console.error(syncError)
-      }
-      return { success: true }
-    }
+    if ('tokenConflict' in receiptResult) return { success: false, code: 'conflict', error: PO_RECEIPT_TOKEN_CONFLICT }
+    // opys: duplicate submission detected under the lock — the receipt was already booked by the first submission.
+    if ('alreadyApplied' in receiptResult) return await answerAlreadyApplied(linesWithQty)
 
     if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath('/purchase-orders')
     if (system?.systemImportToken !== SYSTEM_IMPORT) revalidatePath(`/purchase-orders/${id}`)
@@ -3609,7 +3646,7 @@ export async function receivePurchaseOrder(
       })
       // The full text states amounts (the credit and the unabsorbed cost): the activity log keeps it, but a caller without inventory.prices
       // (Warehouse) is told only that it happened.
-      warnings.push(!receiveSession || hasPermission(receiveSession.user.role, 'inventory.prices')
+      warnings.push(!options?.withholdCosts && (!receiveSession || hasPermission(receiveSession.user.role, 'inventory.prices'))
         ? floorMessage
         : `PO ${po.reference}: a negative landed cost on this receipt was larger than the goods cost, so some lines were costed at zero. Ask a purchasing user to review the order.`)
     }

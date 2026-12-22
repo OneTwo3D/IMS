@@ -157,6 +157,41 @@ export type AppliedStockAdjustment = {
   movementId: string
   productSku: string
   warehouseName: string
+  /** True when this token had already been booked and nothing was written now: the caller skips its side effects. */
+  replayed?: boolean
+}
+
+/** The note a movement is given: the reason's name, with the free text after it. */
+function adjustmentMovementNote(reasonName: string | null, note: string | null | undefined): string | null {
+  return reasonName ? (note ? `${reasonName}: ${note}` : reasonName) : note || null
+}
+
+/**
+ * The activity-log entry written in the booking's own transaction for a token-only key. It keeps the reason id the movement was
+ * booked with (the movement has no column for it) and the name the reason had then.
+ */
+export const REQUEST_ADJUSTMENT_BOOKED_ACTION = 'request_adjustment_booked'
+
+/**
+ * Whether the movement booked under a token-only key is this same request (product, warehouse, direction, quantity, reason and
+ * note). The reason is compared by the id stored at booking, so renaming, editing or removing a reason afterwards changes
+ * nothing. A booking whose stored reason cannot be read is never taken to be the same request.
+ */
+export async function isSameRequestOnceAdjustment(
+  tx: Pick<Prisma.TransactionClient, 'activityLog'>,
+  existing: { id: string; productId: string; fromWarehouseId: string | null; toWarehouseId: string | null; qty: Prisma.Decimal; note: string | null },
+  request: { productId: string; warehouseId: string; qty: number; reasonId?: string; note?: string | null },
+): Promise<boolean> {
+  if (existing.productId !== request.productId) return false
+  if ((request.qty > 0 ? existing.toWarehouseId : existing.fromWarehouseId) !== request.warehouseId) return false
+  if (!roundQuantity(toDecimal(existing.qty), 6).equals(roundQuantity(toDecimal(Math.abs(request.qty).toString()), 6))) return false
+  const record = await tx.activityLog.findFirst({
+    where: { entityType: 'STOCK_ADJUSTMENT', entityId: existing.id, action: REQUEST_ADJUSTMENT_BOOKED_ACTION },
+    select: { metadata: true },
+  })
+  const booked = record?.metadata as { reasonId?: string | null; reasonName?: string | null } | null | undefined
+  if (!booked || booked.reasonId !== (request.reasonId ?? null)) return false
+  return (existing.note ?? null) === adjustmentMovementNote(booked.reasonName ?? null, request.note)
 }
 
 export async function applyStockAdjustment({
@@ -195,23 +230,6 @@ export async function applyStockAdjustment({
     : null
   const absQty = Math.abs(qty).toString()
 
-  let reasonName: string | null = note || null
-  let accountCode: string | null = null
-  // o3d-0ypv9: what the switch-on checks below need to know about the reason. Unused with the switch off.
-  let resolvedReason: { name: string; active: boolean | undefined } | null = null
-
-  if (reasonId) {
-    const reason = await tx.adjustmentReason.findUnique({
-      where: { id: reasonId },
-      select: { name: true, accountCode: true, active: true },
-    })
-    if (reason) {
-      reasonName = note ? `${reason.name}: ${note}` : reason.name
-      accountCode = reason.accountCode
-      resolvedReason = { name: reason.name, active: reason.active }
-    }
-  }
-
   // The key is unique, so a plain read answers "was this already applied?" without the stock-level lock.
   const findReplayedAdjustment = async (): Promise<AppliedStockAdjustment | null> => {
     if (!idempotencyKey) return null
@@ -222,10 +240,7 @@ export async function applyStockAdjustment({
     if (!existing) return null
     // A token-only key does not carry the content, so compare it with what was booked.
     if (tokenBooksOnce) {
-      const same = existing.productId === productId
-        && (isAddition ? existing.toWarehouseId : existing.fromWarehouseId) === warehouseId
-        && roundQuantity(toDecimal(existing.qty), 6).equals(roundQuantity(toDecimal(absQty), 6))
-        && (existing.note ?? null) === reasonName
+      const same = await isSameRequestOnceAdjustment(tx, existing, { productId, warehouseId, qty, reasonId, note })
       if (!same) {
         const booked = await tx.product.findUnique({ where: { id: existing.productId }, select: { sku: true } })
         throw new Error(
@@ -242,6 +257,7 @@ export async function applyStockAdjustment({
       movementId: existing.id,
       productSku: product?.sku ?? productId,
       warehouseName: warehouse?.name ?? warehouseId,
+      replayed: true,
     }
   }
 
@@ -257,6 +273,23 @@ export async function applyStockAdjustment({
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`stock-adjustment-key:${idempotencyKey}`}, 0))`
     const replay = await findReplayedAdjustment()
     if (replay) return replay
+  }
+
+  let reasonName: string | null = note || null
+  let accountCode: string | null = null
+  // o3d-0ypv9: what the switch-on checks below need to know about the reason. Unused with the switch off.
+  let resolvedReason: { name: string; active: boolean | undefined } | null = null
+
+  if (reasonId) {
+    const reason = await tx.adjustmentReason.findUnique({
+      where: { id: reasonId },
+      select: { name: true, accountCode: true, active: true },
+    })
+    if (reason) {
+      reasonName = note ? `${reason.name}: ${note}` : reason.name
+      accountCode = reason.accountCode
+      resolvedReason = { name: reason.name, active: reason.active }
+    }
   }
 
   // o3d-0ypv9 (switch `stock_adjustment_reason_cost_required`, off by default): read through this transaction, AFTER the replay
@@ -378,6 +411,20 @@ export async function applyStockAdjustment({
       ...(isAddition ? buildStockMovementValueFields({ qty: absQty, unitCostBase: requiredAdditionUnitCost ?? additionUnitCost ?? 0 }) : {}),
     },
   })
+
+  // The reason id of a token-only booking is stored with it: a repeat of the request is compared with it.
+  if (idempotencyKey && tokenBooksOnce) {
+    await tx.activityLog.create({
+      data: {
+        entityType: 'STOCK_ADJUSTMENT',
+        entityId: movement.id,
+        action: REQUEST_ADJUSTMENT_BOOKED_ACTION,
+        tag: 'stock',
+        description: `Recorded the reason of a stock adjustment sent by request${resolvedReason ? `: ${resolvedReason.name}` : ''}`,
+        metadata: { reasonId: reasonId ?? null, reasonName: resolvedReason?.name ?? null },
+      },
+    })
+  }
 
   await tx.stockLevel.upsert({
     where: { productId_warehouseId: { productId, warehouseId } },

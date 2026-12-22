@@ -90,7 +90,7 @@ export async function scrapStock(input: {
   qty: number
   reasonId: string
   note?: string
-}): Promise<{ ok: true } | { ok: false; code: 'refused'; message: string }> {
+}): Promise<{ ok: true; replayed?: boolean } | { ok: false; code: 'refused'; message: string }> {
   await requirePermission('stock_control.adjust')
   const parsed = scrapSchema.safeParse(input)
   if (!parsed.success) return { ok: false, code: 'refused', message: parsed.error.issues[0]?.message ?? 'Invalid scrap request.' }
@@ -109,7 +109,7 @@ export async function scrapStock(input: {
   const result = await adjustStock({}, formData)
   if (result.success) {
     revalidatePath('/stock-control/goods-in')
-    return { ok: true }
+    return { ok: true, ...(result.replayed ? { replayed: true } : {}) }
   }
   const fieldMessage = result.errors ? Object.values(result.errors).flat()[0] : undefined
   return { ok: false, code: 'refused', message: result.message ?? fieldMessage ?? 'Failed to scrap stock.' }

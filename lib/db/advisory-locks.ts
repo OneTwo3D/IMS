@@ -489,7 +489,14 @@ export const SESSION_LOCK_SPACE_PROBE_NAMESPACE = SESSION_LOCK_SPACE_PROBE_NAMES
 
 
 
+/**
+ * Claiming a product barcode. The second int is `hashtext` of ONE canonical spelling of the code, so that a UPC-A and its
+ * leading-zero EAN-13 twin, which the unique index treats as different values, take the same lock.
+ */
+export const PRODUCT_BARCODE_LOCK_NAMESPACE = 411_220_893
+
 export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
+  PRODUCT_BARCODE_LOCK_NAMESPACE,
   WC_PRODUCT_WRITE_LOCK_NAMESPACE,
   DISPATCH_SWEEP_LOCK_NAMESPACE,
   ORDER_PUSH_SWEEP_LOCK_NAMESPACE,
