@@ -52,7 +52,7 @@ export async function loadPackingSlipOrder(id: string, requestedShipmentId: stri
 
   // ?shipment=<id> narrows the slip to one parcel (available from PENDING, so it can be printed to pick from).
   const allShipments = await db.shipment.findMany({
-    where: { orderId: id },
+    where: { orderId: id, releaseOnly: false },
     include: {
       warehouse: { select: { name: true } },
       lines: {

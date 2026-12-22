@@ -103,7 +103,9 @@ const tx = {
     // o3d-0i5y r9: A2 now selects its window INSIDE the transaction and under the orders' row
     // locks, so this mock has to answer BOTH asks — the id-only candidate probe and the full
     // re-read under the lock. Answering only one of them would make every A2 test here vacuous.
-    findMany: async (args?: { select?: Record<string, unknown> }) => {
+    findMany: async (args?: { select?: Record<string, unknown>; where?: Record<string, unknown> }) => {
+      // The search for completed orders with nothing to ship: these orders all have goods.
+      if (args?.where?.shipments) return []
       txCalls.push(args?.select?.allocations ? 'salesOrder.findMany:full' : 'salesOrder.findMany:ids')
       if (!a2Order) return []
       if (args?.select?.allocations) return [a2Order]

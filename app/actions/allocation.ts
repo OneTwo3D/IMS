@@ -337,7 +337,7 @@ export async function getOrderShipments(orderId: string): Promise<ShipmentRow[]>
   // asks the opposite question and gets the opposite answer for that same row.
   const outstandingReleases = await countResumableRefundReservationReleases(orderId)
   const rows = await db.shipment.findMany({
-    where: { orderId },
+    where: { orderId, releaseOnly: false },
     include: {
       warehouse: { select: { code: true, name: true } },
       lines: {

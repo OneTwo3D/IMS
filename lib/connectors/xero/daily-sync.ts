@@ -110,6 +110,7 @@ import {
 } from '@/lib/domain/accounting/daily-batch-reference'
 import { resolveScheduledDailyBatchSweep } from '@/lib/domain/accounting/daily-batch-sweep-schedule'
 import { INVOICE_BASIS_REDEFER_WHERE, INVOICE_BASIS_UNWIND_OWED_WHERE, UNPAID_INVOICE_BASIS_A1_WHERE, deferralAnchorDay, deferralJournalsThatMayHavePosted, findProvenInvoiceBasisCandidates, findProvenRedeferrals, openInvoiceBasisDeferral, readInvoiceBasisDeferralSwitch, unwindRefusalAllocatedDebitNote, unwindReversesAllocatedDebit, type InvoiceBasisProof } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { recordNoShipmentReleases } from '@/lib/domain/accounting/no-shipment-release'
 import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import { isFullyShippedTerminalStatus, recognizeShipmentRevenue } from '@/lib/domain/accounting/revenue-recognition'
 import {
@@ -2243,6 +2244,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           orderId: true,
           warehouseId: true,
           createdAt: true,
+          // An order with nothing to ship: this record releases the whole open deferral.
+          releaseOnly: true,
           // ACC-H11: the day the goods left, which dates the journal.
           shippedAt: true,
           cogsBatchAmount: true,
@@ -2661,6 +2664,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             new Set(orderShipments.map((shipment) => shipment.id)),
           )
         }
+        // Nothing will ever ship on such an order (a partial refund included), so whatever is still deferred is released now.
+        if (orderShipments.some((shipment) => shipment.releaseOnly)) isTrueUpEligible = true
 
         for (let index = 0; index < orderShipments.length; index++) {
           const shipment = orderShipments[index]
@@ -4410,6 +4415,17 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     result.errors.push(`Group A2 error: ${String(e)}`)
   }
 
+  // An order with nothing to ship gets its release record here, so the pass below releases its deferred revenue.
+  try {
+    batchLock.assertHeld('release records for orders with nothing to ship')
+    if (!lockBlocked) {
+      const releases = await db.$transaction((tx) => recordNoShipmentReleases(tx, batchLimit), GROUP_B_TX_OPTIONS)
+      if (releases.hasMore) result.hasMore.groupB = true
+      if (releases.withoutWarehouse > 0) result.errors.push(`Group B: ${releases.withoutWarehouse} completed order(s) with nothing to ship keep their deferred revenue because IMS has no warehouse to record the release against`)
+    }
+  } catch (e) {
+    result.errors.push(`Group B (orders with nothing to ship) error: ${String(e)}`)
+  }
   await runGroupB('paid')
 
 
