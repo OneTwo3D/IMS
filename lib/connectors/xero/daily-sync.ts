@@ -597,6 +597,95 @@ export function returnSnapshotLayers(
   }
 }
 
+/** What each allocation row still holds once the journaled shipments and the refunds of unshipped units are taken off. Shared with the preview. */
+export function buildAllocationAvailability(
+  orderAllocations: Array<{ id: string; costLayerSnapshot: unknown }>,
+  priorShipmentLines: Array<{ costLayerSnapshot: unknown }>,
+  priorRefundLines: Array<{ costLayerSnapshot: unknown }>,
+): Map<string, CostLayerSnapshotEntry[]> {
+  const allocationAvailability = new Map<string, CostLayerSnapshotEntry[]>()
+  for (const allocation of orderAllocations) {
+    allocationAvailability.set(
+      allocation.id,
+      parseCostLayerSnapshot(allocation.costLayerSnapshot),
+    )
+  }
+
+  for (const priorShipmentLine of priorShipmentLines) {
+    for (const entry of parseCostLayerSnapshot(priorShipmentLine.costLayerSnapshot)) {
+      if (!entry.orderAllocationId) continue
+      const available = allocationAvailability.get(entry.orderAllocationId) ?? []
+      // Relieve the allocation contra by QTY, not by exact costLayerId: a
+      // dispatch consumes FIFO-oldest layers that can differ from the layers
+      // the allocation pinned, so a costLayerId match would strand the
+      // Allocated-Inventory contra (cogs-audit scjz.21).
+      allocationAvailability.set(
+        entry.orderAllocationId,
+        reduceSnapshotByQty(available, entry.qty),
+      )
+    }
+  }
+
+  for (const priorRefundLine of priorRefundLines) {
+    for (const entry of parseCostLayerSnapshot(priorRefundLine.costLayerSnapshot)) {
+      if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
+      const available = allocationAvailability.get(entry.orderAllocationId) ?? []
+      // Qty-based, matching the shipment relief above, so allocation availability
+      // tracking is consistent and order-independent in total relieved qty (scjz.21).
+      allocationAvailability.set(
+        entry.orderAllocationId,
+        reduceSnapshotByQty(available, entry.qty),
+      )
+    }
+  }
+  return allocationAvailability
+}
+
+/**
+ * The cost of a shipment whose lines carry no snapshot and no batch amount, taken from its order's allocation rows.
+ * Consumes `allocationAvailability`; throws when the layers do not cover a line. Shared with the preview.
+ */
+export function takeLegacyShipmentCost(
+  shipment: { orderId: string; warehouseId: string; lines: Array<{ id: string; lineId: string; productId: string | null; qty: Prisma.Decimal | number }> },
+  orderAllocations: Array<{ id: string; orderId: string; lineId: string; productId: string; warehouseId: string }>,
+  allocationAvailability: Map<string, CostLayerSnapshotEntry[]>,
+): CostLayerSnapshotEntry[] {
+  const shipmentCostSnapshot: CostLayerSnapshotEntry[] = []
+  for (const sl of shipment.lines) {
+    let remainingQty = Number(sl.qty)
+    const matchingAllocations = orderAllocations.filter((allocation) => (
+      allocation.orderId === shipment.orderId
+      && allocation.lineId === sl.lineId
+      && allocation.productId === sl.productId
+      && allocation.warehouseId === shipment.warehouseId
+    ))
+
+    for (const allocation of matchingAllocations) {
+      if (remainingQty <= 0) break
+      const availableEntries = allocationAvailability.get(allocation.id) ?? []
+      const consumed = takeFromSnapshotEntries(availableEntries, remainingQty, {
+        orderAllocationId: allocation.id,
+        shipmentLineId: sl.id,
+        source: 'shipment',
+      })
+      shipmentCostSnapshot.push(...consumed.taken)
+      remainingQty = consumed.remainingQty
+      allocationAvailability.set(
+        allocation.id,
+        reduceSnapshotByCostLayer(
+          availableEntries,
+          consumed.taken.map((entry) => ({ costLayerId: entry.costLayerId, qty: entry.qty })),
+        ),
+      )
+    }
+
+    if (remainingQty > 0.0000001) {
+      throw new Error(`Missing allocated cost layers for shipment line ${sl.id}`)
+    }
+  }
+  return shipmentCostSnapshot
+}
+
 export type PendingSyncLogParams = {
   type: 'DAILY_BATCH_REVENUE_DEFERRAL' | 'DAILY_BATCH_INVENTORY_ALLOC' | 'DAILY_BATCH_GROUP_B' | 'DAILY_BATCH_INVENTORY_RECONCILIATION' | 'DAILY_BATCH_COGS_RECONCILIATION' | 'DAILY_BATCH_TRANSIT_RECONCILIATION' | 'DAILY_BATCH_GRIR_RECLASS'
   referenceId: string
@@ -2683,41 +2772,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         }
       }
 
-      const allocationAvailability = new Map<string, CostLayerSnapshotEntry[]>()
-      for (const allocation of orderAllocations) {
-        allocationAvailability.set(
-          allocation.id,
-          parseCostLayerSnapshot(allocation.costLayerSnapshot),
-        )
-      }
-
-      for (const priorShipmentLine of priorShipmentLines) {
-        for (const entry of parseCostLayerSnapshot(priorShipmentLine.costLayerSnapshot)) {
-          if (!entry.orderAllocationId) continue
-          const available = allocationAvailability.get(entry.orderAllocationId) ?? []
-          // Relieve the allocation contra by QTY, not by exact costLayerId: a
-          // dispatch consumes FIFO-oldest layers that can differ from the layers
-          // the allocation pinned, so a costLayerId match would strand the
-          // Allocated-Inventory contra (cogs-audit scjz.21).
-          allocationAvailability.set(
-            entry.orderAllocationId,
-            reduceSnapshotByQty(available, entry.qty),
-          )
-        }
-      }
-
-      for (const priorRefundLine of priorRefundLines) {
-        for (const entry of parseCostLayerSnapshot(priorRefundLine.costLayerSnapshot)) {
-          if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
-          const available = allocationAvailability.get(entry.orderAllocationId) ?? []
-          // Qty-based, matching the shipment relief above, so allocation availability
-          // tracking is consistent and order-independent in total relieved qty (scjz.21).
-          allocationAvailability.set(
-            entry.orderAllocationId,
-            reduceSnapshotByQty(available, entry.qty),
-          )
-        }
-      }
+      const allocationAvailability = buildAllocationAvailability(orderAllocations, priorShipmentLines, priorRefundLines)
 
       // What Group A2 debited for each shipment's units, read from the committed allocation entries under the locks held
       // here, only for a shipment carrying a late landed cost (see group-b-late-cost-transit.ts). A private copy of the
@@ -2943,39 +2998,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           // If no pre-computed COGS and no snapshots, fall back to the
           // legacy allocation-based consumption path for backward compat.
           if (!hasPrecomputedSnapshots && precomputedCogs.lte(0)) {
-            const shipmentCostSnapshot: CostLayerSnapshotEntry[] = []
-            for (const sl of shipment.lines) {
-              let remainingQty = Number(sl.qty)
-              const matchingAllocations = orderAllocations.filter((allocation) => (
-                allocation.orderId === shipment.orderId
-                && allocation.lineId === sl.lineId
-                && allocation.productId === sl.productId
-                && allocation.warehouseId === shipment.warehouseId
-              ))
-
-              for (const allocation of matchingAllocations) {
-                if (remainingQty <= 0) break
-                const availableEntries = allocationAvailability.get(allocation.id) ?? []
-                const consumed = takeFromSnapshotEntries(availableEntries, remainingQty, {
-                  orderAllocationId: allocation.id,
-                  shipmentLineId: sl.id,
-                  source: 'shipment',
-                })
-                shipmentCostSnapshot.push(...consumed.taken)
-                remainingQty = consumed.remainingQty
-                allocationAvailability.set(
-                  allocation.id,
-                  reduceSnapshotByCostLayer(
-                    availableEntries,
-                    consumed.taken.map((entry) => ({ costLayerId: entry.costLayerId, qty: entry.qty })),
-                  ),
-                )
-              }
-
-              if (remainingQty > 0.0000001) {
-                throw new Error(`Missing allocated cost layers for shipment line ${sl.id}`)
-              }
-            }
+            const shipmentCostSnapshot = takeLegacyShipmentCost(shipment, orderAllocations, allocationAvailability)
 
             // o3d-sidy: the allocation snapshots are rewritten in place by the same revaluation.
             refuseNegativeBasisShipmentCogs(negativeBasisOrder, shipment.id, shipmentCostSnapshot)

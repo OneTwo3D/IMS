@@ -392,3 +392,68 @@ test('the preview fills the A2 slot a refused order frees, as the run does', { s
     else process.env.XERO_DAILY_BATCH_LIMIT = previous
   }
 })
+
+/** The refusal lines of a fresh preview that name this order. */
+async function previewRefusalsNaming(orderId: string) {
+  const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+  const { db } = await import('@/lib/db')
+  const number = (await db.salesOrder.findUniqueOrThrow({ where: { id: orderId } })).orderNumber!
+  return ((await getXeroDailyBatchPreview({ force: true })).refusals ?? []).filter((line) => line.includes(number))
+}
+
+test('the preview skips a later shipment of an order whose pre-payment shipment is refused, as the run does', { skip }, async () => {
+  const { db } = await import('@/lib/db')
+  const orderId = await seedGoodsOrder('skip-as-unit', { shippedOn: ['2026-04-01', '2026-04-01'] })
+  const first = await db.shipmentLine.findFirstOrThrow({ where: { shipment: { orderId } }, orderBy: { shipment: { createdAt: 'asc' } } })
+  const [entry] = first.costLayerSnapshot as Array<Record<string, unknown>>
+  await db.shipmentLine.update({ where: { id: first.id }, data: { costLayerSnapshot: [{ ...entry, unitCostBase: '-4.000000' }] } })
+  const previous = process.env.XERO_DAILY_BATCH_LIMIT
+  // One shipment a window, so the second one is only reached by a further pass.
+  process.env.XERO_DAILY_BATCH_LIMIT = '1'
+  try {
+    const previewed = await previewedGoods([orderId])
+    assert.deepEqual(previewed, { a2: [], b: [] })
+    const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+    await runDailyBatchSync()
+    assert.deepEqual(await postedGoods([orderId]), previewed)
+  } finally {
+    if (previous === undefined) delete process.env.XERO_DAILY_BATCH_LIMIT
+    else process.env.XERO_DAILY_BATCH_LIMIT = previous
+  }
+})
+
+/** A goods order through A1 and A2 whose one shipment carries no line snapshot and no batch amount. */
+async function seedLegacyShipment(label: string, pinned: boolean) {
+  const { db } = await import('@/lib/db')
+  const orderId = await seedGoodsOrder(label, {
+    shippedOn: ['2026-04-05'],
+    data: { revenueDeferredDate: new Date('2026-04-02T12:00:00.000Z'), unearnedRevenueAmount: 10, inventoryAllocatedDate: new Date('2026-04-02T12:00:00.000Z'), allocationBatchAmount: 4 },
+  })
+  const line = await db.shipmentLine.findFirstOrThrow({ where: { shipment: { orderId } } })
+  if (pinned) await db.orderAllocation.updateMany({ where: { orderId }, data: { costLayerSnapshot: line.costLayerSnapshot! } })
+  await db.shipmentLine.update({ where: { id: line.id }, data: { costLayerSnapshot: [] } })
+  return orderId
+}
+
+test('the preview costs a shipment with no snapshot from its allocation, and leaves out one the run cannot cost', { skip }, async () => {
+  const pinned = await seedLegacyShipment('legacy-pinned', true)
+  const uncovered = await seedLegacyShipment('legacy-uncovered', false)
+  // The same, shipped before payment and not yet deferred: it must stay out of A1 and A2 as well.
+  const direct = await seedGoodsOrder('legacy-direct', { shippedOn: ['2026-04-01'] })
+  const { db } = await import('@/lib/db')
+  await db.shipmentLine.updateMany({ where: { shipment: { orderId: direct } }, data: { costLayerSnapshot: [] } })
+  const ids = [pinned, uncovered, direct]
+
+  const previewed = await previewedGoods(ids)
+  assert.deepEqual(previewed.b, [`${pinned} revenue=10 cogs=4`])
+  assert.deepEqual(previewed.a2, [])
+  for (const orderId of [uncovered, direct]) {
+    assert.ok((await previewRefusalsNaming(orderId)).some((line) => /Missing allocated cost layers/.test(line)), 'and names the order it leaves out')
+  }
+
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  await runDailyBatchSync()
+  const shipments = await db.shipment.findMany({ where: { orderId: { in: ids }, shipmentJournalDate: { not: null } } })
+  assert.deepEqual(shipments.map((shipment) => `${shipment.orderId} revenue=${Number(shipment.revenueRecognizedAmount)} cogs=${Number(shipment.cogsBatchAmount)}`), previewed.b)
+  assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: direct } })).revenueDeferredDate, null)
+})
