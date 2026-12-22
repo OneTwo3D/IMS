@@ -484,6 +484,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'Unearned-revenue account resolution. Ledger account.',
   },
   {
+    file: 'scripts/lib/woo-import-driver.ts',
+    figures: ['revenue'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Not a figure: `revenue` is the Xero flag saying a tax type may be applied to revenue, set on the tax-rate list the WooCommerce import rehearsal stores in its throwaway database. The file computes and shows no revenue.',
+  },
+  {
     file: 'lib/cost-layers.ts',
     figures: ['revenueDeferredDate'],
     treatment: 'not-refund-sensitive',

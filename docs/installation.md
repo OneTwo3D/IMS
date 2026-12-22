@@ -2620,7 +2620,7 @@ For example `{"300": {"name": "DE IOSS", "ratePct": 19, "accountingTaxType": "TA
 
 **The deployment's VAT settings (`--vat-settings <file>`, with `--accounting xero`).** The throwaway database has no IOSS or DDP VAT accounts, no reverse-charge sales tax type and no stored Xero tax-rate list, so without this file every IOSS / DDP scheme order is held whatever the deployment would do, and its verdict is not evidence. Write the values from the deployment's Settings > Accounting screen into a JSON file (it holds no secret; nothing is read from a live database):
 
-```json
+```text
 {
   "salesAccount": "200",
   "shippingAccount": "210",
