@@ -9,6 +9,8 @@ import {
   transferLineOutstandingQty,
   type TransferLineLandedQty,
 } from '@/lib/domain/inventory/transfer-landed-quantity'
+import { releaseReservedForTransferInTx } from '@/lib/domain/inventory/transfer-reserved-release'
+import type { ReservedRelease, ReservedStockPolicy } from '@/lib/domain/inventory/transfer-reserved-types'
 import { validateSkipWmsGoodsIn } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { lockWmsAsnLineMapsForTransferLines } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { isStockMovementIdempotencyConflict } from '@/lib/domain/inventory/stock-movement-idempotency'
@@ -50,7 +52,15 @@ export const TRANSFER_SELECT = {
   },
 } as const
 
-export async function dispatchTransferInTx(tx: Prisma.TransactionClient, id: string): Promise<void> {
+/**
+ * `reservedStock` (off by default: reserved units are refused) lets the dispatch take units reserved for sales orders, releasing the reservations in
+ * this transaction. It returns what was released. See lib/domain/inventory/transfer-reserved-release.ts.
+ */
+export async function dispatchTransferInTx(
+  tx: Prisma.TransactionClient,
+  id: string,
+  options?: { reservedStock?: ReservedStockPolicy },
+): Promise<ReservedRelease[]> {
   // Lock the transfer row to prevent concurrent dispatch
   await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
   const transfer = await tx.stockTransfer.findUnique({
@@ -72,6 +82,16 @@ export async function dispatchTransferInTx(tx: Prisma.TransactionClient, id: str
   if (transfer.lines.length === 0) {
     throw new Error('Cannot dispatch a transfer with no lines.')
   }
+
+  // Before the stock-level lock: the release locks sales_orders first.
+  const releases = options?.reservedStock
+    ? await releaseReservedForTransferInTx(tx, {
+      id,
+      reference: transfer.reference,
+      fromWarehouseId: transfer.fromWarehouseId,
+      lines: transfer.lines.map((l) => ({ productId: l.productId, sku: l.sku, qty: Number(l.qty) })),
+    }, options.reservedStock)
+    : []
 
   // Lock stock levels for all affected products in the source warehouse
   const productIds = transfer.lines.map((l) => l.productId)
@@ -191,6 +211,7 @@ export async function dispatchTransferInTx(tx: Prisma.TransactionClient, id: str
     data: { status: 'IN_TRANSIT', dispatchedAt: new Date() },
   })
   if (updated.count === 0) throw new Error('Transfer was already dispatched')
+  return releases
 }
 
 /**

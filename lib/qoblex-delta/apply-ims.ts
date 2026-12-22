@@ -250,20 +250,24 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         if (!created.success || !created.transfer) return fail(`could not create the transfer: ${created.message ?? 'refused'}`)
         transfer = { id: created.transfer.id, status: 'DRAFT' }
       }
+      let note: string | undefined
       if (transfer.status === 'DRAFT') {
+        // The system actor confirms the release of reserved units itself: the move has already happened in Qoblex.
         const dispatched = await dispatchTransfer(transfer.id, system)
         if (!dispatched.success) return fail(`could not dispatch the transfer: ${dispatched.message ?? 'refused'}`)
+        const released = dispatched.releasedReservations ?? []
+        if (released.length > 0) note = `released reserved units from order(s) ${released.map((r) => `${r.orderRef} (${r.qty} x ${r.sku})`).join(', ')}`
         transfer.status = 'IN_TRANSIT'
       }
       if (transfer.status === 'IN_TRANSIT') {
         const received = await receiveTransfer(transfer.id, system)
-        if (!received.success) return fail(`could not receive the transfer: ${received.message ?? 'refused'}`)
+        if (!received.success) return fail(`could not receive the transfer: ${received.message ?? 'refused'}${note ? ` (dispatched; ${note})` : ''}`)
         transfer.status = 'RECEIVED'
       }
       if (transfer.status !== 'RECEIVED') return fail(`the IMS transfer ${reference} is ${transfer.status}`)
       await record(db, 'transfer', rec.sourceId, revision, reference)
       await log('STOCK_TRANSFER', transfer.id, 'qoblex_delta_transfer', `Qoblex transfer ${rec.number} copied as ${reference}`, { qoblexId: rec.sourceId })
-      return { ok: true, imsRef: reference }
+      return { ok: true, imsRef: reference, note }
     },
   }
 }

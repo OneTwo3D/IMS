@@ -11,7 +11,7 @@ import type { DeltaClass, DeltaRecord } from './types'
  *   - A port that throws or refuses fails that one record only; nothing else is held back and nothing is half-recorded as applied.
  *   - Transfers seen not to have left their source at the cut-off are RECORDED (an observation row), so a later completion can be copied.
  */
-export type PortResult = { ok: true; imsRef: string } | { ok: false; skip: boolean; reason: string }
+export type PortResult = { ok: true; imsRef: string; /** Reported as the outcome's reason although it was applied (e.g. a freight PO copied without revaluing a layer). */ note?: string } | { ok: false; skip: boolean; reason: string }
 
 export interface AppliedRow { sourceKind: string; sourceId: string; sourceRevision: string | null; imsRef: string | null }
 
@@ -108,7 +108,7 @@ export async function applyRecords(records: DeltaRecord[], ports: ApplyPorts, cu
         continue
       }
       const result = await ports[PORT_BY_CLASS[r.class as keyof typeof PORT_BY_CLASS]](r, revision)
-      if (result.ok) done(r, 'applied', null, result.imsRef)
+      if (result.ok) done(r, 'applied', result.note ?? null, result.imsRef)
       else done(r, result.skip ? 'skipped' : 'failed', result.reason)
     } catch (error) {
       // The message of an action refusal names a SKU, a reference or an amount, never a person; nothing is half-recorded because the ports record the row only after the write.
