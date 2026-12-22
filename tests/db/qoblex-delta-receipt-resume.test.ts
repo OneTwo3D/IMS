@@ -125,6 +125,27 @@ test('qoblex delta: resuming a committed receipt', { skip }, async (t) => {
     await resumes(rec, po.id)
   })
 
+  await t.test('a booked receipt whose order or SKU no longer matches anything fails for reconciliation; an unbooked one is skipped', async () => {
+    const { po, products: [a] } = await mkPo([5])
+    const rec = receipt(po.reference, [[a.sku, 2]])
+    await bookThenLoseTheRow(rec)
+    const other = await mkPo([5])
+    const changed: DeltaRecord[] = [
+      { ...rec, poNumber: `${run}-NO-SUCH-PO` },
+      { ...rec, lines: [{ sku: `${run}-unknown`, quantity: 2 }] },
+      { ...rec, lines: [{ sku: other.products[0].sku, quantity: 2 }] },
+    ]
+    for (const record of changed) {
+      const outcome = await apply(record)
+      assert.equal(outcome.status, 'failed', JSON.stringify(outcome))
+      assert.match(outcome.reason ?? '', /already booked.*reconcile/)
+      const unbooked = await apply({ ...record, sourceId: String(randomInt(1, 2 ** 47)) })
+      assert.equal(unbooked.status, 'skipped', JSON.stringify(unbooked))
+    }
+    assert.equal((await state(po.id)).receipts, 1)
+    assert.equal(await appliedRows(rec), 0)
+  })
+
   await t.test('another receipt of a completed order is still refused', async () => {
     const { po, products: [a] } = await mkPo([1])
     assert.equal((await apply(receipt(po.reference, [[a.sku, 1]]))).status, 'applied')
