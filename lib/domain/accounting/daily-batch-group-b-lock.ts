@@ -93,6 +93,14 @@ const GROUP_B_DIRECT_SHAPE = {
   },
 } satisfies Prisma.ShipmentWhereInput
 
+/**
+ * The paid shape for orders this run has still to defer or stamp: the same test without the two stamps Group A1 and
+ * Group A2 write first. The batch preview uses it for the orders its own run takes through them.
+ */
+export function groupBShipmentWhereAfterStamps(orderIds: string[]): Prisma.ShipmentWhereInput {
+  return { ...GROUP_B_PAID_SHAPE, order: { refundStatus: GROUP_B_PAID_SHAPE.order.refundStatus }, orderId: { in: orderIds } }
+}
+
 /** Both shapes (the probe's superset and the one the tests pin). */
 export const DAILY_BATCH_GROUP_B_SHIPMENT_WHERE = {
   OR: [GROUP_B_PAID_SHAPE, GROUP_B_DIRECT_SHAPE],

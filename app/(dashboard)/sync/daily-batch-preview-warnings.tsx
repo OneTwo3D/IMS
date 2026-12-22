@@ -24,3 +24,22 @@ export function DailyBatchPreviewWarnings({ warnings }: { warnings?: readonly st
     </div>
   )
 }
+
+/** The orders the next run will refuse: they are left out of the figures, and each line says why. */
+export function DailyBatchPreviewRefusals({ refusals }: { refusals?: readonly string[] }) {
+  if (!refusals || refusals.length === 0) return null
+  return (
+    <div
+      role="alert"
+      data-testid="daily-batch-preview-refusals"
+      className="mb-3 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
+    >
+      <p className="font-medium">Not included: the next run will not process these</p>
+      <ul className="mt-1 list-disc space-y-1 pl-4">
+        {refusals.map((refusal) => (
+          <li key={refusal}>{refusal}</li>
+        ))}
+      </ul>
+    </div>
+  )
+}

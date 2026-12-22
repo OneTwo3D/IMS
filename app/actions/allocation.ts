@@ -435,6 +435,9 @@ export async function autoAllocateOrder(
     requireStatusUnderLock?: readonly SalesOrderStatus[]
     // SO-to-PO pegging: the receipt's peg pass. See AllocateSalesOrderInput.capPeggedLines.
     capPeggedLines?: boolean
+    // The passes that follow a stock increase set this: a run that allocated nothing (an overlapping repeat of the same
+    // booking finds the order already allocated) writes no "Auto-allocated" entry and reports `unchanged`.
+    logOnlyIfChanged?: boolean
   },
 ): Promise<{
   success: boolean
@@ -460,6 +463,8 @@ export async function autoAllocateOrder(
   // no-op: committed:false, failed:false, no error — callers must count it as neither done nor failed.
   skipped?: boolean
   skippedStatus?: SalesOrderStatus
+  /** Only with logOnlyIfChanged: the run succeeded but allocated nothing. */
+  unchanged?: boolean
 }> {
   // o3d-67y: distinguish a rolled-back allocation transaction (reservations stale) from a POST-commit throw
   // (revalidate / stock-sync enqueue) that leaves reservations already correct. Only the former is a
@@ -512,7 +517,8 @@ export async function autoAllocateOrder(
     // recovery, which runs the same allocation inside its own transaction and so cannot reach it
     // through this function.
     const activity = describeAllocationAttempt(allocationResult)
-    if (activity) {
+    const repeated = options?.logOnlyIfChanged === true && allocationResult.unchanged === true && activity?.action === 'allocated'
+    if (activity && !repeated) {
       await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, tag: 'sales', ...activity })
     }
     if (!allocationResult.success) {
@@ -556,6 +562,7 @@ export async function autoAllocateOrder(
       unallocatedQty: allocationResult.unallocatedQty,
       backorderLineCount: allocationResult.backorderLineCount,
       committed: true,
+      ...(repeated ? { unchanged: true } : {}),
     }
   } catch (e) {
     // Flag a genuine stranding ONLY when the allocation transaction did not commit (it threw + rolled back,

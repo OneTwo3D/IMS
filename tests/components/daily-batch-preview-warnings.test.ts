@@ -4,7 +4,7 @@ import test from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
-import { DailyBatchPreviewWarnings } from '@/app/(dashboard)/sync/daily-batch-preview-warnings'
+import { DailyBatchPreviewRefusals, DailyBatchPreviewWarnings } from '@/app/(dashboard)/sync/daily-batch-preview-warnings'
 
 /**
  * o3d-3la07 (Codex round 1, medium): the daily-batch preview builds per-order `warnings` (D3, M6) and the Xero
@@ -39,4 +39,13 @@ test('the Xero daily-batch panel mounts the component with preview.warnings', ()
   const panelStart = source.indexOf('function DailyBatchPanel(')
   assert.ok(panelStart > 0 && source.indexOf('<DailyBatchPreviewWarnings', panelStart) > panelStart, 'inside DailyBatchPanel')
   assert.ok(source.includes("from './daily-batch-preview-warnings'"))
+})
+
+test('refusals get their own box, not the reversal heading, and nothing when there are none', () => {
+  const html = renderToStaticMarkup(React.createElement(DailyBatchPreviewRefusals, { refusals: ['Order SO-9: a negative cost basis'] }))
+  assert.match(html, /the next run will not process these/)
+  assert.match(html, /Order SO-9/)
+  assert.doesNotMatch(html, /cannot vouch/)
+  assert.equal(renderToStaticMarkup(React.createElement(DailyBatchPreviewRefusals, {})), '')
+  assert.ok(readFileSync('app/(dashboard)/sync/xero-client.tsx', 'utf8').includes('<DailyBatchPreviewRefusals refusals={preview.refusals} />'))
 })

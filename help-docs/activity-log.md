@@ -57,7 +57,7 @@ The activity log displays 50 entries per page. Use the pagination controls to na
 
 ### Sales
 - Order creation and status changes
-- Stock allocation and auto-allocation
+- Stock allocation and auto-allocation (when stock arrives, an order gets an **Auto-allocated** entry only if the run changed its allocation, so repeating the same booking adds none)
 - Shipment creation, status progression, and tracking
 - Dispatch and shipping
 - Refunds and credit notes
