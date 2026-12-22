@@ -2,6 +2,7 @@ import { Prisma, type PrismaClient, type StockMovementType } from '@/app/generat
 import { db } from '@/lib/db'
 import { INVENTORY_SNAPSHOT_FLOOR_LOCK_KEY } from '@/lib/db/advisory-locks'
 import { businessDateYmd } from '@/lib/business-date'
+import { getInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-errors'
 import { loadInTransitTransferValues, type InTransitTransferValue } from '@/lib/domain/inventory/transfer-in-transit-value'
 import {
   loadReservationSourceRows,
@@ -876,10 +877,17 @@ async function writeSnapshotRows(
       } as never) as Promise<unknown>
     ))
 
-    if ('$transaction' in client && typeof client.$transaction === 'function') {
-      await (client as SnapshotBatchTransactionClient).$transaction(operations)
-    } else {
-      await Promise.all(operations)
+    try {
+      if ('$transaction' in client && typeof client.$transaction === 'function') {
+        await (client as SnapshotBatchTransactionClient).$transaction(operations)
+      } else {
+        await Promise.all(operations)
+      }
+    } catch (error) {
+      // A CHECK rejection reaches the cron log and the backfill output in words an operator can act on.
+      const message = getInventoryConstraintMessage(error)
+      if (!message) throw error
+      throw new Error(message, { cause: error })
     }
   }
 

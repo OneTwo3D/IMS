@@ -1311,6 +1311,8 @@ model StockMovementBackfillAudit {
 /// row in place. Drift between StockLevel quantity and FIFO-layer remaining
 /// quantity is logged by the cron but snapshots still persist. These rows are
 /// point-in-time captures, not live relations back to StockMovement/CostLayer.
+/// The database also has five CHECK constraints (migration
+/// 20260528213500_inventory_snapshots_constraints; see docs/architecture.md).
 model InventorySnapshot {
   id           String   @id @default(cuid())
   snapshotDate DateTime @db.Date
