@@ -1286,6 +1286,94 @@ test('install.sh stops and drains the legacy launchers BEFORE every migration', 
   )
 })
 
+test('stop_legacy_launchers runs pm2 as the application user, never as root, and only where its home exists', () => {
+  const root = createTempDirSync('legacy-pm2-')
+  const bin = join(root, 'bin')
+  const app = join(root, 'app')
+  const log = join(root, 'calls.log')
+  mkdirSync(bin)
+  mkdirSync(app)
+  writeFileSync(join(bin, 'pm2'), `#!/bin/sh\necho "pm2 $* PM2_HOME=$PM2_HOME HOME=$HOME secret=\${INSTALL_SECRET:-none} cwd=$(pwd)" >> '${log}'\n[ "$1" != kill ] || [ ! -f '${root}/kill-fails' ]\n`, { mode: 0o755 })
+  const program = [
+    'set -euo pipefail',
+    `export PATH='${bin}':"$PATH" INSTALL_SECRET=leaked`,
+    `APP_USER=imsapp APP_NAME=ims APP_DIR='${app}'`,
+    `run_as_user() { echo "as $1" >> '${log}'; shift; "$@"; }`,
+    `systemctl() { echo "systemctl $*" >> '${log}'; }`,
+    'app_dir_pids() { :; }',
+    'success() { :; }; info() { :; }; warn() { echo "WARN $*"; }; die() { echo "DIE $*"; exit 1; }',
+    shellFunction(INSTALL_SOURCE, 'pm2_daemon_pids'),
+    shellFunction(INSTALL_SOURCE, 'stop_legacy_launchers'),
+    'stop_legacy_launchers',
+  ].join('\n')
+  const run = () => {
+    writeFileSync(log, '')
+    const output = execFileSync('bash', ['-c', program], { encoding: 'utf8' })
+    return { output, calls: readFileSync(log, 'utf8').trim().split('\n') }
+  }
+  try {
+    const none = run()
+    assert.deepEqual(none.calls, ['systemctl disable --now pm2-imsapp'], 'no PM2 home, so pm2 is not asked (asking spawns a daemon)')
+
+    mkdirSync(join(app, '.pm2'))
+    const env = `PM2_HOME=${app}/.pm2 HOME=${app} secret=none cwd=/`
+    const found = run()
+    assert.deepEqual(found.calls, ['systemctl disable --now pm2-imsapp', 'as imsapp', `pm2 delete ims ${env}`, 'as imsapp', `pm2 kill ${env}`])
+    assert.equal(found.output, '')
+
+    writeFileSync(join(root, 'kill-fails'), '')
+    assert.match(run().output, /WARN pm2 kill failed as imsapp/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stop_legacy_launchers stops a PM2 daemon that does not answer the application user, and refuses to go on while one runs', () => {
+  const root = createTempDirSync('legacy-pm2-daemon-')
+  const app = join(root, 'app')
+  mkdirSync(app)
+  // Titled as PM2 titles its daemon, started outside the app directory, so the working-directory sweep cannot see it.
+  const daemon = (home: string, ignoreTerm = false) => {
+    const child = spawn('bash', ['-c', `${ignoreTerm ? "trap '' TERM; " : ''}exec -a "PM2 v5.4.2: God Daemon (${home})" sleep 60`], { cwd: '/', stdio: 'ignore' })
+    const title = () => { try { return readFileSync(`/proc/${child.pid}/cmdline`, 'utf8') } catch { return '' } }
+    for (let i = 0; i < 200 && !title().startsWith('PM2 v'); i++) execFileSync('sleep', ['0.02'])
+    assert.match(title(), /^PM2 v/, 'precondition: the stand-in daemon carries the PM2 title')
+    return child
+  }
+  // A signalled child stays a zombie until this process reaps it; its command line is empty from then on.
+  const running = (child: ReturnType<typeof daemon>) => { try { return readFileSync(`/proc/${child.pid}/cmdline`, 'utf8') !== '' } catch { return false } }
+  const run = () => spawnSync('bash', ['-c', [
+    'set -euo pipefail',
+    `APP_USER=imsapp APP_NAME=ims APP_DIR='${app}' PM2_STOP_WAIT_SECONDS=2`,
+    // A pgrep that is missing or fails must not read as "no daemon".
+    'systemctl() { :; }; app_dir_pids() { :; }; pgrep() { return 127; }',
+    'success() { :; }; info() { :; }; warn() { echo "WARN $*"; }; die() { echo "DIE $*"; exit 1; }',
+    shellFunction(INSTALL_SOURCE, 'pm2_daemon_pids'),
+    shellFunction(INSTALL_SOURCE, 'stop_legacy_launchers'),
+    'stop_legacy_launchers',
+  ].join('\n')], { encoding: 'utf8' })
+  const children: Array<ReturnType<typeof daemon>> = []
+  try {
+    const other = daemon(join(root, 'other', '.pm2'))
+    const ours = daemon(join(app, '.pm2'))
+    children.push(other, ours)
+    const stopped = run()
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr)
+    assert.equal(running(ours), false, 'the daemon of this app is stopped')
+    assert.equal(running(other), true, 'a daemon of another PM2 home is left alone')
+
+    const stubborn = daemon(join(app, '.pm2'), true)
+    children.push(stubborn)
+    const refused = run()
+    assert.equal(refused.status, 1)
+    assert.match(refused.stdout, new RegExp(`DIE the PM2 daemon .* is still running \\(process ${stubborn.pid}\\)`))
+    assert.equal(running(stubborn), true, 'and it is not SIGKILLed, which would orphan the processes it manages')
+  } finally {
+    for (const child of children) child.kill('SIGKILL')
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // The exit-3 refusal, EXECUTED rather than read. `fence_db_connections` is extracted
 // verbatim from each script and run against a stub fence script that exits 3 — the code

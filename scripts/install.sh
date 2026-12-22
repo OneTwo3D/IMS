@@ -3751,6 +3751,21 @@ upgrade_in_place() {
   return 1
 }
 
+# Every PM2 daemon serving THIS app's PM2 home, whoever owns it and wherever it was started. PM2 titles
+# its daemon "PM2 v<version>: God Daemon (<PM2_HOME>)"; the home is compared as text, not as a pattern.
+pm2_daemon_pids() {
+  # /proc itself, not pgrep: a pgrep that is missing or fails looks like "no daemon". Unreadable is a failure, never an empty answer.
+  [[ -r /proc/self/cmdline ]] || return 1
+  local entry title app_real
+  app_real="$(readlink -f "${APP_DIR}" 2>/dev/null || echo "${APP_DIR}")"
+  for entry in /proc/[0-9]*; do
+    title=""
+    { IFS= read -r -d '' title < "${entry}/cmdline"; } 2>/dev/null || true
+    [[ "${title}" == *"God Daemon (${APP_DIR}/.pm2)"* || "${title}" == *"God Daemon (${app_real}/.pm2)"* ]] && echo "${entry#/proc/}"
+  done
+  return 0
+}
+
 # STOP AND DRAIN THE LAUNCHERS THE UNIT FILE DOES NOT COVER, before the migration rather
 # than after it. This block used to live next to the systemd unit install — AFTER the
 # schema had moved — so on a PM2 installation the old binary was still serving for the
@@ -3761,12 +3776,34 @@ stop_legacy_launchers() {
     # and the AssertPathExists drop-in only fences ${APP_NAME}.service.
     systemctl disable --now "pm2-${APP_USER}" >/dev/null 2>&1 || true
   fi
-  if command -v pm2 >/dev/null 2>&1; then
-    env PM2_HOME="${APP_DIR}/.pm2" pm2 delete "${APP_NAME}" >/dev/null 2>&1 || true
-    env PM2_HOME="${APP_DIR}/.pm2" pm2 kill >/dev/null 2>&1 || true
+  # PM2 reads its dump, module list and socket paths out of PM2_HOME, which ${APP_USER} owns, so it
+  # runs AS ${APP_USER} and never as root, with none of this run's environment (that account can read
+  # it). Only when that home exists: asking pm2 anything spawns a daemon. The daemon's working
+  # directory need not be the app directory, so the process sweep below cannot be relied on for it.
+  if [[ -d "${APP_DIR}/.pm2" ]] && command -v pm2 >/dev/null 2>&1; then
+    local -a as_app=(env -i "PATH=${PATH}" "HOME=${APP_DIR}" "PM2_HOME=${APP_DIR}/.pm2")
+    ( cd / && run_as_user "${APP_USER}" "${as_app[@]}" pm2 delete "${APP_NAME}" ) >/dev/null 2>&1 || true
+    ( cd / && run_as_user "${APP_USER}" "${as_app[@]}" pm2 kill ) >/dev/null 2>&1 \
+      || warn "pm2 kill failed as ${APP_USER}; stopping the PM2 daemon by signal instead, if one is running."
   fi
 
   local pids pid still
+  # A daemon an earlier installer started as root does not answer ${APP_USER}. SIGTERM makes PM2 stop its
+  # processes and then itself. It is never SIGKILLed: that would leave those processes running with nothing
+  # to find them by, so a daemon that stays is a refusal.
+  still="$(pm2_daemon_pids)" || die "cannot read /proc, so whether an old PM2 daemon is still serving is unknown. Make /proc readable, then run this again."
+  if [[ -n "${still}" ]]; then
+    info "Stopping the PM2 daemon for ${APP_DIR}/.pm2: ${still//$'\n'/ }"
+    for pid in ${still}; do kill "${pid}" 2>/dev/null || true; done
+    for _ in $(seq 1 "${PM2_STOP_WAIT_SECONDS:-20}"); do
+      sleep 1
+      still="$(pm2_daemon_pids)" || die "cannot read /proc, so whether an old PM2 daemon is still serving is unknown. Make /proc readable, then run this again."
+      [[ -z "${still}" ]] && break
+    done
+    [[ -z "${still}" ]] || die \
+      "the PM2 daemon for ${APP_DIR}/.pm2 is still running (process ${still//$'\n'/ }), so the old application may still be serving. Stop it (as the user that owns it: PM2_HOME=${APP_DIR}/.pm2 pm2 kill), then run this again."
+  fi
+
   pids="$(app_dir_pids)"
   [[ -n "${pids}" ]] || { success "No legacy launcher and no stray app-directory process."; return 0; }
 

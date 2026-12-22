@@ -172,6 +172,16 @@ The database and the invariant report intentionally overlap on core quantity int
 
 The CHECK constraints prevent new bad writes. The invariant report remains the read-only backstop for historical drift, manual SQL damage, and rollout verification.
 
+`inventory_snapshots` has its own CHECK constraints. They have no invariant code, and Prisma's schema cannot express them. `lib/domain/inventory/prisma-errors.ts` maps each to an operator message, which the snapshot writer (daily cron and backfill) raises instead of the database error. Rows are written in batches of 1000, each in one transaction, so one rejected row discards its whole batch and stops the run.
+
+| Database CHECK Constraint | Rule |
+|---|---|
+| `inventory_snapshots_qty_nonnegative` | `qty >= 0` |
+| `inventory_snapshots_value_base_nonnegative` | `valueBase >= 0` |
+| `inventory_snapshots_unit_cost_nonnegative` | `unitCostBase` is null or `>= 0` |
+| `inventory_snapshots_unit_cost_qty_consistency` | `qty > 0` with a `unitCostBase`, or `qty = 0` without one |
+| `inventory_snapshots_snapshot_date_range` | `snapshotDate` from 2020-01-01 to 2100-01-01 inclusive |
+
 ### Allocation debit pass history check
 
 `sales_order_allocation_passes_do_not_account_for_amount` (accounting invariant report) checks every sales order, of any status and age, whose recorded Group A2 debit (`allocationBatchAmount`) is above zero against its pass history (`allocationBatchPasses`, written only by `buildAllocationDebitOrderUpdate` in `lib/domain/accounting/allocation-debit-passes.ts`, read with the same module's parser and sum). The history must sum to the amount within half a penny (0.005); otherwise the debit cannot be proved and a refund or reversal against it credits nothing. Orders with a null amount (including those cleared by the un-stage helper) are out of scope. Populations and severities:

@@ -10,9 +10,9 @@ import { formatFinancialYearEnd } from '@/lib/domain/accounting/financial-year'
 import { getXeroSettings } from './settings'
 import { xeroGet, xeroGetCached } from './api'
 import { getGrantedScopes } from './auth'
-import { fetchXeroChartOfAccounts, storeChartOfAccounts, type XeroChartAccount } from './accounts'
+import { fetchXeroChartOfAccounts, storeChartOfAccounts, xeroAnsweredBy, type XeroChartAccount } from './accounts'
 import { blockingScopeForTrialBalance, trialBalanceScopeError } from './scopes'
-import { captureXeroConnection, withXeroConnectionFence } from './connection-fence'
+import { captureXeroConnection, withXeroConnectionFence, XERO_CONNECTION_CHANGED_MESSAGE } from './connection-fence'
 import { xeroTrialBalanceRef } from './account-balance-refs'
 import { XERO_BALANCE_SNAPSHOT_LAST_SUCCESS_SETTING } from '@/lib/ops/read-sync-liveness-constants'
 
@@ -378,7 +378,12 @@ export function configuredAccountCodes(settings: Pick<Awaited<ReturnType<typeof 
     .filter((code): code is string => code.length > 0)
 }
 
-async function getXeroOrganisation(): Promise<{ baseCurrency: string | null; financialYearEnd: string | null }> {
+async function getXeroOrganisation(): Promise<{
+  baseCurrency: string | null
+  financialYearEnd: string | null
+  /** Who answered, when Xero answered: the caller checks it against the captured connection. */
+  answeredBy: { tenantId?: string; connectionGeneration?: string | null } | null
+}> {
   try {
     const res = await xeroGetCached<XeroOrganisationResponse>('Organisation')
     const organisations = res.data?.Organisations ?? res.data?.Organisation ?? []
@@ -386,9 +391,10 @@ async function getXeroOrganisation(): Promise<{ baseCurrency: string | null; fin
     return {
       baseCurrency: organisation?.BaseCurrency?.trim().toUpperCase() ?? null,
       financialYearEnd: formatFinancialYearEnd(organisation?.FinancialYearEndMonth, organisation?.FinancialYearEndDay),
+      answeredBy: res.ok ? res : null,
     }
   } catch {
-    return { baseCurrency: null, financialYearEnd: null }
+    return { baseCurrency: null, financialYearEnd: null, answeredBy: null }
   }
 }
 
@@ -523,6 +529,9 @@ export async function syncXeroAccountBalanceSnapshots(
     return { fetched: 0, persisted: 0, skipped: 0, errors: [trialBalanceScopeError(blockingScope)] }
   }
   const [settings, baseCurrency, xeroOrganisation] = await Promise.all([getXeroSettings(), getBaseCurrencyCode(), getXeroOrganisation()])
+  // Every read below is checked against the captured connection, and before anything it says is acted on.
+  const changed = { fetched: 0, persisted: 0, skipped: 0, errors: [XERO_CONNECTION_CHANGED_MESSAGE] }
+  if (xeroOrganisation.answeredBy && !xeroAnsweredBy(connection, xeroOrganisation.answeredBy)) return changed
   const xeroBaseCurrency = xeroOrganisation.baseCurrency
   if (!xeroBaseCurrency) {
     return { fetched: 0, persisted: 0, skipped: 0, errors: ['Could not determine the connected Xero organisation base currency.'] }
@@ -545,6 +554,7 @@ export async function syncXeroAccountBalanceSnapshots(
   // account while the report is in flight is refused rather than attached to the wrong account.
   const chartBefore = await fetchXeroChartOfAccounts()
   if (!chartBefore.ok) return { fetched: 0, persisted: 0, skipped: 0, errors: [`Failed to fetch the current Xero chart of accounts: ${chartBefore.error}`] }
+  if (!xeroAnsweredBy(connection, chartBefore)) return changed
   let res
   try {
     // xeroGet routes through connectorFetch, which applies the connector
@@ -556,12 +566,14 @@ export async function syncXeroAccountBalanceSnapshots(
   if (!res.ok || !res.data) {
     return { fetched: 0, persisted: 0, skipped: 0, errors: [res.error ?? 'Failed to fetch Xero trial balance'] }
   }
+  if (!xeroAnsweredBy(connection, res)) return changed
 
   // WHICH accounts: resolved against the CURRENT Xero chart, fetched here (GET only), not the locally stored one, which may be
   // stale after a code was reassigned. A configured code must be held by exactly one ACTIVE account; otherwise nothing is stored
   // for it. The same fetch refreshes the local chart below, in the same fenced transaction as the balances.
   const chart = await fetchXeroChartOfAccounts()
   if (!chart.ok) return { fetched: 0, persisted: 0, skipped: 0, errors: [`Failed to fetch the current Xero chart of accounts: ${chart.error}`] }
+  if (!xeroAnsweredBy(connection, chart)) return changed
   const { accounts, errors: chartErrors } = resolveConfiguredAccountsStable([...new Set(requestedCodes)], chartBefore.accounts, chart.accounts)
   const dateProblem = trialBalanceDateProblem(res.data, balanceDate)
   if (dateProblem) return { fetched: 0, persisted: 0, skipped: 0, errors: [dateProblem] }

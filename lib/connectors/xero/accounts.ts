@@ -8,7 +8,7 @@ import { xeroGet, xeroGetCached } from './api'
 import { refreshXeroBooksLockDate } from './books-lock-date'
 import { getSettingValue } from '@/lib/settings-store'
 import { XERO_CHART_OF_ACCOUNTS_LAST_SUCCESS_SETTING } from '@/lib/ops/read-sync-liveness-constants'
-import { captureXeroConnection, withXeroConnectionFence, XERO_CONNECTION_CHANGED_MESSAGE } from './connection-fence'
+import { captureXeroConnection, withXeroConnectionFence, XERO_CONNECTION_CHANGED_MESSAGE, type XeroConnectionStamp } from './connection-fence'
 
 const XERO_CONNECTOR = 'xero'
 
@@ -25,6 +25,18 @@ type AccountingAccountResponse = {
 }
 
 export type XeroChartAccount = AccountingAccountResponse['Accounts'][number]
+
+/**
+ * Whether a Xero response was answered by the connection captured before the request. The write fence alone cannot see
+ * "nothing bound, B answers, nothing bound": it reads null both times. So there must have been a connection to capture, and the
+ * one that ANSWERED must be it.
+ */
+export function xeroAnsweredBy(
+  captured: XeroConnectionStamp | null,
+  response: { tenantId?: string; connectionGeneration?: string | null },
+): boolean {
+  return captured !== null && response.tenantId === captured.tenantId && (response.connectionGeneration ?? null) === captured.connectionGeneration
+}
 
 /** GET the current chart of accounts (read only). */
 export async function fetchXeroChartOfAccounts(): Promise<
@@ -127,9 +139,7 @@ export async function syncChartOfAccounts(
   const connection = await captureXeroConnection()
   const fetched = await fetchXeroChartOfAccounts()
   if (!fetched.ok) return { synced: 0, errors: [fetched.error] }
-  // The fence alone cannot see "nothing bound, B answers, nothing bound": it reads null both times. So there must have been a
-  // connection to capture, and the one that ANSWERED must be it.
-  if (!connection || fetched.tenantId !== connection.tenantId || fetched.connectionGeneration !== connection.connectionGeneration) {
+  if (!xeroAnsweredBy(connection, fetched)) {
     return { synced: 0, errors: [XERO_CONNECTION_CHANGED_MESSAGE] }
   }
   const scheduled = options.recordScheduledSuccess === true
