@@ -157,9 +157,10 @@ export async function allocateBackordersForProducts(
         // lock so an order that moved to ON_HOLD (or past PROCESSING) in that window is skipped rather
         // than silently re-reserved. A skip returns no error, so it is counted as neither done nor failed.
         requireStatusUnderLock: BACKORDER_ELIGIBLE_STATUSES,
+        logOnlyIfChanged: true,
       })
       for (const productId of res.syncProductIds ?? []) syncProductIds.add(productId)
-      if (res.success && (res.allocationCount ?? 0) > 0) {
+      if (res.success && (res.allocationCount ?? 0) > 0 && !res.unchanged) {
         result.allocated += 1
         result.orderIds.push(order.id)
       } else if (res.skipped) {

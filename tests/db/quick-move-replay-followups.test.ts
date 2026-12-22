@@ -141,6 +141,50 @@ test('repeated quick move and bulk adjustment: follow-ups and logging', { skip }
     assert.equal(await db.activityLog.count({ where: { entityId: transfer.id, action: 'quick_moved' } }), 0)
   })
 
+  const autoAllocated = async (orderId: string, transferId: string) => ({
+    order: await db.activityLog.count({ where: { entityId: orderId, action: 'allocated' } }),
+    pass: await db.activityLog.count({ where: { entityId: transferId, action: 'backorder_allocated' } }),
+  })
+
+  await t.test('two overlapping repeats of one move write one Auto-allocated entry', async () => {
+    const { from, to, product, order } = await seed('overlap')
+    const requestKey = randomUUID()
+    const transfer = await commitMoveOnly(requestKey, from.id, to.id, product.id, 4)
+    const input = { requestKey, fromWarehouseId: from.id, toWarehouseId: to.id, lines: [{ productId: product.id, qty: 4 }] }
+
+    // Hold the order's row until both repeats are queued on it, so both have chosen it as needing stock.
+    let repeats: Promise<unknown> | null = null
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM sales_orders WHERE id = ${order.id} FOR UPDATE`
+      repeats = Promise.all([quickMove(input), quickMove(input)])
+      let waiting = 0
+      for (let i = 0; i < 200 && waiting < 2; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        const rows = await db.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`
+        waiting = rows[0].n
+      }
+      assert.equal(waiting, 2, 'PRECONDITION: both repeats reached the order')
+    }, { timeout: 30_000 })
+    await repeats
+
+    assert.equal(await allocated(order.id), 3)
+    assert.deepEqual(await autoAllocated(order.id, transfer.id), { order: 1, pass: 1 })
+  })
+
+  await t.test('a repeat on an order still short of stock adds no Auto-allocated entry', async () => {
+    const { from, to, product, order } = await seed('short')
+    const requestKey = randomUUID()
+    const transfer = await commitMoveOnly(requestKey, from.id, to.id, product.id, 2)
+    const input = { requestKey, fromWarehouseId: from.id, toWarehouseId: to.id, lines: [{ productId: product.id, qty: 2 }] }
+
+    await quickMove(input)
+    assert.equal(await allocated(order.id), 2)
+    assert.deepEqual(await autoAllocated(order.id, transfer.id), { order: 1, pass: 1 })
+    await quickMove(input)
+    assert.equal(await allocated(order.id), 2)
+    assert.deepEqual(await autoAllocated(order.id, transfer.id), { order: 1, pass: 1 })
+  })
+
   await t.test('a reused key with different content runs nothing', async () => {
     const { from, to, product, order } = await seed('conflict')
     const requestKey = randomUUID()

@@ -67,9 +67,10 @@ export async function allocatePeggedOrdersForProducts(
         refuseIfCommittedShipmentsExist: true,
         requireStatusUnderLock: PEG_HOLDING_ORDER_STATUSES,
         capPeggedLines: true,
+        logOnlyIfChanged: true,
       })
       if (res.skipped) result.skipped += 1
-      else if (res.success && (res.allocationCount ?? 0) > 0) {
+      else if (res.success && (res.allocationCount ?? 0) > 0 && !res.unchanged) {
         result.allocated += 1
         result.orderIds.push(orderId)
       } else if (res.error && res.error !== 'No stock available for allocation' && res.error !== 'Order has existing shipments; reallocation refused') {

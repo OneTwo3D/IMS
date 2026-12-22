@@ -246,6 +246,8 @@ export type AllocateSalesOrderResult = {
   skipped?: boolean
   // o3d-6ab: the under-lock status that caused the skip, for logging/telemetry.
   skippedStatus?: SalesOrderStatus
+  /** True when the run computed the set the order already held and moved no status: it allocated nothing. */
+  unchanged?: boolean
 }
 
 export type AllocationUnallocatedLine = Pick<
@@ -5110,7 +5112,8 @@ export async function allocateSalesOrder(
     // that was no longer true (o3d-2s8, Codex review of #496). ON_HOLD/CANCELLED are not in the set,
     // so a held or cancelled order keeps its status; it is simply not un-paused by allocation.
     // An UNPAID SHOP order keeps the status it has: its stock is reserved, but ALLOCATED reads "ready to ship". It advances when payment arrives (the next allocation run, or the status sync, finds paidAt set).
-    if (nextAllocations.length > 0 && ['PENDING_PAYMENT', 'PROCESSING'].includes(lockedStatus) && !awaitingShopPayment) {
+    const promotes = nextAllocations.length > 0 && ['PENDING_PAYMENT', 'PROCESSING'].includes(lockedStatus) && !awaitingShopPayment
+    if (promotes) {
       const transition = validateSalesOrderStatusTransition(lockedStatus, 'ALLOCATED')
       if (!transition.success) throw new Error(transition.error)
       await tx.salesOrder.update({ where: { id: orderId }, data: { status: 'ALLOCATED' } })
@@ -5209,6 +5212,7 @@ export async function allocateSalesOrder(
       retiredPendingShipments: pendingShipmentReconciliation.retired,
       refused: false as const,
       skippedStatus: null,
+      unchangedRun: unchanged && !promotes,
     }
   }
 
@@ -5293,6 +5297,7 @@ export async function allocateSalesOrder(
     orderRef,
     isShoppingOrder,
     shipFromWarehouseId: so.shipFromWarehouseId,
+    ...('unchangedRun' in allocationResult && allocationResult.unchangedRun ? { unchanged: true } : {}),
     logAttempt: true,
   }
 }
