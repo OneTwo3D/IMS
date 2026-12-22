@@ -1231,7 +1231,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   // THE A2 DEBIT THE RECORDED PASSES DO NOT ACCOUNT FOR. Judged order by order in `tallyAllocationDebitPasses` as the loader reads them.
   const allocationDebitPasses = rows.allocationDebitPasses
   if (allocationDebitPasses) {
-    findings.push(...allocationDebitPasses.findings)
+    for (const finding of allocationDebitPasses.findings) findings.push(finding)
     if (allocationDebitPasses.preMigrationCount > 0) {
       findings.push({
         severity: 'info',
