@@ -191,6 +191,9 @@ const EMAIL_BACKOFF_MAX_MS = 60 * 60 * 1000
  */
 const EMAIL_OUTBOX_BATCH_SIZE = 25
 
+/** How often the delivered-after-park note is re-appended to a row another writer changed under it. Each miss means another write landed. */
+const DELIVERED_NOTE_MAX_TRIES = 5
+
 /** The db-native partial unique index declared by the o3d-alnk migration. */
 export const EMAIL_OUTBOX_UNDELIVERED_REFERENCE_INDEX = 'email_outbox_undelivered_reference_uq'
 
@@ -2558,16 +2561,28 @@ export async function processPendingEmailOutbox(
    * THIS COPY WAS DELIVERED, AFTER ITS ROW WAS PARKED. The parked row's own text says "check the provider log"; it does not say that one copy is
    * already known to have gone out, which is what an operator deciding between release and cancel needs first. So the fact is written ON THE ROW
    * (conditional on it still being PARKED_SEND_CAP, so a release or cancel that landed first is never overwritten) and as an activity entry keyed
-   * to the row. Best effort and after everything else: a failure here must never reach the row's `catch`.
+   * to the row. TWO stale holders can both deliver after one park, so the append is a compare-and-set on the text it appends to: a write that
+   * matches nothing re-reads the row and tries again, and neither note erases the other. Best effort and after everything else: a failure here must never reach the row's `catch`.
    */
   const recordDeliveredAfterPark = async (claim: EmailClaim, parkedError: string | null): Promise<void> => {
     const note = `DELIVERED after the park: the worker holding claim ${claim.token} completed its send successfully, so at least one copy HAS reached the mail server. `
       + 'Releasing this row sends another copy.'
     try {
-      await client.emailOutbox.updateMany({
-        where: { id: claim.id, status: EMAIL_OUTBOX_PARKED_STATUS },
-        data: { lastError: parkedError ? `${parkedError} ${note}` : note },
-      })
+      let current = parkedError
+      for (let tries = 1; ; tries++) {
+        const appended = await client.emailOutbox.updateMany({
+          where: { id: claim.id, status: EMAIL_OUTBOX_PARKED_STATUS, lastError: current },
+          data: { lastError: current ? `${current} ${note}` : note },
+        })
+        if (appended.count > 0) break
+        const row = (await client.emailOutbox.findMany({ where: { id: claim.id }, take: 1 }))[0]
+        if (row?.status !== EMAIL_OUTBOX_PARKED_STATUS) break // released or cancelled meanwhile: the activity entry below is the record
+        if (tries >= DELIVERED_NOTE_MAX_TRIES) {
+          console.error(`[email-outbox] row ${claim.id}: the delivered-after-park note was not added to the row (it kept changing); it is in the activity log`)
+          break
+        }
+        current = row.lastError ?? null
+      }
       await log({
         entityType: 'SYSTEM',
         entityId: claim.id,
