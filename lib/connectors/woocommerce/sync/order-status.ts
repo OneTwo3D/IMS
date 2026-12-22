@@ -166,6 +166,10 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
 
     // Special case: WC completed → run completion flow
     if (isWcStatus(wcOrder.status, 'completed')) {
+      // An order held unpaid that the store reports straight as completed (it never passed through `processing`, as a virtual-only order does not) is first
+      // released on the store's paid time, by the same release `processing` gives it. Without a paid time it stays held and the completion is refused below.
+      const paidByStore = so.status === 'PENDING_PAYMENT' ? storePaidInstant(wcOrder) : null
+      if (paidByStore) await releaseOrderPaidInIms(so.id, { storePaidAt: paidByStore })
       const { processWcCompletion } = await import('./completion-flow')
       // CONSUME the outcome (o3d-xnwu). This used to be `await processWcCompletion(...)` followed
       // by an unconditional `{ success: true }`, so a completion that was REFUSED — the order's
@@ -212,8 +216,7 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
     }
 
     // Standard status update
-    const paidInstant = wcOrder.date_paid_gmt ? parseWcGmtInstant(wcOrder.date_paid_gmt) : null
-    const releasedAt = paidInstant && Number.isFinite(paidInstant.getTime()) ? paidInstant : null
+    const releasedAt = storePaidInstant(wcOrder)
     const { applySalesOrderStatusTransition } = await import('@/app/actions/sales')
     const result = await applySalesOrderStatusTransition(so.id, targetStatus as never, undefined, {
       pushStatusToWooCommerce: false,
@@ -265,6 +268,12 @@ export async function syncWcOrderStatus(wcOrder: WcFullOrder): Promise<{
   }
 }
 
+/** When the store says the order was paid (`date_paid_gmt`), or null when it gives no readable paid time. */
+function storePaidInstant(wcOrder: WcFullOrder): Date | null {
+  const paid = wcOrder.date_paid_gmt ? parseWcGmtInstant(wcOrder.date_paid_gmt) : null
+  return paid && Number.isFinite(paid.getTime()) ? paid : null
+}
+
 /** Re-runs allocation on an order the store just released from PENDING_PAYMENT: it keeps its reservation and takes the ordinary post-allocation status. Never throws. */
 export async function advanceReleasedOrder(orderId: string, orderNumber: string | null): Promise<void> {
   try {
@@ -286,18 +295,22 @@ export async function advanceReleasedOrder(orderId: string, orderNumber: string 
  * It moves to PROCESSING (the claim of the held-order confirmation included, as for the sync) and is allocated again, taking the ordinary ALLOCATED status. Nothing else
  * would: the reallocation sweep skips PENDING_PAYMENT. The move runs under the order lock and is refused unless the order is still PENDING_PAYMENT and paid at that
  * instant. Does nothing for any other status, a manual order or a hand-linked one. Throws on a failed move; the allocation step never throws (see advanceReleasedOrder).
+ *
+ * `store.storePaidAt` is the store's own paid time, given when the store reports a still-held order straight as completed: it is the payment evidence (as `processing`
+ * is for the sync, whether or not IMS could record the receipt yet) and the release time the confirmation is judged on.
  */
-export async function releaseOrderPaidInIms(orderId: string): Promise<'advanced' | 'not-applicable'> {
+export async function releaseOrderPaidInIms(orderId: string, store?: { storePaidAt: Date }): Promise<'advanced' | 'not-applicable'> {
   const order = await db.salesOrder.findUnique({
     where: { id: orderId },
     select: { status: true, paidAt: true, externalOrderNumber: true, shoppingLinks: { where: { handLinked: false }, select: { id: true }, take: 1 } },
   })
-  if (!order || order.status !== 'PENDING_PAYMENT' || order.paidAt === null || order.shoppingLinks.length === 0) return 'not-applicable'
+  if (!order || order.status !== 'PENDING_PAYMENT' || (order.paidAt === null && !store) || order.shoppingLinks.length === 0) return 'not-applicable'
   const { applySalesOrderStatusTransition } = await import('@/app/actions/sales')
   const moved = await applySalesOrderStatusTransition(orderId, 'PROCESSING' as never, undefined, {
     pushStatusToWooCommerce: false,
     internalBypassToken: INTERNAL_STATUS_TRANSITION_BYPASS,
-    guardUnderLock: (current, now) => (current === 'PENDING_PAYMENT' && now.paidAt !== null ? null : 'the order is no longer waiting for payment'),
+    guardUnderLock: (current, now) => (current === 'PENDING_PAYMENT' && (now.paidAt !== null || store) ? null : 'the order is no longer waiting for payment'),
+    ...(store ? { releasedAt: store.storePaidAt } : {}),
   })
   if (!moved.success) {
     if (moved.permanent) return 'not-applicable' // it moved on (or was unpaid again) between the read and the lock: nothing to release

@@ -309,6 +309,18 @@ export async function resolveOrderForExternalFulfillment(
   })
 }
 
+/**
+ * Whether every line of the order is something that never ships: a NON_INVENTORY product, or a mirrored storefront fee line. A goods line with no product
+ * (not matched in IMS) may be physical, so it does not count, and neither does an order with no lines.
+ */
+async function hasNoPhysicalLines(orderId: string): Promise<boolean> {
+  const lines = await db.salesOrderLine.findMany({
+    where: { orderId },
+    select: { productId: true, externalFeeItemId: true, product: { select: { type: true } } },
+  })
+  return lines.length > 0 && lines.every((line) => (line.productId ? line.product?.type === 'NON_INVENTORY' : line.externalFeeItemId !== null))
+}
+
 function statusesToApply(
   currentStatus: ExternalShipmentStatus,
   targetStatus: ExternalShipmentStatus,
@@ -1211,7 +1223,11 @@ export async function applyExternalFulfillmentUpdate(
   }
 
   const allocationCount = await db.orderAllocation.count({ where: { orderId: order.id } })
-  if (allocationCount === 0 && !orderNotReady) {
+  // A storefront completion of an order with nothing physical on it (gift cards, services, fees): there is nothing to allocate or put in a shipment, so it goes
+  // straight to the no-open-shipment reconciliation below, which moves the order to SHIPPED under the order lock.
+  const nothingToShip = update.targetShipmentStatus === 'SHIPPED' && !orderNotReady && !isWmsConnectorId(update.source)
+    && allocationCount === 0 && (await hasNoPhysicalLines(order.id))
+  if (allocationCount === 0 && !orderNotReady && !nothingToShip) {
     const result = await autoAllocateOrder(order.id, { internalBypassToken: INTERNAL_ACTION_BYPASS })
     if (!result.success) {
       return refuseExternalFulfillment('auto_allocation_failed', result.error ?? 'Auto-allocation failed')
@@ -1238,7 +1254,7 @@ export async function applyExternalFulfillmentUpdate(
   }
 
   const shipmentCount = await db.shipment.count({ where: { orderId: order.id } })
-  if (shipmentCount === 0 && !orderNotReady) {
+  if (shipmentCount === 0 && !orderNotReady && !nothingToShip) {
     const result = await confirmAllocations(order.id, { internalBypassToken: INTERNAL_ACTION_BYPASS })
     if (!result.success) {
       return refuseExternalFulfillment('shipment_creation_failed', result.error ?? 'Shipment creation failed')
