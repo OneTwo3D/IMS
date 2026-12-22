@@ -2,6 +2,8 @@ import type { Metadata } from 'next'
 import { getProfileData } from '@/app/actions/profile'
 import { ProfileForm } from '@/components/profile/profile-form'
 import { TotpSetup } from '@/components/auth/totp-setup'
+import { ScannerPinForm } from '@/components/profile/scanner-pin'
+import { hasPermission } from '@/lib/permissions'
 
 export const metadata: Metadata = { title: 'Profile' }
 
@@ -26,6 +28,8 @@ export default async function ProfilePage() {
       <ProfileForm user={user} />
 
       <TotpSetup enabled={user.totpEnabled} />
+
+      {hasPermission(user.role, 'internal') && <ScannerPinForm />}
     </div>
   )
 }

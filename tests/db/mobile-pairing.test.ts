@@ -10,6 +10,8 @@ import { config } from 'dotenv'
  *   * only the SHA-256 of the token is stored
  *   * pairing is rate limited per IP (6th attempt in 5 minutes is 429)
  *   * createPairingCode / revokeMobileDevice need a fresh ADMIN session, setMobilePin a fresh session and changes only the caller's PIN
+ *   * every internal role sets its own PIN and nothing else about scanners; a SUPPLIER cannot
+ *   * without a client IP, codes stop being looked up after the hard cap (a good code is then 429 and not consumed)
  *   * PIN policy; PIN sign-in only for the user who paired the device; the 6th wrong PIN is 429 and locks out a correct one
  *   * revoking clears the operator session; createPairingCode refuses without an https public URL
  */
@@ -43,7 +45,7 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
   const operatorRoute = await import('../../app/api/mobile/v1/operator/route.ts')
   const { hashMobileSecret } = await import('../../lib/mobile/device-auth.ts')
   const { clearRateLimit } = await import('../../lib/security/rate-limit.ts')
-  const { pairRateLimitKey, pairCodeRateLimitKey, PAIR_GLOBAL_RATE_LIMIT_KEY, PAIR_NOIP_RATE_LIMIT_KEY, PAIR_GLOBAL_RATE_LIMIT, encodePairingGrant, pairingTokenKey, PAIRING_CODE_ALPHABET } = await import('../../lib/mobile/pairing.ts')
+  const { pairRateLimitKey, pairCodeRateLimitKey, PAIR_GLOBAL_RATE_LIMIT_KEY, PAIR_NOIP_RATE_LIMIT_KEY, PAIR_GLOBAL_RATE_LIMIT, PAIR_NOIP_ATTEMPT_LIMIT, PAIR_NOIP_ATTEMPT_LIMIT_KEY, encodePairingGrant, pairingTokenKey, PAIRING_CODE_ALPHABET } = await import('../../lib/mobile/pairing.ts')
   const { pinRateLimitKey } = await import('../../lib/mobile/operator.ts')
 
   const tag = randomUUID().slice(0, 8)
@@ -106,6 +108,7 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     state.publicUrl = 'https://ims.example.test'
     await clearRateLimit(PAIR_GLOBAL_RATE_LIMIT_KEY)
     await clearRateLimit(PAIR_NOIP_RATE_LIMIT_KEY)
+    await clearRateLimit(PAIR_NOIP_ATTEMPT_LIMIT_KEY)
     await clearRateLimit(pairRateLimitKey('203.0.113.9'))
     await clearRateLimit(pairCodeRateLimitKey('ABCDEFGHJK'))
     delete process.env.LEGACY_UNTRUSTED_FORWARDED_FOR
@@ -260,6 +263,47 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     assert.ok(a.mobilePinHash && await bcrypt.compare('482915', a.mobilePinHash))
     assert.notEqual(a.mobilePinHash, '482915')
     assert.equal(o.mobilePinHash, null)
+  })
+
+  await t.test('a non-administrator sets only their own PIN, is logged, and gains nothing else about scanners', async () => {
+    const { token, deviceId } = await pairedDevice(admin)
+    as(manager, false)
+    assert.equal(((await actions.setMobilePin('582913')) as { code?: string }).code, 'fresh_auth_required')
+    const before = await db.user.findUniqueOrThrow({ where: { id: admin.id } })
+    for (const role of ['MANAGER', 'WAREHOUSE', 'FINANCE', 'READONLY']) {
+      as({ ...manager, role })
+      assert.deepEqual(await actions.setMobilePin('582913'), { ok: true }, role)
+      await assert.rejects(actions.listMobileDevices(), role)
+      await assert.rejects(actions.createPairingCode(), role)
+      await assert.rejects(actions.revokeMobileDevice(deviceId), role)
+      await assert.rejects(actions.setMobileDeviceRequirePin(deviceId, false), role)
+    }
+    const own = await db.user.findUniqueOrThrow({ where: { id: manager.id } })
+    assert.ok(own.mobilePinHash && await bcrypt.compare('582913', own.mobilePinHash))
+    assert.equal((await db.user.findUniqueOrThrow({ where: { id: admin.id } })).mobilePinHash, before.mobilePinHash)
+    assert.equal(await db.activityLog.count({ where: { userId: manager.id, action: 'mobile_pin_set', entityId: manager.id } }), 4)
+    // Unchanged: only the person who paired a scanner can sign in on it.
+    assert.equal((await withDevice(token, operatorRoute, 'POST', { pin: '582913' })).status, 401)
+
+    as({ ...manager, role: 'SUPPLIER' })
+    await assert.rejects(actions.setMobilePin('640193'))
+    assert.equal((await db.user.findUniqueOrThrow({ where: { id: manager.id } })).mobilePinHash, own.mobilePinHash)
+  })
+
+  await t.test('without a client IP, codes stop being looked up after the hard cap; a good code is then not consumed', async () => {
+    const { code } = await newCode()
+    const wrongCode = (i: number) => `AAAAAAAA${PAIRING_CODE_ALPHABET[Math.floor(i / 32)]}${PAIRING_CODE_ALPHABET[i % 32]}`
+    for (let i = 0; i < PAIR_NOIP_ATTEMPT_LIMIT.max; i += 1) {
+      await clearRateLimit(pairCodeRateLimitKey(wrongCode(i)))
+      const { status } = (await pair(wrongCode(i))).res
+      assert.equal(status, i < 30 ? 401 : 429, `attempt ${i + 1}`)
+    }
+    assert.equal((await pair(code)).res.status, 429)
+    assert.ok(await db.oneTimeToken.findUnique({ where: { key: pairingTokenKey(code) } }), 'the code was not looked up')
+
+    // A caller with a known IP is not affected.
+    process.env.LEGACY_UNTRUSTED_FORWARDED_FOR = '1'
+    assert.equal((await pair(code, 'x', { 'x-forwarded-for': '203.0.113.9' })).res.status, 201)
   })
 
   await t.test('setMobilePin refuses short, non-digit, repeated and straight-run PINs', async () => {
