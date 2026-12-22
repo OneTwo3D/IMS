@@ -131,7 +131,7 @@ test('TRANSACTION: the shadow commits WITH the business change and rolls back WI
 // ───────────────────────── the REAL order-push port ─────────────────────────
 
 async function seedOrder(d: Deps, tag: string, paidAt: Date) {
-  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`.slice(0, 20), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await d.db.warehouse.create({ data: { code: `${tag}-W`, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
   const connection = await d.db.wmsConnection.create({ data: { connector: 'mintsoft', label: tag, active: true }, select: { id: true } })
   const binding = await d.db.externalWmsBinding.create({
     data: { connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${tag}`, active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date() },

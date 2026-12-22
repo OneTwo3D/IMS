@@ -30,7 +30,7 @@ async function deps() {
 type Deps = Awaited<ReturnType<typeof deps>>
 
 async function seed(d: Deps, tag: string) {
-  const [w1, w2] = await Promise.all([1, 2].map((n) => d.db.warehouse.create({ data: { code: `${tag}-${n}`.slice(0, 20), name: `${tag} wh${n}`, type: 'STANDARD' }, select: { id: true } })))
+  const [w1, w2] = await Promise.all([1, 2].map((n) => d.db.warehouse.create({ data: { code: `${tag}-${n}`, name: `${tag} wh${n}`, type: 'STANDARD' }, select: { id: true } })))
   const connection = await d.db.wmsConnection.create({ data: { connector: 'mintsoft', label: tag, active: true }, select: { id: true } })
   const bind = (warehouseId: string, n: number) => d.db.externalWmsBinding.create({
     data: { connectionId: connection.id, warehouseId, connector: 'mintsoft', externalWarehouseId: `ext-${tag}-${n}`, active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date() }, select: { id: true },

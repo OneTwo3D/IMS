@@ -35,8 +35,8 @@ const T0 = new Date('2026-11-01T10:00:00Z')
 const at = (hours: number) => new Date(T0.getTime() + hours * 3_600_000)
 
 async function seed(d: Deps, tag: string) {
-  const warehouse = await d.db.warehouse.create({ data: { code: tag.slice(0, 20), name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
-  const other = await d.db.warehouse.create({ data: { code: `${tag}-o`.slice(0, 20), name: `${tag} other`, type: 'STANDARD' }, select: { id: true } })
+  const warehouse = await d.db.warehouse.create({ data: { code: tag, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const other = await d.db.warehouse.create({ data: { code: `${tag}-o`, name: `${tag} other`, type: 'STANDARD' }, select: { id: true } })
   const product = await d.db.product.create({ data: { sku: `P-${tag}`, name: `Widget ${tag}` }, select: { id: true } })
   const product2 = await d.db.product.create({ data: { sku: `Q-${tag}`, name: `Gadget ${tag}` }, select: { id: true } })
   const order = await d.db.salesOrder.create({
