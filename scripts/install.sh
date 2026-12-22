@@ -3754,13 +3754,14 @@ upgrade_in_place() {
 # Every PM2 daemon serving THIS app's PM2 home, whoever owns it and wherever it was started. PM2 titles
 # its daemon "PM2 v<version>: God Daemon (<PM2_HOME>)"; the home is compared as text, not as a pattern.
 pm2_daemon_pids() {
-  command -v pgrep >/dev/null 2>&1 || return 0
-  local pid title app_real
+  # /proc itself, not pgrep: a pgrep that is missing or fails looks like "no daemon". Unreadable is a failure, never an empty answer.
+  [[ -r /proc/self/cmdline ]] || return 1
+  local entry title app_real
   app_real="$(readlink -f "${APP_DIR}" 2>/dev/null || echo "${APP_DIR}")"
-  for pid in $(pgrep -f 'God Daemon' 2>/dev/null || true); do
-    [[ "${pid}" == "$$" || "${pid}" == "${PPID}" ]] && continue
-    title="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
-    [[ "${title}" == *"God Daemon (${APP_DIR}/.pm2)"* || "${title}" == *"God Daemon (${app_real}/.pm2)"* ]] && echo "${pid}"
+  for entry in /proc/[0-9]*; do
+    title=""
+    { IFS= read -r -d '' title < "${entry}/cmdline"; } 2>/dev/null || true
+    [[ "${title}" == *"God Daemon (${APP_DIR}/.pm2)"* || "${title}" == *"God Daemon (${app_real}/.pm2)"* ]] && echo "${entry#/proc/}"
   done
   return 0
 }
@@ -3790,13 +3791,13 @@ stop_legacy_launchers() {
   # A daemon an earlier installer started as root does not answer ${APP_USER}. SIGTERM makes PM2 stop its
   # processes and then itself. It is never SIGKILLed: that would leave those processes running with nothing
   # to find them by, so a daemon that stays is a refusal.
-  still="$(pm2_daemon_pids)"
+  still="$(pm2_daemon_pids)" || die "cannot read /proc, so whether an old PM2 daemon is still serving is unknown. Make /proc readable, then run this again."
   if [[ -n "${still}" ]]; then
     info "Stopping the PM2 daemon for ${APP_DIR}/.pm2: ${still//$'\n'/ }"
     for pid in ${still}; do kill "${pid}" 2>/dev/null || true; done
     for _ in $(seq 1 "${PM2_STOP_WAIT_SECONDS:-20}"); do
       sleep 1
-      still="$(pm2_daemon_pids)"
+      still="$(pm2_daemon_pids)" || die "cannot read /proc, so whether an old PM2 daemon is still serving is unknown. Make /proc readable, then run this again."
       [[ -z "${still}" ]] && break
     done
     [[ -z "${still}" ]] || die \

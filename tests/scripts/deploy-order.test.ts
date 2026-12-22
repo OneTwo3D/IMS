@@ -1345,7 +1345,8 @@ test('stop_legacy_launchers stops a PM2 daemon that does not answer the applicat
   const run = () => spawnSync('bash', ['-c', [
     'set -euo pipefail',
     `APP_USER=imsapp APP_NAME=ims APP_DIR='${app}' PM2_STOP_WAIT_SECONDS=2`,
-    'systemctl() { :; }; app_dir_pids() { :; }',
+    // A pgrep that is missing or fails must not read as "no daemon".
+    'systemctl() { :; }; app_dir_pids() { :; }; pgrep() { return 127; }',
     'success() { :; }; info() { :; }; warn() { echo "WARN $*"; }; die() { echo "DIE $*"; exit 1; }',
     shellFunction(INSTALL_SOURCE, 'pm2_daemon_pids'),
     shellFunction(INSTALL_SOURCE, 'stop_legacy_launchers'),

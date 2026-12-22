@@ -851,7 +851,8 @@ migration ran with the old binary live. PM2 is now stopped, disabled and deleted
 app-directory processes are terminated (`SIGTERM`, then `SIGKILL`), **before** the migration rather
 than after it. The `pm2 delete` and `pm2 kill` calls run as the application user, which owns `PM2_HOME`, never as
 root, and only when `${APP_DIR}/.pm2` exists. A PM2 daemon that does not answer that user (an earlier installer could start
-one as root) is stopped with `SIGTERM`; if it is still running after 20 seconds the installer stops with an error.
+one as root) is stopped with `SIGTERM`; if it is still running after 20 seconds the installer stops with an error. It is looked for in `/proc`,
+so a missing `pgrep` does not hide it.
 
 When it finds one it:
 
