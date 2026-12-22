@@ -6,12 +6,13 @@ import { withSystemActor, type SystemImportContext } from '@/lib/first-load/appl
 import type { ApiSupplier } from '../first-load/qoblex-api/native'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { getFxRateToBase, isMissingFxRateError } from '@/lib/currencies/fx-lookup'
+import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
 import { receiptEventInstant } from './apply'
 import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
 import type { AppliedRow, ApplyPorts, PortResult } from './apply'
 import type { DeltaRecord } from './types'
-import { freightOrderMismatch } from './freight-verify'
+import { freightCostLineInputs, freightOrderMismatch } from './freight-verify'
 
 /**
  * The IMS side of the Qoblex delta sync: every write goes through the application's own domain services under a SYSTEM actor (the same capability the first-load
@@ -208,24 +209,31 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         goods.push({ id: found[0].id, reference: g.number })
       }
       const wantedGoodsIds = goods.map((g) => g.id).sort()
+      const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
       // Resumable: an order already created under this reference (a crash before the rows were written) is checked, never created twice.
       let freight: { id: string; type: string; asFreightFor: Array<{ primaryPoId: string }> } | null = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, type: true, asFreightFor: { select: { primaryPoId: true } } } })
       if (freight) {
-        const existing = await db.purchaseOrder.findUniqueOrThrow({ where: { id: freight.id }, select: { currency: true, supplier: { select: { name: true } }, freightCostLines: { select: { description: true, amountForeign: true, sortOrder: true } } } })
+        const existing = await db.purchaseOrder.findUniqueOrThrow({ where: { id: freight.id }, select: { currency: true, supplier: { select: { name: true } }, fxRateToBase: true, landedCostMethod: true, pricesIncludeVat: true, taxRatePercent: true, subtotalForeign: true, subtotalBase: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true, directFreightForeign: true, directFreightBase: true, freightCostLines: { select: { description: true, amountForeign: true, amountBase: true, vatable: true, distributionMethod: true, kind: true, sortOrder: true } }, asFreightFor: { select: { method: true } } } })
         const linked = freight.asFreightFor.map((l) => l.primaryPoId).sort()
         if (freight.type !== 'FREIGHT' || linked.length !== wantedGoodsIds.length || linked.some((id, i) => id !== wantedGoodsIds[i])) return fail(`IMS already has an order ${rec.number} that is not this freight purchase order linked to the same goods`)
-        // The order was found by its reference alone: it is accepted as ours only if supplier, currency and cost lines are what the plan would have created.
-        const mismatch = freightOrderMismatch({ supplierName: existing.supplier?.name ?? null, currency: existing.currency, costLines: existing.freightCostLines }, plan, { supplierName: rec.supplier.name, currency: rec.currency })
+        // The order was found by its reference alone: it is accepted as ours only if what it stores (supplier, currency, rate, cost lines, VAT, totals, landed-cost method) is what the plan would have created.
+        let fxRateToBase: number
+        try {
+          fxRateToBase = await resolvePurchaseOrderFxRateToBase(db, { currency: rec.currency, baseCurrency: await resolveBaseCurrencyCode({ organisation: db.organisation }), asOf: createdAt ?? new Date() })
+        } catch (error) {
+          if (!isMissingFxRateError(error)) throw error
+          return refuse(`no ${rec.currency} exchange rate at ${(createdAt ?? new Date()).toISOString()}, so the existing IMS order ${rec.number} cannot be checked`)
+        }
+        const mismatch = freightOrderMismatch({ ...existing, supplierName: existing.supplier?.name ?? null, costLines: existing.freightCostLines, linkMethods: existing.asFreightFor.map((l) => l.method) }, plan, { supplierName: rec.supplier.name, currency: rec.currency, fxRateToBase })
         if (mismatch) return fail(`IMS already has the order ${rec.number} but it differs from the Qoblex freight purchase order (${mismatch}); not recorded as synced, a person must reconcile it`)
       } else {
         const resolved = await resolveSupplier(rec)
         if ('failure' in resolved) return resolved.failure
-        const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
         const { createFreightPo } = await import('@/app/actions/purchase-orders')
         const made = await createFreightPo({
           supplierId: resolved.id,
           currency: rec.currency,
-          costLines: plan.costLines.map((l) => ({ description: l.description, amountForeign: l.amount, vatable: false, distributionMethod: 'BY_VALUE' })),
+          costLines: freightCostLineInputs(plan),
           primaryPoIds: goods.map((g) => g.id),
           notes: `Copied from Qoblex freight PO ${rec.number}`,
         }, system, { reference: rec.number, fxRateAsOf: createdAt })

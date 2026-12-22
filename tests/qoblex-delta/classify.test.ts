@@ -143,6 +143,12 @@ test('FREIGHT: several goods POs, a missing link, an unlisted goods PO, a draft,
   assert.match(withFreight([], freight()).reason, /not found in the Qoblex purchase order list/)
   assert.equal(withFreight([after], freight({ status: 'Draft' })).class, 'report-only')
   assert.match(withFreight([after], freight({ tax_total: 8 })).reason, /carries tax/)
+  for (const tax_total of [undefined, null, '0', '8', Number.NaN]) {
+    const unknown = withFreight([after], freight({ tax_total }))
+    assert.equal(unknown.class, 'report-only', String(tax_total))
+    assert.equal(unknown.freight, undefined)
+  }
+  assert.match(withFreight([after], freight({ tax_total: undefined })).reason, /no numeric tax total/)
   assert.match(withFreight([after], freight({ custom_lines: [{ name: 'Refund', quantity: 1, price: -5, discount: 0, type: 'LandedCost' }] })).reason, /credit/)
   assert.equal(withFreight([after], freight({ custom_lines: [{ name: 'Shipping', quantity: 1, price: 490, discount: 12.49, type: 'LandedCost' }] })).freight?.costLines[0].amount, 428.799)
   assert.equal(withFreight([after], freight({ custom_lines: [{ name: 'X', quantity: 1, price: 5, discount: 0, type: 'Expenses' }] })).unrecognised, true)
