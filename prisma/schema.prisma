@@ -4011,6 +4011,8 @@ model AccountingSyncLog {
   @@index([connector, status, processingStartedAt])
   // The sweep's candidate scan: one connector, never-checked rows, oldest first.
   @@index([connector, backReferenceCheckedAt, createdAt], map: "accounting_sync_logs_backref_sweep_idx")
+  // The reconciliation duplicate-reference keyset walk orders by exactly this.
+  @@index([connector, externalTransactionId, id])
   @@map("accounting_sync_logs")
 }
 

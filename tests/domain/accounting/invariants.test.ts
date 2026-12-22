@@ -7,6 +7,9 @@ import {
   collectAccountingInvariantRows,
   STRANDED_DEFERRAL_PAGE,
   evaluateAccountingInvariantRows,
+  emptyAllocationDebitPassTally,
+  tallyAllocationDebitPasses,
+  type AllocationDebitPassCheckRow,
   type AccountingInvariantRows,
 } from '@/lib/domain/accounting/invariants'
 import {
@@ -1642,18 +1645,19 @@ function passRow(overrides: Record<string, unknown>) {
     allocationBatchAmount: 55, allocationBatchPasses: null, ...overrides,
   } as never
 }
+const passTally = (orders: AllocationDebitPassCheckRow[]) => tallyAllocationDebitPasses(emptyAllocationDebitPassTally(), orders)
 const onePass = (amount: string) => ({ amount, syncLogId: 'L1', connector: 'xero', accountCode: '1', batchRef: 'B1', at: null })
 
 test('allocation passes invariant: reports absent, illegible and non-summing histories as critical; passes that sum (within half a penny) are clean', () => {
   const rows = cleanRows()
-  rows.allocationDebitPassRows = [
+  rows.allocationDebitPasses = passTally([
     passRow({ id: 'ok', allocationBatchPasses: [onePass('50.0000'), onePass('5.0000')] }),
     passRow({ id: 'ok-tolerance', allocationBatchPasses: [onePass('55.0040')] }),
     passRow({ id: 'absent' }),
     passRow({ id: 'illegible', allocationBatchPasses: [{ amount: 'x' }] }),
     passRow({ id: 'short', allocationBatchPasses: [onePass('50.0000')] }),
     passRow({ id: 'edge', allocationBatchPasses: [onePass('55.0060')] }),
-  ]
+  ])
   const found = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
   assert.deepEqual(found.map((f) => f.orderId), ['absent', 'illegible', 'short', 'edge'])
   assert.ok(found.every((f) => f.severity === 'critical'))
@@ -1664,13 +1668,13 @@ test('allocation passes invariant: reports absent, illegible and non-summing his
 test('allocation passes invariant: pre-migration NULL histories are one counted info finding, not one per order', () => {
   const rows = cleanRows()
   const old = { createdAt: new Date('2026-05-01T00:00:00.000Z'), inventoryAllocatedDate: new Date('2026-05-02T00:00:00.000Z') }
-  rows.allocationDebitPassRows = [
+  rows.allocationDebitPasses = passTally([
     passRow({ id: 'old-1', ...old, allocationBatchAmount: 10 }),
     passRow({ id: 'old-2', ...old, allocationBatchAmount: 20 }),
-    passRow({ id: 'old-unstaged-date', createdAt: old.createdAt, inventoryAllocatedDate: null, allocationBatchAmount: 5 }),
+    passRow({ id: 'old-3', ...old, allocationBatchAmount: 5 }),
     passRow({ id: 'old-illegible', ...old, allocationBatchPasses: 'junk' }),
     passRow({ id: 'new-null' }),
-  ]
+  ])
   const found = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
   const info = found.filter((f) => f.severity === 'info')
   assert.equal(info.length, 1)
@@ -1679,14 +1683,14 @@ test('allocation passes invariant: pre-migration NULL histories are one counted 
   assert.equal(details.population, 'pre_migration_no_history')
   assert.equal(details.count, 3)
   assert.equal(details.totalAllocationBatchAmount, 35)
-  assert.deepEqual(details.sampleOrderIds, ['old-1', 'old-2', 'old-unstaged-date'])
+  assert.deepEqual(details.sampleOrderIds, ['old-1', 'old-2', 'old-3'])
   assert.deepEqual(found.filter((f) => f.severity === 'critical').map((f) => f.orderId), ['old-illegible', 'new-null'])
 })
 
 test('allocation passes invariant: a null or zero recorded amount is out of scope, and an absent field checks nothing', () => {
   const rows = cleanRows()
   assert.equal(evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE).length, 0)
-  rows.allocationDebitPassRows = [passRow({ id: 'n', allocationBatchAmount: null }), passRow({ id: 'z', allocationBatchAmount: 0 })]
+  rows.allocationDebitPasses = passTally([passRow({ id: 'n', allocationBatchAmount: null }), passRow({ id: 'z', allocationBatchAmount: 0 })])
   assert.equal(evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE).length, 0)
 })
 
@@ -1707,20 +1711,24 @@ test('allocation passes invariant: the loader reads every order with a positive 
     salesOrderRefund: { async findMany() { return [] } },
   }
   const rows = await collectAccountingInvariantRows(client as never, { now: new Date('2026-12-21T00:00:00.000Z'), syncLogRetentionMonths: 6 })
-  assert.deepEqual((rows.allocationDebitPassRows ?? []).map((r) => r.id), all.map((r) => r.id))
+  const passes = rows.allocationDebitPasses
+  assert.ok(passes)
+  assert.equal('allocationDebitPassRows' in rows, false, 'the loader retains no rows')
+  assert.deepEqual(passes.findings.map((f) => f.orderId), all.map((r) => r.id), 'every order of every page is judged, in id order')
+  assert.equal(passes.preMigrationCount, 0)
   assert.deepEqual(wheres, [{ gt: 0 }, { gt: 0 }])
 })
 
 test('allocation passes invariant: a short legible history is a per-order warning on an old order (possible legacy portion) and critical on a new one; nothing is aggregated', () => {
   const rows = cleanRows()
   const old = { createdAt: new Date('2026-05-01T00:00:00.000Z'), inventoryAllocatedDate: new Date('2026-12-02T00:00:00.000Z') }
-  rows.allocationDebitPassRows = [
+  rows.allocationDebitPasses = passTally([
     passRow({ id: 'legacy-inc', ...old, allocationBatchPasses: [onePass('5.0000')] }),
     passRow({ id: 'legacy-inc-2', ...old, allocationBatchAmount: 20, allocationBatchPasses: [onePass('5.0000'), onePass('5.0000')] }),
     passRow({ id: 'over', ...old, allocationBatchPasses: [onePass('60.0000')] }),
     passRow({ id: 'empty', ...old, allocationBatchPasses: [] }),
     passRow({ id: 'new-short', allocationBatchPasses: [onePass('5.0000')] }),
-  ]
+  ])
   const found = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
   assert.equal(found.filter((f) => f.severity === 'info').length, 0, 'no aggregate hides a short history')
   assert.deepEqual(found.filter((f) => f.severity === 'warning').map((f) => f.orderId), ['legacy-inc', 'legacy-inc-2'])
@@ -1732,4 +1740,40 @@ test('allocation passes invariant: a short legible history is a per-order warnin
   const fresh = found.find((f) => f.orderId === 'new-short')!.details as { reason: string; possibleLegacyPortion: boolean }
   assert.equal(fresh.reason, 'short_of_amount')
   assert.equal(fresh.possibleLegacyPortion, false)
+})
+
+test('allocation passes invariant: a null staging date is not filled in from createdAt: an old order is its own finding, not pre-migration, and does not claim a bypass', () => {
+  const rows = cleanRows()
+  const created = new Date('2026-05-01T00:00:00.000Z')
+  rows.allocationDebitPasses = passTally([
+    passRow({ id: 'old-no-stamp', createdAt: created, inventoryAllocatedDate: null }),
+    passRow({ id: 'new-no-stamp', inventoryAllocatedDate: null }),
+    passRow({ id: 'old-order-staged-later', createdAt: created }),
+    passRow({ id: 'old-no-stamp-illegible', createdAt: created, inventoryAllocatedDate: null, allocationBatchPasses: 'junk' }),
+  ])
+  const found = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
+  assert.deepEqual(found.map((f) => f.orderId), ['old-no-stamp', 'new-no-stamp', 'old-order-staged-later', 'old-no-stamp-illegible'])
+  assert.ok(found.every((f) => f.severity === 'critical'))
+  const population = (f: (typeof found)[number]) => (f.details as { population: string }).population
+  assert.equal(population(found[0]), 'no_history_staging_time_unknown')
+  assert.match(found[0].message, /cannot be established/)
+  assert.doesNotMatch(found[0].message, /something wrote the amount/)
+  for (const bypass of found.slice(1)) {
+    assert.equal(population(bypass), 'post_migration_bypassed_writer', bypass.orderId)
+    assert.match(bypass.message, /something wrote the amount without going through the single A2 writer/, bypass.orderId)
+  }
+})
+
+test('allocation passes invariant: a possible legacy shortfall does not assert a bypass; a shortfall that cannot be legacy still does', () => {
+  const rows = cleanRows()
+  rows.allocationDebitPasses = passTally([
+    passRow({ id: 'legacy-inc', createdAt: new Date('2026-05-01T00:00:00.000Z'), allocationBatchPasses: [onePass('5.0000')] }),
+    passRow({ id: 'new-short', allocationBatchPasses: [onePass('5.0000')] }),
+  ])
+  const [legacy, fresh] = evaluateAccountingInvariantRows(rows).filter((f) => f.code === PASSES_CODE)
+  assert.doesNotMatch(legacy.message, /something wrote the amount/)
+  assert.match(legacy.message, /may be a debit recorded before the pass history existed/)
+  assert.match(legacy.message, /bypassed the single A2 writer/, 'the other explanation is still named')
+  assert.equal(fresh.severity, 'critical')
+  assert.match(fresh.message, /something wrote the amount without going through the single A2 writer/)
 })
