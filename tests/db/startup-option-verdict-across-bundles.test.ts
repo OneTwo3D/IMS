@@ -9,6 +9,8 @@ import test, { type TestContext } from 'node:test'
 import { parse as parseDotenv } from 'dotenv'
 import pg from 'pg'
 
+import { assertBootNotStoppedByCronSecret } from '../helpers/built-server-cron-secret'
+
 /**
  * o3d-2k5r r20, Codex HIGH — ONE VERDICT PER PROCESS, NOT ONE PER COPY OF THE MODULE.
  *
@@ -443,6 +445,7 @@ async function askBuiltServer(databaseUrl: string, timeoutMs = 90_000): Promise<
     // fetch above threw, so a failing run never leaks the server.
     await drain()
   }
+  assertBootNotStoppedByCronSecret(stderr)
   return { status, stderr, reached }
 }
 
