@@ -8,6 +8,7 @@ import test, { mock } from 'node:test'
 // must (a) only cache an explicit allowlist, (b) never cache a failure, (c) key by tenant, (d) honour TTL.
 
 let tenantId: string | null = 'tenant-A'
+let connectionGeneration = 'gen-1'
 let fetchCalls = 0
 let nextStatus = 200
 let nextBody: unknown = { TaxRates: [{ TaxType: 'OUTPUT2', Name: 'Standard', EffectiveRate: 20, Status: 'ACTIVE' }] }
@@ -35,7 +36,7 @@ mock.module('@/lib/connectors/xero/auth', {
     getAccessToken: async () => {
       if (tenantId === null) return null
       grantXeroWrites(tenantId)
-      return { accessToken: 'tok', tenantId }
+      return { accessToken: 'tok', tenantId, connectionGeneration }
     },
     // The disconnected branch now asks WHY there is no token, so that an env allow-list block reads as
     // one instead of as a lost token (o3d-9tbz). A double missing this export made the call throw
@@ -56,6 +57,7 @@ async function load(): Promise<Api> {
 
 function reset() {
   tenantId = 'tenant-A'
+  connectionGeneration = 'gen-1'
   fetchCalls = 0
   nextStatus = 200
   nextBody = { TaxRates: [{ TaxType: 'OUTPUT2' }] }
@@ -181,3 +183,14 @@ test('getXeroTaxRates is LIVE by default and only caches with allowCache (o3d-r3
 })
 
 test.after(() => { Date.now = realNow })
+
+test('a re-consent to the same org is read again, so the body never reports the previous connection', async () => {
+  reset()
+  const { xeroGetCached, clearXeroReferenceCache } = await load()
+  clearXeroReferenceCache()
+  await xeroGetCached('Organisation', 60_000)
+  connectionGeneration = 'gen-2'
+  const res = await xeroGetCached('Organisation', 60_000)
+  assert.equal(fetchCalls, 2)
+  assert.equal(res.connectionGeneration, 'gen-2')
+})

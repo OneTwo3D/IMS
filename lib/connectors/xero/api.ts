@@ -1101,7 +1101,7 @@ export function clearXeroReferenceCache(): void {
 /**
  * Drop cached entries for a single reference path across all tenants — call right after mutating that
  * data (e.g. after a tax-rate change made in Xero) so a passive read can't serve the pre-mutation snapshot for the rest
- * of the TTL. Keys are `${tenantId}:${path}` (o3d-r30).
+ * of the TTL. Keys are `${tenantId}:${connectionGeneration}:${path}` (o3d-r30).
  */
 export function clearXeroReferenceCachePath(path: string): void {
   for (const key of xeroReferenceCache.keys()) {
@@ -1148,7 +1148,9 @@ export async function xeroGetCached<T = unknown>(
   }
   if (!auth) return await notConnectedResponse()
 
-  const key = `${auth.tenantId}:${path}`
+  // The generation too: a re-consent in another process leaves this one's cache behind, and a cached body reports the
+  // connection it was fetched under, which the fetch-then-write checks compare with the one now bound.
+  const key = `${auth.tenantId}:${auth.connectionGeneration ?? ''}:${path}`
   const now = Date.now()
   const hit = xeroReferenceCache.get(key)
   if (hit && hit.expiresAt > now) return hit.response as XeroResponse<T>

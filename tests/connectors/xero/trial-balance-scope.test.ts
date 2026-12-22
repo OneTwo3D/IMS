@@ -25,12 +25,13 @@ mock.module('@/lib/connectors/xero/settings', {
 })
 mock.module('@/lib/connectors/xero/api', {
   namedExports: {
-    xeroGet: async (path: string) => { getCalls.push(path); return { ok: true, data: path.startsWith('Accounts') ? { Accounts: [] } : { Reports: [] } } },
-    xeroGetCached: async (path: string) => { cachedCalls.push(path); return { ok: true, data: { Organisations: [{ BaseCurrency: 'GBP' }] } } },
+    xeroGet: async (path: string) => { getCalls.push(path); return { ok: true, tenantId: 't', connectionGeneration: 'g', data: path.startsWith('Accounts') ? { Accounts: [] } : { Reports: [] } } },
+    xeroGetCached: async (path: string) => { cachedCalls.push(path); return { ok: true, tenantId: 't', connectionGeneration: 'g', data: { Organisations: [{ BaseCurrency: 'GBP' }] } } },
   },
 })
 mock.module('@/lib/connectors/xero/connection-fence', {
   namedExports: {
+    XERO_CONNECTION_CHANGED_MESSAGE: 'connection changed',
     captureXeroConnection: async () => ({ tenantId: 't', connectionGeneration: 'g' }),
     withXeroConnectionFence: async (_c: unknown, fn: (tx: unknown) => Promise<unknown>) => ({ ok: true, value: await fn({ accountingAccount: { upsert: async () => undefined, updateMany: async () => undefined } }) }),
   },

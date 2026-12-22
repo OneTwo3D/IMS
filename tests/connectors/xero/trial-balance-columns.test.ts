@@ -27,6 +27,12 @@ const chart = [
   { externalAccountId: 'a-810', code: '810', name: 'Income in Advance' },
 ]
 
+// Who answers each read ('Organisation', 'Accounts#1', 'TrialBalance', 'Accounts#2') and what was captured before them.
+const BOUND = { tenantId: 'tenant-x', connectionGeneration: 'gen-1' }
+let captured: typeof BOUND | null = BOUND
+let answeredElsewhere: Record<string, typeof BOUND> = {}
+const answeredBy = (read: string) => answeredElsewhere[read] ?? BOUND
+
 mock.module('@/lib/db', { namedExports: { db: { accountingAccount: { findMany: async () => chart }, setting: { upsert: async () => undefined } } } })
 mock.module('@/lib/connectors/xero/auth', { namedExports: { getGrantedScopes: async () => null } })
 mock.module('@/lib/base-currency', { namedExports: { getBaseCurrencyCode: async () => 'GBP' } })
@@ -39,13 +45,17 @@ mock.module('@/lib/connectors/xero/settings', {
 })
 mock.module('@/lib/connectors/xero/api', {
   namedExports: {
-    xeroGet: async (path: string) => path.startsWith('Accounts') && (chartReads += 1) > 0 && !chartFetchOk ? { ok: false, error: 'Xero HTTP 503' } : ({ ok: true, data: path.startsWith('Accounts') ? chartOverride ? { Accounts: chartReads > 1 && chartAfter ? chartAfter : chartOverride } : { Accounts: chart.map((a) => ({ AccountID: a.externalAccountId, Code: a.code, Name: a.name, Type: 'ASSET', TaxType: 'NONE', Status: 'ACTIVE', Class: 'ASSET' })) } : trialBalance }),
-    xeroGetCached: async () => ({ ok: true, data: { Organisations: [{ BaseCurrency: 'GBP', ...orgFields }] } }),
+    xeroGet: async (path: string) => {
+      const result = path.startsWith('Accounts') && (chartReads += 1) > 0 && !chartFetchOk ? { ok: false, error: 'Xero HTTP 503' } : ({ ok: true, data: path.startsWith('Accounts') ? chartOverride ? { Accounts: chartReads > 1 && chartAfter ? chartAfter : chartOverride } : { Accounts: chart.map((a) => ({ AccountID: a.externalAccountId, Code: a.code, Name: a.name, Type: 'ASSET', TaxType: 'NONE', Status: 'ACTIVE', Class: 'ASSET' })) } : trialBalance })
+      return { ...result, ...answeredBy(path.startsWith('Accounts') ? `Accounts#${chartReads}` : 'TrialBalance') }
+    },
+    xeroGetCached: async () => ({ ok: true, data: { Organisations: [{ BaseCurrency: 'GBP', ...orgFields }] }, ...answeredBy('Organisation') }),
   },
 })
 mock.module('@/lib/connectors/xero/connection-fence', {
   namedExports: {
-    captureXeroConnection: async () => ({ tenantId: 'tenant-x', connectionGeneration: 'gen-1' }),
+    captureXeroConnection: async () => captured,
+    XERO_CONNECTION_CHANGED_MESSAGE: 'connection changed',
     withXeroConnectionFence: async (_c: unknown, fn: (tx: unknown) => Promise<unknown>) => ({ ok: true, value: await fn({ accountingAccount: { upsert: async () => { chartWrites += 1 }, updateMany: async () => undefined }, setting: { upsert: async () => undefined } }) }),
   },
 })
@@ -331,4 +341,31 @@ test('PARSER VERSION: every snapshot the pull writes carries the current parser 
   trialBalance = realReport()
   await pull()
   assert.deepEqual(persisted.map((s) => (s as { parserVersion?: number }).parserVersion), [2, 2, 2])
+})
+
+test('nothing is stored unless every read was answered by the connection captured before it', async () => {
+  const other = { tenantId: 'tenant-other', connectionGeneration: 'gen-9' }
+  const reconsented = { tenantId: 'tenant-x', connectionGeneration: 'gen-2' }
+  const cases: Array<[string, typeof captured, typeof answeredElsewhere]> = [
+    // disconnected, another organisation connects for the reads, disconnects again: the fence reads null both times
+    ['nothing captured', null, {}],
+    ...['Organisation', 'Accounts#1', 'TrialBalance', 'Accounts#2'].flatMap((read): Array<[string, typeof captured, typeof answeredElsewhere]> => [
+      [`${read} answered by another organisation`, BOUND, { [read]: other }],
+      [`${read} answered by another consent`, BOUND, { [read]: reconsented }],
+    ]),
+  ]
+  try {
+    for (const [label, before, answers] of cases) {
+      captured = before
+      answeredElsewhere = answers
+      trialBalance = realReport()
+      chartReads = 0; chartWrites = 0; persistCalls = 0
+      const result = await pull()
+      assert.deepEqual(result, { fetched: 0, persisted: 0, skipped: 0, errors: ['connection changed'] }, label)
+      assert.deepEqual({ chartWrites, persistCalls }, { chartWrites: 0, persistCalls: 0 }, `${label}: nothing written`)
+    }
+  } finally {
+    captured = BOUND
+    answeredElsewhere = {}
+  }
 })

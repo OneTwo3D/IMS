@@ -24,6 +24,8 @@ let xeroGetResult: { ok: boolean; data?: unknown; error?: string } = { ok: true 
 let chart: Array<{ externalAccountId: string; code: string | null; name: string }> = []
 let storedCount: (n: number) => number = (n) => n
 
+const BOUND = { tenantId: 'tenant-x', connectionGeneration: 'gen-1' }
+
 mock.module('@/lib/db', {
   namedExports: {
     db: {
@@ -48,13 +50,14 @@ mock.module('@/lib/connectors/xero/settings', {
 })
 mock.module('@/lib/connectors/xero/api', {
   namedExports: {
-    xeroGet: async (path: string) => (path.startsWith('Accounts') ? { ok: true, data: { Accounts: chart.map((a) => ({ AccountID: a.externalAccountId, Code: a.code, Name: a.name, Type: 'ASSET', TaxType: 'NONE', Status: 'ACTIVE', Class: 'ASSET' })) } } : xeroGetResult),
-    xeroGetCached: async () => ({ ok: true, data: { Organisations: [{ BaseCurrency: 'GBP' }] } }),
+    xeroGet: async (path: string) => ({ ...BOUND, ...(path.startsWith('Accounts') ? { ok: true, data: { Accounts: chart.map((a) => ({ AccountID: a.externalAccountId, Code: a.code, Name: a.name, Type: 'ASSET', TaxType: 'NONE', Status: 'ACTIVE', Class: 'ASSET' })) } } : xeroGetResult) }),
+    xeroGetCached: async () => ({ ...BOUND, ok: true, data: { Organisations: [{ BaseCurrency: 'GBP' }] } }),
   },
 })
 mock.module('@/lib/connectors/xero/connection-fence', {
   namedExports: {
-    captureXeroConnection: async () => ({ organisation: 'org-1' }),
+    captureXeroConnection: async () => BOUND,
+    XERO_CONNECTION_CHANGED_MESSAGE: 'connection changed',
     withXeroConnectionFence: async (_connection: unknown, fn: (tx: unknown) => Promise<unknown>) => {
       fenceCalls += 1
       const call = fenceCalls
