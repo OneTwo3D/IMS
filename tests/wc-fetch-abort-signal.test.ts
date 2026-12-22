@@ -30,3 +30,10 @@ test('the caller\'s signal reaches the request: aborting it aborts the request; 
   assert.ok(seen[1], 'the per-request timeout signal is always there')
   assert.equal(seen[1]!.aborted, false)
 })
+
+test('totalPagesPresent says whether the store sent X-WP-TotalPages: an absent one still reads as 1 in totalPages', async () => {
+  const { wcFetch } = await import('@/lib/connectors/woocommerce/api')
+  const result = await wcFetch('/orders/1/notes', {}, creds)
+  assert.equal(result.totalPages, 1)
+  assert.equal(result.totalPagesPresent, false)
+})

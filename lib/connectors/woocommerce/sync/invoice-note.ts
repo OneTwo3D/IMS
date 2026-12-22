@@ -150,19 +150,34 @@ export function noteLinkTargets(html: string): string[] {
   return [...html.matchAll(/href=(["'])(.*?)\1/gi)].map((m) => m[2]!.replace(/&amp;/g, '&').replace(/&#0?38;/g, '&'))
 }
 
-/** Every page of the order's notes, to a VERIFIED end: the store must state its page count, and every page up to it must read. Anything else is not ok. */
+/**
+ * Every page of the order's notes, to a VERIFIED end. Anything else is not ok.
+ *
+ * With an X-WP-TotalPages header, every page up to it must read. With NO header (a proxy that strips it, or a route that does not page)
+ * the count is unknown, so the walk asks on until a page brings no note it has not already seen: an empty page, or the same notes again
+ * from a store that ignores `page`. A short page is not taken as the end, since a store may cap the page size below the one asked for.
+ */
 async function readAllOrderNotes(externalOrderId: string): Promise<{ ok: true; notes: OrderNote[] } | { ok: false; error: string }> {
   const notes: OrderNote[] = []
-  let totalPages = 1
-  for (let page = 1; page <= totalPages; page++) {
-    if (page > NOTES_MAX_PAGES) return { ok: false, error: `more than ${NOTES_MAX_PAGES} pages of notes` }
+  const seen = new Set<string>()
+  for (let page = 1; page <= NOTES_MAX_PAGES; page++) {
     const result = await wcFetch(`/orders/${externalOrderId}/notes`, { per_page: String(NOTES_PER_PAGE), page: String(page) })
     if (result.error || !Array.isArray(result.data)) return { ok: false, error: result.error ?? 'unexpected answer' }
+    const fresh = (result.data as OrderNote[]).filter((note) => {
+      const key = JSON.stringify(note?.id ?? note)
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    notes.push(...fresh)
+    if (result.totalPagesPresent === false) {
+      if (fresh.length === 0) return { ok: true, notes }
+      continue
+    }
     if (typeof result.totalPages !== 'number' || result.totalPages < 0) return { ok: false, error: 'the store did not say how many pages of notes there are' }
-    totalPages = Math.max(result.totalPages, 1)
-    notes.push(...(result.data as OrderNote[]))
+    if (page >= result.totalPages) return { ok: true, notes }
   }
-  return { ok: true, notes }
+  return { ok: false, error: `more than ${NOTES_MAX_PAGES} pages of notes` }
 }
 
 /**

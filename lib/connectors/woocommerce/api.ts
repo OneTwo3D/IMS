@@ -222,7 +222,7 @@ export async function wcFetch(
   params: Record<string, string> = {},
   creds?: ConnectorCredentials | null,
   readOptions: { refuseRedirects?: boolean; /** Aborts the request (a caller's own deadline), in addition to the per-request timeout. */ signal?: AbortSignal } = {},
-): Promise<{ data: unknown; totalPages: number; totalItems: number; /** True only when the store actually sent an X-WP-Total header (an absent one reads as 0 in `totalItems`). */ totalItemsPresent?: boolean; error?: string; /** The store's `Retry-After` on a failed response, in milliseconds (absent when it sent none or an unreadable one). */ retryAfterMs?: number }> {
+): Promise<{ data: unknown; totalPages: number; totalItems: number; /** True only when the store actually sent an X-WP-Total header (an absent one reads as 0 in `totalItems`). */ totalItemsPresent?: boolean; /** False when the store sent no X-WP-TotalPages header (an absent one reads as 1 in `totalPages`). */ totalPagesPresent?: boolean; error?: string; /** The store's `Retry-After` on a failed response, in milliseconds (absent when it sent none or an unreadable one). */ retryAfterMs?: number }> {
   const credentials = creds === undefined ? await getWcCredentials() : creds
   if (!credentials) {
     logMissingWooCommerceCredentials()
@@ -270,7 +270,7 @@ export async function wcFetch(
   const totalPages = readWcCountHeader(res.headers.get('x-wp-totalpages'), 1)
   const totalItems = readWcCountHeader(res.headers.get('x-wp-total'), 0)
   const data = await res.json()
-  return { data, totalPages, totalItems, totalItemsPresent: res.headers.get('x-wp-total') !== null }
+  return { data, totalPages, totalItems, totalItemsPresent: res.headers.get('x-wp-total') !== null, totalPagesPresent: res.headers.get('x-wp-totalpages') !== null }
 }
 
 export async function wcPost(
