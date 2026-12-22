@@ -13,7 +13,8 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { normalizeLineDiscountBase, normalizeOrderDiscountBase } from '@/lib/sales-currency'
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
-import { marginFigureBound, netLinearFigureBound, refundLineBucket, unplacedCreditBoundFromParts, type DerivedFigureBound } from '@/lib/domain/sales/refund-basis-analytics'
+import { marginFigureBound, netLinearFigureBound, refundLineBucket, type DerivedFigureBound } from '@/lib/domain/sales/refund-basis-analytics'
+import { linearFigureBoundFromUnplacedCredit } from '@/lib/domain/sales/derived-figure-bound'
 import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
 // ---------------------------------------------------------------------------
@@ -407,8 +408,8 @@ export async function getDashboardData(
     return { gross, discounts, refunds, refundsGrossBasis, refundsUnknownBasis, refundBasisComplete, refundsGrossBasisPositive, refundsUnknownBasisPositive, net, cogs, shipping }
   }
 
-  /** The unplaced-credit interval an aggregate leaves behind, as the classifiers' one input. */
-  const unplacedOf = (agg: OrderAgg) => unplacedCreditBoundFromParts([
+  /** The interval an aggregate's unplaced credit leaves, both ends. */
+  const unplacedOf = (agg: OrderAgg) => linearFigureBoundFromUnplacedCredit([
     { total: agg.refundsGrossBasis, positive: agg.refundsGrossBasisPositive },
     { total: agg.refundsUnknownBasis, positive: agg.refundsUnknownBasisPositive },
   ])
@@ -435,31 +436,31 @@ export async function getDashboardData(
     refundsGrossBasisCurrent: r2(cur.refundsGrossBasis),
     refundsUnknownBasisCurrent: r2(cur.refundsUnknownBasis),
     refundBasisCompleteCurrent: cur.refundBasisComplete,
-    netSalesBoundCurrent: netLinearFigureBound({ basisComplete: cur.refundBasisComplete, unplacedCredit: unplacedOf(cur) }),
+    netSalesBoundCurrent: netLinearFigureBound({ basisComplete: cur.refundBasisComplete, unplaced: unplacedOf(cur) }),
     netSalesCurrent: r2(cur.net),
     cogsCurrent: r2(curCosted.cogs),
     profitCurrent: r2(curCosted.net - curCosted.cogs),
-    profitBoundCurrent: netLinearFigureBound({ basisComplete: curCosted.refundBasisComplete, unplacedCredit: unplacedOf(curCosted) }),
+    profitBoundCurrent: netLinearFigureBound({ basisComplete: curCosted.refundBasisComplete, unplaced: unplacedOf(curCosted) }),
     marginCurrent: curCosted.net > 0 ? Math.round(((curCosted.net - curCosted.cogs) / curCosted.net) * 1000) / 10 : 0,
     marginBoundCurrent: marginFigureBound({
       netRevenue: curCosted.net, cogs: curCosted.cogs,
-      unplacedCredit: unplacedOf(curCosted),
+      unplaced: unplacedOf(curCosted),
       basisComplete: curCosted.refundBasisComplete,
     }),
     profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
     profitExcludedNetSalesCurrent: r2(cur.net - curCosted.net),
-    profitExcludedNetSalesBoundCurrent: netLinearFigureBound({ basisComplete: curExcluded.refundBasisComplete, unplacedCredit: unplacedOf(curExcluded) }),
+    profitExcludedNetSalesBoundCurrent: netLinearFigureBound({ basisComplete: curExcluded.refundBasisComplete, unplaced: unplacedOf(curExcluded) }),
     shippingCurrent: r2(cur.shipping),
     ordersComparison: compOrders.length,
     grossSalesComparison: r2(comp.gross),
     refundBasisCompleteComparison: comp.refundBasisComplete,
-    netSalesBoundComparison: netLinearFigureBound({ basisComplete: comp.refundBasisComplete, unplacedCredit: unplacedOf(comp) }),
+    netSalesBoundComparison: netLinearFigureBound({ basisComplete: comp.refundBasisComplete, unplaced: unplacedOf(comp) }),
     netSalesComparison: r2(comp.net),
     cogsComparison: r2(compCosted.cogs),
     marginComparison: compCosted.net > 0 ? Math.round(((compCosted.net - compCosted.cogs) / compCosted.net) * 1000) / 10 : 0,
     marginBoundComparison: marginFigureBound({
       netRevenue: compCosted.net, cogs: compCosted.cogs,
-      unplacedCredit: unplacedOf(compCosted),
+      unplaced: unplacedOf(compCosted),
       basisComplete: compCosted.refundBasisComplete,
     }),
     profitExcludedOrdersComparison: compOrders.length - costedOf(compOrders).length,
@@ -500,18 +501,18 @@ export async function getDashboardData(
       label,
       grossSales: r2(c.gross), netSales: r2(c.net), cogs: r2(cc.cogs),
       marginPct: cc.net > 0 ? Math.round(((cc.net - cc.cogs) / cc.net) * 1000) / 10 : 0,
-      netSalesBound: netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplacedCredit: unplacedOf(c) }),
+      netSalesBound: netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplaced: unplacedOf(c) }),
       marginPctBound: marginFigureBound({
         netRevenue: cc.net, cogs: cc.cogs,
-        unplacedCredit: unplacedOf(cc),
+        unplaced: unplacedOf(cc),
         basisComplete: cc.refundBasisComplete,
       }),
       compNetSales: r2(p.net), compCogs: r2(pc.cogs),
       compMarginPct: pc.net > 0 ? Math.round(((pc.net - pc.cogs) / pc.net) * 1000) / 10 : 0,
-      compNetSalesBound: netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplacedCredit: unplacedOf(p) }),
+      compNetSalesBound: netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced: unplacedOf(p) }),
       compMarginPctBound: marginFigureBound({
         netRevenue: pc.net, cogs: pc.cogs,
-        unplacedCredit: unplacedOf(pc),
+        unplaced: unplacedOf(pc),
         basisComplete: pc.refundBasisComplete,
       }),
     }
@@ -634,14 +635,14 @@ export async function getDashboardData(
       // reached the ordering too.
       netRevenueBound: netLinearFigureBound({
         basisComplete: p.refundBasisComplete,
-        unplacedCredit: unplacedCreditBoundFromParts([
+        unplaced: linearFigureBoundFromUnplacedCredit([
           { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
           { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
         ]),
       }),
       marginPctBound: marginFigureBound({
         netRevenue: p.netRevenue, cogs: p.totalCogs,
-        unplacedCredit: unplacedCreditBoundFromParts([
+        unplaced: linearFigureBoundFromUnplacedCredit([
           { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
           { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
         ]),

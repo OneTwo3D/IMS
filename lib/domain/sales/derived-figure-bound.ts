@@ -86,7 +86,7 @@ export function boundSuffix(bound: DerivedFigureBound): string {
 export function bridgeTooltipNote(bound: DerivedFigureBound): string {
   if (bound === 'upper') return ' ≤ (upper bound — refunds not on the net basis are not subtracted)'
   if (bound === 'lower') return ' ≥ (lower bound — the true figure is at least this much)'
-  if (bound === 'indeterminate') return ' ? (direction not established — some credit this period could not subtract is negative)'
+  if (bound === 'indeterminate') return ' ? (direction not established — the credit this period could not subtract has both positive and negative entries)'
   return ''
 }
 
@@ -269,95 +269,25 @@ export function roundBoundedAmountForDisplay(amount: number, bound: DerivedFigur
 }
 
 // ---------------------------------------------------------------------------
-// The collapsed-scalar entry point, for the producers not yet migrated
+// The verdict for a producer that also carries a completeness flag
 // ---------------------------------------------------------------------------
 
-declare const COLLAPSED_UNPLACED_CREDIT: unique symbol
-
 /**
- * A CREDIT BOUND THAT HAS ALREADY BEEN COLLAPSED TO ONE SIGNED NUMBER — and the only thing the
- * collapsed-scalar classifiers will accept (o3d-la3n r3).
+ * The verdict for a figure that moves one for one with net revenue (net revenue, gross profit,
+ * average order value): `exact` when every credit was placed, otherwise whatever the interval says.
+ * The interval can only be minted from the parts (`linearFigureBoundFromUnplacedCredit`), so a
+ * signed bucket sum cannot reach this.
  *
- * THE BRAND IS WHAT REMOVES THE OLD UNSOUND RULE, NOT A COMMENT ASKING NOBODY TO WRITE IT. Round 2
- * deleted `…RefundBasisComplete` from the wire so the broken classification could not be rebuilt
- * from a published row — but the two SIGNED disclosure buckets are still published, and must be:
- * `refundsGrossBasis` and `refundsUnknownBasis` are columns on the Product Profitability table, in
- * its CSV, and in the sales-analytics exports, where an operator reads them to find the credit that
- * was left out. What they may NOT do is become the input to a classifier, because adding them
- * cancels a +£120 against a −£120 into a zero that is not negative, and every classifier downstream
- * then answers `upper` about a figure whose truth can be £120 above the published one.
- *
- * `number` cannot say that, and completeness is still derivable (`classifyLinearFigureBound(bound)
- * === 'exact'` reconstructs the removed flag exactly), so while these functions took a plain
- * `number` the whole broken rule stayed one expression away for any consumer, with no cast needed.
- * A plain `number` is not assignable to this type, so `gross + unknown` — or any other hand-rolled
- * sum — no longer typechecks as a bound. The one public way to obtain one is
- * `unplacedCreditBoundFromParts`, which demands `Σ max(entry, 0)` ALONGSIDE each bucket's signed
- * total: precisely the endpoint the addition destroys, and precisely what a row's published
- * disclosure columns do not carry. Producing one from a published row therefore means fabricating
- * a `positive` that was never measured, not merely forgetting to read this paragraph.
- *
- * Type-only: at runtime this is the number it says it is.
- */
-export type CollapsedUnplacedCredit = number & { readonly [COLLAPSED_UNPLACED_CREDIT]: 'collapsed' }
-
-/**
- * The one place a collapsed scalar is minted. Kept here, beside the type, so the cast that creates
- * the brand exists exactly once — `refund-basis-analytics.ts` calls this rather than casting again.
- *
- * `total` is a bucket's SIGNED sum and `positive` is `Σ max(entry, 0)` over the entries that fed it,
- * so `Σ min(entry, 0)` is the difference. The collapse keeps the SIGN and throws one endpoint away:
- * a negative result means some unplaced entry was negative, and a non-negative one means none was,
- * which is the whole of what the collapsed classifiers read.
- */
-export function collapseUnplacedCredit(
-  parts: ReadonlyArray<{ total: number; positive: number }>,
-): CollapsedUnplacedCredit {
-  let lower = 0
-  let upper = 0
-  for (const part of parts) {
-    lower += part.total - part.positive
-    upper += part.positive
-  }
-  // Below zero at the bottom is what both collapsed classifiers read as "no `≤` may be claimed";
-  // otherwise no unplaced entry was negative and the ceiling is the top of the credit interval.
-  return (lower < 0 ? lower : upper) as CollapsedUnplacedCredit
-}
-
-/**
- * `classifyLinearFigureBound` for a caller that has already collapsed its interval to one signed
- * number — Sales Statistics, the dashboard, and (through `netLinearFigureBoundDecimal`) the sales,
- * customer and margin reports.
- *
- * IT IS THE INPUT THAT IS THREE-VALUED HERE, NOT THE MODEL. A caller who hands over
- * `unplacedCreditBoundFromParts(...)` has already thrown away one endpoint: a negative value means
- * "some unplaced entry was negative" and says nothing about how much positive credit sat beside it,
- * so `indeterminate` is the strongest sound answer available and a provable `lower` cannot be
- * recovered from it. Migrating those five reports to `linearFigureBoundFromUnplacedCredit` is filed
- * as o3d-o20d; it is a change to their published markers and their own test suites, not to this
- * classification.
- *
- * `unplacedCredit` is the refund value the net figure could not absorb (gross-basis +
- * unproven-basis). Every figure of the form `netRevenue - k` for a basis-independent, non-negative
- * `k` (gross profit, average order value) moves with it one for one and carries the same relation.
- *
- * IT IS A `CollapsedUnplacedCredit` AND NOT A `number` ON PURPOSE (o3d-la3n r3). That is what makes
- * the rule this branch removed — completeness off the published bound, credit off
- * `refundsGrossBasis + refundsUnknownBasis` — fail to compile rather than merely fail to be
- * mentioned. See the type.
+ * On a gross-basis figure only the SIGNS of the endpoints are established (a net credit's gross
+ * value has no finite ceiling), which is all a verdict reads.
  */
 export function netLinearFigureBound(params: {
-  /** False when ANY credit could not be placed on the net basis — the producers' existing flag. */
+  /** False when ANY credit could not be placed on the figure's basis: the producers' existing flag. */
   basisComplete: boolean
-  /** The COLLAPSED credit bound. Negative means an entry was negative; the other endpoint is gone. */
-  unplacedCredit: CollapsedUnplacedCredit
+  unplaced: LinearFigureBoundInterval
 }): DerivedFigureBound {
   if (params.basisComplete) return 'exact'
-  if (!Number.isFinite(params.unplacedCredit) || params.unplacedCredit < 0) return 'indeterminate'
-  // The collapse guarantees only that no entry was negative, so the delta interval it stands for is
-  // `[-unplacedCredit, 0]`, and ONE classifier decides both forms.
-  const bound = classifyLinearFigureBound(mint(-params.unplacedCredit, 0))
-  // `basisComplete` is false, so something WAS left unsubtracted even where the amount rounds away
-  // to nothing — dust is still value, and the interval alone would read that zero as `exact`.
+  const bound = classifyLinearFigureBound(params.unplaced)
+  // `basisComplete` is false, so something WAS left unsubtracted even where the interval reads zero.
   return bound === 'exact' ? 'upper' : bound
 }

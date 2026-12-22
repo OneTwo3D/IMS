@@ -1,5 +1,5 @@
 import { Prisma } from '@/app/generated/prisma/client'
-import { toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 /**
  * o3d-lvk (analytics half): read the STAMPED refund basis in the sales-stats reports.
@@ -194,32 +194,6 @@ export function creditPlacement(
   return { bucket, comparable, placeable: comparable || toDecimal(amountBase).isZero() }
 }
 
-/**
- * THE UNPLACED CREDIT A FIGURE COULD NOT ABSORB, AS AN INTERVAL — for the producers that are floats.
- *
- * `netLinearFigureBound` and `marginFigureBound` read their `unplacedCredit` for its SIGN: a
- * negative one means the true figure may be ABOVE the published one, so no `≤` may be claimed.
- * Passing them `refundsGrossBasis + refundsUnknownBasis` — a SIGNED SUM — destroys exactly that
- * information. A +120 and a −120 of gross-basis credit add to a bucket of zero, zero is not
- * negative, and the classifiers answer `upper` about a figure that can move 120 in either
- * direction. This is `unplacedCreditBound(unplacedCreditInterval(...))` in
- * sales-fulfillment-analytics, over `number` instead of `Decimal`, and the argument is the same
- * one: the interval has to be formed from `Σ max(b, 0)` recorded AT THE ENTRY, because by the time
- * a bucket is a total there is no entry left to record.
- *
- * `total` is the bucket's signed sum, `positive` is `Σ max(entry, 0)` over the entries that fed it,
- * and `Σ min(entry, 0)` is the difference. Pass every bucket the figure could NOT place.
- *
- * A NON-NEGATIVE result therefore means more than "the credit summed positive": it means no
- * unplaced entry was negative at all, which is why a caller may still describe the result as the
- * width of the bound when the classification comes back `upper`.
- */
-export function unplacedCreditBoundFromParts(
-  parts: ReadonlyArray<{ total: number; positive: number }>,
-): CollapsedUnplacedCredit {
-  return collapseUnplacedCredit(parts)
-}
-
 function round2(value: ReturnType<typeof toDecimal>): number {
   return Math.round(value.mul(100).toNumber()) / 100
 }
@@ -235,12 +209,14 @@ function round2(value: ReturnType<typeof toDecimal>): number {
  * - `exact`        — nothing was left unsubtracted, or the unsubtracted credit provably cannot move
  *                    this figure. Publish it unmarked.
  * - `upper`        — the published figure is greater than or equal to the true one. Mark it `≤`.
+ * - `lower`        — the published figure is less than or equal to the true one. Mark it `≥`.
  * - `indeterminate`— the true figure may be either side of the published one. Publishing `≤` here
  *                    would be a FALSE CLAIM, which is worse than publishing no claim at all.
  */
-export { boundSuffix, netLinearFigureBound, type CollapsedUnplacedCredit, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
+export { boundSuffix, netLinearFigureBound, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 import type { ExactFigure } from '@/lib/domain/math/exact-figure'
-import { collapseUnplacedCredit, type CollapsedUnplacedCredit, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
+import type { DerivedFigureBound, LinearFigureBoundInterval } from '@/lib/domain/sales/derived-figure-bound'
+import type { UnplacedCreditInterval } from '@/lib/domain/sales/refund-credit-buckets'
 
 
 /**
@@ -284,28 +260,23 @@ export function marginFigureBound(params: {
   /** COGS — the margin's numerator offset. Basis-independent: refunds never reduce it. */
   cogs: number
   /**
-   * Refund value the net revenue could not absorb (gross-basis + unproven-basis), as an AMOUNT.
-   * Never used to decide WHETHER a bound exists — `basisComplete` does that. A sub-penny unstamped
-   * credit rounds this to 0 while still bounding the figure, and reading existence off the amount
-   * would publish that as exact.
-   *
-   * Branded for the reason `netLinearFigureBound`'s is (o3d-la3n r3): the ratio classifier reads
-   * this for its SIGN in exactly the same way, so handing it a hand-rolled `gross + unknown` would
-   * rebuild the same unsound rule one classifier over. It has to be minted from the parts.
+   * The interval left by the credit the net revenue could not absorb (gross-basis + unproven-basis),
+   * as a delta on the published figure. Never used to decide WHETHER a bound exists:
+   * `basisComplete` does that.
    */
-  unplacedCredit: CollapsedUnplacedCredit
+  unplaced: LinearFigureBoundInterval
   /** False when ANY credit could not be placed on the net basis — the producers' existing flag. */
   basisComplete: boolean
 }): DerivedFigureBound {
-  const { netRevenue, cogs, unplacedCredit, basisComplete } = params
+  const { netRevenue, cogs, unplaced, basisComplete } = params
   if (basisComplete) return 'exact'
-  if (!Number.isFinite(netRevenue) || !Number.isFinite(cogs) || !Number.isFinite(unplacedCredit)) {
+  if (!Number.isFinite(netRevenue) || !Number.isFinite(cogs) || !Number.isFinite(unplaced.lower) || !Number.isFinite(unplaced.upper)) {
     return 'indeterminate'
   }
-  if (unplacedCredit < 0) return 'indeterminate' // see netLinearFigureBound
+  if (unplaced.upper > 0) return 'indeterminate' // some unplaced credit is negative
   if (cogs < 0) return 'indeterminate' // case 1: the quotient moves the OTHER way
   if (netRevenue <= 0) return 'exact' // case 2: the guard pins both readings to 0
-  if (netRevenue - unplacedCredit > 0) return 'upper' // case 3
+  if (netRevenue + unplaced.lower > 0) return 'upper' // case 3
   return netRevenue >= cogs ? 'upper' : 'indeterminate' // case 4
 }
 
@@ -325,66 +296,30 @@ export function marginFigureBound(params: {
  * `lib/domain` is inside the decimal-boundary check for a reason, and the sales-analytics producer
  * is Decimal-pure: converting a period total to a float purely to ask which side of the true figure
  * it sits on would put a rounding step between the number that is PUBLISHED and the number the
- * classification was made about — the precise mistake round 5 found in the sales-stats summary,
- * where rounding twice produced a `≤` that was a false claim.
+ * classification was made about.
  *
- * The reasoning is `netLinearFigureBound`'s, unchanged, and `derived-figure-bounds.test.ts` runs
- * both over one shared case table so they cannot drift.
+ * It takes the interval of the unplaced CREDIT (the true figure is `published - credit`): no
+ * negative entry gives `upper`, no positive entry gives `lower`, both give `indeterminate`.
+ * `derived-figure-bounds.test.ts` runs it beside the number version so they cannot drift.
  *
- * ONE THING THE DOCSTRING THERE STATES MORE NARROWLY THAN IS NEEDED. It reasons about a NET figure
- * and a credit whose net value lies in `[0, unplacedCredit]`, which makes the published figure a
- * ceiling that is loose by at most that much. For a GROSS figure carrying an unplaced NET credit the
- * TIGHTNESS does not hold — the credit's gross value is larger than its net amount, so the true
- * figure can be further below than `unplacedCredit` suggests. The DIRECTION still holds, and the
- * direction is all `≤` claims: an unsubtracted non-negative credit can only make the published
- * figure too high. Callers on the gross basis therefore get a sound `≤` and no tightness promise.
+ * For a GROSS figure carrying an unplaced NET credit only the DIRECTION holds, not the width: the
+ * credit's gross value is larger than its net amount. The direction is all a mark claims.
  */
 export function netLinearFigureBoundDecimal(params: {
   basisComplete: boolean
-  unplacedCredit: CollapsedUnplacedCreditDecimal
+  unplacedCredit: UnplacedCreditInterval
 }): DerivedFigureBound {
   if (params.basisComplete) return 'exact'
-  return toDecimal(params.unplacedCredit).lt(0) ? 'indeterminate' : 'upper'
-}
-
-declare const COLLAPSED_UNPLACED_CREDIT_DECIMAL: unique symbol
-
-/**
- * `CollapsedUnplacedCredit` FOR THE DECIMAL-PURE PRODUCERS, AND FOR THE SAME REASON (o3d-la3n r3).
- *
- * Branding only the float classifiers would have been a proof about the wrong door: `DecimalInput`
- * admits a plain `number`, so `netLinearFigureBoundDecimal({ basisComplete, unplacedCredit: gross +
- * unknown })` would have rebuilt the removed rule one function to the left, with no cast and no
- * Decimal in sight. Both doors take a minted value or nothing.
- *
- * Type-only: at runtime this is the `Prisma.Decimal` it says it is.
- */
-export type CollapsedUnplacedCreditDecimal = Decimal & {
-  readonly [COLLAPSED_UNPLACED_CREDIT_DECIMAL]: 'collapsed'
+  const { lower, upper } = params.unplacedCredit
+  // First, so an incomplete basis with a zero interval is still marked rather than read as exact.
+  if (lower.gte(0)) return 'upper'
+  return upper.lte(0) ? 'lower' : 'indeterminate'
 }
 
 /**
- * The one place a Decimal collapsed scalar is minted — from BOTH ENDPOINTS of a credit interval.
- *
- * The Decimal producers do not hold a list of buckets at the point they classify: Gross Margin adds
- * the row interval to the off-row one before collapsing, so the mint has to accept an interval
- * rather than parts. Both endpoints are still required, which is the property that matters: a
- * caller holding only `refundsGrossBasis + refundsUnknownBasis` has one number and would have to
- * invent the other.
- *
- * Below zero at the bottom means some unplaced entry was negative and no `≤` may be claimed;
- * otherwise none was, and the ceiling is the top of the interval.
- */
-export function collapseUnplacedCreditDecimal(
-  interval: { lower: Decimal; upper: Decimal },
-): CollapsedUnplacedCreditDecimal {
-  return (interval.lower.lt(0) ? interval.lower : interval.upper) as CollapsedUnplacedCreditDecimal
-}
-
-/**
- * `netLinearFigureBoundDecimal`, OVER EXACT FIGURES, from BOTH ends of the unplaced-credit interval
- * (o3d-rv4a r5, review H1). The collapse `lower < 0 ? lower : upper` is `lower < 0` for the sign test,
- * so the interval's lower end decides; nothing here rounds, so nothing can flip it.
+ * The linear classifier OVER EXACT FIGURES, for the COGS report (o3d-rv4a r5, review H1). It reads the
+ * lower end only, so a negative-only credit is `indeterminate` here and `lower` in the two above. That
+ * report rounds each figure toward its bound, so changing the verdict would change printed amounts.
  */
 export function netLinearFigureBoundExact(params: {
   basisComplete: boolean
@@ -412,7 +347,7 @@ export function marginFigureBoundExact(params: {
   basisComplete: boolean
 }): DerivedFigureBound {
   if (params.basisComplete) return 'exact'
-  if (params.unplacedLower.sign() < 0) return 'indeterminate' // the collapsed credit is negative
+  if (params.unplacedLower.sign() < 0) return 'indeterminate' // some unplaced credit is negative
   if (params.cogs.sign() < 0) return 'indeterminate' // case 1
   if (params.netRevenue.sign() <= 0) return 'exact' // case 2
   if (params.netRevenue.sub(params.unplacedUpper).sign() > 0) return 'upper' // case 3
@@ -423,17 +358,17 @@ export function marginFigureBoundExact(params: {
 export function marginFigureBoundDecimal(params: {
   netRevenue: DecimalInput
   cogs: DecimalInput
-  unplacedCredit: CollapsedUnplacedCreditDecimal
+  unplacedCredit: UnplacedCreditInterval
   basisComplete: boolean
 }): DerivedFigureBound {
   if (params.basisComplete) return 'exact'
   const netRevenue = toDecimal(params.netRevenue)
   const cogs = toDecimal(params.cogs)
-  const unplacedCredit = toDecimal(params.unplacedCredit)
-  if (unplacedCredit.lt(0)) return 'indeterminate'
+  const { lower, upper } = params.unplacedCredit
+  if (lower.lt(0)) return 'indeterminate'
   if (cogs.lt(0)) return 'indeterminate' // case 1
   if (netRevenue.lte(0)) return 'exact' // case 2
-  if (netRevenue.sub(unplacedCredit).gt(0)) return 'upper' // case 3
+  if (netRevenue.sub(upper).gt(0)) return 'upper' // case 3
   return netRevenue.gte(cogs) ? 'upper' : 'indeterminate' // case 4
 }
 

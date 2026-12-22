@@ -305,3 +305,15 @@ test('products CSV: two opposite GROSS credits cancel to a zero bucket and the f
     assert.equal(p2.avgOrderValueBound, 'upper')
   })
 })
+
+test('products CSV: a negative-only unplaced credit exports `lower` beside unchanged figures', async () => {
+  await withOrders([
+    order('A', 'p1', 40, [{ totalsBasis: 'GROSS', lines: [{ productId: 'p1', qty: -1, totalBase: -30 }] }]),
+  ], async () => {
+    const p1 = (await exportCsv('products')).find((r) => r.sku === 'SKU-p1')!
+
+    assert.deepEqual([p1.netRevenue, p1.grossProfit, p1.avgOrderValue, p1.refundsGrossBasis], ['100.00', '60.00', '100.00', '-30.00'])
+    assert.deepEqual([p1.netRevenueBound, p1.grossProfitBound, p1.avgOrderValueBound], ['lower', 'lower', 'lower'])
+    assert.equal(p1.marginPctBound, 'indeterminate')
+  })
+})

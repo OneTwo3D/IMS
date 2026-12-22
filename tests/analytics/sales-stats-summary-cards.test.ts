@@ -235,3 +235,19 @@ test('the Net Revenue table CELL and its footer carry the same verdict as the ca
   assert.doesNotMatch(table, /£100\.00 ≤/)
   assert.doesNotMatch(table, /£60\.00 ≤/, 'and the Profit cell beside it')
 })
+
+test('cards: a negative-only credit prints ≥, and the ratio beside it quotes no negative width', async () => {
+  const { summary, html } = await renderPage([{ totalsBasis: 'GROSS', lines: [{ productId: 'p1', qty: -1, totalBase: -30 }] }])
+  assert.equal(summary.netRevenueBound, 'lower')
+
+  const netRevenue = card(html, 'Net Revenue')
+  assert.match(netRevenue, /£100\.00 ≥/)
+  assert.match(netRevenue, /Lower bound — the true figure is at least this much/)
+  assert.match(netRevenue, /title="Lower bound: the credit this period could not subtract is all NEGATIVE/)
+  assert.doesNotMatch(netRevenue, /Upper bound|≤/)
+
+  const margin = card(html, 'Avg Margin')
+  assert.match(margin, / \?/)
+  assert.doesNotMatch(margin, /-£30\.00 of refunds/)
+  assert.match(margin, /Direction not established — some credit this figure could not subtract is negative/)
+})

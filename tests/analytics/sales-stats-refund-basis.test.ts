@@ -386,3 +386,30 @@ test('aging: an exact zero balance is still omitted as settled (o3d-hqvrp.326)',
   AGING_ORDERS = [agingOrder({ id: 'SO-S', totalBase: 100, taxBase: 0, paid: 100, refunds: [] })]
   assert.equal((await aging()).has('SO-S'), false)
 })
+
+test('products: a NEGATIVE-only unplaced credit is a floor, and no published number moves', async () => {
+  // £100 ex-VAT sale, £40 COGS, one -£30 GROSS credit (a reversal) that this ex-VAT figure cannot place.
+  // The true net revenue is somewhere in [£100, £130].
+  PRODUCT_ORDERS = [productOrder({
+    id: 'A', lineTotalBase: 100, cogsBase: 40,
+    refunds: [{ totalsBasis: 'GROSS', lines: [{ productId: 'p1', qty: -1, totalBase: -30 }] }],
+  })]
+  const { row, summary } = await products()
+
+  // The numbers first: they are what they were before the mark changed.
+  assert.deepEqual(
+    [row.netRevenue, row.grossProfit, row.marginPct, row.avgOrderValue, row.refunds, row.refundsGrossBasis, row.refundsUnknownBasis],
+    [100, 60, 60, 100, 0, -30, 0],
+  )
+  assert.deepEqual(
+    [summary.totalNetRevenue, summary.totalGrossProfit, summary.avgMarginPct, summary.avgOrderValue, summary.totalRefundsGrossBasis],
+    [100, 60, 60, 100, -30],
+  )
+  assert.equal(row.netRevenueBound, 'lower')
+  assert.equal(row.grossProfitBound, 'lower')
+  assert.equal(summary.netRevenueBound, 'lower')
+  assert.equal(summary.grossProfitBound, 'lower')
+  // The ratio keeps its own case analysis.
+  assert.equal(row.marginPctBound, 'indeterminate')
+  assert.equal(summary.avgMarginPctBound, 'indeterminate')
+})

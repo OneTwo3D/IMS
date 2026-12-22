@@ -2894,3 +2894,77 @@ test('gross margin: three bases on one row are subtracted, bounded and published
   assert.equal(report.totals.grossProfitBase, '50')
   assert.equal(report.totals.marginPct, '55.56')
 })
+
+// ---------------------------------------------------------------------------------------------
+// A NEGATIVE-only unplaced credit: the published figure is a floor, and the figure does not move.
+// ---------------------------------------------------------------------------------------------
+
+test('sales report: a negative-only unplaced credit marks net revenue as a floor', async () => {
+  const client: SalesFulfillmentAnalyticsClient = {
+    ...baseClient(),
+    salesOrder: { findMany: async () => ACME_120 },
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '-30', 'NET')] },
+  }
+  const report = await getSalesAnalyticsReport({ ...WINDOW, groupBy: 'customer' }, { client, now: NOW })
+  const row = report.rows[0]!
+
+  assert.deepEqual([row.netRevenue, report.totals.netRevenue, row.refundsNetBasis], ['120', '120', '-30'])
+  assert.equal(row.netRevenueBound, 'lower')
+  assert.equal(report.totals.netRevenueBound, 'lower')
+})
+
+test('customer mix: a negative-only unplaced credit marks every linear figure as a floor', async () => {
+  const client: SalesFulfillmentAnalyticsClient = {
+    ...baseClient(),
+    salesOrder: { findMany: async () => ACME_120_UNPAID },
+    stockMovement: dispatchedInFull(ACME_120_UNPAID),
+    cogsEntry: costedInFull(ACME_120_UNPAID, { 'order-1': '40' }),
+    // NET cannot be placed on the VAT-inclusive figures, GROSS cannot be placed on the ex-VAT ones.
+    salesOrderRefund: { findMany: async () => [orderRefund('order-1', '-30', 'NET'), orderRefund('order-1', '-12', 'GROSS')] },
+  }
+  const report = await getCustomerAnalyticsReport(WINDOW, { client, now: NOW })
+  const row = report.rows[0]!
+
+  // Each figure still subtracts the credit on its own basis: 120 - (-12), 100 - (-30), 130 - 40.
+  assert.deepEqual([row.netRevenueBase, row.netRevenueExVatBase, row.grossProfitBase, row.arExposureBase], ['132', '130', '90', '132'])
+  assert.deepEqual([report.totals.netRevenueBase, report.totals.grossProfitBase, report.totals.arExposureBase], ['132', '90', '132'])
+  assert.deepEqual(
+    [row.netRevenueBaseBound, row.netRevenueExVatBaseBound, row.grossProfitBaseBound, row.arExposureBaseBound],
+    ['lower', 'lower', 'lower', 'lower'],
+  )
+  assert.deepEqual(
+    [report.totals.netRevenueBaseBound, report.totals.grossProfitBaseBound, report.totals.arExposureBaseBound],
+    ['lower', 'lower', 'lower'],
+  )
+  assert.equal(row.shareOfRevenuePctBound, 'indeterminate', 'a share of a total has no direction')
+})
+
+test('gross margin: a negative-only unplaced credit marks revenue and profit as floors, on rows and off them', async () => {
+  const report = await getMarginAnalyticsReport(WINDOW, {
+    client: marginClient({
+      lineTotalBase: '100',
+      cogs: '40',
+      refundLines: [{ productId: 'product-1', salesOrderLineProductId: 'product-1', totalBase: '-30', totalsBasis: 'GROSS' }],
+    }),
+    now: NOW,
+  })
+  const row = report.rows[0]!
+
+  assert.deepEqual([row.revenueBase, row.grossProfitBase, row.marginPct, report.totals.revenueBase], ['100', '60', '60', '100'])
+  assert.deepEqual([row.revenueBaseBound, row.grossProfitBaseBound], ['lower', 'lower'])
+  assert.deepEqual([report.totals.revenueBaseBound, report.totals.grossProfitBaseBound], ['lower', 'lower'])
+  assert.deepEqual([row.marginPctBound, report.totals.marginPctBound], ['indeterminate', 'indeterminate'])
+  assert.equal(row.contributionPctBound, 'indeterminate')
+
+  // A negative NET credit that reached no row is missing from the period totals only.
+  const offRow = await getMarginAnalyticsReport(WINDOW, {
+    client: marginClient({
+      lineTotalBase: '100',
+      cogs: '40',
+      refundLines: [{ productId: null, salesOrderLineProductId: null, totalBase: '-15', totalsBasis: 'NET' }],
+    }),
+    now: NOW,
+  })
+  assert.deepEqual([offRow.totals.revenueBase, offRow.rows[0]?.revenueBaseBound], ['100', 'exact'])
+  assert.deepEqual([offRow.totals.revenueBaseBound, offRow.totals.grossProfitBaseBound], ['lower', 'lower'])
+})

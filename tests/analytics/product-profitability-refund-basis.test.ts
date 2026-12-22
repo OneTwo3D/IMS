@@ -214,17 +214,10 @@ test('a product with no sales at all is not reported as an upper bound (o3d-iigc
  * absence was a convention rather than a property of the type.
  */
 function theOldRule(row: { basisComplete: boolean; gross: number; unknown: number }) {
-  return linear.netLinearFigureBound({
-    basisComplete: row.basisComplete,
-    // @ts-expect-error o3d-la3n r3: THIS LINE IS THE ASSERTION. A signed bucket sum is a `number`,
-    // and `unplacedCredit` is a `CollapsedUnplacedCredit` that only `unplacedCreditBoundFromParts`
-    // can mint — so the broken rule no longer typechecks for anyone, which is what "removed" has to
-    // mean when both of its ingredients are still on the wire for their own good reasons. The
-    // directive is load-bearing in both directions: widen the parameter back to `number` and tsc
-    // fails this file with "unused '@ts-expect-error' directive". The call still RUNS, because the
-    // tests below need the answer the old rule gave in order not to be vacuous.
-    unplacedCredit: row.gross + row.unknown,
-  })
+  if (row.basisComplete) return 'exact'
+  // o3d-la3n r3: a signed bucket sum is a `number` and no classifier accepts one, so the removed rule
+  // has to be written out here to be compared against.
+  return row.gross + row.unknown < 0 ? 'indeterminate' : 'upper'
 }
 
 test('two gross credits that partly cancel: the OLD rule says ≤, and the published interval claims nothing (o3d-la3n)', async () => {
@@ -309,8 +302,7 @@ test('a NEGATIVE-only unplaced credit publishes a LOWER bound, not "direction un
   assert.equal(verdictOf(r.currentFy), 'lower')
   assert.equal(linear.boundSuffix(verdictOf(r.currentFy)), ' ≥')
   assert.equal(linear.linearFigureBoundWidth(r.currentFy.bound), 30, 'and the width is known in that direction')
-  // Round 1's collapsed-scalar classifier, on the same row, cannot get there: the collapse keeps the
-  // sign and throws the other endpoint away.
+  // A rule reading the signed sum, on the same row, cannot get there.
   assert.equal(theOldRule({ basisComplete: false, gross: -30, unknown: 0 }), 'indeterminate')
 })
 

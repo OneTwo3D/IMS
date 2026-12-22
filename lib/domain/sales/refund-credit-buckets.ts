@@ -1,9 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import {
-  collapseUnplacedCreditDecimal,
   creditPlacement,
-  type CollapsedUnplacedCreditDecimal,
 } from '@/lib/domain/sales/refund-basis-analytics'
 
 /**
@@ -185,23 +183,6 @@ export function addUnplacedIntervals(a: UnplacedCreditInterval, b: UnplacedCredi
   return { lower: a.lower.add(b.lower), upper: a.upper.add(b.upper) }
 }
 
-/**
- * The one number `netLinearFigureBoundDecimal` and `marginFigureBoundDecimal` take, derived from the
- * interval rather than from a sum.
- *
- * Both classifiers read a NEGATIVE value as "no `≤` claim holds", so a below-zero lower end is
- * handed straight to them and produces `indeterminate`; otherwise the credit provably cannot be
- * negative and the ceiling is the interval's upper end.
- */
-export function unplacedCreditBound(interval: UnplacedCreditInterval): CollapsedUnplacedCreditDecimal {
-  return collapseUnplacedCreditDecimal(interval)
-}
-
-/** The bound input for the credit a figure on `basis` could not absorb. */
-export function unplacedCredit(buckets: CreditBuckets, basis: 'NET' | 'GROSS'): CollapsedUnplacedCreditDecimal {
-  return unplacedCreditBound(unplacedCreditInterval(buckets, basis))
-}
-
 export function creditBasisComplete(buckets: CreditBuckets, basis: 'NET' | 'GROSS'): boolean {
   return basis === 'NET' ? buckets.netBasisComplete : buckets.grossBasisComplete
 }
@@ -227,7 +208,7 @@ export type OffRowCreditSummary = {
    * unproven parts contribute `unplacedCreditInterval`'s per-entry interval. Sum:
    *   `[ Σnet + Σ min(b, 0) , Σnet + Σ max(b, 0) ]`, over the ENTRIES, not the buckets.
    * A lower end below zero means the unsubtracted credit may itself be negative, so the published
-   * figures are not ceilings and `unplacedCreditBound` turns that into `indeterminate`.
+   * figures are not ceilings.
    */
   interval: UnplacedCreditInterval
 }

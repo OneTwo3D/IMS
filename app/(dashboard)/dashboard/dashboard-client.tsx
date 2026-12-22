@@ -40,6 +40,8 @@ type Props = {
  */
 const UPPER_BOUND_TITLE = 'Upper bound: some refunds in this period are on the gross basis or have no proven basis, so they are not subtracted from the net sales this figure is derived from'
 const UPPER_BOUND_TITLE_COMP = 'Upper bound: some refunds in the comparison period are on the gross basis or have no proven basis, so they are not subtracted from the net sales this figure is derived from'
+const LOWER_BOUND_TITLE = 'Lower bound: the credit this period could not subtract is all NEGATIVE, so the true figure is at least the one shown'
+const LOWER_BOUND_TITLE_COMP = 'Lower bound: the credit the comparison period could not subtract is all NEGATIVE, so the true figure is at least the one shown'
 /**
  * Margin is a RATIO of two figures that BOTH move with the unsubtracted credit, so — unlike every
  * other figure on this page — a bounded net sales does not make it an upper bound. When the arithmetic
@@ -58,18 +60,20 @@ const MARGIN_INDETERMINATE_TITLE = 'Direction not established: margin divides tw
  * published one. `netSalesBoundCurrent` / `netSalesBound` are the producer's verdict over the
  * INTERVAL and carry the third case these could not express.
  */
-const LINEAR_INDETERMINATE_TITLE = 'Direction not established: the credit this period could not subtract includes a NEGATIVE entry, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
-const LINEAR_INDETERMINATE_TITLE_COMP = 'Direction not established: the credit the comparison period could not subtract includes a NEGATIVE entry, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
+const LINEAR_INDETERMINATE_TITLE = 'Direction not established: the credit this period could not subtract has both positive and NEGATIVE entries, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
+const LINEAR_INDETERMINATE_TITLE_COMP = 'Direction not established: the credit the comparison period could not subtract has both positive and NEGATIVE entries, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
 
 export function linearBoundTitle(bound: DerivedFigureBound, comparison = false): string | undefined {
   if (bound === 'exact') return undefined
   if (bound === 'indeterminate') return comparison ? LINEAR_INDETERMINATE_TITLE_COMP : LINEAR_INDETERMINATE_TITLE
+  if (bound === 'lower') return comparison ? LOWER_BOUND_TITLE_COMP : LOWER_BOUND_TITLE
   return comparison ? UPPER_BOUND_TITLE_COMP : UPPER_BOUND_TITLE
 }
 
 function boundTitle(bound: DerivedFigureBound, comparison = false): string | undefined {
   if (bound === 'exact') return undefined
   if (bound === 'indeterminate') return MARGIN_INDETERMINATE_TITLE
+  if (bound === 'lower') return comparison ? LOWER_BOUND_TITLE_COMP : LOWER_BOUND_TITLE
   return comparison ? UPPER_BOUND_TITLE_COMP : UPPER_BOUND_TITLE
 }
 
@@ -96,7 +100,9 @@ export function marginChartTooltip(
   const pct = `${Number(value).toFixed(1)}%`
   const note = bound === 'upper'
     ? ' ≤ (upper bound — refunds not on the net basis are not subtracted)'
-    : bound === 'indeterminate'
+    : bound === 'lower'
+      ? ' ≥ (lower bound — the true figure is at least this much)'
+      : bound === 'indeterminate'
       ? ' ? (direction not established — the unsubtracted refunds move this ratio\u2019s numerator and denominator together)'
       : ''
   return [`${pct}${note}`, isComp ? compLabel : periodLabel]
@@ -143,9 +149,7 @@ export function cashBridgeTooltipText(
   const bound = row.bound ?? 'exact'
   if (bound === 'exact') return formatMoneyBase(Math.abs(value))
   const figure = formatMoneyBase(row.deducted && value !== 0 ? -value : value)
-  return bound === 'upper'
-    ? `${figure} ≤ (upper bound — refunds not on the net basis are not subtracted)`
-    : `${figure} ? (direction not established — some credit this period could not subtract is negative)`
+  return `${figure}${bridgeTooltipNote(bound)}`
 }
 
 /**
@@ -168,7 +172,12 @@ export function bestSellerRevenueTitle(p: TopProduct, formatMoneyBase: (value: n
   // width; under `indeterminate` that same sum is a cancelled figure, and printing "£0.00 of credit
   // … not subtracted" beside a figure that may be £120 out would be the defect wearing a number.
   if (p.netRevenueBound === 'indeterminate') {
-    return 'Direction not established: some of the credit on this product that could not be subtracted is NEGATIVE, so the true figure may be either side of this one. The list order is by this figure, so the ranking carries the same uncertainty.'
+    return 'Direction not established: the credit on this product that could not be subtracted has both positive and NEGATIVE entries, so the true figure may be either side of this one. The list order is by this figure, so the ranking carries the same uncertainty.'
+  }
+  if (p.netRevenueBound === 'lower') {
+    // Every unplaced entry is negative here, so the two buckets cannot cancel: their sum is the width.
+    const negative = formatMoneyBase(-(p.refundsGrossBasis + p.refundsUnknownBasis))
+    return `Lower bound: ${negative} of NEGATIVE credit on this product is on the gross basis or has no proven basis, so it is not added back to this ex-VAT figure. The list order is by this figure, so the ranking carries the same bound.`
   }
   const unplaced = formatMoneyBase(p.refundsGrossBasis + p.refundsUnknownBasis)
   return `Upper bound: ${unplaced} of credit on this product is on the gross basis or has no proven basis, so it is not subtracted from this ex-VAT figure. The list order is by this figure, so the ranking carries the same bound.`
@@ -180,8 +189,7 @@ export function bestSellerRevenueTitle(p: TopProduct, formatMoneyBase: (value: n
  * marginPctBound and an indeterminate one is published with the RELATION withheld, not the figure.
  */
 export function bestSellerMarginTitle(p: TopProduct): string | undefined {
-  if (p.marginPctBound === 'exact') return undefined
-  return p.marginPctBound === 'indeterminate' ? MARGIN_INDETERMINATE_TITLE : UPPER_BOUND_TITLE
+  return boundTitle(p.marginPctBound)
 }
 
 function ChangeBadge({ current, previous, comparable = true, incomparableReason }: { current: number; previous: number; comparable?: boolean; incomparableReason?: string }) {
@@ -401,7 +409,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
             <ChangeBadge
               current={kpi.netSalesCurrent} previous={kpi.netSalesComparison}
               comparable={kpi.refundBasisCompleteCurrent && kpi.refundBasisCompleteComparison}
-              incomparableReason="One of these periods holds refunds on the gross basis or with no proven basis. Those are not subtracted from net sales, so each side is an upper bound and the direction of the change is not established."
+              incomparableReason="One of these periods holds refunds on the gross basis or with no proven basis. Those are not subtracted from net sales, so a side that holds them is not exact and the direction of the change is not established."
             />
           </div>
           {/* o3d-iigc: when refundBasisCompleteCurrent is false this is an UPPER BOUND — refund value
