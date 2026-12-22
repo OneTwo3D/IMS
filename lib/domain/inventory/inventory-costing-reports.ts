@@ -1208,6 +1208,12 @@ export function aggregateCogsReport(
     groups.set(key, existing)
   }
 
+  // How many groups hold each line: what a line with no dispatched quantity is split by, below.
+  const groupCountByRevenueKey = new Map<string, number>()
+  for (const group of groups.values()) {
+    for (const revKey of group.qtyByRevenueKey.keys()) groupCountByRevenueKey.set(revKey, (groupCountByRevenueKey.get(revKey) ?? 0) + 1)
+  }
+
   // o3d-rv4a: the credit that reached a row, and the interval of credit nothing subtracted.
   const attributed: ExactCredit[] = []
   const unaccounted: ExactCreditInterval[] = []
@@ -1220,11 +1226,12 @@ export function aggregateCogsReport(
   const rows = [...groups.entries()]
     .map(([key, group]) => {
       // Sum this group's qty-proportional share of each line's revenue. When a
-      // line's total fulfilled qty is zero (degenerate, e.g. fully reversed),
-      // fall back to the full line revenue rather than dropping it.
+      // line's total fulfilled qty is zero or less (degenerate, e.g. fully reversed)
+      // there is no quantity to share by, so it is split equally between the groups
+      // holding the line: not dropped, and counted once in the totals.
       //
       // THE CREDIT AGAINST THAT LINE IS SHARED OUT BY THE SAME FACTOR, including the degenerate
-      // fallback. Two halves of one subtraction have to be on one denominator: allocating revenue by
+      // split. Two halves of one subtraction have to be on one denominator: allocating revenue by
       // quantity share while charging every group the whole credit would understate margin by the
       // credit once per extra group — the mirror of the double-count scjz.50 fixed for revenue.
       const shares: ExactFigure[] = [group.unkeyedRevenue]
@@ -1239,14 +1246,16 @@ export function aggregateCogsReport(
         const denominator = !degenerate && line.revenueQty != null && line.revenueQty.sub(line.totalQty).sign() > 0 ? line.revenueQty : line.totalQty
         // THE SHARE STAYS A QUOTIENT (o3d-rv4a r5). Round 4 computed `revenue x q / Q` as a Decimal, which
         // rounds it to twenty significant digits, and then published it at six decimals, rounding again.
-        shares.push(degenerate ? line.revenue : line.revenue.mulDiv(groupQty, denominator))
+        const equalPart = ExactFigure.of(1)
+        const equalWhole = ExactFigure.of(groupCountByRevenueKey.get(revKey)!)
+        shares.push(degenerate ? line.revenue.mulDiv(equalPart, equalWhole) : line.revenue.mulDiv(groupQty, denominator))
         // The credit raised in this period is subtracted IN FULL across the line's groups, shared by the quantity
         // dispatched in the window (not by the revenue denominator): the denominator already excludes refunded
         // units, so prorating the credit by it as well would take a never-shipped unit off twice.
         // The share is an exact quotient too (review H1: a Decimal share of it made an exactly-equal credit
         // and revenue unequal in the nineteenth digit).
         const credit = credits.byRevenueKey.get(revKey)
-        if (credit) creditShares.push(degenerate ? credit : shareExactCredit(credit, groupQty, line.totalQty))
+        if (credit) creditShares.push(degenerate ? shareExactCredit(credit, equalPart, equalWhole) : shareExactCredit(credit, groupQty, line.totalQty))
       }
       const groupRevenue = ExactFigure.sum(shares)
       const exactGroupCredits = sumExactCredits(creditShares)

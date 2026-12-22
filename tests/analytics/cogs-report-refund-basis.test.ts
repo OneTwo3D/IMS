@@ -1528,22 +1528,25 @@ test('a line with a non-positive dispatched quantity still has its credit subtra
   assert.equal(totals.revenueBase.exactString(), '90')
 })
 
-test('a degenerate line split across two groups is counted ONCE in the totals (o3d-qf6q)', { todo: 'o3d-qf6q: degenerate lines are double-counted across groups; needs a semantic decision' }, async () => {
-  // Repro for o3d-qf6q, kept runnable and marked todo so it reports without failing the suite: two
-  // zero-quantity dispatches of line L1 (100) from two warehouses. Each group takes the FULL line revenue,
-  // so the period total is 200 for a 100 line.
+test('a degenerate line split across groups is shared equally and counted ONCE, revenue and credit alike', async () => {
+  // Zero-quantity dispatches of line L1 (100, credited 10 net) from three warehouses: a third each,
+  // which does not terminate, so the totals only come out exact if the shares are carried as quotients.
   const line = { id: 'L1', productId: 'p1', totalBase: '100' }
-  COGS_ROWS = [0, 1].map((index) => {
+  COGS_ROWS = [0, 1, 2].map((index) => {
     const entry = cogsEntry({ id: `c${index}`, orderId: 'O1', productId: 'p1', qty: '0', cost: '0', line })
     return { ...entry, movement: { ...entry.movement, fromWarehouseId: `wh-${index}`, fromWarehouse: { id: `wh-${index}`, code: `W${index}`, name: `Warehouse ${index}` } } }
   })
   ORDERS = [order('O1', [{ productId: 'p1', totalBase: '100' }])]
-  CREDIT_LINES = []
+  CREDIT_LINES = [creditAgainstLine('L1', 'O1', 'p1', '10', 'NET')]
   FILTER_PRODUCT_IDS = [...ALL_FIXTURE_PRODUCTS]
   const { getCogsReport } = await import('@/lib/domain/inventory/inventory-costing-reports')
   const { rows, totals } = await getCogsReport({ ...FILTERS, groupBy: 'warehouse' }, { paginate: false })
-  assert.equal(rows.length, 2)
-  assert.equal(totals.revenueBase.exactString(), '100')
+  assert.equal(rows.length, 3)
+  for (const row of rows) {
+    assert.equal(row.refundsNetBasis.exactString(), '10/3')
+    assert.equal(row.revenueBase!.exactString(), '30')
+  }
+  assert.equal(totals.revenueBase.exactString(), '90')
 })
 
 // ---------------------------------------------------------------------------------------------
