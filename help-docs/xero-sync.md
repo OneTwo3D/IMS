@@ -3246,6 +3246,12 @@ every one of them is refused rather than mis-routed.
   check whether the reversal already posted and, if not, raise it by hand from the refund's own cost
   snapshots.
 
+**Credit note posting switched on while a refund is being recorded.** If credit notes were switched off
+when the refund started, IMS did not check the refund's VAT against the invoice, so it does not queue the
+credit note even if posting has been switched on by the time the refund is saved. The refund warns, keeps
+**accounting retry required** and logs `refund_credit_note_vat_unchecked`; press **Retry Accounting** on
+the refund to run the check and queue the credit note.
+
 ### Payments and updates refused because IMS cannot tell which connector holds the document
 
 Some postings carry more than account numbers. A **customer payment** and a **supplier bill payment**

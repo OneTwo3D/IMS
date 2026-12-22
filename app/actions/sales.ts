@@ -3242,6 +3242,12 @@ async function queueRefundAccountingActions(input: {
   lines: CreatedRefundLine[]
   accountingSyncs: RefundAccountingSyncRequest[]
   accountingSettings?: AccountingSettings
+  /**
+   * The caller told the refund service that no credit note would post, so the posted-VAT fence did NOT run. That verdict is read before the refund
+   * transaction, so this hand-off never queues a credit note on the strength of a later one: nothing is written while posting is still off, and if it
+   * has been switched on meanwhile the credit note stays owed (Retry Accounting runs the fence and queues it).
+   */
+  creditNoteFenceSkipped?: boolean
 }): Promise<RefundAccountingSettlement> {
   const [settings, orderForCN, baseCurrency, salesTaxRatesForCn, refundDocumentDay] = await Promise.all([
     input.accountingSettings ? Promise.resolve(input.accountingSettings) : getAccountingSettings(),
@@ -3393,16 +3399,23 @@ async function queueRefundAccountingActions(input: {
   // those codes came from. Where the chart's connector has since been retired the enqueue refuses,
   // which the ledger records as an unmet obligation — `accountingRetryRequired` stays set and the
   // caller reports the warning — instead of committing a credit note to books it does not describe.
-  const enqueueCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({
+  const sendCreditNoteRow = async (payload: Record<string, unknown>) => await queueAccountingSync({
     ...creditNote,
     idempotencyKey: `sales-order-refund:${input.refundId}:credit-note`,
     chartConnector: settings.connector,
     payload,
   })
+  // The ONE way the credit-note row is queued here. With the posted-VAT fence skipped nothing is sent, whatever the settings say by now.
+  const enqueueCreditNoteRow = async (payload: Record<string, unknown>): Promise<AccountingEnqueueOutcome> => input.creditNoteFenceSkipped
+    ? { queued: false, reason: 'not-configured', connector: settings.connector }
+    : await sendCreditNoteRow(payload)
+  const switchedOnAfterFenceSkipped = input.creditNoteFenceSkipped === true && ledger.willPost('CREDIT_NOTE')
 
   // IOSS credit notes (behind the Sales Invoices switch): a credit note on an order stamped as an IOSS/VOEC/DDP scheme order is rebuilt on the stamped regime. Off, nothing is read and the payload above is queued exactly as built.
   // The accounts are the ones read ONCE above for this very payload.
-  const treatedOutcome: TreatedCreditNoteOutcome = couponShape.shape === 'unresolved'
+  const treatedOutcome: TreatedCreditNoteOutcome = switchedOnAfterFenceSkipped
+    ? { kind: 'refused', reason: 'The credit note was not queued: credit note posting was switched on while this refund was being recorded, so its VAT was not checked against the invoice. Use Retry Accounting to check and queue it.' }
+    : couponShape.shape === 'unresolved'
     // Nothing is read or queued: the obligation stays unmet and a retry after the invoice rows are settled rebuilds the credit note.
     ? { kind: 'refused', reason: couponShapeUnresolvedRefusal('The credit note', couponShape.reason) }
     : await treatCreditNotePayload({
@@ -3425,7 +3438,12 @@ async function queueRefundAccountingActions(input: {
     ledger.account(creditNote, creditNoteTreatment.outcome)
   } else if (creditNoteTreatment.kind === 'refused' && creditNoteTreatment.code !== 'hand_post') {
     // Nothing is queued and the obligation stays unmet: the refund stays marked for retry, and a retry after the cause is fixed rebuilds the credit note.
-    await recordCreditNoteTreatmentRefusal({ orderId: input.orderId, refundId: input.refundId, reason: creditNoteTreatment.reason })
+    if (switchedOnAfterFenceSkipped) {
+      await logActivity({ entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_credit_note_vat_unchecked', tag: 'accounting', level: 'WARNING', description: creditNoteTreatment.reason, metadata: { refundId: input.refundId } })
+        .catch(() => { /* the unmet obligation is what the ledger acts on; logging must not throw */ })
+    } else {
+      await recordCreditNoteTreatmentRefusal({ orderId: input.orderId, refundId: input.refundId, reason: creditNoteTreatment.reason })
+    }
     ledger.account(creditNote, { queued: false, reason: 'refused', connector: settings.connector })
   } else {
     ledger.account(creditNote, await enqueueCreditNoteRow(
@@ -4041,6 +4059,24 @@ export async function createRefund(
       getAccountingSettings().catch(() => null),
     ])
 
+    // o3d-w00 (Codex r8 #6): the posted-VAT fence is gated on a credit note ACTUALLY being posted,
+    // which is not the same as an accounting plugin being enabled — both connector queues no-op when
+    // the connector's sync is off or its CREDIT_NOTE type is set to `off`. Gating on plugin
+    // activation refused (and quarantined) refunds on stores that had deliberately turned
+    // credit-note posting off, over a ledger entry nobody was going to write.
+    // o3d-j625: asked of the CHART'S connector, not of whichever is active by now —
+    // `isAccountingSyncTypeEnabled` resolves the connector for itself, which is the same second
+    // resolution one layer down, and this verdict gates the posted-VAT fence on a document whose
+    // account codes are already fixed.
+    const creditNotePostingEnabled = accountingSettings
+      ? (accountingSettings.connector
+          ? await isAccountingSyncTypeEnabledFor(accountingSettings.connector, 'CREDIT_NOTE')
+          : false)
+      // The chart read above FAILED (`.catch(() => null)`), and "we could not find out" is not
+      // evidence that nothing posts — this boolean ARMS a money fence, so it stays armed. o3d-j625 is
+      // about removing a second resolution, not about relaxing this gate, and `false` here would have
+      // disarmed the posted-VAT fence on exactly the runs where least is known.
+      : true
     const refundResult = await createSalesOrderRefund(db, {
       orderId,
       // o3d-w00 (Codex r7 #1/#4): `chargedTaxForeign` is what the SOURCE OF THE REFUND states this line
@@ -4070,24 +4106,7 @@ export async function createRefund(
       // one refund, and the hand-off would then refuse a journal whose pin and account codes are in
       // fact both Xero's. One read, one answer.
       activeAccountingConnector: accountingSettings?.connector ?? undefined,
-      // o3d-w00 (Codex r8 #6): the posted-VAT fence is gated on a credit note ACTUALLY being posted,
-      // which is not the same as an accounting plugin being enabled — both connector queues no-op when
-      // the connector's sync is off or its CREDIT_NOTE type is set to `off`. Gating on plugin
-      // activation refused (and quarantined) refunds on stores that had deliberately turned
-      // credit-note posting off, over a ledger entry nobody was going to write.
-      // o3d-j625: asked of the CHART'S connector, not of whichever is active by now —
-      // `isAccountingSyncTypeEnabled` resolves the connector for itself, which is the same second
-      // resolution one layer down, and this verdict gates the posted-VAT fence on a document whose
-      // account codes are already fixed.
-      creditNotePostingEnabled: accountingSettings
-        ? (accountingSettings.connector
-            ? await isAccountingSyncTypeEnabledFor(accountingSettings.connector, 'CREDIT_NOTE')
-            : false)
-        // The chart read above FAILED (`.catch(() => null)`), and "we could not find out" is not
-        // evidence that nothing posts — this boolean ARMS a money fence, so it stays armed. o3d-j625 is
-        // about removing a second resolution, not about relaxing this gate, and `false` here would have
-        // disarmed the posted-VAT fence on exactly the runs where least is known.
-        : true,
+      creditNotePostingEnabled,
       enforcePerTargetBalances,
       deriveSaleLineNetsFromStoredBalance,
       maxRefundedQtyByLines: isInternal ? options?.maxRefundedQtyByLines : undefined,
@@ -4243,6 +4262,7 @@ export async function createRefund(
         lines: refundResult.createdRefundLines,
         accountingSyncs: refundResult.accountingSyncs,
         accountingSettings: accountingSettings ?? undefined,
+        creditNoteFenceSkipped: !creditNotePostingEnabled,
       })
     } catch (queueError) {
       const queueWarning = formatRefundAccountingQueueError(queueError)
@@ -5005,6 +5025,9 @@ export async function retryRefundAccounting(
 
   try {
     const accountingSettings = await getAccountingSettings()
+    const creditNotePostingEnabled = accountingSettings.connector
+      ? await isAccountingSyncTypeEnabledFor(accountingSettings.connector, 'CREDIT_NOTE')
+      : false
     const result = await retrySalesOrderRefundAccounting(db, {
       refundId,
       accountingSettings,
@@ -5015,9 +5038,7 @@ export async function retryRefundAccounting(
       // o3d-w00 (Codex r8 #4): the retry is a route into a credit note in its own right, so it re-asks
       // both questions — will one post at all, and is the identity each line snapshotted still worth
       // the VAT the money bore — against the tax table as it stands now.
-      creditNotePostingEnabled: accountingSettings.connector
-        ? await isAccountingSyncTypeEnabledFor(accountingSettings.connector, 'CREDIT_NOTE')
-        : false,
+      creditNotePostingEnabled,
     })
     if (!result.success) {
       const auditContext = await loadRefundAuditContext(refundId)
@@ -5036,6 +5057,7 @@ export async function retryRefundAccounting(
     const handOffSettlement = await queueRefundAccountingActions({
       ...await loadRefundAccountingQueueInput(result.refundId, result.accountingSyncs),
       accountingSettings,
+      creditNoteFenceSkipped: !creditNotePostingEnabled,
     })
 
     // o3d-2sm1: THE STATEMENT THAT CLEARS THE ACCOUNTING INVARIANT'S ONLY BOUND.

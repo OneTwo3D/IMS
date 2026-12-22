@@ -84,6 +84,8 @@ export class RefundAccountingObligationsUnmet extends Error {
 export type RefundAccountingObligationLedger = {
   /** The connector every answer in this hand-off is checked against. */
   readonly pinnedConnector: string | null
+  /** The verdict pinned for this type when the ledger was opened. */
+  willPost(type: AccountingSyncType): boolean
   /** An obligation handed to the facade enqueue, which reports the connector it answered for. */
   account(obligation: RefundAccountingObligation, outcome: AccountingEnqueueOutcome): void
   /**
@@ -127,6 +129,8 @@ export async function openRefundAccountingObligationLedger(
 
   return {
     pinnedConnector,
+
+    willPost: (type) => willPost.get(type) === true,
 
     account(obligation, outcome) {
       accounted++
