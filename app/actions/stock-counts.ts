@@ -35,6 +35,8 @@ import {
   isStockCountableProductType,
   lineRemovability,
   normaliseProductSearchFilters,
+  stockCountKind,
+  type StockCountKindValue,
 } from '@/lib/domain/inventory/stock-count-plan'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 30000 }
@@ -67,6 +69,8 @@ export type StockCountRow = {
   warehouseCode: string
   warehouseName: string
   status: 'DRAFT' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
+  /** Rolling (started on the scanner), whole location or prepared. */
+  kind: StockCountKindValue
   /** The product list was chosen up front (prepared stocktake) rather than snapshotting the whole warehouse. */
   prepared: boolean
   notes: string | null
@@ -98,6 +102,7 @@ const COUNT_SELECT = {
   warehouseId: true,
   status: true,
   prepared: true,
+  kind: true,
   notes: true,
   startedAt: true,
   completedAt: true,
@@ -137,6 +142,7 @@ function mapCount(c: Prisma.StockCountGetPayload<{ select: typeof COUNT_SELECT }
     warehouseCode: c.warehouse.code,
     warehouseName: c.warehouse.name,
     status: c.status,
+    kind: stockCountKind(c),
     prepared: c.prepared,
     notes: c.notes,
     startedAt: c.startedAt?.toISOString() ?? null,
@@ -228,6 +234,7 @@ export async function createStockCount(input: unknown): Promise<StockCountResult
               reference: makeStockCountReference(new Date(), Math.random().toString(36).slice(2)),
               warehouseId,
               status: 'DRAFT',
+              kind: 'WHOLE',
               notes: notes || null,
               lines: {
                 create: countable.map((l) => ({
@@ -888,6 +895,7 @@ export async function createPreparedStockCount(input: unknown): Promise<StockCou
               reference: makeStockCountReference(new Date(), Math.random().toString(36).slice(2)),
               warehouseId,
               status: 'DRAFT',
+              kind: 'CHOSEN',
               prepared: true,
               notes: notes || null,
               lines: {

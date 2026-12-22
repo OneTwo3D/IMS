@@ -15,6 +15,17 @@ export function stockCountStatusLabel(status: StockCountStatusValue): string {
   return STOCK_COUNT_STATUS_LABEL[status] ?? status
 }
 
+export const STOCK_COUNT_KIND_LABEL: Record<'ROLLING' | 'WHOLE' | 'CHOSEN', string> = {
+  ROLLING: 'Rolling',
+  WHOLE: 'Whole location',
+  CHOSEN: 'Prepared',
+}
+
+/** An open count with every line counted: somebody can now check and post it. */
+export function isReadyToCheck(count: { status: StockCountStatusValue; lineCount: number; countedCount: number }): boolean {
+  return (count.status === 'DRAFT' || count.status === 'IN_PROGRESS') && count.lineCount > 0 && count.countedCount === count.lineCount
+}
+
 export type SearchableLine = { id: string; sku: string; productName?: string | null; barcode?: string | null }
 
 /**

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  changedCountLines, countDraftKey, findLineForScan, initialCountFields, parseCountDraft, resyncCountFields, serialiseCountDraft, stockCountStatusLabel, unsavedCountEntries,
+  changedCountLines, countDraftKey, findLineForScan, initialCountFields, isReadyToCheck, parseCountDraft, resyncCountFields, serialiseCountDraft, stockCountStatusLabel, unsavedCountEntries,
 } from '@/lib/domain/inventory/stock-count-floor'
 
 const lines = [
@@ -96,4 +96,12 @@ test('a draft typed over a figure that has changed since is not restored', () =>
 
 test('malformed stored drafts give nothing', () => {
   for (const bad of [null, '', 'not json', '42', '{}', '{"entries":5}', '{"entries":{"a":7}}']) assert.deepEqual(parseCountDraft(bad, saved), { restored: {}, dropped: [] })
+})
+
+test('ready to check: open, has lines, every line counted', () => {
+  assert.equal(isReadyToCheck({ status: 'IN_PROGRESS', lineCount: 3, countedCount: 3 }), true)
+  assert.equal(isReadyToCheck({ status: 'IN_PROGRESS', lineCount: 3, countedCount: 2 }), false)
+  assert.equal(isReadyToCheck({ status: 'DRAFT', lineCount: 0, countedCount: 0 }), false)
+  assert.equal(isReadyToCheck({ status: 'COMPLETED', lineCount: 3, countedCount: 3 }), false)
+  assert.equal(isReadyToCheck({ status: 'CANCELLED', lineCount: 3, countedCount: 3 }), false)
 })

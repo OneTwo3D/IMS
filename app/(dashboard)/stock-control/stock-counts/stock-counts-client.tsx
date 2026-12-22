@@ -38,7 +38,7 @@ import {
   type VarianceTab,
 } from '@/lib/domain/inventory/stock-count-triage'
 import {
-  changedCountLines, countDraftKey, findLineForScan, initialCountFields, parseCountDraft, resyncCountFields, serialiseCountDraft,
+  STOCK_COUNT_KIND_LABEL, changedCountLines, countDraftKey, findLineForScan, initialCountFields, isReadyToCheck, parseCountDraft, resyncCountFields, serialiseCountDraft,
   stockCountStatusLabel, unsavedCountEntries,
 } from '@/lib/domain/inventory/stock-count-floor'
 import { ProductThumb } from '@/components/inventory/product-thumb'
@@ -497,8 +497,11 @@ function StockCountRowView({
         <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{count.createdAt.slice(0, 10)}</TableCell>
         <TableCell className="font-medium">{count.reference}</TableCell>
         <TableCell>{count.warehouseCode} — {count.warehouseName}</TableCell>
-        <TableCell className="text-xs">{count.prepared ? 'Prepared' : 'Whole location'}</TableCell>
-        <TableCell><StatusBadge domain="stockCount" status={count.status} label={stockCountStatusLabel(count.status)} size="sm" /></TableCell>
+        <TableCell className="text-xs">{STOCK_COUNT_KIND_LABEL[count.kind]}</TableCell>
+        <TableCell>
+          <StatusBadge domain="stockCount" status={count.status} label={stockCountStatusLabel(count.status)} size="sm" />
+          {isReadyToCheck(count) && <div className="text-xs font-medium text-amber-800 dark:text-amber-300 mt-1">Counted, ready to check</div>}
+        </TableCell>
         <TableCell className="text-right font-mono text-xs">{count.lineCount}</TableCell>
         <TableCell className="text-right font-mono text-xs">{count.countedCount} / {count.lineCount}</TableCell>
         <TableCell className="w-8">{expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}</TableCell>

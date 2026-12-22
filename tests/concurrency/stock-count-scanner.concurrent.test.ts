@@ -33,7 +33,7 @@ test('scanner stock counts under concurrency', SKIP, async (t) => {
   const { db } = await import('@/lib/db')
   const { startCount, saveCountLine } = await import('@/lib/mobile/stock-counts')
   const { postStockCount } = await import('@/app/actions/stock-counts')
-  const { REQUEST_ID_CLAIM_LOCK_NAMESPACE, STOCK_COUNT_START_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
+  const { REQUEST_ID_CLAIM_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
   const run = `SCS-${process.pid}-${randomUUID().slice(0, 8)}`
   let seq = 0
 
