@@ -83,8 +83,10 @@
  *        negative implied unit cost instead of absolutising it (o3d-gd2f, see
  *        `buildStockMovementValueFieldsFromTotal` in
  *        lib/domain/inventory/stock-movement-value.ts). It is the same refusal as
- *        this one, at the choke point every costed movement passes through — which
- *        matters because THIS helper only ever guarded the transfer-receipt
+ *        this one. That function is not a choke point for every costed movement:
+ *        many writers call its sibling `buildStockMovementValueFields` directly,
+ *        which refuses a negative unit cost too, so the cover comes from both
+ *        builders refusing. That matters because THIS helper only ever guarded the transfer-receipt
  *        re-layering path, and a negative layer written directly by
  *        `recalculateLandedCosts` reaches FIFO consumption (sales dispatch,
  *        TRANSFER_OUT, supplier return, manufacturing, adjustment) without coming

@@ -218,14 +218,14 @@ here — filed separately.
 ### 4.0 THIS SECTION WAS UNDER-SCOPED. Read this first.
 
 The previous revision listed five pieces and claimed items (d)/(e) — the two connector journals —
-were the remaining accounting work. **They are not.** Ten further blockers are enumerated in §4.2,
+were the remaining accounting work. **They are not.** Twelve further blockers are enumerated in §4.2,
 every one verified at file:line, and one of them changes the *character* of the work:
 
 > **FULL NEGATIVE-BASIS SUPPORT REQUIRES A DATABASE MIGRATION, NOT ONLY CODE.**
 > `inventory_snapshots` carries **validated** non-negative CHECK constraints on both `valueBase`
 > and `unitCostBase`. The first negative-basis layer that reaches the nightly valuation snapshot
-> does not degrade or warn — **the INSERT is rejected by Postgres and the whole snapshot batch
-> fails**. See §4.1. The previous revision's claim that "the DB **already admits** signed values"
+> does not degrade or warn — **the INSERT is rejected by Postgres, the batch of rows holding it
+> fails and the snapshot run stops there**. See §4.1. The previous revision's claim that "the DB **already admits** signed values"
 > was true of `cost_layers` and `stock_movements` and **false** of `inventory_snapshots`, which it
 > did not mention.
 
@@ -240,16 +240,19 @@ stand at this head.
 | --- | --- | --- |
 | `inventory_snapshots_value_base_nonnegative` (`:3`) | `CHECK ("valueBase" >= 0)` | **MUST be dropped or relaxed** |
 | `inventory_snapshots_unit_cost_nonnegative` (`:4`) | `CHECK ("unitCostBase" IS NULL OR "unitCostBase" >= 0)` | **MUST be dropped or relaxed** |
-| `inventory_snapshots_unit_cost_qty_consistency` (`:5-8`) | `CHECK (("qty" > 0 AND "unitCostBase" IS NOT NULL) OR ("qty" = 0 AND "unitCostBase" IS NULL))` | **MUST be rewritten.** It forbids a non-null unit cost on a zero-qty row, and the snapshot writer nulls `unitCostBase` exactly when `qty` is not `> 0` (`inventory-snapshot.ts:400`). A signed regime with a zero-qty-but-nonzero-value row trips it |
+| `inventory_snapshots_unit_cost_qty_consistency` (`:5-8`) | `CHECK (("qty" > 0 AND "unitCostBase" IS NOT NULL) OR ("qty" = 0 AND "unitCostBase" IS NULL))` | No change needed. The snapshot writer stores `unitCostBase = null` whenever `qty` is not `> 0` (`inventory-snapshot.ts:440`), so a zero-qty row satisfies it even when its value is not zero, and a positive-qty row has a (signed) unit cost. Only the two non-negative constraints above need relaxing |
 | `inventory_snapshots_qty_nonnegative` (`:2`) | `CHECK ("qty" >= 0)` | Only if negative *quantity* comes into scope. On the §4.2(b) contract, `qty` stays a magnitude, so this stays |
 | `inventory_snapshots_snapshot_date_range` (`:9-12`) | date bounds | unaffected |
 
-Why it fails hard rather than softly: `lib/domain/inventory/inventory-snapshot.ts:376` computes
-`valueBase = remainingQty × unitCostBase` per layer, `:400` derives
-`unitCostBase = valueBase / qty`, and `writeSnapshotRows` (`:804-841`) upserts up to 1000 rows
-**inside a single `$transaction`** (`:838`). One negative-basis (product, warehouse) pair therefore
-aborts the entire batch, and the nightly `app/api/cron/inventory-snapshot/route.ts` run writes no
-snapshot at all — and those snapshots are what the inventory-GL reconciliation reads.
+Why it fails hard rather than softly: `lib/domain/inventory/inventory-snapshot.ts:416` computes
+`valueBase = remainingQty × unitCostBase` per layer, `:440` derives
+`unitCostBase = valueBase / qty`, and `writeSnapshotRows` (`:844-887`) upserts the rows in batches of
+1000, **each batch in its own `$transaction`** (`:880`). One negative-basis (product, warehouse) pair
+therefore rejects the batch that holds it and stops the run: batches already committed stay written,
+later ones are never attempted, and neither is anything written after them, including the run row
+that marks the date as covered. The nightly `app/api/cron/inventory-snapshot/route.ts` run fails,
+leaving that date partly written at best — and those snapshots are what the inventory-GL
+reconciliation reads.
 
 Two companions to any such migration:
 
@@ -266,7 +269,7 @@ file:line re-read at this head.
 
 | # | Subsystem | Location | What breaks on a negative basis |
 | --- | --- | --- | --- |
-| a | **Representation — `inventory_snapshots`** | §4.1 | **Hard DB rejection; the nightly snapshot batch fails entirely.** Needs a migration |
+| a | **Representation — `inventory_snapshots`** | §4.1 | **Hard DB rejection; the batch holding the row fails and the nightly snapshot run stops.** Needs a migration |
 | b | Representation — movements/layers | `prisma/schema.prisma:859`, `:1009`, `:1012`; migration `20260602103000:108-121` | These **do** admit signed values (identity CHECK, not positivity). The decision is whether a signed `totalValueBase` is the representation or a credit gets its own movement/journal type. `cost_layers.unitCostBase` has no constraint of any kind |
 | c | Movement value | `lib/domain/inventory/stock-movement-value.ts` | Stop refusing (§5) and instead carry the sign: `unitCostBase = signedTotal / signedQty`, `totalValueBase = ABS(qty) × unitCostBase`. **`qty` must stay a magnitude** — a negative stored qty is a `critical` invariant finding (`invariants.ts:825`) and is separately barred by `stock_movements_qty_nonnegative`. Also decide the sibling's throw at `:59-61`, which would become inconsistent |
 | d | Xero journal | `lib/connectors/xero/daily-sync.ts:2104` and `:2144` | Post the pair **reversed** (credit COGS, debit Allocated Inventory) for a negative total, with `Math.abs`. Also `:1998`, where the precomputed-COGS consistency check is itself gated on `cogsBatchAmount > 0` and so goes vacuous, and the legacy fallback at `:2005` (`precomputedCogs.lte(0)`), which routes a negative precomputed COGS into the legacy allocation-consumption path |
@@ -282,6 +285,13 @@ file:line re-read at this head.
 | n | Dispatch never stores a negative batch amount | `lib/domain/sales/shipment-service.ts:1323` (`totalShipmentCogs.gt(0)`) | Snapshots are written (`:1310-1318`) but `cogsBatchAmount` stays null/0, which is what makes the Group B consistency check in (d) vacuous. On this head dispatch usually throws earlier at §5's refusal, so this is a blocker *for support*, not a live silent defect |
 | o | Accounting event builder forbids negative line amounts | `lib/domain/accounting/accounting-event-builder.ts:32-34` (`value < 0` throws), exactly-one-positive rule at `:47-48` | A structural constraint on the design, not a bug: any signed implementation must keep line **amounts absolute** and express direction in the debit/credit choice. This is why (d)/(e)/(i)/(m) are all "reverse the pair", never "post a negative amount" |
 | p | Then, and only then | `lib/domain/inventory/transfer-cost-layer-recreation.ts:585-617` | Remove the refusal. `NegativeCostSnapshotEntryError`, its message and its per-path tests are the marker to search for |
+
+Two more blockers, found by a later review. Both are part of full support, ahead of (p):
+
+| # | Subsystem | Location | What breaks on a negative basis |
+| --- | --- | --- | --- |
+| q | Signed-value replay | `reverseMovementIntoState`, `lib/domain/inventory/inventory-snapshot.ts:1295`; `movementValue`, `lib/domain/inventory/get-on-hand-as-of.ts:545` | Both take `.abs()` of a movement's `totalValueBase` and let the movement's direction supply the sign. A signed (negative) movement value would be replayed with the wrong sign, so the backfilled snapshots and the on-hand-as-of figures would be wrong by twice its value |
+| r | Refund restocking | `createReturnInboundMovementAndCostLayersTx`, `lib/domain/sales/refund-service.ts:1448` | The `RETURN_INBOUND` movement and the stock increment are written for the aggregate row, then each negative-cost source row is skipped when the FIFO layers are recreated. A mixed aggregate whose weighted cost stays non-negative is not refused by the movement builder, so it can commit returned stock without layers behind it |
 
 Also still true, and unchanged: **FIFO/COGS is already signed** (`lib/cost-layers.ts:280-281`,
 `invariants.ts:846`); the work there is the *reports* — `inventory-costing-reports.ts`, margin and
@@ -343,7 +353,7 @@ one. It is one of **two** builders:
   from-total form at all**: opening stock, purchase receipt (the PO cancellation reversal that was a
   thirteenth is removed: cancelling a part-received order now closes it short),
   customer-return inbound, the positive branch of a stock adjustment, the adjustment-edit addition
-  branch, the WooCommerce and CSV historical imports, the Mintsoft allocation sync, the retired-ASN credit fold, and three WMS
+  branch, components recovered by a disassembly, the WooCommerce and CSV historical imports, the Mintsoft allocation sync, the retired-ASN credit fold, and three WMS
   booked-in paths.
 
 Negative-basis cover therefore comes from **both builders refusing** — 27 production call sites
