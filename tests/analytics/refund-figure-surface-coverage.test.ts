@@ -4,7 +4,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import * as refundFigureSurfacesModule from '@/lib/analytics/refund-figure-surfaces'
-import { REFUND_FIGURE_SURFACES, refundFigureSurface } from '@/lib/analytics/refund-figure-surfaces'
+import { REFUND_FIGURE_SURFACES, refundFigureSurface, type RefundFigureSurface } from '@/lib/analytics/refund-figure-surfaces'
 
 /**
  * The exported disclosure constants, read back from the module so this test's idea of them cannot
@@ -156,31 +156,73 @@ test('the inventory has no stale entries, so it cannot rot into a rubber stamp (
   assert.deepEqual(stale, [], 'Remove these from REFUND_FIGURE_SURFACES — they no longer exist in the tree.')
 })
 
-test('every entry carries a reason, and a refund-blind one that needs a disclosure has it (o3d-iigc r5)', () => {
+/**
+ * What is wrong with the disclosures a set of entries declares. A function of the entries, the exported
+ * constants and a source reader, so that it can be run on entries made for the purpose: no pinned
+ * surface carries a disclosure today, and a check that only ever sees the real inventory would not run
+ * at all.
+ */
+function disclosureProblems(
+  surfaces: readonly RefundFigureSurface[],
+  constants: Record<string, string>,
+  readSource: (file: string) => string,
+): string[] {
   const problems: string[] = []
-  for (const surface of REFUND_FIGURE_SURFACES) {
-    if (surface.reason.trim().length < 20) problems.push(`${surface.file}: reason is not an explanation`)
-    if (surface.disclosure) {
-      if (surface.treatment !== 'refund-blind') {
-        problems.push(`${surface.file}: only a refund-blind figure needs a disclosure`)
-        continue
-      }
-      const source = readFileSync(path.join(process.cwd(), surface.file), 'utf8')
-      // The producer/consumer imports the disclosure CONSTANT rather than copying the sentence, so
-      // the page, the CSV and the inventory cannot drift apart on what the figure means. Asserting
-      // on the constant's NAME is therefore what proves the string reaches the reader.
-      const constantName = Object.entries(DISCLOSURE_CONSTANTS).find(([, v]) => v === surface.disclosure)?.[0]
-      if (!constantName) { problems.push(`${surface.file}: disclosure is not one of the exported constants`); continue }
-      // At least TWICE: once to import it, once to USE it. Counting a single occurrence would let a
-      // producer keep the import while deleting the notice from the payload — which is exactly what
-      // a mutation of this test found it doing.
-      const uses = source.split(constantName).length - 1
-      if (uses < 2) {
-        problems.push(`${surface.file}: declared refund-blind with a disclosure, but ${constantName} is imported ${uses} time(s) and never used`)
-      }
+  for (const surface of surfaces) {
+    if (surface.disclosure === undefined) continue
+    if (surface.treatment !== 'refund-blind') {
+      problems.push(`${surface.file}: only a refund-blind figure needs a disclosure`)
+      continue
+    }
+    const source = readSource(surface.file)
+    // The producer/consumer imports the disclosure CONSTANT rather than copying the sentence, so
+    // the page, the CSV and the inventory cannot drift apart on what the figure means. Asserting
+    // on the constant's NAME is therefore what proves the string reaches the reader.
+    const constantName = Object.entries(constants).find(([, v]) => v === surface.disclosure)?.[0]
+    if (!constantName) { problems.push(`${surface.file}: disclosure is not one of the exported constants`); continue }
+    // At least TWICE: once to import it, once to USE it. Counting a single occurrence would let a
+    // producer keep the import while deleting the notice from the payload — which is exactly what
+    // a mutation of this test found it doing.
+    const uses = source.split(constantName).length - 1
+    if (uses < 2) {
+      problems.push(`${surface.file}: declared refund-blind with a disclosure, but ${constantName} appears ${uses} time(s): it must be imported and used`)
     }
   }
+  return problems
+}
+
+test('every entry carries a reason, and a refund-blind one that needs a disclosure has it (o3d-iigc r5)', () => {
+  const problems = REFUND_FIGURE_SURFACES
+    .filter((surface) => surface.reason.trim().length < 20)
+    .map((surface) => `${surface.file}: reason is not an explanation`)
+  problems.push(...disclosureProblems(
+    REFUND_FIGURE_SURFACES,
+    DISCLOSURE_CONSTANTS,
+    (file) => readFileSync(path.join(process.cwd(), file), 'utf8'),
+  ))
   assert.deepEqual(problems, [])
+})
+
+test('the disclosure check refuses each way a disclosure can fail to reach the reader', () => {
+  const constants = { REFUND_BLIND_NOTICE_EXAMPLE: 'Refunds are not deducted from this example.' }
+  const surface = (overrides: Partial<RefundFigureSurface> = {}): RefundFigureSurface => ({
+    file: 'lib/example.ts',
+    figures: ['netRevenue'],
+    treatment: 'refund-blind',
+    reason: 'A made-up surface, for this check only.',
+    disclosure: constants.REFUND_BLIND_NOTICE_EXAMPLE,
+    ...overrides,
+  })
+  const imported = "import { REFUND_BLIND_NOTICE_EXAMPLE } from '@/lib/analytics/refund-figure-surfaces'\n"
+  const used = `${imported}export const payload = { notice: REFUND_BLIND_NOTICE_EXAMPLE }\n`
+  const check = (entry: RefundFigureSurface, source: string) => disclosureProblems([entry], constants, () => source)
+
+  assert.deepEqual(check(surface(), used), [], 'imported and used is what a correct producer looks like')
+  assert.deepEqual(check(surface({ disclosure: undefined }), ''), [], 'no disclosure, nothing to check')
+  assert.match(check(surface(), imported).join(), /appears 1 time\(s\)/, 'an import without a use')
+  assert.match(check(surface(), '').join(), /appears 0 time\(s\)/)
+  assert.match(check(surface({ disclosure: 'A sentence copied into the entry.' }), used).join(), /not one of the exported constants/)
+  assert.match(check(surface({ treatment: 'basis-aware' }), used).join(), /only a refund-blind figure/)
 })
 
 test('the three sales-analytics reports say WHICH credit was deducted, where they are read (o3d-kyey)', async () => {
