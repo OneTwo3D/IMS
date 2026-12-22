@@ -1,3 +1,4 @@
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { reconcileLandedFloorCogsForWmsTx, reportLandedFloorCogsResults, type LandedFloorCogsResult } from '@/lib/domain/purchasing/landed-floor-cogs'
 import {
@@ -278,17 +279,45 @@ export const FX_WAIT_EPISODE_CAP = { waits: 10, ms: 3 * 24 * 60 * 60 * 1000 } as
 /**
  * Count one more wait of the current episode; `capped` once the episode is over its cap (the caller then fails the event, counted), `firstCapped` only
  * on the wait that crossed it (step 3b, MED-6: the capped WARNING is written once per episode, not on every counted retry after it).
+ *
+ * The write is a compare-and-set on the wait fields read, so overlapping runs each count their wait, and it lands only while the event may still wait:
+ * not processed, no attempt counted since this run read it, and in the status this run saw or one an overlapping wait leaves it in. Returns null,
+ * having written nothing, when the event has moved on.
  */
-async function recordFxWait(eventId: string, now = new Date()): Promise<{ capped: boolean; firstCapped: boolean; waits: number; startedAt: Date }> {
-  const row = await db.wmsInboundReceiptEvent.findUnique({ where: { id: eventId }, select: { fxWaitStartedAt: true, fxWaitCount: true } })
-  const startedAt = row?.fxWaitStartedAt ?? now
-  const previous = row?.fxWaitCount ?? 0
-  const waits = previous + 1
-  const capped = waits > FX_WAIT_EPISODE_CAP.waits || now.getTime() - startedAt.getTime() >= FX_WAIT_EPISODE_CAP.ms
-  // A count over the cap marks the episode capped, so a time cap is remembered as such too and the next wait knows it is not the first over it.
-  const stored = capped ? Math.max(waits, FX_WAIT_EPISODE_CAP.waits + 1) : waits
-  await db.wmsInboundReceiptEvent.update({ where: { id: eventId }, data: { fxWaitStartedAt: startedAt, fxWaitCount: stored } })
-  return { capped, firstCapped: capped && previous <= FX_WAIT_EPISODE_CAP.waits, waits, startedAt }
+export async function recordFxWait(
+  eventId: string,
+  seen: SeenEventState,
+  now = new Date(),
+): Promise<{ capped: boolean; firstCapped: boolean; waits: number; startedAt: Date } | null> {
+  const stillWaiting: Prisma.WmsInboundReceiptEventWhereInput = {
+    id: eventId,
+    processedAt: null,
+    processingAttempts: seen.processingAttempts,
+    processingStatus: {
+      in: [
+        seen.processingStatus,
+        WMS_INBOUND_EVENT_PROCESSING_STATUS.pending,
+        WMS_INBOUND_EVENT_PROCESSING_STATUS.pendingRetry,
+        WMS_INBOUND_EVENT_PROCESSING_STATUS.failedRetry,
+      ],
+    },
+  }
+  // A missed compare-and-set means another wait was counted (or the event moved, which ends the loop), so each pass makes progress.
+  for (;;) {
+    const row = await db.wmsInboundReceiptEvent.findFirst({ where: stillWaiting, select: { fxWaitStartedAt: true, fxWaitCount: true } })
+    if (!row) return null
+    const startedAt = row.fxWaitStartedAt ?? now
+    const previous = row.fxWaitCount
+    const waits = previous + 1
+    const capped = waits > FX_WAIT_EPISODE_CAP.waits || now.getTime() - startedAt.getTime() >= FX_WAIT_EPISODE_CAP.ms
+    // A count over the cap marks the episode capped, so a time cap is remembered as such too and the next wait knows it is not the first over it.
+    const stored = capped ? Math.max(waits, FX_WAIT_EPISODE_CAP.waits + 1) : waits
+    const written = await db.wmsInboundReceiptEvent.updateMany({
+      where: { ...stillWaiting, fxWaitCount: previous, fxWaitStartedAt: row.fxWaitStartedAt },
+      data: { fxWaitStartedAt: startedAt, fxWaitCount: stored },
+    })
+    if (written.count > 0) return { capped, firstCapped: capped && previous <= FX_WAIT_EPISODE_CAP.waits, waits, startedAt }
+  }
 }
 
 /**
@@ -2488,7 +2517,19 @@ export async function processBookedInEvent(
     // is perfectly processable once Xero answers. Real ambiguity falls through to the counted failure below.
     // MED-C: an episode of such waits is CAPPED (FX_WAIT_EPISODE_CAP): past it the event fails like any other refusal, with a durable WARNING, so goods
     // never wait for ever on an answer that is not coming.
-    const fxWait = isTransientPurchaseFxRefusal(error) ? await recordFxWait(event.id) : null
+    const waitingOnFx = isTransientPurchaseFxRefusal(error)
+    const fxWait = waitingOnFx ? await recordFxWait(event.id, event) : null
+    // Another run finished, failed or parked the event while this one was working: that outcome stands, and this run writes nothing over it.
+    if (waitingOnFx && !fxWait) {
+      console.warn(`[mintsoft-booked-in] event ${event.id}: exchange-rate wait not recorded, another run moved the event on`)
+      return {
+        status: 'failed',
+        eventId: event.id,
+        externalAsnId: event.externalAsnId,
+        error: message,
+        transientFxRefusal: true,
+      }
+    }
     // MED-6: a failure for any other reason ends the episode of waits (a capped episode stays: its retries keep counting until the event gets past).
     if (!fxWait) await endFxWaitEpisode(event.id)
     if (fxWait?.firstCapped) {
