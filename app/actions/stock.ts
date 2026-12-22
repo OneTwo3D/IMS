@@ -139,6 +139,8 @@ export async function adjustStock(
         note,
         unitCostBase: unitCostBaseNum,
         idempotencyToken,
+        // Goods in: one request key books at most once, even if a retry carries different content.
+        tokenBooksOnce: formData.get('idempotencyScope') === 'request',
       })
       logSku = applied.productSku
       logWarehouseName = applied.warehouseName

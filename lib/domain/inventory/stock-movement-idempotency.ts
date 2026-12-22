@@ -102,6 +102,14 @@ export function refundInboundMovementKey(params: {
 }
 
 /**
+ * Stock-adjustment key for one request that may book at most once whatever it says (the Goods in scrap): the token alone, so a retry with
+ * changed content finds the first movement and is refused instead of booking again.
+ */
+export function requestOnceStockAdjustmentMovementKey(token: string): string {
+  return `STOCK_ADJUSTMENT_ONCE:${requireKeyPart('token', token)}`
+}
+
+/**
  * Manual stock-adjustment idempotency key: a per-submission token combined with a
  * content fingerprint of the adjustment's meaningful payload.
  *
