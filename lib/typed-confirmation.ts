@@ -13,8 +13,8 @@ export type ActionConfirmation = {
   typedName?: string
 }
 
-/** Bulk retry: the operator reviewed and confirmed exactly this set of FAILED rows. */
-export type BulkRetryConfirmation = ActionConfirmation & { rowIds: string[] }
+/** Bulk retry: the operator reviewed and confirmed exactly this set of FAILED rows, each at the attempt it was at. */
+export type BulkRetryConfirmation = ActionConfirmation & { rowIds: string[]; attemptRevisions: Record<string, number> }
 
 export const CONFIRMATION_REQUIRED_CODE = 'confirmation_required'
 

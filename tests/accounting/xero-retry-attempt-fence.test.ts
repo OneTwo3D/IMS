@@ -69,7 +69,11 @@ async function loadRetry() {
     entryId,
     expectedAttemptRevision,
     entryId === undefined
-      ? { confirmed: true, rowIds: store.rows.filter((row) => row.status === 'FAILED' && row.connector === 'xero').map((row) => row.id) }
+      ? {
+          confirmed: true as const,
+          rowIds: store.rows.filter((row) => row.status === 'FAILED' && row.connector === 'xero').map((row) => row.id),
+          attemptRevisions: Object.fromEntries(store.rows.map((row) => [row.id, row.attemptRevision ?? 0])),
+        }
       : undefined,
   )
 }

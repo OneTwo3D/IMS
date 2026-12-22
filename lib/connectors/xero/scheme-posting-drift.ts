@@ -1,6 +1,6 @@
 /**
  * DRIFT OF THE SCHEME POSTING TYPES, judged against the DECLARATION (lib/tax/eu-vat-seed.json) and matched to Xero BY CODE, because it is a code and not a name that gets sent. The name-matched sweep
- * (tax-rate-drift.ts) cannot see it: the posting type is a different Xero rate from the one the IMS rate is named for ("DE VAT" against "DE IOSS VAT"), and a rate with no components is not compared at all.
+ * (tax-rate-drift.ts) cannot see it: the posting type is a different Xero rate from the one the IMS rate is named for ("DE VAT" against "DE IOSS VAT") and from the code the IMS rate carries, which is what the sweep compares a single-rate tax rate by.
  *
  * DRIVEN FROM THE DECLARED MAPPINGS, not from the rates that currently carry a type: for every declared WooCommerce rate whose mapping is stamped for the configured store and records the declared store
  * rate, the IMS rate it names must carry the declared `schemePostingTaxType` and a reporting category that agrees (the declared IOSS/VOEC marker; on a rate that is not a scheme rate, none of those two). So a

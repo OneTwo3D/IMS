@@ -7,11 +7,13 @@
  * TaxRate profile against the live Xero TaxRate (already fetched by name) and produce a
  * typed diff plus human-readable change lines. Alert-only: no writeback here.
  *
- * Pure and dependency-free so it is fully unit-testable without hitting Xero (the
+ * Pure (no database, no network) so it is fully unit-testable without hitting Xero (the
  * fetching/sweeping lives in Phase 2).
  */
 
 import type { XeroTaxRate } from './tax-rates'
+import type { NormalisedXeroTaxRate } from './tax-rate-list'
+import { Prisma } from '@/app/generated/prisma/client'
 
 /**
  * IMS-shaped tax rate: a name plus active components. `rate` is the IMS-native decimal
@@ -121,6 +123,36 @@ export function computeTaxRateDrift(
   }
 
   return changes.length === 0 ? { status: 'equal' } : { status: 'mismatch', changes }
+}
+
+/**
+ * A single-rate IMS tax rate (no active components): the tax type code its documents are posted on and the percentage IMS
+ * computes tax at (the rate column, as a fraction text: "0.2000" is 20%).
+ */
+export type ImsSingleTaxRate = { name: string; taxType: string; rate: string }
+
+/**
+ * Compare a single-rate IMS tax rate against the Xero tax type its CODE names (not its name: Xero's built-in types have their
+ * own names, so a name difference is not drift here, and neither is how Xero splits a percentage into components). Drift is:
+ * the code is not in the Xero list, the type is not ACTIVE, or its effective percentage is not the IMS percentage.
+ */
+export function computeSingleRateDrift(
+  imsRate: ImsSingleTaxRate,
+  xeroRates: readonly NormalisedXeroTaxRate[],
+): { result: TaxRateDriftResult; lines: string[] } {
+  const live = xeroRates.find((row) => row.taxType === imsRate.taxType)
+  if (live === undefined) {
+    return { result: { status: 'missing-on-xero' }, lines: [`Xero has no tax type with the code ${imsRate.taxType}`] }
+  }
+  const lines: string[] = []
+  if (live.status !== 'ACTIVE') lines.push(`Tax type ${imsRate.taxType} is ${live.status} in Xero, not ACTIVE`)
+  const ims = new Prisma.Decimal(imsRate.rate).mul(100)
+  const stated = live.effectiveRate ?? live.displayTaxRate
+  if (stated === null) lines.push(`Tax type ${imsRate.taxType} states no rate in Xero, so it cannot be compared with IMS ${ims.toFixed()}%`)
+  else if (!ims.eq(new Prisma.Decimal(stated))) {
+    lines.push(`Tax type ${imsRate.taxType} rate: IMS ${ims.toFixed()}%, Xero ${new Prisma.Decimal(stated).toFixed()}%`)
+  }
+  return { result: lines.length === 0 ? { status: 'equal' } : { status: 'mismatch', changes: [] }, lines }
 }
 
 function fmtPercent(percent: number): string {

@@ -1,15 +1,17 @@
 /**
  * IMS↔Xero TaxRate drift sweeper (Phase 2, 0jls5/odvgu).
  *
- * Compares each active IMS TaxRate (with components) against the live Xero
- * TaxRate by name and, on drift, records an alert. Alert-only — no writeback.
+ * Compares each active IMS TaxRate against the live Xero TaxRate and, on drift,
+ * records an alert. Alert-only — no writeback. A rate with active components is
+ * matched by name and compared component by component; a single-rate one (no
+ * active components) is matched by its tax type code and compared on percentage.
  *
  * The orchestration (`sweepTaxRateDrift`) is dependency-injected so it is fully
  * unit-testable without hitting Xero or the database; `runXeroTaxRateDriftSweep`
  * wires it to the real fetch/db/activity-log/setting deps for the cron.
  */
 
-import { computeTaxRateDrift, formatDriftLines, type ImsTaxRateProfile, type TaxRateDriftResult } from './tax-rate-drift'
+import { computeSingleRateDrift, computeTaxRateDrift, formatDriftLines, type ImsSingleTaxRate, type ImsTaxRateProfile, type TaxRateDriftResult } from './tax-rate-drift'
 import type { XeroTaxRate } from './tax-rates'
 import { parseXeroTaxRateList, type NormalisedXeroTaxRate } from './tax-rate-list'
 
@@ -31,11 +33,15 @@ export type TaxRateDriftSweepDeps = {
   /** Active IMS TaxRates with ≥1 active component, as comparison profiles. */
   loadImsProfiles: () => Promise<Array<{ taxRateId: string; profile: ImsTaxRateProfile }>>
   fetchXeroTaxRates: () => Promise<XeroTaxRate[]>
+  /** Active IMS TaxRates with no active component that carry a tax type code and are not reverse-charge. */
+  loadImsSingleRates?: () => Promise<Array<{ taxRateId: string; rate: ImsSingleTaxRate }>>
+  /** The whole validated list (every status), for the by-code comparison of the single rates. */
+  fetchXeroTaxTypes?: () => Promise<readonly NormalisedXeroTaxRate[]>
   /** Record a single drifted rate (e.g. write an ActivityLog WARNING). */
   recordDrift: (item: DriftSweepItem) => Promise<void>
   /**
-   * The by-CODE check of the scheme posting types (scheme-posting-drift.ts). Runs on every sweep, before the by-name comparison's early return, because a rate with no components is never in the
-   * profiles and its posting type is a different Xero rate from the one it is named for. Its items are recorded like any other drift.
+   * The by-CODE check of the scheme posting types (scheme-posting-drift.ts). Runs on every sweep, before the early return for nothing to compare, because a scheme posting type is a different
+   * Xero rate from the one the IMS rate is named and coded for. Its items are recorded like any other drift.
    */
   checkSchemePosting?: () => Promise<Array<{ taxRateId: string; name: string; lines: string[] }>>
   /** Stamp the last-checked time so the UI can show "checked N ago". */
@@ -66,7 +72,8 @@ export async function sweepTaxRateDrift(deps: TaxRateDriftSweepDeps): Promise<Ta
     await deps.recordDrift(item)
   }
   const imsProfiles = await deps.loadImsProfiles()
-  if (imsProfiles.length === 0) {
+  const singleRates = (await deps.loadImsSingleRates?.()) ?? []
+  if (imsProfiles.length === 0 && singleRates.length === 0) {
     // Still stamp the check: "we looked and there was nothing to compare" is a successful sweep,
     // and leaving the timestamp stale would make the UI report the sweeper as broken.
     if (deps.recordCheckedAt) {
@@ -75,7 +82,7 @@ export async function sweepTaxRateDrift(deps: TaxRateDriftSweepDeps): Promise<Ta
     return { checked: 0, drifted: schemeItems.length, items: schemeItems }
   }
 
-  const xeroRates = await deps.fetchXeroTaxRates()
+  const xeroRates = imsProfiles.length > 0 ? await deps.fetchXeroTaxRates() : []
   const xeroByName = new Map<string, XeroTaxRate>()
   for (const rate of xeroRates) xeroByName.set(nameKey(rate.Name), rate)
 
@@ -92,11 +99,25 @@ export async function sweepTaxRateDrift(deps: TaxRateDriftSweepDeps): Promise<Ta
     }
   }
 
+  if (singleRates.length > 0) {
+    if (!deps.fetchXeroTaxTypes) throw new Error('Single-rate tax rates cannot be compared without the Xero tax type list')
+    const taxTypes = await deps.fetchXeroTaxTypes()
+    for (const { taxRateId, rate } of singleRates) {
+      const { result, lines } = computeSingleRateDrift(rate, taxTypes)
+      const item: DriftSweepItem = { taxRateId, name: rate.name, result, lines }
+      items.push(item)
+      if (result.status !== 'equal') {
+        drifted++
+        await deps.recordDrift(item)
+      }
+    }
+  }
+
   if (deps.recordCheckedAt) {
     await deps.recordCheckedAt(deps.now ? deps.now() : new Date())
   }
 
-  return { checked: imsProfiles.length, drifted, items }
+  return { checked: imsProfiles.length + singleRates.length, drifted, items }
 }
 
 export const TAX_RATE_DRIFT_LAST_CHECKED_SETTING = 'xero_tax_rate_drift_last_checked_at'
@@ -242,6 +263,19 @@ export async function runXeroTaxRateDriftSweep(): Promise<TaxRateDriftSweepResul
       }))
     },
     fetchXeroTaxRates: async () => driftViewOfList(fetchedRows),
+    async loadImsSingleRates() {
+      // Reverse-charge rates are left out: their lines are posted on the reverse-charge tax type settings, and the rate
+      // column is the notional percentage, which Xero's reverse-charge types do not charge.
+      const rows = await db.taxRate.findMany({
+        where: { active: true, reverseCharge: false, accountingTaxType: { not: null }, components: { none: { active: true } } },
+        select: { id: true, name: true, rate: true, accountingTaxType: true },
+      })
+      return rows.flatMap((row) => {
+        const taxType = row.accountingTaxType?.trim()
+        return taxType ? [{ taxRateId: row.id, rate: { name: row.name, taxType, rate: row.rate.toFixed() } }] : []
+      })
+    },
+    fetchXeroTaxTypes: async () => fetchedRows,
     async recordDrift(item) {
       await logActivity({
         entityType: 'SYSTEM',

@@ -160,6 +160,33 @@ test('CONTROL: a sweep stores the full list, the header and the stamp together, 
   })
 })
 
+test('SINGLE RATES: a rate without components is compared by its tax type code; reverse-charge, code-less and inactive rates are not', { skip: !RUN }, async () => {
+  const deps = await loadDeps()
+  const run = randomUUID().slice(0, 8)
+  await wipe(deps)
+  await bindTo(deps, `tenant-A-${run}`, run)
+  const make = async (name: string, data: Record<string, unknown>) => {
+    const rate = await deps.db.taxRate.create({ data: { name: `${name} ${run}`, rate: '0.2000', accountingTaxType: 'OUTPUT2', ...data } })
+    createdRates.push(rate.id)
+    return rate.id
+  }
+  await make('agrees', {})
+  const differs = await make('differs', { rate: '0.1900' })
+  const gone = await make('gone', { accountingTaxType: 'TAX999' })
+  await make('reverse', { rate: '0.1900', reverseCharge: true })
+  await make('no code', { rate: '0.1900', accountingTaxType: null })
+  await make('inactive', { rate: '0.1900', active: false })
+  setBody(goodBody('OUTPUT2'))
+
+  const result = await deps.drift.runXeroTaxRateDriftSweep()
+
+  assert.deepEqual([result.checked, result.drifted], [3, 2])
+  const snapshot = JSON.parse((await deps.db.setting.findUniqueOrThrow({ where: { key: SNAPSHOT_KEY } })).value) as Array<{ taxRateId: string; status: string }>
+  assert.deepEqual(snapshot.map((e) => [e.taxRateId, e.status]).sort(), [[differs, 'mismatch'], [gone, 'missing-on-xero']].sort())
+  await deps.db.taxRate.deleteMany({ where: { id: { in: createdRates } } })
+  createdRates.length = 0
+})
+
 // [mutation: the validation call removed from the sweep / the empty-list refusal removed]
 test('REFUSED BODIES: an empty, partial, malformed or foreign response leaves the previous list, header, snapshot and stamp exactly as they were, and the run errors', { skip: !RUN }, async () => {
   const deps = await loadDeps()
