@@ -461,3 +461,30 @@ test('lines: what the import reads survives, free text becomes fixed words', () 
   assert.equal(out.payment_method_title, 'stripe_cc')
   assert.deepEqual(RECORDED_FEE_KINDS, [...WCLC_FEE_KINDS])
 })
+
+test('privacy: a field named like a built-in object member is redacted like any other unknown field', () => {
+  const names = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'toLocaleString', '__proto__', '__defineGetter__']
+  // Built from text, so that `__proto__` is an own field as it is in a payload read from the store.
+  const own = (name: string, value: unknown): Loose => JSON.parse(`{${JSON.stringify(name)}:${JSON.stringify(value)}}`) as Loose
+  const put = (target: Loose, name: string, value: unknown) => Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true })
+  const secret = 'Zebedee Quillfeather'
+  for (const name of names) {
+    for (const value of [secret, { note: secret }, [secret]]) {
+      const raw = personal(1, 5) as unknown as Loose
+      put(raw, name, value)
+      put(raw.line_items[0], name, value)
+      put(raw.shipping_lines[0], name, value)
+      put(raw.tax_lines[0], name, value)
+      put(raw.coupon_lines[0], name, value)
+      raw.meta_data.push({ id: 70, key: name, value }, { id: 71, key: 'vat_compliance_vat_paid', value: own(name, value) })
+      raw.line_items[0].meta_data.push({ id: 72, key: name, value })
+      raw.coupon_lines[0].meta_data.push({ id: 73, key: 'coupon_data', value: { discount_type: 'percent', ...own(name, value) } }, { id: 74, key: 'coupon_data', value: own('discount_type', own(name, value)) })
+      raw.meta_data.push({ id: 75, key: 'smart_coupons_contribution', value: own(name, value) })
+      raw.billing.country = name
+      const out = redactOrder(newRedactionContext(900_000), raw as unknown as WcFullOrder, 0) as unknown as Loose
+      assert.doesNotMatch(JSON.stringify(out), /zebedee|quillfeather/i, name)
+      // Nothing was smuggled onto a prototype either.
+      for (const object of [out, out.line_items[0], out.shipping_lines[0], out.tax_lines[0], out.coupon_lines[0]]) assert.equal(Object.getPrototypeOf(object), Object.prototype, name)
+    }
+  }
+})

@@ -179,10 +179,15 @@ const KEPT_REGION_CODES: Readonly<Record<string, ReadonlySet<string>>> = Object.
   ES: 'TF GC CE ML',
 }).map(([country, codes]) => [country, new Set(codes.split(' '))]))
 
+/** A table's own entry for a name the payload chose: a field called `constructor` or `toString` must not find Object's built-in and be kept by it. */
+function ownEntry<T>(table: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined
+}
+
 function regionCodeOrBlank(country: unknown, state: unknown): string {
   if (typeof country !== 'string' || typeof state !== 'string') return ''
   const code = state.trim().toUpperCase()
-  return KEPT_REGION_CODES[country.trim().toUpperCase()]?.has(code) ? code : ''
+  return ownEntry(KEPT_REGION_CODES, country.trim().toUpperCase())?.has(code) ? code : ''
 }
 
 function redactAddress(ctx: RedactionContext, address: Record<string, unknown> | undefined, orderId: number): Record<string, unknown> {
@@ -360,8 +365,10 @@ function redactLine(line: Record<string, unknown>, id: number, kind: LineKind): 
   const rules = LINE_FIELDS[kind]
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(line)) {
-    if (key === 'id' || key === 'meta_data' || key === 'code' || key === 'discount_type') continue
-    out[key] = rules[key] ? rules[key]!(value, line) : typeof value === 'boolean' || value === null ? value : placeholderOfType(value)
+    // Assigning `__proto__` would set the object's prototype rather than a field, so it is dropped.
+    if (key === 'id' || key === 'meta_data' || key === 'code' || key === 'discount_type' || key === '__proto__') continue
+    const rule = ownEntry(rules, key)
+    out[key] = rule ? rule(value, line) : typeof value === 'boolean' || value === null ? value : placeholderOfType(value)
   }
   out.id = id
   return out
@@ -373,9 +380,9 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
   const id = ctx.orderIdBase + index + 1
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(raw)) {
-    if (key === '_links') continue
+    if (key === '_links' || key === '__proto__') continue
     if (TOP_STRUCTURES.has(key) || TOP_REDACTED_BELOW.has(key)) out[key] = value
-    else if (typeof value === 'string') out[key] = value === '' || TOP_STRINGS[key]?.(value) ? value : `redacted-${key}`
+    else if (typeof value === 'string') out[key] = value === '' || ownEntry(TOP_STRINGS, key)?.(value) ? value : `redacted-${key}`
     else if (typeof value === 'number') out[key] = TOP_NUMBERS.has(key) && isDecimal(value) ? value : 0
     // An unknown object field (a plugin's own block): keep the shape, drop the content.
     else out[key] = typeof value === 'boolean' || value === null ? value : placeholderOfType(value)
@@ -569,7 +576,7 @@ const TYPED_TOP_LEVEL = new Set([
 ])
 
 export function censusRecording(recording: WooRecording): RecordingCensus {
-  const count = <K extends string>(into: Record<K, number>, key: K) => { into[key] = (into[key] ?? 0) + 1 }
+  const count = <K extends string>(into: Record<K, number>, key: K) => { into[key] = (Object.hasOwn(into, key) ? into[key] : 0) + 1 }
   const bySku = new Map(recording.catalogue.filter((c) => c.sku !== '').map((c) => [c.sku, c]))
   const byStatus: Record<string, number> = {}
   const byCurrency: Record<string, number> = {}
