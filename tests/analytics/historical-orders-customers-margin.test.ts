@@ -98,7 +98,7 @@ test('customer mix: a customer with only historical orders keeps its revenue and
   assert.equal(row.refundsGrossBasis, '120')
   assert.equal(row.grossProfitBase, null, 'no cost basis: withheld, not a zero')
   assert.equal(row.costCaptured, false)
-  assert.equal(row.costEvidence, 'complete', 'not a gap in the evidence')
+  assert.equal(row.costEvidence, 'excluded', 'neither a gap in the evidence nor complete beside a withheld profit')
   assert.equal(report.totals.costCapturedRows, '0')
 })
 

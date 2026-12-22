@@ -1363,6 +1363,17 @@ export async function updateManufacturingOrderStatus(
       if (!cancellationDecision.allowed) throw new Error(cancellationDecision.error)
       if (cancellationDecision.action !== 'release-reservations') {
         await db.$transaction(async (tx) => {
+          // Same order as the cost edit: lock the order row first, then touch its cost lines. Without it an
+          // edit holding the lock could write lines after this delete and leave them on a cancelled order.
+          await tx.$queryRaw`SELECT id FROM production_orders WHERE id = ${id} FOR UPDATE`
+          const lockedOrder = await tx.productionOrder.findUnique({ where: { id }, select: { status: true } })
+          if (!lockedOrder) throw new Error('Order not found')
+          const lockedDecision = evaluateProductionOrderCancellation(lockedOrder.status)
+          if (!lockedDecision.allowed) throw new Error(lockedDecision.error)
+          // Started since the read above: it holds reservations now, which this path does not release.
+          if (lockedDecision.action !== 'cancel-without-reservations') {
+            throw new Error('The production order was started while it was being cancelled. Try again to cancel it and release its stock.')
+          }
           await tx.manufacturingCostLine.deleteMany({ where: { productionOrderId: id } })
           await tx.productionOrder.update({ where: { id }, data: { status } })
         })

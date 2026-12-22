@@ -165,6 +165,8 @@ export type CostEvidenceStatus =
   | 'incomplete'
   /** Some dispatch is costed for MORE units than it moved. Cost evidence that contradicts itself. */
   | 'inconsistent'
+  /** Every in-period order is historical (no cost recorded), so there is nothing to measure profit over. */
+  | 'excluded'
 
 export type CustomerReportRow = {
   customerId: string | null
@@ -1598,9 +1600,10 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       const netRevenue = netRevenueByGroup.get(key)!
       const netRevenueExVat = row.revenueExVat.sub(comparableCredit(row.profitCredits, 'NET'))
       const grossProfit = netRevenueExVat.sub(row.cogs)
-      // The single derivation of the decision from the reason — see `CustomerReportRow.costEvidence`. A customer whose every order is
-      // historical has no cost basis at all: its profit is withheld although its cost evidence is not in doubt.
-      const costCaptured = row.costEvidence === 'complete' && row.profitOrderIds.size > 0
+      // A customer whose every order is historical has no cost basis at all, which is neither 'complete' nor a gap.
+      const costEvidence: CostEvidenceStatus = row.profitOrderIds.size > 0 ? row.costEvidence : 'excluded'
+      // The single derivation of the decision from the reason — see `CustomerReportRow.costEvidence`.
+      const costCaptured = costEvidence === 'complete'
       return {
         customerId: row.customerId,
         customerName: row.customerName,
@@ -1631,7 +1634,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
           })
           : 'indeterminate',
         costCaptured,
-        costEvidence: row.costEvidence,
+        costEvidence,
         profitExcludedOrderCount: row.profitExcludedOrderCount,
         arExposureBase: moneyString(row.arExposure.sub(comparableCredit(row.unpaidCredits, 'GROSS')), baseCurrency),
         arExposureBaseBound: netLinearFigureBoundDecimal({

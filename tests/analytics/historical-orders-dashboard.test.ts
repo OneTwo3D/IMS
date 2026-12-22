@@ -130,3 +130,24 @@ test('dashboard: the Cash Bridge adds up with an explicit Excluded step', async 
   const clean = await run()
   assert.ok(!cashBridgeRows(clean.kpi).some((b) => b.name.startsWith('Excluded')))
 })
+
+test('dashboard: the Excluded step is marked when an excluded order has credit that could not be subtracted', async () => {
+  const historical = order('historical', { cogsBase: null, outsideImsFulfilmentAt: MARKED, shipments: [] })
+  historical.refunds = [{ totalBase: 20, totalsBasis: 'GROSS', createdAt: TODAY_NOON, lines: [] }]
+  ORDERS = [order('costed', { cogsBase: 40, outsideImsFulfilmentAt: null, shipments: [{ id: 's1' }] }), historical]
+  const { kpi } = await run()
+  const { cashBridgeRows } = await import('@/app/(dashboard)/dashboard/dashboard-client')
+  const bounds = new Map(cashBridgeRows(kpi).map((b) => [b.name, b.bound]))
+  assert.equal(bounds.get('Excluded (no cost recorded)'), 'upper')
+  assert.equal(bounds.get('Net Sales'), 'upper')
+  assert.equal(bounds.get('Margin'), 'exact', 'the credit is on an order profit leaves out')
+
+  // Negative unplaced credit on the excluded order: no direction.
+  historical.refunds = [{ totalBase: -20, totalsBasis: 'GROSS', createdAt: TODAY_NOON, lines: [] }]
+  assert.equal((await run()).kpi.profitExcludedNetSalesBoundCurrent, 'indeterminate')
+
+  // Unplaced credit on a costed order only: the Excluded step stays exact.
+  historical.refunds = []
+  ORDERS[0]!.refunds = [{ totalBase: 20, totalsBasis: 'GROSS', createdAt: TODAY_NOON, lines: [] }]
+  assert.equal((await run()).kpi.profitExcludedNetSalesBoundCurrent, 'exact')
+})
