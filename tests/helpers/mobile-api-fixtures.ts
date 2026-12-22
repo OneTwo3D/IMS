@@ -88,6 +88,8 @@ export async function mobileFixtures() {
 
   const restore = async () => {
     await db.mobileDevice.deleteMany({ where: { userId: { in: userIds } } })
+    // A user left behind makes the scratch database look installed, and every later concurrency test refuses to run.
+    await db.user.deleteMany({ where: { id: { in: userIds } } })
     await db.setting.deleteMany({ where: { key: 'mobile_api_enabled' } })
     if (previousSwitch) await db.setting.create({ data: { key: previousSwitch.key, value: previousSwitch.value } })
   }
