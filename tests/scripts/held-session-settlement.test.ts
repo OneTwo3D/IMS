@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import { holdSession } from './install-shell-rig.ts'
 import type { Cluster } from './real-postgres-cluster.ts'
+import { withPidFile } from './stand-in-reap.ts'
 import { createTempDirSync } from './temp-dir.ts'
 
 /**
@@ -210,48 +213,6 @@ exec sleep 120
 `
 
 /**
- * Where a stand-in writes its own pid, so a test can ask the kernel whether it is still running.
- * Set for the duration of one test for the same reason PATH is, and restored the same way.
- */
-async function withPidFile<T>(body: (pidFile: string) => Promise<T>): Promise<T> {
-  const pidFile = join(createTempDirSync('ims-held-session-pid-'), 'stand-in.pid')
-  const restore = process.env.IMS_STAND_IN_PIDFILE
-  process.env.IMS_STAND_IN_PIDFILE = pidFile
-  try {
-    return await body(pidFile)
-  } finally {
-    if (restore === undefined) delete process.env.IMS_STAND_IN_PIDFILE
-    else process.env.IMS_STAND_IN_PIDFILE = restore
-    reapStandIn(pidFile)
-  }
-}
-
-/**
- * Kill whatever the stand-in recorded, whatever the test decided — INCLUDING when it failed.
- *
- * The stand-ins these tests use now outlive the tests themselves on purpose, which means a test
- * that fails because nothing killed its child is a test that has left a two-minute `sleep` holding
- * three pipes open on the runner's event loop. The runner would then sit there after the last
- * assertion had been reported, and a suite that hangs after failing is a suite whose failure nobody
- * reads. Cleanup runs AFTER the body, so it cannot supply the death test 3 and test 4 assert on:
- * both make that assertion inside the body, while this is the `finally`.
- */
-function reapStandIn(pidFile: string): void {
-  let pid = 0
-  try {
-    pid = Number(readFileSync(pidFile, 'utf8').trim())
-  } catch {
-    return // the stand-in never ran; there is nothing of it to reap
-  }
-  if (!Number.isInteger(pid) || pid <= 0) return
-  try {
-    process.kill(pid, 'SIGKILL')
-  } catch {
-    // ESRCH — already gone, which is what a passing run looks like.
-  }
-}
-
-/**
  * AWAIT A SETTLEMENT UNDER A BOUND THE TEST OWNS, AND SAY SO BY NAME WHEN IT DOES NOT ARRIVE.
  *
  * `assert.rejects` will wait for ever, and the runner's own `timeout` reports a bare
@@ -270,7 +231,7 @@ type Outcome =
 async function rejectionWithin(promise: Promise<unknown>, ms: number, what: string): Promise<Error> {
   // Both outcomes are handled the moment the race is set up, so the loser cannot become an
   // unhandled rejection later — this promise is deliberately still pending when the bound wins,
-  // and it settles, unwatched, as soon as the `finally` above reaps the child it is waiting for.
+  // and it settles, unwatched, as soon as `withPidFile` reaps the child it is waiting for.
   const settled: Promise<Outcome> = promise.then(
     (value) => ({ kind: 'resolved', value }) as const,
     (error: unknown) => ({ kind: 'rejected', error }) as const,
@@ -307,8 +268,8 @@ function stillRunning(pid: number): boolean {
 // breaks something this test does not model. Without the inner bound this test passed under the
 // mutation that matters: `finish()` waited out a thirty-second `sleep`, threw the truncation message
 // it was told to expect, and found the pid gone because the child had exited by itself.
-test('a watchdog kill is reported as a truncation, never returned as a complete result (o3d-msv1)', { timeout: 20_000 }, async () => {
-  await withPidFile(async (pidFile) => {
+test('a watchdog kill is reported as a truncation, never returned as a complete result (o3d-msv1)', { timeout: 20_000 }, async (t) => {
+  await withPidFile(t, async (pidFile) => {
     await withStandInPsql(NEVER_FINISHES, async () => {
       const startedAt = Date.now()
       const held = await holdSession(STAND_IN_CLUSTER, 'imsuser', 'a-password', 'one_two_inventory', {
@@ -351,8 +312,8 @@ test('a watchdog kill is reported as a truncation, never returned as a complete 
 // The bound is part of the assertion, not a safety net around it. `abandon()` waits for the pipes
 // to close, and with nothing killing the child that wait is as long as the child lives — so the
 // mutation below is caught HERE, by the runner, as a named failure of this test.
-test('a handshake that gives up leaves no child running (o3d-msv1)', { timeout: 15_000 }, async () => {
-  await withPidFile(async (pidFile) => {
+test('a handshake that gives up leaves no child running (o3d-msv1)', { timeout: 15_000 }, async (t) => {
+  await withPidFile(t, async (pidFile) => {
     await withStandInPsql(NEVER_ANSWERS, async () => {
       // There is no HeldSession to return here, so nothing any caller writes can clean this child
       // up: if holdSession does not do it before throwing, nobody ever will.
@@ -424,4 +385,42 @@ test('holdSession accepts a bound of exactly the timer ceiling', { timeout: 15_0
     })
     assert.match((await held.finish()).stdout, /still-authenticated/)
   })
+})
+
+/**
+ * THE REAP, WITH A BODY THAT NEVER SETTLES. It takes a second runner, because the thing being
+ * measured is whether a test PROCESS can end after its test has timed out. The inner test starts a
+ * two-minute stand-in on piped stdio, exactly as `holdSession` does, and then waits for ever.
+ */
+test('a test that times out still has its stand-in reaped, so the runner can exit (o3d-msv1)', { timeout: 60_000 }, () => {
+  const dir = createTempDirSync('ims-held-session-reap-')
+  const report = join(dir, 'stand-in.pid')
+  const inner = join(dir, 'never-settles.test.ts')
+  writeFileSync(inner, `
+import { spawn } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { withPidFile } from ${JSON.stringify(fileURLToPath(new URL('./stand-in-reap.ts', import.meta.url)))}
+
+test('never settles', { timeout: 500 }, async (t) => {
+  await withPidFile(t, async (pidFile) => {
+    const child = spawn('sleep', ['120'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    writeFileSync(pidFile, String(child.pid))
+    writeFileSync(${JSON.stringify(report)}, String(child.pid))
+    await new Promise(() => {})
+  })
+})
+`)
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT // or the inner runner reports to this one instead of to its stdout
+  const run = spawnSync(process.execPath, ['--import', 'tsx', inner], { env, encoding: 'utf8', timeout: 30_000 })
+  const pid = Number(readFileSync(report, 'utf8'))
+  try {
+    assert.equal(run.signal, null, `the inner runner was still alive after 30s: ${run.stdout}${run.stderr}`)
+    assert.match(run.stdout, /test timed out after 500ms/, `${run.stdout}${run.stderr}`)
+    assert.equal(stillRunning(pid), false, 'the stand-in must not outlive the timed-out test')
+  } finally {
+    if (stillRunning(pid)) process.kill(pid, 'SIGKILL')
+  }
 })
