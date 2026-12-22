@@ -223,12 +223,18 @@ export async function runXeroTaxRateDriftSweep(): Promise<TaxRateDriftSweepResul
       // Only settings are read (no request): the store configured now, to match the declared mappings against.
       const [{ getWcCredentials }, { normaliseStoreIdentity }] = await Promise.all([import('@/lib/connectors/woocommerce/api'), import('@/lib/connectors/woocommerce/tax-rate-plan')])
       const creds = await getWcCredentials().catch(() => null)
-      const [components, rates, mappings] = await Promise.all([
+      const { EU_VAT_SEED_APPLIED_SETTING } = await import('@/lib/domain/accounting/eu-vat-settings')
+      const [applied, components, rates, mappings] = await Promise.all([
+        db.setting.findUnique({ where: { key: EU_VAT_SEED_APPLIED_SETTING }, select: { key: true } }),
         db.taxRateComponent.findMany({ select: { taxRateId: true, rate: true, compoundOnPrevious: true, active: true, sortOrder: true } }),
         db.taxRate.findMany({ select: { id: true, name: true, rate: true, countryCode: true, taxCategory: true, active: true, usedFor: true, reverseCharge: true, schemePostingTaxType: true, reportingCategory: true, accountingTaxType: true } }),
         db.shoppingTaxRateMapping.findMany({ where: { connector: 'woocommerce' }, select: { externalTaxRateId: true, taxRateId: true, storeIdentity: true, externalCountry: true, externalRatePct: true, externalClass: true } }),
       ])
+      // No settings screen sets a scheme posting type, so one that is present shows an apply made before the apply was recorded: record it now.
+      const unrecorded = applied === null && rates.some((r) => r.schemePostingTaxType !== null)
+      if (unrecorded) await db.setting.upsert({ where: { key: EU_VAT_SEED_APPLIED_SETTING }, create: { key: EU_VAT_SEED_APPLIED_SETTING, value: readStartedAt.toISOString() }, update: {} })
       return computeSchemePostingDrift({
+        declarationApplied: applied !== null || unrecorded,
         declared: loadEuVatSeed().rates,
         mappings: mappings.map((m) => ({ ...m, externalRatePct: m.externalRatePct.toFixed() })),
         rates: rates.map((r) => ({ taxRateId: r.id, name: r.name, rate: r.rate.toFixed(), countryCode: r.countryCode, taxCategory: r.taxCategory, active: r.active, usedFor: r.usedFor, reverseCharge: r.reverseCharge, accountingTaxType: r.accountingTaxType, reportingCategory: r.reportingCategory, schemePostingTaxType: r.schemePostingTaxType })),

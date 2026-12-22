@@ -79,3 +79,9 @@ export function parseGiftCardCutIn(raw: string | null | undefined): GiftCardCutI
   const at = parseStrictIsoInstant(raw, { dateOnly: true, assumeUtc: false })
   return at === null ? { state: 'invalid', raw: raw.trim().slice(0, 40) } : { state: 'ok', at }
 }
+
+/**
+ * THE RECORD THAT THE EU VAT RATE DECLARATION WAS APPLIED HERE (`eu_vat_seed_applied_at`, an ISO instant of the first time it was known). Written by the seed apply, and by the hourly drift sweep when a rate
+ * already carries a scheme posting type (an apply from before this record). Once it exists the sweep keeps checking the declared mappings even if every one of them and every posting type is gone.
+ */
+export const EU_VAT_SEED_APPLIED_SETTING = 'eu_vat_seed_applied_at'

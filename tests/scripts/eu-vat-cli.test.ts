@@ -90,12 +90,13 @@ test('nothing in the preflight, the seed or their commands can reach Xero, WooCo
   }
 })
 
-test('the commands are registered in package.json, the seed file is the one the CLI loads, and the apply writes only the two declared columns', () => {
+test('the commands are registered in package.json, the seed file is the one the CLI loads, and the apply writes only the two declared columns and its record', () => {
   const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { scripts: Record<string, string> }
   assert.equal(pkg.scripts['eu-vat:preflight'], 'tsx scripts/eu-vat-preflight.ts')
   assert.equal(pkg.scripts['eu-vat:seed'], 'tsx scripts/eu-vat-seed.ts')
   const source = readFileSync(new URL('../../lib/tax/eu-vat-preflight.ts', import.meta.url), 'utf8')
   const writes = [...source.matchAll(/\.\w+\.(create|createMany|update|updateMany|upsert|delete|deleteMany)\(/g)].map((m) => m[1])
-  assert.deepEqual(writes, ['updateMany'], 'the only write in the module is the compare-and-set of the apply')
+  assert.deepEqual(writes, ['updateMany', 'upsert'], 'the only writes in the module are the compare-and-set of the apply and the record that it was applied')
+  assert.match(source, /tx\.setting\.upsert\(\{ where: \{ key: EU_VAT_SEED_APPLIED_SETTING \}/)
   assert.match(source, /data: \{ schemePostingTaxType: change\.to\.schemePostingTaxType, reportingCategory: change\.to\.reportingCategory \}/)
 })

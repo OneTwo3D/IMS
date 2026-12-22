@@ -1,0 +1,3 @@
+### EU VAT: the scheme drift check stays on, and a tighter check of the plugin's goods value (accounting)
+- Once the IOSS / VOEC rate declaration has been applied, the hourly tax-rate check reports missing declared mappings even when every mapping and every scheme posting type has been removed. Before, it then reported nothing. The record is the setting `eu_vat_seed_applied_at`; installations that applied the declaration earlier are recorded by the first check that finds a scheme posting type.
+- Adopting the storefront plugin's decision now refuses a recorded goods value that no choice of whole unflagged (possible gift card) lines can produce. Before, any value between the known goods and all the goods was accepted.
