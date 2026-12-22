@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useState, useTransition } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
 import { useRouter } from 'next/navigation'
 import { ChevronDown, ChevronUp, Pencil, X, Truck, PackageCheck, Ban, Loader2, Upload } from 'lucide-react'
@@ -856,6 +856,9 @@ type ListProps = {
   onTransferUpdated: (t: TransferRow) => void
 }
 
+/** Its own id: the table row and the card of one transfer are both in the page, and only one of them is displayed. */
+const mobileTransferCardId = (transferId: string) => `transfer-card-${transferId}`
+
 export function TransferList({
   transfers,
   warehouses,
@@ -866,6 +869,13 @@ export function TransferList({
   onTransferUpdated,
 }: ListProps) {
   const [collapsed, setCollapsed] = useState(false)
+
+  // A link to one transfer (transferHref) scrolls to its table row by fragment. On a narrow screen that row is not displayed, so
+  // bring the matching card into view instead.
+  useEffect(() => {
+    const card = document.getElementById(mobileTransferCardId(window.location.hash.replace(/^#transfer-/, '')))
+    if (card && card.offsetParent !== null) card.scrollIntoView({ block: 'start' })
+  }, [])
 
   if (transfers.length === 0) {
     return (
@@ -897,16 +907,17 @@ export function TransferList({
         mobile={(
           <MobileRecordList className="p-3">
             {visible.map((transfer) => (
-              <MobileTransferCard
-                key={transfer.id}
-                transfer={transfer}
-                warehouses={warehouses}
-                productImages={productImages}
-                wmsAsnState={wmsAsnStates[transfer.id] ?? null}
-                stockLevels={stockLevels}
-                skipGoodsInPairs={skipGoodsInPairs}
-                onUpdated={onTransferUpdated}
-              />
+              <div key={transfer.id} id={mobileTransferCardId(transfer.id)} className="scroll-mt-4">
+                <MobileTransferCard
+                  transfer={transfer}
+                  warehouses={warehouses}
+                  productImages={productImages}
+                  wmsAsnState={wmsAsnStates[transfer.id] ?? null}
+                  stockLevels={stockLevels}
+                  skipGoodsInPairs={skipGoodsInPairs}
+                  onUpdated={onTransferUpdated}
+                />
+              </div>
             ))}
           </MobileRecordList>
         )}
