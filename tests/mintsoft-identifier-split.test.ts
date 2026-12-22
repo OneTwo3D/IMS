@@ -21,6 +21,8 @@ const state = {
   discrepancyCreates: [] as Row[],
   /** What the database holds NOW, when an operator edited the product after the snapshot was read. */
   liveProduct: null as Row | null,
+  /** A barcode another product holds. */
+  twinBarcode: undefined as string | undefined,
 }
 
 const baseProduct = (over: Row): Row => ({
@@ -37,6 +39,9 @@ const baseProduct = (over: Row): Row => ({
 mock.module('@/lib/db', {
   namedExports: {
     db: {
+      // A barcode backfill runs under the barcode lock.
+      async $transaction(fn: (tx: unknown) => Promise<unknown>) { return fn(this) },
+      $executeRaw: async () => 1,
       setting: {
         findUnique: async ({ where }: { where: { key: string } }) =>
           where.key === 'product_identifier_split_enabled' && state.flag !== undefined ? { value: state.flag } : null,
@@ -44,7 +49,9 @@ mock.module('@/lib/db', {
       externalWmsBinding: { findMany: async () => [{ warehouseId: 'wh-1', warehouse: { code: 'MAIN' } }] },
       product: {
         findUnique: async () => state.liveProduct ?? state.product,
-        findFirst: async () => null,
+        findFirst: async ({ where }: { where: Row }) => (state.twinBarcode && (where.barcode === state.twinBarcode || (where.barcode as { in?: string[] } | undefined)?.in?.includes(state.twinBarcode))
+          ? { id: 'other', sku: 'OTHER', name: 'Other' }
+          : null),
         update: async ({ data }: { data: Row }) => { state.productUpdates.push(data); return {} },
         // Compare-and-set: matches only while the stored values equal the ones the plan was built from.
         updateMany: async ({ where, data }: { where: Row; data: Row }) => {
@@ -316,4 +323,17 @@ test('flag ON: a normal backfill into an empty product still lands (compare-and-
   reset({ flag: 'true', product: { barcode: null, mpn: null }, wms: { ProductId: 168, SKU: 'SKU-1', EAN: GTIN, UPC: 'LN00000282' } })
   await run()
   assert.deepEqual(state.productUpdates, [{ barcode: GTIN }, { mpn: 'LN00000282' }])
+})
+
+test('a UPC-A from Mintsoft is not stored when another product has its EAN-13 spelling: reported, nothing written', async () => {
+  const upc = '036000291452'
+  reset({ flag: 'true', product: { barcode: null, mpn: null }, wms: { ProductId: 168, SKU: 'SKU-1', EAN: upc } })
+  state.twinBarcode = `0${upc}`
+  try {
+    await run()
+  } finally {
+    state.twinBarcode = undefined
+  }
+  assert.deepEqual(state.productUpdates, [])
+  assert.ok(state.discrepancyCreates.some((d) => d.category === 'BARCODE_CONFLICT' && /OTHER/.test(String(d.message))), JSON.stringify(state.discrepancyCreates))
 })
