@@ -358,8 +358,11 @@ test('scanner pairing and PIN sign-in against a real database', { skip }, async 
     assert.deepEqual([current.requirePin, current.operatorUserId, current.operatorSeenAt], [false, null, null])
     assert.equal((await actions.listMobileDevices()).find((d) => d.id === deviceId)?.requirePin, false)
 
-    // A sign-in while the switch is off must not carry over when it is switched back on.
-    assert.equal((await withDevice(token, operatorRoute, 'POST', { pin: '482915' })).status, 200)
+    // No sign-in can be started while the switch is off, so none carries over when it is switched back on.
+    const whileOff = await withDevice(token, operatorRoute, 'POST', { pin: '482915' })
+    assert.equal(whileOff.status, 409)
+    assert.equal(((await whileOff.json()) as { error: { code: string } }).error.code, 'pin_not_required')
+    assert.equal((await row()).operatorUserId, null)
     as(admin)
     assert.deepEqual(await actions.setMobileDeviceRequirePin(deviceId, true), { ok: true })
     current = await row()
