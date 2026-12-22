@@ -130,7 +130,8 @@ async function previewWith(rows: SyncLogRow[], options: { confirmed?: string[]; 
   nettingWheres.length = 0
   const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
   const preview = await getXeroDailyBatchPreview({ force: true })
-  assert.equal(preview.groupB.shipmentCount, 1, 'PRECONDITION: the preview reached its Group B shipment')
+  // A held-out order's shipment is not listed: the run does not journal it. Its warnings show the preview reached it.
+  assert.equal(preview.groupB.shipmentCount, options.expectHeldOut ? 0 : 1, 'PRECONDITION: the preview lists the Group B shipment unless its order is held out')
   if (options.expectHeldOut) assert.equal(preview.groupB.totalRevenue, 0, 'the order is held out: no revenue previewed')
   assert.ok(nettingWheres.length >= 1, 'PRECONDITION: the UNEARNED_REV_REVERSAL netting read was issued')
   return preview
