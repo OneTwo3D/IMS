@@ -8,8 +8,9 @@
  *   - CREDENTIALS are three settings rows plus the connection's address, read in a READ ONLY REPEATABLE READ transaction on a connection
  *     the command already opened (never the application's client: lib/settings-store imports it). `mintsoft_auth_mode` must be exactly
  *     `api_key` (absent means the default, `credentials`, which logs in: refused; any other value is refused, never mapped to a mode), the
- *     fixed key `mintsoft_static_api_key` must be present and decrypts, `mintsoft_client_id` must be a positive whole number (every row is
- *     checked against it: Mintsoft is a shared 3PL tenant), and exactly one Mintsoft connection must carry a valid address. Anything
+ *     fixed key `mintsoft_static_api_key` must be present and decrypts, `mintsoft_client_id` is OPTIONAL (blank or absent is allowed, as for the
+ *     connector's own stock read; when set it must be a positive whole number and every row is checked against it, and when absent the rows must all
+ *     name one client: Mintsoft is a shared 3PL tenant), and exactly one Mintsoft connection must carry a valid address. Anything
  *     else is a closed reason (VENDOR_AUTH_REFUSED or SOURCE_UNREADABLE) and NO request is made.
  *     The environment fallbacks the application honours (MINTSOFT_AUTH_MODE, MINTSOFT_STATIC_API_KEY) are NOT: the pack's environment is a
  *     short whitelist, so an installation configured through the environment alone is refused, never guessed.
@@ -38,7 +39,8 @@ const REQUEST_TIMEOUT_MS = 60_000
 const PRODUCT_LIST_MAX_LIMIT = 100
 const MAX_PAGE_NO = 100_000
 
-export type MintsoftPackCredentials = { baseUrl: string; apiKey: string; clientId: string }
+/** `clientId` is null when the installation has not configured `mintsoft_client_id` (the connector's own stock read does not need it either). */
+export type MintsoftPackCredentials = { baseUrl: string; apiKey: string; clientId: string | null }
 export type MintsoftPackCredentialRead =
   | { ok: true; value: MintsoftPackCredentials }
   | { ok: false; reason: Extract<PackReasonCode, 'VENDOR_AUTH_REFUSED' | 'SOURCE_UNREADABLE'> }
@@ -68,8 +70,12 @@ export async function readMintsoftPackCredentials(client: MintsoftQueryClient, e
     if ((values.get('mintsoft_auth_mode') ?? '').trim().toLowerCase() !== FIXED_KEY_MODE) return refused('VENDOR_AUTH_REFUSED')
     const apiKey = (values.get(SENSITIVE_PACK_KEY) ?? '').trim()
     if (apiKey.length === 0) return refused('VENDOR_AUTH_REFUSED')
-    const clientId = (values.get('mintsoft_client_id') ?? '').trim()
-    if (!/^[1-9][0-9]{0,8}$/.test(clientId)) return refused('SOURCE_UNREADABLE')
+    // OPTIONAL, as it is for the connector's own stock read (it sends no ClientId and does not check rows): blank or absent means "not
+    // configured" and the rows are then held to ONE client instead (see `singleClient`). A value that IS present must be a positive whole
+    // number: a typo is refused, never read as "not configured".
+    const clientIdText = (values.get('mintsoft_client_id') ?? '').trim()
+    if (clientIdText !== '' && !/^[1-9][0-9]{0,8}$/.test(clientIdText)) return refused('SOURCE_UNREADABLE')
+    const clientId = clientIdText === '' ? null : clientIdText
     const connections = await client.query('SELECT "baseUrl" AS base_url FROM wms_connections WHERE connector = $1', ['mintsoft'])
     if (connections.rows.length !== 1 || typeof connections.rows[0]!.base_url !== 'string') return refused('SOURCE_UNREADABLE')
     const validated = validateExternalBaseUrl(connections.rows[0]!.base_url, { connectorName: 'Mintsoft', allowMissingProtocol: true, allowE2eLocalHttp: true, env })
@@ -157,6 +163,18 @@ export async function mintsoftGuardedGet(creds: MintsoftPackCredentials, relativ
   return await response.json()
 }
 
+/**
+ * The client check for rows read under a key. With `mintsoft_client_id` configured every row must carry exactly it. Without it (the
+ * connector's stock read works without it) the rows must still all name ONE client: a tenant key that returns several clients' rows is refused.
+ */
+function clientMatches(configured: string | null, state: { seen: number | null }, value: unknown, allowAbsent: boolean): boolean {
+  if (value === undefined || value === null) return allowAbsent
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return false
+  if (configured !== null) return value === Number(configured)
+  state.seen ??= value
+  return state.seen === value
+}
+
 export function createMintsoftReadPort(deps: MintsoftReadPortDeps): WmsReadPort {
   let credentials: Promise<MintsoftPackCredentialRead> | null = null
   const get = (creds: MintsoftPackCredentials, relativePath: string, params: Record<string, string>): Promise<unknown> => mintsoftGuardedGet(creds, relativePath, params, deps)
@@ -176,11 +194,12 @@ export function createMintsoftReadPort(deps: MintsoftReadPortDeps): WmsReadPort 
         // The strict reader: exact fields, fails closed on a malformed body, an unreadable row, a missing TotalStockLevel or a duplicate SKU.
         const lines = normalizeMintsoftStockLevels(body)
         const seenIds = new Set<number>()
+        const clientState = { seen: null as number | null }
         const rows = lines.map((line): WmsStockRow => {
           const raw = record(line.raw)
           const productId = wholeNumber(raw?.ProductId)
           // Every row must belong to the warehouse asked about and to OUR client (a shared tenant), and say whether it is a bundle.
-          if (raw === null || productId === null || raw.WarehouseId !== Number(externalWarehouseId) || raw.ClientId !== Number(creds.value.clientId) || typeof raw.Bundle !== 'boolean') throw new Error('row')
+          if (raw === null || productId === null || raw.WarehouseId !== Number(externalWarehouseId) || !clientMatches(creds.value.clientId, clientState, raw.ClientId, false) || typeof raw.Bundle !== 'boolean') throw new Error('row')
           if (seenIds.has(productId)) throw new Error('duplicate')
           seenIds.add(productId)
           return { sku: line.sku, productId: String(productId), onHand: line.onHand, bundle: raw.Bundle }
@@ -200,6 +219,7 @@ export function createMintsoftReadPort(deps: MintsoftReadPortDeps): WmsReadPort 
         if (!creds.ok) return { ok: false, reason: creds.reason }
         const body = await get(creds.value, '/api/Product/List', { PageNo: String(pageNo), Limit: String(clamped) })
         const items = extractMintsoftArrayPayloadStrict(body, 'Product/List')
+        const clientState = { seen: null as number | null }
         const rows = items.map((item): WmsProductRow => {
           const raw = record(item)
           if (raw === null) throw new Error('row')
@@ -210,7 +230,7 @@ export function createMintsoftReadPort(deps: MintsoftReadPortDeps): WmsReadPort 
           const sku = typeof raw.SKU === 'string' ? raw.SKU.trim() : ''
           if (id === null || sku.length === 0) throw new Error('row')
           // A shared tenant: a row that names another client is not ours, and a row that names none is read as ours (the key is the scope).
-          if (raw.ClientId !== undefined && raw.ClientId !== null && raw.ClientId !== Number(creds.value.clientId)) throw new Error('client')
+          if (!clientMatches(creds.value.clientId, clientState, raw.ClientId, true)) throw new Error('client')
           if (typeof raw.Bundle !== 'boolean') throw new Error('bundle')
           return { id: String(id), sku, bundle: raw.Bundle }
         })

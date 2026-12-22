@@ -1,0 +1,3 @@
+### Reconciliation pack: the Mintsoft stock and product reads no longer refuse an installation that has no `mintsoft_client_id` setting
+The pack's Mintsoft credential reader required `mintsoft_client_id`, which production does not have, so R1 and R14 ended SOURCE_UNREADABLE although IMS's own Mintsoft stock read works with the stored fixed key and address. The setting is now optional, as it is for the connector's stock read: when set it must still be a positive whole number and every row must carry it; when blank or absent the rows must all name one client. The reader stays GET-only on the two guarded paths and still never reaches `/api/Auth`.
+Docs: docs/installation.md and docs/mintsoft.md (reconciliation pack Mintsoft credentials).
