@@ -15,6 +15,8 @@ import { loadTransitGlReconciliation } from '@/lib/domain/accounting/transit-gl-
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { businessDay } from '@/lib/domain/accounting/daily-batch-event-date'
 import { openInvoiceBasisDeferral, type OpenDeferralInputs } from '@/lib/domain/accounting/invoice-basis-deferral'
+import { chunkOrderIds } from '@/lib/domain/accounting/daily-batch-discount-fence'
+import { NOTHING_TO_SHIP_ORDER_WHERE } from '@/lib/domain/accounting/no-shipment-release'
 import { reversalRecordVerdict } from '@/lib/domain/sales/refund-reversal-record'
 import { findDurableShadowRecords, type ShadowEvidenceClient } from '@/lib/domain/outbound-shadow/durable-evidence'
 
@@ -250,6 +252,11 @@ export type AccountingInvariantRows = {
   salesOrders: SalesOrderAccountingRow[]
   postedShipments: ShipmentAccountingRow[]
   syncLogs: AccountingSyncLogRow[]
+  /**
+   * Of the A2-stamped orders read with no allocation amount, those with nothing physical to ship (the no-shipment release's
+   * own predicate): A2 stamps them at zero cost and raises no journal for them. Optional: absent = none.
+   */
+  nothingToShipOrderIds?: string[]
   /**
    * The daily batch references (of the unpaid orders read) whose posting the producer hold recorded as a shadow, PROVEN by the
    * durable shadow record (the sync rows expire with retention; the record does not). Optional: absent or empty = no batch is known
@@ -831,6 +838,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   }
 
   const shadowedBatchRefs = new Set(rows.durablyShadowedBatchRefs ?? [])
+  const nothingToShip = new Set(rows.nothingToShipOrderIds ?? [])
   for (const order of rows.salesOrders) {
     const label = orderLabel(order)
     const hasA1 = order.revenueDeferredDate != null
@@ -975,7 +983,10 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       }
     }
 
-    if (hasA2) {
+    // A2 stamps an order with nothing physical to ship at zero cost, with no journal and no amount to be missing.
+    const zeroCostByNature = nothingToShip.has(order.id) && !(decimalToNumber(order.allocationBatchAmount) > 0)
+
+    if (hasA2 && !zeroCostByNature) {
       // o3d-gzfm: ask about EVERY A2 batch the order contributed to, not just the latest pass's stamp.
       // The first target is the current stamp (unchanged); the rest come from the pass history and are
       // bounded by the retention window. Each finding carries its batch reference so two findings on
@@ -1048,7 +1059,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       })
     }
 
-    if (hasA2 && decimalToNumber(order.allocationBatchAmount) <= 0) {
+    if (hasA2 && !zeroCostByNature && decimalToNumber(order.allocationBatchAmount) <= 0) {
       findings.push({
         severity: 'warning',
         code: 'sales_order_inventory_allocation_missing_amount',
@@ -1821,6 +1832,15 @@ export async function collectAccountingInvariantRows(
     }) as unknown as Promise<ReversalNeverRecordedRefundRow[]>,
   ])
 
+  const zeroAmountStampedIds = salesOrders
+    .filter((order) => order.inventoryAllocatedDate != null && !(decimalToNumber(order.allocationBatchAmount) > 0))
+    .map((order) => order.id)
+  const nothingToShipOrderIds: string[] = []
+  for (const ids of chunkOrderIds(zeroAmountStampedIds)) {
+    const found = await client.salesOrder.findMany({ where: { ...NOTHING_TO_SHIP_ORDER_WHERE, id: { in: ids } }, select: { id: true } })
+    nothingToShipOrderIds.push(...found.map((order) => order.id))
+  }
+
   // Only the unpaid orders can raise revenue_posted_without_payment, so only their stamped batches are asked about. "Could not ask"
   // is never "held": a failed or unavailable read leaves the set empty and the finding stands critical as before.
   const unpaidBatchRefs = [...new Set(
@@ -1842,7 +1862,7 @@ export async function collectAccountingInvariantRows(
       durablyShadowedBatchRefs = []
     }
   }
-  return { salesOrders, postedShipments, syncLogs, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, historicalBatchCutoff: retentionCutoff }
+  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, historicalBatchCutoff: retentionCutoff }
 }
 
 /**

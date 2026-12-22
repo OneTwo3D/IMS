@@ -23,6 +23,9 @@ mock.module('@/lib/security/connector-fetch', {
   },
 })
 
+// The preview is a server action; the permission check needs a request.
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => undefined } })
+
 // The batch reads the lock date from Xero at the start of each run. Offline: the GET is answered here.
 const xeroLockDate: string | null = null
 mock.module('@/lib/connectors/xero/api', {
@@ -171,8 +174,7 @@ test('gift card and fee order completed before the batch: deferred and released 
 
   const { collectAccountingInvariantRows, evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
   const findings = evaluateAccountingInvariantRows(await collectAccountingInvariantRows(db as never))
-  // (Group A2's own zero-cost findings on such an order are not about the release.)
-  assert.deepEqual(findings.filter((finding) => finding.orderId === orderId && !finding.code.startsWith('sales_order_inventory_allocation_')), [])
+  assert.deepEqual(findings.filter((finding) => finding.orderId === orderId), [])
 })
 
 test('an order already deferred and left stuck, completed with no shipment, is released', { skip }, async () => {
@@ -204,4 +206,71 @@ test('a fully refunded order, and an order with a goods line and no shipment, ge
   await runBatch([refunded, mixed])
   assert.deepEqual(await releasesOf(refunded), [])
   assert.deepEqual(await releasesOf(mixed), [])
+})
+
+/** What the preview lists as released for these orders, before the run that posts it. */
+async function previewedReleases(orderIds: string[]) {
+  const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+  const preview = await getXeroDailyBatchPreview({ force: true })
+  return preview.groupB.shipments
+    .filter((shipment) => orderIds.includes(shipment.orderId))
+    .map((shipment) => [shipment.orderId, shipment.revenue] as const)
+}
+
+/** What the run actually released for these orders, in the same shape. */
+async function postedReleases(orderIds: string[]) {
+  const { db } = await import('@/lib/db')
+  const rows = await db.shipment.findMany({ where: { orderId: { in: orderIds }, releaseOnly: true } })
+  return rows.map((row) => [row.orderId, Number(row.revenueRecognizedAmount)] as const)
+}
+
+const byOrder = (rows: ReadonlyArray<readonly [string, number]>) => [...rows].sort((a, b) => a[0].localeCompare(b[0]))
+
+test('the preview lists the release of an order the same run defers, stamps and releases, at the amount posted', { skip }, async () => {
+  // Not yet deferred (with a refund entered before the batch), and deferred but not yet through A2.
+  const { db } = await import('@/lib/db')
+  const fresh = await seedOrder('preview-fresh', ['gift', 'fee'], { refundStatus: 'PARTIAL' })
+  await db.salesOrderRefund.create({ data: { orderId: fresh, totalForeign: 5, totalBase: 5, totalsBasis: 'NET', source: 'MANUAL_UI' } })
+  const deferred = await seedOrder('preview-deferred', ['gift'], { revenueDeferredDate: new Date('2026-04-02T12:00:00.000Z'), unearnedRevenueAmount: 10 })
+  // Not released: goods to ship, and nothing paid to defer.
+  const mixed = await seedOrder('preview-mixed', ['gift', 'goods'])
+  const unpaid = await seedOrder('preview-unpaid', ['gift'], { paidAt: null })
+  const ids = [fresh, deferred, mixed, unpaid]
+
+  const previewed = await previewedReleases(ids)
+  assert.deepEqual(byOrder(previewed), byOrder([[fresh, 15], [deferred, 10]]))
+  await runBatch(ids)
+  assert.deepEqual(byOrder(await postedReleases(ids)), byOrder(previewed))
+})
+
+test('the preview holds back the releases the batch limit holds back', { skip }, async () => {
+  const older = await seedOrder('limit-old', ['gift'], { paidAt: new Date('2026-04-01T10:00:00.000Z') })
+  const newer = await seedOrder('limit-new', ['gift'], { paidAt: new Date('2026-04-03T10:00:00.000Z'), shippedAt: new Date('2026-04-04T10:00:00.000Z') })
+  const previous = process.env.XERO_DAILY_BATCH_LIMIT
+  process.env.XERO_DAILY_BATCH_LIMIT = '1'
+  try {
+    const previewed = await previewedReleases([older, newer])
+    assert.deepEqual(previewed, [[older, 10]], 'only the order A1 takes this run')
+    await runBatch([older, newer])
+    assert.deepEqual(await postedReleases([older, newer]), previewed)
+  } finally {
+    if (previous === undefined) delete process.env.XERO_DAILY_BATCH_LIMIT
+    else process.env.XERO_DAILY_BATCH_LIMIT = previous
+  }
+  await runBatch([older, newer])
+})
+
+test('a zero-cost A2 stamp is reported only where the order had something to ship', { skip }, async () => {
+  // Stamped now: the collector reads a retention window of recent stamps.
+  const stamped = { revenueDeferredDate: new Date(), unearnedRevenueAmount: 20, inventoryAllocatedDate: new Date(), allocationBatchAmount: 0 }
+  const nothing = await seedOrder('zero-nothing', ['gift', 'fee'], stamped)
+  const goods = await seedOrder('zero-goods', ['fee', 'goods'], stamped)
+  const { db } = await import('@/lib/db')
+  const { collectAccountingInvariantRows, evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
+  const findings = evaluateAccountingInvariantRows(await collectAccountingInvariantRows(db as never))
+  const codesOf = (orderId: string) => findings
+    .filter((finding) => finding.orderId === orderId && finding.code.startsWith('sales_order_inventory_allocation_'))
+    .map((finding) => finding.code).sort()
+  assert.deepEqual(codesOf(nothing), [])
+  assert.deepEqual(codesOf(goods), ['sales_order_inventory_allocation_missing_amount', 'sales_order_inventory_allocation_without_sync_evidence'])
 })

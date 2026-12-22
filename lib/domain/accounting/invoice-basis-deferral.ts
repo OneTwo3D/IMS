@@ -327,6 +327,14 @@ export async function findProvenInvoiceBasisCandidates(
   return proofs
 }
 
+/** Proven unpaid orders in the order Group A1 takes them into its free slots: oldest invoice document day first, then id. */
+export function invoiceBasisIdsInBatchOrder(proofs: ReadonlyMap<string, InvoiceBasisProof>): string[] {
+  return [...proofs.keys()].sort((a, b) => {
+    const byDay = (proofs.get(a) as InvoiceBasisProof).eventAt.getTime() - (proofs.get(b) as InvoiceBasisProof).eventAt.getTime()
+    return byDay !== 0 ? byDay : (a < b ? -1 : a > b ? 1 : 0)
+  })
+}
+
 /**
  * The unpaid-invoice rows a daily-batch PREVIEW lists, read the way the batch reads them (o3d-04dyj R2-4): every proven
  * order, in chunks (never a silent `slice`), and ISOLATED: a failure of the invoice-basis read is returned as `error`
@@ -335,7 +343,7 @@ export async function findProvenInvoiceBasisCandidates(
 export async function readUnpaidInvoiceBasisPreviewOrders(
   client: SyncLogReader & Pick<Prisma.TransactionClient, 'salesOrder'>,
   since: Date,
-): Promise<{ rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }>; error: string | null }> {
+): Promise<{ rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }>; orderedIds: string[]; error: string | null }> {
   try {
     const proven = await findProvenInvoiceBasisCandidates(client, since)
     const rows: Array<{ id: string; orderNumber: string | null; externalOrderNumber: string | null; totalBase: Prisma.Decimal; taxBase: Prisma.Decimal }> = []
@@ -346,9 +354,9 @@ export async function readUnpaidInvoiceBasisPreviewOrders(
         orderBy: { id: 'asc' },
       }))
     }
-    return { rows, error: null }
+    return { rows, orderedIds: invoiceBasisIdsInBatchOrder(proven), error: null }
   } catch (error) {
-    return { rows: [], error: `the unpaid-invoice deferrals could not be read (${String(error)}); the paid orders above are unaffected` }
+    return { rows: [], orderedIds: [], error: `the unpaid-invoice deferrals could not be read (${String(error)}); the paid orders above are unaffected` }
   }
 }
 

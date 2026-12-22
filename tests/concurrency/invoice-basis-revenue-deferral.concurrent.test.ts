@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
 /**
@@ -245,6 +245,34 @@ test('unpaid-invoice deferral: unpaid, unshipped: A1 defers the whole order on t
     assert.equal(net(all, '4000'), 0, 'Sales back where the invoice put it')
     assert.equal(net(all, '1210'), 0, 'Allocated Inventory nets to zero')
     assert.equal(net(all, '5000'), 40, 'COGS once per unit')
+  } finally {
+    await clean(rig, fixtures)
+    await close(rig)
+  }
+})
+
+test('unpaid-invoice deferral: the batch preview lists the release of an unpaid order with nothing to ship that the same run defers', { skip }, async () => {
+  const rig = await openRig()
+  const fixtures: Fixture[] = []
+  try {
+    await clean(rig, [])
+    await setup(rig, { since: new Date(Date.now() - 10 * DAY) })
+    const fx = await seed(rig, suffixOf(), { invoice: { mode: 'submitted', docDay: ymd(noonDaysAgo(5)), syncedAt: new Date(Date.now() - 5 * DAY) } })
+    fixtures.push(fx)
+    await rig.db.orderAllocation.deleteMany({ where: { orderId: fx.orderId } })
+    await rig.db.product.update({ where: { id: fx.productId }, data: { type: 'NON_INVENTORY' } })
+    await rig.db.salesOrder.update({ where: { id: fx.orderId }, data: { status: 'SHIPPED', shippedAt: noonDaysAgo(2) } })
+
+    // The preview is a server action: the permission check needs a request. Restored for the tests that sign in below.
+    const auth = mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => undefined } })
+    const preview = await import('@/app/actions/xero-daily-batch')
+      .then((actions) => actions.getXeroDailyBatchPreview({ force: true }))
+      .finally(() => auth.restore())
+    assert.deepEqual(preview.groupB.shipments.filter((row) => row.orderId === fx.orderId).map((row) => row.revenue), [400])
+
+    await rig.runDailyBatchSync()
+    const release = await rig.db.shipment.findFirstOrThrow({ where: { orderId: fx.orderId, releaseOnly: true } })
+    assert.equal(Number(release.revenueRecognizedAmount), 400)
   } finally {
     await clean(rig, fixtures)
     await close(rig)
