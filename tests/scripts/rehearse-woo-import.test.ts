@@ -10,6 +10,7 @@ import { WOO_IMPORT_EXIT, WOO_STEP_CATALOGUE, parseTaxMap, renderWooImportMarkdo
 import { processIsAlive, processesNaming, verifyPublishedReport } from '@/scripts/rehearse-first-install'
 import { parseWooImportArgs, readDeploymentStatusSetting, runWooImportRehearsal, type WooRehearsalHooks, type WooRehearsalOptions } from '@/scripts/rehearse-woo-import'
 import { validateRecording } from '@/lib/ops/woo-recording'
+import { parseWooVatSettings } from '@/lib/ops/woo-vat-settings'
 import { wooFixtureOrders, BULK_PROCESSING_ORDERS } from '@/tests/fixtures/woo-import/orders'
 import type { FakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
 
@@ -35,7 +36,7 @@ function scratchParent(t: TestContext): string {
 
 const runDirsIn = (parent: string): string[] => readdirSync(parent).filter((name) => name.startsWith('ims-rehearsal-'))
 
-async function rehearse(t: TestContext, options: { only?: ReadonlySet<WooStepId>; hooks?: WooRehearsalHooks; storeFaults?: WooRehearsalOptions['storeFaults']; seedUsdRate?: boolean; deploymentStatuses?: WooRehearsalOptions['deploymentStatuses']; recording?: WooRehearsalOptions['recording']; accounting?: WooRehearsalOptions['accounting']; taxMap?: WooRehearsalOptions['taxMap'] } = {}) {
+async function rehearse(t: TestContext, options: { only?: ReadonlySet<WooStepId>; hooks?: WooRehearsalHooks; storeFaults?: WooRehearsalOptions['storeFaults']; seedUsdRate?: boolean; deploymentStatuses?: WooRehearsalOptions['deploymentStatuses']; recording?: WooRehearsalOptions['recording']; accounting?: WooRehearsalOptions['accounting']; taxMap?: WooRehearsalOptions['taxMap']; vatSettings?: WooRehearsalOptions['vatSettings'] } = {}) {
   const parent = scratchParent(t)
   const outcome = await runWooImportRehearsal({ parentDir: parent, reportDir: join(parent, 'reports'), log: () => undefined, ...options })
   assert.ok(outcome.report, `the rehearsal produced a report (refusal: ${outcome.refusal})`)
@@ -418,7 +419,9 @@ test('RECORDED: with the tax map and without --accounting the replay is GREEN; t
 /** The recorded map with one rate id remapped; `null` leaves the other entries as they are. */
 function recordedTaxMapWith(id: string, entry: Record<string, unknown>) {
   const base = Object.fromEntries(recordedTaxMap().map((e) => [e.externalTaxRateId, { name: e.imsRateName, ...(e.ratePct !== undefined ? { ratePct: e.ratePct } : {}), ...(e.accountingTaxType !== undefined ? { accountingTaxType: e.accountingTaxType } : {}) }]))
-  return parseTaxMap({ ...base, [id]: entry }, recordedFixture().taxRates)
+  // Rate 182 is on the orders' shipping lines: every other entry states its reverse-charge flag, so only the remapped one can leave a field out.
+  const stated = Object.fromEntries(Object.entries(base).map(([key, value]) => [key, { ...value, reverseCharge: false }]))
+  return parseTaxMap({ ...stated, [id]: entry }, recordedFixture().taxRates)
 }
 
 /** The recording with its GB order turned into a sale that charged no VAT (the shape a reverse-charge rate takes). */
@@ -444,18 +447,22 @@ function zeroTaxGbRecording() {
 }
 
 /** Replay with the connector on and return the report plus what was logged against one order's invoice. */
-async function replayOrder(t: TestContext, orderId: number, recording: WooRehearsalOptions['recording'], taxMap: WooRehearsalOptions['taxMap']) {
+async function replayOrder(t: TestContext, orderId: number, recording: WooRehearsalOptions['recording'], taxMap: WooRehearsalOptions['taxMap'], vatSettings?: WooRehearsalOptions['vatSettings']) {
   let held: string[] = []
+  let queued: string[] = []
   const hooks: WooRehearsalHooks = {
     afterFirstPass: async (client) => {
       const rows = await client.query(`select a.action, a.description from activity_logs a join shopping_order_links l on l."orderId" = a."entityId" and l.connector = 'woocommerce'
         where l."externalOrderId" = $1 and a.action like 'wc_invoice%'`, [String(orderId)])
       held = rows.rows.map((row) => `${row.action}: ${row.description}`)
+      const sent = await client.query(`select s.payload::text as payload from accounting_sync_logs s join shopping_order_links l on l."orderId" = s."referenceId" and l.connector = 'woocommerce'
+        where l."externalOrderId" = $1 and s.type = 'SALES_INVOICE'`, [String(orderId)])
+      queued = sent.rows.map((row) => String(row.payload))
     },
   }
-  const { report } = await rehearse(t, { recording, taxMap, hooks, accounting: 'xero', only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'invoices-and-tax-rates']) })
+  const { report } = await rehearse(t, { recording, taxMap, vatSettings, hooks, accounting: 'xero', only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'invoices-and-tax-rates']) })
   const warnings = (code: string) => report.findings.filter((f) => f.code === code && f.orders.includes(String(orderId)))
-  return { report, held, missing: warnings('tax-map-fields-missing'), needsSettings: warnings('tax-map-verdict-needs-settings') }
+  return { report, held, queued, missing: warnings('tax-map-fields-missing'), needsSettings: warnings('tax-map-verdict-needs-settings') }
 }
 
 test('RECORDED (reverse-charge rate): mapped fully its order is held for the unset swap; with the flag left out it is queued and the report says why that is not evidence', { timeout: TIMEOUT }, async (t) => {
@@ -486,6 +493,29 @@ test('RECORDED (scheme rate): mapped fully its order is judged as a scheme sale;
   assert.match(bare.held.join(' | '), /\(eu_rated_not_on_scheme\)/)
   assert.equal(bare.missing.length, 1)
   assert.match(bare.missing[0]!.text, /does not say reverseCharge, reportingCategory, schemePostingTaxType\./)
+})
+
+test('RECORDED (scheme rate with --vat-settings): the order the storefront plugin put on IOSS is queued, not held', { timeout: TIMEOUT }, async (t) => {
+  const recording = recordedFixture()
+  recording.orders.find((o) => o.id === 900003)!.meta_data.push({ id: 900, key: '_o3d_ioss_vat_account', value: '822' })
+  // Two WooCommerce ids on one new IMS rate, its fields split between them; the id listed first has neither the percentage nor the posting type.
+  recording.taxRates.push({ ...recording.taxRates.find((r) => r.id === 220)!, id: 219 })
+  const base = Object.fromEntries(recordedTaxMap().map((e) => [e.externalTaxRateId, { name: e.imsRateName, ...(e.ratePct !== undefined ? { ratePct: e.ratePct } : {}), ...(e.accountingTaxType !== undefined ? { accountingTaxType: e.accountingTaxType } : {}) }]))
+  const taxMap = parseTaxMap({
+    ...Object.fromEntries(Object.entries(base).map(([key, value]) => [key, { ...value, reverseCharge: false }])),
+    '219': { name: 'DE IOSS (test)', reportingCategory: 'IOSS', reverseCharge: false },
+    '220': { name: 'DE IOSS (test)', ratePct: 19, accountingTaxType: 'TAX019', schemePostingTaxType: 'TAX131' },
+  }, recording.taxRates)
+  assert.equal(taxMap.find((e) => e.imsRateName === 'DE IOSS (test)')!.externalTaxRateId, '219', 'precondition: the entry without the percentage comes first')
+  const vatSettings = parseWooVatSettings({ salesAccount: '200', shippingAccount: '210', discountAccount: '220', iossAccount: '822', ddpAccount: '823', feeAccount: '260', roundingAccount: '860', xeroTaxRates: [{ taxType: 'TAX131', ratePct: 0 }] })
+  const run = await replayOrder(t, 900003, recording, taxMap, vatSettings)
+  assert.deepEqual(run.held, [])
+  assert.deepEqual(run.needsSettings, [])
+  assert.deepEqual(run.missing, [])
+  assert.equal(run.queued.length, 1, run.queued.join(' | '))
+  const treatment = JSON.parse(run.queued[0]!) as Record<string, { route?: string; vatAccount?: string; schemePostingTaxType?: string }>
+  const marker = Object.values(treatment).find((value) => value !== null && typeof value === 'object' && 'vatAccount' in value)
+  assert.deepEqual([marker?.route, marker?.vatAccount, marker?.schemePostingTaxType], ['scheme', '822', 'TAX131'], run.queued[0])
 })
 
 test('ARM (recorded store answered 400 past the end): the replayed 400 fails the pass closed', { timeout: TIMEOUT }, async (t) => {
@@ -538,6 +568,7 @@ test('a RAM-backed --root is refused before anything is created', async () => {
 test('parseWooImportArgs', () => {
   assert.deepEqual(parseWooImportArgs(['--recorded', '/x/r.json', '--accounting', 'xero']), { help: false, recorded: '/x/r.json', accounting: 'xero' })
   assert.ok('error' in parseWooImportArgs(['--accounting', 'sage']))
+  assert.deepEqual(parseWooImportArgs(['--vat-settings', '/x/v.json']), { help: false, vatSettings: '/x/v.json' })
   assert.deepEqual(parseWooImportArgs([]), { help: false })
   assert.deepEqual(parseWooImportArgs(['--root', '/x', '--report-dir', '/y']), { help: false, root: '/x', reportDir: '/y' })
   assert.deepEqual(parseWooImportArgs(['--help']), { help: true })

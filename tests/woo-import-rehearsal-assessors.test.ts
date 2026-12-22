@@ -37,6 +37,7 @@ import {
   INVOICE_AWAITING_NUMBER_ACTION,
   STORE_CREDIT_NOT_RELEASABLE_GATE,
 } from '@/lib/ops/woo-import-rehearsal'
+import { parseWooVatSettings } from '@/lib/ops/woo-vat-settings'
 
 const REPO = process.cwd()
 
@@ -455,4 +456,48 @@ test('taxMapFindings names the fields left out for rates the orders carry, and w
   const full = taxMapFindings(parseTaxMap({ 220: SCHEME_ENTRY, 300: { name: 'RC', reverseCharge: true } }, TAX_FIELD_RATES), orders)
   assert.deepEqual(full.map((f) => [f.code, f.orders]), [['tax-map-verdict-needs-settings', ['1']], ['tax-map-verdict-needs-settings', ['2']]])
   assert.deepEqual(taxMapFindings(parseTaxMap({ 220: { name: 'DE' } }, TAX_FIELD_RATES), []), [], 'no order carries the rate')
+})
+
+test('taxMapFindings counts a rate named only on an item, shipping or fee line, and charged when any of them taxed it', () => {
+  const entries = parseTaxMap({ 220: { name: 'DE' } }, TAX_FIELD_RATES)
+  for (const where of ['line_items', 'shipping_lines', 'fee_lines'] as const) {
+    const charged = taxMapFindings(entries, [{ id: 1, tax_lines: [], [where]: [{ taxes: [{ id: 220, total: '1.00' }] }] }])
+    assert.deepEqual(charged.map((f) => [f.code, f.orders]), [['tax-map-fields-missing', ['1']]], where)
+    assert.match(charged[0]!.text, /does not say reverseCharge, reportingCategory, schemePostingTaxType\./, where)
+    const untaxed = taxMapFindings(entries, [{ id: 2, tax_lines: [], [where]: [{ taxes: [{ id: 220, total: '0.00' }] }] }])
+    assert.match(untaxed[0]!.text, /does not say reverseCharge\./, where)
+  }
+})
+
+const VAT_SETTINGS = { salesAccount: '200', shippingAccount: '210', iossAccount: '822', ddpAccount: '823', xeroTaxRates: [{ taxType: 'TAX131', ratePct: 0 }] }
+
+test('taxMapFindings with --vat-settings: what was given is not asked for again, what is still missing is, and an order whose plugin record was not kept is named', () => {
+  const entries = parseTaxMap({ 220: SCHEME_ENTRY, 300: { name: 'RC', reverseCharge: true } }, TAX_FIELD_RATES)
+  const orders = [{ id: 1, tax_lines: [{ rate_id: 220, tax_total: '3.80' }], meta_data: [{ key: '_o3d_ioss_vat_account', value: '822' }] }, { id: 2, tax_lines: [{ rate_id: 300, tax_total: '0.00' }] }]
+  const settings = parseWooVatSettings({ ...VAT_SETTINGS, reverseChargeSalesTaxType: 'ZERORATEDOUTPUT' })
+  assert.deepEqual(taxMapFindings(entries, orders, settings), [])
+  const partial = taxMapFindings(entries, orders, parseWooVatSettings({ ...VAT_SETTINGS, xeroTaxRates: [{ taxType: 'OTHER', ratePct: 0 }] }))
+  assert.deepEqual(partial.map((f) => [f.code, f.orders]), [['tax-map-verdict-needs-settings', ['1']], ['tax-map-verdict-needs-settings', ['2']]])
+  assert.match(partial[0]!.text, /the scheme posting type TAX131 in "xeroTaxRates"/)
+  assert.match(partial[1]!.text, /reverse-charge sales tax type/)
+  const unkept = taxMapFindings(entries, [{ ...orders[0]!, meta_data: [{ key: '_o3d_ioss_vat_account', value: 'redacted' }] }], settings)
+  assert.deepEqual(unkept.map((f) => [f.code, f.orders]), [['recording-lacks-plugin-record', ['1']]])
+})
+
+test('parseWooVatSettings takes only known, shaped keys and never echoes a value', () => {
+  assert.deepEqual(parseWooVatSettings(VAT_SETTINGS), { regimeMode: 'adopt_plugin', ...VAT_SETTINGS })
+  const refuses = (value: unknown, message: RegExp) => assert.throws(() => parseWooVatSettings(value), (error: Error) => message.test(error.message) && !/hunter2|PRIVATE/.test(error.message))
+  refuses([], /JSON object/)
+  refuses({ ...VAT_SETTINGS, PRIVATE_hunter2: 'hunter2' }, /unknown key/)
+  refuses({ ...VAT_SETTINGS, iossAccount: 'hunter2' }, /"iossAccount"/)
+  refuses({ ...VAT_SETTINGS, shippingAccount: undefined }, /"shippingAccount"/)
+  refuses({ ...VAT_SETTINGS, ddpAccount: undefined }, /"ddpAccount"/)
+  refuses({ ...VAT_SETTINGS, ddpAccount: '822' }, /different accounts/)
+  refuses({ ...VAT_SETTINGS, feeAccount: 'hunter2' }, /"feeAccount"/)
+  refuses({ ...VAT_SETTINGS, regimeMode: 'hunter2' }, /"regimeMode"/)
+  refuses({ ...VAT_SETTINGS, giftCardFlagCutIn: 'hunter2' }, /"giftCardFlagCutIn"/)
+  refuses({ ...VAT_SETTINGS, reverseChargeSalesTaxType: 'NONE' }, /"reverseChargeSalesTaxType"/)
+  refuses({ ...VAT_SETTINGS, xeroTaxRates: [] }, /non-empty/)
+  refuses({ ...VAT_SETTINGS, xeroTaxRates: [{ taxType: 'TAX131', ratePct: '0', name: 'hunter2' }] }, /entry 1/)
+  refuses({ ...VAT_SETTINGS, xeroTaxRates: [VAT_SETTINGS.xeroTaxRates[0], VAT_SETTINGS.xeroTaxRates[0]] }, /twice/)
 })
