@@ -14,6 +14,7 @@ import { warehouseCodeForLocation } from './locations'
 import type { AppliedRow, ApplyPorts, PortResult } from './apply'
 import type { DeltaRecord } from './types'
 import { freightCostLineInputs, freightOrderMismatch } from './freight-verify'
+import { goodsOrderMismatch, transferMismatch } from './resume-verify'
 
 /**
  * The IMS side of the Qoblex delta sync: every write goes through the application's own domain services under a SYSTEM actor (the same capability the first-load
@@ -23,6 +24,9 @@ import { freightCostLineInputs, freightOrderMismatch } from './freight-verify'
  *   new PO      createSupplier (when IMS has none of that name) + createPurchaseOrder + advancePoStatus(PO_SENT)
  *   receipt     receivePurchaseOrder, at the order's cost, FX per event (refused on a missing rate), idempotency token = the Qoblex receipt
  *   transfer    createTransfer + dispatchTransfer + receiveTransfer, resumable by its reference
+ *
+ * A record found by its reference after an interrupted run is carried on only when it is still what the Qoblex document reads now (resume-verify.ts); otherwise the
+ * record fails and a person reconciles it.
  *
  * HELD OUTBOUND: the system actor queues no stock push (enqueueStockSync) and no cache refresh in any of those actions, and nothing here calls a connector. Nothing is
  * written to Qoblex: this module never sees the Qoblex client except to READ a supplier.
@@ -161,73 +165,87 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     async applyNewPurchaseOrder(rec, revision) {
       if (!rec.number || !rec.supplier?.name || rec.supplier.id == null || !rec.currency) return refuse('the purchase order has no number, supplier or currency')
       const wh = rec.location ? await warehouseId(rec.location) : null
-      if (wh && 'error' in wh) return refuse(wh.error)
+      // Looked up first: an order that is already there and can no longer be matched needs a person, not another try.
+      const existing = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true, type: true, currency: true, pricesIncludeVat: true, discountAmount: true, destinationWarehouseId: true, supplier: { select: { name: true } }, lines: { select: { productId: true, qty: true, totalForeign: true, taxForeign: true } } } })
+      const differs = (what: string) => fail(`IMS already has the purchase order ${rec.number}, but it differs from the Qoblex purchase order as it reads now (${what}): it was not sent or recorded as synced; a person must reconcile it`)
+      const cannot = (why: string) => (existing ? differs(why) : refuse(why))
+      if (wh && 'error' in wh) return cannot(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
-      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
-      const named = await db.product.findMany({ where: { id: { in: [...products.ids.values()] } }, select: { id: true, sku: true, name: true } })
-      const nameById = new Map(named.map((p) => [p.id, p.name]))
+      if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return cannot('a PO line has no numeric price: never copied with a zero cost')
+      const pricesIncludeVat = rec.evidence.pricesIncludeVat === true
+      // The one definition of the lines the sync writes: used to create the order and to check an existing one.
+      const lineInputs = rec.lines.map((l, index) => {
+        const gross = (l.quantity as number) * (l.cost as number)
+        const pct = typeof l.discountPct === 'number' ? l.discountPct : 0
+        return {
+          productId: products.ids.get(l.sku as string) as string,
+          sku: l.sku as string,
+          qty: l.quantity as number,
+          unitCostForeign: l.cost as number,
+          sortOrder: index,
+          discountStr: pct > 0 ? `${pct}%` : null,
+          discountAmount: pct > 0 ? Math.round(gross * pct) / 100 : 0,
+        }
+      })
 
-      let po = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true } })
-      if (!po) {
-        if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return refuse('a PO line has no numeric price: never copied with a zero cost')
+      let po: { id: string; status: string }
+      if (existing) {
+        const mismatch = goodsOrderMismatch({ ...existing, supplierName: existing.supplier?.name ?? null }, { supplierName: rec.supplier.name, currency: rec.currency, pricesIncludeVat, destinationWarehouseId: wh?.id ?? null, lines: lineInputs })
+        if (mismatch) return differs(mismatch)
+        po = existing
+      } else {
+        const named = await db.product.findMany({ where: { id: { in: [...products.ids.values()] } }, select: { id: true, name: true } })
+        const nameById = new Map(named.map((p) => [p.id, p.name]))
         const resolved = await resolveSupplier(rec)
         if ('failure' in resolved) return resolved.failure
-        const supplierId = resolved.id
         const { createPurchaseOrder } = await import('@/app/actions/purchase-orders')
         const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
         const made = await createPurchaseOrder({
           reference: rec.number,
-          supplierId,
+          supplierId: resolved.id,
           currency: rec.currency,
           fxRateAsOf: createdAt,
           destinationWarehouseId: wh?.id,
           notes: `Copied from Qoblex PO ${rec.number}`,
           skipPreferredSupplierUpdate: true,
-          pricesIncludeVat: rec.evidence.pricesIncludeVat === true,
-          lines: rec.lines.map((l, index) => {
-            const productId = products.ids.get(l.sku as string) as string
-            const gross = (l.quantity as number) * (l.cost as number)
-            const pct = typeof l.discountPct === 'number' ? l.discountPct : 0
-            return {
-              productId,
-              sku: l.sku as string,
-              productName: nameById.get(productId) ?? (l.sku as string),
-              qty: l.quantity as number,
-              unitCostForeign: l.cost as number,
-              sortOrder: index,
-              discountStr: pct > 0 ? `${pct}%` : null,
-              discountAmount: pct > 0 ? Math.round(gross * pct) / 100 : 0,
-            }
-          }),
+          pricesIncludeVat,
+          lines: lineInputs.map((l) => ({ ...l, productName: nameById.get(l.productId) ?? l.sku })),
         }, system)
         if (!made.success || !made.po) return fail(`could not create the purchase order: ${made.error ?? 'refused'}`)
         po = { id: made.po.id, status: 'DRAFT' }
       }
-      const blocked = await ensureSent(po.id, po.status)
-      if (blocked) return fail(blocked)
+      // An order that matches and has been received (or closed, billed, returned) since is past being sent: it is only recorded.
+      const movedOn = ['RECEIVED', 'CLOSED', 'INVOICED', 'PARTIALLY_RETURNED', 'RETURNED'].includes(po.status)
+      if (!movedOn) {
+        const blocked = await ensureSent(po.id, po.status)
+        if (blocked) return fail(blocked)
+      }
       await record(db, 'purchase-order', rec.sourceId, revision, rec.number)
-      await log('PURCHASE_ORDER', po.id, 'qoblex_delta_purchase_order', `Qoblex PO ${rec.number} copied as SENT`, { qoblexId: rec.sourceId, reference: rec.number })
-      return { ok: true, imsRef: rec.number }
+      await log('PURCHASE_ORDER', po.id, 'qoblex_delta_purchase_order', movedOn ? `Qoblex PO ${rec.number} recorded as synced (the IMS order is already ${po.status})` : `Qoblex PO ${rec.number} copied as SENT`, { qoblexId: rec.sourceId, reference: rec.number })
+      return { ok: true, imsRef: rec.number, ...(movedOn ? { note: `the IMS order matches and is already ${po.status}: recorded as synced` } : {}) }
     },
 
     async applyFreightPurchaseOrder(rec, revision) {
       const plan = rec.freight
       if (!plan || !rec.number || !rec.supplier?.name || rec.supplier.id == null || !rec.currency) return refuse('the freight purchase order has no number, supplier, currency or plan')
       // Every goods PO it is linked to must already be in IMS, exactly once and still open to cost: otherwise nothing is written and it is retried next run.
+      // Resumable: an order already created under this reference (a crash before the rows were written) is checked, never created twice.
+      let freight: { id: string; type: string; status: string; asFreightFor: Array<{ primaryPoId: string }> } | null = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, type: true, status: true, asFreightFor: { select: { primaryPoId: true } } } })
       const goods: Array<{ id: string; reference: string }> = []
       for (const g of plan.goodsPos) {
         if (!g.number) return refuse('a linked goods PO has no number')
         const found = await db.purchaseOrder.findMany({ where: { reference: g.number }, select: { id: true, type: true, status: true } })
         if (found.length === 0) return refuse(`the goods purchase order ${g.number} is not in IMS yet`)
         if (found.length > 1 || found[0].type !== 'GOODS') return refuse(`the order ${g.number} in IMS is not a single goods purchase order, so the link is ambiguous`)
-        if (found[0].status === 'CLOSED' || found[0].status === 'CANCELLED') return refuse(`the goods purchase order ${g.number} is ${found[0].status} in IMS, so it can no longer take landed cost`)
+        // An existing freight order spread its cost in the transaction that created it, so a goods PO closed since does not stop it being recorded.
+        if (found[0].status === 'CANCELLED' || (found[0].status === 'CLOSED' && !freight)) return refuse(`the goods purchase order ${g.number} is ${found[0].status} in IMS, so it can no longer take landed cost`)
         goods.push({ id: found[0].id, reference: g.number })
       }
       const wantedGoodsIds = goods.map((g) => g.id).sort()
       const createdAt = typeof rec.evidence.createdAt === 'string' ? new Date(rec.evidence.createdAt) : undefined
-      // Resumable: an order already created under this reference (a crash before the rows were written) is checked, never created twice.
-      let freight: { id: string; type: string; asFreightFor: Array<{ primaryPoId: string }> } | null = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, type: true, asFreightFor: { select: { primaryPoId: true } } } })
       if (freight) {
+        if (freight.status === 'CANCELLED') return fail(`IMS already has the order ${rec.number}, but it is cancelled; not recorded as synced, a person must reconcile it`)
         const existing = await db.purchaseOrder.findUniqueOrThrow({ where: { id: freight.id }, select: { currency: true, supplier: { select: { name: true } }, fxRateToBase: true, landedCostMethod: true, pricesIncludeVat: true, taxRatePercent: true, subtotalForeign: true, subtotalBase: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true, directFreightForeign: true, directFreightBase: true, freightCostLines: { select: { description: true, amountForeign: true, amountBase: true, vatable: true, distributionMethod: true, kind: true, sortOrder: true } }, asFreightFor: { select: { method: true } } } })
         const linked = freight.asFreightFor.map((l) => l.primaryPoId).sort()
         if (freight.type !== 'FREIGHT' || linked.length !== wantedGoodsIds.length || linked.some((id, i) => id !== wantedGoodsIds[i])) return fail(`IMS already has an order ${rec.number} that is not this freight purchase order linked to the same goods`)
@@ -253,7 +271,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
           notes: `Copied from Qoblex freight PO ${rec.number}`,
         }, system, { reference: rec.number, fxRateAsOf: createdAt })
         if (!made.success || !made.po) return fail(`could not create the freight purchase order: ${made.error ?? 'refused'}`)
-        freight = { id: made.po.id, type: 'FREIGHT', asFreightFor: goods.map((g) => ({ primaryPoId: g.id })) }
+        freight = { id: made.po.id, type: 'FREIGHT', status: made.po.status, asFreightFor: goods.map((g) => ({ primaryPoId: g.id })) }
       }
       // The freight row and one link row per goods PO, together: either all are recorded or none.
       await db.$transaction(async (tx) => {
@@ -265,14 +283,18 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     },
 
     async applyReceipt(rec, revision) {
-      if (!rec.poNumber) return refuse('the receipt names no purchase order')
+      // Whether this receipt is already booked is looked up BEFORE any refusal: a booked receipt that Qoblex now reads so that it cannot be matched needs a person, not another try.
+      const token = `qoblex-grn-${rec.sourceId}`
+      const booked = (await db.stockMovement.count({ where: { idempotencyKey: { startsWith: `purchase-receipt:${token}:` } } })) > 0
+      const cannot = (why: string) => (booked ? fail(`IMS already booked Qoblex goods receipt ${rec.number ?? rec.sourceId}, but it cannot be matched as Qoblex reads now (${why}): nothing more was booked and it is not recorded as synced; a person must reconcile it`) : refuse(why))
+      if (!rec.poNumber) return cannot('the receipt names no purchase order')
       const po = await db.purchaseOrder.findUnique({ where: { reference: rec.poNumber }, select: { id: true, status: true, currency: true, lines: { select: { id: true, productId: true } } } })
-      if (!po) return refuse(`purchase order ${rec.poNumber} is not in IMS yet`)
+      if (!po) return cannot(`purchase order ${rec.poNumber} is not in IMS yet`)
       // FX per accounting event: the goods are valued at the spot rate of the RECEIPT EVENT, not of the run. No rate for that instant: refused, nothing received, retried next run.
       const receiptAt = receiptEventInstant(rec)
       if (!receiptAt) return refuse('the Qoblex receipt has no authorised or received time, so its exchange rate date is unknown')
       const baseCurrency = (await resolveBaseCurrencyCode({ organisation: db.organisation })).toUpperCase()
-      if (po.currency.trim().toUpperCase() !== baseCurrency) {
+      if (!booked && po.currency.trim().toUpperCase() !== baseCurrency) {
         try {
           await getFxRateToBase(db, { currency: po.currency.trim().toUpperCase(), asOf: receiptAt, baseCurrency })
         } catch (error) {
@@ -281,21 +303,20 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         }
       }
       const wh = await warehouseId(rec.location)
-      if ('error' in wh) return refuse(wh.error)
+      if ('error' in wh) return cannot(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
-      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
       // One IMS line per product on the order; a repeated product is ambiguous and is not guessed at.
       const quantities = new Map<string, number>()
       const productByLine = new Map(po.lines.map((line) => [line.id, line.productId]))
       for (const l of rec.lines) {
         const productId = products.ids.get(l.sku as string) as string
         const matches = po.lines.filter((line) => line.productId === productId)
-        if (matches.length === 0) return refuse(`SKU ${l.sku} is not on IMS purchase order ${rec.poNumber}`)
-        if (matches.length > 1) return refuse(`SKU ${l.sku} is on more than one line of IMS purchase order ${rec.poNumber}: the receipt cannot be matched to a line`)
+        if (matches.length === 0) return cannot(`SKU ${l.sku} is not on IMS purchase order ${rec.poNumber}`)
+        if (matches.length > 1) return cannot(`SKU ${l.sku} is on more than one line of IMS purchase order ${rec.poNumber}: the receipt cannot be matched to a line`)
         quantities.set(matches[0].id, (quantities.get(matches[0].id) ?? 0) + (l.quantity as number))
       }
       // Looked up BEFORE the status is judged: the committed receipt may itself have completed the order.
-      const token = `qoblex-grn-${rec.sourceId}`
       const committed = await committedReceipt(token, po.id, [...quantities.entries()].map(([poLineId, qty]) => ({ productId: productByLine.get(poLineId) as string, warehouseId: wh.id, qty })))
       if (committed === 'other-order' || committed === 'other-content') {
         const what = committed === 'other-order' ? `it was booked on another purchase order than ${rec.poNumber}` : 'its lines, quantities or warehouse differ'
@@ -323,17 +344,25 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
 
     async applyTransfer(rec, revision) {
       if (!rec.number) return refuse('the transfer has no number')
-      const from = await warehouseId(rec.fromLocation)
-      if ('error' in from) return refuse(from.error)
-      const to = await warehouseId(rec.toLocation)
-      if ('error' in to) return refuse(to.error)
-      const products = await productsBySku(rec.lines.map((l) => l.sku))
-      if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
       const reference = `QBX-${rec.number}`
+      // Looked up first: a transfer that is already there and can no longer be matched needs a person, not another try.
+      const existing = await db.stockTransfer.findUnique({ where: { reference }, select: { id: true, status: true, fromWarehouseId: true, toWarehouseId: true, lines: { select: { productId: true, qty: true } } } })
+      const differs = (what: string) => fail(`IMS already has the transfer ${reference}, but it differs from the Qoblex transfer as it reads now (${what}): it was not dispatched, received or recorded as synced; a person must reconcile it`)
+      const cannot = (why: string) => (existing ? differs(why) : refuse(why))
+      const from = await warehouseId(rec.fromLocation)
+      if ('error' in from) return cannot(from.error)
+      const to = await warehouseId(rec.toLocation)
+      if ('error' in to) return cannot(to.error)
+      const products = await productsBySku(rec.lines.map((l) => l.sku))
+      if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
+      const lines = rec.lines.map((l) => ({ productId: products.ids.get(l.sku as string) as string, sku: l.sku as string, productName: l.sku as string, qty: l.quantity as number }))
       const { createTransfer, dispatchTransfer, receiveTransfer } = await import('@/app/actions/transfers')
-      let transfer = await db.stockTransfer.findUnique({ where: { reference }, select: { id: true, status: true } })
-      if (!transfer) {
-        const lines = rec.lines.map((l) => ({ productId: products.ids.get(l.sku as string) as string, sku: l.sku as string, productName: l.sku as string, qty: l.quantity as number }))
+      let transfer: { id: string; status: string }
+      if (existing) {
+        const mismatch = transferMismatch(existing, { fromWarehouseId: from.id, toWarehouseId: to.id, lines })
+        if (mismatch) return differs(mismatch)
+        transfer = existing
+      } else {
         const created = await createTransfer(from.id, to.id, lines, `Copied from Qoblex transfer ${rec.number}`, reference, undefined, system)
         if (!created.success || !created.transfer) return fail(`could not create the transfer: ${created.message ?? 'refused'}`)
         transfer = { id: created.transfer.id, status: 'DRAFT' }

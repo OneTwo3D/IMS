@@ -1,0 +1,2 @@
+### Fixed
+- **Qoblex delta sync.** A transfer or new purchase order resumed after an interrupted run is now compared with the current Qoblex document before it is dispatched, received, sent or recorded as synced; any difference fails and needs a person to reconcile it. A matching purchase order already received or closed is recorded instead of being refused on every run, as is a matching freight order whose goods order has since been closed. A booked goods receipt whose Qoblex document can no longer be matched now fails instead of being skipped.

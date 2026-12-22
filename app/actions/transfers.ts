@@ -102,6 +102,8 @@ export type TransferRow = {
      * server-side precondition in `cancelDispatchedTransfer` (6oyu.19 Codex r6).
      */
     landedQty: number
+    /** How much of this line can still be received: `qty` less what has landed, never below zero. Read this; do not subtract on the client. */
+    outstandingQty: number
   }[]
 }
 
@@ -225,6 +227,7 @@ async function mapRow(t: {
       qty: Number(l.qty),
       qtyReceived: Number(l.qtyReceived),
       landedQty: requireLandedQty(landed, l.id).qtyNumber,
+      outstandingQty: transferLineOutstandingQty(l.qty as never, requireLandedQty(landed, l.id)).toNumber(),
     })),
   }
 }
@@ -737,6 +740,8 @@ export async function receiveTransferPartial(id: string, lineDeltas: unknown, su
 
     let receivedProductIds: string[] = []
     let bookedCount = 0
+    // Lines where more was entered than was still outstanding under the lock, so the operator is told the figure was reduced.
+    let shortfalls: string[] = []
     await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
       const transfer = await tx.stockTransfer.findUnique({
@@ -747,7 +752,7 @@ export async function receiveTransferPartial(id: string, lineDeltas: unknown, su
           status: true,
           toWarehouseId: true,
           completedAt: true,
-          lines: { select: { id: true, productId: true, qty: true, qtyReceived: true, costLayerSnapshot: true } },
+          lines: { select: { id: true, productId: true, sku: true, qty: true, qtyReceived: true, costLayerSnapshot: true } },
         },
       })
       if (!transfer) throw new Error('Transfer not found')
@@ -774,6 +779,11 @@ export async function receiveTransferPartial(id: string, lineDeltas: unknown, su
         transfer.lines.map((l) => ({ id: l.id, qty: Number(l.qty), landed: requireLandedQty(landedByLineId, l.id) })),
         requested.map((r) => ({ lineId: r.lineId, qty: r.qty })),
       )
+      shortfalls = requested.flatMap((item) => {
+        const line = lineById.get(item.lineId)!
+        const outstanding = transferLineOutstandingQty(line.qty, requireLandedQty(landedByLineId, line.id))
+        return toDecimal(item.qty).gt(outstanding) ? [`${line.sku}: ${item.qty} entered, ${outstanding.toNumber()} still outstanding`] : []
+      })
       // Empty plan = the selected lines are already fully received (e.g. an
       // idempotent retry whose first submit completed them) — a no-op success,
       // not an error.
@@ -851,7 +861,10 @@ export async function receiveTransferPartial(id: string, lineDeltas: unknown, su
 
     // Nothing newly booked (idempotent retry, or lines already fully received):
     // succeed quietly without a redundant receive activity or stock re-sync.
-    if (bookedCount === 0) return { success: true }
+    const message = shortfalls.length > 0
+      ? `Some of the quantity entered had already been received, so only what was outstanding could be taken (${shortfalls.join('; ')}).`
+      : undefined
+    if (bookedCount === 0) return { success: true, message }
 
     revalidatePath('/stock-control/transfers')
     revalidatePath('/inventory')
@@ -884,7 +897,7 @@ export async function receiveTransferPartial(id: string, lineDeltas: unknown, su
       console.error(syncError)
     }
 
-    return { success: true }
+    return { success: true, message }
   } catch (e: unknown) {
     console.error(e)
     const msg = toInventoryConstraintMessage(e, 'Failed to receive transfer.')

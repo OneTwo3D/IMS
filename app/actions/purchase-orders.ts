@@ -1590,6 +1590,7 @@ export async function createPurchaseOrder(input: CreatePoInput, system?: SystemI
     let additionalCostVatBase = 0
     if (input.additionalCosts?.length) {
       for (const ac of input.additionalCosts) {
+        if (!(ac.amountForeign > 0)) continue // only the lines stored below count towards the header
         directFreightForeign += ac.amountForeign
         if (ac.vatable && vatRate > 0) {
           additionalCostVatForeign += Math.round(ac.amountForeign * vatRate * 10000) / 10000
@@ -1748,6 +1749,10 @@ const AMEND_HEADER_FROZEN_MESSAGE =
   'This order has been received against, billed or booked with a warehouse, so its supplier, currency, exchange rate and VAT cannot be changed. '
   + 'Return or close it and raise a new order.'
 
+const AMEND_PRICES_INCLUDE_VAT_FROZEN_MESSAGE =
+  'This order has been received against, billed or booked with a warehouse, so "Prices incl. VAT" cannot be changed. '
+  + 'Set it back to how the order was saved, or return or close the order and raise a new one.'
+
 /**
  * AMEND mode (lib/domain/purchasing/po-edit-plan.ts): the header money of an order that goods, a bill or an ASN have touched is
  * frozen — receipts, bills and ASNs were costed and posted in them. A field that is sent unchanged passes. Returns the refusal, or null.
@@ -1761,6 +1766,7 @@ function checkAmendHeader(
     taxRatePercent: unknown
     discountAmount: unknown
     destinationWarehouseId: string | null
+    pricesIncludeVat: boolean
   },
   facts: PoEditFacts,
 ): string | null {
@@ -1768,6 +1774,8 @@ function checkAmendHeader(
   if (input.supplierId !== undefined && input.supplierId !== locked.supplierId) return AMEND_HEADER_FROZEN_MESSAGE
   if (input.currency !== undefined && input.currency !== locked.currency) return AMEND_HEADER_FROZEN_MESSAGE
   if (input.refreshFxRate === true) return AMEND_HEADER_FROZEN_MESSAGE
+  // Refused, not stored: kept lines and the header discount hold amounts entered in the stored VAT convention, and an amend recomputes neither.
+  if (input.pricesIncludeVat !== undefined && input.pricesIncludeVat !== locked.pricesIncludeVat) return AMEND_PRICES_INCLUDE_VAT_FROZEN_MESSAGE
   const nameDiffers = input.taxRateName !== undefined && (input.taxRateName || null) !== (locked.taxRateName || null)
   const valueDiffers = input.taxRateValue !== undefined && Math.abs(input.taxRateValue - Number(locked.taxRatePercent ?? 0)) > 1e-6
   if (nameDiffers || valueDiffers) return billed ? PO_BILLED_FIGURES_EDIT_MESSAGE : AMEND_HEADER_FROZEN_MESSAGE
@@ -1897,6 +1905,8 @@ export async function updatePurchaseOrder(
       const input: UpdatePoInput = amend
         ? {
             ...requestedEdit,
+            // An omitted flag means the stored one: the line maths below must not read a VAT-inclusive order's prices as net.
+            pricesIncludeVat: requestedEdit.pricesIncludeVat ?? locked.pricesIncludeVat,
             taxRateName: requestedEdit.taxRateName ?? locked.taxRateName ?? undefined,
             taxRateValue: requestedEdit.taxRateValue ?? Number(locked.taxRatePercent ?? 0),
             // A line save that omits the order discount keeps the stored one; it never defaults to zero.

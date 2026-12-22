@@ -10,6 +10,8 @@ import { cronResultResponse, cronSkippedResponse } from '@/lib/ops/cron-response
 import { cronOutcome } from '@/lib/ops/cron-outcomes'
 
 export async function GET(request: Request) {
+  // Taken before anything else: it is the due check and the run's schedule anchor, and time spent getting that far must not move it.
+  const firedAt = new Date()
   const cronErr = await verifyCron(request)
   if (cronErr) return cronErr
   const rateLimitErr = await enforceCronRateLimit('mintsoft-stock-sync', { request })
@@ -37,7 +39,6 @@ export async function GET(request: Request) {
     },
   })
 
-  const firedAt = new Date()
   const dueBindings = bindings.filter((binding) => (
     isMintsoftBindingDue(binding.lastStockSyncAt, binding.syncFrequencyMinutes, firedAt)
   ))
