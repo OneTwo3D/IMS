@@ -16,7 +16,9 @@
  *      order, each from a named parsed variable), and the save/restore pair that borrows it. A new
  *      assignment, a different element, a `printf -v`, `read -a`, nameref or `eval` all fail.
  *   2. READERS. Every expansion is a quoted `"${NAME[@]:-}"` argument to one of the trusted fence
- *      helpers in SINK_HEADS, or a length test. An expansion anywhere else fails.
+ *      helpers in SINK_HEADS, or a length test. An expansion anywhere else fails. "Argument to"
+ *      means the helper is the command word of the SAME simple command: a helper named earlier on
+ *      the line, before a `;`, `&&`, `||`, `|` or `&`, or around a nested substitution, does not count.
  *   3. ELEMENTS. The values come out of resolve_db_identity() in deploy.sh and update.sh (measured
  *      below against hostile URLs), the validated recovery record in update.sh, or the installer's
  *      own DB_* values. Every element is ONE argv word behind a fixed `--app-*=` prefix, so a value
@@ -116,13 +118,61 @@ function enclosingFunctions(source: string): (string | undefined)[] {
   })
 }
 
+/** Words that may stand in front of a command word without being it. */
+const PREFIX_WORDS = new Set(['if', 'elif', 'then', 'else', 'while', 'until', 'do', '!', '{', 'time'])
+
+/**
+ * The command word of the simple command that receives, as a whole argument of its own, the text
+ * starting at `target`. `undefined` if `target` is inside quotes, is glued to other text, or is
+ * itself the command word. A small shell lexer: it follows quoting, `${...}` and nested `(...)`,
+ * `$(...)`, `<(...)` and backticks, and ends a command at `;`, `&`, `|` and parentheses.
+ */
+function commandReceiving(text: string, target: number, length: number): string | undefined {
+  type Frame = { closer: string, words: string[], word: string, quote: '' | '\'' | '"' }
+  const frame = (closer: string): Frame => ({ closer, words: [], word: '', quote: '' })
+  const stack: Frame[] = [frame('')]
+  const endWord = (f: Frame) => { if (f.word) f.words.push(f.word); f.word = '' }
+  const endCommand = (f: Frame) => { f.word = ''; f.words = [] }
+
+  for (let i = 0; i < text.length; i += 1) {
+    const f = stack[stack.length - 1]
+    const c = text[i]
+    if (i === target) {
+      const after = text[i + length] ?? ''
+      if (f.quote || f.word || f.closer === '}' || !/^[\s;&|)<>`]?$/.test(after)) return undefined
+      return f.words.find((word) => !PREFIX_WORDS.has(word) && !/^[A-Za-z_]\w*\+?=/.test(word))
+    }
+    if (f.quote === '\'') { f.word += c; if (c === '\'') f.quote = ''; continue }
+    if (c === '\\') { f.word += c + (text[i + 1] ?? ''); i += 1; continue }
+    if (c === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) {
+      f.word += '$'
+      stack.push(frame(text[i + 1] === '(' ? ')' : '}'))
+      i += 1
+      continue
+    }
+    if (c === '`' && f.closer !== '`') { f.word += c; stack.push(frame('`')); continue }
+    if (f.quote === '"') { f.word += c; if (c === '"') f.quote = ''; continue }
+    if (c === '"' || c === '\'') { f.word += c; f.quote = c; continue }
+    if (c === f.closer) { stack.pop(); continue }
+    if (f.closer === '}') continue
+    if (c === '#' && !f.word) break
+    if (/\s/.test(c)) { endWord(f); continue }
+    if (c === '(') { stack.push(frame(')')); continue }
+    // `2>&1`, `&>file` and `>|file` are redirections, not the end of the command.
+    const redirection = (c === '&' && (text[i - 1] === '>' || text[i - 1] === '<' || text[i + 1] === '>'))
+      || (c === '|' && text[i - 1] === '>')
+    if (!redirection && ';&|)'.includes(c)) { endCommand(f); continue }
+    f.word += c
+  }
+  return undefined
+}
+
 /** Everything this census finds wrong with one file's use of the name, plus the writes it saw. */
 function findings(file: string, source: string): { writes: string[], complaints: string[] } {
   const writes: string[] = []
   const complaints: string[] = []
   const functions = enclosingFunctions(source)
   const lines = logicalLines(source)
-  const sinks = new RegExp(`(?:^|[\\s(\`"'=;|&])(${SINK_HEADS.join('|')})(?=\\s)`)
 
   for (let i = 0; i < lines.length; i += 1) {
     const { text, line } = lines[i]
@@ -151,11 +201,12 @@ function findings(file: string, source: string): { writes: string[], complaints:
     if (/^if \[\[ "\$\{#saved_args\[@\]\}" -gt 0 \]\]; then NAME=\("\$\{saved_args\[@\]\}"\); fi$/.test(trimmed.replaceAll(NAME, 'NAME'))) { writes.push(`restore@${fn}`); continue }
     if (/^\[\[ "\$\{#NAME\[@\]\}" -eq 4 \]\] && return 0$/.test(trimmed.replaceAll(NAME, 'NAME'))) continue
 
-    // A READER: every expansion on the line must be a quoted argument that follows a fence helper.
+    // A READER: every expansion on the line must be a quoted argument OF a fence helper invocation.
     const expansion = `"\${${NAME}[@]:-}"`
     const at = text.indexOf(expansion)
     if (at !== -1 && text.split(NAME).length === 2) {
-      if (sinks.test(text.slice(0, at))) continue
+      const head = commandReceiving(text, at, expansion.length)
+      if ((SINK_HEADS as readonly string[]).includes(head ?? '')) continue
       complaints.push(`${where}: ${NAME} is expanded as argv to something that is not a fence helper (${SINK_HEADS.join(', ')}): ${trimmed}`)
       continue
     }
@@ -199,6 +250,15 @@ test('DB_FENCE_IDENTITY_ARGS: the census goes red on a new writer or a new sink'
     { file: 'scripts/update.sh', add: `printf -v ${NAME} '%s' x`, what: 'printf -v' },
     { file: 'scripts/update.sh', add: `eval "\${1}" ${NAME}`, what: 'eval' },
     { file: 'scripts/install.sh', add: `node "\${HELPER}" "\${${NAME}[@]:-}"`, what: 'a non-fence consumer' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s st; node "\${HELPER}" "\${${NAME}[@]:-}"`, what: 'a non-fence consumer after a fence helper and `;`' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s st && node "\${HELPER}" "\${${NAME}[@]:-}"`, what: 'a non-fence consumer after a fence helper and `&&`' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s st || node "\${HELPER}" "\${${NAME}[@]:-}"`, what: 'a non-fence consumer after a fence helper and `||`' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s st | node "\${HELPER}" "\${${NAME}[@]:-}"`, what: 'a non-fence consumer after a fence helper and `|`' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s st & node "\${HELPER}" "\${${NAME}[@]:-}"`, what: 'a non-fence consumer after a fence helper and `&`' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s "$(node "\${HELPER}" "\${${NAME}[@]:-}")"`, what: 'a non-fence consumer substituted into a fence helper argument' },
+    { file: 'scripts/install.sh', add: `db_fence_raise s st > >(node "\${HELPER}" "\${${NAME}[@]:-}")`, what: 'a non-fence consumer in a process substitution' },
+    { file: 'scripts/install.sh', add: `node "\${HELPER}" db_fence_raise "\${${NAME}[@]:-}"`, what: 'a helper name passed as a word to something else' },
+    { file: 'scripts/install.sh', add: `bash -c 'db_fence_raise s st "\${${NAME}[@]:-}"'`, what: 'an expansion inside a quoted program' },
     { file: 'scripts/install.sh', add: `echo "\${${NAME}[*]}"`, what: 'an unquoted-form read' },
     { file: 'scripts/deploy.sh', add: `rogue() {\n  ${NAME}=()\n}`, what: 'a clear in a new function' },
     { file: 'scripts/deploy.sh', add: `rogue() {\n  ${NAME}=(\n    "--app-host=\${host}"\n    "--app-user=\${user}"\n    "--app-port=\${port}"\n    "--app-database=\${database}"\n  )\n}`, what: 'a build with reordered elements' },
@@ -210,8 +270,16 @@ test('DB_FENCE_IDENTITY_ARGS: the census goes red on a new writer or a new sink'
     assert.ok(moved, `${what} added to ${file} was not noticed`)
   }
   // And a new call of an EXISTING trusted helper is, by design, still a sink the census accepts.
-  const accepted = findings('scripts/deploy.sh', `${SOURCES.get('scripts/deploy.sh')!}\ndb_fence_raise s st "\${${NAME}[@]:-}"\n`)
-  assert.deepEqual(accepted.complaints, [])
+  for (const add of [
+    `db_fence_raise s st "\${${NAME}[@]:-}"`,
+    `true; db_fence_raise s st "\${${NAME}[@]:-}" || rc=$?`,
+    `if ! db_fence_raise s st "\${${NAME}[@]:-}"; then :; fi`,
+    `db_fence_raise s st 2>&1 "\${${NAME}[@]:-}"`,
+    `v="$(db_fence_helper s --state-owner="$(id -u)" "\${other[@]}" "\${${NAME}[@]:-}")" || rc=$?`,
+  ]) {
+    const accepted = findings('scripts/deploy.sh', `${SOURCES.get('scripts/deploy.sh')!}\n${add}\n`)
+    assert.deepEqual(accepted.complaints, [], add)
+  }
 })
 
 test('DB_FENCE_IDENTITY_ARGS: the wrapper writer bakes every element quoted', () => {

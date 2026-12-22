@@ -1,5 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
@@ -41,10 +42,10 @@ const NEW_LAYER = { qty: 10, unitCost: 5 }
 
 async function seed(label: string, sourceLayers: Array<{ qty: number; unitCost: number }>, opts: { destFirst?: boolean; destStock?: number; splitRows?: boolean } = {}) {
   const { db } = await import('@/lib/db')
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
+  const uid = randomUUID().replace(/-/g, '').toUpperCase()
   const tag = `TOR-${label}-${process.pid}-${uid}`
-  const makeSource = () => db.warehouse.create({ data: { code: `TS${uid}`.slice(0, 12), name: `${tag} source`, type: 'STANDARD' }, select: { id: true, code: true } })
-  const makeDestination = () => db.warehouse.create({ data: { code: `TD${uid}`.slice(0, 12), name: `${tag} dest`, type: 'STANDARD' }, select: { id: true, code: true } })
+  const makeSource = () => db.warehouse.create({ data: { code: `TS${uid}`, name: `${tag} source`, type: 'STANDARD' }, select: { id: true, code: true } })
+  const makeDestination = () => db.warehouse.create({ data: { code: `TD${uid}`, name: `${tag} dest`, type: 'STANDARD' }, select: { id: true, code: true } })
   let source: Awaited<ReturnType<typeof makeSource>>
   let destination: Awaited<ReturnType<typeof makeDestination>>
   if (opts.destFirst) {

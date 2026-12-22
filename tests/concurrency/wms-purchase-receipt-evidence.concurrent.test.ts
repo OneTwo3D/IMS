@@ -1,5 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 import { Client } from 'pg'
@@ -71,8 +72,8 @@ const GUARD_TRIGGER = 'stock_movements_reporting_evidence_guard'
 const GUARD_SQLSTATE = '23514'
 
 function uniqueTag(label: string): string {
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
-  return `GLES${label}${process.pid}${uid}`.replace(/[^A-Z0-9]/g, '').slice(0, 28)
+  // Entropy first and never truncated: nothing that reads the tag limits its width.
+  return `${randomUUID().replace(/-/g, '').toUpperCase()}GLES${label}`.replace(/[^A-Z0-9]/g, '')
 }
 
 /**
@@ -149,10 +150,7 @@ async function seedPurchaseBackedAsn(label: string, qty: number): Promise<Seeded
     select: { id: true },
   })
   const warehouse = await db.warehouse.create({
-    // The TAIL of the tag, not the head: the head is the label and two arms in this file
-    // seed two worlds whose labels share their first ten characters (BORROWA/BORROWB), which
-    // collided on the unique warehouse code and failed the arm before it reached the guard.
-    data: { code: tag.slice(-10), name: `${tag} wh`, type: 'STANDARD' },
+    data: { code: tag, name: `${tag} wh`, type: 'STANDARD' },
     select: { id: true },
   })
   await db.stockLevel.create({
@@ -429,8 +427,8 @@ test(
       data: { sku: tag, name: `o3d-gles transfer ${tag}`, type: 'SIMPLE', countryOfOrigin: 'CN' },
       select: { id: true },
     })
-    const source = await db.warehouse.create({ data: { code: `S${tag.slice(-9)}`, name: `${tag} src`, type: 'STANDARD' }, select: { id: true } })
-    const destination = await db.warehouse.create({ data: { code: `D${tag.slice(-9)}`, name: `${tag} dst`, type: 'STANDARD' }, select: { id: true } })
+    const source = await db.warehouse.create({ data: { code: `S${tag}`, name: `${tag} src`, type: 'STANDARD' }, select: { id: true } })
+    const destination = await db.warehouse.create({ data: { code: `D${tag}`, name: `${tag} dst`, type: 'STANDARD' }, select: { id: true } })
     await db.stockLevel.create({ data: { productId: product.id, warehouseId: destination.id, quantity: '0', reservedQty: '0' }, select: { productId: true } })
     const sourceLayer = await db.costLayer.create({
       data: { productId: product.id, warehouseId: source.id, receivedQty: `${qty}.000000`, remainingQty: '0.000000', unitCostBase: `${UNIT_COST}.000000` },

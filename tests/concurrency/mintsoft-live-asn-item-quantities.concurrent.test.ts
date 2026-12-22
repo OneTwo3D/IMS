@@ -1,5 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
@@ -63,7 +64,7 @@ const UNIT_COST = 4
  */
 async function seedMappedAsn(label: string) {
   const { db } = await import('@/lib/db')
-  const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
+  const uid = randomUUID().replace(/-/g, '').toUpperCase()
   const tag = `BTIW-${label}-${process.pid}-${uid}`
 
   const product = await db.product.create({
@@ -71,11 +72,11 @@ async function seedMappedAsn(label: string) {
     select: { id: true },
   })
   const source = await db.warehouse.create({
-    data: { code: `BS${uid}`.slice(0, 12), name: `${tag} source`, type: 'STANDARD' },
+    data: { code: `BS${uid}`, name: `${tag} source`, type: 'STANDARD' },
     select: { id: true },
   })
   const warehouse = await db.warehouse.create({
-    data: { code: `BD${uid}`.slice(0, 12), name: `${tag} dest`, type: 'STANDARD' },
+    data: { code: `BD${uid}`, name: `${tag} dest`, type: 'STANDARD' },
     select: { id: true },
   })
   const sourceLayer = await db.costLayer.create({
@@ -586,14 +587,14 @@ test(
 
     await assertGuardIsArmed()
 
-    const uid = `${Date.now().toString(36)}${Math.floor(Math.random() * 1_679_616).toString(36).padStart(4, '0')}`.toUpperCase()
+    const uid = randomUUID().replace(/-/g, '').toUpperCase()
     const tag = `BTIWPO-${process.pid}-${uid}`
     const product = await db.product.create({
       data: { sku: tag, name: `o3d-btiw po ${uid}`, type: 'SIMPLE', countryOfOrigin: 'CN' },
       select: { id: true },
     })
     const warehouse = await db.warehouse.create({
-      data: { code: `BP${uid}`.slice(0, 12), name: `${tag} wh`, type: 'STANDARD' },
+      data: { code: `BP${uid}`, name: `${tag} wh`, type: 'STANDARD' },
       select: { id: true },
     })
     const supplier = await db.supplier.create({ data: { name: `${tag} supplier` }, select: { id: true } })
