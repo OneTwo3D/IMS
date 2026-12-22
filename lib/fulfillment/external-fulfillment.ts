@@ -92,6 +92,8 @@ export type ExternalFulfillmentUpdate = {
  */
 export type ExternalFulfillmentRefusal =
   | 'order_not_found'
+  /** The order could not be looked up: the warehouse connection (or the order links) names a storefront this build does not ship. A configuration fault; retryable once the connection is corrected. */
+  | 'order_lookup_connector_unsupported'
   | 'auto_allocation_failed'
   | 'insufficient_physical_stock'
   | 'shipment_creation_failed'
@@ -210,48 +212,43 @@ type ResolvedOrder = {
  * o3d-r5uk (Codex round 2 HIGH 2) — A WAREHOUSE POINTED AT AN ARCHIVED STOREFRONT FAILS CLOSED HERE,
  * AND SAYS SO ONCE PER EVENT.
  *
- * `WmsConnection.orderLookupConnector` is a plain String and can still name a retired storefront. Returning
- * `null` is the fail-closed answer — `resolveOrderForExternalFulfillment` finds no order and
- * `applyExternalFulfillmentUpdate` refuses with `order_not_found` — but `order_not_found` is a
- * misleading thing to tell an operator about a misconfiguration, and this path has been bitten by a
- * silent refusal before (o3d-xnwu, forty lines down). So the unsupported case is logged with the
- * offending value.
- *
- * NOT a new `ExternalFulfillmentRefusal` member: the refusal would have to be threaded out through
- * `resolveOrderForExternalFulfillment`'s `ResolvedOrder | null` return, which two connectors and the
- * WooCommerce completion flow read, and widening that union changes what
- * `PERMANENT_EXTERNAL_FULFILLMENT_REFUSALS` and `REFUSALS_AWAITING_REFUNDS` are total over. The
- * misread — answering WooCommerce for a warehouse configured for a retired storefront — is what had to stop; the
- * refusal code it lands on is a separate question, filed rather than smuggled in here.
+ * `WmsConnection.orderLookupConnector` is a plain String and can still name a retired storefront. No
+ * connector is guessed: the unsupported case is logged with the offending value, and
+ * `applyExternalFulfillmentUpdate` refuses with `order_lookup_connector_unsupported` rather than
+ * `order_not_found`, which would be a false thing to tell an operator about a misconfiguration.
  */
+type UnsupportedOrderLookup = { unsupportedReason: string }
+
 async function resolveShoppingConnectorForSource(
   source: ExternalFulfillmentSource,
-): Promise<ShoppingConnectorId | null> {
+): Promise<ShoppingConnectorId | UnsupportedOrderLookup | null> {
   if (isShoppingConnectorId(source)) return source
   if (isWmsConnectorId(source)) {
     const resolution = await resolveWmsOrderLookupConnector(source)
     if (resolution.kind === 'one') return resolution.connector
     if (resolution.kind === 'unsupported') {
+      const reason = shoppingOrderLookupSkipReason(resolution)
       await logActivity({
         entityType: 'SYNC',
         action: 'external_fulfillment_order_lookup_unsupported',
         tag: 'sync',
         level: 'WARNING',
-        description: `${source} fulfilment could not resolve a storefront to look the order up in: `
-          + shoppingOrderLookupSkipReason(resolution),
+        description: `${source} fulfilment could not resolve a storefront to look the order up in: ${reason}`,
         metadata: { source, connectors: [...resolution.connectors], from: resolution.from },
         resolveUser: false,
       })
+      return { unsupportedReason: reason }
     }
     return null
   }
   return null
 }
 
-export async function resolveOrderForExternalFulfillment(
+/** The order an external event refers to, `null` when there is none, or why no lookup could be made at all. */
+async function lookUpExternalFulfillmentOrder(
   source: ExternalFulfillmentSource,
   lookup: ExternalFulfillmentLookup,
-): Promise<ResolvedOrder | null> {
+): Promise<ResolvedOrder | UnsupportedOrderLookup | null> {
   if ('orderId' in lookup) {
     return db.salesOrder.findUnique({
       where: { id: lookup.orderId },
@@ -267,7 +264,7 @@ export async function resolveOrderForExternalFulfillment(
     }
 
     const connector = await resolveShoppingConnectorForSource(source)
-    if (!connector) return null
+    if (!connector || typeof connector !== 'string') return connector
 
     const link = await db.shoppingOrderLink.findUnique({
       where: {
@@ -287,7 +284,7 @@ export async function resolveOrderForExternalFulfillment(
 
   if ('externalOrderNumber' in lookup) {
     const connector = await resolveShoppingConnectorForSource(source)
-    if (!connector) return null
+    if (!connector || typeof connector !== 'string') return connector
 
     const link = await db.shoppingOrderLink.findFirst({
       where: {
@@ -307,6 +304,14 @@ export async function resolveOrderForExternalFulfillment(
     where: { orderNumber: lookup.orderNumber },
     select: { id: true, orderNumber: true, externalOrderNumber: true, status: true },
   })
+}
+
+export async function resolveOrderForExternalFulfillment(
+  source: ExternalFulfillmentSource,
+  lookup: ExternalFulfillmentLookup,
+): Promise<ResolvedOrder | null> {
+  const found = await lookUpExternalFulfillmentOrder(source, lookup)
+  return found && 'unsupportedReason' in found ? null : found
 }
 
 /**
@@ -1146,7 +1151,10 @@ async function guardUnscopedDespatch(update: ExternalFulfillmentUpdate, order: R
 export async function applyExternalFulfillmentUpdate(
   update: ExternalFulfillmentUpdate,
 ): Promise<ExternalFulfillmentOutcome> {
-  const order = await resolveOrderForExternalFulfillment(update.source, update.lookup)
+  const order = await lookUpExternalFulfillmentOrder(update.source, update.lookup)
+  if (order && 'unsupportedReason' in order) {
+    return refuseExternalFulfillment('order_lookup_connector_unsupported', order.unsupportedReason)
+  }
   if (!order) {
     return refuseExternalFulfillment('order_not_found', 'Order not found for external fulfillment update')
   }
