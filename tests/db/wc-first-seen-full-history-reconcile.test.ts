@@ -65,6 +65,9 @@ test('[db] a full-history first reconcile walk over pre-cut-off completed orders
   // operator rewind, or an install loaded before the cutoff fact existed) is still a full-history read and must still consume nothing.
   await db.setting.create({ data: { key: 'last_wc_order_reconcile_at', value: '2026-08-01T00:00:00.000Z' } })
 
+  // With no order at all in IMS the sweep ignores its cursor and reads everything, so this test holds one of its own rather than relying on another file's leftovers.
+  const heldOrder = await db.salesOrder.create({ data: { orderNumber: `H92-HELD-${suffix}`, status: 'DRAFT', currency: 'GBP', fxRateToBase: D(1), subtotalForeign: D(0), totalForeign: D(0), subtotalBase: D(0), taxBase: D(0), totalBase: D(0) }, select: { id: true } })
+
   const base = 910_000_000 + Math.floor(Math.random() * 80_000)
   const history = Array.from({ length: 3 }, (_, i): StoreOrder => ({
     id: base + i, number: String(base + i), status: 'completed', currency: 'GBP', total: '20', total_tax: '0', discount_total: '0', shipping_total: '0', shipping_tax: '0', cart_tax: '0', prices_include_tax: false,
@@ -79,7 +82,7 @@ test('[db] a full-history first reconcile walk over pre-cut-off completed orders
     const orderIds = links.map((l: { orderId: string }) => l.orderId)
     await db.activityLog.deleteMany({ where: { entityId: { in: orderIds } } })
     await db.shoppingSyncLog.deleteMany({ where: { OR: [{ entityId: { in: orderIds } }, { externalId: { in: history.map((o) => String(o.id)) } }] } })
-    await purge(db, 'sales_orders', 'id', orderIds)
+    await purge(db, 'sales_orders', 'id', [...orderIds, heldOrder.id])
     const customers = await db.customer.findMany({ where: { email: { startsWith: `h92-${suffix}` } }, select: { id: true } })
     await purge(db, 'customers', 'id', customers.map((c: { id: string }) => c.id))
     await purge(db, 'products', 'id', [product.id])
