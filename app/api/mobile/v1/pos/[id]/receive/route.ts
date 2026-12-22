@@ -28,7 +28,7 @@ export const POST = mobileRoute<{ id: string }, Input>(
     write: {
       maxBytes: 32_768,
       parse: (body) => bodySchema.parse(body),
-      committed: async (input, _ctx, { id }) => {
+      committed: async (input, _ctx, { id }, { writesAllowed }) => {
         const { requestId } = input
         const lines = receiptLines(input, '')
         const match = await matchCommittedPoReceipt(db, { token: requestId, poId: id, lines })
@@ -37,8 +37,10 @@ export const POST = mobileRoute<{ id: string }, Input>(
           await assertRequestIdUnusedElsewhere(requestId, 'receipt')
           return null
         }
-        // Booked already. The action's replay path finishes any follow-up work the first call did not get to; whatever it
-        // answers (the permission may be gone by now), the receipt is booked and is acknowledged.
+        // Booked already, and acknowledged whatever happens next. Nothing more is done while writes are refused.
+        if (!writesAllowed) return { requestId, warnings: [] }
+        // The action's replay path finishes any follow-up work the first call did not get to; whatever it answers (the
+        // permission may be gone by now), the receipt is booked.
         try {
           const po = await db.purchaseOrder.findUnique({ where: { id }, select: { destinationWarehouseId: true } })
           await receivePurchaseOrder(id, receiptLines(input, po?.destinationWarehouseId ?? id), undefined, receiptOptions(requestId))

@@ -6,12 +6,12 @@ import { hasPermission } from '@/lib/permissions'
 export const runtime = 'nodejs'
 
 /** The newest Android scanner app on this server, for the same people as Settings > Scanners. Takes no input. */
-export async function GET() {
+export async function GET(request?: Request) {
   const session = await requireApiAuth()
   if (session instanceof NextResponse) return session
   if (!hasPermission(session.user.role, 'settings.users')) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   }
 
-  return latestScannerAppResponse()
+  return latestScannerAppResponse(request)
 }

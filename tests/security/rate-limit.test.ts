@@ -114,6 +114,12 @@ function makeFakeAtomicRedisRunner() {
           return 1
         }
 
+        if (command[0] === 'ZREM') {
+          const entries = buckets.get(command[1] ?? '') ?? []
+          buckets.set(command[1] ?? '', entries.filter((entry) => entry.member !== command[2]))
+          return 1
+        }
+
         if (command[0] !== 'EVAL') throw new Error(`Unexpected Redis command ${command[0]}`)
         evalCommands.push(command)
 
@@ -251,19 +257,30 @@ test('REDIS_URL and REDIS_PASSWORD disagreeing is REFUSED rather than resolved b
   )
 })
 
-test('release gives back only the newest count: memory keeps the others, redis pops one member', async () => {
+test('release gives back the reserved count, not the newest one, in both backends', async () => {
+  const fake = makeFakeAtomicRedisRunner()
   let now = 1_000
   const memory = new MemoryRateLimitBackend(() => now)
-  await memory.check('k', 2, 1_000)
-  now = 1_500
-  await memory.check('k', 2, 1_000)
-  await memory.release('k')
-  assert.equal((await memory.check('k', 2, 1_000)).allowed, true, 'the released slot is free')
-  assert.equal((await memory.check('k', 2, 1_000)).allowed, false, 'the older count stayed')
-  await memory.release('never-used')
-
-  const commands: string[][] = []
-  const redis = new RedisRateLimitBackend('redis://example.test:6379/0', async (batch) => { commands.push(...batch); return [[]] }, { keyPrefix: 'acme' })
-  await redis.release('k')
-  assert.deepEqual(commands, [['ZPOPMAX', 'acme:rate-limit:k']])
+  const redis = new RedisRateLimitBackend('redis://example.test:6379/0', fake.runner, { keyPrefix: 'acme' })
+  const clock = Date.now
+  Date.now = () => now
+  try {
+    for (const [name, backend] of [['memory', memory], ['redis', redis]] as const) {
+      // Two attempts overlap: the earlier one succeeds after the later (wrong) one was counted.
+      now = 1_000
+      await backend.check('k', 2, 1_000, 'earlier')
+      now = 1_500
+      await backend.check('k', 2, 1_000, 'later')
+      await backend.release('k', 'earlier')
+      await backend.release('k', 'earlier')
+      await backend.release('never-used', 'earlier')
+      // Past the earlier attempt's window, inside the later one's: its count is still there.
+      now = 2_200
+      assert.equal((await backend.check('k', 2, 1_000, 'third')).allowed, true, `${name}: the released slot is free`)
+      assert.equal((await backend.check('k', 2, 1_000, 'fourth')).allowed, false, `${name}: the later count kept its own time`)
+    }
+  } finally {
+    Date.now = clock
+  }
+  assert.ok(fake.allCommands.some((command) => command.join(' ') === 'ZREM acme:rate-limit:k earlier'))
 })

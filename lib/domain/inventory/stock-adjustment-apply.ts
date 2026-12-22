@@ -12,6 +12,7 @@ import {
 } from '@/lib/domain/inventory/stock-movement-value'
 import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { claimRequestId } from '@/lib/domain/inventory/request-claim'
+import { ADDS_ONLY_SCRAP_REFUSAL, canReduceStock, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { businessDateYmd } from '@/lib/business-date'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -282,6 +283,15 @@ export async function applyStockAdjustment({
   let accountCode: string | null = null
   // o3d-0ypv9: what the switch-on checks below need to know about the reason. Unused with the switch off.
   let resolvedReason: { name: string; active: boolean | undefined } | null = null
+
+  // A token-only booking is a write-off (scrapStock, the scanner). The caller checked the reason's direction before this
+  // transaction, so judge it again here and hold the row until commit: a settings change then waits for this booking, or is
+  // seen by it. FOR SHARE, so write-offs under one reason do not wait for each other. After the replay check above.
+  if (tokenBooksOnce && reasonId && qty < 0) {
+    const [held] = await tx.$queryRaw<Array<{ direction: AdjustmentReasonDirection }>>`
+      SELECT direction::text AS direction FROM adjustment_reasons WHERE id = ${reasonId} FOR SHARE`
+    if (held && !canReduceStock(held.direction)) throw new Error(ADDS_ONLY_SCRAP_REFUSAL)
+  }
 
   if (reasonId) {
     const reason = await tx.adjustmentReason.findUnique({

@@ -341,11 +341,11 @@ export class RedisRateLimitBackend implements RateLimitBackend {
     this.runCommands = (commands) => client.run(commands)
   }
 
-  async check(key: string, max = 5, windowMs = 5 * 60_000): Promise<RateLimitResult> {
+  async check(key: string, max = 5, windowMs = 5 * 60_000, reservationId?: string): Promise<RateLimitResult> {
     const now = Date.now()
     const cutoff = now - windowMs
     const bucketKey = redisRateLimitKey(key, this.keyPrefix)
-    const member = `${now}:${randomUUID()}`
+    const member = reservationId ?? `${now}:${randomUUID()}`
 
     const [resultRaw] = await this.runCommands([
       ['EVAL', RATE_LIMIT_SCRIPT, '1', bucketKey, String(cutoff), String(max), String(now), member, String(windowMs)],
@@ -362,9 +362,9 @@ export class RedisRateLimitBackend implements RateLimitBackend {
     }
   }
 
-  async release(key: string): Promise<void> {
-    // A key whose last member is popped is removed by Redis itself; the remaining ones keep their expiry.
-    await this.runCommands([['ZPOPMAX', redisRateLimitKey(key, this.keyPrefix)]])
+  async release(key: string, reservationId: string): Promise<void> {
+    // A key whose last member is removed is removed by Redis itself; the remaining ones keep their expiry.
+    await this.runCommands([['ZREM', redisRateLimitKey(key, this.keyPrefix), reservationId]])
   }
 
   async clear(key: string): Promise<void> {
