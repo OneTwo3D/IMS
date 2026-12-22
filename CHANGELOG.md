@@ -10,6 +10,75 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.7.0 - 2026-12-22
+
+### WooCommerce sync settings: a code comment and a test now pin that the shop address stays out of the sync-settings form (the storefront erasure password binding reads the stored address)
+Docs: none — a code comment and a static test only; no behaviour or operator-facing text changes.
+
+### Erasure resume dialog no longer lists or counts records the resume will hold back (sales)
+- The Anonymise dialog and the pending-erasure box on a customer page now work out the "joined" list with the same read-only check the resume itself runs, so a record that joined the person through the same mailbox as a spared record (or only through such a record) is shown under "held back" and is no longer counted in "N records will be anonymised".
+
+Docs: docs/erasure.md (Resuming shows who will and will not be erased).
+
+### Erasure records: skipped addresses and kept items are both recorded (settings)
+- When an erasure left some order addresses or storefront accounts unsent AND the shop also kept some data, the storefront verdict now says both ("Partly erased ... and the shop kept some data") instead of showing only the skipped addresses.
+
+Docs: help-docs/erasure.md lists the new combined verdict.
+
+### Crontab backup moved out of the application's directory (installer / update / deploy)
+- The crontab backup taken while the cron writers are fenced moved from the service's own state directory to the root-owned `/etc/ims-cutover` (beside the fence marker), so the service account can no longer plant, replace or delete it. A planted file was previously adopted unexamined as the operator's original crontab, and a deleted one made the next run believe no cron fence was standing.
+- An upgrade with a fence standing and only an old-path backup stops before changing anything and tells the operator how to move it by hand (the entrypoints never read a file in the service account's directory as root); with no fence standing a file at the old path is removed instead of adopted.
+
+### Move transfer dispatch and receive booking into a domain module (inventory)
+- The stock booking inside `dispatchTransfer` and `receiveTransfer` now lives in `lib/domain/inventory/transfer-execution.ts` as functions that run inside a caller-supplied transaction. Statement and lock order are unchanged, and the server actions keep the permission check, activity log, stock sync and backorder allocation. No behaviour change.
+
+Docs: none — internal refactor moving transfer booking code; no behaviour changes.
+
+### Pair handheld scanners and sign in with a PIN
+- New `/api/mobile/v1` foundation for the scanner app: a paired device presents a bearer token (random 256-bit, only its SHA-256 stored) and acts as a Warehouse user under the person who paired it; the same server actions and permission checks as the web UI apply. The whole API answers 404 until the new `mobile_api_enabled` switch is turned on (default off).
+- New **Settings > Scanners** page: pair a scanner with a one-time QR/code (10 minutes), revoke scanners, and set your scanner PIN. PIN sign-in on a scanner you paired lifts it to your own role for 30 minutes of use. Pairing and PIN sign-in are rate limited; the token, code and PIN are never logged or returned again.
+- Migration (expand-only): `mobile_devices` table and `users.mobile_pin_hash`.
+- Docs: help-docs/settings.md, help-docs/user-management.md.
+
+### Qoblex delta sync copies freight POs and links them to their goods PO (inventory)
+- `qoblex-delta-sync --apply` now also copies each Qoblex freight PO created after the opening-stock cut-off as an IMS FREIGHT purchase order linked to the goods PO it is spread over (read from the Qoblex `related_orders` landed-cost link). When the goods PO was fully received before the cut-off, partly received at it, or linked to several goods POs, it is report-only and nothing is written or linked (the opening value came from Qoblex and may already include the freight, and a landed-cost link cannot be kept out of later revaluations); goods receipts are dated by authorisation time, and a freight cost line without a price or quantity is report-only; when the goods PO is not in IMS yet it is skipped and retried next run. Each freight PO and each link is applied once, and a later edit in Qoblex is reported, not re-applied. Outbound stays held.
+- A resumed freight PO (the order already exists under its reference) is recorded as synced only when its supplier, currency and cost lines match the Qoblex order; otherwise it is reported with the mismatched field and not recorded.
+- The freight purchase order action (`createFreightPo`) gained an optional system-actor context for this; the operator form is unchanged.
+
+Docs: docs/first-load-apply.md (Qoblex delta sync, Freight POs).
+
+### Reconciliation pack: the Mintsoft stock and product reads no longer refuse an installation that has no `mintsoft_client_id` setting
+The pack's Mintsoft credential reader required `mintsoft_client_id`, which production does not have, so R1 and R14 ended SOURCE_UNREADABLE although IMS's own Mintsoft stock read works with the stored fixed key and address. The setting is now optional, as it is for the connector's stock read: when set it must still be a positive whole number and every row must carry it; when blank or absent every stock and product row of the run must name a client, the same one throughout. The reader stays GET-only on the two guarded paths and still never reaches `/api/Auth`.
+Docs: docs/installation.md and docs/mintsoft.md (reconciliation pack Mintsoft credentials).
+
+### Optional PIN per scanner
+- **Settings > Scanners** has a new per-scanner switch, **Ask for a PIN** (on by default). Off: the scanner never asks for a PIN and acts with the pairing user's current role, capped as before (at most Warehouse), so anyone holding it can book and scrap stock in that user's name. Revocation, deactivation, force logout and rate limits are unchanged.
+- Only an administrator with a recent sign-in can change it; the change is written to the Activity log with the old and new value.
+- Migration (expand-only): `mobile_devices.require_pin`.
+- Docs: help-docs/settings.md, help-docs/user-management.md.
+
+### Transfers can move reserved stock after a confirmation (inventory)
+- A warehouse transfer may take units that are reserved for sales orders, as long as they are on hand. Saving or dispatching it shows the units short and the orders that would lose their reservation, and asks for confirmation; dispatch releases just enough (newest orders first) in the same step, and records it on each order, which then shows as a backorder.
+- An order already sent to the warehouse is released with an extra warning and a "Stock moved" warehouse task. IMS changes nothing at the warehouse, and does not reallocate, amend or send that order until the task is marked done.
+- Orders with a picked, packed or shipped shipment, or already posted to the accounts, are never released; the transfer is refused and names them.
+- The Qoblex delta sync releases the reservations itself for a transfer already completed in Qoblex, and names the orders in its report.
+
+### Goods in: sort received stock in one step (stock control)
+- New **Goods in** page under Stock Control: lists what is waiting in the goods-in warehouse, takes a scanned barcode or SKU, and moves the item to a quarantine, standard or restock warehouse in one step, or scraps it with a required reason. The move books a transfer that is dispatched and received together, so cost layers and history match a normal transfer, and repeating the same press moves stock once.
+- New **Goods-in warehouse** setting under Settings > Inventory. It is off until a warehouse is chosen; the warehouse must be active, not for sale, available for purchase orders and not run by a 3PL.
+- Adds an optional request key to stock transfers (`stock_transfers.request_key`, unique) used to make the one-step move repeat-safe.
+
+### Qoblex delta sync checks freight tax and valuation before accepting a freight order (inventory)
+- A Qoblex freight PO whose tax total is missing or not a number is now report-only; only a known zero tax is copied.
+- When a freight order with the Qoblex reference already exists in IMS, it is recorded as synced only if its exchange rate, cost-line base amounts, distribution methods, VAT flags, tax amounts and totals also match what the sync would set; otherwise it is reported and not recorded.
+
+Docs: docs/first-load-apply.md (Qoblex delta sync, Freight POs).
+
+### Mintsoft stock check: alert on new or grown stock differences
+
+The stock sync now emails (and shows in the app) the binding's report recipients a list of SKUs whose IMS and Mintsoft quantities differ: quantities, difference, first seen, the open orders reserving the stock, and a hint when two SKUs look mis-booked. An alert needs the difference on two consecutive runs, and is sent only when it is new or has grown. It replaces the count-only notice. Mintsoft bundles, non-inventory products with no IMS stock, and unknown SKUs with no Mintsoft stock are no longer reported; their open discrepancies are closed with a note by the next sync. Recipients and thresholds can be edited on the binding's row (**Edit alerts**).
+Docs: help-docs/warehouse.md, help-docs/documents-email.md, docs/mintsoft.md.
+
 ## 10.6.0 - 2026-12-21
 
 ### Mintsoft stock alignment no longer refuses a valid align-up when an ASN is claimed mid-sweep (inventory)

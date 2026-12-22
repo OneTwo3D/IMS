@@ -196,6 +196,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   wms_order_status_snapshots: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_product_links: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_returns_inbox: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
+  wms_stock_alert_states: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_stock_discrepancies: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_stock_snapshots: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },
   wms_sync_jobs: { kind: 'MUST_BE_EMPTY', reason: 'warehouse-connector records' },

@@ -187,6 +187,7 @@ test('the central gate runs before the insert in the one primitive that writes a
 const OUTBOX_WRITERS: Record<string, { writers: number; verdict: string }> = {
   'lib/dispatch-email.ts': { writers: 1, verdict: 'dispatch (own transaction: order lock + markers read before the insert)' },
   'lib/storefront-customer-email.ts': { writers: 1, verdict: 'storefront customer e-mails (own transaction: order lock, erased order / anonymised customer refused before the insert)' },
+  'lib/connectors/mintsoft/sync/stock-alerts.ts': { writers: 1, verdict: 'stock difference alert to the binding\'s report recipients (staff): no SalesOrder reference and no customer data, only order numbers' },
   'lib/email-outbox.ts': { writers: 2, verdict: 'queueEmail (gated: order-locked transaction for SalesOrder rows) / the harness-only client path' },
 }
 

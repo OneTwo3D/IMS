@@ -4011,6 +4011,8 @@ model AccountingSyncLog {
   @@index([connector, status, processingStartedAt])
   // The sweep's candidate scan: one connector, never-checked rows, oldest first.
   @@index([connector, backReferenceCheckedAt, createdAt], map: "accounting_sync_logs_backref_sweep_idx")
+  // The reconciliation duplicate-reference keyset walk orders by exactly this.
+  @@index([connector, externalTransactionId, id])
   @@map("accounting_sync_logs")
 }
 
@@ -6074,6 +6076,28 @@ model WmsStockDiscrepancy {
   @@index([warehouseId, status])
   @@index([productId])
   @@map("wms_stock_discrepancies")
+}
+
+/// Per-SKU state of the WMS stock difference alert: a row exists while the SKU differs. `consecutiveRuns` counts completed stock syncs that saw
+/// the difference; `alertedDelta` is what was last alerted (null = never), so an unchanged difference is not alerted again. No foreign keys:
+/// the row is derived from the next run and is deleted as soon as the SKU matches again.
+model WmsStockAlertState {
+  id              String    @id @default(cuid())
+  connector       String
+  warehouseId     String
+  /// The product id, or `sku:<sku>` for a WMS SKU with no IMS product.
+  subjectKey      String
+  sku             String
+  /// WMS quantity minus IMS on hand.
+  delta           Decimal   @db.Decimal(12, 4)
+  consecutiveRuns Int       @default(1)
+  firstSeenAt     DateTime
+  lastSeenAt      DateTime
+  alertedDelta    Decimal?  @db.Decimal(12, 4)
+  alertedAt       DateTime?
+
+  @@unique([connector, warehouseId, subjectKey])
+  @@map("wms_stock_alert_states")
 }
 
 model WmsInboundReceiptEvent {

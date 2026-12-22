@@ -123,6 +123,8 @@ export type WmsStockLine = {
   sku: string
   onHand: number
   available: number | null
+  /** The WMS says this SKU is a bundle: its quantity is derived from its components, not stock of its own. */
+  isBundle?: boolean
   raw: Record<string, unknown> | null
 }
 

@@ -176,9 +176,12 @@ The CHECK constraints prevent new bad writes. The invariant report remains the r
 
 `sales_order_allocation_passes_do_not_account_for_amount` (accounting invariant report) checks every sales order, of any status and age, whose recorded Group A2 debit (`allocationBatchAmount`) is above zero against its pass history (`allocationBatchPasses`, written only by `buildAllocationDebitOrderUpdate` in `lib/domain/accounting/allocation-debit-passes.ts`, read with the same module's parser and sum). The history must sum to the amount within half a penny (0.005); otherwise the debit cannot be proved and a refund or reversal against it credits nothing. Orders with a null amount (including those cleared by the un-stage helper) are out of scope. Populations and severities:
 
-- **No history, staged before the migration** (history NULL, `inventoryAllocatedDate` or else `createdAt` before 2026-09-11 09:00Z): one aggregated `info` finding (count, total, sample of 50 order ids). Expected, bounded, never repairable by inference.
-- **Legible, non-empty history short of the amount, order created before the cutoff**: one `warning` per order (`reason: short_of_amount`, `shortfall`, `possibleLegacyPortion: true`). The shortfall may be a legacy debit incremented through the single writer, but an old `createdAt` does not prove it, so it is never aggregated away.
-- **Everything else** (no history on an order staged after the cutoff, illegible or empty history, a sum above the amount, or a short history on an order created after the cutoff): one `critical` per order; something wrote the amount without going through the single writer.
+- **No history, staged before the migration** (history NULL, `inventoryAllocatedDate` before 2026-09-11 09:00Z): one aggregated `info` finding (count, total, sample of 50 order ids). Expected, bounded, never repairable by inference.
+- **No history and no staging date, order created before the cutoff**: one `critical` per order (`population: no_history_staging_time_unknown`). An allocation rewrite clears `inventoryAllocatedDate` and leaves the debit standing, and `createdAt` is only the earliest the debit can have been written, so the row cannot say whether it predates the pass history. It is never counted as pre-migration, and the message does not claim a bypass.
+- **Legible, non-empty history short of the amount, order created before the cutoff**: one `warning` per order (`reason: short_of_amount`, `shortfall`, `possibleLegacyPortion: true`). The shortfall may be a legacy debit incremented through the single writer, but an old `createdAt` does not prove it, so it is never aggregated away. The message names both explanations.
+- **Everything else** (no history on an order staged after the cutoff, or with no staging date and created after it, illegible or empty history, a sum above the amount, or a short history on an order created after the cutoff): one `critical` per order; something wrote the amount without going through the single writer.
+
+The loader judges each page of orders as it reads it and keeps only the findings and the aggregate's counters.
 
 ### The canonical quantity scale
 
