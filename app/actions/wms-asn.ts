@@ -3,15 +3,19 @@
 import { db } from '@/lib/db'
 import { requirePermission } from '@/lib/auth/server'
 import { findSkipWmsGoodsInTransferIds, SKIP_WMS_GOODS_IN_ASN_REFUSAL } from '@/lib/domain/wms/transfer-skip-goods-in'
+import { findOtherConnectorBlockingAsnRows } from '@/lib/domain/wms/blocking-asn-rows'
 import { resolveActiveWmsConnector } from '@/lib/connectors/wms/active-connector'
 import { findWmsConnectorLabel, getWmsConnectorHooks } from '@/lib/connectors/wms/registry'
-import { decorateWmsAsnState, unsupportedWmsAsnState } from '@/lib/connectors/wms/asn-types'
+import { decorateWmsAsnState, unsupportedWmsAsnState, WMS_GENERIC_CONNECTOR_LABEL } from '@/lib/connectors/wms/asn-types'
 import { ambiguousWmsConnectorReason } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsAsnActions } from '@/lib/connectors/wms/connector-hooks'
+import type { WmsConnectorId } from '@/lib/connectors/wms/types'
 import type {
   WmsPurchaseOrderAsnState,
   WmsTransferAsnState,
   WmsCreateAsnResult,
+  WmsAsnRow,
+  WmsTransferAsnStateCore,
 } from '@/lib/connectors/wms/asn-types'
 
 /**
@@ -95,6 +99,47 @@ function asnUnavailable(resolved: ResolvedWmsAsn): WmsCreateAsnResult {
   }
 }
 
+/** The ASN implementation a connector registered, active or not. Null for one this build does not ship or that has none. */
+async function asnActionsOf(connector: string): Promise<WmsAsnActions | null> {
+  if (findWmsConnectorLabel(connector) === null) return null
+  const asn = getWmsConnectorHooks(connector as WmsConnectorId).asn
+  return asn ? asn() : null
+}
+
+/**
+ * The rows of OTHER connectors that can still block a source (see `findOtherConnectorBlockingAsnRows`), each read through its own
+ * connector so it carries that connector's figures and its retire offer, and labelled with it. After a warehouse system has been
+ * replaced, the old one's stuck reservations are reachable only through here.
+ */
+async function otherConnectorAsnRows(
+  sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER',
+  sourceIds: readonly string[],
+  activeConnector: string | null,
+): Promise<Map<string, WmsAsnRow[]>> {
+  const bySource = new Map<string, WmsAsnRow[]>()
+  const blocking = await findOtherConnectorBlockingAsnRows(db, { sourceType, sourceIds, activeConnector })
+  for (const connector of new Set(blocking.map((row) => row.connector))) {
+    const actions = await asnActionsOf(connector)
+    if (!actions) continue
+    const mine = blocking.filter((row) => row.connector === connector)
+    const wanted = new Set(mine.map((row) => row.id))
+    const ids = [...new Set(mine.map((row) => row.sourceId))]
+    const states: Record<string, WmsTransferAsnStateCore> = sourceType === 'PURCHASE_ORDER'
+      ? Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await actions.getPurchaseOrderAsnState(id)] as const)))
+      : await actions.getTransferAsnStates(ids)
+    const connectorLabel = findWmsConnectorLabel(connector) ?? WMS_GENERIC_CONNECTOR_LABEL
+    for (const id of ids) {
+      const rows = (states[id]?.existingAsns ?? []).filter((row) => wanted.has(row.id)).map((row) => ({ ...row, connectorLabel }))
+      bySource.set(id, [...(bySource.get(id) ?? []), ...rows])
+    }
+  }
+  return bySource
+}
+
+function withOtherConnectorRows<T extends { existingAsns: WmsAsnRow[] }>(state: T, rows: WmsAsnRow[] | undefined): T {
+  return rows?.length ? { ...state, existingAsns: [...state.existingAsns, ...rows] } : state
+}
+
 export async function getWmsPurchaseOrderAsnState(poId: string): Promise<WmsPurchaseOrderAsnState> {
   // mintsoft-sync.ts:getMintsoftPurchaseOrderAsnState → requireMintsoftReadAccess() → requirePermission('sync')
   // DECISION: the ASN state on a purchase order is Sync-role only. Warehouse holds purchasing.receive (enough to create an ASN through the action
@@ -102,8 +147,11 @@ export async function getWmsPurchaseOrderAsnState(poId: string): Promise<WmsPurc
   // normal receive flow instead. Documented in help-docs/purchasing.md.
   await requirePermission('sync')
   const resolved = await resolveWmsAsn()
-  if (!resolved.actions) return unsupportedWmsAsnState(resolved.label)
-  return decorateWmsAsnState(await resolved.actions.getPurchaseOrderAsnState(poId), resolved.label)
+  const others = await otherConnectorAsnRows('PURCHASE_ORDER', [poId], resolved.connector)
+  const state = resolved.actions
+    ? decorateWmsAsnState(await resolved.actions.getPurchaseOrderAsnState(poId), resolved.label)
+    : unsupportedWmsAsnState(resolved.label)
+  return withOtherConnectorRows(state, others.get(poId))
 }
 
 export async function getWmsTransferAsnStates(
@@ -112,11 +160,11 @@ export async function getWmsTransferAsnStates(
   // mintsoft-sync.ts:getMintsoftTransferAsnStates → requireMintsoftReadAccess() → requirePermission('sync')
   await requirePermission('sync')
   const resolved = await resolveWmsAsn()
-  if (!resolved.actions) return {}
-  const states = await resolved.actions.getTransferAsnStates(transferIds)
+  const others = await otherConnectorAsnRows('STOCK_TRANSFER', transferIds, resolved.connector)
+  const states = resolved.actions ? await resolved.actions.getTransferAsnStates(transferIds) : {}
   // A transfer booked without a goods-in notice offers no ASN, whatever the connector says (the create below refuses it too).
   const skipGoodsIn = await findSkipWmsGoodsInTransferIds(db, Object.keys(states))
-  return Object.fromEntries(
+  const result = Object.fromEntries(
     Object.entries(states).map(([id, state]) => [
       id,
       decorateWmsAsnState(
@@ -127,6 +175,10 @@ export async function getWmsTransferAsnStates(
       ),
     ]),
   )
+  for (const [id, rows] of others) {
+    result[id] = withOtherConnectorRows(result[id] ?? unsupportedWmsAsnState(resolved.label), rows)
+  }
+  return result
 }
 
 export async function createWmsPurchaseOrderAsn(
@@ -201,8 +253,9 @@ export async function closeWmsAsnShort(
 }
 
 /**
- * Retire a purchase-order ASN reservation no create can reconcile. The gate is the delegate's own
- * (mintsoft-sync.ts:retireMintsoftPurchaseOrderAsnReservation -> requirePermission('purchasing.receive')).
+ * Retire an ASN reservation no create can reconcile. Routed by the connector that OWNS the row, not the active one: the usual reason
+ * it cannot be reconciled is that its warehouse system has been replaced. The gate is the delegate's own (mintsoft-sync.ts:
+ * retireMintsoft{PurchaseOrder,Transfer}AsnReservation), repeated here for the reason the recheck above gives.
  */
 export async function retireWmsAsnReservation(
   asnMapId: unknown,
@@ -210,10 +263,31 @@ export async function retireWmsAsnReservation(
   options?: { confirmNotInWarehouse?: unknown },
 ): Promise<{ success: boolean; error?: string; message?: string; needsConfirmation?: boolean }> {
   await requirePermission('purchasing.receive')
-  const resolved = await resolveWmsAsn()
-  if (!resolved.actions) return asnUnavailable(resolved)
-  if (!resolved.actions.retireAsnReservation) return { success: false, error: 'This warehouse connector does not support retiring an ASN reservation.' }
-  return resolved.actions.retireAsnReservation(asnMapId, reason, options)
+  return retireAsnReservationOf('PURCHASE_ORDER', asnMapId, reason, options)
+}
+
+export async function retireWmsTransferAsnReservation(
+  asnMapId: unknown,
+  reason: unknown,
+  options?: { confirmNotInWarehouse?: unknown },
+): Promise<{ success: boolean; error?: string; message?: string; needsConfirmation?: boolean }> {
+  await requirePermission('stock_control.transfer')
+  return retireAsnReservationOf('STOCK_TRANSFER', asnMapId, reason, options)
+}
+
+async function retireAsnReservationOf(
+  sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER',
+  asnMapId: unknown,
+  reason: unknown,
+  options?: { confirmNotInWarehouse?: unknown },
+) {
+  const row = typeof asnMapId === 'string' && asnMapId
+    ? await db.wmsAsnMap.findFirst({ where: { id: asnMapId, sourceType }, select: { connector: true } })
+    : null
+  if (!row) return { success: false, error: 'There is no unconfirmed ASN reservation to retire here. Reload the page.' }
+  const actions = await asnActionsOf(row.connector)
+  if (!actions?.retireAsnReservation) return { success: false, error: 'This warehouse connector does not support retiring an ASN reservation.' }
+  return actions.retireAsnReservation(sourceType, asnMapId, reason, options)
 }
 
 /**

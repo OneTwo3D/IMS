@@ -549,7 +549,7 @@ const settings = settingsDouble({
   // default written for somebody else's warehouse.
 })
 // The ASN facade asks which transfers are booked without a goods-in notice; none is.
-const dbDouble = Object.assign(settings.client, { stockTransfer: { findMany: async () => [] } })
+const dbDouble = Object.assign(settings.client, { stockTransfer: { findMany: async () => [] }, wmsAsnMap: { findMany: async () => [] } })
 mock.module('@/lib/db', { namedExports: { db: dbDouble, prisma: dbDouble } })
 
 /**

@@ -1,9 +1,9 @@
 /**
- * RETIRING A PURCHASE-ORDER ASN RESERVATION THAT NOTHING CAN RECONCILE.
+ * RETIRING AN ASN RESERVATION THAT NOTHING CAN RECONCILE (purchase order or stock transfer).
  *
  * A pending reservation the warehouse may hold (stamped CREATE_PENDING, or a CREATE_IN_FLIGHT whose claim went stale) refuses manual
- * receipt (po-receipt-asn-guard). The only thing that reconciles it is another ASN create, and the create refuses a missing or
- * inactive warehouse binding (or a disabled connector) before it reaches the reservation. This is the operator's way out, and it is
+ * receipt of a purchase order (po-receipt-asn-guard) and dispatch cancellation of a transfer (transfer-dispatch-cancel-asn). The only
+ * thing that reconciles it is another ASN create, and the create refuses a missing or inactive warehouse binding (or a disabled connector) before it reaches the reservation. This is the operator's way out, and it is
  * ONLY for that state: while the create path is available the reservation is left to it.
  *
  * Remote absence is checked by the action (a network read, so outside the transaction); this module re-decides everything local under
@@ -12,8 +12,8 @@
 
 import type { Prisma } from '@/app/generated/prisma/client'
 import { logActivityInTransaction } from '@/lib/activity-log'
-import { disposePendingAsnReservation } from '@/lib/domain/wms/pending-asn-retirement'
-import { lockPurchaseOrders } from '@/lib/domain/wms/transfer-asn-lock-order'
+import { disposePendingAsnReservation, type PendingAsnParent } from '@/lib/domain/wms/pending-asn-retirement'
+import { lockPurchaseOrders, lockStockTransfers } from '@/lib/domain/wms/transfer-asn-lock-order'
 
 /** How long a CREATE_IN_FLIGHT claim is treated as a create still running (the creators use the same figure). */
 export const ASN_CREATE_IN_FLIGHT_GRACE_MS = 5 * 60 * 1000
@@ -26,7 +26,7 @@ export type StuckAsnReservationShape = {
   updatedAt: Date
 }
 
-/** Is this row a reservation that blocks manual receipt and that only an ASN create would otherwise reconcile? */
+/** Is this row a reservation that blocks manual receipt (or a transfer's dispatch cancellation) and that only an ASN create would otherwise reconcile? */
 export function isStuckAsnReservation(row: StuckAsnReservationShape, now: Date = new Date()): boolean {
   if (row.closedAt !== null || !row.externalAsnId.startsWith('pending:')) return false
   if (row.status === 'CREATE_PENDING') return row.remoteCreateAttemptedAt !== null
@@ -51,29 +51,55 @@ export type RetireStuckAsnReservationResult =
 
 export const STUCK_ASN_RESERVATION_CHANGED = 'This ASN reservation changed while you were retiring it. Reload the purchase order and check it again.'
 
-export async function retireStuckPurchaseOrderAsnReservation(
+/**
+ * The order or transfer behind a reservation: its reference and the warehouse the ASN delivers to. `error` = nothing here to retire
+ * (a transfer that is no longer in transit has no dispatch left to cancel, and its ASN create would refuse it too).
+ */
+export async function readStuckAsnParent(
+  client: Pick<Prisma.TransactionClient, 'purchaseOrder' | 'stockTransfer'>,
+  parent: PendingAsnParent,
+): Promise<{ reference: string; warehouseId: string | null } | { error: string }> {
+  if (parent.kind === 'PURCHASE_ORDER') {
+    const po = await client.purchaseOrder.findUnique({ where: { id: parent.id }, select: { reference: true, destinationWarehouseId: true } })
+    return po ? { reference: po.reference, warehouseId: po.destinationWarehouseId } : { error: 'Purchase order not found.' }
+  }
+  const transfer = await client.stockTransfer.findUnique({ where: { id: parent.id }, select: { reference: true, toWarehouseId: true, status: true } })
+  if (!transfer) return { error: 'Transfer not found.' }
+  if (transfer.status !== 'IN_TRANSIT') return { error: 'This transfer is no longer in transit, so there is no reservation to retire for it.' }
+  return { reference: transfer.reference, warehouseId: transfer.toWarehouseId }
+}
+
+export const activeBindingRefusal = (parent: PendingAsnParent) =>
+  'The destination warehouse has an active Mintsoft binding. Use Create ASN instead: it finds or replaces this reservation.'
+  + (parent.kind === 'STOCK_TRANSFER' ? ' (The button is on the transfer\'s ASN dialog.)' : '')
+
+export async function retireStuckAsnReservation(
   tx: Prisma.TransactionClient,
   input: {
-    poId: string
+    parent: PendingAsnParent
     asnMapId: string
     /** What the row said when the warehouse was looked up: a create that claimed it since then writes a new stamp. */
     observed: { status: string; remoteCreateAttemptedAt: Date | null }
-    pluginEnabled: boolean
+    /** Read here, under the parent's lock: the connector can be switched back on after the action's own check. */
+    isPluginEnabled: () => Promise<boolean>
     now: Date
     audit: { userId: string | null; reason: string; remoteCheck: 'verified_absent' | 'operator_confirmed'; remoteCheckDetail: string | null }
   },
 ): Promise<RetireStuckAsnReservationResult> {
-  // Step 2b first: the ASN creators, the book-in, the alignment and the manual receipt all take this row before anything of the ASN.
-  await lockPurchaseOrders(tx, [input.poId])
+  const { parent } = input
+  // Step 2 first: the ASN creators, the book-in, the alignment, the manual receipt and the dispatch cancel all take this row before
+  // anything of the ASN.
+  if (parent.kind === 'PURCHASE_ORDER') await lockPurchaseOrders(tx, [parent.id])
+  else await lockStockTransfers(tx, [parent.id])
 
-  const po = await tx.purchaseOrder.findUnique({ where: { id: input.poId }, select: { reference: true, destinationWarehouseId: true } })
-  if (!po) return { kind: 'refused', error: 'Purchase order not found.' }
-  if (input.pluginEnabled && await hasActiveMintsoftBinding(tx, po.destinationWarehouseId)) {
-    return { kind: 'refused', error: 'The destination warehouse has an active Mintsoft binding. Use Create ASN instead: it finds or replaces this reservation.' }
+  const source = await readStuckAsnParent(tx, parent)
+  if ('error' in source) return { kind: 'refused', error: source.error }
+  if (await input.isPluginEnabled() && await hasActiveMintsoftBinding(tx, source.warehouseId)) {
+    return { kind: 'refused', error: activeBindingRefusal(parent) }
   }
 
   const row = await tx.wmsAsnMap.findFirst({
-    where: { id: input.asnMapId, connector: 'mintsoft', sourceType: 'PURCHASE_ORDER', sourceId: input.poId },
+    where: { id: input.asnMapId, connector: 'mintsoft', sourceType: parent.kind, sourceId: parent.id },
     select: {
       externalAsnId: true, status: true, closedAt: true, remoteCreateAttemptedAt: true, updatedAt: true,
       lines: { select: { sourceLineId: true, sku: true, expectedQty: true }, orderBy: [{ id: 'asc' }] },
@@ -82,7 +108,7 @@ export async function retireStuckPurchaseOrderAsnReservation(
   if (!row || !isStuckAsnReservation(row, input.now)) return { kind: 'refused', error: STUCK_ASN_RESERVATION_CHANGED }
 
   const disposal = await disposePendingAsnReservation(tx, {
-    parent: { kind: 'PURCHASE_ORDER', id: input.poId },
+    parent,
     asnMapId: input.asnMapId,
     // Re-applied under the header lock, so a claim (a single UPDATE of this row) that won the race makes this match nothing.
     reservationWhere: {
@@ -95,15 +121,15 @@ export async function retireStuckPurchaseOrderAsnReservation(
   })
   if (disposal === 'absent') return { kind: 'refused', error: STUCK_ASN_RESERVATION_CHANGED }
 
-  // In the same transaction: the record of who released the receipt block, and on what evidence, cannot be lost.
+  // In the same transaction: the record of who released the block, and on what evidence, cannot be lost.
   await logActivityInTransaction(tx, {
     userId: input.audit.userId,
-    entityType: 'PURCHASE_ORDER',
-    entityId: input.poId,
+    entityType: parent.kind,
+    entityId: parent.id,
     tag: 'sync',
     action: 'mintsoft_asn_reservation_retired',
     level: 'WARNING',
-    description: `Retired the unconfirmed Mintsoft ASN reservation on ${po.reference} `
+    description: `Retired the unconfirmed Mintsoft ASN reservation on ${source.reference} `
       + (input.audit.remoteCheck === 'verified_absent'
         ? '(Mintsoft was checked and holds no ASN for it)'
         : '(NOT checked in Mintsoft: an administrator confirmed there is no ASN)')

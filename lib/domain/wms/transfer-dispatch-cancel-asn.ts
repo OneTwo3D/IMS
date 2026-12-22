@@ -88,7 +88,10 @@ export async function closeTransferAsnsForDispatchCancel(
   if (blocking.length > 0) {
     throw new TransferAsnBlocksDispatchCancelError(
       `Cannot cancel the dispatch of ${input.transferReference}: warehouse ASN ${blocking.map((a) => `${a.externalAsnId} (${a.status})`).join(', ')} may already hold or have booked these goods. `
-      + 'Do not cancel the dispatch yet: if the warehouse has received units, complete the transfer receipt for what arrived (use Recheck booked-in on the transfer so IMS books it in); if its create is still in flight or a receipt event is waiting, wait for it to settle or resolve that event under WMS inbound events, then cancel the dispatch.',
+      + 'Do not cancel the dispatch yet: if the warehouse has received units, complete the transfer receipt for what arrived (use Recheck booked-in on the transfer so IMS books it in); if its create is still in flight or a receipt event is waiting, wait for it to settle or resolve that event under WMS inbound events, then cancel the dispatch.'
+      + (blocking.some((a) => a.status === 'CREATE_PENDING' || a.status === 'CREATE_IN_FLIGHT')
+        ? ' An unconfirmed ASN whose warehouse connection has been removed or switched off can be retired in the transfer\'s ASN dialog.'
+        : ''),
     )
   }
 

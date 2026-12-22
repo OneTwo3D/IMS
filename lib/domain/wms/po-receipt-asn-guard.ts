@@ -89,7 +89,7 @@ export function liveAsnRefusalMessage(poReference: string, blocks: readonly Live
     + 'Book these goods in through the ASN (use Recheck booked-in once the warehouse has booked them) so the stock is added once. '
     + 'Lines without an open ASN can still be received here.'
     + (blocks.some((b) => b.status === 'CREATE_PENDING' || b.status === 'CREATE_IN_FLIGHT')
-      ? ' An unconfirmed ASN whose warehouse connection has been removed can be retired in the order\'s ASN table.'
+      ? ' An unconfirmed ASN whose warehouse connection has been removed or switched off can be retired in the order\'s ASN table.'
       : '')
 }
 
