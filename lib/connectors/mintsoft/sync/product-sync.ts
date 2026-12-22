@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'crypto'
 import { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import type { WmsDiscrepancyCategory } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { findBarcodeTwin, lockProductBarcodes } from '@/lib/products/barcode-lock'
+import { barcodeVariants } from '@/lib/products/scan-code'
 import { logActivity } from '@/lib/activity-log'
 import { recordWmsMutationEvent } from '@/lib/domain/wms/mutation-audit'
 import { isDeclarableCn8, normalizeCn8 } from '@/lib/trade/cn-validate'
@@ -912,7 +914,7 @@ async function createBarcodeBackfillAudit(params: {
 async function getBarcodeOwner(barcode: string, excludeProductId: string) {
   return db.product.findFirst({
     where: {
-      barcode,
+      barcode: { in: barcodeVariants(barcode) },
       NOT: { id: excludeProductId },
     },
     select: {
@@ -968,11 +970,15 @@ async function updateIdentifiersIfUnchanged(
   context: ProductSyncContext,
   expected: PlannedIdentifiers,
   data: { barcode?: string; mpn?: string },
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const result = await db.product.updateMany({
+): Promise<{ ok: true } | { ok: false; message: string; barcodeTwin?: true }> {
+  const write = (client: Pick<Prisma.TransactionClient, 'product'>) => client.product.updateMany({
     where: { id: context.product.id, barcode: expected.barcode, mpn: expected.mpn },
     data,
   })
+  const result = data.barcode
+    ? await writeBarcodeUnlessTwin(context.product.id, data.barcode, write)
+    : await write(db)
+  if (result === 'twin') return { ok: false, message: '', barcodeTwin: true }
   if (result.count > 0) return { ok: true }
   const fresh = await db.product.findUnique({ where: { id: context.product.id }, select: { barcode: true, mpn: true } })
   const message = `IMS barcode/MPN changed (now barcode ${fresh?.barcode ?? '(none)'}, MPN ${fresh?.mpn ?? '(none)'}) while the Mintsoft sync was running; nothing was backfilled from Mintsoft. It is re-planned on the next run.`
@@ -988,6 +994,19 @@ async function updateIdentifiersIfUnchanged(
   return { ok: false, message }
 }
 
+/** A barcode write under the lock every `Product.barcode` writer takes. 'twin': another product has the code's other spelling. */
+async function writeBarcodeUnlessTwin<T>(
+  productId: string,
+  barcode: string,
+  write: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T | 'twin'> {
+  return db.$transaction(async (tx) => {
+    await lockProductBarcodes(tx, [barcode])
+    if (await findBarcodeTwin(tx, barcode, productId)) return 'twin' as const
+    return write(tx)
+  })
+}
+
 async function backfillBarcodeFromMintsoft(context: ProductSyncContext, barcode: string, alsoSet: { mpn?: string } = {}, expected?: PlannedIdentifiers): Promise<{
   ok: true
 } | {
@@ -995,25 +1014,30 @@ async function backfillBarcodeFromMintsoft(context: ProductSyncContext, barcode:
   message: string
 }> {
   try {
+    let twin = false
     if (expected) {
       const guarded = await updateIdentifiersIfUnchanged(context, expected, { barcode, ...alsoSet })
-      if (!guarded.ok) return guarded
+      if (!guarded.ok && !guarded.barcodeTwin) return guarded
+      twin = !guarded.ok
     } else {
-      await db.product.update({
+      twin = await writeBarcodeUnlessTwin(context.product.id, barcode, (tx) => tx.product.update({
         where: { id: context.product.id },
         data: { barcode, ...alsoSet },
-      })
+      })) === 'twin'
     }
 
-    await createBarcodeBackfillAudit({
-      scopes: context.scopes,
-      productId: context.product.id,
-      sku: context.product.sku,
-      barcode,
-    })
-    await resolveProductDiscrepancy(context.scopes, context.product.id, 'BARCODE_CONFLICT')
+    // A twin is reported like any other barcode another product holds, below.
+    if (!twin) {
+      await createBarcodeBackfillAudit({
+        scopes: context.scopes,
+        productId: context.product.id,
+        sku: context.product.sku,
+        barcode,
+      })
+      await resolveProductDiscrepancy(context.scopes, context.product.id, 'BARCODE_CONFLICT')
 
-    return { ok: true }
+      return { ok: true }
+    }
   } catch (error) {
     if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
       throw error

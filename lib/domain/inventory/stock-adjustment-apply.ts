@@ -11,6 +11,7 @@ import {
   buildStockMovementValueFieldsFromConsumed,
 } from '@/lib/domain/inventory/stock-movement-value'
 import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
+import { claimRequestId } from '@/lib/domain/inventory/request-claim'
 import { businessDateYmd } from '@/lib/business-date'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -270,6 +271,8 @@ export async function applyStockAdjustment({
   // an adjustment that wrote nothing. (Taken before any sales_orders / stock_levels lock, and only ever
   // contended by the same key, so it cannot join a lock cycle.)
   if (idempotencyKey) {
+    // A request-once token may name only one kind of stock write. Before the key lock: the claim is the first lock.
+    if (idempotencyToken && tokenBooksOnce) await claimRequestId(tx, idempotencyToken, 'scrap')
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`stock-adjustment-key:${idempotencyKey}`}, 0))`
     const replay = await findReplayedAdjustment()
     if (replay) return replay

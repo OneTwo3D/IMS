@@ -8,6 +8,7 @@ import { assertNoPendingDeletion, pendingDeletionError, PendingDocumentDeletionE
 import { type MoneyLike, assertPoApprovedForSend, PoApprovalRequiredError, approvalSpendBase, CLEARED_APPROVAL, editInvalidatesApproval, evaluatePoApproval, PO_APPROVAL_FACTS_SELECT, PO_APPROVAL_SELF_MESSAGE, PO_APPROVAL_CREATOR_UNKNOWN_MESSAGE, PO_APPROVAL_STATUSES_OPEN_FOR_APPROVAL, PO_APPROVAL_THRESHOLD_SETTING_KEY, approverIsRequester, readApprovalThreshold, validateApprovalThresholdInput } from '@/lib/domain/purchasing/po-approval'
 import { effectiveLineEta, parseLineEtaInput } from '@/lib/domain/purchasing/line-eta'
 import { assertNoLiveAsnForReceipt, ManualReceiptRefusedByLiveAsnError } from '@/lib/domain/wms/po-receipt-asn-guard'
+import { claimRequestId } from '@/lib/domain/inventory/request-claim'
 import { manualReceiptKey, matchCommittedPoReceipt } from '@/lib/domain/purchasing/receipt-replay'
 import { resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
 import { billTaxCodeDisagreementMessage, billTaxCodeDisagreements, inactiveBillRatesMessage, inactiveOrderRateMessage, inactiveOrderRateName, resolveOrderRateTaxCode, type OrderRateCandidate } from '@/lib/domain/purchasing/order-rate-tax-code'
@@ -3138,6 +3139,9 @@ export async function receivePurchaseOrder(
     }
     const receiptInstant = system?.systemImportToken === SYSTEM_IMPORT && options?.receiptAt instanceof Date && !Number.isNaN(options.receiptAt.getTime()) ? options.receiptAt : new Date()
     const receiptResult = await db.$transaction(async (tx) => {
+      // A scanner requestId may name only one kind of stock write. Before the PO row lock: the claim is the first lock.
+      if (idempotencyToken && options?.bindTokenToPayload) await claimRequestId(tx, idempotencyToken, 'receipt')
+
       // Lock the PO row to prevent concurrent receipts from over-receiving
       await tx.$queryRaw`SELECT id FROM purchase_orders WHERE id = ${id} FOR UPDATE`
 

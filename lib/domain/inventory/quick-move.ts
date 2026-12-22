@@ -1,5 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
+import { claimRequestId } from '@/lib/domain/inventory/request-claim'
 import { logActivity } from '@/lib/activity-log'
 import { enqueueStockSync } from '@/lib/shopping'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
@@ -194,6 +195,7 @@ export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult>
   for (let attempt = 1; attempt <= MAX_REFERENCE_ATTEMPTS; attempt++) {
     try {
       created = await db.$transaction(async (tx) => {
+        await claimRequestId(tx, requestKey, 'move')
         const transfer = await tx.stockTransfer.create({
           data: {
             reference: makeReference(),

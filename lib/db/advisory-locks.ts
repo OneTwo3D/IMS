@@ -495,8 +495,15 @@ export const SESSION_LOCK_SPACE_PROBE_NAMESPACE = SESSION_LOCK_SPACE_PROBE_NAMES
  */
 export const PRODUCT_BARCODE_LOCK_NAMESPACE = 411_220_893
 
+/**
+ * One scanner `requestId`, whatever kind of stock write it names (lib/domain/inventory/request-claim.ts). The second int is
+ * `hashtext` of the id. Always the FIRST lock of its transaction.
+ */
+export const REQUEST_ID_CLAIM_LOCK_NAMESPACE = 411_220_894
+
 export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
   PRODUCT_BARCODE_LOCK_NAMESPACE,
+  REQUEST_ID_CLAIM_LOCK_NAMESPACE,
   WC_PRODUCT_WRITE_LOCK_NAMESPACE,
   DISPATCH_SWEEP_LOCK_NAMESPACE,
   ORDER_PUSH_SWEEP_LOCK_NAMESPACE,

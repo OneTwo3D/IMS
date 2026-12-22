@@ -152,7 +152,7 @@ test('every writer locks BEFORE the read it relies on (o3d-42hw)', async () => {
   // Window sized generously on purpose: too tight and indexOf returns -1, which trips the
   // existence assertion rather than silently passing — but widening beats re-tuning it on
   // every edit.
-  const editBody = source.slice(editStart, editStart + 3200)
+  const editBody = source.slice(editStart, editStart + 3800)
   const editLockAt = editBody.indexOf('lockProductSkusForWrite')
   const revalidateAt = editBody.indexOf('validateProductStructureChange')
   assert.ok(editLockAt !== -1 && revalidateAt !== -1, 'the editor must lock and re-validate')
@@ -225,7 +225,7 @@ test('the CSV rename defaults omitted columns from the LOCKED read, not the snap
   // drop its external mapping.
   const source = await readFile(IMPORT_ACTIONS, 'utf8')
   const renameAt = source.indexOf('lockProductSkusForWrite(tx, [sku, existingProduct.sku])')
-  const body = source.slice(renameAt, renameAt + 2600)
+  const body = source.slice(renameAt, renameAt + 3200)
 
   const validateAt = body.indexOf('validateProductStructureChange(')
   assert.notEqual(validateAt, -1, 'the rename must re-validate under the locks')

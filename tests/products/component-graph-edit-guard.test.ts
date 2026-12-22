@@ -609,7 +609,7 @@ test('o3d-4kfh r6 (finding 1): all six graph-mutation sites bump the version aft
       label: 'CSV row update (KIT-ness)',
       source: importSource,
       anchor: 'const outcome: RenameOutcome = await db.$transaction',
-      length: 6200,
+      length: 6800,
       write: 'await tx.product.update(',
     },
     {

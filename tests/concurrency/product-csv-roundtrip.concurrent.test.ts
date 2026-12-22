@@ -65,21 +65,42 @@ test(
 
       assert.equal(rc.updatedAt.getTime(), bystander.updatedAt.getTime(), 'a product the file did not name is untouched')
 
-      // A batch that violates a constraint (duplicate barcode, raced past the preflight) rolls back whole.
-      const before = await db.product.findUniqueOrThrow({ where: { id: b.id } })
+      const nameColumn = { key: 'name', label: 'Name', group: 'Basics', kind: 'text', nullable: false, requires: null, field: 'name' } as const
+      const barcodeColumn = { key: 'barcode', label: 'Barcode', group: 'Identifiers', kind: 'text', nullable: true, requires: null, field: 'barcode' } as const
+      const rename = (to: string) => ({ column: 'name', label: 'Name', field: 'name', from: '', to, value: to })
+      const setBarcode = (to: string) => ({ column: 'barcode', label: 'Barcode', field: 'barcode', from: '', to, value: to })
+      const read = (id: string) => db.product.findUniqueOrThrow({ where: { id } })
+
+      // A batch that violates a constraint rolls back whole: one new barcode given to two rows, which only the unique index sees here
+      // (the plan refuses it earlier).
+      const before = await read(b.id)
       await assert.rejects(store.writeBatch([
-        { id: b.id, sku: b.sku, expectedUpdatedAt: before.updatedAt, changes: [{ column: 'name', label: 'Name', field: 'name', from: '', to: 'X', value: 'X' }] },
-        { id: bystander.id, sku: bystander.sku, expectedUpdatedAt: bystander.updatedAt, changes: [{ column: 'barcode', label: 'Barcode', field: 'barcode', from: '', to: `${tag}-bc`, value: `${tag}-bc` }] },
-      ], [{ key: 'name', label: 'Name', group: 'Basics', kind: 'text', nullable: false, requires: null, field: 'name' }, { key: 'barcode', label: 'Barcode', group: 'Identifiers', kind: 'text', nullable: true, requires: null, field: 'barcode' }]))
-      assert.equal((await db.product.findUniqueOrThrow({ where: { id: b.id } })).name, before.name)
+        { id: b.id, sku: b.sku, expectedUpdatedAt: before.updatedAt, changes: [rename('X'), setBarcode(`${tag}-dup`)] },
+        { id: bystander.id, sku: bystander.sku, expectedUpdatedAt: bystander.updatedAt, changes: [setBarcode(`${tag}-dup`)] },
+      ], [nameColumn, barcodeColumn]), /unique|23505/i)
+      assert.equal((await read(b.id)).name, before.name)
+      assert.equal((await read(b.id)).barcode, null)
+      assert.equal((await read(bystander.id)).barcode, null)
+
+      // A barcode another product took after the plan was made refuses only the row that wants it; the other rows are written.
+      const raced = await store.writeBatch([
+        { id: b.id, sku: b.sku, expectedUpdatedAt: before.updatedAt, changes: [rename('Landed')] },
+        { id: bystander.id, sku: bystander.sku, expectedUpdatedAt: bystander.updatedAt, changes: [setBarcode(`${tag}-bc`)] },
+      ], [nameColumn, barcodeColumn])
+      assert.equal(raced.written, 1)
+      assert.deepEqual(raced.staleIds, [])
+      assert.deepEqual(raced.barcodeConflicts?.map((conflict) => conflict.id), [bystander.id])
+      assert.ok(raced.barcodeConflicts?.[0].message.includes(a.sku), 'the message names the product that has the barcode')
+      assert.equal((await read(b.id)).name, 'Landed')
+      assert.equal((await read(bystander.id)).barcode, null)
 
       // The version guard: a row whose updatedAt moved on since the plan read it is skipped, not overwritten.
       const fresh = await db.product.findUniqueOrThrow({ where: { id: b.id } })
       const outcome = await store.writeBatch([
         { id: b.id, sku: b.sku, expectedUpdatedAt: new Date(fresh.updatedAt.getTime() - 5_000), changes: [{ column: 'name', label: 'Name', field: 'name', from: '', to: 'Stale', value: 'Stale' }] },
       ], [{ key: 'name', label: 'Name', group: 'Basics', kind: 'text', nullable: false, requires: null, field: 'name' }])
-      assert.deepEqual(outcome, { written: 0, staleIds: [b.id] })
-      assert.equal((await db.product.findUniqueOrThrow({ where: { id: b.id } })).name, before.name)
+      assert.deepEqual(outcome, { written: 0, staleIds: [b.id], barcodeConflicts: [] })
+      assert.equal((await db.product.findUniqueOrThrow({ where: { id: b.id } })).name, 'Landed')
     } finally {
       await db.product.deleteMany({ where: { sku: { startsWith: tag } } })
       await db.productCategory.deleteMany({ where: { id: cat.id } })
