@@ -45,6 +45,9 @@ export type FixtureOrder = {
   expectation: FixtureExpectation
   /** Why this order is in the set; printed in the report. */
   note: string
+  /** Invoice holds and unmapped WooCommerce rate ids this order causes ON PURPOSE; anything undeclared turns the rehearsal RED. */
+  expectedHeldInvoiceActions?: string[]
+  expectedUnmappedRateIds?: number[]
 }
 
 type LineSpec = { sku: string; qty: number; unitMinor: number; rateId?: number; name?: string; productId?: number; taxClass?: string }
@@ -270,7 +273,7 @@ function named(): FixtureOrder[] {
     o({ id: 5011, status: 'processing', createdOffsetMinutes: 11, customerId: 86, pricesIncludeTax: true, lines: [{ sku: SKU_PLENTY, qty: 3, unitMinor: 1667 }], shipping: { title: 'Flat rate', minor: 499 } }, 'imports', 'Store that enters prices inclusive of tax (prices_include_tax true).'),
     o({ id: 5012, status: 'processing', createdOffsetMinutes: 12, customerId: 87, lines: [{ sku: SKU_STOCKED, qty: 50, unitMinor: 1000 }] }, 'imports-with-unallocatable-lines', 'Bigger than the stock IMS holds for the SKU: imports, cannot be fully allocated.'),
     o({ id: 5013, status: 'processing', createdOffsetMinutes: 13, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000 }], noTaxOnLines: true, customerNote: 'Zero-rated export, no VAT lines' }, 'imports', 'Guest order with no tax lines at all.'),
-    o({ id: 5014, status: 'processing', createdOffsetMinutes: 14, customerId: 88, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000, rateId: WC_RATE_UNMAPPED }], shipping: { title: 'Flat rate', minor: 499, rateId: WC_RATE_UNMAPPED } }, 'imports', 'Taxed at a WooCommerce rate id IMS has no mapping for: imports, and IMS resolves the rate itself from the product category and destination.'),
+    { ...o({ id: 5014, status: 'processing', createdOffsetMinutes: 14, customerId: 88, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000, rateId: WC_RATE_UNMAPPED }], shipping: { title: 'Flat rate', minor: 499, rateId: WC_RATE_UNMAPPED } }, 'imports', 'Taxed at a WooCommerce rate id IMS has no mapping for: imports, and IMS resolves the rate itself from the product category and destination.'), expectedHeldInvoiceActions: ['wc_invoice_tax_does_not_reconcile'], expectedUnmappedRateIds: [WC_RATE_UNMAPPED] },
     o({ id: 5015, status: 'pending', createdOffsetMinutes: 15, lines: [{ sku: SKU_UNSTOCKED, qty: 2, unitMinor: 1500 }], paid: false, paymentMethod: 'bacs' }, 'imports-with-unallocatable-lines', 'Pending-payment guest order for the SKU IMS holds but has no stock of.'),
     // Statuses the owner decision abandons: present in the store, never asked for.
     o({ id: 5101, status: 'completed', createdOffsetMinutes: -60, customerId: 77, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000 }] }, 'abandoned-by-status', 'Completed before the cut-over: not imported by design.'),

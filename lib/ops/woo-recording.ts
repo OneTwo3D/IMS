@@ -15,10 +15,15 @@
  *   - unknown top-level strings: placeholders (a plugin that adds a field cannot leak through it).
  *
  * `assertNoPersonalData` then searches the finished JSON for every personal value it was given and THROWS if one survived,
- * which is what makes the redaction a checked property and not a hope.
+ * which is what makes the redaction a checked property and not a hope. The billing / shipping `state` is free text in
+ * WooCommerce for many countries, so only a region code from a fixed list is kept (see `regionCodeOrBlank`).
+ *
+ * A coupon line's `coupon_info` is rebuilt, not copied: the importer needs its discount type to tell a discount from store
+ * credit (see `redactCouponInfo`).
  */
 import { createHmac, randomBytes } from 'node:crypto'
 
+import { WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE, WC_UNMODELLED_CREDIT_META_KEYS, isReadableZeroCreditRecord, wcCouponTextSaysStoreCredit } from '../connectors/woocommerce/sync/coupon-classification.ts'
 import type { WcFullOrder } from '../connectors/woocommerce/sync/types.ts'
 
 export const WOO_RECORDING_SCHEMA = 1
@@ -78,6 +83,26 @@ function hashed(ctx: RedactionContext, kind: string, value: string): string {
   return createHmac('sha256', ctx.salt).update(`${kind}\0${value.trim().toLowerCase()}`).digest('hex').slice(0, 10)
 }
 
+/**
+ * The only `state` values a recording keeps: WooCommerce region codes, per country, that the store's tax rates can turn on. The import
+ * itself only copies the state to the address county (tax is resolved by rate id and destination country), so anything else - every
+ * typed county or town, whatever the country - is recorded blank, which the import accepts. Never derived from the customer's data.
+ */
+const KEPT_REGION_CODES: Readonly<Record<string, ReadonlySet<string>>> = Object.fromEntries(Object.entries({
+  US: 'AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY AA AE AP',
+  CA: 'AB BC MB NB NL NT NS NU ON PE QC SK YT',
+  AU: 'ACT NSW NT QLD SA TAS VIC WA',
+  PT: 'PT-01 PT-02 PT-03 PT-04 PT-05 PT-06 PT-07 PT-08 PT-09 PT-10 PT-11 PT-12 PT-13 PT-14 PT-15 PT-16 PT-17 PT-18 PT-20 PT-30',
+  // The Canary Islands, Ceuta and Melilla are outside the EU VAT area.
+  ES: 'TF GC CE ML',
+}).map(([country, codes]) => [country, new Set(codes.split(' '))]))
+
+function regionCodeOrBlank(country: unknown, state: unknown): string {
+  if (typeof country !== 'string' || typeof state !== 'string') return ''
+  const code = state.trim().toUpperCase()
+  return KEPT_REGION_CODES[country.trim().toUpperCase()]?.has(code) ? code : ''
+}
+
 function redactAddress(ctx: RedactionContext, address: Record<string, unknown> | undefined, orderId: number): Record<string, unknown> {
   const a = address ?? {}
   for (const key of ['first_name', 'last_name', 'company', 'address_1', 'address_2', 'city', 'postcode', 'phone', 'email']) noteAndRemember(ctx, a[key])
@@ -88,7 +113,7 @@ function redactAddress(ctx: RedactionContext, address: Record<string, unknown> |
     address_1: a.address_1 ? '1 Fixture Street' : '',
     address_2: '',
     city: a.city ? 'Fixtureville' : '',
-    state: typeof a.state === 'string' ? a.state : '',
+    state: regionCodeOrBlank(a.country, a.state),
     postcode: a.postcode ? 'FX1 1AA' : '',
     country: typeof a.country === 'string' ? a.country : '',
   }
@@ -113,6 +138,8 @@ function redactMeta(ctx: RedactionContext, meta: unknown, kept: (key: string) =>
   return meta.map((entry, index) => {
     const m = (entry ?? {}) as { id?: unknown; key?: unknown; value?: unknown }
     const key = typeof m.key === 'string' ? m.key : ''
+    // An unmodelled store-credit record must not turn into a harmless zero: anything but a readable zero stays unreadable, so it is still refused.
+    if (WC_UNMODELLED_CREDIT_META_KEYS.includes(key)) return { id: index + 1, key, value: isReadableZeroCreditRecord(m.value) ? 0 : 'redacted' }
     return { id: index + 1, key, value: kept(key) ? (m.value as Json) : placeholderOfType(m.value) }
   })
 }
@@ -123,6 +150,41 @@ const KEPT_TOP_STRINGS = new Set([
   'payment_method', 'payment_method_title', 'created_via', 'date_created', 'date_modified', 'date_completed', 'date_paid',
   'date_created_gmt', 'date_modified_gmt', 'date_completed_gmt', 'date_paid_gmt', 'lang', 'currency_symbol',
 ])
+
+/** Coupon discount types that are kept verbatim: the ones the importer's classifier knows by name. */
+const KEPT_COUPON_TYPES: ReadonlySet<string> = new Set([...WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE])
+
+/** A type the importer knows is kept; any other text becomes a fixed word that the importer's classifier reads the same way. */
+function redactCouponType(type: string, placeholders: Map<string, string>): string {
+  if (type === '' || KEPT_COUPON_TYPES.has(type)) return type
+  let placeholder = placeholders.get(type)
+  if (placeholder === undefined) {
+    const word = wcCouponTextSaysStoreCredit('', type) ? 'store_credit' : 'unrecognised_type'
+    placeholder = placeholders.size === 0 ? word : `${word}_${placeholders.size + 1}`
+    placeholders.set(type, placeholder)
+  }
+  return placeholder
+}
+
+/**
+ * `coupon_info` is WooCommerce's `[id, code, discount_type, amount]` (a JSON string). It is REBUILT from those four slots: the coupon id and
+ * code are replaced, the type is kept only when the importer knows it (any other text becomes a fixed word that classifies the same way),
+ * the amount only when it is a plain non-negative number, and anything after the fourth slot is dropped. `placeholders` is shared by the line's
+ * records, so two that named different types still differ. A value that is not such an array
+ * becomes the ordinary placeholder, which the importer refuses as unreadable.
+ */
+function redactCouponInfo(value: unknown, couponId: number, code: string, placeholders: Map<string, string>): Json {
+  let parsed: unknown = value
+  if (typeof value === 'string') {
+    try { parsed = JSON.parse(value) } catch { return placeholderOfType(value) }
+  }
+  if (!Array.isArray(parsed) || parsed.length < 3) return placeholderOfType(value)
+  const [, , type, amount] = parsed as unknown[]
+  const keptType: Json = type === null ? null : typeof type !== 'string' ? 0 : redactCouponType(type.trim(), placeholders)
+  const rebuilt: Json[] = [couponId, code, keptType]
+  if (parsed.length > 3) rebuilt.push((typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) || (typeof amount === 'string' && /^\d+(\.\d+)?$/.test(amount)) ? (amount as Json) : 0)
+  return typeof value === 'string' ? JSON.stringify(rebuilt) : rebuilt
+}
 
 function redactLine<T extends Record<string, unknown>>(line: T, id: number): T {
   const out: Record<string, unknown> = { ...line, id }
@@ -174,8 +236,19 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
   const lines = (list: unknown, kind: 'line' | 'shipping' | 'fee' | 'coupon' | 'refund'): Json[] =>
     (Array.isArray(list) ? list : []).map((entry) => {
       const item = redactLine(entry as Record<string, unknown>, (nextLineId += 1)) as Record<string, unknown>
-      item.meta_data = redactMeta(ctx, item.meta_data, keepItemMeta)
-      if (kind === 'coupon') item.code = `COUPON${nextLineId}`
+      const rawMeta = item.meta_data
+      const rawCode = String(item.code ?? '')
+      item.meta_data = redactMeta(ctx, rawMeta, keepItemMeta)
+      if (kind === 'coupon') {
+        const code = `COUPON${nextLineId}`
+        item.code = code
+        const placeholders = new Map<string, string>()
+        item.meta_data = (item.meta_data as Array<{ key: string; value: Json }>).map((m, i) =>
+          m.key === 'coupon_info' ? { ...m, value: redactCouponInfo((rawMeta as Array<{ value?: unknown }>)[i]?.value, nextLineId, code, placeholders) } : m)
+        // The classifier searches the code and every record for store-credit words. Where the original had them in the code, or in a value
+        // that was blanked, the replaced code carries a fixed marker, so a replay refuses what the store would refuse.
+        if (wcCouponTextSaysStoreCredit(rawCode, []) || (wcCouponTextSaysStoreCredit(rawCode, rawMeta) && !wcCouponTextSaysStoreCredit(code, item.meta_data))) item.code = `${code}-STORE_CREDIT`
+      }
       if (kind === 'refund') { item.reason = ''; item.refund_total = item.refund_total ?? item.total }
       return item as Json
     })
@@ -193,8 +266,9 @@ export function assertNoPersonalData(ctx: RedactionContext, serialised: string):
   const hay = serialised.toLowerCase()
   for (const needle of ctx.personal) {
     // Product catalogue words are not personal, and a customer note or a name that is also a public word cannot be separated here:
-    // the scan errs on the side of refusing.
-    if (hay.includes(needle.toLowerCase())) throw new Error(`personal data survived redaction (a ${needle.length}-character value; refusing to store the recording)`)
+    // the scan errs on the side of refusing. A value with a quote, backslash or line break appears ESCAPED in JSON, so both forms are sought.
+    const plain = needle.toLowerCase()
+    if (hay.includes(plain) || hay.includes(JSON.stringify(plain).slice(1, -1))) throw new Error(`personal data survived redaction (a ${needle.length}-character value; refusing to store the recording)`)
   }
 }
 

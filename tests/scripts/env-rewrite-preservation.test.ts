@@ -974,6 +974,7 @@ const NOT_CARRIED: Record<string, string> = {
   REHEARSAL_SEED_USD_RATE: 'rehearsal tooling',
   REHEARSAL_RECORDING: 'rehearsal tooling',
   REHEARSAL_ACCOUNTING: 'rehearsal tooling',
+  REHEARSAL_TAX_MAP: 'rehearsal tooling: the --tax-map entries, handed by scripts/rehearse-woo-import.ts to its own driver child against the throwaway database',
   WOO_URL: 'recorder tooling (scripts/record-woo-store.ts reads its own mode-600 env file, never the process environment of a deployment)',
   WOO_CONSUMER_KEY: 'recorder tooling (see WOO_URL)',
   WOO_CONSUMER_SECRET: 'recorder tooling (see WOO_URL)',

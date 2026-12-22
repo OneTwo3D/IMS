@@ -98,6 +98,14 @@ import {
   type WooStepId,
   assessDeploymentStatuses,
   assessIdempotency,
+  assessInvoicesAndTaxRates,
+  HELD_INVOICE_ACTIONS,
+  INVOICE_AWAITING_NUMBER_ACTION,
+  SUBSTITUTED_TAX_ACTIONS,
+  STORE_CREDIT_NOT_RELEASABLE_GATE,
+  STORE_CREDIT_NOT_RELEASABLE_GUIDANCE,
+  parseTaxMap,
+  type TaxMapEntry,
   assessStillShort,
   assessLanding,
   assessNoStampAfterRehearsal,
@@ -178,6 +186,8 @@ export type WooRehearsalOptions = {
   recording?: WooRecording
   /** Recorded mode only: switch this accounting connector on in the throwaway database (a setting; nothing is sent) to see what the import queues. */
   accounting?: 'xero'
+  /** Recorded mode only: the WooCommerce tax-rate mappings the deployment will hold, written into the throwaway database before the import. */
+  taxMap?: readonly TaxMapEntry[]
   /** Fake-store fault injection (a test models a store that fails a page). */
   /** Seed a GBP-to-USD rate (default true). A dedicated arm leaves it out: the USD order then cannot import. */
   seedUsdRate?: boolean
@@ -465,6 +475,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
       const skus = [...new Set(recording.catalogue.map((entry) => entry.sku).filter((sku) => sku !== ''))].sort()
       envEntries.REHEARSAL_LANDING = JSON.stringify(skus.map((sku) => ({ sku, qty: 50, unitCost: 5 })))
       if (options.accounting) envEntries.REHEARSAL_ACCOUNTING = options.accounting
+      if (options.taxMap) envEntries.REHEARSAL_TAX_MAP = JSON.stringify(options.taxMap)
     }
     {
       const fd = openSync(state.envFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
@@ -699,7 +710,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
             },
             {
               point: 5, title: 'Tax-rate mapping of real WooCommerce rate ids', verdict: 'partly',
-              note: 'No rate was mapped by hand: a real rate id with no mapping row falls to IMS\'s default rate. copy-tax-rates copies IMS rates between IMS databases and is not a WooCommerce rate copy; the WooCommerce rate writer (woo:tax-plan) writes to the store and was NOT run (read-only approval). Only the import side of the mapping is observed here.',
+              note: `${options.taxMap ? `The --tax-map file mapped ${options.taxMap.length} rate id(s); any other real rate id with no mapping row falls to IMS's default rate.` : "No rate was mapped by hand: a real rate id with no mapping row falls to IMS's default rate."} copy-tax-rates copies IMS rates between IMS databases and is not a WooCommerce rate copy; the WooCommerce rate writer (woo:tax-plan) writes to the store and was NOT run (read-only approval). Only the import side of the mapping is observed here.`,
               facts: { recordedTaxRatesInStore: recording.taxRates.length, rateIdsOnTheRecordedOrders: census.taxRateIdsOnOrders.map(String), rateIdsNotInTheRecordedTable: census.taxRateIdsNotInRecordedTable.map(String), wooRateMappingsInIms: mappedRows, recordedRatesWithASameCountrySamePercentageImsRate: recordedRatesWithAnImsTwin, ordersThatLoggedTheDefaultRateFallback: effects.ordersWithTaxRateFallback, linesByImsTaxRate: taxByRate, taxRelatedActivityLogRows: taxActivity, linesThatCarryTax: num(taxCharged.linesWithTax), linesThatCarryTaxButWereRecordedAtZeroOrNoRate: num(taxCharged.linesWithTaxAtZeroOrNoRate) },
             },
             {
@@ -735,6 +746,40 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
           })
         }
         return verdictOf(assessPassComplete(firstPass!), { outcome: firstPass!.outcome, errors: firstPass!.errors.map((e) => tail(e, 300)) })
+      },
+      'invoices-and-tax-rates': async () => {
+        const logs = await db((client) => client.query(`
+          select a.action, coalesce(l."externalOrderId", a.metadata->>'externalOrderId') as "externalOrderId", a.metadata->>'externalTaxRateId' as "externalTaxRateId"
+            from activity_logs a
+            left join shopping_order_links l on l."orderId" = a."entityId" and l.connector = 'woocommerce'
+           where a.action = any($1::text[])
+          union all
+          select x.gate, l."externalOrderId", null
+            from refused_actions x
+            left join shopping_order_links l on l."orderId" = x.entity_id and l.connector = 'woocommerce'
+           where x.gate = $2 and x.entity_type = 'SALES_ORDER'`, [[...HELD_INVOICE_ACTIONS, ...SUBSTITUTED_TAX_ACTIONS, INVOICE_AWAITING_NUMBER_ACTION], STORE_CREDIT_NOT_RELEASABLE_GATE])
+          .then((r) => r.rows.map((row) => ({ action: String(row.action), externalOrderId: row.externalOrderId === null ? null : Number(row.externalOrderId), externalTaxRateId: row.externalTaxRateId === null ? null : Number(row.externalTaxRateId) }))))
+        const result = assessInvoicesAndTaxRates({
+          logs,
+          ordersExamined: importedFacts.length,
+          expectedHolds: new Set(fixtures.flatMap((f) => (f.expectedHeldInvoiceActions ?? []).map((action) => `${action}:${f.order.id}`))),
+          expectedUnmappedRateIds: new Set(fixtures.flatMap((f) => f.expectedUnmappedRateIds ?? [])),
+        })
+        if (result.awaitingNumber.length > 0) {
+          findings.push({
+            code: 'invoices-held-waiting-for-an-invoice-number',
+            text: `${result.awaitingNumber.length} order(s) had no WooCommerce invoice number, so their sales invoice is held until one exists. IMS releases it on its own at a later order sync.`,
+            orders: result.awaitingNumber.map(String),
+          })
+        }
+        if (result.notReleasable.length > 0) {
+          findings.push({
+            code: 'store-credit-invoices-that-must-be-posted-by-hand',
+            text: `${result.notReleasable.length} order(s) carry store credit and had no WooCommerce invoice number, so their sales invoice is held. ${STORE_CREDIT_NOT_RELEASABLE_GUIDANCE}`,
+            orders: result.notReleasable.map(String),
+          })
+        }
+        return verdictOf(result.assessment, { heldOrders: result.heldOrders, substitutedRateIds: result.substitutedRateIds, substitutedOrders: result.substitutedOrders, awaitingNumber: result.awaitingNumber.length, notReleasable: result.notReleasable, declaredByFixtures: result.expected })
       },
       'no-stamp-on-rehearsal': async () => verdictOf(assessNoStampAfterRehearsal({ before: firstPass!.stampBefore, after: firstPass!.stampAfter, stampedFlag: firstPass!.stamped }), { before: firstPass!.stampBefore, after: firstPass!.stampAfter }),
       'r9-orders': async () => {
@@ -1019,13 +1064,16 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
 // Command line.
 // ---------------------------------------------------------------------------------------------
 
-export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <dir>] [--report-dir <dir>] [--check-deployment-statuses <env file>] [--recorded <recording.json> [--accounting xero]]
+export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <dir>] [--report-dir <dir>] [--check-deployment-statuses <env file>] [--recorded <recording.json> [--accounting xero] [--tax-map <file>]]
 
   --recorded <file>   REPLAY a recording of the real store (made read-only by npm run record:woo-store, personal data already
                       replaced) instead of the synthetic fixtures. The report then answers the points the synthetic run left
                       UNVERIFIED, with counts only. The file must be mode 600 and outside the repository.
   --accounting xero   with --recorded: switch that connector on in the throwaway database (a setting; nothing is sent) to
                       see what the import queues.
+  --tax-map <file>    with --recorded: the WooCommerce tax-rate mappings the deployment will hold, as JSON
+                      {"<rate id>": {"name": "<IMS rate>", "ratePct": 20, "accountingTaxType": "..."}}. Without them a
+                      recorded store's tax rates are substituted and the run is RED.
 
   --check-deployment-statuses <env file>  a mode-600 file holding DATABASE_URL=... of the DEPLOYMENT to check. Its
                       wc_sync_order_statuses is READ (one read-only transaction, nothing written) and judged against the
@@ -1067,17 +1115,18 @@ export async function readDeploymentStatusSetting(databaseUrl: string): Promise<
   })
 }
 
-export function parseWooImportArgs(argv: readonly string[]): { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; help: boolean } | { error: string } {
-  const out: { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; help: boolean } = { help: false }
+export function parseWooImportArgs(argv: readonly string[]): { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; taxMap?: string; help: boolean } | { error: string } {
+  const out: { root?: string; reportDir?: string; checkDeploymentStatuses?: string; recorded?: string; accounting?: 'xero'; taxMap?: string; help: boolean } = { help: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--help' || arg === '-h') out.help = true
-    else if (arg === '--root' || arg === '--report-dir' || arg === '--check-deployment-statuses' || arg === '--recorded' || arg === '--accounting') {
+    else if (arg === '--root' || arg === '--report-dir' || arg === '--check-deployment-statuses' || arg === '--recorded' || arg === '--accounting' || arg === '--tax-map') {
       const value = argv[i + 1]
       if (!value || value.startsWith('--')) return { error: `${arg} needs a value` }
       if (arg === '--root') out.root = value
       else if (arg === '--report-dir') out.reportDir = value
       else if (arg === '--recorded') out.recorded = value
+      else if (arg === '--tax-map') out.taxMap = value
       else if (arg === '--accounting') {
         if (value !== 'xero') return { error: '--accounting supports only xero' }
         out.accounting = 'xero'
@@ -1131,7 +1180,20 @@ async function main(): Promise<number> {
     console.error('Refused: --accounting needs --recorded')
     return WOO_IMPORT_EXIT.REFUSED
   }
-  const outcome = await runWooImportRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, deploymentStatuses, recording, accounting: parsed.accounting })
+  let taxMap: TaxMapEntry[] | undefined
+  if (parsed.taxMap !== undefined) {
+    if (!recording) {
+      console.error('Refused: --tax-map needs --recorded')
+      return WOO_IMPORT_EXIT.REFUSED
+    }
+    try {
+      taxMap = parseTaxMap(JSON.parse(readFileSync(path.resolve(parsed.taxMap), 'utf8')), recording.taxRates)
+    } catch (error) {
+      console.error(`Refused: --tax-map ${parsed.taxMap}: ${error instanceof Error ? error.message : String(error)}`)
+      return WOO_IMPORT_EXIT.REFUSED
+    }
+  }
+  const outcome = await runWooImportRehearsal({ parentDir: parsed.root, reportDir: parsed.reportDir, deploymentStatuses, recording, accounting: parsed.accounting, taxMap })
   if (outcome.report === null) {
     console.error(`Refused: ${outcome.refusal}`)
     return outcome.exitCode
