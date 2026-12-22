@@ -115,6 +115,8 @@ export type KpiSummary = {
   profitExcludedOrdersCurrent: number
   /** Net sales of those orders: the step that carries the Cash Bridge from Net Sales to the profit, which is taken without them. */
   profitExcludedNetSalesCurrent: number
+  /** As netSalesBoundCurrent, for profitExcludedNetSalesCurrent: from the excluded orders' own unsubtracted credit. */
+  profitExcludedNetSalesBoundCurrent: DerivedFigureBound
   shippingCurrent: number
   // Comparison period
   ordersComparison: number
@@ -421,6 +423,7 @@ export async function getDashboardData(
   const costedOf = (list: typeof orders) => list.filter((o) => !isHistoricalOrder(o, owedDespatches))
   const curCosted = aggregate(costedOf(currentOrders))
   const compCosted = aggregate(costedOf(compOrders))
+  const curExcluded = aggregate(currentOrders.filter((o) => isHistoricalOrder(o, owedDespatches)))
 
   const r2 = (v: number) => Math.round(v * 100) / 100
 
@@ -445,6 +448,7 @@ export async function getDashboardData(
     }),
     profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
     profitExcludedNetSalesCurrent: r2(cur.net - curCosted.net),
+    profitExcludedNetSalesBoundCurrent: netLinearFigureBound({ basisComplete: curExcluded.refundBasisComplete, unplacedCredit: unplacedOf(curExcluded) }),
     shippingCurrent: r2(cur.shipping),
     ordersComparison: compOrders.length,
     grossSalesComparison: r2(comp.gross),

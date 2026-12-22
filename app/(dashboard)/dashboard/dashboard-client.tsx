@@ -109,7 +109,7 @@ export function marginChartTooltip(
  * basis-independent, and the Refunds bar is the NET-basis credit that WAS subtracted, so those four
  * are never marked. Module-level and pure so the marked set is assertable.
  */
-export function cashBridgeRows(kpi: KpiSummary): { name: string; value: number; fill: string; bound: DerivedFigureBound }[] {
+export function cashBridgeRows(kpi: KpiSummary): { name: string; value: number; fill: string; bound: DerivedFigureBound; deducted?: boolean }[] {
   // o3d-7jfq: the RELATION, not a boolean. `!refundBasisCompleteCurrent` could only ever mean `≤`,
   // and these two bars are the figures whose unsubtracted credit may be negative.
   const bound = kpi.netSalesBoundCurrent
@@ -123,12 +123,29 @@ export function cashBridgeRows(kpi: KpiSummary): { name: string; value: number; 
     // Net Sales includes orders completed before the opening stock count, which carry no cost and are left out of the profit; this step
     // takes them off so the bridge adds up: Net Sales - Excluded - COGS = Margin.
     ...(kpi.profitExcludedOrdersCurrent > 0
-      ? [{ name: 'Excluded (no cost recorded)', value: -kpi.profitExcludedNetSalesCurrent, fill: 'hsl(215, 14%, 60%)', bound: 'exact' as DerivedFigureBound }]
+      ? [{ name: 'Excluded (no cost recorded)', value: -kpi.profitExcludedNetSalesCurrent, fill: 'hsl(215, 14%, 60%)', bound: kpi.profitExcludedNetSalesBoundCurrent, deducted: true }]
       : []),
     { name: 'COGS', value: -kpi.cogsCurrent, fill: 'hsl(0, 72%, 51%)', bound: 'exact' },
     // Profit is taken over the orders whose cost is on record, so it carries its own verdict.
     { name: 'Margin', value: kpi.profitCurrent, fill: 'hsl(142, 71%, 45%)', bound: kpi.profitBoundCurrent },
   ]
+}
+
+/**
+ * The tooltip of one bridge bar. An exact step shows its size without a sign, as the bar's direction already says it. A marked step shows
+ * the SIGNED figure the marker was decided for: an upper bound on -10 is not one on 10. `deducted` bars are drawn as minus that figure.
+ */
+export function cashBridgeTooltipText(
+  value: number,
+  row: { bound?: DerivedFigureBound; deducted?: boolean },
+  formatMoneyBase: (value: number) => string,
+): string {
+  const bound = row.bound ?? 'exact'
+  if (bound === 'exact') return formatMoneyBase(Math.abs(value))
+  const figure = formatMoneyBase(row.deducted && value !== 0 ? -value : value)
+  return bound === 'upper'
+    ? `${figure} ≤ (upper bound — refunds not on the net basis are not subtracted)`
+    : `${figure} ? (direction not established — some credit this period could not subtract is negative)`
 }
 
 /**
@@ -334,16 +351,8 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   }
 
   const bridge = cashBridgeRows(kpi)
-  const bridgeTooltipFormatter = (value: unknown, _name: unknown, item?: { payload?: { bound?: DerivedFigureBound } }): [string, string] => {
-    const amount = fmtBaseFull(Math.abs(Number(value)))
-    const bound = item?.payload?.bound ?? 'exact'
-    const note = bound === 'upper'
-      ? ' ≤ (upper bound — refunds not on the net basis are not subtracted)'
-      : bound === 'indeterminate'
-        ? ' ? (direction not established — some credit this period could not subtract is negative)'
-        : ''
-    return [`${amount}${note}`, '']
-  }
+  const bridgeTooltipFormatter = (value: unknown, _name: unknown, item?: { payload?: { bound?: DerivedFigureBound; deducted?: boolean } }): [string, string] =>
+    [cashBridgeTooltipText(Number(value), item?.payload ?? {}, fmtBaseFull), '']
 
   return (
     <div className="space-y-4 md:space-y-5">
