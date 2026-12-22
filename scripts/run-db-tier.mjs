@@ -2,7 +2,7 @@
 // then holds the run to the skip census in scripts/db-tier-census.mjs: every file on disk must have
 // executed at least one test and skipped none.
 //
-// The gate variables below stay (the three RUN_DB_RETENTION_TESTS files still throw on load if handed the
+// The gate variables below stay (some RUN_DB_RETENTION_TESTS files also throw on load if handed the
 // REQUIRE_ half alone), but nothing DEPENDS on them any more: a renamed pair, or both halves dropped, makes
 // the gated files skip, and the census fails the run for it.
 //

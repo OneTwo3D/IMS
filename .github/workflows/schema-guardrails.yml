@@ -176,23 +176,18 @@ jobs:
   # a green suite — and that test is the only executable evidence that WooCommerce order payloads
   # survive retention compaction. Nothing anywhere said it had not been executed.
   #
-  # THE REST OF tests/db/, COUNTED RATHER THAN ASSERTED, because an earlier attempt at this comment
-  # described the directory wrongly and the wrong sentence hid the defect it sat next to:
+  # THE REST OF tests/db/ is mixed, and it is described by what gates it rather than counted: an
+  # earlier attempt at this comment described the directory wrongly and hid the defect next to it, and
+  # a later per-file census went stale as files were added.
   #
-  #   * THREE files gate on a `RUN_DB_*` variable, and it is the same one, set below: the retention
-  #     evidence above; `reconciliation-void-mirror-contradictions`, which was written against a
-  #     `RUN_DB_MIGRATION_TESTS` pair that never reached development and was re-gated onto this pair
-  #     when it landed, so that it runs here instead of skipping green; and
-  #     `reconciliation-unmirrored-sync-logs` (o3d-bnp6), gated on this pair from the start.
-  #   * FOUR open a real connection whenever DATABASE_URL is set and skip only those tests when it
-  #     is not (`connection-schema-pinning`, `guarded-pool-routing`, `session-lock-affinity`,
-  #     `startup-option-verdict-across-bundles`). Their live probes run here, against this job's
-  #     database; the rest of each file already ran under `test:unit`.
-  #   * FOUR never open one (`advisory-lock-keys`, `pool-acquisition-bound`, `post-remote-persist`,
-  #     `prisma-unique-violation`) and run identically under `test:unit`.
+  #   * Many files gate tests on `RUN_DB_RETENTION_TESTS`, set below (with its REQUIRE_ half), so they
+  #     run here instead of skipping green.
+  #   * Some open a real connection whenever DATABASE_URL is set and skip only those tests when it is
+  #     not. Their live probes run here, against this job's database.
+  #   * A few never open one and run identically under `test:unit`.
   #
-  # So this tier is NOT held back from `test:unit` as a block: 101 of its 147 tests execute there,
-  # and 46 skip. docs/development.md carries the same census per file, with the counts.
+  # So this tier is NOT held back from `test:unit` as a block: part of it executes there and the rest
+  # reports `# SKIP`. docs/development.md says how to measure a file.
   #
   # The lesson is not "count the files again": a prose census goes stale silently. What enforces it
   # now is MECHANICAL and answers a RUNTIME question: `npm run test:db` runs scripts/run-db-tier.mjs,

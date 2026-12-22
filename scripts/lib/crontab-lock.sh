@@ -415,6 +415,10 @@ ensure_app_user_can_open_lock() {
 # ---------------------------------------------------------------------------
 prepare_crontab_lock() {
   local self saved dir_meta file_meta dir_kind dir_owner dir_mode file_kind file_owner file_ident held_ident
+  # ONCE PER PROCESS. A second call would open a second descriptor over ${CRONTAB_LOCK_FD}: the first
+  # would leak for the rest of the run, and a lock still held on it would never be released.
+  [[ -z "${CRONTAB_LOCK_FD:-}" ]] || die \
+    "prepare_crontab_lock was called a second time in this run, while the descriptor from the first call is still open. This is an ordering bug in the entrypoint, not an operator error. Nothing further has been changed."
   # 0 — the EUID guard at the top of every entrypoint has already refused to run as anything
   # else. It is asked rather than hardcoded so the check below reads as "owned by the privileged
   # user that owns this install", which is the property that matters, and so this function can be
@@ -611,6 +615,9 @@ prepare_crontab_lock() {
 # until they take it the only cost is one extra `flock` per crontab read-modify-write.
 prepare_legacy_crontab_lock() {
   local saved meta kind ident held_ident
+  # ONCE PER PROCESS, as prepare_crontab_lock(): clearing the variable would leak a pinned descriptor.
+  [[ -z "${CRONTAB_LEGACY_LOCK_FD:-}" ]] || die \
+    "prepare_legacy_crontab_lock was called a second time in this run, while the descriptor from the first call is still open. This is an ordering bug in the entrypoint, not an operator error. Nothing further has been changed."
   CRONTAB_LEGACY_LOCK_FD=""
   [[ -n "${CRONTAB_LEGACY_LOCK_DIR:-}" && -n "${CRONTAB_LEGACY_LOCK_FILE:-}" ]] || return 0
   # A fresh host, or one whose predecessor predates the shared path. Nothing is created; see above.

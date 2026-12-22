@@ -1006,6 +1006,50 @@ test('[crontab-lock-fence] a lock file REPLACED mid-wait does not leave the reco
   rmSync(`${LOCK_FILE}.replaced`, { force: true })
 })
 
+test('[crontab-lock-fence] a SYMLINK at the lock path, pointing at a lock file, is refused as the shell side refuses it', async () => {
+  const { withCrontabReconcileLock } = await import('@/lib/crontab-reconcile-lock')
+  const target = `${LOCK_FILE}.target`
+  rmSync(target, { force: true })
+  writeFileSync(target, '')
+  rmSync(LOCK_FILE, { force: true })
+  symlinkSync(target, LOCK_FILE)
+  try {
+    let entered = false
+    const outcome = await withCrontabReconcileLock(async () => { entered = true })
+    assert.equal(entered, false, 'the reconciliation must not run behind a lock reached through a link')
+    assert.equal(outcome.locked, false)
+    assert.match(outcome.locked ? '' : outcome.error, /is a symbolic link or is being replaced/)
+  } finally {
+    rmSync(LOCK_FILE, { force: true })
+    rmSync(target, { force: true })
+    writeFileSync(LOCK_FILE, '')
+  }
+})
+
+test('[crontab-lock-fence] a SECOND preparation in one process is refused, and the first descriptor survives', async () => {
+  for (const second of ['prepare_crontab_lock', 'prepare_legacy_crontab_lock']) {
+    const root = join(HARNESS, `twice-${second}`)
+    const legacyDir = join(root, 'legacy-state', CRONTAB_LOCK_DIRNAME_EXPECTED)
+    await sh(`rm -rf '${root}' && mkdir -p '${preparerLockDir(root)}' '${legacyDir}'`
+      + ` && chmod 0755 '${root}' '${root}/state' '${preparerLockDir(root)}' '${root}/legacy-state' '${legacyDir}'`
+      + ` && : > '${join(legacyDir, '.crontab-reconcile.lock')}' && chmod 0644 '${join(legacyDir, '.crontab-reconcile.lock')}'`)
+    const run = await runInstallerPreparer(root, {
+      after: [
+        'echo "FIRST=${CRONTAB_LOCK_FD}/${CRONTAB_LEGACY_LOCK_FD}"',
+        'trap \'echo "AT-EXIT=${CRONTAB_LOCK_FD}/${CRONTAB_LEGACY_LOCK_FD}"\' EXIT',
+        second,
+        'echo SECOND-RETURNED',
+      ],
+    })
+    const first = run.stdout.match(/^FIRST=(\d+\/\d+)$/m)
+    assert.ok(first, `precondition: both locks were pinned: ${run.stdout}${run.stderr}`)
+    assert.equal(run.code, 1, `${second}: ${run.stdout}${run.stderr}`)
+    assert.doesNotMatch(run.stdout, /SECOND-RETURNED/)
+    assert.match(run.stderr, new RegExp(`${second} was called a second time`))
+    assert.match(run.stdout, new RegExp(`^AT-EXIT=${first[1]}$`, 'm'), 'and neither variable was overwritten')
+  }
+})
+
 // ---------------------------------------------------------------------------
 // 8 — EVERY writer of this crontab, in every language, participates
 // ---------------------------------------------------------------------------
@@ -3287,7 +3331,7 @@ function preparerLockDir(root: string): string {
 
 async function runInstallerPreparer(
   root: string,
-  opts: { stubs?: string[]; appUser?: string; errexit?: boolean } = {},
+  opts: { stubs?: string[]; appUser?: string; errexit?: boolean; after?: string[] } = {},
 ): Promise<PreparerRun> {
   const chownLog = join(root, 'chown.log')
   writeFileSync(chownLog, '')
@@ -3320,6 +3364,7 @@ async function runInstallerPreparer(
     'prepare_crontab_lock',
     'printf \'PREPARED=%s\\n\' "${CRONTAB_LOCK_FILE}"',
     'printf \'PINNED=%s\\n\' "$(LC_ALL=C stat -L -c \'%d:%i\' "/proc/self/fd/${CRONTAB_LOCK_FD}")"',
+    ...(opts.after ?? []),
   ].join('\n')
   const { code, stdout, stderr } = await sh(script)
   return { code, stdout, stderr, chowns: readFileSync(chownLog, 'utf8').split('\n').filter(Boolean) }
