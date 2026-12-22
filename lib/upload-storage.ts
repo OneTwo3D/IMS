@@ -51,6 +51,14 @@ export function getOrderAttachmentQuarantineDir(): string {
   return path.join(getPrivateUploadRoot(), 'quarantine', 'order-attachments')
 }
 
+/**
+ * Where the operator drops builds of the Android scanner app (lib/mobile/app-download.ts). Deliberately NOT in getUploadStorageDirectories:
+ * the app only reads it, and a missing folder just means nothing has been published, so it must not fail the writable-directory health check.
+ */
+export function getScannerAppDir(): string {
+  return path.join(getPrivateUploadRoot(), 'scanner-app')
+}
+
 export function getAvatarUploadDir(): string {
   return path.join(getPublicUploadRoot(), 'avatars')
 }

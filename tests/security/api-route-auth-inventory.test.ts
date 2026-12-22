@@ -42,6 +42,7 @@ test('public-webhook policy entries are tracked for executable behavior coverage
     '/api/health',
     '/api/invoices/[id]',
     '/api/mobile/v1/pair',
+    '/api/scanner-app/link',
     '/api/shopping/[connector]/credit-note-pdf',
     '/api/shopping/[connector]/invoice-pdf',
     '/api/uploads/branding/[filename]',
