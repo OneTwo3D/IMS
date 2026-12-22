@@ -1,10 +1,10 @@
 'use client'
 
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
+import { sentToWarehouseLine, type ConfirmedRelease, type ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 
 export function confirmedReleasesOf(warning: ReservedStockWarning): ConfirmedRelease[] {
-  return warning.releases.map(({ orderId, productId, qty }) => ({ orderId, productId, qty }))
+  return warning.releases.map(({ orderId, productId, qty, sentToWarehouse }) => ({ orderId, productId, qty, sentToWarehouse: Boolean(sentToWarehouse) }))
 }
 
 /** The warning shown when a transfer needs units that are on hand but reserved for orders. */
@@ -36,6 +36,9 @@ export function ReservedStockDialog({ warning, confirmLabel, pending, onConfirm,
               <li key={`${r.orderId}-${r.productId}`}>Order {r.orderRef}: {r.qty} x <span className="font-mono">{r.sku}</span></li>
             ))}
           </ul>
+          {[...new Set(warning.releases.filter((r) => r.sentToWarehouse).map((r) => r.orderRef))].map((orderRef) => (
+            <p key={orderRef} className="font-semibold text-destructive">{sentToWarehouseLine(orderRef)}</p>
+          ))}
         </div>
       )}
       onConfirm={() => { if (warning) onConfirm(warning) }}

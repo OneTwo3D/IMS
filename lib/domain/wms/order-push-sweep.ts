@@ -5627,6 +5627,8 @@ export function createPrismaWmsOrderPushPort(): WmsOrderPushPort {
           AND o."refundStatus"::text <> 'FULL'
           -- An order on MERGE HOLD in the warehouse is not amended: the change is shown on Exceptions as "act in" the warehouse system (merge-hold.ts).
           AND NOT EXISTS (SELECT 1 FROM wms_merge_holds h WHERE h.order_id = l."orderId" AND h.state::text IN ('HOLDING', 'HELD', 'UNKNOWN'))
+          -- A transfer moved this order's stock while the warehouse holds it: a person changes it there, IMS does not amend it (moved-stock-hold.ts).
+          AND NOT EXISTS (SELECT 1 FROM wms_operator_tasks t WHERE t.order_id = l."orderId" AND t.reason::text = 'STOCK_MOVED' AND t.status::text = 'OPEN')
           AND (
             o."updatedAt" > COALESCE(l."pushedAt", to_timestamp(0))
             -- An allocation / shipment writer marked the scope dirty (only read while the mixed-warehouse feature is on; a change the warehouse

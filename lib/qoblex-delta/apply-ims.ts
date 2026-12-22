@@ -256,7 +256,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         const dispatched = await dispatchTransfer(transfer.id, system)
         if (!dispatched.success) return fail(`could not dispatch the transfer: ${dispatched.message ?? 'refused'}`)
         const released = dispatched.releasedReservations ?? []
-        if (released.length > 0) note = `released reserved units from order(s) ${released.map((r) => `${r.orderRef} (${r.qty} x ${r.sku})`).join(', ')}`
+        if (released.length > 0) note = `released reserved units from order(s) ${released.map((r) => `${r.orderRef} (${r.qty} x ${r.sku}${r.sentToWarehouse ? ', already sent to the warehouse: change or cancel it there' : ''})`).join(', ')}`
         transfer.status = 'IN_TRANSIT'
       }
       if (transfer.status === 'IN_TRANSIT') {

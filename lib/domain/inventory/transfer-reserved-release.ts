@@ -5,12 +5,15 @@ import { lockSalesOrder, lockStockLevels } from '@/lib/domain/sales/allocation-s
 import { provesNoRemoteWmsCall } from '@/lib/domain/wms/order-push-sweep'
 import { findOrderWarehouseShadowRecords, warehouseCreateObligationUnrecorded } from '@/lib/connectors/wms/producer-seam'
 import { toDecimal } from '@/lib/domain/math/decimal'
+import { raiseWmsOperatorTask, stockMovedQuery } from '@/lib/domain/wms/operator-tasks'
+import { sentToWarehouseLine } from '@/lib/domain/inventory/transfer-reserved-types'
 import type { ConfirmedRelease, ReservedRelease, ReservedShortfall, ReservedStockPolicy, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 
 // A warehouse transfer may take units that are reserved for sales orders, as long as they are on hand: the reservations are released (newest order
 // first, pegged last) in the dispatch transaction, after the operator has confirmed exactly which orders lose how many units. The release itself is
-// releaseReservationsForRemovalInTx (the same one a stock removal uses); this module adds the confirmation and keeps out orders the warehouse system
-// already holds.
+// releaseReservationsForRemovalInTx (the same one a stock removal uses); this module adds the confirmation. Orders the warehouse system may already
+// hold are released last, are named as such in the warning, and get an operator task that holds them (moved-stock-hold.ts) until a person has
+// changed or cancelled the warehouse order. IMS changes nothing in the warehouse.
 
 const EPSILON = 1e-6
 
@@ -20,7 +23,8 @@ export class TransferNeedsReservedConfirmation extends Error {
   constructor(readonly warning: ReservedStockWarning) {
     super(
       `${warning.shortfalls.map((s) => `Insufficient stock for ${s.sku}: ${toDecimal(s.onHand).sub(s.reserved).toString()} available, ${s.requested} requested`).join('; ')}. `
-      + `The other units are on hand but reserved for order(s) ${[...new Set(warning.releases.map((r) => r.orderRef))].join(', ')}: confirm releasing those reservations to transfer them.`,
+      + `The other units are on hand but reserved for order(s) ${[...new Set(warning.releases.map((r) => r.orderRef))].join(', ')}: confirm releasing those reservations to transfer them.`
+      + [...new Set(warning.releases.filter((r) => r.sentToWarehouse).map((r) => r.orderRef))].map((ref) => ` ${sentToWarehouseLine(ref)}`).join(''),
     )
     this.name = 'TransferNeedsReservedConfirmation'
   }
@@ -59,42 +63,46 @@ async function findShortfalls(tx: Prisma.TransactionClient, warehouseId: string,
   return shortfalls
 }
 
+type WarehouseHold = { ref: string; connector: string; externalOrderId: string | null; externalOrderNumber: string | null }
+
 /**
- * Orders the warehouse system may already be picking from `warehouseId`, with the reference to name: a push link that does not prove nothing was sent,
- * or a warehouse order seen by the status sweep (orders sent by the store's own bridge). A cancelled push link means the warehouse order was
- * withdrawn; a mixed-warehouse push for ANOTHER warehouse did not send this warehouse's units. For a warehouse a warehouse system serves, the same
- * two shadow rules as the order delete guard apply: while writes to it are held, "no push link" does not prove nothing was sent.
+ * Orders the warehouse system may already be picking from `warehouseId`: a push link that does not prove nothing was sent, or a warehouse order seen
+ * by the status sweep (orders sent by the store's own bridge). A cancelled push link means the warehouse order was withdrawn; a mixed-warehouse push
+ * for ANOTHER warehouse did not send this warehouse's units. For a warehouse a warehouse system serves, the same two shadow rules as the order
+ * delete guard apply: while writes to it are held, "no push link" does not prove nothing was sent.
  */
-async function loadWarehouseHeldOrders(tx: Prisma.TransactionClient, orderIds: string[], warehouseId: string): Promise<Map<string, string>> {
-  const held = new Map<string, string>()
+async function loadWarehouseHeldOrders(tx: Prisma.TransactionClient, orderIds: string[], warehouseId: string): Promise<Map<string, WarehouseHold>> {
+  const held = new Map<string, WarehouseHold>()
   const links = await tx.wmsOrderPushLink.findMany({
     where: { orderId: { in: orderIds } },
-    select: { orderId: true, state: true, externalOrderId: true, externalOrderNumber: true, dispatchedCallFloor: true, pushedAt: true, scopeMode: true, pushWarehouseId: true },
+    select: { orderId: true, connector: true, state: true, externalOrderId: true, externalOrderNumber: true, dispatchedCallFloor: true, pushedAt: true, scopeMode: true, pushWarehouseId: true },
   })
   const settled = new Set<string>()
   for (const link of links) {
     if (link.state === 'CANCELLED' || (link.scopeMode === 'MIXED' && link.pushWarehouseId && link.pushWarehouseId !== warehouseId)) {
       settled.add(link.orderId)
     } else if (!provesNoRemoteWmsCall(link)) {
-      held.set(link.orderId, link.externalOrderNumber ?? link.externalOrderId ?? `push ${link.state}`)
+      held.set(link.orderId, { ref: link.externalOrderNumber ?? link.externalOrderId ?? `push ${link.state}`, connector: link.connector, externalOrderId: link.externalOrderId, externalOrderNumber: link.externalOrderNumber })
     }
   }
   const snapshots = await tx.wmsOrderStatusSnapshot.findMany({
     where: { orderId: { in: orderIds } },
-    select: { orderId: true, externalOrderId: true, externalOrderNumber: true, connectorLabel: true },
+    select: { orderId: true, connector: true, externalOrderId: true, externalOrderNumber: true, connectorLabel: true },
   })
   for (const snapshot of snapshots) {
     if (!snapshot.externalOrderId || settled.has(snapshot.orderId) || held.has(snapshot.orderId)) continue
-    held.set(snapshot.orderId, `${snapshot.connectorLabel} ${snapshot.externalOrderNumber || snapshot.externalOrderId}`)
+    held.set(snapshot.orderId, { ref: `${snapshot.connectorLabel} ${snapshot.externalOrderNumber || snapshot.externalOrderId}`, connector: snapshot.connector, externalOrderId: snapshot.externalOrderId, externalOrderNumber: snapshot.externalOrderNumber || null })
   }
-  if (await tx.externalWmsBinding.findFirst({ where: { warehouseId, active: true }, select: { id: true } })) {
+  const binding = await tx.externalWmsBinding.findFirst({ where: { warehouseId, active: true }, select: { connector: true } })
+  if (binding) {
+    const unlinked = (ref: string): WarehouseHold => ({ ref, connector: binding.connector, externalOrderId: null, externalOrderNumber: null })
     const linked = new Set(links.map((link) => link.orderId))
     for (const orderId of orderIds) {
       if (held.has(orderId) || linked.has(orderId)) continue
       if ((await findOrderWarehouseShadowRecords(tx, orderId)).length > 0) {
-        held.set(orderId, 'a held push that the store bridge may have sent')
+        held.set(orderId, unlinked('a held push that the store bridge may have sent'))
       } else if (await warehouseCreateObligationUnrecorded(tx as never, orderId)) {
-        held.set(orderId, 'a paid order whose warehouse writes are held, so the store bridge may have sent it')
+        held.set(orderId, unlinked('a paid order whose warehouse writes are held, so the store bridge may have sent it'))
       }
     }
   }
@@ -106,7 +114,6 @@ async function describeBlockers(
   tx: Prisma.TransactionClient,
   productId: string,
   warehouseId: string,
-  held: ReadonlyMap<string, string>,
 ): Promise<string> {
   const allocations = await tx.orderAllocation.findMany({
     where: { productId, warehouseId, order: { status: { notIn: ['SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED'] } } },
@@ -125,8 +132,7 @@ async function describeBlockers(
   for (const allocation of allocations) {
     const { order } = allocation
     const ref = order.orderNumber ?? order.externalOrderNumber ?? allocation.orderId.slice(0, 8)
-    const reason = held.has(allocation.orderId) ? `already sent to the warehouse as ${held.get(allocation.orderId)}`
-      : committed.has(allocation.lineId) ? 'has a picked, packed or shipped shipment'
+    const reason = committed.has(allocation.lineId) ? 'has a picked, packed or shipped shipment'
         : order.inventoryAllocatedDate && order.shipments.some((s) => s.shipmentJournalDate) ? 'already posted to the accounts'
           : order.status !== 'PROCESSING' && order.status !== 'ALLOCATED' ? `is ${order.status}`
             : null
@@ -140,11 +146,15 @@ async function describeBlockers(
 function sameReleases(confirmed: ConfirmedRelease[], actual: ReservedRelease[]): boolean {
   const total = (rows: ConfirmedRelease[]) => {
     const sums = new Map<string, number>()
-    for (const row of rows) sums.set(`${row.orderId}|${row.productId}`, (sums.get(`${row.orderId}|${row.productId}`) ?? 0) + row.qty)
+    for (const row of rows) {
+      // An order that reached the warehouse since it was confirmed is a different thing to agree to.
+      const key = `${row.orderId}|${row.productId}|${row.sentToWarehouse ? 'sent' : 'unsent'}`
+      sums.set(key, (sums.get(key) ?? 0) + row.qty)
+    }
     return sums
   }
   const a = total(confirmed)
-  const b = total(actual)
+  const b = total(actual.map((r) => ({ orderId: r.orderId, productId: r.productId, qty: r.qty, sentToWarehouse: Boolean(r.sentToWarehouse) })))
   return a.size === b.size && [...b].every(([key, qty]) => Math.abs((a.get(key) ?? Number.NaN) - qty) <= EPSILON)
 }
 
@@ -176,28 +186,62 @@ export async function releaseReservedForTransferInTx(
   const shortfalls = await findShortfalls(tx, warehouseId, demand)
   if (shortfalls.length === 0) return []
   const held = await loadWarehouseHeldOrders(tx, orderIds, warehouseId)
-  const releasable = orderIds.filter((id) => !held.has(id))
+  // Orders the warehouse does not hold are released first; a held one only for what those cannot cover.
+  const passes = [orderIds.filter((id) => !held.has(id)), orderIds.filter((id) => held.has(id))]
 
   const releases: ReservedRelease[] = []
   for (const shortfall of shortfalls) {
-    const outcome = await releaseReservationsForRemovalInTx(
-      tx,
-      { productId: shortfall.productId, warehouseId },
-      shortfall.requested,
-      { source: 'transfer_dispatch', referenceId: transfer.id, referenceLabel: `transfer ${transfer.reference}` },
-      releasable,
-    )
-    for (const r of outcome.releases) releases.push({ orderId: r.orderId, orderRef: r.orderRef, productId: r.productId, sku: shortfall.sku, qty: r.qty })
-    if ((await findShortfalls(tx, warehouseId, new Map([[shortfall.productId, demand.get(shortfall.productId)!]]))).length > 0) {
+    const stillShort = async () => (await findShortfalls(tx, warehouseId, new Map([[shortfall.productId, demand.get(shortfall.productId)!]]))).length > 0
+    for (const [pass, only] of passes.entries()) {
+      if (only.length === 0 || (pass > 0 && !(await stillShort()))) continue
+      const outcome = await releaseReservationsForRemovalInTx(
+        tx,
+        { productId: shortfall.productId, warehouseId },
+        shortfall.requested,
+        { source: 'transfer_dispatch', referenceId: transfer.id, referenceLabel: `transfer ${transfer.reference}` },
+        only,
+      )
+      for (const r of outcome.releases) {
+        const sent = held.get(r.orderId)?.ref
+        releases.push({ orderId: r.orderId, orderRef: r.orderRef, productId: r.productId, sku: shortfall.sku, qty: r.qty, ...(sent ? { sentToWarehouse: sent } : {}) })
+      }
+    }
+    if (await stillShort()) {
       throw new TransferReservedBlockedError(
         `Cannot transfer ${shortfall.requested} of ${shortfall.sku}: ${shortfall.unitsShort} unit(s) are reserved and cannot be released: `
-        + await describeBlockers(tx, shortfall.productId, warehouseId, held),
+        + await describeBlockers(tx, shortfall.productId, warehouseId),
       )
     }
   }
 
   if ('confirmed' in policy && !sameReleases(policy.confirmed, releases)) throw new TransferNeedsReservedConfirmation({ shortfalls, releases })
+  await raiseStockMovedTasks(tx, transfer, releases, held)
   return releases
+}
+
+/** One task per released order the warehouse may hold; raising it again for the same transfer is a no-op. */
+async function raiseStockMovedTasks(
+  tx: Prisma.TransactionClient,
+  transfer: { id: string; reference: string },
+  releases: ReservedRelease[],
+  held: ReadonlyMap<string, WarehouseHold>,
+): Promise<void> {
+  for (const orderId of new Set(releases.filter((r) => r.sentToWarehouse).map((r) => r.orderId))) {
+    const hold = held.get(orderId)!
+    const mine = releases.filter((r) => r.orderId === orderId)
+    const imsOrder = mine[0]!.orderRef
+    const wmsOrder = hold.externalOrderNumber || hold.externalOrderId
+    await raiseWmsOperatorTask(tx, {
+      connector: hold.connector,
+      orderId,
+      // No warehouse order id is known: the IMS order id stands in, as for other such tasks.
+      externalOrderId: hold.externalOrderId ?? orderId,
+      reason: 'STOCK_MOVED',
+      queryText: stockMovedQuery(wmsOrder, imsOrder, mine.map((r) => ({ sku: r.sku, quantity: r.qty })), transfer.reference),
+      payload: { orderNumber: imsOrder, externalOrderNumber: hold.externalOrderNumber },
+      dedupeBasis: `transfer:${transfer.id}`,
+    })
+  }
 }
 
 const ROLLBACK = Symbol('transfer-reserved-preview')
