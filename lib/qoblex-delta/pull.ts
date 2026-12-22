@@ -92,8 +92,9 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
       // Draft receipts are listed without a detail read. Every other receipt on a PO in scope is read: the summary exposes only received_at (a user-editable date), never
       // the authorisation time, so an early received_at proves nothing about when the receipt was authorised. The detail's authorized_at decides in the classification.
       let detail: QxGoodsReceiptDetail | null = null
+      // `order_items` is what names the PO line each receipt line is for; without it Qoblex answers `order_item: null`.
       if (summary.status !== 'Draft') {
-        detail = await client.get<QxGoodsReceiptDetail>(`/v1/purchase_orders/${po.id}/goods_receipt_notes/${summary.id}`)
+        detail = await client.get<QxGoodsReceiptDetail>(`/v1/purchase_orders/${po.id}/goods_receipt_notes/${summary.id}`, { expand: 'order_items' })
       }
       receipts.push({ poId: po.id, poNumber: po.number ?? null, summary, detail })
     }

@@ -1438,7 +1438,13 @@ async function resolvePurchaseLineTaxRates(
  */
 export type CreatePurchaseOrderResult = { success: boolean; po?: PoRow; error?: string; postCommitWarnings?: string[] }
 
-export async function createPurchaseOrder(input: CreatePoInput, system?: SystemImportContext): Promise<CreatePurchaseOrderResult> {
+/** What a SYSTEM actor (the Qoblex delta sync) may ask of a new order beyond the operator form. Honoured ONLY under the real system-import capability. */
+export type CreatePurchaseOrderSystemOptions = {
+  /** Runs inside the create transaction once the order and its lines are written: what it writes commits with the order or not at all. */
+  withinCreate?: (tx: Prisma.TransactionClient, poId: string) => Promise<void>
+}
+
+export async function createPurchaseOrder(input: CreatePoInput, system?: SystemImportContext, systemOptions?: CreatePurchaseOrderSystemOptions): Promise<CreatePurchaseOrderResult> {
   try {
     // A system-actor context (the first-load apply runner) replaces the session check; anything that is not the real
     // capability takes the permission check, so a forged argument fails closed.
@@ -1687,6 +1693,7 @@ export async function createPurchaseOrder(input: CreatePoInput, system?: SystemI
     if (marginOverride && session) {
       await recordMarginOverride(tx, { poId: created.id, reference: poReference, userId: session.user.id ?? null, verb: 'save', note: marginOverride.note, below: marginOverride.below })
     }
+    if (system?.systemImportToken === SYSTEM_IMPORT) await systemOptions?.withinCreate?.(tx, created.id)
     return created
     })
     })

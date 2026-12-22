@@ -334,14 +334,17 @@ test('a receipt with no summary date but a detail authorised after the cut-off i
 test('PULL reads the receipt detail when the summary has no received_at (so authorized_at can be checked), and for a dated pre-cutoff one too (received_at proves nothing about authorisation), but not for a draft', async () => {
   const { pullDelta } = await import('../../lib/qoblex-delta/pull.ts')
   const requested: string[] = []
+  const receiptQueries: unknown[] = []
   const summaries = [grn(1, { received_at: null }), grn(2, { received_at: '0001-01-01T00:00:00Z' }), grn(3, { received_at: BEFORE }), grn(4, { received_at: AFTER }), grn(5, { status: 'Draft', received_at: null })]
   const client = {
-    get: async (p: string) => { requested.push(p); return p === '/v1/account/locations' || p === '/v1/account/adjustment_reasons' ? [] : { id: 0, status: 'Authorized', authorized_at: AFTER, line_items: [] } },
+    get: async (p: string, query?: unknown) => { requested.push(p); if (p.includes('goods_receipt_notes')) receiptQueries.push(query); return p === '/v1/account/locations' || p === '/v1/account/adjustment_reasons' ? [] : { id: 0, status: 'Authorized', authorized_at: AFTER, line_items: [] } },
     getPaged: async (p: string) => ({ records: p === '/v1/purchase_orders' ? [po({ good_receipts: summaries })] : [], count: p === '/v1/purchase_orders' ? 1 : 0 }),
   }
   const snap = await pullDelta(client as never, { cutoff: CUTOFF })
   const read = requested.filter((p) => p.includes('goods_receipt_notes')).map((p) => p.split('/').pop())
   assert.deepEqual(read, ['1', '2', '3', '4'])
+  // Qoblex answers `order_item: null` unless it is asked for, and the PO line id is what a receipt line is matched on.
+  assert.deepEqual(receiptQueries, Array(4).fill({ expand: 'order_items' }))
   assert.equal(snap.receipts.length, 5)
 })
 test('PULL (source pin): the receipt details of goods POs linked from a freight PO are read even when the goods PO is outside the window, so they are dated by authorisation time', () => {
