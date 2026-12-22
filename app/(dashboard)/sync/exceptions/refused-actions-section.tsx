@@ -1,5 +1,6 @@
 import Link from 'next/link'
 import { Card } from '@/components/ui/card'
+import { transferHref } from '@/lib/inventory/transfer-url'
 import type { RefusedActionPage } from '@/app/actions/refused-actions'
 import { AsnCancelRequestActions } from './asn-cancel-request-actions'
 import { StoreCreditHandledAction } from './store-credit-handled-action'
@@ -30,7 +31,7 @@ export function RefusedActionsSection({ data }: { data: RefusedActionPage }) {
               <div className="font-medium">
                 {`${row.label}: ${row.entityType === 'WMS_ASN_MAP' ? 'transfer' : 'order'} `}
                 {row.orderId ? <Link className="underline underline-offset-2" href={`/sales/${row.orderId}`}>{row.subject}</Link>
-                  : row.transferId ? <Link className="underline underline-offset-2" href={`/stock-control/transfers#transfer-${row.transferId}`}>{row.subject}</Link>
+                  : row.transferId ? <Link className="underline underline-offset-2" href={transferHref(row.transferId)}>{row.subject}</Link>
                     : row.subject}
               </div>
               <div className="text-xs text-muted-foreground">{`${SEVERITY_LABEL[row.severity]} · ${row.permanence === 'PERMANENT' ? 'will not succeed on its own' : 'IMS is retrying'}`}</div>

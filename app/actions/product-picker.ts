@@ -87,7 +87,13 @@ async function withPickerData(products: PickerProduct[]): Promise<PickerSearchRe
  * status rules, at most PICKER_SEARCH_LIMIT rows. A SKU that starts with the query (or a scanned barcode) comes first. The
  * stock levels and unit costs come back for the matches only.
  */
-export async function searchPickerProducts(input: { query: string; profile: ProductPickerProfile; limit?: number }): Promise<PickerSearchResult> {
+export async function searchPickerProducts(input: {
+  query: string
+  profile: ProductPickerProfile
+  limit?: number
+  /** Products this picker must not offer (a kit itself, the components already on it). Left out before the cap, so they never crowd out other matches. */
+  excludeIds?: string[]
+}): Promise<PickerSearchResult> {
   const session = await requireInternalUser()
   const canSeePrices = hasPermission(session.user.role, 'inventory.prices')
   if (!isPickerProfile(input.profile)) throw new Error('Unknown product picker')
@@ -95,8 +101,10 @@ export async function searchPickerProducts(input: { query: string; profile: Prod
   if (pickerQueryTokens(query).length === 0) return { products: [], stockLevels: {}, avgCogs: null }
   const limit = Math.min(PICKER_SEARCH_LIMIT, Math.max(1, Math.floor(Number(input.limit) || PICKER_SEARCH_LIMIT)))
 
+  const excludeIds = (Array.isArray(input.excludeIds) ? input.excludeIds : []).filter((id): id is string => typeof id === 'string' && id.length > 0)
+
   const best = await db.product.findMany({
-    where: buildPickerBestMatchWhere(input.profile, query),
+    where: { AND: [buildPickerBestMatchWhere(input.profile, query), { id: { notIn: excludeIds } }] },
     select: PICKER_SELECT,
     orderBy: { sku: 'asc' },
     take: limit,
@@ -104,7 +112,7 @@ export async function searchPickerProducts(input: { query: string; profile: Prod
   const rows: PickerRow[] = [...best]
   if (rows.length < limit) {
     const rest = await db.product.findMany({
-      where: { AND: [buildPickerSearchWhere(input.profile, query), { id: { notIn: rows.map((r) => r.id) } }] },
+      where: { AND: [buildPickerSearchWhere(input.profile, query), { id: { notIn: [...excludeIds, ...rows.map((r) => r.id)] } }] },
       select: PICKER_SELECT,
       orderBy: { sku: 'asc' },
       take: limit - rows.length,

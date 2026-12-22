@@ -1,7 +1,6 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { ChevronRight, Package, Layers, Pencil } from 'lucide-react'
-import { db } from '@/lib/db'
 import { getProduct, getVariableProducts, listProductCategories, listProductSupplierOptions, updateProduct, getProductOptions, getProductSuppliers, getProductComponents, getKitStock } from '@/app/actions/products'
 import { getWarehouses, getActiveAdjustmentReasons, getStockAdjustmentReasonCostRequired } from '@/app/actions/stock'
 import { getStockUnitOptions } from '@/app/actions/settings'
@@ -113,15 +112,6 @@ export default async function ProductDetailPage({
   ])
 
   const hasStoreLink = await hasExternalProductLink(id)
-
-  // For the kit configurator: all stockable products (not self, not VARIABLE, not NON_INVENTORY)
-  const allSimpleProducts = isKitOrBom
-    ? await db.product.findMany({
-        where: { lifecycleStatus: { in: ['DRAFT', 'ACTIVE', 'EOL'] }, type: { notIn: ['VARIABLE', 'NON_INVENTORY'] }, NOT: { id } },
-        select: { id: true, sku: true, name: true },
-        orderBy: { sku: 'asc' },
-      })
-    : []
 
   const boundUpdate = updateProduct.bind(null, id)
 
@@ -308,7 +298,6 @@ export default async function ProductDetailPage({
                   productId={id}
                   productType={product.type as 'KIT' | 'BOM'}
                   initialComponents={productComponents}
-                  allProducts={allSimpleProducts}
                 />
               ) : productComponents.length === 0 ? (
                 <p className="text-sm text-muted-foreground">No components added yet.</p>

@@ -3,14 +3,14 @@ import type { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generate
 /**
  * The shared product-picker search: which products each picker may offer, and how a typed query matches. Pure, so the
  * server action and its tests share one definition. Every picker (stock transfers, stock adjustments, purchase orders,
- * sales orders, return exchanges) searches the catalogue on the server with one of these profiles; none of them loads the
+ * sales orders, return exchanges, kit/BOM components) searches the catalogue on the server with one of these profiles; none of them loads the
  * whole catalogue into the browser.
  */
 
 /** The most rows one search returns. The pickers show a short list, so a longer one only costs payload. */
 export const PICKER_SEARCH_LIMIT = 20
 
-export type ProductPickerProfile = 'stock-transfer' | 'stock-adjustment' | 'purchase-order' | 'sales-order' | 'exchange'
+export type ProductPickerProfile = 'stock-transfer' | 'stock-adjustment' | 'purchase-order' | 'sales-order' | 'exchange' | 'kit-component'
 
 type ProfileRule = { excludeTypes: readonly ProductType[]; lifecycle: readonly ProductLifecycleStatus[] }
 
@@ -24,6 +24,8 @@ export const PICKER_PROFILES: Readonly<Record<ProductPickerProfile, ProfileRule>
   'purchase-order': { excludeTypes: STOCKED_ONLY, lifecycle: ['ACTIVE', 'DRAFT'] },
   'sales-order': { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
   exchange: { excludeTypes: SELLABLE, lifecycle: ['ACTIVE', 'EOL'] },
+  // Kit and BOM components: a kit may itself be a component.
+  'kit-component': { excludeTypes: SELLABLE, lifecycle: ['DRAFT', 'ACTIVE', 'EOL'] },
 }
 
 export function isPickerProfile(value: unknown): value is ProductPickerProfile {

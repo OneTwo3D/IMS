@@ -12,6 +12,7 @@ import {
   type ProductComponentDuplicateMatch,
   type ProductComponentRow,
 } from '@/app/actions/products'
+import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { BOM_UNSAVED_MESSAGE, bomLinesDirty } from '@/lib/inventory/product-page-mode'
 
 type SimpleProduct = { id: string; sku: string; name: string }
@@ -26,10 +27,9 @@ type Props = {
   productId: string
   productType: 'KIT' | 'BOM'
   initialComponents: ProductComponentRow[]
-  allProducts: SimpleProduct[]
 }
 
-export function KitConfigurator({ productId, productType, initialComponents, allProducts }: Props) {
+export function KitConfigurator({ productId, productType, initialComponents }: Props) {
   const router = useRouter()
   const [lines, setLines] = useState<ComponentLine[]>(
     initialComponents.length > 0
@@ -45,8 +45,12 @@ export function KitConfigurator({ productId, productType, initialComponents, all
   const [duplicateWarnings, setDuplicateWarnings] = useState<ProductComponentDuplicateMatch[]>([])
 
   const isBom = productType === 'BOM'
-  const options = allProducts.filter((p) => p.id !== productId)
-  const productMap = new Map(allProducts.map((p) => [p.id, p]))
+  // The names of the chosen components: the saved ones come with the page, new picks are remembered as they are made.
+  const [picked, setPicked] = useState<SimpleProduct[]>([])
+  const productMap = new Map<string, SimpleProduct>([
+    ...initialComponents.map((c): [string, SimpleProduct] => [c.componentId, { id: c.componentId, sku: c.componentSku, name: c.componentName }]),
+    ...picked.map((p): [string, SimpleProduct] => [p.id, p]),
+  ])
 
   function addLine() {
     setLines((prev) => [...prev, { key: nextKey, componentId: '', qty: '1' }])
@@ -197,10 +201,10 @@ export function KitConfigurator({ productId, productType, initialComponents, all
             <div key={line.key} className="grid grid-cols-[1fr_auto_auto] gap-2 items-center">
               <ComponentSearch
                 value={line.componentId}
-                options={options}
-                selectedIds={selectedIds}
+                excludeIds={[productId, ...selectedIds].filter((id) => id !== line.componentId)}
                 productMap={productMap}
                 onChange={(id) => updateLine(line.key, 'componentId', id)}
+                onPick={(product) => setPicked((prev) => [...prev, product])}
               />
               <Input
                 type="number"
@@ -250,16 +254,17 @@ export function KitConfigurator({ productId, productType, initialComponents, all
 
 function ComponentSearch({
   value,
-  options,
-  selectedIds,
+  excludeIds,
   productMap,
   onChange,
+  onPick,
 }: {
   value: string
-  options: SimpleProduct[]
-  selectedIds: Set<string>
+  /** The product itself and the components on other lines. */
+  excludeIds: string[]
   productMap: Map<string, SimpleProduct>
   onChange: (id: string) => void
+  onPick: (product: SimpleProduct) => void
 }) {
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
@@ -277,13 +282,8 @@ function ComponentSearch({
 
   const selected = value ? productMap.get(value) : null
 
-  const filtered = query
-    ? options.filter((p) => {
-        if (selectedIds.has(p.id) && p.id !== value) return false
-        const q = query.toLowerCase()
-        return p.sku.toLowerCase().includes(q) || p.name.toLowerCase().includes(q)
-      }).slice(0, 15)
-    : []
+  // The search runs on the server (debounced), so the page never loads the catalogue.
+  const { results, searching } = useProductPickerSearch('kit-component', query, { excludeIds, limit: 15 })
 
   if (selected && !open) {
     return (
@@ -314,14 +314,14 @@ function ComponentSearch({
       />
       {open && query && (
         <div className="absolute z-50 top-full mt-1 left-0 right-0 max-h-48 overflow-y-auto rounded-md border bg-popover shadow-lg">
-          {filtered.length === 0 ? (
-            <p className="px-3 py-2 text-xs text-muted-foreground">No products found.</p>
+          {results.length === 0 ? (
+            <p className="px-3 py-2 text-xs text-muted-foreground">{searching ? 'Searching…' : 'No products found.'}</p>
           ) : (
-            filtered.map((p) => (
+            results.map((p) => (
               <button
                 key={p.id}
                 type="button"
-                onClick={() => { onChange(p.id); setQuery(''); setOpen(false) }}
+                onClick={() => { onPick({ id: p.id, sku: p.sku, name: p.name }); onChange(p.id); setQuery(''); setOpen(false) }}
                 className="flex items-center w-full px-3 py-1.5 text-left hover:bg-muted/50 text-sm gap-2"
               >
                 <span className="font-mono text-xs text-muted-foreground w-24 shrink-0">{p.sku}</span>

@@ -143,7 +143,7 @@ A warehouse run by a 3PL cannot be used here: use a normal [warehouse transfer](
 
 ## Warehouse Transfers
 
-Warehouse transfers move stock from one warehouse to another. They need at least two active warehouses; with fewer, **New Transfer** is disabled and a notice links to Inventory Settings to add one. A transfer goes through a defined lifecycle:
+Warehouse transfers move stock from one warehouse to another. They need at least two active warehouses; with fewer, **New Transfer** is disabled and a notice links to Inventory Settings to add one. The page lists the newest 200 transfers. A link to a particular transfer (from the Stock Movement Ledger or Sync > Exceptions) also loads that transfer when it is older than those, and shows it at the end of the list. A transfer goes through a defined lifecycle:
 
 ### Transfer Statuses
 
