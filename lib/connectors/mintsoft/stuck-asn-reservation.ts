@@ -80,7 +80,8 @@ export async function retireStuckAsnReservation(
     asnMapId: string
     /** What the row said when the warehouse was looked up: a create that claimed it since then writes a new stamp. */
     observed: { status: string; remoteCreateAttemptedAt: Date | null }
-    pluginEnabled: boolean
+    /** Read here, under the parent's lock: the connector can be switched back on after the action's own check. */
+    isPluginEnabled: () => Promise<boolean>
     now: Date
     audit: { userId: string | null; reason: string; remoteCheck: 'verified_absent' | 'operator_confirmed'; remoteCheckDetail: string | null }
   },
@@ -93,7 +94,7 @@ export async function retireStuckAsnReservation(
 
   const source = await readStuckAsnParent(tx, parent)
   if ('error' in source) return { kind: 'refused', error: source.error }
-  if (input.pluginEnabled && await hasActiveMintsoftBinding(tx, source.warehouseId)) {
+  if (await input.isPluginEnabled() && await hasActiveMintsoftBinding(tx, source.warehouseId)) {
     return { kind: 'refused', error: activeBindingRefusal(parent) }
   }
 

@@ -3374,7 +3374,7 @@ async function retireStuckMintsoftAsnReservation(
         parent,
         asnMapId: parsed.data,
         observed: { status: row.status, remoteCreateAttemptedAt: row.remoteCreateAttemptedAt },
-        pluginEnabled,
+        isPluginEnabled: () => isIntegrationPluginEnabled('mintsoft'),
         now: new Date(),
         audit: {
           userId,

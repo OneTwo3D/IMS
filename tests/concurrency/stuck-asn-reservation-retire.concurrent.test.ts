@@ -619,3 +619,26 @@ test('after a switch, a never-sent transfer reservation is shown only when recei
   assert.deepEqual((await transferStateOf(empty.transferId))?.existingAsns ?? [], [])
   assert.equal((await cancelDispatch(empty.transferId)).success, true)
 })
+
+test('transfer retire refused: Mintsoft is switched back on after the first check, before the reservation is released', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+  const s = await seedTransfer('tr-reenabled', { bindingActive: true })
+  pluginEnabled = false
+  let release!: () => void
+  let held!: () => void
+  const holding = new Promise<void>((resolve) => { held = resolve })
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const holder = db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${s.transferId} FOR UPDATE`
+    held()
+    await gate
+  }, { timeout: 15000 })
+  await holding
+  const retiring = retireTransfer(s.asnMapId, true)
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  pluginEnabled = true
+  release()
+  await holder
+  assert.match((await retiring).error ?? '', /active Mintsoft binding/)
+  await assertTransferKept(s)
+})
