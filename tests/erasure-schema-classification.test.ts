@@ -164,6 +164,8 @@ const IDENTIFIER_COLUMNS: Record<string, 'erased' | 'retained' | 'surrogate' | '
   // the staff user (or cli:<name>) who confirmed that an incumbent writer has stopped (no foreign key)
   'WriterAttestation.userId': 'not-customer',
   'ReturnExpectationWriteOff.userId': 'not-customer',
+  // the staff user whose scanner saved a stock count line (no foreign key)
+  'StockCountLineSave.userId': 'not-customer',
 }
 
 test('every column that stores a customer / contact / account identifier is decided, and the erased ones are erased', () => {
