@@ -101,8 +101,8 @@ function redactVatRecord(value: unknown): Json {
   if (rates !== undefined && rates !== null && rates !== '') {
     out.by_rates = typeof rates !== 'object' ? 'redacted' : Object.keys(rates).length === 0 ? {} : { recorded: 1 }
   }
-  if (parsed.total !== undefined) out.total = isDecimal(parsed.total) ? (parsed.total as Json) : 'redacted'
-  if (parsed.currency !== undefined) out.currency = parsed.currency === '' || matching(parsed.currency, CURRENCY_SHAPE) ? (parsed.currency as Json) : 'redacted'
+  if (parsed.total !== undefined) out.total = parsed.total === null || isDecimal(parsed.total) ? (parsed.total as Json) : 'redacted'
+  if (parsed.currency !== undefined) out.currency = parsed.currency === null || parsed.currency === '' || matching(parsed.currency, CURRENCY_SHAPE) ? (parsed.currency as Json) : 'redacted'
   return write(out)
 }
 

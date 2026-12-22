@@ -59,6 +59,13 @@ test('redaction: no personal value survives anywhere in the serialised order, an
   assert.throws(() => assertNoPersonalData(ctx, `${text} 12 Private Lane`), /personal data survived redaction/)
 })
 
+test('an empty currency or total in a VAT record stays empty', () => {
+  const order = personal(4730, 0)
+  order.meta_data.push({ id: 90, key: 'vat_compliance_vat_paid', value: { by_rates: { 7: { name: 'x' } }, total: null, currency: null } } as never)
+  const kept = redactOrder(newRedactionContext(900_000), order, 0).meta_data.find((m) => m.key === 'vat_compliance_vat_paid')!.value
+  assert.deepEqual(kept, { by_rates: { recorded: 1 }, total: null, currency: null })
+})
+
 test('an unusual SKU gets its own replacement, the same on every order and in the catalogue', () => {
   const ctx = newRedactionContext(900_000)
   const skuOf = (sku: string, index: number) => {
