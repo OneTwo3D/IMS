@@ -203,7 +203,8 @@ test('RECEIPT FX: the action honours a receipt instant ONLY for a system actor, 
   assert.match(port, /receiptAt = receiptEventInstant\(rec\)/)
   assert.match(port, /getFxRateToBase\(db, \{[^}]*asOf: receiptAt/)
   assert.match(port, /isMissingFxRateError\(error\)\) throw error\n\s*return refuse\(/)
-  assert.match(port, /idempotencyToken: `qoblex-grn-\$\{rec\.sourceId\}`, receiptAt/)
+  assert.match(port, /const token = `qoblex-grn-\$\{rec\.sourceId\}`/)
+  assert.match(port, /idempotencyToken: token, receiptAt/)
 })
 
 test('TABLE CLASS: the exactly-once table may hold rows during a resume or rehearsal (it grows after go-live)', async () => {

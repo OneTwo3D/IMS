@@ -7,6 +7,7 @@ import type { ApiSupplier } from '../first-load/qoblex-api/native'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { getFxRateToBase, isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { resolvePurchaseOrderFxRateToBase } from '@/lib/domain/purchasing/purchase-order-fx'
+import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { receiptEventInstant } from './apply'
 import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
@@ -79,6 +80,20 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     const { advancePoStatus } = await import('@/app/actions/purchase-orders')
     const sent = await advancePoStatus(poId, 'PO_SENT', undefined, system)
     return sent.success ? null : `could not send the IMS purchase order: ${sent.error ?? 'refused'}`
+  }
+
+  /**
+   * Whether IMS already booked a receipt under this Qoblex receipt's token (a run that stopped before writing its exactly-once row), and whether that booking is the
+   * Qoblex document as it reads now: the same order, products, quantities and warehouse. Read from the receipt's stock movements, which carry all four.
+   */
+  async function committedReceipt(token: string, poId: string, wanted: Array<{ productId: string; warehouseId: string; qty: number }>): Promise<'none' | 'same' | 'other-order' | 'other-content'> {
+    const booked = await db.stockMovement.findMany({ where: { idempotencyKey: { startsWith: `purchase-receipt:${token}:` } }, select: { referenceId: true, productId: true, toWarehouseId: true, qty: true } })
+    if (booked.length === 0) return 'none'
+    if (booked.some((m) => m.referenceId !== poId)) return 'other-order'
+    // Compared as sets of lines: Qoblex may list the same lines in another order. A quantity of zero at the stock scale books no movement.
+    const signature = (rows: Array<{ productId: string; warehouseId: string | null; qty: Parameters<typeof toDecimal>[0] }>) =>
+      rows.map((r) => ({ ...r, qty: roundQuantity(toDecimal(r.qty), 6) })).filter((r) => r.qty.gt(0)).map((r) => `${r.productId}@${r.warehouseId}=${r.qty.toString()}`).sort().join(',')
+    return signature(booked.map((m) => ({ productId: m.productId, warehouseId: m.toWarehouseId, qty: m.qty }))) === signature(wanted) ? 'same' : 'other-content'
   }
 
   /** The IMS supplier of a Qoblex PO: the one of that name, or a new one created from the Qoblex supplier. More than one of the name is refused (ambiguous). */
@@ -271,6 +286,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
       if (products.missing.length > 0) return refuse(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
       // One IMS line per product on the order; a repeated product is ambiguous and is not guessed at.
       const quantities = new Map<string, number>()
+      const productByLine = new Map(po.lines.map((line) => [line.id, line.productId]))
       for (const l of rec.lines) {
         const productId = products.ids.get(l.sku as string) as string
         const matches = po.lines.filter((line) => line.productId === productId)
@@ -278,21 +294,31 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
         if (matches.length > 1) return refuse(`SKU ${l.sku} is on more than one line of IMS purchase order ${rec.poNumber}: the receipt cannot be matched to a line`)
         quantities.set(matches[0].id, (quantities.get(matches[0].id) ?? 0) + (l.quantity as number))
       }
-      const blocked = await ensureSent(po.id, po.status)
-      if (blocked) return refuse(blocked)
+      // Looked up BEFORE the status is judged: the committed receipt may itself have completed the order.
+      const token = `qoblex-grn-${rec.sourceId}`
+      const committed = await committedReceipt(token, po.id, [...quantities.entries()].map(([poLineId, qty]) => ({ productId: productByLine.get(poLineId) as string, warehouseId: wh.id, qty })))
+      if (committed === 'other-order' || committed === 'other-content') {
+        const what = committed === 'other-order' ? `it was booked on another purchase order than ${rec.poNumber}` : 'its lines, quantities or warehouse differ'
+        return fail(`IMS already booked Qoblex goods receipt ${rec.number ?? rec.sourceId}, but not as Qoblex reads now (${what}): nothing more was booked and it is not recorded as synced; a person must reconcile it`)
+      }
+      if (committed === 'none') {
+        const blocked = await ensureSent(po.id, po.status)
+        if (blocked) return refuse(blocked)
+      }
+      // A committed receipt still goes through the action: it answers its token without booking and runs the effects the interrupted run may have missed.
       const { receivePurchaseOrder } = await import('@/app/actions/purchase-orders')
       const received = await receivePurchaseOrder(
         po.id,
         [...quantities.entries()].map(([poLineId, qtyReceived]) => ({ poLineId, qtyReceived, warehouseId: wh.id })),
         `Qoblex goods receipt ${rec.number ?? rec.sourceId}`,
         // The Qoblex receipt location is the truth, so a receipt at a warehouse other than the order's destination is confirmed; the token makes a retry of a committed receipt a no-op.
-        { confirmWarehouseDivergence: true, idempotencyToken: `qoblex-grn-${rec.sourceId}`, receiptAt, fxFromRateTableOnly: true },
+        { confirmWarehouseDivergence: true, idempotencyToken: token, receiptAt, fxFromRateTableOnly: true },
         system,
       )
       if (!received.success) return fail(`receipt refused: ${received.error ?? 'refused'}`)
       await record(db, 'goods-receipt', rec.sourceId, revision, `${rec.poNumber}/${rec.number ?? rec.sourceId}`)
       await log('PURCHASE_ORDER', po.id, 'qoblex_delta_receipt', `Qoblex goods receipt ${rec.number ?? rec.sourceId} copied onto ${rec.poNumber}`, { qoblexId: rec.sourceId, warnings: received.warnings ?? [] })
-      return { ok: true, imsRef: `${rec.poNumber}/${rec.number ?? rec.sourceId}` }
+      return { ok: true, imsRef: `${rec.poNumber}/${rec.number ?? rec.sourceId}`, ...(committed === 'same' ? { note: 'IMS had already booked this receipt: recorded as synced, nothing booked again' } : {}) }
     },
 
     async applyTransfer(rec, revision) {
