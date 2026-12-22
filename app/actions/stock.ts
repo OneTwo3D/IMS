@@ -109,11 +109,19 @@ export async function adjustStock(
   // allocations in the same transaction instead of being refused.
   const releaseReservedForRemoval = qtyNum < 0 && (await getSettingValue('stock_adjustment_release_reserved')) === 'true'
 
+  // A change of the stock level to a new figure (changeStockLevel): one request key, and the figure it was made from.
+  const levelFrom = formData.get('levelFrom')
+  const levelTo = formData.get('levelTo')
+
   try {
+    const levelChange = typeof levelFrom === 'string' && typeof levelTo === 'string'
+      ? { fromQty: toDecimal(levelFrom), toQty: toDecimal(levelTo) }
+      : undefined
     await db.$transaction(async (tx) => {
       const applied = await applyStockAdjustment({
         tx,
         releaseReservedForRemoval,
+        levelChange,
         productId,
         warehouseId,
         qty: qtyNum,

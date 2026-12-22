@@ -16,6 +16,10 @@ export function canReduceStock(direction: AdjustmentReasonDirection): boolean {
   return direction !== 'ADDS'
 }
 
+export function canAddStock(direction: AdjustmentReasonDirection): boolean {
+  return direction !== 'REDUCES'
+}
+
 /** The reasons a write-off list offers. */
 export const SCRAP_REASON_WHERE = { active: true, direction: { in: ADJUSTMENT_REASON_DIRECTIONS.filter(canReduceStock) } }
 
