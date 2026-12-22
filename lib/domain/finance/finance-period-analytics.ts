@@ -18,6 +18,7 @@ import { salesInvoiceDocumentDateWhere } from '@/lib/domain/accounting/document-
 import { invoicedInPeriodWhere, invoicedPeriodDate, invoicedPeriodDateIsApproximate } from '@/lib/domain/sales/invoiced-revenue-basis'
 import { PAID_EVENTS_SELECT } from '@/lib/domain/sales/paid-history'
 import type { PaidEventRow } from '@/lib/domain/sales/paid-state'
+import { arAgingCandidateOrderIds, type RawQueryClient } from '@/lib/domain/finance/ar-aging-candidates'
 import { SourceScanTooLargeError, assertSourceLimit, sourceLimitNotice } from '@/lib/security/source-scan-error'
 
 const DEFAULT_PAGE_SIZE = 100
@@ -48,6 +49,8 @@ export type FinanceAnalyticsClient = {
   /** Read for the rate a per-rate discount reversal belongs to (a real client always has it; a stand-in without it nets such a line on the "No tax rate" row, as before). */
   taxRate?: FindManyDelegate
   supplierCreditNote?: FindManyDelegate
+  /** Lets the AR aging scan leave provably settled orders unread (a real client always has it; a stand-in without it reads every order). */
+  $queryRaw?: RawQueryClient['$queryRaw']
 }
 
 export type FinanceAnalyticsDeps = {
@@ -55,8 +58,8 @@ export type FinanceAnalyticsDeps = {
   now?: () => Date
   accountingSettings?: () => Promise<{ accountsReceivableAccount: string; accountsPayableAccount: string; realisedFxGainLossAccount: string }>
   baseCurrency?: () => Promise<string>
-  /** Test seam: the AR aging row limit and scan page size. */
-  arScan?: { rowLimit?: number; pageSize?: number }
+  /** Test seam: the AR aging row limit and scan page size, and reading every order (no database narrowing). */
+  arScan?: { rowLimit?: number; pageSize?: number; readEveryOrder?: boolean }
 }
 
 export type FinanceAnalyticsFilters = {
@@ -1078,8 +1081,8 @@ export async function getArAgingReport(
   let listedOrders = 0
   let creditBalanceBase = new Prisma.Decimal(0)
   const asOfInclusive = new Date(asOfExclusive.getTime() - 1)
-  // Read in pages so settled history does not count toward the row limit. Settled is receivableBalance's decision, which no database
-  // condition reproduces exactly, so every invoiced order is read and only the ones still owing are kept.
+  // Read in pages so settled history does not count toward the row limit. Settled is receivableBalance's decision: the database only leaves
+  // out the orders it can prove settled (see arAgingCandidateOrderIds), and every other order is read and judged here.
   const addOrder = (order: SalesOrderAgingRow) => {
     // ONE arithmetic for every receivables screen: see receivable-balance.ts.
     const result = receivableBalance(order, asOfInclusive)
@@ -1131,13 +1134,18 @@ export async function getArAgingReport(
     if (lastPayment && (!row.lastPaymentDate || lastPayment.paidAt.getTime() > row.lastPaymentDate.getTime())) row.lastPaymentDate = lastPayment.paidAt
   }
   // By id value, not by a row cursor: a cursor on an order deleted meanwhile returns an empty page and would end the scan early.
+  const raw = options.deps?.arScan?.readEveryOrder || !client.$queryRaw ? null : client as RawQueryClient
   let lastId: string | undefined
   for (;;) {
-    const where = lastId ? { AND: [query.where, { id: { gt: lastId } }] } : query.where
+    const ids = raw ? await arAgingCandidateOrderIds(raw, { asOf: asOfInclusive, afterId: lastId ?? '', take: query.take }) : null
+    if (ids && ids.length === 0) break
+    const narrowed = ids ? { id: { in: ids } } : lastId ? { id: { gt: lastId } } : null
+    const where = narrowed ? { AND: [query.where, narrowed] } : query.where
     const page = await client.salesOrder.findMany({ ...query, where }) as SalesOrderAgingRow[]
     for (const order of page) addOrder(order)
-    if (page.length < query.take) break
-    lastId = page[page.length - 1]!.id
+    // A narrowed page is as long as its id page allows: the cohort condition can shorten it, so the ids say whether there is more.
+    if ((ids ?? page).length < query.take) break
+    lastId = ids ? ids[ids.length - 1]! : page[page.length - 1]!.id
   }
   const rows = agingRowsFromAccumulators(byCustomer, baseCurrency)
   const outstandingBase = rows.reduce((total, row) => total.add(row.outstandingBase), new Prisma.Decimal(0))
