@@ -1,3 +1,4 @@
+import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
 import { paidAtAsOf, shortfallAsOf, type PaidEventRow } from '@/lib/domain/sales/paid-state'
 import { refundCreditsAsGross, type TurnoverBound, type TurnoverRefund } from '@/lib/domain/sales/customer-turnover'
 
@@ -72,6 +73,8 @@ export type ReceivableStatus = 'outstanding' | 'credit' | 'settled'
 export type ReceivableBalance = {
   /** Signed: positive owed to us, negative owed to the customer. Rounded to 2 places. */
   balance: number
+  /** `balance` as printed beside `bound`: rounded UP under `upper`, so the `≤` holds. Equal to `balance` otherwise. */
+  markedBalance: number
   status: ReceivableStatus
   bound: TurnoverBound
   invoiceGross: number
@@ -123,7 +126,9 @@ export function receivableBalance(order: ReceivableOrder, asOf: Date): Receivabl
   }
   receipts -= cashOut.reduce((sum, p) => sum + Math.abs(toBase(p)), 0)
 
-  const balance = round2(invoiceGross - creditResult.credit - receipts)
+  const rawBalance = invoiceGross - creditResult.credit - receipts
+  const balance = round2(rawBalance)
+  const markedBalance = bound === 'upper' ? roundScaledForBound(rawBalance * 100, 100, bound) : balance
   const status: ReceivableStatus = balance > MONEY_EPSILON ? 'outstanding' : balance < -MONEY_EPSILON ? 'credit' : 'settled'
-  return { balance, status, bound, invoiceGross: round2(invoiceGross), credits: creditResult.credit, receipts: round2(receipts) }
+  return { balance, markedBalance, status, bound, invoiceGross: round2(invoiceGross), credits: creditResult.credit, receipts: round2(receipts) }
 }

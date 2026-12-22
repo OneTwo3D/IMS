@@ -316,17 +316,15 @@ export function netLinearFigureBoundDecimal(params: {
   return upper.lte(0) ? 'lower' : 'indeterminate'
 }
 
-/**
- * The linear classifier OVER EXACT FIGURES, for the COGS report (o3d-rv4a r5, review H1). It reads the
- * lower end only, so a negative-only credit is `indeterminate` here and `lower` in the two above. That
- * report rounds each figure toward its bound, so changing the verdict would change printed amounts.
- */
+/** The linear classifier OVER EXACT FIGURES, for the COGS report (o3d-rv4a r5, review H1): the same branches as the two above. */
 export function netLinearFigureBoundExact(params: {
   basisComplete: boolean
   unplacedLower: ExactFigure
+  unplacedUpper: ExactFigure
 }): DerivedFigureBound {
   if (params.basisComplete) return 'exact'
-  return params.unplacedLower.sign() < 0 ? 'indeterminate' : 'upper'
+  if (params.unplacedLower.sign() >= 0) return 'upper'
+  return params.unplacedUpper.sign() <= 0 ? 'lower' : 'indeterminate'
 }
 
 /**

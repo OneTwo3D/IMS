@@ -57,6 +57,10 @@ reported separately, under "Not subtracted", and the figures derived from net sa
 | `>=` | The true figure is **at least** this one. All of the credit that could not be subtracted is negative (a reversal). |
 | `?` | A bound exists, but **which side of this figure the true one falls is not established.** |
 
+A figure marked `<=` is rounded **up** and one marked `>=` is rounded **down** to the last digit shown,
+including the shortened card figures such as `£12.4K`, so the mark is true of the printed number. It
+can therefore differ by one in that digit from the same amount shown without a mark.
+
 Net sales, profit and average order value move one for one with the unsubtracted credit, so they are
 marked `?` only where that credit is both positive and negative. **Margin %** is a ratio, and an
 unsubtracted return changes both the top and the bottom of it, so it can be marked `?` where the

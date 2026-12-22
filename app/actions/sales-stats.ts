@@ -14,6 +14,7 @@ import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sale
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
 import { marginFigureBound, netLinearFigureBound, netOfRefunds, refundLineBucket, refundPctOfSale, refundTotalsBasis, type DerivedFigureBound, type RefundSetBasis, type RefundTotalsBasis } from '@/lib/domain/sales/refund-basis-analytics'
+import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
 import { linearFigureBoundFromUnplacedCredit } from '@/lib/domain/sales/derived-figure-bound'
 import { isFullyPaid, shortfallNow } from '@/lib/domain/sales/paid-state'
 import { loadQuarantineQtyByProduct, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
@@ -298,11 +299,13 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     period.netQty += row.netQty
     if (!row.refundBasisComplete) period.refundBasisComplete = false
     row.grossRevenue = Math.round(row.grossRevenue * 100) / 100; row.discounts = Math.round(row.discounts * 100) / 100
-    row.refunds = Math.round(row.refunds * 100) / 100; row.netRevenue = Math.round(row.netRevenue * 100) / 100
+    // A marked figure is rounded toward its mark (`≤` up, `≥` down); an unmarked one to nearest.
+    row.refunds = Math.round(row.refunds * 100) / 100; row.netRevenue = roundScaledForBound(row.netRevenue * 100, 100, row.netRevenueBound)
     row.refundsGrossBasis = Math.round(row.refundsGrossBasis * 100) / 100
     row.refundsUnknownBasis = Math.round(row.refundsUnknownBasis * 100) / 100
-    row.cogs = Math.round(row.cogs * 100) / 100; row.grossProfit = Math.round(row.grossProfit * 100) / 100
-    row.marginPct = Math.round(row.marginPct * 10) / 10; row.avgOrderValue = Math.round(row.avgOrderValue * 100) / 100
+    // Profit is published under this pass's linear verdict (see the costed merge below).
+    row.cogs = Math.round(row.cogs * 100) / 100; row.grossProfit = roundScaledForBound(row.grossProfit * 100, 100, row.netRevenueBound)
+    row.marginPct = roundScaledForBound(row.marginPct * 10, 10, row.marginPctBound); row.avgOrderValue = roundScaledForBound(row.avgOrderValue * 100, 100, row.netRevenueBound)
     rows.push(row)
   }
   rows.sort((a, b) => b.netRevenue - a.netRevenue)
@@ -315,15 +318,12 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     totalRefundsUnknownBasis: m2(period.refundsUnknownBasis),
     refundBasisComplete: period.refundBasisComplete,
     netRevenueBound: 'exact',
-    totalNetRevenue: m2(period.netRevenue), totalCogs: m2(period.cogs),
-    totalGrossProfit: m2(period.grossProfit), profitNetRevenue: m2(period.netRevenue), grossProfitBound: 'exact', profitExcludedOrders: 0, avgMarginPct: 0, avgMarginPctBound: 'exact', avgOrderValue: 0,
+    totalNetRevenue: 0, totalCogs: m2(period.cogs),
+    totalGrossProfit: 0, profitNetRevenue: m2(period.netRevenue), grossProfitBound: 'exact', profitExcludedOrders: 0, avgMarginPct: 0, avgMarginPctBound: 'exact', avgOrderValue: 0,
     // Quantity is left unrounded exactly as it was: it may carry fractional units, and rounding it
     // to two places here would be a change this finding did not call for.
     totalQtySold: period.netQty,
   }
-  // From the UNROUNDED period figures, so the published ratio and the counterfactual the bound is
-  // classified against are the same function of the same quantities.
-  summary.avgMarginPct = period.netRevenue > 0 ? Math.round((period.grossProfit / period.netRevenue) * 1000) / 10 : 0
   // The whole-period margin is the same ratio over the same two quantities, so it is classified the
   // same way — from the period's own COGS and its own unplaced credit, NOT by OR-ing the rows'
   // verdicts: a row whose margin is indeterminate can sit inside a period whose margin is a sound
@@ -341,7 +341,11 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   // The period's three linear figures, from the period's OWN interval — not by OR-ing the rows'
   // verdicts, for the reason stated just above about the ratio.
   summary.netRevenueBound = netLinearFigureBound({ basisComplete: period.refundBasisComplete, unplaced: periodUnplaced })
-  summary.avgOrderValue = summary.totalOrders > 0 ? Math.round((period.netRevenue / summary.totalOrders) * 100) / 100 : 0
+  // Each marked figure is rounded once, from the UNROUNDED period figures, toward its own mark.
+  summary.totalNetRevenue = roundScaledForBound(period.netRevenue * 100, 100, summary.netRevenueBound)
+  summary.totalGrossProfit = roundScaledForBound(period.grossProfit * 100, 100, summary.netRevenueBound)
+  summary.avgMarginPct = period.netRevenue > 0 ? roundScaledForBound((period.grossProfit / period.netRevenue) * 1000, 10, summary.avgMarginPctBound) : 0
+  summary.avgOrderValue = summary.totalOrders > 0 ? roundScaledForBound((period.netRevenue / summary.totalOrders) * 100, 100, summary.netRevenueBound) : 0
   return { rows, summary }
   }
   const full = buildStats(allOrders)
@@ -525,7 +529,7 @@ export async function getInvoiceStats(dateFrom?: string, dateTo?: string): Promi
   for (const o of orders) {
     // One receivables arithmetic for every screen (receivable-balance.ts): invoice less credits less receipts, in base,
     // an order held as paid counting as settled even with no Payment row.
-    const { balance, bound: balanceBound } = receivableBalance(o, new Date())
+    const { markedBalance: balance, bound: balanceBound } = receivableBalance(o, new Date())
     for (const l of o.lines) {
       rows.push({
         orderId: o.id, orderNumber: getSalesOrderReference(o),
@@ -685,7 +689,7 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
   return orders.map((o) => {
     const total = Number(o.totalBase)
     const credits = netOfRefunds(o, o.refunds)
-    const { balance: signedBalance, bound: dueBound } = receivableBalance(o, new Date(now))
+    const { balance: signedBalance, markedBalance, bound: dueBound } = receivableBalance(o, new Date(now))
     const balance = Math.max(0, signedBalance)
     const ageDays = Math.round((now - invoicedPeriodDate(o).getTime()) / 86400000)
     let o0 = 0, o31 = 0, o61 = 0, o91 = 0
@@ -695,6 +699,9 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
       else if (ageDays > 30) o31 = balance
       else o0 = balance
     }
+    // Membership is decided on the nearest-rounded balance. An indeterminate zero balance (an unplaceable credit valued at 0) is
+    // possibly owed, not settled: keep it, flagged by dueBound.
+    if (balance <= 0.01 && dueBound !== 'indeterminate') return null
     return {
       orderId: o.id, orderNumber: getSalesOrderReference(o),
       customerId: o.customerId ?? '', customerName: o.customerName ?? '—',
@@ -704,12 +711,11 @@ export async function getCustomerAging(): Promise<CustomerAgingRow[]> {
       refundsTotal: credits.refundsTotal,
       netTotal: credits.netTotal,
       netTotalBasis: credits.basis,
-      dueAmount: Math.round(balance * 100) / 100, dueBound, avgDso: ageDays,
+      dueAmount: Math.max(0, markedBalance), dueBound, avgDso: ageDays,
       overdue0_30: Math.round(o0 * 100) / 100, overdue31_60: Math.round(o31 * 100) / 100,
       overdue61_90: Math.round(o61 * 100) / 100, overdue91plus: Math.round(o91 * 100) / 100,
     }
-  // An indeterminate zero balance (an unplaceable credit valued at 0) is possibly owed, not settled: keep it, flagged by dueBound.
-  }).filter((row) => row.dueAmount > 0.01 || row.dueBound === 'indeterminate')
+  }).filter((row) => row !== null)
 }
 
 // ---------------------------------------------------------------------------

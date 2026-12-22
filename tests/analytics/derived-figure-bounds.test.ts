@@ -223,9 +223,8 @@ test('the Decimal and exact bound classifiers answer exactly what their number t
     margin.add(marginNumber)
     // THE THIRD TWIN (o3d-rv4a r5): the exact classifiers the COGS report now uses.
     const interval = exactInterval(input.unplacedCredit)
-    const linearExact = netLinearFigureBoundExact({ basisComplete: input.basisComplete, unplacedLower: interval.unplacedLower })
-    // The exact linear twin reads the lower end only (the COGS report), so it cannot say `lower`.
-    assert.equal(linearExact, linearNumber === 'lower' ? 'indeterminate' : linearNumber, `exact linear disagreed on ${JSON.stringify(input)}`)
+    const linearExact = netLinearFigureBoundExact({ basisComplete: input.basisComplete, ...interval })
+    assert.equal(linearExact, linearNumber, `exact linear disagreed on ${JSON.stringify(input)}`)
     const marginExact = marginFigureBoundExact({
       netRevenue: ExactFigure.of(input.netRevenue),
       cogs: ExactFigure.of(input.cogs),
@@ -251,6 +250,7 @@ test('a credit with BOTH signs has no direction in any classifier', () => {
   const unplacedCredit = { lower: toDecimal(-10), upper: toDecimal(30) }
   assert.equal(netLinearFigureBound({ basisComplete: false, unplaced }), 'indeterminate')
   assert.equal(netLinearFigureBoundDecimal({ basisComplete: false, unplacedCredit }), 'indeterminate')
+  assert.equal(netLinearFigureBoundExact({ basisComplete: false, unplacedLower: ExactFigure.of(-10), unplacedUpper: ExactFigure.of(30) }), 'indeterminate')
   assert.equal(marginFigureBound({ netRevenue: 100, cogs: 40, unplaced, basisComplete: false }), 'indeterminate')
   assert.equal(marginFigureBoundDecimal({ netRevenue: 100, cogs: 40, unplacedCredit, basisComplete: false }), 'indeterminate')
 })

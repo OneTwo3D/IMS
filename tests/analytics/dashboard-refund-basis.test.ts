@@ -114,7 +114,8 @@ test('a legacy GROSS credit is NOT subtracted from ex-VAT net sales — £150, n
   assert.equal(kpi.netSalesCurrent, 150)
   assert.equal(kpi.cogsCurrent, 70)
   assert.equal(kpi.profitCurrent, 80, 'old arithmetic gave -40 here')
-  assert.equal(kpi.marginCurrent, 53.3, 'old arithmetic gave -133.3%')
+  // 80 / 150 = 53.33...%, printed under a ≤, so rounded UP at its one decimal.
+  assert.equal(kpi.marginCurrent, 53.4, 'old arithmetic gave -133.3%')
   assert.equal(kpi.avgOrderValue, 75, 'net sales / 2 orders; the old figure was 15')
 })
 

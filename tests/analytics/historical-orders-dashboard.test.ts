@@ -164,3 +164,14 @@ test('dashboard: a marked bridge step shows the signed figure its marker is abou
   assert.match(text(10, { bound: 'lower', deducted: true }), /^-10\.00 ≥/)
   assert.equal(text(-40, { bound: 'exact' }), '40.00')
 })
+
+test('dashboard: the excluded historical net sales are rounded toward their own mark', async () => {
+  // 10.006 with a negative gross-basis credit of 0.001: a floor, so 10.00 and not the nearest 10.01.
+  const historical = order('historical', { cogsBase: null, outsideImsFulfilmentAt: MARKED, shipments: [] })
+  historical.lines[0]!.totalBase = 10.006
+  historical.refunds = [{ totalsBasis: 'GROSS', totalBase: -0.001, lines: [] }]
+  ORDERS = [historical]
+  const { kpi } = await run()
+  assert.equal(kpi.profitExcludedNetSalesBoundCurrent, 'lower')
+  assert.equal(kpi.profitExcludedNetSalesCurrent, 10)
+})
