@@ -44,6 +44,7 @@ import {
   taxRateIsCompoundProfile,
   type TaxRateComponentInput,
 } from '@/lib/tax/tax-rate-components'
+import { ADJUSTMENT_REASON_DIRECTIONS, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 
 // ---------------------------------------------------------------------------
 // Adjustment Reasons
@@ -55,6 +56,7 @@ export type AdjustmentReason = {
   accountCode: string | null
   sortOrder: number
   active: boolean
+  direction: AdjustmentReasonDirection
 }
 
 export async function getAdjustmentReasons(activeOnly = false): Promise<AdjustmentReason[]> {
@@ -62,7 +64,7 @@ export async function getAdjustmentReasons(activeOnly = false): Promise<Adjustme
   return db.adjustmentReason.findMany({
     where: activeOnly ? { active: true } : undefined,
     orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
-    select: { id: true, name: true, accountCode: true, sortOrder: true, active: true },
+    select: { id: true, name: true, accountCode: true, sortOrder: true, active: true, direction: true },
   })
 }
 
@@ -71,6 +73,7 @@ const reasonSchema = z.object({
   accountCode: z.string().max(20).optional().or(z.literal('')),
   sortOrder: z.coerce.number().int().default(0),
   active: z.boolean().default(true),
+  direction: z.enum(ADJUSTMENT_REASON_DIRECTIONS, { error: 'Choose whether the reason reduces stock, adds stock or both' }),
 })
 
 export type ReasonFormState = {
@@ -91,6 +94,7 @@ export type ReasonInput = {
   accountCode: string
   sortOrder: number
   active: boolean
+  direction: AdjustmentReasonDirection
 }
 
 export async function createAdjustmentReason(
@@ -101,11 +105,11 @@ export async function createAdjustmentReason(
   if (!parsed.success) {
     return { errors: parsed.error.flatten().fieldErrors }
   }
-  const { name, accountCode, sortOrder, active } = parsed.data
+  const { name, accountCode, sortOrder, active, direction } = parsed.data
   try {
     const item = await db.adjustmentReason.create({
-      data: { name, accountCode: accountCode || null, sortOrder, active },
-      select: { id: true, name: true, accountCode: true, sortOrder: true, active: true },
+      data: { name, accountCode: accountCode || null, sortOrder, active, direction },
+      select: { id: true, name: true, accountCode: true, sortOrder: true, active: true, direction: true },
     })
     // EVERYTHING BELOW IS POST-COMMIT (o3d-osl8 round 10, finding 3). The row is durable; the audit
     // entry and the cache revalidation are not part of that write, and either of them throwing used
@@ -132,12 +136,12 @@ export async function updateAdjustmentReason(
   if (!parsed.success) {
     return { errors: parsed.error.flatten().fieldErrors }
   }
-  const { name, accountCode, sortOrder, active } = parsed.data
+  const { name, accountCode, sortOrder, active, direction } = parsed.data
   try {
     const item = await db.adjustmentReason.update({
       where: { id },
-      data: { name, accountCode: accountCode || null, sortOrder, active },
-      select: { id: true, name: true, accountCode: true, sortOrder: true, active: true },
+      data: { name, accountCode: accountCode || null, sortOrder, active, direction },
+      select: { id: true, name: true, accountCode: true, sortOrder: true, active: true, direction: true },
     })
     const postCommit = await runPostCommit(async () => {
       await logActivity({ entityType: 'SETTING', entityId: item.id, tag: 'settings', action: 'updated', description: `Updated adjustment reason: ${name}` })

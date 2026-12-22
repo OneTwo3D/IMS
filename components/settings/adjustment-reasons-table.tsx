@@ -13,6 +13,7 @@ import {
   type AdjustmentReason,
   type AccountCodeOption,
 } from '@/app/actions/settings'
+import { ADJUSTMENT_REASON_DIRECTIONS, ADJUSTMENT_REASON_DIRECTION_LABELS, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 
 type Props = { reasons: AdjustmentReason[]; accountCodes: AccountCodeOption[]; showAccountCode?: boolean }
 
@@ -20,7 +21,7 @@ type Props = { reasons: AdjustmentReason[]; accountCodes: AccountCodeOption[]; s
 // Shared reason form fields (controlled)
 // ---------------------------------------------------------------------------
 
-type FieldState = { name: string; accountCode: string; sortOrder: number; active: boolean }
+type FieldState = { name: string; accountCode: string; sortOrder: number; active: boolean; direction: AdjustmentReasonDirection }
 
 function ReasonFields({
   fields,
@@ -39,7 +40,7 @@ function ReasonFields({
     onChange({ ...fields, [k]: v })
   }
   return (
-    <div className={`grid gap-2 items-end flex-1 ${showAccountCode ? 'grid-cols-[1fr_auto_auto_auto]' : 'grid-cols-[1fr_auto_auto]'}`}>
+    <div className={`grid gap-2 items-end flex-1 ${showAccountCode ? 'grid-cols-[1fr_auto_auto_auto_auto]' : 'grid-cols-[1fr_auto_auto_auto]'}`}>
       <div className="space-y-1 min-w-0">
         <Label className="text-xs">Name *</Label>
         <Input
@@ -77,6 +78,19 @@ function ReasonFields({
           )}
         </div>
       )}
+      <div className="space-y-1 w-32">
+        <Label className="text-xs">Stock effect</Label>
+        <select
+          aria-label="Stock effect"
+          value={fields.direction}
+          onChange={(e) => set('direction', e.target.value as AdjustmentReasonDirection)}
+          className="h-7 text-xs border border-input rounded-md px-2 w-full bg-background"
+        >
+          {ADJUSTMENT_REASON_DIRECTIONS.map((d) => (
+            <option key={d} value={d}>{ADJUSTMENT_REASON_DIRECTION_LABELS[d]}</option>
+          ))}
+        </select>
+      </div>
       <div className="space-y-1 w-20">
         <Label className="text-xs">Sort Order</Label>
         <Input
@@ -123,6 +137,7 @@ function EditForm({
     accountCode: reason.accountCode ?? '',
     sortOrder: reason.sortOrder,
     active: reason.active,
+    direction: reason.direction,
   })
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
@@ -142,7 +157,7 @@ function EditForm({
 
   return (
     <TableRow className="bg-muted/30">
-      <TableCell colSpan={showAccountCode ? 5 : 4} className="py-3 px-2">
+      <TableCell colSpan={showAccountCode ? 6 : 5} className="py-3 px-2">
         <div className="flex gap-2 items-end">
           <ReasonFields fields={fields} onChange={setFields} error={error} accountCodes={accountCodes} showAccountCode={showAccountCode} />
           <div className="flex gap-1 pb-0.5">
@@ -215,6 +230,7 @@ function ReasonRow({
           {acDisplay ?? <span className="text-muted-foreground/50">—</span>}
         </TableCell>
       )}
+      <TableCell className="text-sm">{ADJUSTMENT_REASON_DIRECTION_LABELS[reason.direction]}</TableCell>
       <TableCell className="text-sm text-center">{reason.sortOrder}</TableCell>
       <TableCell className="text-sm text-center">
         <span className={reason.active ? 'text-green-600' : 'text-muted-foreground'}>
@@ -240,7 +256,7 @@ function ReasonRow({
 // Add row
 // ---------------------------------------------------------------------------
 
-const emptyFields: FieldState = { name: '', accountCode: '', sortOrder: 0, active: true }
+const emptyFields: FieldState = { name: '', accountCode: '', sortOrder: 0, active: true, direction: 'BOTH' }
 
 function AddReasonRow({
   onAdded,
@@ -279,7 +295,7 @@ function AddReasonRow({
   if (!open) {
     return (
       <TableRow>
-        <TableCell colSpan={showAccountCode ? 5 : 4} className="pt-3">
+        <TableCell colSpan={showAccountCode ? 6 : 5} className="pt-3">
           <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
             <Plus className="h-3.5 w-3.5 mr-1" />
             Add Reason
@@ -291,7 +307,7 @@ function AddReasonRow({
 
   return (
     <TableRow className="bg-muted/30">
-      <TableCell colSpan={showAccountCode ? 5 : 4} className="py-3 px-2">
+      <TableCell colSpan={showAccountCode ? 6 : 5} className="py-3 px-2">
         <div className="flex gap-2 items-end">
           <ReasonFields fields={fields} onChange={setFields} error={error} accountCodes={accountCodes} showAccountCode={showAccountCode} />
           <div className="flex gap-1 pb-0.5">
@@ -321,6 +337,7 @@ export function AdjustmentReasonsTable({ reasons: initial, accountCodes, showAcc
         <TableRow>
           <TableHead className="text-xs">Reason Name</TableHead>
           {showAccountCode && <TableHead className="text-xs">Account Code</TableHead>}
+          <TableHead className="text-xs w-32">Stock effect</TableHead>
           <TableHead className="text-xs text-center w-24">Sort</TableHead>
           <TableHead className="text-xs text-center w-20">Active</TableHead>
           <TableHead className="w-20" />
@@ -329,7 +346,7 @@ export function AdjustmentReasonsTable({ reasons: initial, accountCodes, showAcc
       <TableBody>
         {reasons.length === 0 && (
           <TableRow>
-            <TableCell colSpan={showAccountCode ? 5 : 4} className="py-4 text-sm text-muted-foreground text-center">
+            <TableCell colSpan={showAccountCode ? 6 : 5} className="py-4 text-sm text-muted-foreground text-center">
               No reasons configured yet.
             </TableCell>
           </TableRow>

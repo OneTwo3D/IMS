@@ -277,6 +277,32 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     assert.deepEqual([empty.status, empty.body.error.code], [422, 'refused'])
   })
 
+  await t.test('an adds-only reason is left out of meta and refused for scrap; a booked write-off still replays', async () => {
+    const d = await mkDevice({ requirePin: false })
+    const p = await mkProduct('direction', { warehouseId: goodsIn.id, qty: 3 })
+    const found = await db.adjustmentReason.create({ data: { name: `${run} found`, direction: 'ADDS' } })
+    const broken = await db.adjustmentReason.create({ data: { name: `${run} broken`, direction: 'REDUCES' } })
+    try {
+      const offered = async () => (await call(meta.GET, d.token)).body.scrapReasons.map((r: any) => r.id)
+      const ids = await offered()
+      assert.deepEqual([found.id, broken.id, reason.id].map((id) => ids.includes(id)), [false, true, true])
+      const body = { requestId: randomUUID(), scrap: true, productId: p.id, qty: 1, fromWarehouseId: goodsIn.id, reasonId: found.id }
+      const refused = await call(moves.POST, d.token, { body })
+      assert.deepEqual([refused.status, refused.body.error.code], [422, 'refused'])
+      assert.match(refused.body.error.message, /only adds stock/)
+      assert.equal(await qtyAt(p.id, goodsIn.id), 3)
+
+      const booked = { ...body, requestId: randomUUID(), reasonId: broken.id }
+      assert.equal((await call(moves.POST, d.token, { body: booked })).status, 200)
+      await db.adjustmentReason.update({ where: { id: broken.id }, data: { direction: 'ADDS' } })
+      const again = await call(moves.POST, d.token, { body: booked })
+      assert.deepEqual([again.status, again.body], [200, { requestId: booked.requestId, replayed: true }])
+      assert.equal(await qtyAt(p.id, goodsIn.id), 2)
+    } finally {
+      await db.adjustmentReason.deleteMany({ where: { id: { in: [found.id, broken.id] } } })
+    }
+  })
+
   await t.test('with the scanner PIN off: scrap and barcode need none, and POST operator is 409 pin_not_required', async () => {
     const d = await mkDevice({ requirePin: false })
     const p = await mkProduct('nopin', { warehouseId: goodsIn.id, qty: 2 })

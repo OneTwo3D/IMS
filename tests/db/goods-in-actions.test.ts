@@ -166,6 +166,46 @@ test('goods-in actions', { skip }, async (t) => {
     assert.equal(await level(p.id, gi.id), 3)
   })
 
+  await t.test('an adds-only reason is neither offered nor accepted for scrap, and a booked request still replays', async () => {
+    const { getScrapReasons } = await import('@/app/actions/goods-in')
+    const gi = await mkWarehouse('dir')
+    const p = await mkProduct('dir', gi.id, 5)
+    const mk = async (suffix: string, direction?: 'REDUCES' | 'ADDS') => {
+      const r = await db.adjustmentReason.create({ data: { name: `${RUN}-${suffix}`, ...(direction ? { direction } : {}) }, select: { id: true } })
+      reasonIds.push(r.id)
+      return r.id
+    }
+    const [reduces, adds, both] = [await mk('dir-reduces', 'REDUCES'), await mk('dir-adds', 'ADDS'), await mk('dir-both')]
+    const offered = (await getScrapReasons()).map((r) => r.id)
+    assert.deepEqual([reduces, adds, both].map((id) => offered.includes(id)), [true, false, true])
+
+    const input = { requestKey: randomUUID(), productId: p.id, warehouseId: gi.id, qty: 1, reasonId: adds }
+    assert.deepEqual(await scrapStock(input), { ok: false, code: 'refused', message: 'That adjustment reason only adds stock. Choose a reason that reduces stock.' })
+    assert.equal(await level(p.id, gi.id), 5)
+
+    const booked = { ...input, requestKey: randomUUID(), reasonId: reduces }
+    assert.deepEqual(await scrapStock(booked), { ok: true })
+    await db.adjustmentReason.update({ where: { id: reduces }, data: { direction: 'ADDS' } })
+    assert.deepEqual(await scrapStock(booked), { ok: true, replayed: true })
+    assert.equal(await level(p.id, gi.id), 4)
+  })
+
+  await t.test('the reason settings actions store the stock effect and refuse an unknown one', async () => {
+    const { createAdjustmentReason, updateAdjustmentReason, getAdjustmentReasons } = await import('@/app/actions/settings')
+    const base = { name: `${RUN}-settings`, accountCode: '', sortOrder: 0, active: true }
+    for (const direction of [undefined, 'SIDEWAYS']) {
+      const refused = await createAdjustmentReason({ ...base, direction } as never)
+      assert.ok(refused.errors?.direction, String(direction))
+    }
+    assert.equal(await db.adjustmentReason.count({ where: { name: base.name } }), 0)
+    const created = await createAdjustmentReason({ ...base, direction: 'ADDS' })
+    assert.equal(created.item?.direction, 'ADDS', created.message)
+    reasonIds.push(created.item!.id)
+    assert.ok((await updateAdjustmentReason(created.item!.id, { ...base, direction: 'NOPE' } as never)).errors?.direction)
+    assert.equal((await updateAdjustmentReason(created.item!.id, { ...base, direction: 'REDUCES' })).item?.direction, 'REDUCES')
+    assert.equal((await getAdjustmentReasons()).find((r) => r.id === created.item!.id)?.direction, 'REDUCES')
+  })
+
   await t.test('saveGoodsInWarehouse refuses an unsuitable warehouse', async () => {
     const inactive = await mkWarehouse('inactive', { active: false })
     const sellable = await mkWarehouse('sellable', { availableForSale: true })
