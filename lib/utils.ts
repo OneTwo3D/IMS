@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
+import { roundScaledForBound, type DerivedFigureBound } from '@/lib/domain/sales/derived-figure-bound'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -204,18 +205,27 @@ export function formatCompactMoney(
   symbol: string,
   position?: SymbolPos,
   maximumFractionDigits: number = 1,
+  /** The figure's bound mark, where it carries one: the shortened figure is rounded toward it, not to nearest. */
+  bound?: DerivedFigureBound,
 ): string {
   const abs = Math.abs(amount)
   let value = abs
   let suffix = ''
+  let unit = 1
   if (abs >= 1_000_000) {
-    value = abs / 1_000_000
+    unit = 1_000_000
     suffix = 'M'
   } else if (abs >= 1_000) {
-    value = abs / 1_000
+    unit = 1_000
     suffix = 'K'
   }
+  value = abs / unit
   const digits = suffix ? maximumFractionDigits : 2
+  // The direction applies to the SIGNED figure: an upper bound on a negative one shrinks its size.
+  if (bound === 'upper' || bound === 'lower') {
+    const scale = 10 ** digits
+    value = Math.abs(roundScaledForBound((amount / unit) * scale, scale, bound))
+  }
   const formatted = formatMoney(value, symbol, position, digits)
   const sign = amount < 0 ? '-' : ''
   const unsigned = formatted.startsWith('-') ? formatted.slice(1) : formatted

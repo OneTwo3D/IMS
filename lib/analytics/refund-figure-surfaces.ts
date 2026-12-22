@@ -115,7 +115,7 @@ export const REFUND_BASIS_NOTICE_GROSS_MARGIN =
  * every such site a compile error instead. (Same device as o3d-la3n r3's `show` -> `showAmount`.)
  */
 export const REFUND_BASIS_NOTICE_COGS_MARGIN =
-  'Revenue is the ex-VAT sales-line revenue behind each dispatch LESS the net-basis credit raised in the period against those same orders, so a fully credited sale no longer shows its original revenue and margin. Gross-basis and unproven-basis credit is reported but NOT deducted — no stored rate converts one basis into the other — and marks revenue and gross margin ≤, meaning the true figures are at most the ones shown; margin % is a ratio whose numerator and denominator both move, so where its direction is not established it is marked (?) instead. Credit that reached no row is stated separately on its own basis and bounds the totals even where it is the figure’s own unit. Inventory Turnover is COGS over average inventory value and no refund moves either input.'
+  'Revenue is the ex-VAT sales-line revenue behind each dispatch LESS the net-basis credit raised in the period against those same orders, so a fully credited sale no longer shows its original revenue and margin. Gross-basis and unproven-basis credit is reported but NOT deducted — no stored rate converts one basis into the other — and marks revenue and gross margin ≤ (the true figures are at most the ones shown), ≥ where all of that credit is negative (at least the ones shown), or ? where it is both positive and negative; margin % is a ratio whose numerator and denominator both move, so where its direction is not established it is marked (?) instead. Credit that reached no row is stated separately on its own basis and bounds the totals even where it is the figure’s own unit. Inventory Turnover is COGS over average inventory value and no refund moves either input.'
 
 /**
  * COGS report: WHY A FOOTER MAY NOT EQUAL THE SUM OF THE ROWS ABOVE IT (o3d-rv4a r3; rewritten r4 and r5,
@@ -177,7 +177,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/(dashboard)/analytics/_components/sales-analytics-page-utils.ts',
-    figures: ['grossProfitBase', 'grossProfitBaseBound', 'loadMarginAnalyticsReportForPage', 'margin', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueExVatBase', 'revenue', 'revenueBase', 'revenueBaseBound', 'profitExcludedOrders'],
+    figures: ['grossProfitBase', 'grossProfitBaseBound', 'loadMarginAnalyticsReportForPage', 'margin', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueExVatBase', 'revenue', 'revenueBase', 'revenueBaseBound', 'profitExcludedOrders', 'netRevenueExVatBaseBound'],
     treatment: 'basis-aware',
     reason:
       'Loader/empty-totals shim for the six sales analytics reports. It carries their figure names but computes nothing; the treatment is the producer’s, and the empty-totals fallback publishes zeroes (with exact bounds) only when the source scan was refused, which the page states separately.',
@@ -317,7 +317,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/dashboard.ts',
-    figures: ['avgOrderValue', 'compMarginPct', 'compMarginPctBound', 'compNetSales', 'compNetSalesBound', 'grossSales', 'grossSalesComparison', 'grossSalesCurrent', 'marginBoundComparison', 'marginBoundCurrent', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'netRevenue', 'netRevenueBound', 'netSales', 'netSalesBound', 'netSalesBoundComparison', 'netSalesBoundCurrent', 'netSalesComparison', 'netSalesCurrent', 'profitCurrent', 'profitBoundCurrent', 'profitExcludedOrdersComparison', 'profitExcludedOrdersCurrent', 'profitExcludedNetSalesCurrent', 'profitExcludedNetSalesBoundCurrent'],
+    figures: ['avgOrderValue', 'compMarginPct', 'compMarginPctBound', 'compNetSales', 'compNetSalesBound', 'grossSales', 'grossSalesComparison', 'grossSalesCurrent', 'marginBoundComparison', 'marginBoundCurrent', 'marginComparison', 'marginCurrent', 'marginPct', 'marginPctBound', 'marginPctOf', 'netRevenue', 'netRevenueBound', 'netSales', 'netSalesBound', 'netSalesBoundComparison', 'netSalesBoundCurrent', 'netSalesComparison', 'netSalesCurrent', 'profitCurrent', 'profitBoundCurrent', 'profitExcludedOrdersComparison', 'profitExcludedOrdersCurrent', 'profitExcludedNetSalesCurrent', 'profitExcludedNetSalesBoundCurrent'],
     treatment: 'basis-aware',
     reason:
       'KPIs, chart buckets and (round 5) Best Sellers all bucket refunds by stamped basis, subtract only NET, and publish a bound. o3d-7jfq: every bound comes from the unplaced credit\u2019s INTERVAL, recorded as each entry\u2019s positive part, so two opposite same-basis credits can no longer cancel into a \u2264.',
@@ -709,7 +709,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/sales/sales-fulfillment-analytics.ts',
-    figures: ['emptyMarginGroup', 'getMarginAnalyticsReport', 'grossProfit', 'grossProfitBase', 'grossProfitBaseBound', 'marginCogsBucket', 'marginPct', 'marginPctBound', 'marginRefundLines', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueByGroup', 'netRevenueByKey', 'netRevenueExVat', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'revenueDecimal', 'revenueExVat', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'totalGrossProfit', 'totalRevenue', 'unitRevenue', 'profitCredits', 'profitExcludedOrderCount', 'profitExcludedOrders', 'profitOrderIds'],
+    figures: ['emptyMarginGroup', 'getMarginAnalyticsReport', 'grossProfit', 'grossProfitBase', 'grossProfitBaseBound', 'marginCogsBucket', 'marginPct', 'marginPctBound', 'marginRefundLines', 'netRevenue', 'netRevenueBase', 'netRevenueBaseBound', 'netRevenueBound', 'netRevenueByGroup', 'netRevenueByKey', 'netRevenueExVat', 'netRevenueExVatBase', 'netRevenueExVatBaseBound', 'revenue', 'revenueBase', 'revenueBaseBound', 'revenueDecimal', 'revenueExVat', 'shareOfRevenuePct', 'shareOfRevenuePctBound', 'totalGrossProfit', 'totalRevenue', 'unitRevenue', 'profitCredits', 'profitExcludedOrderCount', 'profitExcludedOrders', 'profitOrderIds', 'capturedProfitCredits', 'totalGrossProfitBound', 'totalMarginPctBound', 'totalNetRevenueBound', 'totalsNetRevenueBound'],
     treatment: 'basis-aware',
     reason:
       'o3d-kyey fixed what round 5 had only declared. Sales, Customer Mix and Gross Margin now load the period’s credit, bucket it by its stamped basis, subtract only the bucket that is the same unit as the figure, publish the rest beside it, and mark each figure exact / ≤ / ? — ratios by their own case analysis, never from the linear flag. Customer Mix’s gross profit also moved onto the EX-VAT revenue (COGS is ex-tax) and is WITHHELD where no cost was posted.',

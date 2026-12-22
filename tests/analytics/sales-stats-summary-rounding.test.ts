@@ -72,10 +72,11 @@ async function stats(totalsBasis: string | null) {
 test('the period margin is published from UNROUNDED totals — -56.2%, not -50% (o3d-iigc r5 #2)', async () => {
   const { summary } = await stats(null)
 
-  // The money totals still round to the penny for display, and are unchanged.
+  // The money totals still round to the penny for display. Profit is -0.009 under a `≤`, so it is
+  // rounded UP to 0.00: -0.01 would claim the truth is at most -0.01, which -0.009 is not.
   assert.equal(summary.totalNetRevenue, 0.02)
   assert.equal(summary.totalCogs, 0.03)
-  assert.equal(summary.totalGrossProfit, -0.01)
+  assert.equal(summary.totalGrossProfit, 0)
   assert.equal(summary.totalRefundsUnknownBasis, 0.01)
   assert.equal(summary.refundBasisComplete, false)
 

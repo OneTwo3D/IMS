@@ -289,7 +289,8 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
   const formatDateTime = useFormatDateTime()
   const fmtDateShort = (iso: string) => formatDateTime(iso, { day: 'numeric', month: 'short' })
   const baseCurrency = useBaseCurrency()
-  const fmtBase = (value: number) => formatCompactMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
+  // `bound` is passed wherever the figure carries a mark, so shortening it (£12.3K) cannot make the mark false.
+  const fmtBase = (value: number, bound?: DerivedFigureBound) => formatCompactMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition, undefined, bound)
   const fmtBaseFull = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   // o3d-iigc: a bucket that held refund value not on the net basis has an UPPER-BOUNDED netSales —
   // the unplaceable credit was left out rather than subtracted in the wrong unit. The bar cannot
@@ -414,7 +415,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           </div>
           {/* o3d-iigc: when refundBasisCompleteCurrent is false this is an UPPER BOUND — refund value
               that is not on the net basis was left out of it rather than subtracted in the wrong unit. */}
-          <p className={`text-xl sm:text-2xl font-bold mt-1 ${kpi.netSalesBoundCurrent === 'exact' ? '' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundCurrent)}>{fmtBase(kpi.netSalesCurrent)}{boundSuffix(kpi.netSalesBoundCurrent)}</p>
+          <p className={`text-xl sm:text-2xl font-bold mt-1 ${kpi.netSalesBoundCurrent === 'exact' ? '' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundCurrent)}>{fmtBase(kpi.netSalesCurrent, kpi.netSalesBoundCurrent)}{boundSuffix(kpi.netSalesBoundCurrent)}</p>
           <p className="text-[11px] text-muted-foreground mt-0.5 truncate">{kpi.discountsCurrent > 0 ? `${fmtBase(kpi.discountsCurrent)} discounts` : 'No discounts'} &middot; {kpi.refundsCurrent > 0 ? `${fmtBase(kpi.refundsCurrent)} refunds` : 'No refunds'}</p>
           {!kpi.refundBasisCompleteCurrent && (
             <p className="text-[11px] text-orange-600 mt-0.5 truncate" title="Refund value that is not on the net basis. It is reported here rather than folded into net sales, because subtracting a VAT-inclusive credit from an ex-VAT sales figure removes the VAT twice, and an unstamped credit cannot be placed at all.">
@@ -430,7 +431,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           </div>
           <p className="text-xl sm:text-2xl font-bold mt-1">{fmtBase(kpi.cogsCurrent)}</p>
           {/* o3d-iigc: profit is net sales less COGS, so it inherits net sales' upper bound. */}
-          <p className={`text-[11px] mt-0.5 truncate ${kpi.profitBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.profitBoundCurrent)}>Profit: {fmtBase(kpi.profitCurrent)}{boundSuffix(kpi.profitBoundCurrent)}</p>
+          <p className={`text-[11px] mt-0.5 truncate ${kpi.profitBoundCurrent === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.profitBoundCurrent)}>Profit: {fmtBase(kpi.profitCurrent, kpi.profitBoundCurrent)}{boundSuffix(kpi.profitBoundCurrent)}</p>
           {kpi.profitExcludedOrdersCurrent > 0 && (
             <p className="text-[10px] text-muted-foreground mt-0.5" data-testid="profit-excludes-historical-note" title="Orders completed before the opening stock count carry no cost, so they are left out of COGS, profit and margin. Sales, orders and units include them.">
               {historicalOrdersNote(kpi.profitExcludedOrdersCurrent)}
@@ -689,7 +690,7 @@ export function DashboardClient({ kpi: initKpi, chartData: initChart, topProduct
           {/* o3d-iigc round 4: the SAME netSalesComparison the Margin card already treats as bounded
               eight lines above — printed here bare. The order COUNT is basis-independent and stays
               unmarked; the money beneath it is not. */}
-          <p className={`text-[10px] ${kpi.netSalesBoundComparison === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundComparison, true)}>{fmtBase(kpi.netSalesComparison)}{boundSuffix(kpi.netSalesBoundComparison)}</p>
+          <p className={`text-[10px] ${kpi.netSalesBoundComparison === 'exact' ? 'text-muted-foreground' : 'text-orange-600'}`} title={linearBoundTitle(kpi.netSalesBoundComparison, true)}>{fmtBase(kpi.netSalesComparison, kpi.netSalesBoundComparison)}{boundSuffix(kpi.netSalesBoundComparison)}</p>
         </Card>
       </div>
 

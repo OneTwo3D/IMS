@@ -22,7 +22,7 @@ export default async function CustomerAnalyticsPage({ searchParams }: { searchPa
     { key: 'orders', label: 'Orders', align: 'right', render: (row) => row.orderCount.toLocaleString() },
     { key: 'revenue', label: 'Invoiced revenue', align: 'right', render: (row) => row.revenueBase, footer: report.totals.revenueBase },
     { key: 'netRevenue', label: 'Net revenue', align: 'right', render: (row) => `${row.netRevenueBase}${boundSuffix(row.netRevenueBaseBound)}`, footer: `${report.totals.netRevenueBase}${bound(report.totals.netRevenueBaseBound)}` },
-    { key: 'netRevenueExVat', label: 'Net revenue (ex VAT)', align: 'right', render: (row) => `${row.netRevenueExVatBase}${boundSuffix(row.netRevenueExVatBaseBound)}`, footer: report.totals.netRevenueExVatBase },
+    { key: 'netRevenueExVat', label: 'Net revenue (ex VAT)', align: 'right', render: (row) => `${row.netRevenueExVatBase}${boundSuffix(row.netRevenueExVatBaseBound)}`, footer: `${report.totals.netRevenueExVatBase}${bound(report.totals.netRevenueExVatBaseBound)}` },
     // A WITHHELD FIGURE MUST NOT LOOK LIKE A MEASURED ZERO (o3d-8u4h): the word, not a dash, and
     // the reason is in the notices above the table rather than under a hover. o3d-7jfq round 2: the
     // notice names three causes and only one of them is repaired by a person, so the row says which

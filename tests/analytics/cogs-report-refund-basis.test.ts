@@ -429,6 +429,19 @@ test('two opposite same-basis credits do not cancel behind the bound (o3d-la3n)'
   assert.equal(page.cell('revenue'), '£100.00 ?')
 })
 
+test('NEGATIVE-only unplaced credit: revenue and margin are floors, on the rows and the totals', async () => {
+  workedExample([creditAgainstLine('L1', 'O1', 'p1', '-30', 'GROSS')])
+  const { rows, totals } = await report()
+  assert.equal(rows[0]!.revenueBaseBound, 'lower')
+  assert.equal(rows[0]!.grossMarginBaseBound, 'lower')
+  assert.equal(totals.revenueBaseBound, 'lower')
+  assert.equal(rows[0]!.grossMarginPctBound, 'indeterminate')
+  const page = await pageCells()
+  assert.equal(page.cell('revenue'), '£100.00 ≥')
+  assert.equal(page.footer('revenue'), '£100.00 ≥')
+  assert.equal(page.cell('margin'), '£60.00 ≥')
+})
+
 // ---------------------------------------------------------------------------------------------
 // Credit that reached no row
 // ---------------------------------------------------------------------------------------------
@@ -1459,7 +1472,7 @@ test('the row verdicts equal an exact-rational reference over non-terminating sh
       const cogs = dec(split.cost)
       const lower = add(sub(bucket.gross, bucket.grossPos), sub(bucket.unknown, bucket.unknownPos))
       const upper = add(bucket.grossPos, bucket.unknownPos)
-      const linear = complete ? 'exact' : sgn(lower) < 0 ? 'indeterminate' : 'upper'
+      const linear = complete ? 'exact' : sgn(lower) >= 0 ? 'upper' : sgn(upper) <= 0 ? 'lower' : 'indeterminate'
       let margin: string
       if (complete) margin = 'exact'
       else if (sgn(lower) < 0) margin = 'indeterminate'
@@ -1484,15 +1497,15 @@ test('the row verdicts equal an exact-rational reference over non-terminating sh
   assert.ok(checked >= 300, `${checked} rows checked`)
 })
 
-test('a NEGATIVE same-basis credit on an Unmatched row\u2019s line marks the totals ?, not \u2264 (review of r6, M2)', async () => {
+test('a NEGATIVE same-basis credit on an Unmatched row\u2019s line marks the totals \u2265, not \u2264 (review of r6, M2)', async () => {
   // Review of o3d-rv4a r6, M2: mutant M (`exactUnabsorbedInterval` dropping the same-basis credit from
   // the interval's LOWER end) survived and printed a false \u2264 on the totals.
   //
   // WORKED: product p1 has one dispatch linked to line L1 (revenue 100) and one against order O2, which
   // cannot be matched, so the row reads Unmatched and publishes no revenue. A NET credit of -10 (a
   // reversal) against L1 reaches that row, where nothing can absorb it: the period's true revenue is the
-  // published figure PLUS 10, so the unabsorbed interval is [-10, -10]. A negative lower end means the
-  // truth may be above the published figure, and this report cannot mint `\u2265`, so the totals owe `?`.
+  // published figure PLUS 10, so the unabsorbed interval is [-10, -10]. Both ends negative means the
+  // truth is above the published figure, so the totals owe `≥`.
   // With the same-basis part dropped from the lower end the interval reads [0, -10], nothing looks
   // negative, and the totals printed `\u2264` over a truth that is 10 ABOVE them.
   const matched = cogsEntry({ id: 'c1', orderId: 'O1', productId: 'p1', qty: '1', cost: '40', line: { id: 'L1', productId: 'p1', totalBase: '100' } })
@@ -1505,9 +1518,9 @@ test('a NEGATIVE same-basis credit on an Unmatched row\u2019s line marks the tot
   assert.equal(rows.length, 1)
   assert.equal(rows[0]!.revenueBase, null, 'the row is Unmatched')
   assert.equal(rows[0]!.refundsNetBasis.exactString(), '-10', 'and the reversal reached it')
-  assert.equal(totals.revenueBaseBound, 'indeterminate')
+  assert.equal(totals.revenueBaseBound, 'lower')
   const page = await pageCells()
-  assert.match(page.footer('revenue'), / \?$/, `the revenue footer is ${page.footer('revenue')}`)
+  assert.match(page.footer('revenue'), / ≥$/, `the revenue footer is ${page.footer('revenue')}`)
 })
 
 test('a line with a non-positive dispatched quantity still has its credit subtracted (review of r6, L1)', async () => {

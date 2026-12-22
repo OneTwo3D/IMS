@@ -14,6 +14,7 @@ import { normalizeLineDiscountBase, normalizeOrderDiscountBase } from '@/lib/sal
 import { getDisplayTimeZone } from '@/lib/display-timezone'
 import { formatDateTime } from '@/lib/format-datetime'
 import { marginFigureBound, netLinearFigureBound, refundLineBucket, type DerivedFigureBound } from '@/lib/domain/sales/refund-basis-analytics'
+import { roundScaledForBound } from '@/lib/domain/sales/derived-figure-bound'
 import { linearFigureBoundFromUnplacedCredit } from '@/lib/domain/sales/derived-figure-bound'
 import { readReturnConditionCheckEnabled, sellableStockLevelWhere } from '@/lib/domain/inventory/quarantine-warehouse'
 
@@ -427,6 +428,24 @@ export async function getDashboardData(
   const curExcluded = aggregate(currentOrders.filter((o) => isHistoricalOrder(o, owedDespatches)))
 
   const r2 = (v: number) => Math.round(v * 100) / 100
+  // A figure published with a bound mark is rounded toward it (`≤` up, `≥` down); unmarked, as r2 / one decimal.
+  const money = (v: number, bound: DerivedFigureBound) => roundScaledForBound(v * 100, 100, bound)
+  const marginPctOf = (net: number, cogs: number, bound: DerivedFigureBound) => (net > 0 ? roundScaledForBound(((net - cogs) / net) * 1000, 10, bound) : 0)
+
+  const netSalesBoundCurrent = netLinearFigureBound({ basisComplete: cur.refundBasisComplete, unplaced: unplacedOf(cur) })
+  const netSalesBoundComparison = netLinearFigureBound({ basisComplete: comp.refundBasisComplete, unplaced: unplacedOf(comp) })
+  const profitBoundCurrent = netLinearFigureBound({ basisComplete: curCosted.refundBasisComplete, unplaced: unplacedOf(curCosted) })
+  const profitExcludedNetSalesBoundCurrent = netLinearFigureBound({ basisComplete: curExcluded.refundBasisComplete, unplaced: unplacedOf(curExcluded) })
+  const marginBoundCurrent = marginFigureBound({
+    netRevenue: curCosted.net, cogs: curCosted.cogs,
+    unplaced: unplacedOf(curCosted),
+    basisComplete: curCosted.refundBasisComplete,
+  })
+  const marginBoundComparison = marginFigureBound({
+    netRevenue: compCosted.net, cogs: compCosted.cogs,
+    unplaced: unplacedOf(compCosted),
+    basisComplete: compCosted.refundBasisComplete,
+  })
 
   const kpi: KpiSummary = {
     ordersCurrent: currentOrders.length,
@@ -436,33 +455,25 @@ export async function getDashboardData(
     refundsGrossBasisCurrent: r2(cur.refundsGrossBasis),
     refundsUnknownBasisCurrent: r2(cur.refundsUnknownBasis),
     refundBasisCompleteCurrent: cur.refundBasisComplete,
-    netSalesBoundCurrent: netLinearFigureBound({ basisComplete: cur.refundBasisComplete, unplaced: unplacedOf(cur) }),
-    netSalesCurrent: r2(cur.net),
+    netSalesBoundCurrent,
+    netSalesCurrent: money(cur.net, netSalesBoundCurrent),
     cogsCurrent: r2(curCosted.cogs),
-    profitCurrent: r2(curCosted.net - curCosted.cogs),
-    profitBoundCurrent: netLinearFigureBound({ basisComplete: curCosted.refundBasisComplete, unplaced: unplacedOf(curCosted) }),
-    marginCurrent: curCosted.net > 0 ? Math.round(((curCosted.net - curCosted.cogs) / curCosted.net) * 1000) / 10 : 0,
-    marginBoundCurrent: marginFigureBound({
-      netRevenue: curCosted.net, cogs: curCosted.cogs,
-      unplaced: unplacedOf(curCosted),
-      basisComplete: curCosted.refundBasisComplete,
-    }),
+    profitCurrent: money(curCosted.net - curCosted.cogs, profitBoundCurrent),
+    profitBoundCurrent,
+    marginCurrent: marginPctOf(curCosted.net, curCosted.cogs, marginBoundCurrent),
+    marginBoundCurrent,
     profitExcludedOrdersCurrent: currentOrders.length - costedOf(currentOrders).length,
-    profitExcludedNetSalesCurrent: r2(cur.net - curCosted.net),
-    profitExcludedNetSalesBoundCurrent: netLinearFigureBound({ basisComplete: curExcluded.refundBasisComplete, unplaced: unplacedOf(curExcluded) }),
+    profitExcludedNetSalesCurrent: money(cur.net - curCosted.net, profitExcludedNetSalesBoundCurrent),
+    profitExcludedNetSalesBoundCurrent,
     shippingCurrent: r2(cur.shipping),
     ordersComparison: compOrders.length,
     grossSalesComparison: r2(comp.gross),
     refundBasisCompleteComparison: comp.refundBasisComplete,
-    netSalesBoundComparison: netLinearFigureBound({ basisComplete: comp.refundBasisComplete, unplaced: unplacedOf(comp) }),
-    netSalesComparison: r2(comp.net),
+    netSalesBoundComparison,
+    netSalesComparison: money(comp.net, netSalesBoundComparison),
     cogsComparison: r2(compCosted.cogs),
-    marginComparison: compCosted.net > 0 ? Math.round(((compCosted.net - compCosted.cogs) / compCosted.net) * 1000) / 10 : 0,
-    marginBoundComparison: marginFigureBound({
-      netRevenue: compCosted.net, cogs: compCosted.cogs,
-      unplaced: unplacedOf(compCosted),
-      basisComplete: compCosted.refundBasisComplete,
-    }),
+    marginComparison: marginPctOf(compCosted.net, compCosted.cogs, marginBoundComparison),
+    marginBoundComparison,
     profitExcludedOrdersComparison: compOrders.length - costedOf(compOrders).length,
     totalProducts: products.length,
     activeProducts: products.filter((p) => p.lifecycleStatus === 'ACTIVE').length,
@@ -471,7 +482,7 @@ export async function getDashboardData(
     openPOValue: r2(outstandingPoValueBase(openPOs)),
     pendingSalesOrders: pendingSales.length,
     pendingSalesValue: r2(pendingSales.reduce((s, so) => s + Number(so.totalBase), 0)),
-    avgOrderValue: currentOrders.length > 0 ? r2(cur.net / currentOrders.length) : 0,
+    avgOrderValue: currentOrders.length > 0 ? money(cur.net / currentOrders.length, netSalesBoundCurrent) : 0,
     lowStockCount: 0,
     outOfStockCount: 0,
   }
@@ -497,24 +508,28 @@ export async function getDashboardData(
     // Margin and COGS over the orders whose cost is on record (see curCosted above); sales keep every order.
     const cc = aggregate(costedOf(curOrders))
     const pc = aggregate(costedOf(compOrders))
+    const netSalesBound = netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplaced: unplacedOf(c) })
+    const marginPctBound = marginFigureBound({
+      netRevenue: cc.net, cogs: cc.cogs,
+      unplaced: unplacedOf(cc),
+      basisComplete: cc.refundBasisComplete,
+    })
+    const compNetSalesBound = netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced: unplacedOf(p) })
+    const compMarginPctBound = marginFigureBound({
+      netRevenue: pc.net, cogs: pc.cogs,
+      unplaced: unplacedOf(pc),
+      basisComplete: pc.refundBasisComplete,
+    })
     return {
       label,
-      grossSales: r2(c.gross), netSales: r2(c.net), cogs: r2(cc.cogs),
-      marginPct: cc.net > 0 ? Math.round(((cc.net - cc.cogs) / cc.net) * 1000) / 10 : 0,
-      netSalesBound: netLinearFigureBound({ basisComplete: c.refundBasisComplete, unplaced: unplacedOf(c) }),
-      marginPctBound: marginFigureBound({
-        netRevenue: cc.net, cogs: cc.cogs,
-        unplaced: unplacedOf(cc),
-        basisComplete: cc.refundBasisComplete,
-      }),
-      compNetSales: r2(p.net), compCogs: r2(pc.cogs),
-      compMarginPct: pc.net > 0 ? Math.round(((pc.net - pc.cogs) / pc.net) * 1000) / 10 : 0,
-      compNetSalesBound: netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced: unplacedOf(p) }),
-      compMarginPctBound: marginFigureBound({
-        netRevenue: pc.net, cogs: pc.cogs,
-        unplaced: unplacedOf(pc),
-        basisComplete: pc.refundBasisComplete,
-      }),
+      grossSales: r2(c.gross), netSales: money(c.net, netSalesBound), cogs: r2(cc.cogs),
+      marginPct: marginPctOf(cc.net, cc.cogs, marginPctBound),
+      netSalesBound,
+      marginPctBound,
+      compNetSales: money(p.net, compNetSalesBound), compCogs: r2(pc.cogs),
+      compMarginPct: marginPctOf(pc.net, pc.cogs, compMarginPctBound),
+      compNetSalesBound,
+      compMarginPctBound,
     }
   }
 
@@ -625,36 +640,35 @@ export async function getDashboardData(
     }
   }
   return Array.from(productMap.values())
-    .map((p) => ({
-      ...p,
+    .map((p) => {
       // Classified from the UNROUNDED figures: the classification is about which side of the
-      // published number the truth lies on, not about its last penny. o3d-7jfq: and from the
-      // INTERVAL, not from `refundsGrossBasis + refundsUnknownBasis` — a product credited +120 on
-      // the gross basis and −120 on it again summed to zero, and a `≤` came out of a figure that
-      // may be 120 above the published one. The list is RANKED on that figure, so the false claim
-      // reached the ordering too.
-      netRevenueBound: netLinearFigureBound({
-        basisComplete: p.refundBasisComplete,
-        unplaced: linearFigureBoundFromUnplacedCredit([
-          { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
-          { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
-        ]),
-      }),
-      marginPctBound: marginFigureBound({
+      // published number the truth lies on, and the figure is then rounded toward that side.
+      // o3d-7jfq: and from the INTERVAL, not from `refundsGrossBasis + refundsUnknownBasis` — a
+      // product credited +120 on the gross basis and −120 on it again summed to zero, and a `≤` came
+      // out of a figure that may be 120 above the published one. The list is RANKED on that figure,
+      // so the false claim reached the ordering too.
+      const unplaced = linearFigureBoundFromUnplacedCredit([
+        { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
+        { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
+      ])
+      const netRevenueBound = netLinearFigureBound({ basisComplete: p.refundBasisComplete, unplaced })
+      const marginPctBound = marginFigureBound({
         netRevenue: p.netRevenue, cogs: p.totalCogs,
-        unplaced: linearFigureBoundFromUnplacedCredit([
-          { total: p.refundsGrossBasis, positive: p.refundsGrossBasisPositive },
-          { total: p.refundsUnknownBasis, positive: p.refundsUnknownBasisPositive },
-        ]),
+        unplaced,
         basisComplete: p.refundBasisComplete,
-      }),
-      netQty: Math.round((p.qtySold - p.qtyRefunded) * 1000) / 1000,
-      netRevenue: r2(p.netRevenue),
-      refundsNetBasis: r2(p.refundsNetBasis),
-      refundsGrossBasis: r2(p.refundsGrossBasis),
-      refundsUnknownBasis: r2(p.refundsUnknownBasis),
-      marginPct: p.netRevenue > 0 ? Math.round(((p.netRevenue - p.totalCogs) / p.netRevenue) * 1000) / 10 : 0,
-    }))
+      })
+      return {
+        ...p,
+        netRevenueBound,
+        marginPctBound,
+        netQty: Math.round((p.qtySold - p.qtyRefunded) * 1000) / 1000,
+        netRevenue: money(p.netRevenue, netRevenueBound),
+        refundsNetBasis: r2(p.refundsNetBasis),
+        refundsGrossBasis: r2(p.refundsGrossBasis),
+        refundsUnknownBasis: r2(p.refundsUnknownBasis),
+        marginPct: marginPctOf(p.netRevenue, p.totalCogs, marginPctBound),
+      }
+    })
   }
   const topProductsCosted = new Map(buildTopProducts(costedOf(currentOrders)).map((p) => [p.productId, p]))
   const topProducts = buildTopProducts(currentOrders)

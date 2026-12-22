@@ -1281,7 +1281,7 @@ export function aggregateCogsReport(
       // from the period totals. `Unmatched` is the honest cell; a bounded zero would not be.
       unaccounted.push(group.revenueCaptured ? unplaced : exactUnabsorbedInterval(exactGroupCredits, COGS_FIGURE_BASIS))
       // EVERY VERDICT INPUT IS EXACT (review H1): revenue, COGS and both ends of the credit interval.
-      const linearBound = netLinearFigureBoundExact({ basisComplete, unplacedLower: unplaced.lower })
+      const linearBound = netLinearFigureBoundExact({ basisComplete, unplacedLower: unplaced.lower, unplacedUpper: unplaced.upper })
       const pctBound = grossMarginPct == null
         ? null
         : marginFigureBoundExact({ netRevenue: revenueBase!, cogs: group.cogsBase, unplacedLower: unplaced.lower, unplacedUpper: unplaced.upper, basisComplete })
@@ -2184,6 +2184,7 @@ export async function getCogsReport(filters: InventoryCostingFilters = {}, optio
   const totalsBound = netLinearFigureBoundExact({
     basisComplete: creditSummary.basisComplete,
     unplacedLower: creditSummary.unaccountedInterval.lower,
+    unplacedUpper: creditSummary.unaccountedInterval.upper,
   })
   // The credit footers: every row's credit PLUS the credit that reached no row. That second part is
   // why a credit footer can differ from its column by more than rounding (Codex r5 MEDIUM 1).

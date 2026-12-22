@@ -268,6 +268,19 @@ export function roundBoundedAmountForDisplay(amount: number, bound: DerivedFigur
   return Math.round(cents) / 100
 }
 
+/**
+ * The same rule for a producer that rounds a `number` at a precision of its own (a percentage at one
+ * decimal as well as money). `scaled / divisor` is the figure: `scaled` is it in units of the last
+ * printed digit (`amount * 100`, `ratio * 1000`), passed in already multiplied so that an `exact` or
+ * `indeterminate` figure keeps the caller's own `Math.round(scaled) / divisor` to the last bit. A marked
+ * figure is first snapped to a millionth of that unit, so float noise cannot move it by a whole unit.
+ */
+export function roundScaledForBound(scaled: number, divisor: number, bound: DerivedFigureBound): number {
+  if (bound !== 'upper' && bound !== 'lower') return Math.round(scaled) / divisor
+  const snapped = Math.round(scaled * 1e6) / 1e6
+  return zeroless((bound === 'upper' ? Math.ceil(snapped) : Math.floor(snapped)) / divisor)
+}
+
 // ---------------------------------------------------------------------------
 // The verdict for a producer that also carries a completeness flag
 // ---------------------------------------------------------------------------
