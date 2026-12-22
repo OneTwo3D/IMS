@@ -317,9 +317,17 @@ function isAuthorized(request: NextRequest, state: FakeMintsoftState): boolean {
   return request.headers.get('ms-apikey')?.trim() === state.apiKey
 }
 
+/**
+ * `GET /api/Product/{id}`. A live product carries `ID` (not `ProductId`), `ClientId`, `Bundle` and `DisCont` (verified
+ * 2026-11-21, see lib/connectors/mintsoft/first-load-archive-write.ts). The other keys below are what IMS sends or reads;
+ * the repo holds no recorded live body that confirms each of them.
+ */
 function mapMintsoftProductResponse(product: FakeMintsoftProduct) {
   return {
-    ProductId: Number(product.id),
+    ID: Number(product.id),
+    ClientId: 89,
+    Bundle: false,
+    DisCont: false,
     SKU: product.sku,
     Name: product.name,
     EAN: product.ean,
@@ -331,6 +339,41 @@ function mapMintsoftProductResponse(product: FakeMintsoftProduct) {
     Width: product.width,
     Depth: product.depth,
     ImageURL: product.imageUrl,
+  }
+}
+
+/**
+ * One live `ASNItem`, the same key set on `GET /api/ASN/{id}` and on the list with IncludeASNItems=true
+ * (recorded in tests/fixtures/mintsoft-live-asn-bodies.ts).
+ */
+function mapMintsoftAsnItem(asn: FakeMintsoftAsn, line: FakeMintsoftAsnLine) {
+  return {
+    ASNId: /^\d+$/.test(asn.id) ? Number(asn.id) : asn.id,
+    ProductId: line.productId && /^\d+$/.test(line.productId) ? Number(line.productId) : line.productId,
+    QuantityExpected: line.quantity,
+    // o3d-btiw: the two quantities booked-in actually reads. They were hardcoded to 0, so the fake
+    // could serve the live KEY NAMES and still never express an ASN that has been booked in — the
+    // only state in which the reconciliation does any work.
+    QuantityReceieved: line.receivedQuantity,
+    QuantityBooked: line.bookedQuantity,
+    OnOrder: 0,
+    SSCCNumber: null,
+    Complete: line.bookedQuantity >= line.quantity,
+    Comments: null,
+    SourceLineId: line.sourceLineId,
+    ASNItemNameValues: null,
+    SKU: line.sku,
+    EAN: null,
+    UPC: null,
+    NAME: null,
+    HasSerialNumber: false,
+    HasExpiryDate: false,
+    HasBatchNumber: false,
+    ProductImageURL: null,
+    ASNItemAllocations: null,
+    LastUpdated: asn.createdAt,
+    LastUpdatedByUser: null,
+    ID: line.id,
   }
 }
 
@@ -347,41 +390,32 @@ function mapMintsoftAsnResponse(asn: FakeMintsoftAsn) {
     CLIENTSHORTNAME: 'E2E Fake Client',
     POReference: asn.reference,
     Supplier: null,
+    ProductSupplierId: null,
+    ProductSupplier: null,
     SupplierNotes: asn.supplierNotes,
     EstimatedDelivery: asn.estimatedDelivery,
+    EstimatedTimeToDock: null,
+    WarehouseBookedDate: null,
+    BookedInDate: null,
     Comments: null,
     GoodsInType: asn.goodsInType,
     Quantity: asn.quantity,
     ASNStatus: { Name: asn.status, Colour: 'purple', TextColour: null, ID: asn.statusId },
     ASNStatusId: asn.statusId,
     Shipped: false,
-    Items: asn.lines.map((line) => ({
-      ASNId: asnId,
-      ProductId: line.productId && /^\d+$/.test(line.productId) ? Number(line.productId) : line.productId,
-      QuantityExpected: line.quantity,
-      // o3d-btiw: the two quantities booked-in actually reads. They were hardcoded to 0, so the fake
-      // could serve the live KEY NAMES and still never express an ASN that has been booked in — the
-      // only state in which the reconciliation does any work.
-      QuantityReceieved: line.receivedQuantity,
-      QuantityBooked: line.bookedQuantity,
-      OnOrder: 0,
-      SSCCNumber: null,
-      Complete: line.bookedQuantity >= line.quantity,
-      SourceLineId: line.sourceLineId,
-      SKU: line.sku,
-      ID: line.id,
-    })),
+    HoursLogged: null,
+    Items: asn.lines.map((line) => mapMintsoftAsnItem(asn, line)),
     WarehouseId: asn.warehouseId && /^\d+$/.test(asn.warehouseId) ? Number(asn.warehouseId) : asn.warehouseId,
     ClientId: 89,
     ID: asnId,
     LastUpdated: asn.createdAt,
+    LastUpdatedByUser: null,
   }
 }
 
 /**
  * `GET /api/ASN/List`, shaped like the live rows (o3d-bhvu): `ID`, `POReference`, `WarehouseId`, and
- * `Items` of `{ ID, SourceLineId, ProductId, SKU, QuantityExpected }` when IncludeASNItems=true, else
- * `null`. Exported so the paging contract can be unit-tested without the e2e harness.
+ * `Items` of the same `ASNItem` the by-id route serves when IncludeASNItems=true, else `null`. Exported so the paging contract can be unit-tested without the e2e harness.
  */
 export function fakeMintsoftAsnListResponse(asns: FakeMintsoftAsn[], params: URLSearchParams): NextResponse {
   const pageNo = Number.parseInt(params.get('PageNo') ?? '1', 10)
@@ -406,15 +440,7 @@ export function fakeMintsoftAsnListResponse(asns: FakeMintsoftAsn[], params: URL
     ASNStatus: { Name: asn.status, Colour: 'purple', TextColour: null, ID: asn.statusId },
     ASNStatusId: asn.statusId,
     LastUpdated: asn.createdAt,
-    Items: includeItems
-      ? asn.lines.map((line) => ({
-          ID: line.id,
-          SourceLineId: line.sourceLineId,
-          ProductId: line.productId && /^\d+$/.test(line.productId) ? Number(line.productId) : line.productId,
-          SKU: line.sku,
-          QuantityExpected: line.quantity,
-        }))
-      : null,
+    Items: includeItems ? asn.lines.map((line) => mapMintsoftAsnItem(asn, line)) : null,
   })))
 }
 
@@ -622,6 +648,7 @@ export async function GET(
         Bundle: line.bundle ?? false,
         LowStockLevel: line.lowStockLevel ?? 0,
         Breakdown: line.breakdown ?? [],
+        LastUpdated: null,
       })),
     )
   }
@@ -763,7 +790,9 @@ export async function POST(
 
     state.products[index] = updated
     await persistFakeMintsoftState(state)
-    return NextResponse.json(mapMintsoftProductResponse(updated))
+    // Live answers an update with a ToolkitResult, not with the product (verified 2026-11-21, see
+    // lib/connectors/mintsoft/first-load-archive-write.ts); IMS reads the product back by id.
+    return fakeMintsoftToolkitResult(Number(updated.id), true, 'Product Successfully Updated!')
   }
 
   // o3d-vcw8: there is NO `POST /api/ASN` in Mintsoft. The create is `PUT /api/ASN` (below) and
