@@ -1,8 +1,10 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, useTransition, type MouseEvent } from 'react'
+import { usePathname, useRouter } from 'next/navigation'
 import { StatusPill } from '@/components/ui/status-badge'
 import type { ShellStatusSummary } from '@/lib/shell/status-summary'
+import { isSamePageDashboardClick } from '@/lib/shell/same-page-dashboard-click'
 
 const POLL_MS = 60_000
 
@@ -29,6 +31,24 @@ export function StatusPills({ initial }: { initial: ShellStatusSummary }) {
     }
   }, [])
 
+  // The pill polls but the dashboard page does not: clicked on the dashboard, the card it points at may be stale or missing, so
+  // re-render the page first and scroll to the card once it has arrived.
+  const pathname = usePathname()
+  const router = useRouter()
+  const [isRefreshing, startRefresh] = useTransition()
+  const scrollWanted = useRef(false)
+  useEffect(() => {
+    if (isRefreshing || !scrollWanted.current) return
+    scrollWanted.current = false
+    document.getElementById('needs-attention')?.scrollIntoView()
+  }, [isRefreshing])
+  function refreshInPlace(event: MouseEvent<HTMLAnchorElement>, href: string) {
+    if (!isSamePageDashboardClick(event, pathname, href)) return
+    event.preventDefault()
+    scrollWanted.current = true
+    startRefresh(() => router.refresh())
+  }
+
   const pills = [
     summary.needsAction && { tone: 'danger' as const, ...summary.needsAction, label: 'Needs action' },
     summary.warnings && { tone: 'warning' as const, ...summary.warnings, label: summary.warnings.count === 1 ? 'Warning' : 'Warnings' },
@@ -41,7 +61,7 @@ export function StatusPills({ initial }: { initial: ShellStatusSummary }) {
       <ul className="m-0 flex list-none flex-wrap items-center gap-2 p-0 max-sm:gap-1.5">
         {pills.map((p) => (
           <li key={p.tone}>
-            <StatusPill tone={p.tone} count={p.count} href={p.href} label={p.label} />
+            <StatusPill tone={p.tone} count={p.count} href={p.href} label={p.label} onClick={(event) => refreshInPlace(event, p.href)} />
           </li>
         ))}
       </ul>

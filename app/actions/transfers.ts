@@ -607,6 +607,21 @@ export async function dispatchTransfer(
       }
     }
 
+    // Orders that lost a reservation above are covered from other stock now, oldest first, instead of waiting for the reallocation sweep.
+    // Orders the warehouse already holds are refused by the allocation itself while their "Stock moved" task is open.
+    if (released.length > 0) {
+      try {
+        await allocateBackordersForProducts([...new Set(released.map((r) => r.productId))], {
+          source: 'transfer_dispatch',
+          referenceId: id,
+          referenceLabel: `transfer dispatch ${dispatched?.reference ?? id}`,
+          queueStockSync: system?.systemImportToken !== SYSTEM_IMPORT,
+        })
+      } catch (allocError) {
+        console.error(allocError)
+      }
+    }
+
     // A system actor (the Qoblex delta sync) queues no outbound stock push: the stores stay as the held settings leave them.
     if (system?.systemImportToken !== SYSTEM_IMPORT) try {
       await enqueueStockSync(dispatchedProductIds, 'IMS_CHANGE')
