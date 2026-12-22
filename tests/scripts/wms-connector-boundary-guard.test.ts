@@ -19,9 +19,12 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import ts from 'typescript'
+
+import { WMS_CONNECTOR_IDS } from '@/lib/connectors/wms/types'
 
 import { createTempDirSync } from './temp-dir.ts'
 
@@ -680,4 +683,75 @@ test('guard: an import CYCLE terminates instead of recursing', (t) => {
   assert.notEqual(run.status, -1, 'the guard terminated')
   assert.equal(run.status, 1, run.stdout)
   assert.match(run.stderr, /cannot evaluate/)
+})
+
+// ---------------------------------------------------------------------------------------------
+// The exemptions, checked against the real tree. Every case above runs on a throwaway tree, so none
+// of them can notice an entry that no longer refers to anything here: an exemption nobody remembers
+// granting, which a later file of the same name would inherit.
+// ---------------------------------------------------------------------------------------------
+
+/** The string elements of a top-level `const NAME = [...]` or `new Set([...])` in the guard script. */
+function guardList(name: string): string[] {
+  const sourceFile = ts.createSourceFile(GUARD, readFileSync(GUARD, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  for (const statement of sourceFile.statements) {
+    if (!ts.isVariableStatement(statement)) continue
+    for (const declaration of statement.declarationList.declarations) {
+      if (declaration.name.getText(sourceFile) !== name || !declaration.initializer) continue
+      const initializer = ts.isNewExpression(declaration.initializer)
+        ? declaration.initializer.arguments?.[0]
+        : declaration.initializer
+      assert.ok(initializer && ts.isArrayLiteralExpression(initializer), `${name} is no longer a list this test can read`)
+      return initializer.elements.map((element) => {
+        assert.ok(ts.isStringLiteral(element), `${name} has an element that is not a string literal: ${element.getText(sourceFile)}`)
+        return element.text
+      })
+    }
+  }
+  throw new Error(`the guard no longer declares ${name}`)
+}
+
+/** The repo-relative paths the guard reads: its roots, extensions and skipped directories. */
+function scannedFiles(): string[] {
+  const extensions = new Set(guardList('SCANNED_EXTENSIONS'))
+  const skipped = new Set(guardList('SKIPPED_DIRECTORIES'))
+  const files: string[] = []
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const full = join(directory, entry.name)
+      if (entry.isDirectory()) {
+        if (!skipped.has(entry.name)) walk(full)
+      } else if (extensions.has(extname(entry.name))) {
+        files.push(relative(process.cwd(), full).split(sep).join('/'))
+      }
+    }
+  }
+  for (const root of guardList('SCAN_ROOTS')) walk(resolve(process.cwd(), root))
+  return files
+}
+
+test('guard: every exempting path prefix still matches a file the guard scans', (t) => {
+  const files = scannedFiles()
+  assert.ok(files.length > 500, `only ${files.length} scanned files found, so this check is not reading the tree`)
+
+  for (const name of ['ALLOWLIST', 'COMMENT_EXEMPT_PREFIXES']) {
+    const entries = guardList(name)
+    assert.ok(entries.length > 0, `${name} read as empty, so nothing was checked`)
+    assert.deepEqual(
+      entries.filter((prefix) => !files.some((file) => file.startsWith(prefix))),
+      [],
+      `${name} names paths that no scanned file has. Remove them, or correct the path after a rename`,
+    )
+  }
+
+  // REPORTED, NOT FAILED: an exempted path that no longer spells a connector id probably needs no
+  // exemption, but removing it is a judgement (the file may be about to name one again).
+  const ids = WMS_CONNECTOR_IDS.map((id) => id.toLowerCase())
+  for (const prefix of guardList('ALLOWLIST')) {
+    const spelled = files.filter((file) => file.startsWith(prefix)).some((file) => {
+      const source = readFileSync(resolve(process.cwd(), file), 'utf8').toLowerCase()
+      return ids.some((id) => source.includes(id))
+    })
+    if (!spelled) t.diagnostic(`ALLOWLIST entry with no connector id left in its text: ${prefix}`)
+  }
 })
