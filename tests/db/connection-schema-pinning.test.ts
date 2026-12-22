@@ -998,6 +998,36 @@ type Scratch = {
 }
 
 /**
+ * Remove a throwaway database THIS run created, by the name it created it with. Nothing else is ever
+ * dropped, and databases left by earlier runs are not looked for.
+ *
+ * PLAIN FIRST. `DROP DATABASE` ends autovacuum workers on the database itself, whoever asks, and waits a
+ * few seconds for closing backends. `WITH (FORCE)` instead signals every backend with the CALLER'S
+ * privileges, an autovacuum worker included, so an ordinary role is refused (42501) whenever one happens
+ * to be there and the database stays behind. FORCE is for a session that is still connected (55006); if
+ * it is refused, go round again.
+ */
+async function dropScratchDatabase(client: Pick<pg.Client, 'query'>, name: string, retryDelayMs = 1_000): Promise<void> {
+  assert.match(name, /^ims_pin_probe_[0-9a-f]{12}$/)
+  const codeOf = (error: unknown) => (error as { code?: string }).code
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      try {
+        await client.query(`DROP DATABASE IF EXISTS ${name}`)
+      } catch (error) {
+        if (codeOf(error) !== '55006') throw error
+        await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`)
+      }
+      return
+    } catch (error) {
+      // A cleanup that cannot finish still fails the test: a database left behind must not be silent.
+      if (attempt >= 5 || (codeOf(error) !== '42501' && codeOf(error) !== '55006')) throw error
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
+    }
+  }
+}
+
+/**
  * A DATABASE of its own, not a schema of the developer's.
  *
  * The unpinned case has to land SOMEWHERE observable, and where it lands is the login role's
@@ -1036,31 +1066,93 @@ async function openScratch(t: TestContext): Promise<Scratch | null> {
   const url = scratchUrl.toString()
 
   const admin = new pg.Client({ connectionString: url, connectionTimeoutMillis: 3_000 })
-  await admin.connect()
-  // The same table in two schemas: the one the URL names, and the one an unpinned connection
-  // falls back to. Nothing is asserted about which exists — only about which got the row.
-  await admin.query('CREATE SCHEMA tenant_a')
-  for (const schema of ['tenant_a', 'public']) {
-    await admin.query(
-      `CREATE TABLE ${schema}.settings (key text primary key, value text not null, "updatedAt" timestamptz not null)`,
-    )
+  const drop = async () => {
+    await admin.end().catch(() => undefined)
+    const cleanup = new pg.Client({ connectionString: base, connectionTimeoutMillis: 3_000 })
+    try {
+      await cleanup.connect()
+      await dropScratchDatabase(cleanup, name)
+    } finally {
+      await cleanup.end().catch(() => undefined)
+    }
+  }
+  try {
+    await admin.connect()
+    // The same table in two schemas: the one the URL names, and the one an unpinned connection
+    // falls back to. Nothing is asserted about which exists — only about which got the row.
+    await admin.query('CREATE SCHEMA tenant_a')
+    for (const schema of ['tenant_a', 'public']) {
+      await admin.query(
+        `CREATE TABLE ${schema}.settings (key text primary key, value text not null, "updatedAt" timestamptz not null)`,
+      )
+    }
+  } catch (error) {
+    // The caller never receives a handle, so the database just created is removed here.
+    await drop()
+    throw error
   }
 
-  return {
-    url,
-    admin,
-    drop: async () => {
-      await admin.end().catch(() => undefined)
-      const cleanup = new pg.Client({ connectionString: base, connectionTimeoutMillis: 3_000 })
-      try {
-        await cleanup.connect()
-        await cleanup.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`)
-      } finally {
-        await cleanup.end().catch(() => undefined)
-      }
-    },
-  }
+  return { url, admin, drop }
 }
+
+/** A server that answers each DROP with the next SQLSTATE queued for that form of it (none: it succeeds). */
+function dropServer(plain: string[], forced: string[]): { sent: string[]; client: Pick<pg.Client, 'query'> } {
+  const sent: string[] = []
+  const query = async (sql: string) => {
+    const force = sql.endsWith('WITH (FORCE)')
+    sent.push(force ? 'force' : 'plain')
+    const code = (force ? forced : plain).shift()
+    if (code) throw Object.assign(new Error(code), { code })
+  }
+  return { sent, client: { query } as unknown as Pick<pg.Client, 'query'> }
+}
+
+test('scratch cleanup: a role that may not terminate an autovacuum worker drops without FORCE', async () => {
+  // What an ordinary role is told while such a worker is on the database: every FORCE drop is refused.
+  const server = dropServer([], Array<string>(10).fill('42501'))
+  await dropScratchDatabase(server.client, 'ims_pin_probe_0123456789ab', 0)
+  assert.deepEqual(server.sent, ['plain'])
+})
+
+test('scratch cleanup: FORCE only for a session still connected, and a refused FORCE is tried again', async () => {
+  const server = dropServer(['55006'], ['42501'])
+  await dropScratchDatabase(server.client, 'ims_pin_probe_0123456789ab', 0)
+  assert.deepEqual(server.sent, ['plain', 'force', 'plain'])
+})
+
+test('scratch cleanup: a database that cannot be dropped still fails, and no other name is accepted', async () => {
+  const stuck = dropServer(Array<string>(10).fill('55006'), Array<string>(10).fill('42501'))
+  await assert.rejects(() => dropScratchDatabase(stuck.client, 'ims_pin_probe_0123456789ab', 0), { code: '42501' })
+  assert.equal(stuck.sent.length, 10, 'five rounds, then it gives up')
+  const other = dropServer(['XX000'], [])
+  await assert.rejects(() => dropScratchDatabase(other.client, 'ims_pin_probe_0123456789ab', 0), { code: 'XX000' })
+  assert.deepEqual(other.sent, ['plain'], 'an unrelated failure is not retried')
+  const untouched = dropServer([], [])
+  await assert.rejects(() => dropScratchDatabase(untouched.client, 'onetwo3d_ims', 0))
+  assert.deepEqual(untouched.sent, [])
+})
+
+test('scratch cleanup (live): the database is gone even with a session still connected to it', async (t) => {
+  const scratch = await openScratch(t)
+  if (!scratch) return
+  const leaked = new pg.Client({ connectionString: scratch.url, connectionTimeoutMillis: 3_000 })
+  leaked.on('error', () => undefined) // the FORCE drop terminates it
+  try {
+    await leaked.connect()
+    await scratch.drop()
+    const observer = new pg.Client({ connectionString: configuredDatabaseUrl()!, connectionTimeoutMillis: 3_000 })
+    await observer.connect()
+    try {
+      const left = await observer.query('select 1 from pg_database where datname = $1', [new URL(scratch.url).pathname.slice(1)])
+      assert.equal(left.rowCount, 0)
+    } finally {
+      await observer.end().catch(() => undefined)
+    }
+  } finally {
+    await leaked.end().catch(() => undefined)
+    await scratch.drop()
+  }
+})
 
 /** Which schemas hold a row with this key, in the order PostgreSQL would resolve them. */
 async function schemasHolding(admin: pg.Client, key: string): Promise<string[]> {
