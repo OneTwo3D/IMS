@@ -34,6 +34,7 @@ import {
   HELD_INVOICE_ACTIONS,
   SUBSTITUTED_TAX_ACTIONS,
   INVOICE_AWAITING_NUMBER_ACTION,
+  STORE_CREDIT_NOT_RELEASABLE_GATE,
 } from '@/lib/ops/woo-import-rehearsal'
 
 const REPO = process.cwd()
@@ -397,4 +398,18 @@ test('parseTaxMap takes only rate ids the recording holds, with a name and nothi
   assert.throws(() => parseTaxMap({ 182: { name: 'x', rate: 1 } }, rates), /unknown key/)
   assert.throws(() => parseTaxMap({ 182: { name: 'x', ratePct: '20' } }, rates), /ratePct/)
   assert.throws(() => parseTaxMap([], rates), /must be an object/)
+})
+
+test('invoices and tax rates: a store-credit order without an invoice number is held for good, never reported as releasing itself', () => {
+  const log = (action: string, externalOrderId: number) => ({ action, externalOrderId, externalTaxRateId: null })
+  const waiting = (id: number) => log(INVOICE_AWAITING_NUMBER_ACTION, id)
+  // Settlement on (the exceptions row) and settlement off (only the withheld log): neither invoice is ever released.
+  for (const marker of [STORE_CREDIT_NOT_RELEASABLE_GATE, 'wc_store_credit_invoice_withheld']) {
+    const result = assessInvoicesAndTaxRates({ logs: [waiting(7), log(marker, 7), waiting(8)], ordersExamined: 2 })
+    assert.equal(result.assessment.ok, false, marker)
+    assert.match(result.assessment.failures.join('; '), /held for good.*order\(s\) 7\. IMS will NOT release.*by hand/, marker)
+    assert.deepEqual(result.notReleasable, [7])
+    assert.deepEqual(result.heldOrders, [7])
+    assert.deepEqual(result.awaitingNumber, [8], 'only the order without store credit releases on its own')
+  }
 })

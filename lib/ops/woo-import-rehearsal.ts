@@ -428,9 +428,15 @@ export const SUBSTITUTED_TAX_ACTIONS = ['wc_tax_rate_unmapped', 'wc_tax_rate_unr
 /** An invoice waiting for its WooCommerce invoice number is released on its own once the number exists: reported, never RED. */
 export const INVOICE_AWAITING_NUMBER_ACTION = 'sales_invoice_number_unavailable'
 
+/** The exceptions-row gate the import records for a store-credit order whose invoice is parked without a number: IMS never releases it. */
+export const STORE_CREDIT_NOT_RELEASABLE_GATE = 'SC_HELD_INVOICE_NOT_RELEASABLE'
+
+export const STORE_CREDIT_NOT_RELEASABLE_GUIDANCE =
+  'IMS will NOT release these invoices, even once WooCommerce numbers the order: post each by hand in the accounting system once the number exists, with the store credit settled, and mark its sync row handled on Sync > Sync exceptions.'
+
 export type TaxLogFact = { action: string; externalOrderId: number | null; externalTaxRateId: number | null }
 
-export type InvoiceTaxResult = { assessment: Assessment; heldOrders: number[]; substitutedRateIds: number[]; substitutedOrders: number[]; awaitingNumber: number[]; expected: number }
+export type InvoiceTaxResult = { assessment: Assessment; heldOrders: number[]; substitutedRateIds: number[]; substitutedOrders: number[]; awaitingNumber: number[]; notReleasable: number[]; expected: number }
 
 /**
  * A rehearsal in which invoices are held, or IMS's own rate stands in for the store's, is not a clean rehearsal even though every order imported
@@ -464,12 +470,19 @@ export function assessInvoicesAndTaxRates(input: {
     ].filter(Boolean).join('; ')
     failures.push(`${isHeld(action) ? 'invoice held or not queued' : 'tax rate substituted'} (${action}), ${of.length} time(s)${named ? `: ${named}` : ''}`)
   }
+  // A store-credit order without a number is parked for good. The exceptions row says so with settlement on; with it off only the withheld log does.
+  const ordersWith = (action: string) => unique(input.logs.filter((log) => log.action === action).map((log) => log.externalOrderId))
+  const awaiting = ordersWith(INVOICE_AWAITING_NUMBER_ACTION)
+  const withheld = new Set(ordersWith('wc_store_credit_invoice_withheld'))
+  const notReleasable = unique([...ordersWith(STORE_CREDIT_NOT_RELEASABLE_GATE), ...awaiting.filter((id) => withheld.has(id))])
+  if (notReleasable.length > 0) failures.push(`invoice held for good: store credit and no invoice number, order(s) ${notReleasable.slice(0, 10).join(', ')}${notReleasable.length > 10 ? ', ...' : ''}. ${STORE_CREDIT_NOT_RELEASABLE_GUIDANCE}`)
   return {
     assessment: { ok: failures.length === 0, failures },
-    heldOrders: unique(bad.filter((log) => isHeld(log.action)).map((log) => log.externalOrderId)),
+    heldOrders: unique([...bad.filter((log) => isHeld(log.action)).map((log) => log.externalOrderId), ...notReleasable]),
     substitutedRateIds: unique(bad.filter((log) => isSubstituted(log.action)).map((log) => log.externalTaxRateId)),
     substitutedOrders: unique(bad.filter((log) => isSubstituted(log.action)).map((log) => log.externalOrderId)),
-    awaitingNumber: unique(input.logs.filter((log) => log.action === INVOICE_AWAITING_NUMBER_ACTION).map((log) => log.externalOrderId)),
+    awaitingNumber: awaiting.filter((id) => !notReleasable.includes(id)),
+    notReleasable,
     expected: relevant.length - bad.length,
   }
 }

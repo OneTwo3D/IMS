@@ -379,6 +379,24 @@ test('RECORDED: replaying the recorded store answers the seven points with count
   assertTornDown(parent, outcome)
 })
 
+test('ARM (store credit without an invoice number): the exceptions row the import records makes the run RED and names the order for posting by hand', { timeout: TIMEOUT }, async (t) => {
+  // The row is written as the import writes it, against one imported order (every synthetic order already lacks an invoice number).
+  const hooks: WooRehearsalHooks = {
+    afterFirstPass: async (client) => {
+      const inserted = await client.query(`insert into refused_actions (id, entity_type, entity_id, action, gate, permanence, severity)
+        select 'rehearsal-test-row', 'SALES_ORDER', l."orderId", 'XERO_STORE_CREDIT_SETTLEMENT', 'SC_HELD_INVOICE_NOT_RELEASABLE', 'PERMANENT', 'MEDIUM'
+          from shopping_order_links l where l.connector = 'woocommerce' and l."externalOrderId" = '5001'`)
+      assert.equal(inserted.rowCount, 1)
+    },
+  }
+  const { report } = await rehearse(t, { hooks, only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'invoices-and-tax-rates']) })
+  assert.deepEqual(redSteps(report), ['invoices-and-tax-rates'])
+  assert.match(step(report, 'invoices-and-tax-rates').reason ?? '', /held for good.*order\(s\) 5001\. /)
+  const finding = (code: string) => report.findings.find((f) => f.code === code)!
+  assert.deepEqual(finding('store-credit-invoices-that-must-be-posted-by-hand').orders, ['5001'])
+  assert.equal(finding('invoices-held-waiting-for-an-invoice-number').orders.includes('5001'), false)
+})
+
 test('ARM (recorded store with no tax mapping): every order imports, but substituted rates and held invoices make the run RED', { timeout: TIMEOUT }, async (t) => {
   const { report } = await rehearse(t, { recording: recordedFixture(), only: new Set<WooStepId>([...PREREQS, 'rehearsal-import', 'pass-complete', 'invoices-and-tax-rates']) })
   assert.deepEqual(redSteps(report), ['invoices-and-tax-rates'])

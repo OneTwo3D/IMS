@@ -171,40 +171,43 @@ function recordOne(edit: (order: WcFullOrder) => void, after: (redacted: WcFullO
   return () => assertNoPersonalData(ctx, text)
 }
 
-test('scan: a state that repeats the city or a bare address line is not a leak', () => {
-  for (const [city, state] of [['Surrey', 'Surrey'], ['SURREY', 'surrey'], ['Derby', 'Derbyshire'], ['York', 'North York'], ['St. Albans (City)', 'St. Albans (City)']] as const) {
-    assert.doesNotThrow(recordOne((o) => { o.billing.city = city; o.billing.state = state; o.shipping.city = city; o.shipping.state = state }), `${city} / ${state}`)
+const stateOf = (country: string, state: string): string => {
+  const raw = personal(1, 5)
+  raw.billing.country = country
+  raw.billing.state = state
+  return redactOrder(newRedactionContext(900_000), raw, 0).billing.state ?? ''
+}
+
+test('state: a county that repeats the town records without failing, and no typed text is kept', () => {
+  for (const [city, state] of [['Surrey', 'Surrey'], ['SURREY', 'surrey'], ['Derby', 'Derbyshire']] as const) {
+    let recorded: unknown[] = []
+    assert.doesNotThrow(recordOne((o) => { o.billing.city = city; o.billing.state = state; o.shipping.city = city; o.shipping.state = state }, (r) => { recorded = [r.billing.state, r.shipping.state] }), `${city} / ${state}`)
+    assert.deepEqual(recorded, ['', ''])
   }
-  assert.doesNotThrow(recordOne((o) => { o.billing.address_2 = 'Cornwall'; o.billing.state = 'Cornwall' }))
-  assert.doesNotThrow(recordOne((o) => { o.shipping.address_1 = 'Cornwall'; o.shipping.state = 'Cornwall' }))
-  // The city of one order's billing, typed as the county of its shipping.
-  assert.doesNotThrow(recordOne((o) => { o.billing.city = 'Norfolk'; o.shipping.city = 'Cromer'; o.shipping.state = 'Norfolk' }))
 })
 
-test('scan: names, company, e-mail, phone, street lines and postcodes still fail when they are in the state', () => {
-  const leaks: Array<[string, (o: WcFullOrder) => void]> = [
-    ['first name', (o) => { o.billing.first_name = 'Janet'; o.billing.state = 'Janet' }],
-    ['surname', (o) => { o.billing.state = REAL_SURNAME }],
-    ['surname that contains the city', (o) => { o.billing.last_name = 'Yorke'; o.billing.city = 'York'; o.billing.state = 'Yorke' }],
-    ['a name that is also the city', (o) => { o.billing.first_name = 'Kent'; o.billing.city = 'Kent'; o.billing.state = 'Kent' }],
-    ['company', (o) => { o.billing.state = 'Doerington Engineering' }],
-    ['e-mail', (o) => { o.billing.state = REAL_EMAIL }],
-    ['phone', (o) => { o.billing.state = '+33 1 23 45 67 89' }],
-    ['postcode', (o) => { o.billing.state = 'ZZ1 9ZZ' }],
-    ['street line', (o) => { o.billing.state = '12 Private Lane' }],
-    ['street line without a number', (o) => { o.billing.address_1 = 'Private Lane'; o.billing.state = 'Private Lane' }],
-    ['house name', (o) => { o.billing.address_1 = 'Rose Cottage'; o.billing.state = 'Rose Cottage' }],
-    ['numbered street holding the city', (o) => { o.billing.city = 'York'; o.billing.address_1 = '1 York Road'; o.billing.state = '1 York Road' }],
-    ['city and surname together', (o) => { o.billing.state = `Smalltown ${REAL_SURNAME}` }],
-    ['city with other text', (o) => { o.billing.city = 'Kent'; o.billing.address_2 = 'Orchard Road'; o.billing.state = 'Orchard Road Kent' }],
-  ]
-  for (const [label, edit] of leaks) assert.throws(recordOne(edit), /personal data survived redaction/, label)
+test('state: a village or house name typed in address_1 and again as the state is removed', () => {
+  for (const name of ['Little Snoring', 'Rose Cottage', 'Cornwall']) {
+    let redacted: WcFullOrder | undefined
+    assert.doesNotThrow(recordOne((o) => { o.billing.address_1 = name; o.billing.state = name; o.shipping.address_2 = name; o.shipping.state = name }, (r) => { redacted = r }), name)
+    assert.doesNotMatch(JSON.stringify(redacted), new RegExp(name, 'i'))
+  }
+  // Text that appears ONLY in the state is dropped too, in any country, and a code is not a code outside its own country.
+  for (const [country, state] of [['GB', 'Little Snoring'], ['US', 'Little Snoring'], ['PT', 'Rose Cottage'], ['GB', 'CA'], ['FR', 'PT-30']] as const) assert.equal(stateOf(country, state), '', `${country} ${state}`)
 })
 
-test('scan: a city, name, street, postcode, phone or e-mail anywhere else still fails', () => {
-  for (const value of ['Smalltown', REAL_SURNAME, '12 Private Lane', 'ZZ1 9ZZ', '+33 1 23 45 67 89', REAL_EMAIL]) {
-    assert.throws(recordOne(() => undefined, (r) => { r.shipping_lines[0]!.method_title = `Courier ${value}` }), /personal data survived redaction/, value)
-    assert.throws(recordOne((o) => { o.billing.state = 'Smalltown' }, (r) => { r.billing.city = value }), /personal data survived redaction/, `${value} in the city field`)
+test('state: region codes from the fixed list survive', () => {
+  for (const [country, code] of [['PT', 'PT-30'], ['PT', 'PT-20'], ['US', 'CA'], ['CA', 'QC'], ['AU', 'NSW'], ['ES', 'TF']] as const) assert.equal(stateOf(country, code), code)
+  assert.equal(stateOf('us', ' ny '), 'NY')
+  assert.equal(stateOf('GB', ''), '')
+})
+
+test('scan: a personal value left anywhere in the output fails, the state included', () => {
+  for (const value of ['Little Snoring', 'Smalltown', REAL_SURNAME, '12 Private Lane', 'ZZ1 9ZZ', '+33 1 23 45 67 89', REAL_EMAIL]) {
+    const edit = (o: WcFullOrder) => { if (value === 'Little Snoring') o.billing.address_1 = value }
+    assert.throws(recordOne(edit, (r) => { r.shipping_lines[0]!.method_title = `Courier ${value}` }), /personal data survived redaction/, value)
+    assert.throws(recordOne(edit, (r) => { r.billing.state = value }), /personal data survived redaction/, `${value} in the state`)
+    assert.throws(recordOne(edit, (r) => { r.billing.city = value }), /personal data survived redaction/, `${value} in the city`)
   }
   // A value that JSON escapes is still found.
   assert.throws(recordOne((o) => { o.billing.company = 'The "Quoted" Company' }, (r) => { r.shipping_lines[0]!.method_title = 'The "Quoted" Company' }), /personal data survived redaction/)

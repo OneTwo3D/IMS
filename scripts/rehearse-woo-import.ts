@@ -102,6 +102,8 @@ import {
   HELD_INVOICE_ACTIONS,
   INVOICE_AWAITING_NUMBER_ACTION,
   SUBSTITUTED_TAX_ACTIONS,
+  STORE_CREDIT_NOT_RELEASABLE_GATE,
+  STORE_CREDIT_NOT_RELEASABLE_GUIDANCE,
   parseTaxMap,
   type TaxMapEntry,
   assessStillShort,
@@ -750,7 +752,12 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
           select a.action, coalesce(l."externalOrderId", a.metadata->>'externalOrderId') as "externalOrderId", a.metadata->>'externalTaxRateId' as "externalTaxRateId"
             from activity_logs a
             left join shopping_order_links l on l."orderId" = a."entityId" and l.connector = 'woocommerce'
-           where a.action = any($1::text[])`, [[...HELD_INVOICE_ACTIONS, ...SUBSTITUTED_TAX_ACTIONS, INVOICE_AWAITING_NUMBER_ACTION]])
+           where a.action = any($1::text[])
+          union all
+          select x.gate, l."externalOrderId", null
+            from refused_actions x
+            left join shopping_order_links l on l."orderId" = x.entity_id and l.connector = 'woocommerce'
+           where x.gate = $2 and x.entity_type = 'SALES_ORDER'`, [[...HELD_INVOICE_ACTIONS, ...SUBSTITUTED_TAX_ACTIONS, INVOICE_AWAITING_NUMBER_ACTION], STORE_CREDIT_NOT_RELEASABLE_GATE])
           .then((r) => r.rows.map((row) => ({ action: String(row.action), externalOrderId: row.externalOrderId === null ? null : Number(row.externalOrderId), externalTaxRateId: row.externalTaxRateId === null ? null : Number(row.externalTaxRateId) }))))
         const result = assessInvoicesAndTaxRates({
           logs,
@@ -765,7 +772,14 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
             orders: result.awaitingNumber.map(String),
           })
         }
-        return verdictOf(result.assessment, { heldOrders: result.heldOrders, substitutedRateIds: result.substitutedRateIds, substitutedOrders: result.substitutedOrders, awaitingNumber: result.awaitingNumber.length, declaredByFixtures: result.expected })
+        if (result.notReleasable.length > 0) {
+          findings.push({
+            code: 'store-credit-invoices-that-must-be-posted-by-hand',
+            text: `${result.notReleasable.length} order(s) carry store credit and had no WooCommerce invoice number, so their sales invoice is held. ${STORE_CREDIT_NOT_RELEASABLE_GUIDANCE}`,
+            orders: result.notReleasable.map(String),
+          })
+        }
+        return verdictOf(result.assessment, { heldOrders: result.heldOrders, substitutedRateIds: result.substitutedRateIds, substitutedOrders: result.substitutedOrders, awaitingNumber: result.awaitingNumber.length, notReleasable: result.notReleasable, declaredByFixtures: result.expected })
       },
       'no-stamp-on-rehearsal': async () => verdictOf(assessNoStampAfterRehearsal({ before: firstPass!.stampBefore, after: firstPass!.stampAfter, stampedFlag: firstPass!.stamped }), { before: firstPass!.stampBefore, after: firstPass!.stampAfter }),
       'r9-orders': async () => {
