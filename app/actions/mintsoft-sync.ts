@@ -104,8 +104,10 @@ import {
 import {
   ASN_CREATE_IN_FLIGHT_GRACE_MS,
   hasActiveMintsoftBinding,
+  activeBindingRefusal,
   isStuckAsnReservation,
-  retireStuckPurchaseOrderAsnReservation,
+  readStuckAsnParent,
+  retireStuckAsnReservation,
 } from '@/lib/connectors/mintsoft/stuck-asn-reservation'
 import {
   hasPoOutstandingQty,
@@ -2009,6 +2011,8 @@ export async function getMintsoftTransferAsnStates(
         createdAt: true,
         lastCallbackAt: true,
         closedAt: true,
+        remoteCreateAttemptedAt: true,
+        updatedAt: true,
         lines: {
           select: {
             expectedQty: true,
@@ -2122,7 +2126,13 @@ export async function getMintsoftTransferAsnStates(
       blockedReason,
       destinationWarehouseCode: transfer.toWarehouse.code,
       bindingExternalWarehouseId: binding?.externalWarehouseId ?? null,
-      existingAsns: mappedAsns,
+      // Retiring is offered only while the dispatch can still be cancelled and the create cannot reconcile the reservation; the
+      // action re-decides all of it.
+      existingAsns: (existingAsnsByTransferId.get(transfer.id) ?? []).map((asn, index) => (
+        canManage && transfer.status === 'IN_TRANSIT' && !(pluginEnabled && binding) && isStuckAsnReservation(asn)
+          ? { ...mappedAsns[index]!, canRetireReservation: true, canConfirmRetirement: session?.user?.role === 'ADMIN' }
+          : mappedAsns[index]!
+      )),
       foreignAsnMarks: foreignMarksByTransferId.get(transfer.id) ?? [],
     } satisfies MintsoftTransferAsnState]
   }))
@@ -3235,17 +3245,40 @@ export async function closeMintsoftAsnShort(
   }
 }
 
+type RetireAsnReservationActionResult = { success: boolean; error?: string; message?: string; needsConfirmation?: boolean }
+
 /**
- * RETIRE A PURCHASE-ORDER ASN RESERVATION THAT NOTHING ELSE CAN RECONCILE (no active binding, or Mintsoft disabled), so the goods
- * can be received by hand. See `lib/connectors/mintsoft/stuck-asn-reservation.ts`. Same permission as close short beside it; and, as there,
- * proceeding without the warehouse's answer is administrator only.
+ * RETIRE AN ASN RESERVATION THAT NOTHING ELSE CAN RECONCILE (no active binding, or Mintsoft disabled), so the goods can be received
+ * by hand (purchase order) or the dispatch cancelled (stock transfer). See `lib/connectors/mintsoft/stuck-asn-reservation.ts`. Same
+ * permission as the ASN create it replaces; proceeding without the warehouse's answer is administrator only.
  */
 export async function retireMintsoftPurchaseOrderAsnReservation(
   asnMapId: unknown,
   reason: unknown,
   options?: { confirmNotInWarehouse?: unknown },
-): Promise<{ success: boolean; error?: string; message?: string; needsConfirmation?: boolean }> {
+): Promise<RetireAsnReservationActionResult> {
   const session = await requirePermission('purchasing.receive')
+  return retireStuckMintsoftAsnReservation('PURCHASE_ORDER', session.user.id ?? null, asnMapId, reason, options)
+}
+
+export async function retireMintsoftTransferAsnReservation(
+  asnMapId: unknown,
+  reason: unknown,
+  options?: { confirmNotInWarehouse?: unknown },
+): Promise<RetireAsnReservationActionResult> {
+  const session = await requirePermission('stock_control.transfer')
+  return retireStuckMintsoftAsnReservation('STOCK_TRANSFER', session.user.id ?? null, asnMapId, reason, options)
+}
+
+/** The body of both; the caller has taken the permission of its source. */
+async function retireStuckMintsoftAsnReservation(
+  kind: 'PURCHASE_ORDER' | 'STOCK_TRANSFER',
+  userId: string | null,
+  asnMapId: unknown,
+  reason: unknown,
+  options?: { confirmNotInWarehouse?: unknown },
+): Promise<RetireAsnReservationActionResult> {
+  const noun = kind === 'PURCHASE_ORDER' ? 'order' : 'transfer'
   const confirmed = options?.confirmNotInWarehouse === true
 
   const parsed = MintsoftBindingDeleteSchema.safeParse(asnMapId)
@@ -3259,7 +3292,7 @@ export async function retireMintsoftPurchaseOrderAsnReservation(
 
   try {
     const row = await db.wmsAsnMap.findFirst({
-      where: { id: parsed.data, connector: 'mintsoft', sourceType: 'PURCHASE_ORDER' },
+      where: { id: parsed.data, connector: 'mintsoft', sourceType: kind },
       select: {
         sourceId: true, externalAsnId: true, status: true, closedAt: true, remoteCreateAttemptedAt: true, updatedAt: true,
         lines: { select: { sourceLineId: true, expectedQty: true } },
@@ -3268,12 +3301,13 @@ export async function retireMintsoftPurchaseOrderAsnReservation(
     if (!row || !isStuckAsnReservation(row)) {
       return { success: false, error: 'There is no unconfirmed ASN reservation to retire here (a create sent in the last few minutes may still be running).' }
     }
-    const po = await db.purchaseOrder.findUnique({ where: { id: row.sourceId }, select: { reference: true, destinationWarehouseId: true } })
-    if (!po) return { success: false, error: 'Purchase order not found.' }
+    const parent = { kind, id: row.sourceId }
+    const source = await readStuckAsnParent(db, parent)
+    if ('error' in source) return { success: false, error: source.error }
 
     const pluginEnabled = await isIntegrationPluginEnabled('mintsoft')
-    if (pluginEnabled && await hasActiveMintsoftBinding(db, po.destinationWarehouseId)) {
-      return { success: false, error: 'The destination warehouse has an active Mintsoft binding. Use Create ASN instead: it finds or replaces this reservation.' }
+    if (pluginEnabled && await hasActiveMintsoftBinding(db, source.warehouseId)) {
+      return { success: false, error: activeBindingRefusal(parent) }
     }
 
     // THE WAREHOUSE IS ASKED WHENEVER IT CAN BE (a network read, before the transaction). The ASN list is tenant-wide and needs
@@ -3295,31 +3329,31 @@ export async function retireMintsoftPurchaseOrderAsnReservation(
     }
 
     if (unverifiable === null) {
-      const binding = po.destinationWarehouseId
+      const binding = source.warehouseId
         ? await db.externalWmsBinding.findFirst({
-            where: { connector: 'mintsoft', warehouseId: po.destinationWarehouseId },
+            where: { connector: 'mintsoft', warehouseId: source.warehouseId },
             select: { externalWarehouseId: true },
           })
         : null
       let found: WmsAsnRef | null
       try {
         found = findRecoverableMintsoftAsn(remoteAsns, {
-          reference: po.reference,
+          reference: source.reference,
           externalWarehouseId: binding?.externalWarehouseId ?? '',
           lines: row.lines.map((line) => ({ sourceLineId: line.sourceLineId, expectedQty: Number(line.expectedQty) })),
           mapKnowledge: await readMintsoftAsnMapKnowledge(remoteAsns),
-          foreignExternalAsnIds: await readMintsoftForeignAsnIds('PURCHASE_ORDER', row.sourceId),
+          foreignExternalAsnIds: await readMintsoftForeignAsnIds(kind, row.sourceId),
         })
       } catch (error) {
         return {
           success: false,
-          error: `Not retired: Mintsoft may hold an ASN for this order. ${error instanceof Error ? error.message : String(error)}`,
+          error: `Not retired: Mintsoft may hold an ASN for this ${noun}. ${error instanceof Error ? error.message : String(error)}`,
         }
       }
       if (found) {
         return {
           success: false,
-          error: `Not retired: Mintsoft holds ASN ${found.externalAsnId} for this order. Restore the warehouse binding and use Create ASN to record it, `
+          error: `Not retired: Mintsoft holds ASN ${found.externalAsnId} for this ${noun}. Restore the warehouse binding and use Create ASN to record it, `
             + 'or have it removed in Mintsoft and retire the reservation again.',
         }
       }
@@ -3327,8 +3361,8 @@ export async function retireMintsoftPurchaseOrderAsnReservation(
       return {
         success: false,
         needsConfirmation: true,
-        error: `Not retired: IMS cannot check Mintsoft. ${unverifiable} If this may be temporary, try again later. Otherwise check the warehouse `
-          + 'yourself: an administrator can then confirm that there is no ASN for this order.',
+        error: `Not retired: IMS cannot check Mintsoft. ${unverifiable} If this may be temporary, try again later. If not, an administrator `
+          + `who has looked in the warehouse can confirm that it has no ASN for this ${noun}.`,
       }
     } else {
       // Inside the try so a non-admin gets the inline message, not the error boundary.
@@ -3336,14 +3370,14 @@ export async function retireMintsoftPurchaseOrderAsnReservation(
     }
 
     const result = await db.$transaction(
-      (tx) => retireStuckPurchaseOrderAsnReservation(tx, {
-        poId: row.sourceId,
+      (tx) => retireStuckAsnReservation(tx, {
+        parent,
         asnMapId: parsed.data,
         observed: { status: row.status, remoteCreateAttemptedAt: row.remoteCreateAttemptedAt },
         pluginEnabled,
         now: new Date(),
         audit: {
-          userId: session.user.id ?? null,
+          userId,
           reason: reasonText,
           remoteCheck: unverifiable === null ? 'verified_absent' : 'operator_confirmed',
           remoteCheckDetail: unverifiable,
@@ -3353,12 +3387,21 @@ export async function retireMintsoftPurchaseOrderAsnReservation(
     )
     if (result.kind === 'refused') return { success: false, error: result.error }
     // The complete list showed no ASN of ours, so a push sent before this lookup did not land.
-    if (unverifiable === null) await resolveMintsoftAsnPushAttempts('PURCHASE_ORDER', row.sourceId, lookupStartedAt)
+    if (unverifiable === null) await resolveMintsoftAsnPushAttempts(kind, row.sourceId, lookupStartedAt)
 
-    revalidatePath('/purchase-orders')
-    revalidatePath(`/purchase-orders/${row.sourceId}`)
+    if (kind === 'PURCHASE_ORDER') {
+      revalidatePath('/purchase-orders')
+      revalidatePath(`/purchase-orders/${row.sourceId}`)
+    } else {
+      revalidatePath('/stock-control/transfers')
+    }
     revalidatePath('/sync/exceptions')
-    return { success: true, message: 'ASN reservation retired. The goods can now be received by hand.' }
+    return {
+      success: true,
+      message: kind === 'PURCHASE_ORDER'
+        ? 'ASN reservation retired. The goods can now be received by hand.'
+        : 'ASN reservation retired. The dispatch can now be cancelled.',
+    }
   } catch (error) {
     console.error(error)
     return { success: false, error: error instanceof Error ? error.message : 'Could not retire the ASN reservation.' }

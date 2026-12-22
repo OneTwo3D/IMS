@@ -7,6 +7,7 @@ import { ChevronDown, ChevronUp, Pencil, X, Truck, PackageCheck, Ban, Loader2, U
 import { createWmsTransferAsn } from '@/app/actions/wms-asn'
 import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
 import { AsnBookedInRecheck } from '@/components/wms/asn-booked-in-recheck'
+import { AsnReservationRetire } from '@/components/wms/asn-reservation-retire'
 import type {
   WmsCreateAsnInput,
   WmsTransferAsnState,
@@ -251,6 +252,7 @@ function WmsTransferAsnDialog({
 
   const outstandingLines = transfer.lines.filter((line) => line.outstandingQty > 0)
   const hasOpenAsn = wmsAsnState.existingAsns.some((asn) => asn.closedAt == null)
+  const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
 
   function handleConfirm() {
     setError('')
@@ -321,25 +323,37 @@ function WmsTransferAsnDialog({
                       could press. Same component as the purchase-order table, so the two cannot
                       drift apart again.
                     */}
-                    {wmsAsnState.canManage && <TableHead className="text-xs text-right">Booked in</TableHead>}
+                    {showAsnActions && <TableHead className="text-xs text-right">Booked in</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {wmsAsnState.existingAsns.map((asn) => (
                     <TableRow key={asn.id}>
-                      <TableCell className="font-mono text-xs">{asn.externalAsnId}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {asn.externalAsnId}
+                        {asn.connectorLabel && <div className="font-sans text-muted-foreground">{asn.connectorLabel}</div>}
+                      </TableCell>
                       <TableCell className="text-xs">{formatAsnStatus(asn.status)}</TableCell>
                       <TableCell className="text-right tabular-nums text-xs">{asn.totalExpectedQty}</TableCell>
                       <TableCell className="text-right tabular-nums text-xs">{asn.totalReceivedQty}</TableCell>
                       <TableCell className="text-xs text-muted-foreground">{formatDate(asn.createdAt)}</TableCell>
-                      {wmsAsnState.canManage && (
+                      {showAsnActions && (
                         <TableCell className="text-right">
-                          <AsnBookedInRecheck
-                            externalAsnId={asn.externalAsnId}
-                            lastCallbackAt={asn.lastCallbackAt}
-                            closed={Boolean(asn.closedAt)}
-                            connectorLabel={wmsAsnState.connectorLabel}
-                          />
+                          {asn.canRetireReservation ? (
+                            <AsnReservationRetire
+                              asnMapId={asn.id}
+                              connectorLabel={asn.connectorLabel ?? wmsAsnState.connectorLabel}
+                              isAdmin={asn.canConfirmRetirement === true}
+                              source="transfer"
+                            />
+                          ) : asn.connectorLabel || !wmsAsnState.canManage ? null : (
+                            <AsnBookedInRecheck
+                              externalAsnId={asn.externalAsnId}
+                              lastCallbackAt={asn.lastCallbackAt}
+                              closed={Boolean(asn.closedAt)}
+                              connectorLabel={wmsAsnState.connectorLabel}
+                            />
+                          )}
                         </TableCell>
                       )}
                     </TableRow>

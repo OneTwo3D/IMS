@@ -46,8 +46,11 @@ export type WmsAsnActions = {
    * Optional: a connector whose ASN has a terminal state of its own does not need it.
    */
   closeAsnShort?(externalAsnId: unknown, reason: unknown, options?: { warehouseAsnGone?: unknown }): Promise<{ success: boolean; error?: string; message?: string; warehouseAsnGone?: boolean }>
-  /** Retire a purchase-order ASN reservation that no create can reconcile any more. Optional, as `closeAsnShort`. */
-  retireAsnReservation?(asnMapId: unknown, reason: unknown, options?: { confirmNotInWarehouse?: unknown }): Promise<{ success: boolean; error?: string; message?: string; needsConfirmation?: boolean }>
+  /**
+   * Retire a purchase-order or transfer ASN reservation that no create can reconcile any more. Optional, as `closeAsnShort`.
+   * Called for the connector that OWNS the row, which need not be the active or an enabled one.
+   */
+  retireAsnReservation?(sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER', asnMapId: unknown, reason: unknown, options?: { confirmNotInWarehouse?: unknown }): Promise<{ success: boolean; error?: string; message?: string; needsConfirmation?: boolean }>
   /**
    * Record / remove an operator's ruling that a remote ASN naming this order was made by the warehouse and is not ours.
    * Optional: only a connector whose duplicate recovery can refuse on such an ASN needs it.

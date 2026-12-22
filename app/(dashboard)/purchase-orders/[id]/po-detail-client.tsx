@@ -2106,6 +2106,8 @@ function RetirePoDialog({
 // ---------------------------------------------------------------------------
 
 export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
+  // The ASN table's action column: the viewer's own actions, or a retire offer on a row of another connector (no ASN support needed).
+  const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const router = useRouter()
@@ -2664,13 +2666,16 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                   <TableHead className="text-xs text-right">Expected</TableHead>
                   <TableHead className="text-xs text-right">Received</TableHead>
                   <TableHead className="text-xs">Created</TableHead>
-                  {wmsAsnState.canManage && <TableHead className="text-xs text-right">Booked in</TableHead>}
+                  {showAsnActions && <TableHead className="text-xs text-right">Booked in</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {wmsAsnState.existingAsns.map((asn) => (
                   <TableRow key={asn.id}>
-                    <TableCell className="font-mono text-xs font-medium">{asn.externalAsnId}</TableCell>
+                    <TableCell className="font-mono text-xs font-medium">
+                      {asn.externalAsnId}
+                      {asn.connectorLabel && <div className="font-sans font-normal text-muted-foreground">{asn.connectorLabel}</div>}
+                    </TableCell>
                     <TableCell className="text-xs">
                       <div className="font-medium">{asn.status}</div>
                       <div className="text-muted-foreground">
@@ -2683,11 +2688,11 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     <TableCell className="text-xs text-muted-foreground">
                       {formatDateTime(asn.createdAt, { day: 'numeric', month: 'short', year: 'numeric' })}
                     </TableCell>
-                    {wmsAsnState.canManage && (
+                    {showAsnActions && (
                       <TableCell className="text-right">
                         {asn.canRetireReservation ? (
-                          <AsnReservationRetire asnMapId={asn.id} connectorLabel={wmsAsnState.connectorLabel} isAdmin={isAdmin} />
-                        ) : (
+                          <AsnReservationRetire asnMapId={asn.id} connectorLabel={asn.connectorLabel ?? wmsAsnState.connectorLabel} isAdmin={isAdmin} />
+                        ) : asn.connectorLabel || !wmsAsnState.canManage ? null : (
                         <AsnBookedInRecheck
                           externalAsnId={asn.externalAsnId}
                           lastCallbackAt={asn.lastCallbackAt}

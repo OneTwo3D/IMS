@@ -6,8 +6,9 @@ import * as fixtures from './po-landed-fixtures'
 import type { SeededPo } from './po-landed-fixtures'
 
 /**
- * Retiring a purchase-order ASN reservation that no ASN create can reconcile (no active binding), over a real PostgreSQL: the real
- * action, the real duplicate matcher and the real manual receipt. Mintsoft is a fake list; nothing reaches the network.
+ * Retiring a purchase-order or stock-transfer ASN reservation that no ASN create can reconcile (no active binding), over a real
+ * PostgreSQL: the real actions, the real duplicate matcher, the real manual receipt and the real dispatch cancellation; and the views
+ * after another warehouse system has taken over. Mintsoft is a fake list; nothing reaches the network.
  */
 
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
@@ -18,6 +19,10 @@ globalThis.fetch = (async () => { throw new Error('Mintsoft is LIVE; nothing her
 
 let role: 'ADMIN' | 'WAREHOUSE' = 'ADMIN'
 let pluginEnabled = true
+/** The active warehouse connector; null = leave the real resolution (Mintsoft). 'acme-wms' is a replacement with no ASN flow. */
+let activeConnector: string | null = null
+/** Every permission the actions asked for. */
+let permissions: string[] = []
 /** What the fake tenant-wide ASN list answers; an Error is thrown. */
 let remoteRows: Array<Record<string, unknown>> | Error = []
 /** Runs inside the fake list read: after the action's first reads, before its transaction. */
@@ -27,7 +32,10 @@ let lookups = 0
 const session = () => ({ user: { id: null as unknown as string, role } })
 mock.module('@/lib/auth/server', {
   namedExports: {
-    requirePermission: async () => session(),
+    requirePermission: async (permission: string) => {
+      permissions.push(permission)
+      return session()
+    },
     requireAdmin: async () => {
       if (role !== 'ADMIN') throw new Error('Administrator access required.')
       return session()
@@ -57,6 +65,24 @@ test.before(async () => {
   if (!RUN) return
   loadEnv()
   await enableStockReceiptPosting()
+  const activeModule = await import('@/lib/connectors/wms/active-connector')
+  const realActive = { ...activeModule }
+  mock.module('@/lib/connectors/wms/active-connector', {
+    namedExports: {
+      ...realActive,
+      resolveActiveWmsConnector: async () => (activeConnector ? { kind: 'one', id: activeConnector } : realActive.resolveActiveWmsConnector()),
+    },
+  })
+  const registryModule = await import('@/lib/connectors/wms/registry')
+  const realRegistry = { ...registryModule }
+  mock.module('@/lib/connectors/wms/registry', {
+    namedExports: {
+      ...realRegistry,
+      findWmsConnectorLabel: (id: string) => (id === 'acme-wms' ? 'Acme WMS' : realRegistry.findWmsConnectorLabel(id)),
+      getWmsConnectorHooks: (id: Parameters<typeof realRegistry.getWmsConnectorHooks>[0]) =>
+        (String(id) === 'acme-wms' ? {} : realRegistry.getWmsConnectorHooks(id)),
+    },
+  })
   const real = await import('@/lib/connectors/mintsoft')
   const { normalizeMintsoftAsnListRowForRecovery } = await import('@/lib/connectors/mintsoft/api/client')
   mock.module('@/lib/connectors/mintsoft', {
@@ -80,6 +106,8 @@ function reset() {
   remoteRows = []
   lookupHook = null
   lookups = 0
+  activeConnector = null
+  permissions = []
 }
 
 type Seeded = { po: SeededPo; asnMapId: string; bindingId: string }
@@ -302,4 +330,281 @@ test('retire waits for the purchase-order row lock the receipt and the ASN creat
   release()
   await holder
   assert.equal((await retiring).success, true)
+})
+
+// ---------------------------------------------------------------------------------------------
+// Stock transfers
+// ---------------------------------------------------------------------------------------------
+
+type SeededTransfer = { po: SeededPo; transferId: string; transferLineId: string; asnMapId: string; bindingId: string }
+
+/** An in-transit transfer (10 units) with a pending reservation into a warehouse whose binding is INACTIVE unless asked otherwise. */
+async function seedTransfer(label: string, opts: Parameters<typeof seed>[1] = {}): Promise<SeededTransfer> {
+  const s = await seed(label, opts)
+  const { db } = await import('@/lib/db')
+  const line = s.po.lines[0]!
+  // The purchase order only supplies the product, warehouse and binding; its own reservation is removed.
+  await db.wmsAsnMap.delete({ where: { id: s.asnMapId } })
+  const source = await db.warehouse.create({ data: { code: `${fixtures.uid()}-S`, name: `${s.po.tag} src`, type: 'STANDARD' }, select: { id: true } })
+  const transfer = await db.stockTransfer.create({
+    data: {
+      reference: `${s.po.tag}-TR`,
+      fromWarehouseId: source.id,
+      toWarehouseId: s.po.warehouseId,
+      status: 'IN_TRANSIT',
+      dispatchedAt: new Date(),
+      lines: { create: [{ productId: line.productId, sku: line.sku, productName: label, qty: '10.0000', qtyReceived: '0.0000' }] },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  const transferLineId = transfer.lines[0]!.id
+  const asn = await db.wmsAsnMap.create({
+    data: {
+      connector: CONNECTOR,
+      externalAsnId: `pending:transfer:${transfer.id}:${randomUUID()}`,
+      sourceType: 'STOCK_TRANSFER',
+      sourceId: transfer.id,
+      warehouseId: s.po.warehouseId,
+      status: opts.status ?? 'CREATE_PENDING',
+      ...(opts.stamped === false ? {} : { remoteCreateAttemptedAt: new Date() }),
+      lines: {
+        create: [{
+          externalAsnLineId: `pending:${transferLineId}`,
+          sourceType: 'STOCK_TRANSFER_LINE',
+          sourceLineId: transferLineId,
+          productId: line.productId,
+          sku: line.sku,
+          expectedQty: '10.0000',
+          ...(opts.viaSnapshot ? { qtyAccountedViaSnapshot: `${opts.viaSnapshot}.0000` } : {}),
+        }],
+      },
+    },
+    select: { id: true },
+  })
+  if (opts.ageMinutes) {
+    await db.$executeRaw`UPDATE wms_asn_maps SET "updatedAt" = now() - make_interval(mins => ${opts.ageMinutes}::int) WHERE id = ${asn.id}`
+  }
+  permissions = []
+  return { po: s.po, transferId: transfer.id, transferLineId, asnMapId: asn.id, bindingId: s.bindingId }
+}
+
+async function retireTransfer(asnMapId: string, confirmNotInWarehouse = false) {
+  const { retireWmsTransferAsnReservation } = await import('@/app/actions/wms-asn')
+  return retireWmsTransferAsnReservation(asnMapId, 'the warehouse was closed', { confirmNotInWarehouse })
+}
+
+async function cancelDispatch(transferId: string) {
+  const { cancelDispatchedTransfer } = await import('@/app/actions/transfers')
+  return cancelDispatchedTransfer(transferId)
+}
+
+async function transferStateOf(transferId: string) {
+  const { getWmsTransferAsnStates } = await import('@/app/actions/wms-asn')
+  return (await getWmsTransferAsnStates([transferId]))[transferId]
+}
+
+async function assertTransferKept(s: SeededTransfer) {
+  const row = await rowOf(s.asnMapId)
+  assert.ok(row, 'the reservation is still there')
+  assert.equal(row.closedAt, null)
+  assert.equal((await auditOf(s.transferId)).length, 0, 'nothing was audited as retired')
+}
+
+test('transfer retire: verified absent, then the dispatch cancel that was refused goes through', SKIP, async () => {
+  const s = await seedTransfer('tr-ok')
+  role = 'WAREHOUSE'
+  const before = await cancelDispatch(s.transferId)
+  assert.notEqual(before.success, true, 'PRECONDITION: the reservation blocks the dispatch cancel')
+  assert.match(before.message ?? '', /can be retired/)
+  assert.equal((await transferStateOf(s.transferId))?.existingAsns[0]?.canRetireReservation, true, 'the transfer dialog offers it')
+
+  permissions = []
+  const result = await retireTransfer(s.asnMapId)
+  assert.equal(result.success, true, result.error)
+  assert.match(result.message ?? '', /dispatch can now be cancelled/)
+  assert.ok(permissions.length > 0 && permissions.every((p) => p === 'stock_control.transfer'), `asked only for the transfer permission: ${permissions.join()}`)
+  assert.equal(lookups, 1)
+  assert.equal(await rowOf(s.asnMapId), null)
+  const audit = await auditOf(s.transferId)
+  assert.equal(audit.length, 1)
+  assert.equal((audit[0]!.metadata as { remoteCheck: string }).remoteCheck, 'verified_absent')
+
+  const after = await cancelDispatch(s.transferId)
+  assert.equal(after.success, true, after.message)
+})
+
+test('transfer retire: a credited reservation keeps its credit, and the landed units still refuse the cancel', SKIP, async () => {
+  const s = await seedTransfer('tr-cred', { viaSnapshot: 6 })
+  const result = await retireTransfer(s.asnMapId)
+  assert.equal(result.success, true, result.error)
+  const row = await rowOf(s.asnMapId)
+  assert.ok(row?.closedAt)
+  assert.equal(Number(row.lines[0]!.qtyAccountedViaSnapshot), 6)
+  const cancel = await cancelDispatch(s.transferId)
+  assert.notEqual(cancel.success, true)
+  assert.match(cancel.message ?? '', /partly received/)
+})
+
+test('transfer retire refused: active binding, recent in-flight claim, not in transit, Mintsoft holds it', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+
+  const bound = await seedTransfer('tr-bound', { bindingActive: true })
+  assert.notEqual((await transferStateOf(bound.transferId))?.existingAsns[0]?.canRetireReservation, true)
+  assert.match((await retireTransfer(bound.asnMapId, true)).error ?? '', /active Mintsoft binding/)
+  await assertTransferKept(bound)
+
+  const fresh = await seedTransfer('tr-fresh', { status: 'CREATE_IN_FLIGHT' })
+  assert.equal((await retireTransfer(fresh.asnMapId, true)).success, false)
+  assert.equal(lookups, 0)
+  await assertTransferKept(fresh)
+
+  const done = await seedTransfer('tr-done')
+  await db.stockTransfer.update({ where: { id: done.transferId }, data: { status: 'RECEIVED' } })
+  assert.notEqual((await transferStateOf(done.transferId))?.existingAsns[0]?.canRetireReservation, true)
+  assert.match((await retireTransfer(done.asnMapId, true)).error ?? '', /no longer in transit/)
+  await assertTransferKept(done)
+
+  const held = await seedTransfer('tr-held')
+  remoteRows = [{ ID: 4343, POReference: `${held.po.tag}-TR`, WarehouseId: 7, Items: [{ ID: 1, SourceLineId: held.transferLineId, QuantityExpected: 10 }] }]
+  const result = await retireTransfer(held.asnMapId, true)
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /4343/)
+  await assertTransferKept(held)
+
+  // A purchase-order action cannot be used on a transfer row, nor the other way round.
+  const other = await seedTransfer('tr-cross')
+  assert.equal((await retire(other.asnMapId, true)).success, false)
+  await assertTransferKept(other)
+})
+
+test('transfer retire: with Mintsoft disabled only an administrator confirmation retires', SKIP, async () => {
+  const s = await seedTransfer('tr-off', { bindingActive: true })
+  pluginEnabled = false
+  assert.equal((await retireTransfer(s.asnMapId)).needsConfirmation, true)
+  role = 'WAREHOUSE'
+  assert.match((await retireTransfer(s.asnMapId, true)).error ?? '', /Administrator/)
+  await assertTransferKept(s)
+  role = 'ADMIN'
+  const confirmed = await retireTransfer(s.asnMapId, true)
+  assert.equal(confirmed.success, true, confirmed.error)
+  assert.equal(((await auditOf(s.transferId))[0]!.metadata as { remoteCheck: string }).remoteCheck, 'operator_confirmed')
+})
+
+test('transfer retire refused: binding reactivated, create claim, or the transfer received while Mintsoft is being read', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+
+  const reactivated = await seedTransfer('tr-race-bind')
+  lookupHook = async () => { await db.externalWmsBinding.update({ where: { id: reactivated.bindingId }, data: { active: true } }) }
+  assert.match((await retireTransfer(reactivated.asnMapId)).error ?? '', /active Mintsoft binding/)
+  await assertTransferKept(reactivated)
+
+  for (const status of ['CREATE_IN_FLIGHT', 'CREATE_PENDING'] as const) {
+    const claimed = await seedTransfer(`tr-race-${status.length}`)
+    lookupHook = async () => {
+      await db.wmsAsnMap.update({ where: { id: claimed.asnMapId }, data: { status, remoteCreateAttemptedAt: new Date(Date.now() + 1000) } })
+    }
+    assert.match((await retireTransfer(claimed.asnMapId)).error ?? '', /changed while/)
+    await assertTransferKept(claimed)
+  }
+
+  const received = await seedTransfer('tr-race-recv')
+  lookupHook = async () => { await db.stockTransfer.update({ where: { id: received.transferId }, data: { status: 'RECEIVED' } }) }
+  assert.match((await retireTransfer(received.asnMapId)).error ?? '', /no longer in transit/)
+  await assertTransferKept(received)
+})
+
+test('transfer retire waits for the transfer row lock the dispatch cancel and the ASN creator take', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+  const s = await seedTransfer('tr-lock')
+  let release!: () => void
+  let held!: () => void
+  const holding = new Promise<void>((resolve) => { held = resolve })
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const holder = db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${s.transferId} FOR UPDATE`
+    held()
+    await gate
+  }, { timeout: 15000 })
+  await holding
+  let settled = false
+  const retiring = retireTransfer(s.asnMapId).then((result) => { settled = true; return result })
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  assert.equal(settled, false, 'the retirement is waiting on the transfer row')
+  assert.ok(await rowOf(s.asnMapId), 'and has disposed of nothing')
+  release()
+  await holder
+  assert.equal((await retiring).success, true)
+})
+
+test('a warehouse answer that arrives after the retirement is not recorded against the reservation', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+  const { assertPendingAsnReservationStillOurs, PendingAsnFinalizationConflictError } = await import('@/lib/domain/wms/pending-asn-finalization')
+  // A claim older than the grace, so it can be retired while its request is (for this arm) still unanswered. Credited, so the row survives.
+  for (const viaSnapshot of [0, 6]) {
+    const s = await seedTransfer(`tr-late-${viaSnapshot}`, { status: 'CREATE_IN_FLIGHT', ageMinutes: 30, viaSnapshot })
+    const lines = await db.wmsAsnLineMap.findMany({ where: { asnMapId: s.asnMapId }, select: { id: true, expectedQty: true } })
+    assert.equal((await retireTransfer(s.asnMapId)).success, true)
+    await assert.rejects(
+      db.$transaction((tx) => assertPendingAsnReservationStillOurs(tx, {
+        parent: { kind: 'STOCK_TRANSFER', id: s.transferId },
+        asnMapId: s.asnMapId,
+        expectedStatus: 'CREATE_IN_FLIGHT',
+        lines: lines.map((line) => ({ asnLineMapId: line.id, expectedQty: Number(line.expectedQty) })),
+        remoteExternalAsnId: '999',
+        alreadyRecorded: false,
+      })),
+      PendingAsnFinalizationConflictError,
+    )
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// After another warehouse system has taken over
+// ---------------------------------------------------------------------------------------------
+
+test('after a switch, the old connector\'s blocking rows are still shown and can be retired through the facade', SKIP, async () => {
+  const { db } = await import('@/lib/db')
+  const { getWmsPurchaseOrderAsnState, retireWmsAsnReservation } = await import('@/app/actions/wms-asn')
+  const s = await seed('sw-po', { bindingActive: true })
+  // Rows that block nothing are left out: a never-sent placeholder and a closed ASN.
+  for (const extra of [{ status: 'CREATE_PENDING' as const }, { status: 'BOOKED_IN' as const, closedAt: new Date() }]) {
+    await db.wmsAsnMap.create({
+      data: { connector: CONNECTOR, externalAsnId: `pending:${randomUUID()}`, sourceType: 'PURCHASE_ORDER', sourceId: s.po.poId, warehouseId: s.po.warehouseId, ...extra },
+    })
+  }
+
+  // While Mintsoft is the active connector the view is its own: every row, no per-row label, no duplicates.
+  const own = await getWmsPurchaseOrderAsnState(s.po.poId)
+  assert.equal(own.existingAsns.length, 3)
+  assert.ok(own.existingAsns.every((asn) => asn.connectorLabel === undefined))
+
+  activeConnector = 'acme-wms'
+  pluginEnabled = false
+  const switched = await getWmsPurchaseOrderAsnState(s.po.poId)
+  assert.equal(switched.connectorLabel, 'Acme WMS')
+  assert.deepEqual(switched.existingAsns.map((asn) => [asn.id, asn.connectorLabel, asn.canRetireReservation]), [[s.asnMapId, 'Mintsoft', true]])
+
+  assert.equal((await retireWmsAsnReservation(s.asnMapId, 'replaced', {})).needsConfirmation, true)
+  const done = await retireWmsAsnReservation(s.asnMapId, 'replaced', { confirmNotInWarehouse: true })
+  assert.equal(done.success, true, done.error)
+  assert.deepEqual((await getWmsPurchaseOrderAsnState(s.po.poId)).existingAsns, [])
+  const after = await receive(s.po, s.po.lines[0]!, 10)
+  assert.equal(after.success, true, after.error)
+})
+
+test('after a switch, a transfer still shows the old connector\'s reservation although the new one has no ASN flow', SKIP, async () => {
+  const s = await seedTransfer('sw-tr', { bindingActive: true })
+  activeConnector = 'acme-wms'
+  pluginEnabled = false
+  const state = await transferStateOf(s.transferId)
+  assert.ok(state)
+  assert.equal(state.connectorLabel, 'Acme WMS')
+  assert.equal(state.canCreate, false)
+  assert.deepEqual(
+    state.existingAsns.map((asn) => [asn.id, asn.connectorLabel, asn.canRetireReservation, asn.canConfirmRetirement]),
+    [[s.asnMapId, 'Mintsoft', true, true]],
+  )
+  const done = await retireTransfer(s.asnMapId, true)
+  assert.equal(done.success, true, done.error)
+  assert.equal((await cancelDispatch(s.transferId)).success, true)
 })

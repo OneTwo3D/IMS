@@ -19,6 +19,13 @@ export type WmsAsnRow = {
   totalReceivedQty: string
   /** An unconfirmed reservation nothing else can reconcile, which the operator may retire. Absent = no. */
   canRetireReservation?: boolean
+  /** With `canRetireReservation`, on transfer rows: the viewer may confirm past a warehouse that cannot be asked (administrator). */
+  canConfirmRetirement?: boolean
+  /**
+   * Set only on a row that belongs to a connector other than the active one (it still blocks receipt or dispatch cancellation). The
+   * row is labelled with this, and the active connector's per-row actions are not offered on it.
+   */
+  connectorLabel?: string
 }
 
 export type WmsForeignAsnMarkRow = {
