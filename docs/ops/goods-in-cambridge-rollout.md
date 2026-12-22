@@ -105,6 +105,33 @@ Signed in as the administrator who will use the scanner, open Settings > Scanner
 - Check: the scanner is listed as Active with a "Last seen" time, and PIN sign-in on it works.
 - Undo: Revoke the scanner. A PIN cannot be removed, only replaced.
 
+## Publishing the scanner app
+
+Settings > Scanners offers the newest scanner app found on the server for download. There is no upload screen: put the APK in the
+folder `scanner-app` under `UPLOAD_STORAGE_DIR` (`./uploads` of the checkout when the variable is unset). On the production host the
+container path `/var/lib/onetwoinventory/uploads` is `/srv/ims/state/uploads`, so the folder is `/srv/ims/state/uploads/scanner-app`
+(see [deploy/README.md](../../deploy/README.md#production-host-bluegreen-deploy)).
+
+- The name must be exactly `ims-scanner-<major>.<minor>.<patch>-release.apk`, for example `ims-scanner-1.2.0-release.apk`, with no
+  leading zeros. Anything else is ignored, including debug builds, `.part` files and symbolic links.
+- The highest version number is offered (`0.10.0` is newer than `0.9.0`), whatever the file dates say. To withdraw a version,
+  delete its file.
+- The application's user must be able to read the file (uid 1001 in the container).
+- Copy to a temporary name in the folder, then rename, so that a half-copied file is never offered.
+
+On the production host, as root, with the APK in the current directory. The files are written as uid 1001, never as root:
+
+```bash
+v=1.2.0   # the version being published
+dir=/srv/ims/state/uploads/scanner-app
+as_ims='setpriv --reuid=1001 --regid=1001 --clear-groups'
+$as_ims mkdir -p "$dir"
+$as_ims sh -c 'umask 027; cat > "$1.part" && mv "$1.part" "$1"' sh "$dir/ims-scanner-$v-release.apk" < "ims-scanner-$v-release.apk"
+```
+
+- Check: Settings > Scanners shows that version and the size of the file, and **Download** saves it. No restart is needed.
+- If the page shows no app although the file is there, check the name and look in the application log for `[scanner-app]`.
+
 ## End-to-end test (test installation)
 
 A test installation may be connected to the live 3PL account. Use only a test purchase order into `GIC` and a move between `GIC`,

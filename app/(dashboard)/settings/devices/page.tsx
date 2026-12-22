@@ -3,7 +3,9 @@ import { authorizePage } from '@/lib/auth/server'
 import { AccessDenied } from '@/components/auth/access-denied'
 import { listMobileDevices } from '@/app/actions/mobile-devices'
 import { getSettingValue } from '@/lib/settings-store'
+import { findLatestScannerApp } from '@/lib/mobile/app-download'
 import { DevicesClient } from './devices-client'
+import { ScannerAppDownload } from './scanner-app-download'
 
 export const metadata: Metadata = { title: 'Scanners' }
 
@@ -11,9 +13,10 @@ export default async function DevicesPage() {
   const gate = await authorizePage('settings.users')
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
 
-  const [devices, apiEnabled] = await Promise.all([
+  const [devices, apiEnabled, scannerApp] = await Promise.all([
     listMobileDevices(),
     getSettingValue('mobile_api_enabled').then((value) => value === 'true'),
+    findLatestScannerApp(),
   ])
 
   return (
@@ -23,6 +26,7 @@ export default async function DevicesPage() {
         <p className="mt-1 text-sm text-muted-foreground">Pair handheld scanners, revoke them, and set the PIN you sign in with on a scanner.</p>
       </div>
       <DevicesClient devices={devices} apiEnabled={apiEnabled} />
+      <ScannerAppDownload app={scannerApp} />
     </div>
   )
 }

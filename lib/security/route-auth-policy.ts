@@ -83,6 +83,10 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); goods receipt.',
   },
+  '/api/scanner-app': {
+    access: 'authenticated',
+    reason: 'Download of the Android scanner app; the route requires a session holding settings.users, the permission of the Scanners page.',
+  },
   '/api/admin/inventory/invariants': {
     access: 'admin',
     reason: 'Inventory invariant report is restricted through requireApiAdmin.',
