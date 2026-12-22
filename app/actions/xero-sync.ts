@@ -747,16 +747,18 @@ export async function retryFailedXeroSync(
   try {
     await requireSyncPermission()
 
-    // BULK means no row id at all. A blank or whitespace id is neither a row nor a bulk request and
+    // BULK means no row id at all. A client can send null for that, so it is made undefined once here and every
+    // check below asks the same question. A blank or whitespace id is neither a row nor a bulk request and
     // is refused, so it cannot slip past the bulk confirmation by looking like "a row".
-    if (entryId !== undefined && entryId !== null && !isUsableEntryId(entryId)) {
+    entryId = entryId ?? undefined
+    if (entryId !== undefined && !isUsableEntryId(entryId)) {
       return { success: false, reset: 0, error: 'A retry needs the id of the row to retry. Nothing was re-queued.' }
     }
     // The bulk form re-sends every failed document, so it is allowed only for the exact rows the
     // operator reviewed. Enforced HERE, in the implementation every caller reaches.
     let confirmedRowIds: string[] | undefined
     let confirmedRevisions = new Map<string, number>()
-    if (entryId === undefined || entryId === null) {
+    if (entryId === undefined) {
       const check = await checkBulkRetryConfirmation(db, 'xero', bulkConfirmation)
       if (!check.ok) return { success: false, reset: 0, code: check.code, error: check.error }
       confirmedRowIds = check.rowIds

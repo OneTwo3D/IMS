@@ -283,8 +283,8 @@ async function load(action: (typeof ACTIONS)[number]): Promise<RetryFn> {
     const failed = state.rows.filter((row) => row.status === 'FAILED' && row.connector === action.connector)
     return impl(
       entryId,
-      entryId === undefined ? undefined : state.rows.find((row) => row.id === entryId)?.attemptRevision,
-      entryId === undefined
+      entryId == null ? undefined : state.rows.find((row) => row.id === entryId)?.attemptRevision,
+      entryId == null
         ? { confirmed: true, rowIds: failed.map((row) => row.id), attemptRevisions: Object.fromEntries(failed.map((row) => [row.id, row.attemptRevision])) }
         : undefined,
     )
@@ -745,12 +745,13 @@ test('xero: "Retry All" leaves a row that failed again, and one that newly faile
   assert.equal(result.changed, 2)
 })
 
-test('xero: "Retry All" whose only rows changed during the ledger reads reports failure, not success', async () => {
+// null is how a client can send "no row": it is the same bulk request as leaving the id out.
+for (const noRow of [undefined, null]) test(`xero: "Retry All" (row id ${noRow}) whose only rows changed during the ledger reads reports failure, not success`, async () => {
   seedBacklog(1)
   const retry = await load(ACTIONS[0])
   state.duringProbe = () => { state.rows[0]!.attemptRevision += 1 }
 
-  const result = await retry() as { success: boolean; reset: number; changed?: number; error?: string }
+  const result = await retry(noRow as undefined) as { success: boolean; reset: number; changed?: number; error?: string }
   state.duringProbe = null
 
   assert.equal(result.success, false)
