@@ -325,11 +325,24 @@ const syncLogClient = {
         throw new Error('transient: could not clear the obligation')
       }
     }
+    // The SYNCED transition is an updateMany on Xero. Injected at its first statement, which is what a
+    // transaction that rolled back looks like to everything after it.
+    if (args.data.status === 'SYNCED') {
+      const id = state.syncRows[0]?.id ?? ''
+      const countedLeft = state.syncedWriteFailuresLeft.get(id) ?? 0
+      if (state.failSyncedWriteFor.has(id) || countedLeft > 0) {
+        if (countedLeft > 0) state.syncedWriteFailuresLeft.set(id, countedLeft - 1)
+        record('synced.attempted-and-failed')
+        throw new Error('transient: the SYNCED transaction could not be written')
+      }
+    }
     const matched = state.syncRows.filter((row) => matches(row, args.where))
     const stampedAt = new Date()
     for (const row of matched) {
       // Per row, because the trigger is FOR EACH ROW and each row's OLD value is its own.
-      const data = { ...args.data }
+      const data = { ...args.data } as Record<string, unknown>
+      const bump = data.retryCount as { increment?: number } | number | undefined
+      if (typeof bump === 'object' && bump.increment != null) data.retryCount = row.retryCount + bump.increment
       stampFollowUpClaimClock(row.backReferenceFollowUpsPendingAt, data, stampedAt)
       Object.assign(row, data)
     }
@@ -446,6 +459,8 @@ const db = {
   //  • o3d-clxw r4 — the SYNCED write stamping `syncedAt` from the DATABASE's clock rather than this
   //    host's, in the same transaction, so the payment poller's reversal fence compares two readings
   //    of one clock instead of two machines' wall clocks.
+  /** The sales-order row lock the email follow-up takes before it reads the order. A lock: nothing to model. */
+  async $queryRaw() { return [{ id: 'order-1' }] },
   async $executeRaw(strings: TemplateStringsArray, ...values: unknown[]) {
     const sql = strings.join('?')
     if (/"remoteAttemptedAt" = COALESCE/.test(sql)) return repairOutsideCustody()
@@ -530,12 +545,20 @@ mock.module('@/lib/domain/accounting/invoice-payment-enqueue', {
   },
 })
 
+/** What Xero answers to a bill create, and how many times it was asked. */
+let billPosts = 0
+const BILL_ACCEPTED = { success: true, invoiceId: 'XBILL-1', invoiceNumber: 'BILL-001' }
+let billPostResult: { success: boolean; invoiceId?: string; invoiceNumber?: string; error?: string } = BILL_ACCEPTED
+
 mock.module('@/lib/connectors/xero/auth', {
   namedExports: { getGrantedScopes: async () => null },
 })
 mock.module('@/lib/connectors/xero/bills', {
   namedExports: {
-    pushPurchaseBill: async () => ({ success: true, invoiceId: 'XBILL-1', invoiceNumber: 'BILL-001' }),
+    pushPurchaseBill: async () => {
+      billPosts += 1
+      return billPostResult
+    },
     updatePurchaseBill: async () => ({ success: true, invoiceId: 'XBILL-1' }),
   },
 })
@@ -638,6 +661,8 @@ function reset(connector = 'xero') {
   state.failBackReferenceWrite = false
   salesOrderRow = null
   deferredReceipts.obligation = null
+  billPosts = 0
+  billPostResult = BILL_ACCEPTED
 }
 
 /** The single sync row under test (the follow-up rows the run creates are appended after it). */
@@ -1474,3 +1499,146 @@ test('[o3d-0bfh r15] CONTROL: a path with no deferred receipt still has its mark
   assert.equal(markerClears().length, 1)
   assert.equal(subject().backReferenceFollowUpsPendingAt, null)
 })
+
+// ---------------------------------------------------------------------------
+// XERO ACCEPTED THE DOCUMENT AND THE DATABASE WOULD NOT TAKE THE RECORD.
+//
+// An ordinary database error on the SYNCED transaction used to reach the runner's "the post failed"
+// handling: the row went back to PENDING with no id (so it was sent again), and on the last retry both
+// the row and the mirrored event were written FAILED for a document Xero holds. The record is now
+// re-driven, then the id is saved by itself; and a row that names a document is never mirrored FAILED.
+// The real-database half (a lost COMMIT acknowledgement, a deterministic error) is in
+// tests/db/xero-record-after-accepted-post.test.ts.
+// ---------------------------------------------------------------------------
+
+const RUNNERS = [['direct', runDirect], ['outbox', runViaOutbox]] as const
+
+function syncedAttempts(): number {
+  return state.journal.filter((entry) => entry.op === 'synced.attempted-and-failed').length
+}
+
+for (const [runner, run] of RUNNERS) {
+  for (const retryCount of [0, 4]) {
+    test(`${runner}: a fresh post whose record cannot be written (retry ${retryCount}) keeps the id and is not sent again`, async () => {
+      reset()
+      state.syncRows = [{ ...freshRow(), retryCount }]
+      state.failSyncedWriteFor.add('log-1')
+
+      const result = await run()
+
+      assert.equal(result.failed, 1)
+      assert.equal(billPosts, 1)
+      assert.equal(syncedAttempts(), 3, 'the whole transaction is re-driven before anything is given up')
+      assert.equal(subject().externalTransactionId, 'XBILL-1', 'the id Xero returned is saved')
+      assert.equal(subject().status, 'PENDING', 'owed a finish, not failed, even on the last retry')
+      assert.equal(subject().retryCount, retryCount)
+      assert.equal(subject().processingStartedAt, null)
+      assert.match(String(subject().errorMessage), /Xero accepted this document \(XBILL-1\)/)
+      assert.match(String(subject().errorMessage), /the database transaction failed: transient/)
+      assert.doesNotMatch(String(subject().errorMessage), /no database transaction could be started/)
+      assert.deepEqual(state.mirror.filter((entry) => entry.status === 'FAILED'), [])
+
+      // THE NEXT RUN, with the database answering again: it finishes the record and posts nothing.
+      state.failSyncedWriteFor.clear()
+      await run()
+
+      assert.equal(billPosts, 1, 'no second document')
+      assert.equal(subject().status, 'SYNCED')
+      assert.equal(subject().externalTransactionId, 'XBILL-1')
+      assert.equal(state.syncRows.filter((row) => row.type === 'BILL_ATTACHMENT').length, 1)
+    })
+  }
+
+  test(`${runner}: a record that succeeds on the second attempt settles normally`, async () => {
+    reset()
+    state.syncRows = [freshRow()]
+    state.syncedWriteFailuresLeft.set('log-1', 1)
+
+    await run()
+
+    assert.equal(syncedAttempts(), 1, 'it really did fail once')
+    assert.equal(billPosts, 1)
+    assert.equal(subject().status, 'SYNCED')
+    assert.equal(subject().externalTransactionId, 'XBILL-1')
+    assert.equal(subject().errorMessage, null)
+    assert.equal(state.syncRows.filter((row) => row.type === 'BILL_ATTACHMENT').length, 1)
+  })
+
+  test(`${runner}: an already-posted row out of retries is FAILED, never mirrored FAILED, and an operator retry posts nothing`, async () => {
+    reset()
+    state.syncRows = [{ ...blankRow(), retryCount: 4 }]
+    state.failSyncedWriteFor.add('log-1')
+
+    const result = await run()
+
+    assert.equal(result.failed, 1)
+    assert.equal(subject().status, 'FAILED')
+    assert.equal(subject().externalTransactionId, 'XBILL-1')
+    assert.match(String(subject().errorMessage), /^The document IS in Xero \(id XBILL-1\)\./)
+    assert.deepEqual(state.mirror.filter((entry) => entry.status === 'FAILED'), [])
+
+    // What retryFailedXeroSync writes.
+    Object.assign(subject(), { status: 'PENDING', retryCount: 0, errorMessage: null, processingStartedAt: null })
+    state.failSyncedWriteFor.clear()
+    state.outbox = []
+    await run()
+
+    assert.equal(billPosts, 0)
+    assert.equal(subject().status, 'SYNCED')
+  })
+
+  for (const retryCount of [0, 4]) {
+    test(`${runner}: no id returned and no record (retry ${retryCount}): the claim is kept, the attempt counted, and nothing says the post failed`, async () => {
+      reset()
+      state.syncRows = [{ ...freshRow(), retryCount }]
+      billPostResult = { success: true }
+      state.failSyncedWriteFor.add('log-1')
+
+      await run()
+
+      assert.equal(billPosts, 1)
+      assert.equal(subject().retryCount, retryCount + 1)
+      assert.equal(subject().status, retryCount === 4 ? 'FAILED' : 'PROCESSING')
+      assert.equal(subject().processingStartedAt === null, retryCount === 4)
+      assert.match(String(subject().errorMessage), /returned no id.*CHECK XERO/)
+      assert.deepEqual(state.mirror.filter((entry) => entry.status === 'FAILED'), [])
+
+      await run()
+      assert.equal(billPosts, 1, 'a held claim (or a FAILED row) is not sent again by the next run')
+    })
+  }
+
+  test(`${runner}: CONTROL - a post Xero rejected is retried, and on the last retry is mirrored FAILED`, async () => {
+    for (const retryCount of [0, 4]) {
+      reset()
+      state.syncRows = [{ ...freshRow(), retryCount }]
+      billPostResult = { success: false, error: 'Xero rejected the bill: invalid account' }
+
+      const result = await run()
+
+      assert.equal(result.failed, 1)
+      assert.equal(subject().externalTransactionId, null)
+      assert.equal(subject().retryCount, retryCount + 1)
+      assert.equal(subject().status, retryCount === 4 ? 'FAILED' : 'PENDING')
+      assert.match(String(subject().errorMessage), /invalid account/)
+      assert.equal(state.mirror.filter((entry) => entry.status === 'FAILED').length, retryCount === 4 ? 1 : 0)
+    }
+  })
+}
+
+for (const [runner, run] of RUNNERS) {
+  test(`${runner}: an email whose record cannot be written is described as an email, not a Xero document`, async () => {
+    reset()
+    state.syncRows = [{ ...blankRow(), type: 'INVOICE_EMAIL', referenceType: 'SalesOrder', referenceId: 'order-1', externalTransactionId: null, payload: { referenceId: 'order-1' } }]
+    state.failSyncedWriteFor.add('log-1')
+    salesOrderRow = { id: 'order-1', status: 'PROCESSING', storeCreditForeign: null, storeCreditAssessment: null, shoppingLinks: [] }
+
+    const result = await run()
+
+    assert.equal(result.failed, 1)
+    assert.equal(emailsSent, 1, 'the step really ran')
+    assert.match(String(subject().errorMessage), /invoice email/)
+    assert.match(String(subject().errorMessage), /email outbox/)
+    assert.doesNotMatch(String(subject().errorMessage), /Xero accepted this document|second document/)
+  })
+}

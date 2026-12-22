@@ -1309,17 +1309,33 @@ export async function applyMainSyncFailureRetry(
   })
   if (updated.count > 0) {
     if (computedFinal) {
+      // A ROW THAT NAMES A DOCUMENT HAS NOT FAILED TO POST. It may be out of retries, but what
+      // failed is IMS's own bookkeeping: no FAILED mirrored event, and the row says where the document is.
+      // Read after the write above, so from the row as it is held locked, never from the caller's snapshot.
+      const row = await tx.accountingSyncLog.findUnique({ where: { id: attempt.id }, select: { externalTransactionId: true } })
+      const namedDocumentId = row && namesADocument(row) ? row.externalTransactionId : null
+      if (namedDocumentId !== null) {
+        await tx.accountingSyncLog.updateMany({
+          where: { id: attempt.id, attemptRevision: attempt.attemptRevision },
+          data: {
+            errorMessage: `The document IS in Xero (id ${namedDocumentId}). IMS could not finish recording it `
+              + `and has stopped retrying. Retrying this entry posts nothing. Last error: ${errorMessage.trim().split('\n').pop()?.slice(0, 300)}`,
+          },
+        })
+      }
       // A sales invoice that has failed for good (and names no document) is no longer queued or posted: the order's invoicing state follows it.
       await recomputeInvoicingStateForRow(tx, entry)
-      await updateMirroredEventForSyncLog(tx, {
-        syncLogId: attempt.id,
-        type: entry.type,
-        referenceType: entry.referenceType,
-        referenceId: entry.referenceId,
-        payload,
-        status: 'FAILED',
-        message: errorMessage,
-      })
+      if (namedDocumentId === null) {
+        await updateMirroredEventForSyncLog(tx, {
+          syncLogId: attempt.id,
+          type: entry.type,
+          referenceType: entry.referenceType,
+          referenceId: entry.referenceId,
+          payload,
+          status: 'FAILED',
+          message: errorMessage,
+        })
+      }
       // o3d-2gv2g LOW-2: a refund delete's void that has given up tells a person, from THIS write: the one fenced on the claim, the attempt and
       // the observed retry count, so it is raised exactly once per give-up and in the same commit as the FAILED status (never from a read of the
       // count taken before it). Keyed on the attempt that gave up, so a later give-up after an operator's retry is told again.
@@ -2809,6 +2825,8 @@ export type PostedDocumentPersistOutcome =
    * database again for this row — the next thing it would do is ask the same exhausted pool.
    */
   | { persisted: false; reason: 'pool-exhausted' }
+  /** The record's transaction started and failed on every attempt. Same job handling. */
+  | { persisted: false; reason: 'record-failed' }
   /**
    * THE ROW ALREADY NAMES A DIFFERENT DOCUMENT (o3d-550x, merged as #639). Nothing is wrong with the
    * pool and the conflict evidence IS durable — both identifiers are filed. This is a settled,
@@ -2871,7 +2889,13 @@ export async function persistPostedXeroDocument(input: {
       // call is built rather than carried down from the top of the sweep. A renewal that moved the
       // claim forward lengthens the window it is safe to re-drive in; a snapshot would have shortened
       // it silently.
-      { claim: { heldFrom: claim.heldFrom(), staleAfterMs: CLAIM_STALE_MS } },
+      {
+        claim: { heldFrom: claim.heldFrom(), staleAfterMs: CLAIM_STALE_MS },
+        // NO DATABASE ERROR MAY LEAVE HERE FOR THE RUNNER'S FAILURE HANDLING — that records a
+        // failed post of a document Xero holds. The record is one transaction, safe to commit twice (see
+        // post-remote-persist.ts). An unwritten CONFLICT record keeps its own handling.
+        redriveWholeTransaction: (error) => !(error instanceof PostedDocumentEvidenceUnwritten),
+      },
     )
     // Not a pool problem and not this branch's to report: a newer claim posted its own document while
     // this attempt was on the wire, and o3d-550x has already made both identifiers durable.
@@ -2886,7 +2910,7 @@ export async function persistPostedXeroDocument(input: {
     // fence for this write in as many words. See the note on it in persistPostedXeroDocument.
     if (!(error instanceof UnrecordedRemoteWriteError)) throw error
     await reportUnrecordedXeroWrite({ entry, externalId, claim, error })
-    return { persisted: false, reason: 'pool-exhausted' }
+    return { persisted: false, reason: error.transactionFailed ? 'record-failed' : 'pool-exhausted' }
   }
 }
 
@@ -2969,6 +2993,9 @@ async function reportLostClaimAfterXeroWrite(input: {
   }
 }
 
+/** The row types whose success never carries an external id: they create no ledger document. */
+const NO_DOCUMENT_FOLLOW_UP_TYPES: ReadonlySet<AccountingSyncType> = new Set(['BILL_ATTACHMENT', 'INVOICE_PDF', 'INVOICE_EMAIL', 'WC_INVOICE_NOTE'])
+
 /**
  * The give-up path: say what went unrecorded somewhere the exhausted pool cannot reach, then try the
  * database anyway.
@@ -2981,6 +3008,11 @@ async function reportLostClaimAfterXeroWrite(input: {
  *
  * With no external id there is nothing that would stop a re-post, so the row keeps its claim and only
  * gains an errorMessage: re-queueing it would be the duplicate, and saying so is all we honestly can.
+ *
+ * EXCEPT THAT A FAILING TRANSACTION IS ALSO COUNTED. A stale claim is re-taken after
+ * CLAIM_STALE_MS without advancing retryCount, so a record that fails every time would re-run the
+ * operation for ever. The claim is still kept; the attempt is counted; at the limit the row is FAILED,
+ * where an operator sees it. No mirrored event is written FAILED: the operation succeeded.
  */
 async function reportUnrecordedXeroWrite(input: {
   entry: { id: string; type: AccountingSyncType; referenceType: string; referenceId: string }
@@ -3008,16 +3040,47 @@ async function reportUnrecordedXeroWrite(input: {
   // FIRST, and unconditionally: the id, on a channel with no database in it.
   reportUnrecordedRemoteWrite({ ...base, recorded: false, reason: error.message })
 
+  const cause = error.transactionFailed
+    // The LAST line: a Prisma message opens with a source excerpt and ends with what the database said.
+    ? `the database transaction failed: ${String(error.cause instanceof Error ? error.cause.message : error.cause).trim().split('\n').pop()?.slice(0, 300)}`
+    : 'no database transaction could be started'
   const errorMessage = externalId
     ? `Xero accepted this document (${externalId}) but the record of it could not be written for `
-      + `${error.elapsedMs}ms (${error.attempts} attempts): no database transaction could be started. `
+      + `${error.elapsedMs}ms (${error.attempts} attempts): ${cause}. `
       + `The external id was recovered by a single-statement write; this row will finish on the next run `
       + `WITHOUT posting again. Do not re-queue it.`
-    : `Xero accepted this document but returned no id, and the record of the attempt could not be `
-      + `written for ${error.elapsedMs}ms (${error.attempts} attempts). CHECK XERO before re-queueing: `
-      + `a re-post would create a second document.`
+    : NO_DOCUMENT_FOLLOW_UP_TYPES.has(entry.type)
+      // An attachment, PDF, email or order note has no id by design: say what ran, not "a document".
+      ? `This step ${POST_EFFECT[entry.type].effect}, but the record of it could not be written for `
+        + `${error.elapsedMs}ms (${error.attempts} attempts): ${cause}. Running it again repeats the step. `
+        + POST_EFFECT[entry.type].remedy
+      : `Xero accepted this document but returned no id, and the record of the attempt could not be `
+        + `written for ${error.elapsedMs}ms (${error.attempts} attempts): ${cause}. CHECK XERO before re-queueing: `
+        + `a re-post would create a second document.`
 
   try {
+    if (!externalId && error.transactionFailed) {
+      const exhausted = await db.accountingSyncLog.updateMany({
+        where: { ...heldClaimWhere(entry.id, claim), connector: XERO_CONNECTOR, retryCount: { gte: MAX_RETRIES - 1 } },
+        data: { status: 'FAILED', retryCount: { increment: 1 }, processingStartedAt: null, errorMessage },
+      })
+      const counted = exhausted.count === 1
+        ? exhausted
+        : await db.accountingSyncLog.updateMany({
+          where: { ...heldClaimWhere(entry.id, claim), connector: XERO_CONNECTOR },
+          data: { retryCount: { increment: 1 }, errorMessage },
+        })
+      reportUnrecordedRemoteWrite({
+        ...base,
+        recorded: false,
+        reason: counted.count === 0
+          ? 'the fallback write matched no row: the claim was lost, or a failed attempt had committed'
+          : exhausted.count === 1
+            ? 'there is no external id to record and the retry limit is reached: the row is FAILED with the warning'
+            : 'there is no external id to record — the row carries the warning and the attempt is counted',
+      })
+      return
+    }
     const recovery = await db.accountingSyncLog.updateMany({
       where: {
         // Read at the point of use (r6), NOT from the value the deadline was derived from minutes
@@ -3037,7 +3100,9 @@ async function reportUnrecordedXeroWrite(input: {
       ...base,
       recorded: recovery.count === 1 && externalId !== null,
       reason: recovery.count === 0
-        ? 'the fallback write matched no row: this claim was already lost, so another worker owns it'
+        ? error.transactionFailed
+          ? 'the fallback write matched no row: the claim was lost, or a failed attempt had committed'
+          : 'the fallback write matched no row: this claim was lost, so another worker owns it'
         : externalId
           ? 'the external id was recorded by the single-statement fallback; the next run will not re-post'
           : 'there is no external id to record — the row carries the warning and nothing else',
@@ -3050,6 +3115,23 @@ async function reportUnrecordedXeroWrite(input: {
         + `${externalId ?? 'an unidentified document'} in Xero: `
         + `${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
     })
+  }
+}
+
+/**
+ * After a record that would not go in, give the job back ONLY IF THE ROW HOLDS THE ID, so the
+ * next attempt takes the already-posted short-circuit and posts nothing. A job left locked is never
+ * reclaimed (`accounting.post` is `unsafe-to-replay`), so without this the row is never finished on the
+ * outbox runner. Best-effort: the database has just been refusing writes, and a job left locked is safe.
+ */
+async function handBackOutboxJobForRecordedId(job: IntegrationOutboxRow, syncLogId: string, externalId: string | undefined): Promise<void> {
+  if (!externalId) return
+  try {
+    const row = await db.accountingSyncLog.findUnique({ where: { id: syncLogId }, select: { status: true, externalTransactionId: true } })
+    if (row?.externalTransactionId !== externalId || (row.status !== 'PENDING' && row.status !== 'SYNCED')) return
+    await deferOutboxWithoutSpendingAnAttempt(db, job, `Xero accepted ${externalId}; IMS still has to finish recording it`, 0)
+  } catch (error) {
+    console.error(`[xero-sync] outbox job ${job.id} for sync log ${syncLogId} could not be handed back; it stays locked`, error)
   }
 }
 
@@ -5367,12 +5449,14 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
           //  • not-recorded (o3d-550x): the row already names a DIFFERENT document and the evidence
           //    is durable. Bury the job PERMANENTLY — a retry could only post a second document —
           //    and the burial is safe to attempt because nothing here says the pool is unavailable.
-          //  • pool-exhausted (o3d-xl63 r3): completing OR failing the job needs the very pool that
-          //    just refused this persist for the whole deadline. So the job is left locked and lapses
-          //    into a stale lock, which is the correct outcome: when it is re-claimed, the row's
-          //    recovered external id makes the retry a no-op short-circuit.
+          //  • pool-exhausted / record-failed (o3d-xl63 r3): the record would not go in. The
+          //    ROW says what happens next, and the job is handed back only if the row is SEEN to hold the
+          //    id (handBackOutboxJobForRecordedId). Otherwise it stays locked: `accounting.post` is
+          //    `unsafe-to-replay`, so a locked job is never reclaimed and nothing is sent again.
           if (persisted.reason === 'not-recorded') {
             await markXeroOutboxPermanent(job, persisted.evidence)
+          } else {
+            await handBackOutboxJobForRecordedId(job, entry.id, syncResult.externalId)
           }
           result.failed++
           continue

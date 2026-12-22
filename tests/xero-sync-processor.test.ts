@@ -806,10 +806,12 @@ test('o3d-a3wx r6: neither runner releases a claim with an unfenced write', () =
   // trusted.
   // o3d-0lpnb: + handBackSettlementWait, the credit-note settlement wait (fenced on the claim and the attempt).
   // o3d-n2ci4: + retireFxJournalRow's park of a maybe-posted FX journal row as FAILED (fenced on the claim and the attempt).
+  // + reportUnrecordedXeroWrite's retry-limit park: an accepted post with no id whose record keeps failing
+  // ends FAILED and gives its claim back, fenced on that claim.
   assert.equal(
     fencedReleases,
-    4,
-    `expected to reach the four remaining in-file claim-release sites; found ${fencedReleases}. Either a ` +
+    5,
+    `expected to reach the five remaining in-file claim-release sites; found ${fencedReleases}. Either a ` +
       `release was added (raise this number and confirm it is fenced) or the call shape moved and this ` +
       `test is inspecting nothing`,
   )

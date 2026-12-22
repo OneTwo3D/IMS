@@ -21,11 +21,27 @@ import { writeSync } from 'node:fs'
  * fail-fast bound, and a persist that follows a completed remote write is RE-DRIVEN across it until
  * a connection comes free or the deadline its CLAIM allows is reached.
  *
- * ONLY A FAILURE TO START IS RETRIED, and that restriction is the whole soundness argument. A caller
- * whose transaction never started provably ran no statement, so re-driving it cannot double-apply
- * anything. Any other failure — a unique violation, a serialization failure, a statement timeout —
- * may have executed some or all of the transaction, and blindly repeating it for minutes would be a
- * second defect. Those rethrow immediately, exactly as before.
+ * BY DEFAULT ONLY A FAILURE TO START IS RETRIED. A caller whose transaction never started provably ran
+ * no statement, so re-driving it cannot double-apply anything. Any other failure — a unique violation,
+ * a serialization failure, a statement timeout — may have executed some or all of `persist`, and for an
+ * arbitrary `persist` blindly repeating it would be a second defect. Those rethrow immediately.
+ *
+ * A CALLER WHOSE `persist` IS ONE TRANSACTION THAT IS SAFE TO COMMIT TWICE MAY ASK FOR MORE
+ * (`redriveWholeTransaction`). Rethrowing is not neutral after a remote write: the runner's ordinary
+ * failure handling records a FAILED POST of a document the ledger holds, and the id is lost. A throw
+ * from a single interactive transaction means one of two things:
+ *
+ *   • it rolled back, so NOTHING of it applied and running it again applies it once; or
+ *   • the COMMIT landed and the acknowledgement was lost, so running it again applies it to its own
+ *     result, and the caller must have established that this is harmless.
+ *
+ * The Xero record (`recordPostedDocumentDurably`) meets both: every statement is inside one
+ * transaction, its row write matches the same external id again, the follow-up obligation is re-claimed
+ * as a later generation and released by that one, and the mirrored event is written to the same state
+ * (tests/db/xero-record-after-accepted-post.test.ts drives the second case on Postgres). It is NOT true
+ * of a `persist` that makes several separate writes, or that increments anything, so such a caller must
+ * not ask. The re-drive is small (a few attempts, not the whole deadline) because a deterministic error
+ * fails every time, and it ends the same way: an UnrecordedRemoteWriteError.
  *
  * AND IT IS STILL BOUNDED. Waiting for ever is what o3d-xl63 removed, and it is not coming back
  * through this door: past the deadline the persist gives up and throws — but throws something that
@@ -224,10 +240,15 @@ export class UnrecordedRemoteWriteError extends Error {
   readonly attempts: number
   readonly elapsedMs: number
   readonly deadlineMs: number
+  /** True when a transaction STARTED and failed, rather than none ever being started. */
+  readonly transactionFailed: boolean
 
-  constructor(what: string, attempts: number, elapsedMs: number, deadlineMs: number, cause: unknown) {
+  constructor(what: string, attempts: number, elapsedMs: number, deadlineMs: number, cause: unknown, transactionFailed = false) {
     super(
-      (attempts === 0
+      (transactionFailed
+        ? `A completed remote write (${what}) could NOT be recorded locally: the database transaction `
+          + `failed (${attempts} attempt(s) over ${elapsedMs}ms). `
+        : attempts === 0
         ? `A completed remote write (${what}) was NOT recorded locally and was NOT ATTEMPTED: the `
           + `deadline derived from this worker's claim had already passed before the first attempt `
           + `(deadline ${deadlineMs}ms, ${elapsedMs}ms already spent, set by how much of this worker's `
@@ -238,8 +259,10 @@ export class UnrecordedRemoteWriteError extends Error {
         : `A completed remote write (${what}) could NOT be recorded locally: no database transaction `
           + `could be started after ${attempts} attempt(s) over ${elapsedMs}ms (deadline ${deadlineMs}ms, `
           + `set by how much of this worker's claim was left). `)
-        + `The remote system holds the document; this system `
-        + `does not know its id. Check the connector before re-driving this row. `
+        + `The remote system holds the document; `
+        + (transactionFailed
+          ? `check that this row names its id before re-driving it. `
+          : `this system does not know its id. Check the connector before re-driving this row. `)
         + `Cause: ${messagesOf(cause)[0] ?? String(cause)}`,
       { cause },
     )
@@ -247,6 +270,7 @@ export class UnrecordedRemoteWriteError extends Error {
     this.attempts = attempts
     this.elapsedMs = elapsedMs
     this.deadlineMs = deadlineMs
+    this.transactionFailed = transactionFailed
   }
 }
 
@@ -263,7 +287,17 @@ export type PostRemotePersistOptions = {
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   onRetry?: (detail: { what: string; attempts: number; elapsedMs: number; deadlineMs: number }) => void
+  /**
+   * ONLY for a `persist` that is one transaction and safe to commit twice (see the header). Errors this
+   * accepts are re-driven up to WHOLE_TRANSACTION_ATTEMPTS times, inside the same deadline, and then
+   * raise UnrecordedRemoteWriteError. Errors it declines rethrow at once. Omitted: only a failure to
+   * start is re-driven.
+   */
+  redriveWholeTransaction?: (error: unknown) => boolean
 }
+
+/** How often a whole transaction that started and failed is run in all. */
+export const WHOLE_TRANSACTION_ATTEMPTS = 3
 
 /**
  * Run a persist that records an ALREADY-COMPLETED remote write, re-driving it across failures to
@@ -282,7 +316,7 @@ export async function persistAfterRemoteWrite<T>(
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const onRetry = options.onRetry ?? ((detail) => {
     console.error(
-      `[post-remote-persist] ${detail.what}: no transaction for the record of a completed remote write `
+      `[post-remote-persist] ${detail.what}: the record of a completed remote write did not commit `
         + `(attempt ${detail.attempts}, ${detail.elapsedMs}ms elapsed of ${detail.deadlineMs}ms) — re-driving `
         + `for as long as this worker's claim allows, rather than losing it`,
     )
@@ -323,17 +357,25 @@ export async function persistAfterRemoteWrite<T>(
   // Why the persist was last refused. Before any attempt there is only one possible reason — this
   // worker's claim no longer covers the write — so that is what the error carries.
   let lastFailure: unknown = new Error(LAPSED_CLAIM_REASON)
+  // Attempts whose transaction started and failed; bounded separately from the waits for a connection.
+  let failedTransactions = 0
 
   for (;;) {
     const elapsedMs = now() - startedAt
     if (elapsedMs >= deadlineMs) {
-      throw new UnrecordedRemoteWriteError(what, attempts, elapsedMs, deadlineMs, lastFailure)
+      throw new UnrecordedRemoteWriteError(what, attempts, elapsedMs, deadlineMs, lastFailure, failedTransactions > 0)
     }
     attempts += 1
     try {
       return await persist()
     } catch (error) {
-      if (!isConnectionAcquisitionTimeout(error)) throw error
+      if (!isConnectionAcquisitionTimeout(error)) {
+        if (!options.redriveWholeTransaction?.(error)) throw error
+        failedTransactions += 1
+        if (failedTransactions >= WHOLE_TRANSACTION_ATTEMPTS) {
+          throw new UnrecordedRemoteWriteError(what, attempts, now() - startedAt, deadlineMs, error, true)
+        }
+      }
       lastFailure = error
       // Read the clock again: the attempt itself consumed time, and on the paths that matter it
       // consumed a lot of it.
