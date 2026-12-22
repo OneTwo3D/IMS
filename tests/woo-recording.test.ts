@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { RECORDED_FEE_KINDS, assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { RECORDED_FEE_KINDS, assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
@@ -57,6 +57,21 @@ test('redaction: no personal value survives anywhere in the serialised order, an
   // The control: put one personal value back and the scan REFUSES.
   assert.throws(() => assertNoPersonalData(ctx, `${text} ${REAL_EMAIL}`), /personal data survived redaction/)
   assert.throws(() => assertNoPersonalData(ctx, `${text} 12 Private Lane`), /personal data survived redaction/)
+})
+
+test('an unusual SKU gets its own replacement, the same on every order and in the catalogue', () => {
+  const ctx = newRedactionContext(900_000)
+  const skuOf = (sku: string, index: number) => {
+    const order = personal(4720 + index, 0)
+    order.line_items[0]!.sku = sku
+    return redactOrder(ctx, order, index).line_items[0]!.sku
+  }
+  const first = skuOf('Nozzle 0.4 mm', 0)
+  assert.match(first, /^redacted-sku-[0-9a-f]+$/)
+  assert.notEqual(skuOf('Nozzle: 0.6 mm', 1), first, 'two products stay two products')
+  assert.equal(skuOf('Nozzle 0.4 mm', 2), first)
+  assert.equal(redactSku(ctx, 'Nozzle 0.4 mm'), first, 'the catalogue entry still matches the order line')
+  assert.equal(redactSku(ctx, 'SKU-1'), 'SKU-1')
 })
 
 test('redaction keeps what the import and the money arithmetic need, and renumbers the ids', () => {

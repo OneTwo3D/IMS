@@ -122,9 +122,12 @@ function keptMetaValue(key: string, value: unknown): Json {
   return kept ? (value as Json) : placeholderOfType(value)
 }
 
-/** A SKU resolves an order line to a product, so it is kept when it looks like one; the recorder applies the same rule to the catalogue. */
-export function redactSku(sku: string): string {
-  return sku === '' || SKU_SHAPE.test(sku) ? sku : 'redacted-sku'
+/**
+ * A SKU resolves an order line to a product, so it is kept when it looks like one. Any other gets a replacement of its own, the same
+ * wherever that SKU appears, so two products stay two products in the replay. The recorder applies the same rule to the catalogue.
+ */
+export function redactSku(ctx: RedactionContext, sku: string): string {
+  return sku === '' || SKU_SHAPE.test(sku) ? sku : `redacted-sku-${hashed(ctx, 'sku', sku)}`
 }
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
@@ -314,17 +317,17 @@ function redactContribution(value: unknown, codes: ReadonlyMap<string, string>):
 }
 
 type LineKind = 'line' | 'shipping' | 'fee' | 'coupon' | 'tax'
-type FieldRule = (value: unknown, line: Record<string, unknown>) => Json
+type FieldRule = (value: unknown, line: Record<string, unknown>, ctx: RedactionContext) => Json
 
 const decimalField: FieldRule = (value) => (value === '' || value === null || isDecimal(value) ? (value as Json) : placeholderOfType(value))
 const integerField: FieldRule = (value) => (Number.isSafeInteger(value) && Math.abs(value as number) < 10_000_000_000 ? (value as number) : placeholderOfType(value))
 const slugField: FieldRule = (value) => (value === '' || matching(value, SLUG_SHAPE) ? (value as string) : placeholderOfType(value))
 const fixedWord = (word: (line: Record<string, unknown>) => string): FieldRule => (value, line) => (typeof value !== 'string' ? placeholderOfType(value) : value === '' ? '' : word(line))
 /** A line's per-rate tax amounts: rate id and money, nothing else. */
-const taxesField: FieldRule = (value) => (Array.isArray(value)
+const taxesField: FieldRule = (value, _line, ctx) => (Array.isArray(value)
   ? value.map((entry) => {
     const t = (entry ?? {}) as Record<string, unknown>
-    return Object.fromEntries(['id', 'total', 'subtotal'].filter((key) => key in t).map((key) => [key, (key === 'id' ? integerField : decimalField)(t[key], t)]))
+    return Object.fromEntries(['id', 'total', 'subtotal'].filter((key) => key in t).map((key) => [key, (key === 'id' ? integerField : decimalField)(t[key], t, ctx)]))
   })
   : placeholderOfType(value))
 const numberIn = (line: Record<string, unknown>, key: string): number => (Number.isSafeInteger(line[key]) ? (line[key] as number) : 0)
@@ -338,14 +341,14 @@ const LINE_FIELDS: Readonly<Record<LineKind, Readonly<Record<string, FieldRule>>
     name: fixedWord((line) => `Recorded product ${numberIn(line, 'product_id')}`),
     product_id: integerField, variation_id: integerField, quantity: decimalField, subtotal: decimalField, subtotal_tax: decimalField,
     price: decimalField, cogs_value: decimalField,
-    sku: (value) => (typeof value === 'string' ? redactSku(value) : placeholderOfType(value)),
+    sku: (value, _line, ctx) => (typeof value === 'string' ? redactSku(ctx, value) : placeholderOfType(value)),
     image: () => ({ id: 0, src: '' }),
   },
   shipping: {
     ...MONEY_AND_TAXES,
     method_title: fixedWord(() => 'Shipping'),
     method_id: slugField,
-    instance_id: (value) => (value === '' || matching(value, /^\d{1,7}$/) ? (value as string) : integerField(value, {})),
+    instance_id: (value, _line, ctx) => (value === '' || matching(value, /^\d{1,7}$/) ? (value as string) : integerField(value, {}, ctx)),
   },
   fee: {
     ...MONEY_AND_TAXES,
@@ -361,14 +364,14 @@ const LINE_FIELDS: Readonly<Record<LineKind, Readonly<Record<string, FieldRule>>
   },
 }
 
-function redactLine(line: Record<string, unknown>, id: number, kind: LineKind): Record<string, unknown> {
+function redactLine(ctx: RedactionContext, line: Record<string, unknown>, id: number, kind: LineKind): Record<string, unknown> {
   const rules = LINE_FIELDS[kind]
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(line)) {
     // Assigning `__proto__` would set the object's prototype rather than a field, so it is dropped.
     if (key === 'id' || key === 'meta_data' || key === 'code' || key === 'discount_type' || key === '__proto__') continue
     const rule = ownEntry(rules, key)
-    out[key] = rule ? rule(value, line) : typeof value === 'boolean' || value === null ? value : placeholderOfType(value)
+    out[key] = rule ? rule(value, line, ctx) : typeof value === 'boolean' || value === null ? value : placeholderOfType(value)
   }
   out.id = id
   return out
@@ -421,7 +424,7 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
     (Array.isArray(list) ? list : []).map((entry) => {
       const source = entry as Record<string, unknown>
       const lineId = (nextLineId += 1)
-      const item = redactLine(source, lineId, kind === 'refund' ? 'line' : kind)
+      const item = redactLine(ctx, source, lineId, kind === 'refund' ? 'line' : kind)
       const rawMeta = source.meta_data
       item.meta_data = redactMeta(ctx, rawMeta, kind === 'coupon' ? keepCouponMeta : keepItemMeta)
       if (kind === 'coupon') {
@@ -473,12 +476,12 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
   out.tax_lines = Array.isArray(raw.tax_lines)
     ? raw.tax_lines.map((entry, i) => {
       const source = entry as Record<string, unknown>
-      const line = redactLine(source, id * 10 + i, 'tax')
+      const line = redactLine(ctx, source, id * 10 + i, 'tax')
       if ('meta_data' in source) line.meta_data = redactMeta(ctx, source.meta_data, () => false)
       return line
     })
     : []
-  out.refunds = Array.isArray(raw.refunds) ? raw.refunds.map((r, i) => ({ id: id * 10 + i, reason: '', total: decimalField((r as { total?: unknown }).total ?? '0', {}) })) : []
+  out.refunds = Array.isArray(raw.refunds) ? raw.refunds.map((r, i) => ({ id: id * 10 + i, reason: '', total: decimalField((r as { total?: unknown }).total ?? '0', {}, ctx) })) : []
   return out as unknown as WcFullOrder
 }
 
