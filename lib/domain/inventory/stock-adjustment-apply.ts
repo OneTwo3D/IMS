@@ -12,7 +12,7 @@ import {
 } from '@/lib/domain/inventory/stock-movement-value'
 import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey, requestOnceStockChangeMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { claimRequestId } from '@/lib/domain/inventory/request-claim'
-import { SCANNER_STOCK_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/stock-level-change'
+import { SCANNER_STOCK_WAREHOUSE_REFUSAL, SCRAP_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/stock-level-change'
 import { ADDS_ONLY_SCRAP_REFUSAL, canAddStock, canReduceStock, INACTIVE_REASON_REFUSAL, REDUCES_ONLY_ADD_REFUSAL, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { businessDateYmd } from '@/lib/business-date'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
@@ -322,15 +322,15 @@ export async function applyStockAdjustment({
       throw new Error(isAddition ? REDUCES_ONLY_ADD_REFUSAL : ADDS_ONLY_SCRAP_REFUSAL)
     }
   }
-  // A stock change only, as its pre-check (countWarehouses). The WMS binding save locks this row too, because the foreign key of a
+  // The warehouse, as the pre-checks of both (countWarehouses). The WMS binding save locks this row too, because the foreign key of a
   // binding alone does not conflict with FOR SHARE. The binding is read after the lock, so a save that was waited for is seen.
-  if (levelChange) {
+  if (idempotencyToken && tokenBooksOnce) {
     const [held] = await tx.$queryRaw<Array<{ active: boolean }>>`SELECT active FROM warehouses WHERE id = ${warehouseId} FOR SHARE`
     const external = await tx.externalWmsBinding.findFirst({
       where: { active: true, OR: [{ warehouseId }, { returnsWarehouseId: warehouseId }] },
       select: { id: true },
     })
-    if (!held?.active || external) throw new Error(SCANNER_STOCK_WAREHOUSE_REFUSAL)
+    if (!held?.active || external) throw new Error(levelChange ? SCANNER_STOCK_WAREHOUSE_REFUSAL : SCRAP_WAREHOUSE_REFUSAL)
   }
 
   if (reasonId) {

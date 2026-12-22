@@ -9,6 +9,7 @@ import { backendPid, waitUntilParkedBehind } from '../helpers/lock-wait-observer
  * A SCANNER WRITE-OFF OR STOCK CHANGE judges its warehouse and reason again inside the booking transaction, against a real database.
  *
  *   1. a warehouse deactivated or bound to an external WMS, or a reason switched off, between the pre-check and the booking is refused
+ *      (and a write-off from such a warehouse is refused outright, while an ordinary adjustment there still books)
  *   2. the booking holds those rows until it commits: the settings saves wait for it
  *   3. a booked request still replays after all of that
  *
@@ -42,6 +43,7 @@ mock.module('@/lib/activity-log', {
 })
 
 const WAREHOUSE_REFUSAL = 'The stock of this warehouse cannot be changed with a scanner: it is not active, or an external warehouse system runs it.'
+const SCRAP_REFUSAL = 'This stock cannot be scrapped here: the warehouse is not active, or an external warehouse system runs it. Use a stock adjustment instead.'
 const INACTIVE_REFUSAL = 'Choose an active adjustment reason.'
 
 test('scanner bookings judge warehouse and reason inside the transaction', { skip }, async (t) => {
@@ -51,6 +53,7 @@ test('scanner bookings judge warehouse and reason inside the transaction', { ski
   const { changeStockLevel, scrapStock } = await import('@/app/actions/goods-in')
   const { updateWarehouse, updateAdjustmentReason } = await import('@/app/actions/settings')
   const { saveMintsoftBinding } = await import('@/app/actions/mintsoft-sync')
+  const { adjustStock } = await import('@/app/actions/stock')
   const { REQUEST_ID_CLAIM_LOCK_NAMESPACE } = await import('@/lib/db/advisory-locks')
 
   const RUN = `SBR-${process.pid}-${randomUUID().slice(0, 8)}`
@@ -153,6 +156,37 @@ test('scanner bookings judge warehouse and reason inside the transaction', { ski
     assert.deepEqual(await f.stock(), { onHand: 10, movements: 0 })
   })
 
+  await t.test('a write-off from an inactive, bound or returns warehouse is refused, before and after the pre-check', async () => {
+    /** Bind another warehouse, with this one as its returns warehouse. */
+    const bindAsReturns = async (returnsWarehouseId: string) => {
+      const main = await fixture(`returns-main-${returnsWarehouseId}`)
+      const result = await saveMintsoftBinding({ warehouseId: main.warehouseId, externalWarehouseId: `${RUN}-r-${main.warehouseId}`, returnsWarehouseId })
+      assert.equal(result.success, true, result.error)
+    }
+    for (const kind of ['inactive', 'bound', 'returns'] as const) {
+      for (const when of ['before', 'between'] as const) {
+        const f = await fixture(`scrap-${kind}-${when}`)
+        const change = () => kind === 'inactive' ? f.deactivate() : kind === 'bound' ? f.bind() : bindAsReturns(f.warehouseId)
+        const input = f.scrap()
+        if (when === 'before') await change()
+        const result = when === 'before' ? await scrapStock(input) : await between(input.requestKey, () => scrapStock(input), change)
+        assert.deepEqual(result, { ok: false, code: 'refused', message: SCRAP_REFUSAL }, `${kind} ${when}`)
+        assert.deepEqual(await f.stock(), { onHand: 10, movements: 0 }, `${kind} ${when}`)
+      }
+    }
+  })
+
+  await t.test('an ordinary stock adjustment on a bound warehouse still books', async () => {
+    const f = await fixture('ordinary')
+    await f.bind()
+    const form = new FormData()
+    form.set('productId', f.productId)
+    form.set('warehouseId', f.warehouseId)
+    form.set('qty', '-2')
+    assert.deepEqual(await adjustStock({}, form), { success: true })
+    assert.deepEqual(await f.stock(), { onHand: 8, movements: 1 })
+  })
+
   await t.test('a binding that is being saved as the booking reaches the warehouse is waited for, then seen', async () => {
     const f = await fixture('binding')
     const connection = await db.wmsConnection.findFirst({ where: { connector: 'mintsoft' }, select: { id: true } })
@@ -230,6 +264,8 @@ test('scanner bookings judge warehouse and reason inside the transaction', { ski
     await f.setReason({ active: false, direction: 'ADDS' })
     assert.deepEqual(await changeStockLevel(change), { ok: true, replayed: true })
     assert.deepEqual(await scrapStock(scrap), { ok: true, replayed: true })
+    const changed = await scrapStock({ ...scrap, qty: 3 })
+    assert.match(changed.ok ? '' : changed.message, /^Conflict: this request was already booked/)
     assert.deepEqual(await f.stock(), { onHand: 6, movements: 2 })
   })
 })

@@ -7,3 +7,5 @@ export const stockLevelQtySchema = z.number().min(0).max(10_000_000)
 
 export const SCANNER_STOCK_WAREHOUSE_REFUSAL =
   'The stock of this warehouse cannot be changed with a scanner: it is not active, or an external warehouse system runs it.'
+export const SCRAP_WAREHOUSE_REFUSAL =
+  'This stock cannot be scrapped here: the warehouse is not active, or an external warehouse system runs it. Use a stock adjustment instead.'
