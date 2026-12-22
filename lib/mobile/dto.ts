@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import type { PurchaseOrderStatus } from '@/app/generated/prisma/client'
+import type { AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import type { StockCountKindValue } from '@/lib/domain/inventory/stock-count-plan'
 
 /**
@@ -35,6 +36,9 @@ export type Meta = {
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
+  /** Both [] when the role may not adjust stock. */
+  stockWarehouses: CountWarehouse[]
+  adjustReasons: { id: string; name: string; effect: AdjustmentReasonDirection }[]
 }
 
 /** Stock counts are BLIND: no expected quantity, variance, cost or value is in any of these shapes. */

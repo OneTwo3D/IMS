@@ -1,13 +1,13 @@
 import type { Prisma } from '@/app/generated/prisma/client'
 import { REQUEST_ID_CLAIM_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
-import { requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
+import { requestOnceStockAdjustmentMovementKey, requestOnceStockChangeMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { manualReceiptKey } from '@/lib/domain/purchasing/receipt-replay'
 
 /**
  * A request id (the scanner's `requestId`) belongs to ONE stock write. Each kind of write records it in a different place, so no
  * unique index stops two kinds from both committing under one id. Each booking transaction therefore claims the id here.
  */
-export type RequestWriteKind = 'move' | 'scrap' | 'receipt' | 'count' | 'count_line'
+export type RequestWriteKind = 'move' | 'scrap' | 'change' | 'receipt' | 'count' | 'count_line'
 
 type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt' | 'stockCount' | 'stockCountLineSave'>
 
@@ -16,6 +16,7 @@ export async function isRequestIdUsedByAnotherKind(client: ClaimClient, requestI
   // One after another: an interactive transaction has one connection.
   if (kind !== 'move' && await client.stockTransfer.findUnique({ where: { requestKey: requestId }, select: { id: true } })) return true
   if (kind !== 'scrap' && await client.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestId) }, select: { id: true } })) return true
+  if (kind !== 'change' && await client.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockChangeMovementKey(requestId) }, select: { id: true } })) return true
   if (kind !== 'count' && await client.stockCount.findUnique({ where: { requestId }, select: { id: true } })) return true
   if (kind !== 'count_line' && await client.stockCountLineSave.findUnique({ where: { requestId }, select: { id: true } })) return true
   if (kind === 'receipt') return false

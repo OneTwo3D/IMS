@@ -5,15 +5,21 @@ import { SCRAP_REASON_WHERE } from '@/lib/domain/inventory/adjustment-reason-dir
 import { hasPermission } from '@/lib/permissions'
 import { getGoodsInWarehouse } from '@/lib/domain/inventory/goods-in-warehouse'
 import { mobileRoute } from '@/lib/mobile/route'
+import { countWarehouses } from '@/lib/mobile/stock-counts'
 import type { Meta } from '@/lib/mobile/dto'
 
 export const dynamic = 'force-dynamic'
 
 export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
-  const [goodsIn, moveTargets, scrapReasons] = await Promise.all([
+  const mayAdjust = hasPermission(ctx.session.user.role, 'stock_control.adjust')
+  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons] = await Promise.all([
     getGoodsInWarehouse(),
     hasPermission(ctx.session.user.role, 'stock_control') ? getGoodsInTargets() : Promise.resolve([]),
     db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+    mayAdjust ? countWarehouses() : Promise.resolve([]),
+    mayAdjust
+      ? db.adjustmentReason.findMany({ where: { active: true }, select: { id: true, name: true, direction: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })
+      : Promise.resolve([]),
   ])
   return {
     apiVersion: 1,
@@ -25,5 +31,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     moveTargets,
     scrapReasons,
     stockCounts: true,
+    stockWarehouses,
+    adjustReasons: adjustReasons.map((r) => ({ id: r.id, name: r.name, effect: r.direction })),
   }
 })

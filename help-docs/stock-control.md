@@ -57,7 +57,7 @@ When adjustment reasons are configured, a single adjustment requires one (a bulk
 - Sample / promotional use
 - Opening stock
 
-Adjustment reasons are **configurable in Settings**. You can add, rename, or remove reasons to match your business processes. Each reason has a **Stock effect** (**Reduces stock**, **Adds stock** or **Both**) that decides only whether the scrap lists (Goods in and the handheld scanner) offer it; stock adjustments, counts and imports list every active reason.
+Adjustment reasons are **configurable in Settings**. You can add, rename, or remove reasons to match your business processes. Each reason has a **Stock effect** (**Reduces stock**, **Adds stock** or **Both**) that decides whether the scrap lists (Goods in and the handheld scanner) offer it, and which way the handheld scanner's stock change may use it; stock adjustments, counts and imports in IMS list every active reason.
 
 ### Xero Account Mapping
 
@@ -96,6 +96,15 @@ Use a prepared count when you only want to count some products, for example one 
 The list stays editable until the count is posted or cancelled. Open the count and click **Add products** to open the same selection window; a product already on the count is marked **Already on this count** and cannot be ticked, and the server refuses a duplicate even if one is submitted. To take lines off, tick the box at the start of each line and click **Remove selected**. A line can only be removed while it is not yet counted and not reconciled; a line with a counted quantity has no tick box. If you need to remove one, clear its counted quantity and click **Save counts** (that also drops its reconciliation), then remove it. If a request includes a line that can no longer be removed, nothing is removed and the message names each such product. A count always keeps at least one line: to drop them all, cancel the count instead.
 
 You can also add products to a whole-location count that is still open, but lines can only be removed from a prepared count (a whole-location count covers every stocked product, so leave one uncounted instead). Products you add are uncounted and are not posted until you enter a quantity for them.
+
+### Changing one product's stock with the handheld scanner
+
+After looking a product up, the scanner app can change its stock in one warehouse: enter the **new total** and choose a reason. It is booked at once as an ordinary stock adjustment of the difference, with the IMS default cost, and appears in the adjustment history and Activity log like any other.
+
+- It works for warehouses IMS manages itself (active, and not run by a 3PL such as Mintsoft), needs the stock adjust permission, and needs a PIN sign-in while the scanner asks for one.
+- The reason must be active and fit the direction: **Reduces stock** or **Both** to lower the figure, **Adds stock** or **Both** to raise it.
+- If stock has changed since the scanner showed it (for example a sale), the change is refused with the current figure and nothing is booked. Look the product up again.
+- Stock reserved for orders is treated as in the IMS adjustment form: refused, unless the setting that releases reservations is on.
 
 ### Counting with the handheld scanner
 

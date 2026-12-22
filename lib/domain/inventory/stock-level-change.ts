@@ -1,0 +1,6 @@
+import { z } from 'zod'
+import { toDecimal } from '@/lib/domain/math/decimal'
+
+/** A stock figure a level change names: from 0 to the largest quantity the scanner may move, with at most 4 decimals. */
+export const stockLevelQtySchema = z.number().min(0).max(10_000_000)
+  .refine((qty) => toDecimal(qty).decimalPlaces() <= 4, 'At most 4 decimals.')

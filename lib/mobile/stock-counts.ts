@@ -24,8 +24,11 @@ const TX_OPTIONS = { maxWait: 5000, timeout: 30000 }
 
 const NOT_COUNTABLE_WAREHOUSE = 'This warehouse cannot be counted with a scanner: it is not active, or an external warehouse system runs it.'
 
-/** Active warehouses the IMS runs itself. A caller inside a transaction passes it, so no second connection is taken. */
-async function countWarehouses(client: Pick<typeof db, 'warehouse' | 'externalWmsBinding'> = db): Promise<CountWarehouse[]> {
+/**
+ * Active warehouses the IMS runs itself: the ones a scanner may count, and change the stock of. A caller inside a transaction
+ * passes it, so no second connection is taken.
+ */
+export async function countWarehouses(client: Pick<typeof db, 'warehouse' | 'externalWmsBinding'> = db): Promise<CountWarehouse[]> {
   const external = await externalWmsWarehouseIds(client)
   return client.warehouse.findMany({ where: { active: true, id: { notIn: external } }, select: { id: true, code: true, name: true }, orderBy: { code: 'asc' } })
 }

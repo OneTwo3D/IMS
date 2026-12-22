@@ -10,7 +10,7 @@ import {
   buildStockMovementValueFields,
   buildStockMovementValueFieldsFromConsumed,
 } from '@/lib/domain/inventory/stock-movement-value'
-import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
+import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey, requestOnceStockChangeMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { claimRequestId } from '@/lib/domain/inventory/request-claim'
 import { ADDS_ONLY_SCRAP_REFUSAL, canReduceStock, type AdjustmentReasonDirection } from '@/lib/domain/inventory/adjustment-reason-direction'
 import { businessDateYmd } from '@/lib/business-date'
@@ -153,6 +153,22 @@ export type ApplyStockAdjustmentInput = {
   releaseReservedForRemoval?: boolean
   /** The token alone is the key: the same token never books twice, and a different payload under it is refused as a conflict. */
   tokenBooksOnce?: boolean
+  /**
+   * A change of the stock level from one figure to another (needs tokenBooksOnce; qty is toQty - fromQty). fromQty is the on-hand
+   * the operator was shown: unless the locked row still holds it (no row = 0), StockLevelChangedError is thrown and nothing is
+   * booked. Both figures are stored with the booking, and a repeat must name both.
+   */
+  levelChange?: StockLevelChange
+}
+
+export type StockLevelChange = { fromQty: Decimal; toQty: Decimal }
+
+/** On-hand is no longer the figure the change was made from. Nothing was booked. */
+export class StockLevelChangedError extends Error {
+  constructor(warehouseCode: string, readonly onHand: Decimal, readonly expected: Decimal) {
+    super(`${warehouseCode} has ${onHand.toString()} now, not ${expected.toString()}. Look again.`)
+    this.name = 'StockLevelChangedError'
+  }
 }
 
 export type AppliedStockAdjustment = {
@@ -182,7 +198,7 @@ export const REQUEST_ADJUSTMENT_BOOKED_ACTION = 'request_adjustment_booked'
 export async function isSameRequestOnceAdjustment(
   tx: Pick<Prisma.TransactionClient, 'activityLog'>,
   existing: { id: string; productId: string; fromWarehouseId: string | null; toWarehouseId: string | null; qty: Prisma.Decimal; note: string | null },
-  request: { productId: string; warehouseId: string; qty: number; reasonId?: string; note?: string | null },
+  request: { productId: string; warehouseId: string; qty: number; reasonId?: string; note?: string | null; levelChange?: StockLevelChange },
 ): Promise<boolean> {
   if (existing.productId !== request.productId) return false
   if ((request.qty > 0 ? existing.toWarehouseId : existing.fromWarehouseId) !== request.warehouseId) return false
@@ -191,8 +207,13 @@ export async function isSameRequestOnceAdjustment(
     where: { entityType: 'STOCK_ADJUSTMENT', entityId: existing.id, action: REQUEST_ADJUSTMENT_BOOKED_ACTION },
     select: { metadata: true },
   })
-  const booked = record?.metadata as { reasonId?: string | null; reasonName?: string | null } | null | undefined
+  const booked = record?.metadata as { reasonId?: string | null; reasonName?: string | null; fromQty?: string; toQty?: string } | null | undefined
   if (!booked || booked.reasonId !== (request.reasonId ?? null)) return false
+  // 5 to 3 and 4 to 2 move the same quantity but are different requests.
+  if (request.levelChange) {
+    const { fromQty, toQty } = request.levelChange
+    if (booked.fromQty == null || booked.toQty == null || !fromQty.equals(booked.fromQty) || !toQty.equals(booked.toQty)) return false
+  }
   return (existing.note ?? null) === adjustmentMovementNote(booked.reasonName ?? null, request.note)
 }
 
@@ -210,13 +231,17 @@ export async function applyStockAdjustment({
   idempotencyToken,
   tokenBooksOnce,
   releaseReservedForRemoval,
+  levelChange,
 }: ApplyStockAdjustmentInput): Promise<AppliedStockAdjustment> {
+  if (levelChange && !(idempotencyToken && tokenBooksOnce && levelChange.toQty.minus(levelChange.fromQty).equals(qty.toString()))) {
+    throw new Error('A stock level change needs a request-once token and qty equal to the new figure minus the old one.')
+  }
   const isAddition = qty > 0
   // 0tr0/r9y2: content-addressed key from the per-submission token + payload, so an
   // edited resubmit gets a new key (not deduped) and same-key requests always target
   // the same stock row (serialised by the lock below).
   const idempotencyKey = idempotencyToken && tokenBooksOnce
-    ? requestOnceStockAdjustmentMovementKey(idempotencyToken)
+    ? (levelChange ? requestOnceStockChangeMovementKey : requestOnceStockAdjustmentMovementKey)(idempotencyToken)
     : idempotencyToken
     ? manualStockAdjustmentMovementKey({
         token: idempotencyToken,
@@ -242,7 +267,7 @@ export async function applyStockAdjustment({
     if (!existing) return null
     // A token-only key does not carry the content, so compare it with what was booked.
     if (tokenBooksOnce) {
-      const same = await isSameRequestOnceAdjustment(tx, existing, { productId, warehouseId, qty, reasonId, note })
+      const same = await isSameRequestOnceAdjustment(tx, existing, { productId, warehouseId, qty, reasonId, note, levelChange })
       if (!same) {
         const booked = await tx.product.findUnique({ where: { id: existing.productId }, select: { sku: true } })
         throw new Error(
@@ -273,7 +298,7 @@ export async function applyStockAdjustment({
   // contended by the same key, so it cannot join a lock cycle.)
   if (idempotencyKey) {
     // A request-once token may name only one kind of stock write. Before the key lock: the claim is the first lock.
-    if (idempotencyToken && tokenBooksOnce) await claimRequestId(tx, idempotencyToken, 'scrap')
+    if (idempotencyToken && tokenBooksOnce) await claimRequestId(tx, idempotencyToken, levelChange ? 'change' : 'scrap')
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`stock-adjustment-key:${idempotencyKey}`}, 0))`
     const replay = await findReplayedAdjustment()
     if (replay) return replay
@@ -361,6 +386,13 @@ export async function applyStockAdjustment({
     if (replay) return replay
   }
 
+  // Under the lock and after the replay check, before anything is written. The throw rolls the caller's transaction back,
+  // also a reservation released above.
+  if (levelChange && !toDecimal(locked.quantity).equals(levelChange.fromQty)) {
+    const warehouseRow = await tx.warehouse.findUnique({ where: { id: warehouseId }, select: { code: true } })
+    throw new StockLevelChangedError(warehouseRow?.code ?? warehouseId, toDecimal(locked.quantity), levelChange.fromQty)
+  }
+
   // ig58: pre-flight availability check against the locked row, before any
   // movement/cost-layer/upsert is written. Rejects an infeasible removal (one
   // that would drive on-hand below the reserved quantity, which includes going
@@ -434,7 +466,11 @@ export async function applyStockAdjustment({
         action: REQUEST_ADJUSTMENT_BOOKED_ACTION,
         tag: 'stock',
         description: `Recorded the reason of a stock adjustment sent by request${resolvedReason ? `: ${resolvedReason.name}` : ''}`,
-        metadata: { reasonId: reasonId ?? null, reasonName: resolvedReason?.name ?? null },
+        metadata: {
+          reasonId: reasonId ?? null,
+          reasonName: resolvedReason?.name ?? null,
+          ...(levelChange ? { fromQty: levelChange.fromQty.toString(), toQty: levelChange.toQty.toString() } : {}),
+        },
       },
     })
   }

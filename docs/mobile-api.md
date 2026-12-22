@@ -8,7 +8,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 - Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
-- While the scanner's "Ask for a PIN" switch is on, a write-off and a barcode change need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
+- While the scanner's "Ask for a PIN" switch is on, a write-off, a stock change and a barcode change need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
 - Responses never contain costs, prices or customer data. Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
 
 ## Errors
@@ -30,13 +30,15 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
-A repeated move, write-off or receipt also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a write-off while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work (a receipt needs no PIN sign-in); the scheduled reallocation sweep and daily stock reconcile are what catch it up.
+A repeated move, write-off, receipt or stock change also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a write-off or stock change while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work (a receipt needs no PIN sign-in); the scheduled reallocation sweep and daily stock reconcile are what catch it up.
 
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
+
+A repeated `POST /adjustments` must name the same product, warehouse, `fromQty`, `toQty` and `reasonId` (another pair with the same difference is `409`); it answers the booked `toQty`, whatever on-hand is by then. The two figures and the reason are kept in the Activity log, with the same retention limit as a write-off. One `requestId` cannot be both a write-off and a stock change.
 
 A repeated `POST /counts` answers with the count it made (its current `lines` and `counted`), and never makes a second one. A repeated line save answers the same `qty` and `matches` and changes nothing, also when a newer figure was saved since and when the count has been posted or cancelled.
 
@@ -61,6 +63,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /pos/expected` | | `{ items: ExpectedPo[] }`: goods orders sent, shipped or partly received, into warehouses the IMS runs itself; earliest expected first, undated last |
 | `GET /pos/:id` | | `PoForReceipt` |
 | `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |
+| `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
 | `GET /counts` | | `{ rollingSize, warehouses: CountWarehouse[], open: CountSummary[] }` |
 | `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
 | `GET /counts/:id` | | `CountDetail` |
@@ -84,6 +87,17 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `POST /counts`: `422 refused` when the warehouse is not one of `warehouses`, or there is nothing to count. `ROLLING` takes `rollingSize` products with stock there (never counted in that warehouse first, then longest ago, then by SKU; "counted" means on a posted count), leaving out products on another open count of the warehouse; starts in one warehouse run one at a time. `WHOLE` takes every stocked product that is not archived. `CHOSEN` starts empty.
 - `PUT /counts/:id/lines/:productId`: `qty` is from 0 to 10,000,000, kept to 4 decimals. It **sets** the figure. A product not on the count is added (`422 refused` if it is archived, a kit, a parent of variants or a non-inventory item; `404` if it does not exist). In the same transaction, under the stock lock, the line is compared with stock on hand and stamped; `matches` says whether they are equal. A new `requestId` always compares again, also with an unchanged figure. A posted or cancelled count is `422 refused`; an unknown count `404`. No stock is booked.
 - In a response `qty` is a decimal string.
+
+## Changing a product's stock
+
+`POST /adjustments` sets one product's stock in one warehouse to a new figure, booked at once as an ordinary IMS stock adjustment of `toQty - fromQty` (activity log, accounting and store sync as for one made in the IMS). It needs the permission `stock_control.adjust` (`403 forbidden`) and, while the scanner asks for one, a PIN sign-in (`403 pin_required`).
+
+- `GET /meta` has `stockWarehouses` (the same list as `GET /counts` `warehouses`: active, run by the IMS itself) and `adjustReasons` (the active reasons; `effect` says which way each may move stock). Both are `[]` when the role lacks the permission.
+- `fromQty` is the on-hand figure the app showed and `toQty` the new one: 0 to 10,000,000, at most 4 decimals (`400 invalid` otherwise).
+- It books only while on-hand, read under the stock lock, still equals `fromQty` (no stock record counts as 0). Otherwise `422 refused`, for example "RESTOCK has 4 now, not 5. Look again.", and nothing is booked.
+- `qty` in the reply is on-hand right after the booking (`toQty`), as a decimal string.
+- `422 refused` also: a warehouse not in `stockWarehouses`; `toQty` equal to `fromQty`; a reason that is inactive or does not fit the direction; a kit, a parent of variants or a non-inventory item; and the IMS's own refusals, such as stock reserved for orders (unless the IMS setting that releases reservations is on: then the newest ones are released) or an addition with no cost to default to. An unknown product is `404`.
+- No cost is asked or returned: the IMS uses its default cost.
 
 ## PIN sign-in
 
@@ -119,6 +133,8 @@ type Meta = {
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
+  stockWarehouses: CountWarehouse[]
+  adjustReasons: { id: string; name: string; effect: 'REDUCES' | 'ADDS' | 'BOTH' }[]
 }
 type CountWarehouse = { id: string; code: string; name: string }
 type CountSummary = {

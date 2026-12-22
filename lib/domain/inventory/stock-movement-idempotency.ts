@@ -110,6 +110,14 @@ export function requestOnceStockAdjustmentMovementKey(token: string): string {
 }
 
 /**
+ * The same for a change of one product's stock level (the scanner's POST /adjustments). A prefix of its own, so one request id
+ * cannot be read as both a write-off and a change.
+ */
+export function requestOnceStockChangeMovementKey(token: string): string {
+  return `STOCK_CHANGE_ONCE:${requireKeyPart('token', token)}`
+}
+
+/**
  * Manual stock-adjustment idempotency key: a per-submission token combined with a
  * content fingerprint of the adjustment's meaningful payload.
  *
