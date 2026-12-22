@@ -26,6 +26,39 @@ mock.module('@/lib/connectors/woocommerce/api', {
   },
 })
 
+/** Everything a run made: all of it hangs off products, warehouses, users or ids that start with the run's name. */
+async function removeRun(db: typeof import('@/lib/db').db, run: string) {
+  const products = (await db.product.findMany({ where: { sku: { startsWith: run } }, select: { id: true } })).map((p) => p.id)
+  const byProduct = { productId: { in: products } }
+  const orders = (await db.purchaseOrder.findMany({ where: { reference: { startsWith: run } }, select: { id: true } })).map((o) => o.id)
+  const transfers = (await db.stockTransfer.findMany({ where: { lines: { some: byProduct } }, select: { id: true } })).map((t) => t.id)
+  const users = (await db.user.findMany({ where: { email: { startsWith: run } }, select: { id: true } })).map((u) => u.id)
+  const movements = (await db.stockMovement.findMany({ where: byProduct, select: { id: true } })).map((m) => m.id)
+  await db.activityLog.deleteMany({
+    where: { OR: [{ entityId: { in: [...products, ...orders, ...transfers, ...movements] } }, { userId: { in: users } }, { description: { contains: run } }] },
+  })
+  await db.shoppingSyncLog.deleteMany({ where: { entityId: { in: products } } })
+  await db.cogsEntry.deleteMany({ where: { movementId: { in: movements } } })
+  await db.costLayerSourceLine.deleteMany({ where: { costLayer: byProduct } })
+  await db.stockMovement.deleteMany({ where: byProduct })
+  await db.costLayer.deleteMany({ where: byProduct })
+  await db.stockTransferLine.deleteMany({ where: { transferId: { in: transfers } } })
+  await db.stockTransfer.deleteMany({ where: { id: { in: transfers } } })
+  await db.purchaseReceiptLine.deleteMany({ where: { receipt: { poId: { in: orders } } } })
+  await db.purchaseReceipt.deleteMany({ where: { poId: { in: orders } } })
+  await db.purchaseOrderLine.deleteMany({ where: { poId: { in: orders } } })
+  await db.purchaseOrder.deleteMany({ where: { id: { in: orders } } })
+  await db.stockLevel.deleteMany({ where: byProduct })
+  await db.productSyncMark.deleteMany({ where: byProduct })
+  await db.productCustomsClear.deleteMany({ where: byProduct })
+  await db.product.deleteMany({ where: { id: { in: products }, parentId: { not: null } } })
+  await db.product.deleteMany({ where: { id: { in: products } } })
+  await db.supplier.deleteMany({ where: { name: { startsWith: run } } })
+  await db.adjustmentReason.deleteMany({ where: { name: { startsWith: run } } })
+  await db.warehouse.deleteMany({ where: { code: { startsWith: run } } })
+  await db.user.deleteMany({ where: { id: { in: users } } })
+}
+
 const digits = (n: number) => Array.from({ length: n }, () => randomInt(10)).join('')
 
 test('one requestId, one kind of write: two kinds at once', { skip }, async (t) => {
@@ -39,7 +72,10 @@ test('one requestId, one kind of write: two kinds at once', { skip }, async (t) 
   const shelf = await mkWarehouse('to')
   const supplier = await db.supplier.create({ data: { name: `${run} supplier`, currency: 'GBP' } })
   const reason = await db.adjustmentReason.create({ data: { name: `${run} damaged` } })
-  t.after(fx.restore)
+  t.after(async () => {
+    await fx.restore()
+    await removeRun(db, run)
+  })
   const device = await mkDevice({ requirePin: false })
   await signIn(device.deviceId, device.user.id)
 
@@ -106,7 +142,10 @@ test('every barcode writer refuses the other spelling of a code another product 
   })
   const { mobileFixtures } = await import('../helpers/mobile-api-fixtures.ts')
   const { db, run, mkProduct, restore } = await mobileFixtures()
-  t.after(restore)
+  t.after(async () => {
+    await restore()
+    await removeRun(db, run)
+  })
   const barcodeOf = async (sku: string) => (await db.product.findUnique({ where: { sku }, select: { barcode: true } }))?.barcode
   /** A product holding the EAN-13 spelling, and the UPC-A spelling somebody else now asks for. */
   const taken = async (label: string) => {
@@ -161,7 +200,10 @@ test('every barcode writer refuses the other spelling of a code another product 
     ].join('\n')
     const data = new FormData()
     data.set('file', new File([csv], 'products.csv', { type: 'text/csv' }))
+    const startedAt = new Date()
     const result = await importProductsCsv(data) as any
+    // The import's summary entry names no product and no user.
+    await db.activityLog.deleteMany({ where: { entityType: 'IMPORT', createdAt: { gte: startedAt } } })
     assert.equal(result.skipped, 3, JSON.stringify(result))
     assert.equal(result.created, 1)
     assert.equal(await barcodeOf(existing.sku), kept)
