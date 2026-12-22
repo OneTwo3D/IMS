@@ -130,6 +130,11 @@ $as_ims sh -c 'umask 027; cat > "$1.part" && mv "$1.part" "$1"' sh "$dir/ims-sca
 ```
 
 - Check: Settings > Scanners shows that version and the size of the file, and **Download** saves it. No restart is needed.
+- To install it on a device, press **Show QR code** there and scan it with the device's camera (no sign-in, valid 15 minutes;
+  allow installing from the browser when Android asks). On a Zebra scanner use the camera app, not the scan trigger, which may
+  not open links. The link is `/api/scanner-app/link`, which the device must be able to
+  reach at the public app URL without any login in front of it. Its token appears in the address, so it may show in web server
+  access logs until it expires.
 - If the page shows no app although the file is there, check the name and look in the application log for `[scanner-app]`.
 
 ## End-to-end test (test installation)

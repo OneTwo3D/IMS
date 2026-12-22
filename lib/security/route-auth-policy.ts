@@ -87,6 +87,10 @@ export const apiRouteAuthPolicy = {
     access: 'authenticated',
     reason: 'Download of the Android scanner app; the route requires a session holding settings.users, the permission of the Scanners page.',
   },
+  '/api/scanner-app/link': {
+    access: 'public-webhook',
+    reason: 'Public by design: the QR code download of the scanner app to a device with no session. Requires a signed token valid for 15 minutes, made only for holders of settings.users, and serves only the newest APK.',
+  },
   '/api/admin/inventory/invariants': {
     access: 'admin',
     reason: 'Inventory invariant report is restricted through requireApiAdmin.',

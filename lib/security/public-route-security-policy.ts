@@ -73,6 +73,10 @@ export const publicRouteSecurityPolicy: Partial<Record<ApiRoutePath, PublicRoute
     properties: ['body-size-limit', 'no-sensitive-output'],
     rationale: 'Pairing takes a one-time code consumed on first use with a 10 minute life, is rate limited per client IP with a fail-closed bucket, reads a bounded body, and returns the device token once and never logs it.',
   },
+  '/api/scanner-app/link': {
+    properties: ['signed-url-token', 'no-sensitive-output'],
+    rationale: 'The scanner app download needs an HMAC-signed token with its own purpose prefix that expires after 15 minutes (deliberately not single use); it takes no file name or path, serves only the newest APK and never logs the token.',
+  },
   '/api/shopping/[connector]/invoice-pdf': {
     properties: ['hmac-signature', 'timestamp-replay-protection', 'body-size-limit', 'no-sensitive-output'],
     rationale: 'Shopping customer invoice PDFs require a short-lived connector HMAC request; the shopping platform enforces customer login and order ownership before calling IMS server-to-server.',
