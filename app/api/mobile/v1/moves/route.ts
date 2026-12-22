@@ -3,6 +3,7 @@ import { moveStock, scrapStock } from '@/app/actions/goods-in'
 import { db } from '@/lib/db'
 import { findCommittedQuickMove } from '@/lib/domain/inventory/quick-move'
 import { isSameRequestOnceAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
+import { runStockAdjustmentFollowUps } from '@/lib/domain/inventory/stock-adjustment-followups'
 import { requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
 import { refusedByAction } from '@/lib/mobile/refusal'
@@ -54,6 +55,19 @@ export const POST = mobileRoute<Record<string, never>, Input>(
             note: input.note?.trim() || undefined,
           })
           if (!same) throw requestIdConflict()
+          // Booked already. The first call may have stopped before its follow-up work; finish it. The write-off is acknowledged
+          // whatever happens here.
+          try {
+            const warehouse = await db.warehouse.findUnique({ where: { id: input.fromWarehouseId }, select: { name: true } })
+            await runStockAdjustmentFollowUps({
+              productId: input.productId,
+              warehouseId: input.fromWarehouseId,
+              qty: -input.qty,
+              warehouseName: warehouse?.name ?? input.fromWarehouseId,
+            })
+          } catch (error) {
+            console.error('[mobile-api] write-off catch-up failed', error instanceof Error ? error.name : typeof error)
+          }
           return { requestId, replayed: true }
         }
         const earlier = await findCommittedQuickMove(moveInput(input))

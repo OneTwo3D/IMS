@@ -31,6 +31,7 @@ import {
   buildStockMovementValueFieldsFromConsumed,
 } from '@/lib/domain/inventory/stock-movement-value'
 import { applyStockAdjustment } from '@/lib/domain/inventory/stock-adjustment-apply'
+import { logStockSideEffectFailure, runStockAdjustmentFollowUps } from '@/lib/domain/inventory/stock-adjustment-followups'
 import {
   defaultCostCapMessage,
   editChangesValueRefusedMessage,
@@ -41,27 +42,6 @@ import {
 } from '@/lib/domain/inventory/stock-adjustment-policy'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
-
-// cv67: post-commit side effects (backorder allocation, over-allocation release,
-// WooCommerce stock-sync enqueue) run best-effort AFTER the adjustment commits, so
-// a failure can't roll the adjustment back. Previously these were swallowed with
-// console.error only — invisible to operators, so a failed enqueue silently drifted
-// store stock. Surface them to the activity log (WARNING) so they're auditable and
-// the operator can re-sync. Never throws (the adjustment already committed).
-async function logStockSideEffectFailure(action: string, error: unknown): Promise<void> {
-  console.error(error)
-  try {
-    await logActivity({
-      entityType: 'STOCK_ADJUSTMENT',
-      action,
-      tag: 'sync',
-      level: 'WARNING',
-      description: `Post-commit ${action} failed; stock/orders may need re-sync: ${error instanceof Error ? error.message : String(error)}`,
-    })
-  } catch (logError) {
-    console.error(logError)
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -152,35 +132,10 @@ export async function adjustStock(
 
     revalidatePath(`/inventory/${productId}`)
     revalidatePath('/stock-control')
-    // Nothing was written now, so there is nothing to release, allocate, push or log again.
+    // Run on a repeat too: the first attempt may have stopped after its commit, before this.
+    await runStockAdjustmentFollowUps({ productId, warehouseId, qty: qtyNum, warehouseName: logWarehouseName })
+    // Nothing was written now, so there is nothing to log again.
     if (replayed) return { success: true, replayed: true }
-
-    if (qtyNum > 0) {
-      try {
-        await allocateBackordersForProducts([productId], {
-          source: 'stock_adjustment',
-          referenceId: productId,
-          referenceLabel: `stock adjustment (+${qtyNum}) at ${logWarehouseName}`,
-        })
-      } catch (allocError) {
-        await logStockSideEffectFailure('backorder_allocation', allocError)
-      }
-    } else if (qtyNum < 0) {
-      try {
-        await releaseOverallocations(
-          [{ productId, warehouseId }],
-          { source: 'stock_adjustment', referenceId: productId, referenceLabel: `stock adjustment (${qtyNum}) at ${logWarehouseName}` },
-        )
-      } catch (rebalanceError) {
-        await logStockSideEffectFailure('overallocation_release', rebalanceError)
-      }
-    }
-
-    try {
-      await enqueueStockSync([productId], 'IMS_CHANGE')
-    } catch (syncError) {
-      await logStockSideEffectFailure('stock_sync_enqueue', syncError)
-    }
 
     await logActivity({
       entityType: 'STOCK_ADJUSTMENT',

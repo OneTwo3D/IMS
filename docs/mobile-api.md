@@ -34,6 +34,8 @@ A stock write (`POST /moves`, `POST /pos/:id/receive`) carries a client-generate
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
+A repeated write-off also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again.
+
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
 
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
