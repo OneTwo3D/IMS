@@ -14,7 +14,7 @@ const attempts = 1000
 const eventRow: { id: string; externalAsnId: string; processedAt: null; processingStatus?: string } = { id: 'e1', externalAsnId: 'ASN-9', processedAt: null }
 const known = {
   wmsInboundReceiptEvent: {
-    findUnique: async (args: { select: Record<string, boolean> }) => (args.select.processedAt ? eventRow : { processingAttempts: attempts }),
+    findUnique: async (args: { select: Record<string, boolean> }) => (args.select.processedAt ? { ...eventRow, processingAttempts: attempts } : null),
     update: async ({ data }: { data: Record<string, unknown> }) => { updates.push(data); return {} },
     updateMany: async ({ data, where }: { data: Record<string, unknown>; where?: Record<string, unknown> }) => { if (where && 'processingStatus' in where) updates.push(data); return { count: 1 } },
   },
