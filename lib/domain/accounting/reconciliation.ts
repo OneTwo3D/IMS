@@ -97,7 +97,7 @@ export const ECMASCRIPT_BLANK_PATTERN = `^(?:${ECMASCRIPT_TRIM_CHARACTERS.join('
  * o3d-11rf r12 (Codex r12, HIGH) — WHICH `lower()`? THE ONE THE *DATABASE'S LOCALE* PICKS.
  *
  * r11 closed the difference between JavaScript's fold and PostgreSQL's by walking every one of the
- * 1,114,111 code points — UNDER ONE LOCALE. It did not walk locales, and `lower()` takes its
+ * 1,112,063 code points — UNDER ONE LOCALE. It did not walk locales, and `lower()` takes its
  * behaviour from the COLLATION of its argument, which for a bare column is whatever the database was
  * created with. So the closure was conditional on a fact about this estate that nothing enforced.
  *
