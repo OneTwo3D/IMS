@@ -283,7 +283,9 @@ function ComponentSearch({
   const selected = value ? productMap.get(value) : null
 
   // The search runs on the server (debounced), so the page never loads the catalogue.
-  const { results, searching } = useProductPickerSearch('kit-component', query, { excludeIds, limit: 15 })
+  const { results: found, searching } = useProductPickerSearch('kit-component', query, { excludeIds, limit: 15 })
+  // The last answer may predate a pick on another line.
+  const results = found.filter((p) => !excludeIds.includes(p.id))
 
   if (selected && !open) {
     return (
