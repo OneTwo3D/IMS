@@ -95,6 +95,38 @@ test('unknown SKU counts as over; equal and opposite differences are offered as 
   assert.match(rendered.html, /SO-1 x2/)
 })
 
+/** Every SKU with its partners, all differences due. */
+function hints(differences: StockDifference[], parents: ReadonlyArray<[string, string]> = []) {
+  const first = planStockAlerts({ states: [], differences, unevaluatedSkus: new Set(), thresholds: null, now: T0 })
+  const { due } = planStockAlerts({ states: first.next, differences, unevaluatedSkus: new Set(), thresholds: null, now: new Date(T0.getTime() + 3_600_000) })
+  const parentIds = new Map(parents.map(([sku, parent]) => [`p-${sku}`, parent]))
+  return Object.fromEntries(due.map((alert) => [alert.sku, misBookingPartners(alert, differences, parentIds)]))
+}
+
+test('no mis-booking hint when several SKUs match the quantity', () => {
+  assert.deepEqual(hints([diff('A', 1, 0), diff('B', 0, 1), diff('C', 0, 1)]), { A: [], B: [], C: [] }, 'one short, two over')
+  assert.deepEqual(hints([diff('A', 1, 0), diff('B', 1, 0), diff('C', 0, 1)]), { A: [], B: [], C: [] }, 'two short, one over')
+  assert.deepEqual(hints([diff('A', 8, 0), diff('B', 0, 8), diff('C', 1, 0)]), { A: ['B'], B: ['A'], C: [] }, 'the only pair of its size')
+})
+
+test('variants of one product are offered even when other SKUs match the quantity', () => {
+  const differences = [diff('A', 1, 0), diff('A-01', 0, 1), diff('C', 0, 1), diff('D', 1, 0)]
+  assert.deepEqual(hints(differences, [['A', 'parent'], ['A-01', 'parent'], ['C', 'other']]), { A: ['A-01'], 'A-01': ['A'], C: [], D: [] })
+})
+
+test('the only pair is judged over all differences, not only those due', () => {
+  const differences = [diff('A', 1, 0), diff('B', 0, 1), diff('C', 0, 1)]
+  const alert = { ...differences[0], subjectKey: 'p-A', delta: -1, firstSeenAt: T0, previouslyAlertedDelta: null }
+  assert.deepEqual(misBookingPartners(alert, differences), [])
+})
+
+test('lines are ordered by size of difference, largest first, then SKU', () => {
+  const run = harness()
+  const differences = [diff('B', 0, 1), diff('C', 9, 0), diff('A', 1, 0), diff('D', 0, 30)]
+  run(differences)
+  assert.deepEqual(run(differences), ['D:30', 'C:-9', 'A:-1', 'B:1'])
+})
+
 test('product names are escaped in the email', () => {
   const rendered = renderStockAlert('MIL1', [{ ...diff('A', 1, 0), name: '<b>x</b>', subjectKey: 'p-A', delta: -1, firstSeenAt: T0, previouslyAlertedDelta: null, orders: [], partners: [] }])
   assert.doesNotMatch(rendered.html, /<b>x/)

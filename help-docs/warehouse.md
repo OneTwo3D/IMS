@@ -95,7 +95,8 @@ When the stock sync finds that IMS and Mintsoft disagree, it tells the binding's
 - A difference is alerted only if it is still there on a second run, when it is **new** or has **grown**. It is not repeated while unchanged. If it is fixed and comes back, you are told again.
 - A difference that may only be timing (despatched at Mintsoft but not yet shipped in IMS, or a delivery still expected on an open ASN) waits 24 hours before it is alerted.
 - With both thresholds blank every difference counts. With thresholds set, only differences that reach one do.
-- **Possible mis-booking**: when one SKU is short by the same quantity another is over, the alert names both. Check whether stock was booked in under the wrong SKU. It is a hint, not a finding.
+- The lines are listed by size of difference, largest first.
+- **Possible mis-booking**: when one SKU is short by the same quantity another is over, the alert names both, but only if they are the only two differences of that size, one short and one over, or if they are variants of one product. All differences of the run are considered, including ones already alerted. Check whether stock was booked in under the wrong SKU. It is a hint, not a finding.
 - Mintsoft bundles and non-inventory products for which IMS holds no stock are not compared, and neither is a SKU IMS does not know when Mintsoft holds none of it (old or renamed SKUs). Open discrepancies of these kinds are closed by the next stock sync, with a note.
 - IMS does not show Mintsoft's stock movement history. To see who changed a quantity, look in Mintsoft.
 

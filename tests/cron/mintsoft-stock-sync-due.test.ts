@@ -9,7 +9,8 @@ const binding = { id: 'b1', lastStockSyncAt: null as Date | null, syncFrequencyM
 const slow = { id: 'b2', lastStockSyncAt: null as Date | null, syncFrequencyMinutes: 60 }
 const runs: string[] = []
 
-mock.module('@/lib/cron-auth', { namedExports: { verifyCron: async () => null } })
+// Getting as far as the due check takes 50 seconds: more than the due rule's slack, so the firing time must be taken before it.
+mock.module('@/lib/cron-auth', { namedExports: { verifyCron: async () => { mock.timers.tick(50_000); return null } } })
 mock.module('@/lib/cron-rate-limit', { namedExports: { enforceCronRateLimit: async () => null } })
 mock.module('@/lib/maintenance-mode', { namedExports: { getMaintenanceModeResponse: async () => null } })
 mock.module('@/lib/integration-plugins', { namedExports: { isIntegrationPluginEnabled: async () => true } })

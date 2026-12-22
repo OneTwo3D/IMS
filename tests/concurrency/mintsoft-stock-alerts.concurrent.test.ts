@@ -154,6 +154,23 @@ test('one alert for new differences; bundles and untracked products are ignored;
   assert.ok((await t.notifications())[2].message.includes(`${t.uid}-NEWSKU `), 'resolved, then returned')
 })
 
+test('the mis-booking hint names the variant of the same product among several equal matches, largest difference first', SKIP, async () => {
+  const t = await seed((email) => [email])
+  for (const [sku, quantity] of [['V', 1], ['V-01', 0], ['LOOSE', 0], ['BIG', 5]] as const) await t.product(sku, 'SIMPLE', quantity)
+  const parent = await t.db.product.create({ data: { sku: `${t.uid}-PARENT`, name: 'parent', type: 'VARIABLE' }, select: { id: true } })
+  await t.db.product.updateMany({ where: { id: { in: [t.productIds.V, t.productIds['V-01']] } }, data: { type: 'VARIANT', parentId: parent.id } })
+
+  t.feed({ V: 0, 'V-01': 1, LOOSE: 1, BIG: 0 })
+  await t.run()
+  await t.run()
+  const [alert] = await t.notifications()
+  const lines = alert.message.split('\n')
+  assert.deepEqual(lines.map((line) => line.split(' ')[0].replace(`${t.uid}-`, '')), ['BIG', 'LOOSE', 'V', 'V-01'])
+  assert.ok(lines[2].includes(`and ${t.uid}-V-01 is over by the same quantity`), lines[2])
+  assert.ok(lines[3].includes(`and ${t.uid}-V is short by the same quantity`), lines[3])
+  for (const line of lines.slice(0, 2)) assert.doesNotMatch(line, /Possible mis-booking/)
+})
+
 test('noise rows already open are closed with a note, and the backlog of real differences goes out as ONE alert', SKIP, async () => {
   const t = await seed((email) => [email])
   await t.product('KITB', 'KIT', null)
