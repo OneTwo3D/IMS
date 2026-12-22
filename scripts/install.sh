@@ -3761,9 +3761,15 @@ stop_legacy_launchers() {
     # and the AssertPathExists drop-in only fences ${APP_NAME}.service.
     systemctl disable --now "pm2-${APP_USER}" >/dev/null 2>&1 || true
   fi
-  if command -v pm2 >/dev/null 2>&1; then
-    env PM2_HOME="${APP_DIR}/.pm2" pm2 delete "${APP_NAME}" >/dev/null 2>&1 || true
-    env PM2_HOME="${APP_DIR}/.pm2" pm2 kill >/dev/null 2>&1 || true
+  # PM2 reads its dump, module list and socket paths out of PM2_HOME, which ${APP_USER} owns, so it
+  # runs AS ${APP_USER} and never as root, with none of this run's environment (that account can read
+  # it). Only when that home exists: asking pm2 anything spawns a daemon. The daemon's working
+  # directory need not be the app directory, so the process sweep below cannot be relied on for it.
+  if [[ -d "${APP_DIR}/.pm2" ]] && command -v pm2 >/dev/null 2>&1; then
+    local -a as_app=(env -i "PATH=${PATH}" "HOME=${APP_DIR}" "PM2_HOME=${APP_DIR}/.pm2")
+    ( cd / && run_as_user "${APP_USER}" "${as_app[@]}" pm2 delete "${APP_NAME}" ) >/dev/null 2>&1 || true
+    ( cd / && run_as_user "${APP_USER}" "${as_app[@]}" pm2 kill ) >/dev/null 2>&1 \
+      || warn "pm2 kill failed as ${APP_USER}; check for a PM2 daemon still running under ${APP_DIR}/.pm2."
   fi
 
   local pids pid still

@@ -1286,6 +1286,47 @@ test('install.sh stops and drains the legacy launchers BEFORE every migration', 
   )
 })
 
+test('stop_legacy_launchers runs pm2 as the application user, never as root, and only where its home exists', () => {
+  const root = createTempDirSync('legacy-pm2-')
+  const bin = join(root, 'bin')
+  const app = join(root, 'app')
+  const log = join(root, 'calls.log')
+  mkdirSync(bin)
+  mkdirSync(app)
+  writeFileSync(join(bin, 'pm2'), `#!/bin/sh\necho "pm2 $* PM2_HOME=$PM2_HOME HOME=$HOME secret=\${INSTALL_SECRET:-none} cwd=$(pwd)" >> '${log}'\n[ "$1" != kill ] || [ ! -f '${root}/kill-fails' ]\n`, { mode: 0o755 })
+  const program = [
+    'set -euo pipefail',
+    `export PATH='${bin}':"$PATH" INSTALL_SECRET=leaked`,
+    `APP_USER=imsapp APP_NAME=ims APP_DIR='${app}'`,
+    `run_as_user() { echo "as $1" >> '${log}'; shift; "$@"; }`,
+    `systemctl() { echo "systemctl $*" >> '${log}'; }`,
+    'app_dir_pids() { :; }',
+    'success() { :; }; info() { :; }; warn() { echo "WARN $*"; }',
+    shellFunction(INSTALL_SOURCE, 'stop_legacy_launchers'),
+    'stop_legacy_launchers',
+  ].join('\n')
+  const run = () => {
+    writeFileSync(log, '')
+    const output = execFileSync('bash', ['-c', program], { encoding: 'utf8' })
+    return { output, calls: readFileSync(log, 'utf8').trim().split('\n') }
+  }
+  try {
+    const none = run()
+    assert.deepEqual(none.calls, ['systemctl disable --now pm2-imsapp'], 'no PM2 home, so pm2 is not asked (asking spawns a daemon)')
+
+    mkdirSync(join(app, '.pm2'))
+    const env = `PM2_HOME=${app}/.pm2 HOME=${app} secret=none cwd=/`
+    const found = run()
+    assert.deepEqual(found.calls, ['systemctl disable --now pm2-imsapp', 'as imsapp', `pm2 delete ims ${env}`, 'as imsapp', `pm2 kill ${env}`])
+    assert.equal(found.output, '')
+
+    writeFileSync(join(root, 'kill-fails'), '')
+    assert.match(run().output, /WARN pm2 kill failed as imsapp/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // The exit-3 refusal, EXECUTED rather than read. `fence_db_connections` is extracted
 // verbatim from each script and run against a stub fence script that exits 3 — the code
