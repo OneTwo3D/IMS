@@ -151,3 +151,14 @@ test('dashboard: the Excluded step is marked when an excluded order has credit t
   ORDERS[0]!.refunds = [{ totalBase: 20, totalsBasis: 'GROSS', createdAt: TODAY_NOON, lines: [] }]
   assert.equal((await run()).kpi.profitExcludedNetSalesBoundCurrent, 'exact')
 })
+
+test('dashboard: a marked bridge step shows the signed figure its marker is about', async () => {
+  const { cashBridgeTooltipText } = await import('@/app/(dashboard)/dashboard/dashboard-client')
+  const text = (value: number, row: Parameters<typeof cashBridgeTooltipText>[1]) => cashBridgeTooltipText(value, row, (v) => v.toFixed(2))
+  // Excluded net sales of -10 (drawn as +10) with 20 not subtracted: the true figure is between -30 and -10.
+  assert.match(text(10, { bound: 'upper', deducted: true }), /^-10\.00 ≤/)
+  assert.match(text(-100, { bound: 'upper', deducted: true }), /^100\.00 ≤/)
+  assert.match(text(-5, { bound: 'upper' }), /^-5\.00 ≤/)
+  assert.match(text(-5, { bound: 'indeterminate' }), /^-5\.00 \?/)
+  assert.equal(text(-40, { bound: 'exact' }), '40.00')
+})
