@@ -14,6 +14,28 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.7.0',
+    date: '2026-12-22',
+    title: 'Move reserved stock after a warning; stock difference alerts; Goods in page; Qoblex freight orders',
+    summary: 'Minor release with six additive migrations (all expand-only) and no required operator action. Transfers can take reserved stock after a confirmation, the Mintsoft stock check alerts on new or grown differences, a Goods in page sorts received stock in one step, and the Qoblex delta sync copies freight purchase orders. The scanner API foundation is built and switched off.',
+    userMessage: 'IMS 10.7.0 lets you transfer stock that is reserved for an order after a warning, and can alert you when IMS and Mintsoft stock quantities differ.',
+    userHighlights: [
+      'Transfers: units reserved for sales orders can be moved as long as they are on hand. IMS shows which orders would lose their reservation and asks first; an order already at the warehouse also gets a Stock moved warehouse task.',
+      'Stock difference alerts: the Mintsoft stock check lists SKUs whose quantities differ from IMS, with the affected orders. It alerts by email and in the app when a difference is new or has grown and shows on two checks in a row. Set the recipients with Edit alerts on the warehouse binding.',
+      'Stock Control > Goods in: lists what waits in the goods-in warehouse and moves or scraps an item in one step. It stays off until a goods-in warehouse is chosen under Settings > Inventory.',
+      'Settings > Scanners: pair handheld scanners, set your scanner PIN and choose per scanner whether a PIN is asked for. Built, switched off until the scanner API is turned on.',
+      'Erasure: the resume dialog no longer lists records it will hold back, and the storefront verdict names both skipped addresses and data the shop kept.',
+    ],
+    technicalHighlights: [
+      'Migrations (all expand-only): mobile_devices with paired_session_version and require_pin, users.mobile_pin_hash, stock_transfers.request_key, wms_stock_alert_states, and the STOCK_MOVED operator task reason.',
+      'Qoblex delta sync: freight purchase orders are copied and linked to their goods order; a missing tax total or a mismatched existing order is reported and not recorded. A transfer completed in Qoblex releases reservations as needed and names the orders in the run report.',
+      'Scanner API foundation under /api/mobile/v1 answers 404 while mobile_api_enabled is off (the default).',
+      'Reconciliation pack: the Mintsoft reads no longer need mintsoft_client_id; without it every row must name the same client.',
+      'Installer, update and deploy: the crontab backup moved to the root-owned /etc/ims-cutover. An upgrade that finds a fence standing with only an old-path backup stops and says how to move it.',
+      'Transfer dispatch and receive booking moved into a domain module with no behaviour change; the mixed-warehouse push flag wms_mixed_warehouse_push_enabled is unchanged and still OFF.',
+    ],
+  },
+  {
     version: '10.6.0',
     date: '2026-12-21',
     title: 'Qoblex delta sync for the parallel run; map a store tax rate from the Tax Rates tab; deploy and CI safeguards',
