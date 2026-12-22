@@ -409,8 +409,13 @@ test('o3d-0i5y r7: Group A2 posts exactly the entries it writes, and reads no sh
   // What stays structural is the ABSENCE: A2 must not resurrect a journal-date exclusion, and no
   // fixture can show that, because a journal date it never reads cannot change an outcome.
   const src = readFileSync(join(process.cwd(), 'lib/connectors/xero/daily-sync.ts'), 'utf8')
+  // The per-order valuation lives in `valueA2Order` (the preview shares it); the pin reads it with the group itself.
   const start = src.indexOf('// --- Group A2: Inventory Reclassification ---')
-  const block = src.slice(start, src.indexOf('// --- Group B:', start))
+  const valuationStart = src.indexOf('export function valueA2Order')
+  const valuation = src.slice(valuationStart, src.indexOf('export function takeShipmentAccountedEntries'))
+  const block = valuation + src.slice(start, src.indexOf('// --- Group B:', start))
+  assert.ok(valuationStart > 0 && valuation.length > 0, 'the Group A2 valuation must exist')
+  assert.ok(start > 0 && block.includes('valueA2Order(order, plan, snapshot)'), 'and Group A2 posts through it')
   assert.ok(start > 0 && block.length > 0, 'the Group A2 block must exist')
   assert.ok(
     block.includes('addMoney(sumCostLayerSnapshot(recorded), sumCostLayerSnapshot(consumed))'),

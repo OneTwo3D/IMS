@@ -1,6 +1,6 @@
 'use client'
 
-import { DailyBatchPreviewWarnings } from './daily-batch-preview-warnings'
+import { DailyBatchPreviewRefusals, DailyBatchPreviewWarnings } from './daily-batch-preview-warnings'
 import { ACCOUNTING_CONNECTORS, getAccountingConnectorDefinition } from '@/lib/connectors/accounting-registry'
 import { useState, useTransition, useEffect } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -1569,6 +1569,7 @@ function DailyBatchPanel({
         </div>
 
         <DailyBatchPreviewWarnings warnings={preview.warnings} />
+        <DailyBatchPreviewRefusals refusals={preview.refusals} />
         {preview.groupA1.invoiceBasisError ? (
           <div role="alert" data-testid="daily-batch-preview-invoice-basis-error" className="mb-3 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
             {preview.groupA1.invoiceBasisError}

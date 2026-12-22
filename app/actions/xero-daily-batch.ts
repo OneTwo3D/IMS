@@ -33,10 +33,22 @@ import {
   type UnearnedReversalSyncRow,
 } from '@/lib/domain/accounting/deferred-trueup'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
+import { groupBShipmentBelongsToPass, groupBShipmentWhere, groupBShipmentWhereAfterStamps } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { ALLOCATED_OPENING_REFERENCE_PREFIX } from '@/lib/domain/accounting/allocated-opening-journal'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
 import {
   takeDailyBatchWindow,
+  A1_ORDER_SELECT,
+  DAILY_BATCH_MAX_EXCLUDED_IDS,
+  DAILY_BATCH_MAX_GROUP_B_PASSES,
+  a1AwaitsDirectCost,
+  a1DeferralFor,
+  makeLayerKey,
+  negativeBasisEntries,
+  planA2Reclassification,
+  returnSnapshotLayers,
+  valueA2Order,
+  type LayerSnapshot,
   resolveXeroDailyBatchLimit,
   A1_PAID_ORDER_WHERE,
   A1_PAID_ORDER_SELECTION_ORDER,
@@ -45,12 +57,9 @@ import {
 } from '@/lib/connectors/xero/daily-sync'
 import {
   addMoney,
-  multiplyMoney,
   roundQuantity,
-  subtractMoney,
   toDecimal,
   type Decimal,
-  type DecimalInput,
 } from '@/lib/domain/math/decimal'
 import { businessDateYmd } from '@/lib/business-date'
 import { findDurableShadowRecords } from '@/lib/domain/outbound-shadow/durable-evidence'
@@ -96,6 +105,8 @@ export type DailyBatchPreview = {
    * cancelled row that may have posted left out). The figures in this preview are unchanged by them.
    */
   warnings?: string[]
+  /** One sentence per order the next run will refuse, which is therefore left out of the figures. */
+  refusals?: string[]
   groupA1: {
     orderCount: number
     totalRevenue: number
@@ -203,8 +214,20 @@ const PREVIEW_B_ORDER_SELECT = {
       totalBase: true,
       // o3d-kouj: the recipe this line was allocated from — see lib/connectors/xero/daily-sync.ts.
       fulfillmentRequirements: true,
+      taxRate: { select: { rate: true } },
     },
   },
+  // What an order not yet deferred is sized from (the direct cost pass records its shipments' revenue share).
+  revenueDeferredDate: true,
+  paidAt: true,
+  fxRateToBase: true,
+  subtotalBase: true,
+  shippingBase: true,
+  discountAmount: true,
+  pricesIncludeVat: true,
+  taxRatePercent: true,
+  shoppingLinks: { select: { connector: true, handLinked: true } },
+  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
   shipments: {
     select: {
       id: true,
@@ -214,6 +237,30 @@ const PREVIEW_B_ORDER_SELECT = {
     },
   },
 } satisfies Prisma.SalesOrderSelect
+
+/** The shipment fields Group B reads. */
+const PREVIEW_B_SHIPMENT_SELECT = {
+  id: true,
+  orderId: true,
+  warehouseId: true,
+  createdAt: true,
+  shippedAt: true,
+  cogsBatchAmount: true,
+  releaseOnly: true,
+  lines: {
+    select: {
+      lineId: true,
+      productId: true,
+      qty: true,
+      costLayerSnapshot: true,
+      line: { select: { id: true, qty: true, totalBase: true } },
+    },
+  },
+  order: { select: PREVIEW_B_ORDER_SELECT },
+} satisfies Prisma.ShipmentSelect
+
+type PreviewShipmentRow = Prisma.ShipmentGetPayload<{ select: typeof PREVIEW_B_SHIPMENT_SELECT }>
+type PreviewBResult = { revenue: number; cogs: Decimal }
 
 async function computePreview(): Promise<DailyBatchPreview> {
   // --- A1: paid orders awaiting revenue deferral ---
@@ -255,119 +302,284 @@ async function computePreview(): Promise<DailyBatchPreview> {
     })),
   }
 
+  // Everything below walks the run's own steps in its own order, so that an order or shipment one step hands to the
+  // next is listed: the direct cost pass of Group B, A1, A2, the release records, then the ordinary Group B pass.
+  const bBatchLimit = batchLimit
+  const bSettings = await getXeroSettings()
+
+  // ACC-H12: shipments of orders not deferred yet that left before payment are costed first, straight out of Inventory.
+  const direct = await previewDirectCostPass(bBatchLimit, bSettings)
+
+  // The orders A1 defers on this run, and what it stores for each.
+  const deferrals = await previewA1Deferrals(a1RunIds, direct.journaled)
+
   // --- A2: orders with deferred revenue, now allocated, awaiting
   //     inventory reclassification ---
-  const a2OrdersRaw = await db.salesOrder.findMany({
-    where: {
-      revenueDeferredDate: { not: null },
-      inventoryAllocatedDate: null,
-      status: { in: ['ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED'] },
-      refundStatus: { not: 'FULL' },
-    },
-    select: {
-      id: true,
-      orderNumber: true,
-      externalOrderNumber: true,
-      status: true,
-      allocations: {
-        select: { productId: true, warehouseId: true, qty: true },
-      },
-      shipments: {
-        where: { status: 'SHIPPED' },
-        select: {
-          lines: {
-            select: {
-              qty: true,
-              costLayerSnapshot: true,
-            },
-          },
-        },
-      },
-    },
-  })
-
-  const a2OrdersComputed: DailyBatchPreviewOrder[] = []
-  let a2Total = toDecimal(0)
-  const a2Snapshot = await buildPreviewLayerSnapshot(
-    a2OrdersRaw.flatMap((order) =>
-      order.shipments.length > 0
-        ? []
-        : order.allocations.map((alloc) => ({
-            productId: alloc.productId,
-            warehouseId: alloc.warehouseId,
-          })),
-    ),
-  )
-  for (const order of a2OrdersRaw) {
-    const cost = order.shipments.length > 0
-      ? order.shipments.reduce((sum, shipment) => (
-          addMoney(sum, shipment.lines.reduce((lineSum, line) => {
-            if (Number(line.qty) <= 0) return lineSum
-            return addMoney(lineSum, sumCostLayerSnapshot(parseCostLayerSnapshot(line.costLayerSnapshot)))
-          }, toDecimal(0)))
-        ), toDecimal(0))
-      : computeFifoCostFromSnapshot(a2Snapshot, order.allocations)
-    a2Total = addMoney(a2Total, cost)
-    a2OrdersComputed.push({
-      id: order.id,
-      displayOrderNumber: getSalesOrderReference(order),
-      amount: roundQuantity(cost, 2).toNumber(),
-    })
-  }
-
+  const a2Run = await previewGroupA2([...deferrals.keys()], direct.journaled, batchLimit)
   const a2 = {
-    orderCount: a2OrdersRaw.length,
-    totalCost: roundQuantity(a2Total, 2).toNumber(),
-    orders: a2OrdersComputed.slice(0, 200),
+    orderCount: a2Run.orders.length,
+    totalCost: roundQuantity(a2Run.total, 2).toNumber(),
+    orders: a2Run.orders.slice(0, 200),
   }
 
-  // --- B: shipped shipments whose order has completed A1+A2 but that
+  // --- B: shipped shipments whose order has completed A1+A2 (before this run or during it) but that
   //     haven't had revenue recognised yet ---
   // Apply the SAME batch window the live cron uses (take: batchLimit + 1 →
   // takeDailyBatchWindow). Otherwise the preview, seeing every unjournaled
   // shipment, would mark an order's true-up as final while live Xero splits its
   // shipments across XERO_DAILY_BATCH_LIMIT runs and defers it — overstating the
   // next batch's revenue (scjz.68/.69 parity).
-  const bBatchLimit = batchLimit
+  const stampedByThisRun = a2Run.acceptedIds
+  const paidWhere = stampedByThisRun.length > 0
+    ? { OR: [groupBShipmentWhere('paid'), groupBShipmentWhereAfterStamps(stampedByThisRun)] }
+    : groupBShipmentWhere('paid')
   const bWindow = takeDailyBatchWindow(await db.shipment.findMany({
-    where: {
-      status: 'SHIPPED',
-      shipmentJournalDate: null,
-      order: {
-        refundStatus: { not: 'FULL' },
-        revenueDeferredDate: { not: null },
-        inventoryAllocatedDate: { not: null },
-      },
-    },
-    select: {
-      id: true,
-      orderId: true,
-      warehouseId: true,
-      cogsBatchAmount: true,
-      releaseOnly: true,
-      lines: {
-        select: {
-          lineId: true,
-          productId: true,
-          qty: true,
-          costLayerSnapshot: true,
-          line: { select: { id: true, qty: true, totalBase: true } },
-        },
-      },
-      order: { select: PREVIEW_B_ORDER_SELECT },
-    },
+    where: direct.journaled.size > 0 ? { AND: [paidWhere, { id: { notIn: [...direct.journaled.keys()] } }] } : paidWhere,
+    select: PREVIEW_B_SHIPMENT_SELECT,
     orderBy: { createdAt: 'asc' },
     take: bBatchLimit + 1,
   }), bBatchLimit).rows
   // The release records the run itself makes for orders with nothing to ship (recordNoShipmentReleases) do not exist yet.
-  const bReleaseOrders = await previewNoShipmentReleaseOrders(a1RunIds, bBatchLimit)
-  const bShipments = [
+  const bReleaseOrders = await previewNoShipmentReleaseOrders(stampedByThisRun, deferrals, bBatchLimit)
+  const paidShipments = [
     ...bWindow,
-    ...bReleaseOrders.map(({ id, ...order }) => (
-      { id: `release:${id}`, orderId: id, warehouseId: '', cogsBatchAmount: null, releaseOnly: true, lines: [] as (typeof bWindow)[number]['lines'], order }
+    ...bReleaseOrders.map(({ id, ...order }): PreviewShipmentRow => (
+      { id: `release:${id}`, orderId: id, warehouseId: '', createdAt: new Date(), shippedAt: null, cogsBatchAmount: null, releaseOnly: true, lines: [], order }
     )),
-  ].slice(0, bBatchLimit)
+  ].slice(0, bBatchLimit).map((shipment) => withRunDeferral(shipment, deferrals))
+  const paid = await previewGroupBPass(paidShipments, bSettings, 'paid', direct.journaled)
 
+  const bShipmentsComputed: DailyBatchPreviewShipment[] = []
+  let bRevenue = 0
+  let bCogs = toDecimal(0)
+  // A direct-cost shipment posts its COGS only: its revenue stays in Sales, where the invoice put it.
+  const bShipments = [...direct.shipments, ...paidShipments]
+  for (const shipment of bShipments) {
+    const cost = direct.results.get(shipment.id)
+    const result = cost ? { revenue: 0, cogs: cost.cogs } : paid.results.get(shipment.id) ?? { revenue: 0, cogs: toDecimal(0) }
+    bRevenue += result.revenue
+    bCogs = addMoney(bCogs, result.cogs)
+    bShipmentsComputed.push({
+      id: shipment.id,
+      orderId: shipment.orderId,
+      displayOrderNumber: getSalesOrderReference({ id: shipment.orderId, ...shipment.order }),
+      revenue: result.revenue,
+      cogs: roundQuantity(result.cogs, 2).toNumber(),
+    })
+  }
+
+  const b = {
+    shipmentCount: bShipments.length,
+    totalRevenue: round2(bRevenue),
+    totalCogs: roundQuantity(bCogs, 2).toNumber(),
+    shipments: bShipmentsComputed.slice(0, 200),
+  }
+
+  const warnings = [...direct.warnings, ...paid.warnings]
+  const refusals = [...direct.refusals, ...a2Run.refusals, ...paid.refusals]
+  return {
+    generatedAt: new Date().toISOString(),
+    cachedFor: 0,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(refusals.length > 0 ? { refusals } : {}),
+    groupA1: a1,
+    groupA2: a2,
+    groupB: b,
+  }
+}
+
+/**
+ * The direct cost pass the run makes before A1: shipments of invoiced, not yet deferred orders that left before payment.
+ * `journaled` maps each shipment it will cost to the revenue share it records on it. Like the run, it walks past
+ * shipments that are not its own, a bounded number of times.
+ */
+async function previewDirectCostPass(limit: number, settings: Awaited<ReturnType<typeof getXeroSettings>>) {
+  const shipments: PreviewShipmentRow[] = []
+  const results = new Map<string, PreviewBResult>()
+  const warnings: string[] = []
+  const refusals: string[] = []
+  const seen: string[] = []
+  for (let pass = 0; pass < DAILY_BATCH_MAX_GROUP_B_PASSES && shipments.length < limit && seen.length < DAILY_BATCH_MAX_EXCLUDED_IDS; pass++) {
+    const where = groupBShipmentWhere('direct')
+    const window = takeDailyBatchWindow(await db.shipment.findMany({
+      where: seen.length > 0 ? { AND: [where, { id: { notIn: seen } }] } : where,
+      select: PREVIEW_B_SHIPMENT_SELECT,
+      orderBy: { createdAt: 'asc' },
+      take: limit - shipments.length + 1,
+    }), limit - shipments.length)
+    seen.push(...window.rows.map((row) => row.id))
+    const own = window.rows.filter((row) => groupBShipmentBelongsToPass('direct', row))
+    if (own.length > 0) {
+      const computed = await previewGroupBPass(own, settings, 'direct')
+      warnings.push(...computed.warnings)
+      refusals.push(...computed.refusals)
+      for (const shipment of own) {
+        const result = computed.results.get(shipment.id)
+        if (!result) continue
+        shipments.push(shipment)
+        results.set(shipment.id, result)
+      }
+    }
+    if (!window.hasMore) break
+  }
+  const journaled = new Map([...results].map(([id, result]) => [id, result.revenue] as const))
+  return { shipments, results, warnings, refusals, journaled }
+}
+
+/** What A1 stores for each order it defers on this run, in the order it takes them. */
+async function previewA1Deferrals(runIds: string[], journaled: Map<string, number>): Promise<Map<string, number>> {
+  if (runIds.length === 0) return new Map()
+  const rows = await db.salesOrder.findMany({ where: { id: { in: runIds } }, select: A1_ORDER_SELECT })
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const deferrals = new Map<string, number>()
+  for (const id of runIds) {
+    const row = byId.get(id)
+    if (!row) continue
+    const order = {
+      ...row,
+      shipments: row.shipments.map((shipment) => (
+        journaled.has(shipment.id)
+          ? { ...shipment, cogsRelievedFromInventoryAt: new Date(), revenueRecognizedAmount: new Prisma.Decimal(journaled.get(shipment.id)!) }
+          : shipment
+      )),
+    }
+    // Held back until its pre-payment shipment is costed. An unpaid order is here only for the invoice basis.
+    if (a1AwaitsDirectCost(order, !order.paidAt)) continue
+    deferrals.set(id, a1DeferralFor(order).storedAmount)
+  }
+  return deferrals
+}
+
+/**
+ * Group A2 as the run walks it: the deferred backlog, then the orders A1 defers on this run; the same per-order plan
+ * and valuation; a refused order gives its slot to the next one on a further pass.
+ */
+async function previewGroupA2(newlyDeferredIds: string[], journaled: Map<string, number>, limit: number) {
+  const orders: DailyBatchPreviewOrder[] = []
+  const acceptedIds: string[] = []
+  const refusals: string[] = []
+  const refused = new Set<string>()
+  let total = toDecimal(0)
+  const select = {
+    id: true,
+    orderNumber: true,
+    externalOrderNumber: true,
+    allocations: { select: { id: true, lineId: true, productId: true, warehouseId: true, qty: true, costLayerSnapshot: true } },
+    shipments: {
+      where: { status: 'SHIPPED' },
+      select: {
+        id: true,
+        warehouseId: true,
+        cogsRelievedFromInventoryAt: true,
+        lines: { select: { id: true, lineId: true, productId: true, qty: true, costLayerSnapshot: true } },
+      },
+    },
+  } satisfies Prisma.SalesOrderSelect
+
+  while (acceptedIds.length < limit) {
+    const passLimit = limit - acceptedIds.length
+    const taken = [...acceptedIds, ...refused]
+    const backlog = await db.salesOrder.findMany({
+      where: taken.length > 0 ? { ...A2_ELIGIBLE_ORDER, id: { notIn: taken } } : A2_ELIGIBLE_ORDER,
+      select,
+      orderBy: A2_ORDER_SELECTION_ORDER,
+      take: passLimit + 1,
+    })
+    // Orders A1 defers on this run join the back of A2's queue.
+    const waiting = newlyDeferredIds.filter((id) => !refused.has(id) && !acceptedIds.includes(id))
+    const fresh = backlog.length <= passLimit && waiting.length > 0
+      ? await db.salesOrder.findMany({
+          where: { id: { in: waiting }, status: A2_ELIGIBLE_ORDER.status, refundStatus: A2_ELIGIBLE_ORDER.refundStatus, inventoryAllocatedDate: null },
+          select,
+        })
+      : []
+    fresh.sort((a, b) => waiting.indexOf(a.id) - waiting.indexOf(b.id))
+    const window = takeDailyBatchWindow([...backlog, ...fresh], passLimit)
+    if (window.rows.length === 0) break
+
+    const planned = window.rows.map((row) => {
+      const order = {
+        ...row,
+        shipments: row.shipments.map((shipment) => (
+          journaled.has(shipment.id) ? { ...shipment, cogsRelievedFromInventoryAt: new Date() } : shipment
+        )),
+      }
+      return { order, plan: planA2Reclassification(order) }
+    })
+    // A fresh read of the layers per pass, as the run does.
+    const snapshot = await readPreviewLayerSnapshot(planned.flatMap(({ order, plan }) => (
+      order.allocations.filter((alloc) => plan.outstandingByAllocation.has(alloc.id))
+    )))
+    const passAccepted: DailyBatchPreviewOrder[] = []
+    let passRefused = 0
+    try {
+      for (const { order, plan } of planned) {
+        const valued = valueA2Order(order, plan, snapshot)
+        if (valued.negative.length > 0) {
+          for (const { productId, warehouseId, consumed } of valued.orderConsumption) returnSnapshotLayers(snapshot, productId, warehouseId, consumed)
+          refused.add(order.id)
+          passRefused++
+          refusals.push(`Order ${getSalesOrderReference(order)}: a negative cost basis, so the run will not reclassify it and its shipments wait until the basis is corrected.`)
+          continue
+        }
+        passAccepted.push({ id: order.id, displayOrderNumber: getSalesOrderReference(order), amount: valued.orderCostValue.toNumber() })
+      }
+    } catch (error) {
+      // The run's pass fails as a whole on this, so none of its orders is listed.
+      refusals.push(`The run will stop Group A2 with an error, so the orders it could not reclassify are not listed: ${error instanceof Error ? error.message : String(error)}`)
+      break
+    }
+    for (const entry of passAccepted) {
+      orders.push(entry)
+      acceptedIds.push(entry.id)
+      total = addMoney(total, entry.amount)
+    }
+    if (passRefused === 0 || !window.hasMore || refused.size >= DAILY_BATCH_MAX_EXCLUDED_IDS) break
+  }
+
+  return { orders, acceptedIds, total, refusals }
+}
+
+/** The order as Group B will read it after A1 has stored its deferral. */
+function withRunDeferral(shipment: PreviewShipmentRow, deferrals: Map<string, number>): PreviewShipmentRow {
+  const deferral = deferrals.get(shipment.orderId)
+  return deferral === undefined
+    ? shipment
+    : { ...shipment, order: { ...shipment.order, unearnedRevenueAmount: new Prisma.Decimal(deferral) } }
+}
+
+/**
+ * The orders the next run records a release for: those already through A1 and A2, plus those the same run takes through
+ * them first (`stampedIds` are the orders its A2 reclassifies, `deferrals` what its A1 stores for the new ones).
+ */
+async function previewNoShipmentReleaseOrders(stampedIds: string[], deferrals: Map<string, number>, limit: number) {
+  const backlogStamped = stampedIds.filter((id) => !deferrals.has(id))
+  const newlyStamped = stampedIds.filter((id) => (deferrals.get(id) ?? 0) > 0)
+
+  // One read, so the run's own selection order and limit apply across all three kinds.
+  const orders = await db.salesOrder.findMany({
+    where: {
+      OR: [
+        NO_SHIPMENT_RELEASE_ORDER_WHERE,
+        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: backlogStamped }, unearnedRevenueAmount: { gt: 0 } },
+        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: newlyStamped } },
+      ],
+    },
+    select: { ...PREVIEW_B_ORDER_SELECT, id: true },
+    orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
+    take: limit,
+  })
+  return orders
+}
+
+/** One Group B pass over `bShipments`, as the run computes it; a held-out order has no result. */
+async function previewGroupBPass(
+  bShipments: PreviewShipmentRow[],
+  bSettings: Awaited<ReturnType<typeof getXeroSettings>>,
+  mode: 'direct' | 'paid',
+  /** Revenue shares the direct pass of this run records first: those shipments count as journaled. */
+  directRevenue: Map<string, number> = new Map(),
+): Promise<{ results: Map<string, PreviewBResult>; warnings: string[]; refusals: string[] }> {
   // Mirror the cron daily-sync's grouped revenue recognition so the preview
   // matches what actually posts (cogs-audit scjz.69). The naive per-shipment
   // proportional formula never trued up, so the preview under-reported B
@@ -398,7 +610,6 @@ async function computePreview(): Promise<DailyBatchPreview> {
   // reversed out of the unearned account, and only true up a PARTIALLY_REFUNDED
   // order once it is fully shipped net of refunds.
   const bOrderIds = Array.from(new Set(bShipments.map((shipment) => shipment.orderId)))
-  const bSettings = await getXeroSettings()
   const bPartialOrderIds = new Set(
     bShipments.filter((shipment) => shipment.order.refundStatus === 'PARTIAL').map((shipment) => shipment.orderId),
   )
@@ -406,7 +617,8 @@ async function computePreview(): Promise<DailyBatchPreview> {
   const bRefundsByOrder = new Map<string, Array<{ id: string; unearnedReversedAmount: unknown; accountingRetryRequired?: boolean | null; shadowed?: boolean }>>()
   const bReversalStandingRowsByOrder = new Map<string, UnearnedReversalSyncRow[]>()
   const bShadowedRefundIds = new Set<string>()
-  const unearnedReversalWarnings: string[] = []
+  const warnings: string[] = []
+  const refusals: string[] = []
   const bShippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
   const bRefundedUnshippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
   if (bOrderIds.length > 0) {
@@ -493,7 +705,15 @@ async function computePreview(): Promise<DailyBatchPreview> {
   for (const [orderId, orderShipments] of bShipmentsByOrder) {
     const firstShipment = orderShipments[0]
     const order = firstShipment.order
-    const deferredBase = Number(order.unearnedRevenueAmount ?? order.totalBase)
+    // Mirrors the cron: an order with a negative cost basis on a shipment is refused as a whole.
+    if (negativeBasisEntries(orderShipments.flatMap((shipment) => shipment.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot)))).length > 0) {
+      refusals.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: a shipment has a negative cost basis, so the run will not journal this order's shipments until the basis is corrected.`)
+      continue
+    }
+    // ACC-H12: an order not deferred yet is sized from the figure A1 will store.
+    const deferredBase = mode === 'direct'
+      ? revenueDeferralAmount({ id: orderId, ...order })
+      : Number(order.unearnedRevenueAmount ?? order.totalBase)
     const orderLineTotal = order.lines.reduce((sum, line) => sum + Number(line.totalBase), 0)
     const requirementsByLine = new Map(
       order.lines
@@ -508,7 +728,9 @@ async function computePreview(): Promise<DailyBatchPreview> {
     )
     const orderLineById = new Map(order.lines.map((line) => [line.id, line]))
     const recognizedPreviously = order.shipments.reduce((sum, shipment) => (
-      shipment.shipmentJournalDate ? sum + Number(shipment.revenueRecognizedAmount ?? 0) : sum
+      shipment.shipmentJournalDate || directRevenue.has(shipment.id)
+        ? sum + Number(directRevenue.get(shipment.id) ?? shipment.revenueRecognizedAmount ?? 0)
+        : sum
     ), 0)
     // o3d-fk9py: mirrors the cron - the durable per-refund figure tops up rows retention has erased.
     const postedUnearnedReversal = round2(
@@ -519,11 +741,11 @@ async function computePreview(): Promise<DailyBatchPreview> {
       getSalesOrderReference({ id: orderId, ...order }),
       unearnedReversalStandingReport(bReversalStandingRowsByOrder.get(orderId) ?? [], bShadowedRefundIds),
     )
-    if (unearnedReport) unearnedReversalWarnings.push(unearnedReport)
+    if (unearnedReport) warnings.push(unearnedReport)
     // o3d-oyur (Codex r2 HIGH): same as the sync - the order's shipments are not journaled while a counted reversal is unreadable, so none is previewed.
     const unreadableUnearnedReversals = unreadableUnearnedReversalRows(bReversalSyncsByOrder.get(orderId) ?? [])
     if (unreadableUnearnedReversals.length > 0) {
-      unearnedReversalWarnings.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: ${unreadableUnearnedReversals.length} UNEARNED_REV_REVERSAL row(s) have no readable lines and no preserved account summary, so the run will not journal this order's shipments (they are retried once the reversal is readable).`)
+      warnings.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: ${unreadableUnearnedReversals.length} UNEARNED_REV_REVERSAL row(s) have no readable lines and no preserved account summary, so the run will not journal this order's shipments (they are retried once the reversal is readable).`)
       continue
     }
     // Owner decision C: mirrors the cron - an order whose netting counts an operator-asserted reversal nobody has confirmed is held out.
@@ -534,7 +756,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
       bSettings.xero_unearned_revenue_account,
     )
     if (bHeldOutAsserted.length > 0) {
-      unearnedReversalWarnings.push(describeHeldOutAssertedUnearned(getSalesOrderReference({ id: orderId, ...order }), bHeldOutAsserted))
+      warnings.push(describeHeldOutAssertedUnearned(getSalesOrderReference({ id: orderId, ...order }), bHeldOutAsserted))
       continue
     }
     const remainingDeferred = round2(Math.max(0, deferredBase - recognizedPreviously - postedUnearnedReversal - Number(order.revenueDeferralUnwoundAmount ?? 0)))
@@ -557,7 +779,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
     }
     if (isTrueUpEligible) {
       isTrueUpEligible = batchContainsFinalUnjournaledShipment(
-        order.shipments.filter((shipment) => shipment.status === 'SHIPPED'),
+        order.shipments.filter((shipment) => shipment.status === 'SHIPPED' && !directRevenue.has(shipment.id)),
         new Set(orderShipments.map((shipment) => shipment.id)),
       )
     }
@@ -602,155 +824,25 @@ async function computePreview(): Promise<DailyBatchPreview> {
     }
   }
 
-  const bShipmentsComputed: DailyBatchPreviewShipment[] = []
-  let bRevenue = 0
-  let bCogs = toDecimal(0)
-  for (const shipment of bShipments) {
-    const result = bShipmentResults.get(shipment.id) ?? { revenue: 0, cogs: toDecimal(0) }
-    bRevenue += result.revenue
-    bCogs = addMoney(bCogs, result.cogs)
-    bShipmentsComputed.push({
-      id: shipment.id,
-      orderId: shipment.orderId,
-      displayOrderNumber: getSalesOrderReference({ id: shipment.orderId, ...shipment.order }),
-      revenue: result.revenue,
-      cogs: roundQuantity(result.cogs, 2).toNumber(),
-    })
-  }
-
-  const b = {
-    shipmentCount: bShipments.length,
-    totalRevenue: round2(bRevenue),
-    totalCogs: roundQuantity(bCogs, 2).toNumber(),
-    shipments: bShipmentsComputed.slice(0, 200),
-  }
-
-  return {
-    generatedAt: new Date().toISOString(),
-    cachedFor: 0,
-    ...(unearnedReversalWarnings.length > 0 ? { warnings: unearnedReversalWarnings } : {}),
-    groupA1: a1,
-    groupA2: a2,
-    groupB: b,
-  }
+  return { results: bShipmentResults, warnings, refusals }
 }
 
 /**
- * The orders the next run records a release for: those already through A1 and A2, plus those the same run takes
- * through them first (`a1RunIds` are deferred by its A1, and A2 then stamps them and any older deferred backlog, up to
- * its own limit). For the latter the amount released is the one A1 is about to store.
+ * The open FIFO layers A2 would pin from, in the run's order. Read only: the preview takes no lock and writes nothing.
  */
-async function previewNoShipmentReleaseOrders(a1RunIds: string[], limit: number) {
-  const a2Backlog = (await db.salesOrder.findMany({
-    where: A2_ELIGIBLE_ORDER,
-    select: { id: true },
-    orderBy: A2_ORDER_SELECTION_ORDER,
-    take: limit,
-  })).map((order) => order.id)
-  // Orders A1 defers on this run join the back of A2's queue.
-  const newlyStamped = a2Backlog.length < limit && a1RunIds.length > 0
-    ? (await db.salesOrder.findMany({
-        where: { id: { in: a1RunIds }, status: A2_ELIGIBLE_ORDER.status, refundStatus: A2_ELIGIBLE_ORDER.refundStatus },
-        select: { id: true },
-        orderBy: { id: 'asc' },
-        take: limit - a2Backlog.length,
-      })).map((order) => order.id)
-    : []
-  const toDefer = newlyStamped.length > 0
-    ? await db.salesOrder.findMany({
-        where: { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: newlyStamped } },
-        select: {
-          id: true,
-          fxRateToBase: true,
-          subtotalBase: true,
-          shippingBase: true,
-          discountAmount: true,
-          pricesIncludeVat: true,
-          taxRatePercent: true,
-          shoppingLinks: { select: { connector: true, handLinked: true } },
-          refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
-          lines: { select: { totalBase: true, taxRate: { select: { rate: true } } } },
-        },
-      })
-    : []
-  const newDeferrals = new Map(toDefer
-    .map((order) => [order.id, revenueDeferralAmount(order)] as const)
-    .filter(([, amount]) => amount > 0))
-
-  // One read, so the run's own selection order and limit apply across all three kinds.
-  const orders = await db.salesOrder.findMany({
-    where: {
-      OR: [
-        NO_SHIPMENT_RELEASE_ORDER_WHERE,
-        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: a2Backlog }, unearnedRevenueAmount: { gt: 0 } },
-        { ...NO_SHIPMENT_RELEASABLE_ORDER_WHERE, id: { in: [...newDeferrals.keys()] } },
-      ],
-    },
-    select: { ...PREVIEW_B_ORDER_SELECT, id: true },
-    orderBy: NO_SHIPMENT_RELEASE_SELECTION_ORDER,
-    take: limit,
-  })
-  return orders.map((order) => {
-    const deferral = newDeferrals.get(order.id)
-    return deferral === undefined ? order : { ...order, unearnedRevenueAmount: new Prisma.Decimal(deferral) }
-  })
-}
-
-/**
- * Sum FIFO cost for a set of allocation-like rows. Reads cost layers but
- * never mutates them — this is a preview helper only.
- */
-type PreviewLayerSnapshot = Map<string, Array<{ remainingQty: Decimal; unitCostBase: Decimal }>>
-
-async function buildPreviewLayerSnapshot(
-  rows: Array<{ productId: string; warehouseId: string }>,
-): Promise<PreviewLayerSnapshot> {
-  const snapshot: PreviewLayerSnapshot = new Map()
-  const keys = new Set(rows.map((row) => `${row.productId}|${row.warehouseId}`))
-
-  for (const key of keys) {
-    const [productId, warehouseId] = key.split('|')
+async function readPreviewLayerSnapshot(rows: Array<{ productId: string; warehouseId: string }>): Promise<LayerSnapshot> {
+  const snapshot: LayerSnapshot = new Map()
+  for (const { productId, warehouseId } of rows) {
+    const key = makeLayerKey(productId, warehouseId)
+    if (snapshot.has(key)) continue
     const layers = await db.costLayer.findMany({
-      where: {
-        productId,
-        warehouseId,
-        remainingQty: { gt: 0 },
-      },
-      orderBy: { receivedAt: 'asc' },
-      select: { remainingQty: true, unitCostBase: true },
+      where: { productId, warehouseId, remainingQty: { gt: 0 } },
+      orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, remainingQty: true, unitCostBase: true },
     })
-    snapshot.set(
-      key,
-      layers.map((layer) => ({
-        remainingQty: toDecimal(layer.remainingQty),
-        unitCostBase: toDecimal(layer.unitCostBase),
-      })),
-    )
+    snapshot.set(key, layers.map((layer) => ({ id: layer.id, remainingQty: Number(layer.remainingQty), unitCostBase: Number(layer.unitCostBase) })))
   }
-
   return snapshot
-}
-
-function computeFifoCostFromSnapshot(
-  snapshot: PreviewLayerSnapshot,
-  rows: Array<{ productId: string; warehouseId: string; qty: number | { toString(): string } }>,
-): Decimal {
-  let total = toDecimal(0)
-
-  for (const row of rows) {
-    const layers = snapshot.get(`${row.productId}|${row.warehouseId}`) ?? []
-    const rowQty: DecimalInput = typeof row.qty === 'number' ? row.qty : row.qty.toString()
-    let remaining = toDecimal(rowQty)
-    for (const layer of layers) {
-      if (remaining.lte(0)) break
-      const take = remaining.lte(layer.remainingQty) ? remaining : layer.remainingQty
-      total = addMoney(total, multiplyMoney(take, layer.unitCostBase))
-      layer.remainingQty = subtractMoney(layer.remainingQty, take)
-      remaining = subtractMoney(remaining, take)
-    }
-  }
-
-  return total
 }
 
 function round2(n: number): number {

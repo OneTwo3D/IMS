@@ -138,7 +138,7 @@ type MutableLayer = {
   unitCostBase: number
 }
 
-type LayerSnapshot = Map<string, MutableLayer[]>
+export type LayerSnapshot = Map<string, MutableLayer[]>
 
 type JournalLinePayload = {
   accountCode: string
@@ -202,7 +202,7 @@ function round2Decimal(value: Decimal): number {
   return roundQuantity(value, GL_BASE_PRECISION).toNumber()
 }
 
-function makeLayerKey(productId: string, warehouseId: string): string {
+export function makeLayerKey(productId: string, warehouseId: string): string {
   return `${productId}|${warehouseId}`
 }
 
@@ -384,6 +384,120 @@ export function planA2Reclassification<TLine extends { lineId: string; productId
 }
 
 /**
+ * WHAT ONE GROUP A2 PASS WOULD POST FOR AN ORDER: the entries it writes per allocation row, what it took from the
+ * in-memory layer snapshot, the pounds, and any negative-basis entries (the order is then refused). Writes nothing to
+ * the database; it consumes `snapshot`. Shared with the preview.
+ */
+export function valueA2Order(
+  order: {
+    id: string
+    allocations: A2AllocationRow[]
+    shipments: Array<A2ShipmentRow<{ lineId: string; productId: string | null; id: string; costLayerSnapshot: Prisma.JsonValue | null; qty: Prisma.Decimal | number }>>
+  },
+  plan: ReturnType<typeof planA2Reclassification>,
+  snapshot: LayerSnapshot,
+): {
+  rows: Array<{ allocationId: string; alreadyRecorded: CostLayerSnapshotEntry[]; appended: CostLayerSnapshotEntry[] }>
+  orderConsumption: Array<{ productId: string; warehouseId: string; consumed: CostLayerSnapshotEntry[] }>
+  orderCostValue: Decimal
+  negative: CostLayerSnapshotEntry[]
+} {
+  const rows: Array<{ allocationId: string; alreadyRecorded: CostLayerSnapshotEntry[]; appended: CostLayerSnapshotEntry[] }> = []
+  // o3d-sidy: what this order took from the shared in-memory layer snapshot, so a refusal can
+  // hand it back and the orders after it value exactly as they would without this one.
+  const orderConsumption: Array<{ productId: string; warehouseId: string; consumed: CostLayerSnapshotEntry[] }> = []
+  const orderAppended: CostLayerSnapshotEntry[] = []
+  // o3d-0i5y r7: value is accumulated ROW BY ROW, from the entries this pass actually writes.
+  // r6 valued the whole unjournaled shipment here instead, which posts the WHOLE of a MIXED
+  // shipment — part of it already pinned and posted by an earlier pass. See the shipment-
+  // sourced term below.
+  let orderCostValue = toDecimal(0)
+
+  for (const alloc of order.allocations) {
+    const outstanding = plan.outstandingByAllocation.get(alloc.id)
+    const shipmentAccounted = plan.shipmentAccountedByAllocation.get(alloc.id)
+    if (!outstanding && !shipmentAccounted) continue
+    // o3d-0i5y r8: the row's RECORD — what earlier passes already accounted and posted. It
+    // is both the base the new entries are appended to and the pool the shipment take is
+    // netted by, so a dispatched entry this row has already valued can never be valued again.
+    const alreadyRecorded = parseCostLayerSnapshot(alloc.costLayerSnapshot)
+    // o3d-0i5y r6: units this pass is accounting from the SHIPMENT snapshots, written onto the
+    // row so a later pass reads them as evidence instead of inferring them from an overlap.
+    // They add NO value here — the shipment value is posted once, above, and only while the
+    // shipment is unjournaled — this is a record of quantity already in the ledger.
+    const recorded = shipmentAccounted
+      ? takeShipmentAccountedEntries(
+          alreadyRecorded,
+          order.shipments
+            .filter((shipment) => shipment.warehouseId === alloc.warehouseId && !shipment.cogsRelievedFromInventoryAt)
+            .flatMap((shipment) => shipment.lines.filter((line) => (
+              line.lineId === alloc.lineId && line.productId === alloc.productId
+            ))),
+          shipmentAccounted,
+          alloc.id,
+        )
+      : []
+    // o3d-0i5y r7: THE RECORD IS ALSO THE VALUATION, and it must be, because the row is the
+    // only place that says which dispatched units A2 has already posted. `shipmentAccounted`
+    // is dispatched quantity NO entry on the row accounts for, so these entries are exactly
+    // the units whose cost has never reached Allocated Inventory — never the pinned part of
+    // the same shipment, which is what r6's whole-shipment sum re-posted every pass.
+    //
+    // A short take can only mean a dispatched line carries no snapshot to record. r6 let that
+    // stand as a silent under-account; it is now as loud as r5's whole-shipment guard was,
+    // and names the row and the quantity rather than the batch.
+    if (shipmentAccounted) {
+      const recordedQty = sumCostLayerSnapshotQty(recorded)
+      if (recordedQty.lt(shipmentAccounted)) {
+        throw new Error(
+          `Missing FIFO snapshot on shipped line(s) for allocation ${alloc.id} on order ${order.id}: `
+          + `${shipmentAccounted.toString()} dispatched unit(s) to account for, only ${recordedQty.toString()} recoverable`,
+        )
+      }
+    }
+    const consumed = outstanding
+      ? consumeSnapshotLayers(
+          snapshot,
+          alloc.productId,
+          alloc.warehouseId,
+          outstanding.toNumber(),
+        )
+      : []
+    orderConsumption.push({ productId: alloc.productId, warehouseId: alloc.warehouseId, consumed })
+    orderAppended.push(...recorded, ...consumed)
+    // APPENDED, not replaced, so `snapshotQty` keeps naming everything ever posted against
+    // this row — which is what makes the next pass's outstanding calculation right. The
+    // shipped record goes BEFORE the fresh pin, so the qty-based contra relief that Group B
+    // and the refund reversal run for each shipment line consumes exactly those units and
+    // leaves the unshipped pin standing.
+    //
+    // o3d-0i5y r9: the entries THIS pass values are stamped with WHAT IT VALUED THEM AT, in
+    // this same statement — and the journal for that amount is raised in this same
+    // transaction, a few lines below. `alreadyRecorded` is left exactly as it is: an earlier
+    // pass stamped it with the amount IT posted, and re-stamping at today's cost would turn
+    // a record of a historical posting into a revaluation of it. That is the whole point of
+    // the field — a landed-cost correction rewrites `unitCostBase` on these very rows
+    // without touching Allocated Inventory, so the pin stops being able to say what was
+    // debited the moment it is revalued.
+    //
+    // o3d-0i5y r10: the append is kept SEPARATE from `alreadyRecorded`, because the write is
+    // no longer allowed to replay the base it planned from — see `lockAllocationRecords` and
+    // the write loop below.
+    const appended = [
+      ...recorded.map(withPostedUnitCost),
+      ...consumed.map(withPostedUnitCost),
+    ]
+    rows.push({ allocationId: alloc.id, alreadyRecorded, appended })
+    orderCostValue = addMoney(
+      orderCostValue,
+      addMoney(sumCostLayerSnapshot(recorded), sumCostLayerSnapshot(consumed)),
+    )
+  }
+
+  return { rows, orderConsumption, orderCostValue: roundQuantity(orderCostValue, 2), negative: negativeBasisEntries(orderAppended) }
+}
+
+/**
  * The entries that RECORD dispatched units as accounted, taken from the shipment lines that dispatched
  * them (o3d-0i5y r6).
  *
@@ -470,7 +584,7 @@ function consumeSnapshotLayers(
  * o3d-sidy: hand back what `consumeSnapshotLayers` took, entry by entry, so an order Group A2 refuses
  * leaves the in-memory layer snapshot exactly as it found it for the orders valued after it.
  */
-function returnSnapshotLayers(
+export function returnSnapshotLayers(
   snapshot: LayerSnapshot,
   productId: string,
   warehouseId: string,
@@ -619,6 +733,82 @@ export const A1_PAID_ORDER_SELECTION_ORDER: Prisma.SalesOrderOrderByWithRelation
   { paidAt: 'asc' },
   { id: 'asc' },
 ]
+
+export const A1_ORDER_SELECT = {
+  id: true,
+  orderNumber: true,
+  externalOrderNumber: true,
+  fxRateToBase: true,
+  subtotalBase: true,
+  shippingBase: true,
+  discountAmount: true,
+  pricesIncludeVat: true,
+  taxRatePercent: true,
+  paidAt: true,
+  // o3d-hqvrp.35: refunds entered before this first run, netted out of the deferral.
+  refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
+  // ACC-H12: revenue already recorded by shipments whose COGS the batch posted before payment. The invoice
+  // put it in Sales and nothing moved it to Unearned Revenue, so the deferral below leaves it out.
+  // It also names a shipment that left while the order was unpaid and that the direct pass of Group B has not
+  // costed yet (a backlog or a refusal): such an order is not deferred until that shipment is costed.
+  shipments: {
+    where: { OR: [{ cogsRelievedFromInventoryAt: { not: null } }, { status: 'SHIPPED', shipmentJournalDate: null }] },
+    select: { id: true, revenueRecognizedAmount: true, cogsRelievedFromInventoryAt: true, shipmentJournalDate: true, shippedAt: true, createdAt: true },
+  },
+  shoppingLinks: {
+    select: { connector: true, handLinked: true },
+  },
+  lines: {
+    select: {
+      totalBase: true,
+      taxRate: { select: { rate: true } },
+    },
+  },
+} satisfies Prisma.SalesOrderSelect
+
+type A1Order = Prisma.SalesOrderGetPayload<{ select: typeof A1_ORDER_SELECT }>
+
+/**
+ * ACC-H12: an order whose shipment left before it was paid and is still waiting for its direct cost is not deferred
+ * yet. Deferring it first would send the ship-date COGS down the ordinary path at the payment date.
+ * unpaid-invoice deferral: an UNPAID order (only ever in the window with the switch on) has every unjournaled shipment
+ * before payment, so any such shipment holds it back until the direct pass has costed it. Shared with the preview.
+ */
+export function a1AwaitsDirectCost(order: Pick<A1Order, 'paidAt' | 'shipments'>, invoiceBasis: boolean): boolean {
+  return (order.shipments ?? []).some((shipment) => (
+    !shipment.cogsRelievedFromInventoryAt
+    && !shipment.shipmentJournalDate
+    && (invoiceBasis || !!order.paidAt)
+    && shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
+  ))
+}
+
+/** ACC-H12: revenue already recorded by shipments whose COGS the batch posted before payment. */
+function shippedRevenueOf(order: Pick<A1Order, 'shipments'>): number {
+  return (order.shipments ?? []).filter((shipment) => !!shipment.cogsRelievedFromInventoryAt).reduce((sum, shipment) => sum + Number(shipment.revenueRecognizedAmount ?? 0), 0)
+}
+
+/**
+ * The figures Group A1 defers for one order. Shared with the preview, which needs the stored amount of an order the
+ * same run defers and then releases.
+ */
+export function a1DeferralFor(order: A1Order): { orderId: string; amount: number; storedAmount: number; grossAmount: number } {
+  const amount = revenueDeferralAmount(order)
+  const shippedRevenue = shippedRevenueOf(order)
+  // ACC-H12: refunds of goods that shipped before payment never took value out of the deferral (their revenue is
+  // still in Sales and the credit note reverses it), so the order stores the net figure PLUS that part. Group B's
+  // true-up and the refund service then see exactly what the ledger holds in Unearned Revenue. The fence still
+  // compares `amount`, the net figure.
+  const parts = preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount(order), shippedRevenue)
+  const undeferredRefunds = parts.reduce((sum, part) => sum + part.amount - part.deferredPart, 0)
+  return {
+    orderId: order.id,
+    amount,
+    storedAmount: round2(amount + undeferredRefunds),
+    // Only the part not yet shipped moves from Sales to Unearned Revenue.
+    grossAmount: Math.max(0, round2(revenueDeferralGrossAmount(order) - shippedRevenue)),
+  }
+}
 
 /**
  * The orders Group A2 may reclassify. Held as one constant because it is asked TWICE — once to
@@ -1676,7 +1866,7 @@ export class NegativeCostBasisRefusal extends Error {
 }
 
 /** The entries of a snapshot whose unit cost is below zero — what the batch refuses to post. */
-function negativeBasisEntries(entries: CostLayerSnapshotEntry[]): CostLayerSnapshotEntry[] {
+export function negativeBasisEntries(entries: CostLayerSnapshotEntry[]): CostLayerSnapshotEntry[] {
   return entries.filter((entry) => toDecimal(entry.unitCostBase).lt(0))
 }
 
@@ -3203,40 +3393,9 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // The reports count an order once it carries an invoice, paid or not, and accept a Xeroom-era
     // invoice number. This batch decides what IMS itself must post, so it needs a PAID order whose
     // invoice IMS posted (accountingInvoiceId). The two differ on purpose; do not unify them.
-    const a1Select = {
-        id: true,
-        orderNumber: true,
-        externalOrderNumber: true,
-        fxRateToBase: true,
-        subtotalBase: true,
-        shippingBase: true,
-        discountAmount: true,
-        pricesIncludeVat: true,
-        taxRatePercent: true,
-        paidAt: true,
-        // o3d-hqvrp.35: refunds entered before this first run, netted out of the deferral.
-        refunds: { where: { deletedAt: null }, select: { id: true, totalBase: true, totalsBasis: true, refundedAt: true } },
-        // ACC-H12: revenue already recorded by shipments whose COGS the batch posted before payment. The invoice
-        // put it in Sales and nothing moved it to Unearned Revenue, so the deferral below leaves it out.
-        // It also names a shipment that left while the order was unpaid and that the direct pass of Group B has not
-        // costed yet (a backlog or a refusal): such an order is not deferred until that shipment is costed.
-        shipments: {
-          where: { OR: [{ cogsRelievedFromInventoryAt: { not: null } }, { status: 'SHIPPED', shipmentJournalDate: null }] },
-          select: { revenueRecognizedAmount: true, cogsRelievedFromInventoryAt: true, shipmentJournalDate: true, shippedAt: true, createdAt: true },
-        },
-        shoppingLinks: {
-          select: { connector: true, handLinked: true },
-        },
-        lines: {
-          select: {
-            totalBase: true,
-            taxRate: { select: { rate: true } },
-          },
-        },
-    } satisfies Prisma.SalesOrderSelect
     const orderWindow = takeDailyBatchWindow(await db.salesOrder.findMany({
       where: A1_PAID_ORDER_WHERE,
-      select: a1Select,
+      select: A1_ORDER_SELECT,
       orderBy: A1_PAID_ORDER_SELECTION_ORDER,
       take: batchLimit + 1,
     }), batchLimit)
@@ -3260,7 +3419,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         const picked: Array<(typeof orderWindow.rows)[number]> = []
         if (chosen.length > 0) {
           // Re-read with the eligibility test as a WHERE: an order paid, cancelled or deferred since the probe is not returned.
-          const rows = await db.salesOrder.findMany({ where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, id: { in: chosen } }, select: a1Select })
+          const rows = await db.salesOrder.findMany({ where: { ...UNPAID_INVOICE_BASIS_A1_WHERE, id: { in: chosen } }, select: A1_ORDER_SELECT })
           const byId = new Map(rows.map((row) => [row.id, row]))
           for (const id of chosen) {
             const row = byId.get(id)
@@ -3277,17 +3436,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         result.errors.push(`Group A1 (unpaid invoices): the invoice-basis read failed and no unpaid order was deferred this run; paid orders were not affected: ${String(error)}`)
       }
     }
-    // ACC-H12: an order whose shipment left before it was paid and is still waiting for its direct cost is not
-    // deferred yet. Deferring it first would send the ship-date COGS down the ordinary path at the payment date.
-    // unpaid-invoice deferral: an UNPAID order (only ever in the window with the switch on) has every unjournaled shipment before
-    // payment, so any such shipment holds it back until the direct pass has costed it.
-    const awaitingDirectCost = (order: (typeof orderWindow.rows)[number]): boolean => (order.shipments ?? []).some((shipment) => (
-      !shipment.cogsRelievedFromInventoryAt
-      && !shipment.shipmentJournalDate
-      && (invoiceBasisProofs.has(order.id) || !!order.paidAt)
-      && shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
-    ))
-    const orders = orderWindow.rows.filter((order) => !awaitingDirectCost(order))
+    const orders = orderWindow.rows.filter((order) => !a1AwaitsDirectCost(order, invoiceBasisProofs.has(order.id)))
     result.hasMore.groupA1 = orderWindow.hasMore || invoiceBasisHasMore
     // The day each order's deferral is dated: the payment day, or (INVOICE basis) the invoice's document day.
     const a1AnchorDay = (order: (typeof orders)[number] | undefined): string | null => {
@@ -3301,26 +3450,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       // disagreement can only mean the ORDER moved — never that the two sides do different sums.
       // `amount` is the NETTED figure (what the order stores and the fence re-derives); `grossAmount` is what the
       // paid-day journal moves, so a refund entered in a LATER period never changes an earlier period's journal.
-      const shippedRevenueOf = (order: (typeof orders)[number]): number => (
-        (order.shipments ?? []).filter((shipment) => !!shipment.cogsRelievedFromInventoryAt).reduce((sum, shipment) => sum + Number(shipment.revenueRecognizedAmount ?? 0), 0)
-      )
-      const orderDeferrals = orders.map((order) => {
-        const amount = revenueDeferralAmount(order)
-        const shippedRevenue = shippedRevenueOf(order)
-        // ACC-H12: refunds of goods that shipped before payment never took value out of the deferral (their revenue is
-        // still in Sales and the credit note reverses it), so the order stores the net figure PLUS that part. Group B's
-        // true-up and the refund service then see exactly what the ledger holds in Unearned Revenue. The fence still
-        // compares `amount`, the net figure.
-        const parts = preBatchRefundDeferredParts(order.refunds, revenueDeferralGrossAmount(order), shippedRevenue)
-        const undeferredRefunds = parts.reduce((sum, part) => sum + part.amount - part.deferredPart, 0)
-        return {
-          orderId: order.id,
-          amount,
-          storedAmount: round2(amount + undeferredRefunds),
-          // Only the part not yet shipped moves from Sales to Unearned Revenue.
-          grossAmount: Math.max(0, round2(revenueDeferralGrossAmount(order) - shippedRevenue)),
-        }
-      })
+      const orderDeferrals = orders.map(a1DeferralFor)
       // ACC-H11: one journal per EVENT date (the day the order was paid), each with its own reference. The
       // fence below still covers EVERY order of the run in one lock, once.
       const orderById = new Map(orders.map((order) => [order.id, order]))
@@ -4073,16 +4203,6 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
 
         for (const order of orders) {
           const plan = plans.get(order.id)!
-          // o3d-sidy: what this order took from the shared in-memory layer snapshot, so a refusal can
-          // hand it back and the orders after it value exactly as they would without this one.
-          const orderConsumption: Array<{ productId: string; warehouseId: string; consumed: CostLayerSnapshotEntry[] }> = []
-          const orderAppended: CostLayerSnapshotEntry[] = []
-          // o3d-0i5y r7: value is accumulated ROW BY ROW, from the entries this pass actually writes.
-          // r6 valued the whole unjournaled shipment here instead, which posts the WHOLE of a MIXED
-          // shipment — part of it already pinned and posted by an earlier pass. See the shipment-
-          // sourced term below.
-          let orderCostValue = toDecimal(0)
-
           // Rows that have never been reclassified at all, owe nothing and have nothing to record are
           // still STAMPED with an empty snapshot, exactly as before.
           for (const allocationId of plan.stampEmptyAllocationIds) {
@@ -4091,89 +4211,12 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
             allocationBaseQty.set(allocationId, toDecimal(0))
           }
 
-          for (const alloc of order.allocations) {
-            const outstanding = plan.outstandingByAllocation.get(alloc.id)
-            const shipmentAccounted = plan.shipmentAccountedByAllocation.get(alloc.id)
-            if (!outstanding && !shipmentAccounted) continue
-            // o3d-0i5y r8: the row's RECORD — what earlier passes already accounted and posted. It
-            // is both the base the new entries are appended to and the pool the shipment take is
-            // netted by, so a dispatched entry this row has already valued can never be valued again.
-            const alreadyRecorded = parseCostLayerSnapshot(alloc.costLayerSnapshot)
-            // o3d-0i5y r6: units this pass is accounting from the SHIPMENT snapshots, written onto the
-            // row so a later pass reads them as evidence instead of inferring them from an overlap.
-            // They add NO value here — the shipment value is posted once, above, and only while the
-            // shipment is unjournaled — this is a record of quantity already in the ledger.
-            const recorded = shipmentAccounted
-              ? takeShipmentAccountedEntries(
-                  alreadyRecorded,
-                  order.shipments
-                    .filter((shipment) => shipment.warehouseId === alloc.warehouseId && !shipment.cogsRelievedFromInventoryAt)
-                    .flatMap((shipment) => shipment.lines.filter((line) => (
-                      line.lineId === alloc.lineId && line.productId === alloc.productId
-                    ))),
-                  shipmentAccounted,
-                  alloc.id,
-                )
-              : []
-            // o3d-0i5y r7: THE RECORD IS ALSO THE VALUATION, and it must be, because the row is the
-            // only place that says which dispatched units A2 has already posted. `shipmentAccounted`
-            // is dispatched quantity NO entry on the row accounts for, so these entries are exactly
-            // the units whose cost has never reached Allocated Inventory — never the pinned part of
-            // the same shipment, which is what r6's whole-shipment sum re-posted every pass.
-            //
-            // A short take can only mean a dispatched line carries no snapshot to record. r6 let that
-            // stand as a silent under-account; it is now as loud as r5's whole-shipment guard was,
-            // and names the row and the quantity rather than the batch.
-            if (shipmentAccounted) {
-              const recordedQty = sumCostLayerSnapshotQty(recorded)
-              if (recordedQty.lt(shipmentAccounted)) {
-                throw new Error(
-                  `Missing FIFO snapshot on shipped line(s) for allocation ${alloc.id} on order ${order.id}: `
-                  + `${shipmentAccounted.toString()} dispatched unit(s) to account for, only ${recordedQty.toString()} recoverable`,
-                )
-              }
-            }
-            const consumed = outstanding
-              ? consumeSnapshotLayers(
-                  snapshot,
-                  alloc.productId,
-                  alloc.warehouseId,
-                  outstanding.toNumber(),
-                )
-              : []
-            orderConsumption.push({ productId: alloc.productId, warehouseId: alloc.warehouseId, consumed })
-            orderAppended.push(...recorded, ...consumed)
-            // APPENDED, not replaced, so `snapshotQty` keeps naming everything ever posted against
-            // this row — which is what makes the next pass's outstanding calculation right. The
-            // shipped record goes BEFORE the fresh pin, so the qty-based contra relief that Group B
-            // and the refund reversal run for each shipment line consumes exactly those units and
-            // leaves the unshipped pin standing.
-            //
-            // o3d-0i5y r9: the entries THIS pass values are stamped with WHAT IT VALUED THEM AT, in
-            // this same statement — and the journal for that amount is raised in this same
-            // transaction, a few lines below. `alreadyRecorded` is left exactly as it is: an earlier
-            // pass stamped it with the amount IT posted, and re-stamping at today's cost would turn
-            // a record of a historical posting into a revaluation of it. That is the whole point of
-            // the field — a landed-cost correction rewrites `unitCostBase` on these very rows
-            // without touching Allocated Inventory, so the pin stops being able to say what was
-            // debited the moment it is revalued.
-            //
-            // o3d-0i5y r10: the append is kept SEPARATE from `alreadyRecorded`, because the write is
-            // no longer allowed to replay the base it planned from — see `lockAllocationRecords` and
-            // the write loop below.
-            const appended = [
-              ...recorded.map(withPostedUnitCost),
-              ...consumed.map(withPostedUnitCost),
-            ]
-            allocationAppends.set(alloc.id, appended)
-            allocationBaseQty.set(alloc.id, sumCostLayerSnapshotQty(alreadyRecorded))
-            allocationSnapshots.set(alloc.id, [...alreadyRecorded, ...appended])
-            orderCostValue = addMoney(
-              orderCostValue,
-              addMoney(sumCostLayerSnapshot(recorded), sumCostLayerSnapshot(consumed)),
-            )
+          const { rows, orderConsumption, orderCostValue, negative } = valueA2Order(order, plan, snapshot)
+          for (const row of rows) {
+            allocationAppends.set(row.allocationId, row.appended)
+            allocationBaseQty.set(row.allocationId, sumCostLayerSnapshotQty(row.alreadyRecorded))
+            allocationSnapshots.set(row.allocationId, [...row.alreadyRecorded, ...row.appended])
           }
-          orderCostValue = roundQuantity(orderCostValue, 2)
 
           // o3d-sidy (review H1) — A2 REFUSES A NEGATIVE BASIS PER ORDER, BEFORE ANYTHING IS WRITTEN.
           //
@@ -4194,7 +4237,6 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           // negative quantity, until the basis is corrected. That is deliberate — it values each order
           // exactly as if the refused ones were absent — and the window loop above keeps those refused
           // orders from starving the orders behind them.
-          const negative = negativeBasisEntries(orderAppended)
           if (negative.length > 0) {
             for (const { productId, warehouseId, consumed } of orderConsumption) {
               returnSnapshotLayers(snapshot, productId, warehouseId, consumed)

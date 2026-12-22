@@ -137,7 +137,10 @@ test.after(async () => {
   await db.accountingEventLog.deleteMany({ where: { accountingEventId: { in: events.map((event) => event.id) } } })
   await db.accountingEvent.deleteMany({ where: { id: { in: events.map((event) => event.id) } } })
   await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refs } } })
+  await db.shipmentLine.deleteMany({ where: { shipment: where } })
   await db.shipment.deleteMany({ where })
+  await db.orderAllocation.deleteMany({ where })
+  await db.costLayer.deleteMany({ where: { productId: { in: seededProductIds } } })
   await db.salesOrderRefund.deleteMany({ where })
   await db.salesOrderLine.deleteMany({ where })
   await db.salesOrder.deleteMany({ where: { id: { in: seededOrderIds } } })
@@ -273,4 +276,119 @@ test('a zero-cost A2 stamp is reported only where the order had something to shi
     .map((finding) => finding.code).sort()
   assert.deepEqual(codesOf(nothing), [])
   assert.deepEqual(codesOf(goods), ['sales_order_inventory_allocation_missing_amount', 'sales_order_inventory_allocation_without_sync_evidence'])
+})
+
+/**
+ * A paid, invoiced, allocated order of one goods line (one unit, 10.00, costing `unitCost`). With `shippedOn`, one unit
+ * shipment per date (the order then has that many units), each carrying the cost it was dispatched at.
+ */
+async function seedGoodsOrder(label: string, options: { unitCost?: number; shippedOn?: string[]; data?: Record<string, unknown> } = {}) {
+  const { db } = await import('@/lib/db')
+  const tag = `NSR-${label}-${process.pid}-${Date.now()}`
+  const unitCost = options.unitCost ?? 4
+  const shippedOn = options.shippedOn ?? []
+  const qty = Math.max(1, shippedOn.length)
+  const warehouse = await db.warehouse.create({ data: { code: tag, name: tag, availableForSale: true, active: true } })
+  seededWarehouseIds.push(warehouse.id)
+  const product = await db.product.create({ data: { sku: tag, name: tag, type: 'SIMPLE' } })
+  seededProductIds.push(product.id)
+  const layer = await db.costLayer.create({ data: { productId: product.id, warehouseId: warehouse.id, receivedQty: 10, remainingQty: 10, unitCostBase: unitCost, receivedAt: new Date('2026-03-01T00:00:00.000Z') } })
+  const total = 10 * qty
+  const order = await db.salesOrder.create({
+    data: {
+      orderNumber: `SO-${tag}`, status: shippedOn.length > 0 ? 'SHIPPED' : 'ALLOCATED', currency: 'GBP', fxRateToBase: 1,
+      subtotalForeign: total, shippingForeign: 0, taxForeign: 0, pricesIncludeVat: false, totalForeign: total,
+      subtotalBase: total, shippingBase: 0, taxBase: 0, totalBase: total, shipFromWarehouseId: warehouse.id,
+      paidAt: new Date('2026-04-02T10:00:00.000Z'), shippedAt: shippedOn.length > 0 ? new Date(`${shippedOn[shippedOn.length - 1]}T10:00:00.000Z`) : null,
+      accountingInvoiceId: `INV-${tag}`,
+      ...options.data,
+      lines: { create: [{ productId: product.id, sku: tag, description: 'goods', qty, unitPriceForeign: 10, unitPriceBase: 10, totalForeign: total, totalBase: total }] },
+    },
+    include: { lines: true },
+  })
+  seededOrderIds.push(order.id)
+  const lineId = order.lines[0].id
+  await db.orderAllocation.create({ data: { orderId: order.id, lineId, productId: product.id, warehouseId: warehouse.id, qty } })
+  for (const day of shippedOn) {
+    await db.shipment.create({
+      data: {
+        orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date(`${day}T10:00:00.000Z`),
+        lines: { create: [{ lineId, productId: product.id, qty: 1, costLayerSnapshot: [{ costLayerId: layer.id, qty: '1.000000', unitCostBase: unitCost.toFixed(6) }] }] },
+      },
+    })
+  }
+  return order.id
+}
+
+/** The preview's A2 rows and Group B rows for these orders, sorted. */
+async function previewedGoods(orderIds: string[]) {
+  const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+  const preview = await getXeroDailyBatchPreview({ force: true })
+  return {
+    a2: preview.groupA2.orders.filter((order) => orderIds.includes(order.id)).map((order) => `${order.id} ${order.amount}`).sort(),
+    b: preview.groupB.shipments.filter((shipment) => orderIds.includes(shipment.orderId)).map((shipment) => `${shipment.orderId} revenue=${shipment.revenue} cogs=${shipment.cogs}`).sort(),
+  }
+}
+
+/** What the run did to these orders, in the same shape (a direct-cost shipment posts no revenue). */
+async function postedGoods(orderIds: string[]) {
+  const { db } = await import('@/lib/db')
+  const orders = await db.salesOrder.findMany({ where: { id: { in: orderIds }, inventoryAllocatedDate: { not: null } } })
+  const shipments = await db.shipment.findMany({ where: { orderId: { in: orderIds }, shipmentJournalDate: { not: null } } })
+  return {
+    a2: orders.map((order) => `${order.id} ${Number(order.allocationBatchAmount ?? 0)}`).sort(),
+    b: shipments.map((shipment) => `${shipment.orderId} revenue=${shipment.cogsRelievedFromInventoryAt ? 0 : Number(shipment.revenueRecognizedAmount)} cogs=${Number(shipment.cogsBatchAmount)}`).sort(),
+  }
+}
+
+test('the preview lists goods orders and shipments the same run has still to defer and stamp, as posted', { skip }, async () => {
+  const fresh = await seedGoodsOrder('goods-fresh', { shippedOn: ['2026-04-05'] })
+  const deferred = await seedGoodsOrder('goods-deferred', { shippedOn: ['2026-04-05'], data: { revenueDeferredDate: new Date('2026-04-02T12:00:00.000Z'), unearnedRevenueAmount: 10 } })
+  const unshipped = await seedGoodsOrder('goods-unshipped')
+  const ids = [fresh, deferred, unshipped]
+
+  const previewed = await previewedGoods(ids)
+  assert.deepEqual(previewed, {
+    // The shipped orders' units are recorded from their shipments; the unshipped one is pinned from the open layer.
+    a2: [`${fresh} 4`, `${deferred} 4`, `${unshipped} 4`].sort(),
+    b: [`${fresh} revenue=10 cogs=4`, `${deferred} revenue=10 cogs=4`].sort(),
+  })
+  await runBatch(ids)
+  assert.deepEqual(await postedGoods(ids), previewed)
+})
+
+test('the preview lists a shipment that left before payment as cost only, and releases only the rest', { skip }, async () => {
+  // One unit left the day before payment, one the day after.
+  const orderId = await seedGoodsOrder('goods-before-payment', { shippedOn: ['2026-04-01', '2026-04-05'] })
+  const previewed = await previewedGoods([orderId])
+  assert.deepEqual(previewed, {
+    a2: [`${orderId} 4`],
+    b: [`${orderId} revenue=0 cogs=4`, `${orderId} revenue=10 cogs=4`].sort(),
+  })
+  await runBatch([orderId])
+  assert.deepEqual(await postedGoods([orderId]), previewed)
+})
+
+test('the preview fills the A2 slot a refused order frees, as the run does', { skip }, async () => {
+  const deferredOn = (day: string) => ({ revenueDeferredDate: new Date(`${day}T12:00:00.000Z`), unearnedRevenueAmount: 10 })
+  // Oldest in the queue, and refused for a negative cost basis.
+  const refused = await seedGoodsOrder('slot-refused', { unitCost: -6, data: deferredOn('2020-01-01') })
+  const release = await seedOrder('slot-release', ['gift'], deferredOn('2020-01-02'))
+  const previous = process.env.XERO_DAILY_BATCH_LIMIT
+  process.env.XERO_DAILY_BATCH_LIMIT = '1'
+  try {
+    const previewed = await previewedGoods([refused, release])
+    assert.deepEqual(previewed.a2, [`${release} 0`])
+    assert.deepEqual(previewed.b, [`${release} revenue=10 cogs=0`])
+    const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+    const { db } = await import('@/lib/db')
+    const number = (await db.salesOrder.findUniqueOrThrow({ where: { id: refused } })).orderNumber!
+    assert.ok((await getXeroDailyBatchPreview({ force: true })).refusals?.some((line) => line.includes(number) && /negative cost basis/.test(line)), 'and says which order it leaves out')
+    const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+    await runDailyBatchSync()
+    assert.deepEqual(await postedGoods([refused, release]), previewed)
+  } finally {
+    if (previous === undefined) delete process.env.XERO_DAILY_BATCH_LIMIT
+    else process.env.XERO_DAILY_BATCH_LIMIT = previous
+  }
 })

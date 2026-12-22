@@ -210,6 +210,8 @@ The **Event Timeline** button at the top of Integrations opens `/sync/events` (*
 
 On the Xero connector's **Daily Batch** tab, an amber box above the preview figures says "N orders netted against a reversal the IMS cannot vouch for" and lists one line per order. It means the revenue deferral for those orders rests on records nobody has checked in the ledger. The figures are unchanged and the batch still runs; check the listed orders in Xero if the totals look wrong.
 
+A second box, "Not included: the next run will not process these", names orders the run will refuse, for example one with a negative cost basis. They are left out of the figures; correct the basis, then refresh the preview.
+
 
 ## Reports and analytics
 

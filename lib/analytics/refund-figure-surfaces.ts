@@ -373,7 +373,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'app/actions/xero-daily-batch.ts',
-    figures: ['bRevenue', 'proportionalRevenue', 'revenue', 'revenueDeferredDate', 'revenueProportion', 'revenueRecognizedAmount', 'runningRevenue', 'totalRevenue', 'unearnedRevenueAmount', 'xero_unearned_revenue_account', 'revenueDeferralUnwoundAmount'],
+    figures: ['bRevenue', 'directRevenue', 'proportionalRevenue', 'revenue', 'revenueDeferredDate', 'revenueProportion', 'revenueRecognizedAmount', 'runningRevenue', 'totalRevenue', 'unearnedRevenueAmount', 'xero_unearned_revenue_account', 'revenueDeferralUnwoundAmount'],
     treatment: 'not-refund-sensitive',
     reason:
       'Revenue deferral/recognition journal amounts. Ledger postings.',
