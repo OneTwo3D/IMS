@@ -16,6 +16,15 @@
  * The default still takes a real row lock. The ordering is the point, not the token: without it two
  * concurrent sweeps (or a sweep and a reset) could interleave their read-then-write on the same
  * three rows.
+ *
+ * THE CONSTANT TOKEN LEAVES ONE FENCE, AND IT IS ENOUGH. With this lock the save-time scope
+ * comparison always passes, so only the reset generation stops a sweep that spans a reset from
+ * writing its old watermark back. tests/concurrency/wms-default-delta-reset-fence.concurrent.test.ts
+ * shows that it does. That rests on the reset running in a transaction that has taken THIS LOCK,
+ * over `wmsDeltaStateRowKeys`, before calling `resetWmsDeltaCursors`. No shipped path resets a
+ * default-lock connector's cursors, so one that adds such a path has to do that itself. It also
+ * covers only a reset made that way: cursor rows cleared by any other route do not move the
+ * generation.
  */
 
 /** The subset of a Prisma transaction client this needs. Structural, so a test can supply it. */

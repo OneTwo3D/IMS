@@ -52,11 +52,11 @@
  *     serialized by the UNIQUE INDEX, lock or no lock. That cell asserts the mechanism it actually
  *     observes, so it stays green when the row lock is deleted — deliberately, because it is not
  *     evidence about the row lock.
- *   - NOT PROVED, and deliberately stated rather than implied: that the generation chain ALONE is a
- *     sufficient fence for a connector with no scope binding (o3d-x343). The default's scope token is
- *     the constant `unbound`, so the save-time compare-and-swap over it is unconditional — asserted
- *     below as the fact it is. Whether the generation chain suffices is a design question about
- *     `saveWmsDeltaCursors`, not something this lock can answer.
+ *   - NOT PROVED HERE: that the generation chain ALONE is a sufficient fence for a connector with no
+ *     scope binding. The default's scope token is the constant `unbound`, so the save-time
+ *     compare-and-swap over it is unconditional — asserted below as the fact it is. The sufficiency is
+ *     a question about `saveWmsDeltaCursors`, answered in
+ *     wms-default-delta-reset-fence.concurrent.test.ts.
  */
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
@@ -539,7 +539,8 @@ test('default WMS delta scope lock: its token is a CONSTANT, so a save-time scop
   // Documented and deliberate (lib/domain/wms/delta-scope-lock.ts), and written down as an
   // executable fact because it is the load-bearing consequence: for a connector with no scope
   // binding, `scope` cannot carry information, so the generation chain is the ONLY fence on the
-  // cursor write. This test asserts the premise; it does not assert that the fence suffices (o3d-x343).
+  // cursor write. This test asserts the premise; that the fence suffices is asserted in
+  // wms-default-delta-reset-fence.concurrent.test.ts.
   const url = databaseUrl()
   const { Client } = await import('pg')
   const run = randomUUID()
