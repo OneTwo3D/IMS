@@ -15,6 +15,8 @@
  * The rehearsal reuses the fresh-install rehearsal's step, teardown and guard types so the two reports
  * read the same way.
  */
+import { NO_VAT_TAX_TYPE, SCHEME_CATEGORIES, TAX_TYPE_RE } from '@/lib/tax/eu-vat-seed'
+import { VAT_REPORTING_CATEGORIES } from '@/lib/tax/reporting-categories'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import {
   REHEARSAL_EXIT,
@@ -496,35 +498,131 @@ export type TaxMapEntry = {
   /** Given: the IMS rate is created when the seed does not hold it (and must agree with it when it does). */
   ratePct?: number
   accountingTaxType?: string
+  /** Absent: the file does not say. null: the file says the rate has none. */
+  reportingCategory?: string | null
+  schemePostingTaxType?: string | null
+  reverseCharge?: boolean
   externalName: string
   externalCountry: string | null
   externalRatePct: string
   externalClass: string | null
 }
 
-/** Parse a `--tax-map` file, `{"<WooCommerce rate id>": {"name": "<IMS rate>", "ratePct"?: 20, "accountingTaxType"?: "..."}}`, against the recorded tax table. Throws on anything else. */
+const TAX_MAP_KEYS = ['name', 'ratePct', 'accountingTaxType', 'reportingCategory', 'schemePostingTaxType', 'reverseCharge']
+
+const isSchemeCategoryValue = (value: unknown): boolean => (SCHEME_CATEGORIES as readonly unknown[]).includes(value)
+
+/** Why the tax fields of one IMS rate contradict each other, or null. Judged on what is KNOWN: an absent field (undefined) contradicts nothing. */
+export function taxMapContradiction(rate: { ratePct?: number; accountingTaxType?: string | null; reportingCategory?: string | null; schemePostingTaxType?: string | null; reverseCharge?: boolean }): string | null {
+  const scheme = isSchemeCategoryValue(rate.reportingCategory)
+  const posting = rate.schemePostingTaxType ?? null
+  if (scheme && posting === null) return `"reportingCategory" ${rate.reportingCategory} is a scheme rate and needs a "schemePostingTaxType"`
+  if (!scheme && posting !== null) return `a "schemePostingTaxType" needs a "reportingCategory" of ${SCHEME_CATEGORIES.join(' or ')}`
+  if (posting !== null && posting === rate.accountingTaxType) return '"schemePostingTaxType" is the charged "accountingTaxType"; a scheme rate posts on the zero-rated type'
+  if (scheme && rate.ratePct === 0) return 'a scheme rate charges VAT, but the rate is 0%'
+  if (scheme && rate.reverseCharge === true) return 'a scheme rate cannot also be "reverseCharge"'
+  if (rate.reportingCategory === 'REVERSE_CHARGE' && rate.reverseCharge === false) return '"reportingCategory" REVERSE_CHARGE contradicts "reverseCharge": false'
+  return null
+}
+
+/** Parse a `--tax-map` file, `{"<WooCommerce rate id>": {"name": "<IMS rate>", "ratePct"?: 20, "accountingTaxType"?: "...", "reportingCategory"?: ..., "schemePostingTaxType"?: ..., "reverseCharge"?: ...}}`, against the recorded tax table. Throws on anything else. */
 export function parseTaxMap(value: unknown, recordedRates: ReadonlyArray<{ id: number; name: string; country: string; rate: string; class: string }>): TaxMapEntry[] {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('the tax map must be an object of WooCommerce rate id to {name, ratePct?, accountingTaxType?}')
-  return Object.entries(value as Record<string, unknown>).map(([id, raw]) => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`the tax map must be an object of WooCommerce rate id to {${TAX_MAP_KEYS.join(', ')}}`)
+  const entries = Object.entries(value as Record<string, unknown>).map(([id, raw]) => {
     const rate = recordedRates.find((r) => String(r.id) === id)
     if (!rate) throw new Error(`the tax map names WooCommerce rate id ${id}, which the recording's tax table does not hold`)
-    const entry = (raw ?? {}) as { name?: unknown; ratePct?: unknown; accountingTaxType?: unknown }
-    const unknown = Object.keys(entry).filter((key) => !['name', 'ratePct', 'accountingTaxType'].includes(key))
+    const entry = (raw ?? {}) as { name?: unknown; ratePct?: unknown; accountingTaxType?: unknown; reportingCategory?: unknown; schemePostingTaxType?: unknown; reverseCharge?: unknown }
+    const unknown = Object.keys(entry).filter((key) => !TAX_MAP_KEYS.includes(key))
     if (unknown.length > 0) throw new Error(`the tax map entry for rate id ${id} has unknown key(s): ${unknown.join(', ')}`)
     if (typeof entry.name !== 'string' || entry.name.trim() === '') throw new Error(`the tax map entry for rate id ${id} needs a "name"`)
     if (entry.ratePct !== undefined && !(typeof entry.ratePct === 'number' && Number.isFinite(entry.ratePct) && entry.ratePct >= 0 && entry.ratePct < 100)) throw new Error(`the tax map entry for rate id ${id} has a "ratePct" that is not a percentage`)
     if (entry.accountingTaxType !== undefined && (typeof entry.accountingTaxType !== 'string' || entry.accountingTaxType === '')) throw new Error(`the tax map entry for rate id ${id} has an empty or non-text "accountingTaxType"`)
+    const categories: readonly unknown[] = [...VAT_REPORTING_CATEGORIES, ...SCHEME_CATEGORIES]
+    if (entry.reportingCategory !== undefined && entry.reportingCategory !== null && !categories.includes(entry.reportingCategory)) throw new Error(`the tax map entry for rate id ${id} has an unknown "reportingCategory" ${JSON.stringify(entry.reportingCategory)}; use one of ${categories.join(', ')}, or null for none`)
+    const posting = entry.schemePostingTaxType
+    if (posting !== undefined && posting !== null && !(typeof posting === 'string' && TAX_TYPE_RE.test(posting) && posting.toUpperCase() !== NO_VAT_TAX_TYPE)) throw new Error(`the tax map entry for rate id ${id} has a "schemePostingTaxType" ${JSON.stringify(posting)} that is not a tax type a scheme sale can post on (or null for none)`)
+    if (entry.reverseCharge !== undefined && typeof entry.reverseCharge !== 'boolean') throw new Error(`the tax map entry for rate id ${id} has a "reverseCharge" that is not true or false`)
     return {
       externalTaxRateId: id,
       imsRateName: entry.name,
       ...(entry.ratePct !== undefined ? { ratePct: entry.ratePct as number } : {}),
       ...(entry.accountingTaxType !== undefined ? { accountingTaxType: entry.accountingTaxType as string } : {}),
+      ...(entry.reportingCategory !== undefined ? { reportingCategory: entry.reportingCategory as string | null } : {}),
+      ...(entry.schemePostingTaxType !== undefined ? { schemePostingTaxType: entry.schemePostingTaxType as string | null } : {}),
+      ...(entry.reverseCharge !== undefined ? { reverseCharge: entry.reverseCharge } : {}),
       externalName: rate.name,
       externalCountry: rate.country || null,
       externalRatePct: rate.rate,
       externalClass: rate.class || null,
     }
   })
+  // Entries naming one IMS rate write one row, so they must not disagree, and together they must be a possible rate.
+  for (const [name, shared] of taxMapByRate(entries)) {
+    const ids = shared.entries.map((entry) => entry.externalTaxRateId).join(', ')
+    if (shared.conflicts.length > 0) throw new Error(`the tax map entries for rate id(s) ${ids} name the IMS rate "${name}" but disagree on ${shared.conflicts.join(', ')}`)
+    const contradiction = taxMapContradiction(shared.fields)
+    if (contradiction !== null) throw new Error(`the tax map entry for rate id(s) ${ids} is contradictory: ${contradiction}`)
+  }
+  return entries
+}
+
+type TaxMapRateFields = Pick<TaxMapEntry, 'ratePct' | 'accountingTaxType' | 'reportingCategory' | 'schemePostingTaxType' | 'reverseCharge'>
+
+/** What the file says about each IMS rate it names, over every entry naming it. */
+function taxMapByRate(entries: readonly TaxMapEntry[]): Map<string, { entries: TaxMapEntry[]; fields: TaxMapRateFields; conflicts: string[] }> {
+  const out = new Map<string, { entries: TaxMapEntry[]; fields: TaxMapRateFields; conflicts: string[] }>()
+  for (const entry of entries) {
+    const shared = out.get(entry.imsRateName) ?? { entries: [], fields: {}, conflicts: [] }
+    out.set(entry.imsRateName, shared)
+    shared.entries.push(entry)
+    for (const key of ['ratePct', 'accountingTaxType', 'reportingCategory', 'schemePostingTaxType', 'reverseCharge'] as const) {
+      if (entry[key] === undefined) continue
+      if (shared.fields[key] !== undefined && shared.fields[key] !== entry[key]) shared.conflicts.push(key)
+      else (shared.fields as Record<string, unknown>)[key] = entry[key]
+    }
+  }
+  return out
+}
+
+export type TaxMapFindingOrder = { id: number; tax_lines: ReadonlyArray<{ rate_id?: number; tax_total?: string; shipping_tax_total?: string }> }
+
+/**
+ * What the report must say about a `--tax-map` replay's held/queued verdict, for the rates the recorded orders carry: (1) fields the file leaves out, which the
+ * verdict could depend on (the replay then ran on the seeded value, or none); (2) rates it marks reverse-charge or scheme, whose verdict also rests on deployment
+ * settings the throwaway database does not have. `reverseCharge` can matter for any rate on an order; the scheme fields only where the rate charged tax.
+ */
+export function taxMapFindings(entries: readonly TaxMapEntry[], orders: readonly TaxMapFindingOrder[]): Array<{ code: string; text: string; orders: string[] }> {
+  const findings: Array<{ code: string; text: string; orders: string[] }> = []
+  for (const [name, shared] of taxMapByRate(entries)) {
+    for (const entry of shared.entries) {
+      const id = Number(entry.externalTaxRateId)
+      const onOrder = orders.filter((order) => order.tax_lines.some((line) => line.rate_id === id))
+      const charged = onOrder.filter((order) => order.tax_lines.some((line) => line.rate_id === id && (Number(line.tax_total ?? 0) !== 0 || Number(line.shipping_tax_total ?? 0) !== 0)))
+      const { reportingCategory, schemePostingTaxType, reverseCharge } = shared.fields
+      const missing: string[] = []
+      const affected = new Set<number>()
+      if (reverseCharge === undefined && onOrder.length > 0) {
+        missing.push('reverseCharge')
+        for (const order of onOrder) affected.add(order.id)
+      }
+      if (reportingCategory === undefined && charged.length > 0) {
+        missing.push('reportingCategory', ...(schemePostingTaxType === undefined ? ['schemePostingTaxType'] : []))
+        for (const order of charged) affected.add(order.id)
+      }
+      const label = `WooCommerce tax rate id ${entry.externalTaxRateId} (IMS rate "${name}")`
+      if (missing.length > 0) {
+        findings.push({ code: 'tax-map-fields-missing', text: `${label}: the --tax-map file does not say ${missing.join(', ')}. If the deployment's rate sets any of them, the held or queued verdict of these orders is NOT evidence: add the field(s) and run again.`, orders: [...affected].sort((a, b) => a - b).map(String) })
+      }
+      const needs = [
+        ...(reverseCharge === true ? ['the reverse-charge sales tax type setting'] : []),
+        ...(isSchemeCategoryValue(reportingCategory) ? ['the IOSS and DDP VAT account settings, the stored Xero tax-rate list and the storefront plugin\'s recorded VAT account (which the recorder does not keep)'] : []),
+      ]
+      if (needs.length > 0 && onOrder.length > 0) {
+        findings.push({ code: 'tax-map-verdict-needs-settings', text: `${label}: the replay's database does not have ${needs.join(' or ')}, so a held invoice on these orders does not show that the deployment would hold it.`, orders: onOrder.map((order) => String(order.id)) })
+      }
+    }
+  }
+  return findings
 }
 
 /** The second pass imports nothing and creates nothing. */

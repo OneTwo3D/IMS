@@ -31,6 +31,7 @@ import {
   type StoreOrderFact,
   assessInvoicesAndTaxRates,
   parseTaxMap,
+  taxMapFindings,
   HELD_INVOICE_ACTIONS,
   SUBSTITUTED_TAX_ACTIONS,
   INVOICE_AWAITING_NUMBER_ACTION,
@@ -412,4 +413,46 @@ test('invoices and tax rates: a store-credit order without an invoice number is 
     assert.deepEqual(result.heldOrders, [7])
     assert.deepEqual(result.awaitingNumber, [8], 'only the order without store credit releases on its own')
   }
+})
+
+const TAX_FIELD_RATES = [{ id: 220, name: 'DE VAT', country: 'DE', rate: '19.0000', class: 'standard' }, { id: 300, name: 'Reverse charge', country: 'GB', rate: '0.0000', class: 'zero-rate' }]
+const SCHEME_ENTRY = { name: 'DE IOSS', ratePct: 19, accountingTaxType: 'TAX019', reportingCategory: 'IOSS', schemePostingTaxType: 'TAX131', reverseCharge: false }
+
+test('parseTaxMap carries the scheme and reverse-charge fields, keeping "none" (null) apart from "not said"', () => {
+  const [scheme, rc] = parseTaxMap({ 220: SCHEME_ENTRY, 300: { name: 'RC', reverseCharge: true, reportingCategory: null } }, TAX_FIELD_RATES)
+  assert.equal(scheme!.reportingCategory, 'IOSS')
+  assert.equal(scheme!.schemePostingTaxType, 'TAX131')
+  assert.equal(scheme!.reverseCharge, false)
+  assert.equal(rc!.reverseCharge, true)
+  assert.equal(rc!.reportingCategory, null)
+  assert.equal('schemePostingTaxType' in rc!, false)
+})
+
+test('parseTaxMap refuses an unknown or contradictory tax field instead of defaulting it', () => {
+  const refuses = (patch: Record<string, unknown>, message: RegExp) => assert.throws(() => parseTaxMap({ 220: { ...SCHEME_ENTRY, ...patch } }, TAX_FIELD_RATES), message)
+  refuses({ reportingCategory: 'ioss' }, /unknown "reportingCategory" "ioss"; use one of DOMESTIC, /)
+  refuses({ reportingCategory: 'MOSS' }, /unknown "reportingCategory"/)
+  refuses({ schemePostingTaxType: 'NONE' }, /"schemePostingTaxType"/)
+  refuses({ schemePostingTaxType: 'TAX 131' }, /"schemePostingTaxType"/)
+  refuses({ reverseCharge: 'yes' }, /"reverseCharge" that is not true or false/)
+  refuses({ schemePostingTaxType: null }, /needs a "schemePostingTaxType"/)
+  refuses({ reportingCategory: 'OSS' }, /needs a "reportingCategory" of IOSS or VOEC/)
+  refuses({ reportingCategory: undefined }, /needs a "reportingCategory"/)
+  refuses({ schemePostingTaxType: 'TAX019' }, /posts on the zero-rated type/)
+  refuses({ ratePct: 0 }, /charges VAT/)
+  refuses({ reverseCharge: true }, /cannot also be "reverseCharge"/)
+  assert.throws(() => parseTaxMap({ 300: { name: 'RC', reportingCategory: 'REVERSE_CHARGE', reverseCharge: false } }, TAX_FIELD_RATES), /contradicts/)
+  assert.throws(() => parseTaxMap({ 220: { name: 'One', reverseCharge: true }, 300: { name: 'One', reverseCharge: false } }, TAX_FIELD_RATES), /disagree on reverseCharge/)
+})
+
+test('taxMapFindings names the fields left out for rates the orders carry, and what a complete entry still cannot show', () => {
+  const orders = [{ id: 1, tax_lines: [{ rate_id: 220, tax_total: '3.80', shipping_tax_total: '0' }] }, { id: 2, tax_lines: [{ rate_id: 300, tax_total: '0.00', shipping_tax_total: '0.00' }] }]
+  const bare = taxMapFindings(parseTaxMap({ 220: { name: 'DE' }, 300: { name: 'RC' } }, TAX_FIELD_RATES), orders)
+  assert.deepEqual(bare.map((f) => [f.code, f.orders]), [['tax-map-fields-missing', ['1']], ['tax-map-fields-missing', ['2']]])
+  assert.match(bare[0]!.text, /id 220 .*does not say reverseCharge, reportingCategory, schemePostingTaxType\./)
+  // The scheme fields cannot matter for a rate that charged nothing.
+  assert.match(bare[1]!.text, /id 300 .*does not say reverseCharge\./)
+  const full = taxMapFindings(parseTaxMap({ 220: SCHEME_ENTRY, 300: { name: 'RC', reverseCharge: true } }, TAX_FIELD_RATES), orders)
+  assert.deepEqual(full.map((f) => [f.code, f.orders]), [['tax-map-verdict-needs-settings', ['1']], ['tax-map-verdict-needs-settings', ['2']]])
+  assert.deepEqual(taxMapFindings(parseTaxMap({ 220: { name: 'DE' } }, TAX_FIELD_RATES), []), [], 'no order carries the rate')
 })

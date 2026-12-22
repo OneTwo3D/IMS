@@ -105,6 +105,7 @@ import {
   STORE_CREDIT_NOT_RELEASABLE_GATE,
   STORE_CREDIT_NOT_RELEASABLE_GUIDANCE,
   parseTaxMap,
+  taxMapFindings,
   type TaxMapEntry,
   assessStillShort,
   assessLanding,
@@ -759,6 +760,7 @@ export async function runWooImportRehearsal(options: WooRehearsalOptions = {}): 
             left join shopping_order_links l on l."orderId" = x.entity_id and l.connector = 'woocommerce'
            where x.gate = $2 and x.entity_type = 'SALES_ORDER'`, [[...HELD_INVOICE_ACTIONS, ...SUBSTITUTED_TAX_ACTIONS, INVOICE_AWAITING_NUMBER_ACTION], STORE_CREDIT_NOT_RELEASABLE_GATE])
           .then((r) => r.rows.map((row) => ({ action: String(row.action), externalOrderId: row.externalOrderId === null ? null : Number(row.externalOrderId), externalTaxRateId: row.externalTaxRateId === null ? null : Number(row.externalTaxRateId) }))))
+        if (options.taxMap && recording) findings.push(...taxMapFindings(options.taxMap, recording.orders))
         const result = assessInvoicesAndTaxRates({
           logs,
           ordersExamined: importedFacts.length,
@@ -1072,8 +1074,10 @@ export const WOO_IMPORT_USAGE = `Usage: npm run rehearse:woo-import -- [--root <
   --accounting xero   with --recorded: switch that connector on in the throwaway database (a setting; nothing is sent) to
                       see what the import queues.
   --tax-map <file>    with --recorded: the WooCommerce tax-rate mappings the deployment will hold, as JSON
-                      {"<rate id>": {"name": "<IMS rate>", "ratePct": 20, "accountingTaxType": "..."}}. Without them a
-                      recorded store's tax rates are substituted and the run is RED.
+                      {"<rate id>": {"name": "<IMS rate>", "ratePct": 20, "accountingTaxType": "...",
+                      "reportingCategory": "...", "schemePostingTaxType": "...", "reverseCharge": false}}. Without them a
+                      recorded store's tax rates are substituted and the run is RED. A field left out that the
+                      held/queued verdict could depend on is listed in the report's findings.
 
   --check-deployment-statuses <env file>  a mode-600 file holding DATABASE_URL=... of the DEPLOYMENT to check. Its
                       wc_sync_order_statuses is READ (one read-only transaction, nothing written) and judged against the
