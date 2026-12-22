@@ -17,6 +17,8 @@ export type WmsAsnRow = {
   lineCount: number
   totalExpectedQty: string
   totalReceivedQty: string
+  /** An unconfirmed reservation nothing else can reconcile, which the operator may retire. Absent = no. */
+  canRetireReservation?: boolean
 }
 
 export type WmsForeignAsnMarkRow = {

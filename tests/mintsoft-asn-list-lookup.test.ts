@@ -307,7 +307,7 @@ test('both ASN creators decide recover-or-create through findRecoverableMintsoft
   const source = readFileSync(path.join(process.cwd(), 'app/actions/mintsoft-sync.ts'), 'utf8')
   assert.equal((source.match(/\bfetchMintsoftAsns\(/g) ?? []).length, 0, 'no call to the booked-in rollback list')
   assert.equal((source.match(/async function findExistingRemoteAsn\(/g) ?? []).length, 2, 'both creators still recover first')
-  assert.equal((source.match(/await fetchMintsoftAsnsForDuplicateRecovery\(\)/g) ?? []).length, 2, 'both read the tenant-wide list')
+  assert.equal((source.match(/await fetchMintsoftAsnsForDuplicateRecovery\(\)/g) ?? []).length, 3, 'both, and the stuck-reservation retirement, read the tenant-wide list')
   assert.equal((source.match(/const found = findRecoverableMintsoftAsn\(remoteAsns, \{/g) ?? []).length, 2, 'both decide through the shared matcher')
   assert.equal((source.match(/\n    return found\n/g) ?? []).length, 2, 'and return exactly its verdict')
   assert.equal((source.match(/POReference/g) ?? []).length, 0, 'no creator keeps its own reference matching')
@@ -315,7 +315,7 @@ test('both ASN creators decide recover-or-create through findRecoverableMintsoft
   // ROUND 7 (Codex HIGH), and o3d-54al's mechanism: the verdict needs to know which remote ASN ids IMS has
   // already recorded, so BOTH creators read the map and pass it in — from ONE helper, so the two cannot drift.
   assert.equal((source.match(/async function readMintsoftAsnMapKnowledge\(/g) ?? []).length, 1, 'one map read')
-  assert.equal((source.match(/mapKnowledge: await readMintsoftAsnMapKnowledge\(remoteAsns\),/g) ?? []).length, 2, 'both creators pass it')
+  assert.equal((source.match(/mapKnowledge: await readMintsoftAsnMapKnowledge\(remoteAsns\),/g) ?? []).length, 3, 'both creators and the retirement pass it')
   // FAIL-CLOSED, as an absence check over the whole file: the ONLY place that can claim the map was readable
   // is the helper's success path, and the only 'unreadable' is its catch. An empty set claimed after a failed
   // read would be a POSITIVE claim that nothing is mapped, which the matcher would act on.
