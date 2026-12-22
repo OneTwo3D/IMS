@@ -69,6 +69,10 @@ export const publicRouteSecurityPolicy: Partial<Record<ApiRoutePath, PublicRoute
     properties: ['signed-url-token', 'no-sensitive-output'],
     rationale: 'Public invoice PDFs require an expiring signed token bound to the current IMS session and client IP before storage is accessed.',
   },
+  '/api/mobile/v1/pair': {
+    properties: ['body-size-limit', 'no-sensitive-output'],
+    rationale: 'Pairing takes a one-time code consumed on first use with a 10 minute life, is rate limited per client IP with a fail-closed bucket, reads a bounded body, and returns the device token once and never logs it.',
+  },
   '/api/shopping/[connector]/invoice-pdf': {
     properties: ['hmac-signature', 'timestamp-replay-protection', 'body-size-limit', 'no-sensitive-output'],
     rationale: 'Shopping customer invoice PDFs require a short-lived connector HMAC request; the shopping platform enforces customer login and order ownership before calling IMS server-to-server.',

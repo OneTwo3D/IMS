@@ -50,6 +50,7 @@ function getSettingsChildren(accountingIntegrationEnabled: boolean) {
     { href: '/settings/purchasing', label: 'Purchasing' },
     ...(accountingIntegrationEnabled ? [{ href: '/settings/accounting', label: 'Accounting' }] : []),
     { href: '/settings/users', label: 'Users' },
+    { href: '/settings/devices', label: 'Scanners' },
     { href: '/settings/backup', label: 'Backup & Restore' },
     { href: '/settings/erasure', label: 'Erasure records' },
     { href: '/settings/system', label: 'System' },

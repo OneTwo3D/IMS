@@ -7,6 +7,7 @@ export type ApiRouteAccess =
   | 'supplier'
   | 'xero-oauth'
   | 'internal-dev-only'
+  | 'mobile-device'
 
 export type ApiRoutePolicyEntry = {
   access: ApiRouteAccess
@@ -33,6 +34,14 @@ export const apiRouteAuthPolicy = {
   '/api/auth/step-up': {
     access: 'authenticated',
     reason: 'Requires an existing authenticated session; re-verifies the current user’s password (+TOTP) to issue a step-up re-auth token.',
+  },
+  '/api/mobile/v1/pair': {
+    access: 'public-webhook',
+    reason: 'Public by design: a scanner has no credential yet. It presents a one-time pairing code (10 minutes, consumed on first use, rate limited per IP) and answers 404 while mobile_api_enabled is off.',
+  },
+  '/api/mobile/v1/operator': {
+    access: 'mobile-device',
+    reason: 'Authenticated by the paired device token (mobileRoute) rather than the session cookie; PIN sign-in is rate limited per device.',
   },
   '/api/admin/inventory/invariants': {
     access: 'admin',
@@ -488,6 +497,7 @@ export const apiRouteAccessValues = [
   'supplier',
   'xero-oauth',
   'internal-dev-only',
+  'mobile-device',
 ] as const satisfies readonly ApiRouteAccess[]
 
 export function getApiRoutePolicy(route: string): ApiRoutePolicyEntry | undefined {

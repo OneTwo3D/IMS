@@ -157,6 +157,8 @@ export const STOCK_ADJUSTMENT_RELEASE_RESERVED_SWITCH_KEY = 'stock_adjustment_re
 export const WMS_ALIGN_UP_EVIDENCE_SWITCH_KEY = 'mintsoft_align_up_requires_receipt_evidence' // wms-connector-boundary-ok: 2026-11-28: operator switch registry names the setting key
 
 export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
+  // Master switch of the scanner API (/api/mobile/v1/*): off answers 404 on every route. ADMIN: it opens an authenticated surface on the public internet.
+  booleanSwitch('mobile_api_enabled', undefined, true),
   booleanSwitch('trackship_refire_enabled'),
   booleanSwitch('wc_withdrawal_outcome_enabled'),
   // The order discount of a manual order is taxed at its lines' rates (and the invoice, refund and VAT report follow). ADMIN: it changes the tax IMS stores on new orders and the lines it posts to the LIVE ledger. Off keeps the header-rate treatment byte for byte.

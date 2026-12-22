@@ -152,6 +152,9 @@ const IDENTIFIER_COLUMNS: Record<string, 'erased' | 'retained' | 'surrogate' | '
   'EuVatGiftCardLineResolution.resolvedByUserId': 'not-customer',
   'OutboundShadowWrite.accountingSyncLogId': 'not-customer',
   'Passkey.userId': 'not-customer',
+  // a paired scanner: the staff user who paired it and the one signed in on it (staff, not customers)
+  'MobileDevice.userId': 'not-customer',
+  'MobileDevice.operatorUserId': 'not-customer',
   'Session.userId': 'not-customer',
   'ActivityLog.userId': 'not-customer',
   'Notification.userId': 'not-customer',

@@ -173,6 +173,16 @@ Two read-only lists sit at the bottom of **Settings > Sales**:
 - **Recent Tax Rate Fallbacks** — recent events where a line's tax rate could not be matched and a fallback was used or blocked. Use it to find the rate that needs mapping (see [Troubleshooting](troubleshooting.md)).
 - **Recent Invoice PDF Token Security Signals** — orders whose customer invoice PDF link was used from a copied session or a changed address. An unexpected entry is worth a look; an empty list is normal.
 
+## Scanners (Settings > Scanners)
+
+Handheld scanners use the scanner API (`/api/mobile/v1`). It is off until an administrator switches it on from the command line (`mobile_api_enabled`, with `npm run settings:set`; it is an administrator switch, so the command needs `--confirm-admin`); while it is off, scanners cannot pair or connect and every scanner address answers "not found". The page shows a notice while the API is off.
+
+- **Pair a scanner** — confirms it is you (see Confirming It's You), then shows a QR code and the same code as ten characters. The code works once and for 10 minutes. Open the scanner app and scan the QR code (or type the code). The public app URL (**Settings > Company**) must be an https address, because the scanner remembers that address.
+- **The scanner list** — every paired scanner with who paired it, when it last connected and its status. **Revoke** stops a scanner at once: its next request is refused and any PIN sign-in on it ends. A revoked scanner cannot be paired again; pair it afresh. Pairing, revoking and PIN sign-ins are recorded in the Activity log under the `auth` tag, never with the code, token or PIN.
+- **What a scanner can do** — a paired scanner acts with the **Warehouse** role, under the name of the person who paired it. It cannot use the actions that ask you to confirm it is you. Signing in on the scanner with your PIN lifts it to your own role; the PIN sign-in ends after 30 minutes without use, when you set a new PIN, when your password or role is changed, or when you are deactivated.
+- **Set scanner PIN** — 6 to 12 digits, not all the same digit and not a straight run such as 123456. It asks you to confirm it is you, and only the scanner you paired accepts your PIN. Five wrong PINs on a scanner within five minutes lock PIN sign-in on that scanner for the rest of the window.
+- A deactivated user's scanners stop working at once.
+
 ## Custom Fields
 
 Found at **Settings > Custom fields** (needs the company settings permission). Add your own typed fields to **products** (and their variants) and to **sales orders**, with no software change. Both use the same definitions, grouped on screen by a **group** (namespace) you choose, such as `logistics` or `manufacturing`.

@@ -16,6 +16,8 @@ const EXEMPT_ACCESS: ReadonlySet<ApiRouteAccess> = new Set<ApiRouteAccess>([
   'cron-secret',
   'xero-oauth',
   'internal-dev-only',
+  // The scanner API authenticates with a bearer device token, never the session cookie, so there is no ambient credential to forge.
+  'mobile-device',
 ])
 
 // Catch-all patterns (`[...nextauth]`) go last so a specific route such as /api/auth/totp is never read as one.

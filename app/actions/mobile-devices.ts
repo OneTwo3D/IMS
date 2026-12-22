@@ -1,0 +1,122 @@
+'use server'
+
+import bcrypt from 'bcryptjs'
+import QRCode from 'qrcode'
+import { revalidatePath } from 'next/cache'
+import { db } from '@/lib/db'
+import { logActivity } from '@/lib/activity-log'
+import { freshAuthFailureResult, requireAdmin, requireFreshAdmin, requireFreshPermission } from '@/lib/auth/server'
+import { setAuthToken } from '@/lib/auth/token-store'
+import { getPublicAppUrl } from '@/lib/public-app-url'
+import { MOBILE_API_VERSION } from '@/lib/mobile/device-auth'
+import { validateMobilePin } from '@/lib/mobile/pin-policy'
+import { encodePairingGrant, generatePairingCode, pairingTokenKey, PAIRING_CODE_TTL_MS } from '@/lib/mobile/pairing'
+
+type FreshAuthFailure = { ok: false; success: false; message: string; code: 'fresh_auth_required'; reason: string }
+
+function freshFailure(error: unknown): FreshAuthFailure | null {
+  const failure = freshAuthFailureResult(error)
+  return failure ? { ok: false, success: false, message: failure.error, code: failure.code, reason: failure.reason } : null
+}
+
+/**
+ * Mint a one-time pairing code for the Devices page. The code (10 minutes, consumed on first use) is bound to the admin who
+ * made it: the device it pairs acts under that user. The QR holds exactly {"v":1,"url":"<public app url>","code":"<code>"}.
+ * Refuses unless the public app URL is set and is https, because the scanner will keep a bearer token for that address.
+ */
+export async function createPairingCode(): Promise<
+  { ok: true; code: string; qrDataUrl: string; expiresAt: string } | { ok: false; message: string } | FreshAuthFailure
+> {
+  try {
+    const session = await requireFreshAdmin()
+    const url = await getPublicAppUrl()
+    if (!url || !/^https:\/\//i.test(url)) {
+      return { ok: false, message: 'Set the public app URL to an https address in Settings > Company before pairing a scanner.' }
+    }
+    const code = generatePairingCode()
+    const issuer = await db.user.findUnique({ where: { id: session.user.id }, select: { sessionVersion: true } })
+    if (!issuer) return { ok: false, message: 'Your account could not be found.' }
+    await setAuthToken(pairingTokenKey(code), encodePairingGrant({ u: session.user.id, v: issuer.sessionVersion, t: Date.now() }), PAIRING_CODE_TTL_MS)
+    const qrDataUrl = await QRCode.toDataURL(JSON.stringify({ v: MOBILE_API_VERSION, url, code }), { width: 280 })
+    await logActivity({
+      entityType: 'USER', entityId: session.user.id, action: 'mobile_pairing_code_created', tag: 'auth',
+      description: 'Created a scanner pairing code', userId: session.user.id,
+    })
+    return { ok: true, code, qrDataUrl, expiresAt: new Date(Date.now() + PAIRING_CODE_TTL_MS).toISOString() }
+  } catch (error) {
+    const failure = freshFailure(error)
+    if (failure) return failure
+    throw error
+  }
+}
+
+export async function listMobileDevices(): Promise<
+  { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null }[]
+> {
+  await requireAdmin()
+  const devices = await db.mobileDevice.findMany({
+    orderBy: [{ revokedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
+    select: { id: true, name: true, lastSeenAt: true, revokedAt: true, user: { select: { name: true } } },
+  })
+  return devices.map((device) => ({
+    id: device.id,
+    name: device.name,
+    pairedBy: device.user.name,
+    lastSeenAt: device.lastSeenAt?.toISOString() ?? null,
+    revokedAt: device.revokedAt?.toISOString() ?? null,
+  }))
+}
+
+/** Revoke a scanner: its next request is 401, and any operator session on it ends. Revoking twice is a no-op. */
+export async function revokeMobileDevice(id: string): Promise<{ ok: boolean } | FreshAuthFailure> {
+  try {
+    const session = await requireFreshAdmin()
+    const device = await db.mobileDevice.findUnique({ where: { id }, select: { id: true, name: true, revokedAt: true } })
+    if (!device) return { ok: false }
+    if (!device.revokedAt) {
+      await db.mobileDevice.update({
+        where: { id },
+        data: { revokedAt: new Date(), operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null },
+      })
+      await logActivity({
+        entityType: 'USER', entityId: session.user.id, action: 'mobile_device_revoked', tag: 'auth',
+        description: `Revoked scanner ${device.name}`, metadata: { deviceId: device.id }, userId: session.user.id,
+      })
+    }
+    revalidatePath('/settings/devices')
+    return { ok: true }
+  } catch (error) {
+    const failure = freshFailure(error)
+    if (failure) return failure
+    throw error
+  }
+}
+
+/**
+ * Set the caller's own scanner PIN (the one a scanner paired by them accepts). Only the caller's row is touched, and any
+ * operator session on a scanner under the old PIN ends. Never logs the PIN.
+ */
+export async function setMobilePin(pin: string): Promise<{ ok: boolean; message?: string } | FreshAuthFailure> {
+  try {
+    const session = await requireFreshPermission('internal')
+    const problem = validateMobilePin(pin)
+    if (problem) return { ok: false, message: problem }
+    const mobilePinHash = await bcrypt.hash(pin, 12)
+    await db.$transaction([
+      db.user.update({ where: { id: session.user.id }, data: { mobilePinHash } }),
+      db.mobileDevice.updateMany({
+        where: { operatorUserId: session.user.id },
+        data: { operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null },
+      }),
+    ])
+    await logActivity({
+      entityType: 'USER', entityId: session.user.id, action: 'mobile_pin_set', tag: 'auth',
+      description: 'Set a scanner PIN', userId: session.user.id,
+    })
+    return { ok: true }
+  } catch (error) {
+    const failure = freshFailure(error)
+    if (failure) return failure
+    throw error
+  }
+}

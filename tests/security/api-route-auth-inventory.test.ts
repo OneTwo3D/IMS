@@ -41,6 +41,7 @@ test('public-webhook policy entries are tracked for executable behavior coverage
     '/api/auth/[...nextauth]',
     '/api/health',
     '/api/invoices/[id]',
+    '/api/mobile/v1/pair',
     '/api/shopping/[connector]/credit-note-pdf',
     '/api/shopping/[connector]/invoice-pdf',
     '/api/uploads/branding/[filename]',
@@ -100,6 +101,26 @@ test('admin-fresh routes call requireApiFreshAdmin before mutating high-risk sta
     assert.ok(file, `${route} route file was not discovered`)
     const source = await readFile(file, 'utf8')
     assert.match(source, /requireApiFreshAdmin\b/, `${route} must enforce requireApiFreshAdmin at runtime`)
+  }
+})
+
+test('mobile-device routes live under /api/mobile/v1 and use mobileRoute, and every route there is classified (pair is the one public exception)', async () => {
+  const files = await discoverApiRouteFiles()
+  const fileByRoute = new Map(files.map((file) => [apiRoutePathFromFile(file), file]))
+
+  for (const [route, policy] of Object.entries(apiRouteAuthPolicy)) {
+    const underMobile = route.startsWith('/api/mobile/v1/')
+    if (policy.access === 'mobile-device') {
+      assert.ok(underMobile, `${route} has access mobile-device but is not under /api/mobile/v1/`)
+      const file = fileByRoute.get(route)
+      assert.ok(file, `${route} route file was not discovered`)
+      const source = await readFile(file, 'utf8')
+      assert.match(source, /mobileRoute\s*[<(]/, `${route} must be built with mobileRoute(`)
+    } else if (underMobile) {
+      assert.equal(route, '/api/mobile/v1/pair', `${route} is under /api/mobile/v1/ so it must be mobile-device`)
+      assert.equal(policy.access, 'public-webhook')
+      assert.match(policy.reason, /pairing code/i, 'pair must spell out why it is public')
+    }
   }
 })
 
