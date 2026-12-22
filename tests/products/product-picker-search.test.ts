@@ -41,7 +41,10 @@ const dbDouble = {
 
 mock.module('@/lib/db', { namedExports: { db: dbDouble } })
 mock.module('@/lib/auth/server', {
-  namedExports: { requireInternalUser: async () => { if (!authorised) throw new Error('Unauthorized'); return { user: { id: 'u1', role } } } },
+  namedExports: {
+    requireInternalUser: async () => { if (!authorised) throw new Error('Unauthorized'); return { user: { id: 'u1', role } } },
+    requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+  },
 })
 mock.module('../../app/actions/stock.ts', {
   namedExports: {
@@ -172,4 +175,27 @@ test('prices are returned only to roles with inventory.prices, by both actions',
     for (const p of [a, b]) { assert.equal(p.salesPriceBase, '12.50', withPrices); assert.equal(p.salePriceBase, '9.99', withPrices) }
   }
   role = 'WAREHOUSE'
+})
+
+test('the excluded id list is validated and bounded', async () => {
+  const { pickerExcludedIds, PICKER_MAX_EXCLUDED_IDS } = await import('../../lib/products/picker-search.ts')
+  assert.deepEqual(pickerExcludedIds('id-A'), [])
+  assert.deepEqual(pickerExcludedIds(undefined), [])
+  assert.deepEqual(pickerExcludedIds(['a', 'a', '', 7, null, { in: ['x'] }, 'x'.repeat(65), 'b']), ['a', 'b'])
+  const many = Array.from({ length: PICKER_MAX_EXCLUDED_IDS + 50 }, (_, i) => `id-${i}`)
+  assert.equal(pickerExcludedIds(many).length, PICKER_MAX_EXCLUDED_IDS)
+})
+
+test('a search tolerates a malformed excluded id list', async () => {
+  catalogue = [row('M-1'), row('M-2')]
+  const { searchPickerProducts } = await import('../../app/actions/product-picker.ts')
+  const found = await searchPickerProducts({ query: 'm-', profile: 'stock-transfer', excludeIds: ['id-M-1', 5, null] as never })
+  assert.deepEqual(found.products.map((p) => p.sku), ['M-2'])
+})
+
+test('the margin override search leaves products that already have an override out before its cap', async () => {
+  catalogue = Array.from({ length: 14 }, (_, i) => row(`MO-${String(i).padStart(2, '0')}`))
+  const { searchProductsForMarginOverride } = await import('../../app/actions/po-margin-threshold.ts')
+  const found = await searchProductsForMarginOverride('mo-', catalogue.slice(0, 10).map((r) => r.id))
+  assert.deepEqual(found.map((p) => p.id), catalogue.slice(10).map((r) => r.id))
 })

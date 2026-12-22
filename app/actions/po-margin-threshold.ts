@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requirePermission } from '@/lib/auth/server'
+import { pickerExcludedIds } from '@/lib/products/picker-search'
 import { getSettingValue, serializeSettingValue } from '@/lib/settings-store'
 import {
   MARGIN_THRESHOLD_SETTING_KEY,
@@ -44,13 +45,16 @@ export async function getPoMarginThresholdSettings(): Promise<MarginThresholdSet
 
 const searchSchema = z.string().trim().min(2).max(64)
 
-/** Products matching a SKU or name fragment, for picking a per-product override. */
-export async function searchProductsForMarginOverride(query: string): Promise<MarginThresholdOverrideLabel[]> {
+/** Products matching a SKU or name fragment, for picking a per-product override. `excludeIds` (those that have one) are left out before the cap. */
+export async function searchProductsForMarginOverride(query: string, excludeIds?: string[]): Promise<MarginThresholdOverrideLabel[]> {
   await requirePermission('settings.company')
   const parsed = searchSchema.safeParse(query)
   if (!parsed.success) return []
   const rows = await db.product.findMany({
-    where: { OR: [{ sku: { contains: parsed.data, mode: 'insensitive' } }, { name: { contains: parsed.data, mode: 'insensitive' } }] },
+    where: {
+      id: { notIn: pickerExcludedIds(excludeIds) },
+      OR: [{ sku: { contains: parsed.data, mode: 'insensitive' } }, { name: { contains: parsed.data, mode: 'insensitive' } }],
+    },
     select: { id: true, sku: true, name: true },
     orderBy: { sku: 'asc' },
     take: 10,

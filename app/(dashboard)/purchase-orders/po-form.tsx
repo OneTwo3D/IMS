@@ -404,7 +404,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
   })
   const [productSearch, setProductSearch] = useState('')
   const [showSearch, setShowSearch] = useState(false)
-  const productPicker = useProductPickerSearch('purchase-order', productSearch)
+  const productPicker = useProductPickerSearch('purchase-order', productSearch, { excludeIds: lines.map((l) => l.productId) })
   const [lastPrices, setLastPrices] = useState<Record<string, { lastUnitCost: number; currency: string }>>({})
 
   const [error, setError] = useState('')

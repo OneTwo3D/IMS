@@ -1,8 +1,8 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useState, useTransition } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { ChevronDown, ChevronUp, Pencil, X, Truck, PackageCheck, Ban, Loader2, Upload } from 'lucide-react'
 import { createWmsTransferAsn } from '@/app/actions/wms-asn'
 import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
@@ -102,7 +102,7 @@ function EditDraftForm({
   const [reserved, setReserved] = useState<ReservedStockWarning | null>(null)
 
   // The search runs on the server (debounced); the stock of each match arrives with it and is kept for the lines.
-  const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8 })
+  const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8, excludeIds: lines.map((l) => l.productId) })
   const stockLevels = picker.stockLevels
   const searchResults = picker.results.filter((p) => !lines.some((l) => l.productId === p.id))
 
@@ -856,6 +856,9 @@ type ListProps = {
   onTransferUpdated: (t: TransferRow) => void
 }
 
+/** Its own id: the table row and the card of one transfer are both in the page, and only one of them is displayed. */
+const mobileTransferCardId = (transferId: string) => `transfer-card-${transferId}`
+
 export function TransferList({
   transfers,
   warehouses,
@@ -866,6 +869,16 @@ export function TransferList({
   onTransferUpdated,
 }: ListProps) {
   const [collapsed, setCollapsed] = useState(false)
+
+  // A link to one transfer (transferHref) scrolls to its table row by fragment. On a narrow screen that row is not displayed, so
+  // bring the matching card into view instead: once per linked transfer, as soon as it is in the list.
+  const linkedId = useSearchParams()?.get('transfer') ?? null
+  const linkedIsListed = linkedId !== null && transfers.some((transfer) => transfer.id === linkedId)
+  useEffect(() => {
+    if (!linkedId || !linkedIsListed) return
+    const card = document.getElementById(mobileTransferCardId(linkedId))
+    if (card && card.offsetParent !== null) card.scrollIntoView({ block: 'start' })
+  }, [linkedId, linkedIsListed])
 
   if (transfers.length === 0) {
     return (
@@ -897,16 +910,17 @@ export function TransferList({
         mobile={(
           <MobileRecordList className="p-3">
             {visible.map((transfer) => (
-              <MobileTransferCard
-                key={transfer.id}
-                transfer={transfer}
-                warehouses={warehouses}
-                productImages={productImages}
-                wmsAsnState={wmsAsnStates[transfer.id] ?? null}
-                stockLevels={stockLevels}
-                skipGoodsInPairs={skipGoodsInPairs}
-                onUpdated={onTransferUpdated}
-              />
+              <div key={transfer.id} id={mobileTransferCardId(transfer.id)} className="scroll-mt-4">
+                <MobileTransferCard
+                  transfer={transfer}
+                  warehouses={warehouses}
+                  productImages={productImages}
+                  wmsAsnState={wmsAsnStates[transfer.id] ?? null}
+                  stockLevels={stockLevels}
+                  skipGoodsInPairs={skipGoodsInPairs}
+                  onUpdated={onTransferUpdated}
+                />
+              </div>
             ))}
           </MobileRecordList>
         )}

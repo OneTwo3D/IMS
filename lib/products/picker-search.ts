@@ -10,6 +10,20 @@ import type { Prisma, ProductLifecycleStatus, ProductType } from '@/app/generate
 /** The most rows one search returns. The pickers show a short list, so a longer one only costs payload. */
 export const PICKER_SEARCH_LIMIT = 20
 
+/** The most product ids one search leaves out. Far more lines than any document holds; it only bounds what a request can send. */
+export const PICKER_MAX_EXCLUDED_IDS = 2000
+
+/** The product ids a caller asks a search to leave out, as received over the wire: strings only, no repeats, bounded. */
+export function pickerExcludedIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const ids = new Set<string>()
+  for (const id of value) {
+    if (ids.size >= PICKER_MAX_EXCLUDED_IDS) break
+    if (typeof id === 'string' && id.length > 0 && id.length <= 64) ids.add(id)
+  }
+  return [...ids]
+}
+
 export type ProductPickerProfile = 'stock-transfer' | 'stock-adjustment' | 'purchase-order' | 'sales-order' | 'exchange' | 'kit-component'
 
 type ProfileRule = { excludeTypes: readonly ProductType[]; lifecycle: readonly ProductLifecycleStatus[] }

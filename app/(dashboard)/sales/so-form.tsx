@@ -243,7 +243,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const [productSearch, setProductSearch] = useState('')
   const [showSearch, setShowSearch] = useState(false)
   // Server-side search (debounced, capped at 20); stock and cost for each match arrive with it and are kept for the lines.
-  const productPicker = useProductPickerSearch('sales-order', productSearch, { stockLevels: initialStockLevels, avgCogs: initialAvgCogs })
+  const productPicker = useProductPickerSearch('sales-order', productSearch, { stockLevels: initialStockLevels, avgCogs: initialAvgCogs, excludeIds: lines.map((l) => l.productId) })
   const stockLevels = productPicker.stockLevels
   const avgCogs = productPicker.avgCogs
 

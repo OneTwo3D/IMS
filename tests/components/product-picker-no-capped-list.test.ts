@@ -49,3 +49,19 @@ test('the hook debounces and ignores stale answers', () => {
   assert.match(src, /clearTimeout\(timer\)/)
   assert.match(src, /cancelled/)
 })
+
+// Leaving the chosen products out only in the browser lets them fill the server's capped answer, hiding every other match.
+test('every picker asks the server to leave out what is already chosen', () => {
+  for (const [rel, ids] of [
+    ['app/(dashboard)/stock-control/transfers/transfer-form.tsx', 'lines'],
+    ['app/(dashboard)/stock-control/transfers/transfer-list.tsx', 'lines'],
+    ['app/(dashboard)/stock-control/bulk-adjustment-form.tsx', 'lines'],
+    ['app/(dashboard)/purchase-orders/po-form.tsx', 'lines'],
+    ['app/(dashboard)/sales/so-form.tsx', 'lines'],
+    ['app/(dashboard)/sales/[id]/so-detail-client.tsx', 'exchangeLines'],
+  ]) {
+    assert.match(read(rel), new RegExp(`useProductPickerSearch\\([^\\n]*excludeIds: ${ids}\\.map\\(\\(l\\) => l\\.productId\\)`), rel)
+  }
+  assert.match(read('components/inventory/kit-configurator.tsx'), /useProductPickerSearch\('kit-component', query, \{ excludeIds,/)
+  assert.match(read('components/settings/po-margin-threshold.tsx'), /searchProductsForMarginOverride\(productQuery, productRows\.map\(/)
+})

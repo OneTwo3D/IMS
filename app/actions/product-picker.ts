@@ -9,6 +9,7 @@ import {
   buildPickerBestMatchWhere,
   buildPickerSearchWhere,
   isPickerProfile,
+  pickerExcludedIds,
   pickerQueryTokens,
   type ProductPickerProfile,
 } from '@/lib/products/picker-search'
@@ -91,7 +92,7 @@ export async function searchPickerProducts(input: {
   query: string
   profile: ProductPickerProfile
   limit?: number
-  /** Products this picker must not offer (a kit itself, the components already on it). Left out before the cap, so they never crowd out other matches. */
+  /** Products this picker must not offer (the ones already on the document, a kit itself). Left out before the cap, so they never crowd out other matches. */
   excludeIds?: string[]
 }): Promise<PickerSearchResult> {
   const session = await requireInternalUser()
@@ -101,7 +102,7 @@ export async function searchPickerProducts(input: {
   if (pickerQueryTokens(query).length === 0) return { products: [], stockLevels: {}, avgCogs: null }
   const limit = Math.min(PICKER_SEARCH_LIMIT, Math.max(1, Math.floor(Number(input.limit) || PICKER_SEARCH_LIMIT)))
 
-  const excludeIds = (Array.isArray(input.excludeIds) ? input.excludeIds : []).filter((id): id is string => typeof id === 'string' && id.length > 0)
+  const excludeIds = pickerExcludedIds(input.excludeIds)
 
   const best = await db.product.findMany({
     where: { AND: [buildPickerBestMatchWhere(input.profile, query), { id: { notIn: excludeIds } }] },
