@@ -16,11 +16,13 @@ mock.module('@/lib/auth/server', {
     freshAuthFailureResult: () => null,
   },
 })
+const logged: Array<{ action: string; entityId?: string | null }> = []
 mock.module('@/lib/activity-log', {
-  namedExports: { logActivity: async () => undefined, logActivityPersisted: async () => true, logActivityInTransaction: async () => undefined },
+  namedExports: { logActivity: async (entry: { action: string; entityId?: string | null }) => { logged.push(entry) }, logActivityPersisted: async () => true, logActivityInTransaction: async () => undefined },
 })
 mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
-mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async () => undefined } })
+const pushed: string[][] = []
+mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async (ids: string[]) => { pushed.push(ids) } } })
 
 async function world() {
   config({ path: '.env.local', quiet: true })
@@ -117,6 +119,84 @@ async function releaseSentOrder(w: World, f: Awaited<ReturnType<typeof fixture>>
   return tasks[0]
 }
 
+/** A second warehouse that orders can be allocated from, holding `quantity` of the fixture's product. */
+async function otherSellableWarehouse(w: World, f: Awaited<ReturnType<typeof fixture>>, quantity: number) {
+  const other = await w.db.warehouse.create({ data: { code: `RS-C-${f.tag}`, name: `RS-C-${f.tag}`, type: 'STANDARD', availableForSale: true }, select: { id: true } })
+  await w.db.stockLevel.create({ data: { productId: f.product.id, warehouseId: other.id, quantity, reservedQty: 0 } })
+  const claims = async () => (await w.db.orderAllocation.findMany({ where: { warehouseId: other.id }, select: { orderId: true, qty: true } }))
+    .map((a) => [a.orderId, Number(a.qty)])
+  // Allocations first (the fixture cleanup removes the stock level), then the warehouse itself, so no sellable warehouse is left behind.
+  const remove = async () => {
+    await w.db.orderAllocation.deleteMany({ where: { warehouseId: other.id } })
+    await w.db.stockLevel.deleteMany({ where: { warehouseId: other.id } })
+    await w.db.warehouse.delete({ where: { id: other.id } })
+  }
+  return { id: other.id, claims, remove }
+}
+
+test('after a dispatch releases reservations, the released orders are allocated from other stock at once, oldest first', { skip }, async () => {
+  const w = await world()
+  const f = await fixture(w, [2, 2])
+  const other = await otherSellableWarehouse(w, f, 2)
+  try {
+    const draft = await w.actions.createTransfer(f.from.id, f.to.id, f.line(10), undefined, undefined, {
+      confirmReservedReleases: confirmationOf(await w.actions.createTransfer(f.from.id, f.to.id, f.line(10))),
+    })
+    const asked = await w.actions.dispatchTransfer(draft.transfer!.id)
+    assert.deepEqual(await other.claims(), [], 'nothing is allocated before the dispatch commits')
+    const done = await w.actions.dispatchTransfer(draft.transfer!.id, undefined, { confirmReservedReleases: confirmationOf(asked) })
+    assert.equal(done.success, true, done.message)
+    assert.deepEqual(await other.claims(), [[f.orders[0].id, 2]], 'the older order takes the only stock left')
+  } finally {
+    await other.remove()
+    await f.cleanup()
+  }
+})
+
+test('a system dispatch allocates the released order from other stock but queues no store push', { skip }, async () => {
+  const w = await world()
+  const f = await fixture(w, [1])
+  const other = await otherSellableWarehouse(w, f, 1)
+  try {
+    const draft = await w.actions.createTransfer(f.from.id, f.to.id, f.line(10), undefined, undefined, {
+      confirmReservedReleases: confirmationOf(await w.actions.createTransfer(f.from.id, f.to.id, f.line(10))),
+    })
+    const { mintSystemImportContext } = await import('../../lib/first-load/apply/system-import-capability.ts')
+    pushed.length = 0
+    const done = await w.actions.dispatchTransfer(draft.transfer!.id, mintSystemImportContext({ runId: 'rsv-run', operator: 'rsv-test' }))
+    assert.equal(done.success, true, done.message)
+    assert.deepEqual(await other.claims(), [[f.orders[0].id, 1]])
+    assert.deepEqual(pushed, [])
+  } finally {
+    await other.remove()
+    await f.cleanup()
+  }
+})
+
+test('a failing backorder allocation does not fail the dispatch', { skip }, async () => {
+  const w = await world()
+  const f = await fixture(w, [1])
+  const components = w.db.productComponent as unknown as { findMany: unknown }
+  const findMany = components.findMany
+  const consoleError = mock.method(console, 'error', () => undefined)
+  try {
+    const draft = await w.actions.createTransfer(f.from.id, f.to.id, f.line(10), undefined, undefined, {
+      confirmReservedReleases: confirmationOf(await w.actions.createTransfer(f.from.id, f.to.id, f.line(10))),
+    })
+    const asked = await w.actions.dispatchTransfer(draft.transfer!.id)
+    // The allocator's first read.
+    components.findMany = async () => { throw new Error('allocator down') }
+    const done = await w.actions.dispatchTransfer(draft.transfer!.id, undefined, { confirmReservedReleases: confirmationOf(asked) })
+    assert.equal(done.success, true, done.message)
+    assert.ok(consoleError.mock.calls.some((c) => /allocator down/.test(String(c.arguments[0]))), 'the failure was reached and reported')
+    assert.deepEqual(await f.state(), { onHand: 0, reserved: 0, allocated: [0] })
+  } finally {
+    components.findMany = findMany
+    consoleError.mock.restore()
+    await f.cleanup()
+  }
+})
+
 test('10 on hand with 1 reserved: warned, draft releases nothing, dispatch asks again, then releases exactly the shortfall and moves all 10', { skip }, async () => {
   const w = await world()
   const f = await fixture(w, [1])
@@ -183,13 +263,13 @@ test('the newest order gives way, only as far as needed; a changed set of orders
 test('an order already sent to the warehouse is released with a task, and is not reallocated, amended or sent again until it is done', { skip }, async () => {
   const w = await world()
   const f = await fixture(w, [1])
+  let other: Awaited<ReturnType<typeof otherSellableWarehouse>> | undefined
   try {
     const { id: orderId, ref } = f.orders[0]
     await w.db.wmsOrderPushLink.create({ data: { orderId, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `991-${f.tag}`, externalOrderNumber: `MS-${f.tag}` } })
     await w.db.salesOrder.update({ where: { id: orderId }, data: { paidAt: new Date(), shipFromWarehouseId: f.from.id } })
     // Another sellable warehouse that could serve the order: exactly what must not happen.
-    const other = await w.db.warehouse.create({ data: { code: `RS-C-${f.tag}`, name: `RS-C-${f.tag}`, type: 'STANDARD', availableForSale: true }, select: { id: true } })
-    await w.db.stockLevel.create({ data: { productId: f.product.id, warehouseId: other.id, quantity: 5, reservedQty: 0 } })
+    other = await otherSellableWarehouse(w, f, 5)
     const { createPrismaWmsOrderPushPort } = await import('../../lib/domain/wms/order-push-sweep.ts')
     const { wmsCreateEligibleOrderWhere } = await import('../../lib/domain/wms/create-eligibility.ts')
     const { allocateSalesOrder } = await import('../../lib/domain/sales/allocation-service.ts')
@@ -199,6 +279,8 @@ test('an order already sent to the warehouse is released with a task, and is not
     assert.equal(await sendable(), true, 'control: the order is create-eligible before the transfer')
 
     await releaseSentOrder(w, f, new RegExp(`MS-${f.tag}`))
+    assert.deepEqual(await other.claims(), [], 'the dispatch re-reserved nothing for the held order')
+    assert.equal(logged.filter((l) => l.action === 'backorder_allocation_failed' && l.entityId === orderId).length, 0, 'a held order is not a failure')
 
     assert.equal(await amendable(), false)
     assert.equal(await sendable(), false)
@@ -213,6 +295,7 @@ test('an order already sent to the warehouse is released with a task, and is not
     assert.equal(after.success, true, after.error)
     assert.equal(await w.db.orderAllocation.count({ where: { orderId } }), 1)
   } finally {
+    await other?.remove()
     await f.cleanup()
   }
 })

@@ -677,7 +677,8 @@ const SO_SELECT = {
   wmsOrderPush: { select: { state: true, lastError: true, connector: true, attempts: true, dispatchedCallFloor: true, externalOrderId: true } },
   // Fulfilment summary (status badge): statuses only, no new state.
   shipments: { select: { status: true }, orderBy: { createdAt: 'asc' } },
-  _count: { select: { lines: true } },
+  // `shoppingLinks` above is only the oldest link; any later imported one still makes the order a shop order (awaiting-payment.ts).
+  _count: { select: { lines: true, shoppingLinks: { where: { handLinked: false } } } },
   lines: { select: { cogsBase: true } },
 } as const
 
@@ -728,7 +729,7 @@ function mapSoRow(so: {
   paymentMethodTitle: string | null
   externalCreatedAt: Date | null
   createdAt: Date
-  _count: { lines: number }
+  _count: { lines: number; shoppingLinks: number }
   lines: { cogsBase: unknown }[]
   wmsOrderStatus: {
     connector: string
@@ -834,7 +835,7 @@ function mapSoRow(so: {
     invoicedAt: so.invoicedAt?.toISOString() ?? null,
     accountingInvoiceId: so.accountingInvoiceId,
     paidAt: so.paidAt?.toISOString() ?? null,
-    awaitingPayment: isAwaitingShopPayment({ paidAt: so.paidAt, status: so.status, shopImported: so.shoppingLinks.some((link) => !link.handLinked) }),
+    awaitingPayment: isAwaitingShopPayment({ paidAt: so.paidAt, status: so.status, shopImported: so._count.shoppingLinks > 0 }),
     paymentRemovedForeign: so.paymentRemovedForeign == null ? null : Number(so.paymentRemovedForeign),
     notes: so.notes,
     internalNotes: so.internalNotes,

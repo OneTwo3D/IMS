@@ -3,6 +3,7 @@ import { logActivity } from '@/lib/activity-log'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { enqueueStockSync } from '@/lib/shopping'
 import { selectOrdersNeedingAllocation } from '@/lib/fulfillment/order-allocation-coverage'
+import { MOVED_STOCK_HOLD_REFUSAL } from '@/lib/domain/wms/moved-stock-hold'
 
 const BACKORDER_ELIGIBLE_STATUSES = ['PROCESSING', 'ALLOCATED'] as const
 
@@ -12,6 +13,7 @@ export type BackorderSource =
   | 'purchase_receipt'
   | 'transfer_receive'
   | 'transfer_cancel'
+  | 'transfer_dispatch'
   | 'stock_adjustment'
   | 'customer_return'
 
@@ -27,11 +29,12 @@ export type BackorderSource =
  *
  * Call this after a stock-increase operation and BEFORE enqueueStockSync
  * so the shopping portal sees the post-reservation availability. Errors
- * are logged per-order; never throws.
+ * are logged per-order; never throws. `queueStockSync: false` leaves the storefronts
+ * untouched (a system actor whose outbound pushes are held).
  */
 export async function allocateBackordersForProducts(
   productIds: string[],
-  context: { source: BackorderSource; referenceId?: string; referenceLabel?: string },
+  context: { source: BackorderSource; referenceId?: string; referenceLabel?: string; queueStockSync?: boolean },
 ): Promise<{ orderIds: string[]; allocated: number; skipped: number; errors: number }> {
   const result = { orderIds: [] as string[], allocated: 0, skipped: 0, errors: 0 }
   const directIds = [...new Set(productIds.filter(Boolean))]
@@ -135,6 +138,8 @@ export async function allocateBackordersForProducts(
   const BENIGN_ALLOC_ERRORS = new Set([
     'No stock available for allocation',
     'Order has existing shipments; reallocation refused',
+    // A transfer took this order's stock while the warehouse holds it: held until its operator task is done.
+    MOVED_STOCK_HOLD_REFUSAL,
   ])
   const syncProductIds = new Set<string>()
   const skippedOrders: Array<{ orderId: string; orderRef: string; status: string | null }> = []
@@ -192,7 +197,7 @@ export async function allocateBackordersForProducts(
     }
   }
 
-  if (syncProductIds.size > 0) {
+  if (syncProductIds.size > 0 && context.queueStockSync !== false) {
     try {
       await enqueueStockSync([...syncProductIds], 'IMS_CHANGE')
     } catch (syncError) {
