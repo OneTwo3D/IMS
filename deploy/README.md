@@ -477,7 +477,7 @@ when all is well):
 ```bash
 [ "$(runuser -u ims -- $E git rev-parse HEAD)" = "$sha" ] && echo "at $sha"
 for m in $(grep -oP '^model \K\w+' prisma/schema.prisma); do [ -f "app/generated/prisma/models/$m.ts" ] || echo "stale client: $m is missing"; done
-find app/generated/prisma node_modules -maxdepth 2 -user root | head
+find app/generated/prisma node_modules -user root | head
 ```
 
 To go back, repeat the block with the previous commit in `sha`.

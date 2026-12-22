@@ -8,12 +8,17 @@ The installation must run a release that has the scanner API, goods-in (Stock Co
 
 ## Commands
 
-The commands below run as `ims` from a checkout at the running release, with the application's environment. Never run them as root,
-and never put the database URL on a command line.
+The commands below run as `ims` from a checkout at the running release, with the application's environment. The scripts never run as
+root, and the database URL never goes on a command line.
 
 - Test installation with an `.env` in its checkout: run them there; `ENVFILE=.env`.
 - Production: run them from the [tools checkout](../../deploy/README.md#tools-checkout-on-the-production-host) after updating it.
-  `ENVFILE` is a private (mode 0600) file owned by `ims` that holds the application's `DATABASE_URL` line; remove it afterwards.
+  The environment is in `/etc/ims/ims.env`, which only root can read, so root loads it and hands it to `ims`. Do not copy it to
+  another file. Leave out `--env-file` and wrap each command like this:
+
+  ```bash
+  ( set -a; . /etc/ims/ims.env; set +a; HOME=/tmp/ims-home runuser -p -u ims -- npx tsx scripts/settings-cli.ts get --key mobile_api_enabled )
+  ```
 
 ## Before you start
 
