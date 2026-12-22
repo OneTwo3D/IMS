@@ -30,6 +30,7 @@ export interface ExistingGoodsOrder {
   pricesIncludeVat: boolean
   /** The order-level discount, which the sync never sets. */
   discountAmount: DecimalInput
+  destinationWarehouseId: string | null
   lines: Array<{ productId: string; qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput }>
 }
 
@@ -37,6 +38,8 @@ export interface WantedGoodsOrder {
   supplierName: string
   currency: string
   pricesIncludeVat: boolean
+  /** Null when the Qoblex order names no location: the sync writes none, so a destination set in IMS since is not a difference. */
+  destinationWarehouseId: string | null
   /** The line inputs the sync hands to `createPurchaseOrder`: the price and discount are in the order's own tax convention. */
   lines: Array<{ productId: string; qty: number; unitCostForeign: number; discountAmount: number }>
 }
@@ -50,6 +53,7 @@ export function goodsOrderMismatch(existing: ExistingGoodsOrder, wanted: WantedG
   if ((existing.supplierName ?? '').trim().toLowerCase() !== wanted.supplierName.trim().toLowerCase()) return 'the supplier differs'
   if (existing.currency.trim().toUpperCase() !== wanted.currency.trim().toUpperCase()) return 'the currency differs'
   if (existing.pricesIncludeVat !== wanted.pricesIncludeVat) return 'whether prices include tax differs'
+  if (wanted.destinationWarehouseId && existing.destinationWarehouseId !== wanted.destinationWarehouseId) return 'the destination warehouse differs'
   if (!toDecimal(existing.discountAmount).isZero()) return 'it has an order discount'
   if (existing.lines.length !== wanted.lines.length) return `IMS has ${existing.lines.length} line(s), Qoblex has ${wanted.lines.length}`
   type Row = { productId: string; qty: number; amount: number }

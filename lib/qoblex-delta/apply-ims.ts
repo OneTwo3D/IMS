@@ -165,11 +165,11 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
     async applyNewPurchaseOrder(rec, revision) {
       if (!rec.number || !rec.supplier?.name || rec.supplier.id == null || !rec.currency) return refuse('the purchase order has no number, supplier or currency')
       const wh = rec.location ? await warehouseId(rec.location) : null
-      if (wh && 'error' in wh) return refuse(wh.error)
       // Looked up first: an order that is already there and can no longer be matched needs a person, not another try.
-      const existing = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true, type: true, currency: true, pricesIncludeVat: true, discountAmount: true, supplier: { select: { name: true } }, lines: { select: { productId: true, qty: true, totalForeign: true, taxForeign: true } } } })
+      const existing = await db.purchaseOrder.findUnique({ where: { reference: rec.number }, select: { id: true, status: true, type: true, currency: true, pricesIncludeVat: true, discountAmount: true, destinationWarehouseId: true, supplier: { select: { name: true } }, lines: { select: { productId: true, qty: true, totalForeign: true, taxForeign: true } } } })
       const differs = (what: string) => fail(`IMS already has the purchase order ${rec.number}, but it differs from the Qoblex purchase order as it reads now (${what}): it was not sent or recorded as synced; a person must reconcile it`)
       const cannot = (why: string) => (existing ? differs(why) : refuse(why))
+      if (wh && 'error' in wh) return cannot(wh.error)
       const products = await productsBySku(rec.lines.map((l) => l.sku))
       if (products.missing.length > 0) return cannot(`SKU not in IMS: ${products.missing.slice(0, 10).join(', ')}`)
       if (rec.lines.some((l) => typeof l.cost !== 'number' || !Number.isFinite(l.cost))) return cannot('a PO line has no numeric price: never copied with a zero cost')
@@ -191,7 +191,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
 
       let po: { id: string; status: string }
       if (existing) {
-        const mismatch = goodsOrderMismatch({ ...existing, supplierName: existing.supplier?.name ?? null }, { supplierName: rec.supplier.name, currency: rec.currency, pricesIncludeVat, lines: lineInputs })
+        const mismatch = goodsOrderMismatch({ ...existing, supplierName: existing.supplier?.name ?? null }, { supplierName: rec.supplier.name, currency: rec.currency, pricesIncludeVat, destinationWarehouseId: wh?.id ?? null, lines: lineInputs })
         if (mismatch) return differs(mismatch)
         po = existing
       } else {
