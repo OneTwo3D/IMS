@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import bcrypt from 'bcryptjs'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
@@ -46,15 +47,17 @@ export async function signInOperator(
     throw new MobileApiError(400, 'invalid', 'userId must be the id of a user from the list.')
   }
 
+  // Names the count this attempt takes in each bucket, so that a success gives back its own and not another attempt's.
+  const reservationId = randomUUID()
   const deviceKey = pinRateLimitKey(ctx.deviceId)
-  const deviceLimit = await checkRateLimit(deviceKey, PIN_RATE_LIMIT.max, PIN_RATE_LIMIT.windowMs, { failClosed: true })
+  const deviceLimit = await checkRateLimit(deviceKey, PIN_RATE_LIMIT.max, PIN_RATE_LIMIT.windowMs, { failClosed: true, reservationId })
   if (!deviceLimit.allowed) throw tooManyPins()
 
   const targetId = userId ?? (await db.mobileDevice.findUniqueOrThrow({ where: { id: ctx.deviceId }, select: { userId: true } })).userId
   const userKey = pinUserRateLimitKey(targetId)
-  const userLimit = await checkRateLimit(userKey, PIN_USER_RATE_LIMIT.max, PIN_USER_RATE_LIMIT.windowMs, { failClosed: true })
+  const userLimit = await checkRateLimit(userKey, PIN_USER_RATE_LIMIT.max, PIN_USER_RATE_LIMIT.windowMs, { failClosed: true, reservationId })
   if (!userLimit.allowed) {
-    await releaseRateLimit(deviceKey) // no PIN was checked
+    await releaseRateLimit(deviceKey, reservationId) // no PIN was checked
     throw tooManyPins()
   }
 
@@ -86,8 +89,8 @@ export async function signInOperator(
     throw new MobileApiError(401, 'unauthorized', 'Incorrect PIN.')
   }
 
-  await releaseRateLimit(deviceKey)
-  await releaseRateLimit(userKey)
+  await releaseRateLimit(deviceKey, reservationId)
+  await releaseRateLimit(userKey, reservationId)
   await logActivity({
     entityType: 'USER', entityId: user.id, action: 'mobile_operator_signed_in', tag: 'auth',
     description: `${user.name} signed in on scanner ${ctx.deviceName}`,

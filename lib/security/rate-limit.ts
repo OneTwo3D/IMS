@@ -7,10 +7,11 @@ export type RateLimitResult = {
 }
 
 export type RateLimitBackend = {
-  check(key: string, max?: number, windowMs?: number): Promise<RateLimitResult>
+  /** `reservationId` (unique per attempt) names the count this call takes, so that `release` can give back that one. */
+  check(key: string, max?: number, windowMs?: number, reservationId?: string): Promise<RateLimitResult>
   clear(key: string): Promise<void>
-  /** Takes the newest count back out of a bucket. */
-  release(key: string): Promise<void>
+  /** Takes the count reserved as `reservationId` back out of a bucket. */
+  release(key: string, reservationId: string): Promise<void>
 }
 
 export type RateLimitBackendName = 'memory' | 'redis'
@@ -81,6 +82,8 @@ export type CheckRateLimitOptions = {
    * rate-limit backend outage cannot silently disable brute-force protection.
    */
   failClosed?: boolean
+  /** A unique id for this attempt. Needed to give the count back with `releaseRateLimit`. */
+  reservationId?: string
 }
 
 export async function checkRateLimit(
@@ -91,7 +94,7 @@ export async function checkRateLimit(
 ): Promise<RateLimitResult> {
   try {
     const backend = await getRateLimitBackend()
-    return await backend.check(key, max, windowMs)
+    return await backend.check(key, max, windowMs, options.reservationId)
   } catch (error) {
     await logRateLimitBackendFailure('check', error)
     if (options.failClosed) {
@@ -111,13 +114,14 @@ export async function clearRateLimit(key: string): Promise<void> {
 }
 
 /**
- * Give one count back: for a bucket that counts FAILURES, whose count had to be taken before the outcome was known. The
- * other counts stay, unlike `clearRateLimit`. If it fails, the count stays.
+ * Give one count back: for a bucket that counts FAILURES, whose count had to be taken before the outcome was known. It is the
+ * count taken with `reservationId`, so the other counts keep their own times; unlike `clearRateLimit` they all stay. If it
+ * fails, the count stays.
  */
-export async function releaseRateLimit(key: string): Promise<void> {
+export async function releaseRateLimit(key: string, reservationId: string): Promise<void> {
   try {
     const backend = await getRateLimitBackend()
-    await backend.release(key)
+    await backend.release(key, reservationId)
   } catch (error) {
     await logRateLimitBackendFailure('release', error)
   }
