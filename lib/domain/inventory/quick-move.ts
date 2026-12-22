@@ -113,6 +113,41 @@ export async function findCommittedQuickMove(input: QuickMoveInput): Promise<Qui
   return answerFromExisting({ ...input, requestKey: input.requestKey.trim() }, normaliseLines(input.lines))
 }
 
+/**
+ * The work that follows a committed quick move. Never throws. Books and logs nothing for the move itself.
+ *
+ * Also run when the same request is repeated, because the first attempt may have stopped between its commit and here. As for stock
+ * adjustments (stock-adjustment-followups.ts), each step reads CURRENT stock under its own locks and does nothing when there is
+ * nothing left to do, so a repeat may also arrive while the first attempt is still in here.
+ */
+export async function runQuickMoveFollowUps(move: {
+  transferId: string
+  reference: string
+  fromWarehouseId: string
+  productIds: string[]
+}): Promise<void> {
+  const { transferId, reference, fromWarehouseId, productIds } = move
+  const label = `quick move ${reference}`
+  try {
+    await releaseOverallocations(
+      productIds.map((productId) => ({ productId, warehouseId: fromWarehouseId })),
+      { source: 'transfer_dispatch', referenceId: transferId, referenceLabel: label },
+    )
+  } catch (rebalanceError) {
+    console.error(rebalanceError)
+  }
+  try {
+    await allocateBackordersForProducts(productIds, { source: 'transfer_receive', referenceId: transferId, referenceLabel: label })
+  } catch (allocError) {
+    console.error(allocError)
+  }
+  try {
+    await enqueueStockSync(productIds, 'IMS_CHANGE')
+  } catch (syncError) {
+    console.error(syncError)
+  }
+}
+
 export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult> {
   const requestKey = typeof input.requestKey === 'string' ? input.requestKey.trim() : ''
   if (!requestKey) return { ok: false, code: 'refused', message: 'A request key is required.' }
@@ -123,10 +158,17 @@ export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult>
   const lines = normaliseLines(input.lines)
   if (lines.length === 0) return { ok: false, code: 'refused', message: 'Add at least one product with a quantity.' }
   const normalised: QuickMoveInput = { ...input, requestKey }
+  const productIds = lines.map((l) => l.productId)
+  const followUps = (moved: { transferId: string; reference: string }) =>
+    runQuickMoveFollowUps({ ...moved, fromWarehouseId: input.fromWarehouseId, productIds })
 
   // A repeat of an earlier request is answered before anything is validated, so a retry never fails on state the first call changed.
   const earlier = await answerFromExisting(normalised, lines)
-  if (earlier) return earlier
+  if (earlier) {
+    // The first attempt may have stopped after its commit, before this.
+    if (earlier.ok) await followUps(earlier)
+    return earlier
+  }
 
   const warehouses = await db.warehouse.findMany({
     where: { id: { in: [input.fromWarehouseId, input.toWarehouseId] } },
@@ -179,7 +221,10 @@ export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult>
       if (uniqueViolationTargetsField(e, ['request_key', 'requestKey'])) {
         // A concurrent call with the same key committed first (or this one did and its reply was lost): compare, never move twice.
         const answer = await answerFromExisting(normalised, lines)
-        if (answer) return answer
+        if (answer) {
+          if (answer.ok) await followUps(answer)
+          return answer
+        }
       }
       if (attempt < MAX_REFERENCE_ATTEMPTS && uniqueViolationTargetsField(e, 'reference')) continue
       console.error(e)
@@ -188,26 +233,7 @@ export async function quickMove(input: QuickMoveInput): Promise<QuickMoveResult>
   }
   if (!created) return { ok: false, code: 'refused', message: 'Failed to move stock.' }
 
-  const productIds = lines.map((l) => l.productId)
-  const label = `quick move ${created.reference}`
-  try {
-    await releaseOverallocations(
-      productIds.map((productId) => ({ productId, warehouseId: input.fromWarehouseId })),
-      { source: 'transfer_dispatch', referenceId: created.id, referenceLabel: label },
-    )
-  } catch (rebalanceError) {
-    console.error(rebalanceError)
-  }
-  try {
-    await allocateBackordersForProducts(productIds, { source: 'transfer_receive', referenceId: created.id, referenceLabel: label })
-  } catch (allocError) {
-    console.error(allocError)
-  }
-  try {
-    await enqueueStockSync(productIds, 'IMS_CHANGE')
-  } catch (syncError) {
-    console.error(syncError)
-  }
+  await followUps({ transferId: created.id, reference: created.reference })
   await logActivity({
     entityType: 'STOCK_TRANSFER',
     entityId: created.id,

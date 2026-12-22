@@ -241,10 +241,14 @@ export async function bulkAdjustStock(
     && valid[0].qty < 0
     && (await getSettingValue('stock_adjustment_release_reserved')) === 'true'
 
+  // The lines this call booked; on a repeat of the submission there are none.
+  let booked: typeof valid = []
+
   try {
     await db.$transaction(async (tx) => {
+      booked = []
       for (const line of valid) {
-        await applyStockAdjustment({
+        const applied = await applyStockAdjustment({
           tx,
           releaseReservedForRemoval,
           productId: line.productId,
@@ -264,6 +268,7 @@ export async function bulkAdjustStock(
           // removing/reordering a line on retry can't shift a key onto another line.
           idempotencyToken: idempotencyToken ? `${idempotencyToken}.${line.lineId}` : undefined,
         })
+        if (!applied.replayed) booked.push(line)
       }
     }, STOCK_TX_OPTIONS)
 
@@ -310,16 +315,19 @@ export async function bulkAdjustStock(
       await logStockSideEffectFailure('stock_sync_enqueue', syncError)
     }
 
+    // Nothing was written now, so there is nothing to log again.
+    if (booked.length === 0) return { success: true, count: valid.length }
+
     await logActivity({
       entityType: 'STOCK_ADJUSTMENT',
       action: 'bulk_adjusted',
       tag: 'stock',
-      description: `Bulk adjusted stock for ${valid.length} products`,
+      description: `Bulk adjusted stock for ${booked.length} products`,
       // 27f9: record per-line detail so a bulk adjustment is auditable line-by-line
       // (which product/warehouse/qty), not just an opaque "N products" summary.
       metadata: {
-        lineCount: valid.length,
-        lines: valid.map((l) => ({ productId: l.productId, warehouseId: l.warehouseId, qty: l.qty, reasonId: l.reasonId || null })),
+        lineCount: booked.length,
+        lines: booked.map((l) => ({ productId: l.productId, warehouseId: l.warehouseId, qty: l.qty, reasonId: l.reasonId || null })),
       },
     })
 
