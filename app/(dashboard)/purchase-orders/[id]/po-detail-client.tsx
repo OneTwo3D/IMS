@@ -43,6 +43,7 @@ import type {
 } from '@/lib/connectors/wms/asn-types'
 import { createWmsPurchaseOrderAsn } from '@/app/actions/wms-asn'
 import { AsnBookedInRecheck } from '@/components/wms/asn-booked-in-recheck'
+import { AsnReservationRetire } from '@/components/wms/asn-reservation-retire'
 import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
 import { getTrackingUrl } from '@/lib/tracking'
 import { buildRfqMailtoLink } from '@/lib/domain/purchasing/rfq-mailto'
@@ -2684,6 +2685,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     </TableCell>
                     {wmsAsnState.canManage && (
                       <TableCell className="text-right">
+                        {asn.canRetireReservation ? (
+                          <AsnReservationRetire asnMapId={asn.id} connectorLabel={wmsAsnState.connectorLabel} isAdmin={isAdmin} />
+                        ) : (
                         <AsnBookedInRecheck
                           externalAsnId={asn.externalAsnId}
                           lastCallbackAt={asn.lastCallbackAt}
@@ -2692,6 +2696,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                           canCloseShort={asn.status === 'PARTIALLY_BOOKED_IN'}
                           isAdmin={isAdmin}
                         />
+                        )}
                       </TableCell>
                     )}
                   </TableRow>

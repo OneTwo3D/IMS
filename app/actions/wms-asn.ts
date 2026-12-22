@@ -201,6 +201,22 @@ export async function closeWmsAsnShort(
 }
 
 /**
+ * Retire a purchase-order ASN reservation no create can reconcile. The gate is the delegate's own
+ * (mintsoft-sync.ts:retireMintsoftPurchaseOrderAsnReservation -> requirePermission('purchasing.receive')).
+ */
+export async function retireWmsAsnReservation(
+  asnMapId: unknown,
+  reason: unknown,
+  options?: { confirmNotInWarehouse?: unknown },
+): Promise<{ success: boolean; error?: string; message?: string; needsConfirmation?: boolean }> {
+  await requirePermission('purchasing.receive')
+  const resolved = await resolveWmsAsn()
+  if (!resolved.actions) return asnUnavailable(resolved)
+  if (!resolved.actions.retireAsnReservation) return { success: false, error: 'This warehouse connector does not support retiring an ASN reservation.' }
+  return resolved.actions.retireAsnReservation(asnMapId, reason, options)
+}
+
+/**
  * Mark / un-mark a remote ASN as warehouse-made (not created by IMS) so it stops blocking ASN creation for ONE order. The delegate
  * (mintsoft-sync.ts: mark/unmark…AsnForeign) takes the gate of the ASN create it unblocks, repeated here for the reason the recheck
  * above gives: a dispatcher is an endpoint in its own right.
