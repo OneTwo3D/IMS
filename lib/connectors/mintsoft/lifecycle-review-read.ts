@@ -39,6 +39,8 @@ export class MintsoftReviewRefused extends Error {}
 export class MintsoftReviewFailed extends Error {}
 
 export interface MintsoftReviewConfig extends MintsoftPackCredentials {
+  /** Required here (the pack's own credentials may have none). */
+  clientId: string
   warehouseIds: string[]
 }
 
