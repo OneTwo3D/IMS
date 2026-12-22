@@ -51,12 +51,12 @@ export async function createPairingCode(): Promise<
 }
 
 export async function listMobileDevices(): Promise<
-  { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null }[]
+  { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean }[]
 > {
   await requireAdmin()
   const devices = await db.mobileDevice.findMany({
     orderBy: [{ revokedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
-    select: { id: true, name: true, lastSeenAt: true, revokedAt: true, user: { select: { name: true } } },
+    select: { id: true, name: true, lastSeenAt: true, revokedAt: true, requirePin: true, user: { select: { name: true } } },
   })
   return devices.map((device) => ({
     id: device.id,
@@ -64,6 +64,7 @@ export async function listMobileDevices(): Promise<
     pairedBy: device.user.name,
     lastSeenAt: device.lastSeenAt?.toISOString() ?? null,
     revokedAt: device.revokedAt?.toISOString() ?? null,
+    requirePin: device.requirePin,
   }))
 }
 
@@ -81,6 +82,39 @@ export async function revokeMobileDevice(id: string): Promise<{ ok: boolean } | 
       await logActivity({
         entityType: 'USER', entityId: session.user.id, action: 'mobile_device_revoked', tag: 'auth',
         description: `Revoked scanner ${device.name}`, metadata: { deviceId: device.id }, userId: session.user.id,
+      })
+    }
+    revalidatePath('/settings/devices')
+    return { ok: true }
+  } catch (error) {
+    const failure = freshFailure(error)
+    if (failure) return failure
+    throw error
+  }
+}
+
+/**
+ * Turn "Ask for a PIN" on or off for one scanner; it applies from the scanner's next request. Any change also ends the
+ * operator session on it, so nothing signed in beforehand survives into the new setting. Setting the current value is a no-op.
+ */
+export async function setMobileDeviceRequirePin(id: string, requirePin: boolean): Promise<{ ok: boolean } | FreshAuthFailure> {
+  try {
+    const session = await requireFreshAdmin()
+    if (typeof id !== 'string' || typeof requirePin !== 'boolean') return { ok: false }
+    const device = await db.mobileDevice.findUnique({ where: { id }, select: { id: true, name: true, revokedAt: true, requirePin: true } })
+    if (!device || device.revokedAt) return { ok: false }
+    // Conditional on the old value, so of two identical concurrent changes only one is applied and logged.
+    const changed = await db.mobileDevice.updateMany({
+      where: { id, revokedAt: null, requirePin: !requirePin },
+      data: { requirePin, operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null },
+    })
+    if (changed.count > 0) {
+      await logActivity({
+        entityType: 'USER', entityId: session.user.id, action: 'mobile_device_require_pin_changed', tag: 'auth',
+        level: requirePin ? 'INFO' : 'WARNING',
+        description: `Turned "Ask for a PIN" ${requirePin ? 'on' : 'off'} for scanner ${device.name}`,
+        metadata: { deviceId: device.id, deviceName: device.name, requirePin: { from: !requirePin, to: requirePin } },
+        userId: session.user.id,
       })
     }
     revalidatePath('/settings/devices')

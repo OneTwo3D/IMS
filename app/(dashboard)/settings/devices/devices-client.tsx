@@ -4,14 +4,16 @@ import { useEffect, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { Loader2, QrCode } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
-import { createPairingCode, revokeMobileDevice, setMobilePin } from '@/app/actions/mobile-devices'
+import { createPairingCode, revokeMobileDevice, setMobileDeviceRequirePin, setMobilePin } from '@/app/actions/mobile-devices'
 import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 
-type DeviceRow = { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null }
+type DeviceRow = { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean }
 type Pairing = { code: string; qrDataUrl: string; expiresAt: string }
 
 export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; apiEnabled: boolean }) {
@@ -24,6 +26,7 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
   const [error, setError] = useState('')
   const [pin, setPin] = useState('')
   const [pinMessage, setPinMessage] = useState('')
+  const [pinOffDevice, setPinOffDevice] = useState<DeviceRow | null>(null)
 
   useEffect(() => {
     if (!pairing) return
@@ -53,6 +56,13 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
     router.refresh()
   })
 
+  const changeRequirePin = (id: string, requirePin: boolean) => startTransition(async () => {
+    setError('')
+    const result = await runFresh(() => setMobileDeviceRequirePin(id, requirePin))
+    if (!result.ok) setError('Could not change the PIN setting.')
+    router.refresh()
+  })
+
   const onSetPin = () => startTransition(async () => {
     setPinMessage('')
     const result = await runFresh(() => setMobilePin(pin))
@@ -65,6 +75,24 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
   return (
     <div className="space-y-8">
       {stepUpDialog}
+      <ConfirmDialog
+        open={pinOffDevice !== null}
+        onOpenChange={(open) => { if (!open) setPinOffDevice(null) }}
+        title={`Stop asking for a PIN on ${pinOffDevice?.name ?? ''}?`}
+        description={
+          <>
+            <p>Anyone holding this scanner will be able to book and scrap stock in {pinOffDevice?.pairedBy}&apos;s name, without a PIN.</p>
+            <p>It acts with at most the Warehouse role. You can switch the PIN back on at any time.</p>
+          </>
+        }
+        confirmLabel="Turn PIN off"
+        destructive
+        onConfirm={() => {
+          const device = pinOffDevice
+          setPinOffDevice(null)
+          if (device) changeRequirePin(device.id, false)
+        }}
+      />
       {!apiEnabled && (
         <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100">
           The scanner API is switched off, so scanners cannot pair or connect yet. It is turned on by an administrator with the command line (mobile_api_enabled).
@@ -100,12 +128,13 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
               <TableHead>Paired by</TableHead>
               <TableHead>Last seen</TableHead>
               <TableHead>Status</TableHead>
+              <TableHead>Ask for a PIN</TableHead>
               <TableHead />
             </TableRow>
           </TableHeader>
           <TableBody>
             {devices.length === 0 && (
-              <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground">No scanners paired yet.</TableCell></TableRow>
+              <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground">No scanners paired yet.</TableCell></TableRow>
             )}
             {devices.map((device) => (
               <TableRow key={device.id}>
@@ -113,6 +142,16 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
                 <TableCell>{device.pairedBy}</TableCell>
                 <TableCell>{device.lastSeenAt ? formatDateTime(device.lastSeenAt) : 'Never'}</TableCell>
                 <TableCell>{device.revokedAt ? `Revoked ${formatDateTime(device.revokedAt)}` : 'Active'}</TableCell>
+                <TableCell>
+                  {!device.revokedAt && (
+                    <Switch
+                      aria-label={`Ask for a PIN on ${device.name}`}
+                      checked={device.requirePin}
+                      disabled={pending}
+                      onCheckedChange={(next) => { if (next) changeRequirePin(device.id, true); else setPinOffDevice(device) }}
+                    />
+                  )}
+                </TableCell>
                 <TableCell className="text-right">
                   {!device.revokedAt && (
                     <Button variant="outline" size="sm" disabled={pending} onClick={() => onRevoke(device.id)}>Revoke</Button>
@@ -127,7 +166,7 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
       <section className="max-w-sm space-y-3">
         <h2 className="text-lg font-medium">Set scanner PIN</h2>
         <p className="text-sm text-muted-foreground">
-          With a PIN you can sign in on a scanner you paired and act with your own role instead of the scanner default (Warehouse). 6 to 12 digits, not all the same and not a straight run. Setting a new PIN signs you out of scanners.
+          With a PIN you can sign in on a scanner you paired and act with your own role instead of the scanner default (Warehouse). A scanner with "Ask for a PIN" off ignores PIN sign-in. 6 to 12 digits, not all the same and not a straight run. Setting a new PIN signs you out of scanners.
         </p>
         <Label htmlFor="mobile-pin">New PIN</Label>
         <Input id="mobile-pin" type="password" inputMode="numeric" autoComplete="new-password" value={pin} onChange={(event) => setPin(event.target.value)} />
