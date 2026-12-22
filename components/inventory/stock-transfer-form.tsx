@@ -8,6 +8,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { createTransfer } from '@/app/actions/transfers'
+import { ReservedStockDialog, confirmedReleasesOf } from '@/components/inventory/reserved-stock-dialog'
+import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
@@ -33,19 +35,22 @@ export function StockTransferForm({ productId, sku, productName, warehouses, sto
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
+  const [reserved, setReserved] = useState<ReservedStockWarning | null>(null)
 
   const at = (warehouseId: string) => stockLevels.find((s) => s.warehouseId === warehouseId)
   const availableAtFrom = Number(at(fromId)?.availableQty ?? 0)
 
-  async function handleSave() {
+  async function handleSave(confirmReservedReleases?: ConfirmedRelease[]) {
     setError(null)
     setDone(null)
     const quantity = Number(qty)
     if (!(quantity > 0)) { setError('Enter a quantity greater than zero.'); return }
     if (fromId === toId) { setError('Source and destination warehouses must be different.'); return }
     setSaving(true)
-    const res = await createTransfer(fromId, toId, [{ productId, sku, productName, qty: quantity }], notes)
+    const res = await createTransfer(fromId, toId, [{ productId, sku, productName, qty: quantity }], notes, undefined, { confirmReservedReleases })
     setSaving(false)
+    setReserved(res.needsReservedConfirm ?? null)
+    if (res.needsReservedConfirm) return
     if (res.success && res.transfer) {
       setDone(`Draft transfer ${res.transfer.reference} created. Send it from the Transfers page.`)
       setQty('')
@@ -58,6 +63,7 @@ export function StockTransferForm({ productId, sku, productName, warehouses, sto
 
   return (
     <div className="space-y-3">
+      <ReservedStockDialog warning={reserved} confirmLabel="Save draft" pending={saving} onCancel={() => setReserved(null)} onConfirm={(w) => { void handleSave(confirmedReleasesOf(w)) }} />
       <div className="grid grid-cols-1 gap-3">
         <div className="space-y-1.5">
           <Label className="text-sm" htmlFor="stock-transfer-from">From warehouse</Label>
@@ -99,7 +105,7 @@ export function StockTransferForm({ productId, sku, productName, warehouses, sto
 
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {done && <p role="status" className="text-sm text-green-600 dark:text-green-400">{done}</p>}
-      <Button type="button" size="sm" className="w-full" onClick={handleSave} disabled={saving}>
+      <Button type="button" size="sm" className="w-full" onClick={() => { void handleSave() }} disabled={saving}>
         {saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}
         Save as Draft
       </Button>

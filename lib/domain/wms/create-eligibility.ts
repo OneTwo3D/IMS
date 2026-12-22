@@ -1,4 +1,5 @@
 import type { Prisma } from '@/app/generated/prisma/client'
+import { OPEN_MOVED_STOCK_TASK } from '@/lib/domain/wms/moved-stock-hold'
 
 /**
  * ONE PREDICATE FOR "MAY THE PUSH SWEEP CREATE A WAREHOUSE ORDER FOR THIS SALES ORDER?"
@@ -57,6 +58,8 @@ export const WMS_CREATE_ELIGIBLE_ORDER_FENCES = {
   // o3d-hqvrp.92: the order was first seen already completed / refunded, i.e. settled outside IMS. Never pushed to a warehouse, whatever
   // status it is in at the moment a sweep looks (it is PROCESSING until the despatch it reports has been booked).
   outsideImsFulfilmentAt: null,
+  // A transfer took this order's reserved units while the warehouse may already hold it: not sent (again) until a person has dealt with it there.
+  wmsOperatorTasks: { none: OPEN_MOVED_STOCK_TASK },
 } satisfies Prisma.SalesOrderWhereInput
 
 /**

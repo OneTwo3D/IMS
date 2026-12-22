@@ -356,6 +356,8 @@ export async function releaseReservationsForRemovalInTx(
   item: RebalanceItem,
   removeQty: number,
   context: { source: RebalanceSource; referenceId?: string; referenceLabel?: string },
+  // Only these orders may be released (the caller has locked them already, and left out any it must not touch).
+  onlyOrderIds?: string[],
 ): Promise<RebalanceTxOutcome> {
   const none: RebalanceTxOutcome = { releases: [], skipped: 0 }
   if (!(removeQty > 0)) return none
@@ -368,7 +370,7 @@ export async function releaseReservationsForRemovalInTx(
     select: { orderId: true },
   })
   if (preAllocs.length === 0) return none
-  const candidateOrderIds = [...new Set(preAllocs.map((a) => a.orderId))]
+  const candidateOrderIds = onlyOrderIds ?? [...new Set(preAllocs.map((a) => a.orderId))]
   const outcome = await releaseOverallocationsForItemInTx(tx, item, context, candidateOrderIds, removeQty)
   for (const entry of outcome.releases) {
     await tx.activityLog.create({

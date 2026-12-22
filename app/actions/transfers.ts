@@ -24,6 +24,12 @@ import {
   transferLineOutstandingQty,
   type TransferLineLandedQty,
 } from '@/lib/domain/inventory/transfer-landed-quantity'
+import {
+  previewReservedRelease,
+  TransferNeedsReservedConfirmation,
+  warningMatches,
+} from '@/lib/domain/inventory/transfer-reserved-release'
+import type { ConfirmedRelease, ReservedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 import { validateSkipWmsGoodsIn } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { lockWmsAsnLineMapsForTransferLines } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { closeTransferAsnsForDispatchCancel, describeClosedTransferAsns, TransferAsnBlocksDispatchCancelError, type ClosedTransferAsn } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
@@ -103,6 +109,10 @@ export type TransferResult = {
   success?: boolean
   message?: string
   transfer?: TransferRow
+  /** Set (with `message`, and no `success`) when the units are on hand but reserved: show it and send the releases back to confirm. Nothing was changed. */
+  needsReservedConfirm?: ReservedStockWarning
+  /** What a dispatch released. */
+  releasedReservations?: ReservedRelease[]
 }
 
 // ---------------------------------------------------------------------------
@@ -120,6 +130,8 @@ async function validateTransferAvailability(
   tx: Prisma.TransactionClient,
   fromWarehouseId: string,
   lines: TransferLine[],
+  // Products whose reserved units a confirmed transfer may take at dispatch: for these the limit is what is on hand. Nothing is released here.
+  releasableProductIds: ReadonlySet<string> = new Set(),
 ) {
   const requestedByProduct = new Map<string, { qty: number; sku: string }>()
   for (const line of lines) {
@@ -146,7 +158,8 @@ async function validateTransferAvailability(
       where: { productId_warehouseId: { productId, warehouseId: fromWarehouseId } },
       select: { quantity: true, reservedQty: true },
     })
-    const available = level ? Number(level.quantity) - Number(level.reservedQty) : 0
+    const reserved = releasableProductIds.has(productId) ? 0 : Number(level?.reservedQty ?? 0)
+    const available = level ? Number(level.quantity) - reserved : 0
     if (available < requested.qty) {
       throw new Error(`Insufficient stock for ${requested.sku}: ${available} available, ${requested.qty} requested`)
     }
@@ -231,6 +244,18 @@ export async function getTransfers(limit = 200): Promise<TransferRow[]> {
   return mapRows(rows)
 }
 
+/** The draft-saving side of the confirmation: the warning to answer with, or the products a save may let through. */
+async function checkReservedForDraft(
+  fromWarehouseId: string,
+  lines: TransferLine[],
+  confirmed: ConfirmedRelease[] | 'any',
+): Promise<{ warning: ReservedStockWarning } | { releasable: ReadonlySet<string> }> {
+  const warning = await previewReservedRelease(fromWarehouseId, lines, STOCK_TX_OPTIONS)
+  if (!warning) return { releasable: new Set() }
+  if (confirmed !== 'any' && !warningMatches(confirmed, warning)) return { warning }
+  return { releasable: new Set(warning.shortfalls.map((s) => s.productId)) }
+}
+
 // ---------------------------------------------------------------------------
 // Create (Draft)
 // ---------------------------------------------------------------------------
@@ -250,7 +275,11 @@ async function logSkipWmsGoodsIn(transferId: string, row: Pick<TransferRow, 'ref
  * `skipWmsGoodsIn`: book the move in IMS without raising a goods-in notice (ASN) in the warehouse system, because the units are already in the
  * destination warehouse system. Only from a binding's returns warehouse into that binding's warehouse (see lib/domain/wms/transfer-skip-goods-in.ts).
  */
-export type TransferOptions = { skipWmsGoodsIn?: boolean }
+export type TransferOptions = {
+  skipWmsGoodsIn?: boolean
+  /** The reservation releases the operator confirmed (see `needsReservedConfirm`). */
+  confirmReservedReleases?: ConfirmedRelease[]
+}
 
 export async function createTransfer(
   fromWarehouseId: string,
@@ -311,8 +340,17 @@ export async function createTransfer(
     // pre-checked and a clash should surface).
     const useAutoReference = !reference?.trim()
     const maxAttempts = useAutoReference ? 5 : 1
+    const reservedCheck = await checkReservedForDraft(
+      fromWarehouseId,
+      validLines,
+      system?.systemImportToken === SYSTEM_IMPORT ? 'any' : options?.confirmReservedReleases ?? [],
+    )
+    if ('warning' in reservedCheck) {
+      return { message: new TransferNeedsReservedConfirmation(reservedCheck.warning).message, needsReservedConfirm: reservedCheck.warning }
+    }
+
     const createOnce = () => db.$transaction(async (tx) => {
-      await validateTransferAvailability(tx, fromWarehouseId, validLines)
+      await validateTransferAvailability(tx, fromWarehouseId, validLines, reservedCheck.releasable)
       return tx.stockTransfer.create({
         data: {
           reference: reference?.trim() || makeReference(),
@@ -428,12 +466,17 @@ export async function updateTransferDraft(
     if (!existing) return { message: 'Transfer not found.' }
     if (existing.status !== 'DRAFT') return { message: 'Only draft transfers can be edited.' }
 
+    const reservedCheck = await checkReservedForDraft(fromWarehouseId, validLines, options?.confirmReservedReleases ?? [])
+    if ('warning' in reservedCheck) {
+      return { message: new TransferNeedsReservedConfirmation(reservedCheck.warning).message, needsReservedConfirm: reservedCheck.warning }
+    }
+
     await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
       const lockedTransfer = await tx.stockTransfer.findUnique({ where: { id }, select: { status: true } })
       if (!lockedTransfer) throw new Error('Transfer not found.')
       if (lockedTransfer.status !== 'DRAFT') throw new Error('Only draft transfers can be edited.')
-      await validateTransferAvailability(tx, fromWarehouseId, validLines)
+      await validateTransferAvailability(tx, fromWarehouseId, validLines, reservedCheck.releasable)
       await tx.stockTransferLine.deleteMany({ where: { transferId: id } })
       await tx.stockTransfer.update({
         where: { id },
@@ -503,14 +546,26 @@ export async function updateTransferDraft(
 // Dispatch (DRAFT → IN_TRANSIT): books stock out of source warehouse
 // ---------------------------------------------------------------------------
 
-export async function dispatchTransfer(id: string, system?: SystemImportContext): Promise<TransferResult> {
+export async function dispatchTransfer(
+  id: string,
+  system?: SystemImportContext,
+  confirm?: { confirmReservedReleases?: ConfirmedRelease[] },
+): Promise<TransferResult> {
   try {
     if (system?.systemImportToken !== SYSTEM_IMPORT) await requirePermission('stock_control.transfer')
-    await db.$transaction((tx) => dispatchTransferInTx(tx, id), STOCK_TX_OPTIONS)
+    // A system actor records a move that has already happened, so it confirms for itself; anyone else must send back the releases they were shown.
+    const reservedStock = system?.systemImportToken === SYSTEM_IMPORT
+      ? { acceptAny: true as const }
+      : { confirmed: confirm?.confirmReservedReleases ?? [] }
+    const released = await db.$transaction((tx) => dispatchTransferInTx(tx, id, { reservedStock }), STOCK_TX_OPTIONS)
 
     if (system?.systemImportToken !== SYSTEM_IMPORT) {
       revalidatePath('/stock-control/transfers')
       revalidatePath('/inventory')
+      if (released.length > 0) {
+        revalidatePath('/sales')
+        for (const orderId of new Set(released.map((r) => r.orderId))) revalidatePath(`/sales/${orderId}`)
+      }
     }
 
     const dispatched = await db.stockTransfer.findUnique({
@@ -556,8 +611,10 @@ export async function dispatchTransfer(id: string, system?: SystemImportContext)
       console.error(syncError)
     }
 
-    return { success: true }
+    return released.length > 0 ? { success: true, releasedReservations: released } : { success: true }
   } catch (e: unknown) {
+    // Not a failure: nothing changed, and the operator is asked.
+    if (e instanceof TransferNeedsReservedConfirmation) return { message: e.message, needsReservedConfirm: e.warning }
     console.error(e)
     const msg = toInventoryConstraintMessage(e, 'Failed to dispatch transfer.')
 

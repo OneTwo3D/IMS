@@ -36,6 +36,8 @@ import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { SkipGoodsInField, SkipGoodsInNote, qualifiesForSkipGoodsIn, type SkipGoodsInPair } from './skip-goods-in-field'
 import { ProductThumb } from '@/components/inventory/product-thumb'
+import { ReservedStockDialog, confirmedReleasesOf } from '@/components/inventory/reserved-stock-dialog'
+import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { StatusBadge } from '@/components/ui/status-badge'
 
@@ -97,6 +99,7 @@ function EditDraftForm({
   const [searchFocused, setSearchFocused] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [reserved, setReserved] = useState<ReservedStockWarning | null>(null)
 
   // The search runs on the server (debounced); the stock of each match arrives with it and is kept for the lines.
   const picker = useProductPickerSearch('stock-transfer', search, { stockLevels: initialStockLevels, limit: 8 })
@@ -109,14 +112,16 @@ function EditDraftForm({
     setSearch('')
   }
 
-  async function handleSave() {
+  async function handleSave(confirmReservedReleases?: ConfirmedRelease[]) {
     setError(null)
     const valid = lines.filter((l) => l.qty > 0)
     if (valid.length === 0) { setError('Add at least one product with qty > 0.'); return }
     if (fromId === toId) { setError('Warehouses must be different.'); return }
     setSaving(true)
-    const res = await updateTransferDraft(transfer.id, fromId, toId, valid, notes, { skipWmsGoodsIn: skipGoodsIn && qualifiesForSkipGoodsIn(skipGoodsInPairs, fromId, toId) })
+    const res = await updateTransferDraft(transfer.id, fromId, toId, valid, notes, { skipWmsGoodsIn: skipGoodsIn && qualifiesForSkipGoodsIn(skipGoodsInPairs, fromId, toId), confirmReservedReleases })
     setSaving(false)
+    setReserved(res.needsReservedConfirm ?? null)
+    if (res.needsReservedConfirm) return
     if (res.success && res.transfer) { onSaved(res.transfer) }
     else { setError(res.message ?? 'Failed to save.') }
   }
@@ -209,7 +214,8 @@ function EditDraftForm({
       )}
 
       <div className="flex items-center gap-3">
-        <Button size="sm" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save Changes'}</Button>
+        <ReservedStockDialog warning={reserved} confirmLabel="Save draft" pending={saving} onCancel={() => setReserved(null)} onConfirm={(w) => { void handleSave(confirmedReleasesOf(w)) }} />
+        <Button size="sm" onClick={() => { void handleSave() }} disabled={saving}>{saving ? 'Saving…' : 'Save Changes'}</Button>
         <Button size="sm" variant="outline" onClick={onCancel} disabled={saving}>Cancel</Button>
         {error && <p className="text-xs text-destructive">{error}</p>}
       </div>
@@ -596,14 +602,22 @@ function TransferCard({
   const [actioning, setActioning] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [confirmKind, setConfirmKind] = useState<'cancel' | 'cancelDispatch' | null>(null)
+  const [reserved, setReserved] = useState<ReservedStockWarning | null>(null)
 
   async function handleDispatch() {
     // bgoq: dispatch irreversibly books stock OUT of the source warehouse and
     // consumes FIFO cost layers — confirm before this destructive action.
     if (!confirm('Dispatch this transfer? This books stock out of the source warehouse and consumes FIFO cost layers. It can only be undone with a separate "cancel dispatch".')) return
+    await dispatch()
+  }
+
+  // With reserved stock in the way the server answers with a warning; confirming sends back exactly what was shown.
+  async function dispatch(confirmReservedReleases?: ConfirmedRelease[]) {
     setActioning(true); setActionError(null)
-    const res = await dispatchTransfer(transfer.id)
+    const res = await dispatchTransfer(transfer.id, undefined, { confirmReservedReleases })
     setActioning(false)
+    setReserved(res.needsReservedConfirm ?? null)
+    if (res.needsReservedConfirm) return
     if (res.success) {
       const next = { ...transfer, status: 'IN_TRANSIT' as const }
       setTransfer(next)
@@ -661,6 +675,7 @@ function TransferCard({
 
   return (
     <>
+      <ReservedStockDialog warning={reserved} confirmLabel="Release and dispatch" pending={actioning} onCancel={() => setReserved(null)} onConfirm={(w) => { void dispatch(confirmedReleasesOf(w)) }} />
       <ConfirmDialog
         open={confirmKind === 'cancel'}
         onOpenChange={(o) => { if (!o) setConfirmKind(null) }}
@@ -965,14 +980,22 @@ function MobileTransferCard({
   const [actioning, setActioning] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [confirmKind, setConfirmKind] = useState<'cancel' | 'cancelDispatch' | null>(null)
+  const [reserved, setReserved] = useState<ReservedStockWarning | null>(null)
 
   async function handleDispatch() {
     // bgoq: dispatch irreversibly books stock OUT of the source warehouse and
     // consumes FIFO cost layers — confirm before this destructive action.
     if (!confirm('Dispatch this transfer? This books stock out of the source warehouse and consumes FIFO cost layers. It can only be undone with a separate "cancel dispatch".')) return
+    await dispatch()
+  }
+
+  // With reserved stock in the way the server answers with a warning; confirming sends back exactly what was shown.
+  async function dispatch(confirmReservedReleases?: ConfirmedRelease[]) {
     setActioning(true); setActionError(null)
-    const res = await dispatchTransfer(transfer.id)
+    const res = await dispatchTransfer(transfer.id, undefined, { confirmReservedReleases })
     setActioning(false)
+    setReserved(res.needsReservedConfirm ?? null)
+    if (res.needsReservedConfirm) return
     if (res.success) {
       const next = { ...transfer, status: 'IN_TRANSIT' as const }
       setTransfer(next)
@@ -1060,6 +1083,7 @@ function MobileTransferCard({
       </div>
 
       {actionError && <p className="mt-2 text-xs text-destructive">{actionError}</p>}
+      <ReservedStockDialog warning={reserved} confirmLabel="Release and dispatch" pending={actioning} onCancel={() => setReserved(null)} onConfirm={(w) => { void dispatch(confirmedReleasesOf(w)) }} />
       <ConfirmDialog
         open={confirmKind === 'cancel'}
         onOpenChange={(o) => { if (!o) setConfirmKind(null) }}

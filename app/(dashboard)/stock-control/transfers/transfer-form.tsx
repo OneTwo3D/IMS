@@ -20,6 +20,8 @@ import type { PickerProduct } from '@/app/actions/product-picker'
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { defaultWarehouseId as pickDefaultWarehouseId, formatWarehouseLabel } from '@/lib/warehouse-default'
+import { ReservedStockDialog, confirmedReleasesOf } from '@/components/inventory/reserved-stock-dialog'
+import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
 
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 type StockLevels = Record<string, Record<string, StockLevelEntry>>
@@ -66,6 +68,7 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
   const [searchFocused, setSearchFocused] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [reserved, setReserved] = useState<ReservedStockWarning | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
 
   // The search runs on the server (debounced); the stock of each match arrives with it and is kept for the lines.
@@ -85,14 +88,16 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
     searchRef.current?.focus()
   }
 
-  async function handleSave() {
+  async function handleSave(confirmReservedReleases?: ConfirmedRelease[]) {
     setError(null)
     const valid = lines.filter((l) => l.qty > 0)
     if (valid.length === 0) { setError('Add at least one product with a quantity greater than zero.'); return }
     if (fromId === toId) { setError('Source and destination warehouses must be different.'); return }
     setSaving(true)
-    const res = await createTransfer(fromId, toId, valid, notes, undefined, { skipWmsGoodsIn: skipGoodsIn && qualifiesForSkipGoodsIn(skipGoodsInPairs, fromId, toId) })
+    const res = await createTransfer(fromId, toId, valid, notes, undefined, { skipWmsGoodsIn: skipGoodsIn && qualifiesForSkipGoodsIn(skipGoodsInPairs, fromId, toId), confirmReservedReleases })
     setSaving(false)
+    setReserved(res.needsReservedConfirm ?? null)
+    if (res.needsReservedConfirm) return
     if (res.success && res.transfer) {
       onCreated(res.transfer)
       onClose()
@@ -103,6 +108,7 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
 
   return (
     <Dialog open onOpenChange={() => {}}>
+      <ReservedStockDialog warning={reserved} confirmLabel="Save draft" pending={saving} onCancel={() => setReserved(null)} onConfirm={(w) => { void handleSave(confirmedReleasesOf(w)) }} />
       <DialogContent showCloseButton={false} className="max-w-3xl sm:max-w-3xl max-sm:top-0 max-sm:left-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:content-start max-sm:rounded-none">
         <DialogHeader>
           <DialogTitle>New Stock Transfer</DialogTitle>
@@ -224,7 +230,7 @@ export function TransferFormDialog({ warehouses, stockLevels: initialStockLevels
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
-          <Button onClick={handleSave} disabled={saving || lines.length === 0}>
+          <Button onClick={() => { void handleSave() }} disabled={saving || lines.length === 0}>
             {saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}
             Save as Draft
           </Button>

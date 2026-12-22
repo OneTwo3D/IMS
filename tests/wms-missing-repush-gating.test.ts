@@ -91,6 +91,11 @@ function matchesOrderWhere(row: Row, where: Row): boolean {
       if (actual === c.not) return false
       continue
     }
+    if ('none' in c) {
+      // A to-many relation: no related row matches. A row the double gives no relation has none.
+      if (((actual as Row[] | undefined) ?? []).some((related) => matchesOrderWhere(related, c.none as Row))) return false
+      continue
+    }
     throw new Error(`the create predicate grew an operator this double does not implement: ${key} ${JSON.stringify(cond)}`)
   }
   return true

@@ -5144,6 +5144,8 @@ enum WmsOperatorTaskReason {
   HAND_LINKED_WC_CANCEL
   /// A WooCommerce refund with returned quantities found no active default return warehouse: IMS restocked nothing and reversed no shipped COGS, a person books the units in by hand. Not a warehouse query: raised with connector 'woocommerce'.
   REFUND_NO_RETURN_WAREHOUSE
+  /// A transfer released reserved units of an order the warehouse already holds: change or cancel it there. While OPEN, IMS does not reallocate, amend or send the order.
+  STOCK_MOVED
 }
 
 enum WmsOperatorTaskStatus {

@@ -1,4 +1,5 @@
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
+import { MOVED_STOCK_HOLD_REFUSAL, OPEN_MOVED_STOCK_TASK } from '@/lib/domain/wms/moved-stock-hold'
 import { isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { randomUUID } from 'node:crypto'
@@ -4266,6 +4267,7 @@ export async function allocateSalesOrder(
         status: true, refundStatus: true, unpaidReservationReleasedAt: true, paidAt: true,
         // Whether this is an imported shop order (see awaiting-payment.ts): an unpaid one reserves stock but is not advanced to ALLOCATED.
         shoppingLinks: { where: { handLinked: false }, select: { id: true }, take: 1 },
+        wmsOperatorTasks: { where: OPEN_MOVED_STOCK_TASK, select: { id: true }, take: 1 },
       },
     })
     const lockedStatus = locked?.status ?? so.status
@@ -4330,6 +4332,17 @@ export async function allocateSalesOrder(
     // used to promote it to ALLOCATED right here, which skipped that finalisation: the order shipped with no invoice ever queued
     // (a clone, a CSV-imported draft, or the detail page's "Allocated" button on a draft). Read UNDER the lock, like every status
     // decision in this transaction, and before the first write, so the refusal is total.
+    // A transfer took this order's stock while the warehouse still holds it: allocating it again (from anywhere) could fulfil it twice. Releasing a
+    // cancelled or fully refunded order is still allowed. Before the first write, so the refusal is total.
+    if (!zeroDemand && (locked?.wmsOperatorTasks?.length ?? 0) > 0) {
+      return {
+        nextAllocations: [],
+        syncProductIds: [],
+        refused: false as const,
+        skippedStatus: null,
+        heldForMovedStock: true as const,
+      }
+    }
     if (!zeroDemand && lockedStatus === 'DRAFT') {
       return {
         nextAllocations: [],
@@ -5226,6 +5239,22 @@ export async function allocateSalesOrder(
       shipFromWarehouseId: so.shipFromWarehouseId,
       skipped: true,
       skippedStatus: allocationResult.skippedStatus,
+    }
+  }
+
+  if ('heldForMovedStock' in allocationResult) {
+    return {
+      success: false,
+      error: MOVED_STOCK_HOLD_REFUSAL,
+      syncProductIds: [],
+      allocationCount: 0,
+      unallocatedLines: [],
+      unallocatedQty: 0,
+      backorderLineCount: 0,
+      orderRef,
+      isShoppingOrder,
+      shipFromWarehouseId: so.shipFromWarehouseId,
+      skipped: true,
     }
   }
 

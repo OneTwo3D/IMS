@@ -1,5 +1,6 @@
 'use server'
 
+import { hasOpenMovedStockTask, MOVED_STOCK_HOLD_REFUSAL } from '@/lib/domain/wms/moved-stock-hold'
 import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import type { ShipmentServiceClient } from '@/lib/domain/sales/shipment-service'
 import { revalidatePath } from 'next/cache'
@@ -946,6 +947,10 @@ export async function updateAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
+      // Reducing or releasing stays allowed: it cannot send the order a second time.
+      if ((newWarehouseId !== alloc.warehouseId ? newQty > 0 : toDecimal(newQty).gt(toDecimal(alloc.qty))) && await hasOpenMovedStockTask(tx, alloc.orderId)) {
+        throw new Error(MOVED_STOCK_HOLD_REFUSAL)
+      }
       pendingShipmentReconciliation = await applyAllocationUpdateInTx(tx, alloc, allocationId, newWarehouseId, newQty, session.user.id)
     }, STOCK_TX_OPTIONS)
     await markReservationKeptByPerson(alloc.orderId)
@@ -1000,6 +1005,7 @@ export async function addAllocation(
       // Switch return_condition_check_enabled, re-checked under the warehouse row lock (see updateAllocation).
       if (await quarantineTargetUnderLock(tx, warehouseId)) throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
       await assertNotQuoteUnderLock(tx, orderId, 'stock cannot be allocated to it')
+      if (await hasOpenMovedStockTask(tx, orderId)) throw new Error(MOVED_STOCK_HOLD_REFUSAL)
       await resetAllocationAccountingIfStaged(tx, orderId)
       const graph = await loadFulfillmentProductGraph(tx, [productId])
 
