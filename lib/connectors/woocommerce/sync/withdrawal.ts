@@ -40,10 +40,10 @@ import { WcFirstImportLockUnavailable, withWcFirstImportLock } from './first-imp
 import { randomUUID } from 'node:crypto'
 
 import { db } from '@/lib/db'
-import { logActivity, logActivityPersisted } from '@/lib/activity-log'
+import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { getSettingValues } from '@/lib/settings-store'
 import { INTERNAL_STATUS_TRANSITION_AUTH_ONLY } from '@/lib/sales/status-transition-bypass'
-import { normaliseWcOrderStatus } from '../order-status-filter'
+import { normaliseWcOrderStatus, WC_WITHDRAWAL_NOT_IMPORTED_ACTION } from '../order-status-filter'
 import type { WcFullOrder } from './types'
 
 /** Settings keys, so a store that renames the plugin's statuses can follow. */
@@ -1745,33 +1745,35 @@ export async function shouldSkipUnlinkedWithdrawalImport(
   // cannot import the order behind our back.
   await recordWithdrawalSuppressionIfWithdrawn(wcOrder)
 
-  // The sweep re-offers this order every pass, so warn ONCE per (order, withdrawal status): an
-  // existing row for the same order and status means the operator has already been told. A changed
-  // status is new information and warns again. A failed write is not "told", so it retries.
-  const alreadyWarned = await db.activityLog.findFirst({
-    where: {
-      entityType: 'SYNC',
-      entityId: externalOrderId,
-      action: 'wc_withdrawal_order_not_imported',
-      metadata: { path: ['wcStatus'], equals: wcOrder.status },
-    },
-    select: { id: true },
-  })
-  if (alreadyWarned) return { suppress: true }
-
-  await logActivityPersisted({
-    entityType: 'SYNC',
-    entityId: externalOrderId,
-    action: 'wc_withdrawal_order_not_imported',
-    tag: 'sync',
-    level: 'WARNING',
-    description:
-      `WooCommerce order #${wcOrder.number} is in withdrawal status "${wcOrder.status}" and has never `
-      + 'been imported. It was NOT created, because importing it would allocate stock for an order the '
-      + 'customer has asked to withdraw. Review it by hand.',
-    metadata: { externalOrderId: wcOrder.id, wcStatus: wcOrder.status },
-    resolveUser: false,
-  })
+  // The sweep re-offers this order every pass, so warn ONCE per (order, withdrawal status): an existing row for the same order and
+  // normalised status means the operator has already been told. A changed status warns again. A failed write is not "told", so it retries.
+  // The webhook and the sweep can arrive together, so the check and the write share a transaction under a per-order advisory lock.
+  try {
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${WC_WITHDRAWAL_NOT_IMPORTED_ACTION}:${externalOrderId}`}))`
+      const told = await tx.activityLog.findMany({
+        where: { entityType: 'SYNC', entityId: externalOrderId, action: WC_WITHDRAWAL_NOT_IMPORTED_ACTION },
+        select: { metadata: true },
+      })
+      if (told.some((row) => normaliseStatus((row.metadata as { wcStatus?: unknown } | null)?.wcStatus) === status)) return
+      await logActivityInTransaction(tx, {
+        userId: null,
+        entityType: 'SYNC',
+        entityId: externalOrderId,
+        action: WC_WITHDRAWAL_NOT_IMPORTED_ACTION,
+        tag: 'sync',
+        level: 'WARNING',
+        description:
+          `WooCommerce order #${wcOrder.number} is in withdrawal status "${wcOrder.status}" and has never `
+          + 'been imported. It was NOT created, because importing it would allocate stock for an order the '
+          + 'customer has asked to withdraw. Review it by hand.',
+        metadata: { externalOrderId: wcOrder.id, wcStatus: status },
+      })
+    })
+  } catch (e) {
+    // The refusal stands whether or not the warning could be written; the next pass tries again.
+    console.error('[wc-withdrawal] Failed to write the not-imported warning:', e)
+  }
   return { suppress: true }
 }
 

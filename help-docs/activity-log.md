@@ -143,6 +143,7 @@ whatever the configured period says:
 | Direct-create fulfilment markers | An order entered fulfilment and its allocation coverage has not been verified | The reallocation sweep, on every outcome |
 | `xero_posted_document_unrecorded` | The only record that a document was accepted by the ledger and could not be linked back | A person reconciling the duplicate in the ledger |
 | `wc_refund_park_recovered` | The only surviving evidence that a parked WooCommerce refund was recovered | Nothing — it is a join target for a later correctness check |
+| `wc_withdrawal_order_not_imported` | The record that you were already told a withdrawn shop order was not imported; without it the warning repeats | Nothing — one entry per order and withdrawal status |
 | **Withheld payment-reversal markers** | The marker **is** the work queue: it is what brings a reversal IMS could not decide back in front of the poller | The recheck closing it, after which the whole document's markers expire normally |
 
 The last one is kept **conditionally**, not for ever: only each still-open document's *current* marker
