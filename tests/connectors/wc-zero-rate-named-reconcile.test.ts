@@ -7,14 +7,19 @@ const MAPPING_182 = { taxRate: { id: 'r-duties', name: 'Taxes & Duties', rate: 0
 const MAPPINGS: Record<string, typeof MAPPING_182> = {
   '182': MAPPING_182,
   '5': { taxRate: { id: 'r-std', name: 'Standard', rate: 0.2, accountingTaxType: 'OUTPUT2', reverseCharge: false, active: true } },
+  '10': { taxRate: { id: 'r-exempt', name: 'Exempt', rate: 0, accountingTaxType: 'EXEMPTOUTPUT', reverseCharge: false, active: true } },
   '9': { taxRate: { id: 'r-zero', name: 'Zero Rated (0%)', rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: false, active: true } },
 }
+
+/** The rows the importer reads for the export zero rate. */
+let exportRows: Array<Record<string, unknown>> = []
+const exportRow = (id: string) => ({ id, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: false, active: true, countryCode: null })
 
 mock.module('@/lib/db', {
   namedExports: {
     db: {
       product: { findMany: async () => [] },
-      taxRate: { findMany: async () => [], findFirst: async () => null },
+      taxRate: { findMany: async (args?: { where?: { accountingTaxType?: string } }) => args?.where?.accountingTaxType === 'ZERORATEDOUTPUT' ? exportRows : [], findFirst: async () => null },
       shoppingTaxRateMapping: { findUnique: async (args: { where: { connector_externalTaxRateId: { externalTaxRateId: string } } }) => MAPPINGS[args.where.connector_externalTaxRateId.externalTaxRateId] ?? null },
     },
   },
@@ -132,4 +137,21 @@ test('a fee line on the 0% rate does not count as a goods-named rate', async () 
   const wc = order({ line_items: [goods(1, 5, '100.00', '20.00')], fee_lines: [{ id: 4, name: 'Duty', total: '5.00', total_tax: '0', taxes: [{ id: 182, total: '0' }] }], shipping_lines: ship([]), tax_lines: [tl(5, '20.00'), tl(182)] })
   const r = await reconcile(wc, [mixedLines[0], { ...mappedLine, sku: 'F', unitPriceForeign: 5, externalTaxRateId: 182, isFeeLine: true } as never])
   assert.notEqual(r.unreconciledReason, null)
+})
+
+test('export order: untaxed shipping naming two other 0% types takes the one eligible export zero rate; none or several, or a UK/EU destination, stays held', async () => {
+  const { resolveWcOrderTaxResolution, reconcileWcDocumentWithOrder } = await orderImport()
+  const shippingOn = async (country: string, rows: typeof exportRows) => {
+    exportRows = rows
+    const wc = order({ currency: 'USD', shipping: { country }, billing: { country }, shipping_lines: ship([{ id: 182, total: '0' }, { id: 10, total: '0' }]), tax_lines: [tl(182), tl(10)] })
+    const resolution = await resolveWcOrderTaxResolution(wc, [mappedLine] as never)
+    return reconcileWcDocumentWithOrder(wc, [mappedLine] as never, resolution, 10, 'USD').shippingTax
+  }
+  const one = await shippingOn('US', [exportRow('r-zero')])
+  assert.deepEqual([one.resolved, one.taxType, one.taxRateId], [true, 'ZERORATEDOUTPUT', 'r-zero'])
+  assert.equal((await shippingOn('US', [])).resolved, false)
+  assert.equal((await shippingOn('US', [exportRow('r-zero'), exportRow('r-zero-2')])).resolved, false)
+  assert.equal((await shippingOn('DE', [exportRow('r-zero')])).resolved, false)
+  assert.equal((await shippingOn('GB', [exportRow('r-zero')])).resolved, false)
+  exportRows = []
 })

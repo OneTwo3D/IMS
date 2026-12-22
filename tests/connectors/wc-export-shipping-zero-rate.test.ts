@@ -34,6 +34,20 @@ test('US order, shipping line with no WooCommerce tax rate and a NONE order defa
   assert.equal(r.taxRateId, 'r-zero')
 })
 
+test('an unnamed export type takes an untaxed 0% tie only; a tie with a taxed rate, and taxed shipping, stay held', async () => {
+  const { resolveWcShippingTaxRate } = await orderImport()
+  const sole = { ...ZERO_RATED, soleEligible: true }
+  const EXEMPT: WcResolvedRateForDocument = { taxRateId: 'r-exempt', accountingTaxType: 'EXEMPTOUTPUT', taxRateValue: 0, source: 'mapped' }
+  const REDUCED: WcResolvedRateForDocument = { taxRateId: 'r-5', accountingTaxType: 'RRINPUT', taxRateValue: 0.05, source: 'mapped' }
+  const lines = untaxedShipping([{ id: 182, total: '0.00' }, { id: 10, total: '0.00' }])
+  const zeroTie = new Map([[182, TAXES_AND_DUTIES], [10, EXEMPT]])
+  assert.equal(resolveWcShippingTaxRate({ ...base, rateById: zeroTie, shippingLines: lines, orderDefault: TAXES_AND_DUTIES, exportZeroRate: sole }).taxType, 'ZERORATEDOUTPUT')
+  // A net so small that 5% also "reproduces" no tax: not a tie between 0% rates.
+  assert.equal(resolveWcShippingTaxRate({ ...base, shippingNetForeign: 0.1, rateById: new Map([[182, TAXES_AND_DUTIES], [10, REDUCED]]), shippingLines: lines, orderDefault: TAXES_AND_DUTIES, exportZeroRate: sole }).resolved, false)
+  const taxed = [{ total_tax: '2.00', taxes: [{ id: 182, total: '2.00' }, { id: 10, total: '0.00' }] }]
+  assert.equal(resolveWcShippingTaxRate({ ...base, rateById: zeroTie, shippingLines: taxed, orderDefault: TAXES_AND_DUTIES, exportZeroRate: sole }).resolved, false)
+})
+
 test('US order whose shipping names only one rate keeps that rate', async () => {
   const { resolveWcShippingTaxRate } = await orderImport()
   const r = resolveWcShippingTaxRate({ ...base, shippingLines: untaxedShipping([{ id: 182, total: '0.00' }]), orderDefault: TAXES_AND_DUTIES, exportZeroRate: ZERO_RATED })
