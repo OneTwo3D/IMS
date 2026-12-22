@@ -116,6 +116,35 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     }
   })
 
+  await t.test('changes: a product written by a transaction still open while the page is read is not missed', async () => {
+    const id = `${run}-${randomUUID()}`
+    const startedAt = Date.now()
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let written!: () => void
+    const wrote = new Promise<void>((resolve) => { written = resolve })
+    const open = db.$transaction(async (tx) => {
+      await tx.product.create({ data: { id, sku: id, name: id } })
+      written()
+      await held
+    }, { timeout: 30_000 })
+    try {
+      await wrote
+      // Longer than the fixed margin, so only the open transaction's start can explain an early enough watermark.
+      await new Promise((resolve) => setTimeout(resolve, 6_000))
+      const page = await call(changes.GET, device.token, { url: `products/changes?since=${new Date(startedAt - 1000).toISOString()}` })
+      assert.ok(!page.body.items.some((i: any) => i.id === id), 'uncommitted: not on this page')
+      release()
+      await open
+      const next = await call(changes.GET, device.token, { url: `products/changes?since=${page.body.syncedAt}` })
+      assert.ok(next.body.items.some((i: any) => i.id === id), `missed: syncedAt ${page.body.syncedAt}`)
+    } finally {
+      release()
+      await open.catch(() => undefined)
+      await db.product.deleteMany({ where: { id } })
+    }
+  })
+
   await t.test('a move that takes the last unit, repeated: success both times, moved once, also after the switch is off', async () => {
     const p = await mkProduct('last', { warehouseId: goodsIn.id, qty: 1 })
     const body = { requestId: randomUUID(), productId: p.id, qty: 1, fromWarehouseId: goodsIn.id, toWarehouseId: shelf.id }
@@ -222,6 +251,19 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     }
     const other = await call(moves.POST, d.token, { body: { ...body, note: 'different' } })
     assert.deepEqual([other.status, other.body.error.code], [409, 'conflict'])
+    // Another reason under the same requestId is a conflict, even one edited since the booking.
+    const second = await db.adjustmentReason.create({ data: { name: `${run} lost` } })
+    await db.adjustmentReason.update({ where: { id: second.id }, data: { sortOrder: 9 } })
+    const swapped = await call(moves.POST, d.token, { body: { ...body, reasonId: second.id } })
+    assert.deepEqual([swapped.status, swapped.body.error.code], [409, 'conflict'])
+    await db.adjustmentReason.delete({ where: { id: second.id } })
+    // A booking whose reason was never stored cannot be verified.
+    const stored = await db.activityLog.findFirstOrThrow({ where: { action: 'request_adjustment_booked', metadata: { path: ['reasonId'], equals: reason.id } }, orderBy: { createdAt: 'desc' } })
+    await db.activityLog.delete({ where: { id: stored.id } })
+    const unverified = await call(moves.POST, d.token, { body })
+    assert.deepEqual([unverified.status, unverified.body.error.code], [409, 'conflict'])
+    await db.activityLog.create({ data: stored as never })
+    assert.equal((await call(moves.POST, d.token, { body })).status, 200)
     assert.equal(await movements(p.id, 'ADJUSTMENT'), 1)
     assert.equal(await qtyAt(p.id, goodsIn.id), 0)
     assert.equal(await logs(), 1, 'a replay logs nothing again')

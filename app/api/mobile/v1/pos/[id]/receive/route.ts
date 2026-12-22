@@ -4,6 +4,7 @@ import { requirePermission } from '@/lib/auth/server'
 import { db } from '@/lib/db'
 import { matchCommittedPoReceipt } from '@/lib/domain/purchasing/receipt-replay'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
+import { EXTERNAL_WMS_PO_REFUSAL, externalWmsWarehouseIds } from '@/lib/mobile/dto'
 import { refusedByAction } from '@/lib/mobile/refusal'
 import { MobileApiError, mobileRoute } from '@/lib/mobile/route'
 
@@ -56,6 +57,7 @@ export const POST = mobileRoute<{ id: string }, Input>(
     if (!po.destinationWarehouseId) {
       throw new MobileApiError(422, 'refused', 'This purchase order has no destination warehouse. Set one in the IMS first.')
     }
+    if ((await externalWmsWarehouseIds()).includes(po.destinationWarehouseId)) throw new MobileApiError(422, 'refused', EXTERNAL_WMS_PO_REFUSAL)
     const result = await receivePurchaseOrder(id, receiptLines(input, po.destinationWarehouseId), undefined, receiptOptions(input.requestId))
     if (!result.success) {
       if (result.code === 'conflict') throw requestIdConflict()

@@ -34,6 +34,8 @@ A stock write (`POST /moves`, `POST /pos/:id/receive`) carries a client-generate
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
+A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
+
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
 
 ## Endpoints
@@ -58,6 +60,10 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 `lookup` searches barcode, then SKU, then MPN, and returns the first kind that matches. A 12-digit UPC-A code and its 13-digit EAN-13 form are the same barcode.
 
 `products/changes` without `since` returns the whole catalogue, archived products included (`active: false`). Keep the `syncedAt` of the first page and send it as the next `since`; a product may come twice. Deleted products are not reported.
+
+`syncedAt` goes back to the start of the oldest database transaction still open when the page was read, and at least 5 seconds, so a change that commits late is sent next time. While another database role has a session on the IMS database, whose transaction start PostgreSQL does not show, it goes back at least 15 minutes. Such a role's transaction that stays open longer than that while changing products could still be missed.
+
+`GET /pos/:id` and `POST /pos/:id/receive` refuse (`422 refused`) an order whose destination is a warehouse run by an external warehouse system; `GET /pos/expected` leaves such orders out. A receipt already committed is still acknowledged.
 
 ## Shapes
 

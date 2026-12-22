@@ -167,24 +167,31 @@ function adjustmentMovementNote(reasonName: string | null, note: string | null |
 }
 
 /**
+ * The activity-log entry written in the booking's own transaction for a token-only key. It keeps the reason id the movement was
+ * booked with (the movement has no column for it) and the name the reason had then.
+ */
+export const REQUEST_ADJUSTMENT_BOOKED_ACTION = 'request_adjustment_booked'
+
+/**
  * Whether the movement booked under a token-only key is this same request (product, warehouse, direction, quantity, reason and
- * note). A reason renamed or removed since the booking cannot be compared by name, so only the free text is compared then: a
- * repeat of a committed request must never be refused because of what happened to the reason afterwards.
+ * note). The reason is compared by the id stored at booking, so renaming, editing or removing a reason afterwards changes
+ * nothing. A booking whose stored reason cannot be read is never taken to be the same request.
  */
 export async function isSameRequestOnceAdjustment(
-  tx: Pick<Prisma.TransactionClient, 'adjustmentReason'>,
-  existing: { productId: string; fromWarehouseId: string | null; toWarehouseId: string | null; qty: Prisma.Decimal; note: string | null; createdAt: Date },
+  tx: Pick<Prisma.TransactionClient, 'activityLog'>,
+  existing: { id: string; productId: string; fromWarehouseId: string | null; toWarehouseId: string | null; qty: Prisma.Decimal; note: string | null },
   request: { productId: string; warehouseId: string; qty: number; reasonId?: string; note?: string | null },
 ): Promise<boolean> {
   if (existing.productId !== request.productId) return false
   if ((request.qty > 0 ? existing.toWarehouseId : existing.fromWarehouseId) !== request.warehouseId) return false
   if (!roundQuantity(toDecimal(existing.qty), 6).equals(roundQuantity(toDecimal(Math.abs(request.qty).toString()), 6))) return false
-  const reason = request.reasonId
-    ? await tx.adjustmentReason.findUnique({ where: { id: request.reasonId }, select: { name: true, updatedAt: true } })
-    : null
-  if ((existing.note ?? null) === adjustmentMovementNote(reason?.name ?? null, request.note)) return true
-  const reasonChangedSince = Boolean(request.reasonId) && (!reason || reason.updatedAt > existing.createdAt)
-  return reasonChangedSince && (!request.note || Boolean(existing.note?.endsWith(`: ${request.note}`)))
+  const record = await tx.activityLog.findFirst({
+    where: { entityType: 'STOCK_ADJUSTMENT', entityId: existing.id, action: REQUEST_ADJUSTMENT_BOOKED_ACTION },
+    select: { metadata: true },
+  })
+  const booked = record?.metadata as { reasonId?: string | null; reasonName?: string | null } | null | undefined
+  if (!booked || booked.reasonId !== (request.reasonId ?? null)) return false
+  return (existing.note ?? null) === adjustmentMovementNote(booked.reasonName ?? null, request.note)
 }
 
 export async function applyStockAdjustment({
@@ -228,7 +235,7 @@ export async function applyStockAdjustment({
     if (!idempotencyKey) return null
     const existing = await tx.stockMovement.findUnique({
       where: { idempotencyKey },
-      select: { id: true, productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true, createdAt: true },
+      select: { id: true, productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true },
     })
     if (!existing) return null
     // A token-only key does not carry the content, so compare it with what was booked.
@@ -404,6 +411,20 @@ export async function applyStockAdjustment({
       ...(isAddition ? buildStockMovementValueFields({ qty: absQty, unitCostBase: requiredAdditionUnitCost ?? additionUnitCost ?? 0 }) : {}),
     },
   })
+
+  // The reason id of a token-only booking is stored with it: a repeat of the request is compared with it.
+  if (idempotencyKey && tokenBooksOnce) {
+    await tx.activityLog.create({
+      data: {
+        entityType: 'STOCK_ADJUSTMENT',
+        entityId: movement.id,
+        action: REQUEST_ADJUSTMENT_BOOKED_ACTION,
+        tag: 'stock',
+        description: `Recorded the reason of a stock adjustment sent by request${resolvedReason ? `: ${resolvedReason.name}` : ''}`,
+        metadata: { reasonId: reasonId ?? null, reasonName: resolvedReason?.name ?? null },
+      },
+    })
+  }
 
   await tx.stockLevel.upsert({
     where: { productId_warehouseId: { productId, warehouseId } },

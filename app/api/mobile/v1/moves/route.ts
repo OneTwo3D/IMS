@@ -40,7 +40,7 @@ export const POST = mobileRoute<Record<string, never>, Input>(
         if (input.scrap) {
           const movement = await db.stockMovement.findUnique({
             where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestId) },
-            select: { productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true, createdAt: true },
+            select: { id: true, productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true },
           })
           if (!movement) {
             await assertRequestIdUnusedElsewhere(requestId, 'scrap')

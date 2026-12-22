@@ -159,6 +159,30 @@ test('scanner API: purchase orders', { skip }, async (t) => {
     assert.equal(await receipts(po.id), 1)
   })
 
+  await t.test('an order going to a warehouse run by an external WMS is refused on detail and receive; a committed receipt still replays', async () => {
+    const theirs = await mkWarehouse('3pl')
+    const { po, products } = await mkPo([2], { destinationWarehouseId: theirs.id })
+    const body = { requestId: randomUUID(), lines: [{ poLineId: po.lines[0].id, qty: 1 }] }
+    assert.equal((await post(po.id, body)).status, 200)
+    const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `${run}-conn` } })
+    const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, connector: 'mintsoft', warehouseId: theirs.id, externalWarehouseId: `${run}-ext` } })
+    try {
+      const one = await call(detail.GET, device.token, { params: { id: po.id } })
+      assert.deepEqual([one.status, one.body.error?.code], [422, 'refused'], JSON.stringify(one.body))
+      assert.match(one.body.error.message, /external warehouse system/)
+      const fresh = await post(po.id, { ...body, requestId: randomUUID() })
+      assert.deepEqual([fresh.status, fresh.body.error?.code], [422, 'refused'])
+      assert.match(fresh.body.error.message, /external warehouse system/)
+      const again = await post(po.id, body)
+      assert.deepEqual([again.status, again.body.requestId], [200, body.requestId])
+      assert.equal(await qtyAt(products[0].id, theirs.id), 1)
+      assert.equal(await receipts(po.id), 1)
+    } finally {
+      await db.externalWmsBinding.delete({ where: { id: binding.id } })
+      await db.wmsConnection.delete({ where: { id: connection.id } })
+    }
+  })
+
   await t.test('over-receipt and a live ASN are 422 with the IMS message and book nothing', async () => {
     const { po, products } = await mkPo([3])
     const over = await post(po.id, { requestId: randomUUID(), lines: [{ poLineId: po.lines[0].id, qty: 4 }] })

@@ -7,8 +7,30 @@ import { CATALOGUE_SELECT, toCatalogueItem } from '@/lib/mobile/dto'
 export const dynamic = 'force-dynamic'
 
 const PAGE_SIZE = 500
-/** `syncedAt` is set this far back, so a change still committing while the page was read is fetched again next time. */
+/** `syncedAt` is always at least this far back, to cover small clock differences. */
 const SYNC_OVERLAP_MS = 5_000
+/** The overlap used while some other database session's transaction start cannot be read. */
+const BLIND_OVERLAP_MS = 15 * 60_000
+
+/**
+ * The next `since`. It must be read BEFORE the page. A change the page cannot see belongs to a transaction that is still open
+ * now or starts later, and its `updatedAt` is not earlier than that transaction's start, so the watermark goes back to the
+ * oldest open transaction of this database. `updatedAt` is written with the application's clock and transaction starts with
+ * the database's, so an application clock that is behind moves the watermark back by the difference. PostgreSQL hides
+ * `xact_start` of another role's session; such a session forces the wide overlap.
+ */
+async function syncWatermark(): Promise<Date> {
+  const [row] = await db.$queryRaw<{ now: Date; oldest: Date | null; hidden: boolean }[]>`
+    SELECT clock_timestamp() AS now,
+           min(xact_start) FILTER (WHERE backend_type = 'client backend') AS oldest,
+           coalesce(bool_or(query = '<insufficient privilege>'), false) AS hidden
+      FROM pg_stat_activity
+     WHERE datname = current_database() AND pid <> pg_backend_pid()`
+  const dbNow = row.now.getTime()
+  const appBehind = Math.max(0, dbNow - Date.now())
+  const from = Math.min(dbNow - (row.hidden ? BLIND_OVERLAP_MS : 0), row.oldest?.getTime() ?? dbNow)
+  return new Date(from - appBehind - SYNC_OVERLAP_MS)
+}
 
 const isoTime = z.iso.datetime({ offset: true })
 
@@ -30,7 +52,7 @@ export const GET = mobileRoute({}, async (req) => {
     after = { updatedAt: parseTime(time), id }
   }
 
-  const [{ now }] = await db.$queryRaw<{ now: Date }[]>`SELECT now() AS now`
+  const syncedAt = await syncWatermark()
   const rows = await db.product.findMany({
     where: {
       AND: [
@@ -47,6 +69,6 @@ export const GET = mobileRoute({}, async (req) => {
   return {
     items: page.map(toCatalogueItem),
     nextCursor: rows.length > PAGE_SIZE ? `${last.updatedAt.toISOString()}|${last.id}` : null,
-    syncedAt: new Date(now.getTime() - SYNC_OVERLAP_MS).toISOString(),
+    syncedAt: syncedAt.toISOString(),
   }
 })

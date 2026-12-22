@@ -179,10 +179,18 @@ async function loadPos(where: NonNullable<Parameters<typeof db.purchaseOrder.fin
   })
 }
 
+/** Warehouses run by an external WMS (an active binding, its returns warehouse too). The scanner does not receive into them. */
+export async function externalWmsWarehouseIds(): Promise<string[]> {
+  const bindings = await db.externalWmsBinding.findMany({ where: { active: true }, select: { warehouseId: true, returnsWarehouseId: true } })
+  return bindings.flatMap((b) => [b.warehouseId, ...(b.returnsWarehouseId ? [b.returnsWarehouseId] : [])])
+}
+
+export const EXTERNAL_WMS_PO_REFUSAL =
+  'This purchase order goes to a warehouse run by an external warehouse system, so it cannot be received with a scanner.'
+
 /** Goods orders waiting to be received into a warehouse the IMS runs itself: earliest expected first, undated last. */
 export async function loadExpectedPos(): Promise<ExpectedPo[]> {
-  const bindings = await db.externalWmsBinding.findMany({ where: { active: true }, select: { warehouseId: true, returnsWarehouseId: true } })
-  const bound = bindings.flatMap((b) => [b.warehouseId, ...(b.returnsWarehouseId ? [b.returnsWarehouseId] : [])])
+  const bound = await externalWmsWarehouseIds()
   const rows = await loadPos({
     type: 'GOODS',
     status: { in: RECEIVABLE_PO_STATUSES },
