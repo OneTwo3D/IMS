@@ -49,6 +49,12 @@ This mirrors the shopping (`shopping-registry.ts`) and accounting
 - **`lib/connectors/wms/asn-types.ts`** — connector-agnostic ASN view-models.
 - **`lib/connectors/wms/order-lookup.ts`** — `resolveWmsOrderLookupConnector`.
 
+**A connector with no `verifyPushedOrder`** has no verify pass, so nothing ever promotes one of its `PENDING_VERIFY` links. Every
+write of such a link (an id the connector reported unproved, or a create that landed but whose record failed to save) therefore
+starts it at the verification budget, which is what **Sync > Exceptions** selects on
+(`WMS_PUSH_UNVERIFIED_PARKED_WHERE`). The row is read-only: it says the warehouse holds the order and not to create it again. There
+is no control that marks it proved.
+
 ## Dispatch facades (core flows call these, never a connector module)
 
 - **`app/actions/wms-asn.ts`** — PO/transfer receive-ASN state + create.

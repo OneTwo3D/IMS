@@ -29,10 +29,9 @@ import {
   ACME_WMS_LABEL,
   AcmeWmsConnector,
   DeltaAcmeWmsConnector,
-  SEAM_WMS_CONNECTOR_IDS,
   acmeAsnActions,
   acmeWallClock,
-  acmeWmsRegistration,
+  makeSeamRegistry,
   makeAcmeWarehouse,
   type AcmeAsnLog,
   type AcmeDeltaLog,
@@ -40,7 +39,6 @@ import {
 import { seamRegistryExports, seamWmsTypesExports } from './helpers/fictitious-wms-connector.ts'
 import * as realTypes from '../lib/connectors/wms/types.ts'
 import * as realPlugins from '../lib/integration-plugins.ts'
-import { createRegisteredWmsConnectorRegistry } from '../lib/connectors/wms/registry.ts'
 import type { WmsConnectorHooks } from '../lib/connectors/wms/connector-hooks.ts'
 import type { WmsConnector, WmsOrderStatus } from '../lib/connectors/wms/types.ts'
 import * as realSettingsStore from '../lib/settings-store.ts'
@@ -123,29 +121,11 @@ mock.module('@/lib/integration-plugins', {
   namedExports: { ...realPlugins, getIntegrationPluginState: async () => pluginState },
 })
 
-const seamRegistry = createRegisteredWmsConnectorRegistry<string>([...SEAM_WMS_CONNECTOR_IDS], {
-  // Mintsoft, registered but inert: these tests never dispatch to it, and leaving its hooks or its
-  // real factory on would let a routing bug reach the real server actions and the real database
-  // instead of failing the assertion. The factory matters as much as the hooks now that the UI
-  // facades resolve `isConfigured()` through it (round 8, Codex HIGH 1) — the fallback path, with
-  // no plugin enabled, resolves Mintsoft and would otherwise read settings.
-  mintsoft: {
-    label: 'Mintsoft',
-    available: true,
-    createReplayPolicy: 'remote-refuses-duplicate',
-    create: (() => ({
-      id: 'mintsoft',
-      name: 'Mintsoft',
-      isConfigured: async () => false,
-    })) as never,
-  },
-  [ACME_WMS_ID]: {
-    ...acmeWmsRegistration(acmeWarehouse),
-    hooks: acmeHooks,
-    // The registry hands back the DELTA-CAPABLE Acme, so the production wrapper resolves its
-    // `deltaCursorTimeZone` the way it resolves the shipped connector's.
-    create: () => acmeDeltaConnector as never,
-  },
+const seamRegistry = makeSeamRegistry(acmeWarehouse, {
+  hooks: acmeHooks,
+  // The registry hands back the DELTA-CAPABLE Acme, so the production wrapper resolves its
+  // `deltaCursorTimeZone` the way it resolves the shipped connector's.
+  create: () => acmeDeltaConnector,
 })
 
 // The shipped registry module with its DEFAULT SOURCE re-bound to the seam registry — the real

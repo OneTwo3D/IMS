@@ -1585,6 +1585,38 @@ test('[o3d-bjc.8 / PR #680 (WMS connector removal) r2] a connector that CANNOT v
   assert.equal(upserts[0].update.attempts, WMS_VERIFY_EXHAUSTED_ATTEMPTS)
 })
 
+// The create LANDED and only recording it failed: that path writes PENDING_VERIFY too, and for a connector with no verify pass nothing
+// would ever touch the link again, so it has to be written already at the budget the exception inbox selects on.
+for (const canProve of [false, true]) {
+  test(`a create whose link write failed, on a connector that ${canProve ? 'CAN' : 'CANNOT'} verify`, async () => {
+    const { port, upserts } = makePort({ createCandidates: [candidate()] })
+    const record = port.upsertByOrder.bind(port)
+    let writes = 0
+    port.upsertCreatedLinkWithItems = undefined
+    port.upsertByOrder = async (...args) => {
+      writes += 1
+      if (writes === 1) throw new Error('db down')
+      return record(...args)
+    }
+    await runWmsOrderPushSweepCore(
+      connector({
+        pushOrder: async () => ({ externalOrderId: 'wms-1', externalOrderNumber: 'WN-1', status: 'NEW' }),
+        verifyPushedOrder: canProve ? async () => 'unknown' as const : undefined,
+      }),
+      'mintsoft', port, { now: NOW },
+    )
+    assert.equal(writes, 2, 'the failed write was followed by the keep-the-id write')
+    for (const data of [upserts[0].create, upserts[0].update]) {
+      assert.equal(data.state, 'PENDING_VERIFY')
+      assert.equal(data.externalOrderId, 'wms-1')
+      // Listed by WMS_PUSH_UNVERIFIED_PARKED_WHERE only at the budget: a verifiable link must not be listed.
+      assert.equal(data.attempts, canProve ? 0 : WMS_VERIFY_EXHAUSTED_ATTEMPTS)
+      if (canProve) assert.equal(String(data.lastError), 'db down')
+      else assert.match(String(data.lastError), /exists in the warehouse: do not send it again/)
+    }
+  })
+}
+
 test('[o3d-bjc.8] verification promotes to SYNCED and never re-pushes', async () => {
   const pushes: number[] = []
   const { port, updates } = makePort({ verifiable: [VERIFY_LINK] })
