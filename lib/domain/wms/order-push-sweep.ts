@@ -3822,12 +3822,21 @@ export async function runWmsOrderPushSweepCore(
             // PENDING_CREATE here parked the order AMBIGUOUS_CREATE five minutes later with no id, an order the warehouse then
             // fulfilled without IMS ever recording it. It is kept as an UNVERIFIED id (PENDING_VERIFY): out of the create pass, and
             // the verify pass proves it and promotes the link.
+            //
+            // A connector with NO verifyPushedOrder has no verify pass, so nothing would ever promote or list the link: it is written
+            // already at the verification budget, as the unverifiable create above is, so the exception inbox lists it.
+            const canProve = typeof connector.verifyPushedOrder === 'function'
+            const kept = {
+              externalOrderId: push.externalOrderId, externalOrderNumber: push.externalOrderNumber, state: 'PENDING_VERIFY' as const,
+              attempts: canProve ? 0 : WMS_VERIFY_EXHAUSTED_ATTEMPTS,
+              lastError: canProve
+                ? message
+                : `The WMS created this order as ${push.externalOrderId} but IMS failed to record it (${message}), and this connector provides `
+                  + 'no way to prove the id. The order exists in the warehouse: do not send it again. Confirm it in the WMS.',
+              pushedAt: ts, lastAttemptAt: ts, sentLineSkus: sentLineSkusOf(sentOrder, scope),
+            }
             await port
-              .upsertByOrder(
-                order.id,
-                { connector: connectorId, externalOrderId: push.externalOrderId, externalOrderNumber: push.externalOrderNumber, state: 'PENDING_VERIFY', attempts: 0, lastError: message, pushedAt: ts, lastAttemptAt: ts, sentLineSkus: sentLineSkusOf(sentOrder, scope) },
-                { externalOrderId: push.externalOrderId, externalOrderNumber: push.externalOrderNumber, state: 'PENDING_VERIFY', attempts: 0, lastError: message, pushedAt: ts, lastAttemptAt: ts, sentLineSkus: sentLineSkusOf(sentOrder, scope), ...RESET_DISPATCH_FAILURES },
-              )
+              .upsertByOrder(order.id, { connector: connectorId, ...kept }, { ...kept, ...RESET_DISPATCH_FAILURES })
               .catch(() => {})
           } else {
             // A create the connector PROVED was not sent leaves no dispatch stamp (so the order is offered again next sweep instead of

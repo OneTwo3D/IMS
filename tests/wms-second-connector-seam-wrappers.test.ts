@@ -25,14 +25,15 @@ import {
   ACME_WMS_ID,
   AcmeWmsConnector,
   SEAM_WMS_CONNECTOR_IDS,
-  acmeWmsRegistration,
+  makeSeamRegistry,
   makeAcmeWarehouse,
   seamRegistryExports,
   seamWmsTypesExports,
 } from './helpers/fictitious-wms-connector.ts'
 import * as realTypes from '../lib/connectors/wms/types.ts'
 import * as realPlugins from '../lib/integration-plugins.ts'
-import { createRegisteredWmsConnectorRegistry } from '../lib/connectors/wms/registry.ts'
+import type { WmsRegistrableConnector } from '../lib/connectors/wms/registry.ts'
+import type { WmsConnector } from '../lib/connectors/wms/types.ts'
 import type { WmsConnectorHooks } from '../lib/connectors/wms/connector-hooks.ts'
 
 const WMS_BOOKED_IN_RECHECK_DUE_KEY = 'wms_booked_in_recheck_due_since'
@@ -132,7 +133,10 @@ class RecordingAcme extends AcmeWmsConnector {
 }
 
 /** What `create` hands back. Swapped per case to remove a capability; restored by `useFullAcme`. */
-let acmeFactory: () => unknown = () => new RecordingAcme(acmeWarehouse)
+let acmeFactory: () => WmsRegistrableConnector<typeof ACME_WMS_ID> = () => new RecordingAcme(acmeWarehouse)
+/** A connector with a capability deliberately missing. The id is still typed, so it cannot be another warehouse's. */
+const partialAcme = (connector: Partial<WmsConnector<typeof ACME_WMS_ID>> & Pick<WmsConnector<typeof ACME_WMS_ID>, 'id' | 'name'>) =>
+  connector as WmsRegistrableConnector<typeof ACME_WMS_ID>
 const useFullAcme = () => { acmeFactory = () => new RecordingAcme(acmeWarehouse) }
 let createCount = 0
 
@@ -151,20 +155,9 @@ mock.module('@/lib/integration-plugins', {
   namedExports: { ...realPlugins, getIntegrationPluginState: async () => pluginState },
 })
 
-const seamRegistry = createRegisteredWmsConnectorRegistry<string>([...SEAM_WMS_CONNECTOR_IDS], {
-  mintsoft: {
-    label: 'Mintsoft',
-    available: true,
-    createReplayPolicy: 'remote-refuses-duplicate',
-    // Inert on purpose: a wrapper that resolves the shipped connector instead of Acme fails an
-    // assertion below rather than reaching a real server.
-    create: (() => ({ id: 'mintsoft', name: 'Mintsoft', isConfigured: async () => false })) as never,
-  },
-  [ACME_WMS_ID]: {
-    ...acmeWmsRegistration(acmeWarehouse),
-    hooks: acmeHooks,
-    create: () => { createCount += 1; return acmeFactory() as never },
-  },
+const seamRegistry = makeSeamRegistry(acmeWarehouse, {
+  hooks: acmeHooks,
+  create: () => { createCount += 1; return acmeFactory() },
 })
 mock.module('@/lib/connectors/wms/registry', { namedExports: seamRegistryExports(() => seamRegistry) })
 
@@ -273,10 +266,10 @@ test('wrapper-seam/push: a connector with NO pushOrder is refused by name before
   reset()
   acmeFactory = () => {
     const full = new RecordingAcme(acmeWarehouse)
-    return {
+    return partialAcme({
       id: full.id, name: full.name, isConfigured: () => full.isConfigured(),
       fetchOrderStatus: (n: string) => full.fetchOrderStatus(n),
-    }
+    })
   }
   try {
     const { runWmsOrderPushSweep } = await import('../lib/domain/wms/order-push-sweep.ts')
@@ -347,7 +340,7 @@ test('wrapper-seam/reconcile: the derived deps and job row are scoped to acme-wm
 
 test('wrapper-seam/reconcile: a connector with NO fetchOrderStatus is refused by name, with no job row and no retirement', async () => {
   reset()
-  acmeFactory = () => ({ id: ACME_WMS_ID, name: 'Acme', isConfigured: async () => true })
+  acmeFactory = () => partialAcme({ id: ACME_WMS_ID, name: 'Acme', isConfigured: async () => true })
   try {
     const { runWmsOrderReconcileSweep } = await import('../lib/domain/wms/order-reconcile-sweep.ts')
     const result = await runWmsOrderReconcileSweep('wrapper-seam')

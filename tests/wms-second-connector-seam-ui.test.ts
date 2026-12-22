@@ -32,13 +32,12 @@ import {
 import { mountClientComponent } from './fixtures/render-client-component.ts'
 import {
   SEAM_WMS_CONNECTOR_IDS,
-  acmeWmsRegistration,
+  makeSeamRegistry,
   seamRegistryExports,
   seamWmsTypesExports,
 } from './helpers/fictitious-wms-connector.ts'
 import * as realTypes from '../lib/connectors/wms/types.ts'
 import * as realPlugins from '../lib/integration-plugins.ts'
-import { createRegisteredWmsConnectorRegistry } from '../lib/connectors/wms/registry.ts'
 // Statically, and deliberately with the SHIPPED id list: see `pluginStateWithAcme`.
 import { buildIntegrationPluginState, type IntegrationPluginState } from '../lib/integration-plugin-keys.ts'
 import type { WmsConnectorHooks } from '../lib/connectors/wms/connector-hooks.ts'
@@ -83,24 +82,23 @@ let pluginState: Record<string, boolean> = { [ACME_WMS_ID]: true }
  * throwing-predicate cases are in tests/wms-second-connector-seam-production.test.ts and
  * tests/wms-configured-predicate-containment.test.ts).
  *
+ * `makeSeamRegistry` types each entry to its own key, so a factory returning the other connector does not compile.
+ *
  * A THUNK, because several cases re-register Acme with different hooks mid-file.
  */
-const seamRegistry = () => createRegisteredWmsConnectorRegistry<string>([...SEAM_WMS_CONNECTOR_IDS], {
-  // Registered, and inert: resolving the shipped connector for real would construct it and read
-  // settings. Only `isConfigured()` exists, and it answers "no connection".
-  mintsoft: {
-    label: 'Mintsoft',
-    available: true,
-    createReplayPolicy: 'remote-refuses-duplicate',
-    create: (() => ({ id: 'mintsoft', name: 'Mintsoft', isConfigured: async () => false })) as never,
-  },
-  [ACME_WMS_ID]: {
-    ...acmeWmsRegistration(acmeWarehouse),
-    hooks: hooks[ACME_WMS_ID],
-    create: () => acmeConnector as never,
-  },
+const seamRegistry = () => makeSeamRegistry(acmeWarehouse, {
+  hooks: hooks[ACME_WMS_ID],
+  create: () => acmeConnector,
 })
 
+mock.module('next/navigation', {
+  namedExports: {
+    useRouter: () => ({ push: () => {}, refresh: () => {} }),
+    useSearchParams: () => new URLSearchParams(),
+    usePathname: () => '/sync',
+    redirect: () => {},
+  },
+})
 mock.module('@/lib/connectors/wms/types', { namedExports: seamWmsTypesExports(realTypes) })
 mock.module('@/lib/integration-plugins', {
   namedExports: { ...realPlugins, getIntegrationPluginState: async () => pluginState },
@@ -338,6 +336,46 @@ test('seam/ui: a WMS card is unavailable when the registry does not offer the co
   assert.equal(withheld[0].available, false, '…and greyed out rather than silently missing')
 })
 
+/**
+ * THE GREEN "Configured" BADGE ON THE INTEGRATIONS GRID, for a registered second connector. The grid is the shipped `SyncDashboard`
+ * fed the real facade's DTO. Cards come from `WMS_PANEL_ENTRIES`, so Acme is given an entry there, which is what adding a connector does
+ * (a `WMS_PANELS` record entry). The other props are inert: with no `?connector=` only the grid renders.
+ */
+for (const live of [true, false]) {
+  test(`seam/ui: the /sync card of a second connector ${live ? 'reads Configured when its connection is live' : 'has no Configured badge when its connection is not live'}`, async () => {
+    const wmsSync = await import('../app/actions/wms-sync.ts')
+    const { WMS_PANEL_ENTRIES } = await import('../app/(dashboard)/sync/wms-sync-panel.tsx')
+    const { SyncDashboard } = await import('../app/(dashboard)/sync/sync-dashboard.tsx')
+
+    const entries = WMS_PANEL_ENTRIES as unknown as Array<Record<string, unknown>>
+    entries.push({ id: ACME_WMS_ID, label: ACME_WMS_LABEL, description: 'Acme warehouse', logo: null, render: () => null })
+    acmeWarehouse.configured = live
+    try {
+      const data = await wmsSync.getWmsSyncDashboardData()
+      assert.equal(data!.connectorId, ACME_WMS_ID)
+      const { html } = mountClientComponent(SyncDashboard, {
+        // Both WMS cards are on screen, so a badge on the wrong one is visible.
+        pluginState: pluginStateWithAcme(true, { mintsoft: true }),
+        shoppingCredentials: { url: '', key: '', secret: '' },
+        accountingConnected: false,
+        wmsData: data,
+        availableWmsConnectorIds: ['mintsoft', ACME_WMS_ID],
+        ambiguousWmsConnectorIds: [],
+      } as never).render()
+
+      const wms = visibleText(html.slice(html.indexOf('Warehouse Management'), html.indexOf('>Accounting<')))
+      // Mintsoft's card comes first; Acme's text is everything from its own description's card on.
+      const [mintsoft, acme] = wms.split(/(?<=staged? WMS callbacks)/i)
+      assert.doesNotMatch(mintsoft!, /Configured/, 'the card of a connector the DTO does not belong to has no badge')
+      assert.match(acme!, /Acme warehouse/)
+      assert.equal(/\bConfigured\b/.test(acme!), live)
+    } finally {
+      entries.pop()
+      acmeWarehouse.configured = true
+    }
+  })
+}
+
 test('seam/ui: with NO WMS connector enabled the panel still explains itself', async () => {
   const { WmsSyncPanel } = await import('../app/(dashboard)/sync/wms-sync-panel.tsx')
   const mounted = mountClientComponent(WmsSyncPanel, {
@@ -448,8 +486,8 @@ test('seam/ui: the onboarding step DOES say the connection is missing when it re
  * tests/wms-second-connector-seam-plugin-state.test.ts, which installs its mocks before the keys
  * module loads; here the state is just an input to the rule under test.
  */
-function pluginStateWithAcme(enabled: boolean): IntegrationPluginState {
-  const base: Record<string, boolean> = { ...buildIntegrationPluginState(() => false), [ACME_WMS_ID]: enabled }
+function pluginStateWithAcme(enabled: boolean, others: Record<string, boolean> = {}): IntegrationPluginState {
+  const base: Record<string, boolean> = { ...buildIntegrationPluginState(() => false), ...others, [ACME_WMS_ID]: enabled }
   return base as IntegrationPluginState
 }
 
