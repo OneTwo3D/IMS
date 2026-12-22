@@ -15,5 +15,5 @@ export async function GET(request: Request) {
       headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store' },
     })
   }
-  return latestScannerAppResponse()
+  return latestScannerAppResponse(request)
 }
