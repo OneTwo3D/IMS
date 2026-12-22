@@ -111,16 +111,28 @@ export function planStockAlerts(input: {
     .filter((state) => !kept.has(state.subjectKey) && !input.unevaluatedSkus.has(state.sku))
     .map((state) => state.subjectKey)
 
-  due.sort((left, right) => left.sku.localeCompare(right.sku))
+  // Largest difference first: the in-app text stops after a set number of lines.
+  due.sort((left, right) => Math.abs(right.delta) - Math.abs(left.delta) || left.sku.localeCompare(right.sku))
   return { next, removeKeys, due }
 }
 
-/** SKUs whose difference is exactly the opposite of this one: possibly stock booked under the wrong SKU. A hint only. */
-export function misBookingPartners(alert: DueStockAlert, differences: readonly StockDifference[]): string[] {
-  return differences
-    .filter((other) => subjectKeyOf(other) !== alert.subjectKey && stockDifferenceDelta(other) === -alert.delta)
-    .map((other) => other.sku)
-    .slice(0, 3)
+/**
+ * SKUs whose difference is exactly the opposite of this one: possibly stock booked under the wrong SKU. A hint only.
+ * Small quantities match by chance, so it is offered only between variants of one product, or when this SKU and one other are the ONLY two
+ * of all the run's differences with that quantity, one short and one over.
+ */
+export function misBookingPartners(
+  alert: DueStockAlert,
+  differences: readonly StockDifference[],
+  /** The parent product of each variant, by product id. */
+  parentIds: ReadonlyMap<string, string> = new Map(),
+): string[] {
+  const others = differences.filter((other) => subjectKeyOf(other) !== alert.subjectKey)
+  const opposite = others.filter((other) => stockDifferenceDelta(other) === -alert.delta)
+  const parentId = alert.productId ? parentIds.get(alert.productId) : undefined
+  const variants = parentId ? opposite.filter((other) => other.productId && parentIds.get(other.productId) === parentId) : []
+  const onlyPair = opposite.length === 1 && !others.some((other) => stockDifferenceDelta(other) === alert.delta)
+  return (variants.length > 0 ? variants : onlyPair ? opposite : []).map((other) => other.sku).slice(0, 3)
 }
 
 type AlertOrder = { orderNumber: string; qty: number }
@@ -245,10 +257,16 @@ export async function recordStockDifferencesAndAlert(input: {
       order.qty = round4(order.qty + Number(allocation.qty))
       forProduct.set(allocation.order.id, order)
     }
+    // Every difference of the run, not only those being sent: a partner or a rival match may have been alerted earlier or not be due yet.
+    const variantRows = await tx.product.findMany({
+      where: { id: { in: input.differences.flatMap((difference) => (difference.productId ? [difference.productId] : [])) }, parentId: { not: null } },
+      select: { id: true, parentId: true },
+    })
+    const parentIds = new Map(variantRows.map((row) => [row.id, row.parentId!]))
     const lines: StockAlertLine[] = sending.map((alert) => ({
       ...alert,
       orders: Array.from((alert.productId ? orders.get(alert.productId) : undefined)?.values() ?? []),
-      partners: misBookingPartners(alert, input.differences),
+      partners: misBookingPartners(alert, input.differences, parentIds),
     }))
     const rendered = renderStockAlert(input.warehouseCode, lines)
 
