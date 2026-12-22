@@ -1,14 +1,16 @@
 /**
  * The operator alert for stock differences between IMS and Mintsoft.
  *
- * The stock sync hands over every difference of a COMPLETED run. A SKU is alerted when it has differed on two consecutive completed runs and it
- * is new or its difference has grown since it was last alerted. What was alerted is stored in `wms_stock_alert_states` IN THE SAME TRANSACTION
- * as the in-app notifications and the email_outbox rows, so a restart or a rolled-back write neither loses nor repeats an alert; delivery of the
- * email (and its retries) is the outbox's job.
+ * The stock sync hands over every difference of a run it is about to complete. A SKU is alerted when it has differed on two consecutive
+ * completed runs and it is new or its difference has grown since it was last alerted. What was alerted is stored in `wms_stock_alert_states` IN
+ * THE SAME TRANSACTION as the in-app notifications, the email_outbox rows and the run's completion, so a sighting or an alert exists exactly
+ * when the run completed: a failed run, a lost lease, a restart or a rolled-back write neither loses nor repeats one. Delivery of the email (and
+ * its retries) is the outbox's job.
  */
 
 import { randomUUID } from 'node:crypto'
 
+import type { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { escapeHtml } from '@/lib/email-template'
 import { formatDateTime } from '@/lib/format-datetime'
@@ -168,7 +170,7 @@ export function renderStockAlert(warehouseCode: string, lines: readonly StockAle
 
 export type StockAlertResult = { alerted: number; notifiedUsers: number; emailsQueued: number }
 
-/** Record this run's differences and send what is due. Everything is one transaction. */
+/** Record this run's differences, send what is due and complete the run. Everything is one transaction. */
 export async function recordStockDifferencesAndAlert(input: {
   warehouseId: string
   warehouseCode: string
@@ -177,12 +179,14 @@ export async function recordStockDifferencesAndAlert(input: {
   differences: readonly StockDifference[]
   unevaluatedSkus: ReadonlySet<string>
   now?: Date
+  /** Marks the run completed, as the last write of the same transaction. Throwing rolls the alert back with it. */
+  completeRun: (tx: Prisma.TransactionClient, result: StockAlertResult) => Promise<void>
 }): Promise<StockAlertResult> {
   const connector = 'mintsoft'
   const now = input.now ?? new Date()
   const recipients = Array.from(new Set(input.reportRecipients.map((recipient) => recipient.trim().toLowerCase()).filter(Boolean)))
 
-  return db.$transaction(async (tx) => {
+  const record = async (tx: Prisma.TransactionClient): Promise<StockAlertResult> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wms-stock-alert:${input.warehouseId}`}))`
     const rows = await tx.wmsStockAlertState.findMany({ where: { connector, warehouseId: input.warehouseId } })
     const openRows = await tx.wmsStockDiscrepancy.findMany({
@@ -271,5 +275,11 @@ export async function recordStockDifferencesAndAlert(input: {
       })
     }
     return { alerted: sending.length, notifiedUsers: users.length, emailsQueued: recipients.length }
+  }
+
+  return db.$transaction(async (tx) => {
+    const result = await record(tx)
+    await input.completeRun(tx, result)
+    return result
   }, { maxWait: 5000, timeout: 60_000 })
 }

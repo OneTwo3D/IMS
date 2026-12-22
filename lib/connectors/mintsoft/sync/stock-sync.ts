@@ -3169,8 +3169,9 @@ async function completeJob(
   counters: Omit<MintsoftStockSyncResult, 'bindingId' | 'warehouseId' | 'warehouseCode' | 'jobId' | 'status' | 'notifiedUsers' | 'skippedReason'>,
   summary: SyncSummary,
   leaseToken?: string,
+  client: Pick<typeof db, 'wmsSyncJob'> = db,
 ): Promise<boolean> {
-  const updated = await db.wmsSyncJob.updateMany({
+  const updated = await client.wmsSyncJob.updateMany({
     where: {
       id: jobId,
       ...(leaseToken
@@ -3198,6 +3199,13 @@ async function completeJob(
   })
 
   return updated.count === 1
+}
+
+/** The run is no longer this worker's to complete: everything written with the completion rolls back. */
+class StockSyncLeaseLostError extends Error {
+  constructor() {
+    super('Mintsoft stock sync lease was lost before completion')
+  }
 }
 
 async function updateBindingSyncStateIfCurrent(
@@ -3602,8 +3610,11 @@ export async function runStockSyncForBinding(
               await resolveOpenDiscrepancies(binding, product.id, product.sku)
             } else {
               counters.alignmentPreviews += 1
-              // A preview changed nothing: the difference is still there for the alert.
-              differences.push({ productId: product.id, sku: product.sku, name: product.name, imsQty, wmsQty, timing: null })
+              // A preview changed nothing: the difference is still there for the alert, with the same receipt timing as any other surplus.
+              differences.push({
+                productId: product.id, sku: product.sku, name: product.name, imsQty, wmsQty,
+                timing: await detectReceiptTimingConflict(binding, product.id, delta),
+              })
             }
             logRows.push({
               jobId: job.id,
@@ -3799,25 +3810,7 @@ export async function runStockSyncForBinding(
 
     await refreshLease(true)
     if (binding.stockSyncMode === 'ALIGN_TO_WMS') await resolveClearedUnlinkedBlocks()
-    // A failed alert does not fail the run, it makes it PARTIAL: nothing it wrote survives, so the next run sends it.
     let notifiedUsers = 0
-    try {
-      notifiedUsers = (await recordStockDifferencesAndAlert({
-        warehouseId: binding.warehouseId,
-        warehouseCode: binding.warehouse.code,
-        reportRecipients: binding.reportRecipients,
-        thresholds: binding.discrepancyThresholds,
-        differences,
-        unevaluatedSkus,
-      })).notifiedUsers
-    } catch (alertError) {
-      counters.errors += 1
-      await logActivity({
-        entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_stock_alert_failed', level: 'ERROR',
-        description: `The stock difference alert for ${binding.warehouse.code} could not be recorded and will be retried on the next run: ${alertError instanceof Error ? alertError.message : String(alertError)}`,
-        metadata: { bindingId: binding.id, jobId: job.id }, resolveUser: false,
-      })
-    }
     // Align-down is held on every run while the schedule is unreadable (the job summary carries the reason each time), but the WARNING row is written
     // once per EPISODE: when the previous run already recorded the same unreadable schedule, it is the same episode and the row would only repeat.
     const previousScheduleUnreadable = (previousJob?.summary as { alignDownRearm?: { scheduleUnreadable?: boolean } } | null)?.alignDownRearm?.scheduleUnreadable === true
@@ -3851,8 +3844,8 @@ export async function runStockSyncForBinding(
       // The breaker tripped on the latest live completed run and this run has now written off (so it has really cleared): say so once, so recipients know write-offs resume (this run's summary carries no trip, so it does not repeat).
       notifiedUsers += await notifyBindingRecipients(binding, 'Mintsoft align-down circuit breaker cleared', `${binding.warehouse.code}: the circuit breaker no longer holds align-downs; write-offs that pass the other checks resume.`)
     }
-    const status: 'SUCCEEDED' | 'PARTIAL' = counters.errors > 0 ? 'PARTIAL' : 'SUCCEEDED'
-    const summary: SyncSummary = {
+    let status: 'SUCCEEDED' | 'PARTIAL' = counters.errors > 0 ? 'PARTIAL' : 'SUCCEEDED'
+    const buildSummary = (): SyncSummary => ({
       externalWarehouseId: binding.externalWarehouseId,
       connectionId: binding.connectionId,
       thresholdsKey: alignmentThresholdsKey(binding.discrepancyThresholds),
@@ -3863,13 +3856,44 @@ export async function runStockSyncForBinding(
       alignmentPreviews: counters.alignmentPreviews,
       ...(alignDownRearm ? { alignDownRearm } : {}),
       ...(alignDownBreaker?.tripped ? { alignDownBreaker: { tripped: true, candidateCount: alignDownBreaker.candidateCount, totalValue: alignDownBreaker.totalValue, reason: alignDownBreaker.reason, candidateKey: alignDownBreaker.candidateKey, limitsKey: alignDownBreaker.limitsKey } } : {}),
+    })
+    const complete = async (client?: Prisma.TransactionClient) => {
+      if (!(await completeJob(job.id, status, counters, buildSummary(), leaseToken, client))) throw new StockSyncLeaseLostError()
     }
 
-    const completed = await completeJob(job.id, status, counters, summary, leaseToken)
-    if (!completed) {
-      throw new Error('Mintsoft stock sync lease was lost before completion')
+    // THE LAST STEP: the alert and the run's completion commit together, so a run that ends FAILED (anything above threw, or the lease was lost)
+    // records no sighting and no alert, and a completed run cannot lose one to a crash. A failed alert does not fail the run, it makes it
+    // PARTIAL: nothing it wrote survives, so the next run sends it.
+    const notifiedBeforeAlert = notifiedUsers
+    try {
+      await recordStockDifferencesAndAlert({
+        warehouseId: binding.warehouseId,
+        warehouseCode: binding.warehouse.code,
+        reportRecipients: binding.reportRecipients,
+        thresholds: binding.discrepancyThresholds,
+        differences,
+        unevaluatedSkus,
+        completeRun: async (tx, alert) => {
+          notifiedUsers = notifiedBeforeAlert + alert.notifiedUsers
+          await complete(tx)
+        },
+      })
+    } catch (alertError) {
+      if (alertError instanceof StockSyncLeaseLostError) throw alertError
+      // The transaction rolled back (if its commit did land, the job is no longer RUNNING and the completion below is refused).
+      notifiedUsers = notifiedBeforeAlert
+      counters.errors += 1
+      status = 'PARTIAL'
+      await complete()
+      await logActivity({
+        entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_stock_alert_failed', level: 'ERROR',
+        description: `The stock difference alert for ${binding.warehouse.code} could not be recorded and will be retried on the next run: ${alertError instanceof Error ? alertError.message : String(alertError)}`,
+        metadata: { bindingId: binding.id, jobId: job.id }, resolveUser: false,
+      })
     }
-    await updateBindingSyncStateIfCurrent(binding.id, status, job.id, leaseToken)
+    const summary = buildSummary()
+    // The run is completed and its alert is committed: a failure from here must not report it FAILED.
+    await updateBindingSyncStateIfCurrent(binding.id, status, job.id, leaseToken).catch((error) => console.error(error))
 
     await logActivity({
       entityType: 'SYSTEM',

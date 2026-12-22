@@ -51,7 +51,7 @@ mock.module('@/lib/connectors/wms/registry', {
   namedExports: { ...realRegistryNs, getWmsConnector: () => ({ id: 'mintsoft', fetchStockLevels: async () => normalizeMintsoftStockLevels(responseBody) }) },
 })
 
-async function seed(recipients: (email: string) => string[]) {
+async function seed(recipients: (email: string) => string[], stockSyncMode: 'NOTIFICATION_ONLY' | 'ALIGN_TO_WMS' = 'NOTIFICATION_ONLY') {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
   const { db } = await import('@/lib/db')
@@ -65,7 +65,7 @@ async function seed(recipients: (email: string) => string[]) {
   const binding = await db.externalWmsBinding.create({
     data: {
       connectionId: connection.id, warehouseId: warehouse.id, connector: 'mintsoft', externalWarehouseId: `ext-${uid}`,
-      active: true, stockSyncMode: 'NOTIFICATION_ONLY', reportRecipients: recipients(email),
+      active: true, stockSyncMode, reportRecipients: recipients(email),
     },
     select: { id: true },
   })
@@ -78,14 +78,28 @@ async function seed(recipients: (email: string) => string[]) {
   const feed = (rows: Record<string, number>, bundles: string[] = []) => {
     responseBody = Object.entries(rows).map(([sku, qty]) => ({ SKU: `${uid}-${sku}`, Level: qty, TotalStockLevel: qty, Bundle: bundles.includes(sku) }))
   }
-  const run = async (status: 'SUCCEEDED' | 'PARTIAL' = 'SUCCEEDED') => {
+  const run = async (status: 'SUCCEEDED' | 'PARTIAL' | 'FAILED' = 'SUCCEEDED') => {
     const result = await runStockSyncForBinding(binding.id, 'test')
     assert.equal(result.status, status, String(result.skippedReason))
     return result
   }
   const notifications = () => db.notification.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'asc' } })
   const mails = () => db.emailOutbox.findMany({ where: { toEmail: email }, orderBy: { createdAt: 'asc' } })
-  return { db, uid, email, warehouseId: warehouse.id, bindingId: binding.id, productIds, product, feed, run, notifications, mails }
+  /** Runs `during` with a trigger that runs `body` on every matching row of `table`. */
+  const withTrigger = async (table: string, when: string, body: string, during: () => Promise<unknown>) => {
+    const name = `alert_fail_${uid}`
+    await db.$executeRawUnsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF ${when} THEN ${body}; END IF; RETURN NEW; END $$`)
+    await db.$executeRawUnsafe(`CREATE TRIGGER ${name} BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${name}()`)
+    try {
+      await during()
+    } finally {
+      await db.$executeRawUnsafe(`DROP TRIGGER ${name} ON ${table}`)
+      await db.$executeRawUnsafe(`DROP FUNCTION ${name}()`)
+    }
+  }
+  const completing = `NEW."warehouseId" = '${warehouse.id}' AND NEW.status::text IN ('SUCCEEDED', 'PARTIAL')`
+  const states = () => db.wmsStockAlertState.findMany({ where: { warehouseId: warehouse.id } })
+  return { withTrigger, completing, states, db, uid, email, warehouseId: warehouse.id, bindingId: binding.id, productIds, product, feed, run, notifications, mails }
 }
 
 test('one alert for new differences; bundles and untracked products are ignored; unchanged is silent; grown and returned alert again', SKIP, async () => {
@@ -199,15 +213,11 @@ test('a failed write leaves nothing behind and a failed send is retried once, ne
   await t.run()
 
   // The outbox insert fails: the notification and the "alerted" mark must roll back with it.
-  const name = `alert_fail_${t.uid}`
-  await t.db.$executeRawUnsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW."toEmail" = '${t.email}' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$`)
-  await t.db.$executeRawUnsafe(`CREATE TRIGGER ${name} BEFORE INSERT ON email_outbox FOR EACH ROW EXECUTE FUNCTION ${name}()`)
-  try {
-    await t.run('PARTIAL') // the run says the alert failed
-  } finally {
-    await t.db.$executeRawUnsafe(`DROP TRIGGER ${name} ON email_outbox`)
-    await t.db.$executeRawUnsafe(`DROP FUNCTION ${name}()`)
-  }
+  await t.withTrigger('email_outbox', `NEW."toEmail" = '${t.email}'`, `RAISE EXCEPTION 'boom'`, async () => {
+    const result = await t.run('PARTIAL') // the run says the alert failed
+    const job = await t.db.wmsSyncJob.findUniqueOrThrow({ where: { id: result.jobId! } })
+    assert.deepEqual([job.status, job.errors], ['PARTIAL', 1])
+  })
   assert.equal((await t.notifications()).length, 0)
   assert.equal((await t.db.wmsStockAlertState.findFirstOrThrow({ where: { warehouseId: t.warehouseId } })).alertedDelta, null)
 
@@ -229,4 +239,87 @@ test('a failed write leaves nothing behind and a failed send is retried once, ne
   await processPendingEmailOutbox()
   assert.equal(mine().length, 1)
   assert.equal((await t.mails())[0].status, 'SENT')
+})
+
+// The completion is the last write of the alert transaction, so refusing it is a failure AFTER every alert row has been written.
+for (const [failure, body] of [
+  ['the lease is lost', 'RETURN NULL'], // the completion matches no row
+  ['the completion write errors', `RAISE EXCEPTION 'boom'`],
+] as const) {
+  test(`a run that ends FAILED because ${failure} records neither a sighting nor an alert, and the next runs send it once`, SKIP, async () => {
+    const t = await seed((email) => [email])
+    await t.product('A', 'SIMPLE', 5)
+    t.feed({ A: 4 })
+    const failRun = () => t.withTrigger('wms_sync_jobs', t.completing, body, async () => {
+      const result = await t.run('FAILED')
+      const job = await t.db.wmsSyncJob.findUniqueOrThrow({ where: { id: result.jobId! } })
+      assert.equal(job.status, 'FAILED')
+    })
+
+    await failRun()
+    assert.equal((await t.states()).length, 0, 'a failed run is not a sighting')
+    await t.run()
+    assert.equal((await t.mails()).length, 0, 'still the first completed sighting')
+
+    await failRun()
+    assert.deepEqual((await t.states()).map((row) => [row.consecutiveRuns, row.alertedDelta]), [[1, null]])
+    assert.equal((await t.notifications()).length, 0)
+    assert.equal((await t.mails()).length, 0)
+
+    await t.run()
+    await t.run()
+    assert.equal((await t.notifications()).length, 1)
+    assert.equal((await t.mails()).length, 1)
+  })
+}
+
+test('a failure after the run and its alert have committed does not report the run FAILED, and nothing is sent twice', SKIP, async () => {
+  const t = await seed((email) => [email])
+  await t.product('A', 'SIMPLE', 5)
+  t.feed({ A: 4 })
+  await t.run()
+  await t.withTrigger('external_wms_bindings', `NEW.id = '${t.bindingId}' AND NEW."lastStockSyncStatus" IS NOT NULL`, `RAISE EXCEPTION 'boom'`, async () => {
+    await t.run()
+  })
+  assert.equal((await t.mails()).length, 1)
+  await t.run()
+  assert.equal((await t.mails()).length, 1)
+  assert.equal((await t.notifications()).length, 1)
+})
+
+test('a surplus in an unconfirmed Align To WMS preview that fits an open ASN waits out the receipt grace', SKIP, async () => {
+  const t = await seed((email) => [email], 'ALIGN_TO_WMS')
+  await t.product('A', 'SIMPLE', 0)
+  const sku = `${t.uid}-A`
+  const supplier = await t.db.supplier.create({ data: { name: `${t.uid} supplier`, currency: 'GBP' }, select: { id: true } })
+  const po = await t.db.purchaseOrder.create({
+    data: {
+      reference: `PO-${t.uid}`, supplierId: supplier.id, status: 'PO_SENT', currency: 'GBP', fxRateToBase: '1',
+      destinationWarehouseId: t.warehouseId, subtotalForeign: 5, subtotalBase: 5, totalForeign: 5, totalBase: 5,
+      lines: { create: [{ productId: t.productIds.A, qty: '5', unitCostForeign: '1', unitCostBase: '1', totalForeign: '5', totalBase: '5' }] },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  await t.db.wmsAsnMap.create({
+    data: {
+      connector: 'mintsoft', externalAsnId: `ASN-${t.uid}`, sourceType: 'PURCHASE_ORDER', sourceId: po.id, warehouseId: t.warehouseId, status: 'OPEN', lastCallbackAt: new Date(),
+      lines: {
+        create: [{
+          externalAsnLineId: `ASN-${t.uid}-1`, sourceType: 'PURCHASE_ORDER_LINE', sourceLineId: po.lines[0]!.id, productId: t.productIds.A, sku, expectedQty: '5',
+        }],
+      },
+    },
+  })
+  t.feed({ A: 5 })
+
+  const first = await t.run()
+  assert.equal(first.alignmentPreviews, 1, 'precondition: the difference is a dry-run preview')
+  await t.run()
+  assert.deepEqual((await t.states()).map((row) => row.consecutiveRuns), [2])
+  assert.equal((await t.mails()).length, 0, 'held: the receipt is still expected')
+
+  await t.db.wmsStockAlertState.updateMany({ where: { warehouseId: t.warehouseId }, data: { firstSeenAt: new Date(Date.now() - 25 * 60 * 60_000) } })
+  await t.run()
+  assert.equal((await t.mails()).length, 1)
+  assert.match((await t.notifications())[0].message, new RegExp(`Open ASN ASN-${t.uid} still has 5 pending receipt`))
 })
