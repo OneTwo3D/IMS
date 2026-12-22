@@ -173,9 +173,8 @@ This is the honest cost. Each item is a place where a test that used to distingu
      are excluded); and the escalation wording that promises, or withholds, a deduplicated replay of a
      QuickBooks Request-Id. What Xero's message says for an email, PDF, attachment or order note whose
      record fails is now asserted.
-   - **Still open, as behaviour rather than missing tests:** such a step has no id to keep. On the
-     direct runner it runs again after the claim goes stale, up to the retry limit; on the queued runner
-     the entry stays processing and is never re-run or listed as failed.
+   - **A step with no id whose record fails** (email, PDF, attachment, order note, or a document for
+     which Xero returned none) is marked failed at once and is not run again until an operator retries it.
 4. **`tests/accounting/daily-batch-recreate-persisted-ref.test.ts` lost 14 cases** — the twin of every
    Xero case. Their own comment is the reason they existed: "a refusal that exists on one connector
    and not the other is how the two sweeps drift back apart."

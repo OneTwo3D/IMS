@@ -1318,7 +1318,7 @@ export async function applyMainSyncFailureRetry(
         await tx.accountingSyncLog.updateMany({
           where: { id: attempt.id, attemptRevision: attempt.attemptRevision },
           data: {
-            errorMessage: `The document IS in Xero (id ${namedDocumentId}). IMS could not finish recording it `
+            errorMessage: `Xero accepted this document (id ${namedDocumentId}). IMS could not finish recording it `
               + `and has stopped retrying. Retrying this entry posts nothing. Last error: ${errorMessage.trim().split('\n').pop()?.slice(0, 300)}`,
           },
         })
@@ -3009,10 +3009,10 @@ const NO_DOCUMENT_FOLLOW_UP_TYPES: ReadonlySet<AccountingSyncType> = new Set(['B
  * With no external id there is nothing that would stop a re-post, so the row keeps its claim and only
  * gains an errorMessage: re-queueing it would be the duplicate, and saying so is all we honestly can.
  *
- * EXCEPT THAT A FAILING TRANSACTION IS ALSO COUNTED. A stale claim is re-taken after
- * CLAIM_STALE_MS without advancing retryCount, so a record that fails every time would re-run the
- * operation for ever. The claim is still kept; the attempt is counted; at the limit the row is FAILED,
- * where an operator sees it. No mirrored event is written FAILED: the operation succeeded.
+ * EXCEPT THAT A FAILING TRANSACTION WITH NO ID ENDS THE ROW FAILED AT ONCE. With no id there is nothing
+ * a later run could finish from: running it again repeats the operation, and for a document type could
+ * create a second document. So the claim-fenced write marks it FAILED, retries spent, for an operator to
+ * check. No mirrored event is written FAILED: Xero accepted the operation.
  */
 async function reportUnrecordedXeroWrite(input: {
   entry: { id: string; type: AccountingSyncType; referenceType: string; referenceId: string }
@@ -3056,28 +3056,26 @@ async function reportUnrecordedXeroWrite(input: {
         + POST_EFFECT[entry.type].remedy
       : `Xero accepted this document but returned no id, and the record of the attempt could not be `
         + `written for ${error.elapsedMs}ms (${error.attempts} attempts): ${cause}. CHECK XERO before re-queueing: `
-        + `a re-post would create a second document.`
+        + `a re-post would create a second document. If Xero has it, record its id with Settle on the `
+        + `accounting sync log; if Xero does not, retry this entry.`
 
   try {
     if (!externalId && error.transactionFailed) {
-      const exhausted = await db.accountingSyncLog.updateMany({
-        where: { ...heldClaimWhere(entry.id, claim), connector: XERO_CONNECTOR, retryCount: { gte: MAX_RETRIES - 1 } },
-        data: { status: 'FAILED', retryCount: { increment: 1 }, processingStartedAt: null, errorMessage },
-      })
-      const counted = exhausted.count === 1
-        ? exhausted
-        : await db.accountingSyncLog.updateMany({
+      const parked = await db.$transaction(async (tx) => {
+        await lockOrderForRow(tx, entry)
+        const written = await tx.accountingSyncLog.updateMany({
           where: { ...heldClaimWhere(entry.id, claim), connector: XERO_CONNECTOR },
-          data: { retryCount: { increment: 1 }, errorMessage },
+          data: { status: 'FAILED', retryCount: MAX_RETRIES, processingStartedAt: null, errorMessage },
         })
+        if (written.count > 0) await recomputeInvoicingStateForRow(tx, entry)
+        return written.count
+      })
       reportUnrecordedRemoteWrite({
         ...base,
         recorded: false,
-        reason: counted.count === 0
+        reason: parked === 0
           ? 'the fallback write matched no row: the claim was lost, or a failed attempt had committed'
-          : exhausted.count === 1
-            ? 'there is no external id to record and the retry limit is reached: the row is FAILED with the warning'
-            : 'there is no external id to record — the row carries the warning and the attempt is counted',
+          : 'there is no external id to record: the row is marked FAILED for an operator to check',
       })
       return
     }
@@ -3119,19 +3117,24 @@ async function reportUnrecordedXeroWrite(input: {
 }
 
 /**
- * After a record that would not go in, give the job back ONLY IF THE ROW HOLDS THE ID, so the
- * next attempt takes the already-posted short-circuit and posts nothing. A job left locked is never
- * reclaimed (`accounting.post` is `unsafe-to-replay`), so without this the row is never finished on the
- * outbox runner. Best-effort: the database has just been refusing writes, and a job left locked is safe.
+ * After a record that would not go in, take the job off its lock ONLY ONCE THE ROW SAYS WHAT HAPPENS NEXT.
+ * A job left locked is never reclaimed (`accounting.post` is `unsafe-to-replay`), and no retry of the
+ * row can re-arm it. So:
+ *  - the row holds the id: hand the job back, and the next attempt takes the already-posted short-circuit;
+ *  - no id, and the row is seen FAILED: bury the job, which an operator's retry of the row re-arms.
+ * Anything else stays locked and nothing is sent. Best-effort: the database has just been refusing writes.
  */
-async function handBackOutboxJobForRecordedId(job: IntegrationOutboxRow, syncLogId: string, externalId: string | undefined): Promise<void> {
-  if (!externalId) return
+async function releaseOutboxJobAfterUnrecordedWrite(job: IntegrationOutboxRow, syncLogId: string, externalId: string | undefined): Promise<void> {
   try {
-    const row = await db.accountingSyncLog.findUnique({ where: { id: syncLogId }, select: { status: true, externalTransactionId: true } })
-    if (row?.externalTransactionId !== externalId || (row.status !== 'PENDING' && row.status !== 'SYNCED')) return
-    await deferOutboxWithoutSpendingAnAttempt(db, job, `Xero accepted ${externalId}; IMS still has to finish recording it`, 0)
+    const row = await db.accountingSyncLog.findUnique({ where: { id: syncLogId }, select: { status: true, externalTransactionId: true, errorMessage: true } })
+    if (externalId) {
+      if (row?.externalTransactionId !== externalId || (row.status !== 'PENDING' && row.status !== 'SYNCED')) return
+      await deferOutboxWithoutSpendingAnAttempt(db, job, `Xero accepted ${externalId}; IMS still has to finish recording it`, 0)
+    } else if (row?.status === 'FAILED') {
+      await markXeroOutboxPermanent(job, row.errorMessage ?? `Xero accepted accounting sync log ${syncLogId} and returned no id`)
+    }
   } catch (error) {
-    console.error(`[xero-sync] outbox job ${job.id} for sync log ${syncLogId} could not be handed back; it stays locked`, error)
+    console.error(`[xero-sync] outbox job ${job.id} for sync log ${syncLogId} could not be released; it stays locked`, error)
   }
 }
 
@@ -5450,13 +5453,13 @@ export async function processPendingXeroSyncViaOutbox(options: { now?: () => num
           //    is durable. Bury the job PERMANENTLY — a retry could only post a second document —
           //    and the burial is safe to attempt because nothing here says the pool is unavailable.
           //  • pool-exhausted / record-failed (o3d-xl63 r3): the record would not go in. The
-          //    ROW says what happens next, and the job is handed back only if the row is SEEN to hold the
-          //    id (handBackOutboxJobForRecordedId). Otherwise it stays locked: `accounting.post` is
-          //    `unsafe-to-replay`, so a locked job is never reclaimed and nothing is sent again.
+          //    ROW says what happens next: seen to hold the id, the job is handed back; seen FAILED with
+          //    no id, it is buried (releaseOutboxJobAfterUnrecordedWrite). Otherwise it stays locked:
+          //    `accounting.post` is `unsafe-to-replay`, so a locked job is never reclaimed.
           if (persisted.reason === 'not-recorded') {
             await markXeroOutboxPermanent(job, persisted.evidence)
           } else {
-            await handBackOutboxJobForRecordedId(job, entry.id, syncResult.externalId)
+            await releaseOutboxJobAfterUnrecordedWrite(job, entry.id, syncResult.externalId)
           }
           result.failed++
           continue

@@ -6,11 +6,13 @@ import { config } from 'dotenv'
 /**
  * XERO ACCEPTED THE DOCUMENT AND THE DATABASE DID NOT CONFIRM THE RECORD - over a real database.
  *
- * Only the Xero transport is mocked. Three cases the in-memory double cannot settle:
+ * Only the Xero transport is mocked. Cases the in-memory double cannot settle:
  *   1. THE COMMIT LANDED AND THE ACKNOWLEDGEMENT WAS LOST. The record is re-driven onto a row that already carries it, which is only safe if
  *      committing it twice is harmless: row, follow-up obligation, mirrored event and the order's invoicing state.
  *   2. THE ERROR IS DETERMINISTIC (a trigger that refuses the SYNCED transition): the id is saved by itself, later runs post nothing, and the row
- *      ends FAILED saying the document is in Xero, with no FAILED mirrored event.
+ *      ends FAILED saying Xero accepted the document, with no FAILED mirrored event.
+ *   3. NO ID CAME BACK AND THE RECORD IS REFUSED: the row is FAILED at once, its outbox job is buried rather than left locked (a locked job is
+ *      never reclaimed, so a manual retry could not run), and nothing is sent until that retry.
  *
  * GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
  */
@@ -21,6 +23,7 @@ if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
 
 const TODAY = new Date().toISOString().slice(0, 10)
 let posts = 0
+let returnNoId = false
 
 let loaded: Awaited<ReturnType<typeof load>> | null = null
 async function load() {
@@ -33,7 +36,7 @@ async function load() {
       ...journals,
       postPreparedManualJournal: async () => {
         posts += 1
-        return { success: true, journalId: `J-${posts}-${randomUUID()}`, reachedTheWire: true }
+        return { success: true, journalId: returnNoId ? undefined : `J-${posts}-${randomUUID()}`, reachedTheWire: true }
       },
     },
   })
@@ -182,9 +185,56 @@ for (const outbox of ['true', 'false']) {
     assert.equal(last.status, 'FAILED')
     assert.equal(last.retryCount, 5)
     assert.equal(last.externalTransactionId, first.externalTransactionId)
-    assert.ok(String(last.errorMessage).startsWith(`The document IS in Xero (id ${first.externalTransactionId}).`), String(last.errorMessage))
+    assert.ok(String(last.errorMessage).startsWith(`Xero accepted this document (id ${first.externalTransactionId}).`), String(last.errorMessage))
     assert.deepEqual((await eventsOf(d, `${tag}-det`)).filter((e) => e.status === 'FAILED'), [])
     assert.equal(await jobStatusOf(d, row.id), outbox === 'true' ? 'PERMANENT_FAILED' : null)
+  })
+}
+
+for (const outbox of ['true', 'false']) {
+  test(`NO ID AND NO RECORD, outbox runner ${outbox}: FAILED at once, nothing sent again, and a manual retry can run`, { skip }, async (t) => {
+    const d = await deps()
+    const tag = tagOf()
+    const fn = `refuse_synced_${tag}`
+    useRunner(t, outbox, d, tag)
+    const drop = () => d.db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn} ON accounting_sync_logs`)
+    t.after(async () => {
+      returnNoId = false
+      await drop()
+      await d.db.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`)
+    })
+    await d.db.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by test constraint' USING ERRCODE = 'check_violation'; END $$`)
+    await d.db.$executeRawUnsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON accounting_sync_logs FOR EACH ROW WHEN (NEW.status = 'SYNCED' AND NEW."referenceId" LIKE '${tag}%') EXECUTE FUNCTION ${fn}()`)
+    posts = 0
+    returnNoId = true
+    const row = await seed(d, `${tag}-noid`)
+    const drain = async () => {
+      await d.db.integrationOutbox.updateMany({ where: { idempotencyKey: { contains: row.id } }, data: { nextAttemptAt: new Date(Date.now() - 1000) } })
+      await d.processor.processPendingXeroSync()
+    }
+
+    await drain()
+    const first = await syncOf(d, row.id)
+    assert.equal(posts, 1)
+    assert.equal(first.status, 'FAILED', String(first.errorMessage))
+    assert.equal(first.retryCount, 5)
+    assert.equal(first.processingStartedAt, null)
+    assert.match(String(first.errorMessage), /returned no id[\s\S]*refused by test constraint[\s\S]*CHECK XERO/)
+    assert.equal(await jobStatusOf(d, row.id), outbox === 'true' ? 'PERMANENT_FAILED' : null)
+
+    await drop()
+    await drain()
+    await drain()
+    assert.equal(posts, 1, 'nothing sends it again by itself')
+    assert.deepEqual((await eventsOf(d, `${tag}-noid`)).filter((e) => e.status === 'FAILED'), [])
+
+    // What retryFailedXeroSync writes, once the operator has checked Xero.
+    await d.db.accountingSyncLog.update({ where: { id: row.id }, data: { status: 'PENDING', retryCount: 0, errorMessage: null, processingStartedAt: null } })
+    returnNoId = false
+    await drain()
+    assert.equal(posts, 2, 'the retried row is claimed and sent')
+    assert.equal((await syncOf(d, row.id)).status, 'SYNCED')
+    assert.equal(await jobStatusOf(d, row.id), outbox === 'true' ? 'SUCCEEDED' : null)
   })
 }
 
