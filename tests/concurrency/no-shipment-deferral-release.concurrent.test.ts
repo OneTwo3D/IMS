@@ -457,3 +457,124 @@ test('the preview costs a shipment with no snapshot from its allocation, and lea
   assert.deepEqual(shipments.map((shipment) => `${shipment.orderId} revenue=${Number(shipment.revenueRecognizedAmount)} cogs=${Number(shipment.cogsBatchAmount)}`), previewed.b)
   assert.equal((await db.salesOrder.findUniqueOrThrow({ where: { id: direct } })).revenueDeferredDate, null)
 })
+
+/** A goods order through A1 and A2 whose shipments wait for paid Group B; `queuedOn` places them in the run's queue. */
+async function seedWaiting(label: string, queuedOn: string[], options: { unitCost?: number; deferred?: number } = {}) {
+  const { db } = await import('@/lib/db')
+  const stamp = new Date('2026-04-02T12:00:00.000Z')
+  const orderId = await seedGoodsOrder(label, {
+    unitCost: options.unitCost,
+    shippedOn: queuedOn.map(() => '2026-04-05'),
+    data: { revenueDeferredDate: stamp, unearnedRevenueAmount: options.deferred ?? 10, inventoryAllocatedDate: stamp, allocationBatchAmount: 4 },
+  })
+  const shipments = await db.shipment.findMany({ where: { orderId }, orderBy: { createdAt: 'asc' } })
+  for (const [i, shipment] of shipments.entries()) {
+    await db.shipment.update({ where: { id: shipment.id }, data: { createdAt: new Date(`${queuedOn[i]}T00:00:00.000Z`) } })
+  }
+  return orderId
+}
+
+/** A window refusal for a negative cost basis. */
+const seedRefused = (label: string, queuedOn: string) => seedWaiting(label, [queuedOn], { unitCost: -6 })
+
+/** Nothing left by earlier tests waits in the queue, and nothing seeded here is left behind to wait in it. */
+async function withQueue(limit: number, seeded: () => Promise<void>) {
+  const { db } = await import('@/lib/db')
+  await db.shipment.updateMany({ where: { shipmentJournalDate: null }, data: { shipmentJournalDate: new Date() } })
+  const previous = process.env.XERO_DAILY_BATCH_LIMIT
+  process.env.XERO_DAILY_BATCH_LIMIT = String(limit)
+  try {
+    await seeded()
+  } finally {
+    await db.shipment.updateMany({ where: { orderId: { in: seededOrderIds }, shipmentJournalDate: null }, data: { shipmentJournalDate: new Date() } })
+    if (previous === undefined) delete process.env.XERO_DAILY_BATCH_LIMIT
+    else process.env.XERO_DAILY_BATCH_LIMIT = previous
+  }
+}
+
+/** Runs the batch and returns what it journaled out of the shipments that were still waiting. */
+async function postedFromQueue(orderIds: string[]) {
+  const { db } = await import('@/lib/db')
+  const waiting = await db.shipment.findMany({ where: { orderId: { in: orderIds }, shipmentJournalDate: null }, select: { id: true } })
+  const { runDailyBatchSync } = await import('@/lib/connectors/xero/daily-sync')
+  await runDailyBatchSync()
+  const rows = await db.shipment.findMany({ where: { orderId: { in: orderIds }, shipmentJournalDate: { not: null } } })
+  const ids = new Set(waiting.map((row) => row.id))
+  return rows.filter((row) => ids.has(row.id) || row.releaseOnly)
+    .map((row) => `${row.orderId} revenue=${Number(row.revenueRecognizedAmount)} cogs=${Number(row.cogsBatchAmount)}`).sort()
+}
+
+async function freshPreview() {
+  const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+  return getXeroDailyBatchPreview({ force: true })
+}
+
+test('the preview fills the Group B slots that several refused shipments free, as the run does', { skip }, async () => {
+  await withQueue(2, async () => {
+    const refused = [await seedRefused('fill-bad1', '2019-01-01'), await seedRefused('fill-bad2', '2019-01-02'), await seedRefused('fill-bad3', '2019-01-04')]
+    const good = [await seedWaiting('fill-good1', ['2019-01-03']), await seedWaiting('fill-good2', ['2019-01-05'])]
+    const ids = [...refused, ...good]
+
+    const preview = await freshPreview()
+    const previewed = (await previewedGoods(ids)).b
+    assert.deepEqual(previewed, good.map((id) => `${id} revenue=10 cogs=4`).sort())
+    // Each shipment counted once, and the totals are the listed ones.
+    assert.equal(preview.groupB.shipmentCount, 2)
+    assert.equal(preview.groupB.totalRevenue, 20)
+    assert.equal(preview.groupB.totalCogs, 8)
+    assert.equal(preview.refusals?.filter((line) => line.includes('NSR-fill-bad')).length, 3)
+    assert.deepEqual(await postedFromQueue(ids), previewed)
+  })
+})
+
+test('an order split across two preview passes is trued up and costed once, as the run does', { skip }, async () => {
+  const { db } = await import('@/lib/db')
+  await withQueue(3, async () => {
+    const split = await seedWaiting('split', ['2019-01-01', '2019-01-03', '2019-01-04'])
+    const refused = await seedRefused('split-bad', '2019-01-02')
+    // Costed from the allocation, whose three units cost differently: a unit taken in the first pass is not taken again.
+    const layer = (await db.costLayer.findFirstOrThrow({ where: { productId: (await db.orderAllocation.findFirstOrThrow({ where: { orderId: split } })).productId } })).id
+    const allocation = await db.orderAllocation.findFirstOrThrow({ where: { orderId: split } })
+    await db.orderAllocation.update({
+      where: { id: allocation.id },
+      data: { costLayerSnapshot: ['4.000000', '5.000000', '6.000000'].map((unitCostBase) => ({ costLayerId: layer, qty: '1.000000', unitCostBase, orderAllocationId: allocation.id, source: 'allocation' })) },
+    })
+    await db.shipmentLine.updateMany({ where: { shipment: { orderId: split } }, data: { costLayerSnapshot: [] } })
+
+    const previewed = (await previewedGoods([split, refused])).b
+    assert.deepEqual(previewed, [`${split} revenue=3.33 cogs=4`, `${split} revenue=3.33 cogs=5`, `${split} revenue=3.34 cogs=6`].sort())
+    assert.deepEqual(await postedFromQueue([split, refused]), previewed)
+  })
+})
+
+test('the preview stops at the run pass bound when every window is refused', { skip }, async () => {
+  const { db } = await import('@/lib/db')
+  await withQueue(1, async () => {
+    const refused: string[] = []
+    for (let i = 1; i <= 5; i++) refused.push(await seedRefused(`bound-bad${i}`, `2019-01-0${i}`))
+    const beyond = await seedWaiting('bound-good', ['2019-01-09'])
+    const ids = [...refused, beyond]
+
+    const preview = await freshPreview()
+    assert.equal(preview.groupB.shipmentCount, 0)
+    assert.equal(preview.refusals?.filter((line) => line.includes('NSR-bound-bad')).length, 5)
+    assert.deepEqual(await postedFromQueue(ids), [])
+
+    // With one refusal fewer the last pass reaches it.
+    await db.shipment.updateMany({ where: { orderId: refused[0] }, data: { shipmentJournalDate: new Date() } })
+    assert.deepEqual((await previewedGoods(ids)).b, [`${beyond} revenue=10 cogs=4`])
+  })
+})
+
+test('a slot freed by a refused shipment goes to a release the run has still to record', { skip }, async () => {
+  await withQueue(1, async () => {
+    const refused = await seedRefused('release-bad', '2019-01-01')
+    const release = await seedOrder('release-after-bad', ['gift'], {
+      revenueDeferredDate: new Date('2026-04-02T12:00:00.000Z'), unearnedRevenueAmount: 10,
+      inventoryAllocatedDate: new Date('2026-04-02T12:00:00.000Z'), allocationBatchAmount: 0, paidAt: new Date('2019-01-01T10:00:00.000Z'),
+    })
+    const previewed = (await previewedGoods([refused, release])).b
+    assert.deepEqual(previewed, [`${release} revenue=10 cogs=0`])
+    assert.deepEqual(await postedFromQueue([refused, release]), previewed)
+  })
+})

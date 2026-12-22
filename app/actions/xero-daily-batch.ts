@@ -336,31 +336,31 @@ async function computePreview(): Promise<DailyBatchPreview> {
   const paidWhere = stampedByThisRun.length > 0
     ? { OR: [groupBShipmentWhere('paid'), groupBShipmentWhereAfterStamps(stampedByThisRun)] }
     : groupBShipmentWhere('paid')
-  const bWindow = takeDailyBatchWindow(await db.shipment.findMany({
-    where: direct.journaled.size > 0 ? { AND: [paidWhere, { id: { notIn: [...direct.journaled.keys()] } }] } : paidWhere,
-    select: PREVIEW_B_SHIPMENT_SELECT,
-    orderBy: { createdAt: 'asc' },
-    take: bBatchLimit + 1,
-  }), bBatchLimit).rows
   // The release records the run itself makes for orders with nothing to ship (recordNoShipmentReleases) do not exist yet.
-  const bReleaseOrders = await previewNoShipmentReleaseOrders(stampedByThisRun, deferrals, bBatchLimit)
-  const paidShipments = [
-    ...bWindow,
-    ...bReleaseOrders.map(({ id, ...order }): PreviewShipmentRow => (
+  // They are newer than anything waiting, so they queue behind the shipments already there.
+  const bReleases = (await previewNoShipmentReleaseOrders(stampedByThisRun, deferrals, bBatchLimit))
+    .map(({ id, ...order }): PreviewShipmentRow => (
       { id: `release:${id}`, orderId: id, warehouseId: '', createdAt: new Date(), shippedAt: null, cogsBatchAmount: null, releaseOnly: true, lines: [], order }
-    )),
-  ].slice(0, bBatchLimit).map((shipment) => withRunDeferral(shipment, deferrals))
-  const paid = await previewGroupBPass(paidShipments, bSettings, 'paid', direct.journaled)
+    ))
+  const paid = await previewGroupBPasses({
+    mode: 'paid',
+    limit: bBatchLimit,
+    settings: bSettings,
+    where: direct.journaled.size > 0 ? { AND: [paidWhere, { id: { notIn: [...direct.journaled.keys()] } }] } : paidWhere,
+    queued: bReleases,
+    journaledBefore: direct.journaled,
+    prepare: (shipment) => withRunDeferral(shipment, deferrals),
+  })
 
   const bShipmentsComputed: DailyBatchPreviewShipment[] = []
   let bRevenue = 0
   let bCogs = toDecimal(0)
   // A direct-cost shipment posts its COGS only: its revenue stays in Sales, where the invoice put it.
   // A shipment named as not included is not also listed.
-  const bShipments = [...direct.shipments, ...paidShipments.filter((shipment) => !paid.refusedIds.has(shipment.id))]
+  const bShipments = [...direct.shipments, ...paid.shipments]
   for (const shipment of bShipments) {
     const cost = direct.results.get(shipment.id)
-    const result = cost ? { revenue: 0, cogs: cost.cogs } : paid.results.get(shipment.id) ?? { revenue: 0, cogs: toDecimal(0) }
+    const result = cost ? { revenue: 0, cogs: cost.cogs } : paid.results.get(shipment.id)!
     bRevenue += result.revenue
     bCogs = addMoney(bCogs, result.cogs)
     bShipmentsComputed.push({
@@ -379,7 +379,8 @@ async function computePreview(): Promise<DailyBatchPreview> {
     shipments: bShipmentsComputed.slice(0, 200),
   }
 
-  const warnings = [...direct.warnings, ...paid.warnings]
+  // An order whose shipments fall in two passes is warned about once.
+  const warnings = [...new Set([...direct.warnings, ...paid.warnings])]
   const refusals = [...direct.refusals, ...a2Run.refusals, ...paid.refusals]
   return {
     generatedAt: new Date().toISOString(),
@@ -394,31 +395,63 @@ async function computePreview(): Promise<DailyBatchPreview> {
 
 /**
  * The direct cost pass the run makes before A1: shipments of invoiced, not yet deferred orders that left before payment.
- * `journaled` maps each shipment it will cost to the revenue share it records on it. Like the run, it walks past
- * shipments that are not its own, a bounded number of times.
+ * `journaled` maps each shipment it will cost to the revenue share it records on it.
  */
 async function previewDirectCostPass(limit: number, settings: Awaited<ReturnType<typeof getXeroSettings>>) {
+  const direct = await previewGroupBPasses({ mode: 'direct', limit, settings, where: groupBShipmentWhere('direct') })
+  const journaled = new Map([...direct.results].map(([id, result]) => [id, result.revenue] as const))
+  return { ...direct, journaled }
+}
+
+/**
+ * One Group B mode as the run walks it: a window of the oldest waiting shipments, and while one of them could not be
+ * journaled and more wait behind, a further pass over the slots left, without the skipped shipments or their orders.
+ * The same pass bound and exclusion cap as the run (`runDailyBatchSync`, `runGroupB`).
+ */
+async function previewGroupBPasses(input: {
+  mode: 'direct' | 'paid'
+  limit: number
+  settings: Awaited<ReturnType<typeof getXeroSettings>>
+  where: Prisma.ShipmentWhereInput
+  /** Rows the run would have written by now; they queue behind the ones read. */
+  queued?: PreviewShipmentRow[]
+  /** Revenue shares recorded earlier in the same run. */
+  journaledBefore?: Map<string, number>
+  prepare?: (shipment: PreviewShipmentRow) => PreviewShipmentRow
+}) {
+  const { mode, limit, settings, where, queued = [], prepare = (shipment) => shipment } = input
   const shipments: PreviewShipmentRow[] = []
   const results = new Map<string, PreviewBResult>()
   const warnings: string[] = []
   const refusals: string[] = []
-  const seen: string[] = []
+  // What later passes leave out: the run finds its accepted shipments stamped; the preview has to exclude them itself.
+  const seen = new Set<string>()
+  const skippedIds = new Set<string>()
   // As the run: an order that could not be journaled is skipped as a unit, so no later shipment of it is either.
   const skippedOrderIds = new Set<string>()
-  for (let pass = 0; pass < DAILY_BATCH_MAX_GROUP_B_PASSES && shipments.length < limit && seen.length < DAILY_BATCH_MAX_EXCLUDED_IDS; pass++) {
-    const where = groupBShipmentWhere('direct')
-    const window = takeDailyBatchWindow(await db.shipment.findMany({
-      where: seen.length > 0 ? { AND: [where, { id: { notIn: seen } }, { orderId: { notIn: [...skippedOrderIds] } }] } : where,
+  // What the run would have stamped by the next pass, which that pass nets.
+  const journaled = new Map(input.journaledBefore)
+  const legacyCostLines: Array<{ costLayerSnapshot: unknown }> = []
+
+  for (let pass = 0; pass < DAILY_BATCH_MAX_GROUP_B_PASSES && shipments.length < limit; pass++) {
+    const passLimit = limit - shipments.length
+    const rows = await db.shipment.findMany({
+      where: seen.size > 0 ? { AND: [where, { id: { notIn: [...seen] } }, { orderId: { notIn: [...skippedOrderIds] } }] } : where,
       select: PREVIEW_B_SHIPMENT_SELECT,
       orderBy: { createdAt: 'asc' },
-      take: limit - shipments.length + 1,
-    }), limit - shipments.length)
-    seen.push(...window.rows.map((row) => row.id))
-    const own = window.rows.filter((row) => groupBShipmentBelongsToPass('direct', row))
+      take: passLimit + 1,
+    })
+    const waiting = queued.filter((row) => !seen.has(row.id) && !skippedOrderIds.has(row.orderId))
+    const window = takeDailyBatchWindow([...rows, ...waiting], passLimit)
+    const own = window.rows
+      .filter((row) => mode === 'paid' || groupBShipmentBelongsToPass(mode, row))
+      .map(prepare)
     if (own.length > 0) {
-      const computed = await previewGroupBPass(own, settings, 'direct')
+      const computed = await previewGroupBPass(own, settings, mode, journaled, legacyCostLines)
       warnings.push(...computed.warnings)
       refusals.push(...computed.refusals)
+      // The run's direct-cost shipments are left out of what later allocation costing nets; its paid ones are not.
+      if (mode === 'paid') legacyCostLines.push(...computed.legacyCostLines)
       for (const shipment of own) {
         const result = computed.results.get(shipment.id)
         if (!result) {
@@ -427,12 +460,15 @@ async function previewDirectCostPass(limit: number, settings: Awaited<ReturnType
         }
         shipments.push(shipment)
         results.set(shipment.id, result)
+        journaled.set(shipment.id, result.revenue)
       }
     }
-    if (!window.hasMore) break
+    const skipped = window.rows.filter((row) => !results.has(row.id))
+    for (const row of window.rows) seen.add(row.id)
+    for (const row of skipped) skippedIds.add(row.id)
+    if (skipped.length === 0 || !window.hasMore || skippedIds.size + skippedOrderIds.size >= DAILY_BATCH_MAX_EXCLUDED_IDS) break
   }
-  const journaled = new Map([...results].map(([id, result]) => [id, result.revenue] as const))
-  return { shipments, results, warnings, refusals, journaled }
+  return { shipments, results, warnings, refusals }
 }
 
 /** What A1 stores for each order it defers on this run, in the order it takes them. */
@@ -586,9 +622,11 @@ async function previewGroupBPass(
   bShipments: PreviewShipmentRow[],
   bSettings: Awaited<ReturnType<typeof getXeroSettings>>,
   mode: 'direct' | 'paid',
-  /** Revenue shares the direct pass of this run records first: those shipments count as journaled. */
-  directRevenue: Map<string, number> = new Map(),
-): Promise<{ results: Map<string, PreviewBResult>; warnings: string[]; refusals: string[]; refusedIds: Set<string> }> {
+  /** Revenue shares this run records before this pass: those shipments count as journaled. */
+  earlierRevenue: Map<string, number> = new Map(),
+  /** Allocation-costed lines of earlier passes, which the run would read back as journaled. */
+  earlierCostLines: Array<{ costLayerSnapshot: unknown }> = [],
+): Promise<{ results: Map<string, PreviewBResult>; warnings: string[]; refusals: string[]; legacyCostLines: Array<{ costLayerSnapshot: unknown }> }> {
   // Mirror the cron daily-sync's grouped revenue recognition so the preview
   // matches what actually posts (cogs-audit scjz.69). The naive per-shipment
   // proportional formula never trued up, so the preview under-reported B
@@ -628,7 +666,7 @@ async function previewGroupBPass(
   const bShadowedRefundIds = new Set<string>()
   const warnings: string[] = []
   const refusals: string[] = []
-  const refusedIds = new Set<string>()
+  const legacyCostLines: Array<{ costLayerSnapshot: unknown }> = []
   const bShippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
   const bRefundedUnshippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
   if (bOrderIds.length > 0) {
@@ -709,7 +747,7 @@ async function previewGroupBPass(
     }
   }
 
-  const legacy = await readLegacyCostInputs(bShipments.filter(needsLegacyCost))
+  const legacy = await readLegacyCostInputs(bShipments.filter(needsLegacyCost), earlierCostLines)
 
   // Compute per-shipment results grouped by order, then emit in the original
   // (createdAt asc) order so the displayed list and the 200-cap are stable.
@@ -719,7 +757,6 @@ async function previewGroupBPass(
     const order = firstShipment.order
     // Mirrors the cron: an order with a negative cost basis on a shipment is refused as a whole.
     if (negativeBasisEntries(orderShipments.flatMap((shipment) => shipment.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot)))).length > 0) {
-      for (const shipment of orderShipments) refusedIds.add(shipment.id)
       refusals.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: a shipment has a negative cost basis, so the run will not journal this order's shipments until the basis is corrected.`)
       continue
     }
@@ -741,8 +778,8 @@ async function previewGroupBPass(
     )
     const orderLineById = new Map(order.lines.map((line) => [line.id, line]))
     const recognizedPreviously = order.shipments.reduce((sum, shipment) => (
-      shipment.shipmentJournalDate || directRevenue.has(shipment.id)
-        ? sum + Number(directRevenue.get(shipment.id) ?? shipment.revenueRecognizedAmount ?? 0)
+      shipment.shipmentJournalDate || earlierRevenue.has(shipment.id)
+        ? sum + Number(earlierRevenue.get(shipment.id) ?? shipment.revenueRecognizedAmount ?? 0)
         : sum
     ), 0)
     // o3d-fk9py: mirrors the cron - the durable per-refund figure tops up rows retention has erased.
@@ -779,9 +816,9 @@ async function previewGroupBPass(
         const entries = takeLegacyShipmentCost(shipment, legacy.allocations, legacy.availability)
         if (negativeBasisEntries(entries).length > 0) throw new Error('its allocated cost layers have a negative cost basis')
         legacyCosts.set(shipment.id, roundQuantity(sumCostLayerSnapshot(entries), 2))
+        legacyCostLines.push({ costLayerSnapshot: entries })
       }
     } catch (error) {
-      for (const shipment of orderShipments) refusedIds.add(shipment.id)
       refusals.push(`Order ${getSalesOrderReference({ id: orderId, ...order })}: the run cannot cost its shipments, so it will not journal them until this is corrected (${error instanceof Error ? error.message : String(error)}).`)
       continue
     }
@@ -805,7 +842,7 @@ async function previewGroupBPass(
     }
     if (isTrueUpEligible) {
       isTrueUpEligible = batchContainsFinalUnjournaledShipment(
-        order.shipments.filter((shipment) => shipment.status === 'SHIPPED' && !directRevenue.has(shipment.id)),
+        order.shipments.filter((shipment) => shipment.status === 'SHIPPED' && !earlierRevenue.has(shipment.id)),
         new Set(orderShipments.map((shipment) => shipment.id)),
       )
     }
@@ -851,7 +888,7 @@ async function previewGroupBPass(
     }
   }
 
-  return { results: bShipmentResults, warnings, refusals, refusedIds }
+  return { results: bShipmentResults, warnings, refusals, legacyCostLines }
 }
 
 /** No line snapshot and no batch amount: the run takes the cost from the order's allocation rows. */
@@ -861,7 +898,7 @@ function needsLegacyCost(shipment: PreviewShipmentRow): boolean {
 }
 
 /** The allocation rows those shipments are costed from, read as the run reads them. Read only. */
-async function readLegacyCostInputs(shipments: PreviewShipmentRow[]) {
+async function readLegacyCostInputs(shipments: PreviewShipmentRow[], earlierCostLines: Array<{ costLayerSnapshot: unknown }>) {
   const orderIds = [...new Set(shipments.map((shipment) => shipment.orderId))]
   if (orderIds.length === 0) return { allocations: [], availability: new Map<string, CostLayerSnapshotEntry[]>() }
   const [allocations, priorShipmentLines, priorRefundLines] = await Promise.all([
@@ -875,7 +912,7 @@ async function readLegacyCostInputs(shipments: PreviewShipmentRow[]) {
     }),
     db.salesOrderRefundLine.findMany({ where: { refund: { orderId: { in: orderIds } } }, select: { costLayerSnapshot: true } }),
   ])
-  const availability = buildAllocationAvailability(allocations, priorShipmentLines, priorRefundLines)
+  const availability = buildAllocationAvailability(allocations, [...priorShipmentLines, ...earlierCostLines], priorRefundLines)
   return { allocations, availability }
 }
 
