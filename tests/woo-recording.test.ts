@@ -256,3 +256,45 @@ test('coupon_info: kept only on coupon lines, and the classifier reads the recor
     assert.equal(classify(after), kind, String(type))
   }
 })
+
+test('coupon verdict: the redacted coupon classifies as the original did, store-credit evidence included, with no original text left', () => {
+  type Meta = Array<{ id: number; key: string; value: unknown }>
+  const info = (type: unknown, id = 1): Meta[number] => ({ id, key: 'coupon_info', value: JSON.stringify([77, 'zz-code', type, 1]) })
+  const cases: Array<[string, string, Meta, 'DISCOUNT' | 'STORE_CREDIT' | 'UNKNOWN', boolean]> = [
+    // label, code, meta, verdict, refused outright (credit conflict)
+    ['known discount', 'save-doerington', [info('percent')], 'DISCOUNT', false],
+    ['known discount with a credit word in its code', 'giftcard-doerington', [info('fixed_cart')], 'DISCOUNT', false],
+    ['known store credit', 'sc-doerington', [info('smart_coupon')], 'STORE_CREDIT', false],
+    ['credit-evidence unknown type', 'save-doerington', [info('giftcard')], 'UNKNOWN', true],
+    ['credit-evidence unknown type with text', 'save-doerington', [info('Doerington wallet')], 'UNKNOWN', true],
+    ['plain unknown', 'save-doerington', [info('loyalty_points')], 'UNKNOWN', false],
+    ['no type', 'save-doerington', [info(null)], 'UNKNOWN', false],
+    ['evidence only in the code', 'store-credit-doerington', [info('loyalty_points')], 'UNKNOWN', true],
+    ['evidence only in the code, no type', 'wallet-doerington', [info(null)], 'UNKNOWN', true],
+    ['evidence only in another record', 'save-doerington', [info(null), { id: 2, key: 'note', value: 'Doerington gift card' }], 'UNKNOWN', true],
+    ['two records naming different unknown types', 'save-doerington', [info('alpha'), info('beta', 2)], 'UNKNOWN', true],
+  ]
+  for (const [label, code, meta, kind, refused] of cases) {
+    const raw = personal(1, 5)
+    raw.coupon_lines = [{ id: 11, code, discount: '1.00', discount_tax: '0.00', meta_data: meta }] as WcFullOrder['coupon_lines']
+    const out = redactOrder(newRedactionContext(900_000), raw, 0)
+    const verdict = (o: WcFullOrder) => {
+      const line = classifyWcCouponLines(o.coupon_lines, [], []).lines[0]!
+      return { kind: line.kind, refused: line.creditConflict }
+    }
+    assert.deepEqual(verdict(raw), { kind, refused }, `${label}: original`)
+    assert.deepEqual(verdict(out), { kind, refused }, `${label}: redacted`)
+    assert.doesNotMatch(JSON.stringify(out.coupon_lines), /doerington|giftcard|wallet|zz-code|loyalty|alpha|beta/i, label)
+  }
+})
+
+test('unmodelled store-credit order records stay refused after redaction, and a zero stays accepted', () => {
+  for (const [value, refused] of [[10, true], ['10.00', true], ['Doerington', true], [0, false], ['0.00', false], ['', false]] as const) {
+    const raw = personal(1, 5)
+    raw.coupon_lines = []
+    raw.meta_data = [{ id: 1, key: '_woo_wallet_used', value }] as WcFullOrder['meta_data']
+    const out = redactOrder(newRedactionContext(900_000), raw, 0)
+    for (const order of [raw, out]) assert.equal(classifyWcCouponLines([], order.meta_data, []).signalProblems.length > 0, refused, JSON.stringify(value))
+    assert.doesNotMatch(JSON.stringify(out.meta_data), /doerington|10/i)
+  }
+})

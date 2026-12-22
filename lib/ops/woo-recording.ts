@@ -23,7 +23,7 @@
  */
 import { createHmac, randomBytes } from 'node:crypto'
 
-import { WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE } from '../connectors/woocommerce/sync/coupon-classification.ts'
+import { WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE, WC_UNMODELLED_CREDIT_META_KEYS, isReadableZeroCreditRecord, wcCouponTextSaysStoreCredit } from '../connectors/woocommerce/sync/coupon-classification.ts'
 import type { WcFullOrder } from '../connectors/woocommerce/sync/types.ts'
 
 export const WOO_RECORDING_SCHEMA = 1
@@ -138,6 +138,8 @@ function redactMeta(ctx: RedactionContext, meta: unknown, kept: (key: string) =>
   return meta.map((entry, index) => {
     const m = (entry ?? {}) as { id?: unknown; key?: unknown; value?: unknown }
     const key = typeof m.key === 'string' ? m.key : ''
+    // An unmodelled store-credit record must not turn into a harmless zero: anything but a readable zero stays unreadable, so it is still refused.
+    if (WC_UNMODELLED_CREDIT_META_KEYS.includes(key)) return { id: index + 1, key, value: isReadableZeroCreditRecord(m.value) ? 0 : 'redacted' }
     return { id: index + 1, key, value: kept(key) ? (m.value as Json) : placeholderOfType(m.value) }
   })
 }
@@ -152,23 +154,33 @@ const KEPT_TOP_STRINGS = new Set([
 /** Coupon discount types that are kept verbatim: the ones the importer's classifier knows by name. */
 const KEPT_COUPON_TYPES: ReadonlySet<string> = new Set([...WC_GENUINE_DISCOUNT_TYPES, WC_STORE_CREDIT_DISCOUNT_TYPE])
 
+/** A type the importer knows is kept; any other text becomes a fixed word that the importer's classifier reads the same way. */
+function redactCouponType(type: string, placeholders: Map<string, string>): string {
+  if (type === '' || KEPT_COUPON_TYPES.has(type)) return type
+  let placeholder = placeholders.get(type)
+  if (placeholder === undefined) {
+    const word = wcCouponTextSaysStoreCredit('', type) ? 'store_credit' : 'unrecognised_type'
+    placeholder = placeholders.size === 0 ? word : `${word}_${placeholders.size + 1}`
+    placeholders.set(type, placeholder)
+  }
+  return placeholder
+}
+
 /**
  * `coupon_info` is WooCommerce's `[id, code, discount_type, amount]` (a JSON string). It is REBUILT from those four slots: the coupon id and
  * code are replaced, the type is kept only when the importer knows it (any other text becomes a fixed word that classifies the same way),
- * the amount only when it is a plain non-negative number, and anything after the fourth slot is dropped. A value that is not such an array
+ * the amount only when it is a plain non-negative number, and anything after the fourth slot is dropped. `placeholders` is shared by the line's
+ * records, so two that named different types still differ. A value that is not such an array
  * becomes the ordinary placeholder, which the importer refuses as unreadable.
  */
-function redactCouponInfo(value: unknown, couponId: number, code: string): Json {
+function redactCouponInfo(value: unknown, couponId: number, code: string, placeholders: Map<string, string>): Json {
   let parsed: unknown = value
   if (typeof value === 'string') {
     try { parsed = JSON.parse(value) } catch { return placeholderOfType(value) }
   }
   if (!Array.isArray(parsed) || parsed.length < 3) return placeholderOfType(value)
   const [, , type, amount] = parsed as unknown[]
-  const keptType: Json = type === null || type === '' ? type
-    : typeof type !== 'string' ? 0
-      : KEPT_COUPON_TYPES.has(type) ? type
-        : /smart[_ -]?coupon|store[_ -]?credit|gift[_ -]?(?:card|cert)|wallet/i.test(type) ? 'store_credit' : 'unrecognised_type'
+  const keptType: Json = type === null ? null : typeof type !== 'string' ? 0 : redactCouponType(type.trim(), placeholders)
   const rebuilt: Json[] = [couponId, code, keptType]
   if (parsed.length > 3) rebuilt.push((typeof amount === 'number' && Number.isFinite(amount) && amount >= 0) || (typeof amount === 'string' && /^\d+(\.\d+)?$/.test(amount)) ? (amount as Json) : 0)
   return typeof value === 'string' ? JSON.stringify(rebuilt) : rebuilt
@@ -225,12 +237,17 @@ export function redactOrder(ctx: RedactionContext, order: WcFullOrder, index: nu
     (Array.isArray(list) ? list : []).map((entry) => {
       const item = redactLine(entry as Record<string, unknown>, (nextLineId += 1)) as Record<string, unknown>
       const rawMeta = item.meta_data
+      const rawCode = String(item.code ?? '')
       item.meta_data = redactMeta(ctx, rawMeta, keepItemMeta)
       if (kind === 'coupon') {
         const code = `COUPON${nextLineId}`
         item.code = code
+        const placeholders = new Map<string, string>()
         item.meta_data = (item.meta_data as Array<{ key: string; value: Json }>).map((m, i) =>
-          m.key === 'coupon_info' ? { ...m, value: redactCouponInfo((rawMeta as Array<{ value?: unknown }>)[i]?.value, nextLineId, code) } : m)
+          m.key === 'coupon_info' ? { ...m, value: redactCouponInfo((rawMeta as Array<{ value?: unknown }>)[i]?.value, nextLineId, code, placeholders) } : m)
+        // The classifier searches the code and every record for store-credit words. Where the original had them in the code, or in a value
+        // that was blanked, the replaced code carries a fixed marker, so a replay refuses what the store would refuse.
+        if (wcCouponTextSaysStoreCredit(rawCode, []) || (wcCouponTextSaysStoreCredit(rawCode, rawMeta) && !wcCouponTextSaysStoreCredit(code, item.meta_data))) item.code = `${code}-STORE_CREDIT`
       }
       if (kind === 'refund') { item.reason = ''; item.refund_total = item.refund_total ?? item.total }
       return item as Json
