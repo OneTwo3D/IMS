@@ -31,7 +31,6 @@ import {
 } from './helpers/fictitious-wms-connector.ts'
 import { mountClientComponent } from './fixtures/render-client-component.ts'
 import {
-  SEAM_WMS_CONNECTOR_IDS,
   makeSeamRegistry,
   seamRegistryExports,
   seamWmsTypesExports,

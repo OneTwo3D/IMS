@@ -24,7 +24,6 @@ import test, { mock } from 'node:test'
 import {
   ACME_WMS_ID,
   AcmeWmsConnector,
-  SEAM_WMS_CONNECTOR_IDS,
   makeSeamRegistry,
   makeAcmeWarehouse,
   seamRegistryExports,

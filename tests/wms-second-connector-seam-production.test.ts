@@ -29,7 +29,6 @@ import {
   ACME_WMS_LABEL,
   AcmeWmsConnector,
   DeltaAcmeWmsConnector,
-  SEAM_WMS_CONNECTOR_IDS,
   acmeAsnActions,
   acmeWallClock,
   makeSeamRegistry,
