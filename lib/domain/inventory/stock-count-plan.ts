@@ -11,6 +11,13 @@
 
 export type StockCountStatusValue = 'DRAFT' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
 
+export type StockCountKindValue = 'ROLLING' | 'WHOLE' | 'CHOSEN'
+
+/** A count's kind. Rows written before the column (or by the previous release) have none: a prepared one is CHOSEN, else WHOLE. */
+export function stockCountKind(count: { kind: StockCountKindValue | null; prepared: boolean }): StockCountKindValue {
+  return count.kind ?? (count.prepared ? 'CHOSEN' : 'WHOLE')
+}
+
 /** Product types a stock count can hold: they carry their own on-hand. VARIABLE (a parent), KIT (virtual) and NON_INVENTORY have none. */
 export const STOCK_COUNTABLE_PRODUCT_TYPES = ['SIMPLE', 'VARIANT', 'BOM'] as const
 export type StockCountableProductType = (typeof STOCK_COUNTABLE_PRODUCT_TYPES)[number]

@@ -501,7 +501,14 @@ export const PRODUCT_BARCODE_LOCK_NAMESPACE = 411_220_893
  */
 export const REQUEST_ID_CLAIM_LOCK_NAMESPACE = 411_220_894
 
+/**
+ * Starting a stock count from a scanner, one start per warehouse at a time, so that two rolling counts never pick the same
+ * product (lib/mobile/stock-counts.ts). The second int is `hashtext` of the warehouse id. Taken after the request id claim.
+ */
+export const STOCK_COUNT_START_LOCK_NAMESPACE = 411_220_897
+
 export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
+  STOCK_COUNT_START_LOCK_NAMESPACE,
   PRODUCT_BARCODE_LOCK_NAMESPACE,
   REQUEST_ID_CLAIM_LOCK_NAMESPACE,
   WC_PRODUCT_WRITE_LOCK_NAMESPACE,

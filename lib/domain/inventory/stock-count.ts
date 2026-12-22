@@ -5,7 +5,7 @@
  * unit-testable math so the variance/posting rules are verified independently of
  * Prisma/transactions.
  */
-import { toDecimal } from '@/lib/domain/math/decimal'
+import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 
 export type StockCountLineForPost = {
   lineId: string
@@ -70,6 +70,14 @@ export function computeStockCountPostings(
     })
   }
   return postings
+}
+
+/**
+ * Whether the line MATCHED: it is stamped, and the counted figure equals the on-hand it was stamped with, exactly. Exact
+ * decimals: the 4 decimal variance can read 0 for a 6 decimal on-hand that differs, and expectedQty is a rounded copy.
+ */
+export function isMatchedStockCountLine(line: { countedQty: DecimalInput | null; reconciledQty: DecimalInput | null }): boolean {
+  return line.countedQty != null && line.reconciledQty != null && toDecimal(line.countedQty).equals(toDecimal(line.reconciledQty))
 }
 
 export type StockCountLineForDrift = {

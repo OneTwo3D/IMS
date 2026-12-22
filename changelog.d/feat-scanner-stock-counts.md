@@ -1,0 +1,6 @@
+### Stock counts on the handheld scanner (stock control)
+- The scanner app can now start and continue stock counts in warehouses that IMS manages itself: a rolling count, a whole location, or a list built by scanning. It is blind (it never shows the expected quantity) and books nothing; checking and posting stay on the Stock Counts page.
+- New setting on the Stock Counts page: **Products per rolling count** (default 10, 1 to 100). The list shows the type **Rolling** and marks a count whose every line is counted as **Counted, ready to check**.
+- **Authorising changed for all counts:** a line whose counted quantity was exactly the stock on hand when it was reconciled is finished. It books nothing, a sale or receipt made afterwards no longer blocks the count, and **Refresh reconciliation** leaves it as it is. Lines that did not match behave as before.
+- Fixed: a Stock Counts page that had been open for a while could overwrite figures saved since it loaded. Only changed figures are sent now, and the server refuses ones typed over a figure that has changed; authorising is refused when the count is not the one the page showed.
+- Migration (additive): `stock_counts.kind` and `requestId`, and the table `stock_count_line_saves`.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  countDraftKey, findLineForScan, parseCountDraft, serialiseCountDraft, stockCountStatusLabel, unsavedCountEntries,
+  changedCountLines, countDraftKey, findLineForScan, initialCountFields, isReadyToCheck, parseCountDraft, resyncCountFields, serialiseCountDraft, stockCountStatusLabel, unsavedCountEntries,
 } from '@/lib/domain/inventory/stock-count-floor'
 
 const lines = [
@@ -47,10 +47,33 @@ test('draft key is per count', () => {
   assert.notEqual(countDraftKey('1'), countDraftKey('2'))
 })
 
-test('unsaved entries are only what differs from saved, including a cleared figure', () => {
-  assert.deepEqual(unsavedCountEntries({ a: '5', b: '3', c: '' }, saved), { b: '3' })
-  assert.deepEqual(unsavedCountEntries({ a: '', b: '', c: '' }, saved), { a: '' })
-  assert.deepEqual(unsavedCountEntries({ a: '5', b: '', c: '' }, saved), {})
+const fields = (typed: Record<string, string>) => ({ typed, base: initialCountFields(saved).base })
+
+test('unsaved entries are only what differs from the loaded figure, including a cleared figure', () => {
+  assert.deepEqual(unsavedCountEntries(fields({ a: '5', b: '3', c: '' }), saved), { b: { typed: '3', base: '' } })
+  assert.deepEqual(unsavedCountEntries(fields({ a: '', b: '', c: '' }), saved), { a: { typed: '', base: '5' } })
+  assert.deepEqual(unsavedCountEntries(fields({ a: '5.0', b: '', c: '' }), saved), {})
+})
+
+test('only changed lines are sent, each with the figure the page loaded', () => {
+  assert.deepEqual(changedCountLines(initialCountFields(saved), saved), [])
+  assert.deepEqual(changedCountLines(fields({ a: '', b: '3', c: '' }), saved), [
+    { lineId: 'a', countedQty: null, loadedQty: 5 },
+    { lineId: 'b', countedQty: 3, loadedQty: null },
+  ])
+})
+
+test('fresh figures replace untouched lines, keep typed ones, and name a typed figure dropped for a newer one', () => {
+  const now = [{ id: 'a', countedQty: 5 }, { id: 'b', countedQty: 8 }, { id: 'c', countedQty: 2 }, { id: 'd', countedQty: 1 }]
+  const { fields: next, replaced } = resyncCountFields(fields({ a: '6', b: '', c: '9' }), now)
+  assert.deepEqual(next.typed, { a: '6', b: '8', c: '2', d: '1' })
+  assert.deepEqual(replaced, ['c'])
+  assert.deepEqual(changedCountLines(next, now), [{ lineId: 'a', countedQty: 6, loadedQty: 5 }])
+})
+
+test('a figure the page itself saved is not reported as replaced', () => {
+  const { fields: next, replaced } = resyncCountFields(fields({ a: '5', b: '3.00001', c: '' }), [{ id: 'a', countedQty: 5 }, { id: 'b', countedQty: 3 }, { id: 'c', countedQty: null }])
+  assert.deepEqual([replaced, next.typed.b], [[], '3'])
 })
 
 test('nothing unsaved serialises to null so the stored draft is cleared', () => {
@@ -58,11 +81,27 @@ test('nothing unsaved serialises to null so the stored draft is cleared', () => 
 })
 
 test('round trip restores unsaved entries, dropping stale lines and entries now saved', () => {
-  const stored = serialiseCountDraft({ a: '7', b: '3', gone: '9' })
-  assert.deepEqual(parseCountDraft(stored, saved), { a: '7', b: '3' })
-  assert.deepEqual(parseCountDraft(stored, [{ id: 'a', countedQty: 7 }, { id: 'b', countedQty: null }]), { b: '3' })
+  const stored = serialiseCountDraft({ a: { typed: '7', base: '5' }, b: { typed: '3', base: '' }, gone: { typed: '9', base: '' } })
+  assert.deepEqual(parseCountDraft(stored, saved), { restored: { a: '7', b: '3' }, dropped: [] })
+  assert.deepEqual(parseCountDraft(stored, [{ id: 'a', countedQty: 7 }, { id: 'b', countedQty: null }]), { restored: { b: '3' }, dropped: [] })
+})
+
+test('a draft typed over a figure that has changed since is not restored', () => {
+  const stored = serialiseCountDraft({ b: { typed: '3', base: '' } })
+  assert.deepEqual(parseCountDraft(stored, [{ id: 'b', countedQty: 8 }]), { restored: {}, dropped: ['b'] })
+  // Stored before the base figure was kept: restored only over a blank line.
+  const old = JSON.stringify({ v: 1, entries: { a: '7', b: '3' } })
+  assert.deepEqual(parseCountDraft(old, saved), { restored: { b: '3' }, dropped: ['a'] })
 })
 
 test('malformed stored drafts give nothing', () => {
-  for (const bad of [null, '', 'not json', '42', '{}', '{"entries":5}', '{"entries":{"a":7}}']) assert.deepEqual(parseCountDraft(bad, saved), {})
+  for (const bad of [null, '', 'not json', '42', '{}', '{"entries":5}', '{"entries":{"a":7}}']) assert.deepEqual(parseCountDraft(bad, saved), { restored: {}, dropped: [] })
+})
+
+test('ready to check: open, has lines, every line counted', () => {
+  assert.equal(isReadyToCheck({ status: 'IN_PROGRESS', lineCount: 3, countedCount: 3 }), true)
+  assert.equal(isReadyToCheck({ status: 'IN_PROGRESS', lineCount: 3, countedCount: 2 }), false)
+  assert.equal(isReadyToCheck({ status: 'DRAFT', lineCount: 0, countedCount: 0 }), false)
+  assert.equal(isReadyToCheck({ status: 'COMPLETED', lineCount: 3, countedCount: 3 }), false)
+  assert.equal(isReadyToCheck({ status: 'CANCELLED', lineCount: 3, countedCount: 3 }), false)
 })

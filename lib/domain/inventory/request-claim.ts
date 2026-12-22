@@ -7,15 +7,17 @@ import { manualReceiptKey } from '@/lib/domain/purchasing/receipt-replay'
  * A request id (the scanner's `requestId`) belongs to ONE stock write. Each kind of write records it in a different place, so no
  * unique index stops two kinds from both committing under one id. Each booking transaction therefore claims the id here.
  */
-export type RequestWriteKind = 'move' | 'scrap' | 'receipt'
+export type RequestWriteKind = 'move' | 'scrap' | 'receipt' | 'count' | 'count_line'
 
-type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt'>
+type ClaimClient = Pick<Prisma.TransactionClient, 'stockTransfer' | 'stockMovement' | 'purchaseReceipt' | 'stockCount' | 'stockCountLineSave'>
 
 /** Whether a write of ANOTHER kind has already committed under this id. */
 export async function isRequestIdUsedByAnotherKind(client: ClaimClient, requestId: string, kind: RequestWriteKind): Promise<boolean> {
   // One after another: an interactive transaction has one connection.
   if (kind !== 'move' && await client.stockTransfer.findUnique({ where: { requestKey: requestId }, select: { id: true } })) return true
   if (kind !== 'scrap' && await client.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestId) }, select: { id: true } })) return true
+  if (kind !== 'count' && await client.stockCount.findUnique({ where: { requestId }, select: { id: true } })) return true
+  if (kind !== 'count_line' && await client.stockCountLineSave.findUnique({ where: { requestId }, select: { id: true } })) return true
   if (kind === 'receipt') return false
   return Boolean(
     await client.stockMovement.findFirst({ where: { idempotencyKey: { startsWith: `purchase-receipt:${requestId}:` } }, select: { id: true } })

@@ -30,13 +30,15 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
 A repeated move, write-off or receipt also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a write-off while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work (a receipt needs no PIN sign-in); the scheduled reallocation sweep and daily stock reconcile are what catch it up.
 
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
+
+A repeated `POST /counts` answers with the count it made (its current `lines` and `counted`), and never makes a second one. A repeated line save answers the same `qty` and `matches` and changes nothing, also when a newer figure was saved since and when the count has been posted or cancelled.
 
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
 
@@ -59,6 +61,10 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /pos/expected` | | `{ items: ExpectedPo[] }`: goods orders sent, shipped or partly received, into warehouses the IMS runs itself; earliest expected first, undated last |
 | `GET /pos/:id` | | `PoForReceipt` |
 | `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |
+| `GET /counts` | | `{ rollingSize, warehouses: CountWarehouse[], open: CountSummary[] }` |
+| `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
+| `GET /counts/:id` | | `CountDetail` |
+| `PUT /counts/:id/lines/:productId` | `{ requestId, qty }` | `{ requestId, qty, matches: boolean }` |
 
 `lookup` searches barcode, then SKU, then MPN, and returns the first kind that matches. A 12-digit UPC-A code and its 13-digit EAN-13 form are the same barcode.
 
@@ -67,6 +73,17 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 `syncedAt` goes back to the start of the oldest database transaction still open when the page was read, and at least 5 seconds, so a change that commits late is sent next time. While another database role has a session on the IMS database, whose transaction start PostgreSQL does not show, it goes back at least 15 minutes. Such a role's transaction that stays open longer than that while changing products could still be missed.
 
 `GET /pos/:id` and `POST /pos/:id/receive` refuse (`422 refused`) an order whose destination is a warehouse run by an external warehouse system; `GET /pos/expected` leaves such orders out. A receipt already committed is still acknowledged.
+
+## Stock counts
+
+`GET /meta` has `stockCounts: true` when the server has these endpoints. All four need the permission `stock_control.adjust` (the Warehouse role has it; `403 forbidden` otherwise) and no PIN sign-in. They are the IMS's own stock counts, the ones on the Stock Counts page.
+
+**Blind.** No response and no refusal carries an expected quantity, a variance, a cost or a value. The only thing said about stock on hand is `matches`.
+
+- `warehouses` are the active warehouses the IMS runs itself (none with an active external warehouse binding, its returns warehouse included). `open` holds their `DRAFT` and `IN_PROGRESS` counts, newest first, including counts made on the IMS page (a prepared one is `CHOSEN`). A count of any other warehouse is `422 refused` on `GET /counts/:id` and on a save.
+- `POST /counts`: `422 refused` when the warehouse is not one of `warehouses`, or there is nothing to count. `ROLLING` takes `rollingSize` products with stock there (never counted in that warehouse first, then longest ago, then by SKU; "counted" means on a posted count), leaving out products on another open count of the warehouse; starts in one warehouse run one at a time. `WHOLE` takes every stocked product that is not archived. `CHOSEN` starts empty.
+- `PUT /counts/:id/lines/:productId`: `qty` is from 0 to 10,000,000, kept to 4 decimals. It **sets** the figure. A product not on the count is added (`422 refused` if it is archived, a kit, a parent of variants or a non-inventory item; `404` if it does not exist). In the same transaction, under the stock lock, the line is compared with stock on hand and stamped; `matches` says whether they are equal. A new `requestId` always compares again, also with an unchanged figure. A posted or cancelled count is `422 refused`; an unknown count `404`. No stock is booked.
+- In a response `qty` is a decimal string.
 
 ## PIN sign-in
 
@@ -101,7 +118,15 @@ type Meta = {
   goodsInWarehouseId: string | null
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
+  stockCounts: true
 }
+type CountWarehouse = { id: string; code: string; name: string }
+type CountSummary = {
+  id: string; reference: string; warehouse: CountWarehouse; kind: 'ROLLING' | 'WHOLE' | 'CHOSEN'
+  createdAt: string; lines: number; counted: number
+}
+type CountDetail = CountSummary & { open: boolean; items: CountItem[] }  // open: false once posted or cancelled; items by SKU
+type CountItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; countedQty: string | null }
 type GoodsInItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string; available: string }
 type ExpectedPo = { id: string; reference: string; supplier: string; status: string; expectedDelivery: string | null; trackingNumber: string | null; linesOpen: number }
 type PoForReceipt = ExpectedPo & {
