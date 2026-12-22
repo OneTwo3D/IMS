@@ -25,6 +25,12 @@ import test from 'node:test'
 
 const REPO_ROOT = new URL('../../', import.meta.url).pathname
 
+/** How much of the claim is left to re-drive in, and what each refused attempt costs, on the child's virtual clock. */
+const CLAIM_TIME_LEFT_MS = 300
+const ATTEMPT_COST_MS = 100
+/** So the persist begins exactly this many attempts before its deadline: at 0ms, 100ms and 200ms. */
+const EXPECTED_ATTEMPTS = CLAIM_TIME_LEFT_MS / ATTEMPT_COST_MS
+
 /**
  * Drive `persistPostedXeroDocument` against a database that cannot start a transaction.
  *
@@ -40,12 +46,18 @@ function runGiveUpScenario(fallbackBehaviour: 'succeeds' | 'claim-lost' | 'fails
       { code: 'P2028', name: 'PrismaClientKnownRequestError' },
     )
     let transactionAttempts = 0
+    // A VIRTUAL CLOCK, so the number of re-drives does not depend on how fast this machine is. The persist
+    // reads the time through Date.now(); here that moves only when a transaction is attempted, by
+    // ${ATTEMPT_COST_MS}ms each, against the ${CLAIM_TIME_LEFT_MS}ms of claim left below. On the real clock a loaded host could
+    // spend the whole window inside the first attempt and never re-drive at all.
+    let clock = Date.now()
+    Date.now = () => clock
     mock.module('@/lib/db', {
       namedExports: {
         db: {
           // The exhausted pool: an interactive transaction never starts. THIS is what production
           // raises — not pg-pool's 'timeout exceeded when trying to connect'.
-          $transaction: async () => { transactionAttempts += 1; throw P2028 },
+          $transaction: async () => { transactionAttempts += 1; clock += ${ATTEMPT_COST_MS}; throw P2028 },
           accountingSyncLog: {
             updateMany: async (args) => {
               writeSync(2, 'FALLBACK-WRITE ' + JSON.stringify(args) + '\\n')
@@ -64,10 +76,10 @@ function runGiveUpScenario(fallbackBehaviour: 'succeeds' | 'claim-lost' | 'fails
       entry: { id: 'log-77', type: 'INVOICE_PAYMENT', referenceType: 'SalesInvoice', referenceId: 'inv-77' },
       payload: {},
       externalId: 'PAY-77',
-      // 15-minute claim, taken 14m59.7s ago: 300ms of spendable life left, so the re-drive gives up
-      // in milliseconds instead of minutes and the test does not have to wait out a real deadline.
+      // 15-minute claim, taken just under 14 minutes ago: ${CLAIM_TIME_LEFT_MS}ms of spendable life left (the last minute is
+      // the safety margin), so the re-drive gives up almost at once and no real deadline is waited out.
       // A claim HOLDER, not a Date (r6) — the persist asks it for its instant as each statement is built.
-      claim: { heldFrom: () => new Date(Date.now() - (15 * 60 * 1000 - 60000 - 300)) },
+      claim: { heldFrom: () => new Date(Date.now() - (15 * 60 * 1000 - 60000 - ${CLAIM_TIME_LEFT_MS})) },
     })
     console.log(JSON.stringify({ recorded, transactionAttempts }))
     process.exit(0)
@@ -92,8 +104,8 @@ test('r3 #3: the id of the document Xero holds reaches fd 2 BEFORE anything touc
   const result = JSON.parse(stdout.trim().split('\n').pop()!)
   assert.deepEqual(result.recorded, { persisted: false, reason: 'pool-exhausted' },
     'the caller is told the row was not recorded normally')
-  assert.ok(result.transactionAttempts > 1,
-    `the persist was re-driven across the failure before giving up (attempts: ${result.transactionAttempts})`)
+  assert.equal(result.transactionAttempts, EXPECTED_ATTEMPTS,
+    'the persist was re-driven across the failure until its claim ran out, and no further')
 
   const evidenceAt = stderr.indexOf('[UNRECORDED-REMOTE-WRITE]')
   const fallbackAt = stderr.indexOf('FALLBACK-WRITE')
@@ -117,7 +129,7 @@ test('r3 #3: the database attempt is ONE claim-guarded statement, not another tr
 
   // A single statement waits on the POOL's bound; an interactive transaction is cut off after
   // Prisma's much shorter maxWait. On a pool this contended that difference is the whole chance.
-  assert.equal(result.transactionAttempts > 1, true, 'the transaction path was the one that failed')
+  assert.equal(result.transactionAttempts, EXPECTED_ATTEMPTS, 'the transaction path was the one that failed')
   assert.equal(args.where.id, 'log-77')
   assert.equal(args.where.status, 'PROCESSING')
   assert.ok(args.where.processingStartedAt, 'guarded by THIS worker\'s claim, so a reclaim cannot be trampled')
