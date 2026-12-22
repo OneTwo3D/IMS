@@ -183,7 +183,7 @@ export async function recordStockDifferencesAndAlert(input: {
   const recipients = Array.from(new Set(input.reportRecipients.map((recipient) => recipient.trim().toLowerCase()).filter(Boolean)))
 
   return db.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`wms-stock-alert:${input.warehouseId}`}))::text`
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wms-stock-alert:${input.warehouseId}`}))`
     const rows = await tx.wmsStockAlertState.findMany({ where: { connector, warehouseId: input.warehouseId } })
     const openRows = await tx.wmsStockDiscrepancy.findMany({
       where: { connector, warehouseId: input.warehouseId, status: 'OPEN' },

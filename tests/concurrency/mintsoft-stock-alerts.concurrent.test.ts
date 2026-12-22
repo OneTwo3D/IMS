@@ -78,9 +78,9 @@ async function seed(recipients: (email: string) => string[]) {
   const feed = (rows: Record<string, number>, bundles: string[] = []) => {
     responseBody = Object.entries(rows).map(([sku, qty]) => ({ SKU: `${uid}-${sku}`, Level: qty, TotalStockLevel: qty, Bundle: bundles.includes(sku) }))
   }
-  const run = async () => {
+  const run = async (status: 'SUCCEEDED' | 'PARTIAL' = 'SUCCEEDED') => {
     const result = await runStockSyncForBinding(binding.id, 'test')
-    assert.equal(result.status, 'SUCCEEDED', String(result.skippedReason))
+    assert.equal(result.status, status, String(result.skippedReason))
     return result
   }
   const notifications = () => db.notification.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'asc' } })
@@ -203,7 +203,7 @@ test('a failed write leaves nothing behind and a failed send is retried once, ne
   await t.db.$executeRawUnsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW."toEmail" = '${t.email}' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$`)
   await t.db.$executeRawUnsafe(`CREATE TRIGGER ${name} BEFORE INSERT ON email_outbox FOR EACH ROW EXECUTE FUNCTION ${name}()`)
   try {
-    await t.run()
+    await t.run('PARTIAL') // the run says the alert failed
   } finally {
     await t.db.$executeRawUnsafe(`DROP TRIGGER ${name} ON email_outbox`)
     await t.db.$executeRawUnsafe(`DROP FUNCTION ${name}()`)

@@ -3799,7 +3799,7 @@ export async function runStockSyncForBinding(
 
     await refreshLease(true)
     if (binding.stockSyncMode === 'ALIGN_TO_WMS') await resolveClearedUnlinkedBlocks()
-    // The alert never fails the run: nothing it wrote survives a failure, so the next run sends it.
+    // A failed alert does not fail the run, it makes it PARTIAL: nothing it wrote survives, so the next run sends it.
     let notifiedUsers = 0
     try {
       notifiedUsers = (await recordStockDifferencesAndAlert({
@@ -3811,6 +3811,7 @@ export async function runStockSyncForBinding(
         unevaluatedSkus,
       })).notifiedUsers
     } catch (alertError) {
+      counters.errors += 1
       await logActivity({
         entityType: 'SYNC', entityId: binding.id, tag: 'sync', action: 'mintsoft_stock_alert_failed', level: 'ERROR',
         description: `The stock difference alert for ${binding.warehouse.code} could not be recorded and will be retried on the next run: ${alertError instanceof Error ? alertError.message : String(alertError)}`,
