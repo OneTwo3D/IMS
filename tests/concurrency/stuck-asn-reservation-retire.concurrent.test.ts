@@ -608,3 +608,14 @@ test('after a switch, a transfer still shows the old connector\'s reservation al
   assert.equal(done.success, true, done.error)
   assert.equal((await cancelDispatch(s.transferId)).success, true)
 })
+
+test('after a switch, a never-sent transfer reservation is shown only when received units make it block the dispatch cancel', SKIP, async () => {
+  const credited = await seedTransfer('sw-cred', { bindingActive: true, stamped: false, viaSnapshot: 6 })
+  const empty = await seedTransfer('sw-empty', { bindingActive: true, stamped: false })
+  activeConnector = 'acme-wms'
+  pluginEnabled = false
+  assert.deepEqual((await transferStateOf(credited.transferId))?.existingAsns.map((asn) => asn.id), [credited.asnMapId])
+  assert.notEqual((await cancelDispatch(credited.transferId)).success, true)
+  assert.deepEqual((await transferStateOf(empty.transferId))?.existingAsns ?? [], [])
+  assert.equal((await cancelDispatch(empty.transferId)).success, true)
+})
