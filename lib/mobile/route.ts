@@ -59,6 +59,10 @@ export async function isMobileApiEnabled(): Promise<boolean> {
 /** Switch and version checks that every mobile route shares, including the unauthenticated `pair`. Returns a refusal, or null to carry on. */
 export async function mobileGate(req: Request, options: { versionHeaderRequired: boolean }): Promise<Response | null> {
   if (!(await isMobileApiEnabled())) return mobileErrorResponse(404, 'not_found', 'Not found.')
+  return versionRefusal(req, options)
+}
+
+function versionRefusal(req: Request, options: { versionHeaderRequired: boolean }): Response | null {
   const version = req.headers.get('x-api-version')
   if (version === null ? options.versionHeaderRequired : version.trim() !== String(MOBILE_API_VERSION)) {
     return mobileErrorResponse(426, 'unsupported_version', `This server speaks mobile API version ${MOBILE_API_VERSION}. Send X-Api-Version: ${MOBILE_API_VERSION}.`)
@@ -102,7 +106,8 @@ export type MobileRouteOptions<I, P> = {
  *
  * A route with `write` answers a request that already committed with its original success BEFORE every refusal that depends on
  * state (the master switch, the PIN session, permissions, the order's status, stock): the scanner that lost the first reply
- * must never be told "not booked" for something that was. Only the version and device-token checks come first. The same
+ * must never be told "not booked" for something that was. Only the version and device-token checks come first, also while the
+ * API is off. The same
  * question is asked again when the handler refuses, so two copies of one request racing each other also both succeed.
  *
  * The handler returns the JSON body (200), `undefined` (204), or a `Response` for any other status.
@@ -125,6 +130,9 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
 
       const ctx = await authenticateDevice(req.headers.get('authorization'))
       if (!ctx) return off ? refusal! : mobileErrorResponse(401, 'unauthorized', 'The device token is missing, unknown or revoked.')
+      // The gate stops at the switch, so a write looked at while off has not had its version checked yet.
+      const wrongVersion = off ? versionRefusal(req, { versionHeaderRequired: true }) : null
+      if (wrongVersion) return wrongVersion
 
       const params = (route?.params ? await route.params : {}) as P
       const write = options.write

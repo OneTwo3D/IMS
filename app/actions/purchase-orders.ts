@@ -8,7 +8,7 @@ import { assertNoPendingDeletion, pendingDeletionError, PendingDocumentDeletionE
 import { type MoneyLike, assertPoApprovedForSend, PoApprovalRequiredError, approvalSpendBase, CLEARED_APPROVAL, editInvalidatesApproval, evaluatePoApproval, PO_APPROVAL_FACTS_SELECT, PO_APPROVAL_SELF_MESSAGE, PO_APPROVAL_CREATOR_UNKNOWN_MESSAGE, PO_APPROVAL_STATUSES_OPEN_FOR_APPROVAL, PO_APPROVAL_THRESHOLD_SETTING_KEY, approverIsRequester, readApprovalThreshold, validateApprovalThresholdInput } from '@/lib/domain/purchasing/po-approval'
 import { effectiveLineEta, parseLineEtaInput } from '@/lib/domain/purchasing/line-eta'
 import { assertNoLiveAsnForReceipt, ManualReceiptRefusedByLiveAsnError } from '@/lib/domain/wms/po-receipt-asn-guard'
-import { matchCommittedPoReceipt } from '@/lib/domain/purchasing/receipt-replay'
+import { manualReceiptKey, matchCommittedPoReceipt } from '@/lib/domain/purchasing/receipt-replay'
 import { resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
 import { billTaxCodeDisagreementMessage, billTaxCodeDisagreements, inactiveBillRatesMessage, inactiveOrderRateMessage, inactiveOrderRateName, resolveOrderRateTaxCode, type OrderRateCandidate } from '@/lib/domain/purchasing/order-rate-tax-code'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
@@ -3278,6 +3278,8 @@ export async function receivePurchaseOrder(
           poId: id,
           reference: receiptRef,
           notes: notes || null,
+          // Ties the receipt to the request that booked it, so a repeat is matched against this receipt and no other.
+          ...(idempotencyToken ? { externalKey: manualReceiptKey(idempotencyToken) } : {}),
           ...(fxValuation ? { fxRateToBase: fxValuation.storedRateToBase, fxRateSource: fxValuation.source } : {}),
           lines: {
             create: linesWithQty.map((rl) => ({

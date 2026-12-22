@@ -53,10 +53,11 @@ export async function mobileFixtures() {
   const call = async (
     route: unknown,
     token: string | null,
-    options: { method?: string; url?: string; body?: unknown; params?: Record<string, string> } = {},
+    options: { method?: string; url?: string; body?: unknown; params?: Record<string, string>; version?: string | null } = {},
   ) => {
     const handler = route as RouteHandler
-    const headers: Record<string, string> = { 'x-api-version': '1', 'content-type': 'application/json' }
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (options.version !== null) headers['x-api-version'] = options.version ?? '1'
     if (token) headers.authorization = `Bearer ${token}`
     const res = await handler(
       new Request(`https://ims.example.test/api/mobile/v1/${options.url ?? 'x'}`, {

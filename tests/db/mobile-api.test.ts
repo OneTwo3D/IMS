@@ -150,6 +150,23 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     assert.equal(await qtyAt(p.id, shelf.id), 1)
   })
 
+  await t.test('a committed write while the API is off still needs a supported X-Api-Version', async () => {
+    const p = await mkProduct('version-off', { warehouseId: goodsIn.id, qty: 1 })
+    const body = { requestId: randomUUID(), productId: p.id, qty: 1, fromWarehouseId: goodsIn.id, toWarehouseId: shelf.id }
+    assert.equal((await call(moves.POST, device.token, { body })).status, 200)
+    await setSwitch(false)
+    try {
+      for (const version of [null, '2']) {
+        const res = await call(moves.POST, device.token, { body, version })
+        assert.deepEqual([res.status, res.body.error?.code], [426, 'unsupported_version'], `version ${version}`)
+      }
+      assert.equal((await call(moves.POST, device.token, { body })).status, 200)
+      assert.equal((await call(moves.POST, null, { body, version: '2' })).status, 404, 'no token: the API does not exist')
+    } finally {
+      await setSwitch(true)
+    }
+  })
+
   await t.test('two copies of one move at once both succeed and move once', async () => {
     const p = await mkProduct('race', { warehouseId: goodsIn.id, qty: 1 })
     const body = { requestId: randomUUID(), productId: p.id, qty: 1, fromWarehouseId: goodsIn.id, toWarehouseId: shelf.id }

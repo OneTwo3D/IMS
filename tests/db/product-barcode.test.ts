@@ -100,6 +100,19 @@ test('scan lookup and barcode attach', { skip }, async (t) => {
     assert.equal((await setProductBarcode({ productId: other.id, barcode: upc, moveFromProductId: owner.id })).ok, true)
   })
 
+  await t.test('two claims at once of a UPC-A and its EAN-13 twin: one product gets it, the other a conflict', async () => {
+    for (let round = 0; round < 15; round += 1) {
+      const [x, y] = await Promise.all([mkProduct(`race-x${round}`), mkProduct(`race-y${round}`)])
+      const upc = digits(12)
+      const results = await Promise.all([
+        setProductBarcode({ productId: x.id, barcode: upc }),
+        setProductBarcode({ productId: y.id, barcode: `0${upc}` }),
+      ])
+      assert.deepEqual(results.map((r) => (r.ok ? 'ok' : r.code)).sort(), ['conflict', 'ok'], `round ${round}`)
+      assert.equal(await db.product.count({ where: { barcode: { in: [upc, `0${upc}`] } } }), 1, `round ${round}`)
+    }
+  })
+
   await t.test('a wrong check digit saves with a warning; an empty barcode is refused', async () => {
     const p = await mkProduct('warn')
     const good = ean()

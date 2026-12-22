@@ -99,6 +99,36 @@ test('scanner API: purchase orders', { skip }, async (t) => {
     assert.equal(await receipts(elsewhere.po.id), 0)
   })
 
+  await t.test('two lines of one product received separately: a token replays its own line only', async () => {
+    const product = await mkProduct('twin-lines')
+    const line = (sortOrder: number) => ({ productId: product.id, qty: 2, unitCostForeign: 2, unitCostBase: 2, totalForeign: 4, totalBase: 4, sortOrder })
+    const po = await db.purchaseOrder.create({
+      data: {
+        reference: `${run}-PO-TWIN`, supplierId: supplier.id, status: 'PO_SENT', currency: 'GBP', fxRateToBase: 1,
+        subtotalForeign: 0, subtotalBase: 0, totalForeign: 0, totalBase: 0, destinationWarehouseId: goodsIn.id,
+        lines: { create: [line(0), line(1)] },
+      },
+      include: { lines: { orderBy: { sortOrder: 'asc' } } },
+    })
+    const [a, b] = po.lines.map((l) => l.id)
+    const tokenA = randomUUID()
+    assert.equal((await post(po.id, { requestId: tokenA, lines: [{ poLineId: a, qty: 2 }] })).status, 200)
+    assert.equal((await post(po.id, { requestId: randomUUID(), lines: [{ poLineId: b, qty: 2 }] })).status, 200)
+
+    const wrong = await post(po.id, { requestId: tokenA, lines: [{ poLineId: b, qty: 2 }] })
+    assert.deepEqual([wrong.status, wrong.body.error?.code], [409, 'conflict'], JSON.stringify(wrong.body))
+    const right = await post(po.id, { requestId: tokenA, lines: [{ poLineId: a, qty: 2 }] })
+    assert.deepEqual([right.status, right.body], [200, { requestId: tokenA, warnings: [] }])
+    assert.equal(await qtyAt(product.id, goodsIn.id), 4)
+    assert.equal(await receipts(po.id), 2)
+
+    // A token whose receipt record cannot be identified is never guessed at.
+    await db.purchaseReceipt.update({ where: { externalKey: `manual-receipt:${tokenA}` }, data: { externalKey: null } })
+    const unlinked = await post(po.id, { requestId: tokenA, lines: [{ poLineId: a, qty: 2 }] })
+    assert.deepEqual([unlinked.status, unlinked.body.error?.code], [409, 'conflict'])
+    assert.equal(await receipts(po.id), 2)
+  })
+
   await t.test('a receipt that completed the order, repeated: success, stock once, also with the switch off', async () => {
     const { po, products } = await mkPo([4, 2])
     const body = { requestId: randomUUID(), lines: po.lines.map((line) => ({ poLineId: line.id, qty: Number(line.qty) })) }
