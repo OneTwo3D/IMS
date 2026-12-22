@@ -31,6 +31,8 @@ export function computeSchemePostingDrift(input: {
   xero: readonly NormalisedXeroTaxRate[]
   /** The tax components of the IMS rates (all rows): the active ones decide the percentage tax is computed at, as in the set-identity report. */
   componentRates?: readonly TaxComponentRateRow[]
+  /** The declaration was applied to this installation at some time (EU_VAT_SEED_APPLIED_SETTING): the declared mappings are expected even when nothing of it is left. */
+  declarationApplied?: boolean
 }): Array<{ taxRateId: string; name: string; lines: string[] }> {
   const byType = new Map(input.xero.map((row) => [row.taxType, row]))
   const ratesById = new Map(input.rates.map((r) => [r.taxRateId, r]))
@@ -39,8 +41,8 @@ export function computeSchemePostingDrift(input: {
   const add = (id: string, line: string): void => { const lines = linesBy.get(id) ?? []; if (!lines.includes(line)) lines.push(line); linesBy.set(id, lines) }
   const issue = (line: string): void => add(MAPPING_ISSUES_ID, line)
   const named = new Set<string>()
-  // An instance the declaration has not touched at all (no declared WooCommerce rate mapped, no rate carrying a scheme posting type) has nothing to drift from.
-  const engaged = input.rates.some((r) => r.schemePostingTaxType !== null) || input.declared.some((d) => mappingBy.has(String(d.wooId)))
+  // An instance the declaration has not touched at all (never recorded as applied, no declared WooCommerce rate mapped, no rate carrying a scheme posting type) has nothing to drift from.
+  const engaged = input.declarationApplied === true || input.rates.some((r) => r.schemePostingTaxType !== null) || input.declared.some((d) => mappingBy.has(String(d.wooId)))
   if (!engaged) return []
   if (input.storeIdentity === null) issue('No usable WooCommerce store is configured, so no declared mapping can be shown to belong to it and no scheme posting type is judged')
   for (const declared of input.declared) {

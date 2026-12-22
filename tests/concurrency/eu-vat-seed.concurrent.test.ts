@@ -83,7 +83,7 @@ after(async () => {
   if (!RUN || !d) return
   await d.db.shoppingTaxRateMapping.deleteMany({ where: { id: { in: ids.mappings } } })
   await d.db.taxRate.deleteMany({ where: { id: { in: ids.rates } } })
-  await d.db.setting.deleteMany({ where: { key: d.drift.TAX_RATE_DRIFT_LAST_CHECKED_SETTING } })
+  await d.db.setting.deleteMany({ where: { key: { in: [d.drift.TAX_RATE_DRIFT_LAST_CHECKED_SETTING, 'eu_vat_seed_applied_at'] } } })
   await d.db.xeroTaxRateList.deleteMany({ where: { tenantId: TENANT } })
   await d.db.xeroTaxRate.deleteMany({ where: { tenantId: TENANT } })
   await d.db.accountingToken.deleteMany({ where: { connector: 'xero', tenantId: TENANT } })
@@ -138,9 +138,12 @@ test('the stale digest of a plan whose rate was edited afterwards refuses and wr
 test('the right digest sets the two columns on the two scheme rates and nothing else; a second apply has nothing to do', { skip }, async () => {
   const before = await snapshotRates()
   const p = await plan()
+  const applied = () => d.db.setting.count({ where: { key: 'eu_vat_seed_applied_at' } })
+  assert.equal(await applied(), 0, 'no dry run or refused apply records an apply')
   const result = await d.pre.applyEuVatSeed(asClient(d.db), d.seed, p.digest, CTX)
   assert.equal(result.applied, true)
   assert.equal(result.applied && result.written, 2)
+  assert.equal(await applied(), 1, 'the apply is recorded for the drift sweep')
   const after = await snapshotRates()
   for (const row of after) {
     const old = before.find((b) => b.id === row.id)!

@@ -39,6 +39,7 @@ config({ quiet: true })
 
 const SNAPSHOT_KEY = 'xero_tax_rate_drift_current'
 const CHECKED_KEY = 'xero_tax_rate_drift_last_checked_at'
+const APPLIED_KEY = 'eu_vat_seed_applied_at'
 
 let depsPromise: ReturnType<typeof loadDepsOnce> | null = null
 function loadDeps() { return (depsPromise ??= loadDepsOnce()) }
@@ -66,7 +67,7 @@ const createdRates: string[] = []
 
 async function wipe(deps: Deps) {
   const { db } = deps
-  await db.setting.deleteMany({ where: { key: { in: [SNAPSHOT_KEY, CHECKED_KEY] } } })
+  await db.setting.deleteMany({ where: { key: { in: [SNAPSHOT_KEY, CHECKED_KEY, APPLIED_KEY] } } })
   await db.accountingToken.deleteMany({ where: { connector: 'xero' } })
   await db.xeroTaxRateList.deleteMany({})
   await db.xeroTaxRate.deleteMany({})
@@ -352,4 +353,29 @@ test('OVERLAPPING SWEEPS: an older read that commits last is refused; the newer 
   await deps.drift.runXeroTaxRateDriftSweep()
   assert.deepEqual((await deps.db.xeroTaxRate.findMany()).map((r) => r.taxType), ['NEXT1'])
   await deps.db.activityLog.deleteMany({ where: { action: 'xero_tax_rate_list_stale_read_refused' } })
+})
+
+// [mutation: the sweep not recording an earlier apply, or not reading the record]
+test('EU VAT: a sweep records an apply made before the record existed, and keeps checking once every posting type and mapping is gone', { skip: !RUN }, async () => {
+  const deps = await loadDeps()
+  const run = randomUUID().slice(0, 8)
+  await wipe(deps)
+  await bindTo(deps, `tenant-S-${run}`, run)
+  setBody(goodBody('OUTPUT2'))
+  const applied = () => deps.db.setting.findUnique({ where: { key: APPLIED_KEY } })
+  const issues = async () => (await deps.drift.runXeroTaxRateDriftSweep()).items.filter((item) => item.taxRateId === 'eu-vat-declared-mappings')
+
+  // CONTROL: never applied, nothing mapped: quiet, and nothing is recorded.
+  assert.deepEqual(await issues(), [])
+  assert.equal(await applied(), null)
+
+  const rate = await deps.db.taxRate.create({ data: { name: `xtr scheme ${run}`, rate: '0.1900', usedFor: 'SALES', active: true, schemePostingTaxType: 'TAX131' } })
+  createdRates.push(rate.id)
+  await issues()
+  const first = (await applied())?.value
+  assert.ok(first, 'a scheme posting type that is present is recorded as an apply')
+
+  await deps.db.taxRate.update({ where: { id: rate.id }, data: { schemePostingTaxType: null } })
+  assert.equal((await issues()).length, 1, 'still checked with nothing of the declaration left')
+  assert.equal((await applied())?.value, first, 'the first record is kept')
 })

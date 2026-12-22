@@ -27,7 +27,7 @@ import type { NormalisedXeroTaxRate } from '@/lib/connectors/xero/tax-rate-list'
 import { readStoredXeroList, type Client } from '@/lib/tax/purchase-tax-import'
 import { lockTaxRateForEdit, TaxRateReplacedError } from '@/lib/tax/tax-rate-replaced'
 import { collapseName, normaliseCountryCode } from '@/lib/tax/tax-country'
-import { parseCountSetting } from '@/lib/domain/accounting/eu-vat-settings'
+import { EU_VAT_SEED_APPLIED_SETTING, parseCountSetting } from '@/lib/domain/accounting/eu-vat-settings'
 import { isSchemeRate, NO_VAT_TAX_TYPE, type EuVatSeed, type EuVatSeedRate } from '@/lib/tax/eu-vat-seed'
 
 const Dec = Prisma.Decimal
@@ -496,6 +496,8 @@ export async function applyEuVatSeed(db: { $transaction: <T>(fn: (tx: Client) =>
         })
         if (done.count !== 1) throw new SeedRaceError(`tax rate ${change.taxRateId} changed since the plan was read`)
       }
+      // In the same transaction: the drift sweep then expects the declared mappings from here on. The first instant is kept.
+      await tx.setting.upsert({ where: { key: EU_VAT_SEED_APPLIED_SETTING }, create: { key: EU_VAT_SEED_APPLIED_SETTING, value: (ctx.now ?? new Date()).toISOString() }, update: {} })
       return { applied: true, plan, written: plan.changes.length }
     })
   } catch (error) {

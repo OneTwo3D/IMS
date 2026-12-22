@@ -540,10 +540,28 @@ test("adopt evidence: the plugin's rate times IMS's goods must give its recorded
   assert.equal(gbp('149.50', '1.30').kind, 'REFUSE')
 })
 
-test('adopt evidence: unflagged lines may be gift cards the plugin left out, so the value may be anywhere between the known goods and all the goods', () => {
+test('adopt evidence: unflagged lines may be gift cards the plugin left out whole, so the value must be the known goods plus some choice of them', () => {
   const lines = [{ total: '100.00', voucher: 'no' as const }, { total: '40.00', voucher: 'unknown' as const }]
-  for (const ok of ['100.00', '120.00', '140.00']) assert.equal(resolveEuVatRegime(evidence({ goodsLines: lines }, ok)).kind, 'SCHEME', ok)
-  for (const bad of ['99.00', '141.00']) assert.equal(resolveEuVatRegime(evidence({ goodsLines: lines }, bad)).kind, 'REFUSE', bad)
+  for (const ok of ['100.00', '100.02', '139.98', '140.00']) assert.equal(resolveEuVatRegime(evidence({ goodsLines: lines }, ok)).kind, 'SCHEME', ok)
+  for (const bad of ['99.00', '100.03', '120.00', '139.97', '141.00']) assert.equal(resolveEuVatRegime(evidence({ goodsLines: lines }, bad)).kind, 'REFUSE', bad)
+  assert.match(refused(resolveEuVatRegime(evidence({ goodsLines: lines }, '120.00'))).reason, /no choice of which unflagged lines are gift cards gives a value of the 120\.00 it recorded/)
+  // two unflagged lines: each alone and both, never a part of one
+  const two = [...lines, unflagged('7.50')]
+  for (const ok of ['100.00', '107.50', '140.00', '147.50']) assert.equal(resolveEuVatRegime(evidence({ goodsLines: two }, ok)).kind, 'SCHEME', ok)
+  assert.equal(resolveEuVatRegime(evidence({ goodsLines: two }, '120.00')).kind, 'REFUSE')
+  // the sum is converted and rounded once, as the plugin does, not line by line
+  const gbp = [{ total: '10.00', voucher: 'no' as const }, unflagged('0.01'), unflagged('0.01'), unflagged('50.00')]
+  assert.equal(resolveEuVatRegime(evidence({ currency: 'GBP', goodsLines: gbp }, '11.52', '1.15', 'GBP>EUR')).kind, 'SCHEME')
+  assert.equal(resolveEuVatRegime(evidence({ currency: 'GBP', goodsLines: gbp }, '40.00', '1.15', 'GBP>EUR')).kind, 'REFUSE')
+  // past the cap on distinct sums (13 lines of doubling value: 8192) only the range is checked
+  const many = (n: number) => [{ total: '1.00', voucher: 'no' as const }, ...Array.from({ length: n }, (_, i) => unflagged(String(2 ** i)))]
+  const between = (n: number) => resolveEuVatRegime(evidence({ goodsLines: many(n), pluginVatAccount: '232', overThresholdDutyFee: true }, '200.50')).kind
+  assert.equal(between(12), 'REFUSE')
+  assert.equal(between(13), 'SCHEME')
+  // many equal lines make few distinct sums, so they are still checked exactly
+  const equal = [{ total: '1.00', voucher: 'no' as const }, ...Array.from({ length: 500 }, () => unflagged('10.00'))]
+  assert.equal(resolveEuVatRegime(evidence({ goodsLines: equal, pluginVatAccount: '232', overThresholdDutyFee: true }, '205.00')).kind, 'REFUSE')
+  assert.equal(resolveEuVatRegime(evidence({ goodsLines: equal, pluginVatAccount: '232', overThresholdDutyFee: true }, '201.00')).kind, 'SCHEME')
   // a flagged gift card is simply not goods
   assert.equal(resolveEuVatRegime(evidence({ goodsLines: [{ total: '100.00', voucher: 'no' }, { total: '60.00', voucher: 'yes' }] }, '100.00')).kind, 'SCHEME')
   assert.equal(resolveEuVatRegime(evidence({ goodsLines: [{ total: '100.00', voucher: 'no' }, { total: '60.00', voucher: 'yes' }] }, '160.00')).kind, 'REFUSE')

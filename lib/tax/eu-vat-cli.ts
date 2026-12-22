@@ -87,7 +87,7 @@ export function renderEuVatSeedUsage(): string {
   return [
     `Usage: ${EU_VAT_SEED_COMMAND} -- [--apply --confirm <digest>] [--json]`,
     'Sets schemePostingTaxType and reportingCategory (IOSS or VOEC) on the IMS rates that lib/tax/eu-vat-seed.json declares, and nothing else: it creates no rate, edits no mapping, changes no account',
-    'setting and never calls Xero or WooCommerce. It is a DRY RUN unless --apply --confirm <digest> is given, where the digest is the one the dry run printed. Nothing runs it automatically.',
+    'setting and never calls Xero or WooCommerce (an apply also records when it was first applied, which the drift sweep reads). It is a DRY RUN unless --apply --confirm <digest> is given, where the digest is the one the dry run printed. Nothing runs it automatically.',
     'A rate is touched only through the WooCommerce mapping that names it, and only when the mapping\'s record of the store rate equals the declaration\'s. Run it after the tax import, the adoption',
     'and `npm run tax:rekey`; then run `npm run eu-vat:preflight`.',
     '',

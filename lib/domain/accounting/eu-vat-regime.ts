@@ -48,6 +48,8 @@ export const VOEC_THRESHOLD_NOK = '3000'
 export const THRESHOLD_WARN_BAND = '0.05'
 /** The plugin's recorded goods value may differ from rate x IMS's goods by this much in the threshold currency (a cent of rounding on each side). */
 export const PLUGIN_VALUE_TOLERANCE = '0.02'
+/** The most distinct goods values the unflagged lines of one order are expanded into; beyond it only the range between none and all of them is checked. */
+export const MAX_ACHIEVABLE_GOODS_SUMS = 4096
 /** Tolerance for agreement between two figures that should be equal (the plugin's own). */
 export const FIGURE_TOLERANCE = '0.02'
 /** Tax below this moved no money. */
@@ -242,6 +244,20 @@ const category = (value: string | null): string => (value ?? '').trim().toUpperC
 const isSchemeCategory = (value: string | null): boolean => ['IOSS', 'VOEC'].includes(category(value))
 const roundMinor = (value: Decimal): Decimal => value.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
 
+/** Every distinct value of `known` plus any choice of whole `optional` lines, exact (never rounded per line); null when there are more than the cap. */
+function achievableSums(known: Decimal, optional: readonly Decimal[]): Decimal[] | null {
+  const sums = new Map([[known.toString(), known]])
+  for (const line of optional) {
+    if (line.isZero()) continue
+    for (const sum of [...sums.values()]) {
+      const next = sum.plus(line)
+      sums.set(next.toString(), next)
+      if (sums.size > MAX_ACHIEVABLE_GOODS_SUMS) return null
+    }
+  }
+  return [...sums.values()]
+}
+
 export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision {
   if (input.unreadable.length > 0) return refuse('order_figure_unreadable', `the order carries figures that cannot be read, so nothing can be decided: ${input.unreadable.join('; ')}`)
   if (input.giftCardFlag === 'setting_unreadable') return refuse('gift_card_cut_in_unreadable', 'the gift-card flag cut-in setting (or the order creation date) cannot be read, so it is not known whether this order must carry a gift-card flag on every line')
@@ -373,18 +389,22 @@ export function resolveEuVatRegime(input: EuVatRegimeInput): EuVatRegimeDecision
     }
     if (input.pluginFx.state === 'present') {
       // The plugin's own evidence must agree with itself and with the order. (1) Its recorded value selects its recorded account, as it compares: at the minor unit, strictly above the threshold is DDP. (2) Its rate applied to
-      // the goods IMS sees must give its recorded value within rounding: PLUGIN_VALUE_TOLERANCE in the threshold currency. Goods lines with no gift-card flag may be gift cards the plugin left out, so the recorded value may
-      // be anywhere between the known goods alone and all the unflagged goods too. A contradiction refuses; an order with no conversion record is exempt (before the plugin wrote one).
+      // the goods IMS sees must give its recorded value within rounding: PLUGIN_VALUE_TOLERANCE in the threshold currency. Goods lines with no gift-card flag may be gift cards the plugin left out, so the recorded value must
+      // be what the known goods plus some choice of WHOLE unflagged lines gives (past MAX_ACHIEVABLE_GOODS_SUMS distinct values, only that it lies between none and all of them). A contradiction refuses; an order with no conversion record is exempt (before the plugin wrote one).
       const recordedValue = roundMinor(D(input.pluginFx.thresholdValue))
       if (recordedValue.gt(threshold) !== (regime === 'DDP')) {
         return refuse('plugin_evidence_contradicts', `the plugin recorded a goods value of ${recordedValue.toFixed(2)} ${thresholdCurrency} (${recordedValue.gt(threshold) ? 'over' : 'at or under'} ${threshold.toFixed(0)}) but VAT account ${recorded}, which is the ${regime === 'DDP' ? 'DDP' : 'IOSS/VOEC'} account`)
       }
       const pluginRate = D(input.pluginFx.rate)
       const high = roundMinor(intrinsic.times(pluginRate))
-      const low = roundMinor(goodsExVoucher.filter((line) => line.voucher === 'no').reduce((sum, line) => sum.plus(D(line.total)), D(0)).times(pluginRate))
+      const known = goodsExVoucher.filter((line) => line.voucher === 'no').reduce((sum, line) => sum.plus(D(line.total)), D(0))
+      const low = roundMinor(known.times(pluginRate))
       const tol = D(PLUGIN_VALUE_TOLERANCE)
-      if (recordedValue.lt(low.minus(tol)) || recordedValue.gt(high.plus(tol))) {
-        return refuse('plugin_evidence_contradicts', `the plugin's rate ${input.pluginFx.rate} on this order's goods (${intrinsic.toFixed(2)} ${input.currency}) gives ${high.toFixed(2)} ${thresholdCurrency}${low.eq(high) ? '' : ` (${low.toFixed(2)} without the unflagged lines)`}, not the ${recordedValue.toFixed(2)} it recorded (tolerance ${PLUGIN_VALUE_TOLERANCE})`)
+      const outOfRange = recordedValue.lt(low.minus(tol)) || recordedValue.gt(high.plus(tol))
+      const sums = outOfRange ? null : achievableSums(known, goodsExVoucher.filter((line) => line.voucher === 'unknown').map((line) => D(line.total)))
+      if (outOfRange || (sums !== null && !sums.some((sum) => roundMinor(sum.times(pluginRate)).minus(recordedValue).abs().lte(tol)))) {
+        const between = outOfRange ? '' : ', and no choice of which unflagged lines are gift cards gives a value'
+        return refuse('plugin_evidence_contradicts', `the plugin's rate ${input.pluginFx.rate} on this order's goods (${intrinsic.toFixed(2)} ${input.currency}) gives ${high.toFixed(2)} ${thresholdCurrency}${low.eq(high) ? '' : ` (${low.toFixed(2)} without the unflagged lines)`}${between === '' ? ', not' : `${between} of`} the ${recordedValue.toFixed(2)} it recorded (tolerance ${PLUGIN_VALUE_TOLERANCE})`)
       }
     }
     if (input.pluginFxConflict) return refuse('plugin_fx_conflict', 'the plugin left differing FX meta unchanged when it recorded this decision, so the conversion on the order is not the one that decided it')

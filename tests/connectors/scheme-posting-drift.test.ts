@@ -169,3 +169,12 @@ test('the rate\'s own identity is judged against the declaration: name, country,
   assert.equal(lines(good(), [comp('r220', '0.2100', { active: false })]), '', 'an inactive component is ignored')
   assert.equal(lines(good(), [comp('r220', '0.1900')]), '')
 })
+
+test('an applied declaration is still checked when every declared mapping and every posting type is gone; a never-applied installation stays quiet', () => {
+  const stripped = good().map((r) => ({ ...r, schemePostingTaxType: null }))
+  const run = (declarationApplied: boolean) => computeSchemePostingDrift({ declared, mappings: [], rates: stripped, storeIdentity: STORE, xero: XERO, declarationApplied })
+  assert.deepEqual(run(false), [])
+  const items = run(true)
+  assert.deepEqual(items.map((i) => i.taxRateId), [MAPPING_ISSUES_ID])
+  assert.equal(items[0]!.lines.length, declared.length)
+})
