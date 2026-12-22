@@ -58,7 +58,7 @@ const XERO_NO_EFFECT =
 
 const XERO_UPDATE_DRAFT =
   'Xero SALES_INVOICE_UPDATE for SalesOrder order-2 MODIFIED the existing Xero DRAFT document INV-1 '
-  + '— it is still unposted, and no balance moved, but its sync row log-2 no longer exists, so '
+  + '— the change was sent unposted, and no balance moved, but its sync row log-2 no longer exists, so '
   + 'nothing in IMS references the draft it changed. REMEDY: NOTHING WAS CREATED AND NOTHING WAS '
   + 'POSTED. This operation changed a document that already existed, and it was sent unposted, so no '
   + 'balance moved. DO NOT VOID OR CREDIT-NOTE IT — that would act on a document that was valid '

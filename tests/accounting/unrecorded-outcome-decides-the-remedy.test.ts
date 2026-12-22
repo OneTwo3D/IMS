@@ -142,12 +142,12 @@ test('ROUND 10 (Codex HIGH): a DRAFT posting says no balances moved, and prescri
 
   // The conflict door and the no-id door take the same answer.
   const both = xero('SALES_INVOICE', { outcome: DRAFT, reason: 'ANOTHER_DOCUMENT_NAMED', named: 'EXT-2' })
-  assert.match(both, /NEITHER DRAFT HAS MOVED A BALANCE/)
+  assert.match(both, /NEITHER DRAFT WRITE MOVED A BALANCE/)
   assert.match(both, /DELETE the duplicate/)
   assert.doesNotMatch(both, /void or credit the duplicate/)
 
   const noId = xero('COGS_JOURNAL', { outcome: DRAFT, posted: null })
-  assert.match(noId, /it moved no balances/)
+  assert.match(noId, /that write moved no balances/)
   assert.doesNotMatch(noId, /reversing journal/i)
 
   assert.equal(incidentKindForOperation('SALES_INVOICE', 'EXT-1', DRAFT), 'LEDGER_DRAFT')
