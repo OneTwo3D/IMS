@@ -2618,6 +2618,7 @@ export async function getFulfillmentAnalyticsReport(filters: SalesAnalyticsFilte
     where: {
       status: ShipmentStatus.SHIPPED,
       shippedAt: { gte: window.dateFrom, lt: window.dateToExclusive },
+      releaseOnly: false,
     },
     select: {
       id: true,
@@ -2765,7 +2766,7 @@ export async function getThroughputAnalyticsReport(filters: SalesAnalyticsFilter
       take: SOURCE_ROW_LIMIT + 1,
     }) as Promise<ActivityLogRow[]>,
     client.shipment.findMany({
-      where: { shippedAt: { gte: window.dateFrom, lt: window.dateToExclusive } },
+      where: { shippedAt: { gte: window.dateFrom, lt: window.dateToExclusive }, releaseOnly: false },
       select: { id: true, orderId: true, lines: { select: { lineId: true, qty: true } } },
       take: SOURCE_ROW_LIMIT + 1,
     }) as Promise<Array<{ id: string; orderId: string; lines: Array<{ lineId: string; qty: DecimalInput }> }>>,

@@ -210,6 +210,7 @@ type ShipmentAccountingRow = {
   shipmentJournalBatchRef?: string | null
   revenueRecognizedAmount: DecimalLike
   cogsBatchAmount: DecimalLike
+  releaseOnly?: boolean
   order: {
     id: string
     orderNumber: string | null
@@ -658,6 +659,9 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   const syncLogIndex = buildLiveSyncLogIndex(rows.syncLogs)
 
   for (const shipment of rows.postedShipments) {
+    // A release record for an order with nothing to ship: no cost of goods ever, and no journal when refunds had
+    // already taken the whole deferral.
+    if (shipment.releaseOnly && decimalToNumber(shipment.revenueRecognizedAmount) <= 0) continue
     const { expectedReferenceId, referenceSource, hasSyncEvidence } = dailyBatchSyncEvidence(
       syncLogIndex,
       'B',
@@ -696,7 +700,7 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       })
     }
 
-    if (decimalToNumber(shipment.cogsBatchAmount) <= 0) {
+    if (!shipment.releaseOnly && decimalToNumber(shipment.cogsBatchAmount) <= 0) {
       findings.push({
         severity: 'critical',
         code: 'shipment_posted_missing_cogs_amount',
@@ -1695,6 +1699,7 @@ export async function collectAccountingInvariantRows(
         shipmentJournalBatchRef: true,
         revenueRecognizedAmount: true,
         cogsBatchAmount: true,
+        releaseOnly: true,
         order: {
           select: {
             id: true,

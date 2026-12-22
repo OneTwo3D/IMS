@@ -6594,6 +6594,10 @@ model Shipment {
   lateCostPostedTransitAmount          Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_posted_transit_amount")
   lateCostPostedInventoryRestoreAmount Decimal?  @db.Decimal(18, 4) @map("accounting_late_cost_posted_inventory_restore_amount")
 
+  // Not a parcel: the daily batch's record that releases the deferred revenue of an order with nothing to ship
+  // (SHIPPED, no lines). See lib/domain/accounting/no-shipment-release.ts.
+  releaseOnly Boolean @default(false) @map("accounting_release_only")
+
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 

@@ -575,6 +575,13 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
       'o3d-y14 Group A1 fence. It re-derives each order’s deferral under the batch’s own row locks purely to COMPARE it with the figure the unlocked read produced, and refuses the group on a disagreement — the amount is never published, and the only thing it can cause is that no journal is staged at all. The deferral figure it re-derives is the ledger posting already declared under xero/daily-sync.ts. revenueDeferralGrossAmount is the same arithmetic before refunds: the paid-day journal amount, deliberately refund-blind because each pre-batch refund is posted as its own dated adjustment.',
   },
   {
+    file: 'lib/domain/accounting/no-shipment-release.ts',
+    figures: ['revenueDeferralUnwindOwedAt', 'revenueDeferredDate', 'unearnedRevenueAmount'],
+    treatment: 'not-refund-sensitive',
+    reason:
+      'Selects the completed orders with nothing to ship that still hold a deferral, so the batch records their release row. It publishes no figure: Group B computes the amount, net of refund reversals, as for any shipment (declared under xero/daily-sync.ts).',
+  },
+  {
     file: 'lib/domain/accounting/daily-batch-group-b-lock.ts',
     figures: ['revenueDeferredDate'],
     treatment: 'not-refund-sensitive',
@@ -625,7 +632,7 @@ export const REFUND_FIGURE_SURFACES: readonly RefundFigureSurface[] = [
   },
   {
     file: 'lib/domain/accounting/reconciliation.ts',
-    figures: ['revenueDeferredBatchRef', 'revenueDeferredDate', 'source_order_revenue_deferral_without_event'],
+    figures: ['revenueDeferredBatchRef', 'revenueDeferredDate', 'source_order_revenue_deferral_without_event', 'revenueRecognizedAmount'],
     treatment: 'not-refund-sensitive',
     reason:
       'Ledger reconciliation codes.',

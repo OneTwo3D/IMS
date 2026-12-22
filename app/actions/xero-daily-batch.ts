@@ -1,5 +1,7 @@
 'use server'
 
+import type { Prisma } from '@/app/generated/prisma/client'
+import { NO_SHIPMENT_RELEASE_ORDER_WHERE } from '@/lib/domain/accounting/no-shipment-release'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
 import { describeLedgerStanding } from '@/lib/domain/accounting/ledger-standing-display'
 import { db } from '@/lib/db'
@@ -288,7 +290,34 @@ async function computePreview(): Promise<DailyBatchPreview> {
   // shipments across XERO_DAILY_BATCH_LIMIT runs and defers it — overstating the
   // next batch's revenue (scjz.68/.69 parity).
   const bBatchLimit = resolveXeroDailyBatchLimit()
-  const bShipments = takeDailyBatchWindow(await db.shipment.findMany({
+  const bOrderSelect = {
+    orderNumber: true,
+    externalOrderNumber: true,
+    status: true,
+    refundStatus: true,
+    totalBase: true,
+    unearnedRevenueAmount: true,
+    revenueDeferralUnwoundAmount: true,
+    lines: {
+      select: {
+        id: true,
+        productId: true,
+        qty: true,
+        totalBase: true,
+        // o3d-kouj: the recipe this line was allocated from — see lib/connectors/xero/daily-sync.ts.
+        fulfillmentRequirements: true,
+      },
+    },
+    shipments: {
+      select: {
+        id: true,
+        status: true,
+        shipmentJournalDate: true,
+        revenueRecognizedAmount: true,
+      },
+    },
+  } satisfies Prisma.SalesOrderSelect
+  const bWindow = takeDailyBatchWindow(await db.shipment.findMany({
     where: {
       status: 'SHIPPED',
       shipmentJournalDate: null,
@@ -303,6 +332,7 @@ async function computePreview(): Promise<DailyBatchPreview> {
       orderId: true,
       warehouseId: true,
       cogsBatchAmount: true,
+      releaseOnly: true,
       lines: {
         select: {
           lineId: true,
@@ -312,39 +342,24 @@ async function computePreview(): Promise<DailyBatchPreview> {
           line: { select: { id: true, qty: true, totalBase: true } },
         },
       },
-      order: {
-        select: {
-          orderNumber: true,
-          externalOrderNumber: true,
-          status: true,
-          refundStatus: true,
-          totalBase: true,
-          unearnedRevenueAmount: true,
-          revenueDeferralUnwoundAmount: true,
-          lines: {
-            select: {
-              id: true,
-              productId: true,
-              qty: true,
-              totalBase: true,
-              // o3d-kouj: the recipe this line was allocated from — see lib/connectors/xero/daily-sync.ts.
-              fulfillmentRequirements: true,
-            },
-          },
-          shipments: {
-            select: {
-              id: true,
-              status: true,
-              shipmentJournalDate: true,
-              revenueRecognizedAmount: true,
-            },
-          },
-        },
-      },
+      order: { select: bOrderSelect },
     },
     orderBy: { createdAt: 'asc' },
     take: bBatchLimit + 1,
   }), bBatchLimit).rows
+  // The release records the run itself makes for orders with nothing to ship (recordNoShipmentReleases) do not exist yet.
+  const bReleaseOrders = await db.salesOrder.findMany({
+    where: NO_SHIPMENT_RELEASE_ORDER_WHERE,
+    select: { id: true, ...bOrderSelect },
+    orderBy: [{ shippedAt: 'asc' }, { id: 'asc' }],
+    take: bBatchLimit,
+  })
+  const bShipments = [
+    ...bWindow,
+    ...bReleaseOrders.map(({ id, ...order }) => (
+      { id: `release:${id}`, orderId: id, warehouseId: '', cogsBatchAmount: null, releaseOnly: true, lines: [] as (typeof bWindow)[number]['lines'], order }
+    )),
+  ].slice(0, bBatchLimit)
 
   // Mirror the cron daily-sync's grouped revenue recognition so the preview
   // matches what actually posts (cogs-audit scjz.69). The naive per-shipment
@@ -539,6 +554,8 @@ async function computePreview(): Promise<DailyBatchPreview> {
         new Set(orderShipments.map((shipment) => shipment.id)),
       )
     }
+    // Mirrors the cron: an order with nothing to ship releases all it still holds.
+    if (orderShipments.some((shipment) => shipment.releaseOnly)) isTrueUpEligible = true
 
     for (let index = 0; index < orderShipments.length; index++) {
       const shipment = orderShipments[index]

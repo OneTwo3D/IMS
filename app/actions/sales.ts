@@ -676,7 +676,7 @@ const SO_SELECT = {
   },
   wmsOrderPush: { select: { state: true, lastError: true, connector: true, attempts: true, dispatchedCallFloor: true, externalOrderId: true } },
   // Fulfilment summary (status badge): statuses only, no new state.
-  shipments: { select: { status: true }, orderBy: { createdAt: 'asc' } },
+  shipments: { where: { releaseOnly: false }, select: { status: true }, orderBy: { createdAt: 'asc' } },
   // `shoppingLinks` above is only the oldest link; any later imported one still makes the order a shop order (awaiting-payment.ts).
   _count: { select: { lines: true, shoppingLinks: { where: { handLinked: false } } } },
   lines: { select: { cogsBase: true } },

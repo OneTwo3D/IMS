@@ -2344,7 +2344,8 @@ export async function collectAccountingReconciliationRows(
       },
     }),
     client.shipment.findMany({
-      where: { shipmentJournalDate: { gte: fromDate } },
+      // A release record that recognised nothing raised no journal, so it has no event to expect.
+      where: { shipmentJournalDate: { gte: fromDate }, NOT: { releaseOnly: true, revenueRecognizedAmount: 0 } },
       orderBy: { shipmentJournalDate: 'desc' },
       take: MAX_RECONCILIATION_ROWS,
       select: {
