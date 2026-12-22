@@ -133,6 +133,7 @@ const db: Record<string, unknown> = {
       onBindingLock?.()
       return []
     }
+    if (/FROM warehouses .*FOR NO KEY UPDATE/i.test(sql)) return []
     if (!/FOR UPDATE/i.test(sql)) throw new Error(`the before-image read must take a row lock: ${sql}`)
     if (!inTransaction) throw new Error('the row lock must be taken INSIDE the write transaction')
     lockedKeys = [...(values[0] as string[])].sort()

@@ -2475,6 +2475,16 @@ function auditedBindingSnapshot(binding: MintsoftAuditedBinding | null): ConfigS
   }
 }
 
+/**
+ * Taken before an active binding is written. A scanner stock change holds its warehouse FOR SHARE while it books, and the foreign
+ * key of a binding does not conflict with that: with this lock the save waits for the booking, or the booking sees the binding.
+ */
+async function lockBoundWarehousesTx(tx: Prisma.TransactionClient, warehouseIds: readonly (string | null)[]): Promise<void> {
+  for (const id of [...new Set(warehouseIds.filter((value): value is string => Boolean(value)))].sort()) {
+    await tx.$queryRaw`SELECT id FROM warehouses WHERE id = ${id} FOR NO KEY UPDATE`
+  }
+}
+
 export async function saveMintsoftBinding(
   input: unknown,
 ): Promise<{ success: boolean; error?: string }> {
@@ -2671,6 +2681,7 @@ export async function saveMintsoftBinding(
         if (!pointsAtSameTarget && await findLiveStockSyncForWarehouse(tx, existingBinding.warehouseId)) {
           return 'sync-running' as const
         }
+        if (bindingData.active) await lockBoundWarehousesTx(tx, [bindingData.warehouseId, effectiveReturnsWarehouseId])
         const written = await tx.externalWmsBinding.updateMany({
           where: {
             id: existingBinding.id,
@@ -2714,12 +2725,15 @@ export async function saveMintsoftBinding(
       const binding = { id: existingBinding.id }
       bindingId = binding.id
     } else {
-      const binding = await db.externalWmsBinding.create({
-        data: {
-          ...bindingData,
-          alignmentConfirmedAt: bindingData.stockSyncMode === 'ALIGN_TO_WMS' ? null : undefined,
-        },
-        select: { id: true },
+      const binding = await db.$transaction(async (tx) => {
+        if (bindingData.active) await lockBoundWarehousesTx(tx, [bindingData.warehouseId, effectiveReturnsWarehouseId])
+        return tx.externalWmsBinding.create({
+          data: {
+            ...bindingData,
+            alignmentConfirmedAt: bindingData.stockSyncMode === 'ALIGN_TO_WMS' ? null : undefined,
+          },
+          select: { id: true },
+        })
       })
       bindingId = binding.id
     }
