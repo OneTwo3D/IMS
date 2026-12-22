@@ -6,6 +6,7 @@ import type {
   WmsOrderPushProvenResult,
 } from './types'
 import { WMS_CONNECTOR_IDS } from './types'
+import { WMS_CONNECTOR_LABELS } from './labels'
 import type { WmsConnectorHooks } from './connector-hooks'
 import { unstable_rethrow } from 'next/navigation'
 import { MintsoftConnector } from '@/lib/connectors/mintsoft'
@@ -41,9 +42,10 @@ import { getSettingValue } from '@/lib/settings-store'
  *     `tsc` until somebody has written down whether its create is replay-safe.
  *     See lib/domain/wms/create-replay-policy.ts for what the answer means.
  *
- * To add a WMS connector: add its id to WMS_CONNECTOR_IDS (lib/connectors/wms/types.ts) and a
- * definition under that id in BUILT_IN_WMS_CONNECTOR_REGISTRATIONS below — neither half compiles
- * without the other — then add a panel and its cron/webhook ingress. The IntegrationPluginId, the
+ * To add a WMS connector: add its id to WMS_CONNECTOR_IDS (lib/connectors/wms/types.ts), its display
+ * name to WMS_CONNECTOR_LABELS (./labels.ts) and a
+ * definition under that id in BUILT_IN_WMS_CONNECTOR_REGISTRATIONS below — none of the three compiles
+ * without the others — then add a panel and its cron/webhook ingress. The IntegrationPluginId, the
  * setting key and the toggle are derived. Core flows need no edits: that is the promise this
  * registry makes, and the second-connector test is what checks it is still true.
  */
@@ -304,7 +306,7 @@ export function createRegisteredWmsConnectorRegistry<Id extends string>(
  */
 export const BUILT_IN_WMS_CONNECTOR_REGISTRATIONS: WmsConnectorRegistrations<WmsConnectorId> = {
   mintsoft: {
-    label: 'Mintsoft',
+    label: WMS_CONNECTOR_LABELS.mintsoft,
     available: true,
     createReplayPolicy: 'remote-refuses-duplicate',
     create: () => new MintsoftConnector(),
