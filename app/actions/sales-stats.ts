@@ -13,7 +13,8 @@ import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { allocateOrderDiscountBase, normalizeLineDiscountBase } from '@/lib/sales-currency'
 import { HISTORICAL_ORDER_MARKER_SELECT, ordersWithCostOnRecord } from '@/lib/analytics/historical-orders'
 import { loadOwedDespatchOrderIds } from '@/lib/analytics/historical-orders-server'
-import { marginFigureBound, netLinearFigureBound, netOfRefunds, refundLineBucket, refundPctOfSale, refundTotalsBasis, unplacedCreditBoundFromParts, type DerivedFigureBound, type RefundSetBasis, type RefundTotalsBasis } from '@/lib/domain/sales/refund-basis-analytics'
+import { marginFigureBound, netLinearFigureBound, netOfRefunds, refundLineBucket, refundPctOfSale, refundTotalsBasis, type DerivedFigureBound, type RefundSetBasis, type RefundTotalsBasis } from '@/lib/domain/sales/refund-basis-analytics'
+import { linearFigureBoundFromUnplacedCredit } from '@/lib/domain/sales/derived-figure-bound'
 import { isFullyPaid, shortfallNow } from '@/lib/domain/sales/paid-state'
 import { loadQuarantineQtyByProduct, readReturnConditionCheckEnabled } from '@/lib/domain/inventory/quarantine-warehouse'
 
@@ -275,19 +276,19 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
     // negative, so both classifiers answered `upper` — a printed "at most" about a figure that can
     // sit 120 either side of the published one.
     const rowParts = unplacedPositive.get(row.productId) ?? { gross: 0, unknown: 0 }
-    const rowUnplaced = unplacedCreditBoundFromParts([
+    const rowUnplaced = linearFigureBoundFromUnplacedCredit([
       { total: row.refundsGrossBasis, positive: rowParts.gross },
       { total: row.refundsUnknownBasis, positive: rowParts.unknown },
     ])
     row.marginPctBound = marginFigureBound({
       netRevenue: row.netRevenue,
       cogs: row.cogs,
-      unplacedCredit: rowUnplaced,
+      unplaced: rowUnplaced,
       basisComplete: row.refundBasisComplete,
     })
     // One verdict for the three figures that move with net revenue one for one. Published so no
     // consumer has to re-derive it — and so none of them can re-derive it wrongly.
-    row.netRevenueBound = netLinearFigureBound({ basisComplete: row.refundBasisComplete, unplacedCredit: rowUnplaced })
+    row.netRevenueBound = netLinearFigureBound({ basisComplete: row.refundBasisComplete, unplaced: rowUnplaced })
     period.grossRevenue += row.grossRevenue; period.discounts += row.discounts
     period.refunds += row.refunds; period.refundsGrossBasis += row.refundsGrossBasis
     period.refundsUnknownBasis += row.refundsUnknownBasis
@@ -327,19 +328,19 @@ export async function getProductSalesStats(dateFrom?: string, dateTo?: string): 
   // same way — from the period's own COGS and its own unplaced credit, NOT by OR-ing the rows'
   // verdicts: a row whose margin is indeterminate can sit inside a period whose margin is a sound
   // upper bound, and the reverse.
-  const periodUnplaced = unplacedCreditBoundFromParts([
+  const periodUnplaced = linearFigureBoundFromUnplacedCredit([
     { total: period.refundsGrossBasis, positive: period.refundsGrossBasisPositive },
     { total: period.refundsUnknownBasis, positive: period.refundsUnknownBasisPositive },
   ])
   summary.avgMarginPctBound = marginFigureBound({
     netRevenue: period.netRevenue,
     cogs: period.cogs,
-    unplacedCredit: periodUnplaced,
+    unplaced: periodUnplaced,
     basisComplete: period.refundBasisComplete,
   })
   // The period's three linear figures, from the period's OWN interval — not by OR-ing the rows'
   // verdicts, for the reason stated just above about the ratio.
-  summary.netRevenueBound = netLinearFigureBound({ basisComplete: period.refundBasisComplete, unplacedCredit: periodUnplaced })
+  summary.netRevenueBound = netLinearFigureBound({ basisComplete: period.refundBasisComplete, unplaced: periodUnplaced })
   summary.avgOrderValue = summary.totalOrders > 0 ? Math.round((period.netRevenue / summary.totalOrders) * 100) / 100 : 0
   return { rows, summary }
   }

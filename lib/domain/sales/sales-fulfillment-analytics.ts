@@ -26,13 +26,11 @@ import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import {
-  collapseUnplacedCreditDecimal,
   creditPlacement,
   marginFigureBoundDecimal,
   netLinearFigureBoundDecimal,
   refundTotalsBasis,
   shareFigureBound,
-  type CollapsedUnplacedCreditDecimal,
   type DerivedFigureBound,
 } from '@/lib/domain/sales/refund-basis-analytics'
 import {
@@ -44,8 +42,6 @@ import {
   mergeCredits,
   offRowCreditSummary,
   refundLinesRaisedInPeriodWhere,
-  unplacedCredit,
-  unplacedCreditBound,
   unplacedCreditInterval,
   type CreditBuckets,
   type UnplacedCreditInterval,
@@ -899,7 +895,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
         // side of the published number the truth lies on, not about its last penny.
         netRevenueBound: netLinearFigureBoundDecimal({
           basisComplete: creditBasisComplete(row.credits, FIGURE_BASIS),
-          unplacedCredit: unplacedCredit(row.credits, FIGURE_BASIS),
+          unplacedCredit: unplacedCreditInterval(row.credits, FIGURE_BASIS),
         }),
         refundsGrossBasis: moneyString(row.credits.gross, currency),
         refundsNetBasis: moneyString(row.credits.net, currency),
@@ -939,7 +935,7 @@ export async function getSalesAnalyticsReport(filters: SalesAnalyticsFilters = {
       netRevenue: moneyString(totals.revenue.sub(comparableCredit(totals.credits, FIGURE_BASIS)), baseCurrency),
       netRevenueBound: netLinearFigureBoundDecimal({
         basisComplete: creditBasisComplete(totals.credits, FIGURE_BASIS),
-        unplacedCredit: unplacedCredit(totals.credits, FIGURE_BASIS),
+        unplacedCredit: unplacedCreditInterval(totals.credits, FIGURE_BASIS),
       }),
       refundsGrossBasis: moneyString(totals.credits.gross, baseCurrency),
       refundsNetBasis: moneyString(totals.credits.net, baseCurrency),
@@ -1617,12 +1613,12 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
         netRevenueBase: moneyString(netRevenue, baseCurrency),
         netRevenueBaseBound: netLinearFigureBoundDecimal({
           basisComplete: creditBasisComplete(row.credits, 'GROSS'),
-          unplacedCredit: unplacedCredit(row.credits, 'GROSS'),
+          unplacedCredit: unplacedCreditInterval(row.credits, 'GROSS'),
         }),
         netRevenueExVatBase: moneyString(netRevenueExVat, baseCurrency),
         netRevenueExVatBaseBound: netLinearFigureBoundDecimal({
           basisComplete: creditBasisComplete(row.profitCredits, 'NET'),
-          unplacedCredit: unplacedCredit(row.profitCredits, 'NET'),
+          unplacedCredit: unplacedCreditInterval(row.profitCredits, 'NET'),
         }),
         grossProfitBase: costCaptured ? moneyString(grossProfit, baseCurrency) : null,
         // A withheld figure carries no bound: there is no published number for a relation to be
@@ -1630,7 +1626,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
         grossProfitBaseBound: costCaptured
           ? netLinearFigureBoundDecimal({
             basisComplete: creditBasisComplete(row.profitCredits, 'NET'),
-            unplacedCredit: unplacedCredit(row.profitCredits, 'NET'),
+            unplacedCredit: unplacedCreditInterval(row.profitCredits, 'NET'),
           })
           : 'indeterminate',
         costCaptured,
@@ -1639,7 +1635,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
         arExposureBase: moneyString(row.arExposure.sub(comparableCredit(row.unpaidCredits, 'GROSS')), baseCurrency),
         arExposureBaseBound: netLinearFigureBoundDecimal({
           basisComplete: creditBasisComplete(row.unpaidCredits, 'GROSS'),
-          unplacedCredit: unplacedCredit(row.unpaidCredits, 'GROSS'),
+          unplacedCredit: unplacedCreditInterval(row.unpaidCredits, 'GROSS'),
         }),
         shareOfRevenuePct: pctString(netRevenue, period_.netRevenue),
         shareOfRevenuePctBound: shareBound,
@@ -1668,7 +1664,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       netRevenueBase: moneyString(period_.netRevenue, baseCurrency),
       netRevenueBaseBound: netLinearFigureBoundDecimal({
         basisComplete: creditBasisComplete(period_.credits, 'GROSS'),
-        unplacedCredit: unplacedCredit(period_.credits, 'GROSS'),
+        unplacedCredit: unplacedCreditInterval(period_.credits, 'GROSS'),
       }),
       netRevenueExVatBase: moneyString(period_.netRevenueExVat, baseCurrency),
       // The period profit sums the CAPTURED rows only, which is why the count travels with it: a
@@ -1677,7 +1673,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       grossProfitBase: moneyString(period_.grossProfit, baseCurrency),
       grossProfitBaseBound: netLinearFigureBoundDecimal({
         basisComplete: creditBasisComplete(period_.profitCredits, 'NET'),
-        unplacedCredit: unplacedCredit(period_.profitCredits, 'NET'),
+        unplacedCredit: unplacedCreditInterval(period_.profitCredits, 'NET'),
       }),
       costCapturedRows: String(period_.costCapturedRows),
       profitExcludedOrders: String(period_.profitExcludedOrders),
@@ -1687,7 +1683,7 @@ export async function getCustomerAnalyticsReport(filters: SalesAnalyticsFilters 
       arExposureBase: moneyString(period_.arExposure, baseCurrency),
       arExposureBaseBound: netLinearFigureBoundDecimal({
         basisComplete: creditBasisComplete(period_.unpaidCredits, 'GROSS'),
-        unplacedCredit: unplacedCredit(period_.unpaidCredits, 'GROSS'),
+        unplacedCredit: unplacedCreditInterval(period_.unpaidCredits, 'GROSS'),
       }),
       refundsGrossBasis: moneyString(period_.credits.gross, baseCurrency),
       refundsNetBasis: moneyString(period_.credits.net, baseCurrency),
@@ -2169,7 +2165,7 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
       const netRevenue = netRevenueByKey.get(key)!
       const grossProfit = netRevenue.sub(row.cogs)
       const basisComplete = creditBasisComplete(row.credits, MARGIN_FIGURE_BASIS)
-      const unplaced = unplacedCredit(row.credits, MARGIN_FIGURE_BASIS)
+      const unplaced = unplacedCreditInterval(row.credits, MARGIN_FIGURE_BASIS)
       const linearBound = netLinearFigureBoundDecimal({ basisComplete, unplacedCredit: unplaced })
       return {
         productId: row.productId,
@@ -2197,10 +2193,8 @@ export async function getMarginAnalyticsReport(filters: SalesAnalyticsFilters = 
   const totalCogs = [...groups.values()].reduce((sum, row) => sum.add(row.cogs), new Prisma.Decimal(0))
   // The two intervals ADD, endpoint by endpoint — both are in NET terms, and the credit missing
   // from the totals is the row credit no row could absorb plus the credit that reached no row at
-  // all. A below-zero lower end (the off-row credit could itself be negative) survives the addition
-  // and `unplacedCreditBound` hands it to the classifiers, which answer `indeterminate` rather than
-  // print a ceiling that is not one.
-  const totalUnplaced = unplacedCreditBound(addUnplacedIntervals(rowUnplacedInterval, offRow.interval))
+  // all. Both ends survive the addition, so the classifiers print a ceiling only where one holds.
+  const totalUnplaced = addUnplacedIntervals(rowUnplacedInterval, offRow.interval)
   const totalBasisComplete = rowBasisComplete && !offRow.present
   const totalLinearBound: DerivedFigureBound = netLinearFigureBoundDecimal({
     basisComplete: totalBasisComplete,

@@ -38,7 +38,7 @@ Four headline figures appear at the top of the dashboard:
 
 Each card shows the current period value, the comparison period value, and the percentage change between them.
 
-**Orders completed before the opening stock count are left out of COGS, profit and margin.** Old shop orders imported as already completed before the opening stock was counted carry no cost (no shipment, no stock movement), so counting them would overstate profit. Sales, order counts and the Best Sellers revenue and quantity include them; COGS, profit, Margin %, the margin charts, the Cash Bridge margin bar and the margin beside each Best Seller are taken over the orders whose cost is on record. The COGS card says how many orders were left out ("Profit excludes N orders completed before the opening stock count (no cost recorded)"), so the Cash Bridge carries an explicit **Excluded (no cost recorded)** step (their net sales) between Net Sales and COGS and still adds up to the Margin bar. If those orders carry credit that could not be subtracted (VAT-inclusive or with no recorded basis), the step's tooltip marks its amount `≤` (or `?` where some of that credit is negative). An order created before the count but despatched through IMS afterwards has a cost and stays in. See *Orders completed before the opening stock count* in Analytics for the exact rule.
+**Orders completed before the opening stock count are left out of COGS, profit and margin.** Old shop orders imported as already completed before the opening stock was counted carry no cost (no shipment, no stock movement), so counting them would overstate profit. Sales, order counts and the Best Sellers revenue and quantity include them; COGS, profit, Margin %, the margin charts, the Cash Bridge margin bar and the margin beside each Best Seller are taken over the orders whose cost is on record. The COGS card says how many orders were left out ("Profit excludes N orders completed before the opening stock count (no cost recorded)"), so the Cash Bridge carries an explicit **Excluded (no cost recorded)** step (their net sales) between Net Sales and COGS and still adds up to the Margin bar. If those orders carry credit that could not be subtracted (VAT-inclusive or with no recorded basis), the step's tooltip marks its amount `≤` (`≥` where all of that credit is negative, `?` where it is both positive and negative). An order created before the count but despatched through IMS afterwards has a cost and stays in. See *Orders completed before the opening stock count* in Analytics for the exact rule.
 
 COGS, profit, margin, the Cash Bridge, the COGS and Margin % charts, the margin beside each Best Seller and the Inventory Value tile are shown to Admin, Manager and Finance users only. Other roles see the rest of the dashboard without them.
 
@@ -54,12 +54,14 @@ reported separately, under "Not subtracted", and the figures derived from net sa
 |---|---|
 | (no mark) | Every return in the period could be subtracted. The figure is exact. |
 | `<=` | The true figure is **at most** this one. It is too high by at most the "Not subtracted" amount. |
+| `>=` | The true figure is **at least** this one. All of the credit that could not be subtracted is negative (a reversal). |
 | `?` | A bound exists, but **which side of this figure the true one falls is not established.** |
 
-The `?` mark appears only on **Margin %**. Margin is a ratio, and an unsubtracted return reduces
-both the top and the bottom of it, so -- unlike net sales, profit and average order value, which can
-only fall -- the margin can move either way. Where the arithmetic cannot settle the direction, the
-percentage is still shown and only the claim about its direction is withheld.
+Net sales, profit and average order value move one for one with the unsubtracted credit, so they are
+marked `?` only where that credit is both positive and negative. **Margin %** is a ratio, and an
+unsubtracted return changes both the top and the bottom of it, so it can be marked `?` where the
+amounts beside it are marked `<=` or `>=`. Where the arithmetic cannot settle the direction, the
+figure is still shown and only the claim about its direction is withheld.
 
 The percentage-change badges show a dash instead of a direction whenever either period carries an
 unsubtracted return, because the two periods withhold different amounts and the sign of the change
@@ -113,7 +115,7 @@ A bar chart that walks from sales to profit for the selected period: **Gross Sal
 
 A ranked list of your top five selling products for the selected period, showing quantity sold net of returns, the product's margin percentage and the revenue generated. **View all** opens the full sales statistics report.
 
-Revenue here is net of returns on the same terms as the KPI cards: a credit recorded ex-VAT is subtracted, and a credit recorded VAT-inclusive or with no recorded basis is *not* -- subtracting it would remove VAT from a figure that never contained any. Where that happens the amount carries a `≤` and hovering it names the credit that was left out. Because the list is ranked by that same figure, the **order** carries the bound too: a product can sit above another purely on credit that could not be placed, and the tooltip says so.
+Revenue here is net of returns on the same terms as the KPI cards: a credit recorded ex-VAT is subtracted, and a credit recorded VAT-inclusive or with no recorded basis is *not* -- subtracting it would remove VAT from a figure that never contained any. Where that happens the amount carries a `≤` and hovering it names the credit that was left out (a `≥` where all of that credit is negative, or a `?` where it is both positive and negative). Because the list is ranked by that same figure, the **order** carries the bound too: a product can sit above another purely on credit that could not be placed, and the tooltip says so.
 
 Quantity is not affected by any of this -- a returned unit is a returned unit whatever unit the money was recorded in -- so "sold net" is exact and never marked.
 

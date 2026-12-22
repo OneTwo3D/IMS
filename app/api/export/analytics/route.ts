@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
       //
       // Each figure now carries its OWN bound column, immediately to its right, so a reader who
       // sorts, filters or charts one column sees that column's own verdict. `netRevenueIsUpperBound`
-      // (yes/no) is REPLACED rather than kept: a two-valued column cannot express `indeterminate`,
+      // (yes/no) is REPLACED rather than kept: a two-valued column cannot express `lower` or `indeterminate`,
       // and a `no` there would read as "exact" on precisely the figure whose relation we cannot
       // establish. `cogs`, `orderCount` and the quantity columns are basis-independent and get none.
       //

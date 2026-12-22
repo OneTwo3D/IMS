@@ -172,6 +172,9 @@ const BOUND_TITLE = 'Upper bound: some of this product\u2019s refunds are on the
  */
 const BOUND_TITLE_SUMMARY = 'Upper bound: some refunds in this period are on the gross basis or have no proven basis, so they are not subtracted from this total'
 
+const LOWER_TITLE = 'Lower bound: the credit on this product that could not be subtracted is all NEGATIVE, so the true figure is at least the one shown'
+const LOWER_TITLE_SUMMARY = 'Lower bound: the credit this period could not subtract is all NEGATIVE, so the true figure is at least the one shown'
+
 /**
  * o3d-iigc round 4: MARGIN IS A RATIO AND `≤` WAS THE WRONG RELATION FOR IT.
  *
@@ -190,6 +193,7 @@ const MARGIN_INDETERMINATE_TITLE_SUMMARY = 'Direction not established: margin di
 function marginBoundTitle(bound: DerivedFigureBound, summary = false): string | undefined {
   if (bound === 'exact') return undefined
   if (bound === 'indeterminate') return summary ? MARGIN_INDETERMINATE_TITLE_SUMMARY : MARGIN_INDETERMINATE_TITLE
+  if (bound === 'lower') return summary ? LOWER_TITLE_SUMMARY : LOWER_TITLE
   return summary ? BOUND_TITLE_SUMMARY : BOUND_TITLE
 }
 
@@ -202,12 +206,13 @@ function marginBoundTitle(bound: DerivedFigureBound, summary = false): string | 
  * bucket of zero and a true figure that may be 120 ABOVE the published one. `netRevenueBound` is the
  * producer's verdict over the INTERVAL, and it distinguishes the third case these cells could not.
  */
-const LINEAR_INDETERMINATE_TITLE = 'Direction not established: this product\u2019s unsubtracted credit includes a NEGATIVE entry, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
-const LINEAR_INDETERMINATE_TITLE_SUMMARY = 'Direction not established: the credit this period could not subtract includes a NEGATIVE entry, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
+const LINEAR_INDETERMINATE_TITLE = 'Direction not established: this product\u2019s unsubtracted credit has both positive and NEGATIVE entries, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
+const LINEAR_INDETERMINATE_TITLE_SUMMARY = 'Direction not established: the credit this period could not subtract has both positive and NEGATIVE entries, so the true figure may be either side of this one. The figure is shown; the relation is not claimed.'
 
 function linearBoundTitle(bound: DerivedFigureBound, summary = false): string | undefined {
   if (bound === 'exact') return undefined
   if (bound === 'indeterminate') return summary ? LINEAR_INDETERMINATE_TITLE_SUMMARY : LINEAR_INDETERMINATE_TITLE
+  if (bound === 'lower') return summary ? LOWER_TITLE_SUMMARY : LOWER_TITLE
   return summary ? BOUND_TITLE_SUMMARY : BOUND_TITLE
 }
 
@@ -235,8 +240,8 @@ function SummaryCard({ label, value, bound = 'exact', boundedBy, widthKnown = tr
   boundedBy?: string
   /**
    * o3d-7jfq: WHETHER `boundedBy` IS ACTUALLY THE WIDTH. It is the two published bucket columns
-   * added together, and that sum is the width only while no unplaced entry was negative — which is
-   * exactly when the period's LINEAR verdict is not `indeterminate`. Where it is, +120 and −120 of
+   * added together, and that sum is the width of an upper bound only while no unplaced entry was
+   * negative — which is exactly when the period's LINEAR verdict is `upper`. Where one was, +120 and −120 of
    * gross-basis credit have cancelled into a zero, and printing "£0.00 of refunds not subtracted"
    * beside a figure that may be £120 out would be the same defect wearing a number. The sentence is
    * then dropped for the one that says what is actually known.
@@ -552,8 +557,8 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
   // could only ever say `≤` — a boolean has no third value — so a period whose unsubtracted credit
   // contains a negative entry printed a ceiling it does not have. The producer forms the interval.
   const summaryLinearBound: DerivedFigureBound = summary.netRevenueBound
-  // The WIDTH — sound only while the linear verdict is not `indeterminate`; see SummaryCard.widthKnown.
-  const summaryWidthKnown = summaryLinearBound !== 'indeterminate'
+  // The WIDTH — sound only while the linear verdict is `upper`; see SummaryCard.widthKnown.
+  const summaryWidthKnown = summaryLinearBound === 'upper'
   const summaryBoundedBy = fmtBase(Math.round((summary.totalRefundsGrossBasis + summary.totalRefundsUnknownBasis) * 100) / 100)
 
   // Filtered data per tab
@@ -742,7 +747,7 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <SummaryCard label="Net Revenue" value={fmtBase(summary.totalNetRevenue)} bound={summaryLinearBound} boundedBy={summaryBoundedBy} widthKnown={summaryWidthKnown} />
         <SummaryCard label="COGS" value={fmtBase(summary.totalCogs)} />
-        <SummaryCard label="Gross Profit" value={fmtBase(summary.totalGrossProfit)} bound={summary.grossProfitBound} boundedBy={summaryBoundedBy} widthKnown={summary.grossProfitBound !== 'indeterminate'} valueClass="text-green-600" />
+        <SummaryCard label="Gross Profit" value={fmtBase(summary.totalGrossProfit)} bound={summary.grossProfitBound} boundedBy={summaryBoundedBy} widthKnown={summary.grossProfitBound === 'upper'} valueClass="text-green-600" />
         {/* o3d-iigc round 4: Avg Margin takes its OWN verdict, not the period's linear one. */}
         <SummaryCard label="Avg Margin" value={`${summary.avgMarginPct}%`} bound={summary.avgMarginPctBound} boundedBy={summaryBoundedBy} widthKnown={summaryWidthKnown} kind="ratio" />
         <SummaryCard label="Orders / Qty" value={`${summary.totalOrders} / ${summary.totalQtySold}`} />

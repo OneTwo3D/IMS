@@ -142,9 +142,9 @@ test('dashboard: the Excluded step is marked when an excluded order has credit t
   assert.equal(bounds.get('Net Sales'), 'upper')
   assert.equal(bounds.get('Margin'), 'exact', 'the credit is on an order profit leaves out')
 
-  // Negative unplaced credit on the excluded order: no direction.
+  // Negative unplaced credit on the excluded order: the step is a floor.
   historical.refunds = [{ totalBase: -20, totalsBasis: 'GROSS', createdAt: TODAY_NOON, lines: [] }]
-  assert.equal((await run()).kpi.profitExcludedNetSalesBoundCurrent, 'indeterminate')
+  assert.equal((await run()).kpi.profitExcludedNetSalesBoundCurrent, 'lower')
 
   // Unplaced credit on a costed order only: the Excluded step stays exact.
   historical.refunds = []
@@ -160,5 +160,7 @@ test('dashboard: a marked bridge step shows the signed figure its marker is abou
   assert.match(text(-100, { bound: 'upper', deducted: true }), /^100\.00 ≤/)
   assert.match(text(-5, { bound: 'upper' }), /^-5\.00 ≤/)
   assert.match(text(-5, { bound: 'indeterminate' }), /^-5\.00 \?/)
+  assert.match(text(-5, { bound: 'lower' }), /^-5\.00 ≥ \(lower bound/)
+  assert.match(text(10, { bound: 'lower', deducted: true }), /^-10\.00 ≥/)
   assert.equal(text(-40, { bound: 'exact' }), '40.00')
 })

@@ -341,3 +341,40 @@ test('SEC-M15: a Read-only user gets no COGS, profit, margin or inventory value 
     ROLE = 'ADMIN'
   }
 })
+
+test('a NEGATIVE-only unplaced credit is a floor on every net-derived figure, and no number moves', async () => {
+  ORDERS = [order({ id: 'A', createdAt: TODAY_NOON, lineTotalBase: 100, cogsBase: 40, refunds: [{ totalsBasis: 'GROSS', totalBase: -30 }] })]
+  const { kpi, chartData, topProducts } = await todayVsYesterday()
+  const noon = chartData[12]
+  const top = topProducts[0]
+
+  assert.deepEqual(
+    [kpi.netSalesCurrent, kpi.profitCurrent, kpi.marginCurrent, kpi.avgOrderValue, kpi.refundsCurrent, kpi.refundsGrossBasisCurrent],
+    [100, 60, 60, 100, 0, -30],
+  )
+  assert.deepEqual([noon.netSales, noon.marginPct, top.netRevenue, top.marginPct, top.refundsGrossBasis], [100, 60, 100, 60, -30])
+
+  assert.equal(kpi.netSalesBoundCurrent, 'lower')
+  assert.equal(kpi.profitBoundCurrent, 'lower')
+  assert.equal(noon.netSalesBound, 'lower')
+  assert.equal(top.netRevenueBound, 'lower')
+  assert.equal(kpi.marginBoundCurrent, 'indeterminate')
+  assert.equal(noon.marginPctBound, 'indeterminate')
+  assert.equal(top.marginPctBound, 'indeterminate')
+
+  const client = await import('@/app/(dashboard)/dashboard/dashboard-client')
+  const bars = new Map(client.cashBridgeRows(kpi).map((b) => [b.name, b]))
+  assert.equal(bars.get('Net Sales')!.bound, 'lower')
+  assert.equal(bars.get('Margin')!.bound, 'lower')
+  assert.match(client.cashBridgeTooltipText(100, bars.get('Net Sales')!, String), /^100 ≥ \(lower bound/)
+  assert.match(client.linearBoundTitle(kpi.netSalesBoundCurrent) ?? '', /^Lower bound: /)
+  assert.match(client.linearBoundTitle('lower', true) ?? '', /^Lower bound: .*comparison period/)
+  assert.match(
+    client.bestSellerRevenueTitle(top, (v) => `£${v.toFixed(2)}`) ?? '',
+    /^Lower bound: £30\.00 of NEGATIVE credit .*not added back/,
+  )
+  // Margin never yields `lower` from the producer; the renderers still must not call it anything else.
+  const floor = { ...noon, marginPctBound: 'lower' as const }
+  assert.match(client.marginChartTooltip(60, 'marginPct', floor, 'now', 'then')[0], /^60\.0% ≥ \(lower bound/)
+  assert.match(client.bestSellerMarginTitle({ ...top, marginPctBound: 'lower' }) ?? '', /^Lower bound: /)
+})

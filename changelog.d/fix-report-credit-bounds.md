@@ -1,0 +1,2 @@
+### Reports: a figure that can only be higher is now marked ≥ (refunds)
+- Sales Statistics (page and products CSV), the dashboard, Sales Analytics, Customer Mix and Gross Margin now mark a money figure **≥** when all of the credit it could not subtract is negative (a reversal). Before, they showed **?**. The bound columns in the CSV files can now read `lower`. **?** remains where that credit is both positive and negative, and on margin percentages. No figure changes. The COGS Report is unchanged.
