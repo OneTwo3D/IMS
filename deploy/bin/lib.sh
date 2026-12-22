@@ -28,6 +28,7 @@ IMS_RENDERED_WRAPPER=/usr/local/bin/o3d-hc
 IMS_HEALTH_TIMEOUT_S="${IMS_HEALTH_TIMEOUT_S:-120}"
 IMS_HEALTH_INTERVAL_S="${IMS_HEALTH_INTERVAL_S:-2}"
 IMS_FRONT_TIMEOUT_S="${IMS_FRONT_TIMEOUT_S:-30}"
+IMS_UPTIME_FILE="${IMS_UPTIME_FILE:-/proc/uptime}" # the monotonic clock of the front waits; the tests point it at a fake one
 IMS_DRAIN_POLL_S="${IMS_DRAIN_POLL_S:-2}"       # how often to look for nginx workers still draining
 IMS_DRAIN_BOUND_S="${IMS_DRAIN_BOUND_S:-}"      # total wait; default = the site's proxy_read_timeout (600 if not found) + 15
 
@@ -288,7 +289,8 @@ run_slot() { # <slot> <sha>
 }
 
 # Upload scanner probe, run against a freshly started slot BEFORE nginx is switched to it. The mode is read from the RUNNING container
-# (what the app will really use), not from the env file. Only mode `command` is probed: the container runs the configured argv
+# (what the app will really use), not from the env file. A mode that cannot be read fails the probe; unset or empty means disabled, as in the
+# app (lib/security/file-scan.ts). Only mode `command` is probed: the container runs the configured argv
 # (FILE_SCAN_COMMAND_ARGV, {file} replaced) on a small clean temp file and must see exit 0. A missing clamd socket directory, a socket the
 # container user cannot connect to, or a missing scanner binary all fail here instead of surfacing as 503s on upload. Only the exit
 # status or the reason is logged, never env values or scanner output. The legacy FILE_SCAN_COMMAND string form is not probed: it is refused
@@ -306,7 +308,10 @@ const file = path.join(dir, "probe.txt");
 fs.writeFileSync(file, "ims deploy scanner probe\n", { mode: 0o644 });
 const cmd = argv.map((v) => v.replace("{file}", file));
 if (!argv.some((v) => v.includes("{file}"))) cmd.push(file);
-const r = cp.spawnSync(cmd[0], cmd.slice(1), { timeout: 30000, stdio: "ignore" });
+// The same rule as scanTimeoutMs in lib/security/file-scan.ts.
+const configured = Number.parseInt(String(process.env.FILE_SCAN_TIMEOUT_MS ?? ""), 10);
+const timeout = Number.isFinite(configured) && configured > 0 ? configured : 30000;
+const r = cp.spawnSync(cmd[0], cmd.slice(1), { timeout, stdio: "ignore" });
 fs.rmSync(dir, { recursive: true, force: true });
 const why = r.error ? (r.error.code || "error") : (r.signal ? "signal " + r.signal : "exit status " + r.status);
 console.error("scanner probe: " + why);
@@ -315,9 +320,13 @@ EOF
 )"
 scanner_probe() { # <container>
   local c="$1" mode
-  mode="$(docker exec "$c" printenv FILE_SCAN_MODE 2>/dev/null || true)"
-  mode="$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  [ "$mode" = command ] || return 0
+  # The "mode=" prefix tells a variable that is unset from a container that could not be asked.
+  mode="$(docker exec "$c" node -e 'process.stdout.write("mode=" + String(process.env.FILE_SCAN_MODE ?? "").trim().toLowerCase())')" || mode=""
+  case "$mode" in
+    mode=command) ;;
+    mode=*) return 0 ;;
+    *) log "could not read FILE_SCAN_MODE from ${c}: failing the scanner probe (whether or not scanning is enabled)"; return 1 ;;
+  esac
   log "FILE_SCAN_MODE=command: probing the upload scanner in ${c} before switching traffic"
   docker exec "$c" node -e "$SCANNER_PROBE_JS" >&2
 }
@@ -339,34 +348,40 @@ wait_http_200() { # <url> <timeout-s>
 # proves nothing right after a switch: `nginx -s reload` returns at once, and until the new workers take over the old ones still answer
 # (proxying to the OLD slot, which is up: 200, old header). The status and the header are read from ONE GET response, so workers of two
 # generations cannot be mixed into a false pass. If nginx never serves <slot> this returns 1.
-front_probe() { # prints "<status> <slot-header>" of one GET of /login; rc 1 when nginx does not answer
+front_probe() { # [max-time-s] prints "<status> <slot-header>" of one GET of /login; rc 1 when nginx does not answer
   local out code value
-  out="$(curl -s -D - -o /dev/null --max-time 5 "${IMS_FRONT_URL}/login" 2>/dev/null)" || return 1
+  out="$(curl -s -D - -o /dev/null --max-time "${1:-5}" "${IMS_FRONT_URL}/login" 2>/dev/null)" || return 1
   out="$(printf '%s\n' "$out" | tr -d '\r')"
   code="$(printf '%s\n' "$out" | awk '/^HTTP\// { print $2; exit }')"
   value="$(printf '%s\n' "$out" | awk -F': *' 'tolower($1) == "x-ims-slot" { print $2; exit }')"
   printf '%s %s\n' "${code:-none}" "${value:-none}"
 }
-wait_front_slot() { # <slot> <timeout-s>
-  local slot="$1" timeout="$2" waited=0 probe=""
+now_cs() { local up; read -r up _ < "$IMS_UPTIME_FILE"; echo "$((10#${up/./}))"; } # monotonic, in 1/100 s
+seconds_of_cs() { printf '%d.%02d\n' "$(($1 / 100))" "$(($1 % 100))"; }
+# Poll /login until it gives <wanted>, within <timeout-s> of ELAPSED time: the probes count, not only the sleeps between them. Each probe gets
+# the time that is left (at most 5 s, at least 1 s), and the last sleep is shortened to leave the final probe 1 s. FRONT_LAST is the last answer.
+wait_front() { # <wanted> <timeout-s>
+  local want="$1" deadline left cap nap
+  deadline=$(($(now_cs) + $2 * 100))
   while :; do
-    probe="$(front_probe || true)"
-    [ "$probe" = "200 ${slot}" ] && return 0
-    [ "$waited" -ge "$timeout" ] && { log "${IMS_FRONT_URL}/login did not serve slot '${slot}' within ${timeout}s (last: status/slot '${probe:-no answer}')"; return 1; }
-    sleep "$IMS_HEALTH_INTERVAL_S"
-    waited=$((waited + IMS_HEALTH_INTERVAL_S))
+    left=$((deadline - $(now_cs)))
+    cap=$((left > 500 ? 500 : left < 100 ? 100 : left))
+    FRONT_LAST="$(front_probe "$(seconds_of_cs "$cap")" || true)"
+    [ "$FRONT_LAST" = "$want" ] && return 0
+    left=$((deadline - $(now_cs)))
+    [ "$left" -le 100 ] && return 1
+    nap=$((IMS_HEALTH_INTERVAL_S * 100))
+    sleep "$(seconds_of_cs "$((nap < left - 100 ? nap : left - 100))")"
   done
+}
+wait_front_slot() { # <slot> <timeout-s>
+  local slot="$1" timeout="$2"
+  wait_front "200 ${slot}" "$timeout" && return 0
+  log "${IMS_FRONT_URL}/login did not serve slot '${slot}' within ${timeout}s (last: status/slot '${FRONT_LAST:-no answer}')"
+  return 1
 }
 # Wait until the RUNNING nginx answers the maintenance 503 with slot none (the safe "nothing is served" state), bounded by <timeout-s>.
-wait_front_maintenance() { # <timeout-s>
-  local timeout="$1" waited=0
-  while :; do
-    [ "$(front_probe || true)" = "503 none" ] && return 0
-    [ "$waited" -ge "$timeout" ] && return 1
-    sleep "$IMS_HEALTH_INTERVAL_S"
-    waited=$((waited + IMS_HEALTH_INTERVAL_S))
-  done
-}
+wait_front_maintenance() { wait_front "503 none" "$1"; } # <timeout-s>
 
 # --- the env file ---------------------------------------------------------------------------------------------------------------
 # env_stream: the env file as docker --env-file sees it. Go's bufio.ScanLines drops a trailing \r (CRLF files), and a UTF-8 BOM at the

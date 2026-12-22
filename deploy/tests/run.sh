@@ -33,10 +33,11 @@ setup() {
   chmod 600 "$T/etc/ims.env"; echo 'CRON_SECRET=x' > "$T/etc/cron.env"; chmod 600 "$T/etc/cron.env"
   export IMS_ENV_FILE="$T/etc/ims.env" IMS_CRON_ENV_FILE="$T/etc/cron.env" IMS_STATE_DIR="$T/state" IMS_DEPLOY_DIR="$T/deploy" \
          IMS_UPSTREAM_FILE="$T/nginx/ims-upstream.conf" IMS_CROND_DIR="$T/crond" IMS_CLAMAV_SOCKET_DIR="$T/no-clamav" IMS_DEPLOY_NO_ROOT_CHECK=1 IMS_HC_BIN="$T/none" \
-         IMS_DRAIN_POLL_S=2 IMS_HEALTH_TIMEOUT_S=6 IMS_FRONT_TIMEOUT_S=4 IMS_HEALTH_INTERVAL_S=2
+         IMS_UPTIME_FILE="$T/uptime" IMS_DRAIN_POLL_S=2 IMS_HEALTH_TIMEOUT_S=6 IMS_FRONT_TIMEOUT_S=4 IMS_HEALTH_INTERVAL_S=2
   export PATH="$HERE/stubs:$PATH"
   printf '# header\n# --- OTI CRON START ---\n* * * * *  root  echo job\n# --- OTI CRON END ---\n' > "$STUB/cronout"
   : > "$STUB/applied"
+  echo '1000.00 0.00' > "$T/uptime"   # the fake monotonic clock: only the sleep stub and a hanging curl stub move it
 }
 teardown() { rm -rf "$T"; }
 
@@ -987,6 +988,67 @@ t_deploy_skips_the_scanner_probe_when_scanning_is_disabled() {
   eq "$rc" 0 "deploy with scanning disabled"
   log_lacks '^SCAN-PROBE'
   eq "$(cat "$IMS_DEPLOY_DIR/current")" "$B green"
+}
+
+t_deploy_skips_the_scanner_probe_when_the_scan_mode_is_unset_or_empty() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  touch "$STUB/scan_fail"   # would fail if it were probed; no $STUB/scan_mode file = the variable is unset
+  deploy "$B"
+  eq "$rc" 0 "deploy with FILE_SCAN_MODE unset"
+  : > "$STUB/scan_mode"
+  deploy "$A"
+  eq "$rc" 0 "deploy with FILE_SCAN_MODE empty"
+  log_lacks '^SCAN-PROBE'
+}
+
+t_deploy_fails_before_switching_when_the_scan_mode_cannot_be_read() {
+  seed_active blue "$A"; migs "$A" m1:expand; migs "$B" m1:expand; applied m1
+  touch "$STUB/exec_fail"
+  deploy "$B"
+  [ "$rc" != 0 ] || fail "deploy succeeded although FILE_SCAN_MODE could not be read"
+  grep -q 'could not read FILE_SCAN_MODE from ims-green' "$T/out" || fail "no reason given: $(tail -n 4 "$T/out")"
+  log_lacks '^nginx reload'
+  eq "$(cat "$IMS_DEPLOY_DIR/current")" "$A blue" "current"
+  eq "$(container_running ims-blue)" 1 "the old slot must keep serving"
+  eq "$(container_running ims-green)" 0 "the new slot must be stopped"
+}
+
+# Runs the real probe script against a scanner that takes 1 s.
+probe_slow_scanner() { # <FILE_SCAN_TIMEOUT_MS>
+  echo command > "$STUB/scan_mode"; touch "$STUB/scan_real"
+  printf "FILE_SCAN_COMMAND_ARGV='[\"%s\",\"-e\",\"setTimeout(()=>{},1000)\",\"{file}\"]'\nFILE_SCAN_TIMEOUT_MS='%s'\n" "$(command -v node)" "$1" > "$STUB/container_env"
+  rc=0; ( . "$BIN/lib.sh"; scanner_probe ims-green ) > "$T/out" 2>&1 || rc=$?
+}
+
+t_the_scanner_probe_uses_the_app_scan_timeout() {
+  probe_slow_scanner 100
+  [ "$rc" != 0 ] || fail "a 1 s scan passed a probe whose scan timeout is 100 ms"
+  grep -q 'scanner probe: ETIMEDOUT' "$T/out" || fail "not a timeout: $(tail -n 3 "$T/out")"
+  probe_slow_scanner 20000
+  eq "$rc" 0 "within the timeout: $(tail -n 3 "$T/out")"
+  probe_slow_scanner nonsense   # the app falls back to 30 s
+  eq "$rc" 0 "invalid value: $(tail -n 3 "$T/out")"
+}
+
+elapsed_cs() { local up; read -r up _ < "$T/uptime"; echo $((10#${up/./} - 100000)); }
+
+t_front_waits_are_bounded_by_elapsed_time_when_probes_time_out() {
+  export IMS_FRONT_TIMEOUT_S=30
+  touch "$STUB/front_hang"   # every probe of :3000 uses its whole --max-time, then fails
+  local wait
+  for wait in 'wait_front_slot blue 30' 'wait_front_maintenance 30'; do
+    echo '1000.00 0.00' > "$T/uptime"
+    rc=0; ( . "$BIN/lib.sh"; $wait ) > "$T/out" 2>&1 || rc=$?
+    eq "$rc" 1 "$wait"
+    [ "$(elapsed_cs)" -le 3000 ] || fail "$wait took $(elapsed_cs) cs of a 3000 cs bound"
+    [ "$(elapsed_cs)" -ge 2900 ] || fail "$wait gave up early, after $(elapsed_cs) cs"
+  done
+}
+
+t_front_clock_reads_proc_uptime_by_default() {
+  local a
+  a="$(unset IMS_UPTIME_FILE; . "$BIN/lib.sh"; now_cs)"
+  [[ "$a" =~ ^[1-9][0-9]*$ ]] || fail "not a number: $a"
 }
 
 t_deploy_fails_before_switching_when_the_scanner_probe_fails() {
