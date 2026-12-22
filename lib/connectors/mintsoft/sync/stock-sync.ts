@@ -607,10 +607,16 @@ async function upsertDiscrepancy(params: {
 /** A shortfall fully covered by units Mintsoft has despatched and IMS has not yet recorded as shipped is timing, not missing stock. */
 async function describeDespatchInFlight(binding: SyncBinding, productId: string, delta: number, runStartedAt: Date): Promise<string | null> {
   if (delta >= 0) return null
-  const { holds } = await loadInFlightDispatch(db, { productId, warehouseId: binding.warehouseId, now: new Date(), runStartedAt })
-  const despatched = holds.filter((hold) => hold.reason === 'despatched_at_wms')
-  const units = despatched.reduce((sum, hold) => sum + hold.qty, 0)
-  return units >= -delta ? `Despatched at Mintsoft and not yet shipped in IMS: ${describeInFlightHolds(despatched)}` : null
+  // Only a reason to hold the alert back: a failed lookup must not fail the line or the run.
+  try {
+    const { holds } = await loadInFlightDispatch(db, { productId, warehouseId: binding.warehouseId, now: new Date(), runStartedAt })
+    const despatched = holds.filter((hold) => hold.reason === 'despatched_at_wms')
+    const units = despatched.reduce((sum, hold) => sum + hold.qty, 0)
+    return units >= -delta ? `Despatched at Mintsoft and not yet shipped in IMS: ${describeInFlightHolds(despatched)}` : null
+  } catch (error) {
+    console.error(error)
+    return null
+  }
 }
 
 async function resolveOpenDiscrepancies(binding: SyncBinding, productId: string | null, sku: string) {

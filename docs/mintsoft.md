@@ -163,6 +163,19 @@ Downward deltas are auto-corrected by posting a negative stock adjustment (FIFO 
 
 Applied corrections log `mintsoft_align_down_applied` (WARNING) with before/after quantities and the movement id. The write-off carries the idempotency token `mintsoft-align-down.<jobId>.<productId>` (`mintsoftAlignDownIdempotencyToken`; only `[A-Za-z0-9._-]` is accepted by the stock-movement key builder, so a `:` separator made every align-down refuse), which only makes a **replay of the same job and product** resolve to the existing movement instead of booking a second write-off. It is NOT what guards against double-booking against a shipment or receipt: that guard is the **quantity re-check under the stock-level lock** (`locked.quantity !== imsQty`), which skips the write-off for the run when IMS stock moved after the delta was computed. Dry-run mode (before alignment confirmation) previews align-down the same way it previews align-up.
 
+### Stock difference alert
+
+`lib/connectors/mintsoft/sync/stock-alerts.ts`, run at the end of every completed stock sync (cron `mintsoft-stock-sync` or **Sync now**, any mode, dry runs included). It replaces the older count-only in-app breach notice.
+
+- **Recipients:** the binding's report recipients. Every address is emailed (kind `WMS_STOCK_ALERT` through `email_outbox`, delivered by the `email-outbox` cron); addresses that match an IMS user also get an in-app warning. With no recipients nothing is marked as alerted, so the first run after one is added sends what is outstanding.
+- **Content:** per SKU the product name, IMS on hand, Mintsoft on hand, difference (Mintsoft minus IMS), first seen, and the open orders whose allocations reserve it at that warehouse; a possible mis-booking hint when another SKU differs by exactly the opposite quantity. The in-app text stops after 30 SKUs; the email lists all.
+- **When:** the SKU differed on two consecutive completed runs, and it is new or its difference is larger than the one last alerted. An unchanged or smaller difference is not repeated. A SKU that matches again is forgotten, so a later difference is new; a change of sign starts again. A failed run, or a line that errored, changes nothing.
+- **Timing:** a shortfall fully covered by units Mintsoft has despatched and IMS has not recorded as shipped, and a surplus that fits an open ASN (`RECEIPT_TIMING_CONFLICT`), are held for 24 hours from first seen, then alerted anyway.
+- **Thresholds:** with neither the absolute nor the percent threshold set, every persisting difference is alertable; when set, only a breach is. Align-down and its breakers are unchanged.
+- **Not compared:** a row Mintsoft flags `Bundle`, or a `NON_INVENTORY` product, while IMS holds no stock for it. No discrepancy, snapshot or alert; open discrepancy rows for it are resolved and the run counts it as skipped. A SKU unknown to IMS is alerted when Mintsoft holds stock of it.
+- **Exactly once:** `wms_stock_alert_states` (what differs, how many runs, what was alerted) is written in the same transaction as the notifications and outbox rows, so a rolled-back write is retried by the next run and a restart does not repeat an alert. Email retries are the outbox's.
+- **Not available:** Mintsoft stock movement history is not read; no allow-listed endpoint exposes it.
+
 ## ASN Flow
 
 - IMS creates outbound ASN payloads for purchase orders and transfer lines.
