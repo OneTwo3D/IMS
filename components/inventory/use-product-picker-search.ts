@@ -19,7 +19,7 @@ export type ProductPickerSearch = {
   avgCogs: Record<string, number> | null
 }
 
-type Settled = { query: string; result: PickerSearchResult | null }
+type Settled = { query: string; excluded: string; result: PickerSearchResult | null }
 
 /**
  * Debounced server-side product search for a picker. The search runs on the server (SKU, name, barcode, MPN, the profile's
@@ -32,7 +32,7 @@ export function useProductPickerSearch(
   initial: { stockLevels?: StockLevelMap; avgCogs?: Record<string, number> | null; limit?: number; excludeIds?: string[] } = {},
 ): ProductPickerSearch {
   const trimmed = query.trim()
-  const [settled, setSettled] = useState<Settled>({ query: '', result: null })
+  const [settled, setSettled] = useState<Settled>({ query: '', excluded: '', result: null })
   const [seenStock, setSeenStock] = useState<StockLevelMap>({})
   const [seenCogs, setSeenCogs] = useState<Record<string, number>>({})
   const limit = initial.limit
@@ -46,19 +46,21 @@ export function useProductPickerSearch(
       searchPickerProducts({ query: trimmed, profile, limit, excludeIds: excluded ? excluded.split(',') : [] })
         .then((result) => {
           if (cancelled) return
-          setSettled({ query: trimmed, result })
+          setSettled({ query: trimmed, excluded, result })
           setSeenStock((prev) => ({ ...prev, ...result.stockLevels }))
           if (result.avgCogs) setSeenCogs((prev) => ({ ...prev, ...result.avgCogs }))
         })
-        .catch(() => { if (!cancelled) setSettled({ query: trimmed, result: { products: [], stockLevels: {}, avgCogs: null } }) })
+        .catch(() => { if (!cancelled) setSettled({ query: trimmed, excluded, result: { products: [], stockLevels: {}, avgCogs: null } }) })
     }, PICKER_SEARCH_DEBOUNCE_MS)
     return () => { cancelled = true; clearTimeout(timer) }
   }, [trimmed, profile, limit, excluded])
 
   const answered = trimmed !== '' && settled.query === trimmed
+  // The last answer stays on screen while a changed exclusion is searched again, without the products chosen since.
+  const excludedNow = new Set(excluded.split(','))
   return {
-    results: answered ? settled.result?.products ?? [] : [],
-    searching: trimmed !== '' && !answered,
+    results: answered ? (settled.result?.products ?? []).filter((product) => !excludedNow.has(product.id)) : [],
+    searching: trimmed !== '' && (!answered || settled.excluded !== excluded),
     stockLevels: { ...initial.stockLevels, ...seenStock },
     // A page that read the costs and found the role may not see them passes null: the figure stays hidden whatever a search returns.
     avgCogs: initial.avgCogs ? { ...initial.avgCogs, ...seenCogs } : null,

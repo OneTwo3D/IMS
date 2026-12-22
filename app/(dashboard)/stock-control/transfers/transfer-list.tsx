@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useTransition } from 'react'
 import { useResyncedState } from '@/lib/react/use-render-sync'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { ChevronDown, ChevronUp, Pencil, X, Truck, PackageCheck, Ban, Loader2, Upload } from 'lucide-react'
 import { createWmsTransferAsn } from '@/app/actions/wms-asn'
 import { ForeignAsnMarksPanel } from '@/components/wms/foreign-asn-marks'
@@ -871,11 +871,14 @@ export function TransferList({
   const [collapsed, setCollapsed] = useState(false)
 
   // A link to one transfer (transferHref) scrolls to its table row by fragment. On a narrow screen that row is not displayed, so
-  // bring the matching card into view instead.
+  // bring the matching card into view instead: once per linked transfer, as soon as it is in the list.
+  const linkedId = useSearchParams()?.get('transfer') ?? null
+  const linkedIsListed = linkedId !== null && transfers.some((transfer) => transfer.id === linkedId)
   useEffect(() => {
-    const card = document.getElementById(mobileTransferCardId(window.location.hash.replace(/^#transfer-/, '')))
+    if (!linkedId || !linkedIsListed) return
+    const card = document.getElementById(mobileTransferCardId(linkedId))
     if (card && card.offsetParent !== null) card.scrollIntoView({ block: 'start' })
-  }, [])
+  }, [linkedId, linkedIsListed])
 
   if (transfers.length === 0) {
     return (
