@@ -3751,6 +3751,20 @@ upgrade_in_place() {
   return 1
 }
 
+# Every PM2 daemon serving THIS app's PM2 home, whoever owns it and wherever it was started. PM2 titles
+# its daemon "PM2 v<version>: God Daemon (<PM2_HOME>)"; the home is compared as text, not as a pattern.
+pm2_daemon_pids() {
+  command -v pgrep >/dev/null 2>&1 || return 0
+  local pid title app_real
+  app_real="$(readlink -f "${APP_DIR}" 2>/dev/null || echo "${APP_DIR}")"
+  for pid in $(pgrep -f 'God Daemon' 2>/dev/null || true); do
+    [[ "${pid}" == "$$" || "${pid}" == "${PPID}" ]] && continue
+    title="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    [[ "${title}" == *"God Daemon (${APP_DIR}/.pm2)"* || "${title}" == *"God Daemon (${app_real}/.pm2)"* ]] && echo "${pid}"
+  done
+  return 0
+}
+
 # STOP AND DRAIN THE LAUNCHERS THE UNIT FILE DOES NOT COVER, before the migration rather
 # than after it. This block used to live next to the systemd unit install — AFTER the
 # schema had moved — so on a PM2 installation the old binary was still serving for the
@@ -3769,10 +3783,26 @@ stop_legacy_launchers() {
     local -a as_app=(env -i "PATH=${PATH}" "HOME=${APP_DIR}" "PM2_HOME=${APP_DIR}/.pm2")
     ( cd / && run_as_user "${APP_USER}" "${as_app[@]}" pm2 delete "${APP_NAME}" ) >/dev/null 2>&1 || true
     ( cd / && run_as_user "${APP_USER}" "${as_app[@]}" pm2 kill ) >/dev/null 2>&1 \
-      || warn "pm2 kill failed as ${APP_USER}; check for a PM2 daemon still running under ${APP_DIR}/.pm2."
+      || warn "pm2 kill failed as ${APP_USER}; stopping the PM2 daemon by signal instead, if one is running."
   fi
 
   local pids pid still
+  # A daemon an earlier installer started as root does not answer ${APP_USER}. SIGTERM makes PM2 stop its
+  # processes and then itself. It is never SIGKILLed: that would leave those processes running with nothing
+  # to find them by, so a daemon that stays is a refusal.
+  still="$(pm2_daemon_pids)"
+  if [[ -n "${still}" ]]; then
+    info "Stopping the PM2 daemon for ${APP_DIR}/.pm2: ${still//$'\n'/ }"
+    for pid in ${still}; do kill "${pid}" 2>/dev/null || true; done
+    for _ in $(seq 1 "${PM2_STOP_WAIT_SECONDS:-20}"); do
+      sleep 1
+      still="$(pm2_daemon_pids)"
+      [[ -z "${still}" ]] && break
+    done
+    [[ -z "${still}" ]] || die \
+      "the PM2 daemon for ${APP_DIR}/.pm2 is still running (process ${still//$'\n'/ }), so the old application may still be serving. Stop it (as the user that owns it: PM2_HOME=${APP_DIR}/.pm2 pm2 kill), then run this again."
+  fi
+
   pids="$(app_dir_pids)"
   [[ -n "${pids}" ]] || { success "No legacy launcher and no stray app-directory process."; return 0; }
 
