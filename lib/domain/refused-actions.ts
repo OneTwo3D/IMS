@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Prisma } from '@/app/generated/prisma/client'
+import { transferHref } from '@/lib/inventory/transfer-url'
 
 /**
  * REFUSED OR STALLED ACTIONS: ONE DURABLE RECORD OF "IMS WANTED THIS, A GATE SAID NO, AND NOTHING ELSE SAYS SO".
@@ -281,7 +282,7 @@ export function describeRefusedActionAlert(row: EscalationRow, now: Date): { tit
     const transferId = row.intent && typeof row.intent === 'object' && !Array.isArray(row.intent) && typeof row.intent.transferId === 'string' && row.intent.transferId !== '' ? row.intent.transferId : null
     return {
       title: refusedActionLabel(row.action),
-      actionUrl: transferId ? `/stock-control/transfers#transfer-${transferId}` : '/sync/exceptions',
+      actionUrl: transferId ? transferHref(transferId) : '/sync/exceptions',
       message: `The dispatch of transfer ${refusedActionSubject(row)} was cancelled in IMS and its warehouse ASN was closed here, but the warehouse has not been asked to cancel it (${age} ago). IMS cannot cancel an ASN in the warehouse system. Open the transfer, or Sync > Exceptions to copy the request, raise it with the warehouse, then press Done.`,
     }
   }

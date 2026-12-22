@@ -237,13 +237,18 @@ async function mapRow(t: {
 // List
 // ---------------------------------------------------------------------------
 
-export async function getTransfers(limit = 200): Promise<TransferRow[]> {
+/** The newest `limit` transfers, plus `includeId` (the one a link names) when it is older than those. */
+export async function getTransfers(limit = 200, includeId?: string): Promise<TransferRow[]> {
   await requireInternalUser()
   const rows = await db.stockTransfer.findMany({
     orderBy: { createdAt: 'desc' },
     take: limit,
     select: TRANSFER_SELECT,
   })
+  if (typeof includeId === 'string' && includeId && !rows.some((row) => row.id === includeId)) {
+    const named = await db.stockTransfer.findUnique({ where: { id: includeId }, select: TRANSFER_SELECT })
+    if (named) rows.push(named)
+  }
   return mapRows(rows)
 }
 

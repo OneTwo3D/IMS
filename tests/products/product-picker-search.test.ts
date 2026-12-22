@@ -107,6 +107,27 @@ test('inactive products are excluded, and each profile keeps its own lifecycle r
   assert.deepEqual(await states('sales-order'), ['ACTIVE', 'EOL'])
 })
 
+test('the kit component picker offers every type but variable and non-inventory, in draft, active and end-of-life', async () => {
+  catalogue = [
+    ...['SIMPLE', 'VARIANT', 'BOM', 'VARIABLE', 'NON_INVENTORY', 'KIT'].map((type) => row(`K-${type}`, { type })),
+    ...['DRAFT', 'EOL', 'DISCONTINUED', 'ARCHIVED'].map((lifecycleStatus) => row(`K-L-${lifecycleStatus}`, { lifecycleStatus })),
+  ]
+  const { searchPickerProducts } = await import('../../app/actions/product-picker.ts')
+  const found = await searchPickerProducts({ query: 'K-', profile: 'kit-component' })
+  assert.deepEqual(found.products.map((p) => p.sku).sort(), ['K-BOM', 'K-KIT', 'K-L-DRAFT', 'K-L-EOL', 'K-SIMPLE', 'K-VARIANT'])
+})
+
+test('excluded products are left out before the cap, so they never crowd out other matches', async () => {
+  catalogue = Array.from({ length: 30 }, (_, i) => row(`EX-${String(i).padStart(2, '0')}`))
+  const { searchPickerProducts } = await import('../../app/actions/product-picker.ts')
+  const excludeIds = catalogue.slice(0, 25).map((r) => r.id)
+  // Both passes: a SKU prefix (best match) and a name-only match.
+  for (const query of ['ex-', 'widget ex']) {
+    const found = await searchPickerProducts({ query, profile: 'kit-component', excludeIds })
+    assert.deepEqual(found.products.map((p) => p.sku), ['EX-25', 'EX-26', 'EX-27', 'EX-28', 'EX-29'], query)
+  }
+})
+
 test('results are capped at 20, even when more are asked for, and stock is read for those products only', async () => {
   catalogue = Array.from({ length: 60 }, (_, i) => row(`CAP-${String(i).padStart(3, '0')}`))
   stockCalls.length = 0

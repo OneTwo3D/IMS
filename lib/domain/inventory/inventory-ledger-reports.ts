@@ -8,6 +8,7 @@ import {
   requireLandedQty,
   sumTransferLineLandedQty,
 } from '@/lib/domain/inventory/transfer-landed-quantity'
+import { transferHref } from '@/lib/inventory/transfer-url'
 
 const DEFAULT_PAGE_SIZE = 100
 const MIN_PAGE_SIZE = 50
@@ -349,7 +350,7 @@ export function inventoryLedgerReferenceHref(
   switch (referenceType) {
     case 'WmsAsnMap':
       // A line-level source holds a line id, which no page is addressed by.
-      if (asnSource?.sourceType === 'STOCK_TRANSFER') return `/stock-control/transfers#transfer-${asnSource.sourceId}`
+      if (asnSource?.sourceType === 'STOCK_TRANSFER') return transferHref(asnSource.sourceId)
       if (asnSource?.sourceType === 'PURCHASE_ORDER') return `/purchase-orders/${asnSource.sourceId}`
       return null
     case 'PurchaseOrder':

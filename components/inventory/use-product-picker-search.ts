@@ -29,19 +29,21 @@ type Settled = { query: string; result: PickerSearchResult | null }
 export function useProductPickerSearch(
   profile: ProductPickerProfile,
   query: string,
-  initial: { stockLevels?: StockLevelMap; avgCogs?: Record<string, number> | null; limit?: number } = {},
+  initial: { stockLevels?: StockLevelMap; avgCogs?: Record<string, number> | null; limit?: number; excludeIds?: string[] } = {},
 ): ProductPickerSearch {
   const trimmed = query.trim()
   const [settled, setSettled] = useState<Settled>({ query: '', result: null })
   const [seenStock, setSeenStock] = useState<StockLevelMap>({})
   const [seenCogs, setSeenCogs] = useState<Record<string, number>>({})
   const limit = initial.limit
+  // A string, so a caller may build the array on every render without restarting the debounce.
+  const excluded = (initial.excludeIds ?? []).join(',')
 
   useEffect(() => {
     if (!trimmed) return
     let cancelled = false
     const timer = setTimeout(() => {
-      searchPickerProducts({ query: trimmed, profile, limit })
+      searchPickerProducts({ query: trimmed, profile, limit, excludeIds: excluded ? excluded.split(',') : [] })
         .then((result) => {
           if (cancelled) return
           setSettled({ query: trimmed, result })
@@ -51,7 +53,7 @@ export function useProductPickerSearch(
         .catch(() => { if (!cancelled) setSettled({ query: trimmed, result: { products: [], stockLevels: {}, avgCogs: null } }) })
     }, PICKER_SEARCH_DEBOUNCE_MS)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [trimmed, profile, limit])
+  }, [trimmed, profile, limit, excluded])
 
   const answered = trimmed !== '' && settled.query === trimmed
   return {

@@ -9,10 +9,12 @@ import { TransfersClient } from './transfers-client'
 
 export const metadata: Metadata = { title: 'Warehouse Transfers' }
 
-export default async function WarehouseTransfersPage() {
+export default async function WarehouseTransfersPage({ searchParams }: { searchParams: Promise<{ transfer?: string | string[] }> }) {
+  // A link to one transfer (see transferHref) names it, so it is loaded however old it is.
+  const { transfer: named } = await searchParams
   const [warehouses, transfers, skipGoodsInPairs] = await Promise.all([
     getWarehouses(),
-    getTransfers(),
+    getTransfers(undefined, typeof named === 'string' ? named : undefined),
     listSkipWmsGoodsInPairs(db),
   ])
   // Only the products already on a transfer are read here (their images, and their stock for the line table). The dialog's

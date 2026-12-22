@@ -31,11 +31,16 @@ test('every picker uses the server-side search hook', () => {
     'app/(dashboard)/purchase-orders/po-form.tsx',
     'app/(dashboard)/sales/so-form.tsx',
     'app/(dashboard)/sales/[id]/so-detail-client.tsx',
+    'components/inventory/kit-configurator.tsx',
   ]) {
     const src = read(rel)
     assert.match(src, /useProductPickerSearch\(/, rel)
     assert.doesNotMatch(src, /products\s*\.filter\(\s*\(p\)/, `${rel} still filters a preloaded list`)
   }
+})
+
+test('the product page does not load the catalogue for the kit and BOM component picker', () => {
+  assert.doesNotMatch(read('app/(dashboard)/inventory/[id]/page.tsx'), /db\.product\.findMany|allProducts/)
 })
 
 test('the hook debounces and ignores stale answers', () => {

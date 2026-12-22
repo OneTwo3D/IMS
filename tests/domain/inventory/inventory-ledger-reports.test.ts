@@ -63,7 +63,7 @@ test('inventoryLedgerReferenceHref maps source references to drill-through URLs'
   assert.equal(inventoryLedgerReferenceHref('StockTransfer', 'trf-1'), null)
   assert.equal(inventoryLedgerReferenceHref('Unknown', 'x'), null)
   assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1'), null)
-  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER', sourceId: 'trf-1' }), '/stock-control/transfers#transfer-trf-1')
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER', sourceId: 'trf-1' }), '/stock-control/transfers?transfer=trf-1#transfer-trf-1')
   assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'PURCHASE_ORDER', sourceId: 'po-1' }), '/purchase-orders/po-1')
   assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER_LINE', sourceId: 'line-1' }), null)
 })
@@ -80,7 +80,7 @@ test('getStockMovementLedgerReport links a WMS-booked transfer receipt to its tr
 
   const report = await getStockMovementLedgerReport({}, { client })
 
-  assert.equal(report.rows[0]!.referenceHref, '/stock-control/transfers#transfer-trf-1')
+  assert.equal(report.rows[0]!.referenceHref, '/stock-control/transfers?transfer=trf-1#transfer-trf-1')
 })
 
 function matchesWhere(row: Record<string, unknown>, where: Record<string, unknown> | undefined): boolean {

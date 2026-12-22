@@ -279,7 +279,7 @@ test('o3d-k6x6m: an ASN cancel request alert has ASN wording and links to the tr
   assert.match(alert.message, /transfer TR-7/)
   assert.match(alert.message, /warehouse has not been asked to cancel/)
   assert.doesNotMatch(alert.message, /refused \d|retrying|for order/)
-  assert.equal(alert.actionUrl, '/stock-control/transfers#transfer-tr-1')
+  assert.equal(alert.actionUrl, '/stock-control/transfers?transfer=tr-1#transfer-tr-1')
   const order = refused.describeRefusedActionAlert({ ...row, entityType: 'SALES_ORDER', action: 'WMS_ORDER_AMEND', intent: { orderNumber: 'SO-1' } }, NOW())
   assert.equal(order.actionUrl, '/sync/exceptions')
 })
