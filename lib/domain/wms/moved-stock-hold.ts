@@ -8,7 +8,7 @@ export const OPEN_MOVED_STOCK_TASK = { reason: 'STOCK_MOVED', status: 'OPEN' } s
 
 export const MOVED_STOCK_HOLD_REFUSAL =
   'A transfer moved stock reserved for this order after the warehouse had already received it. Change or cancel the warehouse order and mark the '
-  + '"Stock moved" warehouse task done (Sync, Exceptions) before allocating it again.'
+  + '"Stock moved" warehouse task done (Integrations, Exceptions) before allocating it again.'
 
 export async function hasOpenMovedStockTask(client: Prisma.TransactionClient, orderId: string): Promise<boolean> {
   const order = await client.salesOrder.findUnique({ where: { id: orderId }, select: { wmsOperatorTasks: { where: OPEN_MOVED_STOCK_TASK, select: { id: true }, take: 1 } } })

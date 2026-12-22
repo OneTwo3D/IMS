@@ -87,8 +87,35 @@ async function fixture({ db }: World, reserved: number[], codes?: { from: string
   return { tag, from, to, product, orders, state, line, cleanup }
 }
 
-const confirmationOf = (result: { needsReservedConfirm?: { releases: Array<{ orderId: string; productId: string; qty: number }> } }) =>
-  result.needsReservedConfirm!.releases.map(({ orderId, productId, qty }) => ({ orderId, productId, qty }))
+const confirmationOf = (result: { needsReservedConfirm?: { releases: Array<{ orderId: string; productId: string; qty: number; sentToWarehouse?: string }> } }) =>
+  result.needsReservedConfirm!.releases.map(({ orderId, productId, qty, sentToWarehouse }) => ({ orderId, productId, qty, sentToWarehouse: Boolean(sentToWarehouse) }))
+
+const tasksOf = (w: World, orderId: string) => w.db.wmsOperatorTask.findMany({ where: { orderId } })
+
+/** Warned with the stronger line, confirmed, dispatched: the order is released, has one task, and IMS neither reallocates nor sends it until it is done. */
+async function releaseSentOrder(w: World, f: Awaited<ReturnType<typeof fixture>>, warehouseRef: RegExp) {
+  const { id: orderId, ref } = f.orders[0]
+  const warned = await w.actions.createTransfer(f.from.id, f.to.id, f.line(10))
+  assert.match(warned.needsReservedConfirm?.releases[0]?.sentToWarehouse ?? '', warehouseRef, warned.message)
+  assert.match(warned.message ?? '', new RegExp(`Order ${ref} has already been sent to the warehouse\\. It will need changing or cancelling there\\.`))
+  const draft = await w.actions.createTransfer(f.from.id, f.to.id, f.line(10), undefined, undefined, { confirmReservedReleases: confirmationOf(warned) })
+  assert.equal(draft.success, true, draft.message)
+  assert.equal((await tasksOf(w, orderId)).length, 0, 'a draft raises nothing')
+
+  const unsentConfirm = await w.actions.dispatchTransfer(draft.transfer!.id, undefined, { confirmReservedReleases: confirmationOf(warned).map((r) => ({ ...r, sentToWarehouse: false })) })
+  assert.equal(unsentConfirm.success, undefined, 'a confirm that did not say it was at the warehouse asks again')
+  assert.equal((await tasksOf(w, orderId)).length, 0)
+
+  const done = await w.actions.dispatchTransfer(draft.transfer!.id, undefined, { confirmReservedReleases: confirmationOf(warned) })
+  assert.equal(done.success, true, done.message)
+  assert.deepEqual(await f.state(), { onHand: 0, reserved: 0, allocated: [0] })
+  await w.actions.dispatchTransfer(draft.transfer!.id, undefined, { confirmReservedReleases: confirmationOf(warned) })
+  const tasks = await tasksOf(w, orderId)
+  assert.deepEqual(tasks.map((t) => [t.reason, t.status]), [['STOCK_MOVED', 'OPEN']])
+  assert.match(tasks[0].queryText, new RegExp(`10 x ${f.product.sku}|1 x ${f.product.sku}`))
+  assert.match(tasks[0].queryText, new RegExp(`transfer ${draft.transfer!.reference}`))
+  return tasks[0]
+}
 
 test('10 on hand with 1 reserved: warned, draft releases nothing, dispatch asks again, then releases exactly the shortfall and moves all 10', { skip }, async () => {
   const w = await world()
@@ -153,35 +180,104 @@ test('the newest order gives way, only as far as needed; a changed set of orders
   }
 })
 
-test('an order already sent to the warehouse, or with a committed shipment, is not released: refused by name and nothing changed', { skip }, async () => {
+test('an order already sent to the warehouse is released with a task, and is not reallocated, amended or sent again until it is done', { skip }, async () => {
   const w = await world()
-  const sent = await fixture(w, [1])
+  const f = await fixture(w, [1])
+  try {
+    const { id: orderId, ref } = f.orders[0]
+    await w.db.wmsOrderPushLink.create({ data: { orderId, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `991-${f.tag}`, externalOrderNumber: `MS-${f.tag}` } })
+    await w.db.salesOrder.update({ where: { id: orderId }, data: { paidAt: new Date(), shipFromWarehouseId: f.from.id } })
+    // Another sellable warehouse that could serve the order: exactly what must not happen.
+    const other = await w.db.warehouse.create({ data: { code: `RS-C-${f.tag}`, name: `RS-C-${f.tag}`, type: 'STANDARD', availableForSale: true }, select: { id: true } })
+    await w.db.stockLevel.create({ data: { productId: f.product.id, warehouseId: other.id, quantity: 5, reservedQty: 0 } })
+    const { createPrismaWmsOrderPushPort } = await import('../../lib/domain/wms/order-push-sweep.ts')
+    const { wmsCreateEligibleOrderWhere } = await import('../../lib/domain/wms/create-eligibility.ts')
+    const { allocateSalesOrder } = await import('../../lib/domain/sales/allocation-service.ts')
+    const amendable = async () => (await createPrismaWmsOrderPushPort().updatableLinks('mintsoft', 1000)).some((link) => link.order.id === orderId)
+    const sendable = async () => Boolean(await w.db.salesOrder.findFirst({ where: { id: orderId, ...wmsCreateEligibleOrderWhere([f.from.id]) }, select: { id: true } }))
+    assert.equal(await amendable(), true, 'control: the link is amendable before the transfer')
+    assert.equal(await sendable(), true, 'control: the order is create-eligible before the transfer')
+
+    await releaseSentOrder(w, f, new RegExp(`MS-${f.tag}`))
+
+    assert.equal(await amendable(), false)
+    assert.equal(await sendable(), false)
+    const held = await allocateSalesOrder(w.db, { orderId })
+    assert.equal(held.success, false, ref)
+    assert.match(held.error ?? '', /mark the "Stock moved" warehouse task done/)
+    assert.equal(await w.db.orderAllocation.count({ where: { orderId } }), 0)
+
+    await w.db.wmsOperatorTask.updateMany({ where: { orderId }, data: { status: 'DONE', doneAt: new Date() } })
+    assert.equal(await sendable(), true)
+    const after = await allocateSalesOrder(w.db, { orderId })
+    assert.equal(after.success, true, after.error)
+    assert.equal(await w.db.orderAllocation.count({ where: { orderId } }), 1)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('orders seen at the warehouse only by the status sweep, a held push record, or a paid order under held writes are released the same way', { skip }, async () => {
+  const w = await world()
   const seen = await fixture(w, [1])
+  const shadow = await fixture(w, [1])
+  const unrecorded = await fixture(w, [1])
+  const previous = process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
+  const connections: string[] = []
+  try {
+    await w.db.wmsOrderStatusSnapshot.create({ data: { orderId: seen.orders[0].id, connector: 'mintsoft', connectorLabel: 'Mintsoft', externalOrderId: `992-${seen.tag}`, externalOrderNumber: `MS-${seen.tag}`, status: 'NEW', statusLabel: 'New' } })
+    await releaseSentOrder(w, seen, new RegExp(`Mintsoft MS-${seen.tag}`))
+
+    process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = 'mintsoft'
+    for (const f of [shadow, unrecorded]) {
+      const connection = await w.db.wmsConnection.create({ data: { connector: 'mintsoft', label: f.tag }, select: { id: true } })
+      connections.push(connection.id)
+      await w.db.externalWmsBinding.create({ data: { connectionId: connection.id, warehouseId: f.from.id, connector: 'mintsoft', externalWarehouseId: f.tag } })
+    }
+    await w.db.outboundShadowWrite.create({
+      data: { destination: 'mintsoft', operation: 'order.create', subjectType: 'SalesOrder', subjectId: shadow.orders[0].id, payloadDigest: 'a'.repeat(64), reason: 'not_live', owner: 'bridge', phase: 'P1', grantState: 'none' },
+    })
+    const shadowTask = await releaseSentOrder(w, shadow, /held push/)
+    assert.equal(shadowTask.externalOrderId, shadow.orders[0].id, 'no warehouse id is known')
+
+    await w.db.salesOrder.update({ where: { id: unrecorded.orders[0].id }, data: { paidAt: new Date() } })
+    const unrecordedTask = await releaseSentOrder(w, unrecorded, /paid order/)
+    assert.match(unrecordedTask.queryText, /search for it/)
+  } finally {
+    if (previous === undefined) delete process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS
+    else process.env.PRODUCER_HOLD_ENFORCED_DESTINATIONS = previous
+    await w.db.outboundShadowWrite.deleteMany({ where: { subjectId: shadow.orders[0].id } })
+    await w.db.wmsConnection.deleteMany({ where: { id: { in: connections } } })
+    await seen.cleanup()
+    await shadow.cleanup()
+    await unrecorded.cleanup()
+  }
+})
+
+test('an order the warehouse does not hold gives way first; a committed shipment is still refused by name', { skip }, async () => {
+  const w = await world()
+  const mixed = await fixture(w, [1, 1])
   const picked = await fixture(w, [1])
   try {
-    await w.db.wmsOrderPushLink.create({ data: { orderId: sent.orders[0].id, connector: 'mintsoft', state: 'SYNCED', externalOrderId: '991', externalOrderNumber: 'MS-991' } })
-    const refused = await w.actions.createTransfer(sent.from.id, sent.to.id, sent.line(10))
-    assert.equal(refused.needsReservedConfirm, undefined)
-    assert.match(refused.message ?? '', new RegExp(`order ${sent.orders[0].ref} \\(already sent to the warehouse as MS-991\\)`))
-    assert.deepEqual(await sent.state(), { onHand: 10, reserved: 1, allocated: [1] })
-
-    await w.db.wmsOrderStatusSnapshot.create({ data: { orderId: seen.orders[0].id, connector: 'mintsoft', connectorLabel: 'Mintsoft', externalOrderId: '992', externalOrderNumber: 'MS-992', status: 'NEW', statusLabel: 'New' } })
-    const bridged = await w.actions.createTransfer(seen.from.id, seen.to.id, seen.line(10))
-    assert.match(bridged.message ?? '', /already sent to the warehouse as Mintsoft MS-992/)
-    assert.deepEqual(await seen.state(), { onHand: 10, reserved: 1, allocated: [1] })
+    // The newer order would normally give way first, but it is at the warehouse.
+    await w.db.wmsOrderPushLink.create({ data: { orderId: mixed.orders[1].id, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `993-${mixed.tag}` } })
+    const one = await w.actions.createTransfer(mixed.from.id, mixed.to.id, mixed.line(9))
+    assert.deepEqual(one.needsReservedConfirm?.releases.map((r) => [r.orderRef, r.sentToWarehouse]), [[mixed.orders[0].ref, undefined]])
+    const both = await w.actions.createTransfer(mixed.from.id, mixed.to.id, mixed.line(10))
+    assert.deepEqual(both.needsReservedConfirm?.releases.map((r) => [r.orderRef, Boolean(r.sentToWarehouse)]), [[mixed.orders[0].ref, false], [mixed.orders[1].ref, true]])
 
     await w.db.shipment.create({ data: { orderId: picked.orders[0].id, warehouseId: picked.from.id, status: 'PICKING', lines: { create: { lineId: picked.orders[0].lineId, productId: picked.product.id, qty: 1 } } } })
     const committed = await w.actions.createTransfer(picked.from.id, picked.to.id, picked.line(10))
+    assert.equal(committed.needsReservedConfirm, undefined)
     assert.match(committed.message ?? '', /picked, packed or shipped shipment/)
     assert.deepEqual(await picked.state(), { onHand: 10, reserved: 1, allocated: [1] })
   } finally {
-    await sent.cleanup()
-    await seen.cleanup()
+    await mixed.cleanup()
     await picked.cleanup()
   }
 })
 
-test('the Qoblex delta sync moves 10 with 1 reserved without a confirm and reports the order', { skip }, async () => {
+test('the Qoblex delta sync moves 10 with 1 reserved without a confirm, raises the warehouse task and reports the order', { skip }, async () => {
   const w = await world()
   const f = await fixture(w, [1], { from: 'MIL1', to: 'QAR' })
   try {
@@ -192,10 +288,12 @@ test('the Qoblex delta sync moves 10 with 1 reserved without a confirm and repor
       sourceId: `rsv-${f.tag}`, number: `TR-${f.tag}`, fromLocation: '1 MIL1', toLocation: '4 Quarantaine Cambridge',
       lines: [{ sku: f.product.sku, quantity: 10 }],
     } as unknown as Parameters<typeof ports.applyTransfer>[0]
+    await w.db.wmsOrderPushLink.create({ data: { orderId: f.orders[0].id, connector: 'mintsoft', state: 'SYNCED', externalOrderId: `994-${f.tag}` } })
     const result = await ports.applyTransfer(record, 'r1')
     assert.ok(result.ok, result.ok ? '' : result.reason)
-    assert.match(result.ok ? result.note ?? '' : '', new RegExp(`released reserved units from order\\(s\\) ${f.orders[0].ref} \\(1 x ${f.product.sku}\\)`))
+    assert.match(result.ok ? result.note ?? '' : '', new RegExp(`released reserved units from order\\(s\\) ${f.orders[0].ref} \\(1 x ${f.product.sku}, already sent to the warehouse: change or cancel it there\\)`))
     assert.deepEqual(await f.state(), { onHand: 0, reserved: 0, allocated: [0] })
+    assert.deepEqual((await tasksOf(w, f.orders[0].id)).map((t) => t.reason), ['STOCK_MOVED'])
   } finally {
     await f.cleanup()
   }
