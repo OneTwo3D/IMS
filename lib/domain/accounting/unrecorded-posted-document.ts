@@ -718,8 +718,8 @@ const OUTCOME_UNRECORDED_REMEDY: string =
  * reader of an update incident ends up looking for a duplicate that cannot exist.
  */
 const UPDATE_OUTCOME_UNRECORDED_REMEDY: string =
-  'REMEDY: NO DOCUMENT WAS CREATED — this operation changed one that already existed, so there is no '
-  + 'duplicate of it in existence and nothing this attempt brought into being. WHAT THIS RECORD '
+  'REMEDY: NO DOCUMENT WAS CREATED — this operation changed one that already existed, so this attempt '
+  + 'made no duplicate of it and brought nothing into being. WHAT THIS RECORD '
   + 'DOES NOT '
   + 'SAY is whether the document it changed is LIVE or an UNPOSTED DRAFT: the update is sent with a '
   + 'status resolved from the same posting-mode setting the create uses, and IMS did not record '
@@ -799,8 +799,8 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'POSTED as (no id returned)',
     noun: 'the document',
     conflictNoun: 'document',
-    bothExist: 'BOTH documents exist in {ledger}.',
-    absent: 'The document is in {ledger} all the same.',
+    bothExist: '{ledger} ACCEPTED BOTH documents.',
+    absent: '{ledger} ACCEPTED the document all the same.',
     remedyRowGone: 'REMEDY: {lookup} and either keep it (re-enter the '
       + 'reference manually) or void it; ',
     remedyDuplicate: 'REMEDY: open both ids in {ledger}, keep the one the row names, and void or '
@@ -815,14 +815,14 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'created a DRAFT document in {ledger} (no id returned) — nothing was posted to the ledger',
     noun: 'the draft',
     conflictNoun: 'draft',
-    bothExist: 'BOTH drafts exist in {ledger}, and neither has moved a balance.',
-    absent: 'The draft is in {ledger} all the same, and it moved no balances.',
-    remedyRowGone: 'REMEDY: THE DRAFT MOVED NO BALANCES — it was created unposted, so nothing has '
-      + 'reached the ledger. {Lookup} and DELETE it if it should not '
+    bothExist: '{ledger} accepted BOTH drafts, and neither write moved a balance.',
+    absent: '{ledger} accepted the draft all the same, and that write moved no balances.',
+    remedyRowGone: 'REMEDY: THE DRAFT MOVED NO BALANCES — it was created unposted, so this attempt '
+      + 'put nothing into the ledger. {Lookup} and DELETE it if it should not '
       + 'exist. DO NOT void it, credit-note it or reverse it: a reversal POSTS FOR REAL, so it would '
       + 'move the accounts by exactly the amount this draft never moved, and leave the draft sitting '
       + 'there as well; ',
-    remedyDuplicate: 'REMEDY: NEITHER DRAFT HAS MOVED A BALANCE. Open both ids in {ledger}, keep the '
+    remedyDuplicate: 'REMEDY: NEITHER DRAFT WRITE MOVED A BALANCE. Open both ids in {ledger}, keep the '
       + 'one the row names, and DELETE the duplicate. DO NOT void, credit-note or reverse either: a '
       + 'reversal POSTS FOR REAL, and would move accounts these drafts never moved; ',
     remedyIdUnrecorded: 'REMEDY: THE DRAFT MOVED NO BALANCES — it was created unposted. Open the id '
@@ -836,8 +836,8 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'POSTED a manual journal to the {ledger} ledger (no id returned)',
     noun: 'the journal',
     conflictNoun: 'journal',
-    bothExist: 'BOTH journals are in the {ledger} ledger.',
-    absent: 'The journal is in the {ledger} ledger all the same.',
+    bothExist: '{ledger} ACCEPTED BOTH journals into the ledger.',
+    absent: '{ledger} accepted the journal into the ledger all the same.',
     remedyRowGone: 'REMEDY: {lookup} and either keep it '
       + '(re-enter the reference manually) or POST A REVERSING JOURNAL against it — a manual journal '
       + 'is not voided or credit-noted; ',
@@ -854,13 +854,13 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'created a DRAFT manual journal in {ledger} (no id returned) — nothing was posted to the ledger',
     noun: 'the draft journal',
     conflictNoun: 'draft journal',
-    bothExist: 'BOTH draft journals exist in {ledger}, and neither has moved a balance.',
-    absent: 'The draft journal is in {ledger} all the same, and it moved no balances.',
-    remedyRowGone: 'REMEDY: THE DRAFT MOVED NO BALANCES — it was created unposted, so no account has '
-      + 'been touched. {Lookup} and DELETE it if it should not exist. DO '
+    bothExist: '{ledger} accepted BOTH draft journals, and neither write moved a balance.',
+    absent: '{ledger} accepted the draft journal all the same, and that write moved no balances.',
+    remedyRowGone: 'REMEDY: THE DRAFT MOVED NO BALANCES — it was created unposted, so this attempt '
+      + 'touched no account. {Lookup} and DELETE it if it should not exist. DO '
       + 'NOT post a reversing journal: the reversal POSTS FOR REAL, so it would move the accounts by '
       + 'exactly the amount this draft never moved, and leave the draft sitting there as well; ',
-    remedyDuplicate: 'REMEDY: NEITHER DRAFT HAS MOVED A BALANCE. Open both ids in {ledger}, keep the '
+    remedyDuplicate: 'REMEDY: NEITHER DRAFT WRITE MOVED A BALANCE. Open both ids in {ledger}, keep the '
       + 'one the row names, and DELETE the duplicate. DO NOT post a reversing journal for either: a '
       + 'reversal POSTS FOR REAL; ',
     remedyIdUnrecorded: 'REMEDY: THE DRAFT MOVED NO BALANCES — it was created unposted. Open the id '
@@ -874,12 +874,12 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'MODIFIED an existing {ledger} document (no id returned)',
     noun: 'the document it changed',
     conflictNoun: 'document',
-    bothExist: 'BOTH documents exist in {ledger}, and NEITHER was created by this attempt — it '
-      + 'changed the one it names.',
-    absent: 'The document it changed is in {ledger} all the same, and it stood there before this '
-      + 'attempt ran.',
+    bothExist: 'NEITHER of the two documents was created by this attempt — it changed the one it '
+      + 'names.',
+    absent: 'The document it changed stood in {ledger} before this attempt ran, and {ledger} '
+      + 'accepted the change all the same.',
     remedyRowGone: 'REMEDY: NO DOCUMENT WAS CREATED — this operation changed one that already '
-      + 'existed, so there is no duplicate here and nothing that this attempt brought into being. DO '
+      + 'existed, so this attempt made no duplicate and brought nothing into being. DO '
       + 'NOT VOID OR CREDIT-NOTE IT: doing so would void a document that was valid before this '
       + 'attempt ran. {Lookup}, compare it against the reference above in '
       + 'IMS, and correct it in {ledger} if the change should not stand; ',
@@ -888,7 +888,7 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
       + 'ids in {ledger}, compare each against the reference above in IMS, and correct whichever is '
       + 'wrong; ',
     remedyIdUnrecorded: 'REMEDY: NO DOCUMENT WAS CREATED — this operation changed one that already '
-      + 'existed. DO NOT VOID OR CREDIT-NOTE IT, and no duplicate of it exists to open. Open the id '
+      + 'existed. DO NOT VOID OR CREDIT-NOTE IT, and this attempt made no duplicate of it to open. Open the id '
       + 'above in {ledger}, compare it against the reference above in IMS, and correct it there if '
       + 'the change should not stand.',
     needs: ['postedExternalId'],
@@ -900,16 +900,16 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
   // POSTED, so a reversal would move balances this draft never moved. Deletion is forbidden too,
   // which is what makes this different from CREATE_DRAFT — the draft existed first.
   UPDATE_DRAFT: {
-    didWithId: 'MODIFIED the existing {ledger} DRAFT document {postedExternalId} — it is still '
+    didWithId: 'MODIFIED the existing {ledger} DRAFT document {postedExternalId} — the change was sent '
       + 'unposted, and no balance moved',
-    didWithoutId: 'MODIFIED an existing {ledger} DRAFT document (no id returned) — it is still '
+    didWithoutId: 'MODIFIED an existing {ledger} DRAFT document (no id returned) — the change was sent '
       + 'unposted, and no balance moved',
     noun: 'the draft it changed',
     conflictNoun: 'draft document',
-    bothExist: 'BOTH drafts exist in {ledger}, NEITHER was created by this attempt, and neither has '
-      + 'moved a balance.',
-    absent: 'The draft it changed is in {ledger} all the same, it stood there before this attempt '
-      + 'ran, and it moved no balances.',
+    bothExist: 'NEITHER of the two drafts was created by this attempt, and this attempt moved no '
+      + 'balance.',
+    absent: 'The draft it changed stood in {ledger} before this attempt ran, and {ledger} accepted '
+      + 'the change all the same. It moved no balances.',
     remedyRowGone: 'REMEDY: NOTHING WAS CREATED AND NOTHING WAS POSTED. This operation changed a '
       + 'document that already existed, and it was sent unposted, so no balance moved. DO NOT VOID '
       + 'OR CREDIT-NOTE IT — that would act on a document that was valid before this attempt ran. DO '
@@ -919,11 +919,11 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
       + 'reference above in IMS, and correct the draft in place if the change should not stand; ',
     remedyDuplicate: 'REMEDY: NOTHING WAS CREATED, NOTHING WAS POSTED, and the row names a different '
       + 'draft. DO NOT VOID, CREDIT-NOTE, REVERSE OR DELETE EITHER: neither was created by this '
-      + 'attempt and neither has moved a balance. Open both ids in {ledger}, compare each against '
+      + 'attempt, and this attempt moved no balance. Open both ids in {ledger}, compare each against '
       + 'the reference above in IMS, and correct whichever draft is wrong in place; ',
     remedyIdUnrecorded: 'REMEDY: NOTHING WAS CREATED AND NOTHING WAS POSTED — this operation changed '
       + 'a document that already existed, unposted. DO NOT VOID, CREDIT-NOTE, REVERSE OR DELETE IT, '
-      + 'and no duplicate of it exists to open. Open the id above in {ledger}, compare it against '
+      + 'and this attempt made no duplicate of it to open. Open the id above in {ledger}, compare it against '
       + 'the reference above in IMS, and correct the draft in place if the change should not stand.',
     needs: ['postedExternalId'],
     lookup: ['postedExternalId'],
@@ -937,10 +937,10 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'MODIFIED an existing {ledger} document (no id returned)',
     noun: 'the document it changed',
     conflictNoun: 'document',
-    bothExist: 'BOTH documents exist in {ledger}, and NEITHER was created by this attempt — it '
-      + 'changed the one it names.',
-    absent: 'The document it changed is in {ledger} all the same, and it stood there before this '
-      + 'attempt ran.',
+    bothExist: 'NEITHER of the two documents was created by this attempt — it changed the one it '
+      + 'names.',
+    absent: 'The document it changed stood in {ledger} before this attempt ran, and {ledger} '
+      + 'accepted the change all the same.',
     remedyRowGone: UPDATE_OUTCOME_UNRECORDED_REMEDY + '; ',
     remedyDuplicate: UPDATE_OUTCOME_UNRECORDED_REMEDY + '; ',
     remedyIdUnrecorded: UPDATE_OUTCOME_UNRECORDED_REMEDY + '.',
@@ -951,8 +951,8 @@ export const DOCUMENT_INCIDENT_WORDING: Readonly<Record<DocumentWordingKey, Docu
     didWithoutId: 'APPLIED a payment in {ledger} (no id returned)',
     noun: 'the payment',
     conflictNoun: 'payment',
-    bothExist: 'BOTH payments are in {ledger}.',
-    absent: 'The payment is in {ledger} all the same.',
+    bothExist: '{ledger} ACCEPTED BOTH payments.',
+    absent: '{ledger} accepted the payment all the same.',
     remedyRowGone: 'REMEDY: A PAYMENT WAS APPLIED TO A DOCUMENT THAT ALREADY EXISTED — no invoice, '
       + 'bill or credit note was created here. {Lookup} and '
       + 'either keep it (re-enter the reference manually) or REMOVE OR REVERSE THAT PAYMENT. DO NOT '
@@ -1075,10 +1075,10 @@ export type NonDocumentIncidentWording = {
 }
 
 const NOT_A_DOCUMENT_STANDS =
-  'THIS IS NOT A DOCUMENT. {ledger} accepted the write and no reset of ours undoes it, but nothing '
-  + 'stands at an id, so there is nothing here to open, keep or void as one. '
+  'THIS IS NOT A DOCUMENT. {ledger} accepted the write and no reset of ours undoes it, but the write '
+  + 'returned no document id, so this record names nothing to open, keep or void as one. '
 const NOTHING_CREATED_STANDS =
-  'NOTHING WAS CREATED IN {LEDGER} AT ALL, so there is no document there to open. '
+  'NOTHING WAS CREATED IN {LEDGER} AT ALL, so this attempt left no document there to open. '
 
 export const NON_DOCUMENT_INCIDENT_WORDING: Readonly<Record<
   NonDocumentOperationType,
@@ -1211,7 +1211,7 @@ export const NON_DOCUMENT_INCIDENT_WORDING: Readonly<Record<
         )
         + ' A FAILED ROW IS NOT PROOF THAT NOTHING WENT, '
         + 'whatever its lastError says: IMS keeps no per-attempt outcome, so a row\'s final error '
-        + 'cannot be read backwards into its history (o3d-ch0h).',
+        + 'cannot be read backwards into its history.',
       needs: [],
     },
     WC_INVOICE_NOTE: {

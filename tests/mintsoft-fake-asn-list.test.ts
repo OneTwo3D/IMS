@@ -60,7 +60,12 @@ test('the fake ASN list carries POReference and items only when asked, and filte
   assert.equal(withoutItems[0]!.Items, null)
   assert.equal(withoutItems[0]!.POReference, 'PO-0')
   const withItems = (await list('PageNo=1&Limit=5&IncludeASNItems=true')).body as Array<Record<string, unknown>>
-  assert.deepEqual(withItems[0]!.Items, [{ ID: 'L0', SourceLineId: 'line-0', ProductId: 7, SKU: 'SKU-7', QuantityExpected: 3 }])
+  // The item's full key set is pinned against the recorded live item in mintsoft-fake-responses-readable.test.ts.
+  const items = withItems[0]!.Items as Array<Record<string, unknown>>
+  assert.deepEqual(
+    items.map(({ ID, SourceLineId, ProductId, SKU, QuantityExpected }) => ({ ID, SourceLineId, ProductId, SKU, QuantityExpected })),
+    [{ ID: 'L0', SourceLineId: 'line-0', ProductId: 7, SKU: 'SKU-7', QuantityExpected: 3 }],
+  )
   const warehouse6 = (await list('PageNo=1&Limit=100&WarehouseId=6')).body as Array<Record<string, unknown>>
   assert.ok(warehouse6.length > 0 && warehouse6.every((row) => row.WarehouseId === 6))
 })

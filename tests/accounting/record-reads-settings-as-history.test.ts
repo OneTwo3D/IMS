@@ -89,8 +89,8 @@ const XERO_TAX_RATE =
   + 'organisation. A tax rate is a setting on the organisation rather than a document, and the '
   + 'value the write returns is a tax TYPE code. Its sync row log-3 no longer exists, so nothing '
   + 'in IMS references it. THIS IS NOT A DOCUMENT. Xero accepted the write and no reset of ours '
-  + 'undoes it, but nothing stands at an id, so there is nothing here to open, keep or void as '
-  + 'one. REMEDY: THERE IS NOTHING TO VOID OR CREDIT — nothing was posted to a customer or a '
+  + 'undoes it, but the write returned no document id, so this record names nothing to open, keep '
+  + 'or void as one. REMEDY: THERE IS NOTHING TO VOID OR CREDIT — nothing was posted to a customer or a '
   + 'supplier account. THIS RECORD DOES NOT SAY WHAT THE RATE WAS BEFORE THE WRITE, so it cannot '
   + 'tell you what correcting it would restore. Escalate this record to whoever administers this '
   + 'installation. WHAT THIS RECORD HOLDS: the operation type, the IMS reference above, the sync '
@@ -527,10 +527,63 @@ test('ROUND 13 (Codex MEDIUM): the record says what the attempt DID to a remote 
   // AND WHAT IT SAYS INSTEAD, on both cells.
   assert.match(XERO_MADE_NAMED_BILL, /THIS ATTEMPT UPLOADED AN ATTACHMENT ONTO XERO BILL XERO-BILL-77/)
   assert.match(XERO_MADE_UNNAMED_BILL, /THIS ATTEMPT UPLOADED AN ATTACHMENT ONTO A BILL IN XERO/)
+})
 
-  // WHAT THIS SCAN DOES NOT COVER, said rather than implied: the DOCUMENT wordings make the same
-  // kind of claim in other words — "BOTH documents exist in {ledger}", "it is still unposted", "no
-  // duplicate of it exists to open" — and correcting those is not a wording change, because the
-  // whole "keep it or void it" remedy is built on the document being there to keep or void. It is a
-  // wider class than this finding, and it is filed as o3d-ps83 rather than half-done here.
+/**
+ * The same claim in the other words the document wordings used: that a ledger object exists, sits
+ * somewhere or is unposted NOW. The record knows only what its attempt did and what the ledger
+ * answered then, so it says that ("Xero ACCEPTED ...", "this attempt made no duplicate").
+ */
+const PRESENT_LEDGER_CLAIMS: readonly RegExp[] = [
+  /\bBOTH [^.]*?\b(?:exist|are)\b/i,
+  /\b(?:is|are) (?:still )?(?:in|on) (?:the )?Xero\b/i,
+  /(?<!no longer )\bexists\b|\bin existence\b/i,
+  /\bstill unposted\b/i,
+  /\b(?:has|have) (?:moved|reached the ledger|been touched)\b|\b(?:account|balance|nothing) has\b/i,
+  /\bnothing stands\b/i,
+  /\bthere is no (?:duplicate|document there)\b/i,
+]
+
+/**
+ * THE ONE ALLOWANCE: "open the id ..., confirm exactly one X exists for this reference" is an
+ * instruction to go and look in the ledger, and what exists is what the operator is asked to find
+ * out. It asserts nothing about what they will find.
+ */
+const CHECK_INSTRUCTION = /\bconfirm exactly one (?:document|draft|journal|draft journal|payment) exists for this reference\b/g
+
+const ledgerClaimsAsserted = (text: string): string[] => PRESENT_LEDGER_CLAIMS
+  .map((claim) => claim.exec(text.replace(CHECK_INSTRUCTION, 'CHECK'))?.[0])
+  .filter((found): found is string => found !== undefined)
+
+test('no message asserts that a ledger document exists, or is unposted, now', () => {
+  for (const { label, text } of everyIncidentMessage()) {
+    assert.deepEqual(
+      ledgerClaimsAsserted(text), [],
+      `${label} asserts the current state of something in the ledger. Say what this attempt DID, `
+      + 'or tell the operator to go and check.\n' + text,
+    )
+  }
+
+  // NOT VACUOUS: each sentence below is one a message used to carry, and each must be refused.
+  for (const replaced of [
+    'BOTH documents exist in Xero.',
+    'BOTH journals are in the Xero ledger.',
+    'BOTH payments are in Xero.',
+    'The document is in Xero all the same.',
+    'and no duplicate of it exists to open.',
+    'so there is no duplicate of it in existence',
+    'it is still unposted, and no balance moved',
+    'NEITHER DRAFT HAS MOVED A BALANCE.',
+    'so no account has been touched.',
+    'so nothing has reached the ledger.',
+    'but nothing stands at an id',
+    'so there is no document there to open.',
+  ]) {
+    assert.notDeepEqual(ledgerClaimsAsserted(replaced), [], `must be refused: ${replaced}`)
+  }
+  assert.deepEqual(
+    ledgerClaimsAsserted('open the id above in Xero, confirm exactly one document exists for this reference'),
+    [],
+    'the instruction to check is allowed',
+  )
 })
