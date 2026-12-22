@@ -97,8 +97,8 @@ npx tsx --env-file="$ENVFILE" scripts/settings-cli.ts get --key mobile_api_enabl
 
 Signed in as the administrator who will use the scanner, open Settings > Scanners.
 
-1. Set scanner PIN: 6 to 12 digits, not all the same and not a straight run. Only the person who paired a scanner can sign in on
-   it with a PIN.
+1. Set scanner PIN: 6 to 12 digits, not all the same and not a straight run. Every internal user with a PIN can sign in on
+   any paired scanner.
 2. Pair a scanner (it may ask you to sign in again). Scan the QR code with the app, or type the code. A code works once, for
    10 minutes. Leave "Ask for a PIN" on.
 

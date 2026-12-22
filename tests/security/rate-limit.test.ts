@@ -250,3 +250,20 @@ test('REDIS_URL and REDIS_PASSWORD disagreeing is REFUSED rather than resolved b
     },
   )
 })
+
+test('release gives back only the newest count: memory keeps the others, redis pops one member', async () => {
+  let now = 1_000
+  const memory = new MemoryRateLimitBackend(() => now)
+  await memory.check('k', 2, 1_000)
+  now = 1_500
+  await memory.check('k', 2, 1_000)
+  await memory.release('k')
+  assert.equal((await memory.check('k', 2, 1_000)).allowed, true, 'the released slot is free')
+  assert.equal((await memory.check('k', 2, 1_000)).allowed, false, 'the older count stayed')
+  await memory.release('never-used')
+
+  const commands: string[][] = []
+  const redis = new RedisRateLimitBackend('redis://example.test:6379/0', async (batch) => { commands.push(...batch); return [[]] }, { keyPrefix: 'acme' })
+  await redis.release('k')
+  assert.deepEqual(commands, [['ZPOPMAX', 'acme:rate-limit:k']])
+})

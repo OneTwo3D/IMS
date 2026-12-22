@@ -362,6 +362,11 @@ export class RedisRateLimitBackend implements RateLimitBackend {
     }
   }
 
+  async release(key: string): Promise<void> {
+    // A key whose last member is popped is removed by Redis itself; the remaining ones keep their expiry.
+    await this.runCommands([['ZPOPMAX', redisRateLimitKey(key, this.keyPrefix)]])
+  }
+
   async clear(key: string): Promise<void> {
     await this.runCommands([['DEL', redisRateLimitKey(key, this.keyPrefix)]])
   }
