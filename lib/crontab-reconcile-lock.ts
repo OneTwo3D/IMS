@@ -1,5 +1,5 @@
 import { spawn } from 'child_process'
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, statSync } from 'fs'
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync } from 'fs'
 import path from 'path'
 
 /**
@@ -531,11 +531,14 @@ function flockFd(fd: number, timeoutMs: number): Promise<FlockOutcome> {
  * codebase removes it — the installer `touch`es it precisely so the inode survives a re-run — but
  * "nothing does" is the assumption every one of these findings has been about, so it is checked
  * rather than assumed. A mismatch is retried once against the new inode, then reported.
+ *
+ * `lstatSync`, as the shell side asks it (`verify_held_lock` in scripts/lib/cutover-namespace.sh): a
+ * symbolic link at the path reports its OWN inode, so it never passes as the file it points at.
  */
 function fdStillMatchesPath(fd: number, lockPath: string): boolean {
   try {
     const byFd = fstatSync(fd)
-    const byPath = statSync(lockPath)
+    const byPath = lstatSync(lockPath)
     return byFd.ino === byPath.ino && byFd.dev === byPath.dev
   } catch {
     return false
@@ -591,8 +594,8 @@ async function acquireCrontabFileLock(timeoutMs: number): Promise<AcquireOutcome
   }
   return {
     ok: false,
-    error: `The crontab reconciliation lock file ${lockPath} is being replaced repeatedly, so the `
-      + 'reconciliation could not be serialized and the crontab was not changed.',
+    error: `The crontab reconciliation lock file ${lockPath} is a symbolic link or is being replaced `
+      + 'repeatedly, so the reconciliation could not be serialized and the crontab was not changed.',
   }
 }
 

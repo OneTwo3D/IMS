@@ -691,9 +691,9 @@ enter_root_owned_ancestry() {
 #
 # ${IMS_ROOT_ANCESTRY_FD} is a NAME rather than one of this file's literal lock descriptors because
 # nothing locks it: `exec {var}<` allocates above 10, which is what publish_durable_file() does with
-# its destination and for the same reason. A FAILED `exec` REDIRECTION ENDS A NON-INTERACTIVE SHELL,
-# so the branch below it is not a fallback that writes anyway — there is no state in which this
-# returns 0 without a descriptor on a proved directory.
+# its destination and for the same reason. A FAILED `exec` REDIRECTION DOES NOT END THE SHELL BY
+# ITSELF: that takes the caller's `errexit`, which is off in a shell that never set it and suspended
+# for a function called on the left of `||`. So the open's success is asked here and refused here.
 open_root_owned_ancestry() {
   local dir="$1" what="$2" saved seen
   IMS_ROOT_ANCESTRY_FD=""
@@ -704,7 +704,11 @@ open_root_owned_ancestry() {
     cd "${saved}" >/dev/null 2>&1 || true
     return 1
   fi
-  exec {IMS_ROOT_ANCESTRY_FD}< .
+  exec {IMS_ROOT_ANCESTRY_FD}< . || true
+  if [[ -z "${IMS_ROOT_ANCESTRY_FD:-}" ]]; then
+    cd "${saved}" >/dev/null 2>&1 || true
+    root_ancestry_refuse "this run walked to ${dir} and could not open a descriptor on it (the open was refused: a permission this run does not have, or a process-wide file-descriptor limit), so the operations that follow would have to reach it by name. Nothing has been written." || return 1
+  fi
   # AND IT IS THE DIRECTORY THAT WAS WALKED TO, asked through an EXTERNAL command on purpose: that
   # is the route the caller's `mv` and `rm` take, so a descriptor those could not reach is refused
   # here rather than at the publication. `-L` because /proc/self/fd/N is a magic symbolic link.
@@ -873,9 +877,12 @@ open_private_new_file() {
     echo "REFUSING: ${IMS_PRIVATE_FILE_REASON}" >&2
     return 1
   }
-  # A FAILED `exec` REDIRECTION ENDS A NON-INTERACTIVE SHELL, so there is no state below this in
-  # which the caller holds no descriptor and writes anyway.
-  exec {IMS_PRIVATE_FILE_FD}> "${at}/${name}"
+  # THE OPEN'S SUCCESS IS ASKED, not left to the caller's `errexit`: without it (or on the left of
+  # `||`) a failed `exec` redirection leaves the shell running with no descriptor.
+  exec {IMS_PRIVATE_FILE_FD}> "${at}/${name}" || true
+  [[ -n "${IMS_PRIVATE_FILE_FD:-}" ]] || {
+    _private_new_file_refuse "${at}" "${name}" "${what} was created at ${name} and could not then be opened for writing (a permission this run does not have, or a process-wide file-descriptor limit), so there is no descriptor to write it through. Nothing has been written." || return 1
+  }
   # ONE `stat`, on the DESCRIPTOR, taking the type, the mode and the owner together so the three
   # cannot describe different inodes. `-L` because /proc/self/fd/N is a magic symbolic link.
   meta="$(LC_ALL=C stat -L -c '%F|%a|%u' "/proc/self/fd/${IMS_PRIVATE_FILE_FD}" 2>/dev/null || true)"

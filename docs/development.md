@@ -135,7 +135,12 @@ reached a listener on this machine's own routable address while that sentence wa
 
 ### Database-backed tiers
 
-Two tiers want a real, migrated PostgreSQL, and these are the invocations that give them one:
+Two tiers want a real, migrated PostgreSQL. These are the invocations that run them, and **neither one
+provides the database**: they set gate variables and start the test runner, without creating, migrating
+or stamping anything. Before running either, make a scratch database, migrate it, stamp and declare it,
+and point `DATABASE_URL` at it: the commands are further down, after "Point `DATABASE_URL` at a scratch
+database you created for the run". Against a missing or unmigrated database the tier fails, and that
+says nothing about the code.
 
 ```bash
 npm run test:concurrency   # scripts/run-db-tier.mjs concurrency: RUN_DB_CONCURRENCY_TESTS=1 + skip census -> tests/concurrency/**
@@ -445,7 +450,7 @@ not documentation-only (o3d-fuls0 replaced that job's `paths:` allowlist with
 `paths-ignore: ["**/*.md"]`; it used to be gated on a hand-picked list of subjects that the tier had
 outgrown).
 
-**HOW EVERY FILE IS COVERED (o3d-yvn8).** Until this change 31 of the tier's 35 files had no guard and
+**HOW EVERY FILE IS COVERED (o3d-yvn8).** Until this change 31 of the 35 files the tier then had had no guard and
 seeded whatever `DATABASE_URL` reached — measured before the fix on an unstamped, undeclared database:
 1,678 row writes and 142 passing tests. The barrier is now structural, in two pieces:
 
@@ -483,71 +488,39 @@ for a lock holder either: they hold until the other side is OBSERVED parked (`pg
 along with everything else. What they then DO under it differs, and the difference is what you need
 in order to read a green `test:unit` log correctly:
 
-* `tests/concurrency/**` — all 35 files (re-counted 2026-09-18 on the tree merged with #689) gate
-  every test on `RUN_DB_CONCURRENCY_TESTS`, so under `test:unit` the tier is collected, reports
-  `# SKIP`, and executes nothing.
-* `tests/db/**` — exactly THREE of the eleven files are gated on a `RUN_DB_*` variable, and it is the
-  same variable for all three. The other eight run under `test:unit`, four of them in full and four of
-  them minus their live probes.
+* `tests/concurrency/**` — the tests that need the database gate on `RUN_DB_CONCURRENCY_TESTS`, so under
+  `test:unit` they report `# SKIP`. Only the few database-free tests in the tier (source and fixture
+  checks) execute.
+* `tests/db/**` — mixed, by what each file gates on. Many files gate tests (some the whole file) on
+  `RUN_DB_RETENTION_TESTS`; some open a connection only when `DATABASE_URL` is set and skip just those
+  tests; a few need neither and run in full.
 
-MEASURED CENSUS OF `tests/db/**` — counted by running it, not by reading it. Each file under
-`npx tsx --test`, with `DATABASE_URL`, `RUN_DB_RETENTION_TESTS`, `REQUIRE_DB_RETENTION_TESTS` and
-`IMS_REQUIRE_BUILD_ARTIFACT` all unset, which is the environment `test:unit` gives it:
+File and test counts are deliberately not quoted here or in the workflow: nothing recomputes them, and
+every file added to either tier moves them. To learn what one file does without a database, run it on its
+own with `DATABASE_URL` and the `RUN_DB_*` variables unset and read its skip count.
 
-| file in `tests/db/` | what gates it | executes | skips |
-| --- | --- | ---: | ---: |
-| `shopping-webhook-retention-evidence` | `RUN_DB_RETENTION_TESTS` — the whole file | 0 | 2 |
-| `reconciliation-void-mirror-contradictions` | `RUN_DB_RETENTION_TESTS` — the whole file | 0 | 16 |
-| `reconciliation-unmirrored-sync-logs` | `RUN_DB_RETENTION_TESTS` — the whole file | 0 | 8 |
-| `connection-schema-pinning` | `DATABASE_URL` present — its live tests only | 33 | 14 |
-| `session-lock-affinity` | `DATABASE_URL` present — its live tests only | 26 | 4 |
-| `guarded-pool-routing` | `DATABASE_URL` present — its live test only | 7 | 1 |
-| `startup-option-verdict-across-bundles` | a `.next` build, then `DATABASE_URL` — see below | 3 | 1 |
-| `advisory-lock-keys` | nothing | 9 | 0 |
-| `post-remote-persist` | nothing | 12 | 0 |
-| `prisma-unique-violation` | nothing | 9 | 0 |
-| `pool-acquisition-bound` | nothing | 2 | 0 |
-| **total** | | **101** | **46** |
+What matters is that both tiers are COLLECTED by `test:unit`, so every one of those skips is reported as
+`# SKIP` inside a run that still exits 0.
 
-101 of the tier's 147 tests therefore execute inside an ordinary `npm run test:unit`. What
-`npm run test:db` adds is the database: the four `DATABASE_URL` files switch their live probes on,
-and the three `RUN_DB_*` files stop skipping entirely.
+**What refuses a would-be skip.** Three mechanisms, none of which applies under `test:unit`:
 
-A WHOLE-RUN SKIP TOTAL IS DELIBERATELY NOT QUOTED HERE ANY MORE. An earlier revision cross-checked
-the table against one `npm run test:unit` run and wrote down that run's 94 skips and their per-tier
-split. Nothing recomputes such a figure, and every file added to either tier moves it: by the time it
-was next measured it was out by about eighty, while still reading as a vouched-for number. The table
-above is the form that survives, because each row can be re-measured on its own in seconds — and it
-must be, whenever it is quoted. The two corrections made on 2026-09-17 were measured that way, file by
-file under the variables named above: `reconciliation-void-mirror-contradictions` at 0/16, and
-`connection-schema-pinning`'s skips at 14 rather than 13 (its total is 47, which is what took the
-tier to 139). `reconciliation-unmirrored-sync-logs` (o3d-bnp6) was measured the same way when it
-landed, at 0/6, and every other row was re-measured beside it and had not moved: 145 tests. Its
-review follow-up added two tests (0/8), re-measured the same way with every other row unmoved: 147.
+* **The skip census** (`npm run test:db` and `npm run test:concurrency`): any skip in any file of the tier,
+  other than the ones listed by name in `ALLOWED_SKIPS` in `scripts/db-tier-census.mjs`, fails the run.
+* **A load failure**: some files gated on `RUN_DB_RETENTION_TESTS`, such as
+  `shopping-webhook-retention-evidence`, throw while loading when `REQUIRE_DB_RETENTION_TESTS=1` is set
+  without `RUN_DB_RETENTION_TESTS=1`. `test:db` sets both.
+* **`IMS_REQUIRE_BUILD_ARTIFACT=1`** turns every skip in `startup-option-verdict-across-bundles` into a
+  failure. `test:db` does not set it; `.github/workflows/production-readiness.yml` does, in the step that
+  runs that file after `npm run build`.
 
-What is worth carrying instead of a number is the property the number was there to illustrate: both
-tiers are COLLECTED by `test:unit`, so every one of these 46 skips, and every skip in
-`tests/concurrency/**`, is reported as `# SKIP` inside a run that still exits 0.
+About `startup-option-verdict-across-bundles`, which needs a build as well as a database:
 
-Three qualifications on the row for `startup-option-verdict-across-bundles`, all read out of the file
-rather than measured, because the workspace this was counted in already held a build:
-
-* Of its four tests, two are unconditional, one needs `.next/BUILD_ID` to exist, and one needs both
-  that and `DATABASE_URL`. The 3/1 above is a workspace WITH a fresh build; a checkout that has not
-  run `npm run build` reports 2/2, and the extra skip is the build, not the database. A workspace
-  whose `.next` is present but STALE is a third state: both build-reading tests then execute and can
-  fail, which is what o3d-2g5y records against a `test:unit` baseline.
-* With a build present, the test that starts the built server also needs a `CRON_SECRET` of at least
-  32 characters, exported or in `.env` / `.env.local`: it boots with `NODE_ENV=production`, which
-  refuses to start without one. This one is a **failure**, not a skip, and the message names it.
-* `IMS_REQUIRE_BUILD_ARTIFACT=1` turns every skip in that file into a failure. `test:db` does not set
-  it; `.github/workflows/production-readiness.yml` does, in the step that runs straight after
-  `npm run build`. So that one file is the only member of the tier whose skips are refused anywhere,
-  and the refusal comes from a different workflow than the one described here.
-
-**This census is prose, and nothing mechanical enforces it.** The same count is written above the
-`db-backed-regressions` job in `.github/workflows/schema-guardrails.yml`; the two are meant to be
-edited together, and a file added to or removed from `tests/db/` makes both wrong at once.
+* Some of its tests need `.next/BUILD_ID`, and the built-server one needs `DATABASE_URL` too, so a
+  checkout that has not run `npm run build` skips them. A `.next` that is present but STALE is a third
+  state: the build-reading tests then execute and can fail.
+* With a build present, the built-server test also needs a `CRON_SECRET` of at least 32 characters,
+  exported or in `.env` / `.env.local`: it boots with `NODE_ENV=production`, which refuses to start
+  without one. This one is a **failure**, not a skip, and the message names it.
 
 `RUN_DB_RETENTION_TESTS` was invented by one file in `tests/db/` and set by nothing for as long as it
 existed, so that file skipped inside a green CI job (Codex r18, HIGH). `npm run test:db` above is the
@@ -593,8 +566,8 @@ WHAT THAT DOES AND DOES NOT BUY YOU. State it precisely, because the looser vers
   `UNIX_SOCKET_DATABASE_URL` locally to run it). Any other skip, or a further skip in those files, fails. It is scoped to `test:db`: `test:unit` also globs `tests/db/**` with no database,
   where skips are the normal state, and never loads the reporter.
 * **ENFORCED, in addition, for `RUN_DB_RETENTION_TESTS` ALONE.** `test:db` still sets it together with
-  `REQUIRE_DB_RETENTION_TESTS`, and the three files gated on it throw on load if handed the `REQUIRE_` half
-  without their own. That is now a second, narrower net under the census, not the only one.
+  `REQUIRE_DB_RETENTION_TESTS`, and the files that carry the `REQUIRE_` tripwire throw on load if handed
+  that half without their own. That is a second, narrower net under the census, not the only one.
 * **NOT ENFORCED: that `test:db` still runs the wrapper in CI.** `tests/scripts/db-tier-census.test.ts`
   asserts `package.json`'s `test:db` is exactly `node scripts/run-db-tier.mjs`, but an edit to the workflow
   step that stops calling `npm run test:db` is the job-existence hole below.
@@ -639,8 +612,8 @@ published port is behind docker-proxy, which that check refuses by design — so
 container's own address the way `fresh-db-drift` does and gives it to the suite step.
 
 To run either tier locally, point `DATABASE_URL` at a scratch database you do not mind writing to
-and use the script rather than the glob — `npm run test:db` is what un-skips the `RUN_DB_*` file, and
-`npx tsx --test "tests/db/**/*.test.ts"` on its own leaves that file skipping (and does not run the census). The suites roll their
+and use the script rather than the glob — `npm run test:db` is what un-skips the `RUN_DB_*` files, and
+`npx tsx --test "tests/db/**/*.test.ts"` on its own leaves them skipping (and does not run the census). The suites roll their
 probes back, but they do write.
 
 ### Full-chain E2E tier

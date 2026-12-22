@@ -2253,10 +2253,14 @@ _fence_bind_record_to_standing() {
   # `exec` WITH A REDIRECTION applies that redirection TO THE SHELL, PERMANENTLY -- so
   # `exec {fd}< file 2>/dev/null` sends every later refusal, warning and `die` of the whole entrypoint to
   # /dev/null. Inside `{ ...; }` the suppression belongs to the group and is taken back at its closing
-  # brace, while the descriptor the `exec` opens is still the shell's. And a failed `exec` redirection ENDS
-  # a non-interactive shell, so the `||` below could never have run: _fence_record_lock_ready() is what
-  # establishes that the name is there and openable, and it is asked first.
-  { exec {fd}< "${DB_FENCE_RECORD_LOCK}"; } 2>/dev/null
+  # brace, while the descriptor the `exec` opens is still the shell's. _fence_record_lock_ready() has
+  # already established that the name is there, but the open can still fail, and a failed `exec`
+  # redirection ends the shell only under the caller's `errexit`. So its success is asked here.
+  { exec {fd}< "${DB_FENCE_RECORD_LOCK}"; } 2>/dev/null || true
+  if [[ -z "${fd:-}" ]]; then
+    printf 'refused|the fence recovery record at %s could not be locked: %s could not be opened by this run, so the write that binds that record cannot be serialised against a run raising a fence. Nothing has been written' "${DB_FENCE_IDENTITY_FILE}" "${DB_FENCE_RECORD_LOCK}"
+    return 1
+  fi
   if flock -w "${DB_FENCE_RECORD_LOCK_WAIT}" -x "${fd}" 2>/dev/null; then
     _fence_bind_record_locked || rc=$?
   else
@@ -2415,9 +2419,13 @@ _fence_raise_critical_section() {
     return 1
   fi
   # GROUPED, for the reason written out above _fence_bind_record_to_standing(): a bare `exec` with a
-  # redirection redirects the SHELL, permanently, and a failed one ends it -- so the openability of the
-  # name is established by _fence_record_lock_ready() above and not by a `||` that cannot be reached.
-  { exec {fd}< "${DB_FENCE_RECORD_LOCK}"; } 2>/dev/null
+  # redirection redirects the SHELL, permanently. And the open's success is asked here, because a
+  # failed `exec` ends the shell only under the caller's `errexit`.
+  { exec {fd}< "${DB_FENCE_RECORD_LOCK}"; } 2>/dev/null || true
+  if [[ -z "${fd:-}" ]]; then
+    echo "NOT FENCED: ${DB_FENCE_RECORD_LOCK} could not be opened by this run, so the recovery record cannot be bound to the fence artefact without another privileged run being able to write it at the same moment. Nothing has been revoked." >&2
+    return 1
+  fi
   if flock -w "${DB_FENCE_RECORD_LOCK_WAIT}" -x "${fd}" 2>/dev/null; then
     _fence_raise_bind_and_run "${entry}" "$@" || rc=$?
   else
