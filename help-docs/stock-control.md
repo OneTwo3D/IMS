@@ -1,6 +1,6 @@
 # Stock Control
 
-Stock Control covers three key operations (plus the Returns in transit list for refunded goods that have not come back): **stock adjustments** (correcting quantities), **warehouse transfers** (moving stock between locations) and **stock counts** (a structured physical count that books its differences as adjustments). They are the three items under **Stock Control** in the sidebar.
+Stock Control covers three key operations (plus the Returns in transit list for refunded goods that have not come back): **stock adjustments** (correcting quantities), **warehouse transfers** (moving stock between locations) and **stock counts** (a structured physical count that books its differences as adjustments). They are the three items under **Stock Control** in the sidebar. **Goods in** (below) is a fourth item that appears first once a goods-in warehouse is chosen in settings.
 
 
 ## Stock Adjustments
@@ -123,6 +123,23 @@ Posting is a two-step check so a count is never booked against stock that has si
 2. **Authorise and post variances** re-reads on-hand under the stock lock. If any counted product's on-hand is no longer the figure it was reconciled against (a receipt landed, an order shipped, the warehouse stock sync ran), or the line was never reconciled, or its counted figure changed after the reconcile, nothing is posted. A table lists each affected product with its earlier on-hand (or "not reconciled"), current on-hand, counted quantity and revised variance, and your counts are kept. The message tells you to press **Refresh reconciliation** to accept the current figures, then authorise again, or investigate first.
 
 Counts under a warehouse that mirrors the warehouse system in **Align To WMS** mode are blocked, because the stock sync would overwrite them. A warehouse in notification-only mode asks you to confirm ("Post anyway?") before posting. See [Warehouse (Mintsoft)](warehouse.md).
+
+## Goods in (sort received stock)
+
+The **Goods in** page is for the person at the bench who sorts what has just arrived. It is a setting that is **off until you choose a goods-in warehouse**: nothing changes, and the page only explains what to do, until then.
+
+**Setting it up.** Under **Settings > Inventory > Goods-in warehouse**, choose the warehouse where received stock waits (for example the Cambridge goods-in area). It must be active, **not** available for sale and **not** synced to the store (unsorted stock must not be sold or pushed to WooCommerce), available for purchase orders (it is where goods are received), and not run by a 3PL such as Mintsoft. The save is refused with a message naming the warehouse setting to change if any of these is wrong. Choosing "Not set" switches the page off again. If the chosen warehouse later stops being suitable, the page switches off and shows what to change; and while it is the goods-in warehouse, a warehouse edit that would make it unsuitable is refused until you choose another one. You need the Settings permission.
+
+**Sorting.** Open **Stock Control > Goods in**. The list shows everything with stock in the goods-in warehouse, by SKU. Scan or type a barcode (or SKU) in the box at the top and press Enter, or tap a row: the item is selected with a quantity of 1. Change the quantity if needed, then press the button for where it goes. There is one button per active warehouse that IMS manages itself (not the goods-in warehouse, and not a warehouse run by a 3PL), quarantine first, then standard, then restock. The stock moves in **one step**: IMS books a warehouse transfer that is dispatched and received together, so cost layers and stock history are exactly those of a normal transfer, and the message reads, for example, "Moved 1 × SKU to Restock". It needs the transfer permission.
+
+**If the server does not answer.** The page keeps the booking and shows it with a **Try again** button, which sends the same booking and cannot book it twice. Nothing else can be booked for that item until then, even if you select or scan it again. Reloading the page clears the list and shows the current stock: check it before sorting that item again.
+
+- **Not enough stock.** If someone else has reserved or moved the units since the list loaded, the move is refused with the quantity available and nothing is moved.
+- **Pressing twice is safe.** Each press carries a one-off key. If the reply is lost and you press again, the stock moves once and both presses report success.
+- **Scrap.** **Scrap** writes the quantity off. **A reason is required** (the active stock adjustment reasons), and a note is optional. It needs the stock adjust permission.
+- The page works on a phone-width screen.
+
+A warehouse run by a 3PL cannot be used here: use a normal [warehouse transfer](#warehouse-transfers) so the warehouse system is told what to expect.
 
 ## Warehouse Transfers
 

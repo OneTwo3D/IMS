@@ -11,6 +11,8 @@ import { AdjustmentReasonsTable } from '@/components/settings/adjustment-reasons
 import { WarehousesTable } from '@/components/settings/warehouses-table'
 import { CategoriesTree } from '@/components/settings/categories-tree'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
+import { getGoodsInWarehouseStatus } from '@/lib/domain/inventory/goods-in-warehouse'
+import { GoodsInWarehouseSetting } from '@/components/settings/goods-in-warehouse-setting'
 
 export const metadata: Metadata = { title: 'Inventory Settings' }
 
@@ -23,12 +25,13 @@ export default async function InventorySettingsPage() {
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
 
   const pluginState = await getIntegrationPluginState()
-  const [reasons, returnReasons, warehouses, accountCodes, categories] = await Promise.all([
+  const [reasons, returnReasons, warehouses, accountCodes, categories, goodsInWarehouse] = await Promise.all([
     getAdjustmentReasons(),
     getReturnReasons(),
     getWarehousesForSettings(),
     pluginState.xero ? getAccountCodes() : Promise.resolve([]),
     listCategoryTree(),
+    getGoodsInWarehouseStatus(),
   ])
 
   return (
@@ -40,6 +43,20 @@ export default async function InventorySettingsPage() {
 
       <Card className="p-6">
         <WarehousesTable warehouses={warehouses} showStoreSync={pluginState.woocommerce} />
+      </Card>
+
+      <Card className="p-6">
+        <h2 className="text-base font-semibold mb-1">Goods-in warehouse</h2>
+        <p className="text-sm text-muted-foreground mb-4">
+          Where received stock waits until it is sorted. The Goods in page under Stock Control lists what is here and moves it to a shelf,
+          restock or quarantine warehouse in one step. Leave it unset to keep the page switched off. Choose a warehouse that is not
+          available for sale or synced to the store, can receive purchase orders, and is not run by a 3PL.
+        </p>
+        {goodsInWarehouse.problem ? <p className="mb-4 text-sm text-destructive">{goodsInWarehouse.problem}</p> : null}
+        <GoodsInWarehouseSetting
+          warehouses={warehouses.filter((w) => w.active).map((w) => ({ id: w.id, code: w.code, name: w.name }))}
+          currentId={goodsInWarehouse.configuredId}
+        />
       </Card>
 
       <Card className="p-6">

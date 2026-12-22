@@ -1,0 +1,4 @@
+### Goods in: sort received stock in one step (stock control)
+- New **Goods in** page under Stock Control: lists what is waiting in the goods-in warehouse, takes a scanned barcode or SKU, and moves the item to a quarantine, standard or restock warehouse in one step, or scraps it with a required reason. The move books a transfer that is dispatched and received together, so cost layers and history match a normal transfer, and repeating the same press moves stock once.
+- New **Goods-in warehouse** setting under Settings > Inventory. It is off until a warehouse is chosen; the warehouse must be active, not for sale, available for purchase orders and not run by a 3PL.
+- Adds an optional request key to stock transfers (`stock_transfers.request_key`, unique) used to make the one-step move repeat-safe.

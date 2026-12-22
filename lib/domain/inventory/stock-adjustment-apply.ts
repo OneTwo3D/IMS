@@ -10,7 +10,7 @@ import {
   buildStockMovementValueFields,
   buildStockMovementValueFieldsFromConsumed,
 } from '@/lib/domain/inventory/stock-movement-value'
-import { manualStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
+import { manualStockAdjustmentMovementKey, requestOnceStockAdjustmentMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { businessDateYmd } from '@/lib/business-date'
 import { withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { multiplyMoney, roundQuantity, toDecimal, type Decimal } from '@/lib/domain/math/decimal'
@@ -149,6 +149,8 @@ export type ApplyStockAdjustmentInput = {
    * Off unless the caller passes it (the flag `stock_adjustment_release_reserved`, read by the action).
    */
   releaseReservedForRemoval?: boolean
+  /** The token alone is the key: the same token never books twice, and a different payload under it is refused as a conflict. */
+  tokenBooksOnce?: boolean
 }
 
 export type AppliedStockAdjustment = {
@@ -169,13 +171,16 @@ export async function applyStockAdjustment({
   referenceType,
   referenceId,
   idempotencyToken,
+  tokenBooksOnce,
   releaseReservedForRemoval,
 }: ApplyStockAdjustmentInput): Promise<AppliedStockAdjustment> {
   const isAddition = qty > 0
   // 0tr0/r9y2: content-addressed key from the per-submission token + payload, so an
   // edited resubmit gets a new key (not deduped) and same-key requests always target
   // the same stock row (serialised by the lock below).
-  const idempotencyKey = idempotencyToken
+  const idempotencyKey = idempotencyToken && tokenBooksOnce
+    ? requestOnceStockAdjustmentMovementKey(idempotencyToken)
+    : idempotencyToken
     ? manualStockAdjustmentMovementKey({
         token: idempotencyToken,
         productId,
@@ -212,9 +217,23 @@ export async function applyStockAdjustment({
     if (!idempotencyKey) return null
     const existing = await tx.stockMovement.findUnique({
       where: { idempotencyKey },
-      select: { id: true },
+      select: { id: true, productId: true, fromWarehouseId: true, toWarehouseId: true, qty: true, note: true },
     })
     if (!existing) return null
+    // A token-only key does not carry the content, so compare it with what was booked.
+    if (tokenBooksOnce) {
+      const same = existing.productId === productId
+        && (isAddition ? existing.toWarehouseId : existing.fromWarehouseId) === warehouseId
+        && roundQuantity(toDecimal(existing.qty), 6).equals(roundQuantity(toDecimal(absQty), 6))
+        && (existing.note ?? null) === reasonName
+      if (!same) {
+        const booked = await tx.product.findUnique({ where: { id: existing.productId }, select: { sku: true } })
+        throw new Error(
+          `Conflict: this request was already booked as ${toDecimal(existing.qty).toString()} × ${booked?.sku ?? existing.productId}`
+          + `${existing.note ? ` (${existing.note})` : ''}. Nothing more was booked. Reload the page to see current stock.`,
+        )
+      }
+    }
     const [product, warehouse] = await Promise.all([
       tx.product.findUnique({ where: { id: productId }, select: { sku: true } }),
       tx.warehouse.findUnique({ where: { id: warehouseId }, select: { name: true } }),

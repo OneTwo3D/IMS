@@ -1,6 +1,7 @@
 'use server'
 
 import { isAnotherBindingsReturnsWarehouse, reactivationReturnsWarehouseRefusal, validateWmsReturnsWarehouse, WMS_BINDING_IS_RETURNS_WAREHOUSE_REFUSAL } from '@/lib/domain/inventory/wms-returns-warehouse'
+import { goodsInWarehouseEditRefusal } from '@/lib/domain/inventory/goods-in-warehouse'
 import { loadWmsWriteOffRoute, writeOffRoutesByWarehouseCode } from '@/lib/domain/inventory/wms-write-off-route'
 import { enabledWmsConnectorIds } from '@/lib/connectors/wms/enabled-connector'
 import type { WmsWriteOffRoute } from '@/lib/domain/inventory/wms-unsellable-advice'
@@ -2515,6 +2516,8 @@ export async function saveMintsoftBinding(
   // saves that are not about it leave it out, so a stale value from an open page can never overwrite it). null clears it.
   const returnsWarehouseChange = data.returnsWarehouseId !== undefined
   const nextReturnsWarehouseId = data.returnsWarehouseId ?? null
+  // The returns warehouse this binding will hold after the save: the incoming one, else the stored one.
+  let effectiveReturnsWarehouseId = nextReturnsWarehouseId
   {
     const current = data.id
       ? (await db.externalWmsBinding.findFirst({ where: { id: data.id, connector: 'mintsoft' }, select: { returnsWarehouseId: true, active: true } }))
@@ -2522,6 +2525,7 @@ export async function saveMintsoftBinding(
     // The effective value: the incoming one, else the stored one. Checked when it changes, and again when an inactive binding is (re)activated
     // (the warehouse may have become another binding's main warehouse, or been flagged for sale or sync, while the binding was inactive).
     const effective = returnsWarehouseChange ? nextReturnsWarehouseId : (current?.returnsWarehouseId ?? null)
+    effectiveReturnsWarehouseId = effective
     const reactivating = (data.active ?? true) && current != null && !current.active
     if (effective && (returnsWarehouseChange || reactivating)) {
       const refusal = await validateWmsReturnsWarehouse(db, {
@@ -2535,6 +2539,16 @@ export async function saveMintsoftBinding(
   // The other direction: an active binding's main warehouse cannot be another binding's returns warehouse (saving, and re-activating an inactive binding).
   if ((data.active ?? true) && await isAnotherBindingsReturnsWarehouse(db, data.warehouseId, data.id ?? null)) {
     return { success: false, error: WMS_BINDING_IS_RETURNS_WAREHOUSE_REFUSAL }
+  }
+
+  // An active binding makes its warehouses 3PL-run, which the goods-in warehouse cannot be (a re-activation brings the stored returns warehouse back).
+  if (data.active ?? true) {
+    for (const warehouseId of [data.warehouseId, effectiveReturnsWarehouseId]) {
+      if (!warehouseId) continue
+      const warehouse = await db.warehouse.findUnique({ where: { id: warehouseId }, select: { code: true } })
+      const refusal = await goodsInWarehouseEditRefusal(db, warehouseId, { code: warehouse?.code ?? 'This warehouse', wmsBound: true })
+      if (refusal) return { success: false, error: refusal }
+    }
   }
 
   const connectionId = await ensureMintsoftConnectionId()

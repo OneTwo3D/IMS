@@ -3323,6 +3323,8 @@ model StockTransfer {
   skipWmsGoodsIn  Boolean             @default(false)
   /// The user who set skipWmsGoodsIn (no FK: an audit pointer that must survive user removal).
   skipWmsGoodsInById String?
+  /// Client-supplied idempotency key of a one-step quick move (lib/domain/inventory/quick-move.ts); null for every other transfer.
+  requestKey      String?             @unique @map("request_key")
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 

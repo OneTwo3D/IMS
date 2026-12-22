@@ -36,6 +36,7 @@ import {
 } from '@/lib/tax/generate-missing-tax-rates'
 import { xeroReportTaxType, XERO_REPORT_TAX_TYPES } from '@/lib/connectors/xero/tax-rate-report-type'
 import { clearOtherDefaultReturnWarehouses, isDefaultReturnWarehouseViolation, DEFAULT_RETURN_WAREHOUSE_RACE_MESSAGE, NO_DEFAULT_RETURN_WAREHOUSE_WARNING } from '@/lib/domain/inventory/default-return-warehouse'
+import { goodsInWarehouseEditRefusal } from '@/lib/domain/inventory/goods-in-warehouse'
 import { isQuarantineWarehouseType, listQuarantineWarehouseIssues, loadQuarantineBlockers, quarantineLeaveRefusal, quarantineTypeChangeRefusal, quarantineWarehouseSettingsRefusal, readReturnConditionCheckEnabled, type QuarantineWarehouseIssue } from '@/lib/domain/inventory/quarantine-warehouse'
 import {
   effectiveTaxRateFromComponents,
@@ -1604,6 +1605,8 @@ export async function updateWarehouse(
       const crossesQuarantine = (type: string | undefined): boolean => type != null && isQuarantineWarehouseType(type) !== isQuarantineWarehouseType(data.type)
       const before = await tx.warehouse.findUnique({ where: { id }, select: { type: true, defaultReturnWarehouse: true, active: true } })
       const beforeFlags = before
+      const goodsInRefusal = await goodsInWarehouseEditRefusal(tx, id, data)
+      if (goodsInRefusal) throw new WarehouseSettingsRefusal(goodsInRefusal)
       if (crossesQuarantine(before?.type)) {
         await tx.$queryRaw`SELECT id FROM warehouses WHERE id = ${id} FOR NO KEY UPDATE`
         const current = await tx.warehouse.findUnique({ where: { id }, select: { type: true } })
@@ -1691,6 +1694,9 @@ export async function deleteWarehouse(
     ])
 
     const hasData = stocks + movements + poCount + soCount + allocations > 0
+
+    const goodsInRefusal = await goodsInWarehouseEditRefusal(db, id, { code: 'This warehouse', active: false })
+    if (goodsInRefusal) return { success: false, error: goodsInRefusal }
 
     if (hasData) {
       // Deactivate instead of delete

@@ -21,6 +21,7 @@ import { hasPermission, type Permission } from '@/lib/permissions'
 import { getSidebarAnalyticsChildren } from '@/lib/sidebar/analytics-access'
 
 const STOCK_CONTROL_CHILDREN = [
+  { href: '/stock-control/goods-in', label: 'Goods in' },
   { href: '/stock-control/stock-adjustments', label: 'Stock Adjustments' },
   { href: '/stock-control/transfers',  label: 'Warehouse Transfers' },
   { href: '/stock-control/stock-counts', label: 'Stock Counts' },
