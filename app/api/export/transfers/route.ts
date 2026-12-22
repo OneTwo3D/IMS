@@ -20,7 +20,7 @@ export async function GET(req: NextRequest) {
     include: {
       fromWarehouse: { select: { code: true } },
       toWarehouse: { select: { code: true } },
-      lines: { select: { sku: true, productName: true, qty: true, qtyReceived: true } },
+      lines: { select: { sku: true, productName: true, qty: true } },
     },
     take: 5000,
   })

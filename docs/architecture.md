@@ -479,6 +479,14 @@ Report CSV exports keep the first CSV row as the data header and avoid repeating
 
 The registries (`lib/connectors/shopping-registry.ts`, `lib/connectors/accounting-registry.ts`) hold one shopping connector, WooCommerce, and one accounting connector, Xero; the WMS boundary (`lib/connectors/wms/`) has one implementation, Mintsoft. The QuickBooks, Shopify and ShipHero connectors have been removed from the build: the QuickBooks and Shopify code is archived under `archive/connectors/` (see its README) and ShipHero is kept by git tag only (`archive/shiphero-connector`). Forward migrations (`20261122140000_purge_retired_accounting_settings`, `20261126120000_purge_retired_storefront_wms_settings`) delete the settings rows they left behind. Historical rows in other tables whose `connector` names a retired connector are left in place and read through the generic unregistered-connector paths.
 
+**A stored QuickBooks token is not purged, and no screen lists or revokes it** (**Disconnect** acts on Xero only). An install that once connected QuickBooks may still hold its refresh token in `accounting_tokens`. Remove it by hand:
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "DELETE FROM accounting_tokens WHERE connector = 'quickbooks';"
+```
+
+`DELETE 0` means there was none. This removes only the copy IMS holds: also disconnect the app from the company in Intuit, which is what revokes the token.
+
 ### Xero
 
 Xero integration is implemented as a modular connector in `lib/connectors/xero/`, fully independent of any shopping channel module.

@@ -4,6 +4,7 @@ import { MintsoftClient } from './mintsoft-client'
 import type { MintsoftDashboardData } from '@/app/actions/mintsoft-sync'
 import type { WmsSyncDashboardData } from '@/app/actions/wms-sync'
 import type { WmsConnectorId } from '@/lib/connectors/wms/types'
+import { WMS_CONNECTOR_LABELS } from '@/lib/connectors/wms/labels'
 import { ambiguousWmsConnectorReason } from '@/lib/connectors/wms/enabled-connector'
 
 /**
@@ -65,7 +66,7 @@ export type WmsConnectorPanel = {
 
 export const WMS_PANELS: Record<WmsConnectorId, WmsConnectorPanel> = {
   mintsoft: {
-    label: 'Mintsoft',
+    label: WMS_CONNECTOR_LABELS.mintsoft,
     description: 'Bind Mintsoft warehouses, store credentials, and stage WMS callbacks',
     // eslint-disable-next-line @next/next/no-img-element
     logo: <img src="/images/mintsoft.svg" alt="Mintsoft" className="h-8 object-contain" />,
