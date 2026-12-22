@@ -14,6 +14,10 @@ loaded_port() {
 }
 port="$(sed -E 's#^http://[^:/]+:([0-9]+).*#\1#' <<< "$url")"
 if [ "$port" = 3000 ]; then
+  if [ -e "$STUB/front_hang" ]; then   # a front that never answers: the probe takes its whole --max-time of fake clock
+    max=0; args=("$@"); for ((i = 0; i < $#; i++)); do [ "${args[i]}" != --max-time ] || max="${args[i + 1]}"; done
+    sleep "$max"; exit 28
+  fi
   port="$(loaded_port)"
   case " $* " in *" -sI "*|*" -I "*)
     if [ -e "$STUB/no_header" ]; then exit 0; fi

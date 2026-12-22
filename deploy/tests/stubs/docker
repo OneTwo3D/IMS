@@ -26,9 +26,19 @@ case "${1:-}" in
       *Config.Image*) echo "$image" ;;
       *State.Running*) if [ "$(sed -n 's/^running=//p' "$cdir/$name")" = 1 ]; then echo true; else echo false; fi ;;
     esac ;;
-  exec) # the scanner probe: `exec <c> printenv FILE_SCAN_MODE` answers from $STUB/scan_mode; `exec <c> node -e <js>` fails when $STUB/scan_fail exists
-    if [ "${3:-}" = printenv ]; then [ -s "$STUB/scan_mode" ] && cat "$STUB/scan_mode" || exit 1
-    elif [ "${3:-}" = node ]; then echo "SCAN-PROBE $2" >> "$STUB/calls.log"; [ ! -e "$STUB/scan_fail" ]
+  exec) # `exec <c> node -e <js>` in a container whose FILE_SCAN_MODE is $STUB/scan_mode (no file = unset); fails when $STUB/exec_fail exists.
+    # The scanner probe itself only fails when $STUB/scan_fail exists, unless $STUB/scan_real asks for the real script (with $STUB/container_env).
+    [ ! -e "$STUB/exec_fail" ] || exit 1
+    if [ "${3:-}" = node ]; then
+      if [[ "${5:-}" == *spawnSync* ]]; then
+        echo "SCAN-PROBE $2" >> "$STUB/calls.log"
+        [ -e "$STUB/scan_real" ] || { [ ! -e "$STUB/scan_fail" ]; exit; }
+      fi
+      unset FILE_SCAN_MODE FILE_SCAN_COMMAND FILE_SCAN_COMMAND_ARGV FILE_SCAN_TIMEOUT_MS
+      if [ -f "$STUB/scan_mode" ]; then FILE_SCAN_MODE="$(cat "$STUB/scan_mode")"; export FILE_SCAN_MODE; fi
+      # shellcheck disable=SC1091
+      if [ -f "$STUB/container_env" ]; then set -a; . "$STUB/container_env"; set +a; fi
+      exec node -e "$5"
     fi ;;
   rm) for a in "${@:2}"; do case "$a" in -*) ;; *) rm -f "$cdir/$a" ;; esac; done ;;
   stop|start)
