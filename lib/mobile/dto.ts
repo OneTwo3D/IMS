@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { effectiveLineEta } from '@/lib/domain/purchasing/line-eta'
 import { loadPurchaseOrderLineOutstandingQty, requirePoLineOutstandingQty } from '@/lib/domain/inventory/po-line-landed-quantity'
 import type { PurchaseOrderStatus } from '@/app/generated/prisma/client'
+import type { StockCountKindValue } from '@/lib/domain/inventory/stock-count-plan'
 
 /**
  * The scanner API's response shapes (docs/mobile-api.md). The app is built against these exact keys, and none of them carries
@@ -33,7 +34,22 @@ export type Meta = {
   goodsInWarehouseId: string | null
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
+  stockCounts: true
 }
+
+/** Stock counts are BLIND: no expected quantity, variance, cost or value is in any of these shapes. */
+export type CountWarehouse = { id: string; code: string; name: string }
+export type CountSummary = {
+  id: string
+  reference: string
+  warehouse: CountWarehouse
+  kind: StockCountKindValue
+  createdAt: string
+  lines: number
+  counted: number
+}
+export type CountItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; countedQty: string | null }
+export type CountDetail = CountSummary & { open: boolean; items: CountItem[] }
 
 export type ExpectedPo = {
   id: string
@@ -180,8 +196,8 @@ async function loadPos(where: NonNullable<Parameters<typeof db.purchaseOrder.fin
 }
 
 /** Warehouses run by an external WMS (an active binding, its returns warehouse too). The scanner does not receive into them. */
-export async function externalWmsWarehouseIds(): Promise<string[]> {
-  const bindings = await db.externalWmsBinding.findMany({ where: { active: true }, select: { warehouseId: true, returnsWarehouseId: true } })
+export async function externalWmsWarehouseIds(client: Pick<typeof db, 'externalWmsBinding'> = db): Promise<string[]> {
+  const bindings = await client.externalWmsBinding.findMany({ where: { active: true }, select: { warehouseId: true, returnsWarehouseId: true } })
   return bindings.flatMap((b) => [b.warehouseId, ...(b.returnsWarehouseId ? [b.returnsWarehouseId] : [])])
 }
 

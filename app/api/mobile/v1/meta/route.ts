@@ -24,5 +24,6 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     goodsInWarehouseId: goodsIn?.id ?? null,
     moveTargets,
     scrapReasons,
+    stockCounts: true,
   }
 })
