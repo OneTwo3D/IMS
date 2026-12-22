@@ -73,7 +73,7 @@ import { WC_PRODUCT_PUSH_RECORD_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
 import { runWithWcAttemptFence } from '../attempt-fence'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
 import type { WcFullProduct, WcVariation, SyncResult } from './types'
-import { storeWcProductContent, storeWcVariationContentBatch } from './product-content'
+import { releaseRemovedWcImage, storeWcProductContent, storeWcVariationContentBatch } from './product-content'
 
 const WEBHOOK_PRIMARY_FRESH_MS = 24 * 60 * 60 * 1000
 const MANUAL_PRODUCT_SYNC_JOB_KEY = 'manual_wc_product_sync_job'
@@ -530,7 +530,9 @@ async function runManualWcProductSync(progress: ManualProductSyncProgress) {
   progress.permanentErrors = result.permanentErrors
   progress.updatedAt = new Date().toISOString()
 
-  const totalProducts = progress.totalProducts || (result.synced + result.skipped)
+  // The stated total is taken before the walk; re-attempted blocked products and products created meanwhile are not in it.
+  const totalProducts = Math.max(progress.totalProducts, result.synced + result.skipped + result.permanentErrors.length)
+  progress.totalProducts = totalProducts
   if (totalProducts > 0) {
     const parts = [`Imported ${result.synced} of ${totalProducts} product(s)`]
     if (result.skipped > 0) parts.push(`${result.skipped} skipped`)
@@ -1134,6 +1136,9 @@ export async function syncWcProductToIms(
             customs.cleared,
           )
 
+          // `images: []` is WooCommerce saying the product has no picture; a payload without the field says nothing.
+          const imageRemoved = await releaseRemovedWcImage(tx, existing, Array.isArray(wcProduct.images) && wcProduct.images.length === 0)
+
           /**
            * The parent row's UPDATE, as a function of the structural decision (o3d-y89x r3).
            *
@@ -1147,7 +1152,7 @@ export async function syncWcProductToIms(
             const updateData: Record<string, unknown> = {
               name: wcProduct.name,
               description: description || existing.description,
-              imageUrl: imageUrl ?? existing.imageUrl,
+              imageUrl: imageRemoved ? null : imageUrl ?? existing.imageUrl,
               weight: weight ?? existing.weight,
               depthCm: depthCm ?? existing.depthCm,
               widthCm: widthCm ?? existing.widthCm,
@@ -2137,10 +2142,12 @@ async function applyVariations(
         })
       }
 
+      // `image: null` is WooCommerce saying the variation has no picture; a payload without the field says nothing.
+      const imageRemoved = await releaseRemovedWcImage(tx, existing, v.image === null && imageUrl === null)
       const updateData: Record<string, unknown> = {
         name: variantName,
         description: description || existing.description,
-        imageUrl: imageUrl ?? existing.imageUrl,
+        imageUrl: imageRemoved ? null : imageUrl ?? existing.imageUrl,
         weight: weight ?? existing.weight,
         depthCm: depthCm ?? existing.depthCm,
         widthCm: widthCm ?? existing.widthCm,
@@ -2849,7 +2856,8 @@ export async function syncAllWcProducts(
     const { data, totalPages: tp, totalItems, error } = await wcFetch('/products', params, pageCreds)
     if (error) return { rows: null, error }
     totalPages = tp
-    if (totalItems > 0) totalProducts = totalItems
+    // Only the FIRST request covers the whole set: every later keyset, window or probe request counts only what is left of it.
+    if (page === 1 && totalItems > 0) totalProducts = totalItems
     const rows = data as WcFullProduct[]
     if (rows.length > 0 && totalProducts === 0) totalProducts = rows.length
     if (rows.length > 0) await reportProgress('Importing WooCommerce products...')

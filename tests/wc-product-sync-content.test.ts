@@ -208,6 +208,13 @@ const productContentDelegate = {
     state.contentReads += 1
     return state.contents.filter((row) => where.productId.in.includes(row.productId as string))
   },
+  update: async ({ where, data }: { where: { productId: string }; data: Row }) => {
+    state.contentWrites += 1
+    const row = state.contents.find((candidate) => candidate.productId === where.productId)
+    if (!row) throw new Error(`no content for ${where.productId}`)
+    Object.assign(row, data)
+    return row
+  },
   upsert: async ({ where, create, update }: { where: { productId: string }; create: Row; update: Row }) => {
     state.contentWrites += 1
     const row = state.contents.find((candidate) => candidate.productId === where.productId)
@@ -372,7 +379,7 @@ test('inbound: a field WooCommerce sends EMPTY is kept, not cleared', async () =
   resetState()
   failVariationsPage = 0
   const first = await syncWcProductToIms(productWithContent())
-  const emptied = await syncWcProductToIms(productWithContent({ short_description: '', description: '', images: [] }))
+  const emptied = await syncWcProductToIms(productWithContent({ short_description: '', description: '', images: undefined }))
   // The precondition that makes the arm mean something: the second import REACHED the update path and succeeded.
   assert.equal(first.success && emptied.success, true, `both imports must succeed: ${first.error ?? emptied.error}`)
   const content = contentFor('SIMPLE-1')!
@@ -454,6 +461,73 @@ test('inbound: a variation that ALREADY exists in IMS (the update branch, not th
     assert.equal(variantContent?.longDescription, 'Existing variant text')
   } finally {
     page.description = ''
+    page.images = []
+  }
+})
+
+const A = 'https://shop.example.test/a.jpg'
+const HAND = 'https://cdn.example.test/hand.jpg'
+
+test('image removal: a parent image that came from WooCommerce is cleared on `images: []`, kept when the field is left out', async () => {
+  const syncWcProductToIms = await loadSync()
+  resetState()
+  failVariationsPage = 0
+  await syncWcProductToIms(productWithContent())
+  assert.equal(findProductBySku('SIMPLE-1')!.imageUrl, A)
+
+  await syncWcProductToIms(productWithContent({ images: undefined }))
+  assert.equal(findProductBySku('SIMPLE-1')!.imageUrl, A, 'an omitted field is not a removal')
+
+  const removed = await syncWcProductToIms(productWithContent({ images: [] }))
+  assert.equal(removed.success, true, `removal import failed: ${removed.error}`)
+  assert.equal(findProductBySku('SIMPLE-1')!.imageUrl, null)
+  assert.equal((contentFor('SIMPLE-1')!.images as unknown[]).length, 0)
+
+  // The same address typed into IMS afterwards is IMS's own, not WooCommerce's.
+  findProductBySku('SIMPLE-1')!.imageUrl = A
+  await syncWcProductToIms(productWithContent({ images: [] }))
+  assert.equal(findProductBySku('SIMPLE-1')!.imageUrl, A)
+})
+
+test('image removal: an image set by hand in IMS survives `images: []`, with or without an earlier WooCommerce picture', async () => {
+  const syncWcProductToIms = await loadSync()
+  for (const firstImages of [[{ id: 5, src: A }], []]) {
+    resetState()
+    failVariationsPage = 0
+    await syncWcProductToIms(productWithContent({ images: firstImages as never }))
+    findProductBySku('SIMPLE-1')!.imageUrl = HAND
+    await syncWcProductToIms(productWithContent({ images: [] }))
+    assert.equal(findProductBySku('SIMPLE-1')!.imageUrl, HAND)
+  }
+})
+
+test('image removal: a variation clears its WooCommerce image on `image: null` only, and keeps a hand-set one', async () => {
+  const syncWcProductToIms = await loadSync()
+  resetState()
+  failVariationsPage = 0
+  const page = VARIATION_PAGES['1']![0]!
+  const src = 'https://shop.example.test/red.jpg'
+  try {
+    // A wc/v3 variation carries `image` and no `images` list.
+    delete page.images
+    page.image = { id: 31, src }
+    await syncWcProductToIms(variableProduct())
+    assert.equal(findProductBySku('VAR-1')!.imageUrl, src)
+
+    delete page.image
+    await syncWcProductToIms(variableProduct())
+    assert.equal(findProductBySku('VAR-1')!.imageUrl, src, 'an omitted field is not a removal')
+
+    page.image = null
+    const removed = await syncWcProductToIms(variableProduct())
+    assert.equal(removed.success, true, `removal import failed: ${removed.error}`)
+    assert.equal(findProductBySku('VAR-1')!.imageUrl, null)
+
+    findProductBySku('VAR-1')!.imageUrl = HAND
+    await syncWcProductToIms(variableProduct())
+    assert.equal(findProductBySku('VAR-1')!.imageUrl, HAND)
+  } finally {
+    delete page.image
     page.images = []
   }
 })

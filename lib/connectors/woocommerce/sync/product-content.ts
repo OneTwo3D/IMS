@@ -11,6 +11,7 @@
 import {
   normalizeContentText,
   normalizeImageRefs,
+  normalizeImageUrl,
   type ProductContentSnapshot,
 } from '@/lib/domain/product-content/snapshot'
 import { applyIncomingProductContent, applyIncomingProductContentBatch, type ApplyContentResult } from '@/lib/domain/product-content/store'
@@ -31,6 +32,25 @@ export function extractWcContent(source: WcContentSource): ProductContentSnapsho
     longDescription: normalizeContentText(source.description),
     images: normalizeImageRefs(Array.isArray(source.images) ? source.images : source.image && typeof source.image === 'object' ? [source.image] : source.images),
   }
+}
+
+/**
+ * WooCommerce has explicitly removed a product's picture: is the one IMS shows the one WooCommerce gave it? Only the
+ * stored content snapshot can say so (its first picture is the one the import writes to `imageUrl`); a URL typed or
+ * imported into IMS differs from it, and a product with no snapshot proves nothing, so both keep their image.
+ * On a yes, the snapshot's pictures are forgotten too, so the same URL entered in IMS later is IMS's own.
+ */
+export async function releaseRemovedWcImage(
+  tx: Prisma.TransactionClient,
+  product: { id: string; imageUrl: string | null },
+  removed: boolean,
+): Promise<boolean> {
+  if (!removed || !product.imageUrl) return false
+  const content = await tx.productContent.findUnique({ where: { productId: product.id } })
+  const first = Array.isArray(content?.images) ? (content.images[0] as { url?: unknown } | undefined) : undefined
+  if (!first || first.url !== normalizeImageUrl(product.imageUrl)) return false
+  await tx.productContent.update({ where: { productId: product.id }, data: { images: [], imagesChangedAt: new Date() } })
+  return true
 }
 
 function sourceModifiedAt(source: WcContentSource): Date | undefined {

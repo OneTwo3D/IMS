@@ -62,6 +62,25 @@ test('inventoryLedgerReferenceHref maps source references to drill-through URLs'
   assert.equal(inventoryLedgerReferenceHref('ProductionOrder', 'mo-1'), '/manufacturing/mo-1')
   assert.equal(inventoryLedgerReferenceHref('StockTransfer', 'trf-1'), null)
   assert.equal(inventoryLedgerReferenceHref('Unknown', 'x'), null)
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1'), null)
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER', sourceId: 'trf-1' }), '/stock-control/transfers#transfer-trf-1')
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'PURCHASE_ORDER', sourceId: 'po-1' }), '/purchase-orders/po-1')
+  assert.equal(inventoryLedgerReferenceHref('WmsAsnMap', 'asn-1', { sourceType: 'STOCK_TRANSFER_LINE', sourceId: 'line-1' }), null)
+})
+
+test('getStockMovementLedgerReport links a WMS-booked transfer receipt to its transfer', async () => {
+  const product = { id: 'p1', sku: 'SKU-1', name: 'Widget', stockUnit: 'ea' }
+  const warehouse = { code: 'MAIN', name: 'Main' }
+  const client = {
+    ...movementClient([
+      { id: 'm1', type: 'TRANSFER_IN', productId: 'p1', product, fromWarehouseId: null, toWarehouseId: 'w1', fromWarehouse: null, toWarehouse: warehouse, qty: new Prisma.Decimal(1), unitCostBase: null, totalValueBase: null, referenceType: 'WmsAsnMap', referenceId: 'asn-1', note: null, createdAt: new Date('2026-01-01T00:00:00Z') },
+    ]),
+    wmsAsnMap: { async findMany() { return [{ id: 'asn-1', sourceType: 'STOCK_TRANSFER', sourceId: 'trf-1' }] } },
+  } as never
+
+  const report = await getStockMovementLedgerReport({}, { client })
+
+  assert.equal(report.rows[0]!.referenceHref, '/stock-control/transfers#transfer-trf-1')
 })
 
 function matchesWhere(row: Record<string, unknown>, where: Record<string, unknown> | undefined): boolean {

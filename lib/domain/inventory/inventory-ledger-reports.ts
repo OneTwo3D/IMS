@@ -77,7 +77,7 @@ type InventoryLedgerFilterParseOptions = {
 // `wmsAsnLineMap` is here because the transfer report's received column is a LANDED
 // quantity, and landed counts the WMS alignment credit on the line's ASN rows as well
 // as `qtyReceived` (o3d-zzgp). A test client that omits it no longer type-checks.
-type InventoryLedgerReportClient = Pick<typeof db, 'stockMovement' | 'adjustmentReason' | 'product' | 'stockTransfer' | 'stockTransferLine' | 'stockCount' | 'stockCountLine' | 'wmsAsnLineMap'>
+type InventoryLedgerReportClient = Pick<typeof db, 'stockMovement' | 'adjustmentReason' | 'product' | 'stockTransfer' | 'stockTransferLine' | 'stockCount' | 'stockCountLine' | 'wmsAsnLineMap' | 'wmsAsnMap'>
 
 type InventoryLedgerReportOptions = {
   paginate?: boolean
@@ -337,9 +337,21 @@ export function movementDirection(row: MovementEvidence): 'in' | 'out' | 'neutra
   return 'neutral'
 }
 
-export function inventoryLedgerReferenceHref(referenceType: string | null, referenceId: string | null): string | null {
+/** What a `WmsAsnMap` reference stands for: the document the warehouse ASN was raised for. */
+export type AsnReferenceSource = { sourceType: string; sourceId: string }
+
+export function inventoryLedgerReferenceHref(
+  referenceType: string | null,
+  referenceId: string | null,
+  asnSource?: AsnReferenceSource,
+): string | null {
   if (!referenceType || !referenceId) return null
   switch (referenceType) {
+    case 'WmsAsnMap':
+      // A line-level source holds a line id, which no page is addressed by.
+      if (asnSource?.sourceType === 'STOCK_TRANSFER') return `/stock-control/transfers#transfer-${asnSource.sourceId}`
+      if (asnSource?.sourceType === 'PURCHASE_ORDER') return `/purchase-orders/${asnSource.sourceId}`
+      return null
     case 'PurchaseOrder':
       return `/purchase-orders/${referenceId}`
     case 'SalesOrder':
@@ -488,7 +500,7 @@ function mapMovementRow(row: {
   referenceType: string | null
   referenceId: string | null
   note: string | null
-}): InventoryLedgerReportRow {
+}, asnSources: ReadonlyMap<string, AsnReferenceSource>): InventoryLedgerReportRow {
   const warehouse = movementWarehouse(row)
   const signedQty = signedMovementQty(row)
   const signedValue = signedMovementValue(row)
@@ -511,7 +523,7 @@ function mapMovementRow(row: {
     referenceType: row.referenceType,
     referenceId: row.referenceId,
     referenceLabel: movementReferenceLabel(row.referenceType, row.referenceId),
-    referenceHref: inventoryLedgerReferenceHref(row.referenceType, row.referenceId),
+    referenceHref: inventoryLedgerReferenceHref(row.referenceType, row.referenceId, asnSources.get(row.referenceId ?? '')),
     note: row.note,
   }
 }
@@ -548,10 +560,16 @@ export async function getStockMovementLedgerReport(
     ? await movementTotals(client, movementWhere(filters, { lt: businessDayWindow(from, from).gte }))
     : { qty: ZERO, valueBase: ZERO }
 
+  const asnIds = [...new Set(rows.flatMap((row) => (row.referenceType === 'WmsAsnMap' && row.referenceId ? [row.referenceId] : [])))]
+  const asns = asnIds.length > 0
+    ? await client.wmsAsnMap.findMany({ where: { id: { in: asnIds } }, select: { id: true, sourceType: true, sourceId: true } })
+    : []
+  const asnSources = new Map<string, AsnReferenceSource>(asns.map((asn) => [asn.id, asn]))
+
   const costVisible = filters.includeCost === true
   return {
     rows: rows.map((row) => {
-      const mapped = mapMovementRow(row)
+      const mapped = mapMovementRow(row, asnSources)
       if (costVisible) return mapped
       const { unitCostBase: _unitCostBase, totalValueBase: _totalValueBase, signedValueBase: _signedValueBase, ...rest } = mapped
       return rest
