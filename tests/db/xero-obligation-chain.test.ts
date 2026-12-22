@@ -205,3 +205,40 @@ test('A parent of the right type from another reference or another connector bre
     }
   })
 })
+
+/**
+ * THE REVIVAL OF A FAILED FOLLOW-UP. The enqueue asks the hold on the payload the revived row would carry, with the dated ancestor's time.
+ * Without that time every follow-up reads as undated: the FAILED row would be left behind and the follow-up queued again as a second row.
+ */
+test('A FAILED BILL_ATTACHMENT or WC_INVOICE_NOTE is revived in place under the hold, judged by its dated parent chain', { skip }, async (t) => {
+  const d = await deps()
+  const ref = `OBLCHAIN-${randomUUID()}`
+  const refs = { bill: `${ref}-rb`, note: `${ref}-rn` }
+  t.after(async () => { await cleanup(d.db, ref) })
+  const origin = (payload: unknown) => ({ from: 'postedRow' as const, record: { payload, connectionProvenance: null } })
+
+  await withSettings(d.db, async () => {
+    const bill = await postedParent(d, 'PURCHASE_INVOICE', 'PurchaseInvoice', refs.bill, '2026-05-30')
+    const invoice = await postedParent(d, 'SALES_INVOICE', 'SalesOrder', refs.note, '2026-05-30')
+    await withEnv({}, () => d.enqueueFollowUpSyncLog('INVOICE_PDF', 'SalesOrder', refs.note, { accountingInvoiceId: 'xero-inv', referenceId: refs.note, invoiceNumber: 'INV-1', sourceEntryId: invoice.id }, origin(invoice.payload)))
+    const pdf = await d.db.accountingSyncLog.findFirst({ where: { referenceId: refs.note, type: 'INVOICE_PDF' }, select: { id: true, payload: true } })
+    assert.ok(pdf, 'precondition: the real enqueue code created the INVOICE_PDF row')
+
+    const cases = [
+      { type: 'BILL_ATTACHMENT', referenceType: 'PurchaseInvoice', referenceId: refs.bill, payload: { accountingInvoiceId: 'xero-bill', supplierInvoicePath: '/uploads/x.pdf', sourceEntryId: bill.id }, parent: bill.payload },
+      { type: 'WC_INVOICE_NOTE', referenceType: 'SalesOrder', referenceId: refs.note, payload: { referenceId: refs.note, sourceEntryId: pdf!.id }, parent: pdf!.payload },
+    ] as const
+    for (const c of cases) {
+      const enqueue = () => withEnv(LIVE_ENV, () => d.enqueueFollowUpSyncLog(c.type, c.referenceType, c.referenceId, c.payload, origin(c.parent)))
+      const rows = () => d.db.accountingSyncLog.findMany({ where: { referenceId: c.referenceId, type: c.type }, select: { id: true, status: true } })
+      await enqueue()
+      const [queued] = await rows()
+      assert.equal(queued?.status, 'PENDING', `precondition: the ${c.type} was queued`)
+      // A row that was claimed once and failed.
+      await d.db.accountingSyncLog.update({ where: { id: queued!.id }, data: { status: 'FAILED', attemptRevision: 1, errorMessage: 'boom' } })
+
+      await enqueue()
+      assert.deepEqual(await rows(), [{ id: queued!.id, status: 'PENDING' }], `${c.type}: the FAILED row itself is revived, and no second row is queued`)
+    }
+  })
+})
