@@ -7,19 +7,18 @@
 // the request; our one custom inline script (the theme script in app/layout.tsx)
 // reads the nonce from the `x-nonce` header.
 //
-// Rollout safety: CSP_MODE defaults to `report-only`, which emits
-// `Content-Security-Policy-Report-Only` — violations are reported but nothing is
-// blocked, so shipping this cannot break the app. Flip to `enforce` (a
-// build-time env, like other Next middleware env) only after confirming there
-// are no violations in the browser console on a representative set of pages.
+// The policy is ENFORCED unless an operator opts out: CSP_MODE=report-only emits
+// `Content-Security-Policy-Report-Only` (the browser logs violations and blocks
+// nothing) and CSP_MODE=off emits no policy. Any other value enforces, so a typo
+// cannot switch the protection off. CSP_MODE is read at runtime.
 
 export type CspMode = 'enforce' | 'report-only' | 'off'
 
 export function getCspMode(env: { CSP_MODE?: string } = process.env as { CSP_MODE?: string }): CspMode {
   const value = (env.CSP_MODE ?? '').trim().toLowerCase()
-  if (value === 'enforce') return 'enforce'
   if (value === 'off') return 'off'
-  return 'report-only'
+  if (value === 'report-only') return 'report-only'
+  return 'enforce'
 }
 
 /** 128-bit base64 nonce using the Web Crypto API (available in the edge runtime). */
@@ -61,16 +60,22 @@ export function errorTrackingOriginFromDsn(dsn: string | undefined): string | nu
   }
 }
 
+/** The distinct https origins of the given DSNs (unset and invalid ones are dropped). */
+export function errorTrackingOriginsFromDsns(dsns: ReadonlyArray<string | undefined>): string[] {
+  const origins = dsns.map(errorTrackingOriginFromDsn).filter((origin): origin is string => origin !== null)
+  return [...new Set(origins)]
+}
+
 export type BuildCspOptions = {
-  /** Origin the browser SDK reports errors to (see `errorTrackingOriginFromDsn`) — added to connect-src. */
-  errorTrackingOrigin?: string | null
+  /** Origins errors are reported to (see `errorTrackingOriginsFromDsns`) — added to connect-src. */
+  errorTrackingOrigins?: readonly string[]
 
   /** Cloudflare Turnstile is configured (login widget) — allow its iframe + telemetry origin. */
   turnstileEnabled?: boolean
 }
 
 export function buildCsp(nonce: string, isDev: boolean, options: BuildCspOptions = {}): string {
-  const { turnstileEnabled = false, errorTrackingOrigin = null } = options
+  const { turnstileEnabled = false, errorTrackingOrigins = [] } = options
 
   // script-src uses nonce + strict-dynamic: a CSP3 browser IGNORES host
   // allowlists here, so the nonce'd next/script loader (e.g. Turnstile api.js)
@@ -81,7 +86,7 @@ export function buildCsp(nonce: string, isDev: boolean, options: BuildCspOptions
   const connectSrc = ["'self'"]
   if (isDev) connectSrc.push('ws:', 'wss:')
   if (turnstileEnabled) connectSrc.push(TURNSTILE_ORIGIN)
-  if (errorTrackingOrigin) connectSrc.push(errorTrackingOrigin)
+  connectSrc.push(...errorTrackingOrigins)
 
   // Turnstile renders its challenge in an iframe from its origin; otherwise no
   // framing is allowed.

@@ -4,6 +4,7 @@ import { Inter } from 'next/font/google'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { AuthSessionProvider } from '@/components/providers/session-provider'
 import { ThemeProvider } from '@/components/providers/theme-provider'
+import { errorTrackingHtmlAttributes, readRuntimeBrowserErrorTracking } from '@/lib/observability/browser-error-tracking'
 import './globals.css'
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-sans' })
@@ -19,8 +20,10 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // CSP nonce set per-request by proxy.ts; applied to the inline theme script
   // below so it is allowed under the strict-dynamic script-src policy.
   const nonce = (await headers()).get('x-nonce') ?? undefined
+  // Read per request so a prebuilt image picks up the DSN from its runtime environment.
+  const errorTracking = errorTrackingHtmlAttributes(readRuntimeBrowserErrorTracking())
   return (
-    <html lang="en" className={inter.variable} suppressHydrationWarning>
+    <html lang="en" className={inter.variable} suppressHydrationWarning {...errorTracking}>
       <head>
         {/* Blocking theme script — runs before first paint to prevent FOUC.
             Reads the stored theme from localStorage and applies the `dark`

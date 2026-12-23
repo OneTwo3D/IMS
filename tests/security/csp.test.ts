@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildCsp, cspHeaderName, errorTrackingOriginFromDsn, generateNonce, getCspMode } from '@/lib/security/csp'
+import { buildCsp, cspHeaderName, errorTrackingOriginFromDsn, errorTrackingOriginsFromDsns, generateNonce, getCspMode } from '@/lib/security/csp'
 
-test('getCspMode defaults to report-only and parses explicit modes', () => {
-  assert.equal(getCspMode({}), 'report-only')
-  assert.equal(getCspMode({ CSP_MODE: '' }), 'report-only')
-  assert.equal(getCspMode({ CSP_MODE: 'nonsense' }), 'report-only')
+test('getCspMode enforces unless report-only or off is chosen explicitly', () => {
+  assert.equal(getCspMode({}), 'enforce')
+  assert.equal(getCspMode({ CSP_MODE: '' }), 'enforce')
+  assert.equal(getCspMode({ CSP_MODE: 'nonsense' }), 'enforce')
   assert.equal(getCspMode({ CSP_MODE: 'enforce' }), 'enforce')
-  assert.equal(getCspMode({ CSP_MODE: ' ENFORCE ' }), 'enforce')
+  assert.equal(getCspMode({ CSP_MODE: 'report-only' }), 'report-only')
+  assert.equal(getCspMode({ CSP_MODE: ' Report-Only ' }), 'report-only')
   assert.equal(getCspMode({ CSP_MODE: 'off' }), 'off')
 })
 
@@ -77,12 +78,25 @@ test('errorTrackingOriginFromDsn derives an https origin only', () => {
 test('buildCsp adds the error-tracking origin to connect-src only when provided', () => {
   const baseline = buildCsp('n', false)
   // Unset (or invalid DSN -> null): the policy is byte-for-byte unchanged
-  assert.equal(buildCsp('n', false, { errorTrackingOrigin: errorTrackingOriginFromDsn(undefined) }), baseline)
-  assert.equal(buildCsp('n', false, { errorTrackingOrigin: errorTrackingOriginFromDsn('http://k@h.test/1') }), baseline)
+  assert.equal(buildCsp('n', false, { errorTrackingOrigins: errorTrackingOriginsFromDsns([undefined]) }), baseline)
+  assert.equal(buildCsp('n', false, { errorTrackingOrigins: errorTrackingOriginsFromDsns(['http://k@h.test/1']) }), baseline)
 
-  const on = buildCsp('n', false, { errorTrackingOrigin: errorTrackingOriginFromDsn('https://k@errors.example.test/4') })
+  const on = buildCsp('n', false, { errorTrackingOrigins: errorTrackingOriginsFromDsns(['https://k@errors.example.test/4']) })
   assert.match(on, /connect-src [^;]*https:\/\/errors\.example\.test(;|\s|$)/)
   // only connect-src gains it
   assert.doesNotMatch(on, /script-src [^;]*errors\.example\.test/)
   assert.doesNotMatch(on, /frame-src [^;]*errors\.example\.test/)
+})
+
+test('errorTrackingOriginsFromDsns keeps each distinct https origin once', () => {
+  assert.deepEqual(
+    errorTrackingOriginsFromDsns([
+      'https://a@errors.example.test/4',
+      undefined,
+      'https://b@errors.example.test/5',
+      'https://c@other.example.test/1',
+      'http://d@plain.example.test/1',
+    ]),
+    ['https://errors.example.test', 'https://other.example.test'],
+  )
 })

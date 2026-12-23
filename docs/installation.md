@@ -1150,7 +1150,8 @@ historical `/uploads/avatars/*` path and rotate a `?t=` cache-busting query
 string on upload; configure any CDN in front of avatar assets to include query
 strings in its cache key.
 
-Invoice PDF scanning is disabled by default. Set `FILE_SCAN_MODE=command` and
+Upload malware scanning is off unless configured (the production container template, `deploy/host/ims.env.template`,
+turns it on for new installs). Set `FILE_SCAN_MODE=command` and
 `FILE_SCAN_COMMAND_ARGV='["clamdscan","--no-summary","--fdpass","{file}"]'` to
 enable fail-closed scanning (single quotes suit a shell-style `.env` or a systemd
 `EnvironmentFile`; in the container host's `/etc/ims/ims.env`, which is passed to
@@ -6024,6 +6025,7 @@ Key variables in the `.env` file:
 | `FILE_SCAN_NAME` | Optional stable scanner identifier stored in audit metadata; defaults to a short hash of the configured command |
 | `FILE_SCAN_ENV_ALLOWLIST` | Comma-separated environment variables inherited by the scanner process |
 | `FILE_SCAN_TIMEOUT_MS` | Scan command timeout in milliseconds (default: `30000`; raise for large PDFs or busy scanners) |
+| `CSP_MODE` | Content-Security-Policy mode. Leave unset: the policy is enforced. `report-only` logs violations in the browser without blocking; `off` sends no policy; any other value enforces. `preflight:production` warns while the policy is not enforced |
 | `CRON_SECRET` | Shared secret for authenticating cron endpoint requests; production requires at least 32 characters |
 | `XERO_DAILY_BATCH_LIMIT` | Maximum candidate rows processed by each Xero daily-batch group per run; defaults to 1000 and clamps above 5000 |
 | `RATE_LIMIT_BACKEND` | Rate-limit backend for TOTP, step-up, password-reset, passkey and cron throttles (not the password sign-in throttle, which is database-backed); use `memory` only for single-process installs and `redis` for cluster-wide limits |
