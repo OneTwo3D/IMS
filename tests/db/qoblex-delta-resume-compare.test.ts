@@ -172,6 +172,22 @@ test('qoblex delta: resuming a transfer or purchase order', { skip }, async (t) 
     assert.match(resumed.reason ?? '', /CHECK: the IMS order totals 23\.50 and Qoblex 30\.00/)
   })
 
+  await t.test('an order the first load made under QBX-<number> is not copied again, and takes a freight order that names it by its Qoblex number', async () => {
+    const a = await mkProduct()
+    const goods = record('purchase-order', { supplier: { id: 1, name: supplierName }, currency, location: CBG, lines: [{ sku: a.sku, quantity: 2, cost: 5 }] })
+    assert.equal((await apply(goods)).status, 'applied')
+    const loaded = await db.purchaseOrder.update({ where: { reference: goods.number as string }, data: { reference: `QBX-${goods.number}` } })
+    await forget(goods)
+    const again = await apply(goods)
+    assert.equal(again.status, 'skipped', JSON.stringify(again))
+    assert.match(again.reason ?? '', /already in IMS from the first load/)
+    assert.equal(await db.purchaseOrder.count({ where: { reference: goods.number as string } }), 0)
+    const freight = record('freight-po', { supplier: { id: 1, name: supplierName }, currency, freight: { mode: 'revalue', modeReason: 'test', goodsPos: [{ id: '1', number: goods.number, state: 'after-cutoff' }], costLines: [{ description: 'Carriage', amount: 4 }] } })
+    const outcome = await apply(freight)
+    assert.equal(outcome.status, 'applied', outcome.reason ?? '')
+    assert.equal(await db.landedCostLink.count({ where: { primaryPoId: loaded.id } }), 1)
+  })
+
   await t.test('a freight order already created is recorded after its goods order was closed, and not after it was cancelled', async () => {
     const a = await mkProduct()
     const goods = record('purchase-order', { supplier: { id: 1, name: supplierName }, currency, location: CBG, lines: [{ sku: a.sku, quantity: 2, cost: 5 }] })

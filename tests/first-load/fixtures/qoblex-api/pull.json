@@ -1335,7 +1335,8 @@
    "is_tax_inclusive": false,
    "total_discount": 0,
    "tax_total": 0,
-   "total": 454.6,
+   "total": 363.68,
+   "currency_exchange_rate": 1.25,
    "shipping_location_id": 19301,
    "last_updated_at": "2026-10-01T10:00:00Z"
   },
@@ -1384,7 +1385,8 @@
    "is_tax_inclusive": false,
    "total_discount": 0.8,
    "tax_total": 0,
-   "total": 4.2,
+   "total": 3.5,
+   "currency_exchange_rate": 1.2,
    "shipping_location_id": 19301,
    "last_updated_at": "2026-10-01T10:00:00Z"
   },
@@ -1420,7 +1422,8 @@
    "is_tax_inclusive": false,
    "total_discount": 0,
    "tax_total": 0,
-   "total": 4.0,
+   "total": 4,
+   "currency_exchange_rate": 1,
    "shipping_location_id": 19301,
    "last_updated_at": "2026-10-01T10:00:00Z"
   },
@@ -1456,7 +1459,8 @@
    "is_tax_inclusive": false,
    "total_discount": 0,
    "tax_total": 0,
-   "total": 6.0,
+   "total": 6,
+   "currency_exchange_rate": 1,
    "shipping_location_id": 19301,
    "last_updated_at": "2026-10-01T10:00:00Z"
   },
@@ -1487,6 +1491,7 @@
    "total_discount": 0,
    "tax_total": 0,
    "total": 10,
+   "currency_exchange_rate": 1,
    "shipping_location_id": 19301,
    "last_updated_at": "2026-10-01T10:00:00Z"
   }

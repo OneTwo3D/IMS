@@ -16,6 +16,7 @@ import { CsvFormatError, parseCsvStrict } from '../csv'
 import { parseSku } from '../validate'
 import { QOBLEX_NATIVE_MAP_FILES } from './native-maps'
 import { lineStillOpen, renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
+import { orderTotalForeign } from './custom-lines'
 import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from './client'
 
 export interface CliIo {
@@ -250,8 +251,8 @@ export function crossChecks(pull: QoblexPull, zeroCostSkus: ReadonlySet<string> 
     zeroCostSkusUnused: [...zeroCostSkus].filter((sku) => !applied.includes(sku)).sort(),
     fullyReceivedVariantNotListed,
     fullyReceivedCostNotValid,
-    // Open goods orders with something still to receive whose total Qoblex did not give: the check of the total against the lines and cost lines was NOT made for these.
-    openOrdersWithoutTotal: pull.purchaseOrders.filter((o) => o.status === 'Open' && o.type !== 'FreightPO' && o.type !== 'DropShipPo' && (o.line_items ?? []).some((l) => lineStillOpen(l)) && typeof o.total !== 'number').length,
+    // Open goods orders with something still to receive whose total Qoblex did not give, or gave without the rate to read it: the check of the total against the lines and cost lines was NOT made for these.
+    openOrdersWithoutTotal: pull.purchaseOrders.filter((o) => o.status === 'Open' && o.type !== 'FreightPO' && o.type !== 'DropShipPo' && (o.line_items ?? []).some((l) => lineStillOpen(l)) && orderTotalForeign(o) === null).length,
   }
 }
 
@@ -509,7 +510,7 @@ export async function runQoblexSnapshotCli(argv: string[], io: CliIo, deps: Qobl
     `  tracked variants with stock and no cost, written with a BLANK cost (the reader refuses each unless listed with --zero-cost-skus): ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).blankCostWithStock}; untracked variants written as non-inventory: ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).untrackedVariants}\n` +
     `  soft-deleted variants the API counts but never lists (not loaded, like the export's Deleted state): ${pulled.deletedVariantsNotListed}\n` +
     ((snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).zeroCostSkusUnused.length > 0 ? `  WARNING: ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).zeroCostSkusUnused.length} SKU(s) in the --zero-cost-skus list matched no variant with stock and no cost: ${(snapshot.provenance.crossChecks as { unknownProductTypeSkus: string[]; blankCostWithStock: number; untrackedVariants: number; zeroCostSkusUnused: string[] }).zeroCostSkusUnused.join(', ')}\n` : '') +
-    ((snapshot.provenance.crossChecks as { openOrdersWithoutTotal: number }).openOrdersWithoutTotal > 0 ? `  WARNING: ${(snapshot.provenance.crossChecks as { openOrdersWithoutTotal: number }).openOrdersWithoutTotal} open purchase order(s) have no total from Qoblex, so their lines and cost lines were NOT checked against it\n` : '') +
+    ((snapshot.provenance.crossChecks as { openOrdersWithoutTotal: number }).openOrdersWithoutTotal > 0 ? `  WARNING: ${(snapshot.provenance.crossChecks as { openOrdersWithoutTotal: number }).openOrdersWithoutTotal} open purchase order(s) have no total or no exchange rate from Qoblex, so their lines and cost lines were NOT checked against it\n` : '') +
     `  next: npm run first-load:prepare -- --manifest ${path.join(out, MANIFEST_FILE)} --dry-run\n`,
   )
   return QOBLEX_SNAPSHOT_EXIT_CODES.OK

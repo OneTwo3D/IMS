@@ -156,6 +156,42 @@ test('qoblex delta: resuming a committed receipt', { skip }, async (t) => {
     assert.equal((await state(po.id)).receipts, 1)
   })
 
+  await t.test('a receipt is booked on the order the first load made, which IMS holds under QBX-<number>; both references existing is refused', async () => {
+    const { po, products: [a] } = await mkPo([5])
+    await db.purchaseOrder.update({ where: { id: po.id }, data: { reference: `QBX-${po.reference}` } })
+    const rec = receipt(po.reference, [[a.sku, 2]])
+    const outcome = await apply(rec)
+    assert.equal(outcome.status, 'applied', outcome.reason ?? '')
+    assert.match(outcome.imsRef ?? '', new RegExp(`^QBX-${po.reference}/`))
+    assert.deepEqual((await state(po.id)).received, [2])
+    // The sync's own receipts do not stop its next one.
+    assert.equal((await apply(receipt(po.reference, [[a.sku, 1]]))).status, 'applied')
+    assert.deepEqual((await state(po.id)).received, [3])
+
+    const twin = await mkPo([5])
+    await db.purchaseOrder.update({ where: { id: twin.po.id }, data: { reference: po.reference } })
+    const both = await apply(receipt(po.reference, [[a.sku, 1]]))
+    assert.equal(both.status, 'skipped', JSON.stringify(both))
+    assert.match(both.reason ?? '', /twice/)
+    assert.deepEqual((await state(po.id)).received, [3])
+  })
+
+  await t.test('a receipt is not booked on an order that was received by hand in IMS: it may be the same goods', async () => {
+    const { receivePurchaseOrder } = await import('@/app/actions/purchase-orders')
+    for (const token of [undefined, `hand-${randomUUID()}`]) {
+      const { po, products: [a] } = await mkPo([10])
+      const line = await db.purchaseOrderLine.findFirstOrThrow({ where: { poId: po.id } })
+      const byHand = await receivePurchaseOrder(po.id, [{ poLineId: line.id, qtyReceived: 4, warehouseId: cbg.id }], 'by hand', token ? { idempotencyToken: token } : {}, system)
+      assert.equal(byHand.success, true, byHand.error ?? '')
+      const rec = receipt(po.reference, [[a.sku, 4]])
+      const outcome = await apply(rec)
+      assert.equal(outcome.status, 'skipped', JSON.stringify(outcome))
+      assert.match(outcome.reason ?? '', /received by hand/)
+      assert.deepEqual((await state(po.id)).received, [4])
+      assert.equal(await appliedRows(rec), 0)
+    }
+  })
+
   /** A purchase order of one product on two lines, copied by the sync itself, and receipts that name the Qoblex order line. */
   const copyTwinOrder = async () => {
     serial += 1

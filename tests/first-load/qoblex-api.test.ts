@@ -442,7 +442,7 @@ test('incoming stock: facts of an open order the report cannot see (tax inclusiv
   const pull = loadPull()
   pull.purchaseOrders[0].line_items![0].discount = 10
   pull.purchaseOrders[0].total_discount = 16 * 18.5 * 0.1
-  pull.purchaseOrders[0].total = 454.6 - 16 * 18.5 * 0.1
+  pull.purchaseOrders[0].total = (454.6 - 16 * 18.5 * 0.1) / pull.purchaseOrders[0].currency_exchange_rate! // base currency
   assert.deepEqual(incomingRefusals(pull.purchaseOrders[0], pull, 19301), [])
   // an order with nothing outstanding is not judged (its lines are set aside by the reader)
   const done = loadPull()
@@ -521,7 +521,10 @@ async function snapshotCli(args: string[], pull: QoblexPull, env: Record<string,
 
 const imsArgs = () => ['--ims-tax-rates', path.join(NATIVE, 'ims-tax-rates.csv'), '--ims-fx-rates', path.join(NATIVE, 'ims-fx-rates.csv')]
 
-/** PO900's lines are 454.60; with shipping 30.00 and a discount of 4.50 Qoblex's total is 480.10. Invented figures. */
+/**
+ * PO900 (USD) has lines of 454.60; with shipping 30.00 and a discount of 4.50 that is 480.10. `change` writes the total in dollars and it is stored as Qoblex
+ * gives it: in the base currency, with the order's rate of 1.25. Invented figures.
+ */
 function withCostLines(change: (order: QoblexPull['purchaseOrders'][number]) => void = () => {}): QoblexPull {
   const pull = loadPull()
   const order = pull.purchaseOrders[0]
@@ -531,6 +534,7 @@ function withCostLines(change: (order: QoblexPull['purchaseOrders'][number]) => 
   ]
   order.total = 480.1
   change(order)
+  if (typeof order.total === 'number') order.total /= 1.25
   return pull
 }
 
@@ -566,6 +570,7 @@ test('incoming stock: cost lines that cannot be carried, and a total the lines d
     assert.deepEqual(cells, [[`Open/Refused:${want}`, '', '', ''], [`Open/Refused:${want}`, '', '', '']], code)
   }
   assert.equal(crossChecks(withCostLines((o) => { delete o.total })).openOrdersWithoutTotal, 1, 'an order with no total is counted, not passed as checked')
+  assert.equal(crossChecks(withCostLines((o) => { delete o.currency_exchange_rate })).openOrdersWithoutTotal, 1, 'a base-currency total cannot be read without the rate')
   assert.equal(crossChecks(loadPull()).openOrdersWithoutTotal, 0)
 })
 
@@ -1108,7 +1113,7 @@ test('the order discount tolerance allows a cent of rounding per line', () => {
   const order = pull.purchaseOrders[0]
   order.line_items![0].discount = 10
   const exact = 16 * 18.5 * 0.1
-  order.total = 454.6 - exact
+  order.total = (454.6 - exact) / order.currency_exchange_rate! // Qoblex keeps the total in the base currency
   order.total_discount = exact + 0.012
   assert.deepEqual(incomingRefusals(order, pull, 19301), [], 'a rounding difference over two lines is not an order discount')
   order.total_discount = exact + 0.5

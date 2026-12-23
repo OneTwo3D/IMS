@@ -11,7 +11,10 @@ export interface ApiCustomLine { id?: number | null; name?: string | null; quant
 export interface OrderAmountsSource {
   is_tax_inclusive?: boolean | null
   tax_total?: number | null
+  /** In the ACCOUNT's base currency, whatever the order's currency; every other amount of the order is in the order's own currency. */
   total?: number | null
+  /** Units of the order's currency per one unit of the base currency, as Qoblex applied it; 1 on a base-currency order. */
+  currency_exchange_rate?: number | null
   line_items?: ReadonlyArray<{ quantity?: number | null; price?: number | null; discount?: number | null }> | null
   custom_lines?: ApiCustomLine[] | null
 }
@@ -73,12 +76,19 @@ export function orderCost(order: OrderAmountsSource): OrderCost {
   return { kind: 'cost', amount: net.toFixed(), description, shipping: charges.every((line) => SHIPPING_NAME.test(line.name)) }
 }
 
+/** Qoblex's order total in the ORDER's currency; null when Qoblex gives no total or no usable rate. */
+export function orderTotalForeign(order: Pick<OrderAmountsSource, 'total' | 'currency_exchange_rate'>): number | null {
+  if (!finite(order.total) || !finite(order.currency_exchange_rate) || order.currency_exchange_rate <= 0) return null
+  return new D(order.total).mul(new D(order.currency_exchange_rate)).toDecimalPlaces(4, D.ROUND_HALF_UP).toNumber()
+}
+
 /**
  * Qoblex's order total against what is read from it: product lines at the ordered quantity, plus the custom lines, plus the order's tax when prices exclude it.
- * A difference means the order holds an amount that is not being carried. `unchecked` when Qoblex gives no total or a line cannot be read (refused elsewhere).
+ * A difference means the order holds an amount that is not being carried. `unchecked` when Qoblex gives no total, no rate to read it with, or a line cannot be read (refused elsewhere).
  */
 export function orderTotalCheck(order: OrderAmountsSource): { kind: 'ok' | 'unchecked' } | { kind: 'differs'; total: string; read: string } {
-  if (!finite(order.total)) return { kind: 'unchecked' }
+  const total = orderTotalForeign(order)
+  if (total === null) return { kind: 'unchecked' }
   const lines = [...(order.line_items ?? []), ...(order.custom_lines ?? [])]
   let read = new D(0)
   for (const line of lines) {
@@ -88,7 +98,7 @@ export function orderTotalCheck(order: OrderAmountsSource): { kind: 'ok' | 'unch
   }
   if (order.is_tax_inclusive !== true && finite(order.tax_total)) read = read.add(new D(order.tax_total))
   // A cent, plus half a cent per line: Qoblex may round each line to the cent.
-  return new D(order.total).sub(read).abs().lte(new D('0.01').add(new D('0.005').mul(new D(lines.length))))
+  return new D(total).sub(read).abs().lte(new D('0.01').add(new D('0.005').mul(new D(lines.length))))
     ? { kind: 'ok' }
-    : { kind: 'differs', total: money(new D(order.total)), read: money(read) }
+    : { kind: 'differs', total: money(new D(total)), read: money(read) }
 }

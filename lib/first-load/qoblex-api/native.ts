@@ -123,7 +123,9 @@ export interface ApiPurchaseOrder {
   /** Shipping, discount and the like: part of the order total, not product lines. */
   custom_lines?: ApiCustomLine[] | null
   tax_total?: number | null
+  /** In the base currency: see custom-lines.ts. */
   total?: number | null
+  currency_exchange_rate?: number | null
 }
 
 export interface QoblexPull {

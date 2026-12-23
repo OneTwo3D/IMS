@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { orderCost, orderTotalCheck } from '../first-load/qoblex-api/custom-lines'
+import { orderCost, orderTotalCheck, orderTotalForeign } from '../first-load/qoblex-api/custom-lines'
 import { reasonRule } from './reasons'
 import type { DeltaLine, DeltaRecord, DeltaSnapshot, FreightPlan, GoodsPoCutoffState, QxAdjustmentItem, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail } from './types'
 
@@ -249,7 +249,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       else {
         const cost = orderCost(po)
         const totals = orderTotalCheck(po)
-        const checked = { ...evidence, qoblexTotal: po.total ?? null, qoblexTaxTotal: po.tax_total ?? null, totalCheck: totals.kind }
+        const checked = { ...evidence, qoblexTotal: orderTotalForeign(po), qoblexTaxTotal: po.tax_total ?? null, totalCheck: totals.kind }
         if (cost.kind === 'refused') verdict = { class: 'report-only', ...(cost.code === 'CustomLineTypeUnknown' ? { unrecognised: true } : {}), reason: `${cost.reason}; the PO is not copied, so enter it in IMS by hand` }
         else {
           const warning = totals.kind === 'differs' ? `. CHECK: Qoblex totals ${totals.total} but its lines and cost lines add to ${totals.read}: something on the order is not copied` : ''

@@ -358,7 +358,7 @@ test('PULL (source pin): the receipt details of goods POs linked from a freight 
 const costLine = (name: string, price: number) => ({ id: 1, name, quantity: 1, price, discount: 0, type: 'LandedCost' })
 const newPo = (over: Record<string, unknown>) => {
   const s = base()
-  s.purchaseOrders = [po({ custom_lines: [costLine('Shipping', 20), costLine('Discount', -3.5)], tax_total: 0, total: 22.5, ...over })]
+  s.purchaseOrders = [po({ custom_lines: [costLine('Shipping', 20), costLine('Discount', -3.5)], tax_total: 0, total: 22.5, currency_exchange_rate: 1, ...over })]
   return classifySnapshot(s)[0]
 }
 
@@ -370,6 +370,13 @@ test('a new regular PO carries its shipping and discount as one net cost, and a 
   assert.doesNotMatch(rec.reason, /CHECK/)
   assert.match(newPo({ total: 40 }).reason, /CHECK: Qoblex totals 40\.00 but its lines and cost lines add to 22\.50/)
   assert.equal(newPo({ custom_lines: [], total: 6 }).costLine, undefined)
+  // Qoblex states the total in the base currency: 22.50 dollars at 1.25 is 18.00.
+  const usd = newPo({ currency: 'USD', total: 18, currency_exchange_rate: 1.25 })
+  assert.equal(usd.evidence.qoblexTotal, 22.5)
+  assert.doesNotMatch(usd.reason, /CHECK/)
+  assert.match(newPo({ currency: 'USD', total: 22.5, currency_exchange_rate: 1.25 }).reason, /CHECK: Qoblex totals 28\.125/)
+  const noRate = newPo({ currency: 'USD', total: 18, currency_exchange_rate: null })
+  assert.deepEqual([noRate.evidence.qoblexTotal, noRate.evidence.totalCheck], [null, 'unchecked'])
 })
 
 test('a new regular PO whose cost lines cannot be carried is report-only, never copied without them', () => {

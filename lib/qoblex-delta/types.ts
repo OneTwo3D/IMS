@@ -82,8 +82,9 @@ export interface QxPurchaseOrder {
   /** Returned only with `expand=related_orders`. On a FREIGHT PO an entry with link_type LandedCost and direction Source is the goods PO the freight is spread over. */
   related_orders?: QxRelatedOrder[] | null
   tax_total?: number | null
-  /** The order total: product lines plus custom lines, plus tax. */
+  /** The order total (product lines plus custom lines, plus tax) in the BASE currency: read it with orderTotalForeign. */
   total?: number | null
+  currency_exchange_rate?: number | null
   drop_ship_order?: unknown
   sync_summary?: { integration_name?: string | null } | null
 }
