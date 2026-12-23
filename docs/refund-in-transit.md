@@ -218,7 +218,11 @@ A **full** refund with no return keeps the order's deferral and allocation stamp
 waiting for the batch (only the value of what never shipped is given back to Inventory), so Group B books its COGS as
 usual and the batch preview lists it. A refund that un-staged the order, or one made before the batch ever deferred it, is
 costed straight out of Inventory when the batch journals the shipment. The withheld-allocation release waits until the
-batch has journaled. Full refunds made before this rule are not restated: their dispatched cost needs a manual journal.
+batch has journaled.
+
+A full refund made before this rule, whose dispatched shipment the batch never journaled, is picked up by the next run
+(order with an accounting invoice): its cost is booked then. Check for a manual COGS journal for it first, so that the
+cost is not booked twice.
 
 One known fault remains in this window, older than the rule above. With the setting **on**, the return credit does not
 happen for a unit returned before its shipment is journaled, and the arrival posts nothing for it, so its cost stays in
