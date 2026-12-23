@@ -710,6 +710,9 @@ export async function purgeExpiredData(): Promise<{
     wmsInboundEventsCompacted = receipts.count + webhooks.count
   }
 
+  // Abandoned ASN create runs are finished first, whatever the window, so the pass below can expire them.
+  wmsAsnCreateJobsAbandoned = await failAbandonedAsnCreateJobs(db)
+
   // WMS sync jobs — hard delete FINISHED runs, which cascades their per-SKU wms_sync_logs lines
   // (q66in.7.4). Deleting the parent is what bounds the child: a stock sync writes one log line per
   // checked SKU per run, so the lines are the volume and the job is the only handle on them.
@@ -717,7 +720,7 @@ export async function purgeExpiredData(): Promise<{
   // WHAT THIS REFUSES TO DELETE, and why age alone is not a licence:
   //   • A job that has not FINISHED (PENDING/RUNNING, or any row with a null finishedAt). An
   //     unfinished run is either in flight or stuck; either way its lines are live state, and an old
-  //     timestamp on a stuck job is a REASON to keep it, not to remove it.
+  //     timestamp on a stuck job is a REASON to keep it, not to remove it. (An ASN_CREATE run was finished above.)
   //   • THE ONE DRY RUN each unconfirmed ALIGN_TO_WMS binding is waiting on. The confirm-alignment
   //     action refuses to arm live downward corrections without a completed dry run for that
   //     warehouse, so that job is the unmet precondition of an outstanding operator decision and
@@ -736,9 +739,6 @@ export async function purgeExpiredData(): Promise<{
   //
   //     A binding with no qualifying dry run protects nothing — there is no decision pending on a
   //     row that does not exist, and the operator has to run a fresh dry run either way.
-  // Abandoned ASN create runs are finished first, whatever the window, so the history reads true and the pass below can expire them.
-  wmsAsnCreateJobsAbandoned = await failAbandonedAsnCreateJobs(db)
-
   const wmsJobMonths = settings.retention_wms_sync_jobs_months
   if (wmsJobMonths > 0) {
     const cutoff = monthsAgo(wmsJobMonths)

@@ -69,3 +69,9 @@ test('a run that finishes between the read and the write keeps its own outcome',
   assert.equal(rows[0].status, 'SUCCEEDED')
   assert.deepEqual(rows[0].summary, { poId: 'late' })
 })
+
+test('a run with no summary, or one that is not an object, gets the reason alone', async () => {
+  const rows = [row('null', { summary: null }), row('list', { summary: ['x'] }), row('text', { summary: 'x' })]
+  assert.equal(await failAbandonedAsnCreateJobs(fakeClient(rows), NOW), 3)
+  for (const { id, summary } of rows) assert.deepEqual(summary, { error: ABANDONED_ASN_CREATE_JOB_ERROR }, id)
+})

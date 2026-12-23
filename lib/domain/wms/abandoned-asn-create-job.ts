@@ -17,7 +17,7 @@ export const ABANDONED_ASN_CREATE_JOB_MS = 24 * 60 * 60 * 1000
 
 export const ABANDONED_ASN_CREATE_JOB_ERROR =
   'No result was recorded for this ASN create within 24 hours: the run stopped, or its result could not be saved. '
-  + 'This does not say whether the warehouse has the ASN; check the purchase order or transfer.'
+  + 'This does not say whether the warehouse has the ASN; look for it in the warehouse system.'
 
 type Client = { wmsSyncJob: Pick<Prisma.TransactionClient['wmsSyncJob'], 'findMany' | 'updateMany'> }
 
