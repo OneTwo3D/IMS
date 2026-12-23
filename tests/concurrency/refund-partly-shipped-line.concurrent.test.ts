@@ -111,12 +111,12 @@ async function scenario(rig: Rig, options: Options) {
     assert.deepEqual(run.errors, [], 'the batch ran clean')
     await db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES] } }, data: { status: 'SYNCED' } })
   }
-  /** The refund's COGS reversal as the caller queues it: the sync row an arrival looks for, and the transit sub-ledger row. */
+  /** The refund's journals as the caller queues them: the sync rows, and the transit sub-ledger row of a COGS reversal. */
   const queueReversals = async (syncs: unknown) => {
     for (const sync of (syncs ?? []) as Array<{ type: string; referenceType: string; referenceId: string; idempotencyKey?: string; payload: Record<string, unknown> }>) {
-      if (sync.type !== 'COGS_REVERSAL') continue
-      await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'SYNCED', referenceType: sync.referenceType, referenceId: sync.referenceId, payload: { ...sync.payload, _idempotencyKey: sync.idempotencyKey } as never } })
-      await rig.recordRefundTransitFromSync(db, sync as never, { queued: true })
+      // Every staged journal gets its sync row, as in production: later refunds and the batch read them.
+      await db.accountingSyncLog.create({ data: { connector: 'xero', type: sync.type as never, status: 'SYNCED', referenceType: sync.referenceType, referenceId: sync.referenceId, payload: { ...sync.payload, _idempotencyKey: sync.idempotencyKey } as never } })
+      if (sync.type === 'COGS_REVERSAL') await rig.recordRefundTransitFromSync(db, sync as never, { queued: true })
     }
   }
   let shipped = 0
