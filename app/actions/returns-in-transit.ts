@@ -252,8 +252,9 @@ export async function getBookArrivalContext(input: unknown): Promise<BookArrival
   }
 }
 
-// The returns inbox keeps 4 decimals.
-const arrivalQty = z.number().min(0.0001).max(10_000_000).refine((value) => toDecimal(value).decimalPlaces() <= 4, 'At most 4 decimal places.')
+/** The returns inbox stores a quantity as Decimal(12, 4). */
+const MAX_ARRIVAL_QTY = 10_000_000
+const arrivalQty = z.number().min(0.0001).max(MAX_ARRIVAL_QTY).refine((value) => toDecimal(value).decimalPlaces() <= 4, 'At most 4 decimal places.')
 
 const BookArrivalSchema = z.object({
   /** One per opened dialog: a double click or a retry books once; other content under the same key is refused. */
@@ -264,7 +265,9 @@ const BookArrivalSchema = z.object({
     productId: z.string().min(1).max(64),
     qty: arrivalQty,
     reasonId: z.string().min(1, 'Choose a return reason on every line.').max(64),
-  })).min(1, 'Enter a quantity on at least one line.').max(100).transform(mergeSameReason),
+  })).min(1, 'Enter a quantity on at least one line.').max(100).transform(mergeSameReason)
+    // Checked again: lines merged into one must still fit the column.
+    .refine((lines) => lines.every((line) => line.qty <= MAX_ARRIVAL_QTY), 'The quantity is too large.'),
   /** The extra units the operator has seen and confirmed; no more than these are booked over what the order accounts for. */
   confirmedExtras: z.array(z.object({ productId: z.string().min(1).max(64), quantity: z.string().max(30).regex(/^\d+(\.\d+)?$/) })).max(100).optional(),
 }).strict()
