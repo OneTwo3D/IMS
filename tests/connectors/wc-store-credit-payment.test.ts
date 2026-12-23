@@ -197,7 +197,7 @@ const reconcile = (overrides: Partial<Parameters<typeof checkWcStoreCreditReconc
 
 test('credit that is NOT in the lines reconciles: 100 + 20 - 30 = 90', () => {
   precondition('reconciles', { subtotal: 100, tax: 20, credit: 30, total: 90 })
-  assert.deepEqual(reconcile(), { ok: true })
+  assert.deepEqual(reconcile(), { ok: true, rounded: false })
 })
 
 test('credit that ALSO reduced the lines does not reconcile (it would be taken off twice)', () => {
@@ -300,10 +300,10 @@ test('importWcOrder: classifies before it writes, refuses before the create, and
   const at = (needle: string) => body.indexOf(needle)
   const create = at('tx.salesOrder.create({')
   precondition('importer wiring', {
-    plan: at('planWcOrderCoupons({'), refuse: at("action: 'wc_coupon_import_refused'"), reconcile: at('checkWcStoreCreditReconciles({'), create,
+    plan: at('planWcOrderCoupons({'), refuse: at("action: 'wc_coupon_import_refused'"), reconcile: at('reconcileWcOrderTotal(wcOrder'), create,
   })
   assert.ok(create > 0, 'the order create is still where this scan expects it')
-  for (const needle of ['planWcOrderCoupons({', "action: 'wc_coupon_import_refused'", 'checkWcStoreCreditReconciles({']) {
+  for (const needle of ['planWcOrderCoupons({', "action: 'wc_coupon_import_refused'", 'reconcileWcOrderTotal(wcOrder']) {
     assert.ok(at(needle) > 0 && at(needle) < create, `${needle} must exist and run before the order is created`)
   }
   assert.match(body, /discountAmount: orderLevelDiscountForeign,\s*\/\/[^\n]*\n\s*storeCreditForeign,/, 'the create writes the credit to its own column right beside the discount')
@@ -313,7 +313,8 @@ test('importWcOrder: classifies before it writes, refuses before the create, and
   assert.match(src, /totalsToTheOrder: documentTotalsToTheOrder && \(!hasStoreCredit \|\| \(p\.storeCreditSettled === true && settledCashPart\(wcOrder\)\)\)/)
   assert.match(body, /buildWcInvoiceCore\(\{[\s\S]*?documentTotalsToTheOrder, hasStoreCredit, unreconciledReason/, 'importWcOrder gives the invoice core the store-credit and reconciliation verdicts')
   assert.match(body, /action: STORE_CREDIT_INVOICE_WITHHELD_ACTION/)
-  assert.match(body, /subtotalForeign: reported\.goodsNet,\s*taxForeign: reported\.tax,\s*shippingForeign: reported\.shipping,/, 'the reconciliation is fed WooCommerce\'s own reported amounts')
+  const arithmetic = src.slice(src.indexOf('export function reconcileWcOrderTotal('), src.indexOf('export function wcPinnedLedgerTotal('))
+  assert.match(arithmetic, /subtotalForeign: reported\.goodsNet,\s*taxForeign: reported\.tax,\s*shippingForeign: reported\.shipping,/, 'the reconciliation is fed WooCommerce\'s own reported amounts')
   assert.match(body, /storeCreditAssessment: 'ASSESSED',/, 'the creating write is the only place the credit-aware provenance is written')
   assert.equal((body.match(/storeCreditAssessment: 'ASSESSED'/g) ?? []).length, 1, 'and it is written exactly once in the importer')
 })
@@ -340,7 +341,7 @@ test('MANY LINES: an honest 201-line credit order that reconciles to the digit i
     currency: 'GBP',
   })
   precondition('201 lines, honest, exact', { difference: 0 })
-  assert.deepEqual(result, { ok: true })
+  assert.deepEqual(result, { ok: true, rounded: false })
 })
 
 test('MANY LINES: the same honest order a whole penny out is REFUSED for operator review (no per-line allowance)', () => {
@@ -378,7 +379,7 @@ test('HIGH-QUANTITY lines: Woo\'s own totals reconcile, IMS\'s 6dp unit-price re
   precondition('qty 997 x 3 lines', { wooGoods: num(goods), rebuiltGoods: num(rebuilt), rebuildError: num(rebuilt.sub(goods)), reportedGoods: num(reported.goodsNet), accepted: viaReported.ok })
   assert.ok(!rebuilt.eq(goods), 'precondition: the 6dp reconstruction really does drift from Woo\'s figures')
   assert.equal(num(reported.goodsNet), num(goods))
-  assert.deepEqual(viaReported, { ok: true })
+  assert.deepEqual(viaReported, { ok: true, rounded: false })
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -447,7 +448,8 @@ test('importWcOrder: the total reconciliation also runs for an order with no cre
   // eslint-disable-next-line no-console
   console.log(`PRECONDITION no-credit reconciliation wiring: ${JSON.stringify({ gate, create })}`)
   assert.ok(gate > 0 && create > gate, 'the gate exists and precedes the order create')
-  assert.match(body, /shortfallOnly: !hasCredit,/)
+  assert.match(src.slice(src.indexOf('export function reconcileWcOrderTotal('), src.indexOf('export function wcPinnedLedgerTotal(')), /shortfallOnly: !hasCredit,/)
+  assert.match(body, /reconcileWcOrderTotal\(wcOrder, couponPlan, totalForeign, currency\)/)
   assert.match(body, /feeLines: wcOrder\.fee_lines,/, 'fee lines reach the classifier on import')
   assert.match(src, /classifyWcCouponLines\(wcOrder\.coupon_lines \?\? \[\], wcOrder\.meta_data, wcOrder\.fee_lines\)/, 'and on the update path')
 })

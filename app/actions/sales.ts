@@ -2190,6 +2190,9 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
       discountAmount: true,
       discountTaxSplit: true,
       totalForeign: true,
+      // Accepted on the WooCommerce rounding allowance: every invoice built for it must total the order (plus its store credit, which the document states in full).
+      ledgerTotalPinned: true,
+      storeCreditForeign: true,
       accountingInvoiceId: true,
       // The invoice's document date is the storefront creation day (else the stamp written when the first post went out): an UPDATE keeps it.
       externalCreatedAt: true,
@@ -2423,7 +2426,10 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     lineAmountsIncludeTax,
     // o3d-hqvrp.389, behind `xero_round_to_order_total_enabled` (off by default; with it off the payload is byte for byte what it was): the connector posts a Rounding line so the
     // document totals what the order totals. Not part of the posting key (lib/accounting/payload-key.ts).
-    ...(roundToOrderTotal ? { orderTotal: Number(so.totalForeign) } : {}),
+    // An order accepted on the rounding allowance carries the figure whatever the setting says, and the connector refuses the document if it cannot meet it.
+    ...(so.ledgerTotalPinned
+      ? { orderTotal: toDecimal(so.totalForeign).add(toDecimal(so.storeCreditForeign ?? 0)).toNumber(), orderTotalRequired: true as const }
+      : roundToOrderTotal ? { orderTotal: Number(so.totalForeign) } : {}),
   }
 
   const sentCodes = [...new Set([...payload.lines.map((l) => l.taxType), payload.shippingTaxType, payload.discountTaxType, ...(payload.discountParts ?? []).map((part) => part.taxType)].filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !isNoTaxType(c)))]

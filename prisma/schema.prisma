@@ -2374,6 +2374,8 @@ model SalesOrder {
   // for: every posting boundary and the warehouse push refuse it until an operator resolves it. NULL = not
   // assessed (a row older than this column, a native order): fails CLOSED wherever store credit is present.
   storeCreditAssessment StoreCreditAssessment?
+  // Imported with a WooCommerce rounding difference inside the allowance: its sales invoice must total the order total (plus store credit) through a rounding line, or be refused.
+  ledgerTotalPinned     Boolean                @default(false) @map("ledger_total_pinned")
   // o3d-9te: what discountAmount above MEANS, stamped in the same write that computes it.
   // NULL = not recorded (pre-column rows, native orders); see OrderDiscountModel.
   discountModel     OrderDiscountModel? @map("discount_model")

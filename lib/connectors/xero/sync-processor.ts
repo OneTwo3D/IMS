@@ -8066,6 +8066,15 @@ export async function processClaimedEntry(
         reference: payload.reference as string | undefined,
         ...(payloadHasCouponDiscountShape(payload) ? { couponDiscountToAccount: true } : {}),
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
+        // A required order total is the document at FULL goods value. Store-credit lines added above reduce the document, so they reduce the figure it must total by the same amount.
+        ...(payload.orderTotalRequired === true
+          ? {
+              orderTotalRequired: true,
+              ...(typeof payload.orderTotal === 'number' && storeCreditSettlement
+                ? { orderTotal: storeCreditSettlement.extraLines.reduce((sum, l) => sum.plus(toDecimal(l.unitAmount)), toDecimal(payload.orderTotal)).toNumber() }
+                : {}),
+            }
+          : {}),
         // o3d-k26m.5 round 5/6: the number fence's LAST word. Handed in here, scoped around the
         // create by pushSalesInvoice, and evaluated inside the HTTP client on every attempt as the
         // last statement before the socket. Nothing is sent if it refuses.
@@ -8145,6 +8154,7 @@ export async function processClaimedEntry(
         reference: payload.reference as string | undefined,
         ...(payloadHasCouponDiscountShape(payload) ? { couponDiscountToAccount: true } : {}),
         ...(typeof payload.orderTotal === 'number' && Number.isFinite(payload.orderTotal) ? { orderTotal: payload.orderTotal } : {}),
+        ...(payload.orderTotalRequired === true ? { orderTotalRequired: true } : {}),
       }, resolveInvoiceStatus(postingMode), { idempotencyKey: invoiceIdempotencyKey, customerId, beforePost: composeFinalBeforePost(null, payload as Record<string, unknown>, 'update'), ...(referenceType === 'SalesOrder' ? { onCouponTotalsMismatch: couponTotalsMismatchHook(referenceId) } : {}), contactGate: () => resolveSalesPostContact(referenceType, referenceId, payload) })
       return { success: invoiceResult.success, externalId: invoiceResult.invoiceId, invoiceNumber: invoiceResult.invoiceNumber, externalRevisionAt: invoiceResult.externalRevisionAt, error: invoiceResult.error }
     }
