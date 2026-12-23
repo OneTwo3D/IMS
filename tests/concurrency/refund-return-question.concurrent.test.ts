@@ -29,13 +29,15 @@ test('a partly shipped order needs the answer; a fully shipped or unshipped one 
   const tag = uid()
   const warehouse = await db.warehouse.create({ data: { code: `RQ${tag.slice(0, 8)}`, name: `question ${tag}` }, select: { id: true } })
   const product = await db.product.create({ data: { sku: `RQ-${tag}`, name: 'question', type: 'SIMPLE' }, select: { id: true } })
+  // The lines carry their own rate, so what another file left in the shared scratch database cannot change how they are taxed.
+  const rate = await db.taxRate.create({ data: { name: `RQ zero ${tag}`, rate: 0, usedFor: 'SALES', accountingTaxType: 'ZERORATEDOUTPUT', active: true }, select: { id: true } })
   const orderIds: string[] = []
   const order = async (shipped: number) => {
     const created = await db.salesOrder.create({
       data: {
         orderNumber: `RQ-${uid().slice(0, 10)}`, status: 'ALLOCATED', currency: 'GBP', fxRateToBase: 1,
         subtotalForeign: 50, totalForeign: 50, subtotalBase: 50, taxBase: 0, totalBase: 50,
-        lines: { create: [{ productId: product.id, description: 'q', qty: 5, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 0, taxBase: 0, totalForeign: 50, totalBase: 50 }] },
+        lines: { create: [{ taxRateId: rate.id, productId: product.id, description: 'q', qty: 5, unitPriceForeign: 10, unitPriceBase: 10, taxForeign: 0, taxBase: 0, totalForeign: 50, totalBase: 50 }] },
       },
       select: { id: true, lines: { select: { id: true } } },
     })
@@ -89,6 +91,7 @@ test('a partly shipped order needs the answer; a fully shipped or unshipped one 
     await db.shipment.deleteMany({ where: { orderId: { in: orderIds } } }).catch(() => {})
     await db.salesOrderLine.deleteMany({ where: { orderId: { in: orderIds } } }).catch(() => {})
     await db.salesOrder.deleteMany({ where: { id: { in: orderIds } } }).catch(() => {})
+    await db.taxRate.deleteMany({ where: { id: rate.id } }).catch(() => {})
     await db.product.deleteMany({ where: { id: product.id } }).catch(() => {})
     await db.warehouse.deleteMany({ where: { id: warehouse.id } }).catch(() => {})
     await db.$disconnect()
