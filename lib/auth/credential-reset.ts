@@ -10,7 +10,7 @@ import { PASSWORD_RESET_KEY_PREFIX } from '@/lib/auth/password-reset'
  *  - Open reset links are removed, so an older unused link cannot replace the new password.
  *  - With `scannerPin: 'clear'` (a reset by an administrator or by e-mailed link, not a change of one's own password)
  *    the scanner PIN and its wrong-try count are cleared and the user is signed out of any scanner, so the old PIN
- *    cannot be used again. Scanner pairings stay.
+ *    cannot be used again. Scanners paired by someone else stay paired; those the user paired end with `sessionVersion`.
  *
  * Run it inside a transaction so all of it commits or none of it does. `data` carries any other change to the same row.
  *

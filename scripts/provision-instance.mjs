@@ -160,7 +160,7 @@ const PASSWORD_RESET_KEY_PREFIX = 'password_reset:'
  * A new password for an EXISTING account is an administrator's reset, so it has the effect of
  * `resetUserCredentials` (lib/auth/credential-reset.ts) with `scannerPin: 'clear'`: sessions end, passkeys and
  * unused reset links are removed, the scanner PIN and its wrong-try count are cleared and the user is signed out of
- * scanners (pairings stay). All of it commits or none of it does.
+ * scanners (those the user paired need pairing again). All of it commits or none of it does.
  *
  * It is SQL of its own because this script runs under plain `node` and cannot load that TypeScript module. A change
  * there must be made here too: tests/scripts/provision-instance-credential-parity.test.ts fails until it is.

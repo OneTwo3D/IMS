@@ -879,8 +879,8 @@ crontab and no data, so there is no writer to stop.
 already exists, `provision-instance.mjs` sets that account's name and password to the ones supplied (a new random
 password if you accept the prompt's default), makes it an active administrator, and treats this as a password reset:
 existing sessions end, passkeys and unused reset links are removed, the scanner PIN and its wrong-try count are cleared
-and the user is signed out of scanners (scanner pairings stay). The user then sets a new PIN and enrols any passkey
-again. Leave the default administrator email blank to leave existing accounts as they are.
+and the user is signed out of scanners. Scanners which that user paired must be paired again; scanners paired by
+someone else stay paired. The user then sets a new PIN and enrols any passkey again. Leave the default administrator email blank to leave existing accounts as they are.
 
 ### Secrets are never on a command line
 
