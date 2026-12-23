@@ -10,6 +10,130 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.12.0 - 2026-12-23
+
+### Quarantine in the handheld scanner, IMS side (scanners)
+
+- Scanner API: `GET /api/mobile/v1/quarantine` lists the quarantine stock, oldest first, and `POST`/`DELETE /api/mobile/v1/quarantine/holds` place and end holds (a quantity with a reason). `GET /meta` gets `quarantine`.
+- A hold reserves nothing. A move or write-off from the scanner cannot take held units; the IMS web pages are not limited.
+- Expand-only migration: the table `quarantine_holds`.
+
+### Returns by RMA on the handheld scanner, IMS side (scanners)
+
+- Scanner API: `GET /api/mobile/v1/returns/order` finds an order by its RMA number and lists what shipped and what is already booked back; `POST /api/mobile/v1/returns` books the returned items into the goods-in warehouse (one returns-inbox row per product and return reason, connector `cambridge-scan`). `GET /meta` gains `returns` and `returnReasons`.
+- **One thing to set before it is offered:** Settings > Inventory > **Adjustment reason for scanned returns** (an active reason with a GL account), besides the goods-in warehouse and at least one return reason. It stays off while the condition check on returns is switched on.
+- Units a refund already restocked are refused. Items not on the order can be confirmed on the scanner and raise a task under Sync > Exceptions > **Returns to check**.
+- No refund is made and no customer message is sent.
+- With returns in transit switched off, a refund made after a scanned return still restocks the same units again; switch it on before using returns on the scanner.
+- Expand-only migration: the operator task reason `SCANNED_RETURN_EXTRA`.
+- Scanner API: confirming returned items that are not on the order (or more than is still out) needs the stock adjust permission and, while the scanner asks for one, a PIN sign-in; an ordinary return needs no PIN.
+
+### Purchase order page: column picker and wide screens (Purchasing)
+
+- The **Columns** picker above the order lines can be clicked again. It opened underneath the table's header row, so its checkboxes could not be reached.
+- The order page now uses the full width of a wide screen, long product names wrap, and the order lines no longer scroll sideways when the screen has room for them. Messages, history blocks and **Attachments** keep a readable width.
+- On a phone the order's action buttons wrap instead of running off the screen.
+- A saved column choice no longer raises a page error when the order page loads.
+
+### Closing a fully received purchase order (Purchasing)
+
+- Closing a purchase order with everything received no longer says it was "closed short" with 0 units dropped. It says the order was closed with all units received, and the activity log records an ordinary status change.
+- On a fully received, partly returned order, **Cancel PO** (no longer labelled Cancel balance) says in its dialog that it closes the order.
+
+### Qoblex copy: purchase order shipping and receipts (Qoblex)
+
+- The Qoblex first load and the daily Qoblex copy now bring an open purchase order's own shipping and discount into IMS, as one additional cost of the order, so the received goods are valued with them. The first load refuses an order it cannot carry (part received with such a cost, tax on the cost lines, a net of 0 or less, an unknown cost line type, or lines that do not come to Qoblex's order total), and the daily copy reports an existing order whose costs differ without changing it. The purchase order import and export CSV gain the columns `orderCostForeign`, `orderCostDescription` and `orderCostKind`.
+- The daily Qoblex copy now finds purchase orders that the first load brought in (`QBX-` in front of the Qoblex number), so goods received on them in Qoblex, and freight orders linked to them, are copied. A receipt is not copied onto an order that was already received by hand in IMS: the report names it, because it may be the same goods.
+
+### Content-Security-Policy enforced by default; scanning on for new installs (security)
+
+- **Changes behaviour on upgrade:** the Content-Security-Policy is now enforced unless `CSP_MODE` is `report-only` or `off`. An install that does not set `CSP_MODE` moves from report-only to enforced. To keep the old behaviour, set `CSP_MODE=report-only` before deploying.
+- The production preflight now warns when the policy is not enforced, and its warning for disabled upload scanning says that uploaded files are stored unscanned. Both are warnings; neither blocks a deploy.
+- Browser error tracking can be configured at runtime (`NEXT_PUBLIC_SENTRY_DSN` in the environment), so a prebuilt container image no longer needs a rebuild for it. The policy's `connect-src` allows the origin of every configured DSN.
+- The production env template for new installs turns upload malware scanning on, so the host must run `clamd` before the first deploy. Existing env files are not changed.
+
+### Sign-in records and consistent password resets (security)
+
+- Web sign-ins are now recorded in the Activity log (`auth` tag): successful and refused password, passkey and authenticator-code sign-ins, rate-limited attempts and failed re-authentication, with the method and client address. No password, code or token is recorded, and repeated refusals are bounded.
+- **Settings > Users** now shows each user's last completed sign-in.
+- An administrator setting a new password, and changing your own password, now behave like the emailed reset: passkeys and unused reset links are removed and existing sessions end.
+
+### Handheld scanners: pairings expire, and the Activity log names the scanner
+
+- A scanner pairing now ends by itself: after more than 30 days without use, or 365 days after pairing. It is then refused, gets no notifications and shows **Expired, pair it again** on Settings > Scanners, which also marks scanners unused for more than 7 days. A scanner already past either limit stops working with this release and must be paired again.
+- Everything done from a scanner is marked in the Activity log: "Jan (scanner Goods-in 1)", or "Jan (scanner Goods-in 1, nobody signed in)" without a PIN sign-in. The log search also finds entries by scanner name.
+- No migration.
+
+### Book arrival: a customer return at the returns warehouse
+
+- New **Book arrival** action on a sales order and on Stock Control > Returns in transit: book by hand a customer return that reached a returns warehouse (a binding's Returns go to) or goods-in. It clears returns held in transit. Needs the stock adjust permission.
+- It uses the same setup as scanner returns; the setting is now called **Adjustment reason for scanned returns and booked arrivals**.
+- Extra units need a second confirmation and raise a task; the task list under Sync > Exceptions is now called **Returns to check**.
+- Scanner: units already booked into another warehouse when the return arrived are no longer offered for confirmation at goods-in; the scanner says to receive the stock transfer instead, so stock is not counted twice.
+
+### Send stock to the 3PL as a parcel from the handheld scanner, IMS side (scanners)
+
+- Scanner API: `GET /api/mobile/v1/parcel`, `PUT /api/mobile/v1/parcel/lines/:productId`, `POST /api/mobile/v1/parcel/dispatch` and `POST /api/mobile/v1/parcel/:id/notice` pack Restock stock into a parcel, dispatch it as a stock transfer to the 3PL with courier and tracking number, and ask the warehouse connector for its goods-in notice. `GET /meta` gains `parcel`; errors gain `409 changed`.
+- It is offered only with exactly one active Restock warehouse, exactly one connected 3PL warehouse and permission to send notices to the warehouse system.
+- The Stock Control transfer list marks a scanner parcel and shows its courier and tracking number. A dispatched parcel whose notice is not confirmed can be retried from the scanner or handled with the transfer's ASN button.
+- Expand-only migration: six columns on stock transfers. No backfill.
+
+### Receiving a purchase order on the scanner needs a PIN sign-in (scanners)
+
+- Scanner API: `POST /api/mobile/v1/pos/:id/receive` answers `403 pin_required` without a PIN sign-in while the scanner's **Ask for a PIN** switch is on, as write-offs and stock changes already do. Listing and opening the waiting orders needs no PIN.
+- A receipt that was already booked is still acknowledged when it is sent again after the sign-in ended; nothing is booked twice.
+
+### Only administrators can change the WooCommerce connection (integrations)
+
+- Entering, replacing or testing the WooCommerce store URL, consumer key and secret, generating, replacing or revoking the webhook secret, and changing the erasure user name and application password now need the Administrator role and a recent sign-in. Managers could do this before.
+- Managers keep the ordinary sync operations and settings. On Integrations > WooCommerce they see the connection read-only, with a note that an administrator must change it.
+
+### Mintsoft ASN: a create that did not finish is no longer reported as success
+
+- Pressing **Create ASN** (purchase order or transfer) while an earlier attempt was still running, or after one had died part-way, answered that the ASN already existed and showed a placeholder number. It is now refused as already in progress.
+- After five minutes the button can be used again. IMS looks in Mintsoft first: it records the ASN it finds, or creates one if there is none, and creates nothing if Mintsoft cannot be read.
+
+### Tighter access to customer-data exports, notifications and sensitive settings (security)
+
+- Exports that hold customer personal data (customers, sales orders, and the customer-named sales, COGS and finance CSVs) now need a new export permission held by Administrator and Manager (Finance keeps the Sales Statistics Invoices and Aging, AR Aging and FX Gain/Loss files), ask for a recent sign-in, and are recorded in the Activity Log with the user, the export and the row count. Other roles no longer see those export buttons.
+- Supplier logins receive, and can mark as read, only notifications addressed to them.
+- Saving the mail server, the Public App URL, the TrackShip API key or activity-log retention now asks for a recent sign-in, as the backup target already does.
+
+### Handheld scanners: a warning before a pairing runs out
+
+- A scanner or phone that gets notifications is now sent one about 5 days before its pairing ends, so a device kept only for notifications does not fall silent unnoticed: **Scanner pairing expires soon** before the 30 days without use are up (opening the app keeps the pairing; receiving the notification does not), once per stretch without use; and **Scanner pairing ends soon**, once, before the 365-day limit (pair it again).
+- It goes only to the device concerned, needs **Send notifications** and at least one notification type on, and needs no new app. The limits themselves are unchanged.
+- No migration.
+
+### Booking a scanned return refuses a shared order number (scanners)
+
+- Scanner API: `POST /api/mobile/v1/returns` answers `422 refused` when more than one order has the order's shop number, as the order lookup already does. A return that was already booked is still acknowledged when it is sent again.
+
+### Scanner PINs lock after repeated wrong tries, and may not be dates (scanners)
+
+- After 20 wrong PINs for a user since their last PIN sign-in or PIN set, that PIN is locked until the user sets a new one (Profile or Settings > Scanners, both say so). The scanner API answers `422 refused` with that message for a locked PIN, right or wrong. The lock is written to the Activity log as a warning. No scanner is revoked. The five-minute limits are unchanged.
+- A new scanner PIN that reads as a date (6 or 8 digits) is refused. Existing PINs keep working.
+
+### WooCommerce orders with a rounding difference are imported
+
+- An order whose total differs from its lines, tax and shipping by rounding (half a minor unit per line, at most 3; with store credit only when the smallest credit is at least 10 times the difference) is now imported. Its sales invoice carries a Rounding adjustment line so that it totals the order; with no Rounding account mapped the invoice is refused.
+- An order refused for its coupons or totals keeps that reason on Sync > Exceptions when it is later outside "Import order statuses": the row does not expire and can still be linked to a hand-made order.
+
+### Saved column choices no longer raise a page error (Lists)
+
+- Reloading the purchase order, sales order, customer or product profitability list with a saved column choice no longer raises a page error.
+- The page now arrives with your chosen columns already in place, on these lists, the product list and the purchase order's lines. A choice saved before this change is picked up once, just after the page loads, and is in place from then on. The choice is still kept in your browser only (it is now also held in a cookie there).
+
+### A crontab maintained by hand is said to be so (Settings)
+
+- On a server where the app is not allowed to change the crontab, Settings > System > Scheduler and the Public App URL now say the crontab is maintained by hand, instead of showing a "Permission denied" message and asking for **Save & Apply**. The buttons there read **Save**.
+- The jobs switched on in IMS are listed, with their times, so the server administrator can check the crontab against them. The app cannot read that crontab, so the list is not a list of missing jobs.
+
+### A password reset also clears the scanner PIN (users, scanners)
+
+- When an administrator sets a new password for another user, or a user resets their password through the e-mailed link, the scanner PIN and its wrong-try count are cleared and the user is signed out of any scanner. They set a new PIN on their Profile page. The administrator and the reset page say so when there was a PIN, and the Activity log records it. The reset revokes no scanner; as before, one the user paired themselves stops working when their password changes and has to be paired again.
+- Changing your own password keeps the PIN.
+
 ## 10.11.0 - 2026-12-23
 
 ### Push notifications for the handheld scanner, IMS side (scanners)

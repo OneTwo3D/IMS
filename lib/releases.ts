@@ -14,6 +14,32 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.12.0',
+    date: '2026-12-23',
+    title: 'Scanner returns, quarantine and 3PL parcels; tighter security',
+    summary: 'Minor release with five additive, expand-only migrations. Handheld scanners can book customer returns, hold quarantine stock and pack a parcel for the 3PL. Pairings and PINs are stricter, customer-data exports and the WooCommerce connection need more rights, and the Content-Security-Policy is now enforced unless CSP_MODE says otherwise.',
+    userMessage: 'IMS 10.12.0 adds returns, quarantine and 3PL parcels to the handheld scanner, and a Book arrival action for customer returns. Receiving on a scanner now needs a PIN.',
+    userHighlights: [
+      'Scanners: book a customer return by its RMA number into goods-in, list and hold quarantine stock, and send Restock stock to the 3PL as a parcel. Scanned returns need an adjustment reason in Settings > Inventory and at least one return reason first.',
+      'Book arrival, on the sales order and on Stock Control > Returns in transit: book a return that reached the returns warehouse or goods-in by hand.',
+      'Scanners: receiving a purchase order needs a PIN sign-in. A PIN locks after 20 wrong tries and may not be a date, and a password reset clears it. A pairing ends after 30 days without use or 365 days after pairing, with a warning before.',
+      'Purchase orders: the column picker works again, the page uses the full width of a wide screen, and closing a fully received order no longer says "closed short".',
+      'Lists keep your chosen columns without a page error on reload.',
+      'WooCommerce orders whose total differs by a rounding penny are now imported, with a Rounding adjustment line on the invoice.',
+      'Exports with customer data need the Administrator or Manager role and a recent sign-in; Finance keeps the invoice, aging and FX files. Only administrators can change the WooCommerce connection.',
+      'Web sign-ins are recorded in the Activity log, and Settings > Users shows the last sign-in.',
+    ],
+    technicalHighlights: [
+      'Migrations: the operator task reason SCANNED_RETURN_EXTRA, quarantine holds, scanner PIN failures, parcel columns on stock transfers, and the pinned ledger total of a sales order. All expand-only, no backfill.',
+      'Changes behaviour on upgrade: the Content-Security-Policy is enforced by default. Set CSP_MODE=report-only before deploying to keep the old behaviour.',
+      'A new install scans uploads for malware by default and needs clamd on the host. Existing env files are not changed.',
+      'Scanner API: returns, quarantine, quarantine holds and parcel endpoints, and new flags in the meta answer.',
+      'Mintsoft ASN: a create that did not finish is no longer reported as an existing ASN.',
+      'Daily Qoblex copy: carries purchase order shipping and discount, and books receipts on orders the first load brought in.',
+      'Where the app may not change the crontab, Settings > System > Scheduler says it is maintained by hand and lists the switched-on jobs.',
+    ],
+  },
+  {
     version: '10.11.0',
     date: '2026-12-23',
     title: 'Push notifications for the handheld scanner',
