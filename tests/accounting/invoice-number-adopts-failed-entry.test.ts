@@ -27,18 +27,21 @@ function statusMatches(where: { OR?: Array<{ status?: unknown }>; status?: unkno
 }
 
 const tx = {
-  $queryRaw: async () => [],
+  // The order lock and the counter read ignore their rows; the count of other orders holding a number (lower() on both sides) is answered.
+  $queryRaw: async (query: TemplateStringsArray | { strings: string[] }, ...values: unknown[]) => ((Array.isArray(query) ? query : (query as { strings: string[] }).strings).join('').includes('lower("invoiceNumber")')
+    ? [{ n: otherOrderNumbers.filter((held) => held.toLowerCase() === String(values[0]).toLowerCase()).length }]
+    : []),
   $executeRaw: async () => 0,
   setting: { findUnique: async () => ({ value: '99' }), upsert: async () => { minted += 1 } },
   salesOrder: {
     findUnique: async () => ({ externalOrderNumber: null, orderNumber: 'SO-1', invoiceNumber: null, accountingInvoiceId: null, isQuote: false, shoppingLinks: [] }),
-    findFirst: async ({ where }: { where: { invoiceNumber: string } }) => (otherOrderNumbers.includes(where.invoiceNumber) ? { id: 'so-other' } : null),
     update: async ({ data }: { data: { invoiceNumber: string } }) => { recorded = data.invoiceNumber },
   },
   accountingSyncLog: {
-    findMany: async ({ where }: { where: Parameters<typeof statusMatches>[0] }) => rows
+    findMany: async ({ where, orderBy }: { where: Parameters<typeof statusMatches>[0]; orderBy?: { createdAt?: string } }) => rows
       .filter((row) => statusMatches(where, row.status))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      // Unsorted unless asked: the action relies on newest first.
+      .sort((a, b) => (orderBy?.createdAt === 'desc' ? b.createdAt.localeCompare(a.createdAt) : 0))
       .map((row) => ({
         status: row.status,
         connector: row.connector ?? 'xero',
@@ -145,9 +148,13 @@ test('a FAILED entry from before the live-from cut-off is not adopted: no retry 
 })
 
 test('a FAILED entry number already recorded on another order is refused: neither written a second time nor replaced by a minted one', async () => {
-  reset([failed('INV-00007')], { otherOrders: ['INV-00007'] })
-  const result = await attempt()
-  assert.equal(result.success, false)
-  assert.match(result.error ?? '', /INV-00007, which is already recorded on another order/)
-  assert.equal(minted, 0)
+  for (const held of ['INV-00007', 'inv-00007']) {
+    reset([failed('INV-00007')], { otherOrders: [held] })
+    const result = await attempt()
+    assert.equal(result.success, false, held)
+    assert.match(result.error ?? '', /INV-00007, which is already recorded on another order/)
+    assert.match(result.error ?? '', /settle the failed entry on the Sync page/)
+    assert.equal(minted, 0)
+    assert.equal(recorded, null)
+  }
 })

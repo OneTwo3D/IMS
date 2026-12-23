@@ -169,6 +169,7 @@ import { discountSplitEntryTaxType, discountSplitTaxCodeRefusal, invoiceDiscount
 import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib/domain/accounting/posted-order-discount'
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
 import { nonHandLinkedConnectors } from '@/lib/domain/sales/imported-woo-link'
+import { otherOrdersHoldingInvoiceNumber } from '@/lib/domain/invoice-documents/number-uniqueness'
 import { invoiceNumberIsExternallySupplied, resolveInvoiceNumberToRecord, resolveSalesInvoiceNumberForPost } from '@/lib/domain/accounting/sales-invoice-number'
 import { decideChargebackDiscountLine, readPostedSalesInvoiceDiscountForOrder } from '@/lib/domain/accounting/posted-document-discount'
 import {
@@ -5659,11 +5660,8 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
         failedInvoices: retryableFailedRows.map(numberOf),
       })
       // Another order holds the failed entry's number: writing it twice is wrong, and so is minting, because a retry would still send the old one.
-      if (toRecord.action === 'adopt-failed' && await tx.salesOrder.findFirst({
-        where: { id: { not: id }, invoiceNumber: toRecord.invoiceNumber },
-        select: { id: true },
-      })) {
-        throw new Error(`The failed accounting invoice of this order carries number ${toRecord.invoiceNumber}, which is already recorded on another order. No invoice number was generated: a retry of the failed entry would still send ${toRecord.invoiceNumber}.`)
+      if (toRecord.action === 'adopt-failed' && await otherOrdersHoldingInvoiceNumber(tx, id, toRecord.invoiceNumber) > 0) {
+        throw new Error(`The failed accounting invoice of this order carries number ${toRecord.invoiceNumber}, which is already recorded on another order. No invoice number was generated: a retry of the failed entry would still send ${toRecord.invoiceNumber}. If the accounting system has no such invoice for this order, settle the failed entry on the Sync page as "It did NOT post"; after that a new number can be generated.`)
       }
       const invNum = toRecord.action === 'mint'
         ? await nextDocumentNumber(tx, {
