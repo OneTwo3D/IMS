@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Filter, X, Plus, ArrowUp, ArrowDown, Settings2, Save, Loader2, Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { ExportLink } from '@/components/export/export-link'
 import { StatPageHeader, StatEmptyState } from '../_components/stat-page-header'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -787,9 +788,9 @@ export function SalesStatsClient({ productStats, shipments, details, invoices, r
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setShowSaveView(true)}>
               <Save className="h-3 w-3 mr-0.5" />Save View
             </Button>
-            <a href={`/api/export/analytics?type=${tab}`} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted">
+            <ExportLink href={`/api/export/analytics?type=${tab}`} className="inline-flex items-center gap-0.5 rounded-md border border-input bg-background px-2 h-7 text-xs font-medium hover:bg-muted">
               <Download className="h-3 w-3" />CSV
-            </a>
+            </ExportLink>
           </div>
         </div>
       </div>

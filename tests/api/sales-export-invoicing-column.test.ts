@@ -14,7 +14,8 @@ const base = {
   shipFromWarehouse: { code: 'MAIN' }, taxRateName: null, taxRatePercent: null, pricesIncludeVat: false, shippingService: null, shippingForeign: 0,
   discountAmount: 0, expectedDelivery: null, salesRep: null, notes: null, lines: [lineRow],
 }
-mock.module('@/lib/auth/server', { namedExports: { requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN' } }) } })
+mock.module('@/lib/auth/server', { namedExports: { requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }) } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {}, logActivityPersisted: async () => true } })
 mock.module('@/lib/db', {
   namedExports: {
     db: {

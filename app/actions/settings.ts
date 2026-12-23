@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { freshAuthRefusal } from '@/lib/auth/session-gates'
 import {
   INTEGRATION_PLUGIN_SETTING_KEYS,
   type IntegrationPluginId,
@@ -906,6 +907,17 @@ export async function getUsers(): Promise<UserOption[]> {
 }
 
 /**
+ * The settings whose save needs a recent sign-in, like the backup target: the TrackShip key (a credential) and activity-log retention
+ * (it decides how long the record of what was done survives). An empty key over no stored key changes nothing.
+ */
+async function needsFreshSignIn(entries: Array<[string, string]>): Promise<boolean> {
+  if (entries.some(([key]) => key.startsWith('activity_log_retention_'))) return true
+  const trackshipKey = entries.find(([key]) => key === 'trackship_api_key')
+  if (!trackshipKey) return false
+  return trackshipKey[1] !== '' || Boolean(await getSettingValue('trackship_api_key'))
+}
+
+/**
  * Write ONE generic setting. Sugar over `setSettings`, which is where the contract lives.
  *
  * NOTE THE RETURN TYPE. It used to be `Promise<void>`, and that was the defect: the action
@@ -959,7 +971,7 @@ export async function setSetting(key: string, value: string): Promise<SettingSav
  *     the three screens that own a warning slot render it.
  */
 export async function setSettings(values: Record<string, string>): Promise<SettingSaveResult> {
-  await requirePermission('settings.company')
+  const session = await requirePermission('settings.company')
 
   assertWritableSettingKeys(Object.keys(values))
   // getSetting hands a sensitive key back masked, so a form that round-trips it posts the mask. That
@@ -986,6 +998,11 @@ export async function setSettings(values: Record<string, string>): Promise<Setti
   // hand-invoked action, not an outcome an operator can act on — and it happens before the
   // transaction, so nothing is committed.
   assertWritableSettingKeys(entries.map(([key]) => key))
+
+  if (await needsFreshSignIn(entries)) {
+    const stale = freshAuthRefusal(session)
+    if (stale) return { status: 'refused', ...stale }
+  }
 
   // CUSTOMER E-MAIL FOR STOREFRONT ORDERS: turning it ON is a transition that is REFUSED until step W is live and WooCommerce's native e-mails are off
   // (interlock), and it records WHEN it was turned on in the same transaction (the anchor of every history guard). Turning it off, or saving it unchanged, is neither.
@@ -1045,7 +1062,9 @@ export async function setSettings(values: Record<string, string>): Promise<Setti
  * render the returned outcome.
  */
 export async function savePublicAppUrl(value: string): Promise<SettingSaveResult> {
-  await requirePermission('settings.company')
+  // Fresh sign-in: this address goes into password-reset links and the scheduled-job calls.
+  const stale = freshAuthRefusal(await requirePermission('settings.company'))
+  if (stale) return { status: 'refused', ...stale }
 
   // BEFORE the write, so a refusal genuinely means nothing was stored. The client validates with
   // the same function for immediate feedback; this is the gate.

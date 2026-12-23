@@ -51,6 +51,10 @@ mock.module('@/app/actions/settings', {
   },
 })
 
+// The step-up hook needs a SessionProvider this harness does not have; these saves never ask for a new sign-in.
+mock.module('@/components/auth/use-step-up-reauth', {
+  namedExports: { useStepUpReauth: () => ({ promptReauth: async () => false, stepUpDialog: null }), isFreshAuthFailure: () => false },
+})
 mock.module('@/app/actions/cron', {
   namedExports: {
     saveCronJobSettings: async (jobs: Array<{ settingKey: string; enabled: boolean; schedule: string }>): Promise<SettingSaveResult> => {

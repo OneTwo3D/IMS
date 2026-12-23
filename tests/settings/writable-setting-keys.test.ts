@@ -94,15 +94,15 @@ mock.module('@/lib/db', {
 
 mock.module('@/lib/auth/server', {
   namedExports: {
-    requireAuth: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+    requireAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
     requirePermission: async (permission: string) => {
       state.permissions.push(permission)
-      return { user: { id: 'u1', role: 'ADMIN' } }
+      return { user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }
     },
-    requireInternalUser: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requireAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requireFreshAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requireFreshPermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+    requireInternalUser: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requireAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requireFreshAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requireFreshPermission: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
     freshAuthFailureResult: () => null,
   },
 })

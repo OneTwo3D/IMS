@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { savePublicAppUrl } from '@/app/actions/settings'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { normalizePublicAppUrl } from '@/lib/domain/settings/public-app-url-input'
 import { resolveSettingSaveView } from '@/lib/domain/settings/setting-save-outcome'
 
@@ -22,6 +23,7 @@ export function PublicAppUrlSettings({ currentValue, source, suggestedValue }: P
   const [error, setError] = useState('')
   /** Saved, but the scheduler is behind. Not an error — see handleSave. */
   const [schedulerWarning, setSchedulerWarning] = useState('')
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
 
   function handleSave() {
     setSaved(false)
@@ -42,8 +44,10 @@ export function PublicAppUrlSettings({ currentValue, source, suggestedValue }: P
         // revalidation and the crontab reconciliation are all inside the action, which classifies
         // its own post-commit failures instead of rejecting. The screen renders the outcome; it
         // does not reconstruct it. Reaching this catch now means the outcome is genuinely unknown.
+        let result = await savePublicAppUrl(normalized.url)
+        if (isFreshAuthFailure(result) && (await promptReauth())) result = await savePublicAppUrl(normalized.url)
         const view = resolveSettingSaveView({
-          result: await savePublicAppUrl(normalized.url),
+          result,
           what: 'The Public App URL',
         })
         if (!view.committed) {
@@ -61,6 +65,7 @@ export function PublicAppUrlSettings({ currentValue, source, suggestedValue }: P
 
   return (
     <div className="space-y-3">
+      {stepUpDialog}
       <p className="text-xs text-muted-foreground">
         Configure the public base URL used for external callbacks and generated cron targets.
         {' '}Current source: <span className="font-medium">{source}</span>.

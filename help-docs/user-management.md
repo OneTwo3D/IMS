@@ -72,6 +72,8 @@ Sensitive actions ask you to prove it is you again, even though you are already 
 
 - create, change or delete a user (Settings > Users)
 - create, restore or delete a backup
+- download an export that holds customer personal data (see [Exporting customer data](#exporting-customer-data))
+- save the mail server (Email / SMTP), the Public App URL, the TrackShip API key or the activity-log retention
 - save or test connector credentials, or run an integration action that cannot be undone (replaying work from the sync exceptions inbox, settling a ledger row, retrying failed accounting rows)
 - reset the database
 - change your own sign-in email
@@ -181,6 +183,22 @@ The **Role Permissions** panel on Settings > Users shows a one-line summary of e
 - **Manufacturing**: the order page has no Manufacturing costs card, the manufacturing order PDF omits the cost-lines section, and the cost lines cannot be read through the app at all.
 
 Reports that carry supplier or purchase costs (Open POs, Supplier Performance, Purchase Price Variance, Spend, Production Variance, WIP) were already limited to Administrator, Manager and Finance.
+
+## Exporting customer data
+
+Downloading customer personal data in bulk is limited to **Administrator** and **Manager**. It covers:
+
+- the **Customers** CSV export and the **Sales orders** CSV export
+- **Sales Statistics** CSV: the Shipments, Details, Invoices and Aging tabs
+- **Sales reports** CSV: Customer Mix, Returns, and Sales Analytics grouped by customer
+- **COGS Report** CSV grouped by customer
+- **Finance** CSV: AR Aging and FX Gain/Loss
+
+Other roles do not see these export buttons; they still see the records and reports on screen as before. The download asks you to [confirm it is you](#confirming-its-you-re-authentication) if your sign-in is not recent, and is recorded in the Activity Log with your name, which export it was and the number of rows. CSV **templates** for import are not affected.
+
+## Notifications
+
+Internal users see their own notifications and the ones addressed to everyone. A **Supplier** login sees only notifications addressed to it.
 
 ## Permission System
 

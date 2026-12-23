@@ -7,6 +7,7 @@ import { SalesQuoteEmailSetting } from '@/components/settings/sales-quote-email'
 import { PoApprovalThresholdSetting } from '@/components/settings/po-approval-threshold'
 import { useState, useTransition, useRef, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import {
   Building2, Palette, Hash, Mail, FileText, Upload, Loader2, Check, Trash2, Camera, Eye,
 } from 'lucide-react'
@@ -120,6 +121,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
   const [em, setEm] = useState(email)
   const [testEmail, setTestEmail] = useState(testEmailDefault)
   const [emailTestResult, setEmailTestResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
 
   // --- Templates state ---
   const [tpls, setTpls] = useState(templates)
@@ -203,7 +205,8 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
   function handleSaveEmail() {
     startEmailTransition(async () => {
       setEmailTestResult(null)
-      const result = await saveEmailSettings(em)
+      let result = await saveEmailSettings(em)
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await saveEmailSettings(em)
       if (!result.success) {
         setEmailTestResult({ type: 'error', message: result.error ?? 'Failed to save email settings.' })
         return
@@ -277,6 +280,7 @@ export function CompanySettingsClient({ org, baseCurrencyLocked, numbering, docu
 
   return (
     <div className="space-y-6 max-w-4xl">
+      {stepUpDialog}
       <div>
         <h1 className="text-2xl font-semibold">Company Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">

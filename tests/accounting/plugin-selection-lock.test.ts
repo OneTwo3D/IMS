@@ -168,10 +168,10 @@ mock.module('@/lib/db', {
 
 mock.module('@/lib/auth/server', {
   namedExports: {
-    requireAuth: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requireAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requireFreshAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+    requireAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requireAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requireFreshAdmin: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
     freshAuthFailureResult: () => null,
   },
 })

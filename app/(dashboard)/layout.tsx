@@ -9,6 +9,8 @@ import { getIntegrationPluginState, isIntegrationModuleVisible } from '@/lib/int
 import { getBaseCurrencyDisplay } from '@/lib/base-currency'
 import { BaseCurrencyProvider } from '@/components/providers/base-currency-provider'
 import { TimeZoneProvider } from '@/components/providers/timezone-provider'
+import { PersonalDataExportProvider } from '@/components/export/personal-data-export-context'
+import { hasPermission } from '@/lib/permissions'
 import { DEFAULT_TIMEZONE } from '@/lib/format-datetime'
 import { getNeedsAttentionView } from '@/app/actions/needs-attention'
 import { getShellStatusSummary } from '@/lib/shell/status-summary'
@@ -40,7 +42,9 @@ export default async function DashboardLayout({ children }: { children: React.Re
         wmsIntegrationEnabled={isIntegrationModuleVisible('wms', pluginState)}
         statusSummary={statusSummary}
       >
-        {children}
+        <PersonalDataExportProvider allowed={hasPermission(session.user.role, 'export.personal_data')}>
+          {children}
+        </PersonalDataExportProvider>
       </DashboardShell>
       </TimeZoneProvider>
     </BaseCurrencyProvider>

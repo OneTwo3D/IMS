@@ -19,7 +19,8 @@ export type SettingSaveResult =
   /** Committed, and everything derived from it (audit row, caches, crontab) matches. */
   | { status: 'saved' }
   /** NOTHING was written — the request was rejected before the transaction. The stored value stands. */
-  | { status: 'refused'; error: string }
+  /** `code` is set when the refusal is a request to sign in again (the screen prompts and retries). */
+  | { status: 'refused'; error: string; success?: false; code?: 'fresh_auth_required'; reason?: string }
   /**
    * COMMITTED. A post-commit step did not complete, so a DERIVED artefact may lag the stored value.
    * Never rendered as a failed save.

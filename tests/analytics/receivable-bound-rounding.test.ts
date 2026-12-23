@@ -19,14 +19,15 @@ let CUSTOMER: unknown = null
 
 mock.module('@/lib/auth/server', {
   namedExports: {
-    requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+    requirePermission: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
     requireRole: async () => ({}),
-    requireInternalUser: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
-    requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN' } }),
+    requireInternalUser: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
+    requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }),
   },
 })
 mock.module('@/lib/base-currency', { namedExports: { DEFAULT_BASE_CURRENCY: 'GBP', getBaseCurrencyCode: async () => 'GBP' } })
 mock.module('@/lib/security/finance-analytics-page-access', { namedExports: { requireFinanceAnalyticsAccess: async () => {} } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {}, logActivityPersisted: async () => true } })
 mock.module('@/lib/db', {
   namedExports: {
     db: {
