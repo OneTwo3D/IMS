@@ -147,6 +147,16 @@ const COUNTRY_ALIASES: Record<string, string> = {
   'czechia': 'CZ',
   'uae': 'AE',
   'hong kong sar': 'HK',
+  'macao': 'MO',
+  'macau': 'MO',
+  'macao sar': 'MO',
+  'macau sar': 'MO',
+  'palestine': 'PS',
+  'state of palestine': 'PS',
+  'türkiye': 'TR',
+  'turkiye': 'TR',
+  // "TÜRKİYE" in capitals: the dotted capital İ lower-cases to "i" plus a combining dot
+  't\u00fcrki\u0307ye': 'TR',
 }
 
 // Build a reverse lookup once (lower-cased country name → ISO-2 code)
@@ -175,6 +185,7 @@ export function toIsoCountryCode(input: string | null | undefined): string | nul
   if (trimmed.length === 2 && COUNTRIES[trimmed.toUpperCase()]) {
     return trimmed.toUpperCase()
   }
-  const lower = trimmed.toLowerCase()
+  // NFC: a file written on a Mac can hold "ü" as "u" plus a combining mark
+  const lower = trimmed.normalize('NFC').toLowerCase()
   return NAME_TO_CODE[lower] ?? null
 }

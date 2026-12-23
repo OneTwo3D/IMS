@@ -21,3 +21,15 @@ test('defaultCountryOfOriginLabel renders the sent-fallback for an unset origin 
   )
   assert.equal(countries.defaultCountryOfOriginLabel(), 'China (CN)')
 })
+
+test('toIsoCountryCode recognises the common names of Macao, Palestine and Türkiye', () => {
+  const expected: Record<string, string> = {
+    Macao: 'MO', Macau: 'MO', 'MACAU SAR': 'MO', 'Macao SAR China': 'MO',
+    Palestine: 'PS', 'State of Palestine': 'PS', 'Palestinian Territories': 'PS',
+    'Türkiye': 'TR', 'TÜRKİYE': 'TR', Turkiye: 'TR', Turkey: 'TR',
+    ['Türkiye'.normalize('NFD')]: 'TR',
+  }
+  for (const [name, code] of Object.entries(expected)) assert.equal(countries.toIsoCountryCode(name), code, name)
+  assert.equal(countries.formatCountryDisplay('Macau'), 'Macao SAR China')
+  assert.equal(countries.toIsoCountryCode('Macedonia Palestine'), null)
+})
