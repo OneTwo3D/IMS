@@ -21,7 +21,7 @@ export const RELEASES: AppRelease[] = [
     userMessage: 'IMS 10.12.0 adds returns, quarantine and 3PL parcels to the handheld scanner, and a Book arrival action for customer returns. Receiving on a scanner now needs a PIN.',
     userHighlights: [
       'Scanners: book a customer return by its RMA number into goods-in, list and hold quarantine stock, and send Restock stock to the 3PL as a parcel. Scanned returns need an adjustment reason in Settings > Inventory and at least one return reason first.',
-      'Book arrival, on the sales order and on Stock Control > Returns in transit: book a return that reached the returns warehouse or goods-in by hand.',
+      'Book arrival, on the sales order and on Stock Control > Returns in transit: book in a return that has reached the returns warehouse or goods-in, without a scanner.',
       'Scanners: receiving a purchase order needs a PIN sign-in. A PIN locks after 20 wrong tries and may not be a date, and a password reset clears it. A pairing ends after 30 days without use or 365 days after pairing, with a warning before.',
       'Purchase orders: the column picker works again, the page uses the full width of a wide screen, and closing a fully received order no longer says "closed short".',
       'Lists keep your chosen columns without a page error on reload.',
