@@ -47,6 +47,14 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); what the scanner needs to start: warehouses, reasons, operator.',
   },
+  '/api/mobile/v1/push': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the notification switches and push address of that scanner only.',
+  },
+  '/api/mobile/v1/push/test': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); sends one test notification to that scanner, rate limited.',
+  },
   '/api/mobile/v1/lookup': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); product lookup by scan.',
@@ -222,6 +230,10 @@ export const apiRouteAuthPolicy = {
   '/api/cron/refund-reservation-release': {
     access: 'cron-secret',
     reason: 'o3d-67y: durable post-refund reservation-release drain; guarded by verifyCron.',
+  },
+  '/api/cron/mobile-push': {
+    access: 'cron-secret',
+    reason: 'Scanner notification pass (producer and FCM sender); guarded by verifyCron.',
   },
   '/api/cron/email-outbox': {
     access: 'cron-secret',

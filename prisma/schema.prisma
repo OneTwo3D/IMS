@@ -450,6 +450,11 @@ model MobileDevice {
   /// "Ask for a PIN". Off: no operator sign-in is asked for or honoured; the device keeps its capped role.
   requirePin             Boolean   @default(true) @map("require_pin")
   createdAt              DateTime  @default(now()) @map("created_at")
+  /// Firebase Cloud Messaging address of this scanner. A credential: never logged or returned. Null while the app has sent none.
+  pushToken              String?   @unique @map("push_token")
+
+  pushTypes      MobileDevicePushType[]
+  pushDeliveries PushDelivery[]
 
   user     User  @relation("MobileDeviceOwner", fields: [userId], references: [id], onDelete: Cascade)
   operator User? @relation("MobileDeviceOperator", fields: [operatorUserId], references: [id], onDelete: SetNull)
@@ -457,6 +462,65 @@ model MobileDevice {
   @@index([userId])
   @@index([operatorUserId])
   @@map("mobile_devices")
+}
+
+/// A notification type switched on for one scanner. Only events that happened after `enabledAt` are sent to it.
+model MobileDevicePushType {
+  deviceId  String   @map("device_id")
+  type      String
+  enabledAt DateTime @default(now()) @map("enabled_at")
+
+  device MobileDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@id([deviceId, type])
+  @@map("mobile_device_push_types")
+}
+
+/// One thing worth telling a scanner about, found by the producer pass in current state (lib/mobile/push/producer.ts). The unique
+/// (type, sourceKey) is what makes it happen once, so a row is never deleted by retention, only emptied.
+model PushEvent {
+  id         String   @id @default(cuid())
+  type       String
+  sourceKey  String   @map("source_key")
+  title      String
+  body       String   @default("")
+  path       String?
+  po         String?
+  occurredAt DateTime @map("occurred_at")
+  /// The one recipient of an OPEN_ACTION notification; null for a broadcast and for every other type.
+  userId     String?  @map("user_id")
+  /// Recorded without being sent: the baseline when push is switched on, and historical imports.
+  suppressed Boolean  @default(false)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  deliveries PushDelivery[]
+
+  @@unique([type, sourceKey])
+  @@index([createdAt])
+  @@map("push_events")
+}
+
+/// The queue: one event for one scanner. `claimToken` fences the terminal write of a sender pass.
+model PushDelivery {
+  id          String    @id @default(cuid())
+  eventId     String    @map("event_id")
+  deviceId    String    @map("device_id")
+  status      String    @default("PENDING")
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now()) @map("available_at")
+  claimToken  String?   @map("claim_token")
+  claimedAt   DateTime? @map("claimed_at")
+  sentAt      DateTime? @map("sent_at")
+  lastError   String?   @map("last_error")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  event  PushEvent    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  device MobileDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, deviceId])
+  @@index([status, availableAt])
+  @@index([deviceId])
+  @@map("push_deliveries")
 }
 
 model Passkey {

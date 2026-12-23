@@ -63,6 +63,8 @@ mock.module('@/lib/db', {
       salesOrder: noopDelegate(),
       purchaseOrder: noopDelegate(),
       customer: noopDelegate(),
+      pushDelivery: noopDelegate(),
+      pushEvent: noopDelegate(),
       shoppingWebhookEvent: noopDelegate(),
       wmsInboundReceiptEvent: noopDelegate(),
       wmsWebhookEvent: noopDelegate(),

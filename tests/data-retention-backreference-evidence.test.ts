@@ -134,6 +134,8 @@ mock.module('@/lib/db', {
       wmsWebhookEvent: noopDelegate(),
       wmsSyncJob: noopDelegate(),
       externalWmsBinding: noopDelegate(),
+      pushDelivery: noopDelegate(),
+      pushEvent: noopDelegate(),
       shoppingWebhookEvent: noopDelegate(),
     },
   },

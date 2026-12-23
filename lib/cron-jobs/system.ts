@@ -134,6 +134,16 @@ registerCronJobs([
     defaultEnabled: true,
   },
   {
+    slug: 'mobile-push',
+    settingKey: 'mobile_push',
+    module: 'system',
+    moduleLabel: 'System',
+    label: 'Scanner Notifications',
+    description: 'Finds new orders, open actions, purchase orders booked in by the warehouse and return requests, and sends them to paired scanners through Firebase Cloud Messaging. Does nothing unless "Send notifications" is on in Settings > Scanners (off by default).',
+    defaultSchedule: '* * * * *',
+    defaultEnabled: true,
+  },
+  {
     slug: 'refund-reservation-release',
     settingKey: 'refund_reservation_release',
     module: 'system',

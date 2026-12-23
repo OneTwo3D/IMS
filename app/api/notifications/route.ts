@@ -3,6 +3,7 @@ import { requireApiAuth } from '@/lib/auth/server'
 import { db } from '@/lib/db'
 import { ensureCurrentReleaseNotification } from '@/lib/release-notifications'
 import { hasPermission } from '@/lib/permissions'
+import { bellNotificationWhere } from '@/lib/notification-bell'
 import { announceNeedsAttentionThrottled } from '@/lib/domain/needs-attention/loader'
 
 function jsonNoStore(body: unknown, init?: ResponseInit) {
@@ -26,7 +27,7 @@ export async function GET() {
 
   // Load both user-owned and broadcast rows (latest 50).
   const rows = await db.notification.findMany({
-    where: { OR: [{ userId }, { userId: null }] },
+    where: bellNotificationWhere(userId),
     orderBy: { createdAt: 'desc' },
     take: 50,
   })
@@ -97,7 +98,7 @@ export async function PATCH(req: NextRequest) {
       return jsonNoStore({ error: 'Invalid ids' }, { status: 400 })
     }
     const rows = await db.notification.findMany({
-      where: { id: { in: ids }, OR: [{ userId }, { userId: null }] },
+      where: { id: { in: ids }, ...bellNotificationWhere(userId) },
       select: { id: true, userId: true },
     })
     const ownedIds = rows.filter(r => r.userId === userId).map(r => r.id)

@@ -31,6 +31,9 @@ import {
  */
 const BACK_REFERENCE_EVIDENCE_COMPACTION_PAGE_SIZE = 100
 
+/** How long the text and delivery history of a scanner notification is kept. */
+const PUSH_HISTORY_MS = 30 * 24 * 60 * 60_000
+
 /**
  * Hard ceiling on rows this compaction touches in ONE run (o3d-bqw7 r3).
  *
@@ -892,6 +895,15 @@ export async function purgeExpiredData(): Promise<{
     customersArchived = count
   }
 
+  // Scanner notifications. Deliveries are deleted; events are EMPTIED, never deleted: the (type, sourceKey) of an event is what stops an
+  // order, ASN or notification that still matches from being announced again (lib/mobile/push/producer.ts).
+  const pushCutoff = new Date(Date.now() - PUSH_HISTORY_MS)
+  const { count: pushDeliveriesDeleted } = await db.pushDelivery.deleteMany({ where: { createdAt: { lt: pushCutoff }, status: { not: 'PENDING' } } })
+  const { count: pushEventsEmptied } = await db.pushEvent.updateMany({
+    where: { createdAt: { lt: pushCutoff }, title: { not: '' } },
+    data: { title: '', body: '', path: null, po: null, userId: null },
+  })
+
   // Log activity for each type that had changes
   const parts: string[] = []
   if (syncLogsDeleted > 0) parts.push(`${syncLogsDeleted} sync logs deleted`)
@@ -905,6 +917,8 @@ export async function purgeExpiredData(): Promise<{
   if (salesOrdersArchived > 0) parts.push(`${salesOrdersArchived} sales orders archived`)
   if (purchaseOrdersArchived > 0) parts.push(`${purchaseOrdersArchived} purchase orders archived`)
   if (customersArchived > 0) parts.push(`${customersArchived} customers archived`)
+  if (pushDeliveriesDeleted > 0) parts.push(`${pushDeliveriesDeleted} scanner notification deliveries deleted`)
+  if (pushEventsEmptied > 0) parts.push(`${pushEventsEmptied} scanner notification events emptied`)
 
   if (parts.length > 0) {
     await logActivity({

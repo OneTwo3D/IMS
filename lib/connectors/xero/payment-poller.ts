@@ -719,7 +719,7 @@ async function signalWithheldBillReversals(
       alert: {
         title: 'Bill payment reversal withheld',
         message: description,
-        actionUrl: `/purchasing/${bill.poId}`,
+        actionUrl: `/purchase-orders/${bill.poId}`,
       },
     }, result, mode)
   }

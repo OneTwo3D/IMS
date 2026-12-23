@@ -9,7 +9,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
 - While the scanner's "Ask for a PIN" switch is on, a write-off, a stock change and a barcode change need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
-- Responses never contain costs, prices or customer data. Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
+- API responses never contain costs, prices or customer data (the one exception to "no prices" is the order value in a [push notification](#push-notifications), which is not a response). Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
 
 ## Errors
 
@@ -64,6 +64,9 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /pos/:id` | | `PoForReceipt` |
 | `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
+| `GET /push` | | `PushState`, see [Push notifications](#push-notifications) |
+| `PUT /push` | `{ token?, on?: { [typeId]: boolean } }` | `PushState` |
+| `POST /push/test` | | `{ sent: true }` |
 | `GET /counts` | | `{ rollingSize, warehouses: CountWarehouse[], open: CountSummary[] }` |
 | `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
 | `GET /counts/:id` | | `CountDetail` |
@@ -99,6 +102,42 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `422 refused` also: a warehouse not in `stockWarehouses`; `toQty` equal to `fromQty`; a reason that is inactive or does not fit the direction; a kit, a parent of variants or a non-inventory item; and the IMS's own refusals, such as stock reserved for orders (unless the IMS setting that releases reservations is on: then the newest ones are released) or an addition with no cost to default to. An unknown product is `404`.
 - No cost is asked or returned: the IMS uses its default cost.
 
+## Push notifications
+
+Off by default. `GET /meta` has `push: true` when the API is on, **Send notifications** is on in Settings > Scanners and the sending key (the server's `FCM_SERVICE_ACCOUNT_JSON`) can be read. Otherwise the three addresses answer `422 refused`. They need the device token and no PIN sign-in.
+
+```ts
+type PushState = {
+  hasToken: boolean  // the IMS holds an address for this scanner; the token itself is never returned
+  types: { id: string; name: string; hint: string; on: boolean }[]
+}
+```
+
+- The types, in order, are `NEW_ORDER`, `OPEN_ACTION`, `PO_BOOKED_IN` and `RETURN_REQUEST`; only those the person who paired the scanner may see are listed. All are off at first.
+- `PUT /push` changes only what it names, so it can be repeated. An unknown type id is `422 refused` and nothing changes. `token` is the Firebase registration token, at most 4096 characters; a token held by another device record moves to this one. A type receives only what happens after it was switched on.
+- `POST /push/test` sends a `TEST` message at once. `422 refused` says in plain words why not; `429` after 5 in a minute.
+
+**The message** is FCM HTTP v1, `data` only (no `notification` block), every value a string, `android.priority` `HIGH`, `android.ttl` what is left of the 6 hours after which an event is dropped:
+
+| Key | |
+|---|---|
+| `event` | Id of the event; the app shows the same id once |
+| `device` | Id of the device record |
+| `type`, `typeName` | The type (`TEST` for a test) and its name |
+| `title`, `body` | What is shown; `body` may be empty |
+| `path` | Optional page of the IMS to open, starting with `/` |
+| `po` | Optional id of a purchase order that can be received on the scanner (no current type sets it) |
+| `at` | When it happened, ISO 8601 |
+
+| Type | When | Title | Body |
+|---|---|---|---|
+| `NEW_ORDER` | An order is first seen in Processing, Allocated, Picking or Packing; once per order | `New order <number>` | The order's total as the sales order page shows it (incl. VAT and shipping, in the order's currency), for example `£123.45`; empty when there is no usable total |
+| `OPEN_ACTION` | A warning or error on the user's IMS bell | The notification's title | empty |
+| `PO_BOOKED_IN` | The 3PL books in a purchase order ASN: once when partly (with units), once when complete | `<PO>: 40 of 100 booked in` / `<PO>: all booked in` | empty |
+| `RETURN_REQUEST` | A customer's return (withdrawal) request is recorded as submitted | `Return request, order <number>` | empty |
+
+The text passes through Google: it holds document numbers, unit counts, the order value and bell titles only, never a customer name, address, e-mail address or free text. Events are found once a minute by the `mobile-push` cron job, so an order that is processed and despatched within the same minute is not announced.
+
 ## PIN sign-in
 
 `GET /operator` lists who can sign in: every active internal user (any role except Supplier) with a scanner PIN, sorted by name. It carries the id and the name only. It is empty while the scanner's "Ask for a PIN" switch is off, and needs no PIN sign-in itself.
@@ -133,6 +172,7 @@ type Meta = {
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
+  push: boolean
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: 'REDUCES' | 'ADDS' | 'BOTH' }[]
 }

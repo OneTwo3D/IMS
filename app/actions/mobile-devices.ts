@@ -11,6 +11,9 @@ import { getPublicAppUrl } from '@/lib/public-app-url'
 import { MOBILE_API_VERSION } from '@/lib/mobile/device-auth'
 import { validateMobilePin } from '@/lib/mobile/pin-policy'
 import { encodePairingGrant, generatePairingCode, pairingTokenKey, PAIRING_CODE_TTL_MS } from '@/lib/mobile/pairing'
+import { readServiceAccount, SERVICE_ACCOUNT_MESSAGES } from '@/lib/mobile/push/service-account'
+import { forgetPushState } from '@/lib/mobile/push/producer'
+import { PUSH_ENABLED_KEY, PUSH_TITLE_PREFIX_KEY, PUSH_TITLE_PREFIX_MAX_LENGTH } from '@/lib/mobile/push/settings'
 
 type FreshAuthFailure = { ok: false; success: false; message: string; code: 'fresh_auth_required'; reason: string }
 
@@ -75,10 +78,15 @@ export async function revokeMobileDevice(id: string): Promise<{ ok: boolean } | 
     const device = await db.mobileDevice.findUnique({ where: { id }, select: { id: true, name: true, revokedAt: true } })
     if (!device) return { ok: false }
     if (!device.revokedAt) {
-      await db.mobileDevice.update({
-        where: { id },
-        data: { revokedAt: new Date(), operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null },
-      })
+      // The push address and everything queued for it go with the pairing.
+      await db.$transaction([
+        db.mobileDevice.update({
+          where: { id },
+          data: { revokedAt: new Date(), operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null, pushToken: null },
+        }),
+        db.pushDelivery.deleteMany({ where: { deviceId: id, status: 'PENDING' } }),
+        db.mobileDevicePushType.deleteMany({ where: { deviceId: id } }),
+      ])
       await logActivity({
         entityType: 'USER', entityId: session.user.id, action: 'mobile_device_revoked', tag: 'auth',
         description: `Revoked scanner ${device.name}`, metadata: { deviceId: device.id }, userId: session.user.id,
@@ -147,6 +155,47 @@ export async function setMobilePin(pin: string): Promise<{ ok: boolean; message?
       entityType: 'USER', entityId: session.user.id, action: 'mobile_pin_set', tag: 'auth',
       description: 'Set a scanner PIN', userId: session.user.id,
     })
+    return { ok: true }
+  } catch (error) {
+    const failure = freshFailure(error)
+    if (failure) return failure
+    throw error
+  }
+}
+
+/** The notification settings on Settings > Scanners. Says whether the sending key is configured, never the key. */
+export async function getMobilePushSettings(): Promise<{ enabled: boolean; titlePrefix: string; keyConfigured: boolean; keyMessage: string }> {
+  await requireAdmin()
+  const rows = await db.setting.findMany({ where: { key: { in: [PUSH_ENABLED_KEY, PUSH_TITLE_PREFIX_KEY] } } })
+  const value = (key: string) => rows.find((row) => row.key === key)?.value ?? ''
+  const { state } = readServiceAccount()
+  return {
+    enabled: value(PUSH_ENABLED_KEY) === 'true',
+    titlePrefix: value(PUSH_TITLE_PREFIX_KEY),
+    keyConfigured: state === 'ok',
+    keyMessage: SERVICE_ACCOUNT_MESSAGES[state],
+  }
+}
+
+/** Turning it off also forgets the baseline and the queue, so that nothing from the off time is ever sent. */
+export async function setMobilePushSettings(input: { enabled: boolean; titlePrefix: string }): Promise<{ ok: boolean; message?: string } | FreshAuthFailure> {
+  try {
+    const session = await requireFreshAdmin()
+    if (typeof input?.enabled !== 'boolean' || typeof input.titlePrefix !== 'string') return { ok: false, message: 'Those settings are not valid.' }
+    const titlePrefix = input.titlePrefix.trim()
+    if (titlePrefix.length > PUSH_TITLE_PREFIX_MAX_LENGTH) return { ok: false, message: `The title prefix is at most ${PUSH_TITLE_PREFIX_MAX_LENGTH} characters.` }
+    await db.$transaction(async (tx) => {
+      for (const [key, value] of [[PUSH_ENABLED_KEY, String(input.enabled)], [PUSH_TITLE_PREFIX_KEY, titlePrefix]] as const) {
+        await tx.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+      }
+      if (!input.enabled) await forgetPushState(tx)
+    })
+    await logActivity({
+      entityType: 'USER', entityId: session.user.id, action: 'mobile_push_settings_changed', tag: 'auth',
+      description: `Scanner notifications ${input.enabled ? 'on' : 'off'}`,
+      metadata: { enabled: input.enabled, titlePrefix }, userId: session.user.id,
+    })
+    revalidatePath('/settings/devices')
     return { ok: true }
   } catch (error) {
     const failure = freshFailure(error)

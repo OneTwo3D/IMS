@@ -1,5 +1,6 @@
 'use server'
 
+import { PUSH_BASELINE_KEY } from '@/lib/mobile/push/settings'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
 import { lockStorefrontMappingWrites } from '@/lib/tax/storefront-mapping-write'
@@ -81,6 +82,10 @@ async function clearTransactionScope(guards: ResetGuards) {
   await db.notification.deleteMany({})
   // Otherwise a reset would leave every previously announced failure marked as already announced.
   await db.needsAttentionAnnouncement.deleteMany({})
+  // Scanner notifications: what they were about is being reset. The baseline marker goes too, or the next pass would announce whatever still matches.
+  await db.pushDelivery.deleteMany({})
+  await db.pushEvent.deleteMany({})
+  await db.setting.deleteMany({ where: { key: PUSH_BASELINE_KEY } })
 
   // WMS operational state and history
   // Refund adoptions of a restocked returns-inbox arrival reference the inbox row AND the refund (both RESTRICT), so they go before either.
