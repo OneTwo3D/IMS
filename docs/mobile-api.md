@@ -108,7 +108,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `POST /quarantine/holds`: `qty` at least 0.0001, kept to 4 decimals; `reason` 1 to 200 characters after trimming. `422 refused` when `qty` is more than `available` or there is no quarantine warehouse; `404` for an unknown product.
 - `DELETE /quarantine/holds/:id` ends the hold (it is kept as history) and answers `204`, also when it is already ended or unknown.
 
-**What a hold limits.** A hold reserves nothing. A `POST /moves` out of the warehouse, a move or a write-off, is `422 refused` when `qty` is more than on hand - reserved - open holds. The check is made in the booking transaction, under the stock lock that placing a hold takes. A repeat of a move already booked answers as before, whatever is on hold. Nothing else is limited: not the IMS web pages, not transfers or orders, and not `POST /adjustments`. After such a change the holds stay and `available` is 0.
+**What a hold limits.** A hold reserves nothing, and counts only while its warehouse is of type quarantine. A `POST /moves` out of the warehouse, a move or a write-off, is `422 refused` when `qty` is more than on hand - reserved - open holds. The check is made in the booking transaction, under the stock lock that placing a hold takes. A repeat of a move already booked answers as before, whatever is on hold. Nothing else is limited: not the IMS web pages, not transfers or orders, and not `POST /adjustments`. After such a change the holds stay and `available` is 0.
 
 ## Changing a product's stock
 

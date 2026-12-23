@@ -16,8 +16,9 @@ export function quantityNotOnHold(onHand: DecimalInput, reserved: DecimalInput, 
   return free.isNegative() ? toDecimal(0) : free
 }
 
+/** Open holds count only while the warehouse is of type quarantine: once it is an ordinary one, nobody can see or end them. */
 export async function openHeldQty(client: Pick<HoldReader, 'quarantineHold'>, productId: string, warehouseId: string): Promise<Decimal> {
-  const sum = await client.quarantineHold.aggregate({ where: { productId, warehouseId, endedAt: null }, _sum: { qty: true } })
+  const sum = await client.quarantineHold.aggregate({ where: { productId, warehouseId, endedAt: null, warehouse: { type: 'QUARANTINE' } }, _sum: { qty: true } })
   return toDecimal(sum._sum.qty ?? 0)
 }
 
