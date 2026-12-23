@@ -61,8 +61,17 @@ import {
 } from '@/lib/domain/sales/refund-posted-tax-identity'
 import { scheduleRefundReservationReleaseOutbox, scheduleRefundUnmatchedWarningOutbox, isRefundReleaseEligible, hasUnmatchedSaleRefund } from '@/lib/domain/sales/refund-reservation-release-outbox'
 import { calculateCoverageByLine, type FulfillmentRequirement } from '@/lib/products/fulfillment-coverage'
-import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
-import { hasFulfillmentRequirementSnapshot, lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import {
+  FulfillmentGraphDepthError,
+  FulfillmentGraphExpansionError,
+  FulfillmentGraphSnapshotError,
+  loadFulfillmentProductGraph,
+} from '@/lib/products/kit-fulfillment'
+import {
+  FulfillmentRequirementSnapshotError,
+  hasFulfillmentRequirementSnapshot,
+  lineFulfillmentRequirements,
+} from '@/lib/products/fulfillment-requirement-snapshot'
 import {
   isStockMovementIdempotencyConflict,
   refundInboundMovementKey,
@@ -813,6 +822,29 @@ async function getShipmentLineCostSnapshot(
   )
 }
 
+/** A line's recipe cannot be read: its pin is unreadable, or the live kit graph it falls back to cannot be expanded. */
+function isUnreadableRecipeError(error: unknown): boolean {
+  return error instanceof FulfillmentRequirementSnapshotError
+    || error instanceof FulfillmentGraphExpansionError
+    || error instanceof FulfillmentGraphDepthError
+    || error instanceof FulfillmentGraphSnapshotError
+    || (error instanceof Error && error.message.startsWith('Circular kit structure'))
+}
+
+/** What one unit of a line is made of, or null when its recipe cannot be read. */
+async function readLineRequirements(client: RefundServiceClient, line: Parameters<typeof lineFulfillmentRequirements>[0]) {
+  if (!line.productId) return null
+  try {
+    const graph: Awaited<ReturnType<typeof loadFulfillmentProductGraph>> = hasFulfillmentRequirementSnapshot(line)
+      ? new Map()
+      : await loadFulfillmentProductGraph(client, [line.productId])
+    return lineFulfillmentRequirements(line, graph)
+  } catch (error) {
+    if (!isUnreadableRecipeError(error)) throw error
+    return null
+  }
+}
+
 /**
  * o3d-zvec.21: build the stock rows a refund returns, from what SHIPPED.
  *
@@ -897,6 +929,8 @@ export async function buildRefundFallbackReturnRows(
           id: true,
           returnWarehouseId: true,
           returnShipmentQty: true,
+          // Units this refund took from returns-inbox arrivals: they came back, though the refund keeps no return warehouse.
+          inboxAdoptions: { select: { qty: true, inbox: { select: { productId: true } } } },
           lines: {
             select: { id: true, productId: true, description: true, qty: true, totalBase: true, unitPriceBase: true, salesOrderLineId: true },
           },
@@ -945,21 +979,29 @@ export async function buildRefundFallbackReturnRows(
   // A component the recipe does not name (the line was shipped from a different one) keeps that ratio, having no factor.
   const isPlainSource = (line: { productId: string | null }, rows: ReadonlyMap<string, number>) =>
     rows.size === 1 && line.productId != null && rows.has(line.productId)
-  const unpinnedKitProductIds = order.lines.flatMap((line) => {
+  // Resolved line by line, so that one line's unreadable recipe (a bad pin, a circular or too deep kit graph) never
+  // fails a refund of another: such a line simply has no factors and keeps the shipped ratio.
+  const requirementsByLine = new Map<string, ReturnType<typeof lineFulfillmentRequirements>>()
+  for (const line of order.lines) {
     const rows = sourceRowsByLine.get(line.id)
-    return line.productId && rows && !isPlainSource(line, rows) && !hasFulfillmentRequirementSnapshot(line) ? [line.productId] : []
-  })
-  const unpinnedKitGraph = unpinnedKitProductIds.length > 0
-    ? await loadFulfillmentProductGraph(client, unpinnedKitProductIds)
-    : new Map()
+    if (!line.productId || !rows || isPlainSource(line, rows)) continue
+    const requirements = await readLineRequirements(client, line)
+    if (requirements) requirementsByLine.set(line.id, requirements)
+  }
   const unitsPerLineUnit = (line: (typeof order.lines)[number], rows: ReadonlyMap<string, number>, productId: string): number => {
     if (isPlainSource(line, rows)) return 1
-    const factor = lineFulfillmentRequirements(line, unpinnedKitGraph).find((r) => r.productId === productId)?.factor.toNumber()
+    const factor = requirementsByLine.get(line.id)?.find((r) => r.productId === productId)?.factor.toNumber()
     return factor != null && factor > 0 ? factor : (rows.get(productId) ?? 0) / refundBoundaryNumber(line.qty)
   }
 
+  const adoptedRowsOf = (refund: (typeof priorRefunds)[number]) => (refund.inboxAdoptions ?? []).flatMap((adoption) => (
+    adoption.inbox.productId ? [{ productId: adoption.inbox.productId, qty: refundBoundaryNumber(adoption.qty) }] : []
+  ))
   const priorReturnedByProduct = new Map<string, number>()
   for (const refund of priorRefunds) {
+    for (const row of adoptedRowsOf(refund)) {
+      priorReturnedByProduct.set(row.productId, (priorReturnedByProduct.get(row.productId) ?? 0) + row.qty)
+    }
     if (!refund.returnWarehouseId) continue // only refunds that actually returned stock debit the product cap
     for (const refundLine of refund.lines) {
       if (!refundLine.productId) continue
@@ -1034,6 +1076,12 @@ export async function buildRefundFallbackReturnRows(
   }
   const REFUND_MOVEMENT_LINE = /:line:([^:]+):warehouse:/
   for (const refund of priorRefunds) {
+    // Adopted units are taken from the lines this refund's quantity was allocated to.
+    const adoptedRows = adoptedRowsOf(refund)
+    if (adoptedRows.length > 0) {
+      const allocatedLines = refund.lines.flatMap((refundLine) => (priorAllocations.get(refundLine.id) ?? []).map((a) => a.line))
+      for (const row of adoptedRows) debitAcross(allocatedLines, row.productId, row.qty)
+    }
     if (!refund.returnWarehouseId) continue // restocked nothing: no stock to debit (its line units were replayed above)
     const refundLineById = new Map(refund.lines.map((refundLine) => [refundLine.id, refundLine]))
 
@@ -1667,16 +1715,18 @@ function refundBookedNothingCameBack(refund: {
 }
 
 /**
- * How many units of an earlier or current refund line the "is anything still to ship" maps take from the unshipped part
- * first. It is what was booked, except for a storefront refund with no return warehouse (and nothing adopted): it brought
- * nothing back as far as anything here knows, so it has always counted against what is still to ship.
+ * How many units of a recorded refund line came out of what was still to ship, as the order's shipments see it: the
+ * booked number for a refund that brought nothing back, everything for a storefront refund with no return warehouse (and
+ * nothing adopted), else none (the goods came back, or the customer keeps shipped ones). A return refund booked before
+ * its shipment was journaled records unshipped units in the booking, but it cancelled nothing still to ship.
  */
 function toShipUnshippedFirst(
   refund: { chargeback?: boolean | null; externalRefundId?: number | null; returnWarehouseId?: string | null; inboxAdoptions?: ReadonlyArray<unknown> | null },
   bookedUnshipped: number,
 ): number {
+  if (refundBookedNothingCameBack(refund)) return bookedUnshipped
   const storefrontNothingBack = !refund.chargeback && refund.externalRefundId != null && !refund.returnWarehouseId && !(refund.inboxAdoptions?.length)
-  return storefrontNothingBack ? Number.POSITIVE_INFINITY : bookedUnshipped
+  return storefrontNothingBack ? Number.POSITIVE_INFINITY : 0
 }
 
 /**
@@ -1702,7 +1752,11 @@ async function recordBookedUnshippedQtyTx(
         refunds: {
           where: { id: { not: params.refundId }, deletedAt: null },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-          select: { lines: { select: { salesOrderLineId: true, productId: true, description: true, qty: true, totalBase: true, unitPriceBase: true, bookedUnshippedQty: true } } },
+          select: {
+            returnWarehouseId: true,
+            inboxAdoptions: { select: { id: true } },
+            lines: { select: { salesOrderLineId: true, productId: true, description: true, qty: true, totalBase: true, unitPriceBase: true, bookedUnshippedQty: true } },
+          },
         },
       },
     })
@@ -1711,25 +1765,32 @@ async function recordBookedUnshippedQtyTx(
       qty: refundBoundaryNumber(line.qty),
       totalBase: refundBoundaryNumber(line.totalBase),
     }))
-    const graph = await loadFulfillmentProductGraph(tx, lines.map((line) => line.productId).filter((id): id is string => !!id))
     const committedRows = (order?.shipments ?? []).flatMap((shipment) => shipment.lines)
     const remainingShipped = new Map<string, number>()
     const remainingUnshipped = new Map<string, number>()
     for (const line of lines) {
       // ANY committed component holds the unit back: a kit with one component picked is not free to be cancelled.
-      const committed = line.productId
-        ? Math.max(0, ...lineFulfillmentRequirements(line, graph).map((requirement) => {
-            const factor = requirement.factor.toNumber()
-            if (!(factor > 0)) return 0
-            return committedRows
-              .filter((row) => row.lineId === line.id && row.productId === requirement.productId)
-              .reduce((sum, row) => sum + refundBoundaryNumber(row.qty), 0) / factor
-          }))
-        : 0
+      // A committed line whose recipe cannot be read counts as wholly committed (booked shipped-first).
+      const lineRows = committedRows.filter((row) => row.lineId === line.id)
+      const requirements = lineRows.length > 0 ? await readLineRequirements(tx, line) : null
+      const committed = lineRows.length === 0
+        ? 0
+        : requirements == null
+          ? line.qty
+          : Math.max(0, ...requirements.map((requirement) => {
+              const factor = requirement.factor.toNumber()
+              if (!(factor > 0)) return 0
+              return lineRows
+                .filter((row) => row.productId === requirement.productId)
+                .reduce((sum, row) => sum + refundBoundaryNumber(row.qty), 0) / factor
+            }))
       remainingShipped.set(line.id, Math.min(line.qty, committed))
       remainingUnshipped.set(line.id, Math.max(0, line.qty - committed))
     }
     for (const prior of order?.refunds ?? []) {
+      // Goods that came back cancelled nothing still to ship, even where the booking (made before their shipment was
+      // journaled) recorded unshipped units.
+      const cameBack = Boolean(prior.returnWarehouseId) || Boolean(prior.inboxAdoptions?.length)
       for (const priorLine of prior.lines) {
         consumeRefundLineQuantity(lines, remainingShipped, remainingUnshipped, {
           lineId: priorLine.salesOrderLineId,
@@ -1738,7 +1799,7 @@ async function recordBookedUnshippedQtyTx(
           qty: refundBoundaryNumber(priorLine.qty),
           totalBase: refundBoundaryNumber(priorLine.totalBase),
           unitPriceBase: refundBoundaryNumber(priorLine.unitPriceBase),
-        }, priorLine.bookedUnshippedQty == null ? 0 : refundBoundaryNumber(priorLine.bookedUnshippedQty))
+        }, cameBack || priorLine.bookedUnshippedQty == null ? 0 : refundBoundaryNumber(priorLine.bookedUnshippedQty))
       }
     }
     for (const refundLine of params.refundLines) {

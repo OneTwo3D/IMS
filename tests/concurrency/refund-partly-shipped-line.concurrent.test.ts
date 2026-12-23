@@ -424,10 +424,13 @@ test('a refund that adopts a returns-inbox arrival stays shipped-first, then a n
       assert.deepEqual(await s.booked(), [0])
       await s.refund(1)
       assert.deepEqual(await s.booked(), [0, 1])
-      await s.ship(1)
-      await s.batch()
-      // The adopted unit's COGS is moved by the operator reclassification task the adoption raises, not by a journal here.
-      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 30 })
+      // Three shipped, one of them already came back through the adoption: only two can come back now.
+      await s.db.setting.deleteMany({ where: { key } })
+      assert.deepEqual(await s.balances(), { unearned: -10, allocated: 4, cogs: 12, sales: 20 }, 'one unit still to ship')
+      await s.refund(3, { withReturn: true })
+      assert.equal(await s.restocked(), 3, 'one adopted arrival plus two')
+      // Only the adopted unit's cost is left in COGS (the operator task moves it).
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 4, sales: 0 })
     } finally {
       await s.db.setting.deleteMany({ where: { key } })
     }
@@ -451,5 +454,56 @@ test('a chargeback keeps the shipped-first booking', { skip }, async () => {
     })
     assert.equal(result.success, true, result.success ? '' : result.error)
     assert.deepEqual(await s.booked(), [0])
+  })
+})
+
+test('refund 1 WITH a return before the shipment is journaled', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(3)
+    await s.refund(1, { withReturn: true })
+    assert.equal(await s.restocked(), 1, 'one whole unit restocked')
+    await s.batch()
+    await s.ship(1)
+    await s.batch()
+    await s.ship(1)
+    await s.batch()
+    // Allocated ends 4 below zero: a return booked before its shipment is journaled relieves Allocated for a unit that
+    // Group B then relieves again. That ordering behaved so before this change and is not altered by it.
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: -4, cogs: 16, sales: 40 })
+  })
+})
+
+test('a return before journaling cancels nothing: the next refund without a return still takes both unshipped units', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(3)
+    await s.refund(1, { withReturn: true })
+    await s.refund(2)
+    assert.equal((await s.booked())[1], 2)
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: -4, cogs: 8, sales: 20 })
+  })
+})
+
+test('the unearned sweep and the unshipped booking do not both reverse (4 of 5 shipped, refund 1)', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(4)
+    await s.batch()
+    await s.refund(1)
+    assert.deepEqual(await s.booked(), [1])
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 })
+  })
+})
+
+test('refund 1 without a return, then 3 with a return, 3 of 5 shipped: 3 restocked and their COGS reversed', { skip }, async () => {
+  await threeShipped({}, async (s) => {
+    await s.refund(1)
+    await s.refund(3, { withReturn: true })
+    assert.equal(await s.restocked(), 3)
+    assert.deepEqual(await s.booked(), [1, 0])
+    // 4 of 5 refunded, so one unit is still to ship; every returned unit's COGS is reversed.
+    assert.deepEqual(await s.balances(), { unearned: -10, allocated: 4, cogs: 0, sales: 0 })
   })
 })

@@ -797,9 +797,10 @@ function createClient(state: State): RefundServiceClient {
         state.refundLines.push(line)
         return line
       },
-      update: async ({ where, data }: { where: { id: string }; data: { costLayerSnapshot: unknown } }) => {
+      // Like the database, every column of the write is kept: `bookedUnshippedQty` is read back by the booking.
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
         const line = state.refundLines.find((row) => row.id === where.id)
-        if (line) line.costLayerSnapshot = data.costLayerSnapshot
+        if (line) Object.assign(line, data)
       },
     },
     accountingJournalConfirmation: {
@@ -10634,6 +10635,9 @@ test('[Codex r3 HIGH] NO FIGURE: a relief that is itself unresolved (asserted re
   seedPostedAllocationReversal(state, 'SYNCED', { externalTransactionId: 'TYPED-R1', settlementBasis: 'OPERATOR_ASSERTION' })
   const result = await createSalesOrderRefund(createClient(state), {
     ...COMPLETE_REFUND,
+    // A shop refund books against the pinned unit. A refund made here without a return would take the unit that has no
+    // allocation left (the other one still ships), and would owe no Allocated relief at all.
+    externalRefundId: 4711,
     lines: [{ lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 1, totalBase: 25 }],
   })
   assert.equal(result.success, true)
