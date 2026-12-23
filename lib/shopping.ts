@@ -191,6 +191,20 @@ export async function syncShoppingConnectorStock(
   }
 }
 
+/** For a change that moves many products' sellable quantity at once: a full stock pass soon, instead of one job per product. */
+export async function requestStockFullPass(): Promise<void> {
+  const connectors = await listRunnableShoppingConnectorIds()
+  for (const connector of connectors) {
+    switch (connector) {
+      case 'woocommerce': {
+        const { requestWcStockFullPass } = await import('@/lib/connectors/woocommerce/sync/stock-full-pass-request')
+        await requestWcStockFullPass()
+        break
+      }
+    }
+  }
+}
+
 export async function enqueueStockSync(
   productIds: string[],
   reason: Extract<StockSyncReason, 'IMS_CHANGE' | 'WC_WEBHOOK' | 'MANUAL'>,

@@ -505,7 +505,7 @@ async function bodyFrom(file: string, anchor: string, length: number): Promise<s
 }
 
 test('o3d-4kfh: saveProductComponents consults the guard inside the transaction, before the write', async () => {
-  const body = await bodyFrom(PRODUCTS_ACTIONS, 'const conflict = await db.$transaction', 4600)
+  const body = await bodyFrom(PRODUCTS_ACTIONS, 'const conflict = await db.$transaction', 5200)
 
   const lockAt = body.indexOf('COMPONENT_GRAPH_WRITE_LOCK_KEY')
   const guardAt = body.indexOf('findComponentGraphEditBlockers(tx')
