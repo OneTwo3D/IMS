@@ -115,6 +115,22 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the returnable items of one order, with no customer data.',
   },
+  '/api/mobile/v1/parcel': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the parcel being packed for the 3PL; needs stock_control.transfer.',
+  },
+  '/api/mobile/v1/parcel/lines/[productId]': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); sets one product in the parcel draft; needs stock_control.transfer and books no stock.',
+  },
+  '/api/mobile/v1/parcel/dispatch': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); dispatches the parcel and asks for its goods-in notice; needs stock_control.transfer.',
+  },
+  '/api/mobile/v1/parcel/[id]/notice': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); asks again for the goods-in notice of a sent parcel; needs stock_control.transfer.',
+  },
   '/api/mobile/v1/pos/expected': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); orders waiting to be received.',

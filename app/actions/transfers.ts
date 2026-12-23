@@ -45,6 +45,7 @@ import {
   dispatchTransferInTx,
   receiveTransferInTx,
 } from '@/lib/domain/inventory/transfer-execution'
+import { parcelOpenKey } from '@/lib/domain/inventory/parcel-open-key'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 
@@ -85,6 +86,10 @@ export type TransferRow = {
   skipWmsGoodsIn: boolean
   /** Name of the user who set `skipWmsGoodsIn` (null when not set, or the user no longer exists). */
   skipWmsGoodsInByName: string | null
+  /** Packed with the handheld scanner as a parcel to the 3PL. */
+  scannerParcel: boolean
+  courier: string | null
+  trackingNumber: string | null
   dispatchedAt: string | null
   completedAt: string | null
   createdAt: string
@@ -189,6 +194,9 @@ async function mapRow(t: {
   notes: string | null
   skipWmsGoodsIn: boolean
   skipWmsGoodsInById: string | null
+  scannerParcel: boolean
+  courier: string | null
+  trackingNumber: string | null
   dispatchedAt: Date | null
   completedAt: Date | null
   createdAt: Date
@@ -216,6 +224,9 @@ async function mapRow(t: {
     notes: t.notes,
     skipWmsGoodsIn: t.skipWmsGoodsIn,
     skipWmsGoodsInByName: skipSetBy?.name ?? null,
+    scannerParcel: t.scannerParcel,
+    courier: t.courier,
+    trackingNumber: t.trackingNumber,
     dispatchedAt: t.dispatchedAt?.toISOString() ?? null,
     completedAt: t.completedAt?.toISOString() ?? null,
     createdAt: t.createdAt.toISOString(),
@@ -481,7 +492,7 @@ export async function updateTransferDraft(
 
     await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
-      const lockedTransfer = await tx.stockTransfer.findUnique({ where: { id }, select: { status: true } })
+      const lockedTransfer = await tx.stockTransfer.findUnique({ where: { id }, select: { status: true, parcelOpenKey: true } })
       if (!lockedTransfer) throw new Error('Transfer not found.')
       if (lockedTransfer.status !== 'DRAFT') throw new Error('Only draft transfers can be edited.')
       await validateTransferAvailability(tx, fromWarehouseId, validLines, reservedCheck.releasable)
@@ -493,6 +504,10 @@ export async function updateTransferDraft(
           toWarehouseId,
           notes: notes || null,
           skipWmsGoodsIn,
+          // A draft moved to other warehouses is no longer a parcel to the 3PL.
+          ...(lockedTransfer.parcelOpenKey && lockedTransfer.parcelOpenKey !== parcelOpenKey(fromWarehouseId, toWarehouseId)
+            ? { parcelOpenKey: null, scannerParcel: false }
+            : {}),
           // Who set it: kept while the flag stays on, otherwise (re)recorded for a newly set flag and cleared when turned off.
           skipWmsGoodsInById: skipWmsGoodsIn ? (existing.skipWmsGoodsIn ? existing.skipWmsGoodsInById : session.user.id) : null,
           lines: {
@@ -959,7 +974,7 @@ export async function cancelTransfer(id: string): Promise<TransferResult> {
       await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
       const updated = await tx.stockTransfer.updateMany({
         where: { id, status: 'DRAFT' },
-        data: { status: 'CANCELLED' },
+        data: { status: 'CANCELLED', parcelOpenKey: null },
       })
       return updated.count === 1
     }, STOCK_TX_OPTIONS)

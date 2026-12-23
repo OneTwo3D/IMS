@@ -36,6 +36,8 @@ export type Meta = {
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
+  /** A parcel can be sent to the 3PL (the /parcel routes): from Restock to the 3PL warehouse; else null. */
+  parcel: { from: CountWarehouse; to: CountWarehouse } | null
   /** Notifications are switched on and the sending key is configured (GET/PUT /push). */
   push: boolean
   /** The quarantine warehouse the IMS runs itself; null when there is none or more than one. */
@@ -62,6 +64,16 @@ export type QuarantineItem = {
   holds: QuarantineHoldDto[]
 }
 export type QuarantineList = { warehouse: CountWarehouse | null; items: QuarantineItem[] }
+
+/** MISSING means "not confirmed by the 3PL", not that the 3PL does not have it. */
+export type ParcelNotice = 'SENT' | 'MISSING'
+export type ParcelItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string }
+export type ParcelSent = { id: string; reference: string; dispatchedAt: string; units: string; notice: ParcelNotice; message: string | null }
+export type ParcelView = {
+  parcel: { id: string; reference: string; lines: ParcelItem[] } | null
+  stock: (ParcelItem & { available: string })[]
+  sent: ParcelSent[]
+}
 
 /** Stock counts are BLIND: no expected quantity, variance, cost or value is in any of these shapes. */
 export type CountWarehouse = { id: string; code: string; name: string }

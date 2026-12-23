@@ -36,6 +36,7 @@ import { useProductPickerSearch } from '@/components/inventory/use-product-picke
 import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { SkipGoodsInField, SkipGoodsInNote, qualifiesForSkipGoodsIn, type SkipGoodsInPair } from './skip-goods-in-field'
+import { ScannerParcelNote } from './scanner-parcel-note'
 import { ProductThumb } from '@/components/inventory/product-thumb'
 import { ReservedStockDialog, confirmedReleasesOf } from '@/components/inventory/reserved-stock-dialog'
 import type { ConfirmedRelease, ReservedStockWarning } from '@/lib/domain/inventory/transfer-reserved-types'
@@ -811,6 +812,7 @@ function TransferCard({
                 </TableBody>
               </Table>
               <SkipGoodsInNote transfer={transfer} />
+              <ScannerParcelNote transfer={transfer} />
               {transfer.status === 'IN_TRANSIT' && (
                 <p className="text-xs text-blue-600 dark:text-blue-400">
                   Stock has been booked out of <strong>{transfer.fromWarehouseCode}</strong> and is in transit to <strong>{transfer.toWarehouseCode}</strong>. Not available for sale.
@@ -1129,6 +1131,7 @@ function MobileTransferCard({
         <div className="mt-3 space-y-2 border-t border-border pt-3">
           {transfer.notes && <p className="text-xs text-muted-foreground italic">{transfer.notes}</p>}
           <SkipGoodsInNote transfer={transfer} />
+          <ScannerParcelNote transfer={transfer} />
           {transfer.lines.map((line) => (
             <div key={line.id} className="flex items-center gap-3 rounded-md bg-muted/40 px-2.5 py-2">
               <ProductThumb productId={line.productId} imageUrl={imageMap.get(line.productId) ?? null} name={line.productName} />

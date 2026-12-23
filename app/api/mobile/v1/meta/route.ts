@@ -8,6 +8,7 @@ import { getScannedReturnSetup } from '@/lib/domain/inventory/scanned-return-set
 import { mobileRoute } from '@/lib/mobile/route'
 import { countWarehouses } from '@/lib/mobile/stock-counts'
 import { findQuarantineWarehouse } from '@/lib/mobile/quarantine'
+import { findParcelRoute } from '@/lib/mobile/parcel'
 import type { Meta } from '@/lib/mobile/dto'
 import { isPushAvailable } from '@/lib/mobile/push/settings'
 
@@ -15,7 +16,8 @@ export const dynamic = 'force-dynamic'
 
 export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
   const mayAdjust = hasPermission(ctx.session.user.role, 'stock_control.adjust')
-  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push, quarantine, returnSetup, returnReasons] = await Promise.all([
+  const mayTransfer = hasPermission(ctx.session.user.role, 'stock_control.transfer')
+  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push, quarantine, returnSetup, returnReasons, parcel] = await Promise.all([
     getGoodsInWarehouse(),
     hasPermission(ctx.session.user.role, 'stock_control') ? getGoodsInTargets() : Promise.resolve([]),
     db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
@@ -27,6 +29,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     findQuarantineWarehouse(),
     getScannedReturnSetup(),
     db.returnReason.findMany({ where: { active: true }, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+    mayTransfer ? findParcelRoute() : Promise.resolve(null),
   ])
   return {
     apiVersion: 1,
@@ -38,6 +41,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     moveTargets,
     scrapReasons,
     stockCounts: true,
+    parcel: parcel ? { from: parcel.from, to: parcel.to } : null,
     push,
     quarantine,
     returns: returnSetup.ok,

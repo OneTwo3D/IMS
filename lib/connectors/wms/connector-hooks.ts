@@ -39,6 +39,12 @@ export type WmsAsnActions = {
   getTransferAsnStates(transferIds: string[]): Promise<Record<string, WmsTransferAsnStateCore>>
   createPurchaseOrderAsn(poId: unknown, input: unknown): Promise<WmsCreateAsnResult>
   createTransferAsn(transferId: unknown, input: unknown): Promise<WmsCreateAsnResult>
+  /**
+   * Why this installation would not send a transfer notice to the warehouse just now (switched off, writes not granted or held,
+   * callback not configured), or null when it would. Reads only. A connector without it is treated as unable to send from
+   * unattended flows (the scanner's parcel).
+   */
+  transferAsnSendRefusal?(): Promise<string | null>
   /** Re-ask the warehouse whether an ASN booked in, for a callback that was refused or lost. */
   recheckAsnBookedIn(externalAsnId: unknown): Promise<{ success: boolean; error?: string; message?: string }>
   /**

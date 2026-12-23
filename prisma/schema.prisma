@@ -3409,6 +3409,17 @@ model StockTransfer {
   skipWmsGoodsInById String?
   /// Client-supplied idempotency key of a one-step quick move (lib/domain/inventory/quick-move.ts); null for every other transfer.
   requestKey      String?             @unique @map("request_key")
+  /// A parcel to the 3PL packed with the handheld scanner (lib/mobile/parcel.ts). Set when the scanner makes the draft and kept for good.
+  scannerParcel   Boolean             @default(false)
+  /// `<fromWarehouseId>:<toWarehouseId>` while this draft is the parcel the scanner is packing; unique, so a pair has at most one.
+  /// Cleared at dispatch and at cancel, from the scanner and the IMS pages alike, and when an edit changes the warehouses.
+  parcelOpenKey   String?             @unique
+  /// The scanner's requestId of the dispatch, so that a repeat answers for this transfer and dispatches nothing.
+  parcelDispatchRequestId String?     @unique
+  courier         String?
+  trackingNumber  String?
+  /// Why the last goods-in notice attempt made for the scanner did not end confirmed; read only while no confirmed notice exists.
+  parcelNoticeError String?
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
