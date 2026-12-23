@@ -638,7 +638,7 @@ Resume: an order that already carries the freight PO's reference (a crash before
 
 Exactly once: the freight PO is recorded under kind `freight-po` (its Qoblex id) and each goods PO it was linked to under kind `freight-link` (the freight PO's Qoblex id, the goods PO's Qoblex id as the line key), in one transaction after the order is created. A freight PO edited in Qoblex after apply (its cost lines, status, supplier, currency or links) is reported as `changed-after-apply`, never re-applied. Freight POs are applied last, after the receipts.
 
-**Reasons.** One table in `lib/qoblex-delta/reasons.ts`, matched without regard to case or spacing: Manual Update, Stocktake, Stock take and User error book as "Stock count correction"; Damaged units and Shrinkage Theft as "Damaged / written off"; Promotional goods as "Marketing sample / giveaway". Return of goods and Stock Transfer adjustments, and any other reason, are report-only.
+**Reasons.** One table in `lib/qoblex-delta/reasons.ts`, matched without regard to case or spacing: Manual Update, Stocktake, Stock take, User error and Stock Correction book as "Stock count correction"; Damaged units and Shrinkage Theft as "Damaged / written off"; Promotional goods as "Marketing sample / giveaway". Return of goods and Stock Transfer adjustments, and any other reason, are report-only.
 
 **Locations.** `1 MIL1` is MIL1, `2 Cambridge Warehouse` CBG, `3 Restock` RES, `4 Quarantaine Cambridge` QAR, `5 RXT2` RXT2 (`lib/qoblex-delta/locations.ts`). An unmapped location is skipped.
 

@@ -125,6 +125,7 @@ test('REASON TABLE: the owner ruling, exactly, matched without regard to case or
   assert.equal(imsFor('Stocktake'), 'Stock count correction')
   assert.equal(imsFor('Stock take'), 'Stock count correction')
   assert.equal(imsFor('User error'), 'Stock count correction')
+  assert.equal(imsFor('Stock Correction'), 'Stock count correction')
   assert.equal(imsFor('Damaged units'), 'Damaged / written off')
   assert.equal(imsFor('Shrinkage Theft'), 'Damaged / written off')
   assert.equal(imsFor('Promotional goods'), 'Marketing sample / giveaway')
@@ -135,7 +136,7 @@ test('REASON TABLE: the owner ruling, exactly, matched without regard to case or
   assert.equal(reasonRule('Anything else'), null)
   assert.equal(reasonRule(null), null)
   assert.equal(reasonKey(' A  b '), 'a b')
-  assert.equal(QOBLEX_REASON_TABLE.length, 9)
+  assert.equal(QOBLEX_REASON_TABLE.length, 10)
 })
 
 test('LOCATION TABLE: the five stock locations map to warehouse codes, the trailing space and the billing location are handled', () => {
