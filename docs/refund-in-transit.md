@@ -188,7 +188,11 @@ records the units not sent; demand netting already cancels a chargeback in full,
 (`external-fulfillment.ts`) cancels exactly those recorded units while the sent ones still count as gone. An accepted
 warehouse despatch then writes a WARNING (`external_fulfillment_cancelled_units_check`) for such units, after a chargeback
 or a full refund without a return, unless the warehouse's quantities show that only booked units went. A backordered
-line's units with no cost basis never fail a refund of any kind; units Group A2 debited whose pin is missing still do. A chargeback
+line's units with no cost basis never fail a refund of any kind, including units allocated after Group A2 ran. Units A2
+debited whose pin is missing fail the staging when the line's pins are worth more than a penny less than A2 debited.
+Known limits, where a missing basis passes with no warning: the allocation row itself is gone; the row carries no A2
+amount; the missing part is worth a penny or less (zero-cost units included); extra pins on the line hide it; the
+reservation release has already shrunk the rows; or every missing unit is still needed by units yet to ship. A chargeback
 recorded before the column (NULL) still counts wholly as gone there. No new warehouse call is made: a full refund is
 handled by the warehouse sweep as before.
 
