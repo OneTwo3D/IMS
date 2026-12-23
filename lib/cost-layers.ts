@@ -31,6 +31,7 @@ import {
 } from '@/lib/domain/math/decimal'
 import { businessDateYmd } from '@/lib/business-date'
 import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
+import { withScannerActivity } from '@/lib/mobile/principal'
 
 type TxClient = Prisma.TransactionClient
 type ShipmentCogsRevaluationSyncOptions = {
@@ -777,7 +778,7 @@ export async function consumeFifoLayersStrict(
       `in warehouse ${warehouseId}: requested ${qty}, ${shortfallQty} uncovered by cost layers.`,
     )
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'PRODUCT',
         entityId: productId,
         action: 'fifo_shortfall_absorbed',
@@ -794,7 +795,7 @@ export async function consumeFifoLayersStrict(
           shortfallQty,
           toleranceQty: FIFO_SHORTFALL_TOLERANCE.toFixed(),
         },
-      },
+      }),
     })
   }
   return { consumed: result.consumed, totalCost: result.totalCost }
@@ -1212,7 +1213,7 @@ async function recordCostLayerSnapshotRevaluation(
   if (!client.activityLog) return
 
   await client.activityLog.create({
-    data: {
+    data: withScannerActivity({
       entityType: 'SYSTEM',
       entityId: params.rowId,
       action: 'cost_layer_snapshot_revalued',
@@ -1228,7 +1229,7 @@ async function recordCostLayerSnapshotRevaluation(
         patchedSnapshotEntryCount: params.patchedSnapshotEntryCount,
         changedEntries: params.changedEntries,
       },
-    },
+    }),
   })
 }
 

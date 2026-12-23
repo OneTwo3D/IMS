@@ -18,6 +18,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { getActivityLogs, type ActivityLogRow } from '@/app/actions/activity-log'
+import { actorLabel } from '@/lib/mobile/scanner-actor'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { minutesSince, useNow } from '@/lib/react/use-now'
 import { supersedingRemedyForStoredIncident } from '@/lib/domain/accounting/unrecorded-posted-document'
@@ -279,7 +280,7 @@ export function ActivityClient({ initialRows, initialTotal, availableTags }: Pro
                       </p>
                     )}
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{row.userName ?? 'System'}</TableCell>
+                  <TableCell className="text-muted-foreground">{actorLabel(row.userName, row.metadata)}</TableCell>
                 </TableRow>
                 {expandedId === row.id && row.metadata != null && (
                   <TableRow className="bg-muted/20">

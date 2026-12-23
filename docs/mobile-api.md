@@ -6,7 +6,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 
 - The setting `mobile_api_enabled` (default off) turns the whole API on. While it is off every address answers `404`, with the one exception under [Repeating a write](#repeating-a-write).
 - Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
-- Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
+- Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown, revoked or expired token is `401`; a pairing expires when unused for more than 30 days, or 365 days after pairing, and the device must pair again.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
 - While the scanner's "Ask for a PIN" switch is on, a write-off, a stock change, a barcode change and a return with `confirmExtra: true` need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
 - API responses never contain costs, prices or customer data (the one exception to "no prices" is the order value in a [push notification](#push-notifications), which is not a response). Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.

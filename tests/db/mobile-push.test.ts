@@ -447,6 +447,33 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.equal((await call(pushTest.POST, scanner.token, { method: 'POST', body: {} })).status, 429)
   })
 
+  await t.test('an expired pairing gets nothing: what was queued is cancelled and nothing new is queued', async () => {
+    const DAY = 24 * HOUR
+    const before = await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId }, select: { createdAt: true, lastSeenAt: true } })
+    try {
+      for (const data of [
+        { lastSeenAt: new Date(Date.now() - 31 * DAY), createdAt: new Date(Date.now() - 100 * DAY) },
+        { lastSeenAt: new Date(), createdAt: new Date(Date.now() - 366 * DAY) },
+      ]) {
+        await db.mobileDevice.update({ where: { id: scanner.deviceId }, data: before })
+        const queued = await queueOne()
+        await db.mobileDevice.update({ where: { id: scanner.deviceId }, data })
+        google.sent.length = 0
+        const result = await send()
+        assert.deepEqual([result.sent, result.cancelled], [0, 1])
+        assert.equal(google.sent.length, 0)
+        assert.equal((await delivery(queued.deliveryId)).status, 'CANCELLED')
+
+        const order = await mkOrder()
+        await runPushProducer()
+        assert.equal((await events('NEW_ORDER', order.id)).length, 1)
+        assert.equal((await deliveriesFor(order.id, scanner.deviceId)).length, 0)
+      }
+    } finally {
+      await db.mobileDevice.update({ where: { id: scanner.deviceId }, data: before })
+    }
+  })
+
   await t.test('revoking a scanner deletes its FID, switches and queue', async () => {
     const queued = await queueOne()
     web.session = {

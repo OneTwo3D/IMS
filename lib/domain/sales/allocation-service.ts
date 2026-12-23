@@ -91,6 +91,7 @@ import { businessDateYmd } from '@/lib/business-date'
 import { buildAllocationDebitUnstageUpdate, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { destinationAndOperationForSyncType, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
+import { withScannerActivity } from '@/lib/mobile/principal'
 
 export const ALLOCATION_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 
@@ -988,7 +989,7 @@ async function recordStandingAllocationDebitOnCancel(
 
   const unevidencedQty = sumCostLayerSnapshotQty(unevidenced)
   await tx.activityLog.create({
-    data: {
+    data: withScannerActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,
       action: 'allocation_debit_standing_on_cancel',
@@ -1024,7 +1025,7 @@ async function recordStandingAllocationDebitOnCancel(
         unevidencedQty: unevidencedQty.toString(),
         costLayerIds: [...new Set(records.map((entry) => entry.costLayerId))],
       },
-    },
+    }),
   })
 }
 
@@ -1306,7 +1307,7 @@ async function recordShadowedOrphanReversal(
   }
   const recorded = outcome.outcome?.reason === 'shadowed' && ((await known()) > 0 || before > 0)
   await tx.activityLog.create({
-    data: {
+    data: withScannerActivity({
       entityType: 'SALES_ORDER',
       entityId: input.orderId,
       action: recorded ? 'allocation_reversal_shadowed' : 'allocation_reversal_unqueued',
@@ -1316,7 +1317,7 @@ async function recordShadowedOrphanReversal(
         ? `Order ${input.orderRef}: ${sumCostLayerSnapshotQty(input.orphaned).toString()} recorded unit(s) left the order, and the £${amount.toFixed(2)} Allocated Inventory reversal was recorded as a SHADOW: IMS sent nothing. ${INCUMBENT_OWNS_A2_DEBIT_NOTE}`
         : `Order ${input.orderRef}: the Allocated Inventory reversal of £${amount.toFixed(2)} could not be recorded as a shadow (${outcome.outcome?.reason ?? 'no reason reported'}). ${INCUMBENT_OWNS_A2_DEBIT_NOTE}`,
       metadata: { amount, journalIds: [...input.journalIds], enqueueReason: outcome.outcome?.reason ?? null },
-    },
+    }),
   })
   return recorded ? 'nothing_open' : null
 }
@@ -1361,7 +1362,7 @@ async function reverseOrphanedAllocationPostingInner(
     // Not silently dropped, and not guessed at either: a human has to decide whether a legacy
     // debit needs reversing by hand, and cannot if nothing says the units left.
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_unevidenced',
@@ -1374,7 +1375,7 @@ async function reverseOrphanedAllocationPostingInner(
           + 'No Allocated Inventory reversal was raised for them — the amount cannot be established '
           + 'from the allocation pin, which a landed-cost revaluation rewrites. '
           + refusalAdvice('Reverse by hand if the debit is real.'),
-      },
+      }),
     })
   }
 
@@ -1410,7 +1411,7 @@ async function reverseOrphanedAllocationPostingInner(
   // which ledger it is about to credit has not established the one thing a credit needs.
   if (!activeConnector) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_unproved',
@@ -1422,7 +1423,7 @@ async function reverseOrphanedAllocationPostingInner(
           + `NO Allocated Inventory reversal was raised: the accounting connector this reversal would be `
           + `raised on cannot be established, so there is no way to tell whether it is the ledger A2 debited. `
           + refusalAdvice('Post the DR Inventory / CR Allocated Inventory reversal by hand if the debit is real and in these books.')),
-      },
+      }),
     })
     return 'not_reversed'
   }
@@ -1430,7 +1431,7 @@ async function reverseOrphanedAllocationPostingInner(
   const settings = await getAccountingSettingsFor(activeConnector).catch(() => null)
   if (!settings?.allocatedInventoryAccount || !settings.inventoryAccount) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_unpostable',
@@ -1441,7 +1442,7 @@ async function reverseOrphanedAllocationPostingInner(
           + `${orderId}, but the allocated-inventory/inventory accounts are not configured, so no `
           + 'reversal journal could be raised.'
           + (retriedByUnwind ? ` ${UNWIND_RETRIES_REVERSAL_NOTE}` : ''),
-      },
+      }),
     })
     return 'not_reversed'
   }
@@ -1518,7 +1519,7 @@ async function reverseOrphanedAllocationPostingInner(
   // it is a pass that recorded pounds and raised NO journal, which is o3d-o97 r3's first reason.
   if (proof.kind !== 'posted') {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_unproved',
@@ -1533,7 +1534,7 @@ async function reverseOrphanedAllocationPostingInner(
           + `them to (o3d-o97 r3), and a credit raised on that alone moves money that was never there. `
           + refusalAdvice(`Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} £`
             + `${snapshotText} by hand if the debit is real and in these books.`)),
-      },
+      }),
     })
     // 'none': Group A2 never staged the order (or debited 0), so no debit stands and nothing was left unreversed.
     return proof.kind === 'none' ? 'nothing_open' : 'not_reversed'
@@ -1555,7 +1556,7 @@ async function reverseOrphanedAllocationPostingInner(
   if (wholeOpenDebit && recordedRelief.unreadable) {
     const relief = recordedRelief.unreadable
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_unproved',
@@ -1571,7 +1572,7 @@ async function reverseOrphanedAllocationPostingInner(
             ? `Wait for the daily batch to journal that shipment; then post by hand only what the Stranded Allocated check reports for this order. ${LATER_REVERSAL_WARNING}`
             : refusalAdvice(`Post CR ${settings.allocatedInventoryAccount} / DR ${settings.inventoryAccount} by hand for what is still open.`)),
         ),
-      },
+      }),
     })
     return 'not_reversed'
   }
@@ -1584,7 +1585,7 @@ async function reverseOrphanedAllocationPostingInner(
   if (openAllocatedContra <= 0 && wholeOpenDebit) return 'nothing_open'
   if (openAllocatedContra <= 0) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_unproved',
@@ -1596,14 +1597,14 @@ async function reverseOrphanedAllocationPostingInner(
           + `the £${proof.recordedDebit.toFixed(2)} A2 debited to Allocated Inventory for this order has `
           + `already been credited back or relieved by earlier reversals, dispatched shipments and refunds. No further reversal was raised — crediting `
           + `again would move pounds the account never held.`,
-      },
+      }),
     })
     return 'nothing_open'
   }
   const amount = Math.min(snapshotAmount, openAllocatedContra)
   if (amount < snapshotAmount && !wholeOpenDebit) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_reversal_capped',
@@ -1616,7 +1617,7 @@ async function reverseOrphanedAllocationPostingInner(
           + `reversal was capped at the open balance; the difference is either already relieved or is relieved by a refund whose accounting is still `
           + `to be retried: when that retry posts it credits its own share, so no hand posting is needed for the difference (it would be credited twice). `
           + `If that refund's journal is switched off instead, the discharge records the held-back part on this order and a later whole-open reversal credits it.`,
-      },
+      }),
     })
   }
 
@@ -1810,7 +1811,7 @@ async function assertAllocationReversalQueued(
   if (queued) return true
 
   await tx.activityLog.create({
-    data: {
+    data: withScannerActivity({
       entityType: 'SALES_ORDER',
       entityId: orderId,
       action: 'allocation_reversal_unqueued',
@@ -1857,7 +1858,7 @@ async function assertAllocationReversalQueued(
         rowStatus: row?.status ?? null,
         rowSettlementBasis: row?.settlementBasis ?? null,
       },
-    },
+    }),
   })
   return false
 }
@@ -2146,7 +2147,7 @@ export async function resetAllocationAccountingIfStaged(
     }
     if (declared.accountedQty.lte(0)) {
       await tx.activityLog.create({
-        data: {
+        data: withScannerActivity({
           entityType: 'SALES_ORDER',
           entityId: orderId,
           action: 'allocation_accounting_stage_retained',
@@ -2159,7 +2160,7 @@ export async function resetAllocationAccountingIfStaged(
             + `handing this order back would cause every unit on it to be re-valued and re-posted rather than the new ones. `
             + `The newly allocated quantity is NOT reclassified — reclassify it by hand, or re-run the `
             + `change once the rows carry their posted records.`,
-        },
+        }),
       })
       return
     }
@@ -2208,7 +2209,7 @@ export async function resetAllocationAccountingIfStaged(
   const stagedDebit = await resolveStagedAllocationDebit(tx, so)
   if (stagedDebit.standing) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: orderId,
         action: 'allocation_accounting_stage_retained',
@@ -2219,7 +2220,7 @@ export async function resetAllocationAccountingIfStaged(
           + `recorded debit were KEPT rather than cleared: ${stagedDebit.reason}. Group A2 will not re-post `
           + `this order, and the recorded debit remains available for a refund to reverse. The allocation `
           + `pins behind it have been cleared and will not be re-valued.`,
-      },
+      }),
     })
   } else {
     await tx.salesOrder.update({
@@ -3183,7 +3184,7 @@ export async function cancelSalesOrderFulfillmentState(
       payload: { orderNumber: orderRow?.orderNumber ?? null, externalOrderNumber: postedInvoiceAtCancel.id },
     })
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: input.orderId,
         action: 'cancelled_with_posted_invoice',
@@ -3191,7 +3192,7 @@ export async function cancelSalesOrderFulfillmentState(
         level: 'WARNING',
         description: cancelledWithPostedInvoiceTaskText(postedInvoiceAtCancel, orderLabel),
         metadata: { syncLogId: postedInvoiceAtCancel.id, invoiceConnector: postedInvoiceAtCancel.connector },
-      },
+      }),
     })
   }
 

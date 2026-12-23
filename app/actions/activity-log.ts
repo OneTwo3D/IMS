@@ -57,6 +57,7 @@ export async function getActivityLogs(filters: Filters = {}) {
       { action: { contains: search, mode: 'insensitive' } },
       { entityId: { contains: search, mode: 'insensitive' } },
       { user: { name: { contains: search, mode: 'insensitive' } } },
+      { metadata: { path: ['scanner', 'deviceName'], string_contains: search, mode: 'insensitive' } },
     ]
   }
 

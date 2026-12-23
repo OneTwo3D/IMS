@@ -6,6 +6,7 @@ import {
   allocationScopeKey,
   type AllocationQtyRow,
 } from '@/lib/domain/inventory/reservation-residual'
+import { withScannerActivity } from '@/lib/mobile/principal'
 
 /**
  * THE ONE PLACE A PENDING SHIPMENT DRAFT IS RECONCILED AGAINST THE ALLOCATION ROWS BEHIND IT
@@ -246,7 +247,7 @@ export async function reconcilePendingShipments(
   const orderRef = order?.orderNumber ?? order?.externalOrderNumber ?? orderId.slice(0, 8)
   const carryingLabels = doomed.filter((row) => row.trackingNumber).length
   await client.activityLog.create({
-    data: {
+    data: withScannerActivity({
       userId: options.userId ?? null,
       entityType: 'SALES_ORDER',
       entityId: orderId,
@@ -263,7 +264,7 @@ export async function reconcilePendingShipments(
         ...(options.auditMetadata ?? {}),
         ...retiredPendingShipmentMetadata(doomed),
       },
-    },
+    }),
   })
 
   await client.shipment.deleteMany({ where: { id: { in: doomed.map((row) => row.id) } } })

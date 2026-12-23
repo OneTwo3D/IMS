@@ -15,6 +15,7 @@ import {
 import { resolveStagedAllocationDebit } from '@/lib/domain/accounting/allocated-inventory-debit'
 import { loadPeggedOrderIds, sortReleaseCandidatesPeggedLast } from '@/lib/domain/sales/peg-service'
 import { reconcilePendingShipments } from '@/lib/domain/sales/pending-shipment-reconciliation'
+import { withScannerActivity } from '@/lib/mobile/principal'
 
 const STOCK_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 
@@ -155,7 +156,7 @@ export async function releaseOverallocationsForItemInTx(
         const stagedDebit = await resolveStagedAllocationDebit(tx, alloc.order)
         if (stagedDebit.standing) {
           await tx.activityLog.create({
-            data: {
+            data: withScannerActivity({
               entityType: 'SALES_ORDER',
               entityId: alloc.orderId,
               action: 'allocation_accounting_stage_retained',
@@ -166,7 +167,7 @@ export async function releaseOverallocationsForItemInTx(
                 + `stamp and its recorded debit were KEPT rather than cleared: ${stagedDebit.reason}. `
                 + `Group A2 will not re-post this order, and the recorded debit remains available for a `
                 + `refund to reverse.`,
-            },
+            }),
           })
         } else {
           await tx.salesOrder.update({
@@ -374,7 +375,7 @@ export async function releaseReservationsForRemovalInTx(
   const outcome = await releaseOverallocationsForItemInTx(tx, item, context, candidateOrderIds, removeQty)
   for (const entry of outcome.releases) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SALES_ORDER',
         entityId: entry.orderId,
         action: 'allocation_released',
@@ -388,7 +389,7 @@ export async function releaseReservationsForRemovalInTx(
           warehouseId: entry.warehouseId,
           qty: entry.qty,
         },
-      },
+      }),
     })
   }
   return outcome
