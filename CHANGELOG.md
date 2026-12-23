@@ -12,6 +12,13 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## 10.12.0 - 2026-12-23
 
+### Operator actions
+
+- Run the migrations: five, all expand-only.
+- Before deploying, only to keep the old behaviour: set `CSP_MODE=report-only`. Otherwise the Content-Security-Policy is enforced; check the main screens after the deploy.
+- New installs only: `clamd` must run on the host before the first deploy, because the env template now turns upload scanning on.
+- To book customer returns from a scanner: choose the adjustment reason for scanned returns in **Settings > Inventory** and add at least one return reason.
+
 ### Quarantine in the handheld scanner, IMS side (scanners)
 
 - Scanner API: `GET /api/mobile/v1/quarantine` lists the quarantine stock, oldest first, and `POST`/`DELETE /api/mobile/v1/quarantine/holds` place and end holds (a quantity with a reason). `GET /meta` gets `quarantine`.

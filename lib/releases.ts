@@ -38,6 +38,12 @@ export const RELEASES: AppRelease[] = [
       'Daily Qoblex copy: carries purchase order shipping and discount, and books receipts on orders the first load brought in.',
       'Where the app may not change the crontab, Settings > System > Scheduler says it is maintained by hand and lists the switched-on jobs.',
     ],
+    operatorActions: [
+      'Run the migrations: five, all expand-only.',
+      'Before deploying, only to keep the old behaviour: set CSP_MODE=report-only. Otherwise the Content-Security-Policy is enforced; check the main screens after the deploy.',
+      'New installs only: clamd must run on the host before the first deploy, because the env template now turns upload scanning on.',
+      'To book customer returns from a scanner: choose the adjustment reason for scanned returns in Settings > Inventory and add at least one return reason.',
+    ],
   },
   {
     version: '10.11.0',
