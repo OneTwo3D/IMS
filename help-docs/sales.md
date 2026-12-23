@@ -764,7 +764,7 @@ The setting in **Settings > Sales Settings** (`invoice_trigger`) only decides wh
 - **On shipment**: the number is generated when the order is shipped (not for an order held short).
 - **On payment**: the number is generated when the order becomes paid (marked as paid, or a payment brings it to fully paid; not for a cancelled order).
 
-An invoice number already queued with the accounting invoice is adopted rather than a second one minted. A WooCommerce order (its invoice number comes from the storefront's PDF Invoices plugin) is never given one by IMS; the number appears once WooCommerce has created the invoice.
+An invoice number already carried by the accounting invoice entry (queued, posted, or failed and still retryable) is adopted rather than a second one minted (see [Xero sync](xero-sync.md)). A WooCommerce order (its invoice number comes from the storefront's PDF Invoices plugin) is never given one by IMS; the number appears once WooCommerce has created the invoice.
 
 ### Deleting an invoice that has synced to Xero
 
