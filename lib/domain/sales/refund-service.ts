@@ -3768,11 +3768,10 @@ async function stageRefundAccountingReversals(
     // Group A2 (DAILY_BATCH_INVENTORY_ALLOC) posted DR Allocated Inventory / CR Inventory for this
     // order's allocated cost. Exactly three things relieve that contra and there is no fourth: a
     // Group B shipment journal (DR COGS / CR Allocated), a refund's allocation reversal (DR
-    // Inventory / CR Allocated), and nothing else. Once refundStatus is FULL, BOTH daily-batch
-    // windows exclude this order permanently — Group A2 and Group B each filter
-    // `refundStatus: { not: 'FULL' }` — so no later run can ever post either side of it again.
-    // The un-stage immediately below is therefore the last moment anything in IMS will look at
-    // this order's A2 posting.
+    // Inventory / CR Allocated), and nothing else. Once refundStatus is FULL, Group A2 excludes this
+    // order permanently (`refundStatus: { not: 'FULL' }`), and Group B only still relieves the units
+    // already dispatched and waiting to be journaled. For everything else, the un-stage immediately
+    // below is the last moment anything in IMS will look at this order's A2 posting.
     //
     // The line-driven reversal (`allocationRefundSnapshot`) only covers allocation cost the refund
     // LINES consumed, but `newStatus` is decided by AMOUNT (isFullRefundAmount), not by line
@@ -4062,9 +4061,9 @@ async function stageRefundAccountingReversals(
       : cappedAllocationCredit(lineAllocationBasis, openAllocatedContra)
     const lineAllocationReversal = roundQuantity(lineAllocationBasis, 2).toNumber()
     const cappedLineAllocationReversal = roundQuantity(cappedLineBasis, 2).toNumber()
-    // A full refund closes BOTH batch windows for ever (`refundStatus: { not: 'FULL' }` on Group A2
-    // and Group B), so this is the last moment anything will look at the order's A2 posting: the
-    // part of the open balance no line reached has to come out now or never.
+    // A full refund closes the Group A2 window for ever and leaves Group B only the dispatched units waiting to be journaled,
+    // so this is the last moment anything will look at the rest of the order's A2 posting: the part of the open balance no line
+    // reached has to come out now or never.
     // Except what a dispatched shipment still has to be journaled for: those goods left, and Group B relieves their debit
     // (DR COGS). That needs the order's stamps, which the update below therefore keeps.
     const awaitsGroupB = params.newStatus === 'REFUNDED' && stagedA2?.inventoryAllocatedDate != null
@@ -4092,9 +4091,9 @@ async function stageRefundAccountingReversals(
     // So the un-stage is now CONDITIONAL. If this refund could not account for the A2 debit, the
     // A2 stamp and its attribution SURVIVE — the standing invariants keep reporting the order,
     // exactly as claimed — and the reason is recorded on the refund row, which outlives every
-    // stamp on the order. Keeping the stamp is inert for the batches: Group A2 selects only
-    // `inventoryAllocatedDate: null`, and both groups exclude `refundStatus: FULL`, so a
-    // fully-refunded order is out of both windows whatever its stamp says.
+    // stamp on the order. Keeping the stamp does not reopen Group A2, which selects only
+    // `inventoryAllocatedDate: null` and excludes `refundStatus: FULL`. Group B still takes a dispatched, unjournaled
+    // shipment of such an order and relieves that shipment's own cost, nothing more.
     // o3d-o97 r6: a REFUSAL is not a cap. Under r5 both were reported for the same refund, because a
     // refusal zeroes `cappedLineBasis` and so trivially "bit into" the line value — and the cap's
     // sentence then printed `openAllocatedContra ?? 0`, telling an operator the balance was £0.00

@@ -143,8 +143,8 @@ type SalesOrderAccountingRow = {
  *
  * This row set is therefore loaded by its OWN query, with none of those filters and no window: the
  * pounds do not stop sitting in the account because the order reached a terminal state or because
- * six months went by, and both daily-batch windows exclude a fully-refunded order for ever, so no
- * automatic path will ever take them out. The finding stands until the refund's note is cleared.
+ * six months went by. Group A2 excludes a fully-refunded order for ever and Group B relieves only what a waiting dispatched
+ * shipment itself cost, so no automatic path will take out the unresolved part. The finding stands until the refund's note is cleared.
  *
  * o3d-o97 r5: "almost exclusively on a FULL refund" is no longer true, and the query is what makes
  * that safe. r4 made a refusal WITHHOLD the line reversal rather than un-cap it, so a PARTIAL
@@ -1226,8 +1226,8 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
   // exclusively on a FULL refund, so r3's version reported nothing an operator would ever be shown.
   //
   // Critical, and standing: the refund reversed less than the Allocated Inventory account holds (or
-  // nothing at all). On a FULL refund both daily-batch windows exclude the order for ever and no
-  // sweep will take the remainder out; on a partial (o3d-o97 r5, which records those too) the order
+  // nothing at all). On a FULL refund no sweep will take the remainder out (Group B relieves only what a
+  // waiting dispatched shipment itself cost); on a partial (o3d-o97 r5, which records those too) the order
   // is still in both windows and a later refund may settle it. Either way the pounds are open and
   // unexplained now, so the finding stands until the refund's own note clears — `refundStatus` in
   // the details is what tells an operator which of the two they are looking at.
@@ -1887,8 +1887,7 @@ export async function collectAccountingInvariantRows(
     // where the state it replaced was silent and unrecoverable. No refundStatus
     // filter (the state is written by the FULL-refund un-stage, the one refundStatus the per-order
     // query excludes), no status filter and no retention window — an unraised COGS/unearned/
-    // allocation reversal does not expire, and both daily-batch windows have already let the order
-    // go. `evaluateAccountingInvariantRows` sorts this set into the rows whose staging demonstrably
+    // allocation reversal does not expire, and the daily batch never raises a refund's own reversal. `evaluateAccountingInvariantRows` sorts this set into the rows whose staging demonstrably
     // committed (critical), the rows too old to say either way (warning) and the rest; see
     // `reversalRecordVerdict`. The query deliberately does NOT filter on the witness column — a row
     // that carries no witness is precisely the one that has to be reported as undecidable, and
