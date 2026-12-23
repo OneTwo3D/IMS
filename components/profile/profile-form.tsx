@@ -249,6 +249,7 @@ export function ProfileForm({ user }: { user: UserData }) {
               <DialogTitle>Change Password</DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">Changing your password signs you out everywhere and removes your passkeys. You can add a passkey again afterwards.</p>
               <div className="space-y-1.5">
                 <Label>Current Password</Label>
                 <Input type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="h-9" autoFocus />

@@ -7,6 +7,7 @@ import { logActivity } from '@/lib/activity-log'
 import { freshAuthFailureResult, requireAdmin, requireFreshAdmin, requirePermission } from '@/lib/auth/server'
 import type { AuthSession } from '@/lib/auth/server'
 import { validateUserPassword } from '@/lib/security/password-policy'
+import { resetUserCredentials } from '@/lib/auth/credential-reset'
 
 const VALID_ROLES = ['ADMIN', 'MANAGER', 'WAREHOUSE', 'FINANCE', 'READONLY', 'SUPPLIER'] as const
 type ValidRole = typeof VALID_ROLES[number]
@@ -167,6 +168,7 @@ export async function updateUser(
     }
 
     const updateData: Record<string, unknown> = {}
+    let newPasswordHash: string | null = null
     if (nextName !== undefined) updateData.name = nextName
     if (nextEmail !== undefined) updateData.email = nextEmail
     if (data.role !== undefined) updateData.role = data.role
@@ -175,7 +177,7 @@ export async function updateUser(
     if (data.password !== undefined) {
       const passwordError = validateUserPassword(data.password)
       if (passwordError) return { success: false, error: passwordError }
-      updateData.passwordHash = await hash(data.password, 12)
+      newPasswordHash = await hash(data.password, 12)
     }
     const roleChanged = data.role !== undefined && data.role !== target.role
     const emailChanged = nextEmail !== undefined && nextEmail !== target.email
@@ -196,7 +198,11 @@ export async function updateUser(
         })
       }
 
-      await tx.user.update({ where: { id: userId }, data: updateData })
+      if (newPasswordHash !== null) {
+        await resetUserCredentials(tx, { userId, passwordHash: newPasswordHash, data: updateData })
+      } else {
+        await tx.user.update({ where: { id: userId }, data: updateData })
+      }
     })
 
     revalidatePath('/settings/users')

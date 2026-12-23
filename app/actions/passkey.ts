@@ -16,6 +16,7 @@ import { db } from '@/lib/db'
 import { getSession } from '@/lib/auth/server'
 import { FreshAuthRequiredError, freshAuthFailureResult, requireFreshAuthSession } from '@/lib/auth/session-gates'
 import { logActivity } from '@/lib/activity-log'
+import { recordSignInFailure } from '@/lib/auth/sign-in-audit'
 import { consumeAuthToken, setAuthToken } from '@/lib/auth/token-store'
 import { getPublicAppUrl } from '@/lib/public-app-url'
 import { checkRateLimit } from '@/lib/security/rate-limit'
@@ -193,7 +194,10 @@ export async function getPasskeyAuthenticationOptions() {
     PASSKEY_ISSUE_WINDOW_MS,
     { failClosed: true },
   )
-  if (!limit.allowed) return { error: 'Too many sign-in attempts. Please wait a few minutes and try again.' }
+  if (!limit.allowed) {
+    await recordSignInFailure({ method: 'passkey', reason: 'throttled', headers: await headers() })
+    return { error: 'Too many sign-in attempts. Please wait a few minutes and try again.' }
+  }
 
   const now = new Date()
   await db.oneTimeToken.deleteMany({
@@ -227,6 +231,12 @@ export async function verifyPasskeyAuthentication(
   })
 
   if (!passkey || !passkey.user.active) {
+    await recordSignInFailure({
+      method: 'passkey',
+      reason: passkey ? 'account_inactive' : 'bad_passkey',
+      account: passkey?.user,
+      headers: await headers(),
+    })
     return { error: 'Passkey not found or account inactive.' }
   }
 
@@ -244,6 +254,7 @@ export async function verifyPasskeyAuthentication(
     })
 
     if (!verification.verified) {
+      await recordSignInFailure({ method: 'passkey', reason: 'bad_passkey', account: passkey.user, headers: await headers() })
       return { error: 'Verification failed.' }
     }
 
@@ -272,6 +283,7 @@ export async function verifyPasskeyAuthentication(
     }
   } catch (e) {
     console.error('Passkey auth error:', e)
+    await recordSignInFailure({ method: 'passkey', reason: 'bad_passkey', account: passkey.user, headers: await headers() })
     return { error: 'Authentication failed.' }
   }
 }
