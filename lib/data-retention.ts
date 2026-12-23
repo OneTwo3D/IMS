@@ -23,6 +23,7 @@ import {
   inboundEventCompactionData,
   receiptEventCompactionData,
 } from '@/lib/domain/wms/inbound-event-retention'
+import { failAbandonedAsnCreateJobs } from '@/lib/domain/wms/abandoned-asn-create-job'
 
 /**
  * Rows read per page by the back-reference evidence compaction (o3d-bqw7 r2). Small on purpose: the
@@ -162,6 +163,8 @@ export async function purgeExpiredData(): Promise<{
   syncLogsDeleted: number
   /** Resolved inbound WMS event rows whose payload was cleared, keeping the idempotency tombstone (q66in.7.4). */
   wmsInboundEventsCompacted: number
+  /** ASN_CREATE runs left RUNNING by a run that never finished, marked FAILED (history only). */
+  wmsAsnCreateJobsAbandoned: number
   /** Finished WMS sync jobs deleted; their wms_sync_logs lines go with them by FK cascade (q66in.7.4). */
   wmsSyncJobsDeleted: number
   /** Outbound shadow records COMPACTED (never deleted), 6 months after their destination's writes were first seen live. */
@@ -191,6 +194,7 @@ export async function purgeExpiredData(): Promise<{
   let syncLogsDeleted = 0
   let wmsInboundEventsCompacted = 0
   let wmsSyncJobsDeleted = 0
+  let wmsAsnCreateJobsAbandoned = 0
   let outboundShadowWritesCompacted = 0
   let outboundShadowCompactionFailures = 0
   let backReferenceEvidenceCompacted = 0
@@ -706,6 +710,9 @@ export async function purgeExpiredData(): Promise<{
     wmsInboundEventsCompacted = receipts.count + webhooks.count
   }
 
+  // Abandoned ASN create runs are finished first, whatever the window, so the pass below can expire them.
+  wmsAsnCreateJobsAbandoned = await failAbandonedAsnCreateJobs(db)
+
   // WMS sync jobs — hard delete FINISHED runs, which cascades their per-SKU wms_sync_logs lines
   // (q66in.7.4). Deleting the parent is what bounds the child: a stock sync writes one log line per
   // checked SKU per run, so the lines are the volume and the job is the only handle on them.
@@ -713,7 +720,7 @@ export async function purgeExpiredData(): Promise<{
   // WHAT THIS REFUSES TO DELETE, and why age alone is not a licence:
   //   • A job that has not FINISHED (PENDING/RUNNING, or any row with a null finishedAt). An
   //     unfinished run is either in flight or stuck; either way its lines are live state, and an old
-  //     timestamp on a stuck job is a REASON to keep it, not to remove it.
+  //     timestamp on a stuck job is a REASON to keep it, not to remove it. (An ASN_CREATE run was finished above.)
   //   • THE ONE DRY RUN each unconfirmed ALIGN_TO_WMS binding is waiting on. The confirm-alignment
   //     action refuses to arm live downward corrections without a completed dry run for that
   //     warehouse, so that job is the unmet precondition of an outstanding operator decision and
@@ -912,6 +919,7 @@ export async function purgeExpiredData(): Promise<{
   if (stockMovementsDeleted > 0) parts.push(`${stockMovementsDeleted} stock movements deleted`)
   if (webhookEventsCompacted > 0) parts.push(`${webhookEventsCompacted} webhook events compacted`)
   if (wmsInboundEventsCompacted > 0) parts.push(`${wmsInboundEventsCompacted} WMS inbound events compacted`)
+  if (wmsAsnCreateJobsAbandoned > 0) parts.push(`${wmsAsnCreateJobsAbandoned} abandoned ASN create runs marked failed`)
   if (wmsSyncJobsDeleted > 0) parts.push(`${wmsSyncJobsDeleted} WMS sync jobs deleted (with their log lines)`)
   if (outboundShadowWritesCompacted > 0) parts.push(`${outboundShadowWritesCompacted} outbound shadow records compacted`)
   if (salesOrdersArchived > 0) parts.push(`${salesOrdersArchived} sales orders archived`)
@@ -926,10 +934,10 @@ export async function purgeExpiredData(): Promise<{
       action: 'cleanup',
       tag: 'system',
       description: `Data retention cleanup: ${parts.join(', ')}`,
-      metadata: { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, unsummarisableSyncLogIds, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, outboundShadowCompactionFailures, salesOrdersArchived, purchaseOrdersArchived, customersArchived },
+      metadata: { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, unsummarisableSyncLogIds, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsAsnCreateJobsAbandoned, wmsSyncJobsDeleted, outboundShadowWritesCompacted, outboundShadowCompactionFailures, salesOrdersArchived, purchaseOrdersArchived, customersArchived },
       resolveUser: false,
     })
   }
 
-  return { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsSyncJobsDeleted, outboundShadowWritesCompacted, outboundShadowCompactionFailures, salesOrdersArchived, purchaseOrdersArchived, customersArchived }
+  return { syncLogsDeleted, backReferenceEvidenceCompacted, backReferenceEvidenceKeptUnsummarisable, stockMovementsDeleted, webhookEventsCompacted, wmsInboundEventsCompacted, wmsAsnCreateJobsAbandoned, wmsSyncJobsDeleted, outboundShadowWritesCompacted, outboundShadowCompactionFailures, salesOrdersArchived, purchaseOrdersArchived, customersArchived }
 }

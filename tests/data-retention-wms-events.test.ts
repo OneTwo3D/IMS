@@ -85,6 +85,8 @@ mock.module('@/lib/db', {
         },
       },
       wmsSyncJob: {
+        // No abandoned ASN create run here (tests/wms-abandoned-asn-create-job.test.ts covers that pass).
+        findMany: async () => [],
         // Backed by the evidence map rather than stubbed: retention must protect the row the
         // confirm action would actually FIND, so a double that answered the same thing for every
         // scope could not tell a correct exemption from one that names the wrong job.
