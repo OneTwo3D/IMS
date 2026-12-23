@@ -37,6 +37,7 @@ export type ReturnsInTransitRow = {
   reference: string
   orderId: string
   orderReference: string
+  productId: string
   sku: string
   status: string
   valued: boolean
@@ -81,6 +82,7 @@ export async function getReturnsInTransit(rawFilter: unknown = {}): Promise<Retu
       reference: row.reference,
       orderId: row.orderId,
       orderReference: row.orderReference,
+      productId: row.productId,
       sku: row.sku,
       status: row.status,
       valued: row.valued,

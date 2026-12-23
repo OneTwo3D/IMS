@@ -192,7 +192,7 @@ What the scanner may say:
 
 Some returns do not come to your own goods-in: the warehouse company processes them into its **returns warehouse** (the warehouse set as **Returns go to** on its binding, for example RXT2). Nothing books these into IMS by itself, so book them by hand with **Book arrival**. Until then a refunded return stays in **Returns in transit**.
 
-**Where to find it.** On the sales order (**Book arrival**, next to **Refund**), or in **Stock Control > Returns in transit** (on a row, where the quantities start as the units still in transit, or at the top by order number or RMA). It needs the stock adjust permission.
+**Where to find it.** On the sales order (**Book arrival**, next to **Refund**), or in **Stock Control > Returns in transit** (on a row, where that product's quantity starts as the units still in transit, or at the top by order number or RMA, where every product of the order still in transit is filled in; correct what has not arrived). It needs the stock adjust permission.
 
 1. Choose the warehouse the parcel arrived at: a returns warehouse, or the goods-in warehouse.
 2. Enter how many of each product arrived and a return reason for each. If something came back that is not on the order, find it with the search box.
@@ -353,7 +353,7 @@ A return with some sellable and some unsellable items: record it with the condit
 2. units booked into a warehouse whose **Type** is **Restock** (Settings > Inventory > Warehouses). Only the type counts: a warehouse that is merely named or coded "Restock" but has another type proves nothing;
 3. a **logged Fulfillable (Mintsoft) return** for the order and product that has **not been dismissed** (a logged return is proof even before someone books it in; a dismissed one is not).
 
-**Booking the return in.** **Book arrival** on a row books the units still in transit (see [Book arrival](#book-arrival-a-return-that-reached-the-returns-warehouse)).
+**Booking the return in.** **Book arrival** on a row opens the form with that product's units still in transit filled in (see [Book arrival](#book-arrival-a-return-that-reached-the-returns-warehouse)).
 
 Units proven back this way are **not** shown as in transit and **cannot be written off**; book them in from the returns inbox (Sync > Mintsoft) instead. Nothing else proves a return: a refund quantity, or a booking into an ordinary (Standard) warehouse, does not. Units that the returns inbox already restocked against the document are counted as received, not as proven a second time. A parcel is given to the oldest open return document of the order that still has units outstanding, the same order the restock uses, so the list and the restock always agree on which document a parcel belongs to. A parcel that was logged **before** the refund was made (still waiting to be booked in) proves that refund; one already booked in before the refund existed, one already used up by an older return document, one a restock-at-once refund booked back itself, an adopted one, and a parcel that turns up after a document's units were written off (it belongs to a still-open document instead) do not prove a closed document. A returns-inbox restock into quarantine or a Restock-type warehouse books the units back and clears the document line.
 

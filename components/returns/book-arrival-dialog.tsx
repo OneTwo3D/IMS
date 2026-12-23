@@ -10,16 +10,18 @@ import { searchPickerProducts } from '@/app/actions/product-picker'
 
 /**
  * BOOK ARRIVAL: a customer return has reached a returns warehouse (or goods-in) and nothing else books it. Opened from an order or from the
- * Returns in transit list, where the quantities start as the units still in transit.
+ * Returns in transit list: from a row, that product starts with its units still in transit; by order number, every product in transit does.
  */
 
 type Context = Extract<BookArrivalContext, { ok: true }>
 type FormLine = { key: string; productId: string; sku: string; name: string; qty: string; reasonId: string; shipped: string; returned: string; inTransit: string; onOrder: boolean }
 type Extra = { productId: string; sku: string; quantity: string }
 
-export function BookArrivalDialog({ order, prefillInTransit = false, onClose, onDone }: {
+export function BookArrivalDialog({ order, prefillInTransit = false, prefillProductId, onClose, onDone }: {
   order: { orderId: string } | { orderNumber: string }
   prefillInTransit?: boolean
+  /** Only this product starts with its units in transit (the row that was clicked); others of the order may still be on their way. */
+  prefillProductId?: string
   onClose: () => void
   onDone: (message: string) => void
 }) {
@@ -48,7 +50,7 @@ export function BookArrivalDialog({ order, prefillInTransit = false, onClose, on
         productId: line.productId,
         sku: line.sku,
         name: line.name,
-        qty: prefillInTransit && Number(line.inTransit) > 0 ? line.inTransit : '',
+        qty: prefillInTransit && (!prefillProductId || line.productId === prefillProductId) && Number(line.inTransit) > 0 ? line.inTransit : '',
         reasonId: loaded.reasons.length === 1 ? loaded.reasons[0].id : '',
         shipped: line.shipped,
         returned: line.returned,
@@ -57,7 +59,7 @@ export function BookArrivalDialog({ order, prefillInTransit = false, onClose, on
       })))
     }).catch((e: unknown) => { if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load the order.') })
     return () => { cancelled = true }
-  }, [target, prefillInTransit])
+  }, [target, prefillInTransit, prefillProductId])
 
   // Any change to what would be booked withdraws the confirmation of extra units.
   const changed = () => { setExtras(null); setConfirmed(false); setError(null) }

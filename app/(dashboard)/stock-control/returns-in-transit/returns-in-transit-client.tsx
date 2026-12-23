@@ -25,7 +25,7 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
   const [notice, setNotice] = useState<string | null>(null)
   const [target, setTarget] = useState<ReturnsInTransitRow | null>(null)
   const [orderNumber, setOrderNumber] = useState('')
-  const [arrival, setArrival] = useState<{ order: { orderId: string } | { orderNumber: string }; prefill: boolean } | null>(null)
+  const [arrival, setArrival] = useState<{ order: { orderId: string } | { orderNumber: string }; prefill: boolean; productId?: string } | null>(null)
 
   const reload = (next: Filters) => {
     setError(null)
@@ -129,7 +129,7 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
                     <td className={`py-1 pr-3 text-right ${row.overdue ? 'text-destructive font-medium' : ''}`}>{row.ageDays}</td>
                     <td className="py-1 pr-3 whitespace-nowrap space-x-2">
                       {overview.canBookArrival && Number(row.qtyInTransit) > 0 && (
-                        <Button size="sm" variant="outline" onClick={() => { setNotice(null); setArrival({ order: { orderId: row.orderId }, prefill: true }) }}>Book arrival</Button>
+                        <Button size="sm" variant="outline" onClick={() => { setNotice(null); setArrival({ order: { orderId: row.orderId }, prefill: true, productId: row.productId }) }}>Book arrival</Button>
                       )}
                       {overview.canWriteOff && Number(row.qtyInTransit) > 0 && (
                         <Button size="sm" variant="outline" disabled={!row.valued} title={row.valued ? undefined : 'Valued once the refund accounting has run'} onClick={() => { setNotice(null); setTarget(row) }}>Write off</Button>
@@ -147,6 +147,7 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
         <BookArrivalDialog
           order={arrival.order}
           prefillInTransit={arrival.prefill}
+          prefillProductId={arrival.productId}
           onClose={() => setArrival(null)}
           onDone={(message) => { setArrival(null); setOrderNumber(''); setNotice(message); reload(filters) }}
         />
