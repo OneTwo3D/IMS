@@ -101,6 +101,9 @@ test('a harness killed with SIGKILL leaves no running cluster, and a live runner
   }
 })
 
+/** A process that ends by itself, but only once the shell that started it has become a `sleep`. */
+const EXITS_SOON = 'sleep 0.5'
+
 /**
  * The watchdog's removal rule, driven on the shipped script with a stand-in `pg_ctl` (it only removes the pid file, as a
  * successful stop does) and a runner that does not exist. The "postmaster" is a real process in the state under test.
@@ -108,12 +111,13 @@ test('a harness killed with SIGKILL leaves no running cluster, and a live runner
 async function runWatchdogOver(script: string): Promise<{ state: string; removed: boolean }> {
   const root = mkdtempSync(join(tmpdir(), 'watchdog-rule-'))
   // The shell prints its child's pid and then becomes a `sleep`, which never reaps: a child that has exited stays a zombie.
+  // The child must outlive the shell: one that exits before the `exec` can still be reaped by the shell, and is then gone.
   const parent = spawn('/bin/sh', ['-c', `${script} & echo $!; exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
   let pid = 0
   try {
     pid = await new Promise<number>((resolve) => parent.stdout!.once('data', (chunk) => resolve(Number(String(chunk).trim()))))
     const stateOf = () => readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^[\s\S]*\) /, '')[0]!
-    const wanted = script === 'true' ? 'Z' : 'S'
+    const wanted = script === EXITS_SOON ? 'Z' : 'S'
     const deadline = Date.now() + 10_000
     while (stateOf() !== wanted && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
     const data = join(root, 'pg', 'data')
@@ -127,14 +131,14 @@ async function runWatchdogOver(script: string): Promise<{ state: string; removed
     assert.equal(existsSync(join(data, 'postmaster.pid')), false, 'precondition: the stand-in stop ran')
     return { state, removed: !existsSync(join(root, 'pg')) }
   } finally {
-    if (pid > 0 && script !== 'true') process.kill(pid, 'SIGKILL')
+    if (pid > 0 && script !== EXITS_SOON) process.kill(pid, 'SIGKILL')
     parent.kill('SIGKILL')
     rmSync(root, { recursive: true, force: true })
   }
 }
 
 test('the watchdog removes the directory of a stopped postmaster that is left as a zombie', async () => {
-  assert.deepEqual(await runWatchdogOver('true'), { state: 'Z', removed: true })
+  assert.deepEqual(await runWatchdogOver(EXITS_SOON), { state: 'Z', removed: true })
 })
 
 test('the watchdog keeps the directory while the process named by the pid file is still running', async () => {
