@@ -197,4 +197,4 @@ if [ -z "$R" ]; then
   systemctl enable --now ims-cron-render.timer
 fi
 
-log "done. Next (not done here): render /etc/ims/ims.env and /etc/ims/cron.env (root, 0600), then /usr/local/lib/ims-deploy/deploy.sh <full-sha>"
+log "done. Next (not done here): install and start host clamd (deploy/README.md \"Upload malware scanning\"), render /etc/ims/ims.env and /etc/ims/cron.env (root, 0600), then /usr/local/lib/ims-deploy/deploy.sh <full-sha>"

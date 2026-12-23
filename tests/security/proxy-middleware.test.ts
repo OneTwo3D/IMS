@@ -104,3 +104,23 @@ test('E2E: a TOTP-pending session is redirected to /2fa on a protected page', as
   assert.equal(res.status, 307)
   assert.equal(new URL(res.headers.get('location') ?? '').pathname, '/2fa')
 })
+
+test('by default the policy is enforced and allows the runtime error-tracking origins', async () => {
+  const names = ['CSP_MODE', 'NEXT_PUBLIC_SENTRY_DSN', 'SENTRY_DSN'] as const
+  const saved = names.map((name) => [name, process.env[name]] as const)
+  try {
+    delete process.env.CSP_MODE
+    process.env.NEXT_PUBLIC_SENTRY_DSN = 'https://k@browser.example.test/1'
+    process.env.SENTRY_DSN = 'https://k@server.example.test/2'
+    const res = await handleProxy(req('/login'), noSession)
+    const policy = res.headers.get('content-security-policy') ?? ''
+    assert.match(policy, /connect-src [^;]*https:\/\/browser\.example\.test/)
+    assert.match(policy, /connect-src [^;]*https:\/\/server\.example\.test/)
+    assert.equal(res.headers.get('content-security-policy-report-only'), null)
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+})

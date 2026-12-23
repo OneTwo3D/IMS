@@ -1128,7 +1128,12 @@ t_env_template_sets_the_storage_and_scan_variables_preflight_requires() {
     grep -q "for d in .*\b${sub}\b" "$BIN/host-bootstrap.sh" || fail "host-bootstrap.sh does not create $sub"
   done
   eq "$(grep -c '^FILE_SCAN_MODE=' "$tpl")" 1 "FILE_SCAN_MODE lines"
-  case "$(sed -n 's/^FILE_SCAN_MODE=//p' "$tpl")" in disabled|command) ;; *) fail "FILE_SCAN_MODE must be disabled or command" ;; esac
+  # A new install scans uploads: command mode, with the argv UNQUOTED (docker --env-file keeps quote characters).
+  eq "$(sed -n 's/^FILE_SCAN_MODE=//p' "$tpl")" command "FILE_SCAN_MODE in the template"
+  eq "$(sed -n 's/^FILE_SCAN_COMMAND_ARGV=//p' "$tpl")" '["clamdscan","--no-summary","--fdpass","{file}"]' "FILE_SCAN_COMMAND_ARGV in the template"
+  eq "$(sed -n 's/^FILE_SCAN_NAME=//p' "$tpl")" clamav "FILE_SCAN_NAME in the template"
+  # The CSP is enforced by default; the template must not opt a new install out.
+  ! grep -qE '^CSP_MODE=' "$tpl" || fail "the template sets CSP_MODE"
   grep -q 'INVOICE_PDF_STORAGE_DIR.*MUST be in the backup set' "$tpl" || fail "the template does not say invoice PDFs must be backed up"
 }
 

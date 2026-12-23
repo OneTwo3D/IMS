@@ -1,18 +1,20 @@
 import * as Sentry from '@sentry/nextjs'
 
+import { readBuildTimeBrowserErrorTracking, resolveBrowserErrorTracking } from '@/lib/observability/browser-error-tracking'
 import { dataCollection } from '@/lib/observability/data-collection'
 import { dropContentCapturingIntegrations } from '@/lib/observability/integrations'
 import { scrubBreadcrumb, scrubEvent, scrubSpan } from '@/lib/observability/scrub'
 
-// Browser error tracking (GlitchTip). Off unless NEXT_PUBLIC_SENTRY_DSN is set at build time.
-// No Replay, no profiling, no feedback widget.
-const dsn = process.env.NEXT_PUBLIC_SENTRY_DSN?.trim() || undefined
+// Browser error tracking (GlitchTip). Off unless NEXT_PUBLIC_SENTRY_DSN is set, at runtime (published on
+// <html> by app/layout.tsx) or at build time. No Replay, no profiling, no feedback widget.
+const settings = resolveBrowserErrorTracking(document.documentElement.dataset, readBuildTimeBrowserErrorTracking())
+const dsn = settings.dsn
 
 Sentry.init({
   dsn,
   enabled: Boolean(dsn),
-  environment: process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT?.trim() || 'dev',
-  release: process.env.NEXT_PUBLIC_SENTRY_RELEASE?.trim() || undefined,
+  environment: settings.environment ?? 'dev',
+  release: settings.release,
   tracesSampleRate: 0.05,
   dataCollection,
   // Breadcrumbs: navigation + fetch/xhr only. No DOM breadcrumbs (they record clicked elements' alt/title/

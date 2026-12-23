@@ -211,14 +211,28 @@ replay, profiling or feedback widget.
 | Variable | Used by | Notes |
 |----------|---------|-------|
 | `SENTRY_DSN` | server + edge runtime | read at runtime from the unit's environment |
-| `NEXT_PUBLIC_SENTRY_DSN` | browser | inlined at **build** time; its https origin is added to the CSP `connect-src` |
+| `NEXT_PUBLIC_SENTRY_DSN` | browser | read at runtime (the value is sent to browsers), or inlined at build time; its https origin is added to the CSP `connect-src` |
 | `SENTRY_ENVIRONMENT` / `NEXT_PUBLIC_SENTRY_ENVIRONMENT` | server / browser | `stage` or `production`; defaults to `dev` |
 | `SENTRY_RELEASE` / `NEXT_PUBLIC_SENTRY_RELEASE` | server / browser | optional; unset means no release |
 
 The DSN is copied from the GlitchTip project settings (onetwo3D org, project `ims`) into the
 unit's environment file; it never goes in the repository. Use one environment name per deployment
-(`stage`, `production`) so events can be filtered. Because the browser DSN is a build-time value,
-set `NEXT_PUBLIC_SENTRY_DSN` before `next build` and rebuild after changing it. The container image takes the three `NEXT_PUBLIC_SENTRY_*` values as build args (`docker build --build-arg NEXT_PUBLIC_SENTRY_DSN=... --build-arg NEXT_PUBLIC_SENTRY_ENVIRONMENT=...`); an image built without them has the browser SDK off, whatever the runtime env says. Server-side `SENTRY_*` stay runtime env.
+(`stage`, `production`) so events can be filtered. The three `NEXT_PUBLIC_SENTRY_*` values can be
+set at runtime, which is how a prebuilt container image gets them: add them to `ims.env` and redeploy. The
+server passes them to the browser with each page, so no rebuild is needed. They can also still be given at
+build time (`docker build --build-arg NEXT_PUBLIC_SENTRY_DSN=...`, or in the environment of `next build`);
+a runtime value takes precedence. Server-side `SENTRY_*` stay runtime env.
+
+The Content-Security-Policy allows the browser to connect to the origin of every DSN the server knows
+(`SENTRY_DSN`, and `NEXT_PUBLIC_SENTRY_DSN` from the runtime environment or the build).
+
+## Content-Security-Policy
+
+The policy is **enforced by default**. `CSP_MODE=report-only` makes the browser log violations without
+blocking anything, `CSP_MODE=off` sends no policy, and any other value enforces. It is read at runtime.
+The production preflight warns (it does not fail) while the policy is not enforced. If a page stops working
+after an upgrade, look for a CSP violation in the browser console before opting out, and check for scripts
+that a proxy or CDN in front of the application adds to pages: they carry no nonce and are blocked.
 
 Every event, breadcrumb and transaction passes through `lib/observability/scrub.ts` first: values
 under keys like password/secret/token/auth/api-key/cookie/dsn/session/credential become
@@ -445,7 +459,7 @@ is not 0600/0400.
 `INVOICE_PDF_STORAGE_DIR` and `FILE_SCAN_MODE` explicitly (production preflight fails without them; the template carries the values). The
 four paths are container paths under `/var/lib/onetwoinventory`, the mount of the host's `/srv/ims/state`; `host-bootstrap.sh` creates
 `backups`, `uploads`, `public-uploads`, `invoice-pdfs` and `reconciliation-pack-reports` there (1001:1001, 0750), because the bind mount hides the directories the image
-creates. `FILE_SCAN_MODE=disabled` until the host runs `clamd` (see "Upload malware scanning"). **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
+creates. The template sets `FILE_SCAN_MODE=command`, so the host must run `clamd` before the first deploy (see "Upload malware scanning"). **`INVOICE_PDF_STORAGE_DIR` (host path `/srv/ims/state/invoice-pdfs`)
 must be in the backup set**: stored invoice PDFs are retained for 6 years, and a database backup does not contain them.
 
 ### Tools checkout on the production host
@@ -497,7 +511,8 @@ clamd, so clamd needs no access to the container filesystem. Connecting to a soc
    `LocalSocketMode 666` in `/etc/clamav/clamd.conf` on the host and restart clamd, or add `--group-add` to `run_slot` for the clamav gid.
    Test as that uid: `setpriv --reuid 1001 --regid 1001 --clear-groups clamdscan --ping 3` should print `PONG`.
 3. In `/etc/ims/ims.env` set `FILE_SCAN_MODE=command`, `FILE_SCAN_COMMAND_ARGV=["clamdscan","--no-summary","--fdpass","{file}"]` (no surrounding quotes: `docker run --env-file` keeps them as part of the value) and
-   `FILE_SCAN_NAME=clamav` (commented lines are in `deploy/host/ims.env.template`).
+   `FILE_SCAN_NAME=clamav`. `deploy/host/ims.env.template` already carries these lines, so a new install only needs steps 1 and 2
+   before its first deploy; an existing `ims.env` is never changed for you.
 4. Redeploy (the new mount only applies to a freshly started slot). `deploy.sh` and `rollback.sh` read `FILE_SCAN_MODE` from the new container; if it cannot be read (`docker exec` fails) the slot is stopped and the previous release keeps serving, also on hosts without a scanner. Unset or empty means disabled, as in the app. When it is `command`, they probe the scanner INSIDE the new container after its health check and BEFORE switching nginx: `scanner_probe` in `deploy/bin/lib.sh` reads the mode from the running container, runs `FILE_SCAN_COMMAND_ARGV` (`{file}` replaced) on a small clean temp file as the container user, and needs exit 0 (within the app's scan timeout: `FILE_SCAN_TIMEOUT_MS`, 30 s when unset or invalid; only the exit status is logged). A missing or unmounted socket directory, a socket the container user cannot connect to, a missing scanner, or an unset `FILE_SCAN_COMMAND_ARGV` (the legacy `FILE_SCAN_COMMAND` string form is not probed and is refused) stops the new slot and the previous release keeps serving. Then prove it:
    `docker exec ims-<slot> clamdscan --ping 3` prints `PONG`, the production preflight reports the scanner healthy, and an EICAR upload is
    rejected (steps in `docs/ops/invoice-pdf-malware-scanning.md`).
