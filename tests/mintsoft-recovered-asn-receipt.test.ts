@@ -201,10 +201,11 @@ const wmsAsnMapDelegate = {
       && row.sourceId === where.sourceId
       && (where.closedAt !== null || row.closedAt === null)
     ))
-    const status = where.status as { not?: string } | string | undefined
+    const status = where.status as { not?: string; notIn?: string[] } | string | undefined
     const matched = candidates.filter((row) => {
       if (typeof status === 'string') return row.status === status
       if (status && typeof status === 'object' && status.not) return row.status !== status.not
+      if (status && typeof status === 'object' && status.notIn) return !status.notIn.includes(row.status)
       return true
     }).filter((row) => {
       const externalAsnId = where.externalAsnId as { startsWith?: string } | undefined

@@ -12,6 +12,7 @@ import type {
   WmsCreateAsnInput,
   WmsTransferAsnState,
 } from '@/lib/connectors/wms/asn-types'
+import { isConfirmedOpenAsn } from '@/lib/connectors/wms/asn-types'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
@@ -252,7 +253,7 @@ function WmsTransferAsnDialog({
   const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
   const outstandingLines = transfer.lines.filter((line) => line.outstandingQty > 0)
-  const hasOpenAsn = wmsAsnState.existingAsns.some((asn) => asn.closedAt == null)
+  const hasOpenAsn = wmsAsnState.existingAsns.some(isConfirmedOpenAsn)
   const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
 
   function handleConfirm() {
