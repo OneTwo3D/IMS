@@ -237,7 +237,8 @@ async function scenario(rig: Rig, options: Options) {
     await db.returnExpectationLine.deleteMany({ where: { expectationId: { in: documents.map((d) => d.id) } } }).catch(() => {})
     await db.returnExpectation.deleteMany({ where: { orderId: order.id } }).catch(() => {})
     await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
-    await db.activityLog.deleteMany({ where: { entityId: order.id } }).catch(() => {})
+    // The arrival and COGS-reversal warnings are filed under the refund's id, and other files count them globally.
+    await db.activityLog.deleteMany({ where: { entityId: { in: [order.id, ...refundIds] } } }).catch(() => {})
     await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: order.id } } }).catch(() => {})
     await db.salesOrderRefundInboxAdoption.deleteMany({ where: { refund: { orderId: order.id } } }).catch(() => {})
     await db.wmsReturnsInbox.deleteMany({ where: { orderId: order.id } }).catch(() => {})
