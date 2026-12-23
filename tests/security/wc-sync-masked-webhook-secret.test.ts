@@ -23,6 +23,8 @@ const recorder = createRecordingDb((ctx: QueryContext) => {
     return {}
   }
   if (ctx.model === 'setting' && ctx.op === 'findMany') return []
+  // The erasure user the form echoes back is the stored one: an unchanged echo, not a change.
+  if (ctx.model === 'setting' && ctx.op === 'findUnique' && (ctx.args[0] as { where: { key: string } }).where.key === 'wc_erasure_api_user') return { key: 'wc_erasure_api_user', value: 'eraser' }
   return null
 })
 mock.module('@/lib/db', { namedExports: { db: recorder.db } })
