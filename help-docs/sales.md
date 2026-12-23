@@ -554,7 +554,8 @@ The accounting follows the same order for a refund you make in IMS **without** a
 the refunded units count as not yet shipped first. Their deferred revenue (Unearned Revenue) and allocated stock value
 are reversed, and the revenue and cost of what did ship stay as they are. With a return warehouse, or for a refund
 imported from the shop or a chargeback, shipped units are counted first. Refunds made before this behaviour keep the way
-they were booked.
+they were booked. A refund whose accounting released Allocated Inventory cannot be deleted afterwards, and that now includes a refund
+without a return on a partly shipped line.
 
 A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. The refund button is available once an order has shipped, or to top up an order that is already partly refunded.
 
