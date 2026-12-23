@@ -14,6 +14,7 @@ import { isMissingStoredFxRateError, resolveStoredFxRateToBase } from '@/lib/cur
 import { copyCostLayerSourceLinesProportionally } from '@/lib/cost-layers'
 import {
   parseCostLayerSnapshot,
+  recordedPostedBasis,
   reduceSnapshotByCostLayer,
   reduceSnapshotByQty,
   serializeCostLayerSnapshot,
@@ -3201,7 +3202,8 @@ async function stageRefundAccountingReversals(
     // Every take is limited to the pinned basis the line does not still need: each component keeps what is still to ship,
     // (ordered less cancelled units) x factor less what has already left. Units with NO basis (backordered when A2 ran, or
     // A2 not run yet) are booked with no Allocated Inventory relief instead of failing the refund. Units A2 DID debit
-    // (their rows carry its amount) but whose pin is gone are still asked for, so the loss is reported below.
+    // but whose pin is gone are still asked for, so the loss is reported below. The evidence is MONEY: the pins are worth
+    // less than A2 debited. A row quantity above its pin proves nothing (a backorder filled after A2 grows the row in place).
     const lostBasisByScope = new Map<string, number>()
     const consumeAllocationCostForLine = (lineId: string, qty: number, cancelledUnits: number): CostLayerSnapshotEntry[] => {
       const matchingAllocations = (orderAccounting?.allocations ?? [])
@@ -3235,7 +3237,10 @@ async function stageRefundAccountingReversals(
             .flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
             .filter((entry) => entry.source === 'allocation' && debitedRows.some((row) => row.id === entry.orderAllocationId))
             .reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0)
-          lostBasisByScope.set(scope, Math.max(0, debited - gone - takenBefore - pinned))
+          // Over the scope as a whole, so a pin carried to another row is not read as lost. A penny covers rounding.
+          const debitedValue = debitedRows.reduce((sum, row) => sum + refundBoundaryNumber(row.allocationBatchAmount ?? 0), 0)
+          const pinnedValue = rows.reduce((sum, row) => sum + refundBoundaryNumber(recordedPostedBasis(parseCostLayerSnapshot(row.costLayerSnapshot))), 0)
+          lostBasisByScope.set(scope, debitedValue - pinnedValue > 0.01 ? Math.max(0, debited - gone - takenBefore - pinned) : 0)
         }
         const stillToShip = Math.max(0, (ordered - cancelledUnits) * factor - gone)
         const requestedQty = Math.min(qty * factor, Math.max(0, pinned + (lostBasisByScope.get(scope) ?? 0) - stillToShip))

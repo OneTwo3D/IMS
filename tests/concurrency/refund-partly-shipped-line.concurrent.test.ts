@@ -871,6 +871,10 @@ test('an in-transit return counts nothing as cancelled: the unsent units still m
       await s.request(2, {}, transit)
       assert.equal(await isOrderPartlyShipped(s.db, s.orderId), false, 'the two unsent units are cancelled')
     } finally {
+      // The in-transit document would block the rig's clean-up, and a left-over order is batched by the next test.
+      const documents = await s.db.returnExpectation.findMany({ where: { orderId: s.orderId }, select: { id: true } })
+      await s.db.returnExpectationLine.deleteMany({ where: { expectationId: { in: documents.map((row) => row.id) } } })
+      await s.db.returnExpectation.deleteMany({ where: { orderId: s.orderId } })
       await s.db.setting.deleteMany({ where: { key } })
     }
   })
@@ -902,3 +906,61 @@ for (const [name, how, refunded, reported, warns] of [
     })
   })
 }
+
+// A BACKORDER FILLED AFTER THE ALLOCATION BATCH: re-allocation grows the row in place and keeps A2's amount and pin (for 3
+// units of 5). The two later units were never debited, so they are not a lost cost basis.
+/** The row growing when stock arrives, as re-allocation does it: the order goes back to the allocation batch for the increment. */
+async function backorderFilled(s: Scenario) {
+  await s.db.salesOrder.update({ where: { id: s.orderId }, data: { inventoryAllocatedDate: null, inventoryAllocatedBatchRef: null } })
+  for (const part of s.parts) {
+    await s.db.orderAllocation.update({ where: { id: part.allocationId }, data: { qty: 5 * part.factor } })
+    await s.db.stockLevel.update({ where: { productId_warehouseId: { productId: part.productId, warehouseId: part.warehouseId } }, data: { reservedQty: { increment: 2 * part.factor } } })
+  }
+}
+const KIT = [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }]
+
+test('backorder filled, nothing shipped, refund 1 without a return, then the other 4 ship', { skip }, async () => {
+  await withOrder({ allocated: 3 }, async (s) => {
+    await s.batch()
+    await backorderFilled(s)
+    await s.refund(1)
+    await s.release()
+    await s.ship(4)
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 })
+    assert.equal(await s.inventory(), -16)
+  })
+})
+
+for (const [name, shipped, qty, how, cogs] of [
+  ['full refund without a return', 0, 5, {}, 0],
+  ['full refund without a return', 3, 5, {}, 12],
+  ['refund of 1 without a return', 3, 1, {}, 12],
+  ['full refund with a return', 3, 5, { withReturn: true }, 0],
+  ['full chargeback', 3, 5, { chargeback: true }, 12],
+] as const) {
+  for (const kit of [undefined, KIT]) {
+    test(`backorder filled, ${shipped} shipped, ${name}${kit ? ' (kit)' : ''}: it books`, { skip }, async () => {
+      await withOrder({ allocated: 3, kit }, async (s) => {
+        await s.batch()
+        if (shipped) { await s.ship(shipped); await s.batch() }
+        await backorderFilled(s)
+        await s.refund(qty, how)
+        // A part refund leaves one unit to send.
+        if (qty < 5) { await s.release(); await s.ship(1); await s.batch() }
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: qty < 5 ? cogs + 4 : cogs, sales: 50 - qty * 10 })
+      })
+    })
+  }
+}
+
+test('backorder filled and part of the pin lost: still reported', { skip }, async () => {
+  await withOrder({ allocated: 3 }, async (s) => {
+    await s.batch()
+    await backorderFilled(s)
+    await s.db.orderAllocation.update({ where: { id: s.parts[0].allocationId }, data: { costLayerSnapshot: [{ costLayerId: s.parts[0].layerId, qty: '1', unitCostBase: '4', postedUnitCostBase: '4' }] } })
+    const result = await s.request(5)
+    assert.equal(result.success, true)
+    assert.match((result.success && result.accountingWarning) || '', /allocation cost basis/)
+  })
+})
