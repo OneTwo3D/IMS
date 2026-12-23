@@ -875,6 +875,13 @@ order exists to remove. A **first** install fences nothing, deliberately: there 
 crontab and no data, so there is no writer to stop.
 
 
+**A re-run that names an existing account resets it.** When the default administrator email matches an account that
+already exists, `provision-instance.mjs` sets that account's name and password to the ones supplied (a new random
+password if you accept the prompt's default), makes it an active administrator, and treats this as a password reset:
+existing sessions end, passkeys and unused reset links are removed, the scanner PIN and its wrong-try count are cleared
+and the user is signed out of scanners (scanner pairings stay). The user then sets a new PIN and enrols any passkey
+again. Leave the default administrator email blank to leave existing accounts as they are.
+
 ### Secrets are never on a command line
 
 `ps` shows the command line of every process to every local account, so the installer hands secrets to the programs it starts through the environment (readable by root and the owner only) or through a mode-600 file, never as an argument. The bootstrap step exports the default administrator's password, the SMTP password and the WooCommerce key and secret inside a subshell and lets `runuser` pass them to the application account's `provision-instance.mjs` (it used to be `env NAME=value ... node`, which put all of them on the command line for the life of the step). The GitHub deploy-key token (`install.sh`), the Cloudflare token (`provision-ims-tenant.sh`) and the cron jobs' `CRON_SECRET` (the crontab lines the installer and the in-app scheduler write) reach `curl` on its standard input as a `-K -` config line instead of a `-H "Authorization: ..."` argument. A test (`tests/scripts/installer-secrets-argv.test.ts`) runs the shipped bootstrap block with stand-ins that record every command line, runs the RENDERED cron command from both the installer and the app renderer under `sh`, and scans every shell script under `scripts/` and the rendered output of the cron writers for the shapes that put a secret on an argument; it fails on any new one. Two sites remain and are listed in that test with their reasons: `pct create --password` in `provision-ims-tenant.sh` (the Proxmox tool has no other form; it is an operator tool, not the installer) and the unwired legacy `scripts/backup.sh`.

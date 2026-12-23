@@ -153,14 +153,21 @@ export function normaliseStoreUrl(raw) {
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
 }
 
-async function provisionDefaultAdmin(db, options) {
-  const passwordHash = await bcrypt.hash(options.password, 12)
-  const existing = await db.query(
-    'select id from users where lower(email) = lower($1) limit 1',
-    [options.email],
-  )
+// Kept equal to PASSWORD_RESET_KEY_PREFIX in lib/auth/password-reset.ts, which this file cannot import.
+const PASSWORD_RESET_KEY_PREFIX = 'password_reset:'
 
-  if (existing.rowCount) {
+/**
+ * A new password for an EXISTING account is an administrator's reset, so it has the effect of
+ * `resetUserCredentials` (lib/auth/credential-reset.ts) with `scannerPin: 'clear'`: sessions end, passkeys and
+ * unused reset links are removed, the scanner PIN and its wrong-try count are cleared and the user is signed out of
+ * scanners (pairings stay). All of it commits or none of it does.
+ *
+ * It is SQL of its own because this script runs under plain `node` and cannot load that TypeScript module. A change
+ * there must be made here too: tests/scripts/provision-instance-credential-parity.test.ts fails until it is.
+ */
+async function overwriteExistingAdmin(db, userId, name, passwordHash) {
+  await db.query('begin')
+  try {
     await db.query(
       `
         update users
@@ -168,11 +175,44 @@ async function provisionDefaultAdmin(db, options) {
             "passwordHash" = $3,
             role = 'ADMIN',
             active = true,
+            "sessionVersion" = "sessionVersion" + 1,
+            mobile_pin_hash = null,
+            mobile_pin_failures = 0,
             "updatedAt" = now()
         where id = $1
       `,
-      [existing.rows[0].id, options.name, passwordHash],
+      [userId, name, passwordHash],
     )
+    await db.query(
+      `
+        update mobile_devices
+        set operator_user_id = null, operator_session_version = null, operator_seen_at = null
+        where operator_user_id = $1
+      `,
+      [userId],
+    )
+    await db.query('delete from passkeys where "userId" = $1', [userId])
+    await db.query(
+      'delete from one_time_tokens where value = $1 and starts_with(key, $2)',
+      [userId, PASSWORD_RESET_KEY_PREFIX],
+    )
+    await db.query('commit')
+  } catch (error) {
+    // The failure that matters is the one above; a rollback on a dead connection must not replace it.
+    await db.query('rollback').catch(() => {})
+    throw error
+  }
+}
+
+export async function provisionDefaultAdmin(db, options) {
+  const passwordHash = await bcrypt.hash(options.password, 12)
+  const existing = await db.query(
+    'select id from users where lower(email) = lower($1) limit 1',
+    [options.email],
+  )
+
+  if (existing.rowCount) {
+    await overwriteExistingAdmin(db, existing.rows[0].id, options.name, passwordHash)
     return { created: false }
   }
 
@@ -354,6 +394,12 @@ async function main() {
     console.log(
       `[INFO] Default admin ${adminResult.created ? 'created' : 'updated'}: ${maskEmail(defaultAdminEmail)}.`,
     )
+    if (!adminResult.created) {
+      console.log(
+        '[INFO] The password of this existing account was replaced: its sessions are ended, its passkeys and unused '
+        + 'reset links removed and its scanner PIN cleared.',
+      )
+    }
 
     const emailSent = await sendProvisioningEmail({
       smtp,
