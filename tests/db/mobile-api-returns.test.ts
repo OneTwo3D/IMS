@@ -37,7 +37,14 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     ? db.setting.deleteMany({ where: { key } })
     : db.setting.upsert({ where: { key }, create: { key, value }, update: { value } }))
   for (const key of SETTINGS) await set(key, null)
+  const orderIds: string[] = []
   t.after(async () => {
+    // The database tier shares one database and the return-expectation tests read whole tables: leave no document or parcel behind.
+    const mine = { orderId: { in: orderIds } }
+    await db.salesOrderRefundInboxAdoption.deleteMany({ where: { inbox: mine } })
+    await db.wmsReturnsInbox.deleteMany({ where: mine })
+    await db.returnExpectationLine.deleteMany({ where: { expectation: mine } })
+    await db.returnExpectation.deleteMany({ where: mine })
     for (const key of SETTINGS) await set(key, before.find((row) => row.key === key)?.value ?? null)
     await fx.restore()
   })
@@ -73,6 +80,7 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
       },
       select: { id: true, orderNumber: true, externalOrderNumber: true, lines: { select: { id: true, productId: true } } },
     })
+    orderIds.push(order.id)
     if (options.ship !== false) {
       await db.shipment.create({
         data: {
