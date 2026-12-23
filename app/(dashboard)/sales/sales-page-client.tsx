@@ -18,6 +18,8 @@ import { SoFormDialog } from './so-form'
 type Warehouse = { id: string; code: string; name: string; isDefault?: boolean }
 
 type Props = {
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
   list: SoListResult
   warehouses: Warehouse[]
   currencies: CurrencyRow[]
@@ -30,7 +32,7 @@ type Props = {
   companyHomeCountry?: string | null
 }
 
-export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry }: Props) {
+export function SalesPageClient({ list, warehouses, currencies, taxRates, customers, stockLevels, avgCogs, users, currentUserName, companyHomeCountry, savedColumns }: Props) {
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
 
@@ -50,7 +52,7 @@ export function SalesPageClient({ list, warehouses, currencies, taxRates, custom
           </Button>
         </div>
       </div>
-      <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} />
+      <SoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
       {showCreate && (
         <SoFormDialog
           warehouses={warehouses}

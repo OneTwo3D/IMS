@@ -1,5 +1,7 @@
 'use client'
 
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, parseColumnList } from '@/lib/ui/saved-columns'
 import { INVOICING_STATE_LABELS, INVOICING_STATES, type InvoicingState } from '@/lib/domain/sales/invoicing-state-labels'
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
@@ -101,22 +103,8 @@ const WMS_PUSH_LABEL: Record<string, string> = {
 }
 
 const DEFAULT_VISIBLE: ColKey[] = ['order', 'customer', 'status', 'total', 'warehouse', 'created', 'items']
+const COLUMN_KEYS = ALL_COLUMNS.map((c) => c.key)
 const FIXED_COLS: ColKey[] = ['order']
-const LS_KEY = 'so-list-cols'
-
-function loadCols(): ColKey[] {
-  if (typeof window === 'undefined') return DEFAULT_VISIBLE
-  try {
-    const raw = localStorage.getItem(LS_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw) as string[]
-      const valid = ALL_COLUMNS.map((c) => c.key)
-      const filtered = arr.filter((k) => valid.includes(k as ColKey)) as ColKey[]
-      if (filtered.length > 0) return filtered
-    }
-  } catch { /* ignore */ }
-  return DEFAULT_VISIBLE
-}
 
 // ---------------------------------------------------------------------------
 // Derivations
@@ -178,9 +166,11 @@ type Props = {
   list: SoListResult
   currencySymbols?: Record<string, string>
   currencyPositions?: Record<string, 'PREFIX' | 'POSTFIX'>
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
 }
 
-export function SoListClient({ list, currencySymbols = {}, currencyPositions = {} }: Props) {
+export function SoListClient({ list, currencySymbols = {}, currencyPositions = {}, savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string | null) => (iso ? formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
@@ -238,15 +228,11 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
   }, [search, lastPushedQ, router, pathname])
 
   // Column visibility
-  const [visibleCols, setVisibleCols] = useState<ColKey[]>(loadCols)
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.salesOrders, savedColumns)
+  const visibleCols = parseColumnList(storedCols, COLUMN_KEYS, DEFAULT_VISIBLE)
   const [showColPicker, setShowColPicker] = useState(false)
   const [pickerDraft, setPickerDraft] = useState<Set<ColKey>>(new Set(visibleCols))
   const colSet = new Set(visibleCols)
-
-  // Persist to localStorage on change
-  useEffect(() => {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(visibleCols)) } catch { /* ignore */ }
-  }, [visibleCols])
 
   function openColPicker() {
     setPickerDraft(new Set(visibleCols))
@@ -255,7 +241,7 @@ export function SoListClient({ list, currencySymbols = {}, currencyPositions = {
 
   function applyColPicker() {
     const ordered = ALL_COLUMNS.map((c) => c.key).filter((k) => pickerDraft.has(k))
-    setVisibleCols(ordered)
+    saveCols(ordered)
     setShowColPicker(false)
   }
 

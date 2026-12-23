@@ -22,9 +22,11 @@ export type CronJobState = {
 
 type Props = {
   jobs: CronJobState[]
+  /** The app cannot change the crontab on this server: saving records the choices and applies nothing. */
+  manualCrontab?: boolean
 }
 
-export function CronJobsSettings({ jobs: initial }: Props) {
+export function CronJobsSettings({ jobs: initial, manualCrontab = false }: Props) {
   const [isPending, startTransition] = useTransition()
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState('')
@@ -128,7 +130,7 @@ export function CronJobsSettings({ jobs: initial }: Props) {
       <div className="flex items-center gap-2 pt-2">
         <Button size="sm" onClick={handleSave} disabled={isPending}>
           {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
-          Save &amp; Apply
+          {manualCrontab ? 'Save' : 'Save & Apply'}
         </Button>
         {saved && (
           <span className="text-sm text-green-600 flex items-center gap-1">

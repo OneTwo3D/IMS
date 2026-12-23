@@ -7,6 +7,8 @@ import { getCustomers } from '@/app/actions/customers'
 import { getOrganisation } from '@/app/actions/company'
 import { auth } from '@/lib/auth'
 import { SalesPageClient } from './sales-page-client'
+import { readSavedColumns } from '@/lib/ui/saved-columns-server'
+import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 
 export const metadata: Metadata = { title: 'Sales Orders' }
 
@@ -40,6 +42,7 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
       users={users}
       currentUserName={session?.user?.name ?? session?.user?.email ?? ''}
       companyHomeCountry={organisation.country}
+      savedColumns={await readSavedColumns(SAVED_COLUMNS_KEYS.salesOrders)}
     />
   )
 }

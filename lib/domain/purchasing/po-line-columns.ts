@@ -1,5 +1,5 @@
-// Optional Order Lines columns on the purchase-order detail page. The choice is kept per browser in localStorage
-// (the same approach as the purchase-order list's column picker); nothing is stored on the server.
+// Optional Order Lines columns on the purchase-order detail page. The choice is kept per browser
+// (see lib/ui/saved-columns.ts); nothing is stored on the server.
 
 export type PoLineOptionalCol = 'barcode' | 'supplierSku'
 
@@ -8,7 +8,6 @@ export const PO_LINE_OPTIONAL_COLS: ReadonlyArray<{ key: PoLineOptionalCol; labe
   { key: 'supplierSku', label: 'Supplier SKU' },
 ]
 
-export const PO_LINE_COLS_STORAGE_KEY = 'po-detail-cols'
 export const PO_LINE_COLS_DEFAULT: PoLineOptionalCol[] = ['barcode', 'supplierSku']
 
 /** Reads the stored choice. Anything unreadable falls back to the default; an empty list is a valid choice (both hidden). */

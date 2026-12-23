@@ -9,6 +9,8 @@ import { InventoryHeader } from './inventory-header'
 import { getSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
+import { readSavedColumns } from '@/lib/ui/saved-columns-server'
+import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 
 export const metadata: Metadata = { title: 'Inventory' }
 
@@ -33,6 +35,7 @@ export default async function InventoryPage({
   const canEdit = !!session && hasPermission(session.user.role, 'inventory.edit')
   const canEditPrices = !!session && hasPermission(session.user.role, 'inventory.prices')
   const page = parseInt(sp.page ?? '1')
+  const savedColumns = await readSavedColumns(SAVED_COLUMNS_KEYS.products)
 
   const [result, variableProducts, stockUnitOptions, categories, supplierOptions, hsReviewCount] = await Promise.all([
     listProducts({
@@ -71,6 +74,7 @@ export default async function InventoryPage({
         supplierId={sp.supplierId}
         supplierOptions={supplierOptions}
         canSeeStockValue={canEditPrices}
+        savedColumns={savedColumns}
       />
 
       <ProductTable
@@ -82,6 +86,7 @@ export default async function InventoryPage({
         canEdit={canEdit}
         canEditPrices={canEditPrices}
         canSeeStockValue={canEditPrices}
+        savedColumns={savedColumns}
       />
     </div>
   )

@@ -18,6 +18,8 @@ type Warehouse = { id: string; code: string; name: string; country?: string | nu
 type GoodsPo = { id: string; reference: string; supplierName: string; totalForeign: number; currency: string }
 
 type Props = {
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
   list: PoListResult
   suppliers: SupplierRow[]
   warehouses: Warehouse[]
@@ -30,7 +32,7 @@ type Props = {
   showMargin?: boolean
 }
 
-export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, taxRates, purchaseUnits, goodsPos, companyHomeCountry, showMargin }: Props) {
+export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, taxRates, purchaseUnits, goodsPos, companyHomeCountry, showMargin, savedColumns }: Props) {
   const baseCurrency = useBaseCurrency()
   const [showCreate, setShowCreate] = useState(false)
   const [showFreight, setShowFreight] = useState(false)
@@ -55,7 +57,7 @@ export function PurchaseOrdersClient({ list, suppliers, warehouses, currencies, 
           </Button>
         </div>
       </div>
-      <PoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} />
+      <PoListClient list={list} currencySymbols={currencySymbols} currencyPositions={currencyPositions} savedColumns={savedColumns} />
       {showCreate && (
         <PoFormDialog
           suppliers={suppliers}

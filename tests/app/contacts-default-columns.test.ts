@@ -48,7 +48,7 @@ test('the customers list renders its default columns, not just Name', async () =
 })
 
 test('resolveColumnVisibility overlays a partial stored preference on the defaults', async () => {
-  const { resolveColumnVisibility } = await import('@/app/(dashboard)/sales/contacts/column-visibility')
+  const { resolveColumnVisibility } = await import('@/lib/ui/saved-columns')
   const defaults = { name: true, email: true, phone: false }
   assert.deepEqual(resolveColumnVisibility(defaults, null), defaults)
   assert.deepEqual(resolveColumnVisibility(defaults, '{"phone":true}'), { name: true, email: true, phone: true })
@@ -59,18 +59,10 @@ test('resolveColumnVisibility overlays a partial stored preference on the defaul
 
 test('the customers list overlays a saved column preference on the defaults', async () => {
   const { ContactsClient } = await import('@/app/(dashboard)/sales/contacts/contacts-client')
-  const g = globalThis as Record<string, unknown>
-  g.window = {}
-  g.localStorage = { getItem: () => JSON.stringify({ phone: true, company: false }), setItem() {} }
-  try {
-    const html = renderToStaticMarkup(
-      React.createElement(ContactsClient, { initialCustomers: [CUSTOMER] }),
-    )
-    assert.ok(html.includes('Phone'), 'the saved choice to show Phone is honoured')
-    assert.ok(!html.includes('Example Co'), 'the saved choice to hide Company is honoured')
-    assert.ok(html.includes('Lifetime Value'), 'columns the preference does not mention keep their defaults')
-  } finally {
-    delete g.window
-    delete g.localStorage
-  }
+  const html = renderToStaticMarkup(
+    React.createElement(ContactsClient, { initialCustomers: [CUSTOMER], savedColumns: JSON.stringify({ phone: true, company: false }) }),
+  )
+  assert.ok(html.includes('Phone'), 'the saved choice to show Phone is honoured')
+  assert.ok(!html.includes('Example Co'), 'the saved choice to hide Company is honoured')
+  assert.ok(html.includes('Lifetime Value'), 'columns the preference does not mention keep their defaults')
 })

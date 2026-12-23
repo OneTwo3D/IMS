@@ -12,7 +12,8 @@ import {
   parseOtiCrontabStatus,
   type OtiCrontabStatus,
 } from '@/lib/crontab-sync'
-import { reconcileCrontab, readOwnCrontabResult } from '@/lib/crontab-reconcile'
+import { describeEnabledCronJobs, readCronJobsAndSettings, reconcileCrontab, readOwnCrontabResult } from '@/lib/crontab-reconcile'
+import { isCrontabAccessDenied } from '@/lib/ops/manual-crontab'
 import { isContainerSchedulerMode } from '@/lib/ops/host-cron'
 // The BARREL, not @/lib/cron-registry: registration is an import side effect of the job modules,
 // so the registry is EMPTY unless something has imported them. Reading it bare would have mirrored
@@ -214,6 +215,13 @@ export type CrontabDriftStatus = OtiCrontabStatus & {
   readError: string | null
   /** Container mode: cron runs on the host and this process cannot read or write it, so the crontab questions do not apply. */
   hostManaged?: true
+  /** The app is not allowed to touch the crontab here, so it is maintained by hand. `jobs` are the switched-on ones. */
+  manualCrontab?: { jobs: string[] }
+}
+
+async function enabledCronJobNames(): Promise<string[]> {
+  const { jobs, settings } = await readCronJobsAndSettings()
+  return describeEnabledCronJobs(jobs, settings)
 }
 
 /**
@@ -238,6 +246,7 @@ export async function getCrontabStatus(): Promise<CrontabDriftStatus> {
       osUser: os.userInfo().username,
       runtimeSecretMatches: null,
       readError: read.reason,
+      ...(isCrontabAccessDenied(read.reason) ? { manualCrontab: { jobs: await enabledCronJobNames() } } : {}),
     }
   }
   const status = parseOtiCrontabStatus(read.text, secret)

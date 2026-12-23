@@ -9,6 +9,8 @@ import { getOrganisation } from '@/app/actions/company'
 import { getSession } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { PurchaseOrdersClient } from './po-page-client'
+import { readSavedColumns } from '@/lib/ui/saved-columns-server'
+import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 
 export const metadata: Metadata = { title: 'Purchase Orders' }
 
@@ -40,6 +42,7 @@ export default async function PurchaseOrdersPage({ searchParams }: { searchParam
       goodsPos={goodsPos}
       companyHomeCountry={organisation?.country ?? null}
       showMargin={showMargin}
+      savedColumns={await readSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrders)}
     />
   )
 }

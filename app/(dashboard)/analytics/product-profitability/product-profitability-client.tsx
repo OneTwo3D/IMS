@@ -2,6 +2,8 @@
 
 import { useState, useMemo, useEffect } from 'react'
 import { Target, ArrowUp, ArrowDown, TrendingUp, TrendingDown, Minus, Download, Settings2, ChevronLeft, ChevronRight } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, parseColumnList } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
 import { StatPageHeader, StatEmptyState } from '../_components/stat-page-header'
 import { Input } from '@/components/ui/input'
@@ -26,6 +28,8 @@ import {
 } from '@/lib/domain/sales/derived-figure-bound'
 
 type Props = {
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
   data: { rows: ProfitabilityRow[]; summary: ProfitabilitySummary }
 }
 
@@ -187,27 +191,13 @@ const DEFAULT_VISIBLE: ColKey[] = [
   'sku', 'name', 'lifecycleStatus', 'totalStock', 'unitMarginPct',
   'currentFyRevenue', 'currentFyProfit', 'currentFyQtySold',
 ]
+const COLUMN_KEYS = ALL_COLUMNS.map((c) => c.key)
 const FIXED_COLS: ColKey[] = ['sku']
-const LS_KEY = 'pp-report-cols'
-
-function loadCols(): ColKey[] {
-  if (typeof window === 'undefined') return DEFAULT_VISIBLE
-  try {
-    const raw = localStorage.getItem(LS_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw) as string[]
-      const valid = new Set(ALL_COLUMNS.map((c) => c.key))
-      const filtered = arr.filter((k) => valid.has(k as ColKey)) as ColKey[]
-      if (filtered.length > 0) return filtered
-    }
-  } catch { /* ignore */ }
-  return DEFAULT_VISIBLE
-}
 
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-export function ProductProfitabilityClient({ data }: Props) {
+export function ProductProfitabilityClient({ data, savedColumns = null }: Props) {
   const { rows, summary } = data
   const baseCurrency = useBaseCurrency()
   const fmtBase = (v: number) => formatMoney(v, baseCurrency.symbol, baseCurrency.symbolPosition)
@@ -230,14 +220,11 @@ export function ProductProfitabilityClient({ data }: Props) {
   const [page, setPage] = useState(0)
 
   // Column visibility
-  const [visibleCols, setVisibleCols] = useState<ColKey[]>(loadCols)
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.ppReport, savedColumns)
+  const visibleCols = parseColumnList(storedCols, COLUMN_KEYS, DEFAULT_VISIBLE)
   const [showColPicker, setShowColPicker] = useState(false)
   const [pickerDraft, setPickerDraft] = useState<Set<ColKey>>(new Set(visibleCols))
   const colSet = new Set(visibleCols)
-
-  useEffect(() => {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(visibleCols)) } catch { /* ignore */ }
-  }, [visibleCols])
 
   function openColPicker() {
     setPickerDraft(new Set(visibleCols))
@@ -246,7 +233,7 @@ export function ProductProfitabilityClient({ data }: Props) {
 
   function applyColPicker() {
     const ordered = ALL_COLUMNS.map((c) => c.key).filter((k) => pickerDraft.has(k))
-    setVisibleCols(ordered)
+    saveCols(ordered)
     setShowColPicker(false)
   }
 

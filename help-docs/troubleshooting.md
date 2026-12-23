@@ -254,6 +254,7 @@ A second box, "Not included: the next run will not process these", names orders 
 ### A scheduled job does not run, or a new job is missing
 - Jobs are scheduled from **Settings > System > Scheduler**. After an upgrade, open it and press **Save & Apply** once: a job that is new (for example the Mintsoft despatch poll every 15 minutes or the daily Xero chart refresh at 00:30) or whose frequency changed (the WooCommerce reconcile is now hourly) only reaches an existing crontab when you save.
 - A red **"Scheduler crontab needs attention"** box at the top of the Scheduler tab says the crontab is missing, was hand-edited, or has a stale secret (every job then fails with a silent 401). **Save & Apply** rewrites it. On a containerised install the host owns the crontab and the tab says so.
+- A note saying **This server's crontab is maintained by hand** means the app is not allowed to change it. **Save & Apply** is not offered there. Send the server administrator the list of switched-on jobs shown with the note and ask them to check the crontab against it.
 - Check the job's switch is on. Several are off by default: scheduled backups, the WMS order push, status and reconcile jobs, and most Mintsoft stock and verification jobs.
 - A message after saving such as "saved, but the scheduler is behind" means the setting is stored but the crontab was not updated; save again or ask your system administrator.
 

@@ -3,6 +3,8 @@
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { useRouter, usePathname, useSearchParams } from 'next/navigation'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, parseColumnList } from '@/lib/ui/saved-columns'
 import type { PoListResult, PoRow, PoStatus } from '@/app/actions/purchase-orders'
 import { PaginationBar } from '@/components/ui/pagination-bar'
 import { ArchivedBadge, OrderListSummary } from '@/components/lists/order-list-summary'
@@ -85,22 +87,8 @@ const SORT_FIELD_BY_COL: Partial<Record<ColKey, PoSortField>> = {
 }
 
 const DEFAULT_VISIBLE: ColKey[] = ['reference', 'supplier', 'status', 'total', 'expected', 'created', 'lines']
+const COLUMN_KEYS = ALL_COLUMNS.map((c) => c.key)
 const FIXED_COLS: ColKey[] = ['reference']
-const LS_KEY = 'po-list-cols'
-
-function loadCols(): ColKey[] {
-  if (typeof window === 'undefined') return DEFAULT_VISIBLE
-  try {
-    const raw = localStorage.getItem(LS_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw) as string[]
-      const valid = ALL_COLUMNS.map((c) => c.key)
-      const filtered = arr.filter((k) => valid.includes(k as ColKey)) as ColKey[]
-      if (filtered.length > 0) return filtered
-    }
-  } catch { /* ignore */ }
-  return DEFAULT_VISIBLE
-}
 
 // ---------------------------------------------------------------------------
 // Derivations
@@ -131,9 +119,11 @@ type Props = {
   list: PoListResult
   currencySymbols?: Record<string, string>
   currencyPositions?: Record<string, 'PREFIX' | 'POSTFIX'>
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
 }
 
-export function PoListClient({ list, currencySymbols = {}, currencyPositions = {} }: Props) {
+export function PoListClient({ list, currencySymbols = {}, currencyPositions = {}, savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   // expectedDelivery is a date-only value stored at UTC midnight: render the calendar day, not the organisation zone's.
   const fmtEta = (iso: string | null) => (iso ? formatCalendarDate(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
@@ -205,14 +195,11 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
   }
 
   // Column visibility
-  const [visibleCols, setVisibleCols] = useState<ColKey[]>(loadCols)
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrders, savedColumns)
+  const visibleCols = parseColumnList(storedCols, COLUMN_KEYS, DEFAULT_VISIBLE)
   const [showColPicker, setShowColPicker] = useState(false)
   const [pickerDraft, setPickerDraft] = useState<Set<ColKey>>(new Set(visibleCols))
   const colSet = new Set(visibleCols)
-
-  useEffect(() => {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(visibleCols)) } catch { /* ignore */ }
-  }, [visibleCols])
 
   function openColPicker() {
     setPickerDraft(new Set(visibleCols))
@@ -221,7 +208,7 @@ export function PoListClient({ list, currencySymbols = {}, currencyPositions = {
 
   function applyColPicker() {
     const ordered = ALL_COLUMNS.map((c) => c.key).filter((k) => pickerDraft.has(k))
-    setVisibleCols(ordered)
+    saveCols(ordered)
     setShowColPicker(false)
   }
 
