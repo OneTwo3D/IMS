@@ -33,3 +33,11 @@ export function returnWarehouseToSend(input: { partlyShipped: boolean; answer: G
   if (input.partlyShipped && input.answer !== 'yes') return undefined
   return input.returnWarehouseId || undefined
 }
+
+/**
+ * The server refused because IMS says the order is partly shipped and no answer came with it. A page loaded before the
+ * first shipment does not show the question, so it must fetch the order again to be able to ask it.
+ */
+export function refundRefusalNeedsReload(error: string | undefined): boolean {
+  return error === REFUND_GOODS_QUESTION_UNANSWERED
+}

@@ -7,6 +7,7 @@ import {
   REFUND_GOODS_QUESTION_UNANSWERED,
   REFUND_GOODS_WAREHOUSE_MISSING,
   REFUND_GOODS_WAREHOUSE_UNWANTED,
+  refundRefusalNeedsReload,
   returnQuestionRefusal,
   returnWarehouseToSend,
 } from '@/lib/domain/sales/refund-return-question'
@@ -35,4 +36,11 @@ test('an order that is not partly shipped is never asked', () => {
   assert.equal(returnQuestionRefusal({ partlyShipped: false, goodsCameBack: undefined, returnWarehouseId: undefined }), null)
   assert.equal(returnQuestionRefusal({ partlyShipped: false, goodsCameBack: undefined, returnWarehouseId: 'w' }), null)
   assert.equal(returnWarehouseToSend({ partlyShipped: false, answer: '', returnWarehouseId: 'w' }), 'w')
+})
+
+test('only the unanswered-question refusal reloads the order, so a page loaded before the first shipment can ask it', () => {
+  assert.equal(refundRefusalNeedsReload(REFUND_GOODS_QUESTION_UNANSWERED), true)
+  assert.equal(refundRefusalNeedsReload(REFUND_GOODS_WAREHOUSE_MISSING), false)
+  assert.equal(refundRefusalNeedsReload('Refund exceeds what is left'), false)
+  assert.equal(refundRefusalNeedsReload(undefined), false)
 })

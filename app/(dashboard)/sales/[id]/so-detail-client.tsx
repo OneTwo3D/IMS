@@ -1,6 +1,6 @@
 'use client'
 
-import { goodsCameBackValue, initialReturnWarehouseId, REFUND_GOODS_QUESTION, returnQuestionRefusal, returnWarehouseToSend, type GoodsCameBackAnswer } from '@/lib/domain/sales/refund-return-question'
+import { goodsCameBackValue, initialReturnWarehouseId, REFUND_GOODS_QUESTION, refundRefusalNeedsReload, returnQuestionRefusal, returnWarehouseToSend, type GoodsCameBackAnswer } from '@/lib/domain/sales/refund-return-question'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import { INVOICING_STATE_CLASS, INVOICING_STATE_LABELS } from '@/lib/domain/sales/invoicing-state-labels'
 import { useState, useTransition, useCallback, useEffect, type ComponentProps } from 'react'
@@ -213,8 +213,11 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   // Nothing has shipped yet (the only orders that can take an exchange): there is no stock to return, and the server refuses a return warehouse before the order has shipped.
   // A PARTLY shipped order preselects no warehouse either: the operator first answers whether the goods came back.
   const partlyShipped = order.partlyShipped === true
-  const [returnWhId, setReturnWhId] = useState(initialReturnWarehouseId({ partlyShipped, anyShipped: order.shipmentStatuses.includes('SHIPPED'), defaultWarehouseId: pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses) ?? '' }))
+  const startWarehouseId = () => initialReturnWarehouseId({ partlyShipped, anyShipped: order.shipmentStatuses.includes('SHIPPED'), defaultWarehouseId: pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses) ?? '' })
+  const [returnWhId, setReturnWhId] = useState(startWarehouseId)
   const [goodsCameBack, setGoodsCameBack] = useState<GoodsCameBackAnswer>('')
+  // Only when the order's shipped state itself changed (fresh data after a shipment): a background refresh keeps what was entered.
+  useRenderSync([partlyShipped], () => { setReturnWhId(startWarehouseId()); setGoodsCameBack('') })
   const askWarehouse = !partlyShipped || goodsCameBack === 'yes'
   // Switch return_condition_check_enabled: the returned items' condition; unsellable goes to a quarantine warehouse.
   const [returnCondition, setReturnCondition] = useState<'' | 'SELLABLE' | 'UNSELLABLE'>('')
@@ -297,6 +300,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
       } else {
         setRemovalNoteConflict(result.conflict === 'prior-removal-credit-note')
         setError(result.error ?? 'Failed')
+        if (refundRefusalNeedsReload(result.error)) router.refresh()
       }
     })
   }
