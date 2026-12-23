@@ -224,6 +224,15 @@ A full refund made before this rule, whose dispatched shipment the batch never j
 (order with an accounting invoice): its cost is booked then. Check for a manual COGS journal for it first, so that the
 cost is not booked twice.
 
+The exception is a fully refunded, never deferred order whose goods came back but whose refund does not record what came
+back from the waiting shipment (no return cost split; in transit, no early credit). Its shipments are left uncosted, and
+the batch logs `daily_batch_full_refund_return_not_costed` once for the order. If some dispatched goods did not come
+back, book their cost to COGS by journal.
+
+**A refund still waiting to queue its journals** (its staging committed, the accounting retry has not run) is netted out
+of the deferral by the batch and its preview from the amount recorded on the refund, so the batch does not release
+revenue the retry is about to reverse.
+
 **In transit, the COGS of a dispatched unit is reversed early.** With the setting on there is nothing back on the shelf
 for Group B's return credit to debit Inventory with, so the refund itself reverses the unit with the usual in-transit
 `COGS_REVERSAL` (DR Stock in Transit / CR COGS), and the return document records that journal. Arrival, write-off and
@@ -231,8 +240,11 @@ accounting retry then work as for a journaled unit, and the document covers jour
 
 - **COGS reads low until the next daily batch**, which debits it for the shipment. A period closed between the two
   carries the credit without the debit.
-- Only units the batch will cost are reversed: the order is deferred, or carries the invoice IMS raised. An order with
-  neither is never journaled, so nothing is credited and the arrival only books the stock.
+- Only units the batch will cost are reversed: the order is deferred, or carries the invoice IMS raised **when the
+  refund is made**. With neither, nothing is credited and the arrival only books the stock.
+- **Known fault: an invoice raised after such a refund.** The batch then journals the shipment's full cost and nothing
+  credits the returned units, so COGS is too high by their cost. Move it from COGS to Stock in Transit (or Inventory, if
+  the parcel has arrived) by journal. A full refund is not affected: its shipments are left uncosted (above).
 - The unit is valued at the issued cost on the shipment line. A landed cost that lands later stays in COGS, as for a
   journaled unit.
 - A shipment line with no cost snapshot (costed by the batch from the allocation) is not reversed. The refund logs
