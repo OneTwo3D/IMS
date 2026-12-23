@@ -1148,8 +1148,33 @@ test('the preview lists the dispatched units of a fully refunded order as the ba
   })
 })
 
-/** The status a wholly dispatched order carries, which is what makes Group B's true-up look at it. */
+/** The status a wholly dispatched order carries is what makes Group B's true-up look at it. */
 const dispatchedStatus = (s: Scenario) => s.db.salesOrder.update({ where: { id: s.orderId }, data: { status: 'SHIPPED' } })
+
+/** A refund whose staging committed but whose journals never reached the sync log (the process died in between). */
+async function stagedNotQueued(s: Scenario, qty: number) {
+  const result = await s.request(qty)
+  assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
+  if (!result.success) throw new Error('unreachable')
+  assert.equal(result.accountingWarning, undefined)
+  s.creditNote(qty * 10)
+  return result.createdRefund.id
+}
+
+for (const [name, qty, previewed, sales] of [['a full refund', 5, '0/20', 0], ['a refund of 1', 1, '40/20', 40]] as const) {
+  test(`${name} staged but not yet queued: the batch does not recognise what the refund will reverse`, { skip }, async () => {
+    await dispatchedNotJournaled(5, async (s) => {
+      await dispatchedStatus(s)
+      const refundId = await stagedNotQueued(s, qty)
+      assert.deepEqual(await previewedShipments(s.orderId), [previewed])
+      await s.batch()
+      await s.retry(refundId)
+      await s.batch()
+      assert.deepEqual(await s.balances(), { ...written, sales })
+    })
+  })
+}
+
 
 test('a full refund of a wholly dispatched order in status SHIPPED: the true-up recognises no revenue', { skip }, async () => {
   await dispatchedNotJournaled(5, async (s) => {

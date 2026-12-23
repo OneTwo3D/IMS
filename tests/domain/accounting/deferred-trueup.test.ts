@@ -181,3 +181,13 @@ test('o3d-fk9py: a staged-but-never-queued reversal is NOT counted (refund still
 test('o3d-fk9py: a never-post settlement zeroes the column, so it adds nothing', () => {
   assert.equal(durableUnearnedReversalTopUp([], [{ id: 'r1', unearnedReversedAmount: 0, accountingRetryRequired: false }], 'UNEARNED'), 0)
 })
+
+test('a refund still owing its accounting is netted from its column only when its staging committed', () => {
+  const topUp = (refund: { reversalStagingState?: string | null; deletedAt?: Date | null; shadowed?: boolean }) =>
+    durableUnearnedReversalTopUp([], [{ id: 'r', unearnedReversedAmount: 50, accountingRetryRequired: true, ...refund }], '2100')
+  assert.equal(topUp({ reversalStagingState: 'STAGED' }), 50)
+  assert.equal(topUp({ reversalStagingState: 'NOT_STAGED' }), 0)
+  assert.equal(topUp({ reversalStagingState: null }), 0)
+  assert.equal(topUp({ reversalStagingState: 'STAGED', deletedAt: new Date() }), 0)
+  assert.equal(topUp({ reversalStagingState: 'STAGED', shadowed: true }), 0)
+})

@@ -2761,7 +2761,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       // soft-delete exception (ledger cascade): includes soft-deleted refunds on purpose, their credit-note and reversal rows are still in the ledger and must be netted.
       const refunds = await tx.salesOrderRefund.findMany({
         where: { orderId: { in: orderIds } },
-        select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true },
+        select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true, reversalStagingState: true, deletedAt: true },
       })
       // o3d-fk9py: a refund whose journal was only shadowed (never sent) is not proof the reversal reached the ledger.
       const shadowedRefundIds = new Set(

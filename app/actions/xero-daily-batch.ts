@@ -676,7 +676,7 @@ async function previewGroupBPass(
     // soft-delete exception (ledger cascade): includes soft-deleted refunds on purpose, their credit-note and reversal rows are still in the ledger and must be netted.
     const bRefunds = await db.salesOrderRefund.findMany({
       where: { orderId: { in: bOrderIds } },
-      select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true },
+      select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true, reversalStagingState: true, deletedAt: true },
     })
     for (const record of bRefunds.length === 0 ? [] : await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrderRefund', exactIds: bRefunds.map((refund) => refund.id), operations: ['inventory.journals'] }])) bShadowedRefundIds.add(record.subjectId)
     for (const refund of bRefunds) bRefundsByOrder.set(refund.orderId, [...(bRefundsByOrder.get(refund.orderId) ?? []), { ...refund, shadowed: bShadowedRefundIds.has(refund.id) }])
