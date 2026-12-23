@@ -1270,7 +1270,7 @@ The bootstrap writes each job at its registry default (`defaultSchedule` in `lib
 | Hourly at :15 (`15 * * * *`) | `/api/cron/wms-watchdog` | SLO checks: open ASNs past ETA with no booked-in callback, and bindings whose stock sync went quiet. Alerts admins once per breach |
 | Hourly at :25 (`25 * * * *`) | `/api/cron/read-sync-liveness` | Alert admins once per breach when a read feed that keeps IMS current has not recorded a successful run within its limit |
 | Hourly at :40 (`40 * * * *`, **off** by default) | `/api/cron/writers-check` | Record the `writers:check` report (whether IMS and another writer could both write one destination operation in the current phase); the run is red unless the verdict is ok |
-| Every minute | `/api/cron/mobile-push` | Scanner push notifications: find what is new and send it through Firebase Cloud Messaging. Does nothing while notifications are off (the default); see Scanner push notifications above |
+| Every 1 min | `/api/cron/mobile-push` | Scanner push notifications: find what is new and send it through Firebase Cloud Messaging. Does nothing while notifications are off (the default); see Scanner push notifications above |
 | Every 5 min | `/api/cron/accounting-sync` | Process pending accounting sync entries and post them to the active connector |
 | Every 10 min (**off** by default) | `/api/cron/wms-order-push` | Push paid, ready-to-fulfil sales orders for WMS-bound warehouses to the active WMS and propagate cancellations |
 | Every 15 min | `/api/cron/accounting-payment-poll` | Poll the active accounting connector for payment status changes and reconcile invoices |

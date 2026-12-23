@@ -76,6 +76,8 @@ mock.module('@/lib/db', {
       wmsWebhookEvent: noopDelegate(),
       wmsSyncJob: noopDelegate(),
       externalWmsBinding: noopDelegate(),
+      pushDelivery: noopDelegate(),
+      pushEvent: noopDelegate(),
       shoppingWebhookEvent: {
         deleteMany: async () => {
           throw new Error('inbox rows must be COMPACTED, never deleted (dedup + audit)')

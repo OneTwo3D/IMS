@@ -47,7 +47,7 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
   'activity-cleanup': { consumed: ['attachmentFiles.failed', 'dataRetention.outboundShadowCompactionFailures'] },
   backup: { consumed: ['error', 'uploadError', 'cleanupError'], skipState: { skipped: true, reason: 'x' } },
   'delivery-status': { consumed: ['failed'] },
-  'mobile-push': { consumed: ['failed', 'configProblem'], skipState: { skipped: true, reason: 'x' } },
+  'mobile-push': { consumed: ['failed'], skipState: { skipped: true, reason: 'x' } },
   'email-outbox': {
     consumed: ['failed', 'parked', 'conflicted', 'conflictedWithoutSend', 'unresolvedAfterSend', 'erasureReconcileIncomplete'],
     ignored: { unresolvedWithoutSend: 'the quietest of the four claim-loss counts: nothing was delivered and nothing attributed, so there is no incident (see the field comment in lib/email-outbox.ts); a row left unresolved is reclaimed by the stale-claim pass, and one that keeps failing reaches `parked`, which is consumed' },

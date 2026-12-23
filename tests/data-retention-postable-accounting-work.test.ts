@@ -206,6 +206,8 @@ mock.module('@/lib/db', {
       salesOrder: noopDelegate(),
       purchaseOrder: noopDelegate(),
       customer: noopDelegate(),
+      pushDelivery: noopDelegate(),
+      pushEvent: noopDelegate(),
       shoppingWebhookEvent: noopDelegate(),
       // Tables purgeExpiredData grew AFTER this double was written (q66in.7.4 WMS inbound-event
       // compaction and sync-run deletion, o3d-osl8's binding sweep). They are no-ops rather than
