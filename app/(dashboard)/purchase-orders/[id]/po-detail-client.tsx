@@ -2029,9 +2029,11 @@ function RetirePoDialog({
   const hasReceived = received > 0
   const fullyReceived = hasReceived && due <= 0.0001
 
+  // A fully received order has nothing to cancel: either button closes it, and the dialog says so.
+  const closes = intent === 'close' || fullyReceived
   const title = hasReceived && !fullyReceived
     ? (intent === 'close' ? 'Close short' : 'Cancel the unreceived balance')
-    : (intent === 'close' ? 'Close this purchase order' : 'Cancel this purchase order')
+    : (closes ? 'Close this purchase order' : 'Cancel this purchase order')
 
   const needsReconcile = error.includes('not yet booked into this order')
 
@@ -2082,7 +2084,7 @@ function RetirePoDialog({
             <p>Close this purchase order? Nothing has been received, so stock and accounts are unchanged. The order stops counting as incoming and cannot be reopened.</p>
           )}
           <p className="text-xs text-muted-foreground">
-            If the warehouse has an open ASN for this order, book it in or retire it first; the order cannot be {intent === 'cancel' ? 'cancelled' : 'closed'} while it is open.
+            If the warehouse has an open ASN for this order, book it in or retire it first; the order cannot be {closes ? 'closed' : 'cancelled'} while it is open.
           </p>
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
@@ -2091,9 +2093,9 @@ function RetirePoDialog({
           {needsReconcile && (
             <Button variant="outline" onClick={reconcile} disabled={isPending}>Reconcile warehouse receipt</Button>
           )}
-          <Button variant={intent === 'cancel' ? 'destructive' : 'default'} onClick={confirm} disabled={isPending}>
+          <Button variant={closes ? 'default' : 'destructive'} onClick={confirm} disabled={isPending}>
             {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-            {hasReceived && !fullyReceived ? 'Drop the balance' : (intent === 'close' ? 'Close order' : 'Cancel order')}
+            {hasReceived && !fullyReceived ? 'Drop the balance' : (closes ? 'Close order' : 'Cancel order')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -2410,7 +2412,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           )}
           {canCancel && !editing && (
             <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => setRetireIntent('cancel')} disabled={isPending}>
-              <Ban className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 ? 'Cancel balance' : 'Cancel PO'}
+              <Ban className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 && hasRemaining ? 'Cancel balance' : 'Cancel PO'}
             </Button>
           )}
         </div>

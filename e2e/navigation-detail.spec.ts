@@ -76,6 +76,44 @@ test.describe('detail navigation coverage', () => {
     }
   })
 
+  test('closing a fully received purchase order does not call it closed short', async ({ page }) => {
+    const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL! }) })
+    const stamp = Date.now()
+    const supplier = await db.supplier.create({ data: { name: `E2E Close Supplier ${stamp}`, currency: 'GBP' } })
+    const product = await db.product.create({ data: { sku: `E2E-CLOSE-${stamp}`, name: 'E2E close product' } })
+    // PARTIALLY_RETURNED offers both Close PO and Cancel PO; every unit ordered was received.
+    const po = await db.purchaseOrder.create({
+      data: {
+        reference: `PO-E2E-CLOSE-${stamp}`, supplierId: supplier.id, status: 'PARTIALLY_RETURNED', currency: 'GBP', fxRateToBase: 1,
+        subtotalForeign: 44, subtotalBase: 44, totalForeign: 44, totalBase: 44,
+        lines: { create: [{ productId: product.id, qty: 44, qtyReceived: 44, qtyReturned: 1, unitCostForeign: 1, unitCostBase: 1, totalForeign: 44, totalBase: 44 }] },
+      },
+    })
+    try {
+      await page.goto(`/purchase-orders/${po.id}`)
+      await expect(page.getByRole('button', { name: 'Cancel balance' })).toHaveCount(0)
+      await page.getByRole('button', { name: 'Cancel PO' }).click()
+      const dialog = page.getByRole('dialog')
+      await expect(dialog.getByRole('heading', { name: `Close this purchase order — ${po.reference}` })).toBeVisible()
+      await expect(dialog.getByRole('button', { name: 'Close order' })).toBeVisible()
+      await dialog.getByRole('button', { name: 'Keep order open' }).click()
+
+      await page.getByRole('button', { name: 'Close PO' }).click()
+      await dialog.getByRole('button', { name: 'Close order' }).click()
+
+      await expect(page.getByText(`Closed ${po.reference} with all 44 unit(s) received.`)).toBeVisible()
+      await expect(page.getByText(/closed short/i)).toHaveCount(0)
+      const log = await db.activityLog.findFirstOrThrow({ where: { entityId: po.id }, orderBy: { createdAt: 'desc' } })
+      expect(log.action).toBe('status_changed')
+    } finally {
+      await db.purchaseOrderLine.deleteMany({ where: { poId: po.id } })
+      await db.purchaseOrder.delete({ where: { id: po.id } })
+      await db.product.delete({ where: { id: product.id } })
+      await db.supplier.delete({ where: { id: supplier.id } })
+      await db.$disconnect()
+    }
+  })
+
   test('loads a help document detail page from the help index', async ({ page }) => {
     await page.goto('/help')
     await expect(page.getByRole('heading', { name: 'Documentation', exact: true })).toBeVisible()

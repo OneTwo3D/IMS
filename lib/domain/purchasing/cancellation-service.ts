@@ -8,6 +8,7 @@ import {
 import {
   describeBilledAhead,
   describeRetireOutcome,
+  isClosedShort,
   retirePurchaseOrderLocked,
   settleCloseShortRevaluation,
   type RetireOutcome,
@@ -239,7 +240,8 @@ export async function cancelPurchaseOrderService(
       await deps.logActivity({
         entityType: 'PURCHASE_ORDER',
         entityId: id,
-        action: retired.keptReceivedStock ? 'cancelled_closed_short' : 'cancelled',
+        // A fully received order has nothing to cancel: it is simply closed, logged like any other close.
+        action: isClosedShort(retired) ? 'cancelled_closed_short' : retired.keptReceivedStock ? 'status_changed' : 'cancelled',
         tag: 'purchase',
         level: 'INFO',
         description: describeRetireOutcome(retired, 'cancel'),
@@ -316,7 +318,7 @@ export async function cancelPurchaseOrderService(
     const notice = [retired ? describeRetireOutcome(retired, 'cancel') : undefined, landedNotice].filter(Boolean).join(' ') || undefined
     return {
       success: true,
-      ...(retired?.keptReceivedStock ? { closedShort: true } : {}),
+      ...(retired && isClosedShort(retired) ? { closedShort: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
       // The recalculation's chart of accounts stays server-side: this result is returned by a server action.
       ...(landedCostRecalc ? { landedCostRecalc: { ...landedCostRecalc, chart: undefined } } : {}),
