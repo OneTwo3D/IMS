@@ -22,9 +22,13 @@ const receiptLines = (input: Input, warehouseId: string) =>
 
 const receiptOptions = (requestId: string) => ({ idempotencyToken: requestId, bindTokenToPayload: true, withholdCosts: true })
 
-/** POST /pos/:id/receive: book quantities into the order's own destination warehouse. The scanner never chooses it. */
+/**
+ * POST /pos/:id/receive: book quantities into the order's own destination warehouse. The scanner never chooses it. It changes stock
+ * and its value, so it needs a PIN sign-in while the scanner asks for one.
+ */
 export const POST = mobileRoute<{ id: string }, Input>(
   {
+    operator: true,
     write: {
       maxBytes: 32_768,
       parse: (body) => bodySchema.parse(body),

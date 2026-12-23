@@ -19,7 +19,7 @@ mock.module('@/lib/shopping', { namedExports: { enqueueStockSync: async (ids: st
 test('repeated scanner receipt: follow-up work only while writes are accepted', { skip }, async (t) => {
   const { mobileFixtures } = await import('../helpers/mobile-api-fixtures.ts')
   const fx = await mobileFixtures()
-  const { db, run, call, mkDevice, mkWarehouse, mkProduct, qtyAt, setSwitch } = fx
+  const { db, run, call, mkDevice, mkWarehouse, mkProduct, qtyAt, setSwitch, signIn } = fx
   const receive = await import('../../app/api/mobile/v1/pos/[id]/receive/route.ts')
 
   const warehouse = await mkWarehouse('in')
@@ -70,4 +70,24 @@ test('repeated scanner receipt: follow-up work only while writes are accepted', 
   assert.deepEqual([on.status, on.body], acknowledged)
   assert.ok(synced.some((ids) => ids.includes(product.id)), 'the repeat finishes the follow-ups once writes are accepted')
   assert.equal(await qtyAt(product.id, warehouse.id), 2)
+
+  // A scanner that asks for a PIN books nothing until someone has signed in, and still acknowledges what it booked.
+  const pinned = await mkDevice({ requirePin: true, suffix: 'Pin' })
+  const next = { requestId: randomUUID(), lines: [{ poLineId: po.lines[0].id, qty: 1 }] }
+  const sendPinned = () => call(receive.POST, pinned.token, { body: next, params: { id: po.id } })
+  const refused = await sendPinned()
+  assert.deepEqual([refused.status, refused.body.error.code], [403, 'pin_required'])
+  assert.equal(await qtyAt(product.id, warehouse.id), 2, 'nothing is booked without the sign-in')
+
+  await signIn(pinned.deviceId, pinned.user.id)
+  const booked = await sendPinned()
+  assert.equal(booked.status, 200, JSON.stringify(booked.body))
+  assert.equal(await qtyAt(product.id, warehouse.id), 3)
+
+  await db.mobileDevice.update({ where: { id: pinned.deviceId }, data: { operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null } })
+  synced.length = 0
+  const repeated = await sendPinned()
+  assert.deepEqual([repeated.status, repeated.body], [200, { requestId: next.requestId, warnings: [] }])
+  assert.equal(synced.length, 0, 'the repeat does no follow-up work without the sign-in')
+  assert.equal(await qtyAt(product.id, warehouse.id), 3)
 })

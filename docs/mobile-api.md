@@ -8,7 +8,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 - Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
-- While the scanner's "Ask for a PIN" switch is on, a write-off, a stock change, a barcode change and a return with `confirmExtra: true` need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
+- While the scanner's "Ask for a PIN" switch is on, receiving a purchase order, a write-off, a stock change, a barcode change and a return with `confirmExtra: true` need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
 - API responses never contain costs, prices or customer data (the one exception to "no prices" is the order value in a [push notification](#push-notifications), which is not a response). Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
 
 ## Errors
@@ -36,7 +36,7 @@ A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /cou
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
-A repeated move, write-off, receipt or stock change also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a write-off, stock change or confirmed extra return while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work (a receipt needs no PIN sign-in); the scheduled reallocation sweep and daily stock reconcile are what catch it up.
+A repeated move, write-off, receipt or stock change also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a receipt, write-off, stock change or confirmed extra return while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work; the scheduled reallocation sweep and daily stock reconcile are what catch it up.
 
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
 
@@ -68,7 +68,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `POST /moves` | `{ requestId, scrap: true, productId, qty, fromWarehouseId, reasonId, note? }` | `{ requestId, replayed }`; a `reasonId` that is inactive or only adds stock is `422 refused`, and so is a `fromWarehouseId` that is not active or is run by an external warehouse system, including a returns warehouse of its binding (a `requestId` already booked still replays) |
 | `GET /pos/expected` | | `{ items: ExpectedPo[] }`: goods orders sent, shipped or partly received, into warehouses the IMS runs itself; earliest expected first, undated last |
 | `GET /pos/:id` | | `PoForReceipt` |
-| `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |
+| `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse; `403 pin_required` without a PIN sign-in while the scanner asks for one |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
 | `GET /push` | | `PushState`, see [Push notifications](#push-notifications) |
 | `PUT /push` | `{ fid?, on?: { [typeId]: boolean } }` | `PushState` |
