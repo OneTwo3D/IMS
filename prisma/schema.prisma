@@ -427,6 +427,8 @@ model User {
   passkeys       Passkey[]
   /// bcrypt hash of the optional scanner PIN (6+ digits). Null = no PIN set, so scanner sign-in is unavailable.
   mobilePinHash  String?   @map("mobile_pin_hash")
+  /// Wrong scanner PINs since the last PIN sign-in or PIN set. At MOBILE_PIN_LOCK_AFTER the PIN is locked. Not a session change.
+  mobilePinFailures Int    @default(0) @map("mobile_pin_failures")
   mobileDevicesPaired   MobileDevice[] @relation("MobileDeviceOwner")
   mobileDevicesOperated MobileDevice[] @relation("MobileDeviceOperator")
 

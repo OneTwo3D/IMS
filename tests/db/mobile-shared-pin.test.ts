@@ -11,6 +11,7 @@ import test, { mock } from 'node:test'
  *   * `userId` picks the one hash the PIN is checked against; without it, the person who paired the scanner
  *   * unknown, inactive, Supplier, no PIN and wrong PIN: one answer, one hash comparison
  *   * 5 wrong PINs per scanner (all users), 10 per user (all scanners); success does not reset
+ *   * 20 wrong PINs for a user since their last success or PIN set lock that PIN until a new one is set
  *   * the operator's own current role and name; every change to the operator ends the session
  *   * a repeated write answers the first result whoever is signed in by then
  * GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
@@ -216,6 +217,106 @@ test('scanner PIN sign-in by any internal user', { skip }, async (t) => {
     for (let i = 0; i < 5; i += 1) assert.equal((await pinSignIn(third.token, { userId: manager.id, pin: WRONG })).status, 401)
     await clearRateLimit(pinRateLimitKey(third.deviceId))
     assert.equal((await pinSignIn(third.token, { userId: manager.id, pin: PIN })).status, 200)
+  })
+
+  /** One sign-in attempt with both sliding limits out of the way. */
+  const attempt = async (scanner: { token: string; deviceId: string }, userId: string, pin: string) => {
+    await clearRateLimit(pinRateLimitKey(scanner.deviceId))
+    await clearRateLimit(pinUserRateLimitKey(userId))
+    return pinSignIn(scanner.token, { userId, pin })
+  }
+  const rowOf = (id: string) => db.user.findUniqueOrThrow({ where: { id } })
+  const lockEntries = (id: string) => db.activityLog.findMany({ where: { entityId: id, action: 'mobile_pin_locked' } })
+
+  await t.test('20 wrong PINs since the last success lock the PIN until a new one is set', async () => {
+    const d = await mkScanner()
+    const user = await mkUser('locked', 'WAREHOUSE')
+
+    for (let i = 0; i < 19; i += 1) assert.equal((await attempt(d, user.id, WRONG)).status, 401)
+    assert.equal((await attempt(d, user.id, PIN)).status, 200, '19 wrong tries do not lock')
+    assert.equal((await rowOf(user.id)).mobilePinFailures, 0, 'a success starts the count again')
+    await signOut(d.token)
+
+    const answers = []
+    for (let i = 0; i < 20; i += 1) answers.push(await attempt(d, user.id, WRONG))
+    assert.deepEqual(answers.map((res) => res.status), [...Array(19).fill(401), 422])
+    for (const pin of [PIN, WRONG]) {
+      const res = await attempt(d, user.id, pin)
+      assert.deepEqual([res.status, res.body.error.code], [422, 'refused'], 'right and wrong PIN alike')
+      assert.match(res.body.error.message, /locked.*Set a new one/)
+    }
+    assert.equal(await operatorOf(d.token), null)
+
+    const locked = await rowOf(user.id)
+    assert.equal(locked.mobilePinFailures, 20)
+    assert.deepEqual([locked.sessionVersion, locked.updatedAt.getTime()], [user.sessionVersion, user.updatedAt.getTime()], 'counting changes nothing else')
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: d.deviceId } })).revokedAt, null)
+    const entries = await lockEntries(user.id)
+    assert.equal(entries.length, 1, 'written once')
+    assert.equal(entries[0].level, 'WARNING')
+    assert.ok(entries[0].description.includes(user.name))
+    assert.ok(![PIN, WRONG].some((pin) => JSON.stringify(entries[0]).includes(pin)))
+
+    asWeb(user)
+    assert.equal(await actions.isOwnMobilePinLocked(), true)
+    assert.equal((await actions.setMobilePin('135790')).ok, true)
+    assert.equal(await actions.isOwnMobilePinLocked(), false)
+    state.session = null
+    assert.equal((await rowOf(user.id)).mobilePinFailures, 0)
+    assert.equal((await attempt(d, user.id, PIN)).status, 401, 'the old PIN is gone')
+    assert.equal((await attempt(d, user.id, '135790')).status, 200)
+  })
+
+  await t.test('the pairing person\'s PIN locks too; users who cannot sign in are not counted', async () => {
+    const d = await mkScanner()
+    await db.user.update({ where: { id: d.user.id }, data: { mobilePinFailures: 19 } })
+    await clearRateLimit(pinUserRateLimitKey(d.user.id))
+    assert.equal((await pinSignIn(d.token, { pin: WRONG })).status, 422)
+    assert.equal((await pinSignIn(d.token, { pin: OTHER_PIN })).status, 422)
+
+    for (const user of [inactive, supplier]) {
+      assert.equal((await attempt(d, user.id, WRONG)).status, 401)
+      assert.equal((await rowOf(user.id)).mobilePinFailures, 0)
+    }
+  })
+
+  await t.test('wrong PINs sent in parallel are each counted, none past the lock, and the lock is logged once', async () => {
+    const d = await mkScanner()
+    const user = await mkUser('parallel', 'WAREHOUSE', {})
+    await db.user.update({ where: { id: user.id }, data: { mobilePinFailures: 18 } })
+    await clearRateLimit(pinRateLimitKey(d.deviceId))
+    // 5 is what the scanner's sliding limit lets through at once.
+    const results = await Promise.all(Array.from({ length: 5 }, () => pinSignIn(d.token, { userId: user.id, pin: WRONG })))
+    assert.deepEqual(results.map((res) => res.status).sort(), [401, 422, 422, 422, 422])
+    assert.equal((await rowOf(user.id)).mobilePinFailures, 20)
+    assert.equal((await lockEntries(user.id)).length, 1)
+  })
+
+  await t.test('a correct PIN checked while the 20th wrong one is being recorded is refused', async () => {
+    const d = await mkScanner()
+    const user = await mkUser('lockrace', 'WAREHOUSE')
+    await db.user.update({ where: { id: user.id }, data: { mobilePinFailures: 19 } })
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let written!: () => void
+    const wrote = new Promise<void>((resolve) => { written = resolve })
+    const twentieth = db.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: user.id }, data: { mobilePinFailures: 20 } })
+      written()
+      await held
+    }, { timeout: 30_000 })
+    try {
+      await wrote
+      const right = attempt(d, user.id, PIN) // the lock is not committed yet
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+      release()
+      await twentieth
+      assert.equal((await right).status, 422)
+    } finally {
+      release()
+      await twentieth.catch(() => undefined)
+    }
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: d.deviceId } })).operatorUserId, null)
   })
 
   await t.test('a PIN changed while it is being checked does not sign in', async () => {

@@ -228,6 +228,10 @@ An unknown user, an inactive one, a Supplier, one without a PIN and a wrong PIN 
 
 Two limits count wrong PINs, each over a sliding five minutes: 5 per scanner for all users together, and 10 per user for all scanners together. Past either one the answer is `429 rate_limited`, also for a correct PIN. A successful sign-in does not reset the count.
 
+A PIN also locks. After 20 wrong PINs against a user since their last successful PIN sign-in or PIN set, their PIN is locked until they set a new one in the IMS. While it is locked, `POST /operator` for that user answers `422 refused` with a message saying so, for a wrong PIN and a correct one alike (the 20th wrong attempt already answers that). The five-minute limits still apply first, so it can also answer `429`. A successful sign-in sets this count back to 0. The user stays in `GET /operator`, and paired scanners are not revoked. It is `422`, not `401`, so that the app shows the message.
+
+A new PIN must not look like a date: 6 digits read as DDMMYY, MMDDYY or YYMMDD, or 8 digits read as DDMMYYYY, MMDDYYYY or YYYYMMDD with a year from 1900 to 2099, are refused. PINs set earlier keep working.
+
 The sign-in ends with `DELETE /operator`, after 30 minutes without a request, when the user sets a new PIN, has their password, e-mail or role changed or is deactivated, when the scanner is revoked and when the switch is turned off. The scanner then acts as before the sign-in, with the capped role of the person who paired it, and `GET /meta` shows `operator: null`. If the person who paired the scanner is deactivated, or their password or role changes, the device token itself stops working (`401`).
 
 Repeating a write answers as before whoever is signed in by then (see [Repeating a write](#repeating-a-write)).

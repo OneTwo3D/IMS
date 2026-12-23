@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import { getProfileData } from '@/app/actions/profile'
+import { isOwnMobilePinLocked } from '@/app/actions/mobile-devices'
 import { ProfileForm } from '@/components/profile/profile-form'
 import { TotpSetup } from '@/components/auth/totp-setup'
 import { ScannerPinForm } from '@/components/profile/scanner-pin'
@@ -10,6 +11,8 @@ export const metadata: Metadata = { title: 'Profile' }
 export default async function ProfilePage() {
   const user = await getProfileData()
   if (!user) return null
+  const hasScannerPin = hasPermission(user.role, 'internal')
+  const pinLocked = hasScannerPin && await isOwnMobilePinLocked()
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -29,7 +32,7 @@ export default async function ProfilePage() {
 
       <TotpSetup enabled={user.totpEnabled} />
 
-      {hasPermission(user.role, 'internal') && <ScannerPinForm />}
+      {hasScannerPin && <ScannerPinForm locked={pinLocked} />}
     </div>
   )
 }

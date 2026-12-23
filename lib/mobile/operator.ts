@@ -4,6 +4,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { checkRateLimit, releaseRateLimit } from '@/lib/security/rate-limit'
 import { OPERATOR_IDLE_MS, type DeviceContext } from '@/lib/mobile/device-auth'
+import { isMobilePinLocked, MOBILE_PIN_LOCK_AFTER } from '@/lib/mobile/pin-policy'
 import { runAsMobilePrincipal } from '@/lib/mobile/principal'
 import { MobileApiError } from '@/lib/mobile/route'
 
@@ -18,6 +19,8 @@ export const pinRateLimitKey = (deviceId: string) => `mobile-pin:${deviceId}`
 export const pinUserRateLimitKey = (userId: string) => `mobile-pin-user:${userId}`
 
 const tooManyPins = () => new MobileApiError(429, 'rate_limited', 'Too many wrong PINs. Try again in a few minutes.')
+// Not a 401: the scanner app words every 401 itself, and it shows this message as it is.
+const pinLocked = () => new MobileApiError(422, 'refused', 'This PIN is locked after too many wrong tries. Set a new one in the IMS: Profile > Set scanner PIN.')
 
 /** Who a paired scanner offers on its sign-in screen: every active internal user with a PIN. Nothing while it asks for none. */
 export async function listOperators(ctx: DeviceContext): Promise<{ id: string; name: string }[]> {
@@ -33,6 +36,10 @@ export async function listOperators(ctx: DeviceContext): Promise<{ id: string; n
  * Sign a user in as the operator of this device: any active internal user with a scanner PIN. The PIN is checked against ONE
  * user's hash: `userId`, or without it the person who paired the device. An unknown user, an inactive one, a Supplier, one
  * without a PIN and a wrong PIN all get the same answer after the same work.
+ *
+ * After MOBILE_PIN_LOCK_AFTER wrong PINs since the last successful sign-in or PIN set, the PIN is locked until a new one is
+ * set, and every PIN, right or wrong, gets the "locked" answer. The count and the lock are read and written under the user's
+ * row lock after the hash comparison, so attempts in parallel are counted one by one and none passes a lock it did not see.
  *
  * Both buckets count wrong PINs: the count is taken before the PIN is checked (so attempts in parallel cannot exceed it) and
  * given back on success. It is not cleared on success, or anyone with a PIN of their own could reset it between guesses at
@@ -68,25 +75,43 @@ export async function signInOperator(
   })
   const supplied = typeof pin === 'string' ? pin : ''
   const matches = await bcrypt.compare(supplied, user?.mobilePinHash ?? DUMMY_BCRYPT_HASH)
-  const signedIn = Boolean(user && user.active && user.mobilePinHash && user.role !== 'SUPPLIER' && matches)
-    && await db.$transaction(async (tx) => {
-      // A PIN changed while it was being checked must not sign in: setMobilePin updates this row, then ends the sessions.
-      const [current] = await tx.$queryRaw<{ pin: string | null }[]>`SELECT mobile_pin_hash AS pin FROM users WHERE id = ${targetId} FOR SHARE`
-      if (current?.pin !== user!.mobilePinHash) return false
-      await tx.mobileDevice.update({
-        where: { id: ctx.deviceId },
-        data: { operatorUserId: targetId, operatorSessionVersion: user!.sessionVersion, operatorSeenAt: now },
-      })
-      return true
+  const eligible = Boolean(user && user.active && user.mobilePinHash && user.role !== 'SUPPLIER')
+  const outcome = !eligible ? 'refused' : await db.$transaction(async (tx) => {
+    // NO KEY UPDATE: one attempt at a time per user, without holding up rows that only refer to the user.
+    const [current] = await tx.$queryRaw<{ pin: string | null; failures: number }[]>`
+      SELECT mobile_pin_hash AS pin, mobile_pin_failures AS failures FROM users WHERE id = ${targetId} FOR NO KEY UPDATE`
+    // A PIN changed while it was being checked must not sign in, nor count against the new one.
+    if (!current || current.pin !== user!.mobilePinHash) return 'refused'
+    if (isMobilePinLocked(current.failures)) return 'locked'
+    // Raw SQL: the count is not an edit of the user, so updatedAt stays.
+    if (!matches) {
+      await tx.$executeRaw`UPDATE users SET mobile_pin_failures = mobile_pin_failures + 1 WHERE id = ${targetId}`
+      return isMobilePinLocked(current.failures + 1) ? 'locked_now' : 'refused'
+    }
+    await tx.$executeRaw`UPDATE users SET mobile_pin_failures = 0 WHERE id = ${targetId}`
+    await tx.mobileDevice.update({
+      where: { id: ctx.deviceId },
+      data: { operatorUserId: targetId, operatorSessionVersion: user!.sessionVersion, operatorSeenAt: now },
     })
+    return 'signed_in'
+  })
 
-  if (!user || !signedIn) {
+  if (!user || outcome !== 'signed_in') {
     await logActivity({
       entityType: 'USER', entityId: user?.id ?? null, action: 'mobile_pin_failed', tag: 'auth', level: 'WARNING',
       description: `Wrong or unavailable scanner PIN for ${user?.name ?? 'an unknown user'} on device ${ctx.deviceName}`,
       // Nobody is signed in by a wrong PIN, so the entry has no acting user.
       metadata: { deviceId: ctx.deviceId }, userId: null, resolveUser: false,
     })
+    // Only the attempt that reached the limit says 'locked_now', so this is written once.
+    if (user && outcome === 'locked_now') {
+      await logActivity({
+        entityType: 'USER', entityId: user.id, action: 'mobile_pin_locked', tag: 'auth', level: 'WARNING',
+        description: `Scanner PIN of ${user.name} locked after ${MOBILE_PIN_LOCK_AFTER} wrong tries, the last on scanner ${ctx.deviceName}. They must set a new one.`,
+        metadata: { deviceId: ctx.deviceId }, userId: null, resolveUser: false,
+      })
+    }
+    if (outcome === 'locked' || outcome === 'locked_now') throw pinLocked()
     throw new MobileApiError(401, 'unauthorized', 'Incorrect PIN.')
   }
 
