@@ -703,6 +703,10 @@ Refunds create a Xero credit note in all cases. Additional reversal journals dep
 | Allocated but not shipped | Credit note + DR Unearned / CR Sales + DR Inventory / CR Allocated |
 | Partially or fully shipped | Credit note + DR Inventory / CR COGS (shipped portion) + unearned reversal (unshipped portion) |
 
+On a partly shipped line, a refund made in IMS with no return warehouse (not a chargeback) counts the units that have not
+shipped first: it gets the unearned reversal and the Allocated Inventory reversal, not a COGS reversal. All other refunds
+count shipped units first.
+
 ### Settling a credit note: allocate it, or refund it (switch off by default)
 
 A credit note IMS posts to Xero is, on its own, left open: it is not applied to the invoice it credits and, when the customer was paid back, no refund leaves the bank in Xero. With the system switch `xero_credit_note_allocation_enabled` on (off by default; set it with `npm run settings:set`, see the installation guide), IMS settles each posted sales credit note once **both the credit note and its invoice are posted**. The settlement is its own sync row, type `CREDIT_NOTE_ALLOCATION`, with its own claim and its own outbox job; it shows on **Sync** like any other row and is processed whichever runner is configured.

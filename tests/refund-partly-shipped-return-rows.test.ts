@@ -59,3 +59,48 @@ for (const skipUnshipped of [false, true]) {
     assert.deepEqual(await rows({ ordered: 2, shipped: { A: 2, B: 4 }, factors: { A: 1, B: 2 } }, 1, skipUnshipped), { A: 1, B: 2 })
   })
 }
+
+// A second line M, a kit with an unreadable recipe pin, on the same order: only a refund that touches M cares.
+function withBrokenKit(adopted = 0) {
+  const base = client({ ordered: 5, shipped: { P: 3 } })
+  return {
+    ...base,
+    salesOrder: {
+      findUnique: async () => {
+        const order = await base.salesOrder.findUnique()
+        return {
+          ...order,
+          lines: [...order.lines, { id: 'M', productId: 'K', description: 'kit', qty: 2, totalBase: 20, fulfillmentRequirements: { version: 99 } }],
+          shipments: [...order.shipments, { id: 'S2', lines: [{ id: 'SL-KA', lineId: 'M', productId: 'A', qty: 1, costLayerSnapshot: [{ costLayerId: 'cl-A', qty: '1', unitCostBase: '4' }] }] }],
+          refunds: adopted > 0
+            ? [{
+                id: 'R1', returnWarehouseId: null, returnShipmentQty: null, returnExpectation: null,
+                inboxAdoptions: [{ qty: adopted, inbox: { productId: 'P' } }],
+                lines: [{ id: 'RL1', productId: 'P', description: 'x', qty: adopted, totalBase: 10, unitPriceBase: 10, salesOrderLineId: 'L' }],
+              }]
+            : [],
+        }
+      },
+    },
+  }
+}
+
+async function brokenKitRows(fake: ReturnType<typeof withBrokenKit>, line: { lineId: string; productId: string; qty: number }, skipUnshipped: boolean) {
+  const lines = [{ ...line, description: 'x', totalBase: line.qty * 10, unitPriceBase: 10, lineKind: 'sale' as const }]
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const built = await buildRefundFallbackReturnRows(fake as any, 'O1', lines as any, undefined, { skipUnshipped })
+  return Object.fromEntries(built.map((row) => [row.productId, row.qty]))
+}
+
+for (const skipUnshipped of [false, true]) {
+  const path = skipUnshipped ? 'storefront' : 'operator'
+  test(`${path}: an unreadable recipe on a line that is not refunded does not fail the refund`, async () => {
+    assert.deepEqual(await brokenKitRows(withBrokenKit(), { lineId: 'L', productId: 'P', qty: 1 }, skipUnshipped), { P: 1 })
+  })
+  test(`${path}: an unreadable recipe on the refunded line keeps the shipped ratio`, async () => {
+    assert.deepEqual(await brokenKitRows(withBrokenKit(), { lineId: 'M', productId: 'K', qty: 1 }, skipUnshipped), { A: 0.5 })
+  })
+  test(`${path}: units an earlier refund adopted from the returns inbox are not returned again`, async () => {
+    assert.deepEqual(await brokenKitRows(withBrokenKit(1), { lineId: 'L', productId: 'P', qty: 3 }, skipUnshipped), { P: 2 })
+  })
+}

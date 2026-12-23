@@ -160,7 +160,7 @@ With the switch on:
 | 2 (built: operator tooling) | The operator write-off, the 30-day alert and the "Returns in transit" panel |
 | 2 (not built) | Early returns auto-clearing when unambiguous (a return before its refund), and the receipts table |
 | 3 | A forced storefront stock push for the refunded products on the refund webhook, behind `wc_stock_sync_enabled` |
-| later | Booking the refunded units of a partly shipped line as the **unshipped** ones first (owner-accepted, not built; see "Refund of a partly shipped line"); the WooCommerce-side restock filter |
+| later | Unshipped-first booking for storefront refunds and chargebacks (see "Refund of a partly shipped line"); the WooCommerce-side restock filter |
 
 ## Refund of a partly shipped line
 
@@ -168,9 +168,45 @@ The units that come back are whole refunded units, up to what shipped on that li
 unit of a plain line per refunded unit, and the line's pinned recipe for a kit. Refunding 1 of a line with 3 of 5 shipped
 expects (or restocks) 1 unit.
 
-The accounting booking still takes **shipped** units first, while the reservation trim and the warehouse demand take
-**unshipped** units first. So a refund with no return warehouse on a partly shipped line reverses neither the unit's
-Unearned Revenue nor its Allocated Inventory, and both stay standing after the rest ships.
+Units an earlier refund adopted from the returns inbox count as returned, so a later refund does not return them again.
+A kit line whose recipe cannot be read (a damaged pin, or a kit graph that cannot be expanded) falls back to the
+shipped/ordered ratio for that line only.
+
+### Which units the accounting books
+
+A refund made in IMS with **no return warehouse**, that is not a chargeback and adopted no returns-inbox arrival, brought
+nothing back, so it books **unshipped** units first (up to what no committed shipment covers), then shipped ones. Its
+Unearned Revenue is reversed, and its Allocated Inventory is relieved as far as a cost basis exists for units that will
+never ship: a backordered or unallocated unit is still booked as unshipped, with no Allocated relief. Every other refund
+(a return warehouse, even one that ended with nothing to return; an adopted arrival; a storefront refund; a chargeback)
+books **shipped** units first, as before.
+
+The decision is stored on each refund line (`sales_order_refund_lines.booked_unshipped_qty`, in line units, 0 when none).
+Later refunds and the Group B true-up (batch and preview) replay that column and never infer the split from the snapshot.
+NULL means the line was booked before the column existed, shipped-first. Nothing is backfilled, so what such a refund left
+standing stays for a person to correct: its share of Allocated, and its Unearned too unless it covered every unit that
+had not shipped (then the Unearned sweep cleared Unearned at the time). A storefront refund with no return warehouse books
+shipped-first, but the "is anything still unshipped" check behind the Unearned sweep keeps counting it as unshipped, as
+before.
+
+**Dispatched units are Group B's.** Staging reads journaled shipments, but a unit on a shipment that is `SHIPPED` and not
+yet journaled has left as well: no refund (made here, from the shop, or a chargeback) takes its allocation basis, so
+Group B relieves it once. With `refund_returns_in_transit_enabled` off, a return of such a unit is reversed by Group B's
+own return credit (DR Inventory / CR COGS in the same journal). A dispatched line with no cost on record cannot take a
+return at all. The recorded `booked_unshipped_qty` never counts a dispatched unit.
+
+Two known faults in this window (after dispatch, before the daily batch journals the shipment), both older than the rule
+above. With the setting **on**, that return credit does not happen and the arrival posts nothing for the unit, so its cost
+stays in COGS and Inventory ends below the stock value. With the setting on or off, a **full** refund with no return books
+no COGS at all for what was dispatched. Both need correcting in the ledger where they occur.
+
+The Unearned sweep still asks only about journaled shipments: a refund that brought nothing back counts against what is
+not journaled, however much of it was recorded. So a unit on a pick that is then cancelled does not leave Unearned
+standing; its Allocated (the unit was booked as shipped while the pick held it) stays for a person to correct.
+
+One ordering still leaves cost in Allocated: a refund made after Group A1 but before Group A2, while the refunded unit's
+reservation is still held. A2 then debits the unit that will never ship. The reservation release that follows a refund
+normally runs first, and A2 then debits only what ships.
 
 ## Outbound writers
 

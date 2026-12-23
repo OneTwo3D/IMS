@@ -543,7 +543,13 @@ function createClient(state: State): RefundServiceClient {
       }),
     },
     // ACC-H12: an order with no deferral stamp asks whether any of its shipments were costed straight out of Inventory; these have none.
-    shipment: { count: async () => 0 },
+    shipment: {
+      count: async () => 0,
+      // Staging's read of the dispatched shipments Group B has not journaled yet.
+      findMany: async ({ where }: { where: { orderId: string } }) => state.shipments
+        .filter((shipment) => shipment.orderId === where.orderId && shipment.status === 'SHIPPED' && !shipment.shipmentJournalDate)
+        .map((shipment) => ({ warehouseId: null, cogsRelievedFromInventoryAt: null, ...shipment })),
+    },
     // The refund of an order pushed to a warehouse records its operator task in this transaction; these orders have no warehouse link.
     wmsOrderPushLink: { findUnique: async () => null },
     integrationOutbox: {
@@ -797,9 +803,10 @@ function createClient(state: State): RefundServiceClient {
         state.refundLines.push(line)
         return line
       },
-      update: async ({ where, data }: { where: { id: string }; data: { costLayerSnapshot: unknown } }) => {
+      // Like the database, every column of the write is kept: `bookedUnshippedQty` is read back by the booking.
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
         const line = state.refundLines.find((row) => row.id === where.id)
-        if (line) line.costLayerSnapshot = data.costLayerSnapshot
+        if (line) Object.assign(line, data)
       },
     },
     accountingJournalConfirmation: {
@@ -10634,6 +10641,9 @@ test('[Codex r3 HIGH] NO FIGURE: a relief that is itself unresolved (asserted re
   seedPostedAllocationReversal(state, 'SYNCED', { externalTransactionId: 'TYPED-R1', settlementBasis: 'OPERATOR_ASSERTION' })
   const result = await createSalesOrderRefund(createClient(state), {
     ...COMPLETE_REFUND,
+    // A shop refund books against the pinned unit. A refund made here without a return would take the unit that has no
+    // allocation left (the other one still ships), and would owe no Allocated relief at all.
+    externalRefundId: 4711,
     lines: [{ lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 1, totalBase: 25 }],
   })
   assert.equal(result.success, true)

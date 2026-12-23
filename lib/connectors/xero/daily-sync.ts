@@ -641,6 +641,60 @@ export function buildAllocationAvailability(
   return allocationAvailability
 }
 
+/** A refund line as the PARTIAL true-up reads it. */
+export type TrueUpRefundLine = {
+  costLayerSnapshot: unknown
+  bookedUnshippedQty: Prisma.Decimal | number | string | null
+  salesOrderLineId: string | null
+  productId: string | null
+  refund: { orderId: string }
+}
+
+/**
+ * The component units of one order that refunds booked as UNSHIPPED, i.e. that will never ship: what the PARTIAL true-up
+ * adds to the shipped units. A line booked with `bookedUnshippedQty` counts that many of its units (with or without any
+ * allocation cost basis behind them), against the order line it names, else the product's other lines, never beyond what a
+ * line has not shipped. A line booked before the column counts its allocation-source cost entries. Shared with the preview.
+ */
+export function refundedUnshippedRows(input: {
+  orderId: string
+  refundLines: ReadonlyArray<TrueUpRefundLine>
+  orderLines: ReadonlyArray<{ id: string; productId: string | null; qty: Prisma.Decimal | number }>
+  requirementsByLine: Map<string, Array<{ productId: string; factor: number }>>
+  shippedRows: Array<{ lineId: string; productId: string; qty: number }>
+  allocationById: ReadonlyMap<string, { orderId: string; lineId: string; productId: string | null }>
+}): Array<{ lineId: string; productId: string; qty: number }> {
+  const rows: Array<{ lineId: string; productId: string; qty: number }> = []
+  const shipped = calculateCoverageByLine(input.requirementsByLine, input.shippedRows)
+  const room = new Map(input.orderLines.map((line) => [line.id, Math.max(0, Number(line.qty) - (shipped.get(line.id) ?? 0))]))
+  for (const refundLine of input.refundLines) {
+    if (refundLine.bookedUnshippedQty == null) {
+      for (const entry of parseCostLayerSnapshot(refundLine.costLayerSnapshot as never)) {
+        if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
+        const allocation = input.allocationById.get(entry.orderAllocationId)
+        if (!allocation?.productId || allocation.orderId !== input.orderId) continue
+        rows.push({ lineId: allocation.lineId, productId: allocation.productId, qty: toDecimal(entry.qty).toNumber() })
+      }
+      continue
+    }
+    if (refundLine.refund.orderId !== input.orderId || !refundLine.productId) continue
+    let units = Number(refundLine.bookedUnshippedQty)
+    const candidates = input.orderLines
+      .filter((line) => line.productId === refundLine.productId)
+      .sort((a, b) => Number(b.id === refundLine.salesOrderLineId) - Number(a.id === refundLine.salesOrderLineId))
+    for (const line of candidates) {
+      const take = Math.min(units, room.get(line.id) ?? 0)
+      if (take <= 0) continue
+      room.set(line.id, (room.get(line.id) ?? 0) - take)
+      units -= take
+      for (const requirement of input.requirementsByLine.get(line.id) ?? []) {
+        rows.push({ lineId: line.id, productId: requirement.productId, qty: take * requirement.factor })
+      }
+    }
+  }
+  return rows
+}
+
 /**
  * The cost of a shipment whose lines carry no snapshot and no batch amount, taken from its order's allocation rows.
  * Consumes `allocationAvailability`; throws when the layers do not cover a line. Shared with the preview.
@@ -2660,6 +2714,10 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           },
           select: {
             costLayerSnapshot: true,
+            bookedUnshippedQty: true,
+            salesOrderLineId: true,
+            productId: true,
+            refund: { select: { orderId: true } },
           },
         }),
       ])
@@ -2746,7 +2804,6 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       }
 
       const shippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
-      const refundedUnshippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
       if (partialOrderIds.size > 0) {
         const dispatchedShipmentLines = await tx.shipmentLine.findMany({
           where: { shipment: { orderId: { in: [...partialOrderIds] }, status: 'SHIPPED' } },
@@ -2757,18 +2814,6 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           const rows = shippedRowsByOrder.get(line.shipment.orderId) ?? []
           rows.push({ lineId: line.lineId, productId: line.productId, qty: Number(line.qty) })
           shippedRowsByOrder.set(line.shipment.orderId, rows)
-        }
-        // Returns of shipped units (shipment-source) do not reduce the ship
-        // obligation, so only allocation-source (unshipped) refund qty counts.
-        for (const refundLine of priorRefundLines) {
-          for (const entry of parseCostLayerSnapshot(refundLine.costLayerSnapshot)) {
-            if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
-            const allocation = allocationById.get(entry.orderAllocationId)
-            if (!allocation?.productId || !partialOrderIds.has(allocation.orderId)) continue
-            const rows = refundedUnshippedRowsByOrder.get(allocation.orderId) ?? []
-            rows.push({ lineId: allocation.lineId, productId: allocation.productId, qty: toDecimal(entry.qty).toNumber() })
-            refundedUnshippedRowsByOrder.set(allocation.orderId, rows)
-          }
         }
       }
 
@@ -2906,7 +2951,14 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         if (!isTrueUpEligible && firstShipment.order.refundStatus === 'PARTIAL') {
           const combinedCoverageByLine = calculateCoverageByLine(requirementsByLine, [
             ...(shippedRowsByOrder.get(orderId) ?? []),
-            ...(refundedUnshippedRowsByOrder.get(orderId) ?? []),
+            ...refundedUnshippedRows({
+              orderId,
+              refundLines: priorRefundLines,
+              orderLines: firstShipment.order.lines,
+              requirementsByLine,
+              shippedRows: shippedRowsByOrder.get(orderId) ?? [],
+              allocationById,
+            }),
           ])
           isTrueUpEligible = isFullyShippedNetOfRefunds(
             firstShipment.order.lines

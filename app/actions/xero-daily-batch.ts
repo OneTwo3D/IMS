@@ -44,6 +44,8 @@ import {
   a1AwaitsDirectCost,
   a1DeferralFor,
   buildAllocationAvailability,
+  refundedUnshippedRows,
+  type TrueUpRefundLine,
   takeLegacyShipmentCost,
   makeLayerKey,
   negativeBasisEntries,
@@ -668,7 +670,8 @@ async function previewGroupBPass(
   const refusals: string[] = []
   const legacyCostLines: Array<{ costLayerSnapshot: unknown }> = []
   const bShippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
-  const bRefundedUnshippedRowsByOrder = new Map<string, Array<{ lineId: string; productId: string; qty: number }>>()
+  let bRefundLines: TrueUpRefundLine[] = []
+  let bAllocationById = new Map<string, { orderId: string; lineId: string; productId: string | null }>()
   if (bOrderIds.length > 0) {
     // soft-delete exception (ledger cascade): includes soft-deleted refunds on purpose, their credit-note and reversal rows are still in the ledger and must be netted.
     const bRefunds = await db.salesOrderRefund.findMany({
@@ -713,7 +716,7 @@ async function previewGroupBPass(
       )
     }
     if (bPartialOrderIds.size > 0) {
-      const [bAllocations, bDispatchedLines, bRefundLines] = await Promise.all([
+      const [bAllocations, bDispatchedLines, loadedRefundLines] = await Promise.all([
         db.orderAllocation.findMany({
           where: { orderId: { in: [...bPartialOrderIds] } },
           select: { id: true, orderId: true, lineId: true, productId: true },
@@ -724,25 +727,16 @@ async function previewGroupBPass(
         }),
         db.salesOrderRefundLine.findMany({
           where: { refund: { orderId: { in: [...bPartialOrderIds] } } },
-          select: { costLayerSnapshot: true },
+          select: { costLayerSnapshot: true, bookedUnshippedQty: true, salesOrderLineId: true, productId: true, refund: { select: { orderId: true } } },
         }),
       ])
-      const bAllocationById = new Map(bAllocations.map((allocation) => [allocation.id, allocation]))
+      bAllocationById = new Map(bAllocations.map((allocation) => [allocation.id, allocation]))
+      bRefundLines = loadedRefundLines
       for (const line of bDispatchedLines) {
         if (!line.productId) continue
         const rows = bShippedRowsByOrder.get(line.shipment.orderId) ?? []
         rows.push({ lineId: line.lineId, productId: line.productId, qty: Number(line.qty) })
         bShippedRowsByOrder.set(line.shipment.orderId, rows)
-      }
-      for (const refundLine of bRefundLines) {
-        for (const entry of parseCostLayerSnapshot(refundLine.costLayerSnapshot)) {
-          if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
-          const allocation = bAllocationById.get(entry.orderAllocationId)
-          if (!allocation?.productId || !bPartialOrderIds.has(allocation.orderId)) continue
-          const rows = bRefundedUnshippedRowsByOrder.get(allocation.orderId) ?? []
-          rows.push({ lineId: allocation.lineId, productId: allocation.productId, qty: toDecimal(entry.qty).toNumber() })
-          bRefundedUnshippedRowsByOrder.set(allocation.orderId, rows)
-        }
       }
     }
   }
@@ -829,7 +823,14 @@ async function previewGroupBPass(
     if (!isTrueUpEligible && order.refundStatus === 'PARTIAL') {
       const combinedCoverageByLine = calculateCoverageByLine(requirementsByLine, [
         ...(bShippedRowsByOrder.get(orderId) ?? []),
-        ...(bRefundedUnshippedRowsByOrder.get(orderId) ?? []),
+        ...refundedUnshippedRows({
+          orderId,
+          refundLines: bRefundLines,
+          orderLines: order.lines,
+          requirementsByLine,
+          shippedRows: bShippedRowsByOrder.get(orderId) ?? [],
+          allocationById: bAllocationById,
+        }),
       ])
       isTrueUpEligible = isFullyShippedNetOfRefunds(
         order.lines
