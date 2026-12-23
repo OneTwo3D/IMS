@@ -185,3 +185,7 @@ export async function updateProduct(id: string, input: unknown) {
 - Log technical errors for debugging
 - Show loading skeletons during async operations
 
+
+**Table column choices:**
+- Read and save them with `useSavedColumns` (`lib/react/use-saved-columns.ts`). The page reads the cookie with `readSavedColumns` (`lib/ui/saved-columns-server.ts`) and passes it to the client component as `savedColumns`, so the server renders the chosen columns.
+- Do not read `localStorage` or `document.cookie` in a `useState` initialiser: the server cannot, and React raises a hydration error.

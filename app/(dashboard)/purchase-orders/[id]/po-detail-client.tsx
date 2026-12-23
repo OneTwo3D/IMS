@@ -1,9 +1,11 @@
 'use client'
 
-import { useState, useTransition, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useState, useTransition, useEffect, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { X, Plus, Pencil, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Receipt, Upload, Ship, ExternalLink, CreditCard, CheckCircle2, AlertTriangle } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -64,7 +66,7 @@ import { formatCalendarDate } from '@/lib/format-datetime'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
-import { PO_LINE_COLS_STORAGE_KEY, PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
+import { PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
 import { PoFormDialog } from '../po-form'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import { PoLineNote } from '../po-line-note'
@@ -104,6 +106,8 @@ type Props = {
    * Absent = the line's own unit cost, as before.
    */
   billUnitPrefillForeign?: Record<string, number>
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
   /** May this user write the internal per-line notes (purchasing.create). */
   canEditLineNotes?: boolean
   /** The signed-in user holds `purchasing.approve` (the server re-checks it, and that they are not the order's creator). */
@@ -2103,16 +2107,11 @@ function RetirePoDialog({
   )
 }
 
-const subscribeNever = () => () => {}
-function readStoredPoLineCols(): string | null {
-  try { return localStorage.getItem(PO_LINE_COLS_STORAGE_KEY) } catch { return null }
-}
-
 // ---------------------------------------------------------------------------
 // Main detail component
 // ---------------------------------------------------------------------------
 
-export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign }: Props) {
+export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, lineProducts, warehouses, currencies, taxRates, purchaseUnits, carriers, companyHomeCountry, showMargin, accountingAvailable, accountingBillUrlTemplate, wmsAsnState, rejectedAccountingSyncs, overBilling, prepaidReconciliation, poEmailEnabled, canEditLineNotes = false, canApprove = false, canCreate = false, canInvoice = false, isAdmin = false, currentUserId, billDeleteStates, billUnitPrefillForeign, savedColumns = null }: Props) {
   // The ASN table's action column: the viewer's own actions, or a retire offer on a row of another connector (no ASN support needed).
   const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
   const baseCurrency = useBaseCurrency()
@@ -2136,14 +2135,10 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const showCosts = !po.costsHidden
 
   // Optional Order Lines columns (Barcode, Supplier SKU), remembered in this browser (same approach as the PO list's column picker).
-  // The stored choice is read after hydration (the server renders the default), so a saved choice cannot cause a hydration mismatch.
-  const storedLineCols = useSyncExternalStore(subscribeNever, readStoredPoLineCols, () => null)
-  const [chosenLineCols, setLineCols] = useState<PoLineOptionalCol[] | null>(null)
-  const lineCols = chosenLineCols ?? parsePoLineCols(storedLineCols)
+  const [storedLineCols, saveLineCols] = useSavedColumns(SAVED_COLUMNS_KEYS.purchaseOrderLines, savedColumns)
+  const lineCols = parsePoLineCols(storedLineCols)
   function toggleLineCol(key: PoLineOptionalCol) {
-    const next = lineCols.includes(key) ? lineCols.filter((k) => k !== key) : [...lineCols, key]
-    try { localStorage.setItem(PO_LINE_COLS_STORAGE_KEY, JSON.stringify(next)) } catch { /* ignore */ }
-    setLineCols(next)
+    saveLineCols(lineCols.includes(key) ? lineCols.filter((k) => k !== key) : [...lineCols, key])
   }
   const showBarcodeCol = lineCols.includes('barcode')
   const showSupplierSkuCol = lineCols.includes('supplierSku')

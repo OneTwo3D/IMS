@@ -1,9 +1,11 @@
 'use client'
 
-import { useState, useEffect, useTransition } from 'react'
+import { useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { Package, ArrowUp, ArrowDown, ArrowUpDown } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -12,7 +14,7 @@ import {
 import { PaginationBar } from '@/components/ui/pagination-bar'
 import { ProductCsvEditDialog } from '@/components/inventory/product-csv-edit-dialog'
 import { bulkDeleteProducts, bulkDeactivateProducts } from '@/app/actions/products'
-import { ALL_COLUMNS, STORAGE_KEY, COLS_CHANGED_EVENT, defaultVisibility } from '@/components/inventory/product-columns'
+import { ALL_COLUMNS, defaultVisibility } from '@/components/inventory/product-columns'
 import type { ColKey } from '@/components/inventory/product-columns'
 import type { ProductRow } from '@/app/actions/products'
 import type { ProductLifecycleStatus, ProductType } from '@/app/generated/prisma/client'
@@ -59,6 +61,8 @@ const SORTABLE: Partial<Record<ColKey, string>> = {
 }
 
 type Props = {
+  /** This browser's saved column choice, read from its cookie by the page. */
+  savedColumns?: string | null
   products: ProductRow[]
   total: number
   page: number
@@ -86,11 +90,12 @@ const STATUS_VARIANTS: Record<ProductLifecycleStatus, 'default' | 'secondary' | 
   ARCHIVED: 'outline',
 }
 
-export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false }: Props) {
+export function ProductTable({ products, total, page, pageSize, searchParams, canEdit = false, canEditPrices = false, canSeeStockValue = false, savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const fmtBase = (value: number) => formatMoney(value, baseCurrency.symbol, baseCurrency.symbolPosition)
   const router = useRouter()
-  const [visible, setVisible] = useState<Record<ColKey, boolean>>(defaultVisibility)
+  const [storedCols] = useSavedColumns(SAVED_COLUMNS_KEYS.products, savedColumns)
+  const visible = resolveColumnVisibility(defaultVisibility(), storedCols)
   const [, startTransition] = useTransition()
 
   // Multiselect state
@@ -150,19 +155,6 @@ export function ProductTable({ products, total, page, pageSize, searchParams, ca
       startTransition(() => router.refresh())
     } catch { setBulkMsg('An unexpected error occurred.'); setBulkPending(false) }
   }
-
-  // Load from localStorage on mount + listen for changes from filters column picker
-  useEffect(() => {
-    function load() {
-      try {
-        const stored = localStorage.getItem(STORAGE_KEY)
-        if (stored) setVisible(JSON.parse(stored))
-      } catch { /* ignore */ }
-    }
-    load()
-    window.addEventListener(COLS_CHANGED_EVENT, load)
-    return () => window.removeEventListener(COLS_CHANGED_EVENT, load)
-  }, [])
 
   const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key] && (canSeeStockValue || c.key !== 'inventoryValue'))
   const totalPages = Math.ceil(total / pageSize)

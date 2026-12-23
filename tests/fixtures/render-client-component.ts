@@ -146,6 +146,8 @@ export function mountClientComponent<P>(Component: (props: P) => ReactNodeish, i
       // handler DID, not the spinner it showed while doing it.
       useTransition: (() => [false, (callback: () => unknown) => { transitions.push(Promise.resolve(callback())) }]) as never,
       useEffect: (() => {}) as never,
+      // A mounted component is past hydration, so it reads the live snapshot.
+      useSyncExternalStore: ((_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot()) as never,
       useMemo: ((factory: () => unknown) => factory()) as never,
       useCallback: ((callback: unknown) => callback) as never,
       useRef: ((initial: unknown) => {

@@ -4,6 +4,8 @@ import { useState, useTransition, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { Plus, Pencil, X, Check, Loader2, Search, ShieldAlert, Settings2 } from 'lucide-react'
+import { useSavedColumns } from '@/lib/react/use-saved-columns'
+import { SAVED_COLUMNS_KEYS, resolveColumnVisibility } from '@/lib/ui/saved-columns'
 import { Button } from '@/components/ui/button'
 import { CountrySelect } from '@/components/ui/country-select'
 import { Input } from '@/components/ui/input'
@@ -18,7 +20,6 @@ import { useBaseCurrency } from '@/components/providers/base-currency-provider'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatCountryDisplay } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
-import { resolveColumnVisibility } from './column-visibility'
 import { receivableBoundPrefix } from '@/lib/domain/sales/derived-figure-bound'
 
 // ---------------------------------------------------------------------------
@@ -46,7 +47,6 @@ const ALL_COLUMNS: { key: ColKey; label: string; defaultVisible: boolean; align?
   { key: 'notes', label: 'Notes', defaultVisible: false },
 ]
 
-const LS_KEY = 'customer-list-cols'
 
 function defaultVisibility(): Record<ColKey, boolean> {
   return Object.fromEntries(ALL_COLUMNS.map((c) => [c.key, c.defaultVisible])) as Record<ColKey, boolean>
@@ -297,9 +297,9 @@ function GdprDialog({ customer, onClose }: { customer: CustomerRow; onClose: () 
 // Main Component
 // ---------------------------------------------------------------------------
 
-type Props = { initialCustomers: CustomerRow[]; initialSearch?: string }
+type Props = { initialCustomers: CustomerRow[]; initialSearch?: string; savedColumns?: string | null }
 
-export function ContactsClient({ initialCustomers, initialSearch = '' }: Props) {
+export function ContactsClient({ initialCustomers, initialSearch = '', savedColumns = null }: Props) {
   const baseCurrency = useBaseCurrency()
   const formatDateTime = useFormatDateTime()
   const fmtDate = (iso: string | null) => (iso ? formatDateTime(iso, { day: 'numeric', month: 'short', year: 'numeric' }) : '—')
@@ -310,13 +310,9 @@ export function ContactsClient({ initialCustomers, initialSearch = '' }: Props) 
   const [gdprTarget, setGdprTarget] = useState<CustomerRow | undefined>(undefined)
   const [search, setSearch] = useState(initialSearch)
 
-  // Column visibility (lazy init from localStorage)
-  const [visible, setVisible] = useState<Record<ColKey, boolean>>(() => {
-    if (typeof window === 'undefined') return defaultVisibility()
-    let stored: string | null = null
-    try { stored = localStorage.getItem(LS_KEY) } catch { /* ignore */ }
-    return resolveColumnVisibility(defaultVisibility(), stored)
-  })
+  // Column visibility
+  const [storedCols, saveCols] = useSavedColumns(SAVED_COLUMNS_KEYS.customers, savedColumns)
+  const visible = resolveColumnVisibility(defaultVisibility(), storedCols)
   const [pickerOpen, setPickerOpen] = useState(false)
   const pickerRef = useRef<HTMLDivElement>(null)
 
@@ -329,9 +325,7 @@ export function ContactsClient({ initialCustomers, initialSearch = '' }: Props) 
   }, [pickerOpen])
 
   function toggleCol(key: ColKey, value: boolean) {
-    const next = { ...visible, [key]: value }
-    setVisible(next)
-    try { localStorage.setItem(LS_KEY, JSON.stringify(next)) } catch { /* noop */ }
+    saveCols({ ...visible, [key]: value })
   }
 
   const visibleCols = ALL_COLUMNS.filter((c) => visible[c.key])
