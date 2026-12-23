@@ -2560,7 +2560,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
         where: excludedShipmentIds.size > 0
           ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds] } }] }
           : groupBShipmentWhere(mode),
-        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true } }, lines: { select: { costLayerSnapshot: true } } },
+        select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
         orderBy: { createdAt: 'asc' },
         take: passLimit + 1,
       }), passLimit)

@@ -26,6 +26,7 @@ import { eas182RefundFigures } from '@/lib/domain/accounting/eu-vat-credit-note'
 import { unstampedOrderIsScheme } from '@/lib/domain/sales/eu-vat-scheme-evidence'
 import { priorRefundedTax } from '@/lib/domain/sales/refund-182-prior-tax'
 import { addMoney, currencyMinorUnits, multiplyMoney, roundQuantity, subtractMoney, toDecimal, type Decimal, type DecimalInput } from '@/lib/domain/math/decimal'
+import { parseLateCostShares } from '@/lib/domain/accounting/group-b-late-cost-transit'
 import { getSalesOrderReference } from '@/lib/sales-order-display'
 import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
 import { loadConfirmedJournalIds } from '@/lib/domain/accounting/asserted-journal-confirmation'
@@ -3164,6 +3165,7 @@ async function stageRefundAccountingReversals(
         shipmentJournalDate: true,
         warehouseId: true,
         cogsRelievedFromInventoryAt: true,
+        lateCostShares: true,
         lines: { select: { lineId: true, productId: true, qty: true, costLayerSnapshot: true } },
       },
     })).filter((shipment) => shipment.status === 'SHIPPED' && !shipment.shipmentJournalDate)
@@ -3259,8 +3261,15 @@ async function stageRefundAccountingReversals(
       }
     }
 
+    // What Group B will still credit to Allocated Inventory for those shipments: their recorded cost, or (no snapshot yet,
+    // or a late landed cost that goes to Transit) the allocation basis their units hold.
+    let dispatchedAwaitingRelief = toDecimal(0)
     for (const shipment of unjournaledDispatched) {
       if (shipment.cogsRelievedFromInventoryAt) continue
+      const snapshots = shipment.lines.map((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
+      const costed = parseLateCostShares(shipment.lateCostShares).length === 0
+        && shipment.lines.every((line, index) => !(refundBoundaryNumber(line.qty) > 0) || snapshots[index].length > 0)
+      if (costed) for (const entries of snapshots) dispatchedAwaitingRelief = addMoney(dispatchedAwaitingRelief, sumCostLayerSnapshot(entries))
       for (const shipmentLine of shipment.lines) {
         // By quantity, from the rows the snapshot names; a line with no snapshot yet (or units it does not cover) comes off
         // this line's rows for the component, the shipment's warehouse first.
@@ -3270,7 +3279,14 @@ async function stageRefundAccountingReversals(
           if (!available) return
           const taken = Math.min(wanted, left, available.reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0))
           if (!(taken > 0)) return
-          allocationAvailability.set(allocationId, reduceSnapshotByQty(available, taken))
+          const reduced = reduceSnapshotByQty(available, taken)
+          if (!costed) {
+            dispatchedAwaitingRelief = addMoney(dispatchedAwaitingRelief, subtractMoney(
+              sumCostLayerSnapshot(applyPostedAllocationUnitCosts(available)),
+              sumCostLayerSnapshot(applyPostedAllocationUnitCosts(reduced)),
+            ))
+          }
+          allocationAvailability.set(allocationId, reduced)
           left -= taken
         }
         for (const entry of parseCostLayerSnapshot(shipmentLine.costLayerSnapshot)) {
@@ -3957,8 +3973,15 @@ async function stageRefundAccountingReversals(
     // A full refund closes BOTH batch windows for ever (`refundStatus: { not: 'FULL' }` on Group A2
     // and Group B), so this is the last moment anything will look at the order's A2 posting: the
     // part of the open balance no line reached has to come out now or never.
+    // Except what a dispatched shipment still has to be journaled for: those goods left, and Group B relieves their debit
+    // (DR COGS). That needs the order's stamps, which the update below therefore keeps.
+    const awaitsGroupB = params.newStatus === 'REFUNDED' && stagedA2?.inventoryAllocatedDate != null
+      && unjournaledDispatched.some((shipment) => !shipment.cogsRelievedFromInventoryAt && shipment.lines.some((line) => refundBoundaryNumber(line.qty) > 0))
     const residualAllocationBasis = params.newStatus === 'REFUNDED'
-      ? subtractMoney(toDecimal(openAllocatedContra), cappedLineBasis)
+      ? subtractMoney(
+          subtractMoney(toDecimal(openAllocatedContra), cappedLineBasis),
+          awaitsGroupB ? dispatchedAwaitingRelief : toDecimal(0),
+        )
       : toDecimal(0)
     const allocationReversal = roundQuantity(
       addMoney(cappedLineBasis, residualAllocationBasis.gt(0) ? residualAllocationBasis : toDecimal(0)),
@@ -4143,7 +4166,7 @@ async function stageRefundAccountingReversals(
       },
     })
 
-    if (params.newStatus === 'REFUNDED') {
+    if (params.newStatus === 'REFUNDED' && !awaitsGroupB) {
       // o3d-0qoo: each batch ref is cleared IN THE SAME UPDATE as the stamp it pairs with. A row
       // left holding a ref with no stamp would make the delete guard match a batch the row is no
       // longer part of, and block that order forever. The A1 ref is still discarded with nothing
@@ -4165,11 +4188,11 @@ async function stageRefundAccountingReversals(
           }),
         },
       })
-      // A FULL refund whose basis resolved credits the whole open Allocated residue (above), which is every earlier trim's pounds too: their refused
-      // reversal rows are discharged. An unresolved basis credits nothing, so they stand.
-      if (!allocationBasisUnresolved) {
-        await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { resolution: 'refund_staged', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
-      }
+    }
+    // A FULL refund whose basis resolved credits the whole open Allocated residue (above), which is every earlier trim's pounds too: their refused
+    // reversal rows are discharged. An unresolved basis credits nothing, so they stand.
+    if (params.newStatus === 'REFUNDED' && !allocationBasisUnresolved) {
+      await clearOrderAllocatedReversalRefusals(tx as unknown as PostingRefusalClient, params.orderId, { resolution: 'refund_staged', withSavepoint: <T,>(fn: () => Promise<T>) => withSavepoint(tx, fn) })
     }
 
     // WARRANTY REPLACEMENT lines (lib/domain/accounting/warranty-coupons.ts): the part of the reversal that returns a warranty line's shipped cost credits the warranty account, not COGS.

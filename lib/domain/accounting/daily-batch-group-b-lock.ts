@@ -71,11 +71,12 @@ type TxClient = Prisma.TransactionClient
  * The stamp the two shapes are told apart by is only ever written by Group A1, which runs under the same
  * batch lock as this read, so an order cannot move between the shapes inside a run.
  */
+// A fully refunded order is NOT excluded: goods that left before the batch ran still cost what they cost. A full refund keeps
+// the two stamps while a dispatched shipment waits for this pass (see the refund service), so this is where it is costed.
 const GROUP_B_PAID_SHAPE = {
   status: 'SHIPPED',
   shipmentJournalDate: null,
   order: {
-    refundStatus: { not: 'FULL' },
     revenueDeferredDate: { not: null },
     inventoryAllocatedDate: { not: null },
   },
@@ -85,7 +86,9 @@ const GROUP_B_DIRECT_SHAPE = {
   status: 'SHIPPED',
   shipmentJournalDate: null,
   order: {
-    refundStatus: { not: 'FULL' },
+    // A fully refunded order with no stamp is one Group A1 will never defer (it skips it), so whatever left is costed here,
+    // however it was paid. One whose A2 debit still stands belongs to the paid pass instead.
+    OR: [{ refundStatus: { not: 'FULL' } }, { inventoryAllocatedDate: null }],
     // The invoice (`accountingInvoiceId`) is what put this order's revenue in Sales, and what makes the order
     // undeletable under a journal (see Group A1). A shipment of an order IMS has not invoiced waits for it.
     revenueDeferredDate: null,
@@ -98,7 +101,7 @@ const GROUP_B_DIRECT_SHAPE = {
  * Group A2 write first. The batch preview uses it for the orders its own run takes through them.
  */
 export function groupBShipmentWhereAfterStamps(orderIds: string[]): Prisma.ShipmentWhereInput {
-  return { ...GROUP_B_PAID_SHAPE, order: { refundStatus: GROUP_B_PAID_SHAPE.order.refundStatus }, orderId: { in: orderIds } }
+  return { status: GROUP_B_PAID_SHAPE.status, shipmentJournalDate: GROUP_B_PAID_SHAPE.shipmentJournalDate, orderId: { in: orderIds }, order: { refundStatus: { not: 'FULL' } } }
 }
 
 /** Both shapes (the probe's superset and the one the tests pin). */
@@ -134,14 +137,15 @@ export function groupBShipmentBelongsToPass(
   shipment: {
     shippedAt?: Date | null
     createdAt: Date
-    order: { revenueDeferredDate: Date | null; paidAt: Date | null } | null | undefined
+    order: { revenueDeferredDate: Date | null; paidAt: Date | null; refundStatus?: string | null } | null | undefined
   },
 ): boolean {
   const order = shipment.order
   if (!order) return false
   if (mode === 'paid') return order.revenueDeferredDate !== null
-  return order.revenueDeferredDate === null
-    && shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
+  if (order.revenueDeferredDate !== null) return false
+  return order.refundStatus === 'FULL'
+    || shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
 }
 
 /** One pass of Group B: `direct` runs before Group A1 and A2, `paid` after them (ACC-H12). */

@@ -1,0 +1,3 @@
+### Fixed
+
+- A full refund with no return, made after dispatch and before the daily batch has journaled the shipment, now books the cost of the dispatched units as Cost of Goods Sold. It used to give their value back to Inventory and never book the cost. The daily batch preview shows the same figures. Refunds made before this change are not restated.

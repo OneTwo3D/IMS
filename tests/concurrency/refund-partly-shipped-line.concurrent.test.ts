@@ -907,6 +907,21 @@ for (const [name, how, refunded, reported, warns] of [
   })
 }
 
+// A FULL REFUND WITHOUT A RETURN AFTER DISPATCH, BEFORE THE BATCH: the goods left, so their cost is still COGS.
+const written = { unearned: 0, allocated: 0, cogs: 20, sales: 0 }
+
+for (const [name, how] of [['made in IMS', {}], ['from the shop', { storefront: true }], ['as a chargeback', { chargeback: true }]] as const) {
+  test(`all 5 dispatched, not journaled, a FULL refund ${name} without a return still books COGS`, { skip }, async () => {
+    await dispatchedNotJournaled(5, async (s) => {
+      await s.refund(5, how)
+      await s.batch()
+      await s.batch()
+      assert.deepEqual(await s.balances(), written)
+      assert.equal(await s.inventory(), -20)
+    })
+  })
+}
+
 // A BACKORDER FILLED AFTER THE ALLOCATION BATCH: re-allocation grows the row in place and keeps A2's amount and pin (for 3
 // units of 5). The two later units were never debited, so they are not a lost cost basis.
 /** The row growing when stock arrives, as re-allocation does it: the order goes back to the allocation batch for the increment. */
@@ -990,3 +1005,74 @@ for (const [name, reported, warns] of [
     })
   })
 }
+test('refund 1 then the other 4, all dispatched and not journaled', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1)
+    await s.refund(4)
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), -20)
+  })
+})
+
+test('3 of 5 dispatched, not journaled, then a full refund: COGS is the three that left', { skip }, async () => {
+  await dispatchedNotJournaled(3, async (s) => {
+    await s.refund(5)
+    await s.batch()
+    assert.deepEqual(await s.balances(), { ...written, cogs: 12 })
+    assert.equal(await s.inventory(), -12)
+  })
+})
+
+test('3 journaled and 2 dispatched not journaled, then a full refund', { skip }, async () => {
+  await threeShipped({}, async (s) => {
+    await s.ship(2)
+    await s.refund(5)
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), -20)
+  })
+})
+
+test('a full refund WITH a return, all dispatched and not journaled: everything back', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    await s.refund(5, { withReturn: true })
+    await s.batch()
+    await s.batch()
+    assert.equal(await s.restocked(), 5)
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 0, sales: 0 })
+    assert.equal(await s.inventory(), 0)
+  })
+})
+
+test('a full refund of an order that never shipped releases everything', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await s.refund(5)
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 0, sales: 0 })
+    assert.equal(await s.inventory(), 0)
+  })
+})
+
+test('a full refund after dispatch and before the batch ever ran: costed straight out of Inventory', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.ship(5)
+    await s.refund(5)
+    await s.batch()
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), -20)
+  })
+})
+
+test('a full refund whose staging failed and was retried after the batch', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    const refundId = await s.refundFailingStaging(5)
+    await s.batch()
+    await s.retry(refundId)
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), -20)
+  })
+})
