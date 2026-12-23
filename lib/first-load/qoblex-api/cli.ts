@@ -17,6 +17,7 @@ import { parseSku } from '../validate'
 import { QOBLEX_NATIVE_MAP_FILES } from './native-maps'
 import { lineStillOpen, renderNative, exportDateText, productTypeText, decimalText, type ApiLocation, type ApiPurchaseOrder, type ApiProduct, type ApiSupplier, type ApiTaxClass, type ApiVariant, type QoblexPull } from './native'
 import { orderTotalForeign } from './custom-lines'
+import { QOBLEX_REFERENCE_PREFIX } from './reference-prefix'
 import { QoblexApiError, QoblexInconsistentError, QoblexReadOnlyError, createQoblexClient, normaliseBaseUrl, type QoblexClient, type QoblexTransport } from './client'
 
 export interface CliIo {
@@ -269,7 +270,7 @@ export function buildSnapshot(input: { pull: QoblexPull; endpoints: EndpointReco
     formatVersion: 1,
     baseCurrency: 'GBP',
     asOf: input.asOf,
-    purchaseOrderKeyPrefix: 'QBX-',
+    purchaseOrderKeyPrefix: QOBLEX_REFERENCE_PREFIX,
     maxPurchaseTaxRate: input.maxPurchaseTaxRate,
     inputs: [
       { dataset: 'products', file: NATIVE_FILE_NAMES['stock-on-hand'], columnMap: QOBLEX_NATIVE_MAP_FILES['stock-on-hand'].file },

@@ -1,4 +1,5 @@
 import { customLinesNet } from '../first-load/qoblex-api/custom-lines'
+import { QOBLEX_REFERENCE_PREFIX } from '../first-load/qoblex-api/reference-prefix'
 import { isSalesIntegrationName } from './classify'
 import type { DeltaRecord, QxPurchaseOrder } from './types'
 
@@ -11,7 +12,7 @@ import type { DeltaRecord, QxPurchaseOrder } from './types'
 export interface ImsOrderCost { directFreightForeign: number }
 
 /** A first-loaded order is referenced `QBX-<number>` in IMS, an order the delta sync copied by the Qoblex number itself. */
-export const imsReferencesOf = (number: string): string[] => [number, `QBX-${number}`]
+export const imsReferencesOf = (number: string): string[] => [number, `${QOBLEX_REFERENCE_PREFIX}${number}`]
 
 /** The regular (goods) purchase orders whose cost lines are comparable. */
 export function comparableOrders(orders: QxPurchaseOrder[]): Array<QxPurchaseOrder & { number: string }> {

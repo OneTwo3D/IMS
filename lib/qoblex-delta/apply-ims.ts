@@ -13,6 +13,7 @@ import { receiptEventInstant } from './apply'
 import { reasonKey } from './reasons'
 import { warehouseCodeForLocation } from './locations'
 import type { AppliedRow, ApplyPorts, PortResult } from './apply'
+import { QOBLEX_REFERENCE_PREFIX } from '../first-load/qoblex-api/reference-prefix'
 import { imsReferencesOf, type ImsOrderCost } from './cost-check'
 import type { DeltaRecord } from './types'
 import { freightCostLineInputs, freightOrderMismatch } from './freight-verify'
@@ -423,7 +424,7 @@ export function createImsPorts(ctx: ImsPortsContext): ApplyPorts {
 
     async applyTransfer(rec, revision) {
       if (!rec.number) return refuse('the transfer has no number')
-      const reference = `QBX-${rec.number}`
+      const reference = `${QOBLEX_REFERENCE_PREFIX}${rec.number}`
       // Looked up first: a transfer that is already there and can no longer be matched needs a person, not another try.
       const existing = await db.stockTransfer.findUnique({ where: { reference }, select: { id: true, status: true, fromWarehouseId: true, toWarehouseId: true, lines: { select: { productId: true, qty: true } } } })
       const differs = (what: string) => fail(`IMS already has the transfer ${reference}, but it differs from the Qoblex transfer as it reads now (${what}): it was not dispatched, received or recorded as synced; a person must reconcile it`)
