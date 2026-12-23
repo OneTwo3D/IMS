@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 
 import { Prisma } from '@/app/generated/prisma/client'
+import { isConfirmedOpenAsn } from '@/lib/connectors/wms/asn-types'
 import * as realMintsoftNs from '@/lib/connectors/mintsoft'
 import * as realConnectorFetchNs from '@/lib/security/connector-fetch'
 import {
@@ -834,4 +835,13 @@ test('o3d-zzgp: the transfer ASN state gate stops offering a create for an align
   assert.equal(states[TRANSFER_ID]!.canCreate, false)
   assert.match(String(states[TRANSFER_ID]!.blockedReason), /no outstanding quantity left/i)
   assert.ok(landedLookups.length >= 1, 'the gate must consult the landed quantity')
+})
+
+test('the transfer ASN dialog says an open ASN exists only for one the warehouse has confirmed', () => {
+  const open = (status: string, closedAt: string | null = null) => isConfirmedOpenAsn({ status, closedAt })
+  assert.equal(open('CREATE_IN_FLIGHT'), false)
+  assert.equal(open('CREATE_PENDING'), false)
+  assert.equal(open('OPEN'), true)
+  assert.equal(open('BOOKED_IN'), true)
+  assert.equal(open('OPEN', '2026-01-01T00:00:00Z'), false)
 })
