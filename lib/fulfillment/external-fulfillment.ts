@@ -7,8 +7,10 @@ import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import { loadProvenReturnedUnitsByRefund } from '@/lib/domain/sales/in-transit-returned-units'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import {
   lineFulfillmentRequirementQuantities,
+  lineFulfillmentRequirements,
   refundLineResolvableLine,
 } from '@/lib/products/fulfillment-requirement-snapshot'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
@@ -66,6 +68,11 @@ export type ExternalFulfillmentUpdate = {
    * The caller sends it only while `wms_despatch_quantity_check_enabled` is on. See lib/fulfillment/despatch-quantity-check.ts.
    */
   despatchedQuantities?: ReadonlyArray<DespatchQuantity>
+  /**
+   * WMS source only: the same figures, sent whatever that switch says. They never hold a despatch; they only decide whether
+   * a person is asked to check units cancelled before they were sent (see warnCancelledUnitsMayHaveLeft).
+   */
+  reportedQuantities?: ReadonlyArray<DespatchQuantity>
   /**
    * WMS source only: the warehouse order (the link's `externalOrderId` as the caller read it) whose despatch this is. The despatch record against the push link
    * is stamped with THIS id, and nothing is recorded when the link has since moved to another warehouse order (a re-push while the despatch was applied) or when
@@ -1156,7 +1163,73 @@ async function guardUnscopedDespatch(update: ExternalFulfillmentUpdate, order: R
   return scopeMismatchRefusal(update, order.id, orderRef, link.scopeFrozenAt ? 'a change to the order after it was sent could not be applied in the warehouse (it was already past New)' : 'the order is now split across warehouses although the warehouse was sent the whole order', link.scopeVersion)
 }
 
+/**
+ * A despatch that was ACCEPTED for an order with units cancelled before they were sent (a chargeback, or a full refund without
+ * a return). IMS booked no stock or cost for those units, so unless the warehouse's quantities show that only booked units
+ * went, a person is asked to check. It never changes the outcome. Logged once per order.
+ */
+async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate): Promise<void> {
+  const action = 'external_fulfillment_cancelled_units_check'
+  const order = await lookUpExternalFulfillmentOrder(update.source, update.lookup)
+  if (!order || 'unsupportedReason' in order) return
+  const cancelled = await db.salesOrderRefundLine.findMany({
+    where: {
+      bookedUnshippedQty: { gt: 0 },
+      refund: { orderId: order.id, deletedAt: null, OR: [{ chargeback: true }, { returnWarehouseId: null, order: { refundStatus: 'FULL' } }] },
+    },
+    select: { salesOrderLineId: true, bookedUnshippedQty: true },
+  })
+  if (cancelled.length === 0) return
+  const [lines, shipped] = await Promise.all([
+    db.salesOrderLine.findMany({ where: { orderId: order.id }, select: { id: true, productId: true, sku: true, qty: true, fulfillmentRequirements: true } }),
+    db.shipmentLine.findMany({ where: { shipment: { orderId: order.id, status: 'SHIPPED' } }, select: { lineId: true, productId: true, qty: true } }),
+  ])
+  const graph = await loadFulfillmentProductGraph(db, lines.map((line) => line.productId).filter((id): id is string => !!id))
+  const coverage = calculateCoverageByLine(
+    new Map(lines.filter((line) => line.productId).map((line) => [line.id, lineFulfillmentRequirements(line, graph)
+      .map((requirement) => ({ productId: requirement.productId, factor: requirement.factor.toNumber() }))])),
+    shipped.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: Number(row.qty) })),
+  )
+  const unbooked = lines.flatMap((line) => {
+    const units = cancelled.filter((row) => row.salesOrderLineId === line.id).reduce((sum, row) => sum + Number(row.bookedUnshippedQty), 0)
+    const qty = Math.min(units, Number(line.qty) - (coverage.get(line.id) ?? 0))
+    return qty > 1e-6 ? [{ sku: line.sku ?? line.id, qty: Math.round(qty * 10000) / 10000 }] : []
+  })
+  if (unbooked.length === 0) return
+  if (update.reportedQuantities?.length) {
+    const verdict = await findDespatchQuantityMismatch({ orderId: order.id, wmsWarehouseId: await wmsDespatchWarehouseId(order.id), wmsQuantities: update.reportedQuantities, includeShipped: true })
+    // Proven only when the warehouse reports no more of anything than IMS booked from its warehouse.
+    if (verdict.status === 'MATCH' || (verdict.status === 'MISMATCH' && verdict.mismatches.every((entry) => entry.wmsQty < entry.imsQty))) return
+  }
+  if (await db.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: order.id, action }, select: { id: true } })) return
+  const units = unbooked.map((entry) => `${entry.qty} x ${entry.sku}`).join(', ')
+  await logActivity({
+    entityType: 'SALES_ORDER',
+    entityId: order.id,
+    action,
+    tag: 'sync',
+    level: 'WARNING',
+    description: `${update.source} reported order ${order.externalOrderNumber ?? order.orderNumber ?? order.id} despatched, but ${units} had been cancelled by a refund or chargeback before being sent, `
+      + 'so IMS booked no stock movement or cost of goods sold for them. Check with the warehouse: did these units leave? If they did, correct the stock with a stock adjustment that removes them. If they did not, nothing needs doing.',
+    metadata: { source: update.source, units: unbooked },
+    resolveUser: false,
+  })
+}
+
 export async function applyExternalFulfillmentUpdate(
+  update: ExternalFulfillmentUpdate,
+): Promise<ExternalFulfillmentOutcome> {
+  const outcome = await applyExternalFulfillment(update)
+  if (outcome.success && !('noop' in outcome && outcome.noop) && update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source)) {
+    // The despatch is already applied: a failed check must not report it as refused.
+    await warnCancelledUnitsMayHaveLeft(update).catch((error) => {
+      console.error('[external-fulfillment] could not check the cancelled units of a despatched order', error)
+    })
+  }
+  return outcome
+}
+
+async function applyExternalFulfillment(
   update: ExternalFulfillmentUpdate,
 ): Promise<ExternalFulfillmentOutcome> {
   const order = await lookUpExternalFulfillmentOrder(update.source, update.lookup)

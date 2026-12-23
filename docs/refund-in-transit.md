@@ -185,7 +185,10 @@ books **shipped** units first, as before.
 restocked) and then the unshipped ones: their Unearned is reversed and their Allocated released, as far as a cost basis
 exists (backordered units have none, and that no longer fails the staging). `booked_unshipped_qty` on the chargeback line
 records the units not sent; demand netting already cancels a chargeback in full, and the external-dispatch shortfall check
-(`external-fulfillment.ts`) cancels exactly those recorded units while the sent ones still count as gone. A chargeback
+(`external-fulfillment.ts`) cancels exactly those recorded units while the sent ones still count as gone. An accepted
+warehouse despatch then writes a WARNING (`external_fulfillment_cancelled_units_check`) for such units, after a chargeback
+or a full refund without a return, unless the warehouse's quantities show that only booked units went. A backordered
+line's units with no cost basis never fail a refund of any kind; units Group A2 debited whose pin is missing still do. A chargeback
 recorded before the column (NULL) still counts wholly as gone there. No new warehouse call is made: a full refund is
 handled by the warehouse sweep as before.
 

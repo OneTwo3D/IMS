@@ -876,3 +876,29 @@ test('an in-transit return counts nothing as cancelled: the unsent units still m
   })
 })
 
+// THE WAREHOUSE DESPATCHES AFTER THE UNSENT UNITS WERE CANCELLED: accepted, and a person is asked to check unless its figures prove only booked units went.
+for (const [name, how, refunded, reported, warns] of [
+  ['chargeback, no figures', { chargeback: true }, 5, null, true],
+  ['chargeback, warehouse reports all 5', { chargeback: true }, 5, 5, true],
+  ['chargeback, warehouse reports the 3 sent earlier', { chargeback: true }, 5, 3, false],
+  ['full refund without a return', {}, 5, null, true],
+] as const) {
+  test(`despatch after a ${name}: ${warns ? 'a warning' : 'no warning'}`, { skip }, async () => {
+    await threeShipped({}, async (s) => {
+      await s.refund(refunded, how)
+      const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+      const sku = (await s.db.product.findUniqueOrThrow({ where: { id: s.productId }, select: { sku: true } })).sku
+      const outcome = await applyExternalFulfillmentUpdate({
+        source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED',
+        ...(reported === null ? {} : { reportedQuantities: [{ sku, qty: reported }] }),
+      })
+      assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+      const rows = await s.db.activityLog.findMany({ where: { entityId: s.orderId, action: 'external_fulfillment_cancelled_units_check' }, select: { level: true, description: true } })
+      assert.equal(rows.length, warns ? 1 : 0, JSON.stringify(rows))
+      if (warns) {
+        assert.equal(rows[0].level, 'WARNING')
+        assert.match(rows[0].description, /did these units leave/i)
+      }
+    })
+  })
+}

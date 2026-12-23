@@ -3432,6 +3432,7 @@ export function createPrismaDispatchDeps(connectorId: WmsConnectorId, connector:
         ...(options?.storefrontAlreadyCompleted === true ? { storefrontAlreadyCompleted: true, ...(options.fence ? { shipFence: options.fence } : {}) } : {}),
         ...(datedByWarehouse && options?.despatchedAt ? { despatchedAt: options.despatchedAt } : {}),
         ...(quantityChecked && options?.despatchedQuantities ? { despatchedQuantities: options.despatchedQuantities } : {}),
+        ...(options?.despatchedQuantities ? { reportedQuantities: options.despatchedQuantities } : {}),
         ...(options?.despatchExternalOrderId ? { despatchExternalOrderId: options.despatchExternalOrderId } : {}),
       })
       if (result.success && !('noop' in result && result.noop)) {

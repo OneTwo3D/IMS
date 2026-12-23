@@ -135,6 +135,8 @@ type CheckInput = {
   wmsWarehouseId: string | null
   /** The warehouse's despatched units per SKU, or undefined when the connector could not say. */
   wmsQuantities: ReadonlyArray<DespatchQuantity> | undefined
+  /** Compare even when every shipment is already shipped: the question after a despatch was applied, not whether to hold it. */
+  includeShipped?: boolean
 }
 
 type CheckClient = Pick<typeof db, 'shipment' | 'salesOrderLine'> & Partial<Pick<typeof db, 'wmsOrderPushLink' | 'wmsDespatchApplication' | 'wmsOrderPushItem'>>
@@ -185,7 +187,7 @@ export async function findDespatchQuantityMismatch(input: CheckInput, client: Ch
     }),
   ])
   if (shipments.length === 0) return { status: 'NOT_COMPARABLE', reason: 'IMS holds no shipment in the warehouse yet' }
-  if (shipments.every((shipment) => shipment.status === 'SHIPPED')) return { status: 'NOT_COMPARABLE', reason: 'every shipment is already shipped' }
+  if (!input.includeShipped && shipments.every((shipment) => shipment.status === 'SHIPPED')) return { status: 'NOT_COMPARABLE', reason: 'every shipment is already shipped' }
   try {
     if (orderLines.some((line) => lineExpandsBeyondItself(line))) return { status: 'NOT_COMPARABLE', reason: 'the order holds a kit line (the warehouse and IMS list kits in different terms)' }
   } catch (error) {

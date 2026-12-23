@@ -581,6 +581,10 @@ A chargeback (a payment taken back) credits the whole order. On a partly shipped
 
 IMS waits until the daily batch has booked anything already dispatched, then raises the chargeback.
 
+If the warehouse reports the order despatched afterwards, and its figures do not show that only the earlier units went, the
+activity log gets a warning. Ask the warehouse whether the cancelled units left. If they did, remove them with a stock
+adjustment: IMS booked no stock movement or cost for them. The same warning is written after a full refund without a return.
+
 ### Refund-time cost
 
 When a refund returns stock, the COGS reversal and the returned stock are valued at the cost **originally posted when the units shipped** (the shipment's own COGS records), not at the cost layer's current value. The refund reverses exactly the cost originally posted at dispatch, and the returned stock re-enters at that cost. A landed-cost revaluation posted to COGS after the shipment is not reversed: by design, that difference stays in COGS for the refunded units. Do not journal it out. Only an old shipment with no posted cost on record (a dispatch from before FIFO snapshots and COGS records existed) falls back to the cost recorded on the shipment.
