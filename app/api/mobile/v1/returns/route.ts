@@ -5,7 +5,7 @@ import { db } from '@/lib/db'
 import { bookScannedReturn, ScannedReturnExistsError } from '@/lib/domain/inventory/scanned-return-booking'
 import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
 import { getScannedReturnSetup } from '@/lib/domain/inventory/scanned-return-setup'
-import { SCANNED_RETURN_CONNECTOR, scannedReturnIdPrefix, scannedReturnLineKey } from '@/lib/domain/inventory/scanned-return-source'
+import { mergeSameReason, SCANNED_RETURN_CONNECTOR, scannedReturnIdPrefix, scannedReturnLineKey } from '@/lib/domain/inventory/scanned-return-source'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { SCANNED_ORDER_SELECT, shopOrderNumber, shopOrderNumberFromRma } from '@/lib/domain/sales/scanned-return-order'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
@@ -15,19 +15,6 @@ export const dynamic = 'force-dynamic'
 
 /** The returns inbox stores a quantity as Decimal(12, 4). */
 const MAX_LINE_QTY = 10_000_000
-
-type Line = { productId: string; qty: number; reasonId: string }
-
-/** A product may come in several lines, one per reason; lines with the same product AND reason are one. */
-function mergeSameReason(lines: Line[]): Line[] {
-  const merged = new Map<string, Line>()
-  for (const line of lines) {
-    const key = scannedReturnLineKey(line.productId, line.reasonId)
-    const known = merged.get(key)
-    merged.set(key, known ? { ...known, qty: toDecimal(known.qty).add(toDecimal(line.qty)).toNumber() } : line)
-  }
-  return [...merged.values()]
-}
 
 const bodySchema = z.object({
   requestId: z.uuid(),

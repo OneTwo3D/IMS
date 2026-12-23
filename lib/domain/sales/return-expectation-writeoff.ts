@@ -248,6 +248,8 @@ async function loadPositions(client: Client, scope: { orderIds?: string[]; expec
 export type ReturnsInTransitFilter = {
   /** Order number, credit note or return reference, or SKU (case-insensitive substring). */
   query?: string
+  /** Only this order's lines. */
+  orderId?: string
   /** Only documents at least this many days old. */
   minAgeDays?: number
   /** Only documents at or past the alert age. */
@@ -274,7 +276,7 @@ export async function listReturnsInTransit(client: Client, filter: ReturnsInTran
     select: { expectation: { select: { orderId: true } } },
     distinct: ['expectationId'],
   })
-  const orderIds = [...new Set(openOrders.map((row) => row.expectation.orderId))]
+  const orderIds = [...new Set(openOrders.map((row) => row.expectation.orderId))].filter((id) => filter.orderId == null || id === filter.orderId)
   const all = await loadPositions(client, { orderIds }, now)
   const needle = filter.query?.trim().toLowerCase()
   const rows = all.filter((row) => {

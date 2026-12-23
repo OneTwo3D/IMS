@@ -51,6 +51,7 @@ import { SHOP_DESYNC_WARNING, resolveSalesOrderEditBlock, resolveSalesOrderEditS
 import { useProductPickerSearch } from '@/components/inventory/use-product-picker-search'
 import { exchangeDifference, exchangeDifferenceLabel, exchangeLineBadge, buildExchangeCatalogue } from '@/lib/domain/sales/return-exchange'
 import { SoFormDialog } from '../so-form'
+import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
@@ -1278,6 +1279,8 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const [showRefund, setShowRefund] = useState(false)
+  const [showArrival, setShowArrival] = useState(false)
+  const [arrivalNotice, setArrivalNotice] = useState<string | null>(null)
   const [showNotes, setShowNotes] = useState(false)
   const [showAddresses, setShowAddresses] = useState(false)
   const [showEdit, setShowEdit] = useState(false)
@@ -1380,6 +1383,9 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   // An undispatched order is refundable here only to record an exchange (the one return that keeps the order alive), and only when the exchange is offered for it.
   const canRefund = (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) && so.refundStatus !== 'FULL') || so.refundStatus === 'PARTIAL' || exchangeOffer?.offered === true
   const canRetryRefundAccounting = hasPermission(currentUserRole, 'sales.refund')
+  // Only goods that left can come back; also after a full refund, whose parcel may still be on its way.
+  const canBookArrival = hasPermission(currentUserRole, 'stock_control.adjust')
+    && (so.shipmentStatuses.includes('SHIPPED') || ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status))
   // o3d-ngmt.22: whether each refund can be deleted, asked of the server (which owns every rule). Nothing is asked, and no control shown, unless the refund
   // permission is held and there is a refund; the server answers `enabled: false` while the switch is off.
   const refundCount = so.refunds.length
@@ -1821,6 +1827,12 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               <Undo2 className="h-4 w-4 mr-1" />Refund
             </Button>
           )}
+          {canBookArrival && (
+            <Button type="button" variant="outline" size="sm" onClick={() => { setArrivalNotice(null); setShowArrival(true) }} disabled={isPending}>
+              <PackageCheck className="h-4 w-4 mr-1" />Book arrival
+            </Button>
+          )}
+          {arrivalNotice && <span role="status" className="text-xs text-muted-foreground">{arrivalNotice}</span>}
 
           <span className="w-px h-5 bg-border mx-0.5" />
 
@@ -2625,6 +2637,7 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
 
       {/* Dialogs */}
       {deleteTarget && <DeleteRefundDialog refund={deleteTarget} onClose={() => setDeleteTarget(null)} />}
+      {showArrival && <BookArrivalDialog order={{ orderId: so.id }} onClose={() => setShowArrival(false)} onDone={(message) => { setShowArrival(false); setArrivalNotice(message); router.refresh() }} />}
       {showRefund && <RefundDialog order={so} warehouses={returnConditionCheckEnabled && returnsInTransitEnabled ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses} returnReasons={returnReasons} sym={sym} exchangeOffer={exchangeOffer} conditionCheck={returnConditionCheckEnabled && !returnsInTransitEnabled} onClose={() => setShowRefund(false)} />}
       {showNotes && <NotesDialog order={so} onClose={() => setShowNotes(false)} />}
       {showAddresses && editScope.scope === 'ADDRESS_NOTES' && <AddressesDialog order={so} onClose={() => setShowAddresses(false)} />}

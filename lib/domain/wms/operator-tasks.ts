@@ -28,7 +28,7 @@ export const WMS_OPERATOR_TASK_REASON_LABELS: Record<WmsOperatorTaskReasonValue,
   HAND_LINKED_WC_CANCEL: 'Cancelled in WooCommerce after it was sent to the warehouse: stop it in the warehouse system',
   REFUND_NO_RETURN_WAREHOUSE: 'Refund with returned units, but no default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the warehouse; if the goods came back, add them with a stock adjustment (it does not reverse the shipped cost of goods sold, which needs a separate cost correction)',
   STOCK_MOVED: 'Stock moved away from an order the warehouse already holds: change or cancel it there. IMS does not reallocate, amend or send the order until this is done',
-  SCANNED_RETURN_EXTRA: 'Scanned return with units the order does not account for: they were booked into stock, check why they came back',
+  SCANNED_RETURN_EXTRA: 'Return (scanned or booked by hand) with units the order does not account for: they were booked into stock, check why they came back',
   REFUND_NOTE: 'Refund on an order the warehouse already holds',
   MERGE_CANDIDATE: 'Same-customer orders still NEW: check them in the warehouse system and merge there if appropriate',
   SHOP_REFUND_DUE: 'Refund in WooCommerce: IMS recorded this refund, the shop still has to pay it back',
@@ -333,5 +333,12 @@ export function refundRemainderQuery(wmsOrder: string, imsOrder: string, remaind
 export function scannedReturnExtraQuery(imsOrder: string, rma: string, warehouseCode: string, extras: ReadonlyArray<{ sku: string; quantity: string }>): string {
   const list = extras.map((line) => `${line.quantity} x ${line.sku}`).join(', ')
   return `A return scanned for IMS order ${imsOrder} (${rma}) was booked into ${warehouseCode} with units the order does not account for: ${list}. `
+    + 'They are not on the order, or more than was shipped less already returned. Check what came back and why; if the booking was wrong, correct the stock with a stock adjustment. No refund was made and the customer was not told.'
+}
+
+/** The same task for an arrival an operator booked by hand (Book arrival). Order number, SKUs and quantities only. */
+export function bookedArrivalExtraQuery(imsOrder: string, warehouseCode: string, extras: ReadonlyArray<{ sku: string; quantity: string }>): string {
+  const list = extras.map((line) => `${line.quantity} x ${line.sku}`).join(', ')
+  return `The arrival of a return for IMS order ${imsOrder} was booked by hand into ${warehouseCode} with units the order does not account for: ${list}. `
     + 'They are not on the order, or more than was shipped less already returned. Check what came back and why; if the booking was wrong, correct the stock with a stock adjustment. No refund was made and the customer was not told.'
 }

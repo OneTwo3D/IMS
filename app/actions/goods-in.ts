@@ -237,7 +237,7 @@ export async function saveGoodsInWarehouse(warehouseId: string | null): Promise<
   }
 }
 
-/** Choose (or clear, with null) the adjustment reason that values scanned returns. Admin only, like the goods-in warehouse. */
+/** Choose (or clear, with null) the adjustment reason that values scanned returns and booked arrivals. Admin only, like the goods-in warehouse. */
 export async function saveScannedReturnReason(reasonId: string | null): Promise<{ ok: boolean; message?: string }> {
   await requirePermission('settings.company')
   try {
@@ -258,7 +258,7 @@ export async function saveScannedReturnReason(reasonId: string | null): Promise<
       entityId: SCANNED_RETURN_REASON_KEY,
       action: 'scanned_return_reason_set',
       tag: 'settings',
-      description: reasonId ? 'Set the adjustment reason for scanned returns' : 'Cleared the adjustment reason for scanned returns',
+      description: reasonId ? 'Set the adjustment reason for scanned returns and booked arrivals' : 'Cleared the adjustment reason for scanned returns and booked arrivals',
       metadata: { reasonId: reasonId || null },
     })
     return { ok: true }

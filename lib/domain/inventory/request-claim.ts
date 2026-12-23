@@ -2,7 +2,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
 import { REQUEST_ID_CLAIM_LOCK_NAMESPACE } from '@/lib/db/advisory-locks'
 import { requestOnceStockAdjustmentMovementKey, requestOnceStockChangeMovementKey } from '@/lib/domain/inventory/stock-movement-idempotency'
 import { manualReceiptKey } from '@/lib/domain/purchasing/receipt-replay'
-import { SCANNED_RETURN_CONNECTOR, scannedReturnIdPrefix } from '@/lib/domain/inventory/scanned-return-source'
+import { RETURN_BOOKING_CONNECTORS, scannedReturnIdPrefix } from '@/lib/domain/inventory/scanned-return-source'
 
 /**
  * A request id (the scanner's `requestId`) belongs to ONE stock write. Each kind of write records it in a different place, so no
@@ -21,7 +21,7 @@ export async function isRequestIdUsedByAnotherKind(client: ClaimClient, requestI
   if (kind !== 'count' && await client.stockCount.findUnique({ where: { requestId }, select: { id: true } })) return true
   if (kind !== 'count_line' && await client.stockCountLineSave.findUnique({ where: { requestId }, select: { id: true } })) return true
   if (kind !== 'hold' && await client.quarantineHold.findUnique({ where: { requestId }, select: { id: true } })) return true
-  if (kind !== 'return' && await client.wmsReturnsInbox.findFirst({ where: { connector: SCANNED_RETURN_CONNECTOR, externalReturnId: { startsWith: scannedReturnIdPrefix(requestId) } }, select: { id: true } })) return true
+  if (kind !== 'return' && await client.wmsReturnsInbox.findFirst({ where: { connector: { in: RETURN_BOOKING_CONNECTORS }, externalReturnId: { startsWith: scannedReturnIdPrefix(requestId) } }, select: { id: true } })) return true
   if (kind === 'receipt') return false
   return Boolean(
     await client.stockMovement.findFirst({ where: { idempotencyKey: { startsWith: `purchase-receipt:${requestId}:` } }, select: { id: true } })

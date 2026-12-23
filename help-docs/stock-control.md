@@ -175,17 +175,43 @@ A warehouse run by a 3PL cannot be used here: use a normal [warehouse transfer](
 
 A parcel a customer sent back can be booked on the scanner by its RMA number (`RMA184914`, `rma 184914` and `184914` all mean order 184914, the web shop's order number). The scanner lists what was shipped on that order, and what of it is already booked back. Scan each item, pick a return reason and book: the units go into the **goods-in warehouse**, and are sorted from there like any other goods-in stock. Booking a return needs the permission to receive purchase orders and no PIN (confirming items that are not on the order also needs the stock adjust permission and, while the scanner asks for one, a PIN sign-in). **It makes no refund and tells the customer nothing**; refund in IMS or WooCommerce as usual. A later refund of the same units links to the scanned arrival (with returns in transit switched on).
 
-**Set up first:** a goods-in warehouse, at least one active return reason, and the **Adjustment reason for scanned returns** (Settings > Inventory). The scanner does not offer returns while one is missing, or while the condition check on returns is switched on.
+**Set up first:** a goods-in warehouse, at least one active return reason, and the **Adjustment reason for scanned returns and booked arrivals** (Settings > Inventory). The scanner does not offer returns while one is missing, or while the condition check on returns is switched on.
 
 **Returns in transit should be on.** With it off, a refund restocks its units at once into the return warehouse. Scanned AFTER such a refund, those units are refused as already in stock. Scanned BEFORE it, the refund adds them a second time: correct that with a stock adjustment.
 
 What the scanner may say:
 
 - **Already in stock.** A refund already booked these units back. They cannot be booked again, and nothing else in the same booking is booked: leave them out. If more came back than the refund covered, add the extra units in IMS with a stock adjustment.
-- **Not on the order.** The item is not on the order, or more than is still out. Confirming books it anyway and puts a task under **Sync > Exceptions > Scanned returns to check**. Press **Done** once you have checked it; Done changes no stock.
+- **Already booked back when the return arrived** (the message names the warehouse, for example a returns warehouse). The units are already in stock there, so this parcel is those units moving on to you. Receive the stock transfer instead; if nobody has made one, make it. Confirming cannot override this. The judgement is by quantity: only as many units as were booked in elsewhere, beyond what is still out. If more of the same product came back than that, add the rest with a stock adjustment.
+- **Not on the order.** The item is not on the order, or more than is still out. Confirming books it anyway and puts a task under **Sync > Exceptions > Returns to check**. Press **Done** once you have checked it; Done changes no stock.
 - **Held.** The refund the item belongs to has not been valued or posted yet. Leave the item out and book the rest; try it again later.
 - **No unit cost.** The product has never been received with a cost. Receive or enter a cost first.
 - **More than one order has the number.** Book it in IMS instead.
+
+## Book arrival: a return that reached the returns warehouse
+
+Some returns do not come to your own goods-in: the warehouse company processes them into its **returns warehouse** (the warehouse set as **Returns go to** on its binding, for example RXT2). Nothing books these into IMS by itself, so book them by hand with **Book arrival**. Until then a refunded return stays in **Returns in transit**.
+
+**Where to find it.** On the sales order (**Book arrival**, next to **Refund**), or in **Stock Control > Returns in transit** (on a row, where that product's quantity starts as the units still in transit, or at the top by order number or RMA, where every product of the order still in transit is filled in; correct what has not arrived). It needs the stock adjust permission.
+
+1. Choose the warehouse the parcel arrived at: a returns warehouse, or the goods-in warehouse.
+2. Enter how many of each product arrived and a return reason for each. If something came back that is not on the order, find it with the search box.
+3. Press **Book arrival**. The units go into stock there and any refund holding them in transit is cleared. **No refund is made and the customer is not told.** A later refund of the same units links to this arrival (with returns in transit switched on).
+
+**Set up first:** at least one active return reason and the **Adjustment reason for scanned returns and booked arrivals** (Settings > Inventory). Book arrival is unavailable while the condition check on returns is switched on.
+
+What it may say:
+
+- **Extra units.** More than was shipped less what is already back, or a product not on the order. The extra units are listed; tick the box to book them as well. This puts a task under **Sync > Exceptions > Returns to check**.
+- **Already in stock.** A refund already restocked these units, or (booking into goods-in) they were already booked in at another warehouse and you should receive the transfer instead. This cannot be overridden.
+- **Held.** The refund has not been valued or posted yet. Try again later.
+- **No unit cost.** The product has never been received with a cost.
+
+**Afterwards, from the returns warehouse:**
+
+- **Scrap it:** a [stock adjustment](#stock-adjustments) in the returns warehouse with a negative quantity and a write-off reason.
+- **Send it to quarantine in your own warehouse:** a [transfer](#warehouse-transfers) from the returns warehouse to the quarantine warehouse, dispatched and then received.
+- **The warehouse company put it back into its main stock:** a transfer from the returns warehouse to the main warehouse with **Book only, no goods-in notice** ticked (see [Creating a Transfer](#creating-a-transfer)).
 
 ## Warehouse Transfers
 
@@ -326,6 +352,8 @@ A return with some sellable and some unsellable items: record it with the condit
 1. units booked into a **quarantine** warehouse;
 2. units booked into a warehouse whose **Type** is **Restock** (Settings > Inventory > Warehouses). Only the type counts: a warehouse that is merely named or coded "Restock" but has another type proves nothing;
 3. a **logged Fulfillable (Mintsoft) return** for the order and product that has **not been dismissed** (a logged return is proof even before someone books it in; a dismissed one is not).
+
+**Booking the return in.** **Book arrival** on a row opens the form with that product's units still in transit filled in (see [Book arrival](#book-arrival-a-return-that-reached-the-returns-warehouse)).
 
 Units proven back this way are **not** shown as in transit and **cannot be written off**; book them in from the returns inbox (Sync > Mintsoft) instead. Nothing else proves a return: a refund quantity, or a booking into an ordinary (Standard) warehouse, does not. Units that the returns inbox already restocked against the document are counted as received, not as proven a second time. A parcel is given to the oldest open return document of the order that still has units outstanding, the same order the restock uses, so the list and the restock always agree on which document a parcel belongs to. A parcel that was logged **before** the refund was made (still waiting to be booked in) proves that refund; one already booked in before the refund existed, one already used up by an older return document, one a restock-at-once refund booked back itself, an adopted one, and a parcel that turns up after a document's units were written off (it belongs to a still-open document instead) do not prove a closed document. A returns-inbox restock into quarantine or a Restock-type warehouse books the units back and clears the document line.
 

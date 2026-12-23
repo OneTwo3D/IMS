@@ -279,6 +279,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/api/mobile/v1/returns/route.ts::pushStock::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push the returned products\' stock to the storefront after a scanned return (also on a repeat of it).'),
+  d('app/actions/returns-in-transit.ts::pushArrivalStock::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push the returned products\' stock to the storefront after an arrival booked by hand.'),
   d('app/actions/wc-sync.ts::createWcWebhooks::wcPost#1', 'woocommerce', 'webhooks', 'seam', 'not-applicable',
     'Operator button: registers the WooCommerce webhooks.'),
   d('app/actions/wc-sync.ts::createWcWebhooks::wcPut#1', 'woocommerce', 'webhooks', 'seam', 'not-applicable',

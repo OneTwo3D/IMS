@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import {
   getReturnsInTransit,
   writeOffReturnInTransit,
@@ -23,6 +24,8 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [target, setTarget] = useState<ReturnsInTransitRow | null>(null)
+  const [orderNumber, setOrderNumber] = useState('')
+  const [arrival, setArrival] = useState<{ order: { orderId: string } | { orderNumber: string }; prefill: boolean; productId?: string } | null>(null)
 
   const reload = (next: Filters) => {
     setError(null)
@@ -51,7 +54,7 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
         <div>
           <h1 className="text-lg font-semibold">Returns in transit</h1>
           <p className="text-sm text-muted-foreground">
-            Goods a refund sent back whose parcel has not arrived. Their cost sits in Stock in Transit until the parcel is booked in from the returns inbox, or until you write the units off here.
+            Goods a refund sent back whose parcel has not arrived. Their cost sits in Stock in Transit until the parcel is booked in (from the returns inbox, the scanner or Book arrival), or until you write the units off here.
             A return counts as arrived once its units are booked into a quarantine warehouse or a Restock-type warehouse, or logged as a Fulfillable return that was not dismissed: those units are not shown as in transit and cannot be written off.
             A return still in transit after {overview.alertDays} days raises an alert.
           </p>
@@ -75,6 +78,15 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
           </label>
           <Button size="sm" variant="outline" disabled={pending} onClick={() => reload(filters)}>Refresh</Button>
         </div>
+        {overview.canBookArrival && (
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="text-xs space-y-1">
+              <span className="block text-muted-foreground">A return has arrived: order number or RMA</span>
+              <Input value={orderNumber} onChange={(e) => setOrderNumber(e.target.value)} className="h-8 w-56" />
+            </label>
+            <Button size="sm" disabled={orderNumber.trim() === ''} onClick={() => { setNotice(null); setArrival({ order: { orderNumber: orderNumber.trim() }, prefill: true }) }}>Book arrival</Button>
+          </div>
+        )}
         {error && <p className="text-sm text-destructive">{error}</p>}
         {notice && <p className="text-sm">{notice}</p>}
         <p className="text-xs text-muted-foreground">
@@ -115,7 +127,10 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
                     <td className="py-1 pr-3 text-right font-medium">{row.qtyInTransit}</td>
                     <td className="py-1 pr-3 text-right">{row.valueInTransit}</td>
                     <td className={`py-1 pr-3 text-right ${row.overdue ? 'text-destructive font-medium' : ''}`}>{row.ageDays}</td>
-                    <td className="py-1 pr-3">
+                    <td className="py-1 pr-3 whitespace-nowrap space-x-2">
+                      {overview.canBookArrival && Number(row.qtyInTransit) > 0 && (
+                        <Button size="sm" variant="outline" onClick={() => { setNotice(null); setArrival({ order: { orderId: row.orderId }, prefill: true, productId: row.productId }) }}>Book arrival</Button>
+                      )}
                       {overview.canWriteOff && Number(row.qtyInTransit) > 0 && (
                         <Button size="sm" variant="outline" disabled={!row.valued} title={row.valued ? undefined : 'Valued once the refund accounting has run'} onClick={() => { setNotice(null); setTarget(row) }}>Write off</Button>
                       )}
@@ -128,6 +143,15 @@ export function ReturnsInTransitClient({ initial }: { initial: ReturnsInTransitO
         )}
         {overview.truncated && <p className="text-xs text-muted-foreground mt-2">The list is cut off; narrow the filters to see the rest.</p>}
       </Card>
+      {arrival && (
+        <BookArrivalDialog
+          order={arrival.order}
+          prefillInTransit={arrival.prefill}
+          prefillProductId={arrival.productId}
+          onClose={() => setArrival(null)}
+          onDone={(message) => { setArrival(null); setOrderNumber(''); setNotice(message); reload(filters) }}
+        />
+      )}
       {target && (
         <WriteOffDialog
           row={target}
