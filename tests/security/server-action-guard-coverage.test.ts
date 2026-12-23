@@ -443,7 +443,9 @@ const AUTHENTICATION_ONLY_PRISMA_SURFACE: Record<string, string[]> = {
   'passkey.ts:listPasskeys': ['passkey'],
   'passkey.ts:renamePasskey': ['activityLog', 'passkey'],
   'passkey.ts:verifyPasskeyRegistration': ['$transaction', 'activityLog', 'oneTimeToken', 'passkey', 'setting', 'user'],
-  'profile.ts:changePassword': ['activityLog', 'user'],
+  // passkey and oneTimeToken: a password change removes the CALLER'S OWN passkeys and reset links (lib/auth/credential-reset.ts),
+  // every write keyed on session.user.id.
+  'profile.ts:changePassword': ['$transaction', 'activityLog', 'oneTimeToken', 'passkey', 'user'],
   'profile.ts:getProfileData': ['user'],
   'profile.ts:updatePictureUrl': ['activityLog', 'user'],
   'profile.ts:updateProfile': ['activityLog', 'user'],
