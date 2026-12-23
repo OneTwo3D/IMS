@@ -255,7 +255,7 @@ The unit cost is validated as finite and non-negative before stock movements are
 
 ### Receiving with a scanner
 
-A paired scanner (**Settings > Scanners**) can list the goods orders that are waiting and receive them. It always books into the order's own destination warehouse, under the same rules and refusals as receiving here, and never shows costs. Orders going to a warehouse run by the 3PL are left off its waiting list, and the scanner refuses to receive them. If the scanner loses the connection after sending a receipt, it sends the same receipt again and is told it was booked; nothing is booked twice.
+A paired scanner (**Settings > Scanners**) can list the goods orders that are waiting and receive them. It always books into the order's own destination warehouse, under the same rules and refusals as receiving here, and never shows costs. While the scanner asks for a PIN (**Ask for a PIN**, on by default), sign in with your scanner PIN before you book: the receipt is then recorded in your name. Looking at the waiting orders needs no PIN. Orders going to a warehouse run by the 3PL are left off its waiting list, and the scanner refuses to receive them. If the scanner loses the connection after sending a receipt, it sends the same receipt again and is told it was booked; nothing is booked twice.
 
 ### Sales orders pegged to this purchase order
 
