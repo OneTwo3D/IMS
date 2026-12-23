@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
+import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { csvResponse, toCsv } from '@/lib/csv'
 import {
   getApAgingReport,
@@ -61,6 +62,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   }
 
+  const denied = personalDataExportDenied(session, req.url)
+  if (denied) return denied
+
   const filters = filtersFromRequest(req)
   const reportType = req.nextUrl.searchParams.get('report') ?? 'vat'
   const date = new Date().toISOString().slice(0, 10)
@@ -77,6 +81,8 @@ export async function GET(req: NextRequest) {
       const report = await getArAgingReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
+      const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
+      if (unrecorded) return unrecorded
       return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['ar-aging']), `ar-aging-${date}.csv`)
     }
     case 'ap-aging': {
@@ -95,6 +101,8 @@ export async function GET(req: NextRequest) {
       const report = await getFxGainLossReport({ ...filters, pageSize: FINANCE_ANALYTICS_CSV_ROW_LIMIT }, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
+      const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
+      if (unrecorded) return unrecorded
       return csvResponse(toCsv(report.rows, EXPORT_COLUMNS['fx-gain-loss']), `fx-gain-loss-${date}.csv`)
     }
     case 'grir': {

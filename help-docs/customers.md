@@ -42,3 +42,7 @@ The **Timeline** shows, newest first, what happened for this person: orders plac
 ## Where the WooCommerce customer id comes from
 
 Each imported order stores the WooCommerce customer id it was placed under (nothing for a guest order). The importer uses it to find the customer of an order placed under the same shop account. Orders imported before this feature get it the next time WooCommerce sends that order. An administrator can also fill it from deliveries already stored in IMS with `npm run crm:backfill-order-customer-id` (a dry run unless `--apply` is added); it also says how many orders no stored delivery can fill, and never calls WooCommerce. An erasure clears the id.
+
+## Exporting customers
+
+The customer CSV export is limited to Administrator and Manager, may ask you to confirm it is you, and is recorded in the Activity Log. See [Exporting customer data](user-management.md#exporting-customer-data).

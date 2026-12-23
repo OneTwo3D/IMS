@@ -385,7 +385,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/analytics': {
     access: 'authenticated',
-    reason: 'Requires analytics permission.',
+    reason: 'Requires analytics permission. Reports with customer personal data also need a fresh sign-in and export.personal_data (invoices and aging: export.personal_data.finance).',
   },
   '/api/export/inventory-ledger': {
     access: 'authenticated',
@@ -393,7 +393,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/inventory-costing': {
     access: 'authenticated',
-    reason: 'Requires inventory costing report access: ADMIN, MANAGER, or FINANCE role.',
+    reason: 'Requires inventory costing report access: ADMIN, MANAGER, or FINANCE role. Reports with customer personal data also need export.personal_data and a fresh sign-in.',
   },
   '/api/export/stock-position': {
     access: 'authenticated',
@@ -405,7 +405,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/sales-analytics': {
     access: 'authenticated',
-    reason: 'Requires sales analytics access: ADMIN, MANAGER, or FINANCE role.',
+    reason: 'Requires sales analytics access: ADMIN, MANAGER, or FINANCE role. Reports with customer personal data also need export.personal_data and a fresh sign-in.',
   },
   '/api/export/purchasing-analytics': {
     access: 'authenticated',
@@ -413,7 +413,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/finance-analytics': {
     access: 'authenticated',
-    reason: 'Requires finance analytics access: ADMIN or FINANCE role.',
+    reason: 'Requires finance analytics access: ADMIN or FINANCE role. AR aging and FX gain/loss also need export.personal_data.finance and a fresh sign-in.',
   },
   '/api/export/manufacturing-analytics': {
     access: 'authenticated',
@@ -430,7 +430,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/contacts': {
     access: 'authenticated',
-    reason: 'Requires an authenticated user with sales permission.',
+    reason: 'Requires sales permission; the data (not the template) also needs export.personal_data and a fresh sign-in.',
   },
   '/api/export/mintsoft-sync/[jobId]': {
     access: 'authenticated',
@@ -446,7 +446,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/sales': {
     access: 'authenticated',
-    reason: 'Requires an authenticated user with sales permission.',
+    reason: 'Requires sales permission; the data (not the template) also needs export.personal_data and a fresh sign-in.',
   },
   '/api/export/stock-levels': {
     access: 'authenticated',

@@ -5,6 +5,7 @@ import { getStockOnHand, getStockMovements, getStockAllocations, getReorderInven
 import { generateForecasts } from '@/app/actions/forecasting'
 import { toCsv, csvResponseFor } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
+import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { hasPermission } from '@/lib/permissions'
 import { canAccessOverviewAnalytics } from '@/lib/security/overview-analytics-access'
 import { canAccessPurchasingAnalytics } from '@/lib/security/purchasing-analytics-access'
@@ -30,6 +31,8 @@ export async function GET(req: NextRequest) {
   if (type.startsWith('po_') && !canAccessPurchasingAnalytics(session.user.role)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   }
+  const denied = personalDataExportDenied(session, req.url)
+  if (denied) return denied
   const dateFrom = req.nextUrl.searchParams.get('from') ?? undefined
   const dateTo = req.nextUrl.searchParams.get('to') ?? undefined
   const date = new Date().toISOString().slice(0, 10)
@@ -91,6 +94,8 @@ export async function GET(req: NextRequest) {
         qty: r.qty, shippingService: r.shippingService, shippedAt: r.shippedAt.slice(0, 10),
         warehouse: r.warehouse, totalBase: r.totalBase.toFixed(2),
       }))
+      const unrecorded = await recordPersonalDataExport(session, req.url, data.length)
+      if (unrecorded) return unrecorded
       return csvResponseFor(req, toCsv(data, ['productName', 'orderNumber', 'trackingNumber', 'sku', 'barcode', 'mpn', 'customerName', 'salesRep', 'qty', 'shippingService', 'shippedAt', 'warehouse', 'totalBase']), `shipments-${date}.csv`)
     }
 
@@ -101,6 +106,8 @@ export async function GET(req: NextRequest) {
         customerName: r.customerName, salesRep: r.salesRep, status: r.status,
         qty: r.qty, totalBase: r.totalBase.toFixed(2), createdAt: r.createdAt.slice(0, 10),
       }))
+      const unrecorded = await recordPersonalDataExport(session, req.url, data.length)
+      if (unrecorded) return unrecorded
       return csvResponseFor(req, toCsv(data, ['productName', 'sku', 'barcode', 'mpn', 'customerName', 'salesRep', 'status', 'qty', 'totalBase', 'createdAt']), `invoiced-sales-details-${date}.csv`)
     }
 
@@ -112,6 +119,8 @@ export async function GET(req: NextRequest) {
         salesRep: r.salesRep, status: r.paidAt ? 'Paid' : 'Unpaid', qty: r.qty,
         totalBase: r.totalBase.toFixed(2), balance: r.balance.toFixed(2), balanceBound: r.balanceBound,
       }))
+      const unrecorded = await recordPersonalDataExport(session, req.url, data.length)
+      if (unrecorded) return unrecorded
       return csvResponseFor(req, toCsv(data, ['productName', 'orderNumber', 'invoiceNumber', 'invoicedAt', 'dateApproximate', 'sku', 'customerName', 'salesRep', 'status', 'qty', 'totalBase', 'balance', 'balanceBound']), `invoices-${date}.csv`)
     }
 
@@ -147,6 +156,8 @@ export async function GET(req: NextRequest) {
         overdue0_30: r.overdue0_30.toFixed(2), overdue31_60: r.overdue31_60.toFixed(2),
         overdue61_90: r.overdue61_90.toFixed(2), overdue91plus: r.overdue91plus.toFixed(2),
       }))
+      const unrecorded = await recordPersonalDataExport(session, req.url, data.length)
+      if (unrecorded) return unrecorded
       return csvResponseFor(req, toCsv(data, ['orderNumber', 'customerName', 'salesRep', 'warehouse', 'createdAt', 'salesTotal', 'refundsTotal', 'netTotal', 'netTotalBasis', 'dueAmount', 'dueBound', 'avgDso', 'overdue0_30', 'overdue31_60', 'overdue61_90', 'overdue91plus']), `customer-aging-${date}.csv`)
     }
 

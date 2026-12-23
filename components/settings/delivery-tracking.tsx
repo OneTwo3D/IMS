@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { setSettings } from '@/app/actions/settings'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 
 const DEFAULT_CARRIERS = [
   'Royal Mail',
@@ -52,6 +53,8 @@ export function DeliveryTrackingSettings({
   const [carriers, setCarriers] = useState<string[]>(initCarriers.length > 0 ? initCarriers : DEFAULT_CARRIERS)
   const [newCarrier, setNewCarrier] = useState('')
   const [saved, setSaved] = useState(false)
+  const [error, setError] = useState('')
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
 
   function addCarrier() {
     const name = newCarrier.trim()
@@ -66,6 +69,7 @@ export function DeliveryTrackingSettings({
 
   function handleSave() {
     setSaved(false)
+    setError('')
     startTransition(async () => {
       const resolvedSource = allowShoppingConnectorSource
         ? source
@@ -73,12 +77,18 @@ export function DeliveryTrackingSettings({
       // ONE transaction (o3d-osl8 round 9, finding 1). Sequential awaits were worse than the
       // Promise.all sites: a rejection on the third left the first two stored and the connector
       // half-configured, with the screen showing nothing at all.
-      await setSettings({
+      const values = {
         delivery_tracking_enabled: enabled ? 'true' : 'false',
         delivery_tracking_source: resolvedSource,
         trackship_api_key: apiKey,
         shipping_carriers: JSON.stringify(carriers),
-      })
+      }
+      let result = await setSettings(values)
+      if (isFreshAuthFailure(result) && (await promptReauth())) result = await setSettings(values)
+      if (result.status === 'refused') {
+        setError(result.error)
+        return
+      }
       router.refresh()
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
@@ -87,6 +97,7 @@ export function DeliveryTrackingSettings({
 
   return (
     <div className="space-y-6">
+      {stepUpDialog}
       {/* Enable toggle */}
       <label className="flex items-center gap-3 cursor-pointer">
         <input
@@ -201,6 +212,7 @@ export function DeliveryTrackingSettings({
           {isPending && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}Save
         </Button>
         {saved && <span className="text-xs text-green-600">Saved</span>}
+        {error && <span role="alert" className="text-xs text-destructive">{error}</span>}
       </div>
     </div>
   )

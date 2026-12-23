@@ -3,6 +3,7 @@ import { Download } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { buttonVariants } from '@/components/ui/button-variants'
 import { Input } from '@/components/ui/input'
+import { ExportLink } from '@/components/export/export-link'
 import { VAT_REPORTING_CATEGORIES } from '@/lib/tax/reporting-categories'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -82,10 +83,10 @@ export function FinanceAnalyticsReportPage<Row>({
         <div>
           <ReportPageTitle title={title} description={description} notices={withoutSourceLimitNotices(notices)} />
         </div>
-        <a href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
+        <ExportLink href={csvHref} className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-fit')}>
           <Download className="mr-2 h-4 w-4" />
           CSV
-        </a>
+        </ExportLink>
       </div>
 
       <ReportRowLimitAlert notices={notices} />

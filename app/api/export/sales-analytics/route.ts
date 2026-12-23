@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
+import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { csvResponseFor, toCsv } from '@/lib/csv'
 import {
   getCustomerAnalyticsReport,
@@ -170,6 +171,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
   }
 
+  const denied = personalDataExportDenied(session, req.url)
+  if (denied) return denied
+
   const filters = filtersFromRequest(req)
   const reportType = req.nextUrl.searchParams.get('report') ?? 'sales'
   const date = new Date().toISOString().slice(0, 10)
@@ -182,12 +186,16 @@ export async function GET(req: NextRequest) {
       const report = await getSalesAnalyticsReport(wideFilters, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
+      const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
+      if (unrecorded) return unrecorded
       return salesAnalyticsCsvResponse('sales', report, filters, date, req)
     }
     case 'customers': {
       const report = await getCustomerAnalyticsReport(wideFilters, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
+      const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
+      if (unrecorded) return unrecorded
       return salesAnalyticsCsvResponse('customers', report, filters, date, req)
     }
     case 'margin': {
@@ -200,6 +208,8 @@ export async function GET(req: NextRequest) {
       const report = await getReturnsAnalyticsReport(wideFilters, { paginate: false })
       const oversized = rejectOversizedExport(report.pageInfo.totalRows)
       if (oversized) return oversized
+      const unrecorded = await recordPersonalDataExport(session, req.url, report.rows.length)
+      if (unrecorded) return unrecorded
       return salesAnalyticsCsvResponse('returns', report, filters, date, req)
     }
     case 'fulfillment': {

@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { updateOrganisation, saveEmailSettings, sendTestEmailSettings, type EmailSettings, type OrganisationData } from '@/app/actions/company'
 import { savePublicAppUrl } from '@/app/actions/settings'
+import { useStepUpReauth, isFreshAuthFailure } from '@/components/auth/use-step-up-reauth'
 import { normalizePublicAppUrl } from '@/lib/domain/settings/public-app-url-input'
 import { resolveSettingSaveView } from '@/lib/domain/settings/setting-save-outcome'
 import type { PublicAppUrlInfo } from '@/lib/public-app-url'
@@ -84,6 +85,7 @@ export const CompanyStep = forwardRef<CompanyStepHandle, Props>(function Company
   const [isTestingEmail, setIsTestingEmail] = useState(false)
   const [emailTestResult, setEmailTestResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [uploading, setUploading] = useState(false)
+  const { promptReauth, stepUpDialog } = useStepUpReauth()
   const [error, setError] = useState('')
   /** Saved, but the scheduler is behind. Not an error — see handleSave. */
   const [schedulerWarning, setSchedulerWarning] = useState('')
@@ -223,7 +225,8 @@ export const CompanyStep = forwardRef<CompanyStepHandle, Props>(function Company
         return false
       }
 
-      const emailResult = await saveEmailSettings(emailSettings)
+      let emailResult = await saveEmailSettings(emailSettings)
+      if (isFreshAuthFailure(emailResult) && (await promptReauth())) emailResult = await saveEmailSettings(emailSettings)
       if (!emailResult.success) {
         setError(emailResult.error ?? 'Failed to save email settings.')
         return false
@@ -235,8 +238,10 @@ export const CompanyStep = forwardRef<CompanyStepHandle, Props>(function Company
         // own post-commit failures rather than rejecting — so none of them can reach the catch
         // below, where this step printed "Failed to save" AND refused to advance over data that was
         // already in the database.
+        let urlResult = await savePublicAppUrl(normalizedPublicAppUrl.url)
+        if (isFreshAuthFailure(urlResult) && (await promptReauth())) urlResult = await savePublicAppUrl(normalizedPublicAppUrl.url)
         const view = resolveSettingSaveView({
-          result: await savePublicAppUrl(normalizedPublicAppUrl.url),
+          result: urlResult,
           what: 'The Public App URL',
         })
         if (!view.committed) {
@@ -253,12 +258,13 @@ export const CompanyStep = forwardRef<CompanyStepHandle, Props>(function Company
       setError('Failed to save')
       return false
     }
-  }, [co, emailSettings, logoUrl, onSaved, publicAppUrl, router])
+  }, [co, emailSettings, logoUrl, onSaved, promptReauth, publicAppUrl, router])
 
   useImperativeHandle(ref, () => ({ save: handleSave }), [handleSave])
 
   return (
     <div className="space-y-6">
+      {stepUpDialog}
       <div>
         <h2 className="text-lg font-semibold">Company Details</h2>
         <p className="text-sm text-muted-foreground mt-1">

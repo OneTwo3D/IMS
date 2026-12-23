@@ -6,6 +6,7 @@ import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
+import { freshAuthRefusal } from '@/lib/auth/session-gates'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
 import { getSettingValue, getSettingValues, serializeSettingValue } from '@/lib/settings-store'
 import { isKnownCurrency } from '@/lib/reconciliation-pack/constants'
@@ -398,8 +399,10 @@ async function storedPasswordTargetChanged(data: EmailSettings): Promise<boolean
 
 const SMTP_TARGET_CHANGED_ERROR = 'The SMTP server, port, user or security changed. Re-enter the SMTP password to use it with the new settings.'
 
-export async function saveEmailSettings(data: EmailSettings): Promise<{ success: boolean; error?: string }> {
-  await requirePermission('settings.company')
+export async function saveEmailSettings(data: EmailSettings): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
+  // Fresh sign-in: the mail server carries password-reset links.
+  const stale = freshAuthRefusal(await requirePermission('settings.company'))
+  if (stale) return stale
   if (await storedPasswordTargetChanged(data)) return { success: false, error: SMTP_TARGET_CHANGED_ERROR }
   if (isSmtpConfigured(data)) {
     const gate = await assertIntegrationConnectionTestPassed('smtp', await buildEmailConnectionFingerprint(data), 'SMTP')

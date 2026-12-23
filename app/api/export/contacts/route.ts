@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { buildTemplateCsv, toCsv, csvResponse } from '@/lib/csv'
 import { requireApiAuth } from '@/lib/auth/server'
+import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { hasPermission } from '@/lib/permissions'
 
 const HEADERS = ['customerId', 'firstName', 'lastName', 'email', 'phone', 'company', 'taxNumber', 'billing_line1', 'billing_line2', 'billing_city', 'billing_county', 'billing_postcode', 'billing_country', 'shipping_line1', 'shipping_line2', 'shipping_city', 'shipping_county', 'shipping_postcode', 'shipping_country', 'notes']
@@ -18,6 +19,9 @@ export async function GET(req: NextRequest) {
     return csvResponse(buildTemplateCsv(HEADERS, REQUIRED_HEADERS), 'contacts-template.csv')
   }
 
+  const denied = personalDataExportDenied(session, req.url)
+  if (denied) return denied
+
   const rows = await db.customer.findMany({ where: { active: true }, orderBy: { lastName: 'asc' } })
   const data = rows.map((r) => {
     const b = (r.billingAddress ?? {}) as Record<string, string>
@@ -30,5 +34,7 @@ export async function GET(req: NextRequest) {
       notes: r.notes,
     }
   })
+  const unrecorded = await recordPersonalDataExport(session, req.url, data.length)
+  if (unrecorded) return unrecorded
   return csvResponse(toCsv(data, HEADERS), `contacts-${new Date().toISOString().slice(0, 10)}.csv`)
 }

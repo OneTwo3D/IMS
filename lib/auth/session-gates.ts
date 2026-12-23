@@ -210,6 +210,18 @@ export function freshAuthFailureResult(error: unknown): FreshAuthFailureResult |
   }
 }
 
+/** For a server action that has already checked its permission: the failure to RETURN when the sign-in is not recent, or null. */
+export function freshAuthRefusal(session: AuthSession): FreshAuthFailureResult | null {
+  try {
+    requireFreshAuthSession(session)
+    return null
+  } catch (error) {
+    const failure = freshAuthFailureResult(error)
+    if (failure) return failure
+    throw error
+  }
+}
+
 export function requireFreshAuthSession(
   session: AuthSession,
   options?: FreshAuthOptions,

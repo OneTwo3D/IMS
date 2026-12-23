@@ -20,6 +20,8 @@ Most current reports provide:
 
 The **CSV** button on a report downloads the filtered result as **data rows only**, so the file opens cleanly in a spreadsheet or parser. Report-level totals and disclosures (period totals, rounding and refund-basis notices) are normally not appended to the file. They are added as trailing `#` comment rows only when the export address carries `?metadata=1`. The CSV links on the report pages themselves (stock position, replenishment, inventory ledger, inventory costing, sales analytics, manufacturing and the Purchase Statistics tabs) add it for you, so a download from the page still carries them. A direct call to the export address, and the CSV links on Sales Statistics, Inventory Report and the finance and purchasing reports, give data rows only. Notices for the replenishment (reorder, backorder, component shortage) and manufacturing (production variance, WIP) exports follow the data as `# notice` rows under the same rule; they can also be requested with `?notices=1`.
 
+Some CSV files hold customer personal data (Shipments, Details, Invoices and Aging on Sales Statistics; Customer Mix, Returns and Sales Analytics by customer; COGS by customer; AR Aging; FX Gain/Loss). Their CSV button is shown only to Administrator and Manager (Finance also has it on Sales Statistics Invoices and Aging, AR Aging and FX Gain/Loss), may ask you to confirm it is you, and each download is recorded. See [Exporting customer data](user-management.md#exporting-customer-data).
+
 ### Who can open which report
 
 | Report group | Roles |

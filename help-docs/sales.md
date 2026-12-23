@@ -844,7 +844,7 @@ This means the taxable base column in the report shows the net amount in both ca
 
 ## Customers
 
-**Sales > Customers** lists every customer. Search by name, company or email, add a customer with **New Customer**, or use the CSV buttons to export, download a template and import.
+**Sales > Customers** lists every customer. Search by name, company or email, add a customer with **New Customer**, or use the CSV buttons to export, download a template and import. Exporting customers or sales orders is limited to Administrator and Manager ([Exporting customer data](user-management.md#exporting-customer-data)).
 
 - **Columns.** The list opens with Name, Company, Email, Tax Number, Billing Address, Orders, Lifetime Value and the current year's sales. The column picker (the settings icon beside the search box) also offers Phone, Shipping Address, Last Order, Status, Created and Notes. Your choice is remembered in your browser. If you saved a choice earlier, any column it does not mention keeps its default, so an older or partial saved choice never hides the rest.
 - **Row actions.** Edit a customer, make one inactive or active again, or use **GDPR Anonymise** (see [Erasure](erasure.md)). Inactive customers are shown faded.

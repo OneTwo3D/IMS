@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireApiAuth } from '@/lib/auth/server'
+import { personalDataExportDenied, recordPersonalDataExport } from '@/lib/security/personal-data-export-guard'
 import { csvBufferedStreamResponseFor } from '@/lib/csv'
 import { REFUND_BASIS_NOTICE_COGS_MARGIN } from '@/lib/analytics/refund-figure-surfaces'
 import { ExactFigure, ExactRatio, roundExact } from '@/lib/domain/math/exact-figure'
@@ -70,6 +71,8 @@ export async function getInventoryCostingExportResponse(
   if (!isInventoryCostingReportType(type)) {
     return NextResponse.json({ error: 'Unknown inventory-costing export type' }, { status: 400 })
   }
+  const personalDenied = personalDataExportDenied(session, req.url)
+  if (personalDenied) return personalDenied
   const date = new Date().toISOString().slice(0, 10)
   const filters = inventoryCostingFiltersFromSearch(searchParamsForFilters(req.nextUrl.searchParams))
 
@@ -144,6 +147,8 @@ export async function getInventoryCostingExportResponse(
         movementCount: row.movementCount,
         revenueCaptured: row.revenueCaptured,
       }))
+      const unrecorded = await recordPersonalDataExport(session, req.url, rows.length)
+      if (unrecorded) return unrecorded
       return csvBufferedStreamResponseFor(req, 
         rows,
         EXPORT_COLUMNS['cogs'],

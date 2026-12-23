@@ -30,6 +30,7 @@ Click the tag filter buttons to show only entries from a specific area:
 | stock | Adjustments, transfers (dispatch and receive), manufacturing production in/out, reservations |
 | sync | WooCommerce, Xero and warehouse synchronisation events |
 | settings | All configuration changes |
+| security | Exports of customer personal data |
 | auth | Sign-ins and refused sign-in attempts, profile updates, password changes and resets, user changes, passkey registration and deletion |
 | import | CSV imports with record counts |
 | manufacturing | Production orders and assembly operations |
@@ -95,6 +96,9 @@ The activity log displays 50 entries per page. Use the pagination controls to na
 
 ### Import
 - CSV imports with counts of records created, updated, and skipped
+
+### Security
+- Exports of customer personal data: who downloaded which export and how many rows (tag `security`, level Warning). If the entry cannot be written, nothing is downloaded
 
 ### System
 - Database reset

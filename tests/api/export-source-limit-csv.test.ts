@@ -8,7 +8,7 @@ import { SourceScanTooLargeError } from '@/lib/security/source-scan-error'
 const limitError = new SourceScanTooLargeError('Report source rows', 50000, { rowCount: 50001 })
 const boom = async () => { throw limitError }
 
-mock.module('@/lib/auth/server', { namedExports: { requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN' } }) } })
+mock.module('@/lib/auth/server', { namedExports: { requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }) } })
 mock.module('@/lib/db', { namedExports: { db: { product: { findMany: async () => [] } } } })
 mock.module('@/lib/security/purchasing-analytics-access', { namedExports: { canAccessPurchasingAnalytics: () => true } })
 mock.module('@/lib/security/finance-analytics-access', { namedExports: { canAccessFinanceAnalytics: () => true } })
@@ -78,7 +78,7 @@ test('stock-position exports return the not-computed CSV for the health reports'
   const { getStockPositionExportResponse } = await import('../../app/api/export/stock-position/route.ts')
   const { InventoryHealthSourceLimitError } = await import('@/lib/domain/inventory/inventory-health-reports')
   const deps = {
-    requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN' } }) as never,
+    requireApiAuth: async () => ({ user: { id: 'u1', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) } }) as never,
     accessDenied: () => null as NextResponse | null,
     getInventoryAgingReport: async () => { throw new InventoryHealthSourceLimitError(50000, 'rows') },
     getDeadStockReport: async () => { throw new InventoryHealthSourceLimitError(50000, 'rows') },
