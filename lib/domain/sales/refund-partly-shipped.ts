@@ -6,6 +6,7 @@ import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirem
 type Reader = {
   shipmentLine: { findMany: (args: never) => Promise<Array<{ lineId: string; productId: string; qty: unknown }>> }
   salesOrderLine: { findMany: (args: never) => Promise<Array<{ id: string; productId: string | null; qty: unknown; fulfillmentRequirements: unknown; product: { type: string } | null }>> }
+  salesOrderRefundLine: { findMany: (args: never) => Promise<Array<{ id: string; bookedUnshippedQty: unknown }>> }
 }
 
 /**
@@ -32,8 +33,18 @@ export async function isOrderPartlyShipped(client: unknown, orderId: string): Pr
       shipped.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: Number(row.qty) })),
     )
     const cancelled = new Map<string, number>()
-    for (const row of await loadNettedRefundLines(client, { refund: { orderId, deletedAt: null } })) {
-      if (row.salesOrderLineId) cancelled.set(row.salesOrderLineId, (cancelled.get(row.salesOrderLineId) ?? 0) + Number(row.qty))
+    const netted = await loadNettedRefundLines(client, { refund: { orderId, deletedAt: null } })
+    // A restock still IN TRANSIT has proven nothing back yet, so netting keeps its returned (shipped) units in the quantity.
+    // Those cancelled nothing: only the units it was booked against as unshipped did (none recorded: ask, the safe side).
+    const inTransit = netted.filter((row) => row.refund.returnInTransit && row.refund.returnWarehouseId && !row.refund.chargeback)
+    const unshippedInTransit = new Map(inTransit.length === 0 ? [] : (await reader.salesOrderRefundLine.findMany({
+      where: { id: { in: inTransit.map((row) => row.id) } },
+      select: { id: true, bookedUnshippedQty: true },
+    } as never)).map((row) => [row.id, Number(row.bookedUnshippedQty ?? 0)]))
+    for (const row of netted) {
+      if (!row.salesOrderLineId) continue
+      const units = Math.min(Number(row.qty), unshippedInTransit.get(row.id) ?? Number.POSITIVE_INFINITY)
+      cancelled.set(row.salesOrderLineId, (cancelled.get(row.salesOrderLineId) ?? 0) + units)
     }
     return lines.some((line) => Number(line.qty) - (cancelled.get(line.id) ?? 0) - (coverage.get(line.id) ?? 0) > 1e-6)
   } catch (error) {

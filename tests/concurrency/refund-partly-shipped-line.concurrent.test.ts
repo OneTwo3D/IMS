@@ -856,3 +856,23 @@ test('several lines: a backordered line books beside a fully allocated one', { s
   })
 })
 
+test('an in-transit return counts nothing as cancelled: the unsent units still make the order partly shipped', { skip }, async () => {
+  await threeShipped({}, async (s) => {
+    const { isOrderPartlyShipped } = await import('@/lib/domain/sales/refund-partly-shipped')
+    const key = 'refund_returns_in_transit_enabled'
+    await s.db.setting.upsert({ where: { key }, create: { key, value: 'true' }, update: { value: 'true' } })
+    try {
+      const transit = { ...(accountingSettings as object), transitAccount: '1220' } as never
+      const first = await s.request(2, { withReturn: true }, transit)
+      assert.equal(first.success && first.accountingWarning, undefined)
+      if (first.success) await s.db.salesOrderRefund.update({ where: { id: first.createdRefund.id }, data: { accountingRetryRequired: false } })
+      assert.equal((await s.db.salesOrderRefund.findFirst({ where: { orderId: s.orderId }, select: { returnInTransit: true } }))?.returnInTransit, true)
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), true)
+      await s.request(2, {}, transit)
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), false, 'the two unsent units are cancelled')
+    } finally {
+      await s.db.setting.deleteMany({ where: { key } })
+    }
+  })
+})
+
