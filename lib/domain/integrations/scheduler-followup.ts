@@ -1,4 +1,5 @@
 import { isHostCronPendingError } from '@/lib/ops/host-cron-constants'
+import { isManualCrontabMessage } from '@/lib/ops/manual-crontab'
 
 /**
  * A CRONTAB RECONCILIATION THAT RUNS AFTER A COMMITTED WRITE IS NOT PART OF THAT WRITE
@@ -48,6 +49,8 @@ export const SCHEDULER_RECOVERY =
 export function schedulerBehindWarning(what: string, error: string): string {
   // Container mode: the settings are saved; host cron is applied by the host, not by this page. A pending state, not a failure.
   if (isHostCronPendingError(error)) return `${what} was SAVED. ${error}`
+  // Hand-maintained crontab: Save & Apply cannot help, and the message already says what to do.
+  if (isManualCrontabMessage(error)) return `${what} was SAVED. ${error}`
   return `${what} was SAVED, but the scheduler could not be updated to match it: ${error} ${SCHEDULER_RECOVERY}`
 }
 

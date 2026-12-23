@@ -14,6 +14,7 @@ import {
   extractOtiBlock,
   isCronSafePath,
   isNoCrontabDiagnostic,
+  listEnabledCronJobs,
   spliceOtiBlock,
   type CrontabSecretRef,
 } from '@/lib/crontab-sync'
@@ -23,6 +24,7 @@ import { isSafePublicBaseUrl } from '@/lib/domain/settings/public-app-url-input'
 import { heartbeatsForCrontabWrite } from '@/lib/ops/cron-heartbeats'
 import { HOST_CRON_PENDING_MESSAGE } from '@/lib/ops/host-cron-constants'
 import { isContainerSchedulerMode } from '@/lib/ops/host-cron'
+import { isCrontabAccessDenied, isManualCrontabMessage, manualCrontabMessage } from '@/lib/ops/manual-crontab'
 import { withCrontabReconcileLock, type HeldCrontabReconcileLock } from '@/lib/crontab-reconcile-lock'
 
 /** How long `crontab -` gets to accept the new file before it is killed and reported as failed. */
@@ -121,12 +123,14 @@ export async function reconcileCrontab(): Promise<CrontabReconcileResult> {
         description: `Crontab synced from scheduled jobs settings (user ${os.userInfo().username})`,
       })
     } else {
+      // A hand-maintained crontab is how that server is set up, not a fault to raise as an error on every save.
+      const manual = isManualCrontabMessage(result.error ?? '')
       await logActivity({
         entityType: 'SYSTEM',
         tag: 'system',
         action: 'crontab_sync',
-        level: 'ERROR',
-        description: `Crontab sync failed: ${result.error}`,
+        level: manual ? 'WARNING' : 'ERROR',
+        description: manual ? `Crontab not changed. ${result.error}` : `Crontab sync failed: ${result.error}`,
       })
     }
 
@@ -166,6 +170,13 @@ export async function readCronJobsAndSettings(): Promise<{ jobs: ReturnType<type
   const settings = new Map(rows.map((r) => [r.key, r.value]))
 
   return { jobs, settings }
+}
+
+/** The switched-on jobs as `Label (schedule)`, for a server whose crontab is edited by hand. Empty when a stored schedule is invalid. */
+export function describeEnabledCronJobs(jobs: ReturnType<typeof getAllCronJobs>, settings: Map<string, string>): string[] {
+  const listed = listEnabledCronJobs({ jobs, settings })
+  if (!listed.ok) return []
+  return listed.entries.map(({ job, schedule }) => `${jobs.find((j) => j.slug === job.slug)?.label ?? job.slug} (${schedule})`)
 }
 
 /**
@@ -208,6 +219,7 @@ async function applyCrontabFromSettings(
   // done the damage, and it is the write that does not happen.
   const read = await readOwnCrontabResult()
   if (!read.resolved) {
+    if (isCrontabAccessDenied(read.reason)) return { success: false, error: manualCrontabMessage(describeEnabledCronJobs(jobs, settings)) }
     return {
       success: false,
       error: `The crontab could not be read, so it was NOT changed: ${read.reason}. `
@@ -218,7 +230,11 @@ async function applyCrontabFromSettings(
   const newCrontab = spliceOtiBlock(read.text, block.lines)
 
   const written = await writeCrontab(newCrontab, lock.fd)
-  if (!written.success) return written
+  if (!written.success) {
+    return isCrontabAccessDenied(written.error ?? '')
+      ? { success: false, error: manualCrontabMessage(describeEnabledCronJobs(jobs, settings)) }
+      : written
+  }
 
   // STILL UNDER THE LOCK, deliberately: a confirmation taken after the exclusion is released is
   // reading a crontab any other writer is free to have replaced, so it could fail over somebody

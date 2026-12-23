@@ -13,6 +13,7 @@ import { ActivityLogRetentionSetting } from '@/components/settings/activity-log-
 import { DataRetentionSetting } from '@/components/settings/data-retention'
 import { DatabaseReset } from '@/components/settings/database-reset'
 import { CronJobsSettings } from '@/components/settings/cron-jobs-settings'
+import { ManualCrontabNotice } from '@/components/settings/manual-crontab-notice'
 import { ReconciliationPackScheduleOptions } from '@/components/settings/reconciliation-pack-schedule-options'
 import { PACK_SCHEDULE_PHASES, PACK_SCHEDULE_PHASE_SETTING, PACK_SCHEDULE_VENDOR_READS_SETTING } from '@/lib/reconciliation-pack/schedule-constants'
 import { parseVendorReadsSetting } from '@/lib/reconciliation-pack/schedule'
@@ -81,6 +82,8 @@ export default async function SystemSettingsPage({
   if (crontabStatus?.hostManaged) {
     // Container mode: host cron is installed by the host, not by this page.
     hostCronNotice = 'Cron runs on the host (container mode). Saving here records the settings only; the host applies them by re-rendering and installing /etc/cron.d/onetwo3d-ims (deploy/README.md, "Cron runs on the host, not in the container").'
+  } else if (crontabStatus?.manualCrontab) {
+    // Nothing for this page to repair: it is shown as a plain notice below, not as a warning to Save & Apply.
   } else if (crontabStatus?.readError) {
     // An unreadable crontab answers NONE of the drift questions below, so none of them are asked.
     crontabWarnings.push(`The crontab for the app user (${crontabStatus.osUser}) could not be read, so whether the managed block is present and current is UNKNOWN — this is not a report that it is missing. ${crontabStatus.readError}.`)
@@ -98,6 +101,8 @@ export default async function SystemSettingsPage({
       crontabWarnings.push(`${crontabStatus.unmanagedCronApiLines} cron line(s) outside the managed block call /api/cron/ endpoints — they duplicate managed jobs and drift on secret rotation. Consolidate them into the managed block.`)
     }
   }
+
+  const manualCrontab = crontabStatus?.manualCrontab
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -160,6 +165,7 @@ export default async function SystemSettingsPage({
             </div>
           )}
           {hostCronNotice && <p className="text-sm text-muted-foreground" role="status">{hostCronNotice}</p>}
+          {manualCrontab && <ManualCrontabNotice jobs={manualCrontab.jobs} />}
           <Card className="p-6">
             <div className="flex items-center gap-2 mb-4">
               <Timer className="h-4 w-4 text-muted-foreground" />
@@ -168,15 +174,18 @@ export default async function SystemSettingsPage({
             <PublicAppUrlSettings
               currentValue={publicAppUrl?.value ?? ''}
               source={publicAppUrl?.source ?? 'none'}
+              manualCrontab={!!manualCrontab}
               suggestedValue={!publicAppUrl?.value ? (suggestedPublicAppUrl ?? '') : ''}
             />
           </Card>
           <Card className="p-6">
             <p className="text-sm text-muted-foreground mb-4">
-              Enable or disable cron jobs and set their frequency. Changes are applied to the
-              system crontab when you save.
+              Enable or disable cron jobs and set their frequency.{' '}
+              {manualCrontab
+                ? 'Saving records your choices here; the server administrator then has to change the crontab.'
+                : 'Changes are applied to the system crontab when you save.'}
             </p>
-            <CronJobsSettings jobs={cronJobs} />
+            <CronJobsSettings jobs={cronJobs} manualCrontab={!!manualCrontab} />
           </Card>
           <Card className="p-6">
             <ReconciliationPackScheduleOptions

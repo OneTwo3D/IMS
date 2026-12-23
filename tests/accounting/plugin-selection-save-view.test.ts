@@ -307,7 +307,10 @@ test('the recovery names a control that actually exists on that page', () => {
   // cannot act on. It survived two rounds because every assertion matched on
   // "Settings → System → Scheduler" and stopped there.
   const schedulerTab = readFileSync(join(process.cwd(), 'components/settings/cron-jobs-settings.tsx'), 'utf8')
-  const controls = [...schedulerTab.matchAll(/<Button[\s\S]{0,200}?>([\s\S]*?)<\/Button>/g)]
+  // The label reads plain Save only where the app cannot change the crontab, and no recovery is given there.
+  const label = "{manualCrontab ? 'Save' : 'Save & Apply'}"
+  assert.ok(schedulerTab.includes(label), 'the button is Save & Apply wherever the recovery is shown')
+  const controls = [...schedulerTab.replace(label, 'Save & Apply').matchAll(/<Button[\s\S]{0,200}?>([\s\S]*?)<\/Button>/g)]
     .map((m) => m[1].replace(/\{[\s\S]*?\}/g, '').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim())
     .filter(Boolean)
 

@@ -14,9 +14,11 @@ type Props = {
   currentValue: string
   source: 'settings' | 'none'
   suggestedValue?: string
+  /** The app cannot change the crontab on this server: saving applies nothing to it. */
+  manualCrontab?: boolean
 }
 
-export function PublicAppUrlSettings({ currentValue, source, suggestedValue }: Props) {
+export function PublicAppUrlSettings({ currentValue, source, suggestedValue, manualCrontab = false }: Props) {
   const [isPending, startTransition] = useTransition()
   const [value, setValue] = useState(currentValue || suggestedValue || '')
   const [saved, setSaved] = useState(false)
@@ -88,7 +90,7 @@ export function PublicAppUrlSettings({ currentValue, source, suggestedValue }: P
       <div className="flex items-center gap-2">
         <Button size="sm" onClick={handleSave} disabled={isPending}>
           {isPending && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
-          Save &amp; Apply
+          {manualCrontab ? 'Save' : 'Save & Apply'}
         </Button>
         {saved && (
           <span className="text-sm text-green-600 flex items-center gap-1">
