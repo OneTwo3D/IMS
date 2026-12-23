@@ -46,6 +46,9 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     await db.returnExpectationLine.deleteMany({ where: { expectation: mine } })
     await db.returnExpectation.deleteMany({ where: mine })
     await db.salesOrderRefund.updateMany({ where: mine, data: { deletedAt: new Date() } })
+    // The invariant check, run by a later test, reports a refund status without refunds and a shipment without an allocation behind it.
+    await db.salesOrder.updateMany({ where: { id: { in: orderIds } }, data: { refundStatus: 'NONE' } })
+    await db.shipment.deleteMany({ where: mine })
     for (const key of SETTINGS) await set(key, before.find((row) => row.key === key)?.value ?? null)
     await fx.restore()
   })
