@@ -1715,16 +1715,16 @@ function refundBookedNothingCameBack(refund: {
 }
 
 /**
- * How many units of a recorded refund line came out of what was still to ship, as the order's shipments see it: the
- * booked number for a refund that brought nothing back, everything for a storefront refund with no return warehouse (and
- * nothing adopted), else none (the goods came back, or the customer keeps shipped ones). A return refund booked before
- * its shipment was journaled records unshipped units in the booking, but it cancelled nothing still to ship.
+ * How many units of a recorded refund line CANCELLED units still to ship, against everything dispatched: the recorded
+ * number for a refund made here that brought nothing back (NULL, a refund older than the column: whatever was left),
+ * everything for a storefront refund with no return warehouse (and nothing adopted), else none (the goods came back, or
+ * the customer keeps shipped ones).
  */
-function toShipUnshippedFirst(
+function cancelledUnshippedFirst(
   refund: { chargeback?: boolean | null; externalRefundId?: number | null; returnWarehouseId?: string | null; inboxAdoptions?: ReadonlyArray<unknown> | null },
-  bookedUnshipped: number,
+  recorded: number | null,
 ): number {
-  if (refundBookedNothingCameBack(refund)) return bookedUnshipped
+  if (refundBookedNothingCameBack(refund)) return recorded ?? Number.POSITIVE_INFINITY
   const storefrontNothingBack = !refund.chargeback && refund.externalRefundId != null && !refund.returnWarehouseId && !(refund.inboxAdoptions?.length)
   return storefrontNothingBack ? Number.POSITIVE_INFINITY : 0
 }
@@ -2980,6 +2980,28 @@ async function stageRefundAccountingReversals(
     const toShipShippedQtyByLine = new Map(remainingShippedQtyByLine)
     const toShipUnshippedQtyByLine = new Map(remainingUnshippedQtyByLine)
 
+    // A THIRD VIEW, FOR ALLOCATED INVENTORY: what has LEFT, journaled or not. Staging above reads journaled shipments only,
+    // but a unit on a dispatched shipment is Group B's to relieve, so no refund takes its allocation basis.
+    const unjournaledDispatched = (await tx.shipment.findMany({
+      where: { orderId: params.orderId, status: 'SHIPPED', shipmentJournalDate: null },
+      select: {
+        status: true,
+        shipmentJournalDate: true,
+        warehouseId: true,
+        cogsRelievedFromInventoryAt: true,
+        lines: { select: { lineId: true, productId: true, qty: true, costLayerSnapshot: true } },
+      },
+    })).filter((shipment) => shipment.status === 'SHIPPED' && !shipment.shipmentJournalDate)
+    const unjournaledRows = unjournaledDispatched.flatMap((shipment) =>
+      shipment.lines.map((line) => ({ lineId: line.lineId, productId: line.productId, qty: refundBoundaryNumber(line.qty) })),
+    )
+    const dispatchedComponentRows = [...shipmentComponentRows, ...unjournaledRows]
+    const dispatchedCoverage = calculateCoverageByLine(requirementsByLine, dispatchedComponentRows)
+    const dispatchedShippedQtyByLine = new Map(lineContexts.map((line) => [line.id, Math.min(line.qty, dispatchedCoverage.get(line.id) ?? 0)]))
+    const dispatchedUnshippedQtyByLine = new Map(lineContexts.map((line) => [line.id, Math.max(0, line.qty - (dispatchedShippedQtyByLine.get(line.id) ?? 0))]))
+    const unshippedAtStart = new Map(dispatchedUnshippedQtyByLine)
+    const linesWithUnjournaledDispatch = new Set(unjournaledRows.map((row) => row.lineId))
+
     for (const priorRefund of orderAccounting?.refunds ?? []) {
       // A chargeback takes the money back for goods the customer keeps: shipped units first, like the booking.
       const priorNothingCameBack = !priorRefund.chargeback
@@ -3006,7 +3028,14 @@ async function stageRefundAccountingReversals(
           toShipShippedQtyByLine,
           toShipUnshippedQtyByLine,
           consumed,
-          booked != null ? toShipUnshippedFirst(priorRefund, booked) : priorNothingCameBack ? Number.POSITIVE_INFINITY : 0,
+          booked != null ? cancelledUnshippedFirst(priorRefund, booked) : priorNothingCameBack ? Number.POSITIVE_INFINITY : 0,
+        )
+        consumeRefundLineQuantity(
+          lineContexts,
+          dispatchedShippedQtyByLine,
+          dispatchedUnshippedQtyByLine,
+          consumed,
+          booked != null ? cancelledUnshippedFirst(priorRefund, booked) : priorNothingCameBack ? Number.POSITIVE_INFINITY : 0,
         )
       }
     }
@@ -3053,6 +3082,30 @@ async function stageRefundAccountingReversals(
             reduceSnapshotByQty(available, entry.qty),
           )
         }
+      }
+    }
+
+    for (const shipment of unjournaledDispatched) {
+      if (shipment.cogsRelievedFromInventoryAt) continue
+      for (const shipmentLine of shipment.lines) {
+        // By quantity, from the rows the snapshot names; a line with no snapshot yet (or units it does not cover) comes off
+        // this line's rows for the component, the shipment's warehouse first.
+        let left = refundBoundaryNumber(shipmentLine.qty)
+        const relieve = (allocationId: string, wanted: number) => {
+          const available = allocationAvailability.get(allocationId)
+          if (!available) return
+          const taken = Math.min(wanted, left, available.reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0))
+          if (!(taken > 0)) return
+          allocationAvailability.set(allocationId, reduceSnapshotByQty(available, taken))
+          left -= taken
+        }
+        for (const entry of parseCostLayerSnapshot(shipmentLine.costLayerSnapshot)) {
+          if (entry.orderAllocationId) relieve(entry.orderAllocationId, refundBoundaryNumber(entry.qty))
+        }
+        const rows = (orderAccounting?.allocations ?? [])
+          .filter((allocation) => allocation.lineId === shipmentLine.lineId && allocation.productId === shipmentLine.productId)
+          .sort((a, b) => Number(b.warehouseId === shipment.warehouseId) - Number(a.warehouseId === shipment.warehouseId))
+        for (const allocation of rows) relieve(allocation.id, left)
       }
     }
 
@@ -3135,10 +3188,11 @@ async function stageRefundAccountingReversals(
       return consumed
     }
 
-    // `keepUnits` (a refund that brought nothing back) limits the take to the pinned basis the line does not still need:
-    // line units left to ship keep theirs for Group B to relieve, and units with no basis at all (backordered, or A2 not
-    // run yet) are booked with no Allocated Inventory relief instead of failing the refund.
-    const consumeAllocationCostForLine = (lineId: string, qty: number, keepUnits?: number): CostLayerSnapshotEntry[] => {
+    // `cancelledUnits` (a refund that brought nothing back, or any refund of a line with dispatched units not yet
+    // journaled) limits the take to the pinned basis the line does not still need: each component keeps what is still to
+    // ship, (ordered less cancelled units) x factor less what has already left, and units with no basis at all
+    // (backordered, or A2 not run yet) are booked with no Allocated Inventory relief instead of failing the refund.
+    const consumeAllocationCostForLine = (lineId: string, qty: number, cancelledUnits?: number): CostLayerSnapshotEntry[] => {
       const matchingAllocations = (orderAccounting?.allocations ?? [])
         .filter((allocation) => allocation.lineId === lineId)
       if (matchingAllocations.length === 0) return []
@@ -3152,12 +3206,17 @@ async function stageRefundAccountingReversals(
       for (const componentProductId of componentProductIds) {
         const factor = factors?.get(componentProductId) ?? 1
         let requestedQty = qty * factor
-        if (keepUnits != null) {
+        if (cancelledUnits != null) {
           const pinned = (orderAccounting?.allocations ?? [])
             .filter((allocation) => allocation.lineId === lineId && allocation.productId === componentProductId)
             .flatMap((allocation) => allocationAvailability.get(allocation.id) ?? [])
             .reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0)
-          requestedQty = Math.min(requestedQty, Math.max(0, pinned - keepUnits * factor))
+          const ordered = lineContexts.find((line) => line.id === lineId)?.qty ?? 0
+          const gone = dispatchedComponentRows
+            .filter((row) => row.lineId === lineId && row.productId === componentProductId)
+            .reduce((sum, row) => sum + row.qty, 0)
+          const stillToShip = Math.max(0, (ordered - cancelledUnits) * factor - gone)
+          requestedQty = Math.min(requestedQty, Math.max(0, pinned - stillToShip))
         }
         let remainingQty = requestedQty
         for (const allocation of orderAccounting?.allocations ?? []) {
@@ -3240,8 +3299,22 @@ async function stageRefundAccountingReversals(
         toShipShippedQtyByLine,
         toShipUnshippedQtyByLine,
         refundLine,
-        bookedRefund ? toShipUnshippedFirst(bookedRefund, unshippedFirst) : unshippedFirst,
+        bookedRefund ? cancelledUnshippedFirst(bookedRefund, unshippedFirst) : unshippedFirst,
       )
+      const dispatchedBefore = [...dispatchedUnshippedQtyByLine.values()].reduce((sum, qty) => sum + qty, 0)
+      consumeRefundLineQuantity(
+        lineContexts,
+        dispatchedShippedQtyByLine,
+        dispatchedUnshippedQtyByLine,
+        refundLine,
+        bookedRefund ? cancelledUnshippedFirst(bookedRefund, unshippedFirst) : unshippedFirst,
+      )
+      // WHAT IS RECORDED is what really had not shipped: the number fixed at creation for a refund that brought nothing
+      // back, else never more than the units it cancelled. The booking may take more from its own unshipped pool (a
+      // dispatched shipment not yet journaled), which is no reason to count those as cancelled.
+      const cancelledNow = dispatchedBefore - [...dispatchedUnshippedQtyByLine.values()].reduce((sum, qty) => sum + qty, 0)
+      const taken = bookedUnshippedByLine.get(refundLine.id) ?? 0
+      bookedUnshippedByLine.set(refundLine.id, nothingCameBack ? unshippedFirst : Math.min(taken, cancelledNow))
 
       const costSnapshot: CostLayerSnapshotEntry[] = []
       for (const lineAllocation of allocation.lineAllocations) {
@@ -3256,10 +3329,13 @@ async function stageRefundAccountingReversals(
           costSnapshot.push(...consumeShipmentCostForLine(lineAllocation.lineId, lineAllocation.shippedQty))
         }
         if (lineAllocation.unshippedQty > 0 && !params.costedShipmentsOnly) {
+          const lineId = lineAllocation.lineId
           costSnapshot.push(...consumeAllocationCostForLine(
-            lineAllocation.lineId,
+            lineId,
             lineAllocation.unshippedQty,
-            nothingCameBack ? remainingUnshippedQtyByLine.get(lineAllocation.lineId) ?? 0 : undefined,
+            nothingCameBack || linesWithUnjournaledDispatch.has(lineId)
+              ? Math.max(0, (unshippedAtStart.get(lineId) ?? 0) - (dispatchedUnshippedQtyByLine.get(lineId) ?? 0))
+              : undefined,
           ))
         }
       }

@@ -189,6 +189,12 @@ had not shipped (then the Unearned sweep cleared Unearned at the time). A storef
 shipped-first, but the "is anything still unshipped" check behind the Unearned sweep keeps counting it as unshipped, as
 before.
 
+**Dispatched units are Group B's.** Staging reads journaled shipments, but a unit on a shipment that is `SHIPPED` and not
+yet journaled has left as well: no refund (made here, from the shop, or a chargeback) takes its allocation basis, so
+Group B relieves it once. A return of such a unit is reversed by Group B's own return credit (DR Inventory / CR COGS in
+the same journal). A dispatched line with no cost on record cannot take a return at all. The recorded
+`booked_unshipped_qty` never counts a dispatched unit.
+
 One ordering still leaves cost in Allocated: a refund made after Group A1 but before Group A2, while the refunded unit's
 reservation is still held. A2 then debits the unit that will never ship. The reservation release that follows a refund
 normally runs first, and A2 then debits only what ships.

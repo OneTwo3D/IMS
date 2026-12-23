@@ -543,7 +543,13 @@ function createClient(state: State): RefundServiceClient {
       }),
     },
     // ACC-H12: an order with no deferral stamp asks whether any of its shipments were costed straight out of Inventory; these have none.
-    shipment: { count: async () => 0 },
+    shipment: {
+      count: async () => 0,
+      // Staging's read of the dispatched shipments Group B has not journaled yet.
+      findMany: async ({ where }: { where: { orderId: string } }) => state.shipments
+        .filter((shipment) => shipment.orderId === where.orderId && shipment.status === 'SHIPPED' && !shipment.shipmentJournalDate)
+        .map((shipment) => ({ warehouseId: null, cogsRelievedFromInventoryAt: null, ...shipment })),
+    },
     // The refund of an order pushed to a warehouse records its operator task in this transaction; these orders have no warehouse link.
     wmsOrderPushLink: { findUnique: async () => null },
     integrationOutbox: {

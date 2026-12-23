@@ -20,7 +20,7 @@ const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
 async function openRig() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
-  const [{ Prisma, PrismaClient }, { PrismaPg }, { createSalesOrderRefund }, { runDailyBatchSync }, { db: appDb }, { trimUnshippedAllocationsForRefundTx }, { applyReturnInboundStockTx }] = await Promise.all([
+  const [{ Prisma, PrismaClient }, { PrismaPg }, { createSalesOrderRefund, retrySalesOrderRefundAccounting }, { runDailyBatchSync }, { db: appDb }, { trimUnshippedAllocationsForRefundTx }, { applyReturnInboundStockTx }] = await Promise.all([
     import('@/app/generated/prisma/client'),
     import('@prisma/adapter-pg'),
     import('@/lib/domain/sales/refund-service'),
@@ -30,7 +30,7 @@ async function openRig() {
     import('@/lib/domain/sales/refund-service'),
   ])
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL!, max: 4 }) })
-  return { Prisma, db, appDb, createSalesOrderRefund, runDailyBatchSync, trimUnshippedAllocationsForRefundTx, applyReturnInboundStockTx }
+  return { Prisma, db, appDb, createSalesOrderRefund, retrySalesOrderRefundAccounting, runDailyBatchSync, trimUnshippedAllocationsForRefundTx, applyReturnInboundStockTx }
 }
 type Rig = Awaited<ReturnType<typeof openRig>>
 
@@ -57,7 +57,7 @@ type Options = {
   status?: 'ALLOCATED' | 'PROCESSING'
   kit?: Part[]
 }
-type RefundOptions = { withReturn?: boolean; storefront?: boolean }
+type RefundOptions = { withReturn?: boolean; storefront?: boolean; chargeback?: boolean }
 
 async function scenario(rig: Rig, options: Options) {
   const { Prisma, db } = rig
@@ -102,33 +102,35 @@ async function scenario(rig: Rig, options: Options) {
     await db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES] } }, data: { status: 'SYNCED' } })
   }
   let shipped = 0
-  const ship = async (units: number, journalable = true) => {
+  const ship = async (units: number, journalable = true, extra: { snapshot?: boolean; onlyPart?: number } = {}) => {
     await db.shipment.create({
       data: {
         orderId: order.id, warehouseId: main.id, status: journalable ? 'SHIPPED' : 'PICKING', shippedAt: journalable ? new Date() : null,
         createdAt: new Date(Date.now() - 60_000 + shipped * 1000),
         lines: {
-          create: parts.map((part) => ({
+          create: parts.filter((_, index) => extra.onlyPart == null || index === extra.onlyPart).map((part) => ({
             lineId, productId: part.productId, qty: D(units * part.factor),
-            costLayerSnapshot: [{ costLayerId: part.layerId, qty: String(units * part.factor), unitCostBase: String(part.unitCost), orderAllocationId: part.allocationId }],
+            costLayerSnapshot: extra.snapshot === false ? [] : [{ costLayerId: part.layerId, qty: String(units * part.factor), unitCostBase: String(part.unitCost), orderAllocationId: part.allocationId }],
           })),
         },
       },
     })
-    shipped += units
+    if (extra.onlyPart == null) shipped += units
     if (!journalable) return
-    for (const part of parts) {
+    // With no snapshot nothing has been consumed yet: Group B does it.
+    for (const part of extra.onlyPart == null && extra.snapshot !== false ? parts : []) {
       await db.costLayer.update({ where: { id: part.layerId }, data: { remainingQty: D((ORDERED - shipped) * part.factor) } })
       await db.stockLevel.update({ where: { productId_warehouseId: { productId: part.productId, warehouseId: main.id } }, data: { quantity: D((ORDERED - shipped) * part.factor), reservedQty: D(Math.max(0, allocated - shipped) * part.factor) } })
     }
   }
-  const request = (qty: number, how: RefundOptions = {}) => rig.createSalesOrderRefund(db, {
+  const request = (qty: number, how: RefundOptions = {}, settings: typeof accountingSettings = accountingSettings) => rig.createSalesOrderRefund(db, {
     orderId: order.id,
     lines: [{ lineId, productId: product.id, description: 'ps', qty, totalBase: qty * 10 }],
     reason: 'Customer refund', creditNotePrefix: `PS${suffix.slice(0, 6)}-`,
     ...(how.withReturn ? { returnWarehouseId: returns.id } : {}),
     ...(how.storefront ? { externalRefundId: ++externalRefundId } : {}),
-    accountingSettings, activeAccountingConnector: 'xero',
+    ...(how.chargeback ? { chargeback: true } : {}),
+    accountingSettings: settings, activeAccountingConnector: 'xero',
   })
   const refund = async (qty: number, how: RefundOptions = {}) => {
     const result = await request(qty, how)
@@ -151,6 +153,34 @@ async function scenario(rig: Rig, options: Options) {
     const net = (code: string) => Math.round(all.filter((l) => l.accountCode === code).reduce((s, l) => s + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
     // Sales: the invoice (CR 50, posted outside these journals), the credit notes, and every journal line on the account.
     return { unearned: net('2100') + 0, allocated: net('1210') + 0, cogs: net('5000') + 0, sales: 50 - creditNotes - net('4000') }
+  }
+  /** Inventory (DR - CR): A2 credits it with what it allocates; a return debits it. */
+  const inventory = async () => {
+    const rows = await db.accountingSyncLog.findMany({ where: { type: { in: [...BATCH_TYPES] } }, select: { payload: true } })
+    const all = [...rows.map((row) => (row.payload as { lines: Line[] }).lines), ...refundJournals].flat()
+    return Math.round(all.filter((l) => l.accountCode === '1200').reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
+  }
+  /** A refund whose accounting staging fails once (the settings cannot be read), to be retried later. */
+  const refundFailingStaging = async (qty: number, how: RefundOptions = {}) => {
+    const broken = new Proxy(accountingSettings as object, {
+      get: (target, key) => { if (key === 'inventoryAccount' || key === 'unearnedRevenueAccount') throw new Error('settings unavailable'); return Reflect.get(target, key) },
+    }) as never
+    const result = await request(qty, how, broken)
+    assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
+    if (!result.success) throw new Error('unreachable')
+    assert.notEqual(result.accountingWarning, undefined, 'the staging failed')
+    creditNotes += qty * 10
+    return result.createdRefund.id
+  }
+  const retry = async (refundId: string) => {
+    const result = await rig.retrySalesOrderRefundAccounting(db, { refundId, accountingSettings, activeAccountingConnector: 'xero' })
+    assert.equal(result.success, true, `retry (${result.success ? '' : result.error})`)
+    if (!result.success) return
+    for (const sync of result.accountingSyncs ?? []) {
+      const lines = (sync.payload as { lines?: Line[] }).lines
+      if (lines && sync.type !== 'CREDIT_NOTE') refundJournals.push(lines)
+    }
+    await db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: false } })
   }
   /** The `bookedUnshippedQty` of each refund line, oldest first. */
   const booked = async () => (await db.salesOrderRefundLine.findMany({ where: { refund: { orderId: order.id } }, orderBy: { refund: { createdAt: 'asc' } }, select: { bookedUnshippedQty: true } }))
@@ -185,7 +215,10 @@ async function scenario(rig: Rig, options: Options) {
   /** A credit note posted outside this rig (a seeded refund). */
   const creditNote = (value: number) => { creditNotes += value }
 
-  return { creditNote, batch, ship, refund, request, balances, booked, restocked, release, clean, db, orderId: order.id, productId: product.id, returnsId: returns.id, parts, rig, lineId }
+  /** A journal posted outside this rig (a seeded refund's). */
+  const posted = (lines: Line[]) => { refundJournals.push(lines) }
+
+  return { posted, inventory, refundFailingStaging, retry, creditNote, batch, ship, refund, request, balances, booked, restocked, release, clean, db, orderId: order.id, productId: product.id, returnsId: returns.id, parts, rig, lineId }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
 
@@ -457,32 +490,159 @@ test('a chargeback keeps the shipped-first booking', { skip }, async () => {
   })
 })
 
-test('refund 1 WITH a return before the shipment is journaled', { skip }, async () => {
-  await withOrder({}, async (s) => {
+// A REFUND MADE AFTER DISPATCH AND BEFORE THE SHIPMENT IS JOURNALED. The units have left: Group B relieves their Allocated
+// Inventory, so no refund may. A returned unit's COGS is reversed (DR Inventory / CR COGS) in the same Group B journal.
+async function dispatchedNotJournaled(dispatched: number, body: (s: Scenario) => Promise<void>, options: Options = {}, snapshot = true) {
+  await withOrder(options, async (s) => {
     await s.batch()
-    await s.ship(3)
+    await s.ship(dispatched, true, { snapshot })
+    await body(s)
+  })
+}
+/** Inventory after A2 moved all 20 to Allocated; a returned unit puts its 4 back. */
+const A2_INVENTORY = -20
+
+for (const [name, how] of [['made in IMS', {}], ['from the shop', { storefront: true }], ['as a chargeback', { chargeback: true }]] as const) {
+  test(`all 5 dispatched, not journaled, a refund ${name} without a return leaves Allocated to Group B`, { skip }, async () => {
+    for (const twice of [false, true]) {
+      if (twice && 'chargeback' in how) continue
+      await dispatchedNotJournaled(5, async (s) => {
+        await s.refund(1, how)
+        if (twice) await s.refund(1, how)
+        assert.deepEqual(await s.booked(), twice ? [0, 0] : [0])
+        await s.batch()
+        await s.batch() // a rerun adds nothing
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 20, sales: twice ? 30 : 40 }, `twice=${twice}`)
+        assert.equal(await s.inventory(), A2_INVENTORY)
+      })
+    }
+  })
+}
+
+for (const [name, how] of [['made in IMS', { withReturn: true }], ['from the shop into the default warehouse', { withReturn: true, storefront: true }]] as const) {
+  test(`all 5 dispatched, not journaled, a refund ${name} WITH a return: one unit back into stock and out of COGS`, { skip }, async () => {
+    await dispatchedNotJournaled(5, async (s) => {
+      await s.refund(1, how)
+      assert.deepEqual(await s.booked(), [0])
+      assert.equal(await s.restocked(), 1)
+      await s.batch()
+      await s.batch()
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 })
+      assert.equal(await s.inventory(), A2_INVENTORY + 4)
+    })
+  })
+}
+
+test('3 of 5 dispatched, not journaled, refund 3 without a return: only the two unshipped units are relieved', { skip }, async () => {
+  await dispatchedNotJournaled(3, async (s) => {
+    await s.refund(3)
+    assert.deepEqual(await s.booked(), [2])
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 12, sales: 20 })
+    assert.equal(await s.inventory(), A2_INVENTORY + 8, 'the two units that will never ship go back out of Allocated')
+  })
+})
+
+test('3 of 5 dispatched, not journaled, refund 1 with a return, then the rest ships', { skip }, async () => {
+  await dispatchedNotJournaled(3, async (s) => {
     await s.refund(1, { withReturn: true })
-    assert.equal(await s.restocked(), 1, 'one whole unit restocked')
+    assert.deepEqual(await s.booked(), [0])
     await s.batch()
-    await s.ship(1)
+    await s.ship(2)
     await s.batch()
-    await s.ship(1)
-    await s.batch()
-    // Allocated ends 4 below zero: a return booked before its shipment is journaled relieves Allocated for a unit that
-    // Group B then relieves again. That ordering behaved so before this change and is not altered by it.
-    assert.deepEqual(await s.balances(), { unearned: 0, allocated: -4, cogs: 16, sales: 40 })
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 })
+    assert.equal(await s.inventory(), A2_INVENTORY + 4)
   })
 })
 
 test('a return before journaling cancels nothing: the next refund without a return still takes both unshipped units', { skip }, async () => {
-  await withOrder({}, async (s) => {
-    await s.batch()
-    await s.ship(3)
+  await dispatchedNotJournaled(3, async (s) => {
     await s.refund(1, { withReturn: true })
     await s.refund(2)
-    assert.equal((await s.booked())[1], 2)
+    assert.deepEqual(await s.booked(), [0, 2])
     await s.batch()
-    assert.deepEqual(await s.balances(), { unearned: 0, allocated: -4, cogs: 8, sales: 20 })
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 8, sales: 20 })
+    assert.equal(await s.inventory(), A2_INVENTORY + 4 + 8)
+  })
+})
+
+for (const withReturn of [false, true]) {
+  test(`staging retried after the batch ran (${withReturn ? 'with' : 'without'} a return): same end state`, { skip }, async () => {
+    await dispatchedNotJournaled(5, async (s) => {
+      const refundId = await s.refundFailingStaging(1, { withReturn })
+      await s.batch()
+      await s.retry(refundId)
+      await s.batch()
+      assert.deepEqual(await s.booked(), [0])
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: withReturn ? 16 : 20, sales: 40 })
+      assert.equal(await s.inventory(), A2_INVENTORY + (withReturn ? 4 : 0))
+    })
+  })
+}
+
+for (const withReturn of [false, true]) {
+  test(`a kit, all dispatched and not journaled, refund 1 ${withReturn ? 'with' : 'without'} a return`, { skip }, async () => {
+    await dispatchedNotJournaled(5, async (s) => {
+      await s.refund(1, { withReturn })
+      assert.deepEqual(await s.booked(), [0])
+      await s.batch()
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: withReturn ? 16 : 20, sales: 40 })
+      assert.equal(await s.inventory(), A2_INVENTORY + (withReturn ? 4 : 0))
+    }, { kit: [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }] })
+  })
+}
+
+test('dispatched with no cost snapshot yet, no return: the units are still left to Group B', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1)
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 20, sales: 40 })
+    assert.equal(await s.inventory(), A2_INVENTORY)
+  }, {}, false)
+})
+
+test('dispatched with no cost on record at all, a return is refused: nothing can value the unit', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    const result = await s.request(1, { withReturn: true })
+    assert.equal(result.success, false)
+    assert.match(String(!result.success && result.error), /cost of the shipped units is not on record/)
+  }, {}, false)
+})
+
+test('an older refund (NULL) that already relieved a dispatched unit is not rewritten, and a new one adds nothing to it', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    const [part] = s.parts
+    await s.db.salesOrderRefund.create({
+      data: {
+        orderId: s.orderId, totalForeign: 10, totalBase: 10, totalsBasis: 'NET', reversalStagingState: 'STAGED', unearnedReversedAmount: 10, allocatedReliefAmount: 4,
+        lines: { create: [{ salesOrderLineId: s.lineId, productId: s.productId, description: 'ps', qty: 1, unitPriceBase: 10, totalBase: 10, costLayerSnapshot: [{ costLayerId: part.layerId, qty: '1', unitCostBase: '4', orderAllocationId: part.allocationId, source: 'allocation' }] }] },
+      },
+    })
+    // What that refund posted and credited.
+    s.creditNote(10)
+    s.posted([{ accountCode: '2100', debit: 10 }, { accountCode: '4000', credit: 10 }, { accountCode: '1200', debit: 4 }, { accountCode: '1210', credit: 4 }])
+    await s.refund(1)
+    assert.deepEqual(await s.booked(), [null, 0])
+    await s.batch()
+    // The 4 the old refund over-relieved stays (Allocated -4, Inventory 4 high); the new one added nothing to it.
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: -4, cogs: 20, sales: 30 })
+    assert.equal(await s.inventory(), A2_INVENTORY + 4)
+  })
+})
+
+test('a kit with one component dispatched and journaled: the refunded kit gives back both components', { skip }, async () => {
+  // Kit of A x1 (cost 2) and B x1 (cost 2); 3 A have shipped, no B.
+  await withOrder({ kit: [{ factor: 1, unitCost: 2 }, { factor: 1, unitCost: 2 }] }, async (s) => {
+    await s.batch()
+    await s.ship(3, true, { onlyPart: 0 })
+    await s.batch()
+    const before = await s.balances()
+    assert.deepEqual(before, { unearned: -50, allocated: 14, cogs: 6, sales: 0 })
+    await s.refund(1)
+    assert.deepEqual(await s.booked(), [1])
+    // Still to ship: one A and four B (10). Sales and Unearned: 10 of the deferral is reversed.
+    assert.deepEqual(await s.balances(), { unearned: -40, allocated: 10, cogs: 6, sales: 0 })
+    assert.equal(await s.inventory(), A2_INVENTORY + 4)
   })
 })
 
