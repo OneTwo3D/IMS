@@ -33,7 +33,7 @@ The date your account was created is shown under your name on your profile (**Jo
 
 ### Scanner PIN
 
-Every internal user (not a Supplier) can set their own scanner PIN under **Set scanner PIN** on the profile page: 6 to 12 digits, not all the same digit and not a straight run. It needs a recent sign-in, signs you out of any scanner, and is recorded in the Activity log. With it you can sign in on any scanner an administrator has paired; you then act with your own role, and what you do is recorded in your name. See [Settings](settings.md#scanners-settings-scanners).
+Every internal user (not a Supplier) can set their own scanner PIN under **Set scanner PIN** on the profile page: 6 to 12 digits, not all the same digit, not a straight run and not a date such as a birthday. After 20 wrong PINs since your last PIN sign-in or PIN set, the PIN is locked: the scanner and your profile page say so, and you set a new one here to sign in again. Setting it needs a recent sign-in, signs you out of any scanner, and is recorded in the Activity log. With it you can sign in on any scanner an administrator has paired; you then act with your own role, and what you do is recorded in your name. See [Settings](settings.md#scanners-settings-scanners).
 
 
 ## Changing Your Password

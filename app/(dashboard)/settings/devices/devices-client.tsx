@@ -18,7 +18,7 @@ type DeviceRow = { id: string; name: string; pairedBy: string; lastSeenAt: strin
 const EXPIRY_REASON = { unused: 'Not used for more than 30 days.', too_old: 'Paired more than 365 days ago.' }
 type Pairing = { code: string; qrDataUrl: string; expiresAt: string }
 
-export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; apiEnabled: boolean }) {
+export function DevicesClient({ devices, apiEnabled, pinLocked }: { devices: DeviceRow[]; apiEnabled: boolean; pinLocked: boolean }) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const { promptReauth, stepUpDialog } = useStepUpReauth()
@@ -168,7 +168,7 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
         </Table>
       </section>
 
-      <ScannerPinForm />
+      <ScannerPinForm locked={pinLocked} />
     </div>
   )
 }

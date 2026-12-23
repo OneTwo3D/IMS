@@ -5,11 +5,11 @@ import QRCode from 'qrcode'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
-import { freshAuthFailureResult, requireAdmin, requireFreshAdmin, requireFreshPermission } from '@/lib/auth/server'
+import { freshAuthFailureResult, requireAdmin, requireFreshAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import { setAuthToken } from '@/lib/auth/token-store'
 import { getPublicAppUrl } from '@/lib/public-app-url'
 import { isPairingIdle, MOBILE_API_VERSION, pairingAgeState, type PairingAgeState } from '@/lib/mobile/device-auth'
-import { validateMobilePin } from '@/lib/mobile/pin-policy'
+import { isMobilePinLocked, validateMobilePin } from '@/lib/mobile/pin-policy'
 import { encodePairingGrant, generatePairingCode, pairingTokenKey, PAIRING_CODE_TTL_MS } from '@/lib/mobile/pairing'
 import { readServiceAccount, SERVICE_ACCOUNT_MESSAGES } from '@/lib/mobile/push/service-account'
 import { forgetPushState } from '@/lib/mobile/push/producer'
@@ -137,6 +137,13 @@ export async function setMobileDeviceRequirePin(id: string, requirePin: boolean)
   }
 }
 
+/** Whether the caller's own scanner PIN is locked, for the pages where they set it. */
+export async function isOwnMobilePinLocked(): Promise<boolean> {
+  const session = await requirePermission('internal')
+  const user = await db.user.findUnique({ where: { id: session.user.id }, select: { mobilePinFailures: true } })
+  return isMobilePinLocked(user?.mobilePinFailures ?? 0)
+}
+
 /**
  * Set the caller's own scanner PIN (the one a scanner paired by them accepts). Only the caller's row is touched, and any
  * operator session on a scanner under the old PIN ends. Never logs the PIN.
@@ -148,7 +155,7 @@ export async function setMobilePin(pin: string): Promise<{ ok: boolean; message?
     if (problem) return { ok: false, message: problem }
     const mobilePinHash = await bcrypt.hash(pin, 12)
     await db.$transaction([
-      db.user.update({ where: { id: session.user.id }, data: { mobilePinHash } }),
+      db.user.update({ where: { id: session.user.id }, data: { mobilePinHash, mobilePinFailures: 0 } }),
       db.mobileDevice.updateMany({
         where: { operatorUserId: session.user.id },
         data: { operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null },
