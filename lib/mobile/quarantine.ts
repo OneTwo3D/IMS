@@ -54,7 +54,7 @@ async function loadStockedSince(warehouseId: string, productIds: string[]): Prom
     SELECT DISTINCT ON (w.pid) w.pid AS "productId", w.at AS since
     FROM walked w
     JOIN stock_levels s ON s."productId" = w.pid AND s."warehouseId" = ${warehouseId}
-    WHERE s.quantity - w.this_and_newer <= 0 AND s.quantity - w.this_and_newer + w.delta > 0
+    WHERE s.quantity > 0 AND s.quantity - w.this_and_newer <= 0 AND s.quantity - w.this_and_newer + w.delta > 0
     ORDER BY w.pid, w.at DESC`
   return new Map(rows.map((row) => [row.productId, row.since]))
 }

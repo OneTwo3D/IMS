@@ -102,7 +102,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 
 - `GET /quarantine` needs the permission `stock_control`; placing and ending a hold need `stock_control.adjust` (the Warehouse role has both). No PIN sign-in. With `quarantine` null it answers `{ warehouse: null, items: [] }`.
 - `items` are the products with stock on hand there, and any with an open hold there (also with nothing left on hand, so that the hold can be ended). Oldest `since` first, `null` last, then by SKU.
-- `since` is when on-hand there last rose from nothing, worked out from the stock movements. `null` when they do not say: stock that came without a movement, or whose older movements have been removed by data retention.
+- `since` is when on-hand there last rose from nothing, worked out from the stock movements. `null` when nothing is on hand, or when they do not say: stock that came without a movement, or whose older movements have been removed by data retention.
 - `available` = on hand - reserved - open holds, never below 0. `holds` are the open ones, oldest first.
 - A hold always has `id`, `qty`, `reason`, `at` (ISO 8601) and `by`, in the list and in the answers of `POST /quarantine/holds`, repeats included. `by` is the name of whoever placed it, and `""` when that user no longer exists.
 - `POST /quarantine/holds`: `qty` at least 0.0001, kept to 4 decimals; `reason` 1 to 200 characters after trimming. `422 refused` when `qty` is more than `available` or there is no quarantine warehouse; `404` for an unknown product.

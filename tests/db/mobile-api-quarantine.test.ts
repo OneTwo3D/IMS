@@ -217,6 +217,7 @@ test('scanner API: quarantine', { skip }, async (t) => {
 
   await t.test('the web pages are not limited; a hold on stock that has gone stays visible and endable', async () => {
     const p = await mkProduct('web', { warehouseId: q.id, qty: 5 })
+    await movement(p.id, 'in', 5, 1)
     const placed = await postHold(holdBody(p.id, 5))
     assert.equal(placed.status, 200)
     const moved = await runAsMobilePrincipal(admin, () =>
