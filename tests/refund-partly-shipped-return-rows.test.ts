@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { buildRefundFallbackReturnRows } from '@/lib/domain/sales/refund-service'
+
+/**
+ * A refund of a PARTLY shipped line returns whole refunded units, not the shipped/ordered fraction of them. Fake client, no database.
+ */
+type Fixture = { ordered: number; shipped: Record<string, number>; factors?: Record<string, number> }
+
+function client({ ordered, shipped, factors }: Fixture) {
+  const productId = factors ? 'K' : 'P'
+  const order = {
+    lines: [{
+      id: 'L', productId, description: 'x', qty: ordered, totalBase: ordered * 10,
+      fulfillmentRequirements: factors
+        ? { version: 1, productId, graphVersion: 0, capturedAt: '2026-01-01T00:00:00.000Z', requirements: Object.entries(factors).map(([id, f]) => ({ productId: id, factor: String(f) })) }
+        : null,
+    }],
+    allocations: [],
+    shipments: [{
+      id: 'S1',
+      lines: Object.entries(shipped).map(([id, qty]) => ({
+        id: `SL-${id}`, lineId: 'L', productId: id, qty, costLayerSnapshot: [{ costLayerId: `cl-${id}`, qty: String(qty), unitCostBase: '4' }],
+      })),
+    }],
+    refunds: [],
+  }
+  return {
+    salesOrder: { findUnique: async () => order },
+    stockMovement: { findMany: async () => [], findUnique: async () => null },
+    costLayer: { findMany: async () => [] },
+    product: { findMany: async () => [] },
+  }
+}
+
+async function rows(fixture: Fixture, qty: number, skipUnshipped: boolean) {
+  const lines = [{ lineId: 'L', productId: fixture.factors ? 'K' : 'P', description: 'x', qty, totalBase: qty * 10, unitPriceBase: 10, lineKind: 'sale' as const }]
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const built = await buildRefundFallbackReturnRows(client(fixture) as any, 'O1', lines as any, undefined, { skipUnshipped })
+  return Object.fromEntries(built.map((row) => [row.productId, row.qty]))
+}
+
+for (const skipUnshipped of [false, true]) {
+  const path = skipUnshipped ? 'storefront' : 'operator'
+  test(`${path}: 3 of 5 shipped, refund 1 returns one whole unit`, async () => {
+    assert.deepEqual(await rows({ ordered: 5, shipped: { P: 3 } }, 1, skipUnshipped), { P: 1 })
+  })
+  test(`${path}: a refund larger than what shipped returns only what shipped`, async () => {
+    assert.deepEqual(await rows({ ordered: 5, shipped: { P: 3 } }, 4, skipUnshipped), { P: 3 })
+  })
+  test(`${path}: a fully shipped line returns the refunded quantity`, async () => {
+    assert.deepEqual(await rows({ ordered: 5, shipped: { P: 5 } }, 2, skipUnshipped), { P: 2 })
+  })
+  test(`${path}: a partly shipped kit returns the pinned recipe per refunded kit`, async () => {
+    assert.deepEqual(await rows({ ordered: 2, shipped: { A: 1, B: 2 }, factors: { A: 1, B: 2 } }, 1, skipUnshipped), { A: 1, B: 2 })
+  })
+  test(`${path}: a fully shipped kit returns the pinned recipe per refunded kit`, async () => {
+    assert.deepEqual(await rows({ ordered: 2, shipped: { A: 2, B: 4 }, factors: { A: 1, B: 2 } }, 1, skipUnshipped), { A: 1, B: 2 })
+  })
+}
