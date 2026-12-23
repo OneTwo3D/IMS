@@ -191,9 +191,14 @@ before.
 
 **Dispatched units are Group B's.** Staging reads journaled shipments, but a unit on a shipment that is `SHIPPED` and not
 yet journaled has left as well: no refund (made here, from the shop, or a chargeback) takes its allocation basis, so
-Group B relieves it once. A return of such a unit is reversed by Group B's own return credit (DR Inventory / CR COGS in
-the same journal). A dispatched line with no cost on record cannot take a return at all. The recorded
-`booked_unshipped_qty` never counts a dispatched unit.
+Group B relieves it once. With `refund_returns_in_transit_enabled` off, a return of such a unit is reversed by Group B's
+own return credit (DR Inventory / CR COGS in the same journal). A dispatched line with no cost on record cannot take a
+return at all. The recorded `booked_unshipped_qty` never counts a dispatched unit.
+
+Two known faults in this window (after dispatch, before the daily batch journals the shipment), both older than the rule
+above. With the setting **on**, that return credit does not happen and the arrival posts nothing for the unit, so its cost
+stays in COGS and Inventory ends below the stock value. With the setting on or off, a **full** refund with no return books
+no COGS at all for what was dispatched. Both need correcting in the ledger where they occur.
 
 The Unearned sweep still asks only about journaled shipments: a refund that brought nothing back counts against what is
 not journaled, however much of it was recorded. So a unit on a pick that is then cancelled does not leave Unearned
