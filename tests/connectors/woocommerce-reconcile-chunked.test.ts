@@ -10,6 +10,7 @@ const CURSOR_KEY = 'wc_stock_daily_reconcile_cursor'
 const VERSION_KEY = 'wc_settings_version'
 const cursorValue = (afterId: string, version = '0') => JSON.stringify({ afterId, version })
 const STAMP_KEY = 'last_wc_stock_daily_reconcile_at'
+const REQUEST_KEY = 'wc_stock_full_pass_requested'
 
 const settings = new Map<string, string>()
 const upserts: string[] = []
@@ -25,7 +26,8 @@ const fakeDb = {
       settings.set(args.where.key, args.update.value)
       return null
     },
-    deleteMany: async (args: { where: { key: string } }) => {
+    deleteMany: async (args: { where: { key: string; value?: string } }) => {
+      if (args.where.value !== undefined && settings.get(args.where.key) !== args.where.value) return { count: 0 }
       deletes.push(args.where.key)
       settings.delete(args.where.key)
       return { count: 1 }
@@ -61,6 +63,7 @@ mock.module('@/lib/connectors/woocommerce/sync/stock-sync', {
       pushCalls.push(args)
       const next = script.shift()
       assert.ok(next, 'the push was called more often than scripted')
+      if (next.requestAfter) { settings.set(REQUEST_KEY, String(next.requestAfter)); delete next.requestAfter }
       if (next.rebindAfter) { settings.set(VERSION_KEY, String(next.rebindAfter)); delete next.rebindAfter }
       return { synced: 0, skipped: 0, errors: [], candidates: 0, matched: 0, unmatched: 0, pushed: false, message: '', unmatchedSkuSample: [], ...next }
     },
@@ -276,4 +279,47 @@ test('the cancellation backstop runs on every pass, even in webhook-primary mode
   const failed = await runWcReconcile()
   assert.equal(backstopCalls, 2)
   assert.deepEqual(failed.cancellations, { errors: ['WooCommerce cancelled orders could not be read'] })
+})
+
+test('a requested full pass runs although the daily stamp is fresh, and clears the request it served', async () => {
+  const { runWcReconcile } = await import('@/lib/connectors/woocommerce/sync/reconcile')
+  reset([done(null)])
+  settings.set(STAMP_KEY, new Date().toISOString())
+  settings.set(REQUEST_KEY, 'r1')
+  await runWcReconcile()
+  assert.deepEqual(pushCalls.map((call) => call.chunk?.afterId), [null])
+  assert.equal(settings.has(REQUEST_KEY), false)
+})
+
+test('a pass that started before the request begins again, and keeps the request on its cursor', async () => {
+  const { runWcReconcile } = await import('@/lib/connectors/woocommerce/sync/reconcile')
+  // The second window is not completed, so the pass is left part-way with its cursor.
+  reset([done('p-150'), { errors: ['lookup failed'], aborted: true }])
+  settings.set(CURSOR_KEY, cursorValue('p-300'))
+  settings.set(REQUEST_KEY, 'r1')
+  await runWcReconcile()
+  assert.equal(pushCalls[0]?.chunk?.afterId, null)
+  assert.equal(settings.get(CURSOR_KEY), JSON.stringify({ afterId: 'p-150', version: '0', request: 'r1' }))
+  assert.equal(settings.get(REQUEST_KEY), 'r1')
+
+  // The next run carries on with that pass rather than starting over, and serves the request.
+  script = [done(null)]
+  pushCalls.length = 0
+  await runWcReconcile()
+  assert.deepEqual(pushCalls.map((call) => call.chunk?.afterId), ['p-150'])
+  assert.equal(settings.has(REQUEST_KEY), false)
+})
+
+test('a request made while a pass runs is not cleared by it, and the next run starts another pass', async () => {
+  const { runWcReconcile } = await import('@/lib/connectors/woocommerce/sync/reconcile')
+  reset([{ ...done(null), requestAfter: 'r2' }])
+  settings.set(REQUEST_KEY, 'r1')
+  await runWcReconcile()
+  assert.equal(settings.get(REQUEST_KEY), 'r2')
+
+  script = [done(null)]
+  pushCalls.length = 0
+  await runWcReconcile()
+  assert.deepEqual(pushCalls.map((call) => call.chunk?.afterId), [null])
+  assert.equal(settings.has(REQUEST_KEY), false)
 })

@@ -10,6 +10,7 @@ import { logActivity } from '@/lib/activity-log'
 import { requireInternalUser, requirePermission } from '@/lib/auth/server'
 import { hasPermission } from '@/lib/permissions'
 import { enqueueStockSync, pushProductMetadata } from '@/lib/shopping'
+import { toDecimal, type DecimalInput } from '@/lib/domain/math/decimal'
 import { toIsoCountryCode } from '@/lib/countries'
 import { invalidateStaleHsProposal } from '@/lib/trade/hs-classification-trigger'
 import { Prisma, ProductType } from '@/app/generated/prisma/client'
@@ -1542,6 +1543,8 @@ export async function saveProductComponents(
     // concurrent saves could each validate and then both commit a cycle. The graph lock makes
     // check-and-write atomic with respect to the graph being checked; see its docstring for
     // why a per-product lock cannot do this.
+    // Set inside the transaction when the save changes what WooCommerce may sell: a KIT's quantity is computed from its recipe.
+    let kitRecipeChanged = false
     const conflict = await db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${COMPONENT_GRAPH_WRITE_LOCK_KEY})`
 
@@ -1601,6 +1604,14 @@ export async function saveProductComponents(
       const componentMutation = { kind: 'components' as const, currentType: current.type }
       const blockers = await findComponentGraphEditBlockers(tx, productId, componentMutation)
       if (blockers.length > 0) return { kind: 'in-flight-sales' as const, blockers }
+
+      // A BOM sells from its own stock rows, so only a KIT is compared (as a set: the order of the lines sells nothing).
+      if (current.type === 'KIT') {
+        const stored = await tx.productComponent.findMany({ where: { productId }, select: { componentId: true, qty: true } })
+        const recipeKey = (lines: Array<{ componentId: string; qty: DecimalInput }>) =>
+          lines.map((line) => `${line.componentId}=${toDecimal(line.qty).toString()}`).sort().join('|')
+        kitRecipeChanged = recipeKey(stored) !== recipeKey(components)
+      }
 
       await tx.productComponent.deleteMany({ where: { productId } })
       if (components.length > 0) {
@@ -1663,6 +1674,16 @@ export async function saveProductComponents(
     }
     if (conflict && typeof conflict === 'object' && conflict.kind === 'in-flight-sales') {
       return { success: false, error: describeComponentGraphEditBlockers(conflict.blockers) }
+    }
+
+    // First after the commit, so a failed lookup or log entry below cannot leave the store on the old quantity.
+    // The kits that contain this one are added by the queue itself. A failure here must not report the committed save as failed.
+    if (kitRecipeChanged) {
+      try {
+        await enqueueStockSync([productId], 'IMS_CHANGE')
+      } catch (syncError) {
+        console.error(syncError)
+      }
     }
 
     const warnings = await findMatchingProductComponentConfigurations(productId, components)

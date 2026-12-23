@@ -1589,6 +1589,22 @@ export async function createWarehouse(
 /** A refusal decided inside the warehouse write transaction (it rolls the transaction back and is returned as the operator's message). */
 class WarehouseSettingsRefusal extends Error {}
 
+/** Whether this warehouse's stock is part of the quantity sent to the store (the filter of `loadStorefrontStockWarehouses`). */
+function countsTowardsStoreStock(warehouse: { syncToStore: boolean; active: boolean; type: string }, conditionCheck: boolean): boolean {
+  return warehouse.syncToStore && warehouse.active && !(conditionCheck && isQuarantineWarehouseType(warehouse.type))
+}
+
+/** After a committed warehouse change. A failure leaves the daily reconcile to correct the store; it never fails the save. */
+async function requestStoreStockPass(): Promise<void> {
+  try {
+    const { requestStockFullPass } = await import('@/lib/shopping')
+    await requestStockFullPass()
+  } catch (error) {
+    unstable_rethrow(error)
+    console.error('[warehouse] could not request a full storefront stock pass', error)
+  }
+}
+
 export async function updateWarehouse(
   id: string,
   input: WarehouseInput
@@ -1614,6 +1630,7 @@ export async function updateWarehouse(
     if (dup && dup.id !== id) return { success: false, error: `Warehouse code "${data.code}" already exists.` }
 
     let leftWithoutDefaultReturn = false
+    let storeStockChanged = false
     const item = await db.$transaction(async (tx) => {
       // THE TYPE CHANGE across the QUARANTINE boundary. An ordinary save (name, flags, address, the same type) takes no lock beyond what it
       // took before: the current type is only READ. Only a save that moves the warehouse into or out of QUARANTINE locks the row, with FOR NO
@@ -1626,8 +1643,9 @@ export async function updateWarehouse(
       //  - Out of QUARANTINE (switch on): refused while it holds stock, which would otherwise become sellable without a decision.
       // A sellable flag on a quarantine warehouse needs no lock: it is refused from the request alone, before this transaction.
       const crossesQuarantine = (type: string | undefined): boolean => type != null && isQuarantineWarehouseType(type) !== isQuarantineWarehouseType(data.type)
-      const before = await tx.warehouse.findUnique({ where: { id }, select: { type: true, defaultReturnWarehouse: true, active: true } })
+      const before = await tx.warehouse.findUnique({ where: { id }, select: { type: true, defaultReturnWarehouse: true, active: true, syncToStore: true } })
       const beforeFlags = before
+      storeStockChanged = before != null && countsTowardsStoreStock(before, conditionCheck) !== countsTowardsStoreStock(data, conditionCheck)
       const goodsInRefusal = await goodsInWarehouseEditRefusal(tx, id, data)
       if (goodsInRefusal) throw new WarehouseSettingsRefusal(goodsInRefusal)
       if (crossesQuarantine(before?.type)) {
@@ -1682,6 +1700,7 @@ export async function updateWarehouse(
         select: warehouseFields,
       })
     })
+    if (storeStockChanged) await requestStoreStockPass()
     const postCommit = await runPostCommit(async () => {
       await logActivity({ entityType: 'SETTING', entityId: id, tag: 'settings', action: 'updated', description: `Updated warehouse: ${data.code} — ${data.name}` })
       if (leftWithoutDefaultReturn) {
@@ -1723,7 +1742,10 @@ export async function deleteWarehouse(
 
     if (hasData) {
       // Deactivate instead of delete
+      const before = await db.warehouse.findUnique({ where: { id }, select: { syncToStore: true, active: true, type: true } })
+      const countedForStore = before != null && countsTowardsStoreStock(before, await readReturnConditionCheckEnabled(db))
       await db.warehouse.update({ where: { id }, data: { active: false } })
+      if (countedForStore) await requestStoreStockPass()
       // BOTH branches commit, so both have a post-commit tail. A rule that only looked after the
       // LAST commit in a function would have seen the delete branch and missed this one.
       const deactivatedPostCommit = await runPostCommit(async () => {

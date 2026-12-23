@@ -179,6 +179,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Pushes product metadata to the storefront through the shopping facade.'),
   d('app/actions/products.ts::bulkDeactivateProducts::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
+  d('app/actions/products.ts::saveProductComponents::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push a kit\'s stock to the storefront after its recipe changes.'),
   d('app/actions/purchase-orders.ts::receivePurchaseOrder::queueAccountingSyncTx#1', 'xero', 'inventory.journals', 'queue-producer', 'required',
     'Queues STOCK_RECEIPT on receipt of a purchase order.'),
   d('app/actions/purchase-orders.ts::receivePurchaseOrder::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',

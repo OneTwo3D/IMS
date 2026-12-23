@@ -6,6 +6,7 @@ import { isWcProductWebhookPrimaryActive, retryFailedWcProductPushes, syncAllWcP
 import { processQueuedWcStockSyncJobs } from './stock-sync-jobs'
 import { queueRefundStockCorrections } from './refund-stock-correction'
 import { pushStockToWc } from './stock-sync'
+import { STOCK_FULL_PASS_REQUEST_KEY } from './stock-full-pass-request'
 
 const ORDER_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000
 const PRODUCT_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -32,15 +33,15 @@ const STOCK_RECONCILE_REQUEST_BUDGET_MS = 20_000
 const PRODUCT_PUSH_RETRY_RESERVE_MS = 3_000
 export const STOCK_RECONCILE_CURSOR_KEY = 'wc_stock_daily_reconcile_cursor'
 
-function formatCursor(afterId: string, version: string): string {
-  return JSON.stringify({ afterId, version })
+function formatCursor(afterId: string, version: string, request: string | null): string {
+  return JSON.stringify({ afterId, version, ...(request === null ? {} : { request }) })
 }
 
-function parseCursor(value: string): { afterId: string; version: string } | null {
+function parseCursor(value: string): { afterId: string; version: string; request: string | null } | null {
   try {
-    const parsed = JSON.parse(value) as { afterId?: unknown; version?: unknown }
+    const parsed = JSON.parse(value) as { afterId?: unknown; version?: unknown; request?: unknown }
     return typeof parsed.afterId === 'string' && parsed.afterId !== '' && typeof parsed.version === 'string'
-      ? { afterId: parsed.afterId, version: parsed.version }
+      ? { afterId: parsed.afterId, version: parsed.version, request: typeof parsed.request === 'string' ? parsed.request : null }
       : null
   } catch {
     return null
@@ -190,9 +191,13 @@ export async function runWcReconcile(): Promise<WcReconcileResult> {
     const versionRow = await db.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY } })
     const settingsVersion = versionRow?.value ?? '0'
     const saved = cursorRow?.value ? parseCursor(cursorRow.value) : null
-    const restartedPass = cursorRow != null && saved?.version !== settingsVersion
+    // A full pass somebody asked for (a warehouse entered or left the storefront stock). A pass that started before the request
+    // begins again, and only the pass carrying the request clears it, so a request made while it runs is served by one more pass.
+    const requestRow = await db.setting.findUnique({ where: { key: STOCK_FULL_PASS_REQUEST_KEY } })
+    const request = requestRow?.value ?? null
+    const restartedPass = cursorRow != null && (saved?.version !== settingsVersion || (request !== null && saved.request !== request))
     let cursor: string | null = restartedPass ? null : (saved?.afterId ?? null)
-    if (reconcileDue || cursor != null || restartedPass) {
+    if (reconcileDue || cursor != null || restartedPass || request !== null) {
       let chunks = 0
       let pushed = 0
       let candidatesTotal = 0
@@ -227,8 +232,8 @@ export async function runWcReconcile(): Promise<WcReconcileResult> {
             cursor = stock.chunk.nextCursor
             await db.setting.upsert({
               where: { key: STOCK_RECONCILE_CURSOR_KEY },
-              create: { key: STOCK_RECONCILE_CURSOR_KEY, value: formatCursor(cursor, settingsVersion) },
-              update: { value: formatCursor(cursor, settingsVersion) },
+              create: { key: STOCK_RECONCILE_CURSOR_KEY, value: formatCursor(cursor, settingsVersion, request) },
+              update: { value: formatCursor(cursor, settingsVersion, request) },
             })
             if (Date.now() - startedAt < STOCK_RECONCILE_REQUEST_BUDGET_MS - PRODUCT_PUSH_RETRY_RESERVE_MS) continue
             results.stock = {
@@ -291,6 +296,8 @@ export async function runWcReconcile(): Promise<WcReconcileResult> {
           const current = await tx.setting.findUnique({ where: { key: WC_SETTINGS_VERSION_KEY } })
           if ((current?.value ?? '0') !== settingsVersion) return false
           await tx.setting.deleteMany({ where: { key: STOCK_RECONCILE_CURSOR_KEY } })
+          // By value: a newer request stays and makes the next run start another pass.
+          if (request !== null) await tx.setting.deleteMany({ where: { key: STOCK_FULL_PASS_REQUEST_KEY, value: request } })
           await tx.setting.upsert({
             where: { key: 'last_wc_stock_daily_reconcile_at' },
             create: { key: 'last_wc_stock_daily_reconcile_at', value: now },
