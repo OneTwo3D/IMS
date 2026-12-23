@@ -62,7 +62,7 @@ import {
 import { scheduleRefundReservationReleaseOutbox, scheduleRefundUnmatchedWarningOutbox, isRefundReleaseEligible, hasUnmatchedSaleRefund } from '@/lib/domain/sales/refund-reservation-release-outbox'
 import { calculateCoverageByLine, type FulfillmentRequirement } from '@/lib/products/fulfillment-coverage'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
-import { lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
+import { hasFulfillmentRequirementSnapshot, lineFulfillmentRequirements } from '@/lib/products/fulfillment-requirement-snapshot'
 import {
   isStockMovementIdempotencyConflict,
   refundInboundMovementKey,
@@ -860,6 +860,7 @@ export async function buildRefundFallbackReturnRows(
           qty: true,
           totalBase: true,
           warrantyReplacement: true,
+          fulfillmentRequirements: true,
         },
       },
       allocations: {
@@ -937,6 +938,24 @@ export async function buildRefundFallbackReturnRows(
     for (const line of shipment.lines) {
       addSourceQty(line.lineId, line.productId, refundBoundaryNumber(line.qty))
     }
+  }
+
+  // HOW MANY COMPONENT UNITS ONE ORDERED UNIT OF A LINE IS: 1 for a plain line, else the line's pinned recipe. NEVER
+  // shipped / ordered: on a partly shipped line that is the fraction shipped, so a refund of one unit returned 0.6 of one.
+  // A component the recipe does not name (the line was shipped from a different one) keeps that ratio, having no factor.
+  const isPlainSource = (line: { productId: string | null }, rows: ReadonlyMap<string, number>) =>
+    rows.size === 1 && line.productId != null && rows.has(line.productId)
+  const unpinnedKitProductIds = order.lines.flatMap((line) => {
+    const rows = sourceRowsByLine.get(line.id)
+    return line.productId && rows && !isPlainSource(line, rows) && !hasFulfillmentRequirementSnapshot(line) ? [line.productId] : []
+  })
+  const unpinnedKitGraph = unpinnedKitProductIds.length > 0
+    ? await loadFulfillmentProductGraph(client, unpinnedKitProductIds)
+    : new Map()
+  const unitsPerLineUnit = (line: (typeof order.lines)[number], rows: ReadonlyMap<string, number>, productId: string): number => {
+    if (isPlainSource(line, rows)) return 1
+    const factor = lineFulfillmentRequirements(line, unpinnedKitGraph).find((r) => r.productId === productId)?.factor.toNumber()
+    return factor != null && factor > 0 ? factor : (rows.get(productId) ?? 0) / refundBoundaryNumber(line.qty)
   }
 
   const priorReturnedByProduct = new Map<string, number>()
@@ -1023,11 +1042,9 @@ export async function buildRefundFallbackReturnRows(
     // refund line's own quantity — is what keeps a part-shipped KIT honest (Codex r2 HIGH B).
     //
     // DOCUMENTED RESIDUAL (Codex r4 HIGH 2, o3d-zvec.27): that record is a stock movement, and movement
-    // retention can delete it. A refund line with no movement on record falls back to the estimate below
-    // (refund qty x shipped components / ordered), which is LOW for successive refunds of a PARTIALLY
-    // shipped KIT, so a later refund could restock a component that never shipped. It needs retention
-    // configured AND a part-shipped kit AND successive refunds; non-kit lines are unaffected because
-    // their estimate is exact. The durable fix is to persist returned component quantities per refund
+    // retention can delete it. A refund line with no movement on record falls back to the estimate below (refund qty x
+    // the line's recipe factor), which assumes every refunded unit came back. That can over-debit (the safe direction)
+    // where a refunded unit had not shipped. The durable fix is to persist returned component quantities per refund
     // line outside retention.
     // o3d-lqcjv: an IN-TRANSIT refund's record is its return document (arrivals book against it, so its quantity already includes what
     // came in): read it instead of the movements, or a later partial refund of a part-shipped kit builds a second expectation for
@@ -1058,9 +1075,8 @@ export async function buildRefundFallbackReturnRows(
         const rows = sourceRowsByLine.get(attributed.id)
         const attributedLineQty = refundBoundaryNumber(attributed.qty)
         if (!rows || attributedLineQty <= 0) continue
-        for (const [productId, rowQty] of rows) {
-          const unitsPerLineUnit = rows.size === 1 && productId === attributed.productId ? 1 : rowQty / attributedLineQty
-          debitAcross([attributed], productId, take * unitsPerLineUnit)
+        for (const productId of rows.keys()) {
+          debitAcross([attributed], productId, take * unitsPerLineUnit(attributed, rows, productId))
         }
       }
     }
@@ -1115,16 +1131,15 @@ export async function buildRefundFallbackReturnRows(
         const allocatedRows = sourceRowsByLine.get(allocated.id)
         const allocatedQty = refundBoundaryNumber(allocated.qty)
         if (!allocatedRows || allocatedRows.size === 0 || allocatedQty <= 0) continue
-        const plain = allocatedRows.size === 1 && allocated.productId != null && allocatedRows.has(allocated.productId)
         // Shipped line units this line can still return: its remaining shipped components / per-unit factor.
         let shippedLineUnits = take
-        for (const [productId, totalQty] of allocatedRows) {
-          const perUnit = plain ? 1 : totalQty / allocatedQty
+        for (const productId of allocatedRows.keys()) {
+          const perUnit = unitsPerLineUnit(allocated, allocatedRows, productId)
           if (!Number.isFinite(perUnit) || perUnit <= 0) continue
           shippedLineUnits = Math.min(shippedLineUnits, Math.max(0, remainingByLineProduct.get(lineProductKey(allocated.id, productId)) ?? 0) / perUnit)
         }
-        for (const [productId, totalQty] of allocatedRows) {
-          const perUnit = plain ? 1 : totalQty / allocatedQty
+        for (const productId of allocatedRows.keys()) {
+          const perUnit = unitsPerLineUnit(allocated, allocatedRows, productId)
           if (!Number.isFinite(perUnit) || perUnit <= 0) continue
           const available = Math.max(0, remainingReturnable.get(productId) ?? 0)
           const lineKey = lineProductKey(allocated.id, productId)
@@ -1147,8 +1162,8 @@ export async function buildRefundFallbackReturnRows(
       )
     }
 
-    return [...sourceRows.entries()].flatMap(([productId, totalQty]) => {
-      const perUnitQty = totalQty / sourceLineQty
+    return [...sourceRows.keys()].flatMap((productId) => {
+      const perUnitQty = unitsPerLineUnit(sourceLine, sourceRows, productId)
       if (!Number.isFinite(perUnitQty) || perUnitQty <= 0) return []
       const rawReturnQty = perUnitQty * line.qty
       const available = Math.max(0, remainingReturnable.get(productId) ?? 0)

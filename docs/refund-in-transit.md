@@ -160,7 +160,17 @@ With the switch on:
 | 2 (built: operator tooling) | The operator write-off, the 30-day alert and the "Returns in transit" panel |
 | 2 (not built) | Early returns auto-clearing when unambiguous (a return before its refund), and the receipts table |
 | 3 | A forced storefront stock push for the refunded products on the refund webhook, behind `wc_stock_sync_enabled` |
-| later | Treating refunded units of a partly shipped line as the **unshipped** ones first (owner-accepted, not built: it changes the shipped/unshipped split that stock, the per-line cap and COGS share, so it needs its own change); the WooCommerce-side restock filter |
+| later | Booking the refunded units of a partly shipped line as the **unshipped** ones first (owner-accepted, not built; see "Refund of a partly shipped line"); the WooCommerce-side restock filter |
+
+## Refund of a partly shipped line
+
+The units that come back are whole refunded units, up to what shipped on that line and no earlier refund returned: one
+unit of a plain line per refunded unit, and the line's pinned recipe for a kit. Refunding 1 of a line with 3 of 5 shipped
+expects (or restocks) 1 unit.
+
+The accounting booking still takes **shipped** units first, while the reservation trim and the warehouse demand take
+**unshipped** units first. So a refund with no return warehouse on a partly shipped line reverses neither the unit's
+Unearned Revenue nor its Allocated Inventory, and both stay standing after the rest ships.
 
 ## Outbound writers
 

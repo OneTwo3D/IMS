@@ -37,6 +37,8 @@ function client(withExpectation: boolean) {
     salesOrder: { findUnique: async () => order },
     stockMovement: { findMany: async () => [], findUnique: async () => null },
     costLayer: { findMany: async () => [] },
+    // The line carries no pinned recipe, so the current graph is read: K is not in it, and the shipped ratio applies.
+    product: { findMany: async () => [] },
   }
 }
 
