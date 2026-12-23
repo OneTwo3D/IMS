@@ -166,6 +166,13 @@ test('scanner API: quarantine', { skip }, async (t) => {
     assert.equal((await postHold(holdBody(p.id, 1, { requestId: moved.requestId }))).status, 409)
     assert.equal((await post({ ...moveBody(p.id, 1), requestId: body.requestId })).status, 409)
 
+    // Whoever placed it is gone: the same five fields, `by` still a string, in the list and on a replay.
+    await db.quarantineHold.update({ where: { id: res.body.hold.id }, data: { createdById: `${run}-deleted` } })
+    const orphan = { ...res.body.hold, by: '' }
+    assert.deepEqual((await itemOf(p.id)).holds, [orphan])
+    assert.deepEqual((await postHold(body)).body.hold, orphan)
+    await db.quarantineHold.update({ where: { id: res.body.hold.id }, data: { createdById: device.user.id } })
+
     assert.equal(await endHold(res.body.hold.id, finance.token), 403)
     assert.equal(await endHold(res.body.hold.id), 204)
     assert.equal(await endHold(res.body.hold.id), 204)
