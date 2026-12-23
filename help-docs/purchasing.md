@@ -271,8 +271,6 @@ When a sales order line has been **pegged** to a line of this purchase order (fr
 
 On an order where **every ordered unit has been received** nothing is dropped, so it is not closed short: the order just ends **Closed** and the message says it was closed with all the units received. If such an order is **Partially Returned** and you press **Cancel PO**, it is closed in the same way.
 
-On an order where **every ordered unit has been received** nothing is dropped, so it is not closed short: the order just ends **Closed** and the message says it was closed with all the units received. If such an order is **Partially Returned** and you press **Cancel PO**, it is closed in the same way.
-
 ### Close short (a part-received order)
 
 Closing or cancelling a part-received order **drops the quantity still due and keeps what you received**:
