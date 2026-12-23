@@ -27,7 +27,8 @@ export async function isOrderPartlyShipped(client: unknown, orderId: string): Pr
     } as never)).filter((line) => line.productId && line.product?.type !== 'NON_INVENTORY')
     const graph = await loadFulfillmentProductGraph(client as never, lines.map((line) => line.productId as string))
     const coverage = calculateCoverageByLine(
-      new Map(lines.map((line) => [line.id, lineFulfillmentRequirements({ id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements }, graph)])),
+      new Map(lines.map((line) => [line.id, lineFulfillmentRequirements({ id: line.id, productId: line.productId, fulfillmentRequirements: line.fulfillmentRequirements }, graph)
+        .map((requirement) => ({ productId: requirement.productId, factor: requirement.factor.toNumber() }))])),
       shipped.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: Number(row.qty) })),
     )
     const cancelled = new Map<string, number>()

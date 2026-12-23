@@ -756,3 +756,15 @@ test('chargeback while 3 units are dispatched and not journaled: deferred by the
     await chargedBack(s, { cogs: 12, unsent: 2 })
   })
 })
+
+test('partly shipped is counted in whole line units, kits included', { skip }, async () => {
+  const kit: Part[] = [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }]
+  for (const options of [{}, { kit }]) {
+    await threeShipped(options, async (s) => {
+      const { isOrderPartlyShipped } = await import('@/lib/domain/sales/refund-partly-shipped')
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), true)
+      await s.ship(2)
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), false)
+    })
+  }
+})
