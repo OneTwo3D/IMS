@@ -40,7 +40,7 @@ export type QuickMoveResult =
   | { ok: true; transferId: string; reference: string; replayed: boolean }
   | { ok: false; code: 'refused' | 'conflict'; message: string }
 
-function makeReference(): string {
+export function makeTransferReference(): string {
   const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, '')
   const rand = Math.random().toString(36).slice(2, 6).toUpperCase()
   return `TRF-${ymd}-${rand}`
@@ -208,7 +208,7 @@ export async function quickMove(
         await claimRequestId(tx, requestKey, 'move')
         const transfer = await tx.stockTransfer.create({
           data: {
-            reference: makeReference(),
+            reference: makeTransferReference(),
             requestKey,
             fromWarehouseId: input.fromWarehouseId,
             toWarehouseId: input.toWarehouseId,

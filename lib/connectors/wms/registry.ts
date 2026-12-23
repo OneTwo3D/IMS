@@ -332,6 +332,7 @@ export const BUILT_IN_WMS_CONNECTOR_REGISTRATIONS: WmsConnectorRegistrations<Wms
           getTransferAsnStates: (transferIds) => m.getMintsoftTransferAsnStates(transferIds),
           createPurchaseOrderAsn: (poId, input) => m.createMintsoftPurchaseOrderAsn(poId, input),
           createTransferAsn: (transferId, input) => m.createMintsoftTransferAsn(transferId, input),
+          transferAsnSendRefusal: async () => (await import('@/lib/connectors/mintsoft/asn-send-refusal')).mintsoftTransferAsnSendRefusal(),
           recheckAsnBookedIn: (externalAsnId) => m.recheckMintsoftAsnBookedIn(externalAsnId),
           closeAsnShort: (externalAsnId, reason, options) => m.closeMintsoftAsnShort(externalAsnId, reason, options),
           retireAsnReservation: (sourceType, asnMapId, reason, options) => sourceType === 'PURCHASE_ORDER'

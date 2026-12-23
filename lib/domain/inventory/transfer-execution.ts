@@ -35,6 +35,9 @@ export const TRANSFER_SELECT = {
   notes: true,
   skipWmsGoodsIn: true,
   skipWmsGoodsInById: true,
+  scannerParcel: true,
+  courier: true,
+  trackingNumber: true,
   dispatchedAt: true,
   completedAt: true,
   createdAt: true,
@@ -208,7 +211,8 @@ export async function dispatchTransferInTx(
   // Conditional status update — only transitions from DRAFT
   const updated = await tx.stockTransfer.updateMany({
     where: { id, status: 'DRAFT' },
-    data: { status: 'IN_TRANSIT', dispatchedAt: new Date() },
+    // A dispatched draft is no longer the scanner's open parcel, whoever dispatched it.
+    data: { status: 'IN_TRANSIT', dispatchedAt: new Date(), parcelOpenKey: null },
   })
   if (updated.count === 0) throw new Error('Transfer was already dispatched')
   return releases

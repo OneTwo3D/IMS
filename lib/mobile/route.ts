@@ -15,6 +15,7 @@ export type MobileErrorCode =
   | 'conflict'
   | 'refused'
   | 'already_in_stock'
+  | 'changed'
   | 'not_on_order'
   | 'unsupported_version'
   | 'rate_limited'

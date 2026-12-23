@@ -22,6 +22,7 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 | 403 | `pin_required`, `forbidden` | Sign in with the PIN; or the role may not do this |
 | 404 | `not_found` | No such thing, or the API is off |
 | 409 | `conflict` | The `requestId` was already used for a different request; or the barcode belongs to another product |
+| 409 | `changed` | Parcel writes only: what was shown is no longer so. Nothing was done; fetch `GET /parcel` again |
 | 409 | `pin_not_required` | PIN sign-in on a scanner that does not ask for one |
 | 422 | `already_in_stock` | `POST /returns` only: units are already booked back into stock (by a refund, or by an arrival into another warehouse). Nothing was booked |
 | 422 | `not_on_order` | `POST /returns` only: not on the order, or more than is still out. Nothing was booked; `confirmExtra: true` books it |
@@ -32,7 +33,7 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`, and the three parcel writes) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
@@ -47,6 +48,8 @@ A repeated `POST /counts` answers with the count it made (its current `lines` an
 A repeated `POST /quarantine/holds` must name the same `productId`, `qty` and `reason`; it answers the hold it placed, also when that has ended since. It does no follow-up work.
 
 A repeated `POST /returns` must name the same `orderId`, `rma` and lines (products, quantities, `reasonId`s; `confirmExtra` is not compared); it answers the same lines, books nothing and queues the store stock sync again unless writes are refused just then.
+
+A repeated `POST /parcel/dispatch` must name the same `parcelId`, lines, `carrier` and `trackingNumber`; it answers the same `reference` with the present state of the notice, moves nothing and never starts a notice. A parcel line save and a notice retry are not remembered by `requestId`: see [Parcel to the 3PL](#parcel-to-the-3pl).
 
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
 
@@ -82,6 +85,10 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
 | `GET /counts/:id` | | `CountDetail` |
 | `PUT /counts/:id/lines/:productId` | `{ requestId, qty }` | `{ requestId, qty, matches: boolean }` |
+| `GET /parcel` | | `ParcelView`, see [Parcel to the 3PL](#parcel-to-the-3pl) |
+| `PUT /parcel/lines/:productId` | `{ requestId, qty, expectedQty }` | `{ requestId, qty }` |
+| `POST /parcel/dispatch` | `{ requestId, parcelId, lines: [{ productId, qty }], carrier?, trackingNumber? }` | `{ requestId, reference, notice, message }` |
+| `POST /parcel/:id/notice` | `{ requestId }` | `{ requestId, notice, message }` |
 
 `lookup` searches barcode, then SKU, then MPN, and returns the first kind that matches. A 12-digit UPC-A code and its 13-digit EAN-13 form are the same barcode.
 
@@ -136,6 +143,33 @@ type ReturnOrder = {
 - `DELETE /quarantine/holds/:id` ends the hold (it is kept as history) and answers `204`, also when it is already ended or unknown.
 
 **What a hold limits.** A hold reserves nothing, and counts only while its warehouse is of type quarantine. A `POST /moves` out of the warehouse, a move or a write-off, is `422 refused` when `qty` is more than on hand - reserved - open holds. The check is made in the booking transaction, under the stock lock that placing a hold takes. A repeat of a move already booked answers as before, whatever is on hold. Nothing else is limited: not the IMS web pages, not transfers or orders, and not `POST /adjustments`. After such a change the holds stay and `available` is 0.
+
+## Parcel to the 3PL
+
+Stock sent from the Restock warehouse to the 3PL. A parcel is an ordinary IMS stock transfer marked as a scanner parcel; there is at most one open parcel per pair of warehouses. Drafts made in the IMS pages are never picked up. All four addresses need the permission `stock_control.transfer` (`403 forbidden`; the Warehouse role has it) and no PIN sign-in. No response carries a cost, price or customer data.
+
+`GET /meta` has `parcel: { from, to } | null`. It is `null` when the role may not transfer; when there is not exactly one active Restock warehouse that the IMS runs itself, or not exactly one connected 3PL warehouse of the active connector; or when this IMS would not send a goods-in notice (connector off or without the capability, writes to it not permitted or held, public app URL or webhook secret missing). While it is `null`, `GET /parcel` answers `{ parcel: null, stock: [], sent }` and `PUT` and dispatch are `422 refused` "Sending parcels to the 3PL is not available on this IMS.".
+
+- `parcel` is the open parcel's `lines`, or `null` while it has none.
+- `stock` lists, by SKU, the products with more on hand in Restock than is in the parcel. `qty` is on hand; `available` is on hand - reserved - in the parcel, never below 0.
+- `sent` holds the last 5 dispatched scanner parcels (in transit or received), and every older one still in transit without a confirmed notice, newest first. `message` is `null` when `notice` is `SENT`.
+- `notice` is `SENT` only when the IMS holds a notice the 3PL has confirmed. `MISSING` means **not confirmed**: the 3PL may or may not have it. Show it as "Notice not confirmed".
+
+**`PUT /parcel/lines/:productId`** sets the product's new total in the parcel (0 takes it out). `expectedQty` is the figure the operator was shown. In this order: the parcel already holds `qty`: `200`, nothing written; it does not hold `expectedQty`: `409 changed`; otherwise it is set. The first line makes the draft. The `requestId` is echoed, not stored, so a late repeat of a save whose parcel has since been sent adds to a new parcel. Refusals:
+
+- `400 invalid`: a negative figure or a malformed body.
+- `404 not_found`: unknown product.
+- `422 refused`: a fraction ("The 3PL takes whole units only."); and, only when putting more in: an archived product, a product not linked to a 3PL product (named), or less free in Restock than `qty` (named). Taking units out is always allowed.
+
+**`POST /parcel/dispatch`** sends the parcel as shown: it dispatches the transfer and then asks for the goods-in notice (one parcel; the carrier as sent). `lines` must be every product of the parcel with its total. `carrier` at most 60 and `trackingNumber` at most 100 characters after trimming; empty means none. Once the stock has left the answer is `200`, also when the notice failed (`notice: "MISSING"` with `message`). Refusals, after each of which nothing has moved:
+
+- `400 invalid`: no lines, a quantity not above 0, or a text too long.
+- `404 not_found`: no transfer with that `parcelId`.
+- `409 changed`: the parcel is not the open draft any more (sent, cancelled or altered in the IMS), or `lines` differ from it.
+- `409 conflict`: the `requestId` was used for other content or another kind of write.
+- `422 refused`: the parcel is empty; it is set to "Book only, no goods-in notice" in the IMS; a fraction (entered in the IMS pages); a product not linked to a 3PL product; less on hand in Restock than the parcel holds; a unit reserved for an order (release it in the IMS first; the scanner releases nothing); and any refusal of the transfer dispatch itself, with its text.
+
+**`POST /parcel/:id/notice`** tries a missing notice again. A confirmed one answers `SENT` and sends nothing. Otherwise `200` with `MISSING` and `message` when the IMS may not send just now, the 3PL refuses, or an attempt is running or did not finish; a parcel not yet sent answers `MISSING` "This parcel has not been sent yet.". `404 not_found` for a transfer that is not a scanner parcel. A notice is never sent twice: every attempt first looks for an earlier one at the 3PL.
 
 ## Changing a product's stock
 
@@ -222,6 +256,7 @@ type Meta = {
   quarantine: { id: string; code: string; name: string } | null
   returns: boolean
   returnReasons: { id: string; name: string }[]
+  parcel: { from: CountWarehouse; to: CountWarehouse } | null
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: 'REDUCES' | 'ADDS' | 'BOTH' }[]
 }
@@ -231,6 +266,12 @@ type QuarantineItem = {
 }
 type QuarantineHold = { id: string; qty: string; reason: string; at: string; by: string }
 type CountWarehouse = { id: string; code: string; name: string }
+type ParcelItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string }
+type ParcelView = {
+  parcel: { id: string; reference: string; lines: ParcelItem[] } | null
+  stock: (ParcelItem & { available: string })[]
+  sent: { id: string; reference: string; dispatchedAt: string; units: string; notice: 'SENT' | 'MISSING'; message: string | null }[]
+}
 type CountSummary = {
   id: string; reference: string; warehouse: CountWarehouse; kind: 'ROLLING' | 'WHOLE' | 'CHOSEN'
   createdAt: string; lines: number; counted: number

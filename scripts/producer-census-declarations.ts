@@ -277,6 +277,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push this product\'s stock to the storefront after a single stock adjustment (also on a repeat of it).'),
   d('lib/domain/inventory/quick-move.ts::runQuickMoveFollowUps::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
+  d('lib/mobile/parcel.ts::dispatchFollowUps::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push the parcel products\' stock to the storefront after a scanner parcel is dispatched (also on a repeat of it).'),
   d('app/api/mobile/v1/returns/route.ts::pushStock::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push the returned products\' stock to the storefront after a scanned return (also on a repeat of it).'),
   d('app/actions/returns-in-transit.ts::pushArrivalStock::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
