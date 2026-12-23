@@ -6,7 +6,7 @@ import test, { mock } from 'node:test'
 /**
  * SCANNER API, RETURNS BY RMA, against a real database (app/api/mobile/v1/returns).
  *
- * One returns-inbox row per product, restocked into goods-in by the returns inbox's own transaction body, all products or none, once per request
+ * One returns-inbox row per product and reason, restocked into goods-in by the returns inbox's own transaction body, all products or none, once per request
  * id; a unit a refund already restocked is never booked again, whichever way round the refund and the scan happen. GATED on RUN_DB_RETENTION_TESTS.
  */
 const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
@@ -22,13 +22,14 @@ const SETTINGS = ['goods_in_warehouse_id', 'scanned_return_adjustment_reason_id'
 test('scanner API: returns by RMA', { skip }, async (t) => {
   const { mobileFixtures } = await import('../helpers/mobile-api-fixtures.ts')
   const fx = await mobileFixtures()
-  const { db, run, call, mkDevice, mkWarehouse, mkProduct, qtyAt } = fx
+  const { db, run, call, mkDevice, signIn, mkWarehouse, mkProduct, qtyAt } = fx
   const { Prisma } = await import('@/app/generated/prisma/client')
   const meta = await import('../../app/api/mobile/v1/meta/route.ts')
   const returns = await import('../../app/api/mobile/v1/returns/route.ts')
   const lookup = await import('../../app/api/mobile/v1/returns/order/route.ts')
   const moves = await import('../../app/api/mobile/v1/moves/route.ts')
   const { createSalesOrderRefund } = await import('@/lib/domain/sales/refund-service')
+  const { getPermissions } = await import('@/lib/permissions')
 
   const device = await mkDevice({ requirePin: false })
   const before = await db.setting.findMany({ where: { key: { in: SETTINGS } } })
@@ -189,7 +190,7 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     assert.equal((await post(body(legacy, [[part.id, 6]]))).status, 200)
   })
 
-  await t.test('books one inbox row per product into goods-in, once per request id', async () => {
+  await t.test('books one inbox row per product and reason into goods-in, once per request id', async () => {
     const a = await stocked('a')
     const b = await stocked('b')
     const order = await mkOrder([{ productId: a.id, qty: 2 }, { productId: b.id, qty: 1 }])
@@ -202,8 +203,8 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     assert.deepEqual([await qtyAt(a.id, goodsIn.id), await qtyAt(b.id, goodsIn.id)], [2, 1])
     const rows = await rowsOf(order.id)
     assert.deepEqual(rows.map((r) => [r.connector, r.externalReturnId, r.status, r.reference, r.reason, r.warehouseId]), [
-      ['cambridge-scan', `${request.requestId}:${a.id}`, 'RESTOCKED', request.rma, why.name, goodsIn.id],
-      ['cambridge-scan', `${request.requestId}:${b.id}`, 'RESTOCKED', request.rma, why.name, goodsIn.id],
+      ['cambridge-scan', `${request.requestId}:${a.id}:${why.id}`, 'RESTOCKED', request.rma, why.name, goodsIn.id],
+      ['cambridge-scan', `${request.requestId}:${b.id}:${why.id}`, 'RESTOCKED', request.rma, why.name, goodsIn.id],
     ])
     assert.ok(stockSyncs.some((ids) => ids.includes(a.id) && ids.includes(b.id)))
     assert.equal((await lineOf(order, a.id)).returned, '2')
@@ -228,11 +229,110 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     assert.equal((await call(moves.POST, device.token, { body: moved })).status, 200)
     assert.deepEqual(refusal(await post({ ...body(order, [[a.id, 1]], { confirmExtra: true }), requestId: moved.requestId })), [409, 'conflict'])
 
-    const twice = await post(body(order, [[a.id, 1], [a.id, 1]]))
-    assert.deepEqual(refusal(twice), [422, 'refused'])
-    assert.match(twice.body.error.message, /listed twice/)
     const wrong = await post({ ...body(order, [[a.id, 1]]), rma: 'RMA1' })
     assert.deepEqual(refusal(wrong), [422, 'refused'])
+  })
+
+  /** Lines with their own reason: [productId, qty, reasonId]. */
+  const reasoned = (order: Order, lines: Array<[string, number, string]>, extra: Record<string, unknown> = {}) =>
+    ({ ...body(order, [], extra), lines: lines.map(([productId, qty, reasonId]) => ({ productId, qty, reasonId })) })
+  const rowFacts = async (orderId: string) => (await db.wmsReturnsInbox.findMany({ where: { orderId } }))
+    .map((r) => [r.reason, new Prisma.Decimal(r.qty!).toString(), r.status]).sort()
+
+  await t.test('two reasons on one product: a row each, exact duplicates merged, a repeat in any order, judged on the sum', async () => {
+    const a = await stocked('reasons')
+    const order = await mkOrder([{ productId: a.id, qty: 4 }])
+    // 5 out of 4: each line alone fits, the sum does not. Nothing is left behind, not even the request id.
+    const over = reasoned(order, [[a.id, 3, why.id], [a.id, 2, other.id]])
+    const res = await post(over)
+    assert.deepEqual(refusal(res), [422, 'not_on_order'])
+    assert.ok(res.body.error.message.includes(`1 x ${a.sku}`), res.body.error.message)
+    assert.equal((await rowsOf(order.id)).length, 0)
+    const move = { requestId: over.requestId, productId: a.id, qty: 1, fromWarehouseId: main.id, toWarehouseId: quarantine.id }
+    assert.equal((await call(moves.POST, device.token, { body: move })).status, 200)
+
+    const request = reasoned(order, [[a.id, 1, why.id], [a.id, 1, other.id], [a.id, 2, why.id]])
+    const booked = await post(request)
+    assert.equal(booked.status, 200, JSON.stringify(booked.body))
+    assert.deepEqual(booked.body.lines, [{ productId: a.id, qty: '4' }])
+    assert.deepEqual(await rowFacts(order.id), [[why.name, '3', 'RESTOCKED'], [other.name, '1', 'RESTOCKED']])
+    assert.equal(await qtyAt(a.id, goodsIn.id), 4)
+    // The same content, merged and the other way round, is the same request.
+    assert.deepEqual((await post({ ...request, lines: [{ productId: a.id, qty: 1, reasonId: other.id }, { productId: a.id, qty: 3, reasonId: why.id }] })).body, booked.body)
+    // The same sum split differently over the reasons is not.
+    assert.deepEqual(refusal(await post({ ...request, lines: [{ productId: a.id, qty: 2, reasonId: other.id }, { productId: a.id, qty: 2, reasonId: why.id }] })), [409, 'conflict'])
+    assert.equal(await qtyAt(a.id, goodsIn.id), 4)
+  })
+
+  for (const [name, first, second] of [['the refund covers less than one line', 2, 1], ['the refund covers more than one line', 1, 2]] as const) {
+    await t.test(`two reasons, a return expectation for part of the sum (${name}): all of it is booked, the expectation once`, async () => {
+      await set('refund_returns_in_transit_enabled', 'true')
+      const a = await stocked(`expect-${first}`)
+      const order = await mkOrder([{ productId: a.id, qty: 4 }])
+      const units = first === 2 ? 1 : 2
+      await refund(order, a.id, units, quarantine.id)
+      const res = await post(reasoned(order, [[a.id, first, why.id], [a.id, second, other.id]]))
+      assert.equal(res.status, 200, JSON.stringify(res.body))
+      const expectation = await db.returnExpectation.findFirstOrThrow({ where: { orderId: order.id }, include: { lines: true } })
+      assert.deepEqual([expectation.status, new Prisma.Decimal(expectation.lines[0].qtyReceived).toString()], ['RECEIVED', String(units)])
+      assert.deepEqual([await qtyAt(a.id, goodsIn.id), await qtyAt(a.id, quarantine.id)], [3, 0])
+      const line = await lineOf(order, a.id)
+      assert.deepEqual([line.returned, line.restockedByRefund], ['3', '0'])
+      await set('refund_returns_in_transit_enabled', null)
+    })
+  }
+
+  await t.test('two reasons, a refund that restocked part of the sum: already in stock by exactly that, nothing left behind', async () => {
+    await set('refund_returns_in_transit_enabled', null)
+    for (const refunded of [1, 2]) {
+      const a = await stocked(`sum-${refunded}`)
+      const order = await mkOrder([{ productId: a.id, qty: 3 }])
+      await refund(order, a.id, refunded, quarantine.id)
+      // 2 reasons of 1 and 2 units, over a refund of `refunded`: the units covered are counted once over both.
+      for (const confirmExtra of [false, true]) {
+        const res = await post(reasoned(order, [[a.id, 1, why.id], [a.id, 2, other.id]], { confirmExtra }))
+        assert.deepEqual(refusal(res), [422, 'already_in_stock'], JSON.stringify(res.body))
+        assert.ok(res.body.error.message.includes(`${refunded} x ${a.sku}`), res.body.error.message)
+      }
+      assert.equal((await rowsOf(order.id)).length, 0)
+      assert.equal(await qtyAt(a.id, goodsIn.id), 0)
+    }
+  })
+
+  await t.test('confirming an extra is a stock change: PIN while the scanner asks for one, and the adjust permission', async () => {
+    const a = await stocked('guard')
+    const order = await mkOrder([{ productId: a.id, qty: 1 }])
+    const scanner = await mkDevice()
+    const extra = body(order, [[a.id, 2]], { confirmExtra: true })
+    assert.deepEqual(refusal(await post(extra, scanner.token)), [403, 'pin_required'])
+    assert.equal((await rowsOf(order.id)).length, 0)
+
+    // No role today has one permission without the other, so take it from the scanner's role for the length of the call.
+    const granted = getPermissions('WAREHOUSE')
+    granted.delete('stock_control.adjust')
+    try {
+      assert.deepEqual(refusal(await post(extra)), [403, 'forbidden'])
+      assert.equal((await rowsOf(order.id)).length, 0)
+      assert.equal(await qtyAt(a.id, goodsIn.id), 0)
+    } finally {
+      granted.add('stock_control.adjust')
+    }
+
+    // An ordinary return needs no PIN.
+    assert.equal((await post(body(order, [[a.id, 1]]), scanner.token)).status, 200)
+    await signIn(scanner.deviceId, scanner.user.id)
+    const booked = await post(extra, scanner.token)
+    assert.equal(booked.status, 200, JSON.stringify(booked.body))
+    assert.equal(await qtyAt(a.id, goodsIn.id), 3)
+    // The repeat of a booked request is answered before the PIN and the permission are asked about.
+    await signIn(scanner.deviceId, scanner.user.id, 24 * 60 * 60_000)
+    granted.delete('stock_control.adjust')
+    try {
+      assert.deepEqual((await post(extra, scanner.token)).body, booked.body)
+    } finally {
+      granted.add('stock_control.adjust')
+    }
+    assert.equal(await qtyAt(a.id, goodsIn.id), 3)
   })
 
   await t.test('not_on_order books nothing; confirmed, it books and raises one task', async () => {

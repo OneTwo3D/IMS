@@ -5,13 +5,26 @@ import { db } from '@/lib/db'
 import { bookScannedReturn, ScannedReturnExistsError } from '@/lib/domain/inventory/scanned-return-booking'
 import { RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
 import { getScannedReturnSetup } from '@/lib/domain/inventory/scanned-return-setup'
-import { SCANNED_RETURN_CONNECTOR, scannedReturnIdPrefix } from '@/lib/domain/inventory/scanned-return-source'
-import { toDecimal } from '@/lib/domain/math/decimal'
+import { SCANNED_RETURN_CONNECTOR, scannedReturnIdPrefix, scannedReturnLineKey } from '@/lib/domain/inventory/scanned-return-source'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { SCANNED_ORDER_SELECT, shopOrderNumber, shopOrderNumberFromRma } from '@/lib/domain/sales/scanned-return-order'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
 import { MobileApiError, mobileRoute } from '@/lib/mobile/route'
 
 export const dynamic = 'force-dynamic'
+
+type Line = { productId: string; qty: number; reasonId: string }
+
+/** A product may come in several lines, one per reason; lines with the same product AND reason are one. */
+function mergeSameReason(lines: Line[]): Line[] {
+  const merged = new Map<string, Line>()
+  for (const line of lines) {
+    const key = scannedReturnLineKey(line.productId, line.reasonId)
+    const known = merged.get(key)
+    merged.set(key, known ? { ...known, qty: toDecimal(known.qty).add(toDecimal(line.qty)).toNumber() } : line)
+  }
+  return [...merged.values()]
+}
 
 const bodySchema = z.object({
   requestId: z.uuid(),
@@ -22,16 +35,18 @@ const bodySchema = z.object({
     // The returns inbox keeps 4 decimals.
     qty: z.number().min(0.0001).max(10_000_000).refine((value) => toDecimal(value).decimalPlaces() <= 4),
     reasonId: z.string().min(1).max(64),
-  })).min(1).max(100),
+  })).min(1).max(100).transform(mergeSameReason),
   confirmExtra: z.boolean().optional(),
 })
 
 type Input = z.infer<typeof bodySchema>
 
-const answer = (input: Input) => ({
-  requestId: input.requestId,
-  lines: input.lines.map((line) => ({ productId: line.productId, qty: toDecimal(line.qty).toString() })),
-})
+/** One line per product, whatever reasons it came back for. */
+function answer(input: Input) {
+  const totals = new Map<string, Decimal>()
+  for (const line of input.lines) totals.set(line.productId, (totals.get(line.productId) ?? toDecimal(0)).add(toDecimal(line.qty)))
+  return { requestId: input.requestId, lines: [...totals].map(([productId, qty]) => ({ productId, qty: qty.toString() })) }
+}
 
 /** The store's stock figures catch up after a booking; a failure here never turns a booked return into an error. */
 async function pushStock(productIds: string[]) {
@@ -46,27 +61,27 @@ async function pushStock(productIds: string[]) {
 /** POST /returns: book what came back on an order into goods-in. No refund is made and no customer is told. */
 export const POST = mobileRoute<Record<string, never>, Input>(
   {
+    // Confirming extra units adds stock that was never on the order, so it is guarded like a stock change; an ordinary return needs no PIN.
+    operator: (input) => input.confirmExtra === true,
     write: {
       maxBytes: 32_768,
       parse: (body) => bodySchema.parse(body),
       committed: async (input, _ctx, _params, { writesAllowed }) => {
         const rows = await db.wmsReturnsInbox.findMany({
           where: { connector: SCANNED_RETURN_CONNECTOR, externalReturnId: { startsWith: scannedReturnIdPrefix(input.requestId) } },
-          select: { orderId: true, productId: true, qty: true, reference: true, rawPayload: true },
+          select: { externalReturnId: true, orderId: true, qty: true, reference: true },
         })
         if (rows.length === 0) {
           await assertRequestIdUnusedElsewhere(input.requestId, 'return')
           return null
         }
-        const byProduct = new Map(rows.map((row) => [row.productId, row]))
+        // Per product and reason (both are in the external id, which an erasure keeps), whatever order the lines come in.
+        const byId = new Map(rows.map((row) => [row.externalReturnId, row]))
         const same = rows.length === input.lines.length && input.lines.every((line) => {
-          const row = byProduct.get(line.productId)
+          const row = byId.get(`${scannedReturnIdPrefix(input.requestId)}${scannedReturnLineKey(line.productId, line.reasonId)}`)
           if (!row?.qty || !toDecimal(row.qty).eq(toDecimal(line.qty))) return false
           if (row.orderId !== null && row.orderId !== input.orderId) return false
-          if (row.reference !== input.rma) return false
-          // Absent once an erasure has cleared the row.
-          const reasonId = (row.rawPayload as { reasonId?: unknown } | null)?.reasonId
-          return reasonId === undefined || reasonId === line.reasonId
+          return row.reference === input.rma
         })
         if (!same) throw requestIdConflict()
         if (writesAllowed) await pushStock(input.lines.map((line) => line.productId))
@@ -76,10 +91,7 @@ export const POST = mobileRoute<Record<string, never>, Input>(
   },
   async (_req, ctx, _params, input) => {
     await requirePermission('purchasing.receive')
-    if (new Set(input.lines.map((line) => line.productId)).size !== input.lines.length) {
-      // Refused rather than merged: two lines of one product may carry two reasons, and one booking has one.
-      throw new MobileApiError(422, 'refused', 'A product is listed twice. Put all its units on one line.')
-    }
+    if (input.confirmExtra) await requirePermission('stock_control.adjust')
     const setup = await getScannedReturnSetup()
     if (!setup.ok) throw new MobileApiError(422, 'refused', setup.message)
     const order = await db.salesOrder.findUnique({ where: { id: input.orderId }, select: SCANNED_ORDER_SELECT })
