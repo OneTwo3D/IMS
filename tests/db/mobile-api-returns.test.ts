@@ -187,6 +187,22 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     assert.deepEqual(refusal(await post(body(shop, [[p.id, 1]]), finance.token)), [403, 'forbidden'])
   })
 
+  await t.test('POST refuses an order whose number a second order has taken since the lookup; a booked request still answers', async () => {
+    const p = await stocked('shared-number')
+    const order = await mkOrder([{ productId: p.id, qty: 2 }])
+    const booked = body(order, [[p.id, 1]])
+    const first = await post(booked)
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    await mkOrder([{ productId: p.id, qty: 1 }], { external: order.number, orderNumber: `IMS3-${run}` })
+
+    const refused = await post(body(order, [[p.id, 1]]))
+    assert.deepEqual(refusal(refused), [422, 'refused'])
+    assert.equal(refused.body.error.message, (await get(order.number)).body.error.message)
+    assert.equal((await rowsOf(order.id)).length, 1)
+    assert.equal(await qtyAt(p.id, goodsIn.id), 1)
+    assert.deepEqual([(await post(booked)).status, (await post(booked)).body], [200, first.body])
+  })
+
   await t.test('kits come back as what shipped, with and without a shipment record', async () => {
     const part = await stocked('part')
     const kit = await mkProduct('kit', undefined, { type: 'KIT' })

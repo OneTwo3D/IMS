@@ -9,6 +9,7 @@ import { mergeSameReason, SCANNED_RETURN_CONNECTOR, scannedReturnIdPrefix, scann
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { SCANNED_ORDER_SELECT, shopOrderNumber, shopOrderNumberFromRma } from '@/lib/domain/sales/scanned-return-order'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
+import { findOnlyOrderByShopNumber } from '@/lib/mobile/return-order'
 import { MobileApiError, mobileRoute } from '@/lib/mobile/route'
 
 export const dynamic = 'force-dynamic'
@@ -91,6 +92,8 @@ export const POST = mobileRoute<Record<string, never>, Input>(
     if (shopOrderNumberFromRma(input.rma).toLowerCase() !== shopOrderNumber(order).toLowerCase()) {
       throw new MobileApiError(422, 'refused', `${input.rma} is not the number of order ${shopOrderNumber(order)}. Look the order up again.`)
     }
+    // The scanner may hold the order from before a second one took its number.
+    await findOnlyOrderByShopNumber(db, shopOrderNumber(order))
     try {
       const result = await bookScannedReturn({
         requestId: input.requestId,

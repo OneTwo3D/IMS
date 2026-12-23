@@ -1,7 +1,8 @@
 import { requirePermission } from '@/lib/auth/server'
 import { db } from '@/lib/db'
-import { findOrdersByShopNumber, loadReturnQuantities, shopOrderNumber, shopOrderNumberFromRma } from '@/lib/domain/sales/scanned-return-order'
+import { loadReturnQuantities, shopOrderNumber, shopOrderNumberFromRma } from '@/lib/domain/sales/scanned-return-order'
 import type { ReturnOrder } from '@/lib/mobile/dto'
+import { findOnlyOrderByShopNumber } from '@/lib/mobile/return-order'
 import { MobileApiError, mobileRoute } from '@/lib/mobile/route'
 
 export const dynamic = 'force-dynamic'
@@ -13,12 +14,8 @@ export const GET = mobileRoute({}, async (req): Promise<ReturnOrder> => {
   const number = shopOrderNumberFromRma(rma)
   if (!number || rma.length > 60) throw new MobileApiError(400, 'invalid', 'Give the RMA or order number.')
   return db.$transaction(async (tx) => {
-    const orders = await findOrdersByShopNumber(tx, number)
-    if (orders.length === 0) throw new MobileApiError(404, 'not_found', `No order ${number}.`)
-    if (orders.length > 1) {
-      throw new MobileApiError(422, 'refused', `More than one order has the number ${number}. Book this return in the IMS.`)
-    }
-    const order = orders[0]
+    const order = await findOnlyOrderByShopNumber(tx, number)
+    if (!order) throw new MobileApiError(404, 'not_found', `No order ${number}.`)
     const quantities = await loadReturnQuantities(tx, order)
     const shippedIds = [...quantities].filter(([, entry]) => entry.shipped.gt(0)).map(([productId]) => productId)
     if (shippedIds.length === 0) {
