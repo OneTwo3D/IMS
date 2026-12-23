@@ -26,9 +26,11 @@ import { floorFulfillmentQty } from '@/lib/products/fulfillment-coverage'
  * `target` and trims nothing. A line whose rows name a component its requirements do not know is skipped whole: a stale
  * pin must never be read as "no demand".
  *
- * WHAT THIS DELIBERATELY DOES NOT TOUCH: the rows' cost-layer snapshots and the order's posted allocation amount. The
- * refund's own cost reversal already consumed the refunded units from those records (and later refunds replay that
- * consumption), so shrinking them here would count the same units twice.
+ * WHAT THIS DELIBERATELY DOES NOT TOUCH: the rows' cost-layer snapshots and the order's posted allocation amount. Those
+ * belong to the refund's accounting reversal, which consumes them for the units IT books as unshipped (and later refunds
+ * replay that consumption), so shrinking them here would count the same units twice. That booking takes SHIPPED units
+ * first, unlike this trim: on a partly shipped line it consumes nothing here for a refunded unit it booked as shipped,
+ * and after a refund with no return that unit's share stays in Allocated Inventory (and in Unearned Revenue).
  */
 export type TrimLine = {
   id: string
