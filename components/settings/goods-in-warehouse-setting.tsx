@@ -43,7 +43,7 @@ export function GoodsInWarehouseSetting({ warehouses, currentId }: Props) {
   )
 }
 
-/** The adjustment reason whose GL account takes the value of a scanned return that no refund covers. */
+/** The adjustment reason whose GL account takes the value of a scanned return or booked arrival that no refund covers. */
 export function ScannedReturnReasonSetting({ reasons, currentId }: { reasons: Array<{ id: string; name: string }>; currentId: string | null }) {
   const [value, setValue] = useState(currentId ?? '')
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
@@ -59,10 +59,10 @@ export function ScannedReturnReasonSetting({ reasons, currentId }: { reasons: Ar
 
   return (
     <div className="space-y-2">
-      <Label htmlFor="scanned-return-reason" className="text-xs">Adjustment reason for scanned returns</Label>
+      <Label htmlFor="scanned-return-reason" className="text-xs">Adjustment reason for scanned returns and booked arrivals</Label>
       <div className="flex items-center gap-2 max-w-md">
         <Select id="scanned-return-reason" value={value} onChange={(e) => setValue(e.target.value)}>
-          <option value="">Not set (returns are off on the scanner)</option>
+          <option value="">Not set (scanner returns and Book arrival are off)</option>
           {reasons.map((r) => (
             <option key={r.id} value={r.id}>{r.name}</option>
           ))}

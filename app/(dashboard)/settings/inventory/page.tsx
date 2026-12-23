@@ -62,8 +62,9 @@ export default async function InventorySettingsPage() {
           currentId={goodsInWarehouse.configuredId}
         />
         <p className="mt-4 mb-2 text-sm text-muted-foreground">
-          Returns can be booked on the scanner into this warehouse once an adjustment reason is chosen here. Its GL account takes the value of
-          returned units that no refund covers. The reason must be active, able to add stock and have an account.
+          Returns can be booked on the scanner into this warehouse, and with Book arrival (on an order, or Stock Control → Returns in transit) into this
+          warehouse or a returns warehouse, once an adjustment reason is chosen here. Its GL account takes the value of returned units that no
+          refund covers. The reason must be active, able to add stock and have an account.
         </p>
         <ScannedReturnReasonSetting
           reasons={reasons.filter((r) => r.active && canAddStock(r.direction) && r.accountCode).map((r) => ({ id: r.id, name: r.name }))}

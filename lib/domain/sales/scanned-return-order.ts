@@ -51,6 +51,8 @@ export type ReturnQuantities = {
   returned: Decimal
   /** Units a refund booked back itself (all of them are in `returned`). */
   restockedByRefund: Decimal
+  /** Units returns-inbox restocks booked back (not refunds), per warehouse they were booked into. */
+  arrivedByWarehouse: ReadonlyMap<string, Decimal>
 }
 
 const SHIPPED_STATUSES = ['SHIPPED', 'COMPLETED', 'DELIVERED']
@@ -95,7 +97,8 @@ export async function loadReturnQuantities(
 ): Promise<Map<string, ReturnQuantities>> {
   const shipped = await loadShipped(client, order.id, order.status)
   const zero = toDecimal(0)
-  const result = new Map<string, ReturnQuantities>([...shipped].map(([productId, qty]) => [productId, { shipped: qty, returned: zero, restockedByRefund: zero }]))
+  const none = (): Map<string, Decimal> => new Map()
+  const result = new Map<string, ReturnQuantities>([...shipped].map(([productId, qty]) => [productId, { shipped: qty, returned: zero, restockedByRefund: zero, arrivedByWarehouse: none() }]))
   const rows = await client.wmsReturnsInbox.findMany({ where: { orderId: order.id }, select: { id: true, clearedLines: true } })
   const refunds = await client.salesOrderRefund.findMany({ where: { orderId: order.id, deletedAt: null }, select: { id: true, createdAt: true } })
   if (rows.length === 0 && refunds.length === 0) return result
@@ -107,7 +110,7 @@ export async function loadReturnQuantities(
         { referenceType: 'SalesOrderRefund', referenceId: { in: refunds.map((refund) => refund.id) } },
       ],
     },
-    select: { productId: true, qty: true, referenceType: true, referenceId: true, createdAt: true },
+    select: { productId: true, qty: true, referenceType: true, referenceId: true, createdAt: true, toWarehouseId: true },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   })
   // Units of an arrival that cleared a return document belong to that document's refund, so no other refund can have booked them again.
@@ -116,9 +119,12 @@ export async function loadReturnQuantities(
   const byRefund = new Map<string, Array<{ productId: string; qty: Decimal }>>()
   for (const movement of movements) {
     const qty = toDecimal(movement.qty)
-    const entry = result.get(movement.productId) ?? { shipped: zero, returned: zero, restockedByRefund: zero }
+    const entry = result.get(movement.productId) ?? { shipped: zero, returned: zero, restockedByRefund: zero, arrivedByWarehouse: none() }
     const fromRefund = movement.referenceType === 'SalesOrderRefund'
+    const arrivedByWarehouse = new Map(entry.arrivedByWarehouse)
+    if (!fromRefund && movement.toWarehouseId) arrivedByWarehouse.set(movement.toWarehouseId, (arrivedByWarehouse.get(movement.toWarehouseId) ?? zero).add(qty))
     result.set(movement.productId, {
+      arrivedByWarehouse,
       shipped: entry.shipped,
       returned: entry.returned.add(qty),
       restockedByRefund: fromRefund ? entry.restockedByRefund.add(qty) : entry.restockedByRefund,

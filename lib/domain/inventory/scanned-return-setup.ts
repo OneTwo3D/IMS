@@ -36,12 +36,20 @@ export async function getScannedReturnSetup(): Promise<ScannedReturnSetup> {
   }
   const warehouse = await getGoodsInWarehouse()
   if (!warehouse) return { ok: false, message: 'No goods-in warehouse is set. Choose one under Settings → Inventory → Goods-in warehouse.' }
+  const reasons = await getReturnBookingReasons()
+  return reasons.ok ? { ok: true, warehouse, adjustmentReasonId: reasons.adjustmentReasonId } : reasons
+}
+
+export type ReturnBookingReasons = { ok: true; adjustmentReasonId: string } | { ok: false; message: string }
+
+/** The reasons every return booked into stock needs, by scanner or by hand: a return reason, and the adjustment reason for units no refund covers. */
+export async function getReturnBookingReasons(): Promise<ReturnBookingReasons> {
   if ((await db.returnReason.count({ where: { active: true } })) === 0) {
     return { ok: false, message: 'There is no active return reason. Add one under Settings → Inventory → Return Reasons.' }
   }
   const adjustmentReasonId = await getSettingValue(SCANNED_RETURN_REASON_KEY)
-  if (!adjustmentReasonId) return { ok: false, message: 'No adjustment reason is set for scanned returns. Choose one under Settings → Inventory → Goods-in warehouse.' }
+  if (!adjustmentReasonId) return { ok: false, message: 'No adjustment reason is set for scanned returns and booked arrivals. Choose one under Settings → Inventory → Goods-in warehouse.' }
   const problem = await validateScannedReturnReason(db, adjustmentReasonId)
-  if (problem) return { ok: false, message: `The adjustment reason for scanned returns is no longer suitable. ${problem}` }
-  return { ok: true, warehouse, adjustmentReasonId }
+  if (problem) return { ok: false, message: `The adjustment reason for scanned returns and booked arrivals is no longer suitable. ${problem}` }
+  return { ok: true, adjustmentReasonId }
 }

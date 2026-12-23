@@ -38,9 +38,9 @@ export function ScannedReturnTasksSection({ data }: { data: RefundDeleteTaskPage
   return (
     <Card id="scanned-return-tasks" className="p-4 space-y-3 scroll-mt-4">
       <div>
-        <h2 className="text-sm font-semibold">{`Scanned returns to check (${total})`}</h2>
+        <h2 className="text-sm font-semibold">{`Returns to check (${total})`}</h2>
         <p className="text-xs text-muted-foreground">
-          Returns booked with the scanner that held a product not on the order, or more than was shipped less already returned. The units are in
+          Returns booked with the scanner or with Book arrival that held a product not on the order, or more than was shipped less already returned. The units are in
           stock. Pressing Done only records that you have checked: it changes no stock. Correct a wrong booking with a stock adjustment.
         </p>
       </div>

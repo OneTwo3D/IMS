@@ -4,7 +4,15 @@
  */
 export const SCANNED_RETURN_CONNECTOR = 'cambridge-scan'
 
-/** Every row of one scan starts with `<requestId>:`. */
+/**
+ * A return whose arrival an operator books by hand (Book arrival): the same booking as a scan, under its own value so the two are told apart.
+ */
+export const MANUAL_ARRIVAL_CONNECTOR = 'manual-arrival'
+
+/** Every connector value under which a request id books returns-inbox rows of its own. */
+export const RETURN_BOOKING_CONNECTORS = [SCANNED_RETURN_CONNECTOR, MANUAL_ARRIVAL_CONNECTOR]
+
+/** Every row of one scan or booked arrival starts with `<requestId>:`. */
 export const scannedReturnIdPrefix = (requestId: string) => `${requestId}:`
 
 /** What tells the rows of one request apart: one per product and reason. */
