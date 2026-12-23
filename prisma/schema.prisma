@@ -3324,6 +3324,9 @@ model SalesOrderRefundLine {
   totalForeign     Decimal          @db.Decimal(18, 4) @default(0)
   totalBase        Decimal          @db.Decimal(18, 4)
   costLayerSnapshot Json?
+  /// How many of this line's refunded units were BOOKED as unshipped (never to ship): the only record later refunds and the daily batch replay the
+  /// shipped/unshipped split from. 0 when none. NULL: booked before the column existed, which means shipped-first. Never backfilled.
+  bookedUnshippedQty Decimal?      @db.Decimal(12, 4) @map("booked_unshipped_qty")
   // The VAT identity RESOLVED AT CREATION (o3d-w00), so the credit note posts under the rate the invoice
   // actually validated instead of re-predicting it from the order default at post time — which mis-taxed
   // deactivated-rate, reverse-charged and mixed-rate refunds. accountingTaxType is the resolved connector
