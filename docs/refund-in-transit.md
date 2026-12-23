@@ -214,10 +214,16 @@ Group B relieves it once. With `refund_returns_in_transit_enabled` off, a return
 own return credit (DR Inventory / CR COGS in the same journal). A dispatched line with no cost on record cannot take a
 return at all. The recorded `booked_unshipped_qty` never counts a dispatched unit.
 
-Two known faults in this window (after dispatch, before the daily batch journals the shipment), both older than the rule
-above. With the setting **on**, that return credit does not happen and the arrival posts nothing for the unit, so its cost
-stays in COGS and Inventory ends below the stock value. With the setting on or off, a **full** refund with no return books
-no COGS at all for what was dispatched. Both need correcting in the ledger where they occur.
+A **full** refund with no return keeps the order's deferral and allocation stamps while a dispatched shipment is still
+waiting for the batch (only the value of what never shipped is given back to Inventory), so Group B books its COGS as
+usual and the batch preview lists it. A refund that un-staged the order, or one made before the batch ever deferred it, is
+costed straight out of Inventory when the batch journals the shipment. The withheld-allocation release waits until the
+batch has journaled. Full refunds made before this rule are not restated: their dispatched cost needs a manual journal.
+
+One known fault remains in this window, older than the rule above. With the setting **on**, the return credit does not
+happen for a unit returned before its shipment is journaled, and the arrival posts nothing for it, so its cost stays in
+COGS and Inventory ends below the stock value. Where a refund also returns units of journaled shipments, the return
+document lists only those. Both need correcting in the ledger where they occur.
 
 The Unearned sweep still asks only about journaled shipments: a refund that brought nothing back counts against what is
 not journaled, however much of it was recorded. So a unit on a pick that is then cancelled does not leave Unearned
