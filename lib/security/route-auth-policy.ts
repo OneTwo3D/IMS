@@ -107,6 +107,14 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); changes the stock of one product; needs stock_control.adjust and the operator PIN session.',
   },
+  '/api/mobile/v1/returns': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); books a customer return into goods-in.',
+  },
+  '/api/mobile/v1/returns/order': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the returnable items of one order, with no customer data.',
+  },
   '/api/mobile/v1/pos/expected': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); orders waiting to be received.',

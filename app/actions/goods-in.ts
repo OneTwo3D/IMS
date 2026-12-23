@@ -19,6 +19,7 @@ import {
   getGoodsInWarehouseStatus,
   validateGoodsInWarehouse,
 } from '@/lib/domain/inventory/goods-in-warehouse'
+import { SCANNED_RETURN_REASON_KEY, validateScannedReturnReason } from '@/lib/domain/inventory/scanned-return-setup'
 
 export type GoodsInItem = {
   productId: string
@@ -233,6 +234,37 @@ export async function saveGoodsInWarehouse(warehouseId: string | null): Promise<
   } catch (e) {
     console.error(e)
     return { ok: false, message: e instanceof Error ? e.message : 'Failed to save the goods-in warehouse.' }
+  }
+}
+
+/** Choose (or clear, with null) the adjustment reason that values scanned returns. Admin only, like the goods-in warehouse. */
+export async function saveScannedReturnReason(reasonId: string | null): Promise<{ ok: boolean; message?: string }> {
+  await requirePermission('settings.company')
+  try {
+    if (reasonId === null || reasonId === '') {
+      await db.setting.deleteMany({ where: { key: SCANNED_RETURN_REASON_KEY } })
+    } else {
+      const refusal = await validateScannedReturnReason(db, reasonId)
+      if (refusal) return { ok: false, message: refusal }
+      await db.setting.upsert({
+        where: { key: SCANNED_RETURN_REASON_KEY },
+        create: { key: SCANNED_RETURN_REASON_KEY, value: reasonId },
+        update: { value: reasonId },
+      })
+    }
+    revalidatePath('/settings/inventory')
+    await logActivity({
+      entityType: 'SETTING',
+      entityId: SCANNED_RETURN_REASON_KEY,
+      action: 'scanned_return_reason_set',
+      tag: 'settings',
+      description: reasonId ? 'Set the adjustment reason for scanned returns' : 'Cleared the adjustment reason for scanned returns',
+      metadata: { reasonId: reasonId || null },
+    })
+    return { ok: true }
+  } catch (e) {
+    console.error(e)
+    return { ok: false, message: e instanceof Error ? e.message : 'Failed to save the adjustment reason.' }
   }
 }
 

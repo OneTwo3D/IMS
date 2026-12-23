@@ -66,7 +66,8 @@ const WRITERS: Record<string, Record<string, number>> = {
   },
   wmsOrderDiscrepancy: { 'app/actions/sync-exceptions.ts': 2, 'lib/domain/wms/dispatch-sweep.ts': 3, 'lib/domain/wms/order-reconcile-sweep.ts': 12 },
   // The restock transaction body (moved out of the Mintsoft action so a test can drive it) writes the row's status, warehouse, cleared lines and a resolution note built from the quantity and warehouse code: no customer text; pinned all the same.
-  wmsReturnsInbox: { 'app/actions/mintsoft-sync.ts': 1, 'lib/connectors/mintsoft/sync/returns-sync.ts': 1, 'lib/domain/inventory/return-parcel-ledger.ts': 1, 'lib/domain/inventory/wms-return-restock.ts': 1 },
+  // The scanner's booking creates a row per product and reason: the reason's name (a guarded column, so an erased order's row gets the marker), ids, quantity and the RMA number (classified non-personal).
+  wmsReturnsInbox: { 'app/actions/mintsoft-sync.ts': 1, 'lib/connectors/mintsoft/sync/returns-sync.ts': 1, 'lib/domain/inventory/return-parcel-ledger.ts': 1, 'lib/domain/inventory/scanned-return-booking.ts': 1, 'lib/domain/inventory/wms-return-restock.ts': 1 },
   salesOrderRefund: {
     // o3d-pnc8p: "Repayment applied" stamps fee_repayment_applied_at/_by/_note (the operator's own note, retained), and #1127 R1 M6 "Not a duplicate" writes the
     // operator's acknowledgement and the shrunk hold (ids, numbers, totals, dates): no customer text; pinned on purpose.

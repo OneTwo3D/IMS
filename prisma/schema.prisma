@@ -5279,6 +5279,8 @@ enum WmsOperatorTaskReason {
   REFUND_NO_RETURN_WAREHOUSE
   /// A transfer released reserved units of an order the warehouse already holds: change or cancel it there. While OPEN, IMS does not reallocate, amend or send the order.
   STOCK_MOVED
+  /// A return booked by the scanner held units the order does not account for (confirmed by the operator): a person checks it. Not a warehouse query: raised with connector 'cambridge-scan'.
+  SCANNED_RETURN_EXTRA
 }
 
 enum WmsOperatorTaskStatus {

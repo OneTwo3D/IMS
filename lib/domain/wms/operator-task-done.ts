@@ -101,6 +101,8 @@ export async function completeWmsOperatorTask(params: {
       level: 'INFO',
       description: partial
         ? `Operator task done for order ${orderLabel} on warehouse order ${task.externalOrderId}: every recorded line was verified gone${settled ? ' and the warehouse link was closed as cancelled' : '; the warehouse link had already moved on, so it was not changed'}.`
+        : task.reason === 'SCANNED_RETURN_EXTRA'
+          ? `Operator task done for order ${orderLabel}: the extra units of a scanned return were checked, marked done by a person. IMS changed no stock.`
         : task.reason === 'SHOP_REFUND_DUE'
           ? `Operator task done for order ${orderLabel}: Refund in WooCommerce, marked done by a person. IMS wrote nothing to WooCommerce.`
           : task.reason === 'MERGE_HOLD' || task.reason === 'MERGE_HOLD_OVERDUE' || task.reason === 'MERGE_HOLD_WITHDRAWAL'
