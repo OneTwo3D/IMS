@@ -4,6 +4,8 @@ One Two Inventory connects to your WooCommerce store to automatically import ord
 
 ## Getting Connected
 
+> **Only an administrator can set up or change the connection.** Entering or replacing the store URL, consumer key and secret, testing the connection, generating, replacing or revoking the webhook secret, and changing the erasure user name and application password need the **Administrator** role and a recent sign-in. A Manager sees the store URL and the connection status, and can still run syncs, change sync settings, set up webhooks with the saved secret and reset the cached product IDs.
+
 1. Enable the WooCommerce plugin under **Settings > System > Plugins** if it is not already enabled
 2. Navigate to **Integrations** in the sidebar and click the **WooCommerce** connector card
 3. On the **Connection** tab, enter:
@@ -289,7 +291,7 @@ as completed, IMS never created the shipment, the webhook was acknowledged, and 
 Webhooks deliver order changes to One Two Inventory in real-time, rather than waiting for the next poll. To set up:
 
 1. In the **Orders** tab, find the **Webhook Secret** section
-2. Click **Generate Secret** — a random secret is created and saved immediately
+2. An administrator clicks **Generate Secret** — a random secret is created and saved immediately
 3. **Copy the secret now** — it is only displayed once and cannot be retrieved later
 4. Click **Setup Webhooks in WooCommerce** to auto-register the three required webhooks via the WC API:
    - `order.created` — imports new orders

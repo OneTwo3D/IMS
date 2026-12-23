@@ -12,7 +12,7 @@ import { SECRET_MASK } from '@/lib/security/secret-mask'
 mock.module('@/lib/auth', {
   namedExports: {
     auth: async () => ({
-      user: { id: 'u1', email: 'u@example.test', name: 'U', role: 'MANAGER', sessionAuthTime: Math.floor(Date.now() / 1000) },
+      user: { id: 'u1', email: 'u@example.test', name: 'U', role: 'ADMIN', sessionAuthTime: Math.floor(Date.now() / 1000) },
     }),
   },
 })

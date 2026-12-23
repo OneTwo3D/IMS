@@ -8,7 +8,7 @@ import { lockStorefrontMappingWrites, repointStorefrontTaxMapping } from '@/lib/
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
-import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
+import { freshAuthFailureResult, requireFreshAdmin, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import { decryptSettingValue } from '@/lib/security/encrypted-settings'
 import { isMaskedSecret, shouldFreshGateSecretWrite } from '@/lib/security/secret-mask'
 import {
@@ -48,13 +48,15 @@ import {
   unresolvedWcOrderRowWhere,
 } from '@/lib/domain/sales/wc-sync-row-families'
 
-// All mutating exports in this file require the `sync` permission. Renamed from `requireAdmin`,
-// which shadowed the ADMIN-only helper of that name in @/lib/auth/server.
+// Ordinary sync operations require the `sync` permission (ADMIN and MANAGER). Anything that writes,
+// replaces, tests or revokes the connection itself (store URL, consumer key and secret, webhook
+// secret, erasure application password) uses the shared ADMIN-only `requireFreshAdmin`. Never give a
+// local helper the name of a shared guard (tests/security/shared-guard-name-shadowing.test.ts).
 async function requireSyncPermission() {
   return requirePermission('sync')
 }
 
-async function requireFreshAdmin() {
+async function requireFreshSyncPermission() {
   return requireFreshPermission('sync')
 }
 
@@ -343,7 +345,11 @@ async function getCurrentWcConnectionFingerprint(): Promise<string> {
 
 export async function saveWcSyncSettings(data: Partial<WcSyncSettings>): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
   await requireSyncPermission()
-  if (shouldFreshGateSecretWrite(data, 'wc_webhook_secret') && data.wc_webhook_secret !== '' || shouldFreshGateSecretWrite(data, 'wc_erasure_api_password') && data.wc_erasure_api_password !== '') {
+  // The settings form echoes the erasure user name on every save, so only a CHANGE of it counts.
+  const changesConnection = shouldFreshGateSecretWrite(data, 'wc_webhook_secret') && data.wc_webhook_secret !== ''
+    || shouldFreshGateSecretWrite(data, 'wc_erasure_api_password') && data.wc_erasure_api_password !== ''
+    || typeof data.wc_erasure_api_user === 'string' && data.wc_erasure_api_user !== ((await getSettingValue('wc_erasure_api_user')) ?? '')
+  if (changesConnection) {
     // audit-ohou: return the structured fresh-auth failure so the client can
     // prompt step-up re-auth and retry, instead of throwing an opaque 500 that
     // surfaces as "An unexpected response was received from the server".
@@ -747,7 +753,7 @@ export async function saveWcCredentials(url: string, key: string, secret: string
 export async function resetWcProductIdCache(): Promise<{ success: boolean; wipedMappings: number }> {
   // This reset forces full WooCommerce product-id re-resolution and can leave
   // stock displays temporarily out of sync while the next sync catches up.
-  await requireFreshAdmin()
+  await requireFreshSyncPermission()
   // Serialize with in-flight stock syncs and bump the version so any
   // snapshotted run aborts on its next persist attempt — same contract
   // as `saveWcCredentials`, minus the credentials writes themselves.
@@ -1097,7 +1103,7 @@ const WC_WEBHOOK_DEFS = [
 /**
  * "Revoke previous secret now" (o3d-hqvrp.91): a rotation keeps the replaced secret valid for the grace window so existing
  * webhooks do not fail. When the old secret LEAKED that window is the problem, so this clears it immediately. Same gate as
- * writing the secret itself (sync permission plus a fresh admin sign-in).
+ * writing the secret itself (ADMIN with a fresh sign-in).
  */
 export async function revokePreviousWcWebhookSecret(): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
   await requireSyncPermission()

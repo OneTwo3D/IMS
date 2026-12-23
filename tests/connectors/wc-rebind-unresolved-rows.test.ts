@@ -26,6 +26,7 @@ mock.module('@/lib/auth/server', {
   namedExports: {
     requirePermission: async () => ({ user: { id: 'admin' } }),
     requireFreshPermission: async () => ({ user: { id: 'admin' } }),
+    requireFreshAdmin: async () => ({ user: { id: 'admin' } }),
     freshAuthFailureResult: () => null,
   },
 })

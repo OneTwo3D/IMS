@@ -37,6 +37,7 @@ type Props = {
   /** Live accounting tax rates (fetched on page load when connected). */
   accountingTaxRates: Array<{ taxType: string; name: string; rate: number }>
   shoppingCredentials: ShoppingConnectorCredentials
+  canManageShoppingConnection: boolean
   accountingSettings: AccountingConnectorSettings & { secretMasked: boolean }
   accountingConnected: boolean
   accountingTenantName?: string
@@ -137,7 +138,7 @@ const CONNECTOR_LOGOS: Record<string, React.ReactNode> = {
   xero: <img src="/images/xero.svg" alt="Xero" className="h-8 object-contain" />,
 }
 
-export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappings, shoppingStatusMappings, shoppingLogs, taxRates, imsTaxRates, accountingTaxRates, shoppingCredentials, accountingSettings, accountingConnected, accountingTenantName, accountingBlockedReason, accountingHasStoredToken, accountingConnectionTest, accountingAccounts, accountingLogs, paymentMethodCombos, paymentAccountMap, currencies, shoppingPaymentMethods, accountingReadiness, accountingBatchPreview, accountingBatchHistory, wmsData, availableWmsConnectorIds, ambiguousWmsConnectorIds }: Props) {
+export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappings, shoppingStatusMappings, shoppingLogs, taxRates, imsTaxRates, accountingTaxRates, shoppingCredentials, canManageShoppingConnection, accountingSettings, accountingConnected, accountingTenantName, accountingBlockedReason, accountingHasStoredToken, accountingConnectionTest, accountingAccounts, accountingLogs, paymentMethodCombos, paymentAccountMap, currencies, shoppingPaymentMethods, accountingReadiness, accountingBatchPreview, accountingBatchHistory, wmsData, availableWmsConnectorIds, ambiguousWmsConnectorIds }: Props) {
   const router = useRouter()
   const searchParams = useSearchParams()
   const requestedConnector = searchParams.get('connector')
@@ -238,6 +239,7 @@ export function SyncDashboard({ pluginState, shoppingSettings, shoppingTaxMappin
           logs={shoppingLogs}
           taxRates={taxRates}
           shoppingCredentials={shoppingCredentials}
+          canManageConnection={canManageShoppingConnection}
           accountingConnected={accountingConnected && pluginState.xero}
         />
       </div>

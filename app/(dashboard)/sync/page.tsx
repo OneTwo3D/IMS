@@ -35,7 +35,7 @@ import { getStrandedAccountingSyncRows } from '@/app/actions/accounting-stranded
 import type { StrandedSyncRowsResult } from '@/lib/domain/accounting/stranded-sync-rows'
 import { shouldRedirectFromSyncPage } from '@/lib/domain/accounting/stranded-sync-visibility'
 import { getSession, requirePermission } from '@/lib/auth/server'
-import { hasPermission } from '@/lib/permissions'
+import { hasPermission, isAdmin } from '@/lib/permissions'
 import { isAuthorizationDenial } from '@/lib/auth/session-gates'
 import { getCurrentTaxRateDrift } from '@/lib/domain/accounting/tax-rate-drift-status'
 import { nextServerRenderMarker } from '@/lib/domain/accounting/server-render-marker'
@@ -150,6 +150,8 @@ export default async function SyncPage() {
    * HERE, where the session is, and passed down; the action still re-checks.
    */
   const canCancelOrphans = hasPermission(session.user.role, 'settings')
+  // Replacing the store connection is ADMIN-only (app/actions/wc-sync.ts re-checks); others see it read-only.
+  const canManageShoppingConnection = isAdmin(session.user.role)
 
   const pluginState = await getIntegrationPluginState()
   // Resolve the active WMS connector from this single plugin-state read and pass
@@ -369,6 +371,7 @@ export default async function SyncPage() {
           imsTaxRates={dashboard.taxRatesRaw}
           accountingTaxRates={accountingTaxRates}
           shoppingCredentials={dashboard.shoppingCredentials}
+          canManageShoppingConnection={canManageShoppingConnection}
           accountingSettings={dashboard.accountingSettings}
           accountingConnected={dashboard.accountingStatus.connected}
           accountingTenantName={dashboard.accountingStatus.tenantName}

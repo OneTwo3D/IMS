@@ -41,6 +41,8 @@ type Props = {
   logs: ShoppingSyncLogRow[]
   taxRates: { id: string; name: string }[]
   shoppingCredentials: ShoppingConnectorCredentials
+  /** ADMIN only: replace the store URL, API keys, webhook secret and erasure login. The actions re-check. */
+  canManageConnection: boolean
   /** audit-wrwr: whether the active accounting connector is connected (for the unified tax mapper). */
   accountingConnected: boolean
 }
@@ -201,11 +203,13 @@ function ErasureRequestCard({
   enabled,
   user,
   passwordSet,
+  canManageConnection,
   onSave,
 }: {
   enabled: boolean
   user: string
   passwordSet: boolean
+  canManageConnection: boolean
   onSave: (values: { enabled: boolean; user: string; password: string }) => Promise<{ success: boolean; error?: string }>
 }) {
   const [on, setOn] = useState(enabled)
@@ -236,14 +240,17 @@ function ErasureRequestCard({
         <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} className="rounded border-input" />
         <span>Ask the storefront to erase on Anonymise</span>
       </label>
+      {!canManageConnection && (
+        <p className="text-xs text-muted-foreground">Only an administrator can change the WordPress user name and application password.</p>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1.5">
           <Label className="text-xs">WordPress user name</Label>
-          <Input value={userName} onChange={(e) => setUserName(e.target.value)} className="h-9" autoComplete="off" />
+          <Input value={userName} onChange={(e) => setUserName(e.target.value)} className="h-9" autoComplete="off" disabled={!canManageConnection} />
         </div>
         <div className="space-y-1.5">
           <Label className="text-xs">Application password {passwordSet ? '(set; leave blank to keep)' : ''}</Label>
-          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="h-9" autoComplete="new-password" />
+          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="h-9" autoComplete="new-password" disabled={!canManageConnection} />
         </div>
       </div>
       <div className="flex items-center gap-2">
@@ -389,12 +396,14 @@ function WebhookSecretField({
   value,
   onChange,
   hadSecretOnLoad,
+  canManageConnection,
   onSave,
   onRevokePrevious,
 }: {
   value: string
   onChange: (v: string) => void
   hadSecretOnLoad: boolean
+  canManageConnection: boolean
   onSave: (secret: string) => Promise<void>
   onRevokePrevious: () => Promise<{ success: boolean; error?: string }>
 }) {
@@ -531,9 +540,12 @@ function WebhookSecretField({
           )}
           {!freshlyGenerated && hadSecretOnLoad && (
             <p className="text-xs text-muted-foreground">
-              A webhook secret is configured. The secret cannot be revealed — regenerate if you need a new one.
+              {canManageConnection
+                ? 'A webhook secret is configured. The secret cannot be revealed — regenerate if you need a new one.'
+                : 'A webhook secret is configured. Only an administrator can replace or revoke it.'}
             </p>
           )}
+          {canManageConnection && (<>
           <Button variant="outline" size="sm" onClick={handleGenerate} disabled={saving}>
             {saving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <KeyRound className="h-3.5 w-3.5 mr-1" />}
             {saving ? 'Saving...' : 'Regenerate Secret'}
@@ -548,7 +560,10 @@ function WebhookSecretField({
               <span className={`text-xs ${revokeResult.isError ? 'text-destructive' : 'text-green-600'}`}>{revokeResult.text}</span>
             )}
           </div>
+          </>)}
         </div>
+      ) : !canManageConnection ? (
+        <p className="text-xs text-muted-foreground">No webhook secret is configured. Only an administrator can generate one.</p>
       ) : (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">
@@ -568,7 +583,7 @@ function WebhookSecretField({
   )
 }
 
-export function SyncClient({ settings: init, statusMappings, logs, shoppingCredentials, accountingConnected }: Props) {
+export function SyncClient({ settings: init, statusMappings, logs, shoppingCredentials, canManageConnection, accountingConnected }: Props) {
   const router = useRouter()
   const formatDateTime = useFormatDateTime()
   const { promptReauth, stepUpDialog } = useStepUpReauth()
@@ -957,7 +972,10 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
   function handleSaveSettings() {
     setSaved(false)
     startTransition(async () => {
-      const settingsResult = await withStepUp(() => saveShoppingSyncSettings(s))
+      // A non-administrator does not send the connection fields back: a stale echo of one would count as a change.
+      const { wc_webhook_secret, wc_erasure_api_user, wc_erasure_api_password, ...ordinary } = s
+      const values = canManageConnection ? { ...ordinary, wc_webhook_secret, wc_erasure_api_user, wc_erasure_api_password } : ordinary
+      const settingsResult = await withStepUp(() => saveShoppingSyncSettings(values))
       if (!settingsResult.success) {
         setSyncResult({ text: `Error: ${settingsResult.error ?? 'Failed to save sync settings.'}`, isError: true })
         return
@@ -1057,10 +1075,15 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
         <Card className="p-6 space-y-4">
           <h2 className="text-base font-semibold">Connection</h2>
           <p className="text-xs text-muted-foreground">
-            Enter your WooCommerce store URL and REST API credentials. Generate API keys in WooCommerce → Settings → Advanced → REST API.
+            {canManageConnection
+              ? 'Enter your WooCommerce store URL and REST API credentials. Generate API keys in WooCommerce → Settings → Advanced → REST API.'
+              : 'Only an administrator can change the WooCommerce store URL and API keys.'}
           </p>
           <EnvOverrideNotice overrides={shoppingCredentials.envOverrides} />
-          <div className="grid grid-cols-1 gap-3 max-w-lg">
+          {!canManageConnection && (
+            <p className="text-sm">Store URL: <span className="font-mono">{wcUrl || 'not set'}</span></p>
+          )}
+          {canManageConnection && <div className="grid grid-cols-1 gap-3 max-w-lg">
             <div className="space-y-1.5">
               <Label>Store URL</Label>
               <Input
@@ -1079,7 +1102,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               <Label>Consumer Secret</Label>
               <Input type="password" value={wcSecret} onChange={(e) => setWcSecret(e.target.value)} placeholder="cs_..." className="h-9 text-sm font-mono" />
             </div>
-          </div>
+          </div>}
           {wcConfigured && (
             <p className="text-xs text-green-600 flex items-center gap-1"><Check className="h-3 w-3" />Connected to {wcUrl}</p>
           )}
@@ -1090,7 +1113,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               {shoppingCredentials.connectionTest.message ? ` — ${shoppingCredentials.connectionTest.message}` : ''}
             </p>
           )}
-          <div className="flex items-center gap-2 pt-2">
+          {canManageConnection && <div className="flex items-center gap-2 pt-2">
             <Button variant="outline" onClick={handleTestConnection} disabled={isPending || testingConnection}>
               {testingConnection ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-2" />}Test Connection
             </Button>
@@ -1102,7 +1125,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
                 {connectionMessage}
               </span>
             )}
-          </div>
+          </div>}
         </Card>
 
         {wcConfigured && (
@@ -1110,10 +1133,11 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
             enabled={s.wc_erasure_request_enabled === 'true'}
             user={s.wc_erasure_api_user}
             passwordSet={s.wc_erasure_api_password_set === 'true'}
+            canManageConnection={canManageConnection}
             onSave={async ({ enabled, user, password }) => {
               const r = await withStepUp(() => saveShoppingSyncSettings({
                 wc_erasure_request_enabled: enabled ? 'true' : 'false',
-                wc_erasure_api_user: user,
+                ...(canManageConnection ? { wc_erasure_api_user: user } : {}),
                 ...(password ? { wc_erasure_api_password: password } : {}),
               }))
               if (r.success) setS({ ...s, wc_erasure_request_enabled: enabled ? 'true' : 'false', wc_erasure_api_user: user, wc_erasure_api_password_set: password || s.wc_erasure_api_password_set === 'true' ? 'true' : 'false' })
@@ -1340,6 +1364,7 @@ export function SyncClient({ settings: init, statusMappings, logs, shoppingCrede
               value={s.wc_webhook_secret}
               onChange={(v) => setS({ ...s, wc_webhook_secret: v })}
               hadSecretOnLoad={init.wc_webhook_secret_set === 'true'}
+              canManageConnection={canManageConnection}
               onSave={async (secret) => {
                 await withStepUp(() => saveShoppingSyncSettings({ wc_webhook_secret: secret }))
               }}
