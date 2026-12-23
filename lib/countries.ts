@@ -7,7 +7,7 @@ import { ISO_3166_1_ALPHA2 } from '@/lib/iso-3166-1-alpha2'
 
 export const DEFAULT_COUNTRY_OF_ORIGIN = 'CN'
 
-// Preferred English names for common trading countries — these override the generic Intl names below (e.g.
+// Preferred English names for common trading countries — these are preferred over the formal ones (e.g.
 // "United Kingdom" over "UK", "South Korea" over "Korea, South") for a nicer dropdown.
 const CURATED_COUNTRY_NAMES: Record<string, string> = {
   GB: 'United Kingdom', US: 'United States', CN: 'China', DE: 'Germany', FR: 'France',
@@ -36,36 +36,58 @@ const CURATED_COUNTRY_NAMES: Record<string, string> = {
   UZ: 'Uzbekistan', GE: 'Georgia', AM: 'Armenia', AZ: 'Azerbaijan',
 }
 
+// Every other assigned code. The names are written out rather than read from Intl.DisplayNames because the server's
+// ICU data and a browser's disagree on some of them (e.g. "Falkland Islands" vs "Falkland Islands (Islas Malvinas)"),
+// which made the server-rendered <option> text differ from the browser's and broke hydration of every country list.
+const OTHER_COUNTRY_NAMES: Record<string, string> = {
+  AD: 'Andorra', AG: 'Antigua & Barbuda', AI: 'Anguilla', AO: 'Angola', AQ: 'Antarctica', AS: 'American Samoa',
+  AW: 'Aruba', AX: 'Åland Islands', BB: 'Barbados', BF: 'Burkina Faso', BI: 'Burundi', BJ: 'Benin',
+  BL: 'St. Barthélemy', BM: 'Bermuda', BN: 'Brunei', BQ: 'Caribbean Netherlands', BS: 'Bahamas', BT: 'Bhutan',
+  BV: 'Bouvet Island', BW: 'Botswana', BY: 'Belarus', BZ: 'Belize', CC: 'Cocos (Keeling) Islands',
+  CD: 'Congo - Kinshasa', CF: 'Central African Republic', CG: 'Congo - Brazzaville', CK: 'Cook Islands',
+  CV: 'Cape Verde', CW: 'Curaçao', CX: 'Christmas Island', DJ: 'Djibouti', DM: 'Dominica', EH: 'Western Sahara',
+  ER: 'Eritrea', FJ: 'Fiji', FK: 'Falkland Islands', FM: 'Micronesia', FO: 'Faroe Islands', GA: 'Gabon',
+  GD: 'Grenada', GF: 'French Guiana', GG: 'Guernsey', GI: 'Gibraltar', GL: 'Greenland', GM: 'Gambia', GN: 'Guinea',
+  GP: 'Guadeloupe', GQ: 'Equatorial Guinea', GS: 'South Georgia & South Sandwich Islands', GU: 'Guam',
+  GW: 'Guinea-Bissau', GY: 'Guyana', HM: 'Heard & McDonald Islands', HN: 'Honduras', HT: 'Haiti',
+  IM: 'Isle of Man', IO: 'British Indian Ocean Territory', JE: 'Jersey', KG: 'Kyrgyzstan', KI: 'Kiribati',
+  KM: 'Comoros', KN: 'St. Kitts & Nevis', KP: 'North Korea', KY: 'Cayman Islands', LC: 'St. Lucia', LR: 'Liberia',
+  LS: 'Lesotho', MC: 'Monaco', MD: 'Moldova', MF: 'St. Martin', MG: 'Madagascar', MH: 'Marshall Islands',
+  ML: 'Mali', MO: 'Macao SAR China', MP: 'Northern Mariana Islands', MQ: 'Martinique', MR: 'Mauritania',
+  MS: 'Montserrat', MU: 'Mauritius', MV: 'Maldives', MW: 'Malawi', NA: 'Namibia', NC: 'New Caledonia', NE: 'Niger',
+  NF: 'Norfolk Island', NI: 'Nicaragua', NR: 'Nauru', NU: 'Niue', PF: 'French Polynesia', PG: 'Papua New Guinea',
+  PM: 'St. Pierre & Miquelon', PN: 'Pitcairn Islands', PR: 'Puerto Rico', PS: 'Palestinian Territories',
+  PW: 'Palau', RE: 'Réunion', RW: 'Rwanda', SB: 'Solomon Islands', SC: 'Seychelles', SD: 'Sudan', SH: 'St. Helena',
+  SJ: 'Svalbard & Jan Mayen', SL: 'Sierra Leone', SM: 'San Marino', SO: 'Somalia', SR: 'Suriname',
+  SS: 'South Sudan', ST: 'São Tomé & Príncipe', SV: 'El Salvador', SX: 'Sint Maarten', SY: 'Syria', SZ: 'Eswatini',
+  TC: 'Turks & Caicos Islands', TD: 'Chad', TF: 'French Southern Territories', TG: 'Togo', TJ: 'Tajikistan',
+  TK: 'Tokelau', TL: 'Timor-Leste', TM: 'Turkmenistan', TO: 'Tonga', TT: 'Trinidad & Tobago', TV: 'Tuvalu',
+  UM: 'U.S. Outlying Islands', VA: 'Vatican City', VC: 'St. Vincent & Grenadines', VG: 'British Virgin Islands',
+  VI: 'U.S. Virgin Islands', VU: 'Vanuatu', WF: 'Wallis & Futuna', WS: 'Samoa', YE: 'Yemen', YT: 'Mayotte',
+  ZM: 'Zambia', ZW: 'Zimbabwe',
+}
+
 /**
  * ISO 3166-1 alpha-2 country codes → English names, COMPLETE (bhdm.7). Built from the authoritative assigned-
  * code set so every valid origin is recognised, editable in the product form, and displayable — not just the
  * curated trading-country subset (which caused imported valid origins to be discarded or silently erased on the
- * next product edit). Curated names above win; the rest use the Intl English name, falling back to the code.
+ * next product edit). Curated names above win; a code with no name at all falls back to the code.
  */
 const COUNTRIES: Record<string, string> = (() => {
-  const regionNames = (() => {
-    try {
-      return new Intl.DisplayNames(['en'], { type: 'region' })
-    } catch {
-      return null
-    }
-  })()
   const out: Record<string, string> = {}
   for (const code of ISO_3166_1_ALPHA2) {
-    if (CURATED_COUNTRY_NAMES[code]) {
-      out[code] = CURATED_COUNTRY_NAMES[code]
-      continue
-    }
-    const intlName = regionNames?.of(code)
-    out[code] = intlName && intlName !== code ? intlName : code
+    out[code] = CURATED_COUNTRY_NAMES[code] ?? OTHER_COUNTRY_NAMES[code] ?? code
   }
   return out
 })()
 
+// An explicit locale: the default one is the runtime's, so the server and a browser could order the list differently.
+const NAME_COLLATOR = new Intl.Collator('en')
+
 /** All country entries sorted alphabetically by name. */
 export const COUNTRY_LIST: { code: string; name: string }[] = Object.entries(COUNTRIES)
   .map(([code, name]) => ({ code, name }))
-  .sort((a, b) => a.name.localeCompare(b.name))
+  .sort((a, b) => NAME_COLLATOR.compare(a.name, b.name))
 
 /** Get country name from ISO code, or return the code itself if not found. */
 export function countryName(code: string | null | undefined): string {
