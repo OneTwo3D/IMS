@@ -14,6 +14,25 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.11.0',
+    date: '2026-12-23',
+    title: 'Push notifications for the handheld scanner',
+    summary: 'Minor release with one additive, expand-only migration and no required operator action. Paired scanners can be sent push notifications for new orders, open actions, booked-in purchase orders and return requests. Sending is off by default and needs a Firebase key in the server environment.',
+    userMessage: 'IMS 10.11.0 can send push notifications to paired scanners. An administrator turns this on in Settings > Scanners.',
+    userHighlights: [
+      'Scanners: notifications for new sales orders (order number and total), warnings and errors from the bell, purchase orders booked in by the 3PL, and new return requests. Each scanner chooses its types in the app.',
+      'Settings > Scanners: turn sending on or off, and set a title prefix that marks messages from a test server. Turning it on sends nothing that already existed.',
+      'The "Payment reversal detected" notification links to the purchase order page again.',
+    ],
+    technicalHighlights: [
+      'Migration: a push address on each paired scanner, and tables for notification choices, events and deliveries.',
+      'Sending goes through Firebase Cloud Messaging and needs FCM_SERVICE_ACCOUNT_JSON in the server environment. Scanners are addressed by Firebase Installation ID.',
+      'New cron job mobile-push, every minute. An existing install adds it with Settings > System > Scheduler > Save & Apply.',
+      'Scanner API: read and change the notification choices, send a test message, and a push flag in the meta answer.',
+      'Data retention deletes delivery records and empties event text after 30 days.',
+    ],
+  },
+  {
     version: '10.10.0',
     date: '2026-12-23',
     title: 'Stock counts and stock changes on the handheld scanner; accepted Xero posts always recorded; clearer report marks',
