@@ -273,7 +273,7 @@ export type BookArrivalResult =
   | { success: true; message: string; replayed: boolean }
   | { success: false; error: string; /** Set when the only thing missing is the confirmation of these extra units. */ extras?: ReturnExtra[] }
 
-const KEY_CONFLICT = 'This form was already used to book something else. Nothing more was booked. Close it and open Book arrival again.'
+const KEY_CONFLICT = 'This form was already used to book something else, so nothing more was booked. A new Book arrival form is needed.'
 
 /** Null when nothing is booked under this key; otherwise whether what is booked is exactly this request. */
 async function bookedUnderKey(data: z.infer<typeof BookArrivalSchema>): Promise<BookArrivalResult | null> {
