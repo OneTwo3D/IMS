@@ -1,6 +1,6 @@
 /**
  * The two Google calls push needs: an OAuth access token for the service account, and FCM HTTP v1 `messages:send`. No Google
- * SDK. SERVER ONLY. Nothing here returns or logs the key, the access token, a device token or Google's message text: a
+ * SDK. SERVER ONLY. Nothing here returns or logs the key, the access token, a device's Firebase Installation ID or Google's message text: a
  * failure is reported as a status and Google's own upper-case code.
  */
 import { createHash } from 'node:crypto'
@@ -16,7 +16,7 @@ const TOKEN_MARGIN_MS = 60_000
 
 export type PushSendResult =
   | { kind: 'sent' }
-  /** Google no longer knows the device token. */
+  /** Google no longer knows the installation. */
   | { kind: 'unregistered'; code: string }
   /** This message will never be accepted. */
   | { kind: 'rejected'; code: string }
@@ -87,7 +87,7 @@ async function accessToken(account: ServiceAccount): Promise<{ ok: true; token: 
 
 export async function sendPushMessage(
   account: ServiceAccount,
-  deviceToken: string,
+  fid: string,
   data: Record<string, string>,
   ttlSeconds: number,
 ): Promise<PushSendResult> {
@@ -99,7 +99,7 @@ export async function sendPushMessage(
       `${FCM_BASE_URL}/${account.projectId}/messages:send`,
       { 'Content-Type': 'application/json', Authorization: `Bearer ${auth.token}` },
       // Data only, so the app decides about quiet hours, the channel and what a tap opens.
-      JSON.stringify({ message: { token: deviceToken, data, android: { priority: 'HIGH', ttl: `${Math.max(0, Math.floor(ttlSeconds))}s` } } }),
+      JSON.stringify({ message: { fid, data, android: { priority: 'HIGH', ttl: `${Math.max(0, Math.floor(ttlSeconds))}s` } } }),
     )
   } catch {
     return retry('NETWORK')

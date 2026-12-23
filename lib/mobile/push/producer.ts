@@ -172,7 +172,7 @@ type InsertedEvent = { id: string; type: string; sourceKey: string; occurredAt: 
 async function queueDeliveries(tx: Tx, events: InsertedEvent[]): Promise<number> {
   if (events.length === 0) return 0
   const devices = await tx.mobileDevice.findMany({
-    where: { revokedAt: null, pushToken: { not: null }, pushTypes: { some: {} } },
+    where: { revokedAt: null, pushFid: { not: null }, pushTypes: { some: {} } },
     select: {
       id: true,
       userId: true,

@@ -51,10 +51,10 @@ async function warnAboutConfiguration(problem: string): Promise<void> {
   })
 }
 
-/** The device token is gone at Google: forget it, if the device has not sent a new one meanwhile. */
-export async function forgetUnregisteredToken(deviceId: string, token: string): Promise<boolean> {
+/** Google no longer knows the installation: forget its id, if the device has not sent a new one meanwhile. */
+export async function forgetUnregisteredFid(deviceId: string, fid: string): Promise<boolean> {
   return db.$transaction(async (tx) => {
-    const { count } = await tx.mobileDevice.updateMany({ where: { id: deviceId, pushToken: token }, data: { pushToken: null } })
+    const { count } = await tx.mobileDevice.updateMany({ where: { id: deviceId, pushFid: fid }, data: { pushFid: null } })
     if (count === 0) return false
     await tx.pushDelivery.updateMany({
       where: { deviceId, status: 'PENDING' },
@@ -72,7 +72,7 @@ const DELIVERY_SELECT = {
     select: {
       id: true,
       userId: true,
-      pushToken: true,
+      pushFid: true,
       revokedAt: true,
       createdAt: true,
       pairedSessionVersion: true,
@@ -88,13 +88,13 @@ async function sendable(deliveryId: string) {
   if (!delivery) return null
   const { device, event } = delivery
   if (!(await isPushSwitchedOn())) return null
-  if (!device.pushToken || !isDevicePairingLive(device)) return null
+  if (!device.pushFid || !isDevicePairingLive(device)) return null
   if (!device.pushTypes.some((t) => t.type === event.type) || !mayReceivePushType(device.user.role, event.type)) return null
   if (event.type === 'OPEN_ACTION') {
     const onBell = await db.notification.count({ where: { id: event.sourceKey, ...bellNotificationWhere(device.userId) } })
     if (onBell === 0) return null
   }
-  return { delivery, token: device.pushToken }
+  return { delivery, fid: device.pushFid }
 }
 
 export async function runPushSender(options: { now?: Date; budgetMs?: number } = {}): Promise<PushSendPassResult> {
@@ -146,10 +146,10 @@ export async function runPushSender(options: { now?: Date; budgetMs?: number } =
       result.cancelled++
       continue
     }
-    const { delivery, token } = current
+    const { delivery, fid } = current
     const event = delivery.event
     const ttlSeconds = (event.occurredAt.getTime() + PUSH_EXPIRY_MS - now.getTime()) / 1000
-    const outcome: PushSendResult = await sendPushMessage(key.account, token, pushData({
+    const outcome: PushSendResult = await sendPushMessage(key.account, fid, pushData({
       event: event.id,
       deviceId: delivery.device.id,
       type: event.type,
@@ -176,8 +176,8 @@ export async function runPushSender(options: { now?: Date; budgetMs?: number } =
       break
     }
     if (outcome.kind === 'unregistered') {
-      // A token replaced meanwhile: this delivery stays queued and goes to the new one.
-      if (await forgetUnregisteredToken(delivery.device.id, token)) result.unregistered++
+      // An id replaced meanwhile: this delivery stays queued and goes to the new one.
+      if (await forgetUnregisteredFid(delivery.device.id, fid)) result.unregistered++
       else await settle({ lastError: outcome.code })
       continue
     }
