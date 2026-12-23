@@ -5,7 +5,7 @@ import { db } from '@/lib/db'
 import { freshAuthFailureResult, requireFreshPermission, requirePermission } from '@/lib/auth/server'
 import type { FreshAuthFailureResult } from '@/lib/auth/session-gates'
 import { completeWmsOperatorTask } from '@/lib/domain/wms/operator-task-done'
-import { WMS_OPERATOR_TASK_REASON_LABELS, type WmsOperatorTaskPayload } from '@/lib/domain/wms/operator-tasks'
+import { WMS_OPERATOR_TASK_REASON_LABELS, type WmsOperatorTaskPayload, type WmsOperatorTaskReasonValue } from '@/lib/domain/wms/operator-tasks'
 import { REFUND_DELETE_TASK_REASONS } from '@/lib/domain/sales/refund-delete-task-reasons'
 
 /**
@@ -40,7 +40,8 @@ export async function listWmsOperatorTasks(pageInput = 0): Promise<WmsOperatorTa
   const page = Number.isInteger(pageInput) && pageInput > 0 ? pageInput : 0
   // A shop refund task is not a warehouse query: it has its own section (app/actions/shop-refund-tasks.ts). Nor are the refund delete's own tasks
   // (#1132 R2-LOW-6): they are about Xero and IMS, and have their own section (listRefundDeleteTasks).
-  const where = { status: 'OPEN' as const, reason: { notIn: ['SHOP_REFUND_DUE' as const, ...REFUND_DELETE_TASK_REASONS] } }
+  // A scanned return to check is an IMS matter too, not a warehouse query (listScannedReturnTasks).
+  const where = { status: 'OPEN' as const, reason: { notIn: ['SHOP_REFUND_DUE' as const, 'SCANNED_RETURN_EXTRA' as const, ...REFUND_DELETE_TASK_REASONS] } }
   const [total, tasks] = await Promise.all([
     db.wmsOperatorTask.count({ where }),
     db.wmsOperatorTask.findMany({
@@ -73,9 +74,13 @@ export type RefundDeleteTaskPage = { rows: RefundDeleteTaskRow[]; total: number;
  * Not warehouse queries: Done records who and when and changes nothing in Xero, the warehouse or the refund.
  */
 export async function listRefundDeleteTasks(pageInput = 0): Promise<RefundDeleteTaskPage> {
+  return listImsTasks(REFUND_DELETE_TASK_REASONS, pageInput)
+}
+
+async function listImsTasks(reasons: readonly WmsOperatorTaskReasonValue[], pageInput: number): Promise<RefundDeleteTaskPage> {
   await requirePermission('sync')
   const page = Number.isInteger(pageInput) && pageInput > 0 ? pageInput : 0
-  const where = { status: 'OPEN' as const, reason: { in: [...REFUND_DELETE_TASK_REASONS] } }
+  const where = { status: 'OPEN' as const, reason: { in: [...reasons] } }
   const [total, tasks] = await Promise.all([
     db.wmsOperatorTask.count({ where }),
     db.wmsOperatorTask.findMany({
@@ -90,6 +95,11 @@ export async function listRefundDeleteTasks(pageInput = 0): Promise<RefundDelete
     })),
     total, page, pageSize: OPERATOR_TASK_PAGE_SIZE,
   }
+}
+
+/** Scanned returns with units the order does not account for, oldest first. Done records who and when and changes no stock. */
+export async function listScannedReturnTasks(pageInput = 0): Promise<RefundDeleteTaskPage> {
+  return listImsTasks(['SCANNED_RETURN_EXTRA'], pageInput)
 }
 
 export type MarkWmsOperatorTaskDoneResult = { success: boolean; error?: string; notice?: string } | FreshAuthFailureResult

@@ -12,7 +12,10 @@ import { WarehousesTable } from '@/components/settings/warehouses-table'
 import { CategoriesTree } from '@/components/settings/categories-tree'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { getGoodsInWarehouseStatus } from '@/lib/domain/inventory/goods-in-warehouse'
-import { GoodsInWarehouseSetting } from '@/components/settings/goods-in-warehouse-setting'
+import { SCANNED_RETURN_REASON_KEY } from '@/lib/domain/inventory/scanned-return-setup'
+import { canAddStock } from '@/lib/domain/inventory/adjustment-reason-direction'
+import { getSettingValue } from '@/lib/settings-store'
+import { GoodsInWarehouseSetting, ScannedReturnReasonSetting } from '@/components/settings/goods-in-warehouse-setting'
 
 export const metadata: Metadata = { title: 'Inventory Settings' }
 
@@ -25,13 +28,14 @@ export default async function InventorySettingsPage() {
   if (!gate.authorized) return <AccessDenied permission={gate.permission} />
 
   const pluginState = await getIntegrationPluginState()
-  const [reasons, returnReasons, warehouses, accountCodes, categories, goodsInWarehouse] = await Promise.all([
+  const [reasons, returnReasons, warehouses, accountCodes, categories, goodsInWarehouse, scannedReturnReasonId] = await Promise.all([
     getAdjustmentReasons(),
     getReturnReasons(),
     getWarehousesForSettings(),
     pluginState.xero ? getAccountCodes() : Promise.resolve([]),
     listCategoryTree(),
     getGoodsInWarehouseStatus(),
+    getSettingValue(SCANNED_RETURN_REASON_KEY),
   ])
 
   return (
@@ -56,6 +60,14 @@ export default async function InventorySettingsPage() {
         <GoodsInWarehouseSetting
           warehouses={warehouses.filter((w) => w.active).map((w) => ({ id: w.id, code: w.code, name: w.name }))}
           currentId={goodsInWarehouse.configuredId}
+        />
+        <p className="mt-4 mb-2 text-sm text-muted-foreground">
+          Returns can be booked on the scanner into this warehouse once an adjustment reason is chosen here. Its GL account takes the value of
+          returned units that no refund covers. The reason must be active, able to add stock and have an account.
+        </p>
+        <ScannedReturnReasonSetting
+          reasons={reasons.filter((r) => r.active && canAddStock(r.direction) && r.accountCode).map((r) => ({ id: r.id, name: r.name }))}
+          currentId={scannedReturnReasonId}
         />
       </Card>
 
