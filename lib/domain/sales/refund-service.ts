@@ -1730,6 +1730,17 @@ function cancelledUnshippedFirst(
 }
 
 /**
+ * The same for the remainder sweep's question, "is anything still to ship": a refund that brought nothing back counts
+ * against what has not been journaled, however much of it was recorded as unshipped (a unit on a pick that is later
+ * cancelled never ships either).
+ */
+function toShipUnshippedFirst(
+  refund: Parameters<typeof cancelledUnshippedFirst>[0],
+): number {
+  return cancelledUnshippedFirst(refund, null)
+}
+
+/**
  * Records, in the refund's own transaction, how many units of each line are booked as unshipped. Every refund line gets a
  * figure (0 when none), whether or not accounting staging follows: a refund made before the order is deferred, or with
  * accounting off, is replayed by later refunds too. Staging, where it runs, restates it with what it actually booked.
@@ -3028,7 +3039,7 @@ async function stageRefundAccountingReversals(
           toShipShippedQtyByLine,
           toShipUnshippedQtyByLine,
           consumed,
-          booked != null ? cancelledUnshippedFirst(priorRefund, booked) : priorNothingCameBack ? Number.POSITIVE_INFINITY : 0,
+          booked != null ? toShipUnshippedFirst(priorRefund) : priorNothingCameBack ? Number.POSITIVE_INFINITY : 0,
         )
         consumeRefundLineQuantity(
           lineContexts,
@@ -3299,7 +3310,7 @@ async function stageRefundAccountingReversals(
         toShipShippedQtyByLine,
         toShipUnshippedQtyByLine,
         refundLine,
-        bookedRefund ? cancelledUnshippedFirst(bookedRefund, unshippedFirst) : unshippedFirst,
+        bookedRefund ? toShipUnshippedFirst(bookedRefund) : unshippedFirst,
       )
       const dispatchedBefore = [...dispatchedUnshippedQtyByLine.values()].reduce((sum, qty) => sum + qty, 0)
       consumeRefundLineQuantity(

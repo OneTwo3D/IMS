@@ -195,6 +195,10 @@ Group B relieves it once. A return of such a unit is reversed by Group B's own r
 the same journal). A dispatched line with no cost on record cannot take a return at all. The recorded
 `booked_unshipped_qty` never counts a dispatched unit.
 
+The Unearned sweep still asks only about journaled shipments: a refund that brought nothing back counts against what is
+not journaled, however much of it was recorded. So a unit on a pick that is then cancelled does not leave Unearned
+standing; its Allocated (the unit was booked as shipped while the pick held it) stays for a person to correct.
+
 One ordering still leaves cost in Allocated: a refund made after Group A1 but before Group A2, while the refunded unit's
 reservation is still held. A2 then debits the unit that will never ship. The reservation release that follows a refund
 normally runs first, and A2 then debits only what ships.

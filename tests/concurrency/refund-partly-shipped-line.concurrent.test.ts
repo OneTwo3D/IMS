@@ -646,6 +646,32 @@ test('a kit with one component dispatched and journaled: the refunded kit gives 
   })
 })
 
+for (const goesOn of [false, true]) {
+  test(`4 shipped, 1 on a pick, refund 1: the Unearned sweep clears it and the pick ${goesOn ? 'goes on to ship' : 'is cancelled'}`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      await s.batch()
+      await s.ship(4)
+      await s.batch()
+      await s.ship(1, false)
+      await s.refund(1)
+      assert.deepEqual(await s.booked(), [0])
+      if (goesOn) {
+        await s.db.shipment.updateMany({ where: { orderId: s.orderId, status: 'PICKING' }, data: { status: 'SHIPPED', shippedAt: new Date() } })
+        await s.batch()
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 20, sales: 40 })
+      } else {
+        await s.db.shipmentLine.deleteMany({ where: { shipment: { orderId: s.orderId, status: 'PICKING' } } })
+        await s.db.shipment.deleteMany({ where: { orderId: s.orderId, status: 'PICKING' } })
+        await s.release()
+        await s.batch()
+        // The unit was booked while it was on the pick, so its Allocated (4) stays for a person to correct.
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 4, cogs: 16, sales: 40 })
+      }
+      assert.equal(await s.inventory(), A2_INVENTORY)
+    })
+  })
+}
+
 test('the unearned sweep and the unshipped booking do not both reverse (4 of 5 shipped, refund 1)', { skip }, async () => {
   await withOrder({}, async (s) => {
     await s.batch()
