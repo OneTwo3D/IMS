@@ -149,7 +149,8 @@ async function main() {
 
   const child = spawn(command, args, {
     stdio: 'inherit',
-    env,
+    // As in `npm run e2e`: a spec that imports TypeScript written as an ES module (the generated database client) needs tsx.
+    env: { ...env, NODE_OPTIONS: `${env.NODE_OPTIONS ?? ''} --import tsx`.trim() },
   })
 
   child.on('exit', (code, signal) => {

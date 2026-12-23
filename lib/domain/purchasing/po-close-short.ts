@@ -110,7 +110,7 @@ export type RetireOutcome = {
   reference: string
   previousStatus: PurchaseOrderStatus
   newStatus: 'CLOSED' | 'CANCELLED'
-  /** True when anything had landed: the order closed short and the received stock stayed. */
+  /** True when anything had landed: the order ends CLOSED and the received stock stayed. Closed SHORT only if something was also dropped: `isClosedShort`. */
   keptReceivedStock: boolean
   landedQty: number
   /** Ordered quantity that will now never be received (sum over lines of max(0, qty - landed)). */
@@ -272,11 +272,18 @@ export async function settleCloseShortRevaluation(
   return warnings
 }
 
+/** Something arrived AND something never will. A fully received order that is closed is not "closed short". */
+export function isClosedShort(outcome: Pick<RetireOutcome, 'keptReceivedStock' | 'droppedQty'>): boolean {
+  return outcome.keptReceivedStock && outcome.droppedQty > PO_LANDED_QTY_EPSILON
+}
+
 export function describeRetireOutcome(outcome: RetireOutcome, intent: PoRetireIntent): string {
   const verb = intent === 'cancel' ? 'Cancelled' : 'Closed'
-  if (outcome.keptReceivedStock) {
+  if (isClosedShort(outcome)) {
     return `${verb} ${outcome.reference} as closed short: ${outcome.droppedQty} unit(s) still due were dropped; the ${outcome.landedQty} unit(s) received stay in stock at their cost.`
   }
+  // Fully received: nothing is cancelled or dropped, so "Closed" whichever button was pressed.
+  if (outcome.keptReceivedStock) return `Closed ${outcome.reference} with all ${outcome.landedQty} unit(s) received.`
   return `${verb} ${outcome.reference}. Nothing had been received, so stock and accounts are unchanged.`
 }
 
