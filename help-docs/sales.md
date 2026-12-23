@@ -559,6 +559,16 @@ without a return on a partly shipped line.
 
 A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. The refund button is available once an order has shipped, or to top up an order that is already partly refunded.
 
+#### Did the goods come back?
+
+When an order is **partly shipped** (something has been dispatched and something is still to send), the refund dialog
+does not choose a return warehouse for you. Answer **Did the goods come back?** before you can refund:
+
+- **Yes**: choose the warehouse they came back to. The stock goes back there.
+- **No**: nothing goes back into stock. The refunded units are treated as ones you will not send.
+
+Orders where nothing or everything has shipped work as before.
+
 ### Refund-time cost
 
 When a refund returns stock, the COGS reversal and the returned stock are valued at the cost **originally posted when the units shipped** (the shipment's own COGS records), not at the cost layer's current value. The refund reverses exactly the cost originally posted at dispatch, and the returned stock re-enters at that cost. A landed-cost revaluation posted to COGS after the shipment is not reversed: by design, that difference stays in COGS for the refunded units. Do not journal it out. Only an old shipment with no posted cost on record (a dispatch from before FIFO snapshots and COGS records existed) falls back to the cost recorded on the shipment.

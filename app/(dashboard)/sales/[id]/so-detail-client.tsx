@@ -1,5 +1,6 @@
 'use client'
 
+import { goodsCameBackValue, initialReturnWarehouseId, REFUND_GOODS_QUESTION, returnQuestionRefusal, returnWarehouseToSend, type GoodsCameBackAnswer } from '@/lib/domain/sales/refund-return-question'
 import { isQuarantineWarehouseType } from '@/lib/domain/inventory/quarantine-warehouse-type'
 import { INVOICING_STATE_CLASS, INVOICING_STATE_LABELS } from '@/lib/domain/sales/invoicing-state-labels'
 import { useState, useTransition, useCallback, useEffect, type ComponentProps } from 'react'
@@ -210,7 +211,11 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
   const [reason, setReason] = useState('')
   const [returnReasonId, setReturnReasonId] = useState('')
   // Nothing has shipped yet (the only orders that can take an exchange): there is no stock to return, and the server refuses a return warehouse before the order has shipped.
-  const [returnWhId, setReturnWhId] = useState(order.shipmentStatuses.includes('SHIPPED') ? pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses) : '')
+  // A PARTLY shipped order preselects no warehouse either: the operator first answers whether the goods came back.
+  const partlyShipped = order.partlyShipped === true
+  const [returnWhId, setReturnWhId] = useState(initialReturnWarehouseId({ partlyShipped, anyShipped: order.shipmentStatuses.includes('SHIPPED'), defaultWarehouseId: pickDefaultWarehouseId(conditionCheck ? warehouses.filter((w) => !isQuarantineWarehouseType(w.type)) : warehouses) ?? '' }))
+  const [goodsCameBack, setGoodsCameBack] = useState<GoodsCameBackAnswer>('')
+  const askWarehouse = !partlyShipped || goodsCameBack === 'yes'
   // Switch return_condition_check_enabled: the returned items' condition; unsellable goes to a quarantine warehouse.
   const [returnCondition, setReturnCondition] = useState<'' | 'SELLABLE' | 'UNSELLABLE'>('')
   const conditionWarehouses = conditionCheck && returnCondition ? warehouses.filter((w) => isQuarantineWarehouseType(w.type) === (returnCondition === 'UNSELLABLE')) : warehouses
@@ -258,16 +263,20 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
     const toRefund = refundLines.filter((l) => l.qtyRefund > 0)
     if (!toRefund.length) { setError('Select at least one line'); return }
     if (!reason.trim()) { setError('Reason is required'); return }
-    if (conditionCheck && returnWhId && !returnCondition) { setError('State the condition of the returned items (sellable or unsellable)'); return }
+    const warehouseId = returnWarehouseToSend({ partlyShipped, answer: goodsCameBack, returnWarehouseId: returnWhId })
+    const questionRefusal = returnQuestionRefusal({ partlyShipped, goodsCameBack: goodsCameBackValue(goodsCameBack), returnWarehouseId: warehouseId })
+    if (questionRefusal) { setError(questionRefusal); return }
+    if (conditionCheck && warehouseId && !returnCondition) { setError('State the condition of the returned items (sellable or unsellable)'); return }
     if (exchangeOn) {
       if (exchangeLines.length === 0) { setError('Add at least one replacement item, or switch the exchange off'); return }
       if (exchangeLines.some((l) => !(l.qty > 0))) { setError('Every replacement item needs a quantity above zero'); return }
       if (exchangeOffer?.needsShopAcknowledgement && !exchangeAcknowledged) { setError('Confirm that the replacement items do not reach WooCommerce'); return }
     }
     startTransition(async () => {
-      const result = await createRefund(order.id, request.lines, reason, returnWhId || undefined, {
+      const result = await createRefund(order.id, request.lines, reason, warehouseId, {
+        ...(partlyShipped ? { goodsCameBack: goodsCameBackValue(goodsCameBack) } : {}),
         ...(returnReasonId ? { returnReasonId } : {}),
-        ...(conditionCheck && returnWhId && returnCondition ? { returnCondition } : {}),
+        ...(conditionCheck && warehouseId && returnCondition ? { returnCondition } : {}),
         ...(removalNoteAcknowledged ? { acknowledgeRemovalCreditNote: true } : {}),
         ...(exchangeOn ? { exchange: { lines: exchangePayload, ...(exchangeOffer?.needsShopAcknowledgement ? { acknowledgeShopDesync: exchangeAcknowledged } : {}) } } : {}),
       })
@@ -304,7 +313,21 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                 {returnReasons.map((r) => (<option key={r.id} value={r.id}>{r.name}</option>))}
               </select></div>
           )}
-          {conditionCheck && (
+          {partlyShipped && (
+            <fieldset className="space-y-1.5 md:col-span-2" aria-describedby="refund-goods-came-back-help" data-testid="refund-goods-came-back">
+              <legend className="text-sm font-medium">{REFUND_GOODS_QUESTION} *</legend>
+              <p id="refund-goods-came-back-help" className="text-xs text-muted-foreground">This order is only partly shipped. Answer No for units that have not been sent or were not returned.</p>
+              <div className="flex gap-4">
+                {(['yes', 'no'] as const).map((value) => (
+                  <label key={value} className="flex items-center gap-2 text-sm cursor-pointer">
+                    <input type="radio" name="refund-goods-came-back" value={value} required checked={goodsCameBack === value} onChange={() => setGoodsCameBack(value)} />
+                    {value === 'yes' ? 'Yes' : 'No'}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
+          {conditionCheck && askWarehouse && (
             <div className="space-y-1.5"><Label>Condition of returned items</Label>
               <select value={returnCondition} onChange={(e) => {
                 const next = e.target.value as '' | 'SELLABLE' | 'UNSELLABLE'
@@ -320,11 +343,13 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
                 <option value="UNSELLABLE">Unsellable: into quarantine</option>
               </select></div>
           )}
-          <div className="space-y-1.5"><Label>Return to Warehouse</Label>
-            <select value={returnWhId} onChange={(e) => setReturnWhId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
-              <option value="">No stock return</option>
+          {askWarehouse && (
+          <div className="space-y-1.5"><Label htmlFor="refund-return-warehouse">{partlyShipped ? 'Return to Warehouse *' : 'Return to Warehouse'}</Label>
+            <select id="refund-return-warehouse" required={partlyShipped} value={returnWhId} onChange={(e) => setReturnWhId(e.target.value)} className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm">
+              <option value="">{partlyShipped ? 'Select a warehouse' : 'No stock return'}</option>
               {conditionWarehouses.map((w) => (<option key={w.id} value={w.id}>{formatWarehouseLabel(w)}{conditionCheck && isQuarantineWarehouseType(w.type) ? ' (quarantine)' : ''}</option>))}
             </select></div>
+          )}
         </div>
         <Table className="rounded-md border"><TableHeader className="bg-muted/50"><TableRow>
           <TableHead className="text-xs">Product</TableHead>
@@ -416,7 +441,7 @@ function RefundDialog({ order, warehouses, returnReasons, sym, exchangeOffer, co
             <AlertDescription>{warning}</AlertDescription>
           </Alert>
         )}
-        {error && <p className="text-sm text-destructive">{error}</p>}
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         {removalNoteConflict && (
           <label className="flex items-start gap-2 text-sm">
             <input type="checkbox" className="mt-0.5" checked={removalNoteAcknowledged} onChange={(e) => setRemovalNoteAcknowledged(e.target.checked)} />

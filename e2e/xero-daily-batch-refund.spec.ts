@@ -62,7 +62,8 @@ test.describe('xero daily batch refund verification', () => {
     const refundDialog = page.getByRole('dialog', { name: 'Process Refund' })
     await expect(refundDialog).toBeVisible()
     await refundDialog.locator('input').first().fill('Seeded mixed refund verification')
-    await refundDialog.locator('select').selectOption('')
+    // One of the two units has shipped: the dialog asks whether the goods came back.
+    await refundDialog.getByRole('radio', { name: 'No' }).check()
     await refundDialog.locator('input[type="number"]').first().fill('2')
     await refundDialog.getByRole('button', { name: /confirm refund/i }).click()
     await expect(refundDialog).toBeHidden()
@@ -156,6 +157,7 @@ test.describe('xero daily batch refund verification', () => {
     const refundDialog = page.getByRole('dialog', { name: 'Process Refund' })
     await expect(refundDialog).toBeVisible()
     await refundDialog.locator('input').first().fill('Seeded warehouse return verification')
+    await refundDialog.getByRole('radio', { name: 'Yes' }).check()
     await refundDialog.locator('select').selectOption(seeded.warehouseId)
     await refundDialog.locator('input[type="number"]').first().fill('2')
     await refundDialog.getByRole('button', { name: /confirm refund/i }).click()
