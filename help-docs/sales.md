@@ -264,7 +264,7 @@ Services and fees on an order (a delivery charge, for example) never need a ship
 
 **A held order does not move.** While an order is **On Hold**, **Confirm allocations** (Create Shipments) is refused, so it can no longer lift the hold by moving the order to Allocated, and its shipments cannot be moved on through Picking or Packed in the app (the message says to release the hold first). A progress report from the warehouse is still recorded, because it describes what has physically happened.
 
-**A return of goods that already shipped does not cancel the rest.** If part of a line has shipped and some of those shipped units come back (a refund that restocks them, or a chargeback), the units still to send stay owed: the remainder can still be packed, dispatched and counted, and the order is not closed as complete. A refund that returned nothing (for example the cancellation of units that never shipped) still reduces what is owed.
+**A return of goods that already shipped does not cancel the rest.** If part of a line has shipped and some of those shipped units come back (a refund that restocks them), the units still to send stay owed: the remainder can still be packed, dispatched and counted, and the order is not closed as complete. A refund that returned nothing (for example the cancellation of units that never shipped) still reduces what is owed. A chargeback ends what is owed altogether (see *Chargeback on a partly shipped order*).
 
 **Closing an order gives back its unshipped reservation.** When an order is set to **Shipped**, **Completed** or **Delivered** while its allocation is larger than what shipped (for example after you close it short), the unshipped part of the allocation is released and the stock becomes available again. What a picked or packed shipment still holds is kept. If the release cannot be made the status change still goes through and the allocation is left as it was.
 
@@ -568,6 +568,18 @@ does not choose a return warehouse for you. Answer **Did the goods come back?** 
 - **No**: nothing goes back into stock. The refunded units are treated as ones you will not send.
 
 Orders where nothing or everything has shipped work as before.
+
+### Chargeback on a partly shipped order
+
+A chargeback (a payment taken back) credits the whole order. On a partly shipped order:
+
+- **The rest is not sent.** Their reserved stock is given back, and a warehouse order is handled as for any full refund.
+  A parcel already picked or packed is not removed for you: do not dispatch it.
+- **Units not sent:** their deferred revenue and allocated stock value are reversed.
+- **Units already sent:** the customer keeps them. Their cost stays in cost of goods sold (the loss), and nothing goes
+  back into stock.
+
+IMS waits until the daily batch has booked anything already dispatched, then raises the chargeback.
 
 ### Refund-time cost
 

@@ -3199,7 +3199,7 @@ async function stageRefundAccountingReversals(
       return consumed
     }
 
-    // `cancelledUnits` (a refund that brought nothing back, or any refund of a line with dispatched units not yet
+    // `cancelledUnits` (a refund that brought nothing back, a chargeback, or any refund of a line with dispatched units not yet
     // journaled) limits the take to the pinned basis the line does not still need: each component keeps what is still to
     // ship, (ordered less cancelled units) x factor less what has already left, and units with no basis at all
     // (backordered, or A2 not run yet) are booked with no Allocated Inventory relief instead of failing the refund.
@@ -3344,7 +3344,8 @@ async function stageRefundAccountingReversals(
           costSnapshot.push(...consumeAllocationCostForLine(
             lineId,
             lineAllocation.unshippedQty,
-            nothingCameBack || linesWithUnjournaledDispatch.has(lineId)
+            // A chargeback too: unsent units that are backordered have no basis to release, and must not fail it.
+            nothingCameBack || params.chargeback || linesWithUnjournaledDispatch.has(lineId)
               ? Math.max(0, (unshippedAtStart.get(lineId) ?? 0) - (dispatchedUnshippedQtyByLine.get(lineId) ?? 0))
               : undefined,
           ))

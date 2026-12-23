@@ -160,7 +160,7 @@ With the switch on:
 | 2 (built: operator tooling) | The operator write-off, the 30-day alert and the "Returns in transit" panel |
 | 2 (not built) | Early returns auto-clearing when unambiguous (a return before its refund), and the receipts table |
 | 3 | A forced storefront stock push for the refunded products on the refund webhook, behind `wc_stock_sync_enabled` |
-| later | Unshipped-first booking for storefront refunds and chargebacks (see "Refund of a partly shipped line"); the WooCommerce-side restock filter |
+| later | Unshipped-first booking for storefront refunds (see "Refund of a partly shipped line"); the WooCommerce-side restock filter |
 
 ## Refund of a partly shipped line
 
@@ -180,6 +180,18 @@ Unearned Revenue is reversed, and its Allocated Inventory is relieved as far as 
 never ship: a backordered or unallocated unit is still booked as unshipped, with no Allocated relief. Every other refund
 (a return warehouse, even one that ended with nothing to return; an adopted arrival; a storefront refund; a chargeback)
 books **shipped** units first, as before.
+
+**Chargeback on a partly shipped order.** It credits everything, so it consumes the shipped units (COGS stays, nothing
+restocked) and then the unshipped ones: their Unearned is reversed and their Allocated released, as far as a cost basis
+exists (backordered units have none, and that no longer fails the staging). `booked_unshipped_qty` on the chargeback line
+records the units not sent; demand netting already cancels a chargeback in full, and the external-dispatch shortfall check
+(`external-fulfillment.ts`) cancels exactly those recorded units while the sent ones still count as gone. A chargeback
+recorded before the column (NULL) still counts wholly as gone there. No new warehouse call is made: a full refund is
+handled by the warehouse sweep as before.
+
+Worked example (price 10, cost 4, ordered 5, 3 shipped and journaled): invoice 50 less credit note 50 = Sales 0,
+Unearned 0, Allocated 0, COGS 12 (the chargeback's loss; there is no separate chargeback account), no stock added,
+reservation 0.
 
 The decision is stored on each refund line (`sales_order_refund_lines.booked_unshipped_qty`, in line units, 0 when none).
 Later refunds and the Group B true-up (batch and preview) replay that column and never infer the split from the snapshot.

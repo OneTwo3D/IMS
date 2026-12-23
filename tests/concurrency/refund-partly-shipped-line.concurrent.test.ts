@@ -70,7 +70,7 @@ async function scenario(rig: Rig, options: Options) {
   const main = await db.warehouse.create({ data: { code: `PM${suffix.slice(0, 8)}`, name: `ps main ${suffix}` }, select: { id: true } })
   const returns = await db.warehouse.create({ data: { code: `PR${suffix.slice(0, 8)}`, name: `ps returns ${suffix}` }, select: { id: true } })
   const product = await db.product.create({ data: { sku: `PS-${suffix}`, name: `ps ${suffix}`, type: options.kit ? 'KIT' : 'SIMPLE' }, select: { id: true } })
-  const parts: Array<Part & { productId: string; layerId: string; allocationId: string }> = []
+  const parts: Array<Part & { productId: string; warehouseId: string; layerId: string; allocationId: string }> = []
   const order = await db.salesOrder.create({
     data: {
       orderNumber: `PS-${suffix.slice(0, 8)}`, status: options.status ?? 'ALLOCATED', currency: 'GBP', fxRateToBase: D(1),
@@ -89,7 +89,7 @@ async function scenario(rig: Rig, options: Options) {
     const layer = await db.costLayer.create({ data: { productId, warehouseId: main.id, receivedQty: D(ORDERED * part.factor), remainingQty: D(ORDERED * part.factor), unitCostBase: D(part.unitCost) }, select: { id: true } })
     const allocation = await db.orderAllocation.create({ data: { orderId: order.id, lineId, productId, warehouseId: main.id, qty: D(allocated * part.factor) }, select: { id: true } })
     await db.stockLevel.create({ data: { productId, warehouseId: main.id, quantity: D(ORDERED * part.factor), reservedQty: D(allocated * part.factor) } })
-    parts.push({ ...part, productId, layerId: layer.id, allocationId: allocation.id })
+    parts.push({ ...part, productId, warehouseId: main.id, layerId: layer.id, allocationId: allocation.id })
   }
   const productIds = [...new Set([product.id, ...parts.map((part) => part.productId)])]
 
@@ -691,5 +691,68 @@ test('refund 1 without a return, then 3 with a return, 3 of 5 shipped: 3 restock
     assert.deepEqual(await s.booked(), [1, 0])
     // 4 of 5 refunded, so one unit is still to ship; every returned unit's COGS is reversed.
     assert.deepEqual(await s.balances(), { unearned: -10, allocated: 4, cogs: 0, sales: 0 })
+  })
+})
+
+// A CHARGEBACK (payment reversed) ON THE WHOLE ORDER: stop sending the rest and release the unsent units' Unearned and
+// Allocated amounts. What shipped stays in COGS and nothing is restocked.
+async function chargedBack(s: Scenario, expected: { cogs: number; unsent: number }) {
+  const refundId = await s.refund(5, { chargeback: true })
+  assert.deepEqual(await s.booked(), [expected.unsent])
+  await s.release()
+  await s.batch()
+  await s.batch() // a rerun adds nothing
+  // Sales 0: the 50 invoiced is credited in full. COGS is what left, and is the loss.
+  assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: expected.cogs, sales: 0 })
+  assert.equal(await s.inventory(), -20 + 4 * expected.unsent, 'only the unsent units\' cost goes back to Inventory')
+  assert.equal(await s.restocked(), 0, 'no stock added')
+  for (const part of s.parts) {
+    const level = await s.db.stockLevel.findUniqueOrThrow({ where: { productId_warehouseId: { productId: part.productId, warehouseId: part.warehouseId } } })
+    assert.equal(Number(level.reservedQty), 0, 'nothing stays reserved')
+    assert.equal(Number(level.quantity), expected.cogs / 4 * -part.factor + 5 * part.factor, 'on-hand stock is only what did not leave')
+  }
+  const { findExternalFulfillmentShortfall } = await import('@/lib/fulfillment/external-fulfillment')
+  assert.deepEqual(await findExternalFulfillmentShortfall(s.orderId), [], 'nothing unsent is still asked of a warehouse dispatch')
+  return refundId
+}
+
+test('chargeback, ordered 5, 3 shipped and journaled: the 2 unsent are released', { skip }, async () => {
+  await threeShipped({}, async (s) => { await chargedBack(s, { cogs: 12, unsent: 2 }) })
+})
+
+test('chargeback on a partly shipped order whose rest is backordered: released, not refused', { skip }, async () => {
+  await threeShipped({ allocated: 3 }, async (s) => { await chargedBack(s, { cogs: 12, unsent: 2 }) })
+})
+
+test('chargeback on a fully shipped order: all cost stays in COGS', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(5)
+    await s.batch()
+    await chargedBack(s, { cogs: 20, unsent: 0 })
+  })
+})
+
+test('chargeback on a never-shipped order: everything is released', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await chargedBack(s, { cogs: 0, unsent: 5 })
+  })
+})
+
+test('chargeback on a partly shipped kit', { skip }, async () => {
+  await threeShipped({ kit: [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }] }, async (s) => { await chargedBack(s, { cogs: 12, unsent: 2 }) })
+})
+
+test('chargeback while 3 units are dispatched and not journaled: deferred by the poller path, then the same end state', { skip }, async () => {
+  await dispatchedNotJournaled(3, async (s) => {
+    const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const deferred = await raiseChargebackForReversedOrder(s.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.equal(deferred.raised, false)
+    assert.match(deferred.error ?? '', /not yet journaled/)
+    assert.deepEqual(await s.booked(), [])
+    await s.batch()
+    await chargedBack(s, { cogs: 12, unsent: 2 })
   })
 })
