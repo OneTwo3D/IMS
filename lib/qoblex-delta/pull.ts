@@ -111,5 +111,5 @@ export async function pullDelta(client: QoblexClient, options: PullOptions): Pro
     }
   }
   log(`purchase_orders listed=${poList.count} kept=${purchaseOrders.length} receipts=${receipts.length}`)
-  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, linkedGoodsPos, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
+  return { cutoff, locations, adjustmentReasons, adjustments, transfers, purchaseOrders, allPurchaseOrders: poList.records, linkedGoodsPos, receipts, users, transfersNotLeftAtCutoff: options.transfersNotLeftAtCutoff ?? new Set(), adjustmentDraftsSeen: options.adjustmentDraftsSeen ?? new Set() }
 }

@@ -2087,7 +2087,13 @@ function loadPurchaseOrders(run: Run): void {
     /** The amount the discount takes off the line (qty x unitCost x percent, the purchase-order form's own rule), a non-negative Dec; 0 without a discount. */
     discountAmount: Dec
     ordered: Dec
+    /** The order's own shipping/discount as one net amount (null = none), its description and 'SHIPPING' or ''. */
+    cost: Dec | null
+    costDescription: string
+    costKind: string
   }
+  // Orders of which some line is not loaded at its full ordered quantity: partly or fully received, closed, or excluded.
+  const partOrders = new Set<string>()
   // The same purchase order line twice would DOUBLE the outstanding quantity. A line is identified by order, SKU and (when the export
   // has one) line number; two rows with the same identity are either an exported-twice row or a conflict, and either way all are rejected.
   //
@@ -2152,6 +2158,7 @@ function loadPurchaseOrders(run: Run): void {
         const costEarly = parseDecimal(v.unitCostForeign, 'unitCostForeign', NUMERIC_LIMITS.unitCost)
         const over = orderedEarly.value.sub(receivedEarly.value).lt(0)
         if (over) run.find('WARNING', 'PO_OVER_RECEIVED', `order ${v.orderKey} line ${sku.ok ? sku.sku : v.sku}: received ${fmt(receivedEarly.value)} exceeds ordered ${fmt(orderedEarly.value)}; treated as nothing outstanding`, 'purchase-order-lines', [`${v.orderKey}/${sku.ok ? sku.sku : v.sku}`])
+        partOrders.add(v.orderKey)
         const code = over ? 'OVER_RECEIVED' : !sku.ok ? 'FULLY_RECEIVED_SKU_NOT_VALID' : !costEarly.ok ? 'FULLY_RECEIVED_COST_NOT_VALID' : 'FULLY_RECEIVED'
         const note = !sku.ok ? ` (set aside without judging its SKU: ${sku.reason})` : !costEarly.ok ? ` (set aside without judging its unit cost: ${costEarly.reason})` : ''
         run.add('purchase-order-lines', row.line, label, 'EXCLUDED', code, `ordered and received quantities leave nothing outstanding (the received portion stays with the incumbent)${note}`)
@@ -2205,6 +2212,7 @@ function loadPurchaseOrders(run: Run): void {
     }
 
     if (status !== 'OPEN') {
+      partOrders.add(v.orderKey)
       tally.closed++
       run.add('purchase-order-lines', row.line, label, 'EXCLUDED', 'NOT_OPEN', `status ${status}: not an open purchase order`)
       continue
@@ -2228,7 +2236,20 @@ function loadPurchaseOrders(run: Run): void {
       }
     }
 
+    if (received.value.gt(new D(0))) partOrders.add(v.orderKey)
+    let orderCost: Dec | null = null
+    const costDescription = v.orderCostDescription.trim()
+    const costKind = v.orderCostKind.trim().toUpperCase()
+    if (v.orderCostForeign.trim() !== '') {
+      const parsed = parseDecimal(v.orderCostForeign, 'orderCostForeign', { maxIntDigits: NUMERIC_LIMITS.orderValue.maxIntDigits, maxDp: 4 })
+      if (!parsed.ok || !parsed.value.gt(new D(0))) { reject('BAD_ORDER_COST', parsed.ok ? 'orderCostForeign must be above zero' : parsed.reason); continue }
+      if (costDescription === '') { reject('BAD_ORDER_COST', 'orderCostForeign has no orderCostDescription'); continue }
+      if (costKind !== '' && costKind !== 'SHIPPING') { reject('BAD_ORDER_COST', `orderCostKind ${JSON.stringify(v.orderCostKind)} is not SHIPPING or blank`); continue }
+      orderCost = parsed.value
+    } else if (costDescription !== '' || costKind !== '') { reject('BAD_ORDER_COST', 'orderCostDescription or orderCostKind is filled without orderCostForeign'); continue }
+
     const res = resolveProduct(run, sku.key)
+    if (res.kind === 'excluded') partOrders.add(v.orderKey)
     if (res.kind === 'excluded') { run.add('purchase-order-lines', row.line, label, 'EXCLUDED', 'EXCLUDED_BY_LIST', `SKU is on the accepted exclusion list: ${res.reason}`); continue }
     const problem = skuProblem(res, `SKU ${sku.sku}`)
     if (problem) { reject(problem.code, problem.reason); continue }
@@ -2275,6 +2296,7 @@ function loadPurchaseOrders(run: Run): void {
       row, orderKey: v.orderKey, sku: res.sku, key: sku.key, supplierName: inFile.name, currency, fxText, createdOn: fxCreatedOn, warehouse,
       pricesIncludeVat: vat, supplierRef: v.supplierRef, expectedDelivery: v.expectedDelivery, notes: v.notes,
       taxRateName: v.taxRateName, taxRateValue, qty: outstanding, unitCost: cost.value, discountPercent, discountAmount, ordered: ordered.value,
+      cost: orderCost, costDescription, costKind,
     })
   }
   run.poOrdersNothingOutstanding = [...fullyReceivedOrders.values()].filter((t) => t.open === 0 && t.closed > 0).length
@@ -2283,16 +2305,22 @@ function loadPurchaseOrders(run: Run): void {
   for (const c of candidates) byOrder.set(c.orderKey, [...(byOrder.get(c.orderKey) ?? []), c])
   const zeroCostPoLines: string[] = []
   for (const [orderKey, list] of [...byOrder.entries()].sort((a, b) => cmp(a[0], b[0]))) {
-    const shapes = new Set(list.map((l) => JSON.stringify([l.supplierName.toUpperCase(), l.currency, l.fxText, l.createdOn, l.warehouse, l.pricesIncludeVat, l.supplierRef, l.expectedDelivery, l.notes, l.taxRateName, l.taxRateValue])))
+    const shapes = new Set(list.map((l) => JSON.stringify([l.supplierName.toUpperCase(), l.currency, l.fxText, l.createdOn, l.warehouse, l.pricesIncludeVat, l.supplierRef, l.expectedDelivery, l.notes, l.taxRateName, l.taxRateValue, l.cost?.toFixed() ?? '', l.costDescription, l.costKind])))
     if (shapes.size > 1) {
-      for (const l of list) run.add('purchase-order-lines', l.row.line, `${orderKey}/${l.sku}`, 'REJECTED', 'INCONSISTENT_ORDER_FIELDS', 'open lines of one orderKey differ in supplier, currency, fx rate, warehouse, VAT flag, supplier reference, delivery date, notes or tax rate; the importer refuses such an order')
+      for (const l of list) run.add('purchase-order-lines', l.row.line, `${orderKey}/${l.sku}`, 'REJECTED', 'INCONSISTENT_ORDER_FIELDS', 'open lines of one orderKey differ in supplier, currency, fx rate, warehouse, VAT flag, supplier reference, delivery date, notes, tax rate or order cost; the importer refuses such an order')
+      continue
+    }
+    // THE ORDER COST ON A PART-RECEIVED ORDER IS NOT GUESSED AT. Only the outstanding quantity is loaded, and the received goods are already in opening stock at Qoblex's own
+    // average cost: how much of the shipping or discount that cost holds is not known, so neither the whole amount nor a share of it can be put on the order.
+    if (list[0].cost !== null && partOrders.has(orderKey)) {
+      for (const l of list) run.add('purchase-order-lines', l.row.line, `${orderKey}/${l.sku}`, 'REJECTED', 'ORDER_COST_ON_PART_OF_ORDER', `the order has its own shipping or discount (${fmt(list[0].cost)}) and is not loaded whole (a line is partly or fully received, closed or excluded): how much of it belongs to the goods still to come is a decision, not a rule`)
       continue
     }
     const fx = new D(list[0].fxText)
     const taxRate = new D(config.maxPurchaseTaxRate ?? '0')
     // the order's value is the DISCOUNTED net: what the importer stores (quantity x price less the line discount)
     const subtotalForeign = sum(list.map((l) => l.qty.mul(l.unitCost).sub(l.discountAmount)))
-    const grossForeign = subtotalForeign.mul(new D(1).add(taxRate))
+    const grossForeign = subtotalForeign.mul(new D(1).add(taxRate)).add(list[0].cost ?? new D(0))
     const grossBase = grossForeign.div(fx)
     if (
       exceedsIntDigits(grossForeign, NUMERIC_LIMITS.orderValue.maxIntDigits)
@@ -2316,6 +2344,7 @@ function loadPurchaseOrders(run: Run): void {
           lineDiscountForeign: l.discountPercent === '' ? '' : fmt(l.discountAmount), lineDiscountStr: l.discountPercent === '' ? '' : `${l.discountPercent}%`,
           taxRateName: l.taxRateName, taxRateValue: l.taxRateValue, pricesIncludeVat: l.pricesIncludeVat,
           supplierRef: l.supplierRef, expectedDelivery: l.expectedDelivery, notes: l.notes, createdOn: l.createdOn,
+          orderCostForeign: l.cost === null ? '' : fmt(l.cost), orderCostDescription: l.costDescription, orderCostKind: l.costKind,
         }
         return IMPORT_TARGETS['purchase-orders'].headers.map((h) => cells[h] ?? '')
       }),

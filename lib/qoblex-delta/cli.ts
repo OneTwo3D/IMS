@@ -14,6 +14,7 @@ import { DEFAULT_QOBLEX_ORIGIN, QOBLEX_ENV_KEYS } from '../first-load/qoblex-api
 import { mintSystemImportContext } from '../first-load/apply/system-import-capability'
 import { applyRecords, type ApplyOutcome, type ApplyPorts } from './apply'
 import { classifySnapshot } from './classify'
+import { comparableOrders, costDifferenceRecords, imsReferencesOf, type ImsOrderCost } from './cost-check'
 import { pullDelta } from './pull'
 import { buildReport, reportCsv } from './report'
 
@@ -32,6 +33,8 @@ export interface DeltaDeps {
   readNotLeft?: (cutoff: Date) => Promise<ReadonlySet<string>>
   /** Ids of pre-cutoff adjustments/stocktakes IMS recorded as drafts at an earlier run. Production reads IMS (only when it is reachable). */
   readDraftsSeen?: (cutoff: Date) => Promise<ReadonlySet<string>>
+  /** The additional costs IMS holds, by PO reference, for the cost-line comparison. Production reads IMS (only when it is reachable). */
+  readOrderCosts?: (references: string[]) => Promise<ReadonlyMap<string, ImsOrderCost>>
   /** Tests inject the IMS ports; production builds them over the domain services. */
   ports?: ApplyPorts
   runId?: string
@@ -90,6 +93,11 @@ async function defaultReadNotLeft(cutoff: Date): Promise<ReadonlySet<string>> {
 async function defaultReadDraftsSeen(cutoff: Date): Promise<ReadonlySet<string>> {
   const { readAdjustmentDraftsSeen } = await import('./apply-ims')
   return readAdjustmentDraftsSeen(cutoff)
+}
+
+async function defaultReadOrderCosts(references: string[]): Promise<ReadonlyMap<string, ImsOrderCost>> {
+  const { readOrderCosts } = await import('./apply-ims')
+  return readOrderCosts(references)
 }
 
 async function defaultReadCutoff(): Promise<Date | null> {
@@ -187,6 +195,16 @@ export async function runDeltaSyncCli(argv: string[], io: CliIo, deps: DeltaDeps
     } catch (error) {
       io.stderr(`qoblex-delta-sync: applying stopped (${error instanceof Error ? error.message.slice(0, 200) : 'error'}); records applied before it are recorded and are not applied again\n`)
       return DELTA_EXIT_CODES.APPLY_FAILED
+    }
+  }
+  // After any apply, so an order copied just now is compared as it was written. Reads only: an existing order's costs are never changed.
+  if (args.apply || cutoffSource === 'ims') {
+    try {
+      const orders = comparableOrders(snapshot.allPurchaseOrders ?? snapshot.purchaseOrders)
+      const stored = await (deps.readOrderCosts ?? defaultReadOrderCosts)(orders.flatMap((po) => imsReferencesOf(po.number.trim())))
+      records.push(...costDifferenceRecords(orders, stored))
+    } catch (error) {
+      io.stderr(`qoblex-delta-sync: the cost lines of the purchase orders IMS holds could NOT be compared (${error instanceof Error ? error.message.slice(0, 120) : 'error'})\n`)
     }
   }
   const report = buildReport({ mode: args.apply ? 'apply' : 'dry-run', runId: args.apply ? runId : null, outcomes, records, cutoff, cutoffSource, generatedAt: new Date(now()), requests: client.requestCount(), locations: snapshot.locations, adjustmentReasons: snapshot.adjustmentReasons })

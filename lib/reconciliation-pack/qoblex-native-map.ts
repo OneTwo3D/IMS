@@ -359,8 +359,8 @@ export const QOBLEX_NATIVE_PO_COLUMN_MAP = `{
 
 /**
  * The same incoming-report map for the file the first-load API SNAPSHOT renders (lib/first-load/qoblex-api): that file carries a trailing `Ship To` column
- * (the order's receiving location) that the hand-downloaded export does not, and the snapshot writes this map next to it. It is accepted by digest exactly as
- * the hand-export map is, and pinned by a test byte for byte to the snapshot's own map. The pack has no use for the column: R7 and R8 never read the warehouse of
+ * (the order's receiving location) and three order cost columns (the order's own shipping and discount) that the hand-downloaded export does not, and the snapshot writes this map next to it. It is accepted by digest exactly as
+ * the hand-export map is, and pinned by a test byte for byte to the snapshot's own map. The pack has no use for those columns (R7 and R8 compare lines, not order costs): R7 and R8 never read the warehouse of
  * an order (a `Ship To` other than `1 MIL1` or `3 Restock` is refused when the snapshot is rendered, and the pack's own ingest rejects a destination the closed value list does not know, so that part is SOURCE_UNREADABLE).
  */
 export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
@@ -382,7 +382,10 @@ export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
         "Discount (%)",
         "Supplier",
         "Supplier Reference",
-        "Ship To"
+        "Ship To",
+        "Order Cost",
+        "Order Cost Description",
+        "Order Cost Kind"
       ],
       "columns": {
         "orderKey": "Purchase Order",
@@ -396,6 +399,9 @@ export const QOBLEX_NATIVE_PO_API_COLUMN_MAP = `{
         "supplierRef": "Supplier Reference",
         "createdOn": "Created on",
         "expectedDelivery": "Due On",
+        "orderCostForeign": "Order Cost",
+        "orderCostDescription": "Order Cost Description",
+        "orderCostKind": "Order Cost Kind",
         "destinationWarehouseCode": "Ship To"
       },
       "dateFormats": {

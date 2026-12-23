@@ -2307,6 +2307,10 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
     orderTaxRateName?: string
     orderTaxRateValue?: number
     orderDiscountForeign?: number
+    /** The order's own shipping/discount, net, as one additional cost (blank = none). */
+    orderCostForeign?: number
+    orderCostDescription?: string
+    orderCostKind?: 'SHIPPING'
     invalid: boolean
     lines: { productId: string; sku: string; productName: string; qty: number; unitCostForeign: number; discountAmount?: number; discountStr?: string; taxRateId?: string; expectedDelivery?: string }[]
   }>()
@@ -2398,6 +2402,14 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       refuseRow(`could not resolve purchase tax rate`)
       continue
     }
+    // The order's own shipping/discount. A value that cannot be carried is refused, never dropped: the received stock would be valued without it.
+    const orderCostCell = readCsvValue(row, 'orderCostForeign', 'ordercostforeign').trim()
+    const orderCostForeign = orderCostCell === '' ? undefined : parseOptionalNumber(orderCostCell) ?? Number.NaN
+    const orderCostDescription = readCsvValue(row, 'orderCostDescription', 'ordercostdescription').trim() || undefined
+    const orderCostKind = readCsvValue(row, 'orderCostKind', 'ordercostkind').trim().toUpperCase()
+    if (orderCostForeign !== undefined && !(Number.isFinite(orderCostForeign) && orderCostForeign > 0)) { refuseRow(`orderCostForeign must be a number above zero`); continue }
+    if ((orderCostForeign === undefined) !== (orderCostDescription === undefined)) { refuseRow(`orderCostForeign and orderCostDescription go together`); continue }
+    if (orderCostKind !== '' && (orderCostKind !== 'SHIPPING' || orderCostForeign === undefined)) { refuseRow(`orderCostKind must be SHIPPING or blank (blank without a cost)`); continue }
 
     const groupCandidate = {
       importKey: explicitKey || undefined,
@@ -2413,6 +2425,9 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       orderTaxRateName,
       orderTaxRateValue,
       orderDiscountForeign: parseOptionalNumber(readCsvValue(row, 'orderDiscountForeign', 'discountAmount', 'orderDiscount')) ?? undefined,
+      orderCostForeign,
+      orderCostDescription,
+      orderCostKind: orderCostKind === 'SHIPPING' ? 'SHIPPING' as const : undefined,
       invalid: false,
       lines: [],
     }
@@ -2432,7 +2447,10 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
       existing.pricesIncludeVat !== groupCandidate.pricesIncludeVat ||
       existing.orderTaxRateName !== groupCandidate.orderTaxRateName ||
       existing.orderTaxRateValue !== groupCandidate.orderTaxRateValue ||
-      existing.orderDiscountForeign !== groupCandidate.orderDiscountForeign
+      existing.orderDiscountForeign !== groupCandidate.orderDiscountForeign ||
+      existing.orderCostForeign !== groupCandidate.orderCostForeign ||
+      existing.orderCostDescription !== groupCandidate.orderCostDescription ||
+      existing.orderCostKind !== groupCandidate.orderCostKind
     ) {
       existing.invalid = true
       refuseRow(`grouped purchase order "${explicitKey}" has inconsistent order-level fields`)
@@ -2540,6 +2558,9 @@ async function importPurchaseOrdersCsvLocked(formData: FormData, fxGuard: FxTabl
           taxRateName: g.orderTaxRateName,
           taxRateValue: g.orderTaxRateValue,
           orderDiscountForeign: g.orderDiscountForeign,
+          ...(g.orderCostForeign !== undefined && {
+            additionalCosts: [{ description: g.orderCostDescription as string, amountForeign: g.orderCostForeign, vatable: false, distributionMethod: 'BY_VALUE', kind: g.orderCostKind ?? null }],
+          }),
           lines: g.lines.map((line, index) => ({
             ...line,
             sortOrder: index,

@@ -31,6 +31,8 @@ export interface ExistingGoodsOrder {
   /** The order-level discount, which the sync never sets. */
   discountAmount: DecimalInput
   destinationWarehouseId: string | null
+  /** The order's additional costs (shipping, discount) as one figure. */
+  directFreightForeign: DecimalInput
   lines: Array<{ productId: string; qty: DecimalInput; totalForeign: DecimalInput; taxForeign: DecimalInput }>
 }
 
@@ -40,6 +42,8 @@ export interface WantedGoodsOrder {
   pricesIncludeVat: boolean
   /** Null when the Qoblex order names no location: the sync writes none, so a destination set in IMS since is not a difference. */
   destinationWarehouseId: string | null
+  /** The net of the Qoblex order's cost lines, which the sync writes as an additional cost; 0 without one. */
+  additionalCostForeign: number
   /** The line inputs the sync hands to `createPurchaseOrder`: the price and discount are in the order's own tax convention. */
   lines: Array<{ productId: string; qty: number; unitCostForeign: number; discountAmount: number }>
 }
@@ -55,6 +59,7 @@ export function goodsOrderMismatch(existing: ExistingGoodsOrder, wanted: WantedG
   if (existing.pricesIncludeVat !== wanted.pricesIncludeVat) return 'whether prices include tax differs'
   if (wanted.destinationWarehouseId && existing.destinationWarehouseId !== wanted.destinationWarehouseId) return 'the destination warehouse differs'
   if (!toDecimal(existing.discountAmount).isZero()) return 'it has an order discount'
+  if (!(Math.abs(toDecimal(existing.directFreightForeign).toNumber() - wanted.additionalCostForeign) <= 0.0001)) return 'the shipping and discount costs differ'
   if (existing.lines.length !== wanted.lines.length) return `IMS has ${existing.lines.length} line(s), Qoblex has ${wanted.lines.length}`
   type Row = { productId: string; qty: number; amount: number }
   const sorted = (rows: Row[]) => rows.sort((a, b) => a.productId.localeCompare(b.productId) || a.qty - b.qty || a.amount - b.amount)

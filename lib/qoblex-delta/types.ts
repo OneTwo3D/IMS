@@ -82,6 +82,9 @@ export interface QxPurchaseOrder {
   /** Returned only with `expand=related_orders`. On a FREIGHT PO an entry with link_type LandedCost and direction Source is the goods PO the freight is spread over. */
   related_orders?: QxRelatedOrder[] | null
   tax_total?: number | null
+  /** The order total (product lines plus custom lines, plus tax) in the BASE currency: read it with orderTotalForeign. */
+  total?: number | null
+  currency_exchange_rate?: number | null
   drop_ship_order?: unknown
   sync_summary?: { integration_name?: string | null } | null
 }
@@ -147,6 +150,8 @@ export interface DeltaRecord {
   lines: DeltaLine[]
   /** A freight PO (`apply-freight-po`): what to copy and how it is valued. */
   freight?: FreightPlan
+  /** A regular PO (`apply-new-po`): its own shipping/discount, carried as ONE non-vatable additional cost. */
+  costLine?: { amount: number; description: string; shipping: boolean }
 }
 
 export interface DeltaSnapshot {
@@ -156,6 +161,8 @@ export interface DeltaSnapshot {
   adjustments: Array<{ row: QxAdjustmentListRow; detail: QxAdjustmentDetail | null; items: QxAdjustmentItem[] }>
   transfers: Array<{ row: QxTransferListRow; detail: QxTransferDetail | null }>
   purchaseOrders: QxPurchaseOrder[]
+  /** EVERY purchase order of the walk, whatever its age: the cost lines of orders IMS already holds are compared (never changed). */
+  allPurchaseOrders?: QxPurchaseOrder[]
   /** Every goods PO a freight PO in the window is linked to (by Qoblex id), whatever its age: its receipts decide how the freight is valued. */
   linkedGoodsPos: Record<string, QxPurchaseOrder>
   /** Qoblex users by id, read once each (GET /v1/users/{id}); a user that could not be read is absent. */
