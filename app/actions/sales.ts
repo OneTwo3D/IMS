@@ -5652,17 +5652,19 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
           : null,
         externalId: row.externalTransactionId,
       })
-      let toRecord = resolveInvoiceNumberToRecord({
+      const toRecord = resolveInvoiceNumberToRecord({
         orderAccountingInvoiceId: so.accountingInvoiceId,
         deletedExternalIds: deletions.map((d) => d.externalDocumentId),
         queuedInvoices: occupiedRows.map(numberOf),
         failedInvoices: retryableFailedRows.map(numberOf),
       })
-      // A failed invoice never reached the order record, so its number may since have been recorded on another order: never write it twice.
+      // Another order holds the failed entry's number: writing it twice is wrong, and so is minting, because a retry would still send the old one.
       if (toRecord.action === 'adopt-failed' && await tx.salesOrder.findFirst({
         where: { id: { not: id }, invoiceNumber: toRecord.invoiceNumber },
         select: { id: true },
-      })) toRecord = { action: 'mint' }
+      })) {
+        throw new Error(`The failed accounting invoice of this order carries number ${toRecord.invoiceNumber}, which is already recorded on another order. No invoice number was generated: a retry of the failed entry would still send ${toRecord.invoiceNumber}.`)
+      }
       const invNum = toRecord.action === 'mint'
         ? await nextDocumentNumber(tx, {
             key: 'invoice',

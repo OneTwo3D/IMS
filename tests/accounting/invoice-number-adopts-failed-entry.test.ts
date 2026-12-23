@@ -51,7 +51,7 @@ const tx = {
 }
 
 let mocked = false
-async function generate(): Promise<string | undefined> {
+async function attempt() {
   if (!mocked) {
     mock.module('@/lib/db', { namedExports: { db: { $transaction: async (fn: (t: unknown) => unknown) => fn(tx) } } })
     mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
@@ -60,7 +60,11 @@ async function generate(): Promise<string | undefined> {
     mocked = true
   }
   const { generateInvoiceNumber } = await import('@/app/actions/sales')
-  const result = await generateInvoiceNumber('so-1', { skipLog: true })
+  return generateInvoiceNumber('so-1', { skipLog: true })
+}
+
+async function generate(): Promise<string | undefined> {
+  const result = await attempt()
   assert.equal(result.success, true, result.error)
   assert.equal(result.invoiceNumber, recorded, 'the returned number is the one written')
   return result.invoiceNumber
@@ -140,7 +144,10 @@ test('a FAILED entry from before the live-from cut-off is not adopted: no retry 
   }
 })
 
-test('a FAILED entry number already recorded on another order is not written a second time', async () => {
+test('a FAILED entry number already recorded on another order is refused: neither written a second time nor replaced by a minted one', async () => {
   reset([failed('INV-00007')], { otherOrders: ['INV-00007'] })
-  assert.match(await generate() ?? '', MINTED)
+  const result = await attempt()
+  assert.equal(result.success, false)
+  assert.match(result.error ?? '', /INV-00007, which is already recorded on another order/)
+  assert.equal(minted, 0)
 })
