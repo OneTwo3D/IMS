@@ -33,7 +33,7 @@ import {
   type UnearnedReversalSyncRow,
 } from '@/lib/domain/accounting/deferred-trueup'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
-import { groupBShipmentBelongsToPass, groupBShipmentWhere, groupBShipmentWhereAfterStamps } from '@/lib/domain/accounting/daily-batch-group-b-lock'
+import { groupBShipmentBelongsToPass, groupBShipmentWhere, groupBShipmentWhereAfterStamps, loadFullOrdersWithUnrecordedReturns } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { ALLOCATED_OPENING_REFERENCE_PREFIX } from '@/lib/domain/accounting/allocated-opening-journal'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
 import {
@@ -400,7 +400,9 @@ async function computePreview(): Promise<DailyBatchPreview> {
  * `journaled` maps each shipment it will cost to the revenue share it records on it.
  */
 async function previewDirectCostPass(limit: number, settings: Awaited<ReturnType<typeof getXeroSettings>>) {
-  const direct = await previewGroupBPasses({ mode: 'direct', limit, settings, where: groupBShipmentWhere('direct') })
+  const unrecorded = (await loadFullOrdersWithUnrecordedReturns(db)).map((order) => order.orderId)
+  const where = unrecorded.length > 0 ? { AND: [groupBShipmentWhere('direct'), { orderId: { notIn: unrecorded } }] } : groupBShipmentWhere('direct')
+  const direct = await previewGroupBPasses({ mode: 'direct', limit, settings, where })
   const journaled = new Map([...direct.results].map(([id, result]) => [id, result.revenue] as const))
   return { ...direct, journaled }
 }

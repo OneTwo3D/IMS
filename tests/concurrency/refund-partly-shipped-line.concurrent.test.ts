@@ -1175,6 +1175,60 @@ for (const [name, qty, previewed, sales] of [['a full refund', 5, '0/20', 0], ['
   })
 }
 
+/** Seeds what a refund made before the return was recorded on it looks like. */
+async function withoutReturnRecord(s: Scenario) {
+  const { Prisma } = s.rig
+  await s.db.salesOrderRefund.updateMany({ where: { orderId: s.orderId }, data: { returnCostSplit: Prisma.DbNull, returnShipmentQty: Prisma.DbNull } })
+  await s.db.salesOrderRefundLine.updateMany({ where: { refund: { orderId: s.orderId } }, data: { costLayerSnapshot: Prisma.DbNull } })
+}
+const notCosted = async (s: Scenario) => ({
+  journaled: await s.db.shipment.count({ where: { orderId: s.orderId, shipmentJournalDate: { not: null } } }),
+  warnings: await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'daily_batch_full_refund_return_not_costed' } }),
+})
+
+test('an old full refund whose goods were restocked, with no record of the return: not costed, and reported once', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.ship(5)
+    await s.refund(5, { withReturn: true })
+    await withoutReturnRecord(s)
+    assert.deepEqual(await previewedShipments(s.orderId), [])
+    await s.batch()
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 0, sales: 0 })
+    assert.equal(await s.stockValue(), 20, 'the goods are back')
+    assert.deepEqual(await notCosted(s), { journaled: 0, warnings: 1 })
+  })
+})
+
+test('an old in-transit full refund, with no early credit: not costed, and reported', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.ship(5)
+    // Not queued and stripped of its staged snapshot: what the earlier code wrote booked nothing for unjournaled units.
+    const result = await s.request(5, { withReturn: true })
+    assert.equal(result.success, true)
+    s.creditNote(50)
+    await s.db.salesOrderRefund.updateMany({ where: { orderId: s.orderId }, data: { accountingRetryRequired: false } })
+    await s.db.salesOrderRefundLine.updateMany({ where: { refund: { orderId: s.orderId } }, data: { costLayerSnapshot: s.rig.Prisma.DbNull } })
+    await s.batch()
+    assert.deepEqual([await s.net('5000'), await s.inventory(), await s.net('1250')], [0, 0, 0])
+    assert.deepEqual(await notCosted(s), { journaled: 0, warnings: 1 })
+  }))
+})
+
+test('in transit: an invoice that arrives after a full refund does not cost the returned goods', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
+    await s.ship(5)
+    await s.refund(5, { withReturn: true })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: `INV-late-${s.orderId}` } })
+    await s.batch()
+    await s.arrive(5)
+    assert.deepEqual([await s.net('5000'), await s.inventory(), await s.net('1250')], [0, 0, 0])
+    assert.equal(await s.stockValue(), 20)
+    assert.deepEqual(await notCosted(s), { journaled: 0, warnings: 1 })
+  }))
+})
+
 
 test('a full refund of a wholly dispatched order in status SHIPPED: the true-up recognises no revenue', { skip }, async () => {
   await dispatchedNotJournaled(5, async (s) => {

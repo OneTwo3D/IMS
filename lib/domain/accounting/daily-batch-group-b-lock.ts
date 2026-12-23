@@ -158,6 +158,51 @@ export function groupBWillCostDispatched(order: { revenueDeferredDate: Date | nu
   return order.revenueDeferredDate !== null || order.accountingInvoiceId !== null
 }
 
+/**
+ * Fully refunded, never deferred orders whose refunded goods came back but whose refund does not record it in a form this
+ * pass can net (a refund written before the record existed). Costing their shipments would book the whole COGS of goods
+ * that are back, or already in Stock in Transit, so the direct pass leaves them as they were: not costed, and reported.
+ * Every full refund of an order that was never deferred takes the direct pass, so no other shape needs this.
+ *
+ * Recorded means: the return cost split (restocked at once), or, in transit, a staged snapshot entry for every waiting
+ * shipment the returned units came from.
+ */
+export async function loadFullOrdersWithUnrecordedReturns(
+  client: Pick<Prisma.TransactionClient, 'salesOrder'>,
+): Promise<Array<{ orderId: string; orderNumber: string | null; refundIds: string[] }>> {
+  const orders = await client.salesOrder.findMany({
+    where: {
+      refundStatus: 'FULL',
+      revenueDeferredDate: null,
+      accountingInvoiceId: { not: null },
+      shipments: { some: { status: 'SHIPPED', shipmentJournalDate: null } },
+      refunds: { some: { deletedAt: null, chargeback: false, returnWarehouseId: { not: null } } },
+    },
+    select: {
+      id: true,
+      orderNumber: true,
+      shipments: { where: { status: 'SHIPPED', shipmentJournalDate: null }, select: { id: true, lines: { select: { id: true } } } },
+      refunds: {
+        where: { deletedAt: null, chargeback: false, returnWarehouseId: { not: null } },
+        select: { id: true, returnInTransit: true, returnCostSplit: true, returnShipmentQty: true, lines: { select: { costLayerSnapshot: true } } },
+      },
+    },
+  })
+  return orders.flatMap((order) => {
+    const shipmentIdByLineId = new Map(order.shipments.flatMap((shipment) => shipment.lines.map((line) => [line.id, shipment.id] as const)))
+    const waiting = new Set(order.shipments.map((shipment) => shipment.id))
+    const unrecorded = order.refunds.filter((refund) => {
+      if (!refund.returnInTransit) return refund.returnCostSplit == null
+      if (!Array.isArray(refund.returnShipmentQty)) return true
+      const credited = new Set(refund.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
+        .flatMap((entry) => (entry.source === 'shipment' && entry.shipmentLineId ? [shipmentIdByLineId.get(entry.shipmentLineId)] : [])))
+      return (refund.returnShipmentQty as Array<{ shipmentId?: string }>)
+        .some((claim) => !!claim.shipmentId && waiting.has(claim.shipmentId) && !credited.has(claim.shipmentId))
+    })
+    return unrecorded.length === 0 ? [] : [{ orderId: order.id, orderNumber: order.orderNumber, refundIds: unrecorded.map((refund) => refund.id) }]
+  })
+}
+
 /** One pass of Group B: `direct` runs before Group A1 and A2, `paid` after them (ACC-H12). */
 export function groupBShipmentWhere(mode: 'direct' | 'paid'): Prisma.ShipmentWhereInput {
   return mode === 'direct' ? GROUP_B_DIRECT_SHAPE : GROUP_B_PAID_SHAPE

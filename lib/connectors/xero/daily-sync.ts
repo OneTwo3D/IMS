@@ -63,6 +63,7 @@ import {
   assertGroupBSnapshotsWereLocked,
   groupBShipmentWhere,
   groupBShipmentBelongsToPass,
+  loadFullOrdersWithUnrecordedReturns,
   shippedBeforePayment,
   lockCostLayersForGroupBWindow,
 } from '@/lib/domain/accounting/daily-batch-group-b-lock'
@@ -2510,6 +2511,22 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
     // skipped silently — it is the one outcome where a human has to decide whether to re-post.
     result.errors.push(...await recreateMissingDailyBatchLogs(settings, baseCurrency, negativeBasisRefusals, lockDate))
 
+  /** Said once per order: the batch skips it every night and the warning stays in the activity log. */
+  const reportUnrecordedReturnOrder = async (order: { orderId: string; orderNumber: string | null; refundIds: string[] }) => {
+    const action = 'daily_batch_full_refund_return_not_costed'
+    if (await db.activityLog.count({ where: { entityId: order.orderId, action } }) > 0) return
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: order.orderId,
+      action,
+      tag: 'accounting',
+      level: 'WARNING',
+      description: `Order ${order.orderNumber ?? order.orderId.slice(0, 8)} was refunded in full with its goods returned, by a refund that does not record what came back from the shipments still waiting for the daily batch. Their cost of goods sold was NOT journaled, so that returned goods are not booked as sold. If some dispatched goods did not come back, book their cost to COGS by journal.`,
+      metadata: { orderId: order.orderId, refundIds: order.refundIds },
+      resolveUser: false,
+    }).catch(() => { /* a report that cannot be written must not change what the batch posts */ })
+  }
+
   // --- Group B: Shipment Revenue Recognition + COGS ---
   //
   // ACC-H12: RUN IN TWO PASSES, THE DIRECT ONE FIRST. A shipment that left while its order was not yet deferred is
@@ -2533,6 +2550,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
   // An order that failed or was refused in an earlier pass is skipped AS A UNIT: its later shipments
   // must not be journaled past its stuck earlier one (the old single window failed whole orders).
   const excludedOrderIds = new Set<string>()
+  const unrecordedReturnOrders = mode === 'direct' ? await loadFullOrdersWithUnrecordedReturns(db) : []
+  for (const order of unrecordedReturnOrders) await reportUnrecordedReturnOrder(order)
   const groupBStartedAt = Date.now()
   let bPasses = 0
   const hasMoreBeforeThisGroup = result.hasMore.groupB
@@ -2564,8 +2583,8 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
       // lib/domain/accounting/daily-batch-group-b-lock.ts). The same read also REVALIDATES status: a
       // shipment that stopped qualifying while we waited for the lock is simply not returned.
       const candidateWindow = takeDailyBatchWindow(await tx.shipment.findMany({
-        where: excludedShipmentIds.size > 0
-          ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds] } }] }
+        where: excludedShipmentIds.size > 0 || unrecordedReturnOrders.length > 0
+          ? { AND: [groupBShipmentWhere(mode), { id: { notIn: [...excludedShipmentIds] } }, { orderId: { notIn: [...excludedOrderIds, ...unrecordedReturnOrders.map((order) => order.orderId)] } }] }
           : groupBShipmentWhere(mode),
         select: { id: true, orderId: true, createdAt: true, shippedAt: true, order: { select: { revenueDeferredDate: true, paidAt: true, refundStatus: true } }, lines: { select: { costLayerSnapshot: true } } },
         orderBy: { createdAt: 'asc' },
