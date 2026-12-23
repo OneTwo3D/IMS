@@ -768,3 +768,91 @@ test('partly shipped is counted in whole line units, kits included', { skip }, a
     })
   }
 })
+
+// A REFUND OF EVERY UNIT OF A BACKORDERED LINE: the units never allocated have no cost basis, and must not fail it.
+for (const [name, how] of [
+  ['with a return', { withReturn: true }],
+  ['from the shop with a return', { storefront: true, withReturn: true }],
+  ['from the shop without a return', { storefront: true }],
+] as const) {
+  for (const kit of [undefined, [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }]]) {
+    test(`backordered rest, full refund ${name}${kit ? ' (kit)' : ''}: it books`, { skip }, async () => {
+      await threeShipped({ allocated: 3, kit }, async (s) => {
+        await s.refund(5, how)
+        const back = 'withReturn' in how
+        // A kit's restock writes back only its first component (an older fault, the same on a fully shipped kit): not judged here.
+        if (!kit) assert.equal(await s.restocked(), back ? 3 : 0)
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: back ? 0 : 12, sales: 0 })
+      })
+    })
+  }
+}
+
+for (const trimmed of [false, true]) {
+  test(`a stuck full refund of a backordered line books on retry${trimmed ? ' after the reservation release' : ''}`, { skip }, async () => {
+    await threeShipped({ allocated: 3 }, async (s) => {
+      const refundId = await s.refundFailingStaging(5, { storefront: true, withReturn: true })
+      if (trimmed) await s.release()
+      await s.retry(refundId)
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 0, sales: 0 })
+    })
+  })
+}
+
+for (const [name, how] of [['chargeback', { chargeback: true }], ['refund with a return', { withReturn: true }], ['refund without a return', {}]] as const) {
+  test(`a lost allocation snapshot is still reported on a ${name}`, { skip }, async () => {
+    await threeShipped({}, async (s) => {
+      await s.db.orderAllocation.updateMany({ where: { orderId: s.orderId }, data: { costLayerSnapshot: [] } })
+      const result = await s.request(5, how)
+      assert.equal(result.success, true)
+      assert.match((result.success && result.accountingWarning) || '', /allocation cost basis/)
+    })
+  })
+}
+
+test('several lines: a backordered line books beside a fully allocated one', { skip }, async () => {
+  await withOrder({ allocated: 3 }, async (s) => {
+    const { Prisma } = s.rig
+    const D = (v: number) => new Prisma.Decimal(v)
+    const suffix = randomUUID().slice(0, 8)
+    const warehouseId = s.parts[0].warehouseId
+    const product = await s.db.product.create({ data: { sku: `PS2-${suffix}`, name: `ps2 ${suffix}`, type: 'SIMPLE' }, select: { id: true } })
+    const line = await s.db.salesOrderLine.create({ data: { orderId: s.orderId, productId: product.id, description: 'ps2', qty: D(2), unitPriceForeign: D(10), unitPriceBase: D(10), taxForeign: D(0), taxBase: D(0), totalForeign: D(20), totalBase: D(20) }, select: { id: true } })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { subtotalForeign: D(70), totalForeign: D(70), subtotalBase: D(70), totalBase: D(70) } })
+    await s.db.costLayer.create({ data: { productId: product.id, warehouseId, receivedQty: D(2), remainingQty: D(2), unitCostBase: D(3) } })
+    await s.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: line.id, productId: product.id, warehouseId, qty: D(2) } })
+    await s.db.stockLevel.create({ data: { productId: product.id, warehouseId, quantity: D(2), reservedQty: D(2) } })
+    try {
+      await s.batch()
+      await s.ship(3)
+      // The second line has sent one of its two units.
+      const layer = await s.db.costLayer.findFirstOrThrow({ where: { productId: product.id }, select: { id: true } })
+      const allocation = await s.db.orderAllocation.findFirstOrThrow({ where: { lineId: line.id }, select: { id: true } })
+      await s.db.shipment.create({ data: { orderId: s.orderId, warehouseId, status: 'SHIPPED', shippedAt: new Date(), lines: { create: [{ lineId: line.id, productId: product.id, qty: D(1), costLayerSnapshot: [{ costLayerId: layer.id, qty: '1', unitCostBase: '3', orderAllocationId: allocation.id }] }] } } })
+      await s.db.costLayer.update({ where: { id: layer.id }, data: { remainingQty: D(1) } })
+      await s.db.stockLevel.update({ where: { productId_warehouseId: { productId: product.id, warehouseId } }, data: { quantity: D(1), reservedQty: D(1) } })
+      await s.batch()
+      const result = await s.rig.createSalesOrderRefund(s.db, {
+        orderId: s.orderId,
+        lines: [{ lineId: s.lineId, productId: s.productId, description: 'ps', qty: 5, totalBase: 50 }, { lineId: line.id, productId: product.id, description: 'ps2', qty: 2, totalBase: 20 }],
+        reason: 'Customer refund', creditNotePrefix: `PS2${suffix}-`, returnWarehouseId: s.returnsId, accountingSettings, activeAccountingConnector: 'xero',
+      })
+      assert.equal(result.success, true, result.success ? '' : result.error)
+      assert.equal(result.success && result.accountingWarning, undefined)
+      const snapshots = await s.db.salesOrderRefundLine.findMany({ where: { refund: { orderId: s.orderId } }, select: { salesOrderLineId: true, costLayerSnapshot: true } })
+      const units = (lineId: string) => (snapshots.find((row) => row.salesOrderLineId === lineId)!.costLayerSnapshot as Array<{ source: string; qty: string }>).map((entry) => `${entry.source}:${Number(entry.qty)}`)
+      assert.deepEqual(units(s.lineId), ['shipment:3'])
+      assert.deepEqual(units(line.id), ['shipment:1', 'allocation:1'])
+    } finally {
+      await s.db.salesOrderRefundLine.deleteMany({ where: { salesOrderLineId: line.id } })
+      await s.db.shipmentLine.deleteMany({ where: { lineId: line.id } })
+      await s.db.orderAllocation.deleteMany({ where: { lineId: line.id } })
+      await s.db.salesOrderLine.delete({ where: { id: line.id } })
+      await s.db.costLayer.deleteMany({ where: { productId: product.id } })
+      await s.db.stockLevel.deleteMany({ where: { productId: product.id } })
+      await s.db.stockMovement.deleteMany({ where: { productId: product.id } })
+      await s.db.product.delete({ where: { id: product.id } }).catch(() => {})
+    }
+  })
+})
+

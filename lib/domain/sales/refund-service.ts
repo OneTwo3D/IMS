@@ -3011,7 +3011,6 @@ async function stageRefundAccountingReversals(
     const dispatchedShippedQtyByLine = new Map(lineContexts.map((line) => [line.id, Math.min(line.qty, dispatchedCoverage.get(line.id) ?? 0)]))
     const dispatchedUnshippedQtyByLine = new Map(lineContexts.map((line) => [line.id, Math.max(0, line.qty - (dispatchedShippedQtyByLine.get(line.id) ?? 0))]))
     const unshippedAtStart = new Map(dispatchedUnshippedQtyByLine)
-    const linesWithUnjournaledDispatch = new Set(unjournaledRows.map((row) => row.lineId))
 
     for (const priorRefund of orderAccounting?.refunds ?? []) {
       // A chargeback takes the money back for goods the customer keeps: shipped units first, like the booking.
@@ -3199,11 +3198,12 @@ async function stageRefundAccountingReversals(
       return consumed
     }
 
-    // `cancelledUnits` (a refund that brought nothing back, a chargeback, or any refund of a line with dispatched units not yet
-    // journaled) limits the take to the pinned basis the line does not still need: each component keeps what is still to
-    // ship, (ordered less cancelled units) x factor less what has already left, and units with no basis at all
-    // (backordered, or A2 not run yet) are booked with no Allocated Inventory relief instead of failing the refund.
-    const consumeAllocationCostForLine = (lineId: string, qty: number, cancelledUnits?: number): CostLayerSnapshotEntry[] => {
+    // Every take is limited to the pinned basis the line does not still need: each component keeps what is still to ship,
+    // (ordered less cancelled units) x factor less what has already left. Units with NO basis (backordered when A2 ran, or
+    // A2 not run yet) are booked with no Allocated Inventory relief instead of failing the refund. Units A2 DID debit
+    // (their rows carry its amount) but whose pin is gone are still asked for, so the loss is reported below.
+    const lostBasisByScope = new Map<string, number>()
+    const consumeAllocationCostForLine = (lineId: string, qty: number, cancelledUnits: number): CostLayerSnapshotEntry[] => {
       const matchingAllocations = (orderAccounting?.allocations ?? [])
         .filter((allocation) => allocation.lineId === lineId)
       if (matchingAllocations.length === 0) return []
@@ -3216,19 +3216,29 @@ async function stageRefundAccountingReversals(
       const consumed: CostLayerSnapshotEntry[] = []
       for (const componentProductId of componentProductIds) {
         const factor = factors?.get(componentProductId) ?? 1
-        let requestedQty = qty * factor
-        if (cancelledUnits != null) {
-          const pinned = (orderAccounting?.allocations ?? [])
-            .filter((allocation) => allocation.lineId === lineId && allocation.productId === componentProductId)
-            .flatMap((allocation) => allocationAvailability.get(allocation.id) ?? [])
+        const rows = (orderAccounting?.allocations ?? [])
+          .filter((allocation) => allocation.lineId === lineId && allocation.productId === componentProductId)
+        const pinned = rows
+          .flatMap((allocation) => allocationAvailability.get(allocation.id) ?? [])
+          .reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0)
+        const ordered = lineContexts.find((line) => line.id === lineId)?.qty ?? 0
+        const gone = dispatchedComponentRows
+          .filter((row) => row.lineId === lineId && row.productId === componentProductId)
+          .reduce((sum, row) => sum + row.qty, 0)
+        const scope = `${lineId}|${componentProductId}`
+        if (!lostBasisByScope.has(scope)) {
+          // Read once, before this refund takes anything from the scope.
+          const debitedRows = rows.filter((row) => row.allocationBatchAmount != null)
+          const debited = debitedRows.reduce((sum, row) => sum + refundBoundaryNumber(row.qty), 0)
+          const takenBefore = (orderAccounting?.refunds ?? [])
+            .flatMap((refund) => refund.lines)
+            .flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
+            .filter((entry) => entry.source === 'allocation' && debitedRows.some((row) => row.id === entry.orderAllocationId))
             .reduce((sum, entry) => sum + refundBoundaryNumber(entry.qty), 0)
-          const ordered = lineContexts.find((line) => line.id === lineId)?.qty ?? 0
-          const gone = dispatchedComponentRows
-            .filter((row) => row.lineId === lineId && row.productId === componentProductId)
-            .reduce((sum, row) => sum + row.qty, 0)
-          const stillToShip = Math.max(0, (ordered - cancelledUnits) * factor - gone)
-          requestedQty = Math.min(requestedQty, Math.max(0, pinned - stillToShip))
+          lostBasisByScope.set(scope, Math.max(0, debited - gone - takenBefore - pinned))
         }
+        const stillToShip = Math.max(0, (ordered - cancelledUnits) * factor - gone)
+        const requestedQty = Math.min(qty * factor, Math.max(0, pinned + (lostBasisByScope.get(scope) ?? 0) - stillToShip))
         let remainingQty = requestedQty
         for (const allocation of orderAccounting?.allocations ?? []) {
           if (
@@ -3344,10 +3354,7 @@ async function stageRefundAccountingReversals(
           costSnapshot.push(...consumeAllocationCostForLine(
             lineId,
             lineAllocation.unshippedQty,
-            // A chargeback too: unsent units that are backordered have no basis to release, and must not fail it.
-            nothingCameBack || params.chargeback || linesWithUnjournaledDispatch.has(lineId)
-              ? Math.max(0, (unshippedAtStart.get(lineId) ?? 0) - (dispatchedUnshippedQtyByLine.get(lineId) ?? 0))
-              : undefined,
+            Math.max(0, (unshippedAtStart.get(lineId) ?? 0) - (dispatchedUnshippedQtyByLine.get(lineId) ?? 0)),
           ))
         }
       }
