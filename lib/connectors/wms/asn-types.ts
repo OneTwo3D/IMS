@@ -28,6 +28,11 @@ export type WmsAsnRow = {
   connectorLabel?: string
 }
 
+/** An open ASN the warehouse has confirmed: not a reservation still waiting to be sent, nor a create nobody has confirmed. */
+export function isConfirmedOpenAsn(asn: Pick<WmsAsnRow, 'status' | 'closedAt'>): boolean {
+  return asn.closedAt == null && asn.status !== 'CREATE_PENDING' && asn.status !== 'CREATE_IN_FLIGHT'
+}
+
 export type WmsForeignAsnMarkRow = {
   id: string
   externalAsnId: string
