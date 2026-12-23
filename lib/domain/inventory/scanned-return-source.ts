@@ -1,3 +1,5 @@
+import { toDecimal } from '@/lib/domain/math/decimal'
+
 /**
  * Where a returns-inbox row booked by the handheld scanner says it came from. It is not a warehouse system: the warehouse system's screens and sync
  * select their own connector and never see these rows.
@@ -18,4 +20,15 @@ export const scannedReturnIdPrefix = (requestId: string) => `${requestId}:`
 /** What tells the rows of one request apart: one per product and reason. */
 export function scannedReturnLineKey(productId: string, reasonId: string): string {
   return `${productId}:${reasonId}`
+}
+
+/** A product may come in several lines, one per reason; lines with the same product AND reason are one. */
+export function mergeSameReason<T extends { productId: string; qty: number; reasonId: string }>(lines: T[]): T[] {
+  const merged = new Map<string, T>()
+  for (const line of lines) {
+    const key = scannedReturnLineKey(line.productId, line.reasonId)
+    const known = merged.get(key)
+    merged.set(key, known ? { ...known, qty: toDecimal(known.qty).add(toDecimal(line.qty)).toNumber() } : line)
+  }
+  return [...merged.values()]
 }
