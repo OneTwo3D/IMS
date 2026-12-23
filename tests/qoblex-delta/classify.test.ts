@@ -415,7 +415,7 @@ test('the command compares the cost lines with IMS when it has one (not on a --s
     const run = async (name: string, args: string[]) => {
       const out = path.join(dir, name)
       let stderr = ''
-      const code = await runDeltaSyncCli(['--out', out, ...args], { stdout: () => {}, stderr: (x) => { stderr += x } }, { client: client(), readCutoff: async () => CUTOFF, readOrderCosts, readTransfersNotLeft: async () => new Set<string>(), readDraftsSeen: async () => new Set<string>() })
+      const code = await runDeltaSyncCli(['--out', out, ...args], { stdout: () => {}, stderr: (x) => { stderr += x } }, { client: client(), readCutoff: async () => CUTOFF, readOrderCosts, readNotLeft: async () => new Set<string>(), readDraftsSeen: async () => new Set<string>() })
       assert.equal(code, 0, stderr)
       return readFileSync(path.join(out, 'delta-report.json'), 'utf8')
     }

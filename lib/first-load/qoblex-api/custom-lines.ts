@@ -68,6 +68,7 @@ export function orderCost(order: OrderAmountsSource): OrderCost {
   // One charge and nothing against it reads as its own name; otherwise each amount is shown, so the net can be traced.
   const description = charges.length === 1 && credits.length === 0
     ? charges[0]!.name
+    // wms-connector-boundary-ok: 2026-12-23: joins the cost line names of one purchase order for its description, spells no connector id.
     : charges.map((line) => `${line.name} ${money(line.amount)}`).join(' + ') + credits.map((line) => ` less ${line.name.toLowerCase()} ${money(line.amount.abs())}`).join('')
   return { kind: 'cost', amount: net.toFixed(), description, shipping: charges.every((line) => SHIPPING_NAME.test(line.name)) }
 }
