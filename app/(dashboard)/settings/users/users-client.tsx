@@ -6,6 +6,7 @@ import { Loader2, Plus, Pencil, Shield, ShieldCheck, Factory, Eye, BarChart3, Wa
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Alert } from '@/components/ui/alert'
 import { Select } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
@@ -61,6 +62,7 @@ export function UsersClient({ users, suppliers }: Props) {
   const [editPassword, setEditPassword] = useState('')
   const [editActive, setEditActive] = useState(true)
   const [editError, setEditError] = useState('')
+  const [notice, setNotice] = useState('')
   const [deleteSalesOrderMode, setDeleteSalesOrderMode] = useState<'keep_text' | 'transfer_user'>('keep_text')
   const [deleteTransferToUserId, setDeleteTransferToUserId] = useState('')
   const [deleteError, setDeleteError] = useState('')
@@ -71,7 +73,7 @@ export function UsersClient({ users, suppliers }: Props) {
 
   function openEdit(u: UserRow) {
     setEditName(u.name); setEditEmail(u.email); setEditRole(u.role)
-    setEditSupplierId(u.supplierId ?? ''); setEditPassword(''); setEditActive(u.active); setEditError('')
+    setEditSupplierId(u.supplierId ?? ''); setEditPassword(''); setEditActive(u.active); setEditError(''); setNotice('')
     setEditUser(u)
   }
 
@@ -106,7 +108,10 @@ export function UsersClient({ users, suppliers }: Props) {
       }
       let result = await updateUser(editUser.id, payload)
       if (isFreshAuthFailure(result) && (await promptReauth())) result = await updateUser(editUser.id, payload)
-      if (result.success) { setEditUser(null); router.refresh() }
+      if (result.success) {
+        if (result.scannerPinCleared) setNotice(`Password reset. ${editName}'s scanner PIN was cleared and must be set again.`)
+        setEditUser(null); router.refresh()
+      }
       else setEditError(result.error ?? 'Failed')
     })
   }
@@ -133,6 +138,7 @@ export function UsersClient({ users, suppliers }: Props) {
   return (
     <div className="space-y-4">
       {stepUpDialog}
+      {notice && <Alert className="text-sm py-2 px-3">{notice}</Alert>}
       <div className="flex items-center justify-between">
         <span className="text-sm text-muted-foreground">{users.length} user(s)</span>
         <Button size="sm" onClick={openCreate}><Plus className="h-4 w-4 mr-1" />Add User</Button>
@@ -247,7 +253,7 @@ export function UsersClient({ users, suppliers }: Props) {
           <div className="space-y-3">
             <div className="space-y-1.5"><Label>Name</Label><Input value={editName} onChange={(e) => setEditName(e.target.value)} className="h-9 text-sm" /></div>
             <div className="space-y-1.5"><Label>Email</Label><Input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} className="h-9 text-sm" /></div>
-            <div className="space-y-1.5"><Label>New Password</Label><Input type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="Leave blank to keep current" className="h-9 text-sm" /><p className="text-xs text-muted-foreground">A new password also removes the user&apos;s passkeys and any unused reset links.</p></div>
+            <div className="space-y-1.5"><Label>New Password</Label><Input type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="Leave blank to keep current" className="h-9 text-sm" /><p className="text-xs text-muted-foreground">A new password also removes the user&apos;s passkeys and any unused reset links and, for someone else, their scanner PIN.</p></div>
             <div className="space-y-1.5">
               <Label>Role</Label>
               <Select value={editRole} onChange={(e) => setEditRole(e.target.value)} className="h-9 px-3">

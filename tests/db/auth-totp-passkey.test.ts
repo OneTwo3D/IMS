@@ -186,12 +186,12 @@ test('auth hardening against a real database', { skip }, async (t) => {
       const before = await left(alice.id)
 
       await assert.rejects(() => db.$transaction(async (tx) => {
-        await resetUserCredentials(tx, { userId: alice.id, passwordHash: 'rolled-back' })
+        await resetUserCredentials(tx, { userId: alice.id, passwordHash: 'rolled-back', scannerPin: 'clear' })
         throw new Error('abort')
       }))
       assert.deepEqual(await left(alice.id), before)
 
-      await db.$transaction((tx) => resetUserCredentials(tx, { userId: alice.id, passwordHash: 'replaced' }))
+      await db.$transaction((tx) => resetUserCredentials(tx, { userId: alice.id, passwordHash: 'replaced', scannerPin: 'clear' }))
       assert.deepEqual(await left(alice.id), { passkeys: 0, links: 0, sessionVersion: before.sessionVersion + 1 })
       assert.deepEqual(await left(other.id), { passkeys: 1, links: 1, sessionVersion: 1 })
     } finally {

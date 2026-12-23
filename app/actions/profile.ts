@@ -195,8 +195,9 @@ export async function changePassword(data: { currentPassword: string; newPasswor
   if (!match) return { success: false, error: 'Current password is incorrect' }
 
   const passwordHash = await bcrypt.hash(data.newPassword, 12)
-  // Also removes passkeys and open reset links, as the e-mailed reset does.
-  await db.$transaction((tx) => resetUserCredentials(tx, { userId, passwordHash }))
+  // Also removes passkeys and open reset links, as the e-mailed reset does. The scanner PIN stays: this is the owner's
+  // own change, not a reset.
+  await db.$transaction((tx) => resetUserCredentials(tx, { userId, passwordHash, scannerPin: 'keep' }))
   await logActivity({ entityType: 'USER', entityId: userId, tag: 'auth', action: 'password_changed', description: 'Changed password' })
   return { success: true }
 }

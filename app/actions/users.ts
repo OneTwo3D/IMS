@@ -127,7 +127,7 @@ export async function createUser(data: {
 export async function updateUser(
   userId: string,
   data: { name?: string; email?: string; role?: string; supplierId?: string | null; active?: boolean; password?: string },
-): Promise<{ success: boolean; error?: string; code?: string; reason?: string }> {
+): Promise<{ success: boolean; error?: string; code?: string; reason?: string; scannerPinCleared?: true }> {
   try {
     const session: AuthSession = userUpdateRequiresFreshAuth(data)
       ? await requireFreshAdmin()
@@ -190,7 +190,7 @@ export async function updateUser(
       if (data.active === true) updateData.forceLogoutAt = null
     }
 
-    await db.$transaction(async (tx) => {
+    const scannerPinCleared = await db.$transaction(async (tx) => {
       if (nextName && nextName !== target.name) {
         await tx.salesOrder.updateMany({
           where: { salesRep: target.name },
@@ -198,11 +198,15 @@ export async function updateUser(
         })
       }
 
-      if (newPasswordHash !== null) {
-        await resetUserCredentials(tx, { userId, passwordHash: newPasswordHash, data: updateData })
-      } else {
+      if (newPasswordHash === null) {
         await tx.user.update({ where: { id: userId }, data: updateData })
+        return false
       }
+      // A new password for someone else is a reset; for yourself it is your own change, which keeps your scanner PIN.
+      const reset = await resetUserCredentials(tx, {
+        userId, passwordHash: newPasswordHash, data: updateData, scannerPin: userId === session.user.id ? 'keep' : 'clear',
+      })
+      return reset.scannerPinCleared
     })
 
     revalidatePath('/settings/users')
@@ -212,9 +216,10 @@ export async function updateUser(
     }
     await logActivity({
       entityType: 'USER', entityId: userId, action: 'updated', tag: 'auth', level: 'INFO',
-      description: `Updated user ${data.name ?? userId}`,
+      description: `Updated user ${data.name ?? userId}${scannerPinCleared ? '; password reset, scanner PIN cleared' : ''}`,
+      ...(passwordChanged ? { metadata: { scannerPinCleared } } : {}),
     })
-    return { success: true }
+    return scannerPinCleared ? { success: true, scannerPinCleared: true } : { success: true }
   } catch (e) {
     const freshAuthFailure = freshAuthFailureResult(e)
     if (freshAuthFailure) return freshAuthFailure

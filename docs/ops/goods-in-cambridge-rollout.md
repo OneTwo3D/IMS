@@ -103,7 +103,7 @@ Signed in as the administrator who will use the scanner, open Settings > Scanner
    10 minutes. Leave "Ask for a PIN" on.
 
 - Check: the scanner is listed as Active with a "Last seen" time, and PIN sign-in on it works.
-- Undo: Revoke the scanner. A PIN cannot be removed, only replaced.
+- Undo: Revoke the scanner. A PIN has no remove button: replace it (a password reset by an administrator or by e-mailed link also clears it).
 
 ## Publishing the scanner app
 

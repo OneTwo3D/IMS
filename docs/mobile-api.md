@@ -236,7 +236,7 @@ A PIN also locks. After 20 wrong PINs against a user since their last successful
 
 A new PIN must not look like a date: 6 digits read as DDMMYY, MMDDYY or YYMMDD, or 8 digits read as DDMMYYYY, MMDDYYYY or YYYYMMDD with a year from 1900 to 2099, are refused. PINs set earlier keep working.
 
-The sign-in ends with `DELETE /operator`, after 30 minutes without a request, when the user sets a new PIN, has their password, e-mail or role changed or is deactivated, when the scanner is revoked and when the switch is turned off. The scanner then acts as before the sign-in, with the capped role of the person who paired it, and `GET /meta` shows `operator: null`. If the person who paired the scanner is deactivated, or their password or role changes, the device token itself stops working (`401`).
+The sign-in ends with `DELETE /operator`, after 30 minutes without a request, when the user sets a new PIN, has their password, e-mail or role changed or is deactivated, when the scanner is revoked and when the switch is turned off. The scanner then acts as before the sign-in, with the capped role of the person who paired it, and `GET /meta` shows `operator: null`. If the person who paired the scanner is deactivated, or their password or role changes, the device token itself stops working (`401`). A password reset (by an administrator for someone else, or by the e-mailed link) also removes the PIN itself and the wrong-PIN count: until the user sets a new one they are not in `GET /operator` and their old PIN answers `401`. A user changing their own password keeps their PIN.
 
 Repeating a write answers as before whoever is signed in by then (see [Repeating a write](#repeating-a-write)).
 
