@@ -20,7 +20,7 @@ test('qoblex delta: resuming a transfer or purchase order', { skip }, async (t) 
   config({ quiet: true })
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
   const { db } = await import('@/lib/db')
-  const { createImsPorts } = await import('../../lib/qoblex-delta/apply-ims.ts')
+  const { createImsPorts, readOrderCosts } = await import('../../lib/qoblex-delta/apply-ims.ts')
   const { applyRecords } = await import('../../lib/qoblex-delta/apply.ts')
   const { createTransfer } = await import('../../app/actions/transfers.ts')
   const { mintSystemImportContext } = await import('../../lib/first-load/apply/system-import-capability.ts')
@@ -149,6 +149,27 @@ test('qoblex delta: resuming a transfer or purchase order', { skip }, async (t) 
     await forget(rec)
     await setStatus('CANCELLED')
     await refused(rec, /CANCELLED/)
+  })
+
+  await t.test('a new purchase order carries its shipping and discount as one additional cost, and they are part of what a resume compares', async () => {
+    const a = await mkProduct()
+    const lines = [{ sku: a.sku, quantity: 4, cost: 5 }]
+    const rec = record('purchase-order', { supplier: { id: 1, name: supplierName }, currency, location: CBG, lines, costLine: { amount: 3.5, description: 'Shipping 5.00 less discount 1.50', shipping: true }, evidence: { qoblexTotal: 23.5, qoblexTaxTotal: 0 } })
+    const first = await apply(rec)
+    assert.equal(first.status, 'applied', first.reason ?? '')
+    assert.doesNotMatch(first.reason ?? '', /CHECK/)
+    const po = await db.purchaseOrder.findUniqueOrThrow({ where: { reference: rec.number as string }, include: { freightCostLines: true } })
+    assert.deepEqual([Number(po.directFreightForeign), Number(po.totalForeign)], [3.5, 23.5])
+    assert.deepEqual(po.freightCostLines.map((c) => [c.description, Number(c.amountForeign), c.vatable, c.distributionMethod, c.kind]), [['Shipping 5.00 less discount 1.50', 3.5, false, 'BY_VALUE', 'SHIPPING']])
+    assert.deepEqual([...(await readOrderCosts([rec.number as string, `QBX-${rec.number}`]))], [[rec.number, { directFreightForeign: 3.5 }]])
+
+    await forget(rec)
+    await refused({ ...rec, costLine: undefined }, /shipping and discount costs differ/)
+    await refused({ ...rec, costLine: { ...rec.costLine!, amount: 4 } }, /shipping and discount costs differ/)
+    // A total IMS does not reach is said in the outcome, also for an order that is only being recorded.
+    const resumed = await apply({ ...rec, evidence: { qoblexTotal: 30, qoblexTaxTotal: 0 } })
+    assert.equal(resumed.status, 'applied', resumed.reason ?? '')
+    assert.match(resumed.reason ?? '', /CHECK: the IMS order totals 23\.50 and Qoblex 30\.00/)
   })
 
   await t.test('a freight order already created is recorded after its goods order was closed, and not after it was cancelled', async () => {
