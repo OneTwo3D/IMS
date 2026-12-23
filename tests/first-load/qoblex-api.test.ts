@@ -316,18 +316,20 @@ test('the stock, bundles and contacts maps the snapshot writes are byte for byte
   same(QOBLEX_CONTACTS_MAP, 'qoblex-contacts.map.json')
 })
 
-test('the incoming-stock map the snapshot writes is the hand-export map plus the `Ship To` column: the extra expected header, the destination read from it with its value map, instead of the MIL1 constant', () => {
+test('the incoming-stock map the snapshot writes is the hand-export map plus the `Ship To` column (the destination, instead of the MIL1 constant) and the three order cost columns', () => {
   type Dataset = { expectedHeaders: string[]; columns: Record<string, string>; constants?: Record<string, string>; valueMaps: Record<string, Record<string, string>> }
   const dataset = (text: string) => (JSON.parse(text) as { datasets: Record<string, Dataset> }).datasets['purchase-order-lines']
   const hand = dataset(QOBLEX_INCOMING_STOCK_MAP)
   const api = dataset(QOBLEX_API_INCOMING_STOCK_MAP)
-  assert.deepEqual(api.expectedHeaders, [...hand.expectedHeaders, 'Ship To'])
+  assert.deepEqual(api.expectedHeaders, [...hand.expectedHeaders, 'Ship To', 'Order Cost', 'Order Cost Description', 'Order Cost Kind'])
   assert.equal(api.columns.destinationWarehouseCode, 'Ship To')
   assert.deepEqual(api.valueMaps.destinationWarehouseCode, { '1 MIL1': 'MIL1', '3 Restock': 'RES', '': '' })
   assert.equal(api.constants, undefined)
   assert.deepEqual(hand.constants, { destinationWarehouseCode: 'MIL1' })
   const apiColumns = { ...api.columns }
   delete apiColumns.destinationWarehouseCode
+  assert.deepEqual([apiColumns.orderCostForeign, apiColumns.orderCostDescription, apiColumns.orderCostKind], ['Order Cost', 'Order Cost Description', 'Order Cost Kind'])
+  for (const column of ['orderCostForeign', 'orderCostDescription', 'orderCostKind']) delete apiColumns[column]
   assert.deepEqual(apiColumns, hand.columns)
   const apiValueMaps = { ...api.valueMaps }
   delete apiValueMaps.destinationWarehouseCode
@@ -440,6 +442,7 @@ test('incoming stock: facts of an open order the report cannot see (tax inclusiv
   const pull = loadPull()
   pull.purchaseOrders[0].line_items![0].discount = 10
   pull.purchaseOrders[0].total_discount = 16 * 18.5 * 0.1
+  pull.purchaseOrders[0].total = 454.6 - 16 * 18.5 * 0.1
   assert.deepEqual(incomingRefusals(pull.purchaseOrders[0], pull, 19301), [])
   // an order with nothing outstanding is not judged (its lines are set aside by the reader)
   const done = loadPull()
@@ -518,6 +521,80 @@ async function snapshotCli(args: string[], pull: QoblexPull, env: Record<string,
 
 const imsArgs = () => ['--ims-tax-rates', path.join(NATIVE, 'ims-tax-rates.csv'), '--ims-fx-rates', path.join(NATIVE, 'ims-fx-rates.csv')]
 
+/** PO900's lines are 454.60; with shipping 30.00 and a discount of 4.50 Qoblex's total is 480.10. Invented figures. */
+function withCostLines(change: (order: QoblexPull['purchaseOrders'][number]) => void = () => {}): QoblexPull {
+  const pull = loadPull()
+  const order = pull.purchaseOrders[0]
+  order.custom_lines = [
+    { id: 1, name: 'Shipping', quantity: 1, price: 30, discount: 0, type: 'LandedCost' },
+    { id: 2, name: 'Discount', quantity: 1, price: -4.5, discount: 0, type: 'LandedCost' },
+  ]
+  order.total = 480.1
+  change(order)
+  return pull
+}
+
+const po900Cells = (pull: QoblexPull) => parseCsvStrict(buildIncomingStock(pull).text.slice(1)).rows.filter((r) => r.cells[5] === 'PO900').map((r) => [r.cells[6], ...r.cells.slice(14)])
+
+test('incoming stock: an open order\'s shipping and discount lines are carried as one net amount with their names, on every line', () => {
+  const carried = ['Approved', '25.5', 'Shipping 30.00 less discount 4.50', 'SHIPPING']
+  assert.deepEqual(po900Cells(withCostLines()), [carried, carried])
+  const one = withCostLines((o) => { o.custom_lines = [o.custom_lines![0]!]; o.total = 484.6 })
+  assert.deepEqual(po900Cells(one)[0], ['Approved', '30', 'Shipping', 'SHIPPING'])
+  const duty = withCostLines((o) => { o.custom_lines = [{ name: 'Customs duty', quantity: 2, price: 10, discount: 50, type: 'LandedCost' }]; o.total = 464.6 })
+  assert.deepEqual(po900Cells(duty)[0], ['Approved', '10', 'Customs duty', ''], 'not shipping, so untagged')
+  // zero-priced lines carry no money, taxed or not
+  const free = withCostLines((o) => { o.custom_lines = [{ name: 'Shipping', quantity: 1, price: 0, discount: 0, type: 'LandedCost' }]; o.total = 454.6 })
+  assert.deepEqual(po900Cells(free)[0], ['Approved', '', '', ''])
+})
+
+test('incoming stock: cost lines that cannot be carried, and a total the lines do not explain, refuse the order by status', () => {
+  const cases: Array<[string, (o: QoblexPull['purchaseOrders'][number]) => void]> = [
+    ['CustomLinesNetNotPositive', (o) => { o.custom_lines = [o.custom_lines![1]!]; o.total = 450.1 }],
+    ['CustomLinesNetNotPositive', (o) => { o.custom_lines![1]!.price = -30; o.total = 454.6 }],
+    ['CustomLinesTaxed', (o) => { o.tax_total = 6; o.total = 486.1 }],
+    ['CustomLinesTaxed', (o) => { delete o.tax_total }],
+    ['CustomLineTypeUnknown', (o) => { o.custom_lines![0]!.type = 'Expense' }],
+    ['CustomLineAmountUnknown+OrderTotalDiffers', (o) => { o.custom_lines![0]!.price = null; o.total = 999 }],
+    ['OrderTotalDiffers', (o) => { delete o.custom_lines }],
+    ['OrderTotalDiffers', (o) => { o.total = 500 }],
+  ]
+  for (const [code, change] of cases) {
+    const cells = po900Cells(withCostLines(change))
+    // an unreadable line leaves the total unchecked
+    const want = code.startsWith('CustomLineAmountUnknown') ? 'CustomLineAmountUnknown' : code
+    assert.deepEqual(cells, [[`Open/Refused:${want}`, '', '', ''], [`Open/Refused:${want}`, '', '', '']], code)
+  }
+  assert.equal(crossChecks(withCostLines((o) => { delete o.total })).openOrdersWithoutTotal, 1, 'an order with no total is counted, not passed as checked')
+  assert.equal(crossChecks(loadPull()).openOrdersWithoutTotal, 0)
+})
+
+test('the prepared purchase-order file carries the order cost; an order that is not loaded whole is refused rather than given a share', async () => {
+  // as in the clean parity run: without the fixture's deliberately refused products, so that the import files are written
+  const pull = withCostLines()
+  pull.variants = pull.variants.filter((v) => !['SYN-6001', 'SYN-7001', 'SYN-2000-01'].includes(v.sku!))
+  const dir = fresh('cost-lines')
+  assert.equal((await snapshotCli(['--out', dir, ...imsArgs(), '--as-of', '2026-10-08', '--zero-cost-skus', zeroCostFile()], pull)).code, 0)
+  const out = fresh('cost-lines-out')
+  const result = await prepare(path.join(dir, MANIFEST_FILE), ['--out', out])
+  const file = readdirSync(out).find((f) => f.includes('purchase-orders'))
+  assert.ok(file, result.stdout + result.stderr)
+  {
+    const parsed = parseCsvStrict(readFileSync(path.join(out, file), 'utf8'))
+    const at = (name: string) => parsed.header.indexOf(name)
+    const rows = parsed.rows.filter((r) => r.cells[at('orderKey')] === 'QBX-PO900')
+    assert.deepEqual(rows.map((r) => [r.cells[at('orderCostForeign')], r.cells[at('orderCostDescription')], r.cells[at('orderCostKind')]]), Array(2).fill(['25.5', 'Shipping 30.00 less discount 4.50', 'SHIPPING']))
+  }
+  // part received: the received units are in opening stock at Qoblex's own cost, so how much of the shipping is left is not known
+  for (const received of [1, 16]) {
+    const part = withCostLines((o) => { o.line_items![0]!.received_quantity = received; o.receiving_status = 'PartiallyReceived' })
+    const partDir = fresh('cost-lines-part')
+    assert.equal((await snapshotCli(['--out', partDir, ...imsArgs(), '--zero-cost-skus', zeroCostFile()], part)).code, 0)
+    const report = (await prepare(path.join(partDir, MANIFEST_FILE), ['--dry-run'])).stdout
+    assert.ok(report.includes('| purchase-order-lines | REJECTED | ORDER_COST_ON_PART_OF_ORDER |'), report)
+  }
+})
+
 test('the command pulls with GET requests only, writes native files, maps, a prepare manifest and a provenance record, and prints no key', async () => {
   const out = fresh('snap')
   const result = await snapshotCli(['--out', out, ...imsArgs()], loadPull())
@@ -538,7 +615,7 @@ test('the command pulls with GET requests only, writes native files, maps, a pre
   assert.deepEqual(provenance.endpoints.map((e: { path: string; records: number }) => [e.path, e.records]), [
     ['/v1/account/locations', 6], ['/v1/tax_classes', 2], ['/v1/products', 11], ['/v1/variants', 11], ['/v1/products/overview', 11], ['/v1/purchase_orders', 5], ['/v1/suppliers', 3], ['/v1/suppliers/{id}', 3],
   ])
-  assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'], untrackedVariants: 0, blankCostWithStock: 1, zeroCostSkusApplied: [], zeroCostSkusUnused: [], fullyReceivedVariantNotListed: 0, fullyReceivedCostNotValid: 0 })
+  assert.deepEqual(provenance.crossChecks, { productsWithoutListedVariant: 0, variantsWithoutProduct: 0, unknownProductTypeSkus: ['SYN-6001'], untrackedVariants: 0, blankCostWithStock: 1, zeroCostSkusApplied: [], zeroCostSkusUnused: [], fullyReceivedVariantNotListed: 0, fullyReceivedCostNotValid: 0, openOrdersWithoutTotal: 0 })
   assert.deepEqual(provenance.rows, { 'stock-on-hand': 10, bundles: 5, 'incoming-stock': 4, contacts: 3 })
   assert.ok(!JSON.stringify(provenance).includes(SECRET))
   // a sha256 for every file but the record itself, and --verify agrees
@@ -1031,6 +1108,7 @@ test('the order discount tolerance allows a cent of rounding per line', () => {
   const order = pull.purchaseOrders[0]
   order.line_items![0].discount = 10
   const exact = 16 * 18.5 * 0.1
+  order.total = 454.6 - exact
   order.total_discount = exact + 0.012
   assert.deepEqual(incomingRefusals(order, pull, 19301), [], 'a rounding difference over two lines is not an order discount')
   order.total_discount = exact + 0.5

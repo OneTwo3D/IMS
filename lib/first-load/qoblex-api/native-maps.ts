@@ -368,8 +368,9 @@ export const QOBLEX_INCOMING_STOCK_MAP = `{
 `
 
 /**
- * The map for the incoming-stock file RENDERED FROM THE API. It differs from the hand-export map above in one way: the API knows each order's receiving location, so the file carries a
- * trailing `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RES) instead of the constant MIL1. A hand-downloaded export has no such
+ * The map for the incoming-stock file RENDERED FROM THE API. It differs from the hand-export map above in two ways. The API knows each order's cost lines (shipping, discount), so the file carries
+ * their net amount in three trailing `Order Cost` columns, which a hand-downloaded export cannot. And the API knows each order's receiving location, so the file carries a
+ * `Ship To` column (the location's name) and the destination warehouse is read from it (MIL1 or RES) instead of the constant MIL1. A hand-downloaded export has no such
  * column and keeps the constant map; the reconciliation pack's copy is that one.
  */
 export const QOBLEX_API_INCOMING_STOCK_MAP = `{
@@ -391,7 +392,10 @@ export const QOBLEX_API_INCOMING_STOCK_MAP = `{
         "Discount (%)",
         "Supplier",
         "Supplier Reference",
-        "Ship To"
+        "Ship To",
+        "Order Cost",
+        "Order Cost Description",
+        "Order Cost Kind"
       ],
       "columns": {
         "orderKey": "Purchase Order",
@@ -405,6 +409,9 @@ export const QOBLEX_API_INCOMING_STOCK_MAP = `{
         "supplierRef": "Supplier Reference",
         "createdOn": "Created on",
         "expectedDelivery": "Due On",
+        "orderCostForeign": "Order Cost",
+        "orderCostDescription": "Order Cost Description",
+        "orderCostKind": "Order Cost Kind",
         "destinationWarehouseCode": "Ship To"
       },
       "dateFormats": {

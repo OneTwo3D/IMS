@@ -130,7 +130,7 @@ const ODD_FILES: Record<ApplyStepId, StepRows> = {
   'purchase-orders': stepRows(PURCHASE_ORDERS_IMPORT_HEADERS, [
     { orderKey: PO_ONE, supplierName: SUPPLIER_A.toLowerCase(), currency: '', destinationWarehouseCode: 'zqsent-main', sku: `${TAG}-SIMPLE`, qty: '3', unitCostForeign: '1.10', lineDiscountForeign: '0.30', lineDiscountStr: '10%', taxRateName: VAT_NAME.toLowerCase(), orderTaxRateName: VAT_NAME, orderTaxRateValue: '20', pricesIncludeVat: 'yes', supplierRef: ' REF-1 ', expectedDelivery: '2027-03-01', orderDiscountForeign: '0.50', notes: 'note' },
     { orderKey: PO_ONE, supplierName: SUPPLIER_A.toLowerCase(), currency: '', destinationWarehouseCode: 'zqsent-main', sku: `${TAG}-BOM`, qty: '1.5', unitCostForeign: '2.333333', taxRateValue: '20', orderTaxRateName: VAT_NAME, orderTaxRateValue: '20', pricesIncludeVat: 'yes', supplierRef: ' REF-1 ', expectedDelivery: '2027-03-01', orderDiscountForeign: '0.50', notes: 'note' },
-    { orderKey: PO_TWO, supplierName: SUPPLIER_B, currency: 'EUR', fxRateToBase: '1.25', createdOn: '2026-09-15', destinationWarehouseCode: 'ZQSENT-OVER', sku: `${TAG}-VARIANT`, qty: '20', unitCostForeign: '0.5' },
+    { orderKey: PO_TWO, supplierName: SUPPLIER_B, currency: 'EUR', fxRateToBase: '1.25', createdOn: '2026-09-15', destinationWarehouseCode: 'ZQSENT-OVER', sku: `${TAG}-VARIANT`, qty: '20', unitCostForeign: '0.5', orderCostForeign: '2.50', orderCostDescription: 'Shipping 3.00 less discount 0.50', orderCostKind: 'SHIPPING' },
     // PO_THREE: the order names a tax; one line names none (the importer gives it the order's), one names it.
     { orderKey: PO_THREE, supplierName: SUPPLIER_A, destinationWarehouseCode: 'ZQSENT-MAIN', sku: `${TAG}-SIMPLE`, qty: '2', unitCostForeign: '3', orderTaxRateName: VAT_NAME, orderTaxRateValue: '20' },
     { orderKey: PO_THREE, supplierName: SUPPLIER_A, destinationWarehouseCode: 'ZQSENT-MAIN', sku: `${TAG}-BOM`, qty: '1', unitCostForeign: '4', taxRateName: VAT_NAME, orderTaxRateName: VAT_NAME, orderTaxRateValue: '20' },
@@ -597,17 +597,33 @@ describe('the first-load apply runner, database side', { timeout: 30 * 60 * 1000
       try { assert.ok((await diff(PO_TWO)).includes('fxRateToBase'), 'fx rate'); arms++ } finally { await m.db.purchaseOrder.update({ where: { reference: PO_TWO }, data: { fxRateToBase: two.fxRateToBase } }) }
       await m.db.purchaseOrder.update({ where: { reference: PO_TWO }, data: { discountAmount: '1' } })
       try { assert.ok((await diff(PO_TWO)).includes('orderDiscountForeign'), 'order discount'); arms++ } finally { await m.db.purchaseOrder.update({ where: { reference: PO_TWO }, data: { discountAmount: two.discountAmount } }) }
+      // The order's own shipping and discount (PO_TWO): stored as createPurchaseOrder stores an additional cost, and every part of it is read back.
+      const freight = await m.db.freightCostLine.findMany({ where: { po: { reference: PO_TWO } } })
+      assert.deepEqual(freight.map((f) => [f.description, f.amountForeign.toFixed(4), f.amountBase.toFixed(4), f.vatable, f.distributionMethod, f.kind]), [['Shipping 3.00 less discount 0.50', '2.5000', '2.0000', false, 'BY_VALUE', 'SHIPPING']])
+      const stored = await po(PO_TWO)
+      assert.deepEqual([stored.directFreightForeign, stored.directFreightBase, stored.totalForeign, stored.totalBase].map((v) => v.toFixed(4)), ['2.5000', '2.0000', '12.5000', '10.0000'])
+      for (const [column, data, restore, expected] of [
+        ['amount', { amountForeign: '1' }, { amountForeign: '2.5' }, ['headerAmounts']],
+        ['vatable', { vatable: true }, { vatable: false }, ['headerAmounts']],
+        ['description', { description: 'x' }, { description: 'Shipping 3.00 less discount 0.50' }, ['orderCostDescription']],
+        ['kind', { kind: null }, { kind: 'SHIPPING' }, ['orderCostKind']],
+      ] as const) {
+        await m.db.freightCostLine.update({ where: { id: freight[0]!.id }, data: data as never })
+        try { assert.deepEqual(await diff(PO_TWO), expected, `cost line ${column}`) } finally { await m.db.freightCostLine.update({ where: { id: freight[0]!.id }, data: restore as never }) }
+        arms++
+      }
       // columns the importer never sets
-      for (const [label, data, restore] of [
-        ['directFreight', { directFreightForeign: '5' }, { directFreightForeign: '0' }],
-        ['discountStr', { discountStr: '10%' }, { discountStr: null }],
-        ['internalNotes', { internalNotes: 'x' }, { internalNotes: null }],
-        ['archived', { archived: true }, { archived: false }],
-        ['landedCostMethod', { landedCostMethod: 'BY_QUANTITY' }, { landedCostMethod: 'BY_VALUE' }],
-        ['lifecycleDates', { rfqSentAt: new Date() }, { rfqSentAt: null }],
+      for (const [label, data, restore, expected] of [
+        ['directFreight', { directFreightForeign: '5' }, { directFreightForeign: '2.5' }, ['headerAmounts', 'orderCostForeign']],
+        ['directFreightBase', { directFreightBase: '0' }, { directFreightBase: '2' }, ['headerAmounts']],
+        ['discountStr', { discountStr: '10%' }, { discountStr: null }, ['headerAmounts']],
+        ['internalNotes', { internalNotes: 'x' }, { internalNotes: null }, ['headerAmounts']],
+        ['archived', { archived: true }, { archived: false }, ['headerAmounts']],
+        ['landedCostMethod', { landedCostMethod: 'BY_QUANTITY' }, { landedCostMethod: 'BY_VALUE' }, ['headerAmounts']],
+        ['lifecycleDates', { rfqSentAt: new Date() }, { rfqSentAt: null }, ['headerAmounts']],
       ] as const) {
         await m.db.purchaseOrder.update({ where: { reference: PO_TWO }, data: data as never })
-        try { assert.deepEqual(await diff(PO_TWO), ['headerAmounts'], label) } finally { await m.db.purchaseOrder.update({ where: { reference: PO_TWO }, data: restore as never }) }
+        try { assert.deepEqual(await diff(PO_TWO), expected, label) } finally { await m.db.purchaseOrder.update({ where: { reference: PO_TWO }, data: restore as never }) }
         arms++
       }
       // line-level base amounts and defaults

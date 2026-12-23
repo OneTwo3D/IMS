@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { orderCost, orderTotalCheck } from '../first-load/qoblex-api/custom-lines'
 import { reasonRule } from './reasons'
 import type { DeltaLine, DeltaRecord, DeltaSnapshot, FreightPlan, GoodsPoCutoffState, QxAdjustmentItem, QxGoodsReceiptDetail, QxPurchaseOrder, QxTransferDetail } from './types'
 
@@ -226,6 +227,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
     const priceKnown = base.lines.every((l) => typeof l.cost === 'number' && Number.isFinite(l.cost))
     type Verdict = { class: 'ignore-sale-or-integration' | 'report-only' | 'apply-new-po' | 'apply-freight-po'; reason: string; unrecognised?: boolean }
     let freightExtra: Partial<DeltaRecord> | null = null
+    let goodsExtra: Partial<DeltaRecord> | null = null
     let verdict: Verdict | null = null // null: a PO that existed at the cut-off and is not excluded (its receipts may apply to the IMS copy)
     if (isSalesIntegrationName(integration)) verdict = { class: 'ignore-sale-or-integration', reason: 'PO synced from a sales integration (never copied)' }
     else if (po.type === 'DropShipPo' || po.drop_ship_order != null) verdict = { class: 'report-only', reason: 'drop-ship PO raised for a sale order: not copied' }
@@ -244,7 +246,17 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       else if (!hasPoLines) verdict = { class: 'report-only', reason: 'PO has no lines or a line has no SKU/quantity' }
       else if (!priceKnown) verdict = { class: 'report-only', reason: 'line price unknown: a PO line has no numeric price, so it is never copied (a missing price is not a zero cost)' }
       else if (po.supplier?.id == null || !base.supplier.name) verdict = { class: 'report-only', reason: 'PO has no supplier' }
-      else verdict = { class: 'apply-new-po', reason: 'PO created after the cut-off (supplier created too if IMS has none of that name)' }
+      else {
+        const cost = orderCost(po)
+        const totals = orderTotalCheck(po)
+        const checked = { ...evidence, qoblexTotal: po.total ?? null, qoblexTaxTotal: po.tax_total ?? null, totalCheck: totals.kind }
+        if (cost.kind === 'refused') verdict = { class: 'report-only', ...(cost.code === 'CustomLineTypeUnknown' ? { unrecognised: true } : {}), reason: `${cost.reason}; the PO is not copied, so enter it in IMS by hand` }
+        else {
+          const warning = totals.kind === 'differs' ? `. CHECK: Qoblex totals ${totals.total} but its lines and cost lines add to ${totals.read}: something on the order is not copied` : ''
+          verdict = { class: 'apply-new-po', reason: `PO created after the cut-off (supplier created too if IMS has none of that name)${warning}` }
+          goodsExtra = { evidence: checked, ...(cost.kind === 'cost' ? { costLine: { amount: Number(cost.amount), description: cost.description, shipping: cost.shipping } } : {}) }
+        }
+      }
     }
 
     // Receipts (every PO in the window; a receipt is judged by ITS authorisation time, not the PO's).
@@ -276,7 +288,7 @@ export function classifyPurchasing(snapshot: DeltaSnapshot): DeltaRecord[] {
       out.push({ class: 'report-only', kind: 'supplier-return', sourceId: String(sr.id ?? ''), number: s(sr.number), revision: s(po.last_updated_at), reason: 'supplier return: never written automatically', evidence: { poNumber: po.number ?? null, status: sr.status ?? null }, poNumber: s(po.number), supplier, lines: [] })
     }
 
-    if (verdict) { out.push({ ...base, ...verdict, evidence, ...(freightExtra ?? {}) } as DeltaRecord); continue }
+    if (verdict) { out.push({ ...base, ...verdict, evidence, ...(freightExtra ?? {}), ...(goodsExtra ?? {}) } as DeltaRecord); continue }
     {
       // Existed at the cut-off. Its receipts were handled above; any other change is report-only. A PO update within 10 minutes of the latest new receipt is that receipt's own bookkeeping.
       const updatedMs = t(po.last_updated_at) ?? 0

@@ -259,6 +259,8 @@ export function purchaseOrderHeader(columns: readonly string[], first: CellRecor
       case 'pricesIncludeVat': out[column] = importerBoolean(value); break
       case 'expectedDelivery': out[column] = dateText(value); break
       case 'orderDiscountForeign': out[column] = nonNegative(value); break
+      case 'orderCostForeign': out[column] = value === '' ? '' : normaliseNumber(value); break
+      case 'orderCostKind': out[column] = value.toUpperCase(); break
       default: out[column] = value
     }
   }
@@ -312,6 +314,9 @@ export interface DbPurchaseOrder {
   expectedDelivery: Date | null
   discountAmount: DecimalLike
   notes: string | null
+  /** The order's additional-cost rows and their total (`directFreightForeign`). */
+  directFreightForeign: DecimalLike
+  freightCostLines: ReadonlyArray<{ description: string; kind: string | null }>
   status: string
   /** 'ok', or `mismatch:<column names>` (see db/po-amounts.ts). */
   headerAmounts: string
@@ -350,6 +355,9 @@ export function purchaseOrderFingerprintFromDb(columns: readonly string[], po: D
       case 'expectedDelivery': header[column] = po.expectedDelivery === null ? '' : po.expectedDelivery.toISOString(); break
       case 'orderDiscountForeign': header[column] = normaliseNumber(po.discountAmount.toFixed()); break
       case 'notes': header[column] = (po.notes ?? '').trim(); break
+      case 'orderCostForeign': header[column] = normaliseNumber(po.directFreightForeign.toFixed()) === '0' ? '' : normaliseNumber(po.directFreightForeign.toFixed()); break
+      case 'orderCostDescription': header[column] = po.freightCostLines.map((l) => l.description.trim()).join(' | '); break
+      case 'orderCostKind': header[column] = po.freightCostLines.map((l) => l.kind ?? '').join(' | '); break
       default: header[column] = ''
     }
   }

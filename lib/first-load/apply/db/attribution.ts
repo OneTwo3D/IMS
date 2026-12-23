@@ -33,11 +33,13 @@ interface FileFacts {
   stockPairs: Set<string>
   orders: Set<string>
   orderLines: Set<string>
+  /** Orders the file gives an additional cost. */
+  costOrders: Set<string>
   priceCache: Set<string>
 }
 
 function factsOf(prepared: PreparedRun): FileFacts {
-  const f: FileFacts = { suppliers: new Set(), products: new Set(), categories: new Set(), recipes: new Set(), bomProducts: new Set(), stockPairs: new Set(), orders: new Set(), orderLines: new Set(), priceCache: new Set() }
+  const f: FileFacts = { suppliers: new Set(), products: new Set(), categories: new Set(), recipes: new Set(), bomProducts: new Set(), stockPairs: new Set(), orders: new Set(), orderLines: new Set(), costOrders: new Set(), priceCache: new Set() }
   for (const get of fileRows(prepared, 'suppliers')) f.suppliers.add(get('name').trim().toLowerCase())
   for (const get of fileRows(prepared, 'products')) {
     const sku = get('sku')
@@ -57,6 +59,7 @@ function factsOf(prepared: PreparedRun): FileFacts {
   for (const get of fileRows(prepared, 'opening-stock')) f.stockPairs.add(`${get('sku').trim().toUpperCase()}|${get('warehouseCode').trim().toUpperCase()}`)
   for (const get of fileRows(prepared, 'purchase-orders')) {
     const key = get('orderKey')
+    if (get('orderCostForeign').trim() !== '') f.costOrders.add(key)
     const sku = get('sku').trim().toUpperCase()
     f.orders.add(key)
     f.orderLines.add(`${key}|${sku}`)
@@ -223,6 +226,10 @@ export const ATTRIBUTION_RULES: Readonly<Record<string, Rule>> = {
   purchase_order_lines: async (p) => {
     const f = factsOf(p)
     return unattributed(await db.purchaseOrderLine.findMany({ select: { po: { select: { reference: true } }, product: { select: { sku: true } } } }), (r) => f.orderLines.has(`${r.po.reference}|${r.product.sku.toUpperCase()}`))
+  },
+  freight_cost_lines: async (p) => {
+    const f = factsOf(p)
+    return unattributed(await db.freightCostLine.findMany({ select: { po: { select: { reference: true } } } }), (r) => f.costOrders.has(r.po.reference))
   },
   supplier_products: async (p) => {
     // A cache row belongs to the run only if a stored order of the file used the pair: the importer's upsert MERGES into a row that already exists (keeping its supplier SKU and lead time),

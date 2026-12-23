@@ -34,6 +34,7 @@
  *   - Contacts: `business_type` `Wholesale` is `Wholesale`, `Retailer` is `Retail`; the purchase tax class is the class NAME of `purchase_tax_class_id`.
  */
 import { serializeCsv } from '../csv'
+import { orderCost, orderTotalCheck, type ApiCustomLine } from './custom-lines'
 import { QOBLEX_STOCK_ON_HAND_MAP } from './native-maps'
 
 export const ACCOUNT_TIME_ZONE = 'Europe/London'
@@ -119,6 +120,10 @@ export interface ApiPurchaseOrder {
   supplier?: { id?: number | null; name?: string | null } | null
   supplier_reference?: string | null
   line_items?: ApiPurchaseOrderLine[] | null
+  /** Shipping, discount and the like: part of the order total, not product lines. */
+  custom_lines?: ApiCustomLine[] | null
+  tax_total?: number | null
+  total?: number | null
 }
 
 export interface QoblexPull {
@@ -320,6 +325,9 @@ export function incomingRefusals(order: ApiPurchaseOrder, pull: QoblexPull, milL
   // an order is received into MIL1 or RES (Restock), whichever was set when it was entered; any other (or no) destination is a refusal
   const shipTo = order.shipping_location_id
   if (shipTo === null || shipTo === undefined || (shipTo !== milLocationId && shipTo !== restockLocationId)) reasons.push('ShipToNotMilOrRestock')
+  const cost = orderCost(order)
+  if (cost.kind === 'refused') reasons.push(cost.code)
+  if (orderTotalCheck(order).kind === 'differs') reasons.push('OrderTotalDiffers')
   return reasons
 }
 
@@ -333,7 +341,7 @@ export function lineStillOpen(line: ApiPurchaseOrderLine): boolean {
 }
 
 export function buildIncomingStock(pull: QoblexPull): NativeFile {
-  const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference', 'Ship To']
+  const header = ['Product variant', 'SKU', 'Created on', 'Received on', 'Due On', 'Purchase Order', 'Status', 'Ordered Quantity', 'Received Quantity', 'Price', 'Discount (%)', 'Supplier', 'Supplier Reference', 'Ship To', 'Order Cost', 'Order Cost Description', 'Order Cost Kind']
   const skuByVariant = new Map(pull.variants.map((v) => [v.id, text(v.sku)]))
   const mil = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '1 MIL1')
   const restock = pull.locations.find((l) => l.type === 'Warehouse' && l.name.trim() === '3 Restock')
@@ -355,13 +363,16 @@ export function buildIncomingStock(pull: QoblexPull): NativeFile {
     // the Ship To cell is the location's name when it is one the map knows; an order that is refused for its destination keeps the real name (so the map refuses it too), one with nothing outstanding is set aside by the reader and needs none
     const shipToName = order.shipping_location_id === null || order.shipping_location_id === undefined ? '' : locationName.get(order.shipping_location_id) ?? ''
     const shipTo = (INCOMING_SHIP_TO_LABELS as readonly string[]).includes(shipToName) || outstanding ? shipToName : ''
+    // The order's own shipping and discount, net: repeated on every line, like the supplier. A refused order carries none (its status refuses it).
+    const cost = orderCost(order)
+    const costCells = cost.kind === 'cost' && refusals.length === 0 ? [cost.amount, cost.description, cost.shipping ? 'SHIPPING' : ''] : ['', '', '']
     for (const line of lines) {
       const variantId = line.product_variant?.id ?? null
       const sku = text(line.product_variant?.sku) || (variantId === null ? '' : skuByVariant.get(variantId) ?? '')
       // Every line of an open order is written, fully received ones too: the reader sets those aside and reports them.
       rows.push([
         text(line.name), sku, exportDateText(order.created_at), '', exportDateText(order.due_date), text(order.number), status,
-        decimalText(line.quantity), decimalText(line.received_quantity), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference), shipTo,
+        decimalText(line.quantity), decimalText(line.received_quantity), decimalText(line.price), decimalText(line.discount ?? 0), text(order.supplier?.name), text(order.supplier_reference), shipTo, ...costCells,
       ])
     }
   }

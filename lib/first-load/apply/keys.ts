@@ -49,6 +49,8 @@ export interface KeyedUnit {
   rowIndexes: number[]
   /** Purchase orders only: each line's quantity, entered unit cost and line discount as the importer reads them, in file order. The read-back recomputes the stored amounts from these. */
   poLines?: Array<{ qty: number; unitCost: number; discount: number }>
+  /** Purchase orders only: the order's additional cost as the importer reads it (0 = none). */
+  poCost?: number
 }
 
 export interface KeyedStep {
@@ -108,7 +110,7 @@ export const FINGERPRINT_SPECS: Readonly<Record<ApplyStepId, FingerprintSpec>> =
   },
   'purchase-orders': {
     key: ['orderKey'],
-    fingerprinted: ['supplierName', 'currency', 'fxRateToBase', 'destinationWarehouseCode', 'orderTaxRateName', 'orderTaxRateValue', 'pricesIncludeVat', 'supplierRef', 'expectedDelivery', 'orderDiscountForeign', 'notes'],
+    fingerprinted: ['supplierName', 'currency', 'fxRateToBase', 'destinationWarehouseCode', 'orderTaxRateName', 'orderTaxRateValue', 'pricesIncludeVat', 'supplierRef', 'expectedDelivery', 'orderDiscountForeign', 'notes', 'orderCostForeign', 'orderCostDescription', 'orderCostKind'],
     lineLevel: ['sku', 'qty', 'unitCostForeign', 'lineDiscountForeign', 'lineDiscountStr', 'taxRateName', 'taxRateValue', 'lineExpectedDelivery'],
     comparedSeparately: { createdOn: 'input only: the day a system import prices a foreign order at (the end of it). The order is created now and stores no created-on column; what the day decides is the stored fxRateToBase, which is fingerprinted, and the FX rates rail checks that rate against fx_rates at that day' },
     notPersisted: {},
@@ -240,7 +242,7 @@ export function keyStep(step: ApplyStepId, data: StepRows): KeyedStep {
         const disc = get(row, 'lineDiscountForeign').trim() === '' ? 0 : Number(get(row, 'lineDiscountForeign').trim())
         return { qty, unitCost: Number(get(row, 'unitCostForeign').trim()), discount: Number.isFinite(disc) ? disc : 0 }
       })
-      units.push({ step, key, collisionKey: key.toUpperCase(), fingerprint: purchaseOrderFingerprint(purchaseOrderHeader(spec.fingerprinted, cellsOf(first)), lines), recipe: null, rowIndexes: indexes, poLines })
+      units.push({ step, key, collisionKey: key.toUpperCase(), fingerprint: purchaseOrderFingerprint(purchaseOrderHeader(spec.fingerprinted, cellsOf(first)), lines), recipe: null, rowIndexes: indexes, poLines, poCost: Number(get(data.rows[indexes[0]], 'orderCostForeign').trim() || 0) })
     }
     units.sort((a, b) => a.rowIndexes[0] - b.rowIndexes[0])
   }

@@ -229,7 +229,7 @@ async function observePurchaseOrders(prepared: PreparedRun): Promise<StepObserva
       type: true, landedCostMethod: true, subtotalForeign: true, subtotalBase: true, taxForeign: true, taxBase: true, totalForeign: true, totalBase: true,
       directFreightForeign: true, directFreightBase: true, discountStr: true, internalNotes: true, skipPreferredSupplierUpdate: true, archived: true,
       trackingNumber: true, shippingProvider: true, receivedAt: true, invoicedAt: true, rfqSentAt: true, poSentAt: true,
-      _count: { select: { freightCostLines: true } },
+      freightCostLines: { orderBy: { sortOrder: 'asc' }, select: { description: true, kind: true, amountForeign: true, amountBase: true, vatable: true, distributionMethod: true, sortOrder: true } },
       supplier: { select: { name: true, currency: true } }, destinationWarehouse: { select: { code: true } },
       lines: {
         orderBy: { sortOrder: 'asc' },
@@ -274,11 +274,12 @@ async function observePurchaseOrders(prepared: PreparedRun): Promise<StepObserva
   const fileLines = new Map<string, FileLineNumbers[]>(
     (prepared.steps.find((st) => st.step === 'purchase-orders')?.units ?? []).filter((u) => u.poLines !== undefined).map((u) => [u.key, u.poLines!]),
   )
+  const fileCosts = new Map((prepared.steps.find((st) => st.step === 'purchase-orders')?.units ?? []).map((u) => [u.key, u.poCost ?? 0]))
   return {
     entries: rows.map((row): ObservedEntry => ({
       key: row.reference,
       collisionKey: row.reference.toUpperCase(),
-      fingerprint: purchaseOrderFingerprintFromDb(columns, { ...row, headerAmounts: headerAmountsEntry({ ...row, freightCostLineCount: row._count.freightCostLines, supplierProductsOk: supplierProductsOk(row), lines: row.lines.map((l) => ({ ...l, effectiveRate: l.taxRate ? Number(effectiveRate(l.taxRate)) : Number(row.taxRatePercent?.toFixed() ?? 0) })) }, fileLines.get(row.reference) ?? null), lines: row.lines.map((l) => ({ ...l, taxRate: l.taxRate ? { name: l.taxRate.name, rate: l.taxRate.rate, profileDigest: signatureDigest(taxRateSignature(l.taxRate)) } : null})) }, fileFingerprints.get(row.reference) ?? null, profiles),
+      fingerprint: purchaseOrderFingerprintFromDb(columns, { ...row, headerAmounts: headerAmountsEntry({ ...row, supplierProductsOk: supplierProductsOk(row), lines: row.lines.map((l) => ({ ...l, effectiveRate: l.taxRate ? Number(effectiveRate(l.taxRate)) : Number(row.taxRatePercent?.toFixed() ?? 0) })) }, fileLines.get(row.reference) ?? null, fileCosts.get(row.reference) ?? 0), lines: row.lines.map((l) => ({ ...l, taxRate: l.taxRate ? { name: l.taxRate.name, rate: l.taxRate.rate, profileDigest: signatureDigest(taxRateSignature(l.taxRate)) } : null})) }, fileFingerprints.get(row.reference) ?? null, profiles),
       recipe: null,
     })),
   }

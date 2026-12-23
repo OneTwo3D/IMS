@@ -140,7 +140,7 @@ export const TRANSFERS_IMPORT_HEADERS = ['transferKey', 'fromWarehouseCode', 'to
 export const PURCHASE_ORDERS_IMPORT_HEADERS = [
   'orderKey', 'supplierName', 'currency', 'fxRateToBase', 'destinationWarehouseCode', 'sku', 'qty', 'unitCostForeign',
   'lineDiscountForeign', 'lineDiscountStr', 'taxRateName', 'taxRateValue', 'orderTaxRateName', 'orderTaxRateValue',
-  'pricesIncludeVat', 'supplierRef', 'expectedDelivery', 'lineExpectedDelivery', 'orderDiscountForeign', 'notes', 'createdOn',
+  'pricesIncludeVat', 'supplierRef', 'expectedDelivery', 'lineExpectedDelivery', 'orderDiscountForeign', 'notes', 'createdOn', 'orderCostForeign', 'orderCostDescription', 'orderCostKind',
 ] as const
 
 export type ImporterTarget = 'products' | 'suppliers' | 'opening-stock' | 'transfers' | 'purchase-orders'
@@ -288,10 +288,11 @@ export const DATASETS: Record<DatasetName, DatasetSpec> = {
     columns: [
       'orderKey', 'supplierName', 'status', 'createdOn', 'destinationWarehouseCode', 'sku', 'lineNo', 'qtyOrdered', 'qtyReceived',
       'unitCostForeign', 'lineDiscountPercent', 'taxRateName', 'taxRateValue', 'pricesIncludeVat', 'supplierRef', 'expectedDelivery', 'notes',
+      'orderCostForeign', 'orderCostDescription', 'orderCostKind',
     ],
     required: ['orderKey', 'supplierName', 'sku', 'qtyOrdered', 'qtyReceived', 'unitCostForeign', 'lineDiscountPercent'],
     sources: ['qoblex'],
-    purpose: 'Purchase order lines with ordered and received quantity. Reduced to the OUTSTANDING quantity (the purchase-orders import file). The file carries NO currency and NO rate: an order\'s currency is the currency of its supplier in the same run\'s suppliers dataset, and a foreign order\'s rate is read from the ims-fx-rates list at the end of the `createdOn` day. The REQUIRED `lineDiscountPercent` (a map that leaves it out is refused, because an omitted column would read every discount as 0; the export\'s per-line Discount (%)) is carried into IMS (owner ruling 2026-12-17): an OPEN line with a non-zero discount is written with its gross price in unitCostForeign and the discount as lineDiscountStr ("15%") and lineDiscountForeign, and the importer stores the net unit cost.',
+    purpose: 'Purchase order lines with ordered and received quantity. Reduced to the OUTSTANDING quantity (the purchase-orders import file). The file carries NO currency and NO rate: an order\'s currency is the currency of its supplier in the same run\'s suppliers dataset, and a foreign order\'s rate is read from the ims-fx-rates list at the end of the `createdOn` day. The REQUIRED `lineDiscountPercent` (a map that leaves it out is refused, because an omitted column would read every discount as 0; the export\'s per-line Discount (%)) is carried into IMS (owner ruling 2026-12-17): an OPEN line with a non-zero discount is written with its gross price in unitCostForeign and the discount as lineDiscountStr ("15%") and lineDiscountForeign, and the importer stores the net unit cost. The optional `orderCostForeign`, `orderCostDescription` and `orderCostKind` (`SHIPPING` or blank) are the order\'s own shipping and discount as ONE net amount above zero in the order\'s currency, the same on every line of the order; IMS stores it as a non-vatable, BY_VALUE additional cost. An order that carries one must have every line outstanding in full (ORDER_COST_ON_PART_OF_ORDER).',
   },
   transfers: {
     columns: ['transferKey', 'status', 'fromWarehouseCode', 'toWarehouseCode', 'sku', 'qtyShipped', 'qtyReceived', 'dispatchDate', 'notes'],
