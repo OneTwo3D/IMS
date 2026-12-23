@@ -1405,6 +1405,7 @@ export async function applyReturnInboundStockTx(
           refundId: params.referenceId,
           refundLineId: row.refundLineId,
           warehouseId: params.warehouseId,
+          productId: row.productId,
         })
       : undefined
     const result = await createReturnInboundMovementAndCostLayersTx(tx, {

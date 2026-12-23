@@ -1,0 +1,333 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test from 'node:test'
+import { config } from 'dotenv'
+
+/**
+ * A refund that returns a KIT puts EVERY component back, against a real Postgres, through the app's own allocation,
+ * shipment, daily batch, refund and arrival code. One refund line of a kit returns several products, so a movement is
+ * unique per refund line AND product.
+ *
+ * The kit is C1 x1 (cost 2) + C2 x2 (cost 1): three kits are 3 x C1 and 6 x C2, 12.00 of stock in all.
+ *
+ * Offline: the batch only writes PENDING sync-log rows (marked SYNCED here, standing for the connector) and the refund
+ * service only RETURNS its syncs. Gated behind RUN_DB_CONCURRENCY_TESTS=1.
+ */
+
+const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
+
+const SWITCH = 'refund_returns_in_transit_enabled'
+const SETTINGS: Array<[string, string]> = [
+  ['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_cogs_account', '5000'], ['xero_inventory_account', '1200'],
+  ['xero_allocated_inventory_account', '1210'], ['xero_unearned_revenue_account', '2100'], ['xero_sales_account', '4000'],
+  ['xero_transit_account', '1300'], [SWITCH, 'false'],
+]
+const accountingSettings = {
+  connector: 'xero', syncEnabled: true, salesAccount: '4000', shippingAccount: '4010', discountAccount: '', cogsAccount: '5000',
+  inventoryRevaluationAccount: '', inventoryAccount: '1200', allocatedInventoryAccount: '1210', unearnedRevenueAccount: '2100',
+  transitAccount: '1300', accountsReceivableAccount: '', accountsPayableAccount: '', realisedFxGainLossAccount: '',
+  unrealisedFxGainLossAccount: '', manufacturingOverheadAccount: '', euVatIossAccount: '', euVatDdpAccount: '', euFeeAccount: '',
+  roundingDifferenceAccount: '', paymentAccountMap: '{}', invoiceUrlTemplate: '', billUrlTemplate: '', reverseChargeSalesTaxType: '',
+} as never
+
+const BATCH_TYPES = ['DAILY_BATCH_REVENUE_DEFERRAL', 'DAILY_BATCH_INVENTORY_ALLOC', 'DAILY_BATCH_GROUP_B'] as const
+const KITS = 3
+
+type JournalLine = { accountCode: string; debit?: number; credit?: number }
+
+async function openRig() {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  const [{ Prisma }, { db }, refunds, { allocateSalesOrder }, shipments, { runDailyBatchSync }, { restockWmsReturnInboxTx }, { refundInboundMovementKey }] = await Promise.all([
+    import('@/app/generated/prisma/client'),
+    import('@/lib/db'),
+    import('@/lib/domain/sales/refund-service'),
+    import('@/lib/domain/sales/allocation-service'),
+    import('@/lib/domain/sales/shipment-service'),
+    import('@/lib/connectors/xero/daily-sync'),
+    import('@/lib/domain/inventory/wms-return-restock'),
+    import('@/lib/domain/inventory/stock-movement-idempotency'),
+  ])
+  return { Prisma, db, ...refunds, allocateSalesOrder, ...shipments, runDailyBatchSync, restockWmsReturnInboxTx, refundInboundMovementKey }
+}
+type Rig = Awaited<ReturnType<typeof openRig>>
+
+/** An order of 3 kits (and, with `looseC1`, a separate line of that many C1), allocated, shipped and journaled by the app. */
+async function scenario(rig: Rig, options: { looseC1?: number } = {}) {
+  const { Prisma, db } = rig
+  const D = (v: string | number) => new Prisma.Decimal(String(v))
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+  const previous = await db.setting.findMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
+  for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  await db.accountingSyncLog.deleteMany({ where: { type: { in: [...BATCH_TYPES] } } })
+  const main = await db.warehouse.create({ data: { code: `KM${suffix.slice(0, 8)}`, name: `kit main ${suffix}` }, select: { id: true } })
+  const returns = await db.warehouse.create({ data: { code: `KR${suffix.slice(0, 8)}`, name: `kit returns ${suffix}` }, select: { id: true } })
+  const component = async (tag: string, cost: number, stock: number) => {
+    const product = await db.product.create({ data: { sku: `${tag}-${suffix}`, name: tag, type: 'SIMPLE' }, select: { id: true } })
+    await db.costLayer.create({ data: { productId: product.id, warehouseId: main.id, receivedQty: D(stock), remainingQty: D(stock), unitCostBase: D(cost) } })
+    await db.stockLevel.create({ data: { productId: product.id, warehouseId: main.id, quantity: D(stock), reservedQty: D(0) } })
+    return product.id
+  }
+  const loose = options.looseC1 ?? 0
+  const c1 = await component('C1', 2, KITS + loose)
+  const c2 = await component('C2', 1, KITS * 2)
+  const kit = await db.product.create({
+    data: { sku: `KIT-${suffix}`, name: 'kit', type: 'KIT', productComponents: { create: [{ componentId: c1, qty: D(1) }, { componentId: c2, qty: D(2) }] } },
+    select: { id: true },
+  })
+  const line = (productId: string, qty: number) => ({ productId, description: 'kit test', qty: D(qty), unitPriceForeign: D(10), unitPriceBase: D(10), taxForeign: D(0), taxBase: D(0), totalForeign: D(10 * qty), totalBase: D(10 * qty) })
+  const total = 10 * (KITS + loose)
+  const order = await db.salesOrder.create({
+    data: {
+      orderNumber: `KT-${suffix.slice(0, 8)}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: D(1),
+      subtotalForeign: D(total), totalForeign: D(total), subtotalBase: D(total), taxBase: D(0), totalBase: D(total),
+      accountingInvoiceId: `INV-${suffix}`, paidAt: new Date(),
+      lines: { create: [line(kit.id, KITS), ...(loose ? [line(c1, loose)] : [])] },
+    },
+    select: { id: true, lines: { select: { id: true, productId: true } } },
+  })
+  const kitLineId = order.lines.find((l) => l.productId === kit.id)!.id
+  const looseLineId = order.lines.find((l) => l.productId === c1)?.id
+
+  const allocated = await rig.allocateSalesOrder(db, { orderId: order.id })
+  assert.equal(allocated.success, true, `allocate (${JSON.stringify(allocated)})`)
+  const { createdShipments } = await rig.confirmSalesOrderShipments(db, order.id)
+  for (const shipment of createdShipments) {
+    for (const targetStatus of ['PICKING', 'PACKED', 'SHIPPED']) {
+      const moved = await rig.transitionShipmentStatus(db, { shipmentId: shipment.id, targetStatus })
+      assert.equal(moved.success, true, `${targetStatus} (${JSON.stringify(moved)})`)
+    }
+  }
+  const run = await rig.runDailyBatchSync()
+  assert.deepEqual(run.errors, [], 'the batch ran clean')
+  await db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES] } }, data: { status: 'SYNCED' } })
+
+  const productIds = [c1, c2, kit.id]
+  let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
+  type Item = { lineId: string; productId: string; qty: number }
+  const request = (items: Item[], settings: typeof accountingSettings = accountingSettings) => rig.createSalesOrderRefund(db, {
+    orderId: order.id,
+    lines: items.map((item) => ({ lineId: item.lineId, productId: item.productId, description: 'kit test', qty: item.qty, totalBase: item.qty * 10 })),
+    reason: 'Customer return', creditNotePrefix: `KT${suffix.slice(0, 6)}-`, returnWarehouseId: returns.id, externalRefundId: ++externalRefundId,
+    accountingSettings: settings, activeAccountingConnector: 'xero',
+  })
+  const refund = async (items: Item[]) => {
+    const result = await request(items)
+    assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
+    if (!result.success) throw new Error('unreachable')
+    assert.equal(result.accountingWarning, undefined)
+    return result
+  }
+  /** A refund whose accounting staging fails once, so nothing is restocked until the retry. */
+  const refundFailingStaging = async (items: Item[]) => {
+    const broken = new Proxy(accountingSettings as object, {
+      get: (target, key) => { if (key === 'inventoryAccount' || key === 'unearnedRevenueAccount') throw new Error('settings unavailable'); return Reflect.get(target, key) },
+    }) as never
+    const result = await request(items, broken)
+    assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
+    if (!result.success) throw new Error('unreachable')
+    assert.notEqual(result.accountingWarning, undefined, 'the staging failed')
+    return result.createdRefund.id
+  }
+
+  /** What one account is debited, net, by the journals a refund returned (the credit note aside). */
+  const debited = (syncs: Array<{ type: string; payload: unknown }>, account: string) => syncs
+    .filter((sync) => sync.type !== 'CREDIT_NOTE')
+    .flatMap((sync) => (sync.payload as { lines?: JournalLine[] }).lines ?? [])
+    .filter((l) => l.accountCode === account)
+    .reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0)
+
+  /** Everything the returns warehouse holds, per component: the movements, the stock level and the cost layers. */
+  const returned = async () => Object.fromEntries(await Promise.all(([['c1', c1], ['c2', c2]] as const).map(async ([name, productId]) => {
+    const movements = await db.stockMovement.findMany({ where: { productId, type: 'RETURN_INBOUND', toWarehouseId: returns.id }, select: { qty: true, totalValueBase: true } })
+    const level = await db.stockLevel.findUnique({ where: { productId_warehouseId: { productId, warehouseId: returns.id } }, select: { quantity: true } })
+    const layers = await db.costLayer.findMany({ where: { productId, warehouseId: returns.id }, select: { remainingQty: true, unitCostBase: true } })
+    return [name, {
+      movements: movements.length,
+      moved: movements.reduce((s, m) => s + Number(m.qty), 0),
+      movedValue: movements.reduce((s, m) => s + Number(m.totalValueBase), 0),
+      level: Number(level?.quantity ?? 0),
+      layerQty: layers.reduce((s, l) => s + Number(l.remainingQty), 0),
+      layerValue: layers.reduce((s, l) => s + Number(l.remainingQty) * Number(l.unitCostBase), 0),
+    }]
+  }))) as Record<'c1' | 'c2', { movements: number; moved: number; movedValue: number; level: number; layerQty: number; layerValue: number }>
+
+  const clean = async () => {
+    const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })).map((r) => r.id)
+    await db.accountingSyncLog.deleteMany({ where: { OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: refundIds } }] } }).catch(() => {})
+    await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
+    await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: { in: refundIds } } }).catch(() => {})
+    await db.activityLog.deleteMany({ where: { entityId: { in: [order.id, ...refundIds] } } }).catch(() => {})
+    await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: order.id } } }).catch(() => {})
+    await db.wmsReturnsInbox.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.returnExpectationLine.deleteMany({ where: { expectation: { orderId: order.id } } }).catch(() => {})
+    await db.returnExpectation.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.cogsEntry.deleteMany({ where: { costLayer: { productId: { in: productIds } } } }).catch(() => {})
+    await db.stockMovement.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    await db.costLayerSourceLine.deleteMany({ where: { costLayer: { productId: { in: productIds } } } }).catch(() => {})
+    await db.costLayer.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: order.id } } }).catch(() => {})
+    await db.salesOrderRefund.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.shipmentLine.deleteMany({ where: { shipment: { orderId: order.id } } }).catch(() => {})
+    await db.shipment.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.orderAllocation.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.salesOrderLine.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.salesOrder.delete({ where: { id: order.id } }).catch(() => {})
+    await db.stockLevel.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    await db.productComponent.deleteMany({ where: { productId: kit.id } }).catch(() => {})
+    await db.warehouse.deleteMany({ where: { id: { in: [main.id, returns.id] } } }).catch(() => {})
+    for (const id of [...productIds].reverse()) await db.product.delete({ where: { id } }).catch(() => {})
+    await db.setting.deleteMany({ where: { key: { in: SETTINGS.map(([key]) => key) } } })
+    for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
+  }
+
+  return { rig, db, orderId: order.id, returnsId: returns.id, c1, c2, kitLineId, looseLineId, kitId: kit.id, refund, refundFailingStaging, debited, returned, clean }
+}
+type Scenario = Awaited<ReturnType<typeof scenario>>
+
+async function withOrder(options: Parameters<typeof scenario>[1], body: (s: Scenario) => Promise<void>) {
+  const rig = await openRig()
+  let s: Scenario | undefined
+  try {
+    s = await scenario(rig, options)
+    await body(s)
+  } finally {
+    await s?.clean()
+  }
+}
+
+test.after(async () => {
+  if (skip) return
+  const { db } = await import('@/lib/db')
+  await db.$disconnect()
+})
+
+const whole = (qty1: number, qty2: number, movements1 = 1, movements2 = 1) => ({
+  c1: { movements: movements1, moved: qty1, movedValue: qty1 * 2, level: qty1, layerQty: qty1, layerValue: qty1 * 2 },
+  c2: { movements: movements2, moved: qty2, movedValue: qty2, level: qty2, layerQty: qty2, layerValue: qty2 },
+})
+const kitItem = (s: Scenario, qty: number) => ({ lineId: s.kitLineId, productId: s.kitId, qty })
+
+test('a returned kit puts BOTH components back, and the layers are worth what the ledger returns to Inventory', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const result = await s.refund([kitItem(s, KITS)])
+    assert.deepEqual(await s.returned(), whole(3, 6))
+    assert.equal(s.debited(result.accountingSyncs, '1200'), 12)
+    assert.deepEqual(result.returnedRows.map((r) => r.qty).sort(), [3, 6])
+    assert.equal(await s.db.activityLog.count({ where: { entityId: result.createdRefund.id, action: 'refund_return_deduped' } }), 0)
+  })
+})
+
+test('a partial return of a kit puts both components back for that kit, and later refunds the rest', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const first = await s.refund([kitItem(s, 1)])
+    assert.deepEqual(await s.returned(), whole(1, 2))
+    assert.equal(s.debited(first.accountingSyncs, '1200'), 4)
+    await s.db.salesOrderRefund.update({ where: { id: first.createdRefund.id }, data: { accountingRetryRequired: false } })
+    const second = await s.refund([kitItem(s, 2)])
+    assert.deepEqual(await s.returned(), whole(3, 6, 2, 2))
+    assert.equal(s.debited(second.accountingSyncs, '1200'), 8)
+  })
+})
+
+test('a kit and one of its components on separate lines of one order all come back', { skip }, async () => {
+  await withOrder({ looseC1: 2 }, async (s) => {
+    const result = await s.refund([kitItem(s, KITS), { lineId: s.looseLineId!, productId: s.c1, qty: 2 }])
+    assert.deepEqual(await s.returned(), whole(5, 6, 2, 1))
+    assert.equal(s.debited(result.accountingSyncs, '1200'), 16)
+  })
+})
+
+test('returns in transit: both components of a kit arrive and clear the 12.00 out of Stock in Transit', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const { db, rig } = s
+    await db.setting.update({ where: { key: SWITCH }, data: { value: 'true' } })
+    const result = await s.refund([kitItem(s, KITS)])
+    assert.equal(result.returnedRows.length, 0)
+    assert.equal(s.debited(result.accountingSyncs, '1300'), 12)
+    const journal = result.accountingSyncs.find((sync) => sync.type === 'COGS_REVERSAL')!
+    // What queuing the refund's journal does, standing for the connector having posted it.
+    await db.accountingSyncLog.create({
+      data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'SYNCED', referenceType: 'SalesOrderRefund', referenceId: result.createdRefund.id, payload: { ...(journal.payload as object), _idempotencyKey: journal.idempotencyKey } },
+    })
+    await rig.recordRefundTransitFromSync(db, journal, { queued: true })
+    for (const [productId, qty] of [[s.c1, 3], [s.c2, 6]] as const) {
+      const inbox = await db.wmsReturnsInbox.create({
+        data: { connector: 'mintsoft', externalReturnId: `kit-${productId}`, orderId: s.orderId, productId, qty: new rig.Prisma.Decimal(qty), warehouseId: s.returnsId, status: 'NEW' },
+        select: { id: true },
+      })
+      await db.$transaction((tx) => rig.restockWmsReturnInboxTx(tx, { id: inbox.id, warehouseId: s.returnsId }, { receiptAccounting: { connector: 'xero', syncEnabled: true }, conditionCheck: false, connector: 'mintsoft', connectorLabel: 'Mintsoft' }))
+    }
+    assert.deepEqual(await s.returned(), whole(3, 6))
+    const transit = await db.transitSubledgerMovement.aggregate({ where: { sourceRef: result.createdRefund.id }, _sum: { baseDelta: true } })
+    assert.equal(Number(transit._sum.baseDelta), 0, 'nothing left in transit')
+  })
+})
+
+test('a retried refund restocks both components once', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const refundId = await s.refundFailingStaging([kitItem(s, KITS)])
+    assert.equal((await s.returned()).c1.moved, 0)
+    const retry = () => s.rig.retrySalesOrderRefundAccounting(s.db, { refundId, accountingSettings, activeAccountingConnector: 'xero' })
+    const first = await retry()
+    assert.equal(first.success, true, first.success ? '' : first.error)
+    assert.deepEqual(await s.returned(), whole(3, 6))
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: true } })
+    const second = await retry()
+    assert.equal(second.success, true, second.success ? '' : second.error)
+    assert.deepEqual(await s.returned(), whole(3, 6))
+  })
+})
+
+test('a movement booked under the key without a product is not booked again by a retry', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const refundId = await s.refundFailingStaging([kitItem(s, KITS)])
+    const line = await s.db.salesOrderRefundLine.findFirstOrThrow({ where: { refundId }, select: { id: true } })
+    // What an earlier build left behind: component 1 only, keyed by refund, line and warehouse.
+    await s.db.stockMovement.create({
+      data: {
+        type: 'RETURN_INBOUND', productId: s.c1, toWarehouseId: s.returnsId, qty: new s.rig.Prisma.Decimal(3), referenceType: 'SalesOrderRefund', referenceId: refundId,
+        idempotencyKey: `RETURN_INBOUND:refund:${refundId}:line:${line.id}:warehouse:${s.returnsId}`,
+      },
+    })
+    const result = await s.rig.retrySalesOrderRefundAccounting(s.db, { refundId, accountingSettings, activeAccountingConnector: 'xero' })
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    assert.equal(await s.db.stockMovement.count({ where: { referenceId: refundId, type: 'RETURN_INBOUND' } }), 1, 'nothing booked on top of it')
+    assert.equal((await s.returned()).c1.layerQty, 0)
+  })
+})
+
+test('two simultaneous bookings of one kit return make exactly one set of movements', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const refundId = await s.refundFailingStaging([kitItem(s, KITS)])
+    const line = await s.db.salesOrderRefundLine.findFirstOrThrow({ where: { refundId }, select: { id: true } })
+    const params = {
+      referenceType: 'SalesOrderRefund', referenceId: refundId, warehouseId: s.returnsId, note: 'Refund return',
+      rows: [{ productId: s.c1, qty: 3, refundLineId: line.id, unitCostBase: 2 }, { productId: s.c2, qty: 6, refundLineId: line.id, unitCostBase: 1 }],
+    }
+    let release!: () => void
+    const released = new Promise<void>((resolve) => { release = resolve })
+    let booked!: () => void
+    const holding = new Promise<void>((resolve) => { booked = resolve })
+    let firstPid = 0
+    const first = s.db.$transaction(async (tx) => {
+      firstPid = Number((await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`)[0].pid)
+      await s.rig.applyReturnInboundStockTx(tx, params)
+      booked()
+      await released
+    }, { timeout: 60_000, maxWait: 15_000 })
+    await holding
+    const second = s.db.$transaction((tx) => s.rig.applyReturnInboundStockTx(tx, params), { timeout: 60_000, maxWait: 15_000 })
+    let blocked = false
+    for (let i = 0; i < 200 && !blocked; i += 1) {
+      const rows = await s.db.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE ${firstPid}::int = ANY(pg_blocking_pids(pid))`
+      blocked = rows[0].n > 0
+      if (!blocked) await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    release()
+    await Promise.all([first, second])
+    assert.equal(blocked, true, 'PRECONDITION: the second booking is parked on the first one\'s key')
+    assert.deepEqual(await s.returned(), whole(3, 6))
+  })
+})
