@@ -35,8 +35,8 @@ export function PushSettingsForm({ settings }: { settings: { enabled: boolean; t
       </p>
       <p className={`text-sm ${settings.keyConfigured ? 'text-muted-foreground' : 'text-amber-700 dark:text-amber-300'}`}>{settings.keyMessage}</p>
       <div className="flex items-center gap-3">
-        <Switch id="mobile-push-enabled" checked={enabled} disabled={pending} onCheckedChange={setEnabled} />
-        <Label htmlFor="mobile-push-enabled">Send notifications</Label>
+        <Switch aria-label="Send notifications" checked={enabled} disabled={pending} onCheckedChange={setEnabled} />
+        <span className="text-sm font-medium">Send notifications</span>
       </div>
       <div className="max-w-xs space-y-1">
         <Label htmlFor="mobile-push-prefix">Title prefix (for a test server, for example STAGE)</Label>
