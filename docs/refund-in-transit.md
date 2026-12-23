@@ -224,10 +224,26 @@ A full refund made before this rule, whose dispatched shipment the batch never j
 (order with an accounting invoice): its cost is booked then. Check for a manual COGS journal for it first, so that the
 cost is not booked twice.
 
-One known fault remains in this window, older than the rule above. With the setting **on**, the return credit does not
-happen for a unit returned before its shipment is journaled, and the arrival posts nothing for it, so its cost stays in
-COGS and Inventory ends below the stock value. Where a refund also returns units of journaled shipments, the return
-document lists only those. Both need correcting in the ledger where they occur.
+**In transit, the COGS of a dispatched unit is reversed early.** With the setting on there is nothing back on the shelf
+for Group B's return credit to debit Inventory with, so the refund itself reverses the unit with the usual in-transit
+`COGS_REVERSAL` (DR Stock in Transit / CR COGS), and the return document records that journal. Arrival, write-off and
+accounting retry then work as for a journaled unit, and the document covers journaled and unjournaled units alike.
+
+- **COGS reads low until the next daily batch**, which debits it for the shipment. A period closed between the two
+  carries the credit without the debit.
+- Only units the batch will cost are reversed: the order is deferred, or carries the invoice IMS raised. An order with
+  neither is never journaled, so nothing is credited and the arrival only books the stock.
+- The unit is valued at the issued cost on the shipment line. A landed cost that lands later stays in COGS, as for a
+  journaled unit.
+- A shipment line with no cost snapshot (costed by the batch from the allocation) is not reversed. The refund logs
+  `refund_in_transit_cogs_not_reversed`; move its cost out of COGS by journal once the batch has run.
+- Whether a refund is in transit is what was recorded on it, not the setting when the batch runs, so switching the
+  setting in between neither repeats nor drops the reversal.
+
+In-transit refunds made before this rule are not restated: their returned cost is still in COGS and needs a journal.
+
+A lost Group A2 journal is rebuilt for a fully refunded order that keeps its stamps for Group B (no unresolved
+allocation basis on any of its refunds, and a dispatched shipment relieved through Allocated Inventory).
 
 The Unearned sweep still asks only about journaled shipments: a refund that brought nothing back counts against what is
 not journaled, however much of it was recorded. So a unit on a pick that is then cancelled does not leave Unearned

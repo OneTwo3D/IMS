@@ -23,7 +23,7 @@ const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
 async function openRig() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
-  const [{ Prisma, PrismaClient }, { PrismaPg }, { createSalesOrderRefund, retrySalesOrderRefundAccounting }, { runDailyBatchSync }, { db: appDb }, { trimUnshippedAllocationsForRefundTx }, { applyReturnInboundStockTx }] = await Promise.all([
+  const [{ Prisma, PrismaClient }, { PrismaPg }, { createSalesOrderRefund, retrySalesOrderRefundAccounting, recordRefundTransitFromSync }, { runDailyBatchSync }, { db: appDb }, { trimUnshippedAllocationsForRefundTx }, { applyReturnInboundStockTx }, { receiveReturnAgainstExpectationsTx }, { writeOffReturnExpectationTx }] = await Promise.all([
     import('@/app/generated/prisma/client'),
     import('@prisma/adapter-pg'),
     import('@/lib/domain/sales/refund-service'),
@@ -31,26 +31,33 @@ async function openRig() {
     import('@/lib/db'),
     import('@/lib/domain/sales/allocation-service'),
     import('@/lib/domain/sales/refund-service'),
+    import('@/lib/domain/sales/return-expectation-receipt'),
+    import('@/lib/domain/sales/return-expectation-writeoff'),
   ])
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL!, max: 4 }) })
-  return { Prisma, db, appDb, createSalesOrderRefund, retrySalesOrderRefundAccounting, runDailyBatchSync, trimUnshippedAllocationsForRefundTx, applyReturnInboundStockTx }
+  return { Prisma, db, appDb, createSalesOrderRefund, retrySalesOrderRefundAccounting, recordRefundTransitFromSync, runDailyBatchSync, trimUnshippedAllocationsForRefundTx, applyReturnInboundStockTx, receiveReturnAgainstExpectationsTx, writeOffReturnExpectationTx }
 }
 type Rig = Awaited<ReturnType<typeof openRig>>
 
 const SETTINGS: Array<[string, string]> = [
   ['xero_sync_enabled', 'true'], ['xero_cogs_account', '5000'], ['xero_inventory_account', '1200'],
   ['xero_allocated_inventory_account', '1210'], ['xero_unearned_revenue_account', '2100'], ['xero_sales_account', '4000'],
+  ['xero_transit_account', '1250'],
 ]
 const accountingSettings = {
   connector: 'xero', syncEnabled: true, salesAccount: '4000', shippingAccount: '4010', discountAccount: '', cogsAccount: '5000',
   inventoryRevaluationAccount: '', inventoryAccount: '1200', allocatedInventoryAccount: '1210', unearnedRevenueAccount: '2100',
-  transitAccount: '', accountsReceivableAccount: '', accountsPayableAccount: '', realisedFxGainLossAccount: '',
+  transitAccount: '1250', accountsReceivableAccount: '', accountsPayableAccount: '', realisedFxGainLossAccount: '',
   unrealisedFxGainLossAccount: '', manufacturingOverheadAccount: '', euVatIossAccount: '', euVatDdpAccount: '', euFeeAccount: '',
   roundingDifferenceAccount: '', paymentAccountMap: '{}', invoiceUrlTemplate: '', billUrlTemplate: '', reverseChargeSalesTaxType: '',
 } as never
 
 type Line = { accountCode: string; debit?: number; credit?: number }
 const BATCH_TYPES = ['DAILY_BATCH_REVENUE_DEFERRAL', 'DAILY_BATCH_INVENTORY_ALLOC', 'DAILY_BATCH_GROUP_B'] as const
+/** What an arrival and a write-off of goods in transit queue. */
+const RETURN_TYPES = ['STOCK_RECEIPT', 'INVENTORY_ADJUSTMENT'] as const
+/** Makes Xero the live ledger (for the arrival and write-off journals) and holds refunded goods in transit. */
+const TRANSIT_SETTINGS: Array<[string, string]> = [['plugin_xero_enabled', 'true'], ['refund_returns_in_transit_enabled', 'true']]
 
 /** One unit of the line's product: itself (cost 4), or the components of a kit. */
 type Part = { factor: number; unitCost: number }
@@ -67,7 +74,7 @@ async function scenario(rig: Rig, options: Options) {
   const D = (v: string | number) => new Prisma.Decimal(String(v))
   const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
   for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
-  await db.accountingSyncLog.deleteMany({ where: { type: { in: [...BATCH_TYPES] } } })
+  await db.accountingSyncLog.deleteMany({ where: { type: { in: [...BATCH_TYPES, ...RETURN_TYPES] } } })
   const ORDERED = 5
   const allocated = options.allocated ?? ORDERED
   const main = await db.warehouse.create({ data: { code: `PM${suffix.slice(0, 8)}`, name: `ps main ${suffix}` }, select: { id: true } })
@@ -103,6 +110,14 @@ async function scenario(rig: Rig, options: Options) {
     const run = await rig.runDailyBatchSync()
     assert.deepEqual(run.errors, [], 'the batch ran clean')
     await db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES] } }, data: { status: 'SYNCED' } })
+  }
+  /** The refund's COGS reversal as the caller queues it: the sync row an arrival looks for, and the transit sub-ledger row. */
+  const queueReversals = async (syncs: unknown) => {
+    for (const sync of (syncs ?? []) as Array<{ type: string; referenceType: string; referenceId: string; idempotencyKey?: string; payload: Record<string, unknown> }>) {
+      if (sync.type !== 'COGS_REVERSAL') continue
+      await db.accountingSyncLog.create({ data: { connector: 'xero', type: 'COGS_REVERSAL', status: 'SYNCED', referenceType: sync.referenceType, referenceId: sync.referenceId, payload: { ...sync.payload, _idempotencyKey: sync.idempotencyKey } as never } })
+      await rig.recordRefundTransitFromSync(db, sync as never, { queued: true })
+    }
   }
   let shipped = 0
   const ship = async (units: number, journalable = true, extra: { snapshot?: boolean; onlyPart?: number } = {}) => {
@@ -145,28 +160,24 @@ async function scenario(rig: Rig, options: Options) {
       const lines = (sync.payload as { lines?: Line[] }).lines
       if (lines && sync.type !== 'CREDIT_NOTE') refundJournals.push(lines)
     }
+    await queueReversals(result.accountingSyncs)
     // Standing for the caller queuing those journals: until then the next refund is refused.
     await db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
     return result.createdRefund.id
   }
   /** Ledger balances (DR - CR) over the batch and refund journals, plus COGS and the sales the order ends with. */
   const balances = async () => {
-    const rows = await db.accountingSyncLog.findMany({ where: { type: { in: [...BATCH_TYPES] } }, select: { payload: true } })
-    const all = [...rows.map((row) => (row.payload as { lines: Line[] }).lines), ...refundJournals].flat()
+    const all = await ledgerLines()
     const net = (code: string) => Math.round(all.filter((l) => l.accountCode === code).reduce((s, l) => s + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
     // Sales: the invoice (CR 50, posted outside these journals), the credit notes, and every journal line on the account.
     return { unearned: net('2100') + 0, allocated: net('1210') + 0, cogs: net('5000') + 0, sales: 50 - creditNotes - net('4000') }
   }
   /** Inventory (DR - CR): A2 credits it with what it allocates; a return debits it. */
-  const inventory = async () => {
-    const rows = await db.accountingSyncLog.findMany({ where: { type: { in: [...BATCH_TYPES] } }, select: { payload: true } })
-    const all = [...rows.map((row) => (row.payload as { lines: Line[] }).lines), ...refundJournals].flat()
-    return Math.round(all.filter((l) => l.accountCode === '1200').reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
-  }
+  const inventory = () => net('1200')
   /** A refund whose accounting staging fails once (the settings cannot be read), to be retried later. */
   const refundFailingStaging = async (qty: number, how: RefundOptions = {}) => {
     const broken = new Proxy(accountingSettings as object, {
-      get: (target, key) => { if (key === 'inventoryAccount' || key === 'unearnedRevenueAccount') throw new Error('settings unavailable'); return Reflect.get(target, key) },
+      get: (target, key) => { if (key === 'inventoryAccount' || key === 'unearnedRevenueAccount' || key === 'transitAccount') throw new Error('settings unavailable'); return Reflect.get(target, key) },
     }) as never
     const result = await request(qty, how, broken)
     assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
@@ -183,8 +194,31 @@ async function scenario(rig: Rig, options: Options) {
       const lines = (sync.payload as { lines?: Line[] }).lines
       if (lines && sync.type !== 'CREDIT_NOTE') refundJournals.push(lines)
     }
+    await queueReversals(result.accountingSyncs)
     await db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: false } })
   }
+  /** A logged parcel of `qty` units booked in through the returns inbox, as the restock does it. */
+  const arrive = async (qty: number, productId = product.id) => db.$transaction(async (tx) => {
+    const inbox = await tx.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `PS-${randomUUID()}`, orderId: order.id, productId, qty: D(qty), receivedAt: new Date() }, select: { id: true } })
+    const received = await rig.receiveReturnAgainstExpectationsTx(tx, { inboxId: inbox.id, orderId: order.id, productId, qty, arrivedAt: new Date(), accounting: { connector: 'xero', syncEnabled: true } })
+    await rig.applyReturnInboundStockTx(tx, { referenceType: 'WmsReturnsInbox', referenceId: inbox.id, warehouseId: returns.id, rows: received.rows, note: 'test arrival' })
+    await tx.wmsReturnsInbox.update({ where: { id: inbox.id }, data: { status: 'RESTOCKED', resolvedAt: new Date() } })
+  }, { timeout: 30_000 })
+  const document = async () => db.returnExpectation.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'asc' }, include: { lines: true } })
+  /** Writes off `qty` units of the order's first return document. */
+  const writeOff = async (qty: number) => {
+    const [first] = await document()
+    await db.$transaction((tx) => rig.writeOffReturnExpectationTx(tx, { expectationId: first.id, requestKey: randomUUID(), userId: null, reason: 'parcel lost in the post', lines: [{ lineId: first.lines[0].id, qty }], accounting: { connector: 'xero', syncEnabled: true } }), { timeout: 30_000 })
+  }
+  /** Every journal line IMS sends: the batch's, the refunds' and the arrivals' and write-offs'. A shadowed row is never sent. */
+  const ledgerLines = async () => {
+    const rows = await db.accountingSyncLog.findMany({ where: { type: { in: [...BATCH_TYPES, ...RETURN_TYPES] } }, select: { payload: true, settlementBasis: true } })
+    return [...rows.filter((row) => row.settlementBasis !== 'HELD_SHADOW').map((row) => (row.payload as { lines: Line[] }).lines), ...refundJournals].flat()
+  }
+  const net = async (code: string) => Math.round((await ledgerLines()).filter((l) => l.accountCode === code).reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
+  /** The value of the order's products on hand, in every warehouse. */
+  const stockValue = async () => (await db.costLayer.findMany({ where: { productId: { in: productIds } }, select: { remainingQty: true, unitCostBase: true } }))
+    .reduce((sum, layer) => sum + Number(layer.remainingQty) * Number(layer.unitCostBase), 0)
   /** The `bookedUnshippedQty` of each refund line, oldest first. */
   const booked = async () => (await db.salesOrderRefundLine.findMany({ where: { refund: { orderId: order.id } }, orderBy: { refund: { createdAt: 'asc' } }, select: { bookedUnshippedQty: true } }))
     .map((line) => (line.bookedUnshippedQty == null ? null : Number(line.bookedUnshippedQty)))
@@ -194,7 +228,14 @@ async function scenario(rig: Rig, options: Options) {
   const release = () => db.$transaction((tx) => rig.trimUnshippedAllocationsForRefundTx(tx, { orderId: order.id, noDemand: false, userId: null }))
 
   const clean = async () => {
-    await db.accountingSyncLog.deleteMany({ where: { type: { in: [...BATCH_TYPES] } } }).catch(() => {})
+    const documents = await db.returnExpectation.findMany({ where: { orderId: order.id }, select: { id: true, refundId: true } })
+    const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })).map((r) => r.id)
+    await db.accountingSyncLog.deleteMany({ where: { OR: [{ type: { in: [...BATCH_TYPES, ...RETURN_TYPES] } }, { referenceType: 'SalesOrderRefund', referenceId: { in: refundIds } }] } }).catch(() => {})
+    await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: { in: refundIds } } }).catch(() => {})
+    await db.cogsSubledgerMovement.deleteMany({ where: { sourceRef: { in: [...refundIds, ...documents.map((d) => d.id)] } } }).catch(() => {})
+    await db.returnExpectationWriteOff.deleteMany({ where: { expectationId: { in: documents.map((d) => d.id) } } }).catch(() => {})
+    await db.returnExpectationLine.deleteMany({ where: { expectationId: { in: documents.map((d) => d.id) } } }).catch(() => {})
+    await db.returnExpectation.deleteMany({ where: { orderId: order.id } }).catch(() => {})
     await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
     await db.activityLog.deleteMany({ where: { entityId: order.id } }).catch(() => {})
     await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: order.id } } }).catch(() => {})
@@ -221,7 +262,7 @@ async function scenario(rig: Rig, options: Options) {
   /** A journal posted outside this rig (a seeded refund's). */
   const posted = (lines: Line[]) => { refundJournals.push(lines) }
 
-  return { posted, inventory, refundFailingStaging, retry, creditNote, batch, ship, refund, request, balances, booked, restocked, release, clean, db, orderId: order.id, productId: product.id, returnsId: returns.id, parts, rig, lineId }
+  return { arrive, document, writeOff, net, stockValue, posted, inventory, refundFailingStaging, retry, creditNote, batch, ship, refund, request, balances, booked, restocked, release, clean, db, orderId: order.id, productId: product.id, returnsId: returns.id, parts, rig, lineId }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
 
@@ -1126,4 +1167,289 @@ test('a full refund of a wholly dispatched order in status SHIPPED: the true-up 
     assert.deepEqual(await s.balances(), written)
     assert.equal(await s.inventory(), -20)
   })
+})
+
+/** Refunded goods are held in transit for the duration of `body`. */
+async function inTransit(body: () => Promise<void>) {
+  const rig = await openRig()
+  try {
+    for (const [key, value] of TRANSIT_SETTINGS) await rig.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+    await body()
+  } finally {
+    await rig.db.setting.deleteMany({ where: { key: { in: TRANSIT_SETTINGS.map(([key]) => key) } } })
+    await rig.db.$disconnect()
+    await rig.appDb.$disconnect()
+  }
+}
+const setHolding = (s: Scenario, on: boolean) => s.db.setting.update({ where: { key: 'refund_returns_in_transit_enabled' }, data: { value: String(on) } })
+
+/** The end state, with the stock on hand set against what the ledger holds for it (the order's 5 units started at 20). */
+async function assertClosed(s: Scenario, expected: { cogs: number; inventory: number; allocated?: number }) {
+  const allocated = expected.allocated ?? 0
+  assert.equal(await s.net('5000'), expected.cogs, 'COGS')
+  assert.equal(await s.inventory(), expected.inventory, 'Inventory')
+  assert.equal(await s.net('1210'), allocated, 'Allocated Inventory')
+  assert.equal(await s.net('1250'), 0, 'Stock in Transit')
+  assert.equal(await s.stockValue(), 20 + expected.inventory + allocated, 'stock on hand equals what the ledger holds')
+}
+const oneBack = { cogs: 16, inventory: -16 }
+
+test('in transit: refund, batch, arrival', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    assert.deepEqual([await s.net('5000'), await s.net('1250')], [-4, 4], 'credited early, held in transit')
+    await s.batch()
+    await s.batch()
+    assert.deepEqual([await s.net('5000'), await s.net('1250')], [16, 4])
+    await s.arrive(1)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: refund, arrival, batch', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    await s.arrive(1)
+    await s.batch()
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: batch, refund, arrival (journaled, unchanged)', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.batch()
+    await s.refund(1, { withReturn: true })
+    await s.arrive(1)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: refunded before the batch ever deferred the order (costed straight out of Inventory)', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.ship(5)
+    await s.refund(1, { withReturn: true })
+    await s.batch()
+    await s.batch()
+    await s.arrive(1)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: two refunds', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    await s.refund(2, { withReturn: true })
+    await s.batch()
+    await s.arrive(1)
+    await s.arrive(2)
+    await assertClosed(s, { cogs: 8, inventory: -8 })
+  }))
+})
+
+test('in transit: a shop refund with a return warehouse', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true, storefront: true })
+    await s.batch()
+    await s.arrive(1)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: 3 journaled and 2 not, 4 returned: the document covers all 4', { skip }, async () => {
+  await inTransit(() => threeShipped({}, async (s) => {
+    await s.ship(2)
+    await s.refund(4, { withReturn: true })
+    const [document] = await s.document()
+    assert.equal(document.lines.reduce((sum, line) => sum + Number(line.qty), 0), 4)
+    assert.equal(Number(document.transitDebitBase), 16)
+    await s.batch()
+    await s.arrive(4)
+    await assertClosed(s, { cogs: 4, inventory: -4 })
+  }))
+})
+
+test('in transit: a full refund with return', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(5, { withReturn: true })
+    await s.batch()
+    await s.batch()
+    await s.arrive(5)
+    await assertClosed(s, { cogs: 0, inventory: 0 })
+    assert.equal((await s.balances()).sales, 0)
+  }))
+})
+
+test('in transit: written off before the batch', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    await s.writeOff(1)
+    await s.batch()
+    await assertClosed(s, { cogs: 20, inventory: -20 })
+  }))
+})
+
+test('in transit: written off after the batch', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    await s.batch()
+    await s.writeOff(1)
+    await assertClosed(s, { cogs: 20, inventory: -20 })
+  }))
+})
+
+for (const when of ['before', 'after'] as const) {
+  test(`in transit: failed staging retried ${when} the batch`, { skip }, async () => {
+    await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+      const refundId = await s.refundFailingStaging(1, { withReturn: true })
+      if (when === 'after') await s.batch()
+      await assert.rejects(() => s.arrive(1), /awaiting_refund/, 'the parcel is held until the debit is queued')
+      await s.retry(refundId)
+      await s.batch()
+      await s.arrive(1)
+      await assertClosed(s, oneBack)
+    }))
+  })
+}
+
+test('in transit: an order never deferred, staging retried before the batch', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.ship(5)
+    const refundId = await s.refundFailingStaging(1, { withReturn: true })
+    await s.retry(refundId)
+    await s.batch()
+    await s.arrive(1)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: a shadowed reversal and batch send nothing, and the arrival only books the stock', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    await s.batch()
+    const [document] = await s.document()
+    await s.db.accountingSyncLog.updateMany({ where: { OR: [{ type: 'DAILY_BATCH_GROUP_B' }, { type: 'COGS_REVERSAL', referenceId: document.refundId }] }, data: { status: 'CANCELLED', settlementBasis: 'HELD_SHADOW' } })
+    await s.arrive(1)
+    assert.equal(await s.db.accountingSyncLog.count({ where: { type: 'STOCK_RECEIPT' } }), 0, 'no clearing journal for a debit IMS never sent')
+    assert.equal(await s.stockValue(), 4)
+  }))
+})
+
+test('in transit: a kit, per component', { skip }, async () => {
+  await inTransit(() => withOrder({ kit: [{ factor: 2, unitCost: 1 }, { factor: 1, unitCost: 2 }] }, async (s) => {
+    await s.batch()
+    await s.ship(5)
+    await s.refund(1, { withReturn: true })
+    await s.batch()
+    await s.arrive(2, s.parts[0].productId)
+    await s.arrive(1, s.parts[1].productId)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('the setting switched off between the refund and the batch: not credited twice', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    await setHolding(s, false)
+    await s.batch()
+    await s.batch()
+    await s.arrive(1)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('the setting switched on between the refund and the batch: the restocked unit is still reversed, once', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await setHolding(s, false)
+    await s.refund(1, { withReturn: true })
+    await setHolding(s, true)
+    await s.batch()
+    await s.batch()
+    assert.equal((await s.document()).length, 0)
+    await assertClosed(s, oneBack)
+  }))
+})
+
+test('in transit: after a refund that booked an unshipped unit', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(3, async (s) => {
+    await s.refund(1)
+    await s.refund(1, { withReturn: true })
+    assert.deepEqual(await s.booked(), [1, 0])
+    await s.batch()
+    await s.arrive(1)
+    // 3 left and 1 came back; 1 of the 2 unshipped units is still to ship.
+    await assertClosed(s, { cogs: 8, inventory: -12, allocated: 4 })
+  }))
+})
+
+test('in transit: a landed cost that lands between the refund and the batch stays in COGS, as for a journaled unit', { skip }, async () => {
+  await inTransit(() => dispatchedNotJournaled(5, async (s) => {
+    await s.refund(1, { withReturn: true })
+    // What a revaluation does to an unjournaled shipment: the snapshot is re-priced and the difference recorded for Transit.
+    const line = await s.db.shipmentLine.findFirstOrThrow({ where: { shipment: { orderId: s.orderId } } })
+    const [entry] = line.costLayerSnapshot as Array<Record<string, string>>
+    await s.db.shipmentLine.update({ where: { id: line.id }, data: { costLayerSnapshot: [{ ...entry, unitCostBase: '5' }] } })
+    await s.db.shipment.update({ where: { id: line.shipmentId }, data: { lateCostShares: [{ costLayerId: entry.costLayerId, purchaseOrderId: 'po-late', amount: 5 }] } })
+    await s.batch()
+    await s.arrive(1)
+    assert.deepEqual([await s.net('5000'), await s.net('1210'), await s.inventory()], [21, 0, -16])
+    assert.equal(await s.net('1250'), -5, 'only the late cost share, which the supplier bill debits')
+    assert.equal(await s.stockValue(), 4)
+  }))
+})
+
+test('in transit: an order IMS has not invoiced is never journaled, so nothing is credited', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
+    await s.ship(5)
+    await s.refund(1, { withReturn: true })
+    await s.batch()
+    await s.arrive(1)
+    assert.deepEqual([await s.net('5000'), await s.inventory(), await s.net('1250')], [0, 0, 0])
+  }))
+})
+
+test('in transit: a shipment with no cost on record cannot take a return', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(5, true, { snapshot: false })
+    const result = await s.request(1, { withReturn: true })
+    assert.equal(result.success, false)
+    assert.match(result.success ? '' : result.error, /cost/)
+  }))
+})
+
+test('in transit: a shipment costed only by its dispatch entries (no snapshot) is not credited, and says so', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(5, true, { snapshot: false })
+    const line = await s.db.shipmentLine.findFirstOrThrow({ where: { shipment: { orderId: s.orderId } } })
+    await s.db.stockMovement.create({
+      data: {
+        type: 'SALE_DISPATCH', productId: s.productId, qty: 5, idempotencyKey: `SALE_DISPATCH:shipmentLine:${line.id}`,
+        cogsEntries: { create: [{ costLayerId: s.parts[0].layerId, qty: 5, unitCostBase: 4, totalCostBase: 20 }] },
+      },
+    })
+    const result = await s.request(1, { withReturn: true })
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    if (!result.success) return
+    assert.deepEqual(result.accountingSyncs.filter((sync) => sync.type === 'COGS_REVERSAL'), [])
+    assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_in_transit_cogs_not_reversed' } }), 1)
+    await s.db.cogsEntry.deleteMany({ where: { costLayerId: s.parts[0].layerId } })
+  }))
+})
+
+test('a lost A2 journal of a fully refunded order that keeps its stamps for Group B is rebuilt', { skip }, async () => {
+  for (const when of ['before', 'after'] as const) {
+    await dispatchedNotJournaled(5, async (s) => {
+      await s.refund(5)
+      if (when === 'after') await s.batch()
+      const { count } = await s.db.accountingSyncLog.deleteMany({ where: { type: 'DAILY_BATCH_INVENTORY_ALLOC' } })
+      assert.equal(count, 1, 'the journal is lost')
+      await s.batch()
+      await s.batch()
+      assert.equal(await s.db.accountingSyncLog.count({ where: { type: 'DAILY_BATCH_INVENTORY_ALLOC' } }), 1, `rebuilt once (lost ${when} Group B)`)
+      assert.deepEqual(await s.balances(), written)
+      assert.equal(await s.inventory(), -20)
+    })
+  }
 })

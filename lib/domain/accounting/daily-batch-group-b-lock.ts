@@ -148,6 +148,16 @@ export function groupBShipmentBelongsToPass(
     || shippedBeforePayment({ paidAt: order.paidAt, shippedAt: shipment.shippedAt, createdAt: shipment.createdAt })
 }
 
+/**
+ * Whether Group B will ever cost a dispatched, not yet journaled shipment of this order: by the paid pass (the order is
+ * deferred, or Group A1 will defer it) or by the direct one. Both need the invoice IMS raised (`accountingInvoiceId`), and
+ * an order already deferred carries one by construction. An order with neither is never journaled, so nothing may be
+ * reversed against it.
+ */
+export function groupBWillCostDispatched(order: { revenueDeferredDate: Date | null; accountingInvoiceId: string | null }): boolean {
+  return order.revenueDeferredDate !== null || order.accountingInvoiceId !== null
+}
+
 /** One pass of Group B: `direct` runs before Group A1 and A2, `paid` after them (ACC-H12). */
 export function groupBShipmentWhere(mode: 'direct' | 'paid'): Prisma.ShipmentWhereInput {
   return mode === 'direct' ? GROUP_B_DIRECT_SHAPE : GROUP_B_PAID_SHAPE

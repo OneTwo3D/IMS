@@ -469,7 +469,9 @@ Normally the returned units are restocked the moment the refund is recorded. Whe
 Inventory account is unmapped), a refund that returns stock instead creates a **return expectation**:
 the units are not stock yet, so they cannot be allocated, sold or pushed to the storefront, and the refund's COGS
 reversal debits **Stock in Transit** instead of Inventory (DR Stock in Transit / CR COGS). The decision is stored on the
-refund when it is created, so a retry later does the same thing. When the parcel arrives, restocking its Mintsoft returns
+refund when it is created, so a retry later does the same thing. If the returned units were dispatched but the daily
+batch has not journaled them yet, the same reversal is booked at refund time, so cost of goods sold reads low until the
+next batch posts the shipment's cost. When the parcel arrives, restocking its Mintsoft returns
 inbox item clears the expectation: the units come back into stock at the refund's own cost, oldest refund first, and Stock
 in Transit is released to Inventory (DR Inventory / CR Stock in Transit). Anything the expectations do not cover is
 restocked as a plain return, as before. Writing off units that never come back is not built yet, so the setting is
