@@ -9,8 +9,9 @@ import { personalDataExportName } from '@/lib/security/personal-data-export'
  * it, and fetched so that the sign-in prompt can be shown.
  */
 export function ExportLink({ href, className, children }: { href: string; className?: string; children: React.ReactNode }) {
-  const allowed = usePersonalDataExportAllowed()
-  if (!personalDataExportName(href)) return <a href={href} className={className}>{children}</a>
+  const name = personalDataExportName(href)
+  const allowed = usePersonalDataExportAllowed(name)
+  if (!name) return <a href={href} className={className}>{children}</a>
   if (!allowed) return null
   return (
     <PersonalDataDownload url={href}>

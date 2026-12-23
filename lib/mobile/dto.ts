@@ -40,6 +40,10 @@ export type Meta = {
   push: boolean
   /** The quarantine warehouse the IMS runs itself; null when there is none or more than one. */
   quarantine: CountWarehouse | null
+  /** Returns can be booked (POST /returns). */
+  returns: boolean
+  /** The active return reasons, in their order. */
+  returnReasons: { id: string; name: string }[]
   /** Both [] when the role may not adjust stock. */
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: AdjustmentReasonDirection }[]
@@ -86,6 +90,26 @@ export type ExpectedPo = {
 export type PoForReceipt = ExpectedPo & {
   destinationWarehouseId: string
   lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string }[]
+}
+
+/** The order behind an RMA. No name, address or price. */
+export type ReturnOrder = {
+  orderId: string
+  orderNumber: string
+  orderedAt: string
+  status: string
+  lines: ReturnOrderLine[]
+  refunded: boolean
+}
+export type ReturnOrderLine = {
+  productId: string
+  sku: string
+  name: string
+  barcode: string | null
+  imageUrl: string | null
+  shipped: string
+  returned: string
+  restockedByRefund: string
 }
 
 /** The statuses a purchase order can be received in (receivePurchaseOrder). */

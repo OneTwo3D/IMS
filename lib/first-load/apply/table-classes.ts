@@ -59,7 +59,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   eu_vat_gift_card_line_resolutions: { kind: 'MUST_BE_EMPTY', reason: 'operator answers on WooCommerce order lines (EU VAT gift-card flag): business data this runner never writes' },
   external_wms_bindings: { kind: 'CONFIG_ALLOWED', reason: 'warehouse connector binding configuration' },
   first_load_apply_runs: { kind: 'RUNNER_WRITES', reason: "the runner's own run record" },
-  freight_cost_lines: { kind: 'MUST_BE_EMPTY', reason: 'freight on purchase orders' },
+  freight_cost_lines: { kind: 'RUNNER_WRITES', reason: "a purchase order's own shipping and discount, written with the order" },
   fx_rate_push_log: { kind: 'CONFIG_ALLOWED', reason: 'operational log of exchange-rate pushes, no business data' },
   fx_rates: { kind: 'CONFIG_ALLOWED', reason: 'stored exchange rates (a purchase order needs one; checked by a rail)' },
   hs_code_proposals: { kind: 'MUST_BE_EMPTY', reason: 'customs code proposals' },

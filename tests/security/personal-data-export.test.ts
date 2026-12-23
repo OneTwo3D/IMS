@@ -5,7 +5,8 @@ import { NextRequest } from 'next/server'
 import { hasPermission, ROLES } from '@/lib/permissions'
 import { personalDataExportName } from '@/lib/security/personal-data-export'
 
-// Exports that carry customer personal data need the export permission (ADMIN and MANAGER only), a recent sign-in, and leave an
+// Exports that carry customer personal data need an export permission (ADMIN and MANAGER; FINANCE for its four finance reports only),
+// a recent sign-in, and leave an
 // activity-log entry saying who exported what and how many rows. The gates are real; only the session, database and log are faked.
 
 const state = {
@@ -52,6 +53,43 @@ mock.module('@/lib/activity-log', {
   },
 })
 
+mock.module('next/navigation', { namedExports: { useRouter: () => ({ refresh: () => {} }) } })
+mock.module('@/components/auth/use-step-up-reauth', {
+  namedExports: { useStepUpReauth: () => ({ promptReauth: async () => false, stepUpDialog: null }) },
+})
+const passThrough = ({ children }: { children?: unknown }) => children ?? null
+mock.module('@/components/ui/dropdown-menu', {
+  namedExports: { DropdownMenu: passThrough, DropdownMenuContent: passThrough, DropdownMenuItem: passThrough, DropdownMenuTrigger: passThrough },
+})
+mock.module('@/components/ui/csv-import-flow', {
+  namedExports: { CsvImportFlow: ({ children }: { children: (c: { busy: boolean; openFilePicker: () => void }) => unknown }) => children({ busy: false, openFilePicker: () => {} }) },
+})
+
+const twoRows = (source: string) => async () => {
+  state.reads.push(source)
+  const money = { toFixed: () => '1.00' }
+  const row = { invoicedAt: '2026-01-01', createdAt: '2026-01-01', totalBase: money, balance: money, salesTotal: money, refundsTotal: money,
+    dueAmount: money, overdue0_30: money, overdue31_60: money, overdue61_90: money, overdue91plus: money }
+  return [row, row]
+}
+const twoRowReport = (source: string) => async () => {
+  state.reads.push(source)
+  return { rows: [{}, {}], pageInfo: { totalRows: 2 } }
+}
+mock.module('@/app/actions/sales-stats', {
+  namedExports: {
+    getProductSalesStats: twoRows('products'), getShipments: twoRows('shipments'), getDetails: twoRows('details'),
+    getInvoiceStats: twoRows('invoices'), getRefundStats: twoRows('refunds'), getCustomerAging: twoRows('aging'),
+  },
+})
+mock.module('@/lib/domain/finance/finance-period-analytics', {
+  namedExports: {
+    getArAgingReport: twoRowReport('ar-aging'), getFxGainLossReport: twoRowReport('fx-gain-loss'),
+    getApAgingReport: twoRowReport('ap-aging'), getCurrencySummaryReport: twoRowReport('currency-summary'),
+    getGrirReport: twoRowReport('grir'), getVatReport: twoRowReport('vat'),
+  },
+})
+
 function reset(role: string, authAgeSeconds = 0) {
   Object.assign(state, { role, authAgeSeconds, logWorks: true })
   state.reads.length = 0
@@ -65,6 +103,7 @@ const ROUTES = {
 
 test('only ADMIN and MANAGER hold the personal-data export permission', () => {
   assert.deepEqual(ROLES.filter((role) => hasPermission(role, 'export.personal_data')), ['ADMIN', 'MANAGER'])
+  assert.deepEqual(ROLES.filter((role) => hasPermission(role, 'export.personal_data.finance')), ['ADMIN', 'MANAGER', 'FINANCE'])
 })
 
 test('the exports that carry customer personal data are recognised, and the others are not', () => {
@@ -163,8 +202,86 @@ for (const [name, load, href] of OTHER_ROUTES) {
   })
 }
 
-test('FINANCE keeps analytics access but not the customer reports', async () => {
-  reset('FINANCE')
-  const res = await (await import('@/app/api/export/finance-analytics/route')).GET(new NextRequest('http://ims.test/api/export/finance-analytics?report=ar-aging'))
-  assert.equal(res.status, 403)
+// Every personal-data export: its route, address, recorded name, and whether FINANCE may take it.
+const ALL_EXPORTS = [
+  { name: 'contacts', href: '/api/export/contacts', load: () => import('@/app/api/export/contacts/route'), finance: false },
+  { name: 'sales-orders', href: '/api/export/sales', load: () => import('@/app/api/export/sales/route'), finance: false },
+  { name: 'sales-stats-shipments', href: '/api/export/analytics?type=shipments', load: () => import('@/app/api/export/analytics/route'), finance: false },
+  { name: 'sales-stats-details', href: '/api/export/analytics?type=details', load: () => import('@/app/api/export/analytics/route'), finance: false },
+  { name: 'sales-stats-invoices', href: '/api/export/analytics?type=invoices', load: () => import('@/app/api/export/analytics/route'), finance: true },
+  { name: 'sales-stats-aging', href: '/api/export/analytics?type=aging', load: () => import('@/app/api/export/analytics/route'), finance: true },
+  { name: 'sales-analytics-customers', href: '/api/export/sales-analytics?report=customers', load: () => import('@/app/api/export/sales-analytics/route'), finance: false },
+  { name: 'sales-analytics-returns', href: '/api/export/sales-analytics?report=returns', load: () => import('@/app/api/export/sales-analytics/route'), finance: false },
+  { name: 'sales-analytics-by-customer', href: '/api/export/sales-analytics?report=sales&groupBy=customer', load: () => import('@/app/api/export/sales-analytics/route'), finance: false },
+  { name: 'cogs-by-customer', href: '/api/export/inventory-costing?report=cogs&groupBy=customer', load: () => import('@/app/api/export/inventory-costing/route'), finance: false },
+  { name: 'finance-ar-aging', href: '/api/export/finance-analytics?report=ar-aging', load: () => import('@/app/api/export/finance-analytics/route'), finance: true },
+  { name: 'finance-fx-gain-loss', href: '/api/export/finance-analytics?report=fx-gain-loss', load: () => import('@/app/api/export/finance-analytics/route'), finance: true },
+]
+
+const download = async (item: (typeof ALL_EXPORTS)[number]) => (await item.load()).GET(new NextRequest(`http://ims.test${item.href}`))
+
+test('the list of personal-data exports and their names', () => {
+  for (const item of ALL_EXPORTS) assert.equal(personalDataExportName(item.href), item.name, item.href)
+})
+
+for (const item of ALL_EXPORTS.filter((entry) => entry.finance)) {
+  test(`FINANCE downloads ${item.name} with a recent sign-in, and it is recorded`, async () => {
+    reset('FINANCE')
+    const res = await download(item)
+    assert.equal(res.status, 200)
+    assert.equal(state.logs.length, 1)
+    assert.deepEqual(state.logs[0].metadata, { export: item.name, rowCount: 2 })
+    assert.equal(state.logs[0].userId, 'u1')
+  })
+
+  test(`FINANCE is asked to sign in again for ${item.name} when the sign-in is old`, async () => {
+    reset('FINANCE', 3600)
+    const res = await download(item)
+    assert.equal(res.status, 403)
+    assert.equal(((await res.json()) as { code?: string }).code, 'fresh_auth_required')
+    assert.deepEqual(state.reads, [])
+    assert.deepEqual(state.logs, [])
+  })
+}
+
+for (const item of ALL_EXPORTS) {
+  for (const role of item.finance ? ['WAREHOUSE', 'READONLY', 'SUPPLIER'] : ['FINANCE', 'WAREHOUSE', 'READONLY', 'SUPPLIER']) {
+    test(`${role} is refused ${item.name}, with nothing read or recorded`, async () => {
+      reset(role)
+      const res = await download(item)
+      assert.equal(res.status, 403)
+      assert.notEqual(((await res.json()) as { code?: string }).code, 'fresh_auth_required')
+      assert.deepEqual(state.reads, [])
+      assert.deepEqual(state.logs, [])
+    })
+  }
+}
+
+test('export buttons are shown exactly where the server would allow the download, for every role and export', async () => {
+  const { createElement } = await import('react')
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const { ExportLink } = await import('@/components/export/export-link')
+  const { CsvBar } = await import('@/components/ui/csv-bar')
+  const { PersonalDataExportProvider } = await import('@/components/export/personal-data-export-context')
+  const { personalDataExportDenied } = await import('@/lib/security/personal-data-export-guard')
+
+  const shown: string[] = []
+  for (const role of ROLES) {
+    const session = { user: { id: 'u1', role, sessionAuthTime: Math.floor(Date.now() / 1000) } } as Parameters<typeof personalDataExportDenied>[0]
+    for (const item of ALL_EXPORTS) {
+      const allowed = personalDataExportDenied(session, `http://ims.test${item.href}`) === null
+      for (const [kind, element] of [
+        ['link', createElement(ExportLink, { href: item.href, children: 'CSV' })],
+        ['bar', createElement(CsvBar, { exportUrl: item.href, templateUrl: '/template' })],
+      ] as const) {
+        const html = renderToStaticMarkup(createElement(PersonalDataExportProvider, { role, children: element }))
+        assert.equal(html.includes(kind === 'link' ? '<a ' : 'Export CSV'), allowed, `${role} ${item.name} ${kind}`)
+        // Without a provider nothing is offered.
+        assert.equal(renderToStaticMarkup(element).includes(kind === 'link' ? '<a ' : 'Export CSV'), false, `no provider ${item.name} ${kind}`)
+      }
+      if (allowed) shown.push(`${role}:${item.name}`)
+    }
+  }
+  assert.deepEqual(shown.filter((entry) => entry.startsWith('FINANCE:')), ALL_EXPORTS.filter((item) => item.finance).map((item) => `FINANCE:${item.name}`))
+  assert.equal(shown.length, 2 * ALL_EXPORTS.length + 4)
 })

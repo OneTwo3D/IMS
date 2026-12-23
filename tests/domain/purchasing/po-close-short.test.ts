@@ -6,6 +6,7 @@ import {
   computeBilledAheadOfReceipt,
   describeBilledAhead,
   describeRetireOutcome,
+  isClosedShort,
   PoLiveAsnRefusedError,
   retirePurchaseOrderLocked,
 } from '@/lib/domain/purchasing/po-close-short'
@@ -75,6 +76,19 @@ test('close and cancel of a part-received order are the same operation: CLOSED, 
     assert.deepEqual(t.writes, [{ status: 'CLOSED' }])
     assert.match(describeRetireOutcome(outcome, intent), /closed short: 50 unit\(s\) still due were dropped; the 60 unit\(s\) received stay in stock at their cost/)
   }
+})
+
+test('closing a fully received order says so: nothing was dropped, so it is not closed short', async () => {
+  for (const intent of ['close', 'cancel'] as const) {
+    const t = fakeTx({ status: 'PARTIALLY_RETURNED', lines: [{ id: 'a', qty: 44, qtyReceived: 44, sku: 'SKU-A' }] })
+    const outcome = await retirePurchaseOrderLocked(t.tx, 'po', intent)
+    assert.equal(outcome.newStatus, 'CLOSED')
+    assert.equal(isClosedShort(outcome), false)
+    assert.equal(describeRetireOutcome(outcome, intent), 'Closed PO-T with all 44 unit(s) received.')
+  }
+  // One line over-received does not make up for another that is short.
+  const mixed = fakeTx({ status: 'PARTIALLY_RECEIVED', lines: [{ id: 'a', qty: 10, qtyReceived: 12, sku: 'SKU-A' }, { id: 'b', qty: 10, qtyReceived: 8, sku: 'SKU-B' }] })
+  assert.equal(isClosedShort(await retirePurchaseOrderLocked(mixed.tx, 'po', 'close')), true)
 })
 
 test('a live warehouse ASN refuses close and cancel before any write', async () => {

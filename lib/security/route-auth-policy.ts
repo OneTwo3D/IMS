@@ -107,6 +107,14 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); changes the stock of one product; needs stock_control.adjust and the operator PIN session.',
   },
+  '/api/mobile/v1/returns': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); books a customer return into goods-in.',
+  },
+  '/api/mobile/v1/returns/order': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the returnable items of one order, with no customer data.',
+  },
   '/api/mobile/v1/pos/expected': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); orders waiting to be received.',
@@ -361,7 +369,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/analytics': {
     access: 'authenticated',
-    reason: 'Requires analytics permission. Reports with customer personal data also need export.personal_data and a fresh sign-in.',
+    reason: 'Requires analytics permission. Reports with customer personal data also need a fresh sign-in and export.personal_data (invoices and aging: export.personal_data.finance).',
   },
   '/api/export/inventory-ledger': {
     access: 'authenticated',
@@ -389,7 +397,7 @@ export const apiRouteAuthPolicy = {
   },
   '/api/export/finance-analytics': {
     access: 'authenticated',
-    reason: 'Requires finance analytics access: ADMIN or FINANCE role. Reports with customer personal data also need export.personal_data and a fresh sign-in.',
+    reason: 'Requires finance analytics access: ADMIN or FINANCE role. AR aging and FX gain/loss also need export.personal_data.finance and a fresh sign-in.',
   },
   '/api/export/manufacturing-analytics': {
     access: 'authenticated',

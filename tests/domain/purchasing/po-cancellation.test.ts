@@ -121,6 +121,16 @@ test('cancelPurchaseOrderService is idempotent when called twice', async () => {
   assert.deepEqual(logs.map((log) => log.action), ['cancelled', 'cancelled_noop'])
 })
 
+test('cancelling a fully received PO just closes it: not closed short, in the result or the activity log', async () => {
+  const po: Po = { status: 'PARTIALLY_RETURNED', reference: 'PO-44' }
+  const { deps, logs } = makeDeps(po, { retirePurchaseOrderLocked: closeShortRetire({ reference: 'PO-44', landedQty: 44, droppedQty: 0 }) })
+  const result = await cancelPurchaseOrderService('po-44', deps)
+  assert.equal(result.success, true)
+  assert.equal(result.closedShort, undefined)
+  assert.equal(result.notice, 'Closed PO-44 with all 44 unit(s) received.')
+  assert.deepEqual(logs.map((log) => [log.action, log.description]), [['status_changed', 'Closed PO-44 with all 44 unit(s) received.']])
+})
+
 test('cancelling a part-received PO closes it short: the order ends CLOSED, the result says so, nothing is reversed or posted', async () => {
   const po: Po = { status: 'PARTIALLY_RECEIVED', reference: 'PO-9' }
   const { deps, logs } = makeDeps(po, { retirePurchaseOrderLocked: closeShortRetire({ reference: 'PO-9' }) })

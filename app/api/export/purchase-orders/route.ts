@@ -28,6 +28,10 @@ const HEADERS = [
   'notes',
   // The order's created day (UTC). A SYSTEM import (the first load) prices a foreign order at the end of this day; any other import prices it now.
   'createdOn',
+  // The order's additional costs as one net amount (read back by the importer); exported as their sum, with the descriptions joined.
+  'orderCostForeign',
+  'orderCostDescription',
+  'orderCostKind',
 ]
 const REQUIRED_HEADERS = ['supplierName', 'sku', 'qty', 'unitCostForeign']
 
@@ -47,6 +51,7 @@ export async function GET(req: NextRequest) {
     orderBy: { createdAt: 'desc' },
     include: {
       supplier: { select: { name: true } },
+      freightCostLines: { orderBy: { sortOrder: 'asc' }, select: { description: true, vatable: true, distributionMethod: true, kind: true } },
       destinationWarehouse: { select: { code: true } },
       lines: {
         // Stable line order (form order), so an export round-trips and is reproducible.
@@ -64,6 +69,15 @@ export async function GET(req: NextRequest) {
   })
   const data: Record<string, unknown>[] = []
   for (const po of rows) {
+    // The importer writes one non-vatable, BY_VALUE cost: only additional costs that are exactly that are exported (blank otherwise, and for a user who may not see costs).
+    const costs = po.freightCostLines ?? []
+    const orderCost = canSeeCosts && Number(po.directFreightForeign ?? 0) > 0 && costs.length > 0 && costs.every((c) => !c.vatable && c.distributionMethod === 'BY_VALUE')
+      ? {
+          orderCostForeign: Number(po.directFreightForeign).toFixed(4),
+          orderCostDescription: costs.map((c) => c.description).join(' + '),
+          orderCostKind: costs.every((c) => c.kind === 'SHIPPING') ? 'SHIPPING' : '',
+        }
+      : { orderCostForeign: '', orderCostDescription: '', orderCostKind: '' }
     for (const l of po.lines) {
       data.push({
         orderKey: po.reference,
@@ -89,6 +103,7 @@ export async function GET(req: NextRequest) {
         orderDiscountForeign: canSeeCosts ? Number(po.discountAmount ?? 0).toFixed(4) : '',
         notes: po.notes ?? '',
         createdOn: po.createdAt.toISOString().slice(0, 10),
+        ...orderCost,
       })
     }
   }

@@ -1,9 +1,12 @@
 /**
  * WHICH DOWNLOADS CARRY CUSTOMER PERSONAL DATA. One list, read by the export routes (which gate and record them) and by the buttons
- * (which hide themselves and handle the sign-in prompt), so the two cannot drift apart. No server imports: client code uses it too.
+ * (which hide themselves and handle the sign-in prompt), so the two cannot drift apart. That covers WHO may take each one too.
+ * No server imports: client code uses it too.
  *
  * A new `/api/export` report with customer names, addresses or contact details belongs here.
  */
+
+import { hasPermission, type Permission } from '@/lib/permissions'
 
 type Params = Pick<URLSearchParams, 'get'>
 
@@ -31,4 +34,17 @@ const EXPORTS: Readonly<Record<string, (params: Params) => string | null>> = {
 export function personalDataExportName(href: string): string | null {
   const url = new URL(href, 'http://local.invalid')
   return EXPORTS[url.pathname]?.(url.searchParams) ?? null
+}
+
+/** The accounting reports FINANCE works from. Every other personal-data export is for ADMIN and MANAGER only. */
+const FINANCE_EXPORTS: ReadonlySet<string> = new Set(['sales-stats-invoices', 'sales-stats-aging', 'finance-ar-aging', 'finance-fx-gain-loss'])
+
+/** The permission the named export needs. */
+export function personalDataExportPermission(name: string): Permission {
+  return FINANCE_EXPORTS.has(name) ? 'export.personal_data.finance' : 'export.personal_data'
+}
+
+/** Whether `role` may download the named export (the route's own access check applies as well). */
+export function mayDownloadPersonalDataExport(role: string | null, name: string): boolean {
+  return role !== null && hasPermission(role, personalDataExportPermission(name))
 }

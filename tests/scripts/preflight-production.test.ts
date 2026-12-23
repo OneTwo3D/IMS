@@ -407,7 +407,7 @@ test('production preflight output includes stable markers and display names', as
     const output = formatPreflightResult(result)
 
     assert.match(output, /- PASS NODE_ENV: NODE_ENV is production\./)
-    assert.match(output, /- WARN FILE_SCAN_MODE: Invoice PDF scanning is explicitly disabled\./)
+    assert.match(output, /- WARN FILE_SCAN_MODE: Upload malware scanning is disabled: uploaded files are stored without being scanned\./)
     assert.match(output, /Production preflight passed\./)
   })
 })
@@ -507,5 +507,33 @@ test('a misspelled producer hold value does not fail the preflight (every destin
     assertStatus(result, 'producer-hold-xero', 'warn')
     assert.match(result.checks.find((c) => c.id === 'producer-hold-xero')!.message, /EVERY destination/)
     assert.equal(result.ok, true)
+  })
+})
+
+test('production preflight passes the CSP check when the policy is enforced, set or by default', async () => {
+  await withStorageDirs(async (storage) => {
+    for (const env of [baseEnv(storage), { ...baseEnv(storage), CSP_MODE: 'enforce' }]) {
+      assertStatus(await runProductionPreflight({ env }), 'csp-mode', 'pass')
+    }
+  })
+})
+
+test('production preflight warns, without failing, when the CSP is not enforced', async () => {
+  await withStorageDirs(async (storage) => {
+    for (const mode of ['report-only', 'off']) {
+      const result = await runProductionPreflight({ env: { ...baseEnv(storage), CSP_MODE: mode } })
+      assert.equal(result.ok, true)
+      assertStatus(result, 'csp-mode', 'warn')
+      assert.match(formatPreflightResult(result), /- WARN CSP_MODE: The Content-Security-Policy is not enforced/)
+    }
+  })
+})
+
+test('production preflight warns about an unrecognised CSP_MODE and says the policy is enforced', async () => {
+  await withStorageDirs(async (storage) => {
+    const result = await runProductionPreflight({ env: { ...baseEnv(storage), CSP_MODE: 'report' } })
+    assert.equal(result.ok, true)
+    assertStatus(result, 'csp-mode', 'warn')
+    assert.match(formatPreflightResult(result), /- WARN CSP_MODE: .*not a recognised value.*enforced/)
   })
 })

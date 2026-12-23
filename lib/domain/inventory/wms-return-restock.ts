@@ -31,6 +31,13 @@ export type WmsReturnRestockActivityMetadata = {
   condition?: ReturnCondition | null
 }
 
+/** Every unit of the parcel was already booked back into stock by a refund, so nothing is restocked. The message is the operator's text. */
+export class ReturnAlreadyRestockedError extends Error {
+  constructor(message: string, readonly coveredQty: number) {
+    super(message)
+  }
+}
+
 /** Thrown inside the restock transaction to roll it back; the refusal (with its write-off route) is built after. */
 export class UnsellableAtThreePlRefusal extends Error {
   readonly warehouseId: string | null
@@ -162,8 +169,9 @@ export async function restockWmsReturnInboxTx(
         const candidateHint = candidates.length === 0
           ? ''
           : ` Only if you know that an earlier parcel of this order and product was in fact this refund's own unit (${candidates.map((row) => `${row.externalReturnId}, closed ${row.status === 'REPLACED' ? 'Replaced' : 'Inspect'}`).join('; ')}) should you re-close that one as Refunded only instead and leave this parcel to be restocked. Never do that for a genuine exchange or an unrelated unit: the refund's unit would be counted as covered and this parcel stocked as well, one unit twice.`
-        throw new Error(
+        throw new ReturnAlreadyRestockedError(
           `These ${netted.coveredQty} unit${netted.coveredQty === 1 ? ' was' : 's were'} already booked back into stock by a refund on this order when that refund was made, and this parcel is the one that refund's units belong to. Mark this item Refunded only (closing it as Replaced or Inspect does not count: only Refunded only proves the refunded unit came back); it was not restocked again and nothing was valued or journalled.${candidateHint}`,
+          netted.coveredQty,
         )
       }
       partlyCoveredQty = netted.coveredQty

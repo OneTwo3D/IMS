@@ -8,7 +8,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 - Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown or revoked token is `401`.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
-- While the scanner's "Ask for a PIN" switch is on, a write-off, a stock change and a barcode change need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
+- While the scanner's "Ask for a PIN" switch is on, a write-off, a stock change, a barcode change and a return with `confirmExtra: true` need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
 - API responses never contain costs, prices or customer data (the one exception to "no prices" is the order value in a [push notification](#push-notifications), which is not a response). Quantities are decimal strings in responses and numbers in requests (at least 0.0001). Times are ISO 8601.
 
 ## Errors
@@ -23,6 +23,8 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 | 404 | `not_found` | No such thing, or the API is off |
 | 409 | `conflict` | The `requestId` was already used for a different request; or the barcode belongs to another product |
 | 409 | `pin_not_required` | PIN sign-in on a scanner that does not ask for one |
+| 422 | `already_in_stock` | `POST /returns` only: a refund already booked units back into stock. Nothing was booked |
+| 422 | `not_on_order` | `POST /returns` only: not on the order, or more than is still out. Nothing was booked; `confirmExtra: true` books it |
 | 422 | `refused` | The IMS refused; `message` is its own text. Nothing was booked |
 | 426 | `unsupported_version` | Wrong or missing `X-Api-Version` |
 | 429 | `rate_limited` | Too many attempts |
@@ -30,11 +32,11 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
-A repeated move, write-off, receipt or stock change also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a write-off or stock change while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work (a receipt needs no PIN sign-in); the scheduled reallocation sweep and daily stock reconcile are what catch it up.
+A repeated move, write-off, receipt or stock change also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a write-off, stock change or confirmed extra return while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work (a receipt needs no PIN sign-in); the scheduled reallocation sweep and daily stock reconcile are what catch it up.
 
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
 
@@ -43,6 +45,8 @@ A repeated `POST /adjustments` must name the same product, warehouse, `fromQty`,
 A repeated `POST /counts` answers with the count it made (its current `lines` and `counted`), and never makes a second one. A repeated line save answers the same `qty` and `matches` and changes nothing, also when a newer figure was saved since and when the count has been posted or cancelled.
 
 A repeated `POST /quarantine/holds` must name the same `productId`, `qty` and `reason`; it answers the hold it placed, also when that has ended since. It does no follow-up work.
+
+A repeated `POST /returns` must name the same `orderId`, `rma` and lines (products, quantities, `reasonId`s; `confirmExtra` is not compared); it answers the same lines, books nothing and queues the store stock sync again unless writes are refused just then.
 
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
 
@@ -72,6 +76,8 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /quarantine` | | `{ warehouse: { id, code, name } \| null, items: QuarantineItem[] }`, see [Quarantine](#quarantine) |
 | `POST /quarantine/holds` | `{ requestId, productId, qty, reason }` | `{ requestId, hold: QuarantineHold }` |
 | `DELETE /quarantine/holds/:id` | | `204` |
+| `GET /returns/order?rma=` | | `ReturnOrder`, see [Returns](#returns) |
+| `POST /returns` | `{ requestId, orderId, rma, lines: [{ productId, qty, reasonId }], confirmExtra? }` | `{ requestId, lines: [{ productId, qty }] }` |
 | `GET /counts` | | `{ rollingSize, warehouses: CountWarehouse[], open: CountSummary[] }` |
 | `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
 | `GET /counts/:id` | | `CountDetail` |
@@ -84,6 +90,27 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 `syncedAt` goes back to the start of the oldest database transaction still open when the page was read, and at least 5 seconds, so a change that commits late is sent next time. While another database role has a session on the IMS database, whose transaction start PostgreSQL does not show, it goes back at least 15 minutes. Such a role's transaction that stays open longer than that while changing products could still be missed.
 
 `GET /pos/:id` and `POST /pos/:id/receive` refuse (`422 refused`) an order whose destination is a warehouse run by an external warehouse system; `GET /pos/expected` leaves such orders out. A receipt already committed is still acknowledged.
+
+## Returns
+
+A customer return, booked by its RMA number into the goods-in warehouse. Both addresses need the permission `purchasing.receive` (`403 forbidden`) and no PIN sign-in. A `POST` with `confirmExtra: true` adds stock that was never on the order, so it is guarded like a stock change: it also needs `stock_control.adjust` (`403 forbidden`) and, while the scanner asks for one, a PIN sign-in (`403 pin_required`). No response carries a name, address or price, no refund is made and no customer is told.
+
+- `GET /meta` has `returns: true` only when a goods-in warehouse is set, at least one return reason is active, an adjustment reason for scanned returns is set (Settings > Inventory > Goods-in warehouse; active, able to add stock, with a GL account) and the IMS setting `return_condition_check_enabled` is off. `POST /returns` answers `422 refused` in the same cases. `returnReasons` are the active return reasons in their order.
+- `GET /returns/order?rma=`: `RMA184914`, `rma 184914`, `rma-184914` and `184914` name the same shop order: the storefront's order number where an order has one, else the IMS order number. `404 not_found` when there is none; `422 refused` when more than one order has the number, or when the order never shipped anything.
+- `lines` are the products that left (a kit's components, never the kit), from the shipments; an order marked shipped with no shipment record uses its order lines. `returned` is what is already booked back into stock, each unit once, whether by a returns inbox, this scanner or a refund; `restockedByRefund` is what a refund booked back itself.
+- `POST /returns` books everything in one transaction: per product and reason one returns-inbox row (connector `cambridge-scan`, external id `<requestId>:<productId>:<reasonId>`, reference = `rma` as sent) restocked into goods-in by the returns inbox's own booking. It receives an open return expectation of a refund first; a later refund adopts it. A product may be listed once per reason; lines with the same product and reason are added up. What is still out and what a refund restocked are judged on each product's sum, and the reply has one line per product. A repeat matches per product and reason, in any order. `confirmExtra` defaults to false. A refused request leaves nothing behind, so the corrected list can go under a new `requestId`. `rma` must be the number of `orderId`. `qty` has at most 4 decimals.
+- `422 already_in_stock`: a refund already restocked units of a line, wholly or in part. `confirmExtra` does not override it, and no line is booked. The app can see it beforehand in `restockedByRefund`. Units beyond the refunded ones cannot be booked from the scanner; add them in the IMS with a stock adjustment.
+- `422 not_on_order`: a product not on the order, or a quantity above shipped less returned; `message` says by how much. With `confirmExtra: true` it is booked at average cost and raises a task on Sync > Exceptions ("Scanned returns to check").
+- `422 refused` also: a refund that is held (its value or journal is not ready), a product with no unit cost, an inactive return reason, a kit or other product that holds no stock. One such line stops all; leave it out to book the rest.
+
+```ts
+type ReturnOrder = {
+  orderId: string; orderNumber: string; orderedAt: string; status: string
+  lines: { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null
+           shipped: string; returned: string; restockedByRefund: string }[]  // one per product, by SKU
+  refunded: boolean
+}
+```
 
 ## Stock counts
 
@@ -193,6 +220,8 @@ type Meta = {
   stockCounts: true
   push: boolean
   quarantine: { id: string; code: string; name: string } | null
+  returns: boolean
+  returnReasons: { id: string; name: string }[]
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: 'REDUCES' | 'ADDS' | 'BOTH' }[]
 }

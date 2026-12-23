@@ -9,6 +9,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { classifySnapshot, goodsPoCutoffState } from '../../lib/qoblex-delta/classify.ts'
 import { runDeltaSyncCli } from '../../lib/qoblex-delta/cli.ts'
+import { costDifferenceRecords } from '../../lib/qoblex-delta/cost-check.ts'
 import { buildReport, reportCsv } from '../../lib/qoblex-delta/report.ts'
 import type { DeltaSnapshot } from '../../lib/qoblex-delta/types.ts'
 import { createQoblexClient } from '../../lib/first-load/qoblex-api/client.ts'
@@ -351,4 +352,83 @@ test('PULL (source pin): the receipt details of goods POs linked from a freight 
   const pull = readFileSync(path.join(process.cwd(), 'lib/qoblex-delta/pull.ts'), 'utf8')
   assert.match(pull, /const inWindow = new Set\(purchaseOrders\.map/)
   assert.match(pull, /for \(const goods of Object\.values\(linkedGoodsPos\)\)[\s\S]*?goods_receipt_notes\/\$\{summary\.id\}/)
+})
+
+// ---- a regular PO's own shipping and discount -------------------------------------------------------------------------------------------------------------------------
+const costLine = (name: string, price: number) => ({ id: 1, name, quantity: 1, price, discount: 0, type: 'LandedCost' })
+const newPo = (over: Record<string, unknown>) => {
+  const s = base()
+  s.purchaseOrders = [po({ custom_lines: [costLine('Shipping', 20), costLine('Discount', -3.5)], tax_total: 0, total: 22.5, currency_exchange_rate: 1, ...over })]
+  return classifySnapshot(s)[0]
+}
+
+test('a new regular PO carries its shipping and discount as one net cost, and a total the lines do not explain is flagged', () => {
+  const rec = newPo({})
+  assert.equal(rec.class, 'apply-new-po')
+  assert.deepEqual(rec.costLine, { amount: 16.5, description: 'Shipping 20.00 less discount 3.50', shipping: true })
+  assert.equal(rec.evidence.qoblexTotal, 22.5)
+  assert.doesNotMatch(rec.reason, /CHECK/)
+  assert.match(newPo({ total: 40 }).reason, /CHECK: Qoblex totals 40\.00 but its lines and cost lines add to 22\.50/)
+  assert.equal(newPo({ custom_lines: [], total: 6 }).costLine, undefined)
+  // Qoblex states the total in the base currency: 22.50 dollars at 1.25 is 18.00.
+  const usd = newPo({ currency: 'USD', total: 18, currency_exchange_rate: 1.25 })
+  assert.equal(usd.evidence.qoblexTotal, 22.5)
+  assert.doesNotMatch(usd.reason, /CHECK/)
+  assert.match(newPo({ currency: 'USD', total: 22.5, currency_exchange_rate: 1.25 }).reason, /CHECK: Qoblex totals 28\.125/)
+  const noRate = newPo({ currency: 'USD', total: 18, currency_exchange_rate: null })
+  assert.deepEqual([noRate.evidence.qoblexTotal, noRate.evidence.totalCheck], [null, 'unchecked'])
+})
+
+test('a new regular PO whose cost lines cannot be carried is report-only, never copied without them', () => {
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ custom_lines: [costLine('Discount', -3.5)] }, /net to -3\.50/],
+    [{ tax_total: 4 }, /tax/],
+    [{ tax_total: undefined }, /tax/],
+    [{ custom_lines: [{ ...costLine('Shipping', 20), type: 'Other' }] }, /type/],
+  ]
+  for (const [over, reason] of cases) {
+    const rec = newPo(over)
+    assert.equal(rec.class, 'report-only', String(reason))
+    assert.match(rec.reason, reason)
+    assert.match(rec.reason, /enter it in IMS by hand/)
+    assert.equal(rec.costLine, undefined)
+  }
+})
+
+test('cost lines of orders IMS already holds: compared by NET amount with what IMS carries now, reported, never applied', () => {
+  const orders = [po({ number: 'POQ1', custom_lines: [costLine('Shipping', 20), costLine('Discount', -3.5)] }), po({ id: 2, number: 'PO2', custom_lines: [] })] as unknown as DeltaSnapshot['purchaseOrders']
+  const compare = (ims: Array<[string, number]>) => costDifferenceRecords(orders, new Map(ims.map(([ref, directFreightForeign]) => [ref, { directFreightForeign }])))
+  assert.deepEqual(compare([['QBX-POQ1', 16.5], ['PO2', 0]]), [], 'the right net amount is quiet, whatever it is described as')
+  assert.deepEqual(compare([]), [], 'an order IMS does not hold is not compared')
+  const [missing, extra] = compare([['QBX-POQ1', 0], ['PO2', 5]])
+  assert.equal(missing.class, 'report-only')
+  assert.equal(missing.reason, 'cost lines differ on QBX-POQ1: Qoblex nets 16.50 GBP, IMS carries 0.00 GBP; not changed, correct it in IMS by hand')
+  assert.match(extra.reason, /differ on PO2: Qoblex nets 0\.00 GBP, IMS carries 5\.00/)
+})
+
+test('the command compares the cost lines with IMS when it has one (not on a --since dry run)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'qoblex-delta-cost-'))
+  try {
+    const old = po({ number: 'POQ1', created_at: BEFORE, last_updated_at: BEFORE, custom_lines: [costLine('Shipping', 20)] })
+    const transport = async (url: string) => {
+      const p = new URL(url).pathname
+      const body = p.endsWith('/locations') ? [{ id: 1, name: '1 MIL1', type: 'Warehouse' }] : p.endsWith('/adjustment_reasons') ? []
+        : p === '/v1/purchase_orders' && new URL(url).searchParams.get('page') === '0' ? { lines: [old], count: 1 } : { lines: [], count: p === '/v1/purchase_orders' ? 1 : 0 }
+      return new Response(JSON.stringify(body), { status: 200 })
+    }
+    const client = () => createQoblexClient({ baseUrl: 'https://api.qoblex.com', apiKey: 'k', transport, sleep: async () => {}, minIntervalMs: 0 })
+    const asked: string[][] = []
+    const readOrderCosts = async (references: string[]) => { asked.push(references); return new Map([['QBX-POQ1', { directFreightForeign: 0 }]]) }
+    const run = async (name: string, args: string[]) => {
+      const out = path.join(dir, name)
+      let stderr = ''
+      const code = await runDeltaSyncCli(['--out', out, ...args], { stdout: () => {}, stderr: (x) => { stderr += x } }, { client: client(), readCutoff: async () => CUTOFF, readOrderCosts, readNotLeft: async () => new Set<string>(), readDraftsSeen: async () => new Set<string>() })
+      assert.equal(code, 0, stderr)
+      return readFileSync(path.join(out, 'delta-report.json'), 'utf8')
+    }
+    assert.match(await run('ims', []), /cost lines differ on QBX-POQ1: Qoblex nets 20\.00/)
+    assert.deepEqual(asked, [['POQ1', 'QBX-POQ1']])
+    assert.doesNotMatch(await run('since', ['--since', '2026-12-19T18:40:00Z']), /cost lines differ/)
+    assert.equal(asked.length, 1)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

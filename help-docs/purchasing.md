@@ -128,6 +128,7 @@ An order has one **Expected Delivery** date, but a supplier sometimes ships one 
 - **Storefront back-in-stock date.** When the WooCommerce setting *Include estimated back-in-stock date* is on, an out-of-stock product's customer-facing date is the earliest of these dates over its sent, shipped or part-received orders, with an open warehouse ASN's expected arrival taking the place of the order date where it has one. A date that is already in the past is never shown to customers, so a supplier who has slipped makes the product show no date until the expected delivery (or the ASN eta) is updated to a future day: keep the Expected dates current. An order with no date shows none. See the WooCommerce help.
 - **CSV import creates an order whole or not at all.** Rows that share an `orderKey` are one order. If any of its rows has a problem (unknown supplier, SKU or warehouse, a warehouse that is not available for purchase orders, a bad quantity, cost or date, an unknown tax rate, a tax rate or discount cell that holds text instead of a number, a negative tax rate, or order-level fields that differ between its rows), the whole order is skipped; so is an order whose rows run past the 10,000-row import limit. The preview and result list the problem rows. Fix the file and import it again; other orders in the file are not affected. A row with no `orderKey` is an order of its own.
 - The purchase order CSV export and import have a **lineExpectedDelivery** column (YYYY-MM-DD, blank = follows the order's date), so a round trip keeps the line dates.
+- The export and import also have **orderCostForeign**, **orderCostDescription** and **orderCostKind** (`SHIPPING` or blank): the order's own shipping and discount as one net amount above 0, the same on every row of the order. The import creates it as one additional cost (not VATable, distributed by value). The export fills them only for an order whose additional costs are all non-VATable and distributed by value (several are written as one amount), and only if you may see costs.
 - A line's date can be changed on any order that can still be edited, including one that has been part-received.
 
 ## Notes on lines
@@ -268,6 +269,8 @@ When a sales order line has been **pegged** to a line of this purchase order (fr
 |---|---|---|
 | **Nothing received** (RFQ Sent, Quote Received, PO Sent, Shipped) | Order ends **Closed**. Use it when the supplier will not deliver and you want it off the "incoming" figures. | Order ends **Cancelled**. Use it when the order was a mistake or was withdrawn. Refused if a supplier bill exists: credit the bill first. |
 | **Part-received** | **Close short**: the unreceived balance is dropped. | **Cancel balance**: exactly the same as Close short. |
+
+On an order where **every ordered unit has been received** nothing is dropped, so it is not closed short: the order just ends **Closed** and the message says it was closed with all the units received. If such an order is **Partially Returned** and you press **Cancel PO**, it is closed in the same way.
 
 ### Close short (a part-received order)
 

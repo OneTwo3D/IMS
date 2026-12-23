@@ -16,6 +16,7 @@ import { setAuthToken } from '@/lib/auth/token-store'
 import { checkRateLimit, clearRateLimit } from '@/lib/rate-limit'
 import { readTotpSecrets } from '@/lib/totp-secrets'
 import { verifyTotpCodeOnce } from '@/lib/auth/totp-replay'
+import { recordSignInFailure } from '@/lib/auth/sign-in-audit'
 
 // Same dummy hash used by the login authorize() path so a missing passwordHash
 // still does constant-ish work and never short-circuits to a different answer.
@@ -45,9 +46,11 @@ export async function POST(request: NextRequest) {
     )
   }
 
+  const audited = { method: 'step_up' as const, account: { id: session.user.id, name: session.user.name }, headers: request.headers }
   const rlKey = `step_up:${session.user.id}`
   const rl = await checkRateLimit(rlKey, 5, 5 * 60_000, { failClosed: true })
   if (!rl.allowed) {
+    await recordSignInFailure({ ...audited, reason: 'throttled' })
     return Response.json(
       { error: 'Too many attempts, try again later.' },
       { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } },
@@ -70,6 +73,7 @@ export async function POST(request: NextRequest) {
 
   const passwordMatch = await bcrypt.compare(parsed.data.password, user.passwordHash ?? DUMMY_BCRYPT_HASH)
   if (!user.passwordHash || !passwordMatch) {
+    await recordSignInFailure({ ...audited, reason: 'bad_credentials' })
     return Response.json({ error: 'Incorrect password' }, { status: 400 })
   }
 
@@ -85,6 +89,9 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: '2FA not configured' }, { status: 400 })
     }
     const outcome = await verifyTotpCodeOnce({ userId: user.id, secret: secrets.totpSecret, code })
+    if (outcome !== 'ok') {
+      await recordSignInFailure({ ...audited, reason: outcome === 'replayed' ? 'replayed_code' : 'bad_code' })
+    }
     if (outcome === 'replayed') {
       return Response.json(
         { error: 'That authenticator code was already used. Wait for the next code.', totpRequired: true },

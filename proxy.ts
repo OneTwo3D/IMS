@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
 import { auth } from '@/lib/auth'
 import { sessionInvalidLoginReason, type SessionInvalidReason } from '@/lib/auth/session-state'
-import { buildCsp, cspHeaderName, errorTrackingOriginFromDsn, generateNonce, getCspMode } from '@/lib/security/csp'
+import { readBuildTimeBrowserErrorTracking, readRuntimeBrowserErrorTracking } from '@/lib/observability/browser-error-tracking'
+import { buildCsp, cspHeaderName, errorTrackingOriginsFromDsns, generateNonce, getCspMode } from '@/lib/security/csp'
 import { API_PATH_PREFIX, evaluateProxyAuthz, isPublicProxyPath, type ProxySession } from '@/lib/security/proxy-authz'
 import { evaluateCsrfOrigin } from '@/lib/security/csrf-origin'
 import { isTurnstileEnabled } from '@/lib/turnstile'
@@ -32,7 +33,12 @@ export async function handleProxy(
     ? null
     : buildCsp(nonce, process.env.NODE_ENV !== 'production', {
         turnstileEnabled: isTurnstileEnabled(),
-        errorTrackingOrigin: errorTrackingOriginFromDsn(process.env.NEXT_PUBLIC_SENTRY_DSN),
+        // Every DSN this process knows: the browser one at runtime and as built, and the server one.
+        errorTrackingOrigins: errorTrackingOriginsFromDsns([
+          readRuntimeBrowserErrorTracking().dsn,
+          readBuildTimeBrowserErrorTracking().dsn,
+          process.env.SENTRY_DSN,
+        ]),
       })
 
   // Attach the CSP response header (report-only or enforce) to any response.

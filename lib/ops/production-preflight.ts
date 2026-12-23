@@ -10,6 +10,7 @@ import {
   readInstanceIdentity,
   undeclaredInstanceNotice,
 } from '@/lib/ops/instance-identity'
+import { getCspMode } from '@/lib/security/csp'
 import { checkFileScanHealth, type FileScanResult } from '@/lib/security/file-scan'
 import { RETIRED_ENV_VARS } from '@/lib/ops/retired-env-vars'
 import { resolvePackReportDir } from '@/lib/reconciliation-pack/constants'
@@ -436,7 +437,7 @@ async function checkFileScanner(checks: PreflightCheck[], env: Env, scanHealth: 
     return
   }
   if (mode === 'disabled') {
-    add(checks, 'warn', 'file-scan-mode', 'FILE_SCAN_MODE', 'Invoice PDF scanning is explicitly disabled.')
+    add(checks, 'warn', 'file-scan-mode', 'FILE_SCAN_MODE', 'Upload malware scanning is disabled: uploaded files are stored without being scanned. Set FILE_SCAN_MODE=command (deploy/README.md, "Upload malware scanning").')
     return
   }
 
@@ -446,6 +447,25 @@ async function checkFileScanner(checks: PreflightCheck[], env: Env, scanHealth: 
     return
   }
   add(checks, 'fail', 'file-scan-mode', 'FILE_SCAN_MODE', `File scanner health check failed with status ${result.status}${result.reason ? ` (${result.reason})` : ''}.`)
+}
+
+/**
+ * A warning and never a failure, as for disabled upload scanning: opting out is a supported choice, and an
+ * install that already made it must keep passing its release gate.
+ */
+function checkCspMode(checks: PreflightCheck[], env: Env): void {
+  const value = envValue(env, 'CSP_MODE').toLowerCase()
+  const mode = getCspMode({ CSP_MODE: value })
+  if (mode !== 'enforce') {
+    const effect = mode === 'off' ? 'no policy is sent' : 'browsers report violations but block nothing'
+    add(checks, 'warn', 'csp-mode', 'CSP_MODE', `The Content-Security-Policy is not enforced (CSP_MODE=${mode}): ${effect}. Remove CSP_MODE or set it to enforce.`)
+    return
+  }
+  if (value && value !== 'enforce') {
+    add(checks, 'warn', 'csp-mode', 'CSP_MODE', `CSP_MODE=${value} is not a recognised value (enforce, report-only, off); the policy is enforced.`)
+    return
+  }
+  add(checks, 'pass', 'csp-mode', 'CSP_MODE', 'The Content-Security-Policy is enforced.')
 }
 
 function checkRestoreFlags(checks: PreflightCheck[], env: Env): void {
@@ -626,6 +646,7 @@ export async function runProductionPreflight(options: PreflightOptions = {}): Pr
 
   checkTrustedProxyConfig(checks, env)
   await checkFileScanner(checks, env, options.scanHealth ?? ((scanEnv) => checkFileScanHealth({ env: scanEnv })))
+  checkCspMode(checks, env)
   checkRestoreFlags(checks, env)
   checkRetiredEnvVars(checks, env)
   checkXeroProducerHold(checks, env)

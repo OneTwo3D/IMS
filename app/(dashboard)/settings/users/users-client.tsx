@@ -247,7 +247,7 @@ export function UsersClient({ users, suppliers }: Props) {
           <div className="space-y-3">
             <div className="space-y-1.5"><Label>Name</Label><Input value={editName} onChange={(e) => setEditName(e.target.value)} className="h-9 text-sm" /></div>
             <div className="space-y-1.5"><Label>Email</Label><Input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} className="h-9 text-sm" /></div>
-            <div className="space-y-1.5"><Label>New Password</Label><Input type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="Leave blank to keep current" className="h-9 text-sm" /></div>
+            <div className="space-y-1.5"><Label>New Password</Label><Input type="password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} placeholder="Leave blank to keep current" className="h-9 text-sm" /><p className="text-xs text-muted-foreground">A new password also removes the user&apos;s passkeys and any unused reset links.</p></div>
             <div className="space-y-1.5">
               <Label>Role</Label>
               <Select value={editRole} onChange={(e) => setEditRole(e.target.value)} className="h-9 px-3">

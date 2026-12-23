@@ -42,8 +42,8 @@ export interface StoredPoAmounts {
   invoicedAt: Date | null
   rfqSentAt: Date | null
   poSentAt: Date | null
-  /** Additional-cost rows; the importer passes none. */
-  freightCostLineCount: number
+  /** Additional-cost rows: the importer writes one for an order with a cost, else none. */
+  freightCostLines: ReadonlyArray<{ amountForeign: Dec; amountBase: Dec; vatable: boolean; distributionMethod: string }>
   /** The price cache createPurchaseOrder writes per supplier and product agrees with the stored lines (computed by the reader from the orders it read). */
   supplierProductsOk: boolean
   lines: ReadonlyArray<{
@@ -99,7 +99,7 @@ export function expectedLine(file: FileLineNumbers, rate: number, inclVat: boole
  * The names (never values) of the stored columns that are not what the importer would have written for THIS FILE; empty = all good. `file` holds the order's lines in file order (the
  * importer stores them in that order, `sortOrder` = position); null for an order the file does not contain.
  */
-export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileLineNumbers[] | null): string[] {
+export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileLineNumbers[] | null, cost = 0): string[] {
   const bad = new Set<string>()
   const fxRaw = num(po.fxRateToBase)
   const fx = safeFxRate(fxRaw)
@@ -136,8 +136,8 @@ export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileL
       subtotalBase: discounted.subtotalBase,
       taxForeign: discounted.taxForeign,
       taxBase: discounted.taxBase,
-      totalForeign: discounted.subtotalForeign + discounted.taxForeign,
-      totalBase: discounted.subtotalBase + discounted.taxBase,
+      totalForeign: discounted.subtotalForeign + discounted.taxForeign + cost,
+      totalBase: discounted.subtotalBase + discounted.taxBase + Math.round((cost / fxRaw) * 10000) / 10000,
     }
     for (const [column, value] of Object.entries(expected)) {
       if (!exact((po as unknown as Record<string, Dec>)[column]!, value, 4)) bad.add(column)
@@ -151,7 +151,11 @@ export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileL
   // ---- columns this load never sets ----
   if (po.type !== 'GOODS') bad.add('type')
   if (po.landedCostMethod !== 'BY_VALUE') bad.add('landedCostMethod')
-  if (num(po.directFreightForeign) !== 0 || num(po.directFreightBase) !== 0 || po.freightCostLineCount !== 0) bad.add('directFreight')
+  // The order's additional cost, as createPurchaseOrder writes it: the header figures and one row, or nothing at all.
+  const costBase = cost > 0 ? Math.round((cost / fxRaw) * 10000) / 10000 : 0
+  const costRows = po.freightCostLines
+  if (!exact(po.directFreightForeign, cost, 4) || !exact(po.directFreightBase, costBase, 4) || costRows.length !== (cost > 0 ? 1 : 0)
+    || costRows.some((row) => !exact(row.amountForeign, cost, 4) || !exact(row.amountBase, costBase, 4) || row.vatable || row.distributionMethod !== 'BY_VALUE')) bad.add('directFreight')
   if (po.discountStr !== null) bad.add('discountStr')
   if (po.internalNotes !== null) bad.add('internalNotes')
   if (po.skipPreferredSupplierUpdate) bad.add('skipPreferredSupplierUpdate')
@@ -163,7 +167,7 @@ export function headerAmountMismatches(po: StoredPoAmounts, file: readonly FileL
 }
 
 /** The fingerprint entry: `ok`, or the names of the columns that are not what the importer writes. */
-export function headerAmountsEntry(po: StoredPoAmounts, file: readonly FileLineNumbers[] | null): string {
-  const bad = headerAmountMismatches(po, file)
+export function headerAmountsEntry(po: StoredPoAmounts, file: readonly FileLineNumbers[] | null, cost = 0): string {
+  const bad = headerAmountMismatches(po, file, cost)
   return bad.length === 0 ? 'ok' : `mismatch:${bad.join(',')}`
 }

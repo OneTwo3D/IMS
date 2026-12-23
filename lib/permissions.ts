@@ -23,6 +23,8 @@ export type Permission =
   | 'dashboard'
   // Downloading customer personal data in bulk (lib/security/personal-data-export.ts). Viewing records one by one needs no more than before.
   | 'export.personal_data'
+  // The narrower grant: only the personal-data exports FINANCE works from (invoices, ageing, currency gain/loss).
+  | 'export.personal_data.finance'
   | 'inventory' | 'inventory.edit' | 'inventory.prices'
   | 'stock_control' | 'stock_control.adjust' | 'stock_control.transfer'
   // returns.write_off: write off a refunded return that never arrived (Returns in transit). Dedicated so FINANCE can do it without general stock adjustment.
@@ -56,7 +58,7 @@ const ROLE_PERMISSIONS: Record<Role, Set<Permission>> = {
     'manufacturing', 'analytics', 'analytics.inventory_ledger', 'analytics.inventory_costing', 'sync',
     'settings', 'settings.company', 'settings.users',
     'activity_log', 'help',
-    'export.personal_data',
+    'export.personal_data', 'export.personal_data.finance',
   ]),
   MANAGER: new Set([
     'internal',
@@ -69,7 +71,7 @@ const ROLE_PERMISSIONS: Record<Role, Set<Permission>> = {
     'returns.write_off',
     'manufacturing', 'analytics', 'analytics.inventory_ledger', 'analytics.inventory_costing', 'sync',
     'activity_log', 'help',
-    'export.personal_data',
+    'export.personal_data', 'export.personal_data.finance',
   ]),
   WAREHOUSE: new Set([
     'internal',
@@ -89,6 +91,7 @@ const ROLE_PERMISSIONS: Record<Role, Set<Permission>> = {
     'returns.write_off',
     'analytics', 'analytics.inventory_ledger', 'analytics.inventory_costing',
     'help',
+    'export.personal_data.finance',
   ]),
   READONLY: new Set([
     'internal',

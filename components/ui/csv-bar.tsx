@@ -19,9 +19,10 @@ type Props = {
 }
 
 export function CsvBar(props: Props) {
-  const allowed = usePersonalDataExportAllowed()
+  const name = personalDataExportName(props.exportUrl)
+  const allowed = usePersonalDataExportAllowed(name)
   const plainExport = () => window.location.assign(props.exportUrl)
-  if (!personalDataExportName(props.exportUrl)) return <CsvBarMenu {...props} onExport={plainExport} />
+  if (!name) return <CsvBarMenu {...props} onExport={plainExport} />
   if (!allowed) return <CsvBarMenu {...props} />
   return (
     <PersonalDataDownload url={props.exportUrl}>

@@ -785,7 +785,7 @@ test('re-run: AUDIT — every value the application accepts for a listed setting
     ['REQUIRE_TRUSTED_PROXY_CONFIG', 'lib/ops/production-preflight.ts isTruthy', ['1', 'true', 'yes', 'on', 'YES', ' ', '0', 'false']],
     ['BEHIND_PROXY', 'lib/ops/production-preflight.ts isTruthy', ['1', 'true', 'yes', 'on', 'On']],
     ['RATE_LIMIT_BACKEND', 'lib/security/rate-limit.ts (trim, lower; memory|redis|empty)', ['memory', 'redis', 'Redis', '']],
-    ['CSP_MODE', 'lib/security/csp.ts getCspMode (enforce|off|else report-only)', ['enforce', 'off', 'report-only', 'ENFORCE']],
+    ['CSP_MODE', 'lib/security/csp.ts getCspMode (report-only|off|else enforce)', ['enforce', 'off', 'report-only', 'ENFORCE']],
     ['ALLOW_DATABASE_RESTORE', 'app/api/backup/restore/route.ts isTruthy', ['true', 'false', 'yes', '1']],
     ['ALLOW_DATABASE_RESTORE_UPLOAD', 'app/api/backup/restore/route.ts isTruthy', ['true', 'false', 'yes', '1']],
     ['PREFLIGHT_DB_CONNECT', 'lib/ops/production-preflight.ts isTruthy', ['1', 'true', 'yes', 'on', 'Yes']],
@@ -947,6 +947,9 @@ const NOT_CARRIED: Record<string, string> = {
   GITHUB_HEAD_REF: 'set by GitHub Actions on pull requests; read only by scripts/check-changelog-fragments.mjs in CI',
   LEGACY_UNTRUSTED_FORWARDED_FOR: 'temporary migration aid that RELAXES a default (trust the right-most X-Forwarded-For with no trusted proxies configured); deliberately not carried, so a re-run falls back to the strict default and the operator re-adds it knowingly',
   // secrets and credentials: copied from the root-only backup by an operator who needs them
+  NEXT_PUBLIC_SENTRY_DSN: 'optional error-tracking DSN (carries a client key); not carried, as before: re-add it from the root-only backup',
+  NEXT_PUBLIC_SENTRY_ENVIRONMENT: 'optional error-tracking label; not carried, as before',
+  NEXT_PUBLIC_SENTRY_RELEASE: 'optional error-tracking label; not carried, as before',
   ANTHROPIC_API_KEY: 'secret',
   ENCRYPTION_KEY: 'secret',
   BACKUP_ENCRYPTION_KEY: 'secret (dedicated key for encrypting backups before upload; copied from the root-only backup by an operator, and kept in the secret store)',

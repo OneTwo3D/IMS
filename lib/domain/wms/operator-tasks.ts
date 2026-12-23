@@ -15,7 +15,7 @@ import type { Prisma } from '@/app/generated/prisma/client'
  * new task.
  */
 
-export const WMS_OPERATOR_TASK_REASONS = ['MERGED_LINES_REMOVED', 'PARTIAL_REMOVAL_CHECK', 'COURIER_FALLBACK', 'PUSH_CONFLICT', 'CANCEL_NOTICE', 'REFUND_NOTE', 'MERGE_CANDIDATE', 'SHOP_REFUND_DUE', 'AMENDMENT_NOT_APPLIED', 'ORDER_NOT_FOUND', 'CANCELLED_POSTED_INVOICE', 'WC_EDIT_AFTER_PICKING', 'WC_PAID_INCREASE', 'REFUND_REMAINDER_DUE', 'MERGE_HOLD', 'MERGE_HOLD_OVERDUE', 'MERGE_HOLD_WITHDRAWAL', 'WITHDRAWAL_REJECT_NOT_WRITTEN', 'REFUND_DELETE_VOIDED_NOT_UNWOUND', 'REFUND_DELETE_VOID_STUCK', 'HAND_LINKED_WC_CANCEL', 'REFUND_NO_RETURN_WAREHOUSE', 'STOCK_MOVED'] as const
+export const WMS_OPERATOR_TASK_REASONS = ['MERGED_LINES_REMOVED', 'PARTIAL_REMOVAL_CHECK', 'COURIER_FALLBACK', 'PUSH_CONFLICT', 'CANCEL_NOTICE', 'REFUND_NOTE', 'MERGE_CANDIDATE', 'SHOP_REFUND_DUE', 'AMENDMENT_NOT_APPLIED', 'ORDER_NOT_FOUND', 'CANCELLED_POSTED_INVOICE', 'WC_EDIT_AFTER_PICKING', 'WC_PAID_INCREASE', 'REFUND_REMAINDER_DUE', 'MERGE_HOLD', 'MERGE_HOLD_OVERDUE', 'MERGE_HOLD_WITHDRAWAL', 'WITHDRAWAL_REJECT_NOT_WRITTEN', 'REFUND_DELETE_VOIDED_NOT_UNWOUND', 'REFUND_DELETE_VOID_STUCK', 'HAND_LINKED_WC_CANCEL', 'REFUND_NO_RETURN_WAREHOUSE', 'STOCK_MOVED', 'SCANNED_RETURN_EXTRA'] as const
 export type WmsOperatorTaskReasonValue = (typeof WMS_OPERATOR_TASK_REASONS)[number]
 
 /** What an operator reads for each reason (the exceptions section). */
@@ -28,6 +28,7 @@ export const WMS_OPERATOR_TASK_REASON_LABELS: Record<WmsOperatorTaskReasonValue,
   HAND_LINKED_WC_CANCEL: 'Cancelled in WooCommerce after it was sent to the warehouse: stop it in the warehouse system',
   REFUND_NO_RETURN_WAREHOUSE: 'Refund with returned units, but no default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the warehouse; if the goods came back, add them with a stock adjustment (it does not reverse the shipped cost of goods sold, which needs a separate cost correction)',
   STOCK_MOVED: 'Stock moved away from an order the warehouse already holds: change or cancel it there. IMS does not reallocate, amend or send the order until this is done',
+  SCANNED_RETURN_EXTRA: 'Scanned return with units the order does not account for: they were booked into stock, check why they came back',
   REFUND_NOTE: 'Refund on an order the warehouse already holds',
   MERGE_CANDIDATE: 'Same-customer orders still NEW: check them in the warehouse system and merge there if appropriate',
   SHOP_REFUND_DUE: 'Refund in WooCommerce: IMS recorded this refund, the shop still has to pay it back',
@@ -323,4 +324,14 @@ export function refundRemainderQuery(wmsOrder: string, imsOrder: string, remaind
   const list = remainder.map((line) => `${line.quantity} x ${line.sku}`).join(', ')
   return `IMS order ${imsOrder} had shipped units returned and refunded, so IMS still owes the customer units the warehouse order ${wmsOrder} no longer asks for. `
     + `Please send the remaining units: ${list}. IMS has changed no quantity on the warehouse order. This replaces any earlier remainder request for this order.`
+}
+
+/**
+ * The task for a scanned return the operator confirmed although the order does not account for the units (a product not on it, or more than shipped
+ * less already returned). The units ARE in stock. Order number, RMA, SKUs and quantities only.
+ */
+export function scannedReturnExtraQuery(imsOrder: string, rma: string, warehouseCode: string, extras: ReadonlyArray<{ sku: string; quantity: string }>): string {
+  const list = extras.map((line) => `${line.quantity} x ${line.sku}`).join(', ')
+  return `A return scanned for IMS order ${imsOrder} (${rma}) was booked into ${warehouseCode} with units the order does not account for: ${list}. `
+    + 'They are not on the order, or more than was shipped less already returned. Check what came back and why; if the booking was wrong, correct the stock with a stock adjustment. No refund was made and the customer was not told.'
 }

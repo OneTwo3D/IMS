@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition, useEffect, useMemo, useRef } from 'react'
+import { useState, useTransition, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { X, Plus, Pencil, Truck, PackageCheck, Ban, Undo2, ChevronDown, ChevronRight, Loader2, FileText, Mail, Receipt, Upload, Ship, ExternalLink, CreditCard, CheckCircle2, AlertTriangle } from 'lucide-react'
@@ -64,7 +64,7 @@ import { formatCalendarDate } from '@/lib/format-datetime'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 import { formatMoney } from '@/lib/utils'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
-import { PO_LINE_COLS_DEFAULT, PO_LINE_COLS_STORAGE_KEY, PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
+import { PO_LINE_COLS_STORAGE_KEY, PO_LINE_OPTIONAL_COLS, parsePoLineCols, type PoLineOptionalCol } from '@/lib/domain/purchasing/po-line-columns'
 import { PoFormDialog } from '../po-form'
 import { MARGIN_BLOCK_ERROR_PREFIX, marginBlockMessageForDisplay } from '@/lib/domain/purchasing/margin-threshold-constants'
 import { PoLineNote } from '../po-line-note'
@@ -2029,9 +2029,11 @@ function RetirePoDialog({
   const hasReceived = received > 0
   const fullyReceived = hasReceived && due <= 0.0001
 
+  // A fully received order has nothing to cancel: either button closes it, and the dialog says so.
+  const closes = intent === 'close' || fullyReceived
   const title = hasReceived && !fullyReceived
     ? (intent === 'close' ? 'Close short' : 'Cancel the unreceived balance')
-    : (intent === 'close' ? 'Close this purchase order' : 'Cancel this purchase order')
+    : (closes ? 'Close this purchase order' : 'Cancel this purchase order')
 
   const needsReconcile = error.includes('not yet booked into this order')
 
@@ -2082,7 +2084,7 @@ function RetirePoDialog({
             <p>Close this purchase order? Nothing has been received, so stock and accounts are unchanged. The order stops counting as incoming and cannot be reopened.</p>
           )}
           <p className="text-xs text-muted-foreground">
-            If the warehouse has an open ASN for this order, book it in or retire it first; the order cannot be {intent === 'cancel' ? 'cancelled' : 'closed'} while it is open.
+            If the warehouse has an open ASN for this order, book it in or retire it first; the order cannot be {closes ? 'closed' : 'cancelled'} while it is open.
           </p>
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
@@ -2091,14 +2093,19 @@ function RetirePoDialog({
           {needsReconcile && (
             <Button variant="outline" onClick={reconcile} disabled={isPending}>Reconcile warehouse receipt</Button>
           )}
-          <Button variant={intent === 'cancel' ? 'destructive' : 'default'} onClick={confirm} disabled={isPending}>
+          <Button variant={closes ? 'default' : 'destructive'} onClick={confirm} disabled={isPending}>
             {isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-            {hasReceived && !fullyReceived ? 'Drop the balance' : (intent === 'close' ? 'Close order' : 'Cancel order')}
+            {hasReceived && !fullyReceived ? 'Drop the balance' : (closes ? 'Close order' : 'Cancel order')}
           </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
   )
+}
+
+const subscribeNever = () => () => {}
+function readStoredPoLineCols(): string | null {
+  try { return localStorage.getItem(PO_LINE_COLS_STORAGE_KEY) } catch { return null }
 }
 
 // ---------------------------------------------------------------------------
@@ -2129,16 +2136,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
   const showCosts = !po.costsHidden
 
   // Optional Order Lines columns (Barcode, Supplier SKU), remembered in this browser (same approach as the PO list's column picker).
-  const [lineCols, setLineCols] = useState<PoLineOptionalCol[]>(() => {
-    if (typeof window === 'undefined') return PO_LINE_COLS_DEFAULT
-    try { return parsePoLineCols(localStorage.getItem(PO_LINE_COLS_STORAGE_KEY)) } catch { return PO_LINE_COLS_DEFAULT }
-  })
+  // The stored choice is read after hydration (the server renders the default), so a saved choice cannot cause a hydration mismatch.
+  const storedLineCols = useSyncExternalStore(subscribeNever, readStoredPoLineCols, () => null)
+  const [chosenLineCols, setLineCols] = useState<PoLineOptionalCol[] | null>(null)
+  const lineCols = chosenLineCols ?? parsePoLineCols(storedLineCols)
   function toggleLineCol(key: PoLineOptionalCol) {
-    setLineCols((prev) => {
-      const next = prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
-      try { localStorage.setItem(PO_LINE_COLS_STORAGE_KEY, JSON.stringify(next)) } catch { /* ignore */ }
-      return next
-    })
+    const next = lineCols.includes(key) ? lineCols.filter((k) => k !== key) : [...lineCols, key]
+    try { localStorage.setItem(PO_LINE_COLS_STORAGE_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+    setLineCols(next)
   }
   const showBarcodeCol = lineCols.includes('barcode')
   const showSupplierSkuCol = lineCols.includes('supplierSku')
@@ -2267,8 +2272,9 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
 
   const supplier = suppliers.find((s) => s.id === po.supplierId)
 
+  // The page uses the full width, so the actions, order summary and tables can use a wide screen; blocks of running text are capped one by one (max-w-6xl).
   return (
-    <div className="space-y-4 max-w-6xl">
+    <div className="space-y-4">
       {/* Status + Actions bar */}
       <div className="flex flex-wrap items-center gap-3">
         <StatusBadge domain="purchaseOrder" status={po.status} />
@@ -2308,7 +2314,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             Returned
           </span>
         )}
-        <div className="flex items-center gap-2 ml-auto">
+        <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
           {po.approvalState === 'AWAITING' && canApprove && !editing && (
             po.createdById && po.createdById === currentUserId ? (
               <span className="text-xs text-muted-foreground">You created this order, so another approver must approve it.</span>
@@ -2406,7 +2412,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           )}
           {canCancel && !editing && (
             <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => setRetireIntent('cancel')} disabled={isPending}>
-              <Ban className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 ? 'Cancel balance' : 'Cancel PO'}
+              <Ban className="h-4 w-4 mr-1" />{receivedQtyTotal > 0 && hasRemaining ? 'Cancel balance' : 'Cancel PO'}
             </Button>
           )}
         </div>
@@ -2429,7 +2435,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
           They are distinct concerns and no longer overlap, so both can show
           (incl. for prepaid suppliers). */}
       {overBilling.hasOverBilling && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
@@ -2455,7 +2461,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       )}
       {/* audit-C1b: prepaid supplier billed beyond what arrived. */}
       {prepaidReconciliation.hasShortfall && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
@@ -2479,14 +2485,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       {/* audit-C1b: prepaid PO where goods received exceed what was billed — a
           balancing (final) bill may still be due. */}
       {prepaidReconciliation.isPrepaidSupplier && prepaidReconciliation.hasUnderBilled && !prepaidReconciliation.hasShortfall && (
-        <div className="rounded-md border border-blue-300 bg-blue-50 p-3 text-sm text-blue-950 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-100">
+        <div className="max-w-6xl rounded-md border border-blue-300 bg-blue-50 p-3 text-sm text-blue-950 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-100">
           <p>
             Prepaid reconciliation: goods received on this PO exceed what has been billed so far — a balancing (final) supplier bill may still be due.
           </p>
         </div>
       )}
       {warnings.length > 0 && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-1">
@@ -2496,7 +2502,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
         </div>
       )}
       {rejectedAccountingSyncs.length > 0 && (
-        <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+        <div className="max-w-6xl rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex gap-2">
             <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
             <div className="space-y-2">
@@ -2720,7 +2726,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <h2 className="text-sm font-medium">Order Lines</h2>
             <details className="relative text-xs">
               <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">Columns</summary>
-              <div className="absolute right-0 z-10 mt-1 w-44 space-y-1 rounded-md border bg-background p-2 shadow-md">
+              <div className="absolute right-0 z-20 mt-1 w-44 space-y-1 rounded-md border bg-background p-2 shadow-md">
                 {PO_LINE_OPTIONAL_COLS.map((c) => (
                   <label key={c.key} className="flex items-center gap-2">
                     <input type="checkbox" checked={lineCols.includes(c.key)} onChange={() => toggleLineCol(c.key)} className="rounded" />
@@ -2734,7 +2740,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
             <TableHeader className="bg-muted/30">
               <TableRow>
                 <TableHead className="w-12 px-2" />
-                <TableHead className="px-4 text-xs">Product</TableHead>
+                <TableHead className="w-full px-4 text-xs">Product</TableHead>
                 {showBarcodeCol && <TableHead className="px-4 text-xs">Barcode</TableHead>}
                 {showSupplierSkuCol && <TableHead className="px-4 text-xs">Supplier SKU</TableHead>}
                 <TableHead className="px-4 text-xs text-right w-44">Qty</TableHead>
@@ -2764,11 +2770,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     <ProductThumb productId={line.productId} imageUrl={line.imageUrl} name={line.productName} />
                   </TableCell>
                   <TableCell className="px-4">
-                    <ProductLink productId={line.productId} sku={line.sku} name={line.productName} />
-                    <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
+                    {/* The name wraps (ProductLink truncates on one line by default), so a long name does not force the table to scroll sideways. */}
+                    <div className="min-w-56">
+                      <ProductLink productId={line.productId} sku={line.sku} name={line.productName} nameClassName="text-xs text-muted-foreground" />
+                      <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
+                    </div>
                   </TableCell>
-                  {showBarcodeCol && <TableCell className="px-4 font-mono text-xs" data-testid="po-line-barcode">{line.barcode ?? ''}</TableCell>}
-                  {showSupplierSkuCol && <TableCell className="px-4 font-mono text-xs" data-testid="po-line-supplier-sku">{supplierSkus[line.productId] ?? ''}</TableCell>}
+                  {showBarcodeCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-barcode">{line.barcode ?? ''}</TableCell>}
+                  {showSupplierSkuCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-supplier-sku">{supplierSkus[line.productId] ?? ''}</TableCell>}
                   <TableCell className="px-4 text-right tabular-nums whitespace-nowrap">
                     {line.purchaseUnitQty != null ? (
                       <span>
@@ -2888,7 +2897,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       {/* Receipts */}
       {/* Linked Freight / Landed Cost POs */}
       {po.linkedFreightPos.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <div className="px-4 py-2 bg-muted/50 text-sm font-medium flex items-center gap-2">
             <Ship className="h-4 w-4 text-muted-foreground" />
             Linked Landed Cost POs ({po.linkedFreightPos.length})
@@ -2923,7 +2932,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
 
       {/* Linked Primary POs (shown on FREIGHT POs) */}
       {po.linkedPrimaryPos.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <div className="px-4 py-2 bg-muted/50 text-sm font-medium flex items-center gap-2">
             <Ship className="h-4 w-4 text-muted-foreground" />
             Linked Primary POs ({po.linkedPrimaryPos.length})
@@ -2945,7 +2954,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
       )}
 
       {po.receipts.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <button
             type="button"
             className="w-full flex items-center justify-between px-4 py-2 bg-muted/50 hover:bg-muted/70 text-sm font-medium"
@@ -2987,7 +2996,7 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
 
       {/* Returns history */}
       {po.returns.length > 0 && (
-        <div className="rounded-md border overflow-x-auto">
+        <div className="max-w-6xl rounded-md border overflow-x-auto">
           <button
             type="button"
             className="w-full flex items-center justify-between px-4 py-2 bg-muted/50 hover:bg-muted/70 text-sm font-medium"

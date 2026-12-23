@@ -8,6 +8,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { sendEmail } from '@/lib/mailer'
 import { setAuthToken, consumeAuthToken } from '@/lib/auth/token-store'
+import { resetUserCredentials } from '@/lib/auth/credential-reset'
 import { checkRateLimit } from '@/lib/security/rate-limit'
 import { getClientIp } from '@/lib/request-ip'
 import { validateUserPassword } from '@/lib/security/password-policy'
@@ -128,23 +129,9 @@ export async function resetPassword(token: string, newPassword: string): Promise
   }
 
   const passwordHash = await bcrypt.hash(newPassword, 12)
-  // Bumping sessionVersion signs out every existing session for this user.
-  // Passkeys are removed with the password: a passkey planted from a stolen session
-  // would otherwise survive the very reset meant to evict the intruder. The user signs
-  // in with the new password (plus TOTP) and can enrol a passkey again.
-  await db.$transaction([
-    db.user.update({
-      where: { id: user.id },
-      data: { passwordHash, sessionVersion: { increment: 1 } },
-    }),
-    db.passkey.deleteMany({ where: { userId: user.id } }),
-  ])
-
-  // Invalidate any other outstanding reset links for this user so an older, still-unused
-  // link can't reset the password again after this one.
-  await db.oneTimeToken
-    .deleteMany({ where: { key: { startsWith: 'password_reset:' }, value: user.id } })
-    .catch(() => {})
+  // Ends existing sessions and removes passkeys and other reset links. The user signs in with the new password
+  // (plus TOTP) and can enrol a passkey again.
+  await db.$transaction((tx) => resetUserCredentials(tx, { userId: user.id, passwordHash }))
 
   await logActivity({
     entityType: 'USER',

@@ -50,7 +50,7 @@ Click **Change Password** on your profile page to open the password dialog. You 
   - Not in the system's deny-list of common weak passwords (e.g. `password123`, `Welcome2024!`)
 - Confirmation of the new password
 
-If your new password fails any rule, the form returns a specific message indicating which rule was violated. The policy is enforced consistently wherever a password is created or changed. Changing your password signs your sign-ins out, so expect to sign in again on your devices.
+If your new password fails any rule, the form returns a specific message indicating which rule was violated. The policy is enforced consistently wherever a password is created or changed. Changing your password signs your sign-ins out, so expect to sign in again on your devices. It also **removes all your passkeys** and cancels any unused password reset link, in case either was created by someone else. Sign in with the new password (and your authenticator code) and add a passkey again from your profile.
 
 
 ## Forgotten Password
@@ -154,7 +154,7 @@ Administrators can manage all user accounts from **Settings > Users**:
 The list shows each user's name, email, role, linked supplier, status (Active or Inactive), whether **2FA** is on and the last login.
 
 - **Add User** — add a new user with name, email, password (under the password policy) and role. A **Supplier** user is linked to a supplier company.
-- **Edit** (pencil icon) — change the name, email, a **New Password** (leave blank to keep the current one), the role, the **Linked Supplier**, or untick **Active** to deactivate the account (the person can no longer sign in, but their history stays).
+- **Edit** (pencil icon) — change the name, email, a **New Password** (leave blank to keep the current one; setting one also removes that user's passkeys and unused reset links), the role, the **Linked Supplier**, or untick **Active** to deactivate the account (the person can no longer sign in, but their history stays).
 - **Delete** (bin icon) — remove the account. The dialog asks what to do with the sales orders the user owns: **keep the name as plain text** on them, or **reassign them to another active user**. This cannot be undone.
 
 Safeguards: you cannot change your own role away from Administrator, deactivate yourself or delete yourself, and at least one active Administrator must always remain. Changing a user's role, email, active status, linked supplier or password signs that user out everywhere, so they sign in again with the new access. The role list under the table (**Role Permissions**) summarises what each role is for. Creating, changing and deleting users asks you to confirm it is you (see above), and each change is recorded in the Activity log under the `auth` tag. Role assignment is validated on both client and server to prevent privilege escalation.
@@ -186,15 +186,15 @@ Reports that carry supplier or purchase costs (Open POs, Supplier Performance, P
 
 ## Exporting customer data
 
-Downloading customer personal data in bulk is limited to **Administrator** and **Manager**. It covers:
+Downloading customer personal data in bulk is limited to **Administrator** and **Manager**, except that **Finance** may also download the four files marked below. It covers:
 
 - the **Customers** CSV export and the **Sales orders** CSV export
-- **Sales Statistics** CSV: the Shipments, Details, Invoices and Aging tabs
+- **Sales Statistics** CSV: the Shipments, Details, Invoices and Aging tabs (Finance: Invoices and Aging only)
 - **Sales reports** CSV: Customer Mix, Returns, and Sales Analytics grouped by customer
 - **COGS Report** CSV grouped by customer
-- **Finance** CSV: AR Aging and FX Gain/Loss
+- **Finance** CSV: AR Aging and FX Gain/Loss (Finance: both). These reports open for Administrator and Finance only, as before
 
-Other roles do not see these export buttons; they still see the records and reports on screen as before. The download asks you to [confirm it is you](#confirming-its-you-re-authentication) if your sign-in is not recent, and is recorded in the Activity Log with your name, which export it was and the number of rows. CSV **templates** for import are not affected.
+Each role sees only the export buttons it may use; they still see the records and reports on screen as before. The download asks you to [confirm it is you](#confirming-its-you-re-authentication) if your sign-in is not recent, and is recorded in the Activity Log with your name, which export it was and the number of rows. CSV **templates** for import are not affected.
 
 ## Notifications
 
@@ -232,3 +232,9 @@ Two separate controls keep a supplier inside its own data, and they are not subs
 - An administrator changing your role, email, active status or password, you changing your password, or a password reset, ends your existing sign-ins everywhere and you are asked to sign in again
 - The top bar displays your avatar and name throughout your session
 - Signing out clears your session immediately
+
+## Sign-in Records
+
+The [Activity Log](activity-log.md) records sign-ins under the `auth` tag, with the method (password, password with authenticator code, or passkey) and the address the request came from. It also records refused attempts: a wrong password or passkey, a wrong or reused authenticator code, a failed re-authentication, and attempts refused because there were too many. Passwords and codes are never recorded, and an email address that matches no account is stored only as a scrambled reference, so repeated attempts can be matched without showing the address. The **last login** column in **Settings > Users** shows the last completed sign-in.
+
+Refused attempts are limited so that they cannot fill the log: after a few of the same kind within 15 minutes, further ones are only counted, and the count is written with the next recorded attempt. The address shows as `unknown` if the server is not set up to read it from its proxy.

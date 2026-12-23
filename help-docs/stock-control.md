@@ -171,6 +171,22 @@ The **Goods in** page is for the person at the bench who sorts what has just arr
 
 A warehouse run by a 3PL cannot be used here: use a normal [warehouse transfer](#warehouse-transfers) so the warehouse system is told what to expect.
 
+## Returns on the handheld scanner
+
+A parcel a customer sent back can be booked on the scanner by its RMA number (`RMA184914`, `rma 184914` and `184914` all mean order 184914, the web shop's order number). The scanner lists what was shipped on that order, and what of it is already booked back. Scan each item, pick a return reason and book: the units go into the **goods-in warehouse**, and are sorted from there like any other goods-in stock. Booking a return needs the permission to receive purchase orders and no PIN (confirming items that are not on the order also needs the stock adjust permission and, while the scanner asks for one, a PIN sign-in). **It makes no refund and tells the customer nothing**; refund in IMS or WooCommerce as usual. A later refund of the same units links to the scanned arrival (with returns in transit switched on).
+
+**Set up first:** a goods-in warehouse, at least one active return reason, and the **Adjustment reason for scanned returns** (Settings > Inventory). The scanner does not offer returns while one is missing, or while the condition check on returns is switched on.
+
+**Returns in transit should be on.** With it off, a refund restocks its units at once into the return warehouse. Scanned AFTER such a refund, those units are refused as already in stock. Scanned BEFORE it, the refund adds them a second time: correct that with a stock adjustment.
+
+What the scanner may say:
+
+- **Already in stock.** A refund already booked these units back. They cannot be booked again, and nothing else in the same booking is booked: leave them out. If more came back than the refund covered, add the extra units in IMS with a stock adjustment.
+- **Not on the order.** The item is not on the order, or more than is still out. Confirming books it anyway and puts a task under **Sync > Exceptions > Scanned returns to check**. Press **Done** once you have checked it; Done changes no stock.
+- **Held.** The refund the item belongs to has not been valued or posted yet. Leave the item out and book the rest; try it again later.
+- **No unit cost.** The product has never been received with a cost. Receive or enter a cost first.
+- **More than one order has the number.** Book it in IMS instead.
+
 ## Warehouse Transfers
 
 Warehouse transfers move stock from one warehouse to another. They need at least two active warehouses; with fewer, **New Transfer** is disabled and a notice links to Inventory Settings to add one. The page lists the newest 200 transfers. A link to a particular transfer (from the Stock Movement Ledger or Sync > Exceptions) also loads that transfer when it is older than those, and shows it at the end of the list. A transfer goes through a defined lifecycle:

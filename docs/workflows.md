@@ -111,7 +111,8 @@ nothing received, Close ends `CLOSED` and Cancel ends `CANCELLED`, and neither t
 ledger. With goods received, Cancel and Close are the **same operation, close-short**: the
 unreceived balance is dropped, the received stock, `qtyReceived`, FIFO cost layers and journals are
 left exactly as they are, and the order ends `CLOSED` (activity `closed_short` /
-`cancelled_closed_short`). Nothing is reversed: taking received goods back out is the supplier-return
+`cancelled_closed_short`). A fully received order has no balance to drop: it is closed, not closed
+short, and both buttons log an ordinary `status_changed`. Nothing is reversed: taking received goods back out is the supplier-return
 flow's job, and a return no longer strands the order (while any line has quantity outstanding the
 order stays `PARTIALLY_RECEIVED`). An order with an open warehouse ASN is refused. A cancel with
 nothing received is still refused once a supplier bill exists; a close-short is not (nothing is

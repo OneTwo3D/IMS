@@ -167,4 +167,36 @@ test('auth hardening against a real database', { skip }, async (t) => {
     const row = await db.user.findUnique({ where: { id: alice.id }, select: { passwordHash: true } })
     assert.equal(await bcrypt.compare('Correct-Horse-Battery-9!', row!.passwordHash!), true)
   })
+
+  await t.test('the shared credential reset removes only that user\'s passkeys and reset links, all or nothing', async () => {
+    const { resetUserCredentials } = await import('../../lib/auth/credential-reset.ts')
+    const other = await db.user.create({ data: { email: `other-${tag}@example.test`, name: 'Other', passwordHash: 'x' } })
+    const seed = async (userId: string, suffix: string) => {
+      await db.passkey.create({ data: { userId, credentialId: `reset-${suffix}-${tag}`, credentialPublicKey: new Uint8Array([1]), transports: [] } })
+      await setAuthToken(passwordResetTokenKey(`link-${suffix}-${tag}`), userId, 60_000)
+    }
+    const left = async (userId: string) => ({
+      passkeys: await db.passkey.count({ where: { userId } }),
+      links: await db.oneTimeToken.count({ where: { key: { startsWith: 'password_reset:' }, value: userId } }),
+      sessionVersion: (await db.user.findUniqueOrThrow({ where: { id: userId } })).sessionVersion,
+    })
+    try {
+      await seed(alice.id, 'alice')
+      await seed(other.id, 'other')
+      const before = await left(alice.id)
+
+      await assert.rejects(() => db.$transaction(async (tx) => {
+        await resetUserCredentials(tx, { userId: alice.id, passwordHash: 'rolled-back' })
+        throw new Error('abort')
+      }))
+      assert.deepEqual(await left(alice.id), before)
+
+      await db.$transaction((tx) => resetUserCredentials(tx, { userId: alice.id, passwordHash: 'replaced' }))
+      assert.deepEqual(await left(alice.id), { passkeys: 0, links: 0, sessionVersion: before.sessionVersion + 1 })
+      assert.deepEqual(await left(other.id), { passkeys: 1, links: 1, sessionVersion: 1 })
+    } finally {
+      await db.oneTimeToken.deleteMany({ where: { value: other.id } })
+      await db.user.delete({ where: { id: other.id } })
+    }
+  })
 })

@@ -1,0 +1,4 @@
+### Fixed
+
+- The Qoblex first load and the daily Qoblex copy now bring an open purchase order's own shipping and discount into IMS, as one additional cost of the order, so the received goods are valued with them. The first load refuses an order it cannot carry (part received with such a cost, tax on the cost lines, a net of 0 or less, an unknown cost line type, or lines that do not come to Qoblex's order total), and the daily copy reports an existing order whose costs differ without changing it. The purchase order import and export CSV gain the columns `orderCostForeign`, `orderCostDescription` and `orderCostKind`.
+- The daily Qoblex copy now finds purchase orders that the first load brought in (`QBX-` in front of the Qoblex number), so goods received on them in Qoblex, and freight orders linked to them, are copied. A receipt is not copied onto an order that was already received by hand in IMS: the report names it, because it may be the same goods.

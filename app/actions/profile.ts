@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache'
 import bcrypt from 'bcryptjs'
 import { db } from '@/lib/db'
 import { requireAuth, requireFreshAuth } from '@/lib/auth/server'
+import { resetUserCredentials } from '@/lib/auth/credential-reset'
 import { logActivity } from '@/lib/activity-log'
 import { isUniqueConstraintViolation, uniqueConstraintFields } from '@/lib/db/prisma-unique-violation'
 import { checkRateLimit } from '@/lib/rate-limit'
@@ -194,10 +195,8 @@ export async function changePassword(data: { currentPassword: string; newPasswor
   if (!match) return { success: false, error: 'Current password is incorrect' }
 
   const passwordHash = await bcrypt.hash(data.newPassword, 12)
-  await db.user.update({
-    where: { id: userId },
-    data: { passwordHash, sessionVersion: { increment: 1 } },
-  })
+  // Also removes passkeys and open reset links, as the e-mailed reset does.
+  await db.$transaction((tx) => resetUserCredentials(tx, { userId, passwordHash }))
   await logActivity({ entityType: 'USER', entityId: userId, tag: 'auth', action: 'password_changed', description: 'Changed password' })
   return { success: true }
 }

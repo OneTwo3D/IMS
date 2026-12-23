@@ -192,6 +192,7 @@ import {
 import {
   describeBilledAhead,
   describeRetireOutcome,
+  isClosedShort,
   retirePurchaseOrderLocked,
   settleCloseShortRevaluation,
   type RetireOutcome,
@@ -2540,7 +2541,7 @@ export async function advancePoStatus(
       await logActivity(withSystemActor({
         entityType: 'PURCHASE_ORDER',
         entityId: id,
-        action: result.retired?.keptReceivedStock ? 'closed_short' : 'status_changed',
+        action: result.retired && isClosedShort(result.retired) ? 'closed_short' : 'status_changed',
         tag: 'purchase',
         level: 'INFO',
         description: result.retired
@@ -2577,7 +2578,7 @@ export async function advancePoStatus(
     return {
       success: true,
       ...(result.retired ? { notice: describeRetireOutcome(result.retired, 'close') } : {}),
-      ...(result.retired?.keptReceivedStock ? { closedShort: true } : {}),
+      ...(result.retired && isClosedShort(result.retired) ? { closedShort: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     }
   } catch (e) {

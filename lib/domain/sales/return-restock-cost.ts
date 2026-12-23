@@ -60,6 +60,9 @@ export async function netUnpricedReturnRowsAgainstRefunds(
   return { rows: out, coveredQty }
 }
 
+/** No unit cost can be derived for a returned product, so its restock is refused. Typed so a caller can tell this refusal from a failure. */
+export class NoReturnUnitCostError extends Error {}
+
 /**
  * Gives every unpriced row of a returns-inbox restock a unit cost, so the units enter stock with a cost layer.
  *
@@ -94,7 +97,7 @@ export async function priceUnpricedReturnRows(
         ? 1
         : await tx.costLayer.count({ where: { productId: row.productId, ...EXPLICIT_COST_LAYER_FILTER } })
       if (layerCount === 0) {
-        throw new Error(
+        throw new NoReturnUnitCostError(
           'This returned item cannot be restocked because no unit cost could be derived for the product (it has no cost layer from a receipt or an operator-entered cost). Receive stock for it with a unit cost first (use 0 only for genuinely zero-cost stock), then restock the return.',
         )
       }

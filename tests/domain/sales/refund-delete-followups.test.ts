@@ -59,7 +59,7 @@ test('#1132 R2-LOW-6: the refund delete\'s tasks are listed in their own section
   assert.equal(isRefundDeleteTaskReason('PARTIAL_REMOVAL_CHECK'), false)
   const actions = readFileSync('app/actions/wms-operator-tasks.ts', 'utf8')
   const warehouse = actions.slice(actions.indexOf('export async function listWmsOperatorTasks('), actions.indexOf('export type RefundDeleteTaskRow'))
-  assert.match(warehouse, /notIn: \['SHOP_REFUND_DUE' as const, \.\.\.REFUND_DELETE_TASK_REASONS\]/, 'the warehouse section excludes them')
+  assert.match(warehouse, /notIn: \['SHOP_REFUND_DUE' as const, 'SCANNED_RETURN_EXTRA' as const, \.\.\.REFUND_DELETE_TASK_REASONS\]/, 'the warehouse section excludes them')
   assert.match(actions, /export async function listRefundDeleteTasks\(/)
   assert.match(readFileSync('app/(dashboard)/sync/exceptions/page.tsx', 'utf8'), /<RefundDeleteTasksSection data=\{refundDeletePage\} \/>/)
   // Done for these reasons is the plain arm: the only connector read is the partial-removal check's.
