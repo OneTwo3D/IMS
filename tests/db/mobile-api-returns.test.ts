@@ -39,12 +39,13 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
   for (const key of SETTINGS) await set(key, null)
   const orderIds: string[] = []
   t.after(async () => {
-    // The database tier shares one database and the return-expectation tests read whole tables: leave no document or parcel behind.
+    // The database tier shares one database and later tests read whole tables: leave no refund, document or parcel behind.
     const mine = { orderId: { in: orderIds } }
     await db.salesOrderRefundInboxAdoption.deleteMany({ where: { inbox: mine } })
     await db.wmsReturnsInbox.deleteMany({ where: mine })
     await db.returnExpectationLine.deleteMany({ where: { expectation: mine } })
     await db.returnExpectation.deleteMany({ where: mine })
+    await db.salesOrderRefund.updateMany({ where: mine, data: { deletedAt: new Date() } })
     for (const key of SETTINGS) await set(key, before.find((row) => row.key === key)?.value ?? null)
     await fx.restore()
   })
