@@ -13,6 +13,9 @@ import { MobileApiError, mobileRoute } from '@/lib/mobile/route'
 
 export const dynamic = 'force-dynamic'
 
+/** The returns inbox stores a quantity as Decimal(12, 4). */
+const MAX_LINE_QTY = 10_000_000
+
 type Line = { productId: string; qty: number; reasonId: string }
 
 /** A product may come in several lines, one per reason; lines with the same product AND reason are one. */
@@ -33,9 +36,11 @@ const bodySchema = z.object({
   lines: z.array(z.object({
     productId: z.string().min(1).max(64),
     // The returns inbox keeps 4 decimals.
-    qty: z.number().min(0.0001).max(10_000_000).refine((value) => toDecimal(value).decimalPlaces() <= 4),
+    qty: z.number().min(0.0001).max(MAX_LINE_QTY).refine((value) => toDecimal(value).decimalPlaces() <= 4),
     reasonId: z.string().min(1).max(64),
-  })).min(1).max(100).transform(mergeSameReason),
+  })).min(1).max(100).transform(mergeSameReason)
+    // Checked again: lines merged into one must still fit the column.
+    .refine((lines) => lines.every((line) => line.qty <= MAX_LINE_QTY)),
   confirmExtra: z.boolean().optional(),
 })
 

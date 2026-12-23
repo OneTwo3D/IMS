@@ -260,6 +260,10 @@ test('scanner API: returns by RMA', { skip }, async (t) => {
     const move = { requestId: over.requestId, productId: a.id, qty: 1, fromWarehouseId: main.id, toWarehouseId: quarantine.id }
     assert.equal((await call(moves.POST, device.token, { body: move })).status, 200)
 
+    // Each line within the limit, merged beyond what the column holds: refused as invalid, not a server error.
+    const huge = await post(reasoned(order, Array.from({ length: 10 }, () => [a.id, 10_000_000, why.id] as [string, number, string]), { confirmExtra: true }))
+    assert.equal(huge.status, 400, JSON.stringify(huge.body))
+
     const request = reasoned(order, [[a.id, 1, why.id], [a.id, 1, other.id], [a.id, 2, why.id]])
     const booked = await post(request)
     assert.equal(booked.status, 200, JSON.stringify(booked.body))
