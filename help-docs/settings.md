@@ -433,6 +433,10 @@ This means an admin viewing the activity log can see who did what but not see se
   runs and their per-item lines, but never a run that has not finished, and never the dry run an
   unconfirmed "Align To WMS" binding is still waiting on — that one run is kept until you confirm
   or change the binding, and the rest of that warehouse's runs expire normally.
+  One run is finished for you: a warehouse ASN creation that still shows as running 24 hours after it
+  started never recorded a result (for example the server restarted part way), so the daily clean-up
+  marks it failed. That changes only the run history. It does not tell you whether the warehouse has
+  the ASN: check the purchase order or transfer.
   On **Xero**, a compacted accounting sync row is **still repaired**: the repair sweep can still
   write its external id onto the order or bill, because everything that write needs survives
   compaction. What cannot survive is the follow-up work built from the payload (invoice PDF, payment
