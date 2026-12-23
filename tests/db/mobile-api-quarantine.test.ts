@@ -26,6 +26,7 @@ test('scanner API: quarantine', { skip }, async (t) => {
   const moves = await import('../../app/api/mobile/v1/moves/route.ts')
   const { moveStock, scrapStock } = await import('@/app/actions/goods-in')
   const { runAsMobilePrincipal } = await import('@/lib/mobile/principal')
+  const { placeHold } = await import('@/lib/mobile/quarantine')
 
   const others = await db.warehouse.findMany({ where: { type: 'QUARANTINE', active: true }, select: { id: true } })
   await db.warehouse.updateMany({ where: { id: { in: others.map((w) => w.id) } }, data: { active: false } })
@@ -205,6 +206,11 @@ test('scanner API: quarantine', { skip }, async (t) => {
     assert.equal(await qtyAt(p.id, q.id), 7)
     assert.equal((await post(moveBody(p.id, 1))).status, 200)
     assert.equal((await post(scrapBody(p.id, 1))).status, 422)
+    // Past the route's own look (a race lost to another kind of write): still the 409, not a server error.
+    await assert.rejects(
+      placeHold({ requestId: earlierMove.requestId, productId: p.id, qty: 1, reason: 'late' }, device.user.id),
+      (error: any) => error.status === 409,
+    )
     // Booked before the hold: the repeat is answered, whatever is on hold now.
     assert.deepEqual([(await post(earlierMove)).status, (await post(earlierScrap)).status], [200, 200])
     assert.equal(await qtyAt(p.id, q.id), 6)

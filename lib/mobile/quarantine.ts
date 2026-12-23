@@ -7,7 +7,7 @@ import { db } from '@/lib/db'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { lockStockLevelRow } from '@/lib/cost-layers'
 import { openHeldQty, quantityNotOnHold } from '@/lib/domain/inventory/quarantine-hold-guard'
-import { claimRequestId } from '@/lib/domain/inventory/request-claim'
+import { claimRequestId, RequestIdClaimedError } from '@/lib/domain/inventory/request-claim'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { requestIdConflict } from '@/lib/mobile/committed'
 import { externalWmsWarehouseIds, type CountWarehouse, type QuarantineHoldDto, type QuarantineList } from '@/lib/mobile/dto'
@@ -146,7 +146,12 @@ export async function findPlacedHold(
 export async function placeHold(input: PlaceHoldInput, userId: string): Promise<QuarantineHoldDto> {
   const qty = holdQty(input.qty)
   return db.$transaction(async (tx) => {
-    await claimRequestId(tx, input.requestId, 'hold')
+    try {
+      await claimRequestId(tx, input.requestId, 'hold')
+    } catch (error) {
+      // Another kind of write took the id after the route had looked.
+      throw error instanceof RequestIdClaimedError ? requestIdConflict() : error
+    }
     const earlier = await findPlacedHold(input, tx)
     if (earlier) return earlier
     const warehouse = await findQuarantineWarehouse(tx)
