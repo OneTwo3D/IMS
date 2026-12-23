@@ -30,7 +30,7 @@ Click the tag filter buttons to show only entries from a specific area:
 | stock | Adjustments, transfers (dispatch and receive), manufacturing production in/out, reservations |
 | sync | WooCommerce, Xero and warehouse synchronisation events |
 | settings | All configuration changes |
-| auth | Profile updates, password changes and resets, user changes, passkey registration and deletion |
+| auth | Sign-ins and refused sign-in attempts, profile updates, password changes and resets, user changes, passkey registration and deletion |
 | import | CSV imports with record counts |
 | manufacturing | Production orders and assembly operations |
 | system | Database reset, backup create/restore/upload/delete, scheduled tasks |
@@ -87,6 +87,7 @@ The activity log displays 50 entries per page. Use the pagination controls to na
 ### Auth
 - Profile updates (name, email, avatar)
 - Password changes
+- Sign-ins (password, authenticator code, passkey), and refused or rate-limited attempts including failed re-authentication (see [Sign-in Records](user-management.md#sign-in-records))
 - Passkey registration and deletion
 - Password reset requested, and password reset completed via the emailed link
 - User creation, update, and deletion (admin)

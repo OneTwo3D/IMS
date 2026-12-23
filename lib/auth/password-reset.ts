@@ -13,9 +13,11 @@ export function generatePasswordResetToken(): string {
   return randomBytes(32).toString('hex')
 }
 
+export const PASSWORD_RESET_KEY_PREFIX = 'password_reset:'
+
 /** OneTimeToken key for a reset token — the hash, never the raw token. */
 export function passwordResetTokenKey(token: string): string {
-  return `password_reset:${createHash('sha256').update(token).digest('hex')}`
+  return `${PASSWORD_RESET_KEY_PREFIX}${createHash('sha256').update(token).digest('hex')}`
 }
 
 /** Absolute reset URL for the email body, tolerant of a trailing slash on the base. */

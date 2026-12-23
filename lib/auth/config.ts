@@ -15,6 +15,7 @@ import {
   signDeviceCookie,
   verifyDeviceCookie,
 } from '@/lib/auth/login-throttle'
+import { recordPasswordAccepted, recordSignInFailure, recordSignInSuccess } from '@/lib/auth/sign-in-audit'
 import { getClientIp, isTrustedProxyConfigured } from '@/lib/request-ip'
 import { isTurnstileEnabled, verifyTurnstileToken } from '@/lib/turnstile'
 import {
@@ -201,7 +202,10 @@ export const authConfig: NextAuthConfig = {
             ? credentials.turnstileToken
             : null
           const turnstileVerified = await verifyTurnstileToken(turnstileToken, request.headers)
-          if (!turnstileVerified) return null
+          if (!turnstileVerified) {
+            await recordSignInFailure({ method: 'password', reason: 'human_check_failed', attemptedEmail: parsed.data.email, headers: request.headers })
+            return null
+          }
         }
 
         // Per-account cooldown + one in-flight check per account + failed-attempt IP slowdown; none of it
@@ -219,17 +223,29 @@ export const authConfig: NextAuthConfig = {
           ipIsTrustworthy: isTrustedProxyConfigured(),
           device,
         })
-        if (!attempt.allowed) throw new LoginThrottledError(attempt.retryAfterSec)
+        const audited = { method: 'password' as const, account: user, attemptedEmail: parsed.data.email, headers: request.headers }
+        if (!attempt.allowed) {
+          await recordSignInFailure({ ...audited, reason: 'throttled' })
+          throw new LoginThrottledError(attempt.retryAfterSec)
+        }
 
         let outcome: 'success' | 'failure' = 'failure'
+        let inactive = false
         try {
           const passwordHash = user?.passwordHash ?? DUMMY_BCRYPT_HASH
           const passwordMatch = await bcrypt.compare(parsed.data.password, passwordHash)
           if (user && user.active && passwordMatch) outcome = 'success'
+          inactive = !!user && !user.active && passwordMatch
         } finally {
           await attempt.finish(outcome)
         }
-        if (outcome !== 'success' || !user) return null
+        if (outcome !== 'success' || !user) {
+          await recordSignInFailure({ ...audited, reason: inactive ? 'account_inactive' : 'bad_credentials' })
+          return null
+        }
+        // With 2FA on, the sign-in completes (and lastLoginAt moves) only when the code is verified.
+        if (user.totpEnabled) await recordPasswordAccepted({ account: user, headers: request.headers })
+        else await recordSignInSuccess({ account: user, method: 'password', headers: request.headers })
 
         if (secret) {
           try {
@@ -265,7 +281,7 @@ export const authConfig: NextAuthConfig = {
         userId: { type: 'text' },
         authToken: { type: 'text' },
       },
-      async authorize(credentials) {
+      async authorize(credentials, request) {
         const userId = credentials?.userId as string | undefined
         const authToken = credentials?.authToken as string | undefined
         if (!userId || !authToken) return null
@@ -274,7 +290,11 @@ export const authConfig: NextAuthConfig = {
         // This binds the signIn call to a successful WebAuthn verification,
         // preventing direct signIn('passkey', { userId }) without verification.
         const verifiedUserId = await consumeAuthToken(`passkey_auth:${authToken}`)
-        if (!verifiedUserId || verifiedUserId !== userId) return null
+        if (!verifiedUserId || verifiedUserId !== userId) {
+          // The claimed user id is the caller's word only, so it is not recorded as the account.
+          await recordSignInFailure({ method: 'passkey', reason: 'bad_passkey', headers: request.headers })
+          return null
+        }
 
         const user = await db.user.findUnique({
           where: { id: userId },
@@ -291,7 +311,12 @@ export const authConfig: NextAuthConfig = {
           },
         })
 
-        if (!user || !user.active) return null
+        if (!user || !user.active) {
+          await recordSignInFailure({ method: 'passkey', reason: 'account_inactive', account: user, headers: request.headers })
+          return null
+        }
+
+        await recordSignInSuccess({ account: user, method: 'passkey', headers: request.headers })
 
         return {
           id: user.id,
