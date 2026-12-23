@@ -397,3 +397,39 @@ test('PIN off: the role cap follows the paired user\'s current role, and deactiv
   paired.sessionVersion = 2
   assert.equal((await handler(request(TOKEN_A), noParams)).status, 401)
 })
+
+const DAY = 24 * 3600_000
+
+test('a pairing expires after more than 30 days unused and more than 365 days paired, to the millisecond', async () => {
+  const { deviceAuth } = await modules()
+  const now = new Date('2026-12-23T12:00:00Z')
+  const ago = (ms: number) => new Date(now.getTime() - ms)
+  const state_ = (createdAt: Date, lastSeenAt: Date | null) => deviceAuth.pairingAgeState({ createdAt, lastSeenAt }, now)
+  assert.equal(state_(ago(100 * DAY), ago(30 * DAY)), 'active')
+  assert.equal(state_(ago(100 * DAY), ago(30 * DAY + 1)), 'unused')
+  // Never used: counted from the pairing.
+  assert.equal(state_(ago(30 * DAY), null), 'active')
+  assert.equal(state_(ago(30 * DAY + 1), null), 'unused')
+  assert.equal(state_(ago(365 * DAY), ago(0)), 'active')
+  assert.equal(state_(ago(365 * DAY + 1), ago(0)), 'too_old')
+  assert.equal(state_(ago(400 * DAY), ago(40 * DAY)), 'too_old')
+  assert.equal(deviceAuth.isPairingIdle({ createdAt: ago(100 * DAY), lastSeenAt: ago(7 * DAY) }, now), false)
+  assert.equal(deviceAuth.isPairingIdle({ createdAt: ago(100 * DAY), lastSeenAt: ago(7 * DAY + 1) }, now), true)
+})
+
+test('an expired pairing is refused and lastSeenAt is not written; 29 days unused still works', async () => {
+  const { deviceAuth } = await modules()
+  const now = new Date()
+  for (const extra of [
+    { createdAt: new Date(now.getTime() - 100 * DAY), lastSeenAt: new Date(now.getTime() - 31 * DAY) },
+    { createdAt: new Date(now.getTime() - 366 * DAY), lastSeenAt: new Date(now.getTime() - 3600_000) },
+    { createdAt: new Date(now.getTime() - 31 * DAY), lastSeenAt: null },
+  ]) {
+    Object.assign(state.devices[0], extra)
+    assert.equal(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`, now), null)
+    assert.equal(state.devices[0].lastSeenAt, extra.lastSeenAt)
+  }
+  Object.assign(state.devices[0], { createdAt: new Date(now.getTime() - 100 * DAY), lastSeenAt: new Date(now.getTime() - 29 * DAY) })
+  assert.ok(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`, now))
+  assert.equal(state.devices[0].lastSeenAt?.getTime(), now.getTime())
+})

@@ -75,6 +75,7 @@ const DELIVERY_SELECT = {
       pushFid: true,
       revokedAt: true,
       createdAt: true,
+      lastSeenAt: true,
       pairedSessionVersion: true,
       pushTypes: { select: { type: true } },
       user: { select: { active: true, role: true, sessionVersion: true, forceLogoutAt: true } },
@@ -83,12 +84,12 @@ const DELIVERY_SELECT = {
 } as const
 
 /** Everything that may have changed between queueing and now. Null: do not send. */
-async function sendable(deliveryId: string) {
+async function sendable(deliveryId: string, now: Date) {
   const delivery = await db.pushDelivery.findUnique({ where: { id: deliveryId }, select: DELIVERY_SELECT })
   if (!delivery) return null
   const { device, event } = delivery
   if (!(await isPushSwitchedOn())) return null
-  if (!device.pushFid || !isDevicePairingLive(device)) return null
+  if (!device.pushFid || !isDevicePairingLive(device, now)) return null
   if (!device.pushTypes.some((t) => t.type === event.type) || !mayReceivePushType(device.user.role, event.type)) return null
   if (event.type === 'OPEN_ACTION') {
     const onBell = await db.notification.count({ where: { id: event.sourceKey, ...bellNotificationWhere(device.userId) } })
@@ -140,7 +141,7 @@ export async function runPushSender(options: { now?: Date; budgetMs?: number } =
     const settle = (data: { status?: string; availableAt?: Date; sentAt?: Date; lastError?: string | null }) =>
       db.pushDelivery.updateMany({ where: { id: row.id, status: 'PENDING', claimToken: claim }, data: { ...data, claimToken: null, claimedAt: null } })
 
-    const current = await sendable(row.id)
+    const current = await sendable(row.id, now)
     if (!current) {
       await settle({ status: 'CANCELLED' })
       result.cancelled++

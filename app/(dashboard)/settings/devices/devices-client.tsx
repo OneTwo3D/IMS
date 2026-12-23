@@ -12,7 +12,10 @@ import { useStepUpReauth, isFreshAuthFailure, type MaybeFreshAuthFailure } from 
 import { ScannerPinForm } from '@/components/profile/scanner-pin'
 import { useFormatDateTime } from '@/components/providers/timezone-provider'
 
-type DeviceRow = { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean }
+type DeviceRow = { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean; expiry: 'active' | 'unused' | 'too_old'; idle: boolean }
+
+// The limits are PAIRING_UNUSED_LIMIT_DAYS and PAIRING_MAX_AGE_DAYS in lib/mobile/device-auth.ts (server-only module).
+const EXPIRY_REASON = { unused: 'Not used for more than 30 days.', too_old: 'Paired more than 365 days ago.' }
 type Pairing = { code: string; qrDataUrl: string; expiresAt: string }
 
 export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; apiEnabled: boolean }) {
@@ -116,7 +119,7 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
             <TableRow>
               <TableHead>Name</TableHead>
               <TableHead>Paired by</TableHead>
-              <TableHead>Last seen</TableHead>
+              <TableHead>Last used</TableHead>
               <TableHead>Status</TableHead>
               <TableHead>Ask for a PIN</TableHead>
               <TableHead />
@@ -131,9 +134,21 @@ export function DevicesClient({ devices, apiEnabled }: { devices: DeviceRow[]; a
                 <TableCell>{device.name}</TableCell>
                 <TableCell>{device.pairedBy}</TableCell>
                 <TableCell>{device.lastSeenAt ? formatDateTime(device.lastSeenAt) : 'Never'}</TableCell>
-                <TableCell>{device.revokedAt ? `Revoked ${formatDateTime(device.revokedAt)}` : 'Active'}</TableCell>
                 <TableCell>
-                  {!device.revokedAt && (
+                  {device.revokedAt ? `Revoked ${formatDateTime(device.revokedAt)}` : device.expiry !== 'active' ? (
+                    <>
+                      <span className="text-destructive">Expired, pair it again</span>
+                      <span className="block text-xs text-muted-foreground">{EXPIRY_REASON[device.expiry]}</span>
+                    </>
+                  ) : (
+                    <>
+                      Active
+                      {device.idle && <span className="block text-xs text-amber-700 dark:text-amber-300">Not used for more than 7 days</span>}
+                    </>
+                  )}
+                </TableCell>
+                <TableCell>
+                  {!device.revokedAt && device.expiry === 'active' && (
                     <Switch
                       aria-label={`Ask for a PIN on ${device.name}`}
                       checked={device.requirePin}

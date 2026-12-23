@@ -8,7 +8,7 @@ import { logActivity } from '@/lib/activity-log'
 import { freshAuthFailureResult, requireAdmin, requireFreshAdmin, requireFreshPermission } from '@/lib/auth/server'
 import { setAuthToken } from '@/lib/auth/token-store'
 import { getPublicAppUrl } from '@/lib/public-app-url'
-import { MOBILE_API_VERSION } from '@/lib/mobile/device-auth'
+import { isPairingIdle, MOBILE_API_VERSION, pairingAgeState, type PairingAgeState } from '@/lib/mobile/device-auth'
 import { validateMobilePin } from '@/lib/mobile/pin-policy'
 import { encodePairingGrant, generatePairingCode, pairingTokenKey, PAIRING_CODE_TTL_MS } from '@/lib/mobile/pairing'
 import { readServiceAccount, SERVICE_ACCOUNT_MESSAGES } from '@/lib/mobile/push/service-account'
@@ -54,13 +54,14 @@ export async function createPairingCode(): Promise<
 }
 
 export async function listMobileDevices(): Promise<
-  { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean }[]
+  { id: string; name: string; pairedBy: string; lastSeenAt: string | null; revokedAt: string | null; requirePin: boolean; expiry: PairingAgeState; idle: boolean }[]
 > {
   await requireAdmin()
   const devices = await db.mobileDevice.findMany({
     orderBy: [{ revokedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
-    select: { id: true, name: true, lastSeenAt: true, revokedAt: true, requirePin: true, user: { select: { name: true } } },
+    select: { id: true, name: true, createdAt: true, lastSeenAt: true, revokedAt: true, requirePin: true, user: { select: { name: true } } },
   })
+  const now = new Date()
   return devices.map((device) => ({
     id: device.id,
     name: device.name,
@@ -68,6 +69,8 @@ export async function listMobileDevices(): Promise<
     lastSeenAt: device.lastSeenAt?.toISOString() ?? null,
     revokedAt: device.revokedAt?.toISOString() ?? null,
     requirePin: device.requirePin,
+    expiry: pairingAgeState(device, now),
+    idle: isPairingIdle(device, now),
   }))
 }
 
