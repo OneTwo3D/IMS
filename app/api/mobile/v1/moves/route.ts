@@ -105,11 +105,12 @@ export const POST = mobileRoute<Record<string, never>, Input>(
         qty: input.qty,
         reasonId: input.reasonId,
         note: input.note,
+        respectHolds: true,
       })
       if (!result.ok) throw refusedByAction(result.message)
       return { requestId, replayed: result.replayed === true }
     }
-    const result = await moveStock(moveInput(input))
+    const result = await moveStock(moveInput(input), { respectHolds: true })
     if (!result.ok) {
       if (result.code === 'conflict') throw requestIdConflict()
       throw refusedByAction(result.message)

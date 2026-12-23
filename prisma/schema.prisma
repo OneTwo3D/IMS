@@ -844,6 +844,7 @@ model Warehouse {
   wmsStockSnapshots     WmsStockSnapshot[]     @relation("WmsStockSnapshotWarehouse")
   wmsStockDiscrepancies WmsStockDiscrepancy[]  @relation("WmsStockDiscrepancyWarehouse")
   wmsReturnsInbox       WmsReturnsInbox[]      @relation("WmsReturnsInboxWarehouse")
+  quarantineHolds       QuarantineHold[]
 
   @@index([code(ops: raw("gin_trgm_ops"))], type: Gin, map: "warehouses_code_trgm_idx")
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "warehouses_name_trgm_idx")
@@ -999,6 +1000,7 @@ model Product {
   wmsStockDiscrepancies WmsStockDiscrepancy[] @relation("WmsStockDiscrepancyProduct")
   hsCodeProposals  HsCodeProposal[]
   wmsReturnsInbox  WmsReturnsInbox[]     @relation("WmsReturnsInboxProduct")
+  quarantineHolds       QuarantineHold[]
 
   @@index([parentId])
   @@index([categoryId])
@@ -3502,6 +3504,28 @@ model StockCountLineSave {
 
   @@index([countId])
   @@map("stock_count_line_saves")
+}
+
+/// A quantity an operator holds in quarantine, with why (handheld scanner). A note: it reserves nothing. Only scanner moves and
+/// write-offs are limited by it (lib/domain/inventory/quarantine-hold-guard.ts). Ending one sets endedAt; rows are kept.
+model QuarantineHold {
+  id          String    @id @default(cuid())
+  productId   String
+  warehouseId String
+  qty         Decimal   @db.Decimal(14, 6)
+  reason      String
+  requestId   String    @unique
+  createdById String
+  createdAt   DateTime  @default(now())
+  endedById   String?
+  endedAt     DateTime?
+
+  product   Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+
+  @@index([warehouseId, productId])
+  @@index([productId])
+  @@map("quarantine_holds")
 }
 
 // ---------------------------------------------------------------------------

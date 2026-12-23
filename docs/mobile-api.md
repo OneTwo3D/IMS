@@ -30,7 +30,7 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again. A request that already committed answers success again, and books nothing more. This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
@@ -41,6 +41,8 @@ A repeated write-off must name the same `reasonId` as the booking; the reason ma
 A repeated `POST /adjustments` must name the same product, warehouse, `fromQty`, `toQty` and `reasonId` (another pair with the same difference is `409`); it answers the booked `toQty`, whatever on-hand is by then. The two figures and the reason are kept in the Activity log, with the same retention limit as a write-off. One `requestId` cannot be both a write-off and a stock change.
 
 A repeated `POST /counts` answers with the count it made (its current `lines` and `counted`), and never makes a second one. A repeated line save answers the same `qty` and `matches` and changes nothing, also when a newer figure was saved since and when the count has been posted or cancelled.
+
+A repeated `POST /quarantine/holds` must name the same `productId`, `qty` and `reason`; it answers the hold it placed, also when that has ended since. It does no follow-up work.
 
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
 
@@ -67,6 +69,9 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /push` | | `PushState`, see [Push notifications](#push-notifications) |
 | `PUT /push` | `{ fid?, on?: { [typeId]: boolean } }` | `PushState` |
 | `POST /push/test` | | `{ sent: true }` |
+| `GET /quarantine` | | `{ warehouse: { id, code, name } \| null, items: QuarantineItem[] }`, see [Quarantine](#quarantine) |
+| `POST /quarantine/holds` | `{ requestId, productId, qty, reason }` | `{ requestId, hold: QuarantineHold }` |
+| `DELETE /quarantine/holds/:id` | | `204` |
 | `GET /counts` | | `{ rollingSize, warehouses: CountWarehouse[], open: CountSummary[] }` |
 | `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
 | `GET /counts/:id` | | `CountDetail` |
@@ -90,6 +95,20 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `POST /counts`: `422 refused` when the warehouse is not one of `warehouses`, or there is nothing to count. `ROLLING` takes `rollingSize` products with stock there (never counted in that warehouse first, then longest ago, then by SKU; "counted" means on a posted count), leaving out products on another open count of the warehouse; starts in one warehouse run one at a time. `WHOLE` takes every stocked product that is not archived. `CHOSEN` starts empty.
 - `PUT /counts/:id/lines/:productId`: `qty` is from 0 to 10,000,000, kept to 4 decimals. It **sets** the figure. A product not on the count is added (`422 refused` if it is archived, a kit, a parent of variants or a non-inventory item; `404` if it does not exist). In the same transaction, under the stock lock, the line is compared with stock on hand and stamped; `matches` says whether they are equal. A new `requestId` always compares again, also with an unchanged figure. A posted or cancelled count is `422 refused`; an unknown count `404`. No stock is booked.
 - In a response `qty` is a decimal string.
+
+## Quarantine
+
+`GET /meta` has `quarantine: { id, code, name } | null`: the single active warehouse of type quarantine that no active external warehouse binding uses, neither as its warehouse nor as its returns warehouse. `null` when there is none or more than one.
+
+- `GET /quarantine` needs the permission `stock_control`; placing and ending a hold need `stock_control.adjust` (the Warehouse role has both). No PIN sign-in. With `quarantine` null it answers `{ warehouse: null, items: [] }`.
+- `items` are the products with stock on hand there, and any with an open hold there (also with nothing left on hand, so that the hold can be ended). Oldest `since` first, `null` last, then by SKU.
+- `since` is when on-hand there last rose from nothing, worked out from the stock movements. `null` when nothing is on hand, or when they do not say: stock that came without a movement, or whose older movements have been removed by data retention.
+- `available` = on hand - reserved - open holds, never below 0. `holds` are the open ones, oldest first.
+- A hold always has `id`, `qty`, `reason`, `at` (ISO 8601) and `by`, in the list and in the answers of `POST /quarantine/holds`, repeats included. `by` is the name of whoever placed it, and `""` when that user no longer exists.
+- `POST /quarantine/holds`: `qty` at least 0.0001, kept to 4 decimals; `reason` 1 to 200 characters after trimming. `422 refused` when `qty` is more than `available` or there is no quarantine warehouse; `404` for an unknown product.
+- `DELETE /quarantine/holds/:id` ends the hold (it is kept as history) and answers `204`, also when it is already ended or unknown.
+
+**What a hold limits.** A hold reserves nothing, and counts only while its warehouse is of type quarantine. A `POST /moves` out of the warehouse, a move or a write-off, is `422 refused` when `qty` is more than on hand - reserved - open holds. The check is made in the booking transaction, under the stock lock that placing a hold takes. A repeat of a move already booked answers as before, whatever is on hold. Nothing else is limited: not the IMS web pages, not transfers or orders, and not `POST /adjustments`. After such a change the holds stay and `available` is 0.
 
 ## Changing a product's stock
 
@@ -173,9 +192,15 @@ type Meta = {
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
   push: boolean
+  quarantine: { id: string; code: string; name: string } | null
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: 'REDUCES' | 'ADDS' | 'BOTH' }[]
 }
+type QuarantineItem = {
+  productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null
+  qty: string; available: string; since: string | null; holds: QuarantineHold[]
+}
+type QuarantineHold = { id: string; qty: string; reason: string; at: string; by: string }
 type CountWarehouse = { id: string; code: string; name: string }
 type CountSummary = {
   id: string; reference: string; warehouse: CountWarehouse; kind: 'ROLLING' | 'WHOLE' | 'CHOSEN'

@@ -106,6 +106,17 @@ After looking a product up, the scanner app can change its stock in one warehous
 - If stock has changed since the scanner showed it (for example a sale), the change is refused with the current figure and nothing is booked. Look the product up again.
 - Stock reserved for orders is treated as in the IMS adjustment form: refused, unless the setting that releases reservations is on.
 
+### Quarantine on the handheld scanner
+
+The scanner app can list what is in the quarantine warehouse, oldest first, move it out or write it off, and put a quantity **on hold** with a reason (for example "waiting for part X"). This needs exactly one active warehouse of type **Quarantine** that is not used by a 3PL connection (neither as its warehouse nor as its returns warehouse).
+
+- A hold can be placed on at most what is neither reserved nor already on hold.
+- A hold is a note with a quantity. It does not reserve stock. It stops only a move or write-off **from the scanner** that would take the held units: end the hold first.
+- The IMS web pages are not limited. If an adjustment, move or transfer there takes held stock, the hold stays on the scanner's list with nothing available, until someone ends it.
+- Changing a product's stock to a new figure from the scanner is a correction of the figure and is not limited by holds either.
+- Holds are shown on the scanner only. Placing and ending one is recorded in the Activity log; the reason is kept with the hold, not in the log. Do not type customer details into it.
+- Placing and ending a hold needs the stock adjust permission.
+
 ### Counting with the handheld scanner
 
 The scanner app can continue any open count of a warehouse that IMS manages itself (active, and not run by a 3PL such as Mintsoft), and can start one: **Rolling**, **Whole location**, or a list you build by scanning (shown here as **Prepared**). It needs the stock adjust permission (Admin, Manager and Warehouse have it) and no PIN sign-in. The scanner is **blind**: it never shows what IMS expects, only whether a saved figure matches, and it cannot post a count. Checking and booking stay on this page.

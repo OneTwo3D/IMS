@@ -38,10 +38,26 @@ export type Meta = {
   stockCounts: true
   /** Notifications are switched on and the sending key is configured (GET/PUT /push). */
   push: boolean
+  /** The quarantine warehouse the IMS runs itself; null when there is none or more than one. */
+  quarantine: CountWarehouse | null
   /** Both [] when the role may not adjust stock. */
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: AdjustmentReasonDirection }[]
 }
+
+export type QuarantineHoldDto = { id: string; qty: string; reason: string; at: string; by: string }
+export type QuarantineItem = {
+  productId: string
+  sku: string
+  name: string
+  barcode: string | null
+  imageUrl: string | null
+  qty: string
+  available: string
+  since: string | null
+  holds: QuarantineHoldDto[]
+}
+export type QuarantineList = { warehouse: CountWarehouse | null; items: QuarantineItem[] }
 
 /** Stock counts are BLIND: no expected quantity, variance, cost or value is in any of these shapes. */
 export type CountWarehouse = { id: string; code: string; name: string }

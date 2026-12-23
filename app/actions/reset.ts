@@ -182,6 +182,7 @@ async function clearTransactionScope(guards: ResetGuards) {
   guards.assertHeld('manufacturing and warehouse ops')
   // Manufacturing / warehouse ops
   await db.productionOrder.deleteMany({})
+  await db.quarantineHold.deleteMany({})
   await db.stockLevel.deleteMany({})
   await db.inventoryTransitSnapshot.deleteMany({})
   await db.stockTransferTransitRevaluation.deleteMany({})

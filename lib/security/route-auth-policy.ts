@@ -79,6 +79,18 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); stock moves and write-offs; a write-off needs the operator PIN session.',
   },
+  '/api/mobile/v1/quarantine': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); the quarantine stock and its holds; needs stock_control.',
+  },
+  '/api/mobile/v1/quarantine/holds': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); puts a quantity on hold; needs stock_control.adjust and books no stock.',
+  },
+  '/api/mobile/v1/quarantine/holds/[id]': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); ends a hold; needs stock_control.adjust and books no stock.',
+  },
   '/api/mobile/v1/counts': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); open stock counts and starting one; needs stock_control.adjust.',

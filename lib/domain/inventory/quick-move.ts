@@ -1,6 +1,8 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
 import { claimRequestId } from '@/lib/domain/inventory/request-claim'
+import { assertNotTakingHeldStock } from '@/lib/domain/inventory/quarantine-hold-guard'
+import { lockStockLevelRow } from '@/lib/cost-layers'
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { enqueueStockSync } from '@/lib/shopping'
 import { allocateBackordersForProducts } from '@/lib/fulfillment/backorder-allocator'
@@ -149,8 +151,15 @@ export async function runQuickMoveFollowUps(move: {
   }
 }
 
-/** `actor.userId` is who the move's activity entry is attributed to. */
-export async function quickMove(input: QuickMoveInput, actor: { userId: string | null } = { userId: null }): Promise<QuickMoveResult> {
+/**
+ * `actor.userId` is who the move's activity entry is attributed to. `respectHolds` (the handheld scanner) refuses a move that would
+ * take units on quarantine hold.
+ */
+export async function quickMove(
+  input: QuickMoveInput,
+  actor: { userId: string | null } = { userId: null },
+  options: { respectHolds?: boolean } = {},
+): Promise<QuickMoveResult> {
   const requestKey = typeof input.requestKey === 'string' ? input.requestKey.trim() : ''
   if (!requestKey) return { ok: false, code: 'refused', message: 'A request key is required.' }
   if (!input.fromWarehouseId || !input.toWarehouseId) return { ok: false, code: 'refused', message: 'Choose both warehouses.' }
@@ -215,6 +224,15 @@ export async function quickMove(input: QuickMoveInput, actor: { userId: string |
           },
           select: { ...TRANSFER_SELECT },
         })
+        // Under the source stock-level lock, which dispatch takes anyway (in this same product order) and a new hold takes too.
+        if (options.respectHolds) {
+          for (const { productId, qty } of lines) {
+            const level = await lockStockLevelRow(tx, productId, input.fromWarehouseId)
+            await assertNotTakingHeldStock(tx, {
+              productId, warehouseId: input.fromWarehouseId, qty, onHand: level.quantity, reserved: level.reservedQty,
+            })
+          }
+        }
         await dispatchTransferInTx(tx, transfer.id)
         await receiveTransferInTx(tx, transfer.id)
         // Commits or rolls back with the move: a repeat writes nothing, so an entry written afterwards could be lost for good.

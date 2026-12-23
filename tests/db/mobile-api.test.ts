@@ -61,7 +61,7 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     const p = await mkProduct('read', { warehouseId: goodsIn.id, qty: 3 })
     const m = await call(meta.GET, device.token)
     assert.equal(m.status, 200)
-    assert.deepEqual(keys(m.body), ['adjustReasons', 'apiVersion', 'device', 'goodsInWarehouseId', 'moveTargets', 'operator', 'pinRequired', 'push', 'scrapReasons', 'serverVersion', 'stockCounts', 'stockWarehouses'])
+    assert.deepEqual(keys(m.body), ['adjustReasons', 'apiVersion', 'device', 'goodsInWarehouseId', 'moveTargets', 'operator', 'pinRequired', 'push', 'quarantine', 'scrapReasons', 'serverVersion', 'stockCounts', 'stockWarehouses'])
     assert.equal(m.body.pinRequired, true)
     assert.equal(m.body.operator, null)
     assert.equal(m.body.goodsInWarehouseId, goodsIn.id)

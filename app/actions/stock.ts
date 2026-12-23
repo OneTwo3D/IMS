@@ -122,6 +122,8 @@ export async function adjustStock(
         tx,
         releaseReservedForRemoval,
         levelChange,
+        // Sent by scrapStock for the handheld scanner; it can only refuse more.
+        respectHolds: formData.get('respectHolds') === 'true',
         productId,
         warehouseId,
         qty: qtyNum,

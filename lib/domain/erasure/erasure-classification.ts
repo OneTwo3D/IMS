@@ -328,3 +328,12 @@ export function classifiedColumns(model: string): string[] {
   const c = ERASURE_CLASSIFICATION[model]
   return c ? [...c.erased, ...c.notPersonal, ...Object.keys(c.retained)] : []
 }
+
+// Holds on quarantine stock (handheld scanner): about a product in a warehouse, with no link to an order or a customer.
+ERASURE_CLASSIFICATION.QuarantineHold = {
+  erased: [],
+  notPersonal: ['requestId', 'createdById', 'endedById'],
+  retained: {
+    reason: 'operator-typed note on why stock is held, kept with the hold history like other operator audit text. That it holds no customer detail is a convention, NOT something IMS checks',
+  },
+}
