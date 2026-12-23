@@ -1676,6 +1676,16 @@ export async function saveProductComponents(
       return { success: false, error: describeComponentGraphEditBlockers(conflict.blockers) }
     }
 
+    // First after the commit, so a failed lookup or log entry below cannot leave the store on the old quantity.
+    // The kits that contain this one are added by the queue itself. A failure here must not report the committed save as failed.
+    if (kitRecipeChanged) {
+      try {
+        await enqueueStockSync([productId], 'IMS_CHANGE')
+      } catch (syncError) {
+        console.error(syncError)
+      }
+    }
+
     const warnings = await findMatchingProductComponentConfigurations(productId, components)
     await logActivity({
       entityType: 'PRODUCT',
@@ -1688,15 +1698,6 @@ export async function saveProductComponents(
         : `Updated BOM/kit components for SKU ${_sku}`,
       metadata: { componentCount: components.length, duplicateComponentMatches: warnings.length, inProgressProductionOrders },
     })
-
-    // The kits that contain this one are added by the queue itself. A failure here must not report the committed save as failed.
-    if (kitRecipeChanged) {
-      try {
-        await enqueueStockSync([productId], 'IMS_CHANGE')
-      } catch (syncError) {
-        console.error(syncError)
-      }
-    }
 
     revalidatePath(`/inventory/${productId}`)
     return { success: true, warnings, inProgressProductionOrders }
