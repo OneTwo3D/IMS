@@ -135,12 +135,16 @@ mock.module('@/lib/db', {
       salesOrder: {
         findMany: async ({ where }: { where: Record<string, unknown> }) => {
           const rows = 'revenueDeferredDate' in where ? salesOrderRows.a1 : salesOrderRows.a2
-          // o3d-o97 r3: the A2 sweep now excludes fully-refunded orders, so the mock has to honour
-          // that predicate — modelling it as "no filter" would make the exclusion untestable and
-          // read as if every row were still a candidate.
-          const refundStatus = where.refundStatus as { not?: string } | undefined
-          if (!refundStatus?.not) return rows
-          return rows.filter((row) => (row as { refundStatus?: string }).refundStatus !== refundStatus.not)
+          // o3d-o97 r3: the A2 sweep excludes a fully-refunded order unless a dispatched shipment is
+          // still waiting to relieve its debit, so the mock has to honour that predicate — modelling it
+          // as "no filter" would make the exclusion untestable and read as if every row were still a
+          // candidate. `awaitingRelief` stands for the query's "unrelieved SHIPPED shipment and no
+          // unresolved allocation basis" arm (run against a real database in the concurrency tests).
+          if (!where.OR) return rows
+          return rows.filter((row) => {
+            const { refundStatus, awaitingRelief } = row as { refundStatus?: string; awaitingRelief?: boolean }
+            return refundStatus !== 'FULL' || awaitingRelief === true
+          })
         },
       },
       shipment: { findMany: async () => shipmentRows },
