@@ -314,13 +314,13 @@ ERASURE_CLASSIFICATION.StorefrontCustomerErasureTombstone = { erased: [], notPer
 ERASURE_CLASSIFICATION.StorefrontOrderErasureObligation = { erased: [], notPersonal: ['connector', 'externalOrderId'], retained: {} }
 
 // Scanner notifications (they point at an order by source key and path only). A title is a document number, a count or a fixed bell
-// title, a body an order total: no name, address, e-mail or free text. Data retention empties the text after 30 days.
+// title, a body an order total (the pairing warning holds a fixed text and a date): no name, address, e-mail or free text. Data retention empties the text after 30 days.
 ERASURE_CLASSIFICATION.PushEvent = {
   erased: [],
   notPersonal: ['type', 'sourceKey', 'path', 'po', 'userId'],
   retained: {
-    title: 'document number, count or the title of a staff bell notification; no customer identity',
-    body: 'the order total on a new order notification, part of the accounting figures that are kept',
+    title: 'document number, count, the title of a staff bell notification or a fixed scanner pairing text; no customer identity',
+    body: 'the order total on a new order notification, part of the accounting figures that are kept; on a pairing warning a fixed text and a date',
   },
 }
 
