@@ -66,11 +66,11 @@ const moveSchema = z.object({
 })
 
 /** Move stock between two of our own warehouses in one step (see lib/domain/inventory/quick-move.ts). */
-export async function moveStock(input: QuickMoveInput): Promise<QuickMoveResult> {
+export async function moveStock(input: QuickMoveInput, options: { respectHolds?: boolean } = {}): Promise<QuickMoveResult> {
   const session = await requirePermission('stock_control.transfer')
   const parsed = moveSchema.safeParse(input)
   if (!parsed.success) return { ok: false, code: 'refused', message: parsed.error.issues[0]?.message ?? 'Invalid move.' }
-  const result = await quickMove(parsed.data, { userId: session.user.id })
+  const result = await quickMove(parsed.data, { userId: session.user.id }, { respectHolds: options.respectHolds === true })
   if (result.ok) {
     revalidatePath('/stock-control/goods-in')
     revalidatePath('/stock-control/transfers')
@@ -92,6 +92,8 @@ const scrapSchema = z.object({
   qty: z.number().finite().positive('Enter a quantity above zero.'),
   reasonId: z.string(),
   note: z.string().max(500).optional(),
+  /** The handheld scanner: units on quarantine hold are not written off. */
+  respectHolds: z.boolean().optional(),
 })
 
 /** Write stock off with a reason. A requestKey removes stock at most once; reused with different content it is refused as a conflict. */
@@ -102,11 +104,12 @@ export async function scrapStock(input: {
   qty: number
   reasonId: string
   note?: string
+  respectHolds?: boolean
 }): Promise<{ ok: true; replayed?: boolean } | { ok: false; code: 'refused'; message: string }> {
   await requirePermission('stock_control.adjust')
   const parsed = scrapSchema.safeParse(input)
   if (!parsed.success) return { ok: false, code: 'refused', message: parsed.error.issues[0]?.message ?? 'Invalid scrap request.' }
-  const { requestKey, productId, warehouseId, qty, reasonId, note } = parsed.data
+  const { requestKey, productId, warehouseId, qty, reasonId, note, respectHolds } = parsed.data
   if (!reasonId.trim()) return { ok: false, code: 'refused', message: 'Choose a reason.' }
   // A request already booked is answered by adjustStock as a replay (or a conflict), whatever has changed since.
   const booked = await db.stockMovement.findUnique({ where: { idempotencyKey: requestOnceStockAdjustmentMovementKey(requestKey) }, select: { id: true } })
@@ -124,6 +127,7 @@ export async function scrapStock(input: {
   if (note?.trim()) formData.set('note', note.trim())
   formData.set('idempotencyToken', requestKey)
   formData.set('idempotencyScope', 'request')
+  if (respectHolds) formData.set('respectHolds', 'true')
 
   const result = await adjustStock({}, formData)
   if (result.success) {

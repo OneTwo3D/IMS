@@ -4,6 +4,7 @@ import { withSavepoint } from '@/lib/db/savepoint'
 import { recordAccountingPostingRefusal, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { accountingPostingKey } from '@/lib/accounting/posting-key'
 import { postingIsOwed, reportPostingNotQueued } from '@/lib/domain/accounting/enqueue-outcome'
+import { assertNotTakingHeldStock } from '@/lib/domain/inventory/quarantine-hold-guard'
 import { cogsEntryDataFromConsumed, consumeFifoLayersStrict, createCostLayer, getAverageUnitCost, getHistoricalAverageUnitCost, lockStockLevelRow } from '@/lib/cost-layers'
 import { assertStockAdjustmentFeasible } from '@/lib/domain/inventory/stock-adjustment-edit'
 import {
@@ -160,6 +161,8 @@ export type ApplyStockAdjustmentInput = {
    * booked. Both figures are stored with the booking, and a repeat must name both.
    */
   levelChange?: StockLevelChange
+  /** A removal may not take units on quarantine hold (the handheld scanner's write-off). */
+  respectHolds?: boolean
 }
 
 export type StockLevelChange = { fromQty: Decimal; toQty: Decimal }
@@ -233,6 +236,7 @@ export async function applyStockAdjustment({
   tokenBooksOnce,
   releaseReservedForRemoval,
   levelChange,
+  respectHolds,
 }: ApplyStockAdjustmentInput): Promise<AppliedStockAdjustment> {
   if (levelChange && !(idempotencyToken && tokenBooksOnce && levelChange.toQty.minus(levelChange.fromQty).equals(qty.toString()))) {
     throw new Error('A stock level change needs a request-once token and qty equal to the new figure minus the old one.')
@@ -406,6 +410,11 @@ export async function applyStockAdjustment({
   if (levelChange && !toDecimal(locked.quantity).equals(levelChange.fromQty)) {
     const warehouseRow = await tx.warehouse.findUnique({ where: { id: warehouseId }, select: { code: true } })
     throw new StockLevelChangedError(warehouseRow?.code ?? warehouseId, toDecimal(locked.quantity), levelChange.fromQty)
+  }
+
+  // Under the same lock a new hold takes, and after the replay check: a booked write-off is answered whatever is on hold now.
+  if (respectHolds && qty < 0) {
+    await assertNotTakingHeldStock(tx, { productId, warehouseId, qty: absQty, onHand: locked.quantity, reserved: locked.reservedQty })
   }
 
   // ig58: pre-flight availability check against the locked row, before any

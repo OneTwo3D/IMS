@@ -147,6 +147,7 @@ export const TABLE_CLASSES: Readonly<Record<string, TableClass>> = {
   shopping_sync_logs: { kind: 'MUST_BE_EMPTY', reason: 'storefront links, logs and webhook events' },
   shopping_tax_rate_mappings: { kind: 'CONFIG_ALLOWED', reason: 'storefront connector tax-rate mapping configuration' },
   shopping_webhook_events: { kind: 'MUST_BE_EMPTY', reason: 'storefront links, logs and webhook events' },
+  quarantine_holds: { kind: 'MUST_BE_EMPTY', reason: 'holds operators put on quarantine stock' },
   stock_count_line_saves: { kind: 'MUST_BE_EMPTY', reason: 'stock counts' },
   stock_count_lines: { kind: 'MUST_BE_EMPTY', reason: 'stock counts' },
   stock_counts: { kind: 'MUST_BE_EMPTY', reason: 'stock counts' },
