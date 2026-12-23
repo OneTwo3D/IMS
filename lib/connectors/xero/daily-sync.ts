@@ -1502,15 +1502,22 @@ export async function recreateMissingDailyBatchLogs(
   const orphanA2Orders = await db.salesOrder.findMany({
     where: {
       inventoryAllocatedDate: journaledDateFilter,
-      // o3d-o97 r3: NEVER rebuild an A2 journal for a fully-refunded order. Group A2's own window
-      // excludes `refundStatus: FULL` permanently, and so does Group B, so a debit re-posted here
-      // has nothing left in IMS that will ever relieve it. The case is now reachable: a refund
-      // that CANNOT account for the A2 debit deliberately keeps the order's A2 stamp so the
-      // standing invariants stay able to report it (see refund-service.ts) — so without this filter
-      // the very orders held open for a human to resolve would be candidates for a fresh,
-      // permanently unrelievable debit. (o3d-o97 r6 closed the other half of that: a CANCELLED log
-      // no longer reads as "no journal" and no longer licenses a rebuild on its own.)
-      refundStatus: { not: 'FULL' },
+      // o3d-o97 r3: never rebuild an A2 journal for a fully-refunded order whose debit nothing will relieve. Group A2's own
+      // window excludes `refundStatus: FULL` permanently, and a refund that CANNOT account for the A2 debit deliberately
+      // keeps the order's A2 stamp so the standing invariants stay able to report it (see refund-service.ts): those are
+      // the orders with `allocationBasisUnresolved` on a live refund, and a fresh debit on one of them would be
+      // permanently unrelievable. (o3d-o97 r6 closed the other half of that: a CANCELLED log no longer reads as "no
+      // journal" and no longer licenses a rebuild on its own.)
+      // The other fully refunded orders that still carry the stamp are the ones kept for Group B: goods left, the full
+      // refund gave back only what never shipped, and Group B relieves the rest (before or after this sweep). Their A2
+      // journal is owed like any other.
+      OR: [
+        { refundStatus: { not: 'FULL' } },
+        {
+          refunds: { none: { deletedAt: null, allocationBasisUnresolved: { not: null } } },
+          shipments: { some: { status: 'SHIPPED', cogsRelievedFromInventoryAt: null } },
+        },
+      ],
     },
     select: {
       id: true,
