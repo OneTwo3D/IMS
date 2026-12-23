@@ -964,3 +964,29 @@ test('backorder filled and part of the pin lost: still reported', { skip }, asyn
     assert.match((result.success && result.accountingWarning) || '', /allocation cost basis/)
   })
 })
+
+// A KIT IS COMPARED IN COMPONENT UNITS, however the warehouse lists it.
+for (const [name, reported, warns] of [
+  ['the 3 kits sent, by kit SKU', { kit: 3 }, false],
+  ['the 3 kits sent, by components', { parts: 3 }, false],
+  ['all 5 kits, by kit SKU', { kit: 5 }, true],
+  ['all 5 kits, by components', { parts: 5 }, true],
+] as const) {
+  test(`despatch of a kit after a chargeback, warehouse reports ${name}: ${warns ? 'a warning' : 'no warning'}`, { skip }, async () => {
+    await threeShipped({ kit: KIT }, async (s) => {
+      // The recipe as allocation pins it on the line.
+      await s.db.salesOrderLine.update({ where: { id: s.lineId }, data: { sku: null, fulfillmentRequirements: { version: 1, productId: s.productId, requirements: s.parts.map((part) => ({ productId: part.productId, factor: String(part.factor) })), graphVersion: 0 } as never } })
+      await s.refund(5, { chargeback: true })
+      const skuOf = async (id: string) => (await s.db.product.findUniqueOrThrow({ where: { id }, select: { sku: true } })).sku
+      const quantities = 'kit' in reported
+        ? [{ sku: await skuOf(s.productId), qty: reported.kit }]
+        : await Promise.all(s.parts.map(async (part) => ({ sku: await skuOf(part.productId), qty: reported.parts * part.factor })))
+      const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+      const outcome = await applyExternalFulfillmentUpdate({ source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED', reportedQuantities: quantities })
+      assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+      const rows = await s.db.activityLog.findMany({ where: { entityId: s.orderId, action: 'external_fulfillment_cancelled_units_check' }, select: { description: true } })
+      assert.equal(rows.length, warns ? 1 : 0, JSON.stringify(rows))
+      if (warns) assert.match(rows[0].description, new RegExp(`2 x ${await skuOf(s.productId)}`), 'named by the product, never the line id')
+    })
+  })
+}

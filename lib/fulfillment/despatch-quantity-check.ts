@@ -135,8 +135,6 @@ type CheckInput = {
   wmsWarehouseId: string | null
   /** The warehouse's despatched units per SKU, or undefined when the connector could not say. */
   wmsQuantities: ReadonlyArray<DespatchQuantity> | undefined
-  /** Compare even when every shipment is already shipped: the question after a despatch was applied, not whether to hold it. */
-  includeShipped?: boolean
 }
 
 type CheckClient = Pick<typeof db, 'shipment' | 'salesOrderLine'> & Partial<Pick<typeof db, 'wmsOrderPushLink' | 'wmsDespatchApplication' | 'wmsOrderPushItem'>>
@@ -187,7 +185,7 @@ export async function findDespatchQuantityMismatch(input: CheckInput, client: Ch
     }),
   ])
   if (shipments.length === 0) return { status: 'NOT_COMPARABLE', reason: 'IMS holds no shipment in the warehouse yet' }
-  if (!input.includeShipped && shipments.every((shipment) => shipment.status === 'SHIPPED')) return { status: 'NOT_COMPARABLE', reason: 'every shipment is already shipped' }
+  if (shipments.every((shipment) => shipment.status === 'SHIPPED')) return { status: 'NOT_COMPARABLE', reason: 'every shipment is already shipped' }
   try {
     if (orderLines.some((line) => lineExpandsBeyondItself(line))) return { status: 'NOT_COMPARABLE', reason: 'the order holds a kit line (the warehouse and IMS list kits in different terms)' }
   } catch (error) {
@@ -226,4 +224,72 @@ export async function findDespatchQuantityMismatch(input: CheckInput, client: Ch
   }
   const mismatches = compareDespatchQuantities(wms, ims, { ignoreSkus })
   return mismatches.length === 0 ? { status: 'MATCH' } : { status: 'MISMATCH', mismatches }
+}
+
+/**
+ * AFTER A DESPATCH WAS APPLIED: do the warehouse's figures show nothing beyond what IMS booked from its warehouse? Unlike
+ * the hold above this reads kits, in component units: a reported component SKU counts as itself and a reported kit SKU is
+ * expanded by the line's pinned recipe. False whenever it cannot be shown (no figures, an unknown SKU, two recipes under
+ * one SKU, an unreadable recipe).
+ */
+export async function despatchReportedNoMoreThanBooked(input: CheckInput, client: CheckClient = db): Promise<boolean> {
+  const wms = (input.wmsQuantities ?? []).filter((item) => item.qty > 0 && normaliseSku(item.sku) !== '')
+  if (wms.length === 0) return false
+  const [shipments, orderLines] = await Promise.all([
+    client.shipment.findMany({
+      where: { orderId: input.orderId, ...(input.wmsWarehouseId ? { warehouseId: input.wmsWarehouseId } : {}) },
+      select: { id: true, status: true, warehouseId: true, shippedAt: true, lines: { select: { productId: true, qty: true, product: { select: { sku: true } } } } },
+    }),
+    client.salesOrderLine.findMany({
+      where: { orderId: input.orderId },
+      select: { id: true, productId: true, sku: true, fulfillmentRequirements: true, product: { select: { type: true, sku: true } } },
+    }),
+  ])
+  const byHand = await handShippedBeforeLastSend(input.orderId, shipments, client)
+  const booked = new Map<string, number>()
+  const leafBySku = new Map<string, string>()
+  for (const shipment of shipments) {
+    for (const line of shipment.lines) {
+      const sku = normaliseSku(line.product?.sku)
+      if (sku) leafBySku.set(sku, line.productId)
+      if (!(shipment.id && byHand.has(shipment.id))) booked.set(line.productId, (booked.get(line.productId) ?? 0) + Number(line.qty))
+    }
+  }
+
+  const recipes = new Map<string, Array<{ productId: string; factor: number }> | null>()
+  const ignored = new Set<string>()
+  for (const line of orderLines) {
+    const skus = [line.sku, line.product?.sku].map(normaliseSku).filter(Boolean)
+    if (!line.productId || line.product?.type === 'NON_INVENTORY' || line.product?.type === 'VARIABLE') {
+      for (const sku of skus) ignored.add(sku)
+      continue
+    }
+    let recipe: Array<{ productId: string; factor: number }>
+    try {
+      const pin = parseFulfillmentRequirementSnapshot(line.fulfillmentRequirements, line.id)
+      if (pin && pin.productId === line.productId) recipe = pin.requirements.map((row) => ({ productId: row.productId, factor: row.factor.toNumber() }))
+      else if (line.product?.type === 'KIT') return false
+      else recipe = [{ productId: line.productId, factor: 1 }]
+    } catch (error) {
+      if (error instanceof FulfillmentRequirementSnapshotError) return false
+      throw error
+    }
+    for (const sku of skus) {
+      const seen = recipes.get(sku)
+      recipes.set(sku, seen === undefined || JSON.stringify(seen) === JSON.stringify(recipe) ? recipe : null)
+    }
+  }
+
+  const reported = new Map<string, number>()
+  for (const item of wms) {
+    const sku = normaliseSku(item.sku)
+    const leaf = leafBySku.get(sku)
+    const recipe = leaf ? [{ productId: leaf, factor: 1 }] : recipes.get(sku)
+    if (!recipe) {
+      if (ignored.has(sku)) continue
+      return false
+    }
+    for (const part of recipe) reported.set(part.productId, (reported.get(part.productId) ?? 0) + item.qty * part.factor)
+  }
+  return [...reported].every(([productId, qty]) => qty <= (booked.get(productId) ?? 0) + EPSILON)
 }

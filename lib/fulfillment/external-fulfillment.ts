@@ -21,7 +21,7 @@ import { isWmsConnectorId, resolveWmsOrderLookupConnector } from '@/lib/connecto
 import { isMixedWarehousePushEnabled } from '@/lib/domain/wms/mixed-scope-flag'
 import { loadMixedScopeForOrder } from '@/lib/domain/wms/mixed-scope-loader'
 import { sameScopeLines, warehouseShipmentsMatchAllocations } from '@/lib/domain/wms/scoped-despatch-checks'
-import { describeDespatchQuantityExit, describeDespatchQuantityMismatch, despatchQuantityMismatchKey, findDespatchQuantityMismatch, type DespatchQuantity, type DespatchQuantityMismatch } from '@/lib/fulfillment/despatch-quantity-check'
+import { describeDespatchQuantityExit, describeDespatchQuantityMismatch, despatchQuantityMismatchKey, despatchReportedNoMoreThanBooked, findDespatchQuantityMismatch, type DespatchQuantity, type DespatchQuantityMismatch } from '@/lib/fulfillment/despatch-quantity-check'
 import { SNAPSHOT_RUNNING_MARK } from '@/lib/domain/sales/despatch-instant'
 
 // A fulfillment update originates from either a storefront (shopping) connector
@@ -1181,7 +1181,7 @@ async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate):
   })
   if (cancelled.length === 0) return
   const [lines, shipped] = await Promise.all([
-    db.salesOrderLine.findMany({ where: { orderId: order.id }, select: { id: true, productId: true, sku: true, qty: true, fulfillmentRequirements: true } }),
+    db.salesOrderLine.findMany({ where: { orderId: order.id }, select: { id: true, productId: true, sku: true, description: true, qty: true, fulfillmentRequirements: true, product: { select: { sku: true, name: true } } } }),
     db.shipmentLine.findMany({ where: { shipment: { orderId: order.id, status: 'SHIPPED' } }, select: { lineId: true, productId: true, qty: true } }),
   ])
   const graph = await loadFulfillmentProductGraph(db, lines.map((line) => line.productId).filter((id): id is string => !!id))
@@ -1193,14 +1193,11 @@ async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate):
   const unbooked = lines.flatMap((line) => {
     const units = cancelled.filter((row) => row.salesOrderLineId === line.id).reduce((sum, row) => sum + Number(row.bookedUnshippedQty), 0)
     const qty = Math.min(units, Number(line.qty) - (coverage.get(line.id) ?? 0))
-    return qty > 1e-6 ? [{ sku: line.sku ?? line.id, qty: Math.round(qty * 10000) / 10000 }] : []
+    return qty > 1e-6 ? [{ sku: line.sku || line.product?.sku || line.product?.name || line.description, qty: Math.round(qty * 10000) / 10000 }] : []
   })
   if (unbooked.length === 0) return
-  if (update.reportedQuantities?.length) {
-    const verdict = await findDespatchQuantityMismatch({ orderId: order.id, wmsWarehouseId: await wmsDespatchWarehouseId(order.id), wmsQuantities: update.reportedQuantities, includeShipped: true })
-    // Proven only when the warehouse reports no more of anything than IMS booked from its warehouse.
-    if (verdict.status === 'MATCH' || (verdict.status === 'MISMATCH' && verdict.mismatches.every((entry) => entry.wmsQty < entry.imsQty))) return
-  }
+  // Proven only when the warehouse reports no more of anything than IMS booked from its warehouse.
+  if (update.reportedQuantities?.length && await despatchReportedNoMoreThanBooked({ orderId: order.id, wmsWarehouseId: await wmsDespatchWarehouseId(order.id), wmsQuantities: update.reportedQuantities })) return
   if (await db.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: order.id, action }, select: { id: true } })) return
   const units = unbooked.map((entry) => `${entry.qty} x ${entry.sku}`).join(', ')
   await logActivity({
