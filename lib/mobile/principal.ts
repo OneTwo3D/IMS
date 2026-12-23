@@ -11,12 +11,36 @@ import type { AuthSession } from '@/lib/auth/session-gates'
  *
  * This module must stay free of imports other than types: `lib/auth/server.ts` and `lib/activity-log.ts` import it.
  */
-const storage = new AsyncLocalStorage<AuthSession>()
+const storage = new AsyncLocalStorage<{ session: AuthSession; scanner: ScannerActor | null }>()
 
-export function runAsMobilePrincipal<T>(session: AuthSession, fn: () => Promise<T>): Promise<T> {
-  return storage.run(session, fn)
+/** What an activity-log entry says about the scanner it came from: `metadata.scanner`. `operator` is false when nobody signed in. */
+export type ScannerActor = { deviceId: string; deviceName: string; operator: boolean }
+
+/** `scanner` may be a DeviceContext as it is: only the id, the name and whether there is an operator are kept. */
+export function runAsMobilePrincipal<T>(
+  session: AuthSession,
+  fn: () => Promise<T>,
+  scanner?: { deviceId: string; deviceName: string; operator: unknown },
+): Promise<T> {
+  const actor = scanner ? { deviceId: scanner.deviceId, deviceName: scanner.deviceName, operator: Boolean(scanner.operator) } : null
+  return storage.run({ session, scanner: actor }, fn)
 }
 
 export function currentMobileSession(): AuthSession | null {
-  return storage.getStore() ?? null
+  return storage.getStore()?.session ?? null
+}
+
+/**
+ * The `data` of an activity-log write with the current scanner added to its metadata. Outside a scanner request it returns
+ * `data` itself. Every write reachable from `/api/mobile/v1` goes through it (lib/activity-log.ts does it for its writers).
+ * Metadata that is not a plain object is kept under `value`.
+ */
+export function withScannerActivity<T>(data: T): T {
+  // T is unconstrained so that the Prisma `create` argument type flows into the object literal at each call.
+  const scanner = storage.getStore()?.scanner
+  if (!scanner) return data
+  const { metadata } = data as { metadata?: unknown }
+  const isObject = typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+  const kept = metadata === undefined || metadata === null ? {} : isObject ? metadata : { value: metadata }
+  return { ...data, metadata: { ...kept, scanner } }
 }

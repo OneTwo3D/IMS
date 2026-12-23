@@ -19,6 +19,7 @@ const state = {
   users: new Map<string, FakeUser>(),
   devices: [] as FakeDevice[],
   activity: [] as Array<{ userId: string | null; action: string }>,
+  written: [] as Array<Record<string, unknown>>,
   cookieSession: null as unknown,
 }
 
@@ -46,7 +47,10 @@ mock.module('@/lib/db', {
         },
       },
       activityLog: {
-        create: async ({ data }: { data: { userId: string | null; action: string } }) => { state.activity.push({ userId: data.userId, action: data.action }) },
+        create: async ({ data }: { data: { userId: string | null; action: string } }) => {
+          state.activity.push({ userId: data.userId, action: data.action })
+          state.written.push(data)
+        },
       },
     },
   },
@@ -82,6 +86,7 @@ async function seed() {
   state.switchOn = true
   state.cookieSession = null
   state.activity = []
+  state.written = []
   state.users = new Map([
     ['admin1', user('admin1', 'ADMIN')],
     ['admin2', user('admin2', 'ADMIN')],
@@ -432,4 +437,38 @@ test('an expired pairing is refused and lastSeenAt is not written; 29 days unuse
   Object.assign(state.devices[0], { createdAt: new Date(now.getTime() - 100 * DAY), lastSeenAt: new Date(now.getTime() - 29 * DAY) })
   assert.ok(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`, now))
   assert.equal(state.devices[0].lastSeenAt?.getTime(), now.getTime())
+})
+
+test('entries written in a scanner request say so in metadata, whatever shape the metadata has; others are unchanged', async () => {
+  const { route, activity, principal } = await modules()
+  const { actorLabel } = await import('@/lib/mobile/scanner-actor')
+  const base = { entityType: 'SYSTEM', action: 'probe', tag: 'system', description: 'probe' } as const
+  const handler = route.mobileRoute({}, async () => {
+    await activity.logActivity(base)
+    await activity.logActivity({ ...base, metadata: { kept: 1 } })
+    await activity.logActivity({ ...base, metadata: ['a', 'b'] })
+    for (const metadata of ['text', 0, false, null]) await (await import('@/lib/db')).db.activityLog.create({ data: principal.withScannerActivity({ ...base, metadata }) as never })
+    return {}
+  })
+  await handler(request(TOKEN_A), noParams)
+  const scanner = { deviceId: 'dev1', deviceName: 'Scanner dev1', operator: false }
+  assert.deepEqual(state.written.map((w) => w.metadata), [
+    { scanner }, { kept: 1, scanner }, { value: ['a', 'b'], scanner }, { value: 'text', scanner }, { value: 0, scanner }, { value: false, scanner }, { scanner },
+  ])
+
+  Object.assign(state.devices[0], { operatorUserId: 'admin1', operatorSessionVersion: 1, operatorSeenAt: new Date() })
+  state.written = []
+  await handler(request(TOKEN_A), noParams)
+  assert.deepEqual(state.written[0].metadata, { scanner: { ...scanner, operator: true } })
+
+  const data = { ...base, metadata: { kept: 1 } }
+  assert.equal(principal.withScannerActivity(data), data, 'outside a scanner request the object itself')
+  state.written = []
+  await activity.logActivity({ ...base, userId: 'admin1' })
+  assert.equal(state.written[0].metadata, undefined)
+
+  assert.equal(actorLabel('Jan', { scanner }), 'Jan (scanner Scanner dev1, nobody signed in)')
+  assert.equal(actorLabel('Jan', { scanner: { ...scanner, operator: true } }), 'Jan (scanner Scanner dev1)')
+  assert.equal(actorLabel('Jan', ['a']), 'Jan')
+  assert.equal(actorLabel(null, null), 'System')
 })

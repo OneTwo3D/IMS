@@ -2,6 +2,7 @@
  * Generic accounting facade — core code imports ONLY from here, never from connector modules.
  */
 
+import { withScannerActivity } from '@/lib/mobile/principal'
 import { handPostStepFor, MARK_REMEDY_TAIL, withHandPostSafety } from '@/lib/domain/accounting/hand-post-instruction'
 import { createAccountingSyncLogRow, HeldShadowOccupiedError } from '@/lib/domain/accounting/sync-log-row'
 import type { AccountingSyncType, Prisma } from '@/app/generated/prisma/client'
@@ -1721,7 +1722,7 @@ export async function queueAccountingSyncTx(
       // is paid only on the asserted path.
       if (verdict.asserted) {
         await tx.activityLog.create({
-          data: {
+          data: withScannerActivity({
             entityType: 'SYSTEM',
             action: 'accounting_enqueue_suppressed_by_operator_assertion',
             tag: 'accounting',
@@ -1731,7 +1732,7 @@ export async function queueAccountingSyncTx(
               syncLogId: verdict.syncLogId,
               ...(verdict.externalTransactionId ? { externalTransactionId: verdict.externalTransactionId } : {}),
             }),
-          },
+          }),
         })
       }
       return answer({ queued: true, reason: 'already-queued' }, context.connector)
@@ -1741,13 +1742,13 @@ export async function queueAccountingSyncTx(
       // stays owed, nothing is raised, and the operator hand-posts and marks it handled. Written
       // through `tx` and NOT swallowed, for the same reason as the unresolved refusal below.
       await tx.activityLog.create({
-        data: {
+        data: withScannerActivity({
           entityType: 'SYSTEM',
           action: 'accounting_enqueue_refused_asserted_not_posted',
           tag: 'accounting',
           level: 'WARNING',
           description: describeBlockedPriorAttempt({ ...params, syncLogId: verdict.syncLogId }),
-        },
+        }),
       })
       return answer({ queued: false, reason: 'refused' }, context.connector, {
         reason: 'asserted_not_posted_prior_attempt',
@@ -1771,13 +1772,13 @@ export async function queueAccountingSyncTx(
       // CALLER's transaction, and continuing on an aborted transaction turns a refusal the caller
       // could act on into a commit failure it cannot explain. Let it throw.
       await tx.activityLog.create({
-        data: {
+        data: withScannerActivity({
           entityType: 'SYSTEM',
           action: 'accounting_enqueue_refused_unresolved_attempt',
           tag: 'accounting',
           level: 'WARNING',
           description: describeUnresolvedPriorAttempt({ ...params, syncLogId: verdict.syncLogId }),
-        },
+        }),
       })
       return answer({ queued: false, reason: 'refused' }, context.connector, {
         reason: 'unresolved_prior_attempt',
@@ -1867,26 +1868,26 @@ export async function queueAccountingSyncTx(
       currency: baseCurrency,
       status: 'PENDING',
     }).catch((mirrorError: unknown) => tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'SYSTEM',
         action: 'accounting_event_mirror_error',
         tag: 'sync',
         level: 'WARNING',
         description: `Accounting sync entry ${log.id} was queued but accounting event mirroring failed: ${String(mirrorError)}`,
-      },
+      }),
     }).then(() => undefined))
     return answer({ queued: true }, context.connector)
   } catch (error) {
     if (error instanceof HeldShadowOccupiedError) {
       // REFUSED, not decided: the posting is still owed to nobody in IMS (the incumbent owns it) and NOTHING was written or sent.
       await tx.activityLog.create({
-        data: {
+        data: withScannerActivity({
           entityType: 'SYSTEM',
           action: 'accounting_enqueue_refused_held_shadow',
           tag: 'accounting',
           level: 'WARNING',
           description: describeHeldShadowOccupied({ ...params, syncLogId: error.priorShadowSyncLogId }),
-        },
+        }),
       })
       // The operator is told to hand-post and mark the posting handled, so there must be an inbox row to mark: recorded whether or not the caller asked
       // for outstanding refusals (one row per posting key).

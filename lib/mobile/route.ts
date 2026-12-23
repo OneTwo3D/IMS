@@ -147,7 +147,7 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
         if (write) {
           input = write.parse(await readMobileJson(req, write.maxBytes), params)
           const gate = { writesAllowed: !off && !pinMissing(input) }
-          findCommitted = () => runAsMobilePrincipal(ctx.session, () => write.committed(input, ctx, params, gate))
+          findCommitted = () => runAsMobilePrincipal(ctx.session, () => write.committed(input, ctx, params, gate), ctx)
           const earlier = await findCommitted()
           if (earlier !== null) return respond(earlier)
         }
@@ -163,7 +163,7 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
       }
 
       try {
-        return respond(await runAsMobilePrincipal(ctx.session, () => handler(req, ctx, params, input)))
+        return respond(await runAsMobilePrincipal(ctx.session, () => handler(req, ctx, params, input), ctx))
       } catch (error) {
         const committed = findCommitted ? await findCommitted() : null
         if (committed !== null) return respond(committed)
