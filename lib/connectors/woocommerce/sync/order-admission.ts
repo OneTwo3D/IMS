@@ -359,6 +359,15 @@ export async function recordWcOrderAdmissionRefusal(
     // Not `|| ''`: an absent field and a blank one are the SAME refusal but not the same message,
     // and this is the one record that can still tell them apart.
     const statedCurrency = typeof wcOrder.currency === 'string' ? wcOrder.currency : ''
+    // A GUARD BLOCK IS NOT REPLACED BY THE STATUS SELECTION. An order refused for its coupons or totals that is later merely outside "Import order statuses" (completed, for
+    // one) still needs the manual import the row describes: the reason, the guard's sentence and the manual-import note stay, so the row stays on Sync > Exceptions, stays
+    // linkable and does not expire. Admission is not changed by this; only what the row says.
+    const keptBlock = reason === 'status_not_admitted' && previous?.reason === 'coupon_refused' ? previous : null
+    if (keptBlock) {
+      reason = keptBlock.reason
+      detail = keptBlock.detail ?? ''
+      manualImport = keptBlock.manualImport
+    }
     const payload: WcAdmissionRefusalPayload = {
       queue: WC_ADMISSION_REFUSAL_QUEUE,
       reason,
@@ -380,7 +389,8 @@ export async function recordWcOrderAdmissionRefusal(
       entityType: 'SalesOrder',
       externalId: externalOrderId,
       payload: JSON.parse(JSON.stringify(payload)) as Prisma.InputJsonValue,
-      errorMessage: refusalDescription(reason, payload.status, configured, statedCurrency, detail, manualImport),
+      errorMessage: refusalDescription(reason, payload.status, configured, statedCurrency, detail, manualImport)
+        + (keptBlock ? ` Since that refusal the order's status "${payload.status}" is not in the "Import order statuses" selection, so it is not being re-imported.` : ''),
       syncedAt: null,
     }
     if (existing) await db.shoppingSyncLog.update({ where: { id: existing.id }, data })

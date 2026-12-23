@@ -417,6 +417,37 @@ test('re-refusing the same order updates its row instead of growing the queue', 
   assert.equal(payload.externalOrderId, '305')
 })
 
+test('a coupon refusal is not overwritten by the status selection: the row keeps its note, does not expire and resolves when the order imports', async () => {
+  reset()
+  const { recordWcOrderAdmissionRefusal } = await import('@/lib/connectors/woocommerce/sync/order-admission')
+  const note = { difference: '-0.03', tolerance: '0.015', currency: 'GBP' } as never
+  await recordWcOrderAdmissionRefusal(wcOrder(320, 'processing'), 'coupon_refused', ['processing'], 'The totals do not reconcile.', note)
+  const row = queued()[0]
+  const longAgo = new Date(Date.now() - 400 * 86_400_000).toISOString()
+  row.payload = { ...(row.payload as object), refusedAt: longAgo }
+
+  // The order is completed in the shop; the recheck refuses it for its status.
+  assert.equal((await importOrder(wcOrder(320, 'completed'))).skipped, 'status_not_admitted', 'admission is unchanged')
+  store.live.set('320', 'completed')
+  const result = await drain()
+
+  assert.equal(result.retired, 0, 'it does not expire')
+  assert.equal(queued().length, 1)
+  const payload = queued()[0].payload as Record<string, unknown>
+  assert.equal(payload.reason, 'coupon_refused')
+  assert.equal(payload.detail, 'The totals do not reconcile.')
+  assert.deepEqual(payload.manualImport, note, 'still linkable')
+  assert.equal(payload.status, 'completed')
+  assert.equal(payload.refusedAt, longAgo)
+  assert.match(String(queued()[0].errorMessage), /"completed" is not in the "Import order statuses" selection/)
+
+  // Selecting the status admits it, and the row resolves.
+  store.statusMappings = [...store.statusMappings, { externalStatus: 'completed', imsStatus: 'PROCESSING' }]
+  store.settings.set('wc_sync_order_statuses', JSON.stringify(['processing', 'completed']))
+  await drain()
+  assert.equal(queued().length, 0)
+})
+
 // --- the interleave the pivot read cannot see ------------------------------------------------
 
 /**
