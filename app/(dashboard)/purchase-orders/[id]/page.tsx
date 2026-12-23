@@ -126,13 +126,16 @@ export default async function PurchaseOrderDetailPage({ params }: Props) {
         <h1 className="text-2xl font-semibold font-mono">{po.reference}</h1>
       </div>
       <PoDetailClient po={po} suppliers={suppliers} lineProducts={lineProducts} warehouses={warehouses} currencies={currencies} taxRates={taxRates} purchaseUnits={purchaseUnits} carriers={carriers} companyHomeCountry={organisation?.country ?? null} showMargin={showMargin} accountingAvailable={accountingAvailable} accountingBillUrlTemplate={billUrlTemplate ?? accountingSettings.billUrlTemplate} wmsAsnState={wmsAsnState} rejectedAccountingSyncs={rejectedAccountingSyncs} overBilling={overBilling} prepaidReconciliation={prepaidReconciliation} poEmailEnabled={poEmailEnabled} supplierSkus={supplierSkus} canEditLineNotes={!!session && hasPermission(session.user.role, 'purchasing.create')} canApprove={!!session && hasPermission(session.user.role, 'purchasing.approve')} canCreate={!!session && hasPermission(session.user.role, 'purchasing.create')} canInvoice={!!session && hasPermission(session.user.role, 'purchasing.invoice')} isAdmin={session?.user.role === 'ADMIN'} currentUserId={session?.user.id} billDeleteStates={billDeleteStates} billUnitPrefillForeign={billUnitPrefillForeign} />
-      {showPrepaymentFx && (
-        <PoPrepaymentFxCard poId={po.id} poReference={po.reference} currency={po.currency} baseCurrency={baseCurrency} fx={prepaymentFx} canRead={!!session && hasPermission(session.user.role, 'purchasing.invoice')} />
-      )}
-      <PoPegsCard pegs={pegs} lineLabels={pegLineLabels} />
-      {canViewAttachments && (
-        <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} uploadCategories={session ? uploadableOrderAttachmentCategories(session.user.role, 'purchase') : []} />
-      )}
+      {/* Same readable width as the text blocks above; the order lines are what use the full width. */}
+      <div className="max-w-6xl space-y-4">
+        {showPrepaymentFx && (
+          <PoPrepaymentFxCard poId={po.id} poReference={po.reference} currency={po.currency} baseCurrency={baseCurrency} fx={prepaymentFx} canRead={!!session && hasPermission(session.user.role, 'purchasing.invoice')} />
+        )}
+        <PoPegsCard pegs={pegs} lineLabels={pegLineLabels} />
+        {canViewAttachments && (
+          <OrderAttachmentsCard kind="purchase" orderId={po.id} attachments={attachments} canEdit={canEditAttachments} uploadCategories={session ? uploadableOrderAttachmentCategories(session.user.role, 'purchase') : []} />
+        )}
+      </div>
     </div>
   )
 }
