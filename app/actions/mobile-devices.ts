@@ -82,7 +82,7 @@ export async function revokeMobileDevice(id: string): Promise<{ ok: boolean } | 
       await db.$transaction([
         db.mobileDevice.update({
           where: { id },
-          data: { revokedAt: new Date(), operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null, pushToken: null },
+          data: { revokedAt: new Date(), operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null, pushFid: null },
         }),
         db.pushDelivery.deleteMany({ where: { deviceId: id, status: 'PENDING' } }),
         db.mobileDevicePushType.deleteMany({ where: { deviceId: id } }),

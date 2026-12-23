@@ -511,12 +511,12 @@ export const REQUEST_ID_CLAIM_LOCK_NAMESPACE = 411_220_894
 export const STOCK_COUNT_START_LOCK_NAMESPACE = 411_220_897
 
 /**
- * Moving a push token to a scanner (lib/mobile/push/state.ts), one mover per token. The second int is `hashtext` of the token.
+ * Moving a push address (Firebase Installation ID) to a scanner (lib/mobile/push/state.ts), one mover per FID. The second int is its `hashtext`.
  */
-export const PUSH_TOKEN_LOCK_NAMESPACE = 411_220_898
+export const PUSH_FID_LOCK_NAMESPACE = 411_220_898
 
 export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
-  PUSH_TOKEN_LOCK_NAMESPACE,
+  PUSH_FID_LOCK_NAMESPACE,
   STOCK_COUNT_START_LOCK_NAMESPACE,
   PRODUCT_BARCODE_LOCK_NAMESPACE,
   REQUEST_ID_CLAIM_LOCK_NAMESPACE,

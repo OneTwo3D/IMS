@@ -97,7 +97,7 @@ test('scanner push notifications', { skip }, async (t) => {
 
   const scanner = await mkDevice({ role: 'WAREHOUSE' })
   const other = await mkDevice({ role: 'ADMIN' })
-  const FCM_TOKEN = `fcm-${randomUUID()}`
+  const FID = `fid-${randomUUID()}`
 
   await t.test('switched off: routes refuse, meta says false, nothing is recorded', async () => {
     await mkOrder()
@@ -113,7 +113,7 @@ test('scanner push notifications', { skip }, async (t) => {
 
   await pushOn(true)
 
-  await t.test('meta and state; an unknown type changes nothing; the token is never returned', async () => {
+  await t.test('meta and state; an unknown type changes nothing; the FID is never returned', async () => {
     assert.equal((await call(meta.GET, scanner.token)).body.push, true)
     const key = process.env.FCM_SERVICE_ACCOUNT_JSON
     process.env.FCM_SERVICE_ACCOUNT_JSON = 'not json'
@@ -122,32 +122,32 @@ test('scanner push notifications', { skip }, async (t) => {
     process.env.FCM_SERVICE_ACCOUNT_JSON = key
 
     const before = await call(push.GET, scanner.token)
-    assert.equal(before.body.hasToken, false)
+    assert.equal(before.body.registered, false)
     assert.deepEqual(before.body.types.map((x: any) => [x.id, x.on]), [['NEW_ORDER', false], ['OPEN_ACTION', false], ['PO_BOOKED_IN', false], ['RETURN_REQUEST', false]])
 
-    const bad = await put(scanner.token, { token: FCM_TOKEN, on: { NEW_ORDER: true, PARCEL: true } })
+    const bad = await put(scanner.token, { fid: FID, on: { NEW_ORDER: true, PARCEL: true } })
     assert.equal(bad.status, 422)
-    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushToken, null)
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushFid, null)
     assert.equal(await db.mobileDevicePushType.count({ where: { deviceId: scanner.deviceId } }), 0)
 
-    const good = await put(scanner.token, { token: FCM_TOKEN, on: allOn })
+    const good = await put(scanner.token, { fid: FID, on: allOn })
     assert.equal(good.status, 200)
-    assert.equal(good.body.hasToken, true)
-    assert.ok(!JSON.stringify(good.body).includes(FCM_TOKEN))
-    assert.equal((await put(scanner.token, { token: 'x'.repeat(4097) })).status, 400)
+    assert.equal(good.body.registered, true)
+    assert.ok(!JSON.stringify(good.body).includes(FID))
+    assert.equal((await put(scanner.token, { fid: 'x'.repeat(4097) })).status, 400)
   })
 
-  await t.test('a token held by another device record moves here, and its queue ends', async () => {
+  await t.test('an FID held by another device record moves here, and its queue ends', async () => {
     const shared = `fcm-shared-${randomUUID()}`
-    await put(other.token, { token: shared })
+    await put(other.token, { fid: shared })
     const event = await db.pushEvent.create({ data: { type: 'NEW_ORDER', sourceKey: `${run}-moved`, title: 't', occurredAt: new Date() } })
     await db.pushDelivery.create({ data: { eventId: event.id, deviceId: other.deviceId } })
-    await put(scanner.token, { token: shared })
-    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: other.deviceId } })).pushToken, null)
-    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushToken, shared)
+    await put(scanner.token, { fid: shared })
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: other.deviceId } })).pushFid, null)
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushFid, shared)
     assert.equal((await deliveriesFor(`${run}-moved`))[0]!.status, 'CANCELLED')
-    await put(scanner.token, { token: FCM_TOKEN })
-    await put(other.token, { token: `fcm-other-${randomUUID()}`, on: allOn })
+    await put(scanner.token, { fid: FID })
+    await put(other.token, { fid: `fid-other-${randomUUID()}`, on: allOn })
   })
 
   const old = await mkOrder()
@@ -311,7 +311,8 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.equal(result.sent, 1)
     const [sent] = google.sent
     assert.equal(sent!.authorization, 'Bearer access-token')
-    assert.equal(sent!.message.token, FCM_TOKEN)
+    assert.equal(sent!.message.fid, FID)
+    assert.equal('token' in sent!.message, false)
     assert.equal(sent!.message.notification, undefined)
     assert.equal(sent!.message.android.priority, 'HIGH')
     const ttl = Number(sent!.message.android.ttl.replace('s', ''))
@@ -357,26 +358,26 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.equal((await send()).sent, 1)
   })
 
-  await t.test('UNREGISTERED clears the token and ends the queue, unless the token was replaced meanwhile', async () => {
+  await t.test('UNREGISTERED clears the FID and ends the queue, unless it was replaced meanwhile', async () => {
     const replaced = await queueOne()
     const next = `fcm-next-${randomUUID()}`
     google.replies.push(async () => {
-      await db.mobileDevice.update({ where: { id: scanner.deviceId }, data: { pushToken: next } })
+      await db.mobileDevice.update({ where: { id: scanner.deviceId }, data: { pushFid: next } })
       return fcmError(404, 'NOT_FOUND', 'UNREGISTERED')()
     })
     await send()
-    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushToken, next)
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushFid, next)
     assert.equal((await delivery(replaced.deliveryId)).status, 'PENDING')
     await send()
-    assert.equal(google.sent.at(-1)!.message.token, next)
+    assert.equal(google.sent.at(-1)!.message.fid, next)
 
     const gone = await queueOne()
     google.replies.push(fcmError(404, 'NOT_FOUND', 'UNREGISTERED'))
     const result = await send()
     assert.equal(result.unregistered, 1)
-    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushToken, null)
+    assert.equal((await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId } })).pushFid, null)
     assert.equal((await delivery(gone.deliveryId)).status, 'FAILED')
-    await put(scanner.token, { token: FCM_TOKEN })
+    await put(scanner.token, { fid: FID })
   })
 
   await t.test('another 4xx fails for good; 401 keeps the queue and warns once', async () => {
@@ -441,12 +442,12 @@ test('scanner push notifications', { skip }, async (t) => {
     google.replies.push(fcmError(400, 'INVALID_ARGUMENT'))
     const refused = await call(pushTest.POST, scanner.token, { method: 'POST', body: {} })
     assert.equal(refused.status, 422)
-    assert.ok(!JSON.stringify(refused.body).includes(FCM_TOKEN) && !JSON.stringify(refused.body).includes('secret-detail'))
+    assert.ok(!JSON.stringify(refused.body).includes(FID) && !JSON.stringify(refused.body).includes('secret-detail'))
     for (let i = 0; i < 3; i++) await call(pushTest.POST, scanner.token, { method: 'POST', body: {} })
     assert.equal((await call(pushTest.POST, scanner.token, { method: 'POST', body: {} })).status, 429)
   })
 
-  await t.test('revoking a scanner deletes its token, switches and queue', async () => {
+  await t.test('revoking a scanner deletes its FID, switches and queue', async () => {
     const queued = await queueOne()
     web.session = {
       user: { id: other.user.id, email: other.user.email, name: other.user.name, role: 'ADMIN', supplierId: null, totpEnabled: false, totpVerified: true, sessionVersion: 1, sessionAuthTime: Math.floor(Date.now() / 1000) },
@@ -454,7 +455,7 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.deepEqual(await actions.revokeMobileDevice(scanner.deviceId), { ok: true })
     web.session = null
     const device = await db.mobileDevice.findUniqueOrThrow({ where: { id: scanner.deviceId }, include: { pushTypes: true } })
-    assert.equal(device.pushToken, null)
+    assert.equal(device.pushFid, null)
     assert.equal(device.pushTypes.length, 0)
     assert.equal(await db.pushDelivery.count({ where: { id: queued.deliveryId } }), 0)
   })

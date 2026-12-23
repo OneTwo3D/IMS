@@ -450,8 +450,9 @@ model MobileDevice {
   /// "Ask for a PIN". Off: no operator sign-in is asked for or honoured; the device keeps its capped role.
   requirePin             Boolean   @default(true) @map("require_pin")
   createdAt              DateTime  @default(now()) @map("created_at")
-  /// Firebase Cloud Messaging address of this scanner. A credential: never logged or returned. Null while the app has sent none.
-  pushToken              String?   @unique @map("push_token")
+  /// Firebase Installation ID (FID) of this scanner, where its messages go. A credential: never logged or returned. Null while the
+  /// app has sent none. The column keeps the name of the registration token that Google replaced with it.
+  pushFid                String?   @unique @map("push_token")
 
   pushTypes      MobileDevicePushType[]
   pushDeliveries PushDelivery[]

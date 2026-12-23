@@ -65,7 +65,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
 | `GET /push` | | `PushState`, see [Push notifications](#push-notifications) |
-| `PUT /push` | `{ token?, on?: { [typeId]: boolean } }` | `PushState` |
+| `PUT /push` | `{ fid?, on?: { [typeId]: boolean } }` | `PushState` |
 | `POST /push/test` | | `{ sent: true }` |
 | `GET /counts` | | `{ rollingSize, warehouses: CountWarehouse[], open: CountSummary[] }` |
 | `POST /counts` | `{ requestId, warehouseId, kind: "ROLLING" \| "WHOLE" \| "CHOSEN" }` | `{ requestId, count: CountSummary }` |
@@ -108,13 +108,13 @@ Off by default. `GET /meta` has `push: true` when the API is on, **Send notifica
 
 ```ts
 type PushState = {
-  hasToken: boolean  // the IMS holds an address for this scanner; the token itself is never returned
+  registered: boolean  // the IMS holds an address for this scanner; the address itself is never returned
   types: { id: string; name: string; hint: string; on: boolean }[]
 }
 ```
 
 - The types, in order, are `NEW_ORDER`, `OPEN_ACTION`, `PO_BOOKED_IN` and `RETURN_REQUEST`; only those the person who paired the scanner may see are listed. All are off at first.
-- `PUT /push` changes only what it names, so it can be repeated. An unknown type id is `422 refused` and nothing changes. `token` is the Firebase registration token, at most 4096 characters; a token held by another device record moves to this one. A type receives only what happens after it was switched on.
+- `PUT /push` changes only what it names, so it can be repeated. An unknown type id is `422 refused` and nothing changes. `fid` is the Firebase Installation ID, an opaque string of at most 4096 characters (Google has deprecated registration tokens; they do not work here); one held by another device record moves to this one. Sending the same one again is normal. A type receives only what happens after it was switched on.
 - `POST /push/test` sends a `TEST` message at once. `422 refused` says in plain words why not; `429` after 5 in a minute.
 
 **The message** is FCM HTTP v1, `data` only (no `notification` block), every value a string, `android.priority` `HIGH`, `android.ttl` what is left of the 6 hours after which an event is dropped:
