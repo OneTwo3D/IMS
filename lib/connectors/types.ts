@@ -265,6 +265,11 @@ export type InvoiceData = {
    * so the document's total equals it (bounded by the reconciliation tolerance). Not part of the document's posting key. Absent = no such line.
    */
   orderTotal?: number
+  /**
+   * The document MUST total `orderTotal` (a WooCommerce order accepted on the rounding allowance): when the connector cannot establish or post the difference, it refuses the
+   * document instead of posting it at its own figure.
+   */
+  orderTotalRequired?: boolean
   reference?: string
   /**
    * The SHAPE this sales invoice was built in (lib/domain/accounting/coupon-discount-shape.ts). When true, a line's per-line discount is NOT netted into the line: the line is sent at

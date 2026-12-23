@@ -518,6 +518,8 @@ export type WcCouponPlan = {
   /** Store credit, GROSS, in the order currency: a payment against the invoice. Zero when none. */
   storeCreditForeign: Decimal
   storeCreditCodes: string[]
+  /** Each store-credit coupon line's own gross: the reconciliation reasons over the SMALLEST of them. */
+  storeCreditAmounts: Decimal[]
   refusal: WcCouponPlanRefusal | null
 }
 
@@ -560,6 +562,7 @@ export function planWcOrderCoupons(input: {
     unallocated,
     storeCreditForeign: storeCredit,
     storeCreditCodes: classified.lines.filter((l) => l.kind === 'STORE_CREDIT').map((l) => l.code),
+    storeCreditAmounts: classified.lines.filter((l) => l.kind === 'STORE_CREDIT').map((l) => addMoney(l.net, l.tax)),
     refusal: null,
   }
 
@@ -590,6 +593,17 @@ export function planWcOrderCoupons(input: {
   return plan
 }
 
+/** The most a rounding difference may be, whatever the line count, in minor units. */
+export const WC_ROUNDING_ALLOWANCE_CAP_MINOR_UNITS = 3
+/** With store credit, a difference beyond the storage tolerance is rounding only when the SMALLEST credit is at least this many times it. */
+export const WC_ROUNDING_CREDIT_TO_GAP_RATIO = 10
+
+/** How many of the order's amounts WooCommerce rounded on their own: the goods, fee and shipping lines that carry money. */
+export function countWcRoundedComponents(order: Pick<WcFullOrder, 'line_items' | 'fee_lines' | 'shipping_lines'>): number {
+  const lines: Array<{ total?: unknown; total_tax?: unknown }> = [...(order.line_items ?? []), ...(order.fee_lines ?? []), ...(order.shipping_lines ?? [])]
+  return lines.filter((l) => !(parseMoney(l.total)?.isZero() ?? true) || !(parseMoney(l.total_tax)?.isZero() ?? true)).length
+}
+
 /**
  * The reconciliation that PROVES a store-credit order's credit really is unallocated: the lines, tax
  * and shipping, less any genuine order-level discount, less the credit, must equal what WooCommerce
@@ -610,14 +624,18 @@ export function checkWcStoreCreditReconciles(input: {
    * see) fails; a higher total is not credit-shaped and is left to the existing document checks.
    */
   shortfallOnly?: boolean
-}): { ok: true } | { ok: false; difference: Decimal; tolerance: Decimal } {
+  /** `countWcRoundedComponents(order)`. Absent: no rounding allowance, only the storage tolerance. */
+  componentCount?: number
+  /** The smallest individual store credit on the order. Absent on a credit order: no rounding allowance. */
+  smallestStoreCreditForeign?: Decimal
+}): { ok: true; rounded: boolean } | { ok: false; difference: Decimal; tolerance: Decimal } {
   const expected = input.subtotalForeign
     .add(input.taxForeign)
     .add(input.shippingForeign)
     .sub(input.orderLevelDiscountForeign)
     .sub(input.storeCreditForeign)
   const difference = roundQuantity(expected.sub(input.orderTotalForeign), 4)
-  // EXACT, to well below one minor unit. The tolerance is a QUARTER of a minor unit and strict, which only
+  // EXACT, to well below one minor unit, EXCEPT for the bounded rounding allowance below. The tolerance is a QUARTER of a minor unit and strict, which only
   // absorbs the four-decimal storage of the figures: every figure here is a sum of amounts WooCommerce itself
   // rounded to the currency's minor unit, so honest data reconciles to the digit. Any allowance of a whole
   // minor unit could not be told apart from a credit of one or two minor units that is ALSO already in the
@@ -632,7 +650,22 @@ export function checkWcStoreCreditReconciles(input: {
   const tolerance = taxUnrounded ? minorUnit.div(2) : minorUnit.div(4)
   const gap = input.shortfallOnly ? difference : difference.abs()
   const within = taxUnrounded ? gap.lte(tolerance) : gap.lt(tolerance)
-  return within ? { ok: true } : { ok: false, difference, tolerance }
+  if (within && !difference.abs().gt(tolerance)) return { ok: true, rounded: false }
+  // THE ROUNDING ALLOWANCE. WooCommerce rounds each line on its own and the total on its own, so honest orders can be a few minor units out: half a minor unit per rounded
+  // component, at most WC_ROUNDING_ALLOWANCE_CAP_MINOR_UNITS, never less than the storage tolerance. With store credit it applies only when the smallest credit is far larger
+  // than the difference: a credit counted twice leaves a difference about the size of that credit, so a tiny credit stays exact. An order accepted this way is marked
+  // (`rounded`): its accounting document must be made to total the order total.
+  const halves = toDecimal(Math.min(input.componentCount ?? 0, WC_ROUNDING_ALLOWANCE_CAP_MINOR_UNITS * 2))
+  const byComponents = minorUnit.mul(halves).div(2)
+  const allowance = byComponents.gt(tolerance) ? byComponents : tolerance
+  const smallest = input.smallestStoreCreditForeign
+  const creditAllows = !input.storeCreditForeign.gt(0)
+    || (smallest !== undefined && smallest.gt(0) && smallest.gte(difference.abs().mul(WC_ROUNDING_CREDIT_TO_GAP_RATIO)))
+  const allowed = creditAllows ? allowance : tolerance
+  if (byComponents.gt(tolerance) && creditAllows && difference.abs().lte(allowance)) return { ok: true, rounded: true }
+  // A total HIGHER than the components with no credit is not credit-shaped: left to the document checks, as before.
+  if (within) return { ok: true, rounded: false }
+  return { ok: false, difference, tolerance: allowed }
 }
 
 /**

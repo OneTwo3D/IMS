@@ -6,6 +6,7 @@ export function accountingPayloadKey(prefix: string, payload: Record<string, unk
   // materially different accounting payload and should produce a new key.
   // `orderTotal` (the order total a sales document is rounded to, setting xero_round_to_order_total_enabled) is a build instruction, not document content: it is left out so
   // switching the setting never changes the key of a document that is already queued or posted, and a re-queue of it still dedupes onto the existing row.
-  const { orderTotal: _orderTotal, ...keyed } = payload
+  // `orderTotalRequired` (that figure must be met or the document is refused) is an instruction of the same kind.
+  const { orderTotal: _orderTotal, orderTotalRequired: _orderTotalRequired, ...keyed } = payload
   return `${prefix}:${createHash('sha256').update(JSON.stringify(keyed)).digest('hex')}`
 }

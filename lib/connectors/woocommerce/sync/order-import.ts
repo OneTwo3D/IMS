@@ -52,7 +52,7 @@ import {
 import { assertNoOrderPostingInFlightForReview } from '@/lib/domain/accounting/store-credit-posting-fence'
 import { deriveWarrantyStamp, orderHasWarrantyCoupon as orderHasWarrantyCoupon_, readWarrantySettings } from '@/lib/domain/accounting/warranty-coupons'
 import { COUPON_DISCOUNT_PAYLOAD_KEY, couponLineTakesDiscountShape, couponsAllowDiscountShape, readCouponDiscountShapeEffective } from '@/lib/domain/accounting/coupon-discount-shape'
-import { checkWcStoreCreditReconciles, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview, type WcCouponCurrencies } from './coupon-classification'
+import { checkWcStoreCreditReconciles, countWcRoundedComponents, classifyWcCouponLines, describeWcCouponRefusal, planWcOrderCoupons, wcReportedOrderAmounts, wcUpdateNeedsStoreCreditReview, type WcCouponCurrencies } from './coupon-classification'
 import { recordRefusedAction, REFUSED_ACTION_ENTITY_SALES_ORDER } from '@/lib/domain/refused-actions'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { buildWcStoreCreditSettlementPlan, wcCouponPostReader } from './store-credit-origin'
@@ -2327,6 +2327,38 @@ function settledCashPart(wcOrder: Pick<WcFullOrder, 'total'>): boolean {
   return Number.isFinite(total) && total > 0
 }
 
+/**
+ * THE ARITHMETIC OF AN ORDER AGAINST ITS OWN TOTAL, from WooCommerce's own line, fee and shipping figures. One function for the import (which refuses on it) and the fresh
+ * build a held invoice is compared with, so both see the same `rounded` verdict.
+ */
+export function reconcileWcOrderTotal(
+  wcOrder: WcFullOrder,
+  coupons: Pick<ReturnType<typeof planWcOrderCoupons>, 'orderLevelDiscount' | 'storeCreditForeign' | 'storeCreditAmounts'>,
+  orderTotalForeign: Decimal,
+  currency: string,
+) {
+  const reported = wcReportedOrderAmounts(wcOrder)
+  const hasCredit = coupons.storeCreditForeign.gt(0)
+  const credits = coupons.storeCreditAmounts.filter((c) => c.gt(0))
+  return checkWcStoreCreditReconciles({
+    subtotalForeign: reported.goodsNet,
+    taxForeign: reported.tax,
+    shippingForeign: reported.shipping,
+    orderLevelDiscountForeign: toDecimal(coupons.orderLevelDiscount),
+    storeCreditForeign: coupons.storeCreditForeign,
+    orderTotalForeign,
+    currency,
+    shortfallOnly: !hasCredit,
+    componentCount: countWcRoundedComponents(wcOrder),
+    ...(credits.length > 0 ? { smallestStoreCreditForeign: credits.reduce((a, b) => (b.lt(a) ? b : a)) } : {}),
+  })
+}
+
+/** What the accounting document of a rounding-accepted order must total: the order total plus the store credit settled against the document (it states the full goods value). */
+export function wcPinnedLedgerTotal(orderTotalForeign: Decimal, storeCreditForeign: Decimal): number {
+  return orderTotalForeign.add(storeCreditForeign).toNumber()
+}
+
 export function buildWcInvoiceCore(p: {
   wcOrder: WcFullOrder
   mappedLines: Awaited<ReturnType<typeof mapWcLineItems>>
@@ -2341,6 +2373,8 @@ export function buildWcInvoiceCore(p: {
   hasStoreCredit: boolean
   /** Store-credit settlement is ON and the order's credit is settled by the poster (lib/domain/accounting/store-credit-settlement.ts): the payment for the order total (the cash part) is then registered. Absent = a credit order registers none, as ever. */
   storeCreditSettled?: boolean
+  /** Set only for an order accepted on the rounding allowance (`wcPinnedLedgerTotal`): the document must total exactly this, or it is refused. Absent = the payload is unchanged. */
+  pinnedLedgerTotal?: number | null
   unreconciledReason: string | null
   /** The coupon-discount switch is ON and its effective date reached, read by the CALLER (this function is pure). Absent = the netted shape. Never set for the fresh build a held invoice is compared with: the shape is not compared (see held-invoice-verification.ts). */
   couponDiscountToAccount?: boolean
@@ -2407,6 +2441,7 @@ export function buildWcInvoiceCore(p: {
     discountTaxType: invoiceTaxTypes.discount.type ?? undefined,
     ...rateBinding(defaultRateNow?.id, 'plain', 'discount'),
     lineAmountsIncludeTax,
+    ...(p.pinnedLedgerTotal === undefined || p.pinnedLedgerTotal === null ? {} : { orderTotal: p.pinnedLedgerTotal, orderTotalRequired: true as const }),
     // NOT `!!wcOrder.date_paid_gmt` alone (o3d-cyn r2): registering the net fallback against a
     // document that will not total to the order is the same wrong settlement one figure down.
     // Carried onto the HELD payload too (development's invoice-number branch below): a document
@@ -2526,7 +2561,7 @@ async function buildFreshWcSalesInvoice(p: {
   const ratesNow = await currentTaxRates(db, [...resolution.lineTaxResolved.map((r) => r.taxRateId), rec.shippingTax.taxRateId, resolution.orderDefaultTaxRateId])
   // What Xero also reads, derived as the importer derives it: the invoice date and the payment method and date from the order; the exchange-rate stamp from the order's STORED rate, and the receipt's identity and settlement rate from the receipt
   // row the import wrote (never from today's FX tables: a hold waiting for its number must not be refused because a rate moved).
-  const stored = await client.salesOrder.findUnique({ where: { id: orderId }, select: { fxRateToBase: true } })
+  const stored = await client.salesOrder.findUnique({ where: { id: orderId }, select: { fxRateToBase: true, ledgerTotalPinned: true } })
   const receipt = wcOrder.date_paid_gmt
     ? await client.payment.findFirst({ where: { orderId, refundId: null, notes: WC_RECEIPT_NOTE_IMPORTED_PAID }, orderBy: { createdAt: 'asc' }, select: { id: true, settlementRateToBase: true } })
     : null
@@ -2542,6 +2577,8 @@ async function buildFreshWcSalesInvoice(p: {
     ...buildWcInvoiceCore({
     wcOrder, mappedLines, lineRateIds: resolution.lineTaxResolved.map((r) => r.taxRateId), ratesNow, invoiceTaxTypes: types, shippingRateId: rec.shippingTax.taxRateId, orderDefaultTaxRateId: resolution.orderDefaultTaxRateId, settings,
     amounts: { lineAmountsIncludeTax: amounts.lineAmountsIncludeTax, shippingAmount: amounts.shippingAmount, orderLevelDiscountAmount: amounts.discountAmount }, documentTotalsToTheOrder: rec.documentTotalsToTheOrder, hasStoreCredit: false, unreconciledReason: rec.unreconciledReason,
+    // The import's own verdict, from the order row: never re-decided, so a hold parked before the allowance existed compares as it was built.
+    ...(stored?.ledgerTotalPinned ? { pinnedLedgerTotal: wcPinnedLedgerTotal(toDecimal(String(wcOrder.total)), coupons.storeCreditForeign) } : {}),
   }),
   }
   if (!withTreatment) return { ok: true, payload: core }
@@ -3994,20 +4031,13 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // (a payment plugin, a hand-edited total). Only evaluated when WooCommerce reported a total at all.
     const totalReported = String(wcOrder.total ?? '').trim() !== ''
     const hasCredit = storeCreditForeign.gt(0)
+    // Set when the order is accepted only on the rounding allowance: its accounting document is made to total the order total (stored on the order, carried on the invoice).
+    let ledgerTotalPinned = false
     if (hasCredit || totalReported) {
       // Against WooCommerce's OWN line, fee and shipping figures, not IMS's reconstruction (quantity x a unit price
       // rounded to six decimals), which carries a rounding error of its own on high-quantity lines.
-      const reported = wcReportedOrderAmounts(wcOrder)
-      const reconciled = checkWcStoreCreditReconciles({
-        subtotalForeign: reported.goodsNet,
-        taxForeign: reported.tax,
-        shippingForeign: reported.shipping,
-        orderLevelDiscountForeign: toDecimal(orderLevelDiscountForeign),
-        storeCreditForeign,
-        orderTotalForeign: totalForeign,
-        currency,
-        shortfallOnly: !hasCredit,
-      })
+      const reconciled = reconcileWcOrderTotal(wcOrder, couponPlan, totalForeign, currency)
+      if (reconciled.ok) ledgerTotalPinned = reconciled.rounded
       if (!reconciled.ok) {
         const refusal = {
           kind: 'CREDIT_NOT_RECONCILED' as const,
@@ -4258,6 +4288,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
           // Written ONLY here, in the creating write: the coupons of this order were classified and the credit and
           // the discount set from that. Never changed afterwards (a later delivery that disagrees sets REVIEW_REQUIRED).
           storeCreditAssessment: 'ASSESSED',
+          ledgerTotalPinned,
           // o3d-9te: say WHICH meaning the amount above carries, in the same write that
           // computes it. Without this the only evidence of import provenance is a
           // timestamp, and this row's `createdAt` is BACKDATED to the Woo order date by
@@ -4654,6 +4685,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
             wcOrder, mappedLines, lineRateIds: lineData.map((l) => l.taxRateId), ratesNow, invoiceTaxTypes, shippingRateId: shippingTax.taxRateId, orderDefaultTaxRateId, settings,
             amounts: { lineAmountsIncludeTax, shippingAmount, orderLevelDiscountAmount }, documentTotalsToTheOrder, hasStoreCredit, unreconciledReason,
             ...(storeCreditSettlementPlan !== null ? { storeCreditSettled: true } : {}),
+            ...(ledgerTotalPinned ? { pinnedLedgerTotal: wcPinnedLedgerTotal(totalForeign, storeCreditForeign) } : {}),
             couponDiscountToAccount: await readCouponDiscountShapeEffective(db),
             warrantyCouponCodes: warrantySettings.codes,
       })
