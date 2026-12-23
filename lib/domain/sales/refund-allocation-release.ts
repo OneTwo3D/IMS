@@ -382,7 +382,7 @@ async function releaseOne(
 
     // Goods that left and are still waiting for the daily batch keep their Allocated debit for it (DR COGS); crediting the
     // whole open balance now would give it back to Inventory. Released on a later pass.
-    const awaitingBatch = await tx.shipment.count({ where: { orderId, status: 'SHIPPED', shipmentJournalDate: null, cogsRelievedFromInventoryAt: null } })
+    const awaitingBatch = await tx.shipment.count({ where: { orderId, status: 'SHIPPED', shipmentJournalDate: null, cogsRelievedFromInventoryAt: null, lines: { some: { qty: { gt: 0 } } } } })
     if (awaitingBatch > 0) return { released: false as const, reason: 'a dispatched shipment of this order is waiting for the daily batch; the release is retried after it has been journaled' }
 
     // EVERY journal the refusal may depend on must read confirmed, judged now, under the lock. Nothing is queued while one does not.
