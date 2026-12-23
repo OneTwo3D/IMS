@@ -57,6 +57,9 @@ export const PAYMENT_WRITE_LOCK_KEY = 4_112_208_032
 /** The WooCommerce sync sweep's single-runner lock. */
 export const WC_SYNC_ADVISORY_LOCK_KEY = 918_273_645
 
+/** The scanner notification pass's single-runner lock (lib/mobile/push/pass.ts). */
+export const MOBILE_PUSH_PASS_LOCK_KEY = 918_273_646
+
 /** The reallocation sweep cursor's single-runner lock. */
 export const SWEEP_CURSOR_LOCK_KEY = 918_273_912
 
@@ -507,7 +510,13 @@ export const REQUEST_ID_CLAIM_LOCK_NAMESPACE = 411_220_894
  */
 export const STOCK_COUNT_START_LOCK_NAMESPACE = 411_220_897
 
+/**
+ * Moving a push token to a scanner (lib/mobile/push/state.ts), one mover per token. The second int is `hashtext` of the token.
+ */
+export const PUSH_TOKEN_LOCK_NAMESPACE = 411_220_898
+
 export const TWO_INT_ADVISORY_LOCK_NAMESPACES = {
+  PUSH_TOKEN_LOCK_NAMESPACE,
   STOCK_COUNT_START_LOCK_NAMESPACE,
   PRODUCT_BARCODE_LOCK_NAMESPACE,
   REQUEST_ID_CLAIM_LOCK_NAMESPACE,

@@ -50,7 +50,7 @@ function modelsLinkedToCustomerOrOrder(): string[] {
 }
 
 /** The two tables that point at an order only by a reference id (referenceType / referenceId, an action url), so no relation finds them. */
-const LINKED_BY_REFERENCE_ID = ['EmailOutbox', 'Notification', 'EmailSuppression', 'WmsMutationEvent', 'WmsSyncLog', 'StorefrontOrderErasureObligation', 'StorefrontCustomerErasureTombstone', 'ShoppingWebhookEvent', 'ShoppingSyncLog', 'AccountingSyncLog', 'AccountingEvent', 'AccountingEventLog', 'RefusedAction', 'XeroPaymentMatch', 'SalesOrderRefundDeletion', 'CustomerMergeEvent', 'CustomerClusterErasure', 'WcOrderDivergence', 'WcOrderDivergenceRecheck']
+const LINKED_BY_REFERENCE_ID = ['EmailOutbox', 'Notification', 'PushEvent', 'EmailSuppression', 'WmsMutationEvent', 'WmsSyncLog', 'StorefrontOrderErasureObligation', 'StorefrontCustomerErasureTombstone', 'ShoppingWebhookEvent', 'ShoppingSyncLog', 'AccountingSyncLog', 'AccountingEvent', 'AccountingEventLog', 'RefusedAction', 'XeroPaymentMatch', 'SalesOrderRefundDeletion', 'CustomerMergeEvent', 'CustomerClusterErasure', 'WcOrderDivergence', 'WcOrderDivergenceRecheck']
 
 test('every table with a relation path to Customer or SalesOrder is classified, column by column, and a new linked table fails here', () => {
   const models = parseModels()
@@ -158,6 +158,8 @@ const IDENTIFIER_COLUMNS: Record<string, 'erased' | 'retained' | 'surrogate' | '
   'Session.userId': 'not-customer',
   'ActivityLog.userId': 'not-customer',
   'Notification.userId': 'not-customer',
+  // the staff user whose bell a scanner notification copies (no foreign key)
+  'PushEvent.userId': 'not-customer',
   // the staff user who attached a supporting document to a purchase or sales order (no foreign key)
   'OrderAttachment.uploadedByUserId': 'not-customer',
   'NotificationReadReceipt.userId': 'not-customer',

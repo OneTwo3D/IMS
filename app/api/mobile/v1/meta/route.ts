@@ -7,12 +7,13 @@ import { getGoodsInWarehouse } from '@/lib/domain/inventory/goods-in-warehouse'
 import { mobileRoute } from '@/lib/mobile/route'
 import { countWarehouses } from '@/lib/mobile/stock-counts'
 import type { Meta } from '@/lib/mobile/dto'
+import { isPushAvailable } from '@/lib/mobile/push/settings'
 
 export const dynamic = 'force-dynamic'
 
 export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
   const mayAdjust = hasPermission(ctx.session.user.role, 'stock_control.adjust')
-  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons] = await Promise.all([
+  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push] = await Promise.all([
     getGoodsInWarehouse(),
     hasPermission(ctx.session.user.role, 'stock_control') ? getGoodsInTargets() : Promise.resolve([]),
     db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
@@ -20,6 +21,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     mayAdjust
       ? db.adjustmentReason.findMany({ where: { active: true }, select: { id: true, name: true, direction: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })
       : Promise.resolve([]),
+    isPushAvailable(),
   ])
   return {
     apiVersion: 1,
@@ -31,6 +33,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     moveTargets,
     scrapReasons,
     stockCounts: true,
+    push,
     stockWarehouses,
     adjustReasons: adjustReasons.map((r) => ({ id: r.id, name: r.name, effect: r.direction })),
   }

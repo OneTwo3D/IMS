@@ -32,6 +32,23 @@ export type DeviceContext = {
   operator: { name: string; role: string; expiresAt: string } | null
 }
 
+/**
+ * Whether the pairing behind a device still holds: not revoked, its user active and internal, and no change to that user since
+ * pairing. The same two signals the web session uses (lib/auth/session-state.ts): the user's sessionVersion moved on since
+ * pairing (password, role, email or active change), or an administrator forced a logout after the device was paired.
+ * Also asked by the push sender, so a scanner that may not call the API is not sent anything either.
+ */
+export function isDevicePairingLive(device: {
+  revokedAt: Date | null
+  createdAt: Date
+  pairedSessionVersion: number | null
+  user: { active: boolean; role: string; sessionVersion: number; forceLogoutAt: Date | null }
+}): boolean {
+  if (device.revokedAt || !device.user.active || device.user.role === 'SUPPLIER') return false
+  if (device.pairedSessionVersion === null || device.user.sessionVersion !== device.pairedSessionVersion) return false
+  return !(device.user.forceLogoutAt && device.user.forceLogoutAt.getTime() > device.createdAt.getTime())
+}
+
 function bearerToken(authorization: string | null): string | null {
   if (!authorization) return null
   const match = /^Bearer\s+([A-Za-z0-9_-]{16,128})$/.exec(authorization.trim())
@@ -68,12 +85,7 @@ export async function authenticateDevice(authorization: string | null, now: Date
       operator: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, forceLogoutAt: true } },
     },
   })
-  if (!device || device.revokedAt || !device.user.active) return null
-  // The same two signals the web session uses (lib/auth/session-state.ts): the user's sessionVersion moved on since pairing
-  // (password, role, email or active change), or an administrator forced a logout after the device was paired.
-  if (device.user.role === 'SUPPLIER') return null
-  if (device.pairedSessionVersion === null || device.user.sessionVersion !== device.pairedSessionVersion) return null
-  if (device.user.forceLogoutAt && device.user.forceLogoutAt.getTime() > device.createdAt.getTime()) return null
+  if (!device || !isDevicePairingLive(device)) return null
 
   const operator = device.operator
   const operatorLive = Boolean(

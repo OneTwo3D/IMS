@@ -36,6 +36,8 @@ export type Meta = {
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
+  /** Notifications are switched on and the sending key is configured (GET/PUT /push). */
+  push: boolean
   /** Both [] when the role may not adjust stock. */
   stockWarehouses: CountWarehouse[]
   adjustReasons: { id: string; name: string; effect: AdjustmentReasonDirection }[]

@@ -4,6 +4,7 @@ import type { WmsOrderStatusSweepResult } from '@/lib/domain/wms/order-status-sw
 import type { WmsWatchdogResult } from '@/lib/domain/wms/watchdog-sweep'
 import type { HsSweepResult } from '@/lib/trade/hs-classification-sweep'
 import type { ProcessEmailOutboxResult } from '@/lib/email-outbox'
+import type { MobilePushPassResult } from '@/lib/mobile/push/pass'
 import type { ProcessRefundReservationReleaseResult } from '@/lib/domain/sales/refund-reservation-release-outbox'
 import type { syncAccountingAccountBalanceSnapshots } from '@/lib/accounting'
 import type { runArApFxRevaluation } from '@/lib/accounting-fx-revaluation'
@@ -182,6 +183,8 @@ export const cronOutcomes = {
   backup: (r: BackupCronResult) => from(r, 'error' in r || 'uploadError' in r || 'cleanupError' in r ? 'failed' : null),
   // failed: number (a refused or unanswered TrackShip lookup, an order that could not be marked delivered)
   'delivery-status': (r: { checked: number; delivered: number; failed?: number }) => from(r, counts(r, ['failed'])),
+  // failed: number (messages Google will not accept); configProblem: the sending key is missing or refused
+  'mobile-push': (r: MobilePushPassResult) => from(r, counts(r, ['failed']), 'configProblem' in r && r.configProblem ? 'failed' : null),
   // failed (an email that did not send), parked (stale rows moved to the send cap), conflicted, conflictedWithoutSend and
   // unresolvedAfterSend (a duplicate send is possible): numbers; erasureReconcileIncomplete: string[]
   'email-outbox': (r: ProcessEmailOutboxResult & { erasureReconcileIncomplete?: string[] }) =>
