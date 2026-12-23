@@ -1,8 +1,11 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { config } from 'dotenv'
+
+// The preview is a server action; the permission check needs a request.
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => undefined } })
 
 /**
  * A refund of a PARTLY shipped line, through the real daily batch and refund service against a real Postgres.
@@ -1074,5 +1077,31 @@ test('a full refund whose staging failed and was retried after the batch', { ski
     await s.batch()
     assert.deepEqual(await s.balances(), written)
     assert.equal(await s.inventory(), -20)
+  })
+})
+
+/** The Group B rows the preview lists for this order, as `revenue/cogs`. */
+async function previewedShipments(orderId: string) {
+  const { getXeroDailyBatchPreview } = await import('@/app/actions/xero-daily-batch')
+  const preview = await getXeroDailyBatchPreview({ force: true })
+  return preview.groupB.shipments.filter((shipment) => shipment.orderId === orderId).map((shipment) => `${shipment.revenue}/${shipment.cogs}`)
+}
+
+test('the preview lists the dispatched units of a fully refunded order as the batch books them', { skip }, async () => {
+  // Deferred and allocated first (the paid pass).
+  await dispatchedNotJournaled(5, async (s) => {
+    await s.refund(5)
+    assert.deepEqual(await previewedShipments(s.orderId), ['0/20'])
+    await s.batch()
+    assert.deepEqual(await previewedShipments(s.orderId), [])
+    assert.deepEqual(await s.balances(), written)
+  })
+  // Refunded before the batch ever deferred it (the direct pass).
+  await withOrder({}, async (s) => {
+    await s.ship(5)
+    await s.refund(5)
+    assert.deepEqual(await previewedShipments(s.orderId), ['0/20'])
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
   })
 })
