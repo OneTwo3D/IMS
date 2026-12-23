@@ -45,34 +45,48 @@ export function invoiceNumberIsExternallySupplied(connectors: readonly string[])
   return connectors.some((c) => EXTERNAL_INVOICE_NUMBER_CONNECTORS.includes(c))
 }
 
+/** A SALES_INVOICE sync row reduced to the number it was queued under and the document id it posted as. */
+export type QueuedInvoiceRow = { invoiceNumber: string | null | undefined; externalId: string | null | undefined }
+
 /**
  * o3d-hqvrp.69: which number `generateInvoiceNumber` records on an order that has none yet.
  *
  * An order finalised from the IMS side queues its SALES_INVOICE at creation, and that payload already carries the number Xero will be posted under
  * (the persisted number, else `inv_prefix` + the order reference). Minting a SECOND, sequential number for the same order made the customer's PDF
  * carry a number that the accounting back-reference then overwrote with the queued one: the number printed on the PDF vanished and the counter
- * kept a gap. So while a sales invoice is queued or posted for the order, THAT number is the order's number and nothing is minted. With nothing
- * queued (sync off, or the invoice not raised yet) the sequential number is minted as before, and the later enqueue then posts under it.
+ * kept a gap. So while a sales invoice is queued or posted for the order, THAT number is the order's number and nothing is minted. A FAILED
+ * invoice that can still be retried owns its number too (a retry re-sends the stored payload as it is), but only after every queued or posted
+ * row: the caller passes only the failed rows a retry could still send. With nothing to adopt (sync off, or the invoice not raised yet) the
+ * sequential number is minted as before, and the later enqueue then posts under it.
  */
 export function resolveInvoiceNumberToRecord(params: {
   /** The order's current `accountingInvoiceId` (null before the back-reference of a post, and after a delete/void has cleared it). */
   orderAccountingInvoiceId: string | null | undefined
   /** Ledger document ids of this order's completed or pending document deletions (`AccountingDocumentDeletion.externalDocumentId`). */
   deletedExternalIds: readonly string[]
-  /** This order's SALES_INVOICE rows that occupy the work slot, newest first, reduced to the number they were queued under and the document id they posted as. */
-  queuedInvoices: readonly { invoiceNumber: string | null | undefined; externalId: string | null | undefined }[]
-}): { action: 'adopt-queued'; invoiceNumber: string } | { action: 'mint' } {
+  /** This order's SALES_INVOICE rows that occupy the work slot, newest first. */
+  queuedInvoices: readonly QueuedInvoiceRow[]
+  /** This order's FAILED SALES_INVOICE rows that can still be retried and that no queued or posted row supersedes, newest first. */
+  failedInvoices?: readonly QueuedInvoiceRow[]
+}): { action: 'adopt-queued' | 'adopt-failed'; invoiceNumber: string } | { action: 'mint' } {
   const deleted = new Set(params.deletedExternalIds)
-  for (const row of params.queuedInvoices) {
-    const number = row.invoiceNumber?.trim()
-    if (!number) continue
-    if (row.externalId) {
-      // A deleted or voided invoice: its number was freed in the ledger.
-      if (deleted.has(row.externalId)) continue
-      // The order points at a different document now. (An order with NO link yet and a row that has posted is "posted, not yet back-referenced": adopted.)
-      if (params.orderAccountingInvoiceId && row.externalId !== params.orderAccountingInvoiceId) continue
+  const adoptable = (rows: readonly QueuedInvoiceRow[]): string | null => {
+    for (const row of rows) {
+      const number = row.invoiceNumber?.trim()
+      if (!number) continue
+      if (row.externalId) {
+        // A deleted or voided invoice: its number was freed in the ledger.
+        if (deleted.has(row.externalId)) continue
+        // The order points at a different document now. (An order with NO link yet and a row that has posted is "posted, not yet back-referenced": adopted.)
+        if (params.orderAccountingInvoiceId && row.externalId !== params.orderAccountingInvoiceId) continue
+      }
+      return number
     }
-    return { action: 'adopt-queued', invoiceNumber: number }
+    return null
   }
+  const queued = adoptable(params.queuedInvoices)
+  if (queued !== null) return { action: 'adopt-queued', invoiceNumber: queued }
+  const failed = adoptable(params.failedInvoices ?? [])
+  if (failed !== null) return { action: 'adopt-failed', invoiceNumber: failed }
   return { action: 'mint' }
 }

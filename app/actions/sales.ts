@@ -16,7 +16,7 @@ import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync
 import { wcLinesAtEdit } from '@/lib/connectors/woocommerce/sync/wc-seen-lines'
 import { lockOrderNamedTaxRate, resolveLinesTaxRates, resolveWritableTaxRateIds } from '@/lib/tax/writable-tax-rate'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
-import type { AccountingConnectorId } from '@/lib/connectors/accounting-registry'
+import { isRegisteredAccountingConnector, type AccountingConnectorId } from '@/lib/connectors/accounting-registry'
 import { revalidatePath } from 'next/cache'
 import { db } from '@/lib/db'
 import { wcHandLinkedStatusWhere } from '@/lib/domain/sales/wc-sync-row-families'
@@ -73,6 +73,7 @@ import {
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
 import { ATTEMPT_PROVEN_NEVER_MADE_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
 import { UNPROVEN_CANCELLED_WHERE, WORK_SLOT_OCCUPIED_WHERE, isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
+import { xeroBeforeCutoffRefusal } from '@/lib/domain/accounting/xero-producer-seam'
 import {
   queueAccountingSync,
   queueAccountingSyncTxWithOutcome,
@@ -5625,33 +5626,49 @@ export async function generateInvoiceNumber(id: string, options?: { skipLog?: bo
         return { externallySupplied: true as const, orderNumber: getSalesOrderReference({ id, ...so }) }
       }
       // o3d-hqvrp.69: an invoice already queued (or posted) for this order owns the number it was queued under; minting another is what the
-      // back-reference later overwrote. Read under the order lock the enqueue also holds.
+      // back-reference later overwrote. A FAILED one owns it too while a retry can still send it. Read under the order lock the enqueue also
+      // holds, in ONE query so a row a retry moves from FAILED to PENDING cannot fall between two reads.
       // A parallel-phase DRAFT's IMS- number is never the number to record on the order.
-      const queuedInvoices = (await tx.accountingSyncLog.findMany({
-        where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: id, ...WORK_SLOT_OCCUPIED_WHERE },
+      const invoiceRows = (await tx.accountingSyncLog.findMany({
+        where: { type: 'SALES_INVOICE', referenceType: 'SalesOrder', referenceId: id, OR: [WORK_SLOT_OCCUPIED_WHERE, { status: 'FAILED' }] },
         orderBy: { createdAt: 'desc' },
-        select: { payload: true, externalTransactionId: true },
+        select: { payload: true, externalTransactionId: true, status: true, connector: true, createdAt: true },
       })).filter((row) => !isParallelDraftSyncRow(row))
+      const occupiedRows = invoiceRows.filter((row) => row.status !== 'FAILED')
+      // Not adopted: a failed row older than a queued or posted one (superseded), one of a connector this build no longer has, and one from before
+      // the live-from cut-off (no retry will ever send either).
+      const retryableFailedRows = invoiceRows.filter((row) =>
+        row.status === 'FAILED'
+        && (occupiedRows.length === 0 || row.createdAt > occupiedRows[0].createdAt)
+        && isRegisteredAccountingConnector(row.connector)
+        && xeroBeforeCutoffRefusal({ createdAt: row.createdAt, type: 'SALES_INVOICE' }) === null)
       const deletions = await tx.accountingDocumentDeletion.findMany({
         where: { referenceType: 'SalesOrder', referenceId: id, kind: 'SALES_INVOICE' },
         select: { externalDocumentId: true },
       })
-      const toRecord = resolveInvoiceNumberToRecord({
+      const numberOf = (row: (typeof invoiceRows)[number]) => ({
+        invoiceNumber: row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload) && typeof (row.payload as Record<string, unknown>).invoiceNumber === 'string'
+          ? (row.payload as Record<string, string>).invoiceNumber
+          : null,
+        externalId: row.externalTransactionId,
+      })
+      let toRecord = resolveInvoiceNumberToRecord({
         orderAccountingInvoiceId: so.accountingInvoiceId,
         deletedExternalIds: deletions.map((d) => d.externalDocumentId),
-        queuedInvoices: queuedInvoices.map((row) => ({
-          invoiceNumber: row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload) && typeof (row.payload as Record<string, unknown>).invoiceNumber === 'string'
-            ? (row.payload as Record<string, string>).invoiceNumber
-            : null,
-          externalId: row.externalTransactionId,
-        })),
+        queuedInvoices: occupiedRows.map(numberOf),
+        failedInvoices: retryableFailedRows.map(numberOf),
       })
-      const invNum = toRecord.action === 'adopt-queued'
-        ? toRecord.invoiceNumber
-        : await nextDocumentNumber(tx, {
+      // A failed invoice never reached the order record, so its number may since have been recorded on another order: never write it twice.
+      if (toRecord.action === 'adopt-failed' && await tx.salesOrder.findFirst({
+        where: { id: { not: id }, invoiceNumber: toRecord.invoiceNumber },
+        select: { id: true },
+      })) toRecord = { action: 'mint' }
+      const invNum = toRecord.action === 'mint'
+        ? await nextDocumentNumber(tx, {
             key: 'invoice',
             prefix: numbering.inv_prefix,
           })
+        : toRecord.invoiceNumber
       await tx.salesOrder.update({ where: { id }, data: { invoiceNumber: invNum, invoicedAt: new Date() } })
       return { invoiceNumber: invNum, orderNumber: getSalesOrderReference({ id, ...so }) }
     })
