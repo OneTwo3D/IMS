@@ -15,6 +15,7 @@ const record = (op: string) => async (args: Record<string, unknown>) => {
 const tx = {
   user: {
     update: record('user.update'),
+    updateMany: record('user.updateMany'),
     findUnique: async () => ({
       id: 'target', name: 'T', email: 't@example.com', role: 'MANAGER', supplierId: null, active: true, passwordHash: 'old',
     }),
@@ -22,6 +23,7 @@ const tx = {
   passkey: { deleteMany: record('passkey.deleteMany') },
   oneTimeToken: { deleteMany: record('oneTimeToken.deleteMany') },
   salesOrder: { updateMany: record('salesOrder.updateMany') },
+  mobileDevice: { updateMany: record('mobileDevice.updateMany') },
 }
 const db = {
   ...tx,
@@ -60,6 +62,22 @@ mock.module('@/lib/auth/server', {
 
 const STRONG = 'Correct-Horse-Battery-9!'
 
+function assertScannerPinCleared(userId: string) {
+  const data = writes.find((w) => w.op === 'user.update')?.args.data as Record<string, unknown>
+  assert.equal(data.mobilePinHash, null)
+  assert.equal(data.mobilePinFailures, 0)
+  assert.deepEqual(writes.find((w) => w.op === 'mobileDevice.updateMany')?.args, {
+    where: { operatorUserId: userId },
+    data: { operatorUserId: null, operatorSessionVersion: null, operatorSeenAt: null },
+  })
+}
+
+function assertScannerPinKept() {
+  const data = writes.find((w) => w.op === 'user.update')?.args.data as Record<string, unknown>
+  assert.ok(!('mobilePinHash' in data) && !('mobilePinFailures' in data))
+  assert.deepEqual(writes.filter((w) => w.op === 'user.updateMany' || w.op === 'mobileDevice.updateMany'), [])
+}
+
 function assertCredentialsReset(userId: string) {
   const update = writes.find((w) => w.op === 'user.update')
   assert.ok(update, 'the user row is written')
@@ -76,20 +94,31 @@ test.beforeEach(() => { writes.length = 0 })
 
 test('e-mailed reset', async () => {
   const { resetPassword } = await import('../../app/actions/password-reset.ts')
-  assert.deepEqual(await resetPassword('token', STRONG), { success: true })
+  // The mocked conditional write reports one row, i.e. the user had a PIN.
+  assert.deepEqual(await resetPassword('token', STRONG), { success: true, scannerPinCleared: true })
   assertCredentialsReset('target')
+  assertScannerPinCleared('target')
 })
 
 test('admin password reset', async () => {
   const { updateUser } = await import('../../app/actions/users.ts')
-  assert.deepEqual(await updateUser('target', { password: STRONG }), { success: true })
+  assert.deepEqual(await updateUser('target', { password: STRONG }), { success: true, scannerPinCleared: true })
   assertCredentialsReset('target')
+  assertScannerPinCleared('target')
 })
 
 test('self-service password change', async () => {
   const { changePassword } = await import('../../app/actions/profile.ts')
   assert.deepEqual(await changePassword({ currentPassword: 'old', newPassword: STRONG }), { success: true })
   assertCredentialsReset('me')
+  assertScannerPinKept()
+})
+
+test('an admin setting their own password on the Users page keeps their scanner PIN', async () => {
+  const { updateUser } = await import('../../app/actions/users.ts')
+  assert.deepEqual(await updateUser('me', { password: STRONG }), { success: true })
+  assertCredentialsReset('me')
+  assertScannerPinKept()
 })
 
 test('an admin edit that sets no password leaves passkeys and reset links alone', async () => {

@@ -19,6 +19,7 @@ export function ResetPasswordForm({ token }: { token: string }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState(false)
+  const [scannerPinCleared, setScannerPinCleared] = useState(false)
 
   // The token arrives in the URL query but is already held in `token` here. Strip it from
   // the address bar after mount so it can't leak via Referer headers, browser history, or
@@ -40,6 +41,7 @@ export function ResetPasswordForm({ token }: { token: string }) {
     try {
       const result = await resetPassword(token, password)
       if (result.success) {
+        setScannerPinCleared(result.scannerPinCleared === true)
         setDone(true)
       } else {
         setError(result.error)
@@ -57,6 +59,7 @@ export function ResetPasswordForm({ token }: { token: string }) {
         <CardContent className="flex flex-col gap-4 pt-6">
           <Alert className="text-sm py-2 px-3">
             Your password has been updated. You can now sign in with your new password.
+            {scannerPinCleared && ' Your scanner PIN was cleared and must be set again on your Profile page.'}
           </Alert>
           <Link href="/login" className={buttonVariants({ className: 'w-full' })}>
             Go to sign in

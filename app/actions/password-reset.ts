@@ -21,7 +21,7 @@ import {
   passwordResetTokenKey,
 } from '@/lib/auth/password-reset'
 
-export type PasswordResetResult = { success: true } | { success: false; error: string }
+export type PasswordResetResult = { success: true; scannerPinCleared?: true } | { success: false; error: string }
 
 // Returned for every "request" outcome so the endpoint never reveals whether an
 // account exists (anti-enumeration) — success, no account, or rate-limited all look alike.
@@ -129,17 +129,19 @@ export async function resetPassword(token: string, newPassword: string): Promise
   }
 
   const passwordHash = await bcrypt.hash(newPassword, 12)
-  // Ends existing sessions and removes passkeys and other reset links. The user signs in with the new password
-  // (plus TOTP) and can enrol a passkey again.
-  await db.$transaction((tx) => resetUserCredentials(tx, { userId: user.id, passwordHash }))
+  // Ends existing sessions, removes passkeys and other reset links and clears the scanner PIN. The user signs in with
+  // the new password (plus TOTP), can enrol a passkey again and sets a new PIN.
+  const { scannerPinCleared } = await db.$transaction((tx) =>
+    resetUserCredentials(tx, { userId: user.id, passwordHash, scannerPin: 'clear' }))
 
   await logActivity({
     entityType: 'USER',
     entityId: user.id,
     tag: 'auth',
     action: 'password_reset',
-    description: 'Password reset via emailed link',
+    description: scannerPinCleared ? 'Password reset via emailed link; scanner PIN cleared' : 'Password reset via emailed link',
+    metadata: { scannerPinCleared },
   }).catch(() => {})
 
-  return { success: true }
+  return scannerPinCleared ? { success: true, scannerPinCleared: true } : { success: true }
 }

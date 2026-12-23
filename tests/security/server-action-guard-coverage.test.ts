@@ -445,7 +445,9 @@ const AUTHENTICATION_ONLY_PRISMA_SURFACE: Record<string, string[]> = {
   'passkey.ts:verifyPasskeyRegistration': ['$transaction', 'activityLog', 'oneTimeToken', 'passkey', 'setting', 'user'],
   // passkey and oneTimeToken: a password change removes the CALLER'S OWN passkeys and reset links (lib/auth/credential-reset.ts),
   // every write keyed on session.user.id.
-  'profile.ts:changePassword': ['$transaction', 'activityLog', 'oneTimeToken', 'passkey', 'user'],
+  // mobileDevice: reachable in the shared helper's text only. It is written when a reset asks to clear the scanner PIN,
+  // and changePassword passes `scannerPin: 'keep'` (tests/security/credential-reset-paths.test.ts).
+  'profile.ts:changePassword': ['$transaction', 'activityLog', 'mobileDevice', 'oneTimeToken', 'passkey', 'user'],
   'profile.ts:getProfileData': ['user'],
   'profile.ts:updatePictureUrl': ['activityLog', 'user'],
   'profile.ts:updateProfile': ['activityLog', 'user'],

@@ -33,7 +33,7 @@ The date your account was created is shown under your name on your profile (**Jo
 
 ### Scanner PIN
 
-Every internal user (not a Supplier) can set their own scanner PIN under **Set scanner PIN** on the profile page: 6 to 12 digits, not all the same digit, not a straight run and not a date such as a birthday. After 20 wrong PINs since your last PIN sign-in or PIN set, the PIN is locked: the scanner and your profile page say so, and you set a new one here to sign in again. Setting it needs a recent sign-in, signs you out of any scanner, and is recorded in the Activity log. With it you can sign in on any scanner an administrator has paired; you then act with your own role, and what you do is recorded in your name. See [Settings](settings.md#scanners-settings-scanners).
+Every internal user (not a Supplier) can set their own scanner PIN under **Set scanner PIN** on the profile page: 6 to 12 digits, not all the same digit, not a straight run and not a date such as a birthday. After 20 wrong PINs since your last PIN sign-in or PIN set, the PIN is locked: the scanner and your profile page say so, and you set a new one here to sign in again. Setting it needs a recent sign-in, signs you out of any scanner, and is recorded in the Activity log. A password reset by an administrator or by the e-mailed link clears the PIN, so set it again afterwards; changing your own password keeps it. With it you can sign in on any scanner an administrator has paired; you then act with your own role, and what you do is recorded in your name. See [Settings](settings.md#scanners-settings-scanners).
 
 
 ## Changing Your Password
@@ -64,6 +64,7 @@ On the login page, click **Forgot password?** (next to the password box), enter 
 - No email arriving usually means outbound email is not working (see Settings > Company > Email and use **Test SMTP**), or the address is not the one on your account. An administrator can also set a new password for you from **Settings > Users**.
 - Resetting a password does not turn off two-factor authentication; you still need your authenticator code to sign in.
 - Resetting a password **removes all your passkeys**, in case one was added by someone else. Sign in with the new password (and your authenticator code) and add a passkey again from your profile.
+- Resetting a password also **clears your scanner PIN** and signs you out of any scanner. The page says so if you had one; set a new one under **Set scanner PIN** on your profile. A scanner you paired yourself stops working when your password changes and has to be paired again, by an administrator.
 
 
 ## Confirming It's You (Re-authentication)
@@ -154,7 +155,7 @@ Administrators can manage all user accounts from **Settings > Users**:
 The list shows each user's name, email, role, linked supplier, status (Active or Inactive), whether **2FA** is on and the last login.
 
 - **Add User** — add a new user with name, email, password (under the password policy) and role. A **Supplier** user is linked to a supplier company.
-- **Edit** (pencil icon) — change the name, email, a **New Password** (leave blank to keep the current one; setting one also removes that user's passkeys and unused reset links), the role, the **Linked Supplier**, or untick **Active** to deactivate the account (the person can no longer sign in, but their history stays).
+- **Edit** (pencil icon) — change the name, email, a **New Password** (leave blank to keep the current one; setting one also removes that user's passkeys and unused reset links, and for someone other than yourself clears their scanner PIN and signs them out of any scanner; you are told if they had a PIN, and they set a new one on their profile), the role, the **Linked Supplier**, or untick **Active** to deactivate the account (the person can no longer sign in, but their history stays).
 - **Delete** (bin icon) — remove the account. The dialog asks what to do with the sales orders the user owns: **keep the name as plain text** on them, or **reassign them to another active user**. This cannot be undone.
 
 Safeguards: you cannot change your own role away from Administrator, deactivate yourself or delete yourself, and at least one active Administrator must always remain. Changing a user's role, email, active status, linked supplier or password signs that user out everywhere, so they sign in again with the new access. The role list under the table (**Role Permissions**) summarises what each role is for. Creating, changing and deleting users asks you to confirm it is you (see above), and each change is recorded in the Activity log under the `auth` tag. Role assignment is validated on both client and server to prevent privilege escalation.
