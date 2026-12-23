@@ -97,13 +97,15 @@ async function openActions(tx: Tx, limit: number | null): Promise<Candidate[]> {
 async function bookedIn(tx: Tx, now: Date, limit: number | null): Promise<Candidate[]> {
   // Purchase order ASNs only. Once ":complete" exists no ":part" follows. A partly booked ASN with no booked units yet
   // (a discrepancy status, say) is left until it has some.
+  // BOOKED_IN counts only once closedAt is set: before that it is the warehouse's word and the receipt is not in the IMS yet
+  // (lib/domain/wms/asn-awaiting-units.ts), and it can still turn out to be a part receipt.
   const rows = await tx.$queryRaw<Array<{ id: string; status: string; sourceType: string; sourceId: string; expected: Prisma.Decimal; booked: Prisma.Decimal }>>`
     SELECT a."id", a."status"::text AS "status", a."sourceType"::text AS "sourceType", a."sourceId",
            COALESCE(SUM(l."expectedQty"), 0) AS "expected", COALESCE(SUM(l."lastProcessedReceivedQty"), 0) AS "booked"
       FROM "wms_asn_maps" a
       LEFT JOIN "wms_asn_line_maps" l ON l."asnMapId" = a."id"
      WHERE a."sourceType" IN ('PURCHASE_ORDER', 'PURCHASE_ORDER_LINE')
-       AND ((a."status" = 'BOOKED_IN'
+       AND ((a."status" = 'BOOKED_IN' AND a."closedAt" IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM "push_events" e WHERE e."type" = 'PO_BOOKED_IN' AND e."source_key" = a."id" || ':complete'))
          OR (a."status" = 'PARTIALLY_BOOKED_IN'
              AND NOT EXISTS (SELECT 1 FROM "push_events" e WHERE e."type" = 'PO_BOOKED_IN' AND e."source_key" IN (a."id" || ':part', a."id" || ':complete'))))

@@ -228,8 +228,9 @@ test('scanner push notifications', { skip }, async (t) => {
     const product = await mkProduct('asn')
     const supplier = await db.supplier.create({ data: { name: `${run}-supplier` } })
     const po = await db.purchaseOrder.create({ data: { reference: `PO-${run}`, supplierId: supplier.id, currency: 'GBP', fxRateToBase: 1, subtotalForeign: 1, subtotalBase: 1, totalForeign: 1, totalBase: 1 } })
-    const mkAsn = (status: 'OPEN' | 'PARTIALLY_BOOKED_IN' | 'BOOKED_IN', booked: number, sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER' = 'PURCHASE_ORDER') => db.wmsAsnMap.create({
+    const mkAsn = (status: 'OPEN' | 'PARTIALLY_BOOKED_IN' | 'BOOKED_IN', booked: number, sourceType: 'PURCHASE_ORDER' | 'STOCK_TRANSFER' = 'PURCHASE_ORDER', closed = status === 'BOOKED_IN') => db.wmsAsnMap.create({
       data: {
+        closedAt: closed ? new Date() : null,
         connector: 'mintsoft', externalAsnId: `${run}-${randomUUID()}`, sourceType, sourceId: po.id, warehouseId: warehouse.id, status,
         lines: { create: [{ externalAsnLineId: '1', sourceType: sourceType === 'STOCK_TRANSFER' ? 'STOCK_TRANSFER_LINE' : 'PURCHASE_ORDER_LINE', sourceLineId: 'x', productId: product.id, sku: product.sku, expectedQty: 100, lastProcessedReceivedQty: booked }] },
       },
@@ -238,6 +239,9 @@ test('scanner push notifications', { skip }, async (t) => {
     const whole = await mkAsn('BOOKED_IN', 100)
     const transfer = await mkAsn('BOOKED_IN', 100, 'STOCK_TRANSFER')
     const empty = await mkAsn('PARTIALLY_BOOKED_IN', 0)
+    // The warehouse says booked in, the receipt is not in the IMS yet; and one closed short by hand, which keeps its status.
+    const unapplied = await mkAsn('BOOKED_IN', 0, 'PURCHASE_ORDER', false)
+    const short = await mkAsn('PARTIALLY_BOOKED_IN', 90, 'PURCHASE_ORDER', true)
     await runPushProducer()
     const part = (await events('PO_BOOKED_IN', `${staged.id}:part`))[0]!
     assert.equal(part.title, `PO-${run}: 40 of 100 booked in`)
@@ -246,8 +250,20 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.equal((await events('PO_BOOKED_IN', `${whole.id}:complete`))[0]!.title, `PO-${run}: all booked in`)
     assert.equal((await events('PO_BOOKED_IN', `${transfer.id}:complete`)).length, 0)
     assert.equal((await events('PO_BOOKED_IN', `${empty.id}:part`)).length, 0)
+    assert.equal((await events('PO_BOOKED_IN')).filter((e) => e.sourceKey.startsWith(unapplied.id)).length, 0)
+    assert.deepEqual((await events('PO_BOOKED_IN')).filter((e) => e.sourceKey.startsWith(short.id)).map((e) => e.title), [`PO-${run}: 90 of 100 booked in`])
+
+    // Its receipt turns out to be a part one: the part is announced, and the rest when it is in.
+    await db.wmsAsnMap.update({ where: { id: unapplied.id }, data: { status: 'PARTIALLY_BOOKED_IN' } })
+    await db.wmsAsnLineMap.updateMany({ where: { asnMapId: unapplied.id }, data: { lastProcessedReceivedQty: 30 } })
+    await runPushProducer()
+    assert.equal((await events('PO_BOOKED_IN', `${unapplied.id}:part`))[0]!.title, `PO-${run}: 30 of 100 booked in`)
+    assert.equal((await events('PO_BOOKED_IN', `${unapplied.id}:complete`)).length, 0)
 
     await db.wmsAsnMap.update({ where: { id: staged.id }, data: { status: 'BOOKED_IN' } })
+    await runPushProducer()
+    assert.equal((await events('PO_BOOKED_IN', `${staged.id}:complete`)).length, 0)
+    await db.wmsAsnMap.update({ where: { id: staged.id }, data: { closedAt: new Date() } })
     await runPushProducer()
     assert.equal((await events('PO_BOOKED_IN', `${staged.id}:complete`)).length, 1)
     await db.wmsAsnMap.update({ where: { id: whole.id }, data: { status: 'PARTIALLY_BOOKED_IN' } })
