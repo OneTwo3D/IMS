@@ -1,2 +1,0 @@
-- Fixed: the Daily Batch preview now includes the revenue release of an order with nothing to ship that the same run defers, stamps and releases.
-- Fixed: gift-card, service and fee-only orders no longer raise the two accounting warnings about an inventory allocation with no amount and no journal.

@@ -14,6 +14,30 @@ export type AppRelease = {
 
 export const RELEASES: AppRelease[] = [
   {
+    version: '10.10.0',
+    date: '2026-12-23',
+    title: 'Stock counts and stock changes on the handheld scanner; accepted Xero posts always recorded; clearer report marks',
+    summary: 'Minor release with one additive, expand-only migration and no required operator action. The scanner app can count stock and set the stock of one product, scrapping is refused in warehouses run by a 3PL, a document Xero accepted is no longer treated as a failed post, and reports mark uncertain figures more precisely. The scanner API stays switched off by default.',
+    userMessage: 'IMS 10.10.0 adds stock counts and single-product stock changes to the handheld scanner, and refuses scrapping in warehouses run by a 3PL.',
+    userHighlights: [
+      'Scanners: start and continue stock counts (rolling, a whole location, or a list built by scanning). Check and post them on the Stock Counts page.',
+      'Scanners: set the stock of one product to a new total, with a reason. It is refused when the stock has changed in the meantime.',
+      'Stock counts: a line that matched the stock when it was reconciled is finished. Later sales or receipts no longer block it.',
+      'Goods in and scanners: stock can no longer be scrapped from a warehouse that is not active or that a 3PL runs. Use a stock adjustment there.',
+      'Purchase orders and transfers: an unconfirmed warehouse ASN whose warehouse connection is gone can be retired, so the goods can be received or the dispatch cancelled.',
+      'Product pickers: products already on the document no longer crowd out other matches, and kit and BOM components are searched as you type.',
+      'Reports: AR Aging shows which figures are at most (≤) or approximate (≈). Marked figures on the reports are rounded toward their mark.',
+    ],
+    technicalHighlights: [
+      'Migration: stock counts get a kind and a request id, and a table records each saved scanner count line.',
+      'Xero: when a document was accepted but could not be recorded, the save is retried with the Xero id and the document is not sent again. Without an id the entry is marked failed for checking.',
+      'Xero: chart, balance and tax-rate checks ignore answers from another connection. The tax-rate drift check now also compares rates without components, so its first run may report existing differences.',
+      'Daily Batch preview: lists what the same run hands from one step to the next. What the batch posts is unchanged.',
+      'WooCommerce and Mintsoft: safer product pull position, no duplicate invoice notes, and booked-in retries that cannot overwrite a newer state.',
+      'Deployment: the wait for nginx is limited by elapsed time, the upload scanner probe cannot be skipped, and the crontab lock refuses symbolic links.',
+    ],
+  },
+  {
     version: '10.9.0',
     date: '2026-12-22',
     title: 'Scanner app download, staff PINs and scrap reasons; WooCommerce orders paid straight to completed; safer repeats',

@@ -10,6 +10,209 @@ Every stage or production deploy cuts a version: see "Cut a release" in [docs/de
 
 ## Unreleased
 
+## 10.10.0 - 2026-12-23
+
+### Kit and BOM component search, and links to older transfers
+- The Kit Components and Bill of Materials editor now searches the catalogue on the server as you type, instead of loading every product into the product page. It also matches barcodes and MPNs. Which products can be chosen is unchanged.
+- A link to a warehouse transfer (from the stock ledger or Sync > Exceptions) now opens a transfer even when it is older than the 200 newest ones the page lists.
+
+### Xero tax-rate drift check and Retry All (accounting)
+- The hourly tax-rate drift check now compares tax rates that have no components: each is matched by its accounting tax type code and flagged when Xero has no type with that code, the type is not active, or its percentage differs. Names are not compared for these rates; reverse-charge rates and rates without a code are not compared. It still only alerts. Before this, a set of rates without components was not compared at all.
+- "Retry all failed" now re-queues each row only at the attempt you confirmed. A row that fails, or fails again, after you confirm is left failed and reported.
+
+### Delivery detection, stock sync status and settings command messages (sales, stock, operations)
+- Delivery tracking with the WooCommerce source now also checks a shipped order without a tracking number when no shipment carries a despatch date: the order's own despatch date counts towards the 45 days.
+- A Mintsoft stock sync whose completion was saved but not acknowledged by the database is no longer reported as failed.
+- `settings:get` and `settings:set` now say when `DATABASE_URL` is not set in their environment, and that `--env-file` does not load it, instead of failing with a bare `(Error)`.
+
+### Xero chart refresh and invoice PDF escalation (accounting)
+
+- The chart of accounts refresh (scheduled and on demand) now stores nothing unless a Xero connection was in place before the read and it is the one that answered. A disconnect, a connection to another organisation and a second disconnect during a refresh could previously store that organisation's chart.
+- An invoice or credit note PDF that Xero keeps returning without a document Type now moves to needs attention after 14 days, with the usual activity log warning, instead of being retried daily for ever. The document is still never shown to the customer. A copy already stored is unaffected.
+
+### Production-order cancellation locking, and two profit-exclusion flags (Manufacturing, Dashboard, Customer Mix)
+
+- Cancelling a draft production order now locks the order before deleting its cost lines, so a cost edit saved at the same moment can no longer leave cost lines on a cancelled order. If the order is started or completed while the cancel is waiting, the cancel is refused.
+- The Cash Bridge **Excluded (no cost recorded)** step is now marked `≤` (or `?`) when the excluded orders carry refund credit that could not be subtracted.
+- In the Customer Mix export, a customer whose orders are all historical now reads `costEvidence=excluded` instead of `complete` beside a withheld profit.
+
+### AR Aging row limit and the opening journal finding (finance)
+
+- AR Aging counts only invoices that still owe something toward its 50,000 row limit, so a long history of settled invoices no longer stops the report. The figures are unchanged.
+- The Allocated Inventory check no longer tells you to apply the opening journal when it has already posted but is not yet in the balance being checked; it says to wait for a newer balance.
+
+### EU VAT: the scheme drift check stays on, and a tighter check of the plugin's goods value (accounting)
+- Once the IOSS / VOEC rate declaration has been applied, the hourly tax-rate check reports missing declared mappings even when every mapping and every scheme posting type has been removed. Before, it then reported nothing. The record is the setting `eu_vat_seed_applied_at`; installations that applied the declaration earlier are recorded by the first check that finds a scheme posting type.
+- Adopting the storefront plugin's decision now refuses a recorded goods value that no choice of whole unflagged (possible gift card) lines can produce. Before, any value between the known goods and all the goods was accepted.
+
+### Email outbox and WMS booked-in: two concurrent-write fixes
+- When two workers both delivered an email after its outbox row had been parked, the second "DELIVERED after the park" note replaced the first. Both notes are now kept on the row.
+- A Mintsoft booked-in run that failed after another run had already processed, held for review, dead-lettered or re-scheduled the same event could overwrite that outcome with its own retry state. A run now writes retry state only if the event is still as it found it. Two runs that fail side by side spend one retry attempt.
+
+Docs: none — no screen, setting or operator step changes; only which concurrent write wins.
+
+### Deployment waits and the upload scanner probe (operations)
+
+- `deploy.sh` and `rollback.sh` hold the 30 s limit for nginx to serve the new release, or the holding page, in elapsed time. Probes that timed out could stretch it to about 110 s.
+- The deploy-time upload scanner probe fails when `FILE_SCAN_MODE` cannot be read from the new container, instead of being skipped. This also applies on hosts without a scanner.
+- The scanner probe uses the app's scan timeout (`FILE_SCAN_TIMEOUT_MS`, 30 s when unset or invalid) instead of a fixed 30 s.
+
+### Orders with nothing to ship: preview and warnings (accounting)
+- Fixed: the Daily Batch preview now includes the revenue release of an order with nothing to ship that the same run defers, stamps and releases.
+- Fixed: gift-card, service and fee-only orders no longer raise the two accounting warnings about an inventory allocation with no amount and no journal.
+
+### Stock activity entries saved with their booking (stock control)
+- Stock adjustments, bulk adjustments and quick moves now write their Activity log entry together with the booking, so it can no longer be lost if the process stops just after saving.
+- Unpaid-order correction script: with `--limit`, blocked orders are listed but no longer count towards the limit, so repeated runs make progress.
+
+### Retire an unconfirmed warehouse ASN that has lost its warehouse connection (purchasing)
+- An unconfirmed warehouse ASN whose warehouse connection has been removed can now be retired from the order, after a check in Mintsoft (or an administrator's confirmation when it cannot be checked), so the goods can be received by hand.
+
+### Product pickers and the Transfer stock button
+- Product search no longer lets products already on the document take up places in the short result list, so further matches can still be found. This applies to transfers, stock adjustments, purchase orders, sales orders, replacement items on returns, and product minimum-margin overrides.
+- The **Transfer stock** button is no longer shown on an archived product, which could not be transferred anyway.
+- A link to one warehouse transfer now also scrolls to that transfer on a phone or other narrow screen.
+
+### Connector check and operator messages (sales, stock, operations)
+- A Mintsoft connection check with an unrecognised auth mode or unreadable settings now answers with a failure message instead of an unhandled error. The message does not quote the stored value.
+- WooCommerce invoice note: when the store sends no page-count header, the order's notes are now read until nothing new comes back before a note is added, so a note beyond the first page is found instead of added twice.
+- Allocated Inventory debit messages (order allocation edits and rebalancing) now say that the amount is the total of every daily-batch pass and that the journal named is the latest pass's only. No accounting decision changes.
+
+### Intermittent CI test failures (tests)
+- The Xero unrecorded-write test now runs the re-drive on a virtual clock and asserts the exact number of attempts, so a slow runner can no longer leave it with a single attempt.
+- The schema-pinning tests drop their throwaway database without `FORCE` first, so an autovacuum worker no longer makes the clean-up fail and leave the database behind.
+
+### Product pull position and withdrawal warnings (WooCommerce)
+
+- A SKU added to the never-create list during a product pull and removed again before the pull ended could stay behind the pull's position. The pull now checks every SKU it skipped before saving its position.
+- The warning that a withdrawn shop order was not imported is written once when the webhook and the sweep run together, is no longer repeated after activity-log retention (its entry is now kept), and treats `pending-wdraw` and `wc-pending-wdraw` as the same status.
+
+### Scanner fixes (mobile)
+
+- A write-off whose reason is switched to "Adds stock" while it is being saved is now refused and books nothing, on the Goods in page and on the scanner.
+- Downloading the scanner app takes the announced size and the file contents from one open file, so replacing a build of the same version mid-download no longer produces a broken download.
+- A repeated scanner receipt is still acknowledged while the scanner API is switched off, but no longer runs allocation or store stock sync then.
+- A successful scanner PIN sign-in gives back its own count against the wrong-PIN limits, not the newest one, so another attempt made at the same time keeps its full five minutes.
+
+### Untaxed export shipping naming other 0% rates, and zero-quantity lines in the COGS report (WooCommerce, analytics)
+
+- A WooCommerce order sent outside the UK and the EU, with untaxed shipping that names two or more mapped 0% rates of other types (none of them ZERORATEDOUTPUT), is no longer held when IMS holds exactly one eligible ZERORATEDOUTPUT rate: the shipping posts on it. With no eligible rate or several, it stays held.
+- The COGS report no longer counts a sales line's revenue and credit once per group when the line's dispatched quantity is zero or less and it appears in several groups: they are split equally between those groups, so the totals count the line once.
+- Internal: the sub-ledger journal cross-check now requires every journal counter from its caller. No behaviour change.
+
+### Xero balance snapshot, installer PM2 cleanup and snapshot rejections (accounting, install, inventory)
+
+- The Xero balance snapshot no longer stores figures read from another organisation when Xero is disconnected and reconnected during the run.
+- The installer now runs the old PM2 commands as the application user instead of root.
+- A rejected inventory snapshot now says which database rule it broke and what to check.
+
+### Stuck warehouse ASNs after a change of warehouse system, and on stock transfers (purchasing, stock control)
+- A purchase order and a transfer now show the open ASNs of a warehouse system that is no longer the active one, labelled with its name, because they still block receiving or cancelling the dispatch.
+- An unconfirmed warehouse ASN on a stock transfer can now be retired from the transfer's ASN dialog when its warehouse connection is gone, so the dispatch can be cancelled.
+
+### WMS booked-in: the exchange-rate wait count no longer loses waits (Mintsoft)
+- When two booked-in runs waited on the same purchase exchange rate at once, one wait could be lost from the count, and a late run could write wait details onto a receipt event that had already been processed, failed, held for review or discarded. Each wait is now counted once, and a late run leaves a moved-on event as it is.
+
+### AR Aging: settled order history is no longer read
+- The AR Aging report now leaves orders unread when the database can show they are fully settled at the report date, so a long history of paid invoices no longer slows it as much. Orders with a credit note, a removed payment, a payment in another currency, cash paid back, or payments above the total are still read. The figures and notices are unchanged.
+
+### Smaller older findings (WMS, export)
+
+- Mintsoft stock sync: a surplus covered by an open **transfer** ASN with units still to land is now reported as a receipt-timing difference (`RECEIPT_TIMING_CONFLICT`), as a purchase-order ASN already was. Its stock difference alert therefore waits 24 hours. Only as many units count as the transfer can still receive.
+- A QuickBooks token left by the retired connector cannot be revoked from any screen; `docs/architecture.md` now gives the command that removes it.
+- Refunds: if credit note posting is switched on while a refund is being recorded, the credit note is no longer queued without the posted-VAT check. The refund is marked as needing accounting retry; **Retry Accounting** checks and queues it.
+
+### Stricter guard tests (development)
+
+- Tests only: the writable-setting-key, cron cadence and reversal-detector scope guards now catch cases they passed over, the test database clusters are removed when their stopped server is left unreaped, and warehouse fixtures no longer truncate codes to a width that does not exist.
+
+### Daily Batch preview and allocation activity
+
+- Fixed: the Daily Batch preview now lists what the same run hands from one step to the next: orders it defers then reclassifies (A2), their shipments and those of orders it stamps (Group B), shipments that left before payment (cost only), and the release that takes the place of an order refused for a negative cost basis. Orders the run will refuse for a negative cost basis, or because it cannot cost an older shipment from its allocation, are left out and named above the figures; an older shipment it can cost now shows that cost. What the batch posts is unchanged.
+- Fixed: repeating a stock booking (for example two overlapping retries) no longer writes a second "Auto-allocated" Activity log entry. An entry is written only when the run changes the order's allocation. Stock and allocations are unaffected.
+
+### Guard tests and code comments (internal)
+
+- Tightened guard tests and test fixtures, and corrected the comments and the negative-basis decision note that had gone stale. No behaviour change.
+
+Docs: none — the only changes under lib/ are code comments, so no behaviour or operator text moved
+
+### Stock counts on the handheld scanner (stock control)
+- The scanner app can now start and continue stock counts in warehouses that IMS manages itself: a rolling count, a whole location, or a list built by scanning. It is blind (it never shows the expected quantity) and books nothing; checking and posting stay on the Stock Counts page.
+- New setting on the Stock Counts page: **Products per rolling count** (default 10, 1 to 100). The list shows the type **Rolling** and marks a count whose every line is counted as **Counted, ready to check**.
+- **Authorising changed for all counts:** a line whose counted quantity was exactly the stock on hand when it was reconciled is finished. It books nothing, a sale or receipt made afterwards no longer blocks the count, and **Refresh reconciliation** leaves it as it is. Lines that did not match behave as before.
+- Fixed: a Stock Counts page that had been open for a while could overwrite figures saved since it loaded. Only changed figures are sent now, and the server refuses ones typed over a figure that has changed; authorising is refused when the count is not the one the page showed.
+- Migration (additive): `stock_counts.kind` and `requestId`, and the table `stock_count_line_saves`.
+
+### Test rigs that fail for the right reason (testing)
+
+- A real-database lock test now shows the retired-ASN credit fold queues instead of deadlocking.
+- The built-server test says when `CRON_SECRET` (32 characters or more) is what stopped the server, and `docs/development.md` lists it as a condition of that test.
+- The archive-import guard also covers repository-root modules, `e2e/` and `tests/`.
+- The held-session test helpers refuse a time limit above Node's timer maximum, and a timed-out test no longer leaves its stand-in process holding the test runner open.
+
+### E2E fake Mintsoft answers in the recorded shapes (tests)
+- The fake Mintsoft used by end-to-end tests now serves ASN items, products, stock rows and product-update answers with the recorded live keys, and every one of its responses is read back by the production reader in a unit test. No change to how IMS talks to Mintsoft.
+
+
+### Unrecorded ledger write records say what the attempt did (accounting)
+- The record IMS keeps when it could not save the result of a write to the accounting system no longer says that a document, draft, journal or payment exists there or is still unposted. It says what the ledger accepted and what that attempt did, because the ledger may have changed since. The instructions on what to check and do are the same.
+
+Docs: none — no help page quotes these record sentences and the operator steps are unchanged.
+
+### Warehouse delta cursor reset fence (tests)
+- A PostgreSQL concurrency test now shows that, for a warehouse connector using the default scope lock, the reset generation alone stops a sweep that spans a cursor reset from saving its old watermark, provided the reset takes the same lock. Code comments say so.
+
+Docs: none — tests and code comments only; no behaviour or operator text changes.
+
+### Reports: a figure that can only be higher is now marked ≥ (refunds)
+- Sales Statistics (page and products CSV), the dashboard, Sales Analytics, Customer Mix and Gross Margin now mark a money figure **≥** when all of the credit it could not subtract is negative (a reversal). Before, they showed **?**. The bound columns in the CSV files can now read `lower`. **?** remains where that credit is both positive and negative, and on margin percentages.
+
+### Changing a product's stock on the handheld scanner (stock control)
+- The scanner app can now set one product's stock in a warehouse that IMS manages itself to a new total, with an adjustment reason that fits the direction. It is booked at once as an ordinary stock adjustment.
+- It is refused, with the current figure, when stock has changed since the scanner showed it. A PIN sign-in is needed while the scanner asks for one.
+- No migration and no new setting. `GET /api/mobile/v1/meta` gains `stockWarehouses` and `adjustReasons`; new endpoint `POST /api/mobile/v1/adjustments`.
+
+### A document Xero accepted is no longer shown as a failed post (accounting)
+- If Xero accepted a document but IMS could not save the record of it, the failure was handled like a rejected post: the entry could end up marked as failed to post, although Xero had accepted the document. IMS now tries the save again, keeps the Xero id, and finishes the entry on a later run without sending the document a second time.
+- If the save still cannot be completed after the retry limit, the entry is marked failed with a message that says Xero accepted the document under that id. Retrying it posts nothing.
+- On the background queue, the waiting job for such an entry is now released so a later run can finish it.
+- If Xero returned no id and the record cannot be saved, the entry is marked failed at once for you to check, instead of being sent again or left processing.
+
+### Warehouse connector groundwork
+- Fixed: on a warehouse connector that cannot prove a created order's id, an order that was created in the warehouse but whose record IMS failed to save is now listed under **Sync > Exceptions** as "Warehouse order not proved to be ours", with the instruction not to create it again. No connector shipped today is affected.
+
+### Daily Batch preview: places freed in Group B (accounting)
+
+- The Daily Batch preview now fills the Group B places freed by shipments the run will not journal with the next ones waiting, as the run does, so its Group B figures are no longer understated when more shipments wait than one batch takes. Shipments held out for an unconfirmed or unreadable unearned-revenue reversal are no longer listed with zero amounts.
+
+### Tests for two-ledger accounting rules restored (internal)
+- A test-only second accounting connector drives the daily-batch cross-ledger rules, the payment-reversal decision for a ledger that lists no payments, and enqueue routing to a second queue again. No behaviour change.
+- The two accounting enqueues gained an empty table a test can add a second route to, and the daily-batch sweep list is exported for the same reason.
+- Docs: none — no behaviour, setting or operator text changes; the code changes only give tests a place to plug in.
+
+### Marked report figures are rounded toward their mark (analytics)
+- Figures marked `≤` or `≥` on the dashboard, Sales Statistics, Sales Analytics, Customer Mix and Gross Margin are now rounded toward the mark (up for `≤`, down for `≥`) instead of to nearest, so some printed amounts and percentages move by one in the last digit. The COGS Report now shows `≥` where all of the credit it could not subtract is negative, and the Customer Mix ex-VAT net revenue footer total now carries its mark.
+
+### Crontab lock and cutover script hardening (operations)
+
+- The application now refuses a symbolic link at the crontab reconciliation lock path, as the deployment scripts already did. The schedule is not applied and the message says why.
+- The deployment libraries no longer rely on the caller's shell options to stop when a lock or output file cannot be opened: each such step refuses with its own message.
+- Preparing the crontab lock a second time in one run is now refused.
+- The development notes and a workflow comment about the database test tiers were corrected: the commands need an existing migrated database, and stale test counts were removed.
+
+### Scanner write-offs and stock changes check the warehouse and reason as they book (stock control)
+- **Behaviour change:** a write-off (Scrap on the Goods in page or the handheld scanner) from a warehouse that is not active, or that an external warehouse system runs (including its returns warehouse), is now refused. Use a stock adjustment there instead; ordinary adjustments are unchanged.
+- A scanner stock change is now refused when its warehouse is deactivated or connected to an external warehouse system at the same moment as it is sent. A write-off or stock change is likewise refused when its reason is switched off or turned the other way at that moment.
+- A write-off from the Goods in page with a reason switched off since the page was opened is now refused: "Choose an active adjustment reason."
+- A repeat of a request that was already booked is still answered as before. No migration and no new setting.
+
+### Receivables and turnover: figures marked ≤ are rounded up, and AR Aging shows the marks
+- AR Aging now marks each bucket, each customer's Outstanding and the Outstanding total **≤** (at most) or **≈** (approximate) where a credit or payment on the orders it adds up could not be placed exactly. The CSV gains `currentBound`, `bucket1Bound` to `bucket4Bound` and `outstandingBound` columns at the end.
+- Customer Aging overdue buckets now carry the same mark as the amount due, and show the same figure.
+- A figure marked **≤** on AR Aging, Currency Summary, customer lifetime value and turnover is now rounded up, so it cannot fall below the true amount.
+- A customer's this-year and per-year turnover is now marked from that year's orders only, not from all of the customer's orders.
+
 ## 10.9.0 - 2026-12-22
 
 ### Fixed
