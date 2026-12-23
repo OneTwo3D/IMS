@@ -134,7 +134,8 @@ test('scanner API: the parcel to the 3PL', { skip }, async (t) => {
   const finance = await mkDevice({ role: 'FINANCE', requirePin: false })
   const restock = await mkWarehouse('rst', { type: 'RESTOCK' })
   const threePl = await mkWarehouse('3pl')
-  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `${run} wms`, baseUrl: BASE_URL } })
+  // The connector's configuration is the OLDEST connection row, and other files may leave one behind.
+  const connection = await db.wmsConnection.create({ data: { connector: 'mintsoft', label: `${run} wms`, baseUrl: BASE_URL, createdAt: new Date(0) } })
   const binding = await db.externalWmsBinding.create({ data: { connectionId: connection.id, connector: 'mintsoft', warehouseId: threePl.id, externalWarehouseId: '7001', active: true } })
   const admin = { user: { id: device.user.id, email: device.user.email, name: 'x', role: 'ADMIN', supplierId: null, totpEnabled: false, totpVerified: true } } as never
   const asIms = <T,>(fn: () => Promise<T>) => runAsMobilePrincipal(admin, fn)
