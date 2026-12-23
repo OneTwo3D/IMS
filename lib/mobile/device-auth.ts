@@ -13,6 +13,8 @@ export const PAIRING_UNUSED_LIMIT_DAYS = 30
 export const PAIRING_MAX_AGE_DAYS = 365
 /** The Scanners page marks an active scanner that has been unused for longer than this. */
 export const PAIRING_IDLE_WARNING_DAYS = 7
+/** A scanner that gets notifications is sent one this long before its pairing ends (lib/mobile/push/pairing-warning.ts). */
+export const PAIRING_EXPIRY_WARNING_DAYS = 5
 /** `lastSeenAt` is written at most this often. */
 const LAST_SEEN_WRITE_INTERVAL_MS = 60_000
 
@@ -51,6 +53,13 @@ export function pairingUnusedMs(device: PairingAge, now: Date): number {
 export function pairingAgeState(device: PairingAge, now: Date): PairingAgeState {
   if (now.getTime() - device.createdAt.getTime() > PAIRING_MAX_AGE_DAYS * DAY_MS) return 'too_old'
   return pairingUnusedMs(device, now) > PAIRING_UNUSED_LIMIT_DAYS * DAY_MS ? 'unused' : 'active'
+}
+
+/** When the pairing runs out as things stand, and which limit it is: use moves the unused one on, nothing moves the age one. */
+export function pairingEnd(device: PairingAge): { at: Date; limit: 'unused' | 'age' } {
+  const unused = (device.lastSeenAt ?? device.createdAt).getTime() + PAIRING_UNUSED_LIMIT_DAYS * DAY_MS
+  const age = device.createdAt.getTime() + PAIRING_MAX_AGE_DAYS * DAY_MS
+  return unused < age ? { at: new Date(unused), limit: 'unused' } : { at: new Date(age), limit: 'age' }
 }
 
 export function isPairingIdle(device: PairingAge, now: Date): boolean {

@@ -5,12 +5,18 @@
  * now and have no push_events row, and the unique (type, sourceKey) makes each happen once. The first pass after push is
  * switched on records every current match as suppressed (the baseline), so nothing from before is ever sent. While push is
  * off the pass only forgets that the baseline was taken and cancels what was still queued.
+ *
+ * The pairing warning (pairing-warning.ts) is the exception: it is for one scanner, needs no type switched on for itself and
+ * is not part of the baseline, as it is about what is still to come.
  */
 import { db } from '@/lib/db'
 import type { Prisma } from '@/app/generated/prisma/client'
 import { isDevicePairingLive } from '@/lib/mobile/device-auth'
 import { bellNotificationWhere } from '@/lib/notification-bell'
+import { getDisplayTimeZone } from '@/lib/display-timezone'
+import { formatDateTime } from '@/lib/format-datetime'
 import { clipTitle, orderLabel, orderValueText, purchaseOrderLabel, safePath } from '@/lib/mobile/push/content'
+import { PAIRING_PUSH_TYPE, pairingWarning, pairingWarningText } from '@/lib/mobile/push/pairing-warning'
 import { isPushSwitchedOn, PUSH_BASELINE_KEY } from '@/lib/mobile/push/settings'
 import { mayReceivePushType, type PushTypeId } from '@/lib/mobile/push/types'
 
@@ -203,6 +209,37 @@ async function queueDeliveries(tx: Tx, events: InsertedEvent[], now: Date): Prom
   return rows.length
 }
 
+/** Each scanner that can be sent something, and whose pairing is about to end, is told once (see pairingWarning). */
+async function queuePairingWarnings(tx: Tx, now: Date, timeZone: string): Promise<number> {
+  const devices = await tx.mobileDevice.findMany({
+    where: { revokedAt: null, pushFid: { not: null }, pushTypes: { some: {} } },
+    select: {
+      id: true,
+      revokedAt: true,
+      createdAt: true,
+      lastSeenAt: true,
+      pairedSessionVersion: true,
+      pushTypes: { select: { type: true } },
+      user: { select: { active: true, role: true, sessionVersion: true, forceLogoutAt: true } },
+    },
+  })
+  let queued = 0
+  for (const device of devices) {
+    const warning = pairingWarning(device, now)
+    if (!warning || !isDevicePairingLive(device, now) || !device.pushTypes.some((t) => mayReceivePushType(device.user.role, t.type))) continue
+    const endDate = formatDateTime(warning.endsAt, { day: 'numeric', month: 'short', year: 'numeric' }, timeZone)
+    const [event] = await tx.pushEvent.createManyAndReturn({
+      data: [{ type: PAIRING_PUSH_TYPE.id, sourceKey: warning.sourceKey, ...pairingWarningText(warning.limit, endDate), occurredAt: now }],
+      skipDuplicates: true,
+      select: { id: true },
+    })
+    if (!event) continue
+    await tx.pushDelivery.create({ data: { eventId: event.id, deviceId: device.id } })
+    queued++
+  }
+  return queued
+}
+
 /** Push is off: take the baseline afresh next time, and drop what was still waiting to be sent. */
 export async function forgetPushState(client: Pick<Tx, 'setting' | 'pushDelivery'> = db): Promise<void> {
   await client.setting.deleteMany({ where: { key: PUSH_BASELINE_KEY } })
@@ -214,6 +251,7 @@ export async function runPushProducer(now: Date = new Date()): Promise<ProducerR
     await forgetPushState()
     return { enabled: false }
   }
+  const timeZone = await getDisplayTimeZone()
   return db.$transaction(async (tx) => {
     const baseline = !(await tx.setting.findUnique({ where: { key: PUSH_BASELINE_KEY } }))
     const limit = baseline ? null : PASS_LIMIT
@@ -234,7 +272,9 @@ export async function runPushProducer(now: Date = new Date()): Promise<ProducerR
       events += inserted.length
       toQueue.push(...inserted.filter((event) => !event.suppressed))
     }
-    const queued = await queueDeliveries(tx, toQueue, now)
+    const warned = await queuePairingWarnings(tx, now, timeZone)
+    events += warned
+    const queued = warned + await queueDeliveries(tx, toQueue, now)
     if (baseline) await tx.setting.create({ data: { key: PUSH_BASELINE_KEY, value: now.toISOString() } })
     return { enabled: true as const, baseline, events, queued }
   }, { maxWait: 10_000, timeout: 120_000 })

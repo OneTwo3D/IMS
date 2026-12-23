@@ -497,4 +497,156 @@ test('scanner push notifications', { skip }, async (t) => {
     assert.deepEqual([event!.title, event!.body, event!.path], ['', '', null])
     assert.equal((await runPushProducer() as any).events, 0)
   })
+
+  await t.test('a scanner about to expire from disuse is warned once per idle period, and only it', async (t) => {
+    const DAY = 24 * HOUR
+    const ago = (days: number) => new Date(Date.now() - days * DAY)
+    const londonDay = (date: Date) => date.toLocaleDateString('en-GB', { timeZone: 'Europe/London', day: 'numeric', month: 'short', year: 'numeric' })
+    const made: string[] = []
+    /** A phone with an address and one type on, last used `unused` days ago and paired `age` days ago. */
+    const phone = async (unused: number, age = 100) => {
+      const device = await mkDevice({ role: 'WAREHOUSE' })
+      made.push(device.deviceId)
+      await db.mobileDevice.update({ where: { id: device.deviceId }, data: { pushFid: `fid-${randomUUID()}`, createdAt: ago(age), lastSeenAt: ago(unused) } })
+      await db.mobileDevicePushType.create({ data: { deviceId: device.deviceId, type: 'NEW_ORDER', enabledAt: ago(age) } })
+      return device
+    }
+    const row = (id: string) => db.mobileDevice.findUniqueOrThrow({ where: { id } })
+    const set = (id: string, data: Record<string, unknown>) => db.mobileDevice.update({ where: { id }, data })
+    const warnings = (deviceId: string) => db.pushDelivery.findMany({ where: { deviceId, event: { type: 'PAIRING_EXPIRY' } }, include: { event: true }, orderBy: { createdAt: 'asc' } })
+    const fresh = async () => {
+      await db.pushDelivery.deleteMany({})
+      await db.pushEvent.deleteMany({ where: { type: 'PAIRING_EXPIRY' } })
+      await db.mobileDevice.updateMany({ where: { id: { in: made } }, data: { revokedAt: new Date() } })
+      google.sent.length = 0
+      google.replies.length = 0
+    }
+    await pushOn(true)
+    await runPushProducer()
+    await fresh()
+
+    await t.test('the message, to that scanner only; sending it is not use of the pairing', async () => {
+      await fresh()
+      await setting('mobile_push_title_prefix', 'STAGE')
+      const idle = await phone(26)
+      const busy = await phone(24)
+      const today = await phone(0, 0)
+      const before = (await row(idle.deviceId)).lastSeenAt!
+      await runPushProducer()
+      assert.equal((await warnings(idle.deviceId)).length, 1)
+      assert.equal((await warnings(busy.deviceId)).length + (await warnings(today.deviceId)).length, 0)
+      assert.equal(await db.pushDelivery.count({ where: { event: { type: 'PAIRING_EXPIRY' } } }), 1)
+      assert.equal((await send()).sent, 1)
+      const { data, android } = google.sent[0]!.message
+      assert.deepEqual(Object.keys(data).sort(), ['at', 'body', 'device', 'event', 'title', 'type', 'typeName'])
+      assert.equal(data.type, 'PAIRING_EXPIRY')
+      assert.equal(data.typeName, 'Scanner pairing')
+      assert.equal(data.device, idle.deviceId)
+      assert.equal(data.title, 'STAGE Scanner pairing expires soon')
+      assert.equal(data.body, `Open the IMS Scanner app before ${londonDay(new Date(before.getTime() + 30 * DAY))} to stay paired.`)
+      // Kept for the phone until the pairing ends (4 days here), not the 6 hours of a work notification.
+      const ttl = Number(android.ttl.replace('s', ''))
+      assert.ok(ttl > 4 * 86400 - 120 && ttl <= 4 * 86400, android.ttl)
+      assert.equal((await row(idle.deviceId)).lastSeenAt!.getTime(), before.getTime())
+      await db.setting.deleteMany({ where: { key: 'mobile_push_title_prefix' } })
+    })
+
+    await t.test('repeated passes, overlapping passes and a retry give no second warning', async () => {
+      await fresh()
+      const idle = await phone(26)
+      await Promise.all([runPushProducer(), runPushProducer(), runPushProducer()])
+      assert.equal((await warnings(idle.deviceId)).length, 1)
+      google.replies.push(fcmError(503, 'UNAVAILABLE'))
+      assert.equal((await send()).retried, 1)
+      await runPushProducer()
+      // Seven hours on: a work notification would have expired.
+      await db.pushEvent.updateMany({ where: { type: 'PAIRING_EXPIRY' }, data: { occurredAt: new Date(Date.now() - 7 * HOUR) } })
+      assert.equal((await runPushSender({ now: new Date(Date.now() + HOUR) })).sent, 1)
+      await Promise.all([runMobilePushPass(), runMobilePushPass()])
+      await runMobilePushPass()
+      assert.equal(google.sent.length, 2, 'the refused attempt and the one that arrived')
+      assert.equal(new Set(google.sent.map((s) => s.message.data.event)).size, 1)
+      assert.equal((await warnings(idle.deviceId)).length, 1)
+    })
+
+    await t.test('opening the app cancels a queued warning, and going idle again gives a new one', async () => {
+      await fresh()
+      const idle = await phone(26)
+      await runPushProducer()
+      assert.equal((await call(meta.GET, idle.token)).status, 200)
+      assert.ok((await row(idle.deviceId)).lastSeenAt!.getTime() > Date.now() - 60_000)
+      assert.deepEqual([(await send()).cancelled, google.sent.length], [1, 0])
+      await runPushProducer()
+      assert.equal((await warnings(idle.deviceId)).length, 1)
+      await set(idle.deviceId, { lastSeenAt: ago(27) })
+      await runPushProducer()
+      assert.equal((await warnings(idle.deviceId)).length, 2)
+      assert.equal((await send()).sent, 1)
+    })
+
+    await t.test('revoked, expired, without an address or without a type: no warning, also between queue and send', async () => {
+      await fresh()
+      const revoked = await phone(26)
+      await set(revoked.deviceId, { revokedAt: new Date() })
+      const expired = await phone(31)
+      const unaddressed = await phone(26)
+      await set(unaddressed.deviceId, { pushFid: null })
+      const silent = await phone(26)
+      await db.mobileDevicePushType.deleteMany({ where: { deviceId: silent.deviceId } })
+      await runPushProducer()
+      for (const device of [revoked, expired, unaddressed, silent]) assert.equal((await warnings(device.deviceId)).length, 0)
+
+      for (const lose of [
+        (id: string) => set(id, { revokedAt: new Date() }),
+        (id: string) => set(id, { pushFid: null }),
+        (id: string) => db.mobileDevicePushType.deleteMany({ where: { deviceId: id } }),
+      ]) {
+        const device = await phone(26)
+        await runPushProducer()
+        await lose(device.deviceId)
+        assert.equal((await send()).cancelled, 1)
+        assert.equal((await warnings(device.deviceId))[0]!.status, 'CANCELLED')
+      }
+      const late = await phone(29.5)
+      await runPushProducer()
+      assert.equal((await runPushSender({ now: new Date(Date.now() + DAY) })).cancelled, 1)
+      assert.equal((await warnings(late.deviceId))[0]!.status, 'CANCELLED')
+      assert.equal(google.sent.length, 0)
+    })
+
+    await t.test('push off sends nothing; a scanner already in the window when it is switched on is warned', async () => {
+      await fresh()
+      const idle = await phone(28)
+      await pushOn(false)
+      await runMobilePushPass()
+      assert.equal((await warnings(idle.deviceId)).length, 0)
+      await pushOn(true)
+      const first = await runMobilePushPass()
+      assert.ok(!('skipped' in first) && first.baseline)
+      assert.equal(google.sent.filter((s) => s.message.data.device === idle.deviceId).length, 1)
+      assert.equal((await warnings(idle.deviceId))[0]!.event.suppressed, false)
+    })
+
+    await t.test('the 365-day limit is warned about once, with its own text, however often the app is used', async () => {
+      await fresh()
+      const oldPhone = await phone(0, 361)
+      await runPushProducer()
+      await set(oldPhone.deviceId, { lastSeenAt: new Date(Date.now() - 1000) })
+      await runPushProducer()
+      const all = await warnings(oldPhone.deviceId)
+      assert.equal(all.length, 1)
+      assert.equal(all[0]!.event.title, 'Scanner pairing ends soon')
+      const createdAt = (await row(oldPhone.deviceId)).createdAt
+      assert.equal(all[0]!.event.body, `This pairing ends on ${londonDay(new Date(createdAt.getTime() + 365 * DAY))}. Before then, pair the IMS Scanner app again with a new code.`)
+      assert.equal((await send()).sent, 1)
+    })
+
+    await t.test('it is not a type that can be switched on or off', async () => {
+      await fresh()
+      const idle = await phone(0)
+      const state = await call(push.GET, idle.token)
+      assert.ok(!state.body.types.some((x: any) => x.id === 'PAIRING_EXPIRY'))
+      assert.equal((await put(idle.token, { on: { PAIRING_EXPIRY: false } })).status, 422)
+    })
+  })
 })

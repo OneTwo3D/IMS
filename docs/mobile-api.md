@@ -163,13 +163,13 @@ type PushState = {
 - `PUT /push` changes only what it names, so it can be repeated. An unknown type id is `422 refused` and nothing changes. `fid` is the Firebase Installation ID, an opaque string of at most 4096 characters (Google has deprecated registration tokens; they do not work here); one held by another device record moves to this one. Sending the same one again is normal. A type receives only what happens after it was switched on.
 - `POST /push/test` sends a `TEST` message at once. `422 refused` says in plain words why not; `429` after 5 in a minute.
 
-**The message** is FCM HTTP v1, `data` only (no `notification` block), every value a string, `android.priority` `HIGH`, `android.ttl` what is left of the 6 hours after which an event is dropped:
+**The message** is FCM HTTP v1, `data` only (no `notification` block), every value a string, `android.priority` `HIGH`, `android.ttl` what is left of the 6 hours after which an event is dropped (`PAIRING_EXPIRY`: of its 5 days, and never past the end of the pairing):
 
 | Key | |
 |---|---|
 | `event` | Id of the event; the app shows the same id once |
 | `device` | Id of the device record |
-| `type`, `typeName` | The type (`TEST` for a test) and its name |
+| `type`, `typeName` | The type (`TEST` for a test, `PAIRING_EXPIRY` for the pairing warning) and its name |
 | `title`, `body` | What is shown; `body` may be empty |
 | `path` | Optional page of the IMS to open, starting with `/` |
 | `po` | Optional id of a purchase order that can be received on the scanner (no current type sets it) |
@@ -181,6 +181,9 @@ type PushState = {
 | `OPEN_ACTION` | A warning or error on the user's IMS bell | The notification's title | empty |
 | `PO_BOOKED_IN` | The 3PL books in a purchase order ASN: once when partly (with units), once when complete | `<PO>: 40 of 100 booked in` / `<PO>: all booked in` | empty |
 | `RETURN_REQUEST` | A customer's return (withdrawal) request is recorded as submitted | `Return request, order <number>` | empty |
+| `PAIRING_EXPIRY` | This device's pairing ends within 5 days | `Scanner pairing expires soon` / `Scanner pairing ends soon` | `Open the IMS Scanner app before <date> to stay paired.` / `This pairing ends on <date>. Before then, pair the IMS Scanner app again with a new code.` |
+
+`PAIRING_EXPIRY` (`typeName` `Scanner pairing`, no `path`, no `po`) is not one of the types of `GET /push` and cannot be switched on or off; `PUT /push` refuses its id. It goes only to the device concerned, if that has an `fid` and at least one type on. Before the unused limit (30 days) it is sent once per stretch without use: any authenticated request starts a new one, and a warning still waiting is then dropped. Receiving it is not a request and does not extend the pairing. Before the age limit (365 days) it is sent once. `<date>` is in the organisation's time zone. App 0.5.1 shows it as any other notification (channel "Scanner pairing"; a tap opens the full IMS).
 
 The text passes through Google: it holds document numbers, unit counts, the order value and bell titles only, never a customer name, address, e-mail address or free text. Events are found once a minute by the `mobile-push` cron job, so an order that is processed and despatched within the same minute is not announced.
 

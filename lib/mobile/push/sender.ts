@@ -12,6 +12,7 @@ import { isDevicePairingLive } from '@/lib/mobile/device-auth'
 import { bellNotificationWhere } from '@/lib/notification-bell'
 import { sendPushMessage, type PushSendResult } from '@/lib/mobile/push/fcm'
 import { pushData } from '@/lib/mobile/push/message'
+import { PAIRING_PUSH_LIFETIME_MS, PAIRING_PUSH_TYPE, pairingWarning } from '@/lib/mobile/push/pairing-warning'
 import { readServiceAccount, SERVICE_ACCOUNT_MESSAGES } from '@/lib/mobile/push/service-account'
 import { isPushSwitchedOn, pushTitlePrefix, PUSH_CONFIG_WARNED_KEY } from '@/lib/mobile/push/settings'
 import { mayReceivePushType, pushType } from '@/lib/mobile/push/types'
@@ -90,19 +91,34 @@ async function sendable(deliveryId: string, now: Date) {
   const { device, event } = delivery
   if (!(await isPushSwitchedOn())) return null
   if (!device.pushFid || !isDevicePairingLive(device, now)) return null
-  if (!device.pushTypes.some((t) => t.type === event.type) || !mayReceivePushType(device.user.role, event.type)) return null
+  let endsAt: number | null = null
+  if (event.type === PAIRING_PUSH_TYPE.id) {
+    // Still the warning due now: a scanner used since it was queued is no longer about to expire.
+    const warning = pairingWarning(device, now)
+    if (warning?.sourceKey !== event.sourceKey || !device.pushTypes.some((t) => mayReceivePushType(device.user.role, t.type))) return null
+    endsAt = warning.endsAt.getTime()
+  } else if (!device.pushTypes.some((t) => t.type === event.type) || !mayReceivePushType(device.user.role, event.type)) return null
   if (event.type === 'OPEN_ACTION') {
     const onBell = await db.notification.count({ where: { id: event.sourceKey, ...bellNotificationWhere(device.userId) } })
     if (onBell === 0) return null
   }
-  return { delivery, fid: device.pushFid }
+  const expiresAt = endsAt === null
+    ? event.occurredAt.getTime() + PUSH_EXPIRY_MS
+    : Math.min(event.occurredAt.getTime() + PAIRING_PUSH_LIFETIME_MS, endsAt)
+  return { delivery, fid: device.pushFid, expiresAt }
 }
 
 export async function runPushSender(options: { now?: Date; budgetMs?: number } = {}): Promise<PushSendPassResult> {
   const now = options.now ?? new Date()
   const result: PushSendPassResult = { sent: 0, retried: 0, failed: 0, expired: 0, cancelled: 0, unregistered: 0 }
   const expired = await db.pushDelivery.updateMany({
-    where: { status: 'PENDING', event: { occurredAt: { lte: new Date(now.getTime() - PUSH_EXPIRY_MS) } } },
+    where: {
+      status: 'PENDING',
+      OR: [
+        { event: { type: { not: PAIRING_PUSH_TYPE.id }, occurredAt: { lte: new Date(now.getTime() - PUSH_EXPIRY_MS) } } },
+        { event: { type: PAIRING_PUSH_TYPE.id, occurredAt: { lte: new Date(now.getTime() - PAIRING_PUSH_LIFETIME_MS) } } },
+      ],
+    },
     data: { status: 'EXPIRED', claimToken: null, claimedAt: null },
   })
   result.expired = expired.count
@@ -147,14 +163,14 @@ export async function runPushSender(options: { now?: Date; budgetMs?: number } =
       result.cancelled++
       continue
     }
-    const { delivery, fid } = current
+    const { delivery, fid, expiresAt } = current
     const event = delivery.event
-    const ttlSeconds = (event.occurredAt.getTime() + PUSH_EXPIRY_MS - now.getTime()) / 1000
+    const ttlSeconds = (expiresAt - now.getTime()) / 1000
     const outcome: PushSendResult = await sendPushMessage(key.account, fid, pushData({
       event: event.id,
       deviceId: delivery.device.id,
       type: event.type,
-      typeName: pushType(event.type)?.name ?? event.type,
+      typeName: event.type === PAIRING_PUSH_TYPE.id ? PAIRING_PUSH_TYPE.name : pushType(event.type)?.name ?? event.type,
       title: event.title,
       body: event.body,
       path: event.path,
