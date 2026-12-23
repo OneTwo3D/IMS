@@ -231,6 +231,12 @@ Applied corrections log `mintsoft_align_down_applied` (WARNING) with before/afte
   activity entry, exactly as for an ASN whose read-back did not verify; the next create attempt is refused by name
   by the duplicate matcher (or adopts the ASN if the row has come to match it), so no second ASN is created and the
   orphan is neither lost nor silently adopted. Both creators.
+  **A claim is never a reusable ASN.** Both creators' "already exists" lookup excludes `CREATE_PENDING` and
+  `CREATE_IN_FLIGHT`. A claim younger than `ASN_CREATE_IN_FLIGHT_GRACE_MS` (five minutes since `updatedAt`) is refused as
+  already in progress; an older one is demoted to `CREATE_PENDING` (its `remoteCreateAttemptedAt` stamp stays) and goes
+  through the ordinary retry, which reads the warehouse's ASN list before any push and creates nothing if that read fails.
+  The ASN screens keep **Create ASN** enabled for a stale claim. Limit: a request still pushing after five minutes would be
+  treated as dead, and its ASN is found by the retry only if the warehouse already lists it.
 - Mintsoft callback metadata preserves the source type, source line, product, and expected quantity.
 - Booked-in webhook receipt is idempotent via `wms_inbound_receipt_events`.
 - Accepted webhooks are persisted and acknowledged with `202 Accepted`; stock and purchase-order mutations run later through `/api/cron/mintsoft-webhook-sweeper`.
@@ -448,7 +454,7 @@ and *outstanding* is `max(0, qty − landed)`, zero for a CANCELLED or CLOSED or
 sized by landed outstanding and a credited pending reservation is never deleted or resized in place — see
 "ASN Flow" above for the rule and the lock order. Deliberately NOT done here and still open: the creator's
 other defects (otay: never-created ASNs still count as alignment candidates; l2u6: claim/catch-demotion
-locking; gwh4 and the dead `CREATE_IN_FLIGHT` stale-claim recovery; the pending-id random suffix) and
+locking; gwh4; the pending-id random suffix) and
 the returns, invoicing, purchase-statistics, outstanding-PO-value, receipt-quantity, replenishment and display
 readers, which still read `qtyReceived` alone (o3d-nnics).
 

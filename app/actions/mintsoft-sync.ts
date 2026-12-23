@@ -1830,6 +1830,19 @@ async function readMintsoftForeignAsnMarkViews(sourceType: ForeignAsnSourceType,
   }
 }
 
+/** A claim young enough that its create is taken to be still running (the creators refuse it on the same figure). */
+function isRunningAsnClaim(asn: { closedAt: Date | null; status: string; updatedAt: Date }): boolean {
+  return asn.closedAt == null && asn.status === 'CREATE_IN_FLIGHT'
+    && asn.updatedAt.getTime() > Date.now() - ASN_CREATE_IN_FLIGHT_GRACE_MS
+}
+
+/** An open ASN the warehouse has confirmed. A stale claim is NOT one: Create must stay offered, because only the create recovers it. */
+function isMappedOpenAsn(asn: { closedAt: Date | null; status: string }): boolean {
+  return asn.closedAt == null && asn.status !== 'CREATE_PENDING' && asn.status !== 'CREATE_IN_FLIGHT'
+}
+
+const ASN_CLAIM_RETRY_HINT = 'If it does not finish, you can use Create ASN again after five minutes.'
+
 export async function getMintsoftPurchaseOrderAsnState(
   poId: string,
 ): Promise<MintsoftPurchaseOrderAsnState> {
@@ -1946,7 +1959,9 @@ export async function getMintsoftPurchaseOrderAsnState(
     blockedReason = unmappedOutstandingCount === 1
       ? 'One outstanding line is not linked to a Mintsoft product yet.'
       : `${unmappedOutstandingCount} outstanding lines are not linked to Mintsoft products yet.`
-  } else if (existingAsns.some((asn) => asn.closedAt == null && asn.status !== 'CREATE_PENDING')) {
+  } else if (existingAsns.some(isRunningAsnClaim)) {
+    blockedReason = `Mintsoft ASN creation is already in progress for this purchase order. ${ASN_CLAIM_RETRY_HINT}`
+  } else if (existingAsns.some(isMappedOpenAsn)) {
     blockedReason = 'This purchase order already has an open Mintsoft ASN.'
   }
 
@@ -2115,7 +2130,9 @@ export async function getMintsoftTransferAsnStates(
       blockedReason = unmappedOutstandingCount === 1
         ? 'One outstanding line is not linked to a Mintsoft product yet.'
         : `${unmappedOutstandingCount} outstanding lines are not linked to Mintsoft products yet.`
-    } else if (mappedAsns.some((asn) => asn.closedAt == null && asn.status !== 'CREATE_PENDING')) {
+    } else if ((existingAsnsByTransferId.get(transfer.id) ?? []).some(isRunningAsnClaim)) {
+      blockedReason = `Mintsoft ASN creation is already in progress for this transfer. ${ASN_CLAIM_RETRY_HINT}`
+    } else if ((existingAsnsByTransferId.get(transfer.id) ?? []).some(isMappedOpenAsn)) {
       blockedReason = 'This transfer already has an open Mintsoft ASN.'
     }
 
@@ -3955,8 +3972,10 @@ export async function createMintsoftPurchaseOrderAsn(
           sourceType: 'PURCHASE_ORDER',
           sourceId: po.id,
           closedAt: null,
+          // NOT A CLAIM EITHER. A CREATE_IN_FLIGHT row is a create that is still running or whose process died, under a placeholder
+          // id: reusing it would report success for an ASN nobody has confirmed, and the branch below would never run.
           status: {
-            not: 'CREATE_PENDING',
+            notIn: ['CREATE_PENDING', 'CREATE_IN_FLIGHT'],
           },
         },
         orderBy: [{ createdAt: 'desc' }],
@@ -5150,8 +5169,10 @@ export async function createMintsoftTransferAsn(
           sourceType: 'STOCK_TRANSFER',
           sourceId: transfer.id,
           closedAt: null,
+          // NOT A CLAIM EITHER. A CREATE_IN_FLIGHT row is a create that is still running or whose process died, under a placeholder
+          // id: reusing it would report success for an ASN nobody has confirmed, and the branch below would never run.
           status: {
-            not: 'CREATE_PENDING',
+            notIn: ['CREATE_PENDING', 'CREATE_IN_FLIGHT'],
           },
         },
         orderBy: [{ createdAt: 'desc' }],

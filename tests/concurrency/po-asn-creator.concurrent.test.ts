@@ -13,7 +13,8 @@ import { randomUUID } from 'node:crypto'
  *
  * NO NETWORK. Mintsoft is LIVE: the connector-fetch boundary and global fetch throw, the connector registry is a
  * fake whose `createAsn` RECORDS the quantity it is told to expect per line (the wire quantity, which is what a
- * live warehouse would be asked for) and answers with a NEW ASN, and duplicate recovery sees an empty tenant.
+ * live warehouse would be asked for) and answers with a NEW ASN, and duplicate recovery sees an empty tenant unless an arm
+ * puts an ASN in the simulated warehouse (`remoteTenant`). The stale-claim arms at the end run both creators, PO and transfer.
  */
 
 const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
@@ -80,6 +81,10 @@ let nextCreateAsnFailure: Error | null = null
 let duplicateRecoveryHook: (() => Promise<void>) | null = null
 /** Runs inside the fake `createAsn`: AFTER the claim, BEFORE the finalize. */
 let createAsnHook: (() => Promise<void>) | null = null
+/** The simulated warehouse's `GET /api/ASN/List` rows, read by duplicate recovery through the REAL list normalizer. */
+let remoteTenant: Array<Record<string, unknown>> = []
+let recoveryListingCount = 0
+let nextRecoveryFailure: Error | null = null
 /** When set, the next `createAsn` answers with THIS external id (to collide with a row IMS already holds). */
 let nextExternalAsnId: string | null = null
 
@@ -112,12 +117,19 @@ function loadModules() {
         ...(realMintsoft as unknown as Record<string, unknown>),
         getMintsoftSettings: async () => ({ mintsoft_webhook_secret: '' }),
         fetchMintsoftAsns: async () => { throw new Error(LIVE_WMS) },
-        // Duplicate recovery sees an EMPTY tenant, so the creator goes on to create.
+        // Duplicate recovery sees an EMPTY tenant unless an arm says otherwise, so the creator goes on to create.
         fetchMintsoftAsnsForDuplicateRecovery: async () => {
+          recoveryListingCount += 1
           const hook = duplicateRecoveryHook
           duplicateRecoveryHook = null
           if (hook) await hook()
-          return []
+          if (nextRecoveryFailure) {
+            const failure = nextRecoveryFailure
+            nextRecoveryFailure = null
+            throw failure
+          }
+          const { normalizeMintsoftAsnListRowForRecovery } = await import('@/lib/connectors/mintsoft/api/client')
+          return remoteTenant.map((row) => normalizeMintsoftAsnListRowForRecovery(row))
         },
       },
     })
@@ -1162,3 +1174,224 @@ test(
     assert.equal(Number(done.lines[0]!.expectedQty), 10)
   },
 )
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+// STALE CLAIMS — a create that is still running, or whose process died, leaves a CREATE_IN_FLIGHT row
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+
+type ClaimCase = {
+  sourceId: string
+  asnId: string
+  reference: string
+  externalWarehouseId: string
+  sourceLineId: string
+  create: () => Promise<{ success: boolean; error?: string; message?: string; externalAsnId?: string }>
+  state: () => Promise<{ canCreate: boolean; blockedReason: string | null }>
+}
+
+/** A claimed row, as `claimPendingAsnCreation` leaves it; `stale` puts it past the in-flight grace. */
+async function ageClaim(asnId: string, stale: boolean): Promise<void> {
+  const { db } = await import('@/lib/db')
+  await db.wmsAsnMap.update({ where: { id: asnId }, data: { status: 'CREATE_IN_FLIGHT', remoteCreateAttemptedAt: new Date() } })
+  if (stale) await db.$executeRaw`UPDATE wms_asn_maps SET "updatedAt" = now() - interval '2 hours' WHERE id = ${asnId}`
+}
+
+async function seedPoClaim(stale: boolean): Promise<ClaimCase> {
+  const { createMintsoftPurchaseOrderAsn } = await loadModules()
+  const actions = await import('@/app/actions/mintsoft-sync')
+  const po = await seedPo('claim', [10])
+  const line = po.lines[0]!
+  await makeCreatable(po)
+  const reservation = await addPendingReservation(po, [{ line, expectedQty: 10 }])
+  await ageClaim(reservation.asnId, stale)
+  return {
+    sourceId: po.poId,
+    asnId: reservation.asnId,
+    reference: po.tag,
+    externalWarehouseId: `wh-${po.tag}`,
+    sourceLineId: line.poLineId,
+    create: () => createMintsoftPurchaseOrderAsn(po.poId, { autoCallback: false }),
+    state: () => actions.getMintsoftPurchaseOrderAsnState(po.poId),
+  }
+}
+
+async function seedTransferClaim(stale: boolean): Promise<ClaimCase> {
+  const { createMintsoftTransferAsn } = await loadModules()
+  const actions = await import('@/app/actions/mintsoft-sync')
+  const { db } = await import('@/lib/db')
+  const tag = `${uid()}-claim-tr`
+  const destination = await db.warehouse.create({ data: { code: `${uid()}-W`, name: `${tag} wh`, type: 'STANDARD' }, select: { id: true } })
+  const source = await db.warehouse.create({ data: { code: `${uid()}-S`, name: `${tag} src`, type: 'STANDARD' }, select: { id: true } })
+  const product = await db.product.create({ data: { sku: tag, name: tag, type: 'SIMPLE', countryOfOrigin: 'CN' }, select: { id: true } })
+  await db.wmsProductLink.create({ data: { productId: product.id, connector: CONNECTOR, externalProductId: `ext-${tag}` } })
+  const connection = await db.wmsConnection.create({ data: { connector: CONNECTOR, label: tag, active: true }, select: { id: true } })
+  await db.externalWmsBinding.create({
+    data: {
+      connectionId: connection.id, warehouseId: destination.id, connector: CONNECTOR, externalWarehouseId: `wh-${tag}`,
+      active: true, stockSyncMode: 'ALIGN_TO_WMS', alignmentConfirmedAt: new Date(),
+    },
+    select: { id: true },
+  })
+  const layer = await db.costLayer.create({
+    data: { productId: product.id, warehouseId: source.id, receivedQty: '10.000000', remainingQty: '0.000000', unitCostBase: 5 },
+    select: { id: true },
+  })
+  const transfer = await db.stockTransfer.create({
+    data: {
+      reference: tag, fromWarehouseId: source.id, toWarehouseId: destination.id, status: 'IN_TRANSIT', dispatchedAt: new Date(),
+      lines: {
+        create: [{
+          productId: product.id, sku: tag, productName: tag, qty: '10.0000', qtyReceived: '0.0000',
+          costLayerSnapshot: [{ costLayerId: layer.id, qty: '10.000000', unitCostBase: '5.000000' }],
+        }],
+      },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  const lineId = transfer.lines[0]!.id
+  const asn = await db.wmsAsnMap.create({
+    data: {
+      connector: CONNECTOR,
+      externalAsnId: `pending:transfer:${transfer.id}:${Date.now()}`,
+      sourceType: 'STOCK_TRANSFER',
+      sourceId: transfer.id,
+      warehouseId: destination.id,
+      status: 'CREATE_PENDING',
+      lines: {
+        create: [{
+          externalAsnLineId: `pending:${lineId}`, sourceType: 'STOCK_TRANSFER_LINE', sourceLineId: lineId,
+          productId: product.id, sku: tag, expectedQty: '10.0000',
+        }],
+      },
+    },
+    select: { id: true },
+  })
+  await ageClaim(asn.id, stale)
+  return {
+    sourceId: transfer.id,
+    asnId: asn.id,
+    reference: tag,
+    externalWarehouseId: `wh-${tag}`,
+    sourceLineId: lineId,
+    create: () => createMintsoftTransferAsn(transfer.id, { autoCallback: false }),
+    state: async () => (await actions.getMintsoftTransferAsnStates([transfer.id]))[transfer.id]!,
+  }
+}
+
+/** Mintsoft ASN ids are integers, and the list normalizer refuses anything else. */
+function newRemoteId(): string {
+  return `${Number.parseInt(uid().slice(0, 7), 16) + 1}`
+}
+
+/** The ASN the lost create left at the simulated warehouse. */
+function remoteAsnFor(claim: ClaimCase, id: string): Record<string, unknown> {
+  return {
+    ID: Number(id),
+    POReference: claim.reference,
+    WarehouseId: claim.externalWarehouseId,
+    ASNStatus: { Name: 'NEW' },
+    Items: [{ ID: 'ri-1', SourceLineId: claim.sourceLineId, ProductId: 1, SKU: 'x', QuantityExpected: 10 }],
+  }
+}
+
+async function claimRow(claim: ClaimCase) {
+  const { db } = await import('@/lib/db')
+  return db.wmsAsnMap.findUniqueOrThrow({
+    where: { id: claim.asnId },
+    select: { status: true, externalAsnId: true, remoteCreateAttemptedAt: true, updatedAt: true },
+  })
+}
+
+function resetWarehouse(): void {
+  remoteTenant = []
+  nextRecoveryFailure = null
+}
+
+for (const [label, seed] of [['purchase-order', seedPoClaim], ['transfer', seedTransferClaim]] as const) {
+  test(`stale claim (${label}): a FRESH claim is refused as in progress, and nothing is looked up, created or changed`, SKIP, async () => {
+    resetWarehouse()
+    const claim = await seed(false)
+    const before = await claimRow(claim)
+    const [creates, lookups] = [wireCalls.length, recoveryListingCount]
+    const result = await claim.create()
+    assert.equal(result.success, false, `a running create must not be reported as success: ${result.message}`)
+    assert.match(result.error ?? '', /already in progress/)
+    assert.equal(wireCalls.length, creates, 'no create')
+    assert.equal(recoveryListingCount, lookups, 'no lookup')
+    assert.deepEqual(await claimRow(claim), before, 'the claim is untouched')
+    const state = await claim.state()
+    assert.equal(state.canCreate, false)
+    assert.match(state.blockedReason ?? '', /in progress/)
+  })
+
+  test(`stale claim (${label}): the warehouse already holds the ASN - it is adopted and nothing is created`, SKIP, async () => {
+    resetWarehouse()
+    const claim = await seed(true)
+    const stamp = (await claimRow(claim)).remoteCreateAttemptedAt
+    assert.equal((await claim.state()).canCreate, true, 'the screen offers Create, which is the only way into the recovery')
+    const remoteId = newRemoteId()
+    remoteTenant = [remoteAsnFor(claim, remoteId)]
+    const creates = wireCalls.length
+    const result = await claim.create()
+    assert.equal(result.success, true, result.error)
+    assert.equal(result.externalAsnId, remoteId)
+    assert.match(result.message ?? '', /Recovered/)
+    assert.equal(wireCalls.length, creates, 'no second ASN')
+    const after = await claimRow(claim)
+    assert.equal(after.status, 'OPEN')
+    assert.equal(after.externalAsnId, remoteId)
+    assert.deepEqual(after.remoteCreateAttemptedAt, stamp, 'the stamp survives')
+  })
+
+  test(`stale claim (${label}): the warehouse holds nothing - exactly one create`, SKIP, async () => {
+    resetWarehouse()
+    const claim = await seed(true)
+    const [creates, lookups] = [wireCalls.length, recoveryListingCount]
+    const result = await claim.create()
+    assert.equal(result.success, true, result.error)
+    assert.equal(recoveryListingCount, lookups + 1, 'the warehouse was looked at')
+    assert.equal(wireCalls.length, creates + 1, 'exactly one create')
+    assert.deepEqual(wireCalls.at(-1)!.lines, [{ sourceLineId: claim.sourceLineId, quantity: 10 }])
+    const after = await claimRow(claim)
+    assert.equal(after.status, 'OPEN')
+    assert.equal(after.externalAsnId, result.externalAsnId)
+  })
+
+  test(`stale claim (${label}): the lookup fails - no create, the claim is demoted with its stamp, and the retry adopts`, SKIP, async () => {
+    resetWarehouse()
+    const claim = await seed(true)
+    const stamp = (await claimRow(claim)).remoteCreateAttemptedAt
+    nextRecoveryFailure = new Error('simulated: the ASN list could not be read')
+    const creates = wireCalls.length
+    const failed = await claim.create()
+    assert.equal(failed.success, false, `an unanswered lookup is not success: ${failed.message}`)
+    assert.match(failed.error ?? '', /could not be read/)
+    assert.equal(wireCalls.length, creates, 'no create')
+    const demoted = await claimRow(claim)
+    assert.equal(demoted.status, 'CREATE_PENDING')
+    assert.match(demoted.externalAsnId, /^pending:/)
+    assert.deepEqual(demoted.remoteCreateAttemptedAt, stamp, 'the stamp survives')
+
+    remoteTenant = [remoteAsnFor(claim, newRemoteId())]
+    const retried = await claim.create()
+    assert.equal(retried.success, true, retried.error)
+    assert.equal(wireCalls.length, creates, 'still no create')
+    assert.equal((await claimRow(claim)).status, 'OPEN')
+  })
+}
+
+test('stale claim (purchase-order), part credited: the credited row is retired and a warehouse ASN at the old quantity refuses the create', SKIP, async () => {
+  resetWarehouse()
+  const claim = await seedPoClaim(true)
+  const { db } = await import('@/lib/db')
+  await db.wmsAsnLineMap.updateMany({ where: { asnMapId: claim.asnId }, data: { qtyAccountedViaSnapshot: '4.0000' } })
+  remoteTenant = [remoteAsnFor(claim, newRemoteId())]
+  const creates = wireCalls.length
+  const result = await claim.create()
+  assert.equal(result.success, false, `must not create over an ASN the warehouse holds: ${result.message}`)
+  assert.match(result.error ?? '', /quantit|expect/i, 'refused by the duplicate matcher, on the quantities')
+  assert.equal(wireCalls.length, creates, 'no create')
+  const retired = await db.wmsAsnMap.findUniqueOrThrow({ where: { id: claim.asnId }, select: { closedAt: true, remoteCreateAttemptedAt: true } })
+  assert.notEqual(retired.closedAt, null)
+  assert.notEqual(retired.remoteCreateAttemptedAt, null)
+})

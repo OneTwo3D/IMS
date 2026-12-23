@@ -251,7 +251,10 @@ function WmsTransferAsnDialog({
   const [markableAsnIds, setMarkableAsnIds] = useState<string[]>([])
 
   const outstandingLines = transfer.lines.filter((line) => line.outstandingQty > 0)
-  const hasOpenAsn = wmsAsnState.existingAsns.some((asn) => asn.closedAt == null)
+  // A reservation or an unfinished claim is not an ASN the warehouse has: Create ASN may still be offered beside it.
+  const hasOpenAsn = wmsAsnState.existingAsns.some(
+    (asn) => asn.closedAt == null && asn.status !== 'CREATE_PENDING' && asn.status !== 'CREATE_IN_FLIGHT',
+  )
   const showAsnActions = wmsAsnState.canManage || wmsAsnState.existingAsns.some((asn) => asn.canRetireReservation)
 
   function handleConfirm() {
