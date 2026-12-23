@@ -6,6 +6,13 @@ export const MOBILE_API_VERSION = 1
 export const OPERATOR_IDLE_MS = 30 * 60_000
 /** A paired device acts as this role until an operator signs in with a PIN. */
 export const DEVICE_ROLE = 'WAREHOUSE'
+const DAY_MS = 24 * 60 * 60_000
+/** A pairing ends by itself when the scanner has not been used for longer than this ... */
+export const PAIRING_UNUSED_LIMIT_DAYS = 30
+/** ... or was paired longer ago than this, however often it is used. */
+export const PAIRING_MAX_AGE_DAYS = 365
+/** The Scanners page marks an active scanner that has been unused for longer than this. */
+export const PAIRING_IDLE_WARNING_DAYS = 7
 /** `lastSeenAt` is written at most this often. */
 const LAST_SEEN_WRITE_INTERVAL_MS = 60_000
 
@@ -32,8 +39,26 @@ export type DeviceContext = {
   operator: { name: string; role: string; expiresAt: string } | null
 }
 
+export type PairingAgeState = 'active' | 'unused' | 'too_old'
+type PairingAge = { createdAt: Date; lastSeenAt: Date | null }
+
+/** How long since the scanner was last used; one that has never called counts from its pairing. */
+export function pairingUnusedMs(device: PairingAge, now: Date): number {
+  return now.getTime() - (device.lastSeenAt ?? device.createdAt).getTime()
+}
+
+/** The one definition of an expired pairing, for authentication, push and the Scanners page. Expired is for good: pair again. */
+export function pairingAgeState(device: PairingAge, now: Date): PairingAgeState {
+  if (now.getTime() - device.createdAt.getTime() > PAIRING_MAX_AGE_DAYS * DAY_MS) return 'too_old'
+  return pairingUnusedMs(device, now) > PAIRING_UNUSED_LIMIT_DAYS * DAY_MS ? 'unused' : 'active'
+}
+
+export function isPairingIdle(device: PairingAge, now: Date): boolean {
+  return pairingUnusedMs(device, now) > PAIRING_IDLE_WARNING_DAYS * DAY_MS
+}
+
 /**
- * Whether the pairing behind a device still holds: not revoked, its user active and internal, and no change to that user since
+ * Whether the pairing behind a device still holds: not revoked, not expired (pairingAgeState), its user active and internal, and no change to that user since
  * pairing. The same two signals the web session uses (lib/auth/session-state.ts): the user's sessionVersion moved on since
  * pairing (password, role, email or active change), or an administrator forced a logout after the device was paired.
  * Also asked by the push sender, so a scanner that may not call the API is not sent anything either.
@@ -41,10 +66,13 @@ export type DeviceContext = {
 export function isDevicePairingLive(device: {
   revokedAt: Date | null
   createdAt: Date
+  lastSeenAt: Date | null
   pairedSessionVersion: number | null
   user: { active: boolean; role: string; sessionVersion: number; forceLogoutAt: Date | null }
-}): boolean {
+}, now: Date = new Date()): boolean {
   if (device.revokedAt || !device.user.active || device.user.role === 'SUPPLIER') return false
+  // Read before authenticateDevice writes lastSeenAt, so a request on an expired pairing cannot bring it back.
+  if (pairingAgeState(device, now) !== 'active') return false
   if (device.pairedSessionVersion === null || device.user.sessionVersion !== device.pairedSessionVersion) return false
   return !(device.user.forceLogoutAt && device.user.forceLogoutAt.getTime() > device.createdAt.getTime())
 }
@@ -58,7 +86,7 @@ function bearerToken(authorization: string | null): string | null {
 /**
  * Resolve a device token to the session the request acts as, or null when the request is not authenticated.
  *
- * Null covers every refusal alike (no token, unknown token, revoked device, deactivated user) so the response never tells a
+ * Null covers every refusal alike (no token, unknown token, revoked device, expired pairing, deactivated user) so the response never tells a
  * caller which one it was. The device acts as role WAREHOUSE under the paired user's identity; while an operator session is
  * live (PIN signed in, not idle for more than OPERATOR_IDLE_MS, and the operator's sessionVersion unchanged) it acts as the
  * operator's own role instead, and every request inside that window moves the idle clock forward.
@@ -85,7 +113,7 @@ export async function authenticateDevice(authorization: string | null, now: Date
       operator: { select: { id: true, email: true, name: true, role: true, active: true, sessionVersion: true, forceLogoutAt: true } },
     },
   })
-  if (!device || !isDevicePairingLive(device)) return null
+  if (!device || !isDevicePairingLive(device, now)) return null
 
   const operator = device.operator
   const operatorLive = Boolean(

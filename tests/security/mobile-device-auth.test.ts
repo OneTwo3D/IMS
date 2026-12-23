@@ -19,6 +19,7 @@ const state = {
   users: new Map<string, FakeUser>(),
   devices: [] as FakeDevice[],
   activity: [] as Array<{ userId: string | null; action: string }>,
+  written: [] as Array<Record<string, unknown>>,
   cookieSession: null as unknown,
 }
 
@@ -46,7 +47,10 @@ mock.module('@/lib/db', {
         },
       },
       activityLog: {
-        create: async ({ data }: { data: { userId: string | null; action: string } }) => { state.activity.push({ userId: data.userId, action: data.action }) },
+        create: async ({ data }: { data: { userId: string | null; action: string } }) => {
+          state.activity.push({ userId: data.userId, action: data.action })
+          state.written.push(data)
+        },
       },
     },
   },
@@ -82,6 +86,7 @@ async function seed() {
   state.switchOn = true
   state.cookieSession = null
   state.activity = []
+  state.written = []
   state.users = new Map([
     ['admin1', user('admin1', 'ADMIN')],
     ['admin2', user('admin2', 'ADMIN')],
@@ -396,4 +401,74 @@ test('PIN off: the role cap follows the paired user\'s current role, and deactiv
   paired.forceLogoutAt = null
   paired.sessionVersion = 2
   assert.equal((await handler(request(TOKEN_A), noParams)).status, 401)
+})
+
+const DAY = 24 * 3600_000
+
+test('a pairing expires after more than 30 days unused and more than 365 days paired, to the millisecond', async () => {
+  const { deviceAuth } = await modules()
+  const now = new Date('2026-12-23T12:00:00Z')
+  const ago = (ms: number) => new Date(now.getTime() - ms)
+  const state_ = (createdAt: Date, lastSeenAt: Date | null) => deviceAuth.pairingAgeState({ createdAt, lastSeenAt }, now)
+  assert.equal(state_(ago(100 * DAY), ago(30 * DAY)), 'active')
+  assert.equal(state_(ago(100 * DAY), ago(30 * DAY + 1)), 'unused')
+  // Never used: counted from the pairing.
+  assert.equal(state_(ago(30 * DAY), null), 'active')
+  assert.equal(state_(ago(30 * DAY + 1), null), 'unused')
+  assert.equal(state_(ago(365 * DAY), ago(0)), 'active')
+  assert.equal(state_(ago(365 * DAY + 1), ago(0)), 'too_old')
+  assert.equal(state_(ago(400 * DAY), ago(40 * DAY)), 'too_old')
+  assert.equal(deviceAuth.isPairingIdle({ createdAt: ago(100 * DAY), lastSeenAt: ago(7 * DAY) }, now), false)
+  assert.equal(deviceAuth.isPairingIdle({ createdAt: ago(100 * DAY), lastSeenAt: ago(7 * DAY + 1) }, now), true)
+})
+
+test('an expired pairing is refused and lastSeenAt is not written; 29 days unused still works', async () => {
+  const { deviceAuth } = await modules()
+  const now = new Date()
+  for (const extra of [
+    { createdAt: new Date(now.getTime() - 100 * DAY), lastSeenAt: new Date(now.getTime() - 31 * DAY) },
+    { createdAt: new Date(now.getTime() - 366 * DAY), lastSeenAt: new Date(now.getTime() - 3600_000) },
+    { createdAt: new Date(now.getTime() - 31 * DAY), lastSeenAt: null },
+  ]) {
+    Object.assign(state.devices[0], extra)
+    assert.equal(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`, now), null)
+    assert.equal(state.devices[0].lastSeenAt, extra.lastSeenAt)
+  }
+  Object.assign(state.devices[0], { createdAt: new Date(now.getTime() - 100 * DAY), lastSeenAt: new Date(now.getTime() - 29 * DAY) })
+  assert.ok(await deviceAuth.authenticateDevice(`Bearer ${TOKEN_A}`, now))
+  assert.equal(state.devices[0].lastSeenAt?.getTime(), now.getTime())
+})
+
+test('entries written in a scanner request say so in metadata, whatever shape the metadata has; others are unchanged', async () => {
+  const { route, activity, principal } = await modules()
+  const { actorLabel } = await import('@/lib/mobile/scanner-actor')
+  const base = { entityType: 'SYSTEM', action: 'probe', tag: 'system', description: 'probe' } as const
+  const handler = route.mobileRoute({}, async () => {
+    await activity.logActivity(base)
+    await activity.logActivity({ ...base, metadata: { kept: 1 } })
+    await activity.logActivity({ ...base, metadata: ['a', 'b'] })
+    for (const metadata of ['text', 0, false, null]) await (await import('@/lib/db')).db.activityLog.create({ data: principal.withScannerActivity({ ...base, metadata }) as never })
+    return {}
+  })
+  await handler(request(TOKEN_A), noParams)
+  const scanner = { deviceId: 'dev1', deviceName: 'Scanner dev1', operator: false }
+  assert.deepEqual(state.written.map((w) => w.metadata), [
+    { scanner }, { kept: 1, scanner }, { value: ['a', 'b'], scanner }, { value: 'text', scanner }, { value: 0, scanner }, { value: false, scanner }, { scanner },
+  ])
+
+  Object.assign(state.devices[0], { operatorUserId: 'admin1', operatorSessionVersion: 1, operatorSeenAt: new Date() })
+  state.written = []
+  await handler(request(TOKEN_A), noParams)
+  assert.deepEqual(state.written[0].metadata, { scanner: { ...scanner, operator: true } })
+
+  const data = { ...base, metadata: { kept: 1 } }
+  assert.equal(principal.withScannerActivity(data), data, 'outside a scanner request the object itself')
+  state.written = []
+  await activity.logActivity({ ...base, userId: 'admin1' })
+  assert.equal(state.written[0].metadata, undefined)
+
+  assert.equal(actorLabel('Jan', { scanner }), 'Jan (scanner Scanner dev1, nobody signed in)')
+  assert.equal(actorLabel('Jan', { scanner: { ...scanner, operator: true } }), 'Jan (scanner Scanner dev1)')
+  assert.equal(actorLabel('Jan', ['a']), 'Jan')
+  assert.equal(actorLabel(null, null), 'System')
 })

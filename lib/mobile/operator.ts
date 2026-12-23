@@ -4,6 +4,7 @@ import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import { checkRateLimit, releaseRateLimit } from '@/lib/security/rate-limit'
 import { OPERATOR_IDLE_MS, type DeviceContext } from '@/lib/mobile/device-auth'
+import { runAsMobilePrincipal } from '@/lib/mobile/principal'
 import { MobileApiError } from '@/lib/mobile/route'
 
 /** A hash nobody's PIN matches, compared against when the user has none so a missing PIN costs the same time as a wrong one. */
@@ -91,11 +92,12 @@ export async function signInOperator(
 
   await releaseRateLimit(deviceKey, reservationId)
   await releaseRateLimit(userKey, reservationId)
-  await logActivity({
+  // This request arrived with nobody signed in; its entry is about the person who now is.
+  await runAsMobilePrincipal(ctx.session, () => logActivity({
     entityType: 'USER', entityId: user.id, action: 'mobile_operator_signed_in', tag: 'auth',
     description: `${user.name} signed in on scanner ${ctx.deviceName}`,
     metadata: { deviceId: ctx.deviceId }, userId: user.id,
-  })
+  }), { ...ctx, operator: true })
   return { name: user.name, role: user.role, expiresAt: new Date(now.getTime() + OPERATOR_IDLE_MS).toISOString() }
 }
 

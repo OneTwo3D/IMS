@@ -1,7 +1,7 @@
 import { db } from '@/lib/db'
 import { auth } from '@/lib/auth'
 import { cache } from 'react'
-import { currentMobileSession } from '@/lib/mobile/principal'
+import { currentMobileSession, withScannerActivity } from '@/lib/mobile/principal'
 import type { ActivityEntityType, ActivityLogLevel, Prisma } from '@/app/generated/prisma/client'
 
 type LogParams = {
@@ -85,7 +85,7 @@ export async function logActivityPersisted(params: LogParams): Promise<boolean> 
     }
 
     await db.activityLog.create({
-      data: {
+      data: withScannerActivity({
         userId,
         entityType: params.entityType,
         entityId: params.entityId ?? null,
@@ -94,7 +94,7 @@ export async function logActivityPersisted(params: LogParams): Promise<boolean> 
         level: params.level ?? 'INFO',
         description: redactActivityLogText(params.description),
         metadata: params.metadata ? JSON.parse(JSON.stringify(sanitizeActivityLogMetadata(params.metadata))) : undefined,
-      },
+      }),
     })
     return true
   } catch (e) {
@@ -134,7 +134,7 @@ export async function logActivityInTransaction(
   params: TransactionalLogParams,
 ): Promise<void> {
   await client.activityLog.create({
-    data: {
+    data: withScannerActivity({
       userId: params.userId,
       entityType: params.entityType,
       entityId: params.entityId ?? null,
@@ -143,6 +143,6 @@ export async function logActivityInTransaction(
       level: params.level ?? 'INFO',
       description: redactActivityLogText(params.description),
       metadata: params.metadata ? JSON.parse(JSON.stringify(sanitizeActivityLogMetadata(params.metadata))) : undefined,
-    },
+    }),
   })
 }

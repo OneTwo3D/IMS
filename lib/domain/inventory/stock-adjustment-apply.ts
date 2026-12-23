@@ -27,6 +27,7 @@ import {
   resolveRequiredAdditionUnitCost,
   unmappedReasonMessage,
 } from '@/lib/domain/inventory/stock-adjustment-policy'
+import { withScannerActivity } from '@/lib/mobile/principal'
 
 // Extracted from app/actions/stock.ts (6oyu.1) so non-action callers — the WMS
 // stock-sync align-down path runs from a cron job — can post an adjustment
@@ -484,7 +485,7 @@ export async function applyStockAdjustment({
   // The reason id of a token-only booking is stored with it: a repeat of the request is compared with it.
   if (idempotencyKey && tokenBooksOnce) {
     await tx.activityLog.create({
-      data: {
+      data: withScannerActivity({
         entityType: 'STOCK_ADJUSTMENT',
         entityId: movement.id,
         action: REQUEST_ADJUSTMENT_BOOKED_ACTION,
@@ -495,7 +496,7 @@ export async function applyStockAdjustment({
           reasonName: resolvedReason?.name ?? null,
           ...(levelChange ? { fromQty: levelChange.fromQty.toString(), toQty: levelChange.toQty.toString() } : {}),
         },
-      },
+      }),
     })
   }
 

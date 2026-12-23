@@ -169,7 +169,7 @@ async function returnRequests(tx: Tx, now: Date, limit: number | null): Promise<
 type InsertedEvent = { id: string; type: string; sourceKey: string; occurredAt: Date; suppressed: boolean }
 
 /** One delivery per event for each scanner that had the type on when it happened and whose paired user may see it. */
-async function queueDeliveries(tx: Tx, events: InsertedEvent[]): Promise<number> {
+async function queueDeliveries(tx: Tx, events: InsertedEvent[], now: Date): Promise<number> {
   if (events.length === 0) return 0
   const devices = await tx.mobileDevice.findMany({
     where: { revokedAt: null, pushFid: { not: null }, pushTypes: { some: {} } },
@@ -178,6 +178,7 @@ async function queueDeliveries(tx: Tx, events: InsertedEvent[]): Promise<number>
       userId: true,
       revokedAt: true,
       createdAt: true,
+      lastSeenAt: true,
       pairedSessionVersion: true,
       pushTypes: { select: { type: true, enabledAt: true } },
       user: { select: { active: true, role: true, sessionVersion: true, forceLogoutAt: true } },
@@ -186,7 +187,7 @@ async function queueDeliveries(tx: Tx, events: InsertedEvent[]): Promise<number>
   const rows: Array<{ eventId: string; deviceId: string }> = []
   const actionIds = events.filter((event) => event.type === 'OPEN_ACTION').map((event) => event.sourceKey)
   for (const device of devices) {
-    if (!isDevicePairingLive(device)) continue
+    if (!isDevicePairingLive(device, now)) continue
     const since = new Map(device.pushTypes.filter((t) => mayReceivePushType(device.user.role, t.type)).map((t) => [t.type, t.enabledAt]))
     const onBell = since.has('OPEN_ACTION') && actionIds.length > 0
       ? new Set((await tx.notification.findMany({ where: { id: { in: actionIds }, ...bellNotificationWhere(device.userId) }, select: { id: true } })).map((n) => n.id))
@@ -233,7 +234,7 @@ export async function runPushProducer(now: Date = new Date()): Promise<ProducerR
       events += inserted.length
       toQueue.push(...inserted.filter((event) => !event.suppressed))
     }
-    const queued = await queueDeliveries(tx, toQueue)
+    const queued = await queueDeliveries(tx, toQueue, now)
     if (baseline) await tx.setting.create({ data: { key: PUSH_BASELINE_KEY, value: now.toISOString() } })
     return { enabled: true as const, baseline, events, queued }
   }, { maxWait: 10_000, timeout: 120_000 })
