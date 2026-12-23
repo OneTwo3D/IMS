@@ -189,9 +189,9 @@ export async function loadFullOrdersWithUnrecordedReturns(
     },
   })
   return orders.flatMap((order) => {
-    const shipmentIdByLineId = new Map(order.shipments.flatMap((shipment) => shipment.lines.map((line) => [line.id, shipment.id] as const)))
-    const waiting = new Set(order.shipments.map((shipment) => shipment.id))
-    const unrecorded = order.refunds.filter((refund) => {
+    const shipmentIdByLineId = new Map((order.shipments ?? []).flatMap((shipment) => shipment.lines.map((line) => [line.id, shipment.id] as const)))
+    const waiting = new Set((order.shipments ?? []).map((shipment) => shipment.id))
+    const unrecorded = (order.refunds ?? []).filter((refund) => {
       if (!refund.returnInTransit) return refund.returnCostSplit == null
       if (!Array.isArray(refund.returnShipmentQty)) return true
       const credited = new Set(refund.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
