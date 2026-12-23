@@ -1105,3 +1105,25 @@ test('the preview lists the dispatched units of a fully refunded order as the ba
     assert.deepEqual(await s.balances(), written)
   })
 })
+
+/** The status a wholly dispatched order carries, which is what makes Group B's true-up look at it. */
+const dispatchedStatus = (s: Scenario) => s.db.salesOrder.update({ where: { id: s.orderId }, data: { status: 'SHIPPED' } })
+
+test('a full refund of a wholly dispatched order in status SHIPPED: the true-up recognises no revenue', { skip }, async () => {
+  await dispatchedNotJournaled(5, async (s) => {
+    await dispatchedStatus(s)
+    await s.refund(5)
+    await s.batch()
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), -20)
+  })
+  await threeShipped({}, async (s) => {
+    await s.ship(2)
+    await dispatchedStatus(s)
+    await s.refund(5)
+    await s.batch()
+    assert.deepEqual(await s.balances(), written)
+    assert.equal(await s.inventory(), -20)
+  })
+})
