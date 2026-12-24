@@ -1741,7 +1741,7 @@ async function reverseOrphanedAllocationPostingInner(
   let closing = false
   const remainder = toDecimal(openAllocatedContra).sub(wholeOpenDebit ? openAllocatedContra : snapshotAmount)
   if (!wholeOpenDebit && !remainder.eq(0) && !recordedRelief.unreadable && unevidenced.length === 0) {
-    closing = remainder.abs().lte(await allocatedRoundingAllowance(tx, orderId, 1)) && !(await rowsPinAccountedUnits(tx, orderId))
+    closing = !(await rowsPinAccountedUnits(tx, orderId)) && remainder.abs().lte(await allocatedRoundingAllowance(tx, orderId, 1))
   }
   const amount = closing ? openAllocatedContra : Math.min(snapshotAmount, openAllocatedContra)
   if (amount < snapshotAmount && !wholeOpenDebit && !closing) {
