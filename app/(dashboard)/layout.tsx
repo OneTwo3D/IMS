@@ -13,17 +13,19 @@ import { PersonalDataExportProvider } from '@/components/export/personal-data-ex
 import { DEFAULT_TIMEZONE } from '@/lib/format-datetime'
 import { getNeedsAttentionView } from '@/app/actions/needs-attention'
 import { getShellStatusSummary } from '@/lib/shell/status-summary'
+import { isCartEngineEnabled } from '@/lib/domain/cart/settings'
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   const session = await requireAuth()
 
   if (session.user.totpEnabled && !session.user.totpVerified) redirect('/2fa')
 
-  const [org, pluginState, baseCurrency, statusSummary] = await Promise.all([
+  const [org, pluginState, baseCurrency, statusSummary, cartEngineEnabled] = await Promise.all([
     db.organisation.findFirst({ select: { name: true, logoUrl: true, timezone: true } }),
     getIntegrationPluginState(),
     getBaseCurrencyDisplay(),
     getShellStatusSummary(session.user.role, () => getNeedsAttentionView()).catch(() => ({ needsAction: null, warnings: null, inProgress: null })),
+    isCartEngineEnabled().catch(() => false),
   ])
 
   return (
@@ -39,6 +41,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
         shoppingIntegrationEnabled={pluginState.woocommerce}
         accountingIntegrationEnabled={ACCOUNTING_CONNECTORS.some((connector) => pluginState[connector.id])}
         wmsIntegrationEnabled={isIntegrationModuleVisible('wms', pluginState)}
+        cartEngineEnabled={cartEngineEnabled}
         statusSummary={statusSummary}
       >
         <PersonalDataExportProvider role={session.user.role}>

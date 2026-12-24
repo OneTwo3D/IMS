@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test, { mock } from 'node:test'
+import { config } from 'dotenv'
+
+/**
+ * THE STAFF TEST QUOTE (app/actions/cart-quote-test.ts and lib/domain/cart/test-quote.ts) against a real database: who may ask, the switch, what
+ * is refused, and what an answer holds. No shop is connected in the action's own tests; the worked baskets give the shop's sources as stand-ins.
+ * GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-quote-test-action.test.ts would have been skipped')
+}
+
+const SWITCH = 'cart_engine_enabled'
+const AT = '2026-12-01T10:00:00.000Z'
+
+test('cart test quote', { skip }, async (t) => {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
+
+  const { hasPermission } = await import('@/lib/permissions')
+  const { PermissionDeniedError } = await import('@/lib/auth/session-gates')
+  let role: import('@/lib/permissions').Role = 'MANAGER'
+  mock.module('@/lib/auth/server', {
+    namedExports: {
+      requirePermission: async (permission: import('@/lib/permissions').Permission) => {
+        if (!hasPermission(role, permission)) throw new PermissionDeniedError(`Forbidden: missing permission ${permission}`, permission)
+        return { user: { id: 'u', role } }
+      },
+    },
+  })
+
+  const { db } = await import('@/lib/db')
+  const { runTestQuote } = await import('@/app/actions/cart-quote-test')
+  const { runCartTestQuote } = await import('@/lib/domain/cart/test-quote')
+
+  const RUN = `CTQ-${process.pid}-${randomUUID().slice(0, 8)}`
+  const made: { products: string[]; rates: string[]; currencies: string[] } = { products: [], rates: [], currencies: [] }
+  const previous = await db.setting.findUnique({ where: { key: SWITCH } })
+  const engine = async (on: boolean) => {
+    await db.setting.deleteMany({ where: { key: SWITCH } })
+    if (on) await db.setting.create({ data: { key: SWITCH, value: 'true' } })
+  }
+  t.after(async () => {
+    await db.fxRate.delete({ where: { id: fx.id } })
+    await db.product.deleteMany({ where: { id: { in: made.products } } })
+    await db.taxRate.deleteMany({ where: { id: { in: made.rates } } })
+    await db.currency.deleteMany({ where: { code: { in: made.currencies } } })
+    await db.setting.deleteMany({ where: { key: SWITCH } })
+    if (previous) await db.setting.create({ data: { key: SWITCH, value: previous.value } })
+  })
+
+  if (!(await db.currency.findUnique({ where: { code: 'GBP' } }))) {
+    await db.currency.create({ data: { code: 'GBP', name: 'GBP', symbol: 'GBP' } })
+    made.currencies.push('GBP')
+  }
+  // The EU threshold is judged in EUR.
+  if (!(await db.currency.findUnique({ where: { code: 'EUR' } }))) {
+    await db.currency.create({ data: { code: 'EUR', name: 'EUR', symbol: 'EUR' } })
+    made.currencies.push('EUR')
+  }
+  const fx = await db.fxRate.create({ data: { fromCurrency: 'GBP', toCurrency: 'EUR', rate: '1.17000000', fetchedAt: new Date('2026-11-30T00:00:00Z'), source: 'manual', manualOverride: true } })
+  for (const [countryCode, value] of [['gb', '0.2000'], ['ch', '0.0810'], ['de', '0.1900']] as const) {
+    made.rates.push((await db.taxRate.create({ data: { name: `${RUN} ${countryCode}`, rate: value, countryCode, taxCategory: 'STANDARD', usedFor: 'BOTH' } })).id)
+  }
+  const product = async (suffix: string, price: string) => {
+    const row = await db.product.create({ data: { sku: `${RUN}-${suffix}`, name: `${RUN}-${suffix}`, type: 'SIMPLE', salesPriceBase: price, hsCode: '847790', countryOfOrigin: 'GB' }, select: { id: true } })
+    made.products.push(row.id)
+    return row.id
+  }
+  const cheap = await product('A', '4.9900')
+  const dearer = await product('B', '12.4900')
+
+  const basket = {
+    lines: [{ productId: cheap, quantity: 3 }, { productId: dearer, quantity: 1 }], customer: { kind: 'guest' as const }, customerType: 'private' as const,
+    vatNumber: null, eori: null, shipTo: { country: 'GB', postcode: 'CB1 1AA' }, billTo: null, currency: 'GBP', codes: [] as string[],
+    shippingOptionId: 'test-1' as string | null, pricedAt: AT,
+  }
+  const typed = { providers: 'test' as const, testShipping: [{ label: 'Courier', net: '3.95' }] }
+  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [] }
+  const shop = () => ({
+    catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[cheap, terms], [dearer, terms]]) } }),
+    rules: async () => ({ ok: true as const, rules: [] }),
+    coupons: async (codes: string[]) => codes.map((_, index) => ({ index, state: 'not_found' as const })),
+    roles: async () => [],
+    balances: { balances: async () => ({ ok: true as const, value: [] }) },
+  })
+
+  await t.test('refuses a user without sales.create', async () => {
+    await engine(true)
+    for (const denied of ['WAREHOUSE', 'FINANCE', 'READONLY', 'SUPPLIER'] as const) {
+      role = denied
+      await assert.rejects(runTestQuote(basket, typed), (error: unknown) => error instanceof PermissionDeniedError && /sales\.create/.test(error.message))
+    }
+    role = 'MANAGER'
+  })
+
+  await t.test('answers not found while cart_engine_enabled is off, whatever is asked', async () => {
+    await engine(false)
+    for (const request of [() => runTestQuote(basket, typed), () => runTestQuote({} as never, { providers: 'live' })]) {
+      await assert.rejects(request(), (error: unknown) => String((error as { digest?: string }).digest).includes('404'))
+    }
+    await db.setting.create({ data: { key: SWITCH, value: 'TRUE' } })
+    await assert.rejects(runTestQuote(basket, typed), (error: unknown) => String((error as { digest?: string }).digest).includes('404'))
+  })
+
+  await t.test('returns an incomplete quote with reasons and no grand total for a basket with no address', async () => {
+    await engine(true)
+    const result = await runTestQuote({ ...basket, shipTo: null }, typed)
+    assert.equal(result.status, 'incomplete')
+    assert.ok(result.status === 'incomplete' && result.reasons.includes('no_address'), JSON.stringify(result))
+    assert.ok(!('grandTotal' in result.totals))
+  })
+
+  await t.test('with no shop connected the quote is incomplete and the trace names what did not answer', async () => {
+    await engine(true)
+    const result = await runTestQuote(basket, typed)
+    assert.ok(result.status === 'incomplete' && result.reasons.includes('unsupported_rule'), JSON.stringify(result))
+    assert.ok(result.trace.some((entry) => ['rules_unreadable', 'maps_unreadable'].includes(String(entry.detail.why))), JSON.stringify(result.trace))
+  })
+
+  await t.test('returns the worked basket\'s totals with test shipping 3.95', async () => {
+    const result = await runCartTestQuote(basket, typed, shop())
+    assert.ok(result.status === 'complete', JSON.stringify(result))
+    assert.deepEqual([result.totals.goodsNet, result.totals.shippingNet, result.totals.taxTotal, result.totals.grandTotal], ['27.46', '3.95', '6.28', '37.69'])
+  })
+
+  await t.test('an order that needs duty without a test duty quote is incomplete, never duty 0; with one it is charged', async () => {
+    const swiss = { ...basket, shipTo: { country: 'CH', postcode: '8000' } }
+    const without = await runCartTestQuote(swiss, typed, shop())
+    assert.ok(without.status === 'incomplete' && without.reasons.includes('duty_unavailable'), JSON.stringify(without))
+    assert.deepEqual(without.fees, [])
+    const given = await runCartTestQuote(swiss, { ...typed, testDuty: { state: 'usable', duty: '2.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' } }, shop())
+    assert.ok(given.status === 'complete', JSON.stringify(given))
+    assert.ok(given.fees.some((fee) => fee.kind === 'duty_fee' && fee.net === '2.00'), JSON.stringify(given.fees))
+  })
+
+  await t.test('the business identifier check answers as chosen, and invalid where nothing is chosen', async () => {
+    const business = { ...basket, customerType: 'business' as const, vatNumber: 'DE123456789', shipTo: { country: 'DE', postcode: '10115' } }
+    const removed = async (testBusinessId?: 'valid' | 'invalid' | 'unavailable') => {
+      const result = await runCartTestQuote(business, { ...typed, testBusinessId }, shop())
+      return [result.treatment?.vatRemoved, result.trace.find((entry) => entry.code === 'business_id_not_accepted')?.detail.state ?? null]
+    }
+    assert.deepEqual(await removed('valid'), [true, null])
+    assert.deepEqual(await removed(), [false, 'invalid'])
+    assert.deepEqual(await removed('unavailable'), [false, 'unavailable'])
+  })
+
+  await t.test('a source that throws gives an incomplete quote and nothing of its cause', async () => {
+    const fail = async (): Promise<never> => { throw new Error('cause-SECRETCODE') }
+    for (const key of ['catalogue', 'rules', 'coupons', 'roles'] as const) {
+      const result = await runCartTestQuote({ ...basket, codes: ['SECRETCODE'], customer: { kind: 'customer', customerId: 'c' } }, typed, { ...shop(), [key]: fail })
+      assert.doesNotMatch(JSON.stringify(result), /SECRETCODE/, key)
+      if (key !== 'roles') assert.ok(result.trace.length > 0, key)
+      if (key !== 'roles') assert.equal(result.status, 'incomplete', key)
+    }
+  })
+
+  await t.test('an unexpected failure is thrown without its cause', async (s) => {
+    await engine(true)
+    const delegate = db.product as { findMany: unknown }
+    const original = delegate.findMany
+    delegate.findMany = async () => { throw new Error('cause-SECRETCODE') }
+    s.after(() => { delegate.findMany = original })
+    await assert.rejects(runTestQuote({ ...basket, codes: ['SECRETCODE'] }, typed), (error: Error) => error.message === 'The quote could not be calculated' && error.cause === undefined)
+  })
+
+  await t.test('live providers are refused until they are built', async () => {
+    await engine(true)
+    await assert.rejects(runTestQuote(basket, { providers: 'live' }), { message: 'Live providers are not built yet' })
+  })
+
+  await t.test('refuses what is out of bounds or unknown, saying nothing of the content', async () => {
+    await engine(true)
+    const line = { productId: cheap, quantity: 1 }
+    const duty = { state: 'usable' as const, duty: '1.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' }
+    const bad: [string, unknown, unknown][] = [
+      ['unknown input key', { ...basket, extra: 1 }, typed],
+      ['unknown line key', { ...basket, lines: [{ ...line, price: '0' }] }, typed],
+      ['unknown address key', { ...basket, shipTo: { country: 'GB', name: 'x' } }, typed],
+      ['unknown customer key', { ...basket, customer: { kind: 'guest', customerId: 'x' } }, typed],
+      ['unknown option', basket, { ...typed, sources: {} }],
+      ['201 lines', { ...basket, lines: Array.from({ length: 201 }, () => line) }, typed],
+      ['quantity 0', { ...basket, lines: [{ ...line, quantity: 0 }] }, typed],
+      ['quantity 1.5', { ...basket, lines: [{ ...line, quantity: 1.5 }] }, typed],
+      ['quantity 100001', { ...basket, lines: [{ ...line, quantity: 100001 }] }, typed],
+      ['21 codes', { ...basket, codes: Array.from({ length: 21 }, (_, i) => `SECRETCODE${i}`) }, typed],
+      ['code of 101', { ...basket, codes: [`SECRETCODE${'x'.repeat(91)}`] }, typed],
+      ['address of 201', { ...basket, shipTo: { country: 'GB', city: 'x'.repeat(201) } }, typed],
+      ['vat number of 201', { ...basket, vatNumber: 'x'.repeat(201) }, typed],
+      ['currency', { ...basket, currency: 'gbp' }, typed],
+      ['pricedAt', { ...basket, pricedAt: '2026-13-01' }, typed],
+      ['providers', basket, { providers: 'other' }],
+      ['shipping 3 decimals', basket, { providers: 'test', testShipping: [{ label: 'x', net: '1.005' }] }],
+      ['shipping negative', basket, { providers: 'test', testShipping: [{ label: 'x', net: '-1' }] }],
+      ['shipping 9 digits', basket, { providers: 'test', testShipping: [{ label: 'x', net: '123456789' }] }],
+      ['shipping number', basket, { providers: 'test', testShipping: [{ label: 'x', net: 1 }] }],
+      ['duty negative', basket, { ...typed, testDuty: { ...duty, duty: '-1.00' } }],
+      ['duty exponent', basket, { ...typed, testDuty: { ...duty, handling: '1e3' } }],
+      ['business id', basket, { ...typed, testBusinessId: 'yes' }],
+    ]
+    for (const [name, input, options] of bad) {
+      await assert.rejects(runTestQuote(input as never, options as never), { message: 'Invalid quote request' }, name)
+    }
+    // The bounds themselves are accepted.
+    await runTestQuote({ ...basket, lines: Array.from({ length: 200 }, () => ({ ...line, quantity: 100000 })), codes: Array.from({ length: 20 }, () => 'x'.repeat(100)) }, { providers: 'test', testShipping: [{ label: 'x', net: '12345678.99' }] })
+  })
+
+  await t.test('writes nothing', async () => {
+    await engine(true)
+    const counts = async () => [await db.setting.count(), await db.activityLog.count(), await db.salesOrder.count(), JSON.stringify(await db.setting.findMany({ orderBy: { key: 'asc' } }))]
+    const before = await counts()
+    await runTestQuote({ ...basket, codes: ['SECRETCODE'] }, typed)
+    await runCartTestQuote(basket, typed, shop())
+    assert.deepEqual(await counts(), before)
+  })
+})

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written; no page, job or screen calls them, and there are no live providers and no maker of the dependencies yet.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written. The one caller is the staff test quote (see The staff test quote), which is not reachable while the engine is off; there are no live providers yet and no scheduled job.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -67,11 +67,11 @@ A line's `net` is never below 0. Where a line has a fraction of a penny, a coupo
 
 ## Reading the shop
 
-`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods, leftover fixed currency prices and the structure of the catalogue, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Only the loaders below call it, and nothing calls them yet. Rules, roles, fixed currency prices and the catalogue need helper plugin 1.6.0 on the store, which the owner installs.
+`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods, leftover fixed currency prices and the structure of the catalogue, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Only the loaders below call it. Rules, roles, fixed currency prices and the catalogue need helper plugin 1.6.0 on the store, which the owner installs.
 
 ## Loading rules, coupons and balances
 
-Each loader reads when it is called, keeps the answer in memory and writes nothing. No page or job calls one yet.
+Each loader reads when it is called, keeps the answer in memory and writes nothing. No job calls one yet.
 
 | Loader | Gives | When the read fails |
 |---|---|---|
@@ -302,11 +302,21 @@ A quote is complete, with every total, a treatment, shipping and an amount due, 
 match on all seven parts. The committed cases are invented (the repository is public); cases made from recorded orders are read from the directory in `CART_REPLAY_REAL_DIR`, outside every git work tree. The format, when a case may take its discounts from the order, and the
 differences expected on real orders are in the [README there](../tests/fixtures/cart-replay/README.md).
 
+## The staff test quote
+
+**Sales → Cart test quote** (`/sales/cart-quote`; the help article is `help-docs/cart-test-quote.md`). `runTestQuote` (`app/actions/cart-quote-test.ts`) checks, in this order, the permission `sales.create`, the switch `cart_engine_enabled` (off is "not found"), and the request against a strict schema (unknown keys refused; at most 200 lines and 20 codes, quantities whole numbers from 1 to 100000). `providers: 'live'` is refused until live providers exist. It then calls `runCartTestQuote` (`lib/domain/cart/test-quote.ts`). It writes nothing and logs nothing, and what it throws says nothing of the request or a cause.
+
+- **Real, read only:** discount rules, coupons, customer roles, the catalogue (one read for each quote) and store-credit balances of the connected shop; products, exchange rates, VAT rates and settings of the IMS. A source that does not answer leaves the quote incomplete.
+- **Typed:** shipping prices (option ids `test-1`, `test-2`, ...), the duty quote (none typed is `unconfigured`, so duty is never 0 by default) and what the business identifier check answers (`invalid` unless chosen).
+- **Test settings, constants:** DDP to CH and US, handling included, courier, no preferential rates, export from GB; EU fee settings `{}`.
+- The browser code imports only types from the cart engine.
+- In `next dev` the framework logs the arguments of server actions, which here include typed codes and addresses; production does not.
+
 ## Switches
 
 Both are off by default, set with `npm run settings:set`, and need the administrator confirmation.
 
 | Setting | Effect |
 |---|---|
-| `cart_engine_enabled` | Switches the cart engine on |
+| `cart_engine_enabled` | Switches the cart engine on: the staff test quote page and its menu link appear |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |

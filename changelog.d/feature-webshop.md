@@ -1,6 +1,6 @@
 ### Cart engine (built, switched off)
 
-- Two administrator switches, `cart_engine_enabled` and `cart_comparison_enabled`, both off by default and set with `npm run settings:set`. The comparison switch needs the engine switch on. No screen or scheduled job uses them yet, so nothing changes.
+- Two administrator switches, `cart_engine_enabled` and `cart_comparison_enabled`, both off by default and set with `npm run settings:set`. The comparison switch needs the engine switch on. No scheduled job uses them yet; the engine switch shows the staff test quote page. Both are off, so nothing changes.
 - Lint and a test stop the rest of the IMS library code from depending on the cart engine.
 - A first skeleton of the quote calculation and its types, described in `docs/cart-engine.md`.
 - Cart lines are priced from the GBP list or sale price, and in another currency at the exchange rate plus a per-currency surcharge (`cart_currency_surcharges`, a reserved setting with no screen yet). The surcharge does not touch the accounting rate.
@@ -29,3 +29,4 @@
 - Past WooCommerce orders can be turned into cart quotes and compared part by part (line prices, discounts, shipping, duty, fees, VAT, total) from a recording, without reaching the shop or any provider. An order that cannot be reproduced is skipped with a reason. Nothing calls this yet.
 - Invented order cases are replayed by the tests and have to match the cart engine to the penny (sale item under a price rule and a coupon rule, buy X get Y, variant quantity tier, EUR before and after the surcharge change, free-shipping coupon). Nothing changes for users.
 - Smaller corrections to the store recording and the order replay: a customer's own postcode is never recorded, tax rates limited to postcodes or cities are left out and counted, custom roles match between rules and customers, recorded line amounts keep their precision, a sale date that cannot be read skips the order, and a replayed case says where a rule or coupon was edited since or the VAT rounding cannot be told.
+- A staff page, Sales → Cart test quote, shows what the cart engine would charge for a typed basket, with test values for shipping, duty and the business identifier check. It saves nothing. It exists only while the cart engine is switched on, which it is not.

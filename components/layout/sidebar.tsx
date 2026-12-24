@@ -41,6 +41,7 @@ const SALES_CHILDREN = [
 ]
 
 const STORE_CREDIT_WARNINGS_CHILD = { href: '/sales/store-credit-warnings', label: 'Store-credit warnings' }
+const CART_QUOTE_CHILD = { href: '/sales/cart-quote', label: 'Cart test quote' }
 
 function getSettingsChildren(accountingIntegrationEnabled: boolean) {
   return [
@@ -72,6 +73,8 @@ type SidebarProps = {
   shoppingIntegrationEnabled: boolean
   accountingIntegrationEnabled: boolean
   wmsIntegrationEnabled: boolean
+  /** The cart engine's switch: the test quote page is linked only while it is on. */
+  cartEngineEnabled?: boolean
   onNavigate?: () => void
   /** The desktop copy keeps `app-sidebar`; the phone drawer copy passes its own id so ids stay unique. */
   id?: string
@@ -84,6 +87,7 @@ export function Sidebar({
   shoppingIntegrationEnabled,
   accountingIntegrationEnabled,
   wmsIntegrationEnabled,
+  cartEngineEnabled = false,
   onNavigate,
   id = 'app-sidebar',
 }: SidebarProps) {
@@ -93,6 +97,11 @@ export function Sidebar({
   const showIntegrations = shoppingIntegrationEnabled || accountingIntegrationEnabled || wmsIntegrationEnabled
   const analyticsChildren = getSidebarAnalyticsChildren(userRole)
   const showAnalyticsGroup = analyticsChildren.length > 0
+  const salesChildren = [
+    ...SALES_CHILDREN,
+    ...(can('sales.refund') ? [STORE_CREDIT_WARNINGS_CHILD] : []),
+    ...(cartEngineEnabled && can('sales.create') ? [CART_QUOTE_CHILD] : []),
+  ]
 
   // Supplier gets a completely different navigation
   if (isSupplier) {
@@ -120,7 +129,7 @@ export function Sidebar({
         <NavGroup label="Purchases" icon={ShoppingCart} items={PURCHASES_CHILDREN} onNavigate={onNavigate} />
       )}
       {can('sales') && (
-        <NavGroup label="Sales" icon={TrendingUp} items={can('sales.refund') ? [...SALES_CHILDREN, STORE_CREDIT_WARNINGS_CHILD] : SALES_CHILDREN} onNavigate={onNavigate} />
+        <NavGroup label="Sales" icon={TrendingUp} items={salesChildren} onNavigate={onNavigate} />
       )}
       {/* Show Analytics whenever at least one scoped analytics/report link is visible. */}
       {showAnalyticsGroup && (
