@@ -1399,12 +1399,15 @@ export async function applyReturnInboundStockTx(
     rowsByAggregateKey.set(key, rows)
   }
 
-  for (const row of aggregatedRows) {
+  // Stock rows are locked as they are written, so book in lockStockLevels' order (productId): two returns of the same
+  // components listed in opposite order would otherwise deadlock.
+  for (const row of [...aggregatedRows].sort((a, b) => (a.productId < b.productId ? -1 : a.productId > b.productId ? 1 : 0))) {
     const idempotencyKey = row.refundLineId && params.referenceType === 'SalesOrderRefund'
       ? refundInboundMovementKey({
           refundId: params.referenceId,
           refundLineId: row.refundLineId,
           warehouseId: params.warehouseId,
+          productId: row.productId,
         })
       : undefined
     const result = await createReturnInboundMovementAndCostLayersTx(tx, {

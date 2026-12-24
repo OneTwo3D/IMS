@@ -575,7 +575,7 @@ A refund you record by hand with a return warehouse on an order that has **no sh
 
 ### Warehouse-scoped idempotency
 
-The refund return-stock movement is bound by `(refundId, refundLineId, warehouseId)`. This means split returns to different warehouses don't collide — you can return part of an order to Warehouse A and part to Warehouse B in the same refund without idempotency conflicts.
+The refund return-stock movement is bound by `(refundId, refundLineId, warehouseId, productId)`, so each component of a returned kit gets its own movement. It also means split returns to different warehouses don't collide — you can return part of an order to Warehouse A and part to Warehouse B in the same refund without idempotency conflicts.
 
 ### WooCommerce refunds that carry money on a goods line with no quantity
 

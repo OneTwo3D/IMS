@@ -3078,7 +3078,7 @@ test('createSalesOrderRefund stages COGS reversal and returns shipped stock from
   assert.equal(state.movements[0].qty, 1)
   assert.equal(state.movements[0].referenceType, 'SalesOrderRefund')
   assert.equal(state.movements[0].referenceId, 'refund-1')
-  assert.equal(state.movements[0].idempotencyKey, 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns')
+  assert.equal(state.movements[0].idempotencyKey, 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns:product:product-1')
   assert.equal(state.stockLevels[0].quantity, 1)
   assert.equal(findReturnCostLayer(state).unitCostBase, '10.000000')
   assert.equal(result.success && result.accountingSyncs[0].type, 'COGS_REVERSAL')
@@ -5149,7 +5149,7 @@ test('createSalesOrderRefund fallback stock return excludes the current refund f
   assert.equal(state.movements[0].qty, 2)
   assert.equal(state.movements[0].referenceType, 'SalesOrderRefund')
   assert.equal(state.movements[0].referenceId, 'refund-1')
-  assert.equal(state.movements[0].idempotencyKey, 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns')
+  assert.equal(state.movements[0].idempotencyKey, 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns:product:product-1')
   assert.equal(state.stockLevels[0].quantity, 2)
 })
 
@@ -5299,8 +5299,8 @@ test('createSalesOrderRefund keeps same-product refund lines as distinct inbound
   assert.deepEqual(
     state.movements.map((movement) => movement.idempotencyKey),
     [
-      'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns',
-      'RETURN_INBOUND:refund:refund-1:line:refund-line-2:warehouse:warehouse-returns',
+      'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns:product:product-1',
+      'RETURN_INBOUND:refund:refund-1:line:refund-line-2:warehouse:warehouse-returns:product:product-1',
     ],
   )
   assert.equal(state.stockLevels[0].quantity, 2)
@@ -5327,8 +5327,8 @@ test('applyReturnInboundStockTx scopes refund movement idempotency to the return
   assert.deepEqual(
     state.movements.map((movement) => movement.idempotencyKey),
     [
-      'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-a',
-      'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-b',
+      'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-a:product:product-1',
+      'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-b:product:product-1',
     ],
   )
   assert.deepEqual(state.stockLevels.map((stockLevel) => ({
@@ -5341,6 +5341,22 @@ test('applyReturnInboundStockTx scopes refund movement idempotency to the return
   ])
 })
 
+test('applyReturnInboundStockTx books in productId order, whatever order the rows come in', async () => {
+  const state = baseState()
+
+  const returned = await applyReturnInboundStockTx(createClient(state) as Prisma.TransactionClient, {
+    referenceType: 'SalesOrderRefund',
+    referenceId: 'refund-1',
+    warehouseId: 'warehouse-a',
+    rows: [{ productId: 'product-2', qty: 1, refundLineId: 'refund-line-1' }, { productId: 'product-1', qty: 2, refundLineId: 'refund-line-1' }],
+    note: 'Refund return',
+  })
+
+  assert.deepEqual(state.movements.map((movement) => movement.productId), ['product-1', 'product-2'])
+  assert.deepEqual(state.stockLevels.map((stockLevel) => stockLevel.productId), ['product-1', 'product-2'])
+  assert.deepEqual(returned.map((row) => row.productId), ['product-2', 'product-1'])
+})
+
 test('applyReturnInboundStockTx does not create return cost layers on movement idempotency conflict', async () => {
   const state = baseState({
     movements: [{
@@ -5348,7 +5364,7 @@ test('applyReturnInboundStockTx does not create return cost layers on movement i
       qty: 1,
       referenceType: 'SalesOrderRefund',
       referenceId: 'other-refund',
-      idempotencyKey: 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns',
+      idempotencyKey: 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns:product:product-1',
       toWarehouseId: 'warehouse-returns',
     }],
   })
@@ -5381,7 +5397,7 @@ test('applyReturnInboundStockTx does not create return cost layers on movement i
     level: 'INFO',
     description: 'Skipped duplicate refund return for product product-1',
     metadata: {
-      idempotencyKey: 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns',
+      idempotencyKey: 'RETURN_INBOUND:refund:refund-1:line:refund-line-1:warehouse:warehouse-returns:product:product-1',
       productId: 'product-1',
       refundLineId: 'refund-line-1',
       referenceType: 'SalesOrderRefund',

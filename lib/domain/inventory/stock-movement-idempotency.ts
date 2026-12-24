@@ -86,10 +86,11 @@ export function refundInboundMovementKey(params: {
   refundId: string
   refundLineId: string
   warehouseId: string
+  productId: string
 }): string {
-  // Include both ids for operator triage: refundLineId provides uniqueness,
-  // while refundId and warehouseId make grouped DB inspection straightforward
-  // and keep split returns to different warehouses from colliding.
+  // One refund line of a kit returns several component products, so the product is part of what makes a
+  // movement unique. refundId and warehouseId make grouped DB inspection straightforward and keep split
+  // returns to different warehouses from colliding.
   return [
     'RETURN_INBOUND',
     'refund',
@@ -98,6 +99,8 @@ export function refundInboundMovementKey(params: {
     requireKeyPart('refundLineId', params.refundLineId),
     'warehouse',
     requireKeyPart('warehouseId', params.warehouseId),
+    'product',
+    requireKeyPart('productId', params.productId),
   ].join(':')
 }
 
