@@ -146,6 +146,7 @@ import {
   type RefundExpectedTaxIdentity,
   type RefundParityFacts,
   type RefundRequestLine,
+  type RefundUnitSplit,
 } from '@/lib/domain/sales/refund-service'
 import {
   validateSalesOrderLineTaxInputs,
@@ -4002,10 +4003,9 @@ export async function createRefund(
   warning?: string
   /**
    * Stock this refund booked itself, and whether it was NOT booked (the goods are then not in stock), with `refusedForArrivals` when a retry alone
-   * will not book it; and how many refunded units had not shipped (`cancelledUnits`) or came back (`returnedUnits`, `alreadyRestocked` by the
-   * returns inbox). Absent on a replay.
+   * will not book it; and what became of the refunded units (see `RefundUnitSplit`). Absent on a replay.
    */
-  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true; cancelledUnits?: number; returnedUnits?: number; alreadyRestocked?: true }
+  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true } & Partial<RefundUnitSplit>
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
   recordedNetForeign?: number
   conflict?: RefundCreationConflict

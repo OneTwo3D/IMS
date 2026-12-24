@@ -178,7 +178,7 @@ function makeOrder(input: {
 
 function makeDependencies(options: {
   /** What the refund says became of the units. */
-  unitSplit?: { cancelledUnits: number; returnedUnits: number; alreadyRestocked?: true }
+  unitSplit?: { cancelledUnits: number; returnedUnits: number; adoptedUnits: number; unmatchedUnits: number }
   alwaysMissExistingRefund?: boolean
   /** No active default return warehouse is configured: the warehouse lookup finds nothing. */
   noReturnWarehouse?: boolean
@@ -424,8 +424,8 @@ test('a refund with quantities and NO return warehouse still applies, but warns,
 
 test('no return warehouse task where every unit was cancelled before shipping, or the returns inbox had already restocked what came back', async () => {
   for (const [unitSplit, note] of [
-    [{ cancelledUnits: 1, returnedUnits: 0 }, /1 unit\(s\) had not shipped and were cancelled\)/],
-    [{ cancelledUnits: 0, returnedUnits: 1, alreadyRestocked: true as const }, /1 returned unit\(s\) were already restocked from the returns inbox/],
+    [{ cancelledUnits: 1, returnedUnits: 0, adoptedUnits: 0, unmatchedUnits: 0 }, /1 unit\(s\) had not shipped and were cancelled\)/],
+    [{ cancelledUnits: 0, returnedUnits: 1, adoptedUnits: 1, unmatchedUnits: 0 }, /1 returned unit\(s\) were already restocked from the returns inbox\)/],
   ] as const) {
     const state = makeDependencies({ noReturnWarehouse: true, unitSplit })
     await syncWcRefund(1001, makeRefund(), state.dependencies)
@@ -434,6 +434,22 @@ test('no return warehouse task where every unit was cancelled before shipping, o
     assert.match(actions[0]!.description, note)
     assert.doesNotMatch(actions[0]!.description, /NO default return warehouse/)
     assert.equal(state.raisedTasks.length, 0)
+  }
+})
+
+test('no return warehouse: the task is raised while any returned unit is uncovered or unmatched, with the numbers', async () => {
+  for (const [unitSplit, note, task] of [
+    [{ cancelledUnits: 0, returnedUnits: 0, adoptedUnits: 0, unmatchedUnits: 1 }, /1 unit\(s\) are on lines IMS could not match to a product/, /1 unit\(s\) are on lines IMS could not match/],
+    [{ cancelledUnits: 2, returnedUnits: 0, adoptedUnits: 0, unmatchedUnits: 1 }, /2 unit\(s\) had not shipped and were cancelled; 1 unit\(s\) are on lines IMS could not match/, /1 unit\(s\) are on lines IMS could not match/],
+    [{ cancelledUnits: 0, returnedUnits: 3, adoptedUnits: 1, unmatchedUnits: 0 }, /1 returned unit\(s\) were already restocked from the returns inbox; for 2 returned unit\(s\), NO default return warehouse/, /2 returned unit\(s\) are not in stock/],
+  ] as const) {
+    const state = makeDependencies({ noReturnWarehouse: true, unitSplit })
+    await syncWcRefund(1001, makeRefund(), state.dependencies)
+    const actions = state.activityLogs as Array<{ action: string; description: string }>
+    assert.deepEqual(actions.map((a) => a.action), ['refund_synced_no_return_warehouse', 'refund_synced'])
+    assert.match(actions[1]!.description, note)
+    assert.equal(state.raisedTasks.length, 1)
+    assert.match(String(state.raisedTasks[0]!.queryText), task)
   }
 })
 

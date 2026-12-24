@@ -506,20 +506,36 @@ class ReturnExchangeRefusedError extends Error {
   }
 }
 
-/** `cancelledUnits` had not shipped; `returnedUnits` came back, or are booked as coming back; `alreadyRestocked`: the returns inbox had booked those into stock. */
-export type RefundUnitSplit = { cancelledUnits: number; returnedUnits: number; alreadyRestocked?: true }
+/**
+ * The refunded sale units, in order-line units. `cancelledUnits` had not shipped; `returnedUnits` came back, or are booked as coming
+ * back, and `adoptedUnits` of those the returns inbox had already booked into stock (the rest it had not). `unmatchedUnits` are on
+ * lines with no product in IMS, so nothing is known about them.
+ */
+export type RefundUnitSplit = { cancelledUnits: number; returnedUnits: number; adoptedUnits: number; unmatchedUnits: number }
 
-function refundUnitSplit(refundLines: readonly RefundRequestLine[], bookedUnshipped: readonly number[], adopted: boolean): RefundUnitSplit {
-  let cancelledUnits = 0
-  let returnedUnits = 0
+async function adoptedUnitsByProduct(tx: Prisma.TransactionClient, adoptions: readonly InboxAdoption[]): Promise<Map<string, number>> {
+  const rows = await tx.wmsReturnsInbox.findMany({ where: { id: { in: adoptions.map((a) => a.inboxId) } }, select: { id: true, productId: true } })
+  const byId = new Map(rows.map((row) => [row.id, row.productId]))
+  const out = new Map<string, number>()
+  for (const adoption of adoptions) {
+    const productId = byId.get(adoption.inboxId)
+    if (productId) out.set(productId, (out.get(productId) ?? 0) + adoption.qty)
+  }
+  return out
+}
+
+function refundUnitSplit(refundLines: readonly RefundRequestLine[], bookedUnshipped: readonly number[], adopted: readonly number[]): RefundUnitSplit {
+  const split = { cancelledUnits: 0, returnedUnits: 0, adoptedUnits: 0, unmatchedUnits: 0 }
   for (const [index, line] of refundLines.entries()) {
-    if (!line.productId || line.qty <= 0 || (line.lineKind ?? 'sale') !== 'sale') continue
+    if (line.qty <= 0 || (line.lineKind ?? 'sale') !== 'sale') continue
     const cancelled = bookedUnshipped[index] ?? 0
-    cancelledUnits += cancelled
-    returnedUnits += line.qty - cancelled
+    split.cancelledUnits += cancelled
+    if (!line.productId) { split.unmatchedUnits += line.qty - cancelled; continue }
+    split.returnedUnits += line.qty - cancelled
+    split.adoptedUnits += adopted[index] ?? 0
   }
   const round = (value: number) => Math.max(0, Math.round(value * 1e4) / 1e4)
-  return { cancelledUnits: round(cancelledUnits), returnedUnits: round(returnedUnits), ...(adopted && returnedUnits > 0 ? { alreadyRestocked: true as const } : {}) }
+  return { cancelledUnits: round(split.cancelledUnits), returnedUnits: round(split.returnedUnits), adoptedUnits: round(split.adoptedUnits), unmatchedUnits: round(split.unmatchedUnits) }
 }
 
 export type CreateSalesOrderRefundResult =
@@ -1976,16 +1992,22 @@ function toShipUnshippedFirst(
 }
 
 /**
- * The units of each line of a new shop refund that a logged return covers (section: logged returns), by index, in line units. The
- * free component units are used up line by line, and a kit counts only as whole kits, like demand netting. Under the order lock.
+ * The units of each refund line that returned component units cover (logged returns, or adopted parcels), by index, in line units.
+ * The component units are used up line by line, and a kit counts only as whole kits, like demand netting. Under the order lock.
  */
-async function loggedReturnUnitsByRefundLine(
+async function lineUnitsCoveredBy(
   tx: Prisma.TransactionClient,
-  params: { orderId: string; refundLines: readonly RefundRequestLine[]; includeOpen: boolean },
+  params: {
+    orderId: string
+    refundLines: readonly RefundRequestLine[]
+    /** The most each line can take, by index, in line units. */
+    caps: readonly number[]
+    loadFree: (productIds: string[]) => Promise<Map<string, number>>
+  },
 ): Promise<number[]> {
-  const logged = params.refundLines.map(() => 0)
-  const wanted = [...params.refundLines.entries()].filter(([, line]) => line.productId && line.qty > 0 && (line.lineKind ?? 'sale') === 'sale')
-  if (wanted.length === 0) return logged
+  const covered = params.refundLines.map(() => 0)
+  const wanted = [...params.refundLines.entries()].filter(([index, line]) => line.productId && (params.caps[index] ?? 0) > 0 && (line.lineKind ?? 'sale') === 'sale')
+  if (wanted.length === 0) return covered
   const order = await tx.salesOrder.findUnique({
     where: { id: params.orderId },
     select: { lines: { select: { id: true, productId: true, description: true, qty: true, totalBase: true, fulfillmentRequirements: true } } },
@@ -1997,18 +2019,18 @@ async function loggedReturnUnitsByRefundLine(
       : sortLinesForRefundLine((order?.lines ?? []).filter((line) => line.productId === refundLine.productId), refundLine)[0]
     const requirements = sourceLine?.productId ? await readLineRequirements(tx, sourceLine) : null
     const positive = (requirements ?? []).map((r) => ({ productId: r.productId, factor: r.factor.toNumber() })).filter((r) => r.factor > 0)
-    if (positive.length > 0) perLine.push({ index, qty: refundLine.qty, requirements: positive })
+    if (positive.length > 0) perLine.push({ index, qty: params.caps[index]!, requirements: positive })
   }
-  if (perLine.length === 0) return logged
-  const free = await loadFreeLoggedReturnUnits(tx, { orderId: params.orderId, productIds: perLine.flatMap((line) => line.requirements.map((r) => r.productId)), includeOpen: params.includeOpen })
+  if (perLine.length === 0) return covered
+  const free = await params.loadFree(perLine.flatMap((line) => line.requirements.map((r) => r.productId)))
   for (const { index, qty, requirements } of perLine) {
     let units = Math.min(qty, ...requirements.map((r) => (free.get(r.productId) ?? 0) / r.factor))
     if (requirements.length > 1 || requirements.some((r) => r.factor !== 1)) units = Math.floor(units + 1e-9)
     units = Math.max(0, units)
     for (const r of requirements) free.set(r.productId, (free.get(r.productId) ?? 0) - units * r.factor)
-    logged[index] = units
+    covered[index] = units
   }
-  return logged
+  return covered
 }
 
 /**
@@ -5807,7 +5829,12 @@ export async function createSalesOrderRefund(
     // back). A SHOP refund cancels units that have not been DESPATCHED first, except those a logged return covers.
     const nothingCameBack = !input.chargeback && input.externalRefundId == null && !effectiveReturnWarehouseId
     const logged = storefrontRefund
-      ? await loggedReturnUnitsByRefundLine(tx, { orderId: input.orderId, refundLines, includeOpen: Boolean(effectiveReturnWarehouseId) })
+      ? await lineUnitsCoveredBy(tx, {
+        orderId: input.orderId,
+        refundLines,
+        caps: refundLines.map((line) => line.qty),
+        loadFree: (productIds) => loadFreeLoggedReturnUnits(tx, { orderId: input.orderId, productIds, includeOpen: Boolean(effectiveReturnWarehouseId) }),
+      })
       : null
     const bookedUnshipped = await splitUnshippedQtyTx(tx, {
       orderId: input.orderId,
@@ -6896,7 +6923,12 @@ export async function createSalesOrderRefund(
       fallbackReturnRows,
       restockWarehouseId,
       returnInTransit,
-      unitSplit: refundUnitSplit(refundLines, bookedUnshipped, inboxAdoptions.length > 0),
+      unitSplit: refundUnitSplit(refundLines, bookedUnshipped, inboxAdoptions.length === 0 ? [] : await lineUnitsCoveredBy(tx, {
+        orderId: input.orderId,
+        refundLines,
+        caps: refundLines.map((line, index) => line.qty - (bookedUnshipped[index] ?? 0)),
+        loadFree: () => adoptedUnitsByProduct(tx, inboxAdoptions),
+      })),
       costedShipmentsOnlyStaging,
       returnedRows,
     }

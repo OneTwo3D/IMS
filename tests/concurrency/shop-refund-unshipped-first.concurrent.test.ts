@@ -440,3 +440,75 @@ test('a refund that adopted its parcel still owes the unshipped units to a wareh
     assert.deepEqual((await findExternalFulfillmentShortfall(s.orderId)).map((row) => Number(row.demandQty)), [5])
   })
 })
+
+/** What the sync would say and do about a refund's units: the split, the activity note and whether a no-warehouse task is raised. */
+async function reported(result: { unitSplit?: unknown; returnedRows: Array<{ qty: number }> }, hasWarehouse: boolean) {
+  const sync = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+  const returnStock = { bookedUnits: result.returnedRows.reduce((sum, row) => sum + Number(row.qty), 0), notBooked: false, ...(result.unitSplit as object) }
+  return { split: result.unitSplit, note: sync.refundSyncedNote(true, hasWarehouse, returnStock), task: hasWarehouse ? false : sync.needsReturnWarehouseTask?.(returnStock) }
+}
+const split = (cancelledUnits: number, returnedUnits: number, adoptedUnits: number, unmatchedUnits = 0) => ({ cancelledUnits, returnedUnits, adoptedUnits, unmatchedUnits })
+
+for (const noWarehouse of [false, true]) {
+  const label = noWarehouse ? 'no return warehouse' : 'return warehouse'
+  for (const cancelled of [0, 2]) {
+    test(`an unmatched line${cancelled ? ' beside cancelled units' : ' only'} is counted and named (${label})`, { skip }, async () => {
+      await withShopOrder({}, async (s) => {
+        await threeShipped(s)
+        const lines = [...(cancelled ? [{ lineId: s.lineId, qty: cancelled }] : []), { lineId: s.lineId, qty: 1, unmatched: true }]
+        const got = await reported(await s.refund(cancelled + 1, { noWarehouse, lines }), !noWarehouse)
+        assert.deepEqual(got.split, split(cancelled, 0, 0, 1))
+        assert.match(got.note, /1 unit\(s\) are on lines IMS could not match to a product/)
+        assert.equal(got.task, noWarehouse)
+      })
+    })
+  }
+
+  for (const kit of [false, true]) {
+    const what = `${kit ? 'kit' : 'product'}, ${label}`
+    test(`an adopted parcel that covers every returned unit (${what})`, { skip }, async () => {
+      await withShopOrder({ kit }, async (s) => {
+        await threeShipped(s)
+        await s.arrive(3)
+        const got = await reported(await s.refund(5, { noWarehouse }), !noWarehouse)
+        assert.deepEqual(got.split, split(2, 3, 3))
+        assert.match(got.note, /3 returned unit\(s\) were already restocked/)
+        assert.doesNotMatch(got.note, /NO default return warehouse|check the order/)
+        assert.equal(got.task, false)
+      })
+    })
+
+    // Adoption takes every unit the refund would book, or none. It can still cover only part of what came back: a unit
+    // whose issued cost is not on record is returned, but is never booked or asked of the returns inbox.
+    test(`an adopted parcel that covers only part of the returned units (${what})`, { skip }, async () => {
+      await withShopOrder({ kit }, async (s) => {
+        await s.batch()
+        await s.ship(2)
+        const last = await s.draft(1)
+        await s.dispatch(last)
+        await s.batch()
+        await s.arrive(2)
+        await s.db.shipmentLine.updateMany({ where: { shipmentId: last }, data: { costLayerSnapshot: [] } })
+        const layers = await s.db.costLayer.findMany({ where: { product: { OR: [{ id: s.productId }, { sku: { startsWith: 'SHC' } }] } }, select: { id: true } })
+        await s.db.cogsEntry.deleteMany({ where: { costLayerId: { in: layers.map((layer) => layer.id) } } })
+        const result = await s.refund(5, { noWarehouse })
+        const got = await reported(result, !noWarehouse)
+        assert.deepEqual(got.split, split(2, 3, 2))
+        assert.match(got.note, /2 returned unit\(s\) were already restocked/)
+        assert.match(got.note, noWarehouse ? /for 1 returned unit\(s\), NO default return warehouse/ : /booked no stock for 1 returned unit\(s\)/)
+        assert.equal(got.task, noWarehouse)
+      })
+    })
+
+    test(`a restocked parcel too small to adopt leaves every returned unit uncovered (${what})`, { skip }, async () => {
+      await withShopOrder({ kit }, async (s) => {
+        await threeShipped(s)
+        await s.arrive(1)
+        const got = await reported(await s.refund(5, { noWarehouse }), !noWarehouse)
+        assert.deepEqual(got.split, split(2, 3, 0))
+        assert.doesNotMatch(got.note, /already restocked from the returns inbox/)
+        assert.equal(got.task, noWarehouse)
+      })
+    })
+  }
+}

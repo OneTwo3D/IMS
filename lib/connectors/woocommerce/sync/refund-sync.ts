@@ -2,6 +2,7 @@
  * WooCommerce → IMS refund sync.
  */
 
+import type { RefundUnitSplit } from '@/lib/domain/sales/refund-service'
 import { withLedgerCheck } from '@/lib/domain/accounting/hand-post-instruction'
 import { Prisma } from '@/app/generated/prisma/client'
 import { db } from '@/lib/db'
@@ -48,24 +49,40 @@ export async function resolveReturnReasonId(
   return match?.id ?? null
 }
 
+type RefundReturnStock = { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true } & Partial<RefundUnitSplit>
+
+/** Returned units that nothing has put into stock: not adopted from the returns inbox. Undefined where the refund did not say. */
+function uncoveredReturnedUnits(returnStock: RefundReturnStock | undefined): number | undefined {
+  if (returnStock?.returnedUnits === undefined) return undefined
+  return Math.max(0, Math.round((returnStock.returnedUnits - (returnStock.adoptedUnits ?? 0)) * 1e4) / 1e4)
+}
+
+/**
+ * Whether a refund with quantities and no return warehouse leaves something for a person: not where every unit was cancelled before
+ * shipping or had already been restocked. Unmatched units, and a refund that does not say (a replay), still do.
+ */
+export function needsReturnWarehouseTask(returnStock: RefundReturnStock | undefined): boolean {
+  return uncoveredReturnedUnits(returnStock) !== 0 || (returnStock?.unmatchedUnits ?? 0) > 0
+}
+
 /** What the `refund_synced` activity says about stock: what actually happened, not what the sync hoped for. */
-export function refundSyncedNote(
-  hasQtyRefund: boolean,
-  hasReturnWarehouse: boolean,
-  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true; cancelledUnits?: number; returnedUnits?: number; alreadyRestocked?: true },
-): string {
+export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean, returnStock?: RefundReturnStock): string {
   if (!hasQtyRefund) return '(monetary only)'
   const parts: string[] = []
   if (returnStock?.cancelledUnits) parts.push(`${returnStock.cancelledUnits} unit(s) had not shipped and were cancelled`)
-  const returned = returnStock?.returnedUnits
-  const nothingReturned = returned === 0
+  if (returnStock?.adoptedUnits) parts.push(`${returnStock.adoptedUnits} returned unit(s) were already restocked from the returns inbox`)
+  const uncovered = uncoveredReturnedUnits(returnStock)
+  const unmatched = returnStock?.unmatchedUnits ?? 0
+  const noWarehouse = 'NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed'
   if (returnStock?.refusedForArrivals) parts.push('this refund did NOT book the returned goods: returned units of the order were restocked after it was recorded, so see the warning before adding any stock')
   else if (returnStock?.notBooked) parts.push('the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order')
-  else if (returnStock?.alreadyRestocked) parts.push(`${returned} returned unit(s) were already restocked from the returns inbox`)
-  else if (!nothingReturned && !hasReturnWarehouse) parts.push('NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed')
-  else if (!returnStock) parts.push('check the order for the stock it booked')
-  else if (returnStock.bookedUnits > 0) parts.push(`${returnStock.bookedUnits} shipped unit(s) were restocked into the default return warehouse`)
-  else if (!nothingReturned) parts.push('this refund booked no stock for the returned units yet: check the order')
+  else if (uncovered !== 0) {
+    if (!hasReturnWarehouse) parts.push(uncovered === undefined ? noWarehouse : `for ${uncovered} returned unit(s), ${noWarehouse}`)
+    else if (!returnStock) parts.push('check the order for the stock it booked')
+    else if (returnStock.bookedUnits > 0) parts.push(`${returnStock.bookedUnits} shipped unit(s) were restocked into the default return warehouse`)
+    else parts.push(`this refund booked no stock for ${uncovered === undefined ? 'the' : uncovered} returned unit(s) yet: check the order`)
+  }
+  if (unmatched > 0) parts.push(`${unmatched} unit(s) are on lines IMS could not match to a product: nothing was restocked for them${hasReturnWarehouse ? '' : ', and no default return warehouse is set'}`)
   return `(with returned quantity${parts.length ? `; ${parts.join('; ')}` : ''})`
 }
 
@@ -81,7 +98,13 @@ export async function recordRefundWithoutReturnWarehouse(input: {
   externalOrderId: number
   wcRefundId: number
   amount: string
+  /** Units not in stock: returned ones, and ones on lines with no product in IMS. */
+  units?: { returned?: number; unmatched?: number }
 }): Promise<void> {
+  const counts = [
+    input.units?.returned ? ` ${input.units.returned} returned unit(s) are not in stock.` : '',
+    input.units?.unmatched ? ` ${input.units.unmatched} unit(s) are on lines IMS could not match to a product.` : '',
+  ].join('')
   const label = `WooCommerce refund ${input.wcRefundId} on order #${input.orderNumber ?? input.externalOrderId}`
   try {
     await input.writeActivity({
@@ -90,7 +113,7 @@ export async function recordRefundWithoutReturnWarehouse(input: {
       action: 'refund_synced_no_return_warehouse',
       tag: 'sync',
       level: 'WARNING',
-      description: `${label} returned units, but no active default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the default return warehouse in Settings > Warehouses, then deal with the returned units (a stock adjustment adds the stock but does not reverse the shipped cost of goods sold, which needs a manual cost correction). Only units that had already shipped are affected.`,
+      description: `${label} returned units, but no active default return warehouse is set: nothing was restocked and no cost of goods sold was reversed. Set the default return warehouse in Settings > Warehouses, then deal with the returned units (a stock adjustment adds the stock but does not reverse the shipped cost of goods sold, which needs a manual cost correction). Only units that had already shipped are affected.${counts}`,
       metadata: { externalRefundId: input.wcRefundId, amount: input.amount },
       resolveUser: false,
     })
@@ -99,7 +122,7 @@ export async function recordRefundWithoutReturnWarehouse(input: {
       orderId: input.orderId,
       externalOrderId: String(input.externalOrderId),
       reason: 'REFUND_NO_RETURN_WAREHOUSE',
-      queryText: `${label} refunded returned units, but IMS has no active default return warehouse, so it restocked nothing and reversed no shipped cost of goods sold. Set the default return warehouse in Settings > Warehouses, then, if the goods really came back, add them with a stock adjustment into that warehouse. A stock adjustment does NOT reverse the shipped cost of goods sold: that needs a separate cost correction in the accounts, and IMS cannot restock this refund after the fact. Only units that had already shipped are affected; if none had shipped, nothing is owed.`,
+      queryText: `${label} refunded returned units, but IMS has no active default return warehouse, so it restocked nothing and reversed no shipped cost of goods sold. Set the default return warehouse in Settings > Warehouses, then, if the goods really came back, add them with a stock adjustment into that warehouse. A stock adjustment does NOT reverse the shipped cost of goods sold: that needs a separate cost correction in the accounts, and IMS cannot restock this refund after the fact. Only units that had already shipped are affected; if none had shipped, nothing is owed.${counts}`,
       payload: { orderNumber: input.orderNumber },
       dedupeBasis: `refund-no-return-warehouse:${input.wcRefundId}`,
     })
@@ -1959,9 +1982,11 @@ export async function syncWcRefund(
     }
     // A refund with returned quantities and NO active default return warehouse restocked nothing and reversed no shipped COGS (refund-service
     // does both only with a warehouse). Say so on the order and raise ONE task per refund, so a person books the units in by hand.
-    // Nothing to raise where every unit was cancelled before shipping, or the returns inbox had already restocked what came back.
-    if (hasQtyRefund && returnWarehouseId === undefined && result.returnStock?.returnedUnits !== 0 && !result.returnStock?.alreadyRestocked) {
-      await recordRefundWithoutReturnWarehouse({ client, writeActivity, orderId: so.id, orderNumber: so.externalOrderNumber, externalOrderId, wcRefundId: wcRefund.id, amount: refundAmountForeign.toFixed(2) })
+    if (hasQtyRefund && returnWarehouseId === undefined && needsReturnWarehouseTask(result.returnStock)) {
+      await recordRefundWithoutReturnWarehouse({
+        client, writeActivity, orderId: so.id, orderNumber: so.externalOrderNumber, externalOrderId, wcRefundId: wcRefund.id, amount: refundAmountForeign.toFixed(2),
+        units: { returned: uncoveredReturnedUnits(result.returnStock), unmatched: result.returnStock?.unmatchedUnits },
+      })
     }
     await writeActivity({
       entityType: 'SALES_ORDER',
