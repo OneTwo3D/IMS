@@ -386,3 +386,11 @@ test('catalogue map: a variation has no terms of its own and cannot be sold with
   assert.deepEqual(await read({ sellable: false }, {}), refusedAs)
   for (const variation of [undefined, 'yes', null]) assert.deepEqual(await read({}, { variation }), refusedAs, String(variation))
 })
+
+test('catalogue map: a sellable variation with no parent is refused', async () => {
+  const orphan = { ...PRODUCT, id: '41', parent_id: null, variation: true, group: null, category_ids: [], brand_ids: [] }
+  const read = (sellable: boolean) => fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, products: [PRODUCT, { ...orphan, sellable }] })).deps)
+  assert.deepEqual(await read(true), { ok: false, code: 'unreadable' })
+  // Control: the helper sends a variation without a listed parent as not sellable, which is an answer.
+  assert.equal((await read(false)).ok, true)
+})

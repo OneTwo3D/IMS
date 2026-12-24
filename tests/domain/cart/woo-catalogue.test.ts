@@ -97,6 +97,15 @@ test('parents are those of the canonical category, not of the linked copy', () =
   assert.deepEqual(termsByProductId.get('german'), { categoryIds: ['200'], categoryIdsWithAncestors: ['200', '100'], brandIds: [] })
 })
 
+test('a parent that is not the canonical copy is taken as its canonical category', () => {
+  // '200' is canonical and hangs under '105', the German copy of '100'.
+  const { termsByProductId } = buildWooCatalogue(
+    read({ products: [product('1', { categoryIds: ['200'] })], categories: [category('100', { group: '100' }), category('105', { group: '100' }), category('200', { parentId: '105' })] }),
+    [link('held', '1')],
+  )
+  assert.deepEqual(termsByProductId.get('held')!.categoryIdsWithAncestors, ['200', '100'])
+})
+
 test('a copy that cannot be sold itself is refused, not ignored, when another copy of it can', () => {
   // '11' is a draft, '12' is sellable and neither is linked; '21' and '22' are the same but both drafts.
   const { maps } = buildWooCatalogue(read({ products: [product('11', { group: '11', sellable: false }), product('12', { group: '11' }), product('21', { group: '21', sellable: false }), product('22', { group: '21', sellable: false })] }), [])
@@ -212,22 +221,29 @@ test('a list emptied by ignoring keeps its meaning', () => {
     assert.ok(fact.ok, JSON.stringify(fact))
     return fact.rules[0]!
   }
-  const discountOf = (parsed: DiscountRule) => {
-    const { state, input, all } = quote([imsProduct('x', '10.00', { categoryIds: ['233'], brandIds: ['284'] })], { rules: { ok: true, rules: [parsed] } })
+  const discountOf = (parsed: DiscountRule, productId = 'x') => {
+    const { state, input, all } = quote([imsProduct(productId, '10.00', { categoryIds: ['233'], brandIds: ['284'] })], { rules: { ok: true, rules: [parsed] } })
     return applyDiscountRules(state, input, all).lines[0]!.ruleDiscount
   }
   for (const [type, id] of [['products', '125480'], ['product_category', '999999'], ['pwb-brand', '999999']]) {
     assert.equal(discountOf(rule({ filters: JSON.stringify({ 1: { type, method: 'in_list', value: [id] } }) })), '0.00', `${type} in_list`)
     assert.equal(discountOf(rule({ filters: JSON.stringify({ 1: { type: 'all_products' }, 2: { type, method: 'not_in_list', value: [id] } }) })), '20.00', `${type} not_in_list`)
   }
-  // A condition on products that are gone is never met.
-  assert.equal(discountOf(rule({ conditions: '[{"type":"cart_item_products","options":{"operator":"in_list","value":["125480"],"cartqty":"greater_than_or_equal","qty":"1"}}]' })), '0.00')
+  // Control for the in-list cases above: the same filters with a live id do discount.
+  for (const [type, id, productId] of [['products', '157607', 'p157607'], ['product_category', '233', 'x'], ['pwb-brand', '284', 'x']]) {
+    assert.equal(discountOf(rule({ filters: JSON.stringify({ 1: { type, method: 'in_list', value: [id] } }) }), productId), '20.00', `${type} in_list, live id`)
+  }
+  // A condition on products that are gone is never met; the same condition on a live product in the basket is.
+  const holding = (id: string) => rule({ conditions: `[{"type":"cart_item_products","options":{"operator":"in_list","value":["${id}"],"cartqty":"greater_than_or_equal","qty":"1"}}]` })
+  assert.equal(discountOf(holding('125480'), 'p157607'), '0.00')
+  assert.equal(discountOf(holding('157607'), 'p157607'), '20.00')
   // Cheapest in categories that are gone gives nothing.
-  const cheapest = rule({
+  const cheapest = (category: string) => rule({
     discount_type: 'wdr_buy_x_get_y_discount', product_adjustments: '{"cart_label":""}',
-    buy_x_get_y_adjustments: '{"type":"bxgy_category","operator":"product","mode":"cheapest","ranges":{"1":{"from":"1","to":"","categories":["999999"],"free_qty":"1","free_type":"percentage","free_value":"10"}}}',
+    buy_x_get_y_adjustments: `{"type":"bxgy_category","operator":"product","mode":"cheapest","ranges":{"1":{"from":"1","to":"","categories":["${category}"],"free_qty":"1","free_type":"percentage","free_value":"10"}}}`,
   })
-  assert.equal(discountOf(cheapest), '0.00')
+  assert.equal(discountOf(cheapest('999999')), '0.00')
+  assert.equal(discountOf(cheapest('233')), '1.00')
 })
 
 // --- Coupons ---
@@ -266,7 +282,11 @@ test('a coupon restricted to a parent category catches a product in the child ca
 
   // Buy X get Y picks its cheapest among the product's own categories only.
   const cheapest = (id: string) => {
-    const bxgy: DiscountRule = { ...rules.rules[0]!, filters: [], type: 'buy_x_get_y', countBy: 'filter_set', buy: { quantity: 1, maxQuantity: null }, recursive: false, get: { from: { kind: 'cheapest_in_categories', categoryIds: [id] }, quantity: 1, adjustment: { type: 'percentage', value: '10' } } } as DiscountRule
+    const bxgy: DiscountRule = {
+      id: '1', priority: 1, exclusive: false, filters: [], conditions: [], modifiedAt: null, applyAs: 'price', dateFrom: null, dateTo: null,
+      type: 'buy_x_get_y', countBy: 'filter_set', buy: { quantity: 1, maxQuantity: null }, recursive: false,
+      get: { from: { kind: 'cheapest_in_categories', categoryIds: [id] }, quantity: 1, adjustment: { type: 'percentage', value: '10' } },
+    }
     return applyDiscountRules(ruled.state, ruled.input, { ...ruled.all, rules: { ok: true, rules: [bxgy] } }).lines.map((l) => l.ruleDiscount)
   }
   assert.deepEqual(cheapest('100'), ['0.00', '0.00'])
@@ -278,6 +298,15 @@ test('a coupon restricted to a parent category catches a product in the child ca
   }
   assert.deepEqual(await discounts({ product_categories: [100] }), ['20.00', '0.00'])
   assert.deepEqual(await discounts({ excluded_product_categories: [100] }), ['0.00', '20.00'])
+})
+
+test('a coupon naming the draft copy of a sellable product is refused, like a rule', async () => {
+  // '11' is a draft, '12' is sellable, neither is linked; '21' is a draft with no sellable copy.
+  const catalogue = buildWooCatalogue({ ...SHOP, products: [...SHOP.products, product('11', { group: '11', sellable: false }), product('12', { group: '11' }), product('21', { sellable: false })] }, [link('child', '1'), link('other', '2')])
+  for (const restriction of [{ product_ids: [1, 11] }, { excluded_product_ids: [11] }]) {
+    assert.deepEqual(await couponFact(restriction, catalogue), { index: 0, state: 'unsupported', why: 'other' }, JSON.stringify(restriction))
+  }
+  assert.equal((await couponFact({ product_ids: [1, 21] }, catalogue)).state, 'found')
 })
 
 test('a coupon whose named products or categories are all gone is never unrestricted', async () => {

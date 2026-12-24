@@ -384,9 +384,9 @@ function catalogueOf(root: Record<string, unknown>): WooCatalogueRead {
   })
   // A shop without products or categories is a read that went wrong: every named id would be ignored and rules would match nothing.
   if (products.rows.length === 0 || categories.rows.length === 0) refuseCatalogue()
-  // A parent that is not listed is in the trash; a variation can be sold only under a listed parent that can.
+  // A parent that is not listed is in the trash; a variation can be sold only under a listed parent that can, so never without one.
   const sellable = new Set(products.rows.filter((row) => row.sellable).map((row) => row.id))
-  if (products.rows.some((row) => row.sellable && row.parentId !== null && !sellable.has(row.parentId))) refuseCatalogue()
+  if (products.rows.some((row) => row.sellable && (row.parentId === null ? row.variation : !sellable.has(row.parentId)))) refuseCatalogue()
   return { defaultLanguage, products: products.rows, categories: categories.rows, brands: brands.rows }
 }
 

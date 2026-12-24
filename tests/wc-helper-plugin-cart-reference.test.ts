@@ -440,6 +440,20 @@ test('catalogue map: a group that cannot be decoded, or an object in two groups,
   assert.ok(phpFunction('oti_cart_translation_groups').includes("['allowed_classes' => false]"))
 })
 
+test('catalogue map: a post and a term with the same id stay in their own translation groups', () => {
+  const out = catalogue({
+    posts: [[90, 'product', 'publish', 0], [100, 'product', 'publish', 0]],
+    terms: [
+      [1, 90, 'product_cat', 0, ''], [2, 100, 'product_cat', 0, ''],
+      group(500, 'term_translations', { en: 100, de: 90 }), group(600, 'post_translations', { en: 90, de: 100 }),
+    ],
+    related: [...members(500, 90, 100), ...members(600, 90, 100)],
+  })
+  assert.equal(out.code, 200)
+  assert.deepEqual(groupsOf(out), ['90', '90'])
+  assert.deepEqual(out.data!.categories, [{ id: '90', parent_id: null, group: '100' }, { id: '100', parent_id: null, group: '100' }])
+})
+
 test('catalogue map: a database error in any of its queries is an error, never a partial list', () => {
   for (let query = 0; query < 5; query++) {
     assert.equal(catalogue(SHOP_DB, { failing: query }).code, 'oti_cart_catalogue_unreadable', `error in query ${query}`)
