@@ -1,6 +1,7 @@
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
 import { Prisma } from '@/app/generated/prisma/client'
+import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { STOCK_TRACKED_PRODUCT_TYPES } from '@/lib/domain/inventory/backorder-policy'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
@@ -1142,7 +1143,9 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       const hasPostedShipment = postedShipments.length > 0
       if (!hasPostedShipment) continue
 
-      if (refund.accountingRetryRequired && (!refund.accountingWarning?.trim() || refundRetryTypes.size === 0)) {
+      // A refund waiting for a journal to post has nothing to re-queue yet, and says why: that is not a fault to alert on.
+      const waitsForJournal = refund.accountingRetrySyncs == null && refund.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED
+      if (refund.accountingRetryRequired && !waitsForJournal && (!refund.accountingWarning?.trim() || refundRetryTypes.size === 0)) {
         findings.push({
           severity: 'critical',
           code: 'refund_accounting_retry_not_visible',

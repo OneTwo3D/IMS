@@ -44,7 +44,7 @@ import {
   REVERSAL_STAGING_STAGED,
   reversalRecordVerdict,
 } from '@/lib/domain/sales/refund-reversal-record'
-import { WAITING_REFUND_REVERSAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
+import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import { refundWouldExceedOrderTotal } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
@@ -109,12 +109,14 @@ import {
   REASON_SEPARATOR,
   ASSERTED_SETTLED_CLAUSE,
   journalRowProvesAmount,
+  journalRowMayStillSettle,
+  journalsMayStillSettle,
   proveAllocationDebitPosting,
   proveJournalPosting,
   unprovedJournalClause,
 } from '@/lib/domain/accounting/allocation-debit-posting-proof'
 import { journalNetMovement, journalNetsReadable, unearnedReversalDebit } from '@/lib/domain/accounting/journal-account-nets'
-import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
+import { LEDGER_STANDING_SELECT, ledgerStanding, rowsThatMayHaveReachedLedger, workSlotStanding } from '@/lib/domain/accounting/ledger-standing'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
@@ -570,6 +572,8 @@ export type CreateSalesOrderRefundResult =
       alreadyInStock?: Array<{ sku: string; qty: number }>
       /** A retry staged this refund before its own first attempt could: that retry owns the accounting flag and booked the stock. */
       stagedElsewhere?: true
+      /** The refund waits for a journal of the order to post: `accountingWarning` is the waiting text, and nothing failed. */
+      accountingWaiting?: true
       /** True when this is an idempotent replay of an already-recorded refund (duplicate
        *  external delivery), not a newly created one — callers skip one-time side effects. */
       replayed?: boolean
@@ -850,9 +854,9 @@ async function logAdoptedReturnsInbox(
   })
 }
 
-class UnsettledAllocationReversalError extends Error {
+class UnsettledJournalError extends Error {
   constructor() {
-    super(WAITING_REFUND_REVERSAL_UNSETTLED)
+    super(WAITING_REFUND_JOURNAL_UNSETTLED)
   }
 }
 
@@ -2287,10 +2291,10 @@ async function stageRefundAccountingReversals(
      */
     activeConnector: AccountingConnectorId | null
     /**
-     * A RETRY with accounting on: where the only thing that would leave this refund's Allocated Inventory basis unresolved
-     * is a reversal journal of the order that can still post, throw (rolling everything back) instead of staging without it.
+     * Accounting on: where everything that would leave this refund's Allocated Inventory basis unresolved is a journal of
+     * the order that can still post, throw (rolling everything back) instead of staging without it. The refund waits.
      */
-    waitForUnsettledReversals?: boolean
+    waitForUnsettledJournals?: boolean
   },
 ): Promise<{
   accountingSyncs: RefundAccountingSyncRequest[]
@@ -2908,7 +2912,7 @@ async function stageRefundAccountingReversals(
       | { kind: 'posted' }
       | { kind: 'none' }
       | { kind: 'assumed'; reason: string }
-      | { kind: 'unresolved'; reason: string }
+      | { kind: 'unresolved'; reason: string; maySettle?: true }
 
 
     // Resolves a relief record that names its own journal — Group B stamps the row's id, connector
@@ -2987,6 +2991,7 @@ async function stageRefundAccountingReversals(
       if (proof.kind === 'unproved') {
         return {
           kind: 'unresolved',
+          ...(journalsMayStillSettle([journal]) ? { maySettle: true as const } : {}),
           reason: `the ${GROUP_B_RELIEF_UNPROVED_MARKER} Allocated Inventory £${record.recorded.toFixed(2)} for ${record.subject} is ${unprovedJournalClause(proof)} — whether those pounds moved is not established, and guessing either way moves real money`,
         }
       }
@@ -3032,6 +3037,8 @@ async function stageRefundAccountingReversals(
     // resolved one and the standing invariant stops reporting the order.
     const assumedReliefNotes: string[] = []
     let assumedReliefTotal = 0
+    // Which of the blocking reasons collected below rest only on journals that can still post (journalRowMayStillSettle).
+    const reasonsThatMaySettle = new Set<string>()
     // Order-scoped reversal rows (referenceType 'SalesOrder') belong to no refund in particular,
     // so they are counted whole. There is no per-order row to record them on.
     for (const row of livePriorReversals) {
@@ -3121,7 +3128,9 @@ async function stageRefundAccountingReversals(
           assumedReliefTotal += recordedRelief
           assumedReliefNotes.push(`prior refund ${priorRefund.id}'s £${recordedRelief.toFixed(2)} of Allocated Inventory relief was counted from its own record because its reversal journal has settled but its lines have been compacted off the row, so what it actually credited to ${settings.allocatedInventoryAccount} cannot be read`)
         } else if (proof.kind === 'unproved') {
-          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief but its reversal journal is ${unprovedJournalClause(proof)} — whether that credit reached the ledger is not established, so how much of the A2 debit is still open cannot be either`)
+          const reason = `prior refund ${priorRefund.id} recorded £${recordedRelief.toFixed(2)} of Allocated Inventory relief but its reversal journal is ${unprovedJournalClause(proof)} — whether that credit reached the ledger is not established, so how much of the A2 debit is still open cannot be either`
+          priorRefundReliefUnresolved.push(reason)
+          if (journalsMayStillSettle(rowsThatMayHaveReachedLedger(ownReversalRows))) reasonsThatMaySettle.add(reason)
         } else {
           // PROVED. The pounds are the journal's own CR to this account — which may legitimately be
           // ZERO (a settled reversal that credited a different account, or none), and a proved zero
@@ -3157,7 +3166,9 @@ async function stageRefundAccountingReversals(
         } else if (proof.kind === 'illegible') {
           priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} claimed allocated units and its reversal journal has settled, but the journal's lines are no longer on the row, so how much it credited Allocated Inventory cannot be established`)
         } else {
-          priorRefundReliefUnresolved.push(`prior refund ${priorRefund.id} claimed allocated units and its reversal journal is ${unprovedJournalClause(proof)} — how much it has already credited Allocated Inventory cannot be established`)
+          const reason = `prior refund ${priorRefund.id} claimed allocated units and its reversal journal is ${unprovedJournalClause(proof)} — how much it has already credited Allocated Inventory cannot be established`
+          priorRefundReliefUnresolved.push(reason)
+          if (journalsMayStillSettle(rowsThatMayHaveReachedLedger(ownRows))) reasonsThatMaySettle.add(reason)
         }
         continue
       }
@@ -3216,9 +3227,6 @@ async function stageRefundAccountingReversals(
     // can precede its order's refund by many months.
     let allocationReversalRelief = 0
     let allocationReversalReliefUnresolved: string | null = null
-    // Every unsettled reversal can still post: queued, in flight, or failed (retried from the sync page). A cancelled,
-    // shadowed or operator-settled one never will, so waiting for it could not help.
-    let allocationReversalMaySettle = false
     {
       const reversalRows = priorReversals.filter((row) => (
         row.type === 'ALLOCATION_REVERSAL' && row.referenceType === 'SalesOrder'
@@ -3257,8 +3265,6 @@ async function stageRefundAccountingReversals(
       // Read only when `unsettled` is empty (below), i.e. when EVERY remaining row proves an amount.
       const legible = reversalRows.filter((row) => journalRowProvesAmount(row) && journalNetsReadable(row))
       if (unsettled.length > 0) {
-        allocationReversalMaySettle = unsettled.every((row) => row.settlementBasis === null
-          && (row.status === 'PENDING' || row.status === 'PROCESSING' || row.status === 'FAILED'))
         // Deliberately BEFORE the arithmetic, and a refusal rather than a partial figure: an
         // in-flight or abandoned reversal is pounds that may or may not have moved, and either
         // guess is wrong in the ledger. The refusal names the statuses so an operator can see which.
@@ -3266,6 +3272,7 @@ async function stageRefundAccountingReversals(
           statuses: [...new Set(unsettled.map((row) => describeJournalRowState(row)))].join('/'),
           asserted: unsettled.some((row) => ledgerStanding(row) === 'ASSERTED_POSTED'),
         })} — whether those pounds have left Allocated Inventory is not established, so how much of the A2 debit is still open cannot be either`
+        if (unsettled.every(journalRowMayStillSettle)) reasonsThatMaySettle.add(allocationReversalReliefUnresolved)
       } else {
         const proof = proveJournalPosting(legible, settings.allocatedInventoryAccount, 'credit')
         // `proveJournalPosting` answers 'unproved'/'absent' for an EMPTY list, which here means only
@@ -3325,6 +3332,7 @@ async function stageRefundAccountingReversals(
         })
         if (verdict.kind === 'unresolved') {
           groupBReliefUnresolved.push(verdict.reason)
+          if (verdict.maySettle) reasonsThatMaySettle.add(verdict.reason)
           continue
         }
         if (verdict.kind === 'assumed') {
@@ -4231,6 +4239,7 @@ async function stageRefundAccountingReversals(
       allocationReversalReliefUnresolved,
     ].filter((reason): reason is string => !!reason)
     allocationBasisUnresolved = blockingReasons.length > 0 ? [...new Set(blockingReasons)].join(REASON_SEPARATOR) : null
+    if (basis.kind === 'refused' && basis.maySettle) reasonsThatMaySettle.add(basis.reason)
     // o3d-3la07: a reversal withheld because a journal rests on an operator's assertion has no supported
     // resolving action yet; the note below carries the exact manual steps (assertedJournalRemedy), worded
     // for a FULL refund (the whole open balance) or a PARTIAL one (only what this refund withheld).
@@ -4381,10 +4390,11 @@ async function stageRefundAccountingReversals(
     // the under-reversal is permanent on a FULL refund. So it is reported whenever it moved money.
     const refusalWithheldLineReversal = allocationBasisUnresolved != null && lineAllocationReversal > 0.005
     // Only where this refusal would cost something, by the same two tests that record it below.
-    if (params.waitForUnsettledReversals && allocationReversalMaySettle
-      && blockingReasons.every((reason) => reason === allocationReversalReliefUnresolved)
-      && ((allocationBasisUnresolved != null && params.newStatus === 'REFUNDED') || refusalWithheldLineReversal)) {
-      throw new UnsettledAllocationReversalError()
+    // One reason that can never settle is enough not to wait: waiting would not end.
+    if (params.waitForUnsettledJournals && blockingReasons.length > 0
+      && blockingReasons.every((reason) => reasonsThatMaySettle.has(reason))
+      && (params.newStatus === 'REFUNDED' || refusalWithheldLineReversal)) {
+      throw new UnsettledJournalError()
     }
     const assumedReliefCounted = assumedReliefTotal > 0.005 && assumedReliefNotes.length > 0
     const withheldSomething = (allocationBasisUnresolved != null && params.newStatus === 'REFUNDED')
@@ -4850,7 +4860,7 @@ function formatRefundAccountingError(error: unknown): string {
 
 function accountingWarningMessage(error: unknown): string {
   const detail = formatRefundAccountingError(error).trim().replace(/\.$/, '')
-  return `Refund was created, but accounting reversal staging failed: ${detail}. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.`
+  return `Refund was created, but accounting reversal staging failed: ${detail}. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes while accounting sync is on.`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -7107,6 +7117,7 @@ export async function createSalesOrderRefund(
   let returnedRows = txResult.returnedRows
   let returnStockNotBooked = false
   let stagedElsewhere = false
+  let accountingWaiting = false
   if ((txResult.so.revenueDeferredDate || txResult.costedShipmentsOnlyStaging) && input.accountingSettings) {
     try {
       // ---------------------------------------------------------------------------------------
@@ -7171,6 +7182,8 @@ export async function createSalesOrderRefund(
           newStatus: txResult.newStatus,
           chargeback: input.chargeback,
           activeConnector: input.activeAccountingConnector ?? null,
+          // As on the retry: a journal of the order still on its way leaves the refund WAITING (the catch below), not finished short.
+          waitForUnsettledJournals: Boolean(input.accountingSettings!.connector),
         })
         // In transit: value the refund's document from the staged snapshot and record the journal that debited
         // Stock in Transit for it, in THIS commit (the one that persists the staged syncs below). If either
@@ -7296,15 +7309,27 @@ export async function createSalesOrderRefund(
       // COGS_REVERSAL sync (queueRefundAccountingActions), not here at staging.
     } catch (error) {
       returnStockNotBooked = Boolean(txResult.restockWarehouseId) && !txResult.returnInTransit
-      accountingWarning = accountingWarningMessage(error)
-      if (returnStockNotBooked) accountingWarning += ' The returned goods are NOT in stock yet: use "Retry Accounting" on the order to book them.'
-      await client.salesOrderRefund.update({
-        where: { id: txResult.createdRefund.id },
-        data: {
-          accountingRetryRequired: true,
-          accountingWarning,
-        },
-      })
+      if (error instanceof UnsettledJournalError) {
+        // Not a failure: everything the staging wrote has rolled back, and the refund stays as it was committed, which is WAITING.
+        accountingWaiting = true
+        accountingWarning = error.message
+        const marked = await client.salesOrderRefund.updateMany({
+          where: { id: txResult.createdRefund.id, accountingRetryRequired: true, accountingRetrySyncs: { equals: Prisma.DbNull } },
+          data: { accountingWarning },
+        })
+        // A retry got there first and staged it: it hands off and discharges what it staged.
+        if (marked.count === 0) { stagedElsewhere = true; accountingWaiting = false; accountingWarning = undefined; returnStockNotBooked = false }
+      } else {
+        accountingWarning = accountingWarningMessage(error)
+        if (returnStockNotBooked) accountingWarning += ' The returned goods are NOT in stock yet: use "Retry Accounting" on the order to book them.'
+        await client.salesOrderRefund.update({
+          where: { id: txResult.createdRefund.id },
+          data: {
+            accountingRetryRequired: true,
+            accountingWarning,
+          },
+        })
+      }
     }
   }
 
@@ -7321,6 +7346,7 @@ export async function createSalesOrderRefund(
     so: txResult.so,
     accountingSyncs,
     accountingWarning,
+    ...(accountingWaiting ? { accountingWaiting: true as const } : {}),
     returnedRows,
     returnStockNotBooked,
     unitSplit: txResult.unitSplit,
@@ -7988,7 +8014,7 @@ export async function retrySalesOrderRefundAccounting(
         ...(costedOnlyRestage ? { costedShipmentsOnly: true } : {}),
         // Accounting off: nothing will ever post, so there is nothing to wait for. Sync merely switched off is not that:
         // the journal posts once it is on again.
-        waitForUnsettledReversals: Boolean(input.accountingSettings.connector),
+        waitForUnsettledJournals: Boolean(input.accountingSettings.connector),
       })
 
       let returnedRows: Array<{ productId: string; sku: string; qty: number }> = []
@@ -8059,7 +8085,7 @@ export async function retrySalesOrderRefundAccounting(
     })
   } catch (error) {
     // Not a failure of the staging: it is waiting, and says so in its own words.
-    const warning = error instanceof UnsettledAllocationReversalError ? error.message : accountingWarningMessage(error)
+    const warning = error instanceof UnsettledJournalError ? error.message : accountingWarningMessage(error)
     // Only while the retry is still required: a second retry that lost the race must not flag a finished refund again.
     await client.salesOrderRefund.updateMany({
       where: { id: input.refundId, accountingRetryRequired: true },

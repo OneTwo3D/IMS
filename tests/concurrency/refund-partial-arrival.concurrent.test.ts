@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
-import { WAITING_REFUND_REVERSAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
+import { WAITING_REFUND_JOURNAL_UNSETTLED as UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { openShopRefundRig, shopRefundScenario, BATCH_TYPES, TRANSIT_SWITCH, type ShopRefundOptions, type ShopRefundScenario } from './shop-refund-fixtures'
 
 /**

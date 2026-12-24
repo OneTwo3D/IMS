@@ -6245,7 +6245,7 @@ test('retrySalesOrderRefundAccounting does not restock allocation-only refund ro
   assert.equal(result.success, false)
   assert.equal(
     result.success ? '' : result.error,
-    'Refund was created, but accounting reversal staging failed: Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
+    'Refund was created, but accounting reversal staging failed: Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes while accounting sync is on.',
   )
   assert.equal(state.movements.length, 0)
   assert.equal(state.stockLevels.length, 0)

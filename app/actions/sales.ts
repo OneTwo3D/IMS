@@ -30,8 +30,8 @@ import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
 import { findOrderShipmentShortfall } from '@/lib/domain/sales/shipment-service'
 import { owedUnitsRefusal } from '@/lib/domain/sales/fulfilment-summary'
-import { findWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
-import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
+import { findWaitingRefund, isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
+import { WAITING_REFUND_JOURNAL_UNSETTLED, WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { entersFulfilment, reconcileAllocationBeforeFulfilment, recordShortfallUnderLock } from '@/lib/fulfillment/pre-fulfilment-reallocation'
 import { freshAuthFailureResult, requireFreshPermission, requireInternalUser, requirePermission } from '@/lib/auth/server'
@@ -4096,7 +4096,9 @@ export async function createRefund(
    * Stock this refund booked itself, and whether it was NOT booked (the goods are then not in stock), and
    * what became of the refunded units (see `RefundUnitSplit`). Absent on a replay.
    */
-  returnStock?: { bookedUnits: number; notBooked: boolean; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
+  /** The refund is recorded and waits for a journal to post: `warning` says so, and nothing failed. */
+  accountingWaiting?: true
+  returnStock?: { bookedUnits: number; notBooked: boolean; waiting?: true; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
@@ -4326,7 +4328,7 @@ export async function createRefund(
         try {
           const { autoAllocateOrder } = await import('./allocation')
           const allocation = await autoAllocateOrder(orderId, { refuseIfCommittedShipmentsExist: true })
-          if (allocation.waitingForRefund) exchangeWarnings.push('the replacement items are not reserved yet: this waits for the refund\'s accounting, which IMS retries by itself every 15 minutes')
+          if (allocation.waitingForRefund) exchangeWarnings.push('the replacement items are not reserved yet: this waits for the refund\'s accounting, which IMS retries by itself every 15 minutes while accounting sync is on')
           else if (!allocation.success) exchangeWarnings.push(`stock was NOT reserved for the replacement items (${allocation.error ?? 'no stock was available'}); they wait for stock`)
           else if ((allocation.unallocatedQty ?? 0) > 0) exchangeWarnings.push(`${allocation.unallocatedQty} replacement unit(s) could not be reserved and are on backorder`)
           syncProductIds = [...new Set([...syncProductIds, ...(allocation.syncProductIds ?? [])])]
@@ -4529,11 +4531,14 @@ export async function createRefund(
     return {
       success: true,
       warning: [accountingWarning, exchangeWarning].filter(Boolean).join('; ') || undefined,
+      // Only while waiting is ALL there is to say: a failed credit-note hand-off on top of it is still reported as one.
+      ...(refundResult.accountingWaiting && accountingWarning === refundResult.accountingWarning ? { accountingWaiting: true as const } : {}),
       // What happened to the goods, for callers that report it. Absent for a replay (or where a retry booked them), which does not know.
       ...(refundResult.replayed || refundResult.stagedElsewhere ? {} : {
         returnStock: {
           bookedUnits: refundResult.returnedRows.reduce((sum, row) => sum + Number(row.qty), 0),
           notBooked: refundResult.returnStockNotBooked === true,
+          ...(refundResult.accountingWaiting ? { waiting: true as const } : {}),
           ...refundResult.unitSplit,
           ...(refundResult.alreadyInStock ? { alreadyInStock: refundResult.alreadyInStock } : {}),
         },
@@ -4617,10 +4622,12 @@ export async function raiseChargebackForReversedOrder(
   // poll returns the benign "already exists".
   const existingChargeback = await db.salesOrderRefund.findFirst({
     where: { orderId, chargeback: true, deletedAt: null }, // a soft-deleted chargeback is not the order's chargeback
-    select: { id: true, accountingRetryRequired: true },
+    select: { id: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true, accountingWarning: true },
   })
   if (existingChargeback) {
-    if (existingChargeback.accountingRetryRequired) {
+    // Waiting for a journal to post is not an unfinished hand-off: the credit note is raised and the release job finishes the rest.
+    const waitsForJournal = isWaitingRefund(existingChargeback) && existingChargeback.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED
+    if (existingChargeback.accountingRetryRequired && !waitsForJournal) {
       return { raised: false, error: 'chargeback exists but its accounting reversal is still pending retry' }
     }
     return { raised: false, reason: 'chargeback already exists' }
@@ -4940,7 +4947,9 @@ export async function raiseChargebackForReversedOrder(
   // would otherwise block any further automatic attempt. The refund's
   // accountingRetryRequired flag stays set: "Retry Accounting" re-queues the failed credit note,
   // and the release job retries by itself a refund whose staging never finished.
-  if (result.warning) return { raised: false, error: result.warning }
+  // A chargeback that only waits for a journal to post IS raised (its credit note is queued; the release job books the rest): no error, so
+  // the poller neither alarms nor holds paidAt.
+  if (result.warning && !result.accountingWaiting) return { raised: false, error: result.warning }
   // o3d-w00 (Codex r8 #3): the posted-VAT fence refused the reversal — deliberate, non-transient, and
   // already recorded on the order by the activity log below. Say so, so the poller reconciles payment
   // truth and alerts finance on the first failure instead of holding paidAt against a poll that can
@@ -5185,8 +5194,8 @@ async function releaseRefundReservations(orderId: string, refundId: string | und
 /**
  * Retry Accounting. The order page's button (permission `sales.refund`), and the release job's automatic retry of
  * waiting refunds, which proves itself with the unforgeable internal token and passes `automatic`: it then only
- * stages a refund that is still waiting (never re-queues one already staged, e.g. with a held credit note), and logs
- * a refusal only when its text is not the one already stored on the refund.
+ * stages a refund that is still waiting (never re-queues one already staged, e.g. with a held credit note). Either way
+ * a refusal is logged only when its text is not the one already stored on the refund.
  */
 export async function retryRefundAccounting(
   refundId: string,
@@ -5195,14 +5204,16 @@ export async function retryRefundAccounting(
   const internal = options?.internalBypassToken === INTERNAL_ACTION_BYPASS
   if (!internal) await requirePermission('sales.refund')
   const automatic = internal ? options?.automatic ?? null : null
-  /** A refusal of the automatic retry: kept on the refund, and logged only when its text changed. */
-  const storeAutomaticRefusal = async (error: string): Promise<boolean> => {
-    if (!automatic) return true
+  // Read before the retry writes anything: what an unchanged outcome is compared with.
+  let previousWarning = automatic?.previousWarning ?? null
+  /** A refusal: kept on the refund, and logged only when its text changed. */
+  const storeRefusal = async (error: string): Promise<boolean> => {
     await db.salesOrderRefund.updateMany({ where: { id: refundId, deletedAt: null, accountingRetryRequired: true }, data: { accountingWarning: error } })
-    return error !== automatic.previousWarning
+    return error !== previousWarning
   }
 
   try {
+    if (!automatic) previousWarning = (await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingWarning: true } }))?.accountingWarning ?? null
     const accountingSettings = await getAccountingSettings()
     const creditNotePostingEnabled = accountingSettings.connector
       ? await isAccountingSyncTypeEnabledFor(accountingSettings.connector, 'CREDIT_NOTE')
@@ -5223,7 +5234,7 @@ export async function retryRefundAccounting(
     if (!result.success) {
       // Somebody else got there first: nothing to report.
       if (result.notWaiting) return { success: false, error: result.error, skipped: true }
-      if (!await storeAutomaticRefusal(result.error)) return { success: false, error: result.error }
+      if (!await storeRefusal(result.error)) return { success: false, error: result.error }
       const auditContext = await loadRefundAuditContext(refundId)
       await logActivity({
         entityType: 'SALES_ORDER',
@@ -5259,7 +5270,7 @@ export async function retryRefundAccounting(
     // hand-off settled as "will never exist".
     const discharge = await clearRefundAccountingRetryState(result.refundId, handOffSettlement)
     if (!discharge.discharged) {
-      if (!await storeAutomaticRefusal(discharge.reason)) return { success: false, error: discharge.reason }
+      if (!await storeRefusal(discharge.reason)) return { success: false, error: discharge.reason }
       await logActivity({
         entityType: 'SALES_ORDER',
         entityId: result.orderId,
@@ -5340,7 +5351,7 @@ export async function retryRefundAccounting(
         accountingWarning: String(e),
       },
     }).catch(() => undefined)
-    if (automatic && String(e) === automatic.previousWarning) return { success: false, error: String(e) }
+    if (String(e) === previousWarning) return { success: false, error: String(e) }
     const erasedOrder = await refundOrderIsErasedOrUnknown(auditContext?.orderId ?? null)
     await logActivity({
       entityType: 'SALES_ORDER',
