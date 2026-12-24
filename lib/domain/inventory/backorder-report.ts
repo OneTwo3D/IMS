@@ -13,6 +13,7 @@ import {
   STOCK_TRACKED_PRODUCT_TYPES,
   type BackorderProductType,
 } from '@/lib/domain/inventory/backorder-policy'
+import { loadRefundedUnitsByOrderLine } from '@/lib/domain/sales/refund-demand-netting'
 
 export {
   isStockTrackedProductType,
@@ -29,6 +30,7 @@ export type BackorderReportLineRow = {
   qty: DecimalLike
   /** o3d-kouj: the line's pinned fulfilment recipe, when it has one. See `collectBackorderReportInput`. */
   fulfillmentRequirements?: unknown
+  order?: { refundStatus: string }
   product: {
     id: string
     sku: string
@@ -63,6 +65,11 @@ export type BackorderReportRows = {
   allocations: BackorderReportAllocationRow[]
   shipmentLines: BackorderReportShipmentLineRow[]
   requirementsByLine: Map<string, FulfillmentRequirement[]>
+  /**
+   * Refunded units per line, not owed any more. Left out by a caller whose line quantities are
+   * already net of refunds (allocation).
+   */
+  refundedByLine?: ReadonlyMap<string, number>
 }
 
 export type BackorderReportReason =
@@ -116,6 +123,9 @@ type BackorderReportClient = {
     >>
   }
   product: Parameters<typeof loadFulfillmentProductGraph>[0]['product']
+  salesOrderRefundLine: {
+    findMany(args: unknown): Promise<unknown[]>
+  }
 }
 
 const QUANTITY_TOLERANCE = 0.0001
@@ -225,7 +235,8 @@ export function buildBackorderReport(rows: BackorderReportRows): BackorderReport
 
     const shippedQty = shippedByLine.get(line.id) ?? 0
     const committedShipmentQty = committedShipmentByLine.get(line.id) ?? 0
-    const remainingAfterCommitted = Math.max(0, orderedQty - committedShipmentQty)
+    const refundedQty = rows.refundedByLine?.get(line.id) ?? 0
+    const remainingAfterCommitted = Math.max(0, orderedQty - refundedQty - committedShipmentQty)
     const rawAllocatedQty = allocatedByLine.get(line.id) ?? 0
     // This is a demand report, not an integrity report: over-allocation drift
     // is capped to the remaining demand and must be surfaced by invariants.
@@ -284,6 +295,7 @@ export async function collectBackorderReportRows(
         // graph while the allocation rows hold an older recipe is what makes a fully-covered order
         // report a permanent shortfall (or hides a real one).
         fulfillmentRequirements: true,
+        order: { select: { refundStatus: true } },
         product: {
           select: {
             id: true,
@@ -361,11 +373,19 @@ export async function collectBackorderReportRows(
     )
   }
 
+  // A FULL refund is no demand at all, whatever its refund lines name (as allocation has it).
+  const refunded = await loadRefundedUnitsByOrderLine(client, lines)
+  const refundedByLine = new Map(lines.map((line) => [
+    line.id,
+    line.order?.refundStatus === 'FULL' ? decimalToNumber(line.qty) : refunded.get(line.id)?.toNumber() ?? 0,
+  ]))
+
   return {
     lines,
     allocations: openAllocations,
     shipmentLines,
     requirementsByLine,
+    refundedByLine,
   }
 }
 
