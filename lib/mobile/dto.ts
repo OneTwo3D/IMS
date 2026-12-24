@@ -42,6 +42,8 @@ export type Meta = {
   parcel: { from: CountWarehouse; to: CountWarehouse } | null
   /** Transfers can be received (the /transfers routes): false when the role may not transfer stock. */
   transfers: boolean
+  /** What can be chosen for a short PO line (POST /pos/lines/:poLineId/short); [] when the role may not receive orders. */
+  shortResolutions: ShortResolution[]
   /** Notifications are switched on and the sending key is configured (GET/PUT /push). */
   push: boolean
   /** The quarantine warehouse the IMS runs itself; null when there is none or more than one. */
@@ -121,6 +123,27 @@ export type TransferForReceipt = ExpectedTransfer & {
 export type PoForReceipt = ExpectedPo & {
   destinationWarehouseId: string
   lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; qtyOrdered: string; qtyOutstanding: string }[]
+}
+
+export const SHORT_RESOLUTIONS = ['COMING_LATER', 'SUPPLIER_REFUND', 'WRITTEN_OFF'] as const
+export type ShortResolution = (typeof SHORT_RESOLUTIONS)[number]
+
+/** One line of a partly received order with something still outstanding. */
+export type ShortLine = {
+  poId: string
+  poLineId: string
+  reference: string
+  supplier: string
+  productId: string
+  sku: string
+  name: string
+  barcode: string | null
+  imageUrl: string | null
+  qtyOrdered: string
+  qtyReceived: string
+  qtyShort: string
+  since: string | null
+  comingLater: { note: string | null; at: string } | null
 }
 
 /** The order behind an RMA. No name, address or price. */

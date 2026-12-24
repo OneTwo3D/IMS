@@ -7,6 +7,7 @@ import { loadTransferLineLandedQty, requireLandedQty, transferLineOutstandingQty
 import { matchCommittedTransferReceipt } from '@/lib/domain/inventory/transfer-receipt-replay'
 import { runTransferReceiptFollowUps } from '@/lib/domain/inventory/transfer-receipt-followups'
 import { getInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-errors'
+import { NegativeMovementCostError } from '@/lib/domain/inventory/stock-movement-value'
 import { floorQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { assertRequestIdUnusedElsewhere, requestIdConflict } from '@/lib/mobile/committed'
 import { externalWmsWarehouseIds, type ExpectedTransfer, type TransferForReceipt } from '@/lib/mobile/dto'
@@ -132,7 +133,7 @@ function asMobileError(error: unknown): unknown {
     return new MobileApiError(error.reason === 'not_found' ? 404 : 422, error.reason, `${error.message.replace(/\.$/, '')}.`)
   }
   // Their own text names unit costs.
-  if (error instanceof NegativeCostSnapshotEntryError || error instanceof UncostedBookedQuantityError) {
+  if (error instanceof NegativeCostSnapshotEntryError || error instanceof NegativeMovementCostError || error instanceof UncostedBookedQuantityError) {
     return new MobileApiError(422, 'refused', 'The IMS cannot work out the cost of this transfer. Nothing was booked; tell an administrator.')
   }
   const constraint = getInventoryConstraintMessage(error)

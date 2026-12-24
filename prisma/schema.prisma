@@ -1776,10 +1776,29 @@ model PurchaseOrderLine {
   pegs            SalesOrderLinePeg[]
   invoiceLines    PurchaseInvoiceLine[]
   costLayers      CostLayer[]
+  shortNotes      PurchaseOrderLineShortNote[]
 
   @@index([poId])
   @@index([productId])
   @@map("purchase_order_lines")
+}
+
+/// "The rest is coming later", noted on a short PO line from the handheld scanner. Append only: the newest row of a line is the note
+/// shown, while something is outstanding. It moves no stock and posts nothing. The rows go with their line; createdById has no
+/// foreign key, so a deleted user's notes stay.
+model PurchaseOrderLineShortNote {
+  id          String   @id @default(cuid())
+  requestId   String   @unique
+  poLineId    String
+  qty         Decimal  @db.Decimal(12, 4)
+  note        String?
+  createdById String
+  createdAt   DateTime @default(now())
+
+  poLine      PurchaseOrderLine @relation(fields: [poLineId], references: [id], onDelete: Cascade)
+
+  @@index([poLineId])
+  @@map("po_line_short_notes")
 }
 
 /// Purchase units — conversion from purchase packaging to stock units

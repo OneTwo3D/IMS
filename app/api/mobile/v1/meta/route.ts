@@ -45,6 +45,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     scrapReasons,
     stockCounts: true,
     transfers: mayTransfer,
+    shortResolutions: hasPermission(ctx.session.user.role, 'purchasing.receive') ? ['COMING_LATER'] : [],
     parcel: parcel ? { from: parcel.from, to: parcel.to } : null,
     push,
     quarantine,

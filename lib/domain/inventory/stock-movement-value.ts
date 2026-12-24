@@ -67,6 +67,9 @@ export function buildStockMovementValueFields(params: {
   }
 }
 
+/** The refusal below, told apart so that a caller can answer for it without repeating its text, which names costs. */
+export class NegativeMovementCostError extends Error {}
+
 /**
  * REFUSES A NEGATIVE IMPLIED UNIT COST rather than absolutising it (o3d-gd2f).
  *
@@ -127,7 +130,7 @@ export function buildStockMovementValueFieldsFromTotal(params: {
   // enough to be judged. Both-negative (an outbound pair) divides to a positive cost and
   // passes; a sign disagreement is a negative basis and is refused.
   if (qty.gt(0) && signedTotal.div(signedQty).lt(0)) {
-    throw new Error(
+    throw new NegativeMovementCostError(
       'Stock movement unit cost must be zero or greater: total value ' +
       `${signedTotal.toFixed(6)} over quantity ${signedQty.toFixed(6)} implies a NEGATIVE unit cost. ` +
       'This movement value is REFUSED rather than absolutised, so the caller cannot store it; any row ' +

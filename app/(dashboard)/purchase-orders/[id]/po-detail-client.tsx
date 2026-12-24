@@ -2769,6 +2769,14 @@ export function PoDetailClient({ supplierSkus = {}, po: initialPo, suppliers, li
                     <div className="min-w-56">
                       <ProductLink productId={line.productId} sku={line.sku} name={line.productName} nameClassName="text-xs text-muted-foreground" />
                       <PoLineNote lineId={line.id} initial={line.notes} canEdit={canEditLineNotes} />
+                      {line.comingLater && (
+                        <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-amber-700 dark:text-amber-400" data-testid="po-line-coming-later">
+                          Coming later{line.comingLater.note ? `: ${line.comingLater.note}` : ''}
+                          <span className="block text-muted-foreground">
+                            {formatDateTime(line.comingLater.at, { day: 'numeric', month: 'short', year: 'numeric' })}, {line.comingLater.by}
+                          </span>
+                        </p>
+                      )}
                     </div>
                   </TableCell>
                   {showBarcodeCol && <TableCell className="px-4 font-mono text-xs whitespace-nowrap" data-testid="po-line-barcode">{line.barcode ?? ''}</TableCell>}

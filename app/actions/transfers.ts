@@ -18,7 +18,6 @@ import { uniqueViolationTargetsField } from '@/lib/db/prisma-unique-violation'
 import { sliceTransferSnapshotForReceipt } from '@/lib/domain/wms/asn-reconciliation'
 import {
   hasAnyLandedQty,
-  isTransferLineFullyLanded,
   loadTransferLineLandedQty,
   requireLandedQty,
   transferLineOutstandingQty,
@@ -35,13 +34,12 @@ import { lockWmsAsnLineMapsForTransferLines } from '@/lib/domain/wms/transfer-as
 import { closeTransferAsnsForDispatchCancel, describeClosedTransferAsns, TransferAsnBlocksDispatchCancelError, type ClosedTransferAsn } from '@/lib/domain/wms/transfer-dispatch-cancel-asn'
 import { runTransferReceiptFollowUps } from '@/lib/domain/inventory/transfer-receipt-followups'
 import { toInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-errors'
-import { addMoney, floorQuantity, multiplyMoney, toDecimal } from '@/lib/domain/math/decimal'
+import { addMoney, multiplyMoney, toDecimal } from '@/lib/domain/math/decimal'
 import {
   buildStockMovementValueFieldsFromTotal,
 } from '@/lib/domain/inventory/stock-movement-value'
 import {
   TRANSFER_SELECT,
-  applyTransferLineReceipt,
   dispatchTransferInTx,
   receiveTransferInTx,
   receiveTransferPartialInTx,
