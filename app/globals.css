@@ -4,6 +4,12 @@
 @plugin "@tailwindcss/typography";
 
 @custom-variant dark (&:is(.dark *));
+/* Small screen by width (phone, below md) or by height (phone in landscape). Fixed headers shrink or scroll away. */
+@custom-variant compact {
+  @media (width < 48rem), (height <= 31.25rem) {
+    @slot;
+  }
+}
 
 @theme inline {
   --color-background: var(--background);

@@ -276,6 +276,18 @@ test('scanner API: receive transfer', { skip }, async (t) => {
     assert.equal(await movements(trf.id), 1)
   })
 
+  await t.test('a negative cost in the dispatch snapshot is refused with a text that names no cost, and nothing is booked', async () => {
+    const trf = await mkTransfer([2])
+    const line = await db.stockTransferLine.findUniqueOrThrow({ where: { id: trf.lineIds[0] } })
+    const snapshot = (line.costLayerSnapshot as Array<Record<string, unknown>>).map((entry) => ({ ...entry, unitCostBase: '-4.000000' }))
+    await db.stockTransferLine.update({ where: { id: line.id }, data: { costLayerSnapshot: snapshot as never } })
+    const res = await post(trf.id, { requestId: randomUUID(), lines: [{ lineId: trf.lineIds[0], qty: 2 }] })
+    assert.deepEqual(error(res), [422, 'refused'])
+    assert.equal(res.body.error.message, 'The IMS cannot work out the cost of this transfer. Nothing was booked; tell an administrator.')
+    assert.equal(await movements(trf.id), 0)
+    assert.equal(await receivedOf(trf.lineIds[0]), 0)
+  })
+
   await t.test('the page still cuts a figure down to what is left and says so', async () => {
     const trf = await mkTransfer([10])
     assert.equal((await post(trf.id, { requestId: randomUUID(), lines: [{ lineId: trf.lineIds[0], qty: 7 }] })).status, 200)

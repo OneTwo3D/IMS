@@ -340,3 +340,11 @@ ERASURE_CLASSIFICATION.QuarantineHold = {
     reason: 'operator-typed note on why stock is held, kept with the hold history like other operator audit text. That it holds no customer detail is a convention, NOT something IMS checks',
   },
 }
+
+ERASURE_CLASSIFICATION.PurchaseOrderLineShortNote = {
+  erased: [],
+  notPersonal: ['requestId', 'poLineId', 'createdById'],
+  retained: {
+    note: 'operator-typed note on a supplier order line, kept as history like other operator audit text. That it holds no customer detail is a convention, NOT something IMS checks',
+  },
+}

@@ -56,7 +56,8 @@ import { BookArrivalDialog } from '@/components/returns/book-arrival-dialog'
 import { CompletedOrderLeftoversPanel } from './completed-order-leftovers-panel'
 import { PeggedBadge, SoPegsCard } from '@/components/sales/so-pegs-card'
 import type { SalesOrderPegRow } from '@/app/actions/pegging'
-import { summariseFulfilment, FULFILMENT_TONE_CLASS } from '@/lib/domain/sales/fulfilment-summary'
+import { summariseFulfilment, FULFILMENT_TONE_CLASS, canMarkShipped, canRefundOrder, markShippedConfirmText } from '@/lib/domain/sales/fulfilment-summary'
+import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { nextStatusActions } from '@/lib/domain/sales/status-flow'
 import { orderPackingSlipAvailable, packingSlipUrl } from '@/lib/domain/sales/packing-slip-scope'
 import { repackControlsFor } from '@/lib/domain/sales/repack-recovery-affordance'
@@ -1418,11 +1419,15 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
   const editScope = resolveSalesOrderEditScope(editInput)
   // A confirmed edit re-reserves stock, so the server also asks for the permission to allocate (sales.process); a draft edit and an addresses-and-notes edit need only sales.create.
   const canEditOrder = hasPermission(currentUserRole, 'sales.create') && (so.status === 'DRAFT' || editScope.scope === 'ADDRESS_NOTES' || hasPermission(currentUserRole, 'sales.process'))
-  // Refund is allowed once shipped, or to top up an already partially-refunded order.
+  // Refund is allowed once shipped (also partly), or to top up an already partially-refunded order.
   // Reads the orthogonal refundStatus so it keeps working once a partial refund no
   // longer forces the lifecycle status to PARTIALLY_REFUNDED (epic stage 3).
   // An undispatched order is refundable here only to record an exchange (the one return that keeps the order alive), and only when the exchange is offered for it.
-  const canRefund = (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(so.status) && so.refundStatus !== 'FULL') || so.refundStatus === 'PARTIAL' || exchangeOffer?.offered === true
+  // A partly shipped order is refundable too: refunding the units that will not be sent is how it gets finished.
+  const canRefund = canRefundOrder({ status: so.status, refundStatus: so.refundStatus, partlyShipped: so.partlyShipped === true, exchangeOffered: exchangeOffer?.offered === true })
+  const showMarkShipped = hasPermission(currentUserRole, 'sales.process')
+    && canMarkShipped({ status: so.status, shipmentStatuses: shipments.map((shipment) => shipment.status), outstandingQty: so.shipmentOutstandingQty, archived: so.archived })
+  const markShippedBlock = so.awaitingPayment ? AWAITING_PAYMENT_HINT : so.refundWaitingAccounting ? WAITING_REFUND_REFUSAL : null
   const canRetryRefundAccounting = hasPermission(currentUserRole, 'sales.refund')
   // Only goods that left can come back; also after a full refund, whose parcel may still be on its way.
   const canBookArrival = hasPermission(currentUserRole, 'stock_control.adjust')
@@ -1509,6 +1514,12 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
       if (result.success) router.refresh()
       else setError(result.error ?? 'Failed')
     })
+  }
+
+  // Not a STATUS_FLOW action: that would offer it in bulk too.
+  function handleMarkShipped() {
+    if (!confirm(markShippedConfirmText(so.hasExternalSource))) return
+    handleStatusChange('SHIPPED')
   }
 
   function handleCancel() {
@@ -1835,6 +1846,17 @@ export function SoDetailClient({ order: so, warehouses, returnReasons = [], retu
               {a.label}
             </Button>
           ))}
+
+          {showMarkShipped && (
+            // The reason lives on the wrapper, not the button: a disabled button swallows pointer events in several browsers.
+            <span title={markShippedBlock ?? undefined} className="inline-flex">
+              <Button size="sm" onClick={handleMarkShipped} disabled={isPending || markShippedBlock !== null}>
+                {isPending ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <PackageCheck className="h-4 w-4 mr-1" />}
+                Mark as shipped
+              </Button>
+              {markShippedBlock && <span className="sr-only">{markShippedBlock}</span>}
+            </span>
+          )}
 
           {/* Invoice. audit-H2: when the order is paid without an invoice on a
               manual/unset trigger (paidWithoutInvoice), show ONLY the amber chip

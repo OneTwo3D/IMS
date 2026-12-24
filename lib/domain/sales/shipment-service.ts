@@ -1770,9 +1770,9 @@ export async function promoteOrderIfFulfilledInTx(
     //    Reintroducing one would reopen that, and it would have to be threaded through every status
     //    map, badge, filter, storefront mapping and state-machine table in the codebase.
     //
-    // Closing an order short therefore remains possible, but only as an EXPLICIT operator decision:
-    // ALLOCATED/PICKING/PACKING -> SHIPPED are all legal manual transitions via updateSalesOrderStatus
-    // (permission `sales.process`). What is no longer possible is the system deciding it silently.
+    // Nobody can close the order short, by status either: updateSalesOrderStatus refuses SHIPPED while
+    // units are owed, because the accounting of the unshipped units would stay open. The operator ships the
+    // rest, or refunds the units that will not be sent and then marks the order as shipped.
     //
     // NOTE the practical consequence, because it is the reason this is reported rather than merely
     // skipped: nothing re-allocates such an order on its own. `selectOrdersNeedingAllocation`'s callers
