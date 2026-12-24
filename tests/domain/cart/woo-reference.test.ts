@@ -392,3 +392,9 @@ test('a coupon limited by an add-on plugin is unsupported', async () => {
   assert.deepEqual(await facts({ meta_data: [{ key: 'exclude_product_brands', value: ['5'] }] }), { index: 0, state: 'unsupported', why: 'other' })
   assert.equal((await facts({ meta_data: [{ key: 'exclude_product_brands', value: [] }] })).state, 'found')
 })
+
+test('with the catalogue maps unreadable, a code the shop has a coupon for is unsupported', async () => {
+  const { wooCouponsSource } = await load()
+  const facts = await wooCouponsSource(port({ [CODES.percent]: coupon() }), async () => { throw new Error('no maps') })([CODES.percent, 'nothing-secretcode'])
+  assert.deepEqual(facts, [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'not_found' }])
+})

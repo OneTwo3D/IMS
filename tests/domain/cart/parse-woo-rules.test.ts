@@ -337,3 +337,9 @@ test('the live rows of rules 12, 17, 20 and 22 parse to exactly these rules', ()
       ] },
   ])
 })
+
+test('an adjustment column that is not JSON refuses a rule that applies', () => {
+  for (const column of ['product_adjustments', 'cart_adjustments', 'bulk_adjustments', 'set_adjustments', 'buy_x_get_x_adjustments', 'buy_x_get_y_adjustments']) {
+    assert.deepEqual(why(row({ [column]: '{"cart_label":' })), ['adjustment'], column)
+  }
+})
