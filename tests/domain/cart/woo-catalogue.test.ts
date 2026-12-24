@@ -30,7 +30,7 @@ mock.module('@/lib/db', {
 
 type ReadProduct = WooCatalogueRead['products'][number]
 type ReadTerm = WooCatalogueRead['categories'][number]
-const product = (id: string, over: Partial<ReadProduct> = {}): ReadProduct => ({ id, parentId: null, sku: null, group: null, sellable: true, categoryIds: [], brandIds: [], ...over })
+const product = (id: string, over: Partial<ReadProduct> = {}): ReadProduct => ({ id, parentId: null, variation: over.parentId !== undefined, sku: null, group: null, sellable: true, categoryIds: [], brandIds: [], ...over })
 const category = (id: string, over: Partial<ReadTerm> = {}): ReadTerm => ({ id, parentId: null, group: null, ...over })
 const read = (over: Partial<WooCatalogueRead> = {}): WooCatalogueRead => ({ defaultLanguage: 'en', products: [], categories: [], brands: [], ...over })
 const link = (productId: string, externalProductId: string) => ({ productId, externalProductId })
@@ -81,9 +81,29 @@ test('every existing term maps to the one id of its group, and a variation takes
 })
 
 test('a product whose terms are not known is missing, never given empty lists', () => {
-  const catalogue = buildWooCatalogue(read({ products: [product('1'), product('5', { parentId: '4', sellable: false })] }), [link('known', '1'), link('gone', '99'), link('orphan', '5')])
+  const catalogue = buildWooCatalogue(
+    read({ products: [product('1'), product('5', { parentId: '4', sellable: false }), product('6', { variation: true, sellable: false })] }),
+    [link('known', '1'), link('gone', '99'), link('orphan', '5'), link('parentless', '6')],
+  )
   assert.deepEqual(wooTermsOf(catalogue, 'known'), { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [] })
-  for (const id of ['gone', 'orphan', 'never-linked']) assert.equal(wooTermsOf(catalogue, id), null, id)
+  for (const id of ['gone', 'orphan', 'parentless', 'never-linked']) assert.equal(wooTermsOf(catalogue, id), null, id)
+})
+
+test('parents are those of the canonical category, not of the linked copy', () => {
+  const { termsByProductId } = buildWooCatalogue(
+    read({ products: [product('1', { categoryIds: ['210'] })], categories: [category('100'), category('200', { parentId: '100', group: '200' }), category('210', { group: '200' })] }),
+    [link('german', '1')],
+  )
+  assert.deepEqual(termsByProductId.get('german'), { categoryIds: ['200'], categoryIdsWithAncestors: ['200', '100'], brandIds: [] })
+})
+
+test('a copy that cannot be sold itself is refused, not ignored, when another copy of it can', () => {
+  // '11' is a draft, '12' is sellable and neither is linked; '21' and '22' are the same but both drafts.
+  const { maps } = buildWooCatalogue(read({ products: [product('11', { group: '11', sellable: false }), product('12', { group: '11' }), product('21', { group: '21', sellable: false }), product('22', { group: '21', sellable: false })] }), [])
+  assert.deepEqual([...maps.sellableProductIds].sort(), ['11', '12'])
+  const named = (id: string) => parseWooRules([{ ...LIVE, id: '1', priority: '1', discount_type: 'wdr_simple_discount', product_adjustments: '{"type":"percentage","value":"10"}', filters: `{"1":{"type":"products","method":"in_list","value":["${id}"]}}` }], maps, AT)
+  assert.deepEqual(named('11'), { ok: false, unsupported: [{ ruleId: '1', why: 'unknown_product' }] })
+  assert.equal(named('21').ok, true)
 })
 
 test('only sellable shop products are listed as such', () => {
@@ -94,7 +114,10 @@ test('only sellable shop products are listed as such', () => {
 
 const settings = { url: 'https://shop.example.com', secret: 'secret' }
 const answer = (body: unknown, status = 200) => ({ settings, fetchImpl: (async () => new Response(JSON.stringify(body), { status })) as never })
-const BODY = { ok: true, default_language: 'en', products: [{ id: '11', parent_id: null, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [] }], categories: [], brands: [] }
+const BODY = {
+  ok: true, default_language: 'en', products: [{ id: '11', parent_id: null, variation: false, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [] }],
+  categories: [{ id: '100', parent_id: null, group: null }], brands: [],
+}
 
 test('the source joins the shop read with the shop ids the IMS products hold, and a failure is never an empty catalogue', async () => {
   const { wooCatalogueSource } = await import('@/lib/domain/cart/providers/woo-catalogue')
@@ -173,6 +196,9 @@ test('the nine live rules are accepted with the drafts of rule 12 unlinked, and 
   assert.deepEqual(twelve.filters, [{ kind: 'products', method: 'in_list', productIds: [] }])
   const { state, input, all } = quote([imsProduct('anything', '10.00')], { rules: { ok: true, rules: [twelve] } })
   assert.equal(applyDiscountRules(state, input, all).lines[0]!.ruleDiscount, '0.00')
+  // Control: the same rule and basket with the product in the rule's list do give a discount.
+  const held: DiscountRule = { ...twelve, filters: [{ kind: 'products', method: 'in_list', productIds: ['anything'] }] }
+  assert.notEqual(applyDiscountRules(state, input, { ...all, rules: { ok: true, rules: [held] } }).lines[0]!.ruleDiscount, '0.00')
 })
 
 test('the same rules with 125480 sellable and unlinked are refused', () => {
@@ -234,6 +260,17 @@ test('a coupon restricted to a parent category catches a product in the child ca
   assert.ok(rules.ok)
   const ruled = quote(products, { rules })
   assert.deepEqual(applyDiscountRules(ruled.state, ruled.input, ruled.all).lines.map((l) => l.ruleDiscount), ['0.00', '0.00'])
+  // Control: the same rule for the child category does discount the product in it.
+  const childRule: DiscountRule = { ...rules.rules[0]!, filters: [{ kind: 'categories', method: 'in_list', categoryIds: ['110'] }] }
+  assert.deepEqual(applyDiscountRules(ruled.state, ruled.input, { ...ruled.all, rules: { ok: true, rules: [childRule] } }).lines.map((l) => l.ruleDiscount), ['20.00', '0.00'])
+
+  // Buy X get Y picks its cheapest among the product's own categories only.
+  const cheapest = (id: string) => {
+    const bxgy: DiscountRule = { ...rules.rules[0]!, filters: [], type: 'buy_x_get_y', countBy: 'filter_set', buy: { quantity: 1, maxQuantity: null }, recursive: false, get: { from: { kind: 'cheapest_in_categories', categoryIds: [id] }, quantity: 1, adjustment: { type: 'percentage', value: '10' } } } as DiscountRule
+    return applyDiscountRules(ruled.state, ruled.input, { ...ruled.all, rules: { ok: true, rules: [bxgy] } }).lines.map((l) => l.ruleDiscount)
+  }
+  assert.deepEqual(cheapest('100'), ['0.00', '0.00'])
+  assert.deepEqual(cheapest('110'), ['1.00', '0.00'])
 
   const discounts = async (restriction: Record<string, unknown>) => {
     const { state, input, all } = quote(products, { coupons: [await couponFact(restriction, catalogue)] }, ['CODE'])

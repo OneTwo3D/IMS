@@ -35,7 +35,7 @@ export type WooIdMaps = {
   productIdByExternal: Map<string, string> // every language copy of a product to the one IMS product
   categoryIdByExternal: Map<string, string>
   brandIdByExternal: Map<string, string> // see IDS above
-  sellableProductIds: ReadonlySet<string> // the shop ids of every product and variation it can sell
+  sellableProductIds: ReadonlySet<string> // the shop ids of every product and variation it can sell, and of every language copy of one
 }
 
 export type RuleRefusal =

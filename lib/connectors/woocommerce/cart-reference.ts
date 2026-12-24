@@ -338,12 +338,12 @@ export type WooCatalogueRead = {
   defaultLanguage: string | null
   /** Every product and variation that is not in the trash, drafts and private ones too. */
   products: {
-    id: string; parentId: string | null; sku: string | null
+    id: string; parentId: string | null; variation: boolean; sku: string | null
     group: string | null // shared by the language copies of one product; null without a translation group
     sellable: boolean // published, and for a variation the parent too
     categoryIds: string[]; brandIds: string[] // the product's own terms; empty on a variation, which has its parent's
   }[]
-  /** `group` is the id of one of the copies: the default language's where there is one, else the lowest. */
+  /** Every `group` here and above is the id of one of the copies: the default language's where there is one, else the lowest. */
   categories: { id: string; parentId: string | null; group: string | null }[]
   brands: { id: string; group: string | null }[]
 }
@@ -373,14 +373,20 @@ function catalogueOf(root: Record<string, unknown>): WooCatalogueRead {
     return value.map((id) => (listed.has(postId(id)) ? (id as string) : refuseCatalogue()))
   }
   const products = catalogueRows(root.products, (row) => {
-    if (typeof row.sellable !== 'boolean') refuseCatalogue()
-    return {
-      ...term(row), parentId: optionalPostId(row.parent_id), sku: row.sku === null ? null : text(row.sku), sellable: row.sellable as boolean,
-      categoryIds: termsOf(row.category_ids, categories.ids), brandIds: termsOf(row.brand_ids, brands.ids),
+    if (typeof row.sellable !== 'boolean' || typeof row.variation !== 'boolean') refuseCatalogue()
+    const product = {
+      ...term(row), parentId: optionalPostId(row.parent_id), variation: row.variation as boolean, sku: row.sku === null ? null : text(row.sku),
+      sellable: row.sellable as boolean, categoryIds: termsOf(row.category_ids, categories.ids), brandIds: termsOf(row.brand_ids, brands.ids),
     }
+    // A variation has its parent's terms and none of its own.
+    if (product.variation && product.categoryIds.length + product.brandIds.length > 0) refuseCatalogue()
+    return product
   })
-  // A parent that is not listed is in the trash; such a variation cannot be sold.
-  if (products.rows.some((row) => row.sellable && row.parentId !== null && !products.ids.has(row.parentId))) refuseCatalogue()
+  // A shop without products or categories is a read that went wrong: every named id would be ignored and rules would match nothing.
+  if (products.rows.length === 0 || categories.rows.length === 0) refuseCatalogue()
+  // A parent that is not listed is in the trash; a variation can be sold only under a listed parent that can.
+  const sellable = new Set(products.rows.filter((row) => row.sellable).map((row) => row.id))
+  if (products.rows.some((row) => row.sellable && row.parentId !== null && !sellable.has(row.parentId))) refuseCatalogue()
   return { defaultLanguage, products: products.rows, categories: categories.rows, brands: brands.rows }
 }
 

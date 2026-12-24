@@ -331,12 +331,16 @@ echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->sta
   return run(answers)
 }
 
-const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], ...over })
+/** The relationships that make ids members of the translation group row `termTaxonomyId`. */
+const members = (termTaxonomyId: number, ...ids: number[]): [number, number][] => ids.map((id) => [id, termTaxonomyId])
+
+const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, variation: false, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], ...over })
+const variation = (id: string, parent: string | null, over: Record<string, unknown> = {}) => product(id, { parent_id: parent, variation: true, ...over })
 
 const SHOP_DB: Shop = {
   posts: [
     [10, 'product', 'publish', 0], [11, 'product', 'publish', 0], [20, 'product', 'draft', 0], [30, 'product', 'private', 0], [40, 'product', 'publish', 0],
-    [21, 'product_variation', 'publish', 20], [41, 'product_variation', 'publish', 40], [42, 'product_variation', 'private', 40], [51, 'product_variation', 'publish', 50],
+    [21, 'product_variation', 'publish', 20], [22, 'product_variation', 'publish', 0], [41, 'product_variation', 'publish', 40], [42, 'product_variation', 'private', 40], [51, 'product_variation', 'publish', 50],
     [50, 'product', 'trash', 0], [60, 'product', 'auto-draft', 0], [70, 'post', 'publish', 0], [80, 'shop_coupon', 'publish', 0],
   ],
   skus: [[10, 'ABC'], [11, 'ABC'], [41, 'VAR-1'], [40, ''], [50, 'GONE'], [70, 'NOT-A-PRODUCT']],
@@ -349,7 +353,10 @@ const SHOP_DB: Shop = {
     group(600, 'post_translations', { de: 10, en: 11 }), group(601, 'post_translations', { en: 70, de: 71 }), group(602, 'post_translations', { en: 41 }),
     [603, 603, 'post_translations', 0, 'a:2:{s:2:"de";i:40;s:4:"sync";a:1:{s:2:"de";s:2:"en";}}'],
   ],
-  related: [[10, 1], [11, 2], [11, 3], [11, 6], [11, 8], [40, 4], [41, 2], [20, 7], [50, 2], [70, 2]],
+  related: [
+    [10, 1], [11, 2], [11, 3], [11, 6], [11, 8], [40, 4], [41, 2], [20, 7], [50, 2], [70, 2],
+    ...members(500, 90, 100), ...members(501, 121, 120), ...members(502, 201), ...members(600, 10, 11), ...members(601, 70), ...members(602, 41), ...members(603, 40),
+  ],
 }
 
 test('catalogue map: every product and variation that is not trash, with translation groups, sellability and its own terms only', () => {
@@ -362,12 +369,13 @@ test('catalogue map: every product and variation that is not trash, with transla
       product('10', { sku: 'ABC', group: '11', category_ids: ['90'] }),
       product('11', { sku: 'ABC', group: '11', category_ids: ['100', '110'], brand_ids: ['200'] }),
       product('20', { sellable: false, brand_ids: ['201'] }),
-      product('21', { parent_id: '20', sellable: false }),
+      variation('21', '20', { sellable: false }),
+      variation('22', null, { sellable: false }),
       product('30', { sellable: false }),
       product('40', { group: '40', category_ids: ['121'] }),
-      product('41', { parent_id: '40', sku: 'VAR-1', group: '41' }),
-      product('42', { parent_id: '40', sellable: false }),
-      product('51', { parent_id: '50', sellable: false }),
+      variation('41', '40', { sku: 'VAR-1', group: '41' }),
+      variation('42', '40', { sellable: false }),
+      variation('51', '50', { sellable: false }),
     ],
     categories: [
       { id: '90', parent_id: null, group: '100' }, { id: '100', parent_id: null, group: '100' }, { id: '110', parent_id: '100', group: null },
@@ -386,15 +394,49 @@ test('catalogue map: without Polylang every group is null, and without brands th
   assert.deepEqual(out.data, { ok: true, default_language: null, products: [product('10', { category_ids: ['100'] })], categories: [{ id: '100', parent_id: null, group: null }], brands: [] })
 })
 
-test('catalogue map: a translation group that cannot be decoded, or two that disagree, fail the whole read', () => {
-  const posts: Shop['posts'] = [[10, 'product', 'publish', 0], [11, 'product', 'publish', 0], [12, 'product', 'publish', 0]]
-  for (const description of ['', 'junk', 'b:0;', 's:2:"en";', 'a:1:{s:2:"en";', 'O:8:"stdClass":0:{}', 'a:1:{s:2:"en";O:8:"stdClass":0:{}}', 'a:1:{s:2:"en";s:3:"ten";}', 'a:1:{s:2:"en";i:0;}', 'a:1:{s:2:"en";a:0:{}}']) {
-    for (const taxonomy of ['post_translations', 'term_translations']) {
-      assert.equal(catalogue({ posts, terms: [[600, 600, taxonomy, 0, description]] }).code, 'oti_cart_catalogue_unreadable', `${taxonomy} ${description}`)
+// The shape read on the live shop: Polylang leaves a second row behind with no relationships (`count` 0).
+test('catalogue map: membership is the relationships, so a stale group row changes nothing', () => {
+  const ids = [15, 3131, 3134, 3137]
+  const out = catalogue({
+    posts: [[1, 'product', 'publish', 0]],
+    terms: [
+      ...ids.map((id): NonNullable<Shop['terms']>[number] => [id, id, 'product_cat', 0, '']),
+      group(3130, 'term_translations', { en: 15, de: 3131, fr: 3134, es: 3137 }),
+      group(3135, 'term_translations', { en: 3134 }),
+    ],
+    related: members(3130, ...ids),
+  })
+  assert.equal(out.code, 200)
+  assert.deepEqual(out.data!.categories, ids.map((id) => ({ id: String(id), parent_id: null, group: '15' })))
+})
+
+const POSTS: Shop['posts'] = [[10, 'product', 'publish', 0], [11, 'product', 'publish', 0], [12, 'product', 'publish', 0]]
+const groupsOf = (out: ReturnType<typeof catalogue>) => (out.data!.products as { group: string | null }[]).map((p) => p.group)
+
+test('catalogue map: the group is the default language member where it is one, else the lowest member', () => {
+  const read = (description: string, related = members(600, 11, 12)) => groupsOf(catalogue({ posts: POSTS, terms: [[600, 600, 'post_translations', 0, description]], related }))
+  assert.deepEqual(read(serialised({ de: 11, en: 12 })), [null, '12', '12'])
+  // The description names a default-language id that is no member of the group, or none at all.
+  for (const description of [serialised({ de: 11, en: 10 }), serialised({ de: 11, fr: 12 }), serialised({ en: 0 }), 'a:1:{s:2:"en";s:3:"ten";}', 'a:0:{}']) {
+    assert.deepEqual(read(description), [null, '11', '11'], description)
+  }
+})
+
+test('catalogue map: a group that cannot be decoded, or an object in two groups, fails the whole read', () => {
+  for (const description of ['', 'junk', 'b:0;', 's:2:"en";', 'a:1:{s:2:"en";', 'O:8:"stdClass":0:{}']) {
+    const kinds: [taxonomy: string, terms: NonNullable<Shop['terms']>, related: NonNullable<Shop['related']>][] = [
+      ['post_translations', [], members(600, 10)],
+      ['term_translations', [[100, 100, 'product_cat', 0, '']], members(600, 100)],
+    ]
+    for (const [taxonomy, terms, related] of kinds) {
+      const shop: Shop = { posts: POSTS, terms: [...terms, [600, 600, taxonomy, 0, description]], related }
+      assert.equal(catalogue(shop).code, 'oti_cart_catalogue_unreadable', `${taxonomy} ${description}`)
     }
   }
-  assert.equal(catalogue({ posts, terms: [group(600, 'post_translations', { en: 10, de: 11 }), group(601, 'post_translations', { en: 12, de: 11 })] }).code, 'oti_cart_catalogue_unreadable')
-  assert.equal(catalogue({ posts, terms: [[600, 600, 'post_translations', 0, 'a:0:{}']] }).code, 200)
+  const two: Shop = { posts: POSTS, terms: [group(600, 'post_translations', { en: 10, de: 11 }), group(601, 'post_translations', { en: 12 })], related: [...members(600, 10, 11), ...members(601, 12, 11)] }
+  assert.equal(catalogue(two).code, 'oti_cart_catalogue_unreadable')
+  // A group with no listed member (a page's) is not decoded at all.
+  assert.equal(catalogue({ posts: POSTS, terms: [[600, 600, 'post_translations', 0, 'junk']], related: members(600, 70) }).code, 200)
   assert.ok(phpFunction('oti_cart_translation_groups').includes("['allowed_classes' => false]"))
 })
 

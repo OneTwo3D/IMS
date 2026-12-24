@@ -7,12 +7,14 @@ import type { WooIdMaps } from '../rules/parse-woo-rules'
  *
  * PRODUCTS. A shop id's own IMS product wins. Any other copy of its translation group takes the one IMS product linked to a member of the
  * group; if members are linked to different IMS products, the unlinked ones stay unmapped. Nothing is matched by SKU.
+ * `sellableProductIds` holds every copy of something the shop sells, also a copy that is not published itself: left unmapped, naming it
+ * means a link is missing.
  *
  * TERMS. Every existing category and brand id maps to ONE canonical id: the group the shop read gives (the default language's copy where
  * there is one, else the lowest id of the group), else the term's own id. ProductFact carries these canonical ids.
  *
  * TERMS OF A PRODUCT come from the shop product the IMS product is linked to; a variation's from its parent. `categoryIds` are its own,
- * `categoryIdsWithAncestors` those and all their parents. A product that is not in `termsByProductId` has terms that are NOT KNOWN, which is
+ * `categoryIdsWithAncestors` those and all the parents of the CANONICAL category (not of the linked copy's). A product that is not in `termsByProductId` has terms that are NOT KNOWN, which is
  * not the same as none: take them with `wooTermsOf` and treat null as missing.
  */
 
@@ -43,10 +45,15 @@ export function buildWooCatalogue(read: WooCatalogueRead, links: WooProductLink[
   const categoryIdByExternal = canonicalIds(read.categories)
   const brandIdByExternal = canonicalIds(read.brands)
   const parents = new Map(read.categories.map((category) => [category.id, category.parentId]))
-  /** The category and its parents; a loop in the shop's tree ends where it closes. */
+  /** A canonical category and its canonical parents; a loop in the shop's tree ends where it closes. */
   const withAncestors = (id: string): string[] => {
     const seen = new Set<string>()
-    for (let current: string | null = id; current !== null && !seen.has(current); current = parents.get(current) ?? null) seen.add(current)
+    let current: string | null = id
+    while (current !== null && !seen.has(current)) {
+      seen.add(current)
+      const parent: string | null = parents.get(current) ?? null
+      current = parent === null ? null : categoryIdByExternal.get(parent) ?? parent
+    }
     return [...seen]
   }
   const canonical = (ids: string[], map: Map<string, string>) => unique(ids.map((id) => map.get(id) ?? id))
@@ -55,16 +62,19 @@ export function buildWooCatalogue(read: WooCatalogueRead, links: WooProductLink[
   const termsByProductId = new Map<string, WooProductTerms>()
   for (const { productId, externalProductId } of links) {
     const linked = products.get(externalProductId)
-    const holder = linked && linked.parentId !== null ? products.get(linked.parentId) : linked
+    // A variation whose parent is not listed, or that has none, has terms nobody can tell.
+    const holder = linked?.variation ? (linked.parentId === null ? undefined : products.get(linked.parentId)) : linked
     if (!holder) continue
+    const categoryIds = canonical(holder.categoryIds, categoryIdByExternal)
     termsByProductId.set(productId, {
-      categoryIds: canonical(holder.categoryIds, categoryIdByExternal),
-      categoryIdsWithAncestors: canonical(holder.categoryIds.flatMap(withAncestors), categoryIdByExternal),
+      categoryIds,
+      categoryIdsWithAncestors: unique(categoryIds.flatMap(withAncestors)),
       brandIds: canonical(holder.brandIds, brandIdByExternal),
     })
   }
 
-  const sellableProductIds = new Set(read.products.filter((product) => product.sellable).map((product) => product.id))
+  const sellableGroups = new Set(read.products.flatMap((product) => (product.sellable && product.group !== null ? [product.group] : [])))
+  const sellableProductIds = new Set(read.products.filter((product) => product.sellable || (product.group !== null && sellableGroups.has(product.group))).map((product) => product.id))
   return { maps: { productIdByExternal, categoryIdByExternal, brandIdByExternal, sellableProductIds }, termsByProductId }
 }
 

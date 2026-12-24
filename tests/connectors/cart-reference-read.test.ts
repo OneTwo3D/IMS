@@ -291,10 +291,10 @@ test('the free-shipping read\'s requests pass the real transport gate', async ()
 
 // --- The catalogue map ---
 
-const PRODUCT = { id: '11', parent_id: null, sku: 'ABC', group: '11', sellable: true, category_ids: ['100'], brand_ids: ['200'] }
+const PRODUCT = { id: '11', parent_id: null, variation: false, sku: 'ABC', group: '11', sellable: true, category_ids: ['100'], brand_ids: ['200'] }
 const CATALOGUE = {
   ok: true, default_language: 'en',
-  products: [PRODUCT, { ...PRODUCT, id: '41', parent_id: '11', sku: null, group: null, category_ids: [], brand_ids: [] }],
+  products: [PRODUCT, { ...PRODUCT, id: '41', parent_id: '11', variation: true, sku: null, group: null, category_ids: [], brand_ids: [] }],
   categories: [{ id: '100', parent_id: '7', group: null }],
   brands: [{ id: '200', group: '200' }],
 }
@@ -304,8 +304,8 @@ test('catalogue map: one signed helper read, in the shop\'s own ids', async () =
   assert.deepEqual(await fetchWooCatalogueMap(deps), { ok: true, value: {
     defaultLanguage: 'en',
     products: [
-      { id: '11', parentId: null, sku: 'ABC', group: '11', sellable: true, categoryIds: ['100'], brandIds: ['200'] },
-      { id: '41', parentId: '11', sku: null, group: null, sellable: true, categoryIds: [], brandIds: [] },
+      { id: '11', parentId: null, variation: false, sku: 'ABC', group: '11', sellable: true, categoryIds: ['100'], brandIds: ['200'] },
+      { id: '41', parentId: '11', variation: true, sku: null, group: null, sellable: true, categoryIds: [], brandIds: [] },
     ],
     categories: [{ id: '100', parentId: '7', group: null }],
     brands: [{ id: '200', group: '200' }],
@@ -364,7 +364,25 @@ test('catalogue map: any bad row refuses the whole answer', async () => {
 })
 
 test('catalogue map: a variation of a parent in the trash is not sellable and allowed; no Polylang and no brands are answers', async () => {
-  const orphan = { ...PRODUCT, id: '51', parent_id: '50', group: null, sellable: false, category_ids: [], brand_ids: [] }
-  const result = await fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, default_language: null, products: [orphan], brands: [] })).deps)
-  assert.ok(result.ok && result.value.products[0]!.parentId === '50' && result.value.defaultLanguage === null && result.value.brands.length === 0)
+  const orphan = { ...PRODUCT, id: '51', parent_id: '50', variation: true, group: null, sellable: false, category_ids: [], brand_ids: [] }
+  const result = await fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, default_language: null, products: [{ ...PRODUCT, brand_ids: [] }, orphan], brands: [] })).deps)
+  assert.ok(result.ok && result.value.products[1]!.parentId === '50' && result.value.defaultLanguage === null && result.value.brands.length === 0)
+})
+
+test('catalogue map: a shop with no products or no categories is not an answer', async () => {
+  const read = (over: Record<string, unknown>) => fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, ...over })).deps)
+  assert.deepEqual(await read({ products: [] }), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await read({ categories: [], products: [{ ...PRODUCT, category_ids: [] }] }), { ok: false, code: 'unreadable' })
+})
+
+test('catalogue map: a variation has no terms of its own and cannot be sold without its parent', async () => {
+  const read = (parent: Record<string, unknown>, variation: Record<string, unknown>) =>
+    fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, products: [{ ...PRODUCT, ...parent }, { ...PRODUCT, id: '41', parent_id: '11', variation: true, group: null, category_ids: [], brand_ids: [], ...variation }] })).deps)
+  const refusedAs = { ok: false, code: 'unreadable' }
+  assert.equal((await read({}, {})).ok, true)
+  assert.equal((await read({ sellable: false }, { sellable: false })).ok, true)
+  assert.deepEqual(await read({}, { category_ids: ['100'] }), refusedAs)
+  assert.deepEqual(await read({}, { brand_ids: ['200'] }), refusedAs)
+  assert.deepEqual(await read({ sellable: false }, {}), refusedAs)
+  for (const variation of [undefined, 'yes', null]) assert.deepEqual(await read({}, { variation }), refusedAs, String(variation))
 })

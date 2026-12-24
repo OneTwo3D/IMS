@@ -30,7 +30,7 @@
  *      (GET /wp-json/oti/v1/cart-reference/discount-rules) and the role slugs of named user ids
  *      (GET /wp-json/oti/v1/cart-reference/customer-roles?ids=) and which products hold a fixed price in another currency
  *      (GET /wp-json/oti/v1/cart-reference/fixed-price-products) and the structure of the catalogue: product ids with translation
- *      groups and terms, category and brand ids (GET /wp-json/oti/v1/cart-reference/catalogue-map). They write nothing but the single-use nonce claim.
+ *      groups (membership from term_relationships) and terms, category and brand ids (GET /wp-json/oti/v1/cart-reference/catalogue-map). They write nothing but the single-use nonce claim.
  *   3. Partial-Shipment Receiver — signed REST endpoint
  *      POST /wp-json/oti/v1/order/{id}/partial-shipment that IMS posts each
  *      despatched part of a split fulfilment to (WMS-neutral: Mintsoft or any future WMS,
@@ -1429,39 +1429,34 @@ if (!function_exists('oti_handle_cart_fixed_price_products')) {
 
 if (!function_exists('oti_cart_translation_groups')) {
     /**
-     * Polylang's translation groups of one kind: each row's description is a serialised language => id map (with a `sync` entry in some).
-     * `$known` holds the ids that are listed. Returns id => group, the default language's member where there is one, else the lowest, for
-     * the listed members. Null when a description cannot be decoded or two groups put one id in different groups. No object is unserialised.
+     * Polylang's translation groups of one kind. MEMBERSHIP is term_relationships alone ($rows: one per member of a group row, with that
+     * row's description): Polylang leaves stale group rows behind, with no relationships, whose description names a copy that belongs
+     * elsewhere. The description (a serialised language => id map) is read only to learn which member is the default language's, and only
+     * for a group with a listed member. `$known` holds the ids that are listed. Returns id => group, the default language's member where
+     * it is a listed one of the group, else the lowest. Null when such a description cannot be decoded or an object is in two groups. No
+     * object is unserialised.
      */
     function oti_cart_translation_groups(array $rows, $taxonomy, array $known, $default)
     {
-        $groups = [];
+        $members = [];
+        $descriptions = [];
         foreach ($rows as $row) {
-            if ($row['taxonomy'] !== $taxonomy) {
+            if ($row['taxonomy'] !== $taxonomy || !isset($known[(int) $row['object_id']])) {
                 continue;
             }
-            $members = @unserialize((string) $row['description'], ['allowed_classes' => false]);
-            if (!is_array($members)) {
+            $members[(int) $row['term_taxonomy_id']][] = (int) $row['object_id'];
+            $descriptions[(int) $row['term_taxonomy_id']] = (string) $row['description'];
+        }
+        $groups = [];
+        foreach ($members as $term_taxonomy_id => $ids) {
+            $languages = @unserialize($descriptions[$term_taxonomy_id], ['allowed_classes' => false]);
+            if (!is_array($languages)) {
                 return null;
             }
-            $ids = [];
-            foreach ($members as $language => $id) {
-                if ($language === 'sync') {
-                    continue;
-                }
-                if (!(is_int($id) || (is_string($id) && ctype_digit($id))) || (int) $id < 1) {
-                    return null;
-                }
-                if (isset($known[(int) $id])) {
-                    $ids[$language] = (int) $id;
-                }
-            }
-            if (!$ids) {
-                continue;
-            }
-            $group = $default !== null && isset($ids[$default]) ? $ids[$default] : min($ids);
+            $lead = $default !== null && isset($languages[$default]) && is_scalar($languages[$default]) ? (int) $languages[$default] : 0;
+            $group = in_array($lead, $ids, true) ? $lead : min($ids);
             foreach ($ids as $id) {
-                if (isset($groups[$id]) && $groups[$id] !== $group) {
+                if (isset($groups[$id])) {
                     return null;
                 }
                 $groups[$id] = $group;
@@ -1474,9 +1469,10 @@ if (!function_exists('oti_cart_translation_groups')) {
 if (!function_exists('oti_handle_cart_catalogue_map')) {
     /**
      * The structure of the catalogue: every product and variation (drafts and private ones included, trash and auto-drafts not) with its
-     * parent, SKU, translation group, whether it can be sold and its own category and brand ids, and every category and brand. No name,
+     * parent, whether it is a variation, SKU, translation group, whether it can be sold and its own category and brand ids, and every category and brand. No name,
      * slug or price. Read straight from the database, because the REST lists are filtered by language, in a fixed number of queries. A
-     * failed query or an undecodable group fails the whole read: never a partial list.
+     * failed query, an undecodable group or an object in two groups fails the whole read: never a partial list. Groups are
+     * oti_cart_translation_groups'.
      */
     function oti_handle_cart_catalogue_map(WP_REST_Request $request)
     {
@@ -1488,7 +1484,7 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
             'skus'       => "SELECT m.post_id, m.meta_value FROM {$wpdb->postmeta} m INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id WHERE m.meta_key = '_sku' AND {$listed}",
             'terms'      => "SELECT term_id, taxonomy, parent FROM {$wpdb->term_taxonomy} WHERE taxonomy IN ('product_cat', 'pwb-brand') ORDER BY term_id ASC",
             'own_terms'  => "SELECT tr.object_id, tt.term_id, tt.taxonomy FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id WHERE tt.taxonomy IN ('product_cat', 'pwb-brand') AND p.post_type = 'product' AND p.post_status NOT IN ('trash', 'auto-draft') ORDER BY tr.object_id ASC, tt.term_id ASC",
-            'groups'     => "SELECT taxonomy, description FROM {$wpdb->term_taxonomy} WHERE taxonomy IN ('post_translations', 'term_translations')",
+            'groups'     => "SELECT tr.object_id, tt.term_taxonomy_id, tt.taxonomy, tt.description FROM {$wpdb->term_taxonomy} tt INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id WHERE tt.taxonomy IN ('post_translations', 'term_translations')",
         ];
         $read = [];
         foreach ($queries as $name => $query) {
@@ -1540,6 +1536,7 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
             $products[] = [
                 'id'           => (string) $id,
                 'parent_id'    => $id_or_null($parent),
+                'variation'    => $variation,
                 'sku'          => isset($skus[$id]) && $skus[$id] !== '' ? $skus[$id] : null,
                 'group'        => $id_or_null($post_groups[$id] ?? 0),
                 'sellable'     => $row['post_status'] === 'publish' && (!$variation || (isset($posts[$parent]) && $posts[$parent]['post_status'] === 'publish')),
