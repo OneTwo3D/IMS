@@ -6,7 +6,7 @@
  *              buttons to WooCommerce, and accepts FX rate pushes from IMS so
  *              the storefront's multi-currency display matches the rates used
  *              in IMS and Xero.
- * Version:     1.5.3
+ * Version:     1.5.4
  * Author:      One Two Enterprises Ltd
  * Requires PHP: 7.4
  * Requires at least: 6.0
@@ -289,6 +289,62 @@ const OTI_IMS_INVOICE_PDF_BASE_URL_OPT = 'oti_ims_invoice_pdf_base_url';
 const OTI_FX_NAMESPACE    = 'oti/v1';
 // Aelia Currency Switcher keeps ALL of its settings in this one option; the per-currency table is under 'exchange_rates'.
 const OTI_AELIA_SETTINGS_OPT = 'wc_aelia_currency_switcher';
+
+/* ------------------------------------------------------------
+ * Never cacheable (1.5.4)
+ *
+ * A page cache (LiteSpeed on the live shop) can store REST answers, 404s included. A signed read that is served from a cache is an
+ * OLD answer, and it is served to anybody who asks for the same URL, signed or not. So everything this namespace answers, and the
+ * invoice PDF, is marked as never cacheable.
+ * ------------------------------------------------------------ */
+
+if (!function_exists('oti_mark_response_uncacheable')) {
+    /**
+     * Mark the current response as never cacheable. Safe on any host: without LiteSpeed the action has no listener.
+     *
+     * Pass the WP_REST_Response when there is one. The header is ALSO sent directly, because `?_envelope` replaces the response object
+     * after `rest_post_dispatch` and because output that ends in `exit` never returns to REST.
+     *
+     * @param WP_REST_Response|null $response
+     * @return WP_REST_Response|null the same object
+     */
+    function oti_mark_response_uncacheable($response = null, string $reason = 'onetwoInventory Helper response')
+    {
+        if (!defined('DONOTCACHEPAGE')) {
+            define('DONOTCACHEPAGE', true);
+        }
+        do_action('litespeed_control_set_nocache', $reason);
+        $cache_control = 'no-store, no-cache, must-revalidate, max-age=0, private';
+        if (is_object($response) && method_exists($response, 'header')) {
+            $response->header('Cache-Control', $cache_control);
+        }
+        if (!headers_sent()) {
+            header('Cache-Control: ' . $cache_control);
+        }
+        return $response;
+    }
+}
+
+if (!function_exists('oti_rest_never_cache')) {
+    /**
+     * `rest_post_dispatch`: runs for every REST answer that is sent, including a WP_Error from a permission_callback (which refuses before
+     * the route's callback runs) and `rest_no_route`. Limited to this plugin's namespace; WordPress matches routes without regard to case.
+     * Not limited by method: `?_method=` lets a plain GET URL be answered as another method.
+     */
+    function oti_rest_never_cache($response, $server = null, $request = null)
+    {
+        if (!is_object($request)) {
+            return $response;
+        }
+        $route = (string) $request->get_route();
+        $root = '/' . OTI_FX_NAMESPACE;
+        if (strcasecmp($route, $root) !== 0 && stripos($route, $root . '/') !== 0) {
+            return $response;
+        }
+        return oti_mark_response_uncacheable($response, 'onetwoInventory Helper REST answer');
+    }
+}
+add_filter('rest_post_dispatch', 'oti_rest_never_cache', 999, 3);
 
 add_action('rest_api_init', function () {
     register_rest_route(OTI_FX_NAMESPACE, '/fx-rates', [
@@ -1162,7 +1218,7 @@ if (!function_exists('oti_handle_incumbents')) {
         }
         return new WP_REST_Response([
             'ok'            => true,
-            'plugin_version' => '1.5.3',
+            'plugin_version' => '1.5.4',
             'generated_at'  => time(),
             'bridge'        => [
                 'slug'                   => OTI_BRIDGE_PLUGIN_SLUG,
@@ -1546,6 +1602,8 @@ if (!function_exists('oti_proxy_invoice_pdf')) {
         }
 
         nocache_headers();
+        // This ends in exit, so `rest_post_dispatch` never sees it.
+        oti_mark_response_uncacheable(null, 'onetwoInventory Helper invoice PDF');
         header('Content-Type: application/pdf');
         header('Content-Disposition: inline; filename="invoice-' . $order_id . '.pdf"');
         echo $pdf;
