@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 
-import { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, HELPER_READ_ALLOWLIST, helperReadHopRefusal } from '@/lib/connectors/woocommerce/aelia-rates'
+import { CATALOGUE_MAP_PATH, CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, HELPER_READ_ALLOWLIST, helperReadHopRefusal } from '@/lib/connectors/woocommerce/aelia-rates'
 import {
+  fetchWooCatalogueMap,
   fetchWooCustomerRoles,
   fetchWooDiscountRuleRows,
   readWooCoupons,
@@ -47,7 +48,7 @@ test('signs method, path, timestamp and nonce', async () => {
 })
 
 test('the allowlist: the rules path takes no parameter, the roles path only ids of digits and commas', () => {
-  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH, FIXED_PRICE_PRODUCTS_PATH])
+  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH, FIXED_PRICE_PRODUCTS_PATH, CATALOGUE_MAP_PATH])
   assert.equal(FIXED_PRICE_PRODUCTS_PATH, '/wp-json/oti/v1/cart-reference/fixed-price-products')
   assert.equal(helperReadHopRefusal(BASE, hop(`https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}`)), null)
   assert.equal(helperReadHopRefusal(BASE, hop(`https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}?page=2`)), 'parameter')
@@ -286,4 +287,84 @@ test('the free-shipping read\'s requests pass the real transport gate', async ()
   const result = await readWooFreeShippingMethods(gated.port)
   assert.ok(result.ok && result.value.length === 3)
   assert.equal(gated.passed.length, 5)
+})
+
+// --- The catalogue map ---
+
+const PRODUCT = { id: '11', parent_id: null, sku: 'ABC', group: '11', sellable: true, category_ids: ['100'], brand_ids: ['200'] }
+const CATALOGUE = {
+  ok: true, default_language: 'en',
+  products: [PRODUCT, { ...PRODUCT, id: '41', parent_id: '11', sku: null, group: null, category_ids: [], brand_ids: [] }],
+  categories: [{ id: '100', parent_id: '7', group: null }],
+  brands: [{ id: '200', group: '200' }],
+}
+
+test('catalogue map: one signed helper read, in the shop\'s own ids', async () => {
+  const { sent, deps } = fake(() => json(CATALOGUE))
+  assert.deepEqual(await fetchWooCatalogueMap(deps), { ok: true, value: {
+    defaultLanguage: 'en',
+    products: [
+      { id: '11', parentId: null, sku: 'ABC', group: '11', sellable: true, categoryIds: ['100'], brandIds: ['200'] },
+      { id: '41', parentId: '11', sku: null, group: null, sellable: true, categoryIds: [], brandIds: [] },
+    ],
+    categories: [{ id: '100', parentId: '7', group: null }],
+    brands: [{ id: '200', group: '200' }],
+  } })
+  assert.equal(CATALOGUE_MAP_PATH, '/wp-json/oti/v1/cart-reference/catalogue-map')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.url.href, `https://shop.example.com${CATALOGUE_MAP_PATH}`)
+  assert.equal(sent[0]!.options.hopGate!(hop(sent[0]!.url.href)), null)
+  assert.equal(sent[0]!.options.hopGate!(hop(`${sent[0]!.url.href}?lang=en`)), 'parameter')
+  assert.equal((sent[0]!.init.headers as Record<string, string>)['X-OTI-Signature'], signCartReferenceRead(CATALOGUE_MAP_PATH, { timestamp: 1_700_000_000, nonce: 'ab'.repeat(16) }, SECRET))
+})
+
+test('catalogue map: this read alone has 60 seconds, in its own signal and in the transport', async () => {
+  const signals: number[] = []
+  const original = AbortSignal.timeout.bind(AbortSignal)
+  const spy = mock.method(AbortSignal, 'timeout', (ms: number) => { signals.push(ms); return original(ms) })
+  try {
+    const catalogue = fake(() => json(CATALOGUE))
+    await fetchWooCatalogueMap(catalogue.deps)
+    const rules = fake(() => json({ ok: true, rules: [] }))
+    await fetchWooDiscountRuleRows(rules.deps)
+    assert.deepEqual(signals, [60_000, 15_000])
+    const env = (entry: Sent) => (entry.options as { env?: Record<string, string | undefined> }).env
+    // The transport has its own limit (30 seconds unless set), which would otherwise cut this read short.
+    assert.equal(env(catalogue.sent[0]!)!.CONNECTOR_FETCH_TIMEOUT_MS, '60000')
+    assert.equal(env(catalogue.sent[0]!)!.PATH, process.env.PATH, 'the rest of the environment is kept')
+    assert.equal(env(rules.sent[0]!), undefined)
+  } finally {
+    spy.mock.restore()
+  }
+})
+
+test('catalogue map: a 404 is helper_too_old, the plugin\'s own failure is unreadable', async () => {
+  const read = (respond: () => Response) => fetchWooCatalogueMap(fake(respond).deps)
+  assert.deepEqual(await read(() => json({ code: 'rest_no_route' }, 404)), { ok: false, code: 'helper_too_old' })
+  assert.deepEqual(await read(() => json({ code: 'oti_cart_catalogue_unreadable' }, 500)), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await read(() => json({}, 502)), { ok: false, code: 'unreachable' })
+})
+
+test('catalogue map: any bad row refuses the whole answer', async () => {
+  const bad: Record<string, unknown>[] = [
+    { default_language: 5 }, { default_language: undefined }, { products: undefined }, { categories: {} }, { brands: null },
+    ...[
+      null, { ...PRODUCT, id: 'x' }, { ...PRODUCT, id: 11 }, { ...PRODUCT, parent_id: 0 }, { ...PRODUCT, parent_id: undefined }, { ...PRODUCT, sku: 5 },
+      { ...PRODUCT, group: '999' }, { ...PRODUCT, group: undefined }, { ...PRODUCT, sellable: 'yes' }, { ...PRODUCT, category_ids: ['999'] },
+      { ...PRODUCT, brand_ids: ['100'] }, { ...PRODUCT, category_ids: null }, { ...PRODUCT, parent_id: '999' },
+    ].map((row) => ({ products: [row] })),
+    { products: [PRODUCT, PRODUCT] },
+    { categories: [{ id: '100', parent_id: null, group: null }, { id: '100', parent_id: null, group: null }] },
+    { categories: [{ id: '100', parent_id: null, group: '200' }] },
+    { categories: [{ id: '100', group: null }] },
+    { brands: [{ id: '200', group: null }, { id: '200', group: null }] },
+    { brands: [{ id: 'x', group: null }] },
+  ]
+  for (const over of bad) assert.deepEqual(await fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, ...over })).deps), { ok: false, code: 'unreadable' }, JSON.stringify(over))
+})
+
+test('catalogue map: a variation of a parent in the trash is not sellable and allowed; no Polylang and no brands are answers', async () => {
+  const orphan = { ...PRODUCT, id: '51', parent_id: '50', group: null, sellable: false, category_ids: [], brand_ids: [] }
+  const result = await fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, default_language: null, products: [orphan], brands: [] })).deps)
+  assert.ok(result.ok && result.value.products[0]!.parentId === '50' && result.value.defaultLanguage === null && result.value.brands.length === 0)
 })

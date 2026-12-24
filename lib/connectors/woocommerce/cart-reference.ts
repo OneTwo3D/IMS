@@ -1,8 +1,8 @@
 /**
- * WHAT THE IMS CART ENGINE READS FROM THE SHOP: discount rules, customer roles, coupons, free-shipping methods and the products that
- * still hold a fixed price in another currency. READ ONLY: every request is a GET and nothing here has a method parameter.
+ * WHAT THE IMS CART ENGINE READS FROM THE SHOP: discount rules, customer roles, coupons, free-shipping methods, the products that
+ * still hold a fixed price in another currency and the structure of its catalogue (products, categories, brands). READ ONLY: every request is a GET and nothing here has a method parameter.
  *
- * Two transports, both guarded. Rules, roles and the fixed-price list come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner),
+ * Two transports, both guarded. Rules, roles, the fixed-price list and the catalogue come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner),
  * signed like the incumbents probe over `timestamp \n GET \n path \n nonce` (the roles read: path and `?ids=`) and held to HELPER_READ_ALLOWLIST (aelia-rates.ts). Coupons
  * and shipping zones come from the WooCommerce REST API through the caller's `WooGetPort` (GET only, a short list of paths).
  *
@@ -19,12 +19,14 @@ import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/conne
 import { getSettingValues } from '@/lib/settings-store'
 import type { WooGetPort } from '@/lib/reconciliation-pack/woo-source'
 import { WOO_CODE_VALUE_RE } from '@/lib/reconciliation-pack/woo-transport'
-import { CUSTOMER_ROLES_PATH, CUSTOMER_ROLE_IDS_RE, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, helperReadHopRefusal } from './aelia-rates'
+import { CATALOGUE_MAP_PATH, CUSTOMER_ROLES_PATH, CUSTOMER_ROLE_IDS_RE, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, helperReadHopRefusal } from './aelia-rates'
 import { validateWooCommerceBaseUrl } from './url-safety'
 
-export { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH }
+export { CATALOGUE_MAP_PATH, CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH }
 
 const READ_TIMEOUT_MS = 15_000
+/** The catalogue is the one large read (about 8,000 rows). */
+const CATALOGUE_TIMEOUT_MS = 60_000
 
 /**
  * The one vocabulary of failures of the reads in this file. The helper reads give it as `code`; the REST reads, which only learn from their
@@ -53,7 +55,7 @@ const record = (value: unknown): Record<string, unknown> | null => (value !== nu
 const unreadable = { ok: false, code: 'unreadable' } as const
 
 /** One signed GET; the answer is the `ok: true` object of the route, or a closed code. */
-async function helperRead(path: string, query: Readonly<Record<string, string>>, deps: CartReferenceDeps): Promise<ReferenceRead<Record<string, unknown>>> {
+async function helperRead(path: string, query: Readonly<Record<string, string>>, deps: CartReferenceDeps, timeoutMs?: number): Promise<ReferenceRead<Record<string, unknown>>> {
   let url: string
   let secret: string
   try {
@@ -82,8 +84,13 @@ async function helperRead(path: string, query: Readonly<Record<string, string>>,
     res = await (deps.fetchImpl ?? connectorFetch)(endpoint, {
       method: 'GET',
       headers: { Accept: 'application/json', 'X-OTI-Timestamp': String(timestamp), 'X-OTI-Nonce': nonce, 'X-OTI-Signature': signCartReferenceRead(signedPath, { timestamp, nonce }, secret) },
-      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
-    }, { connectorName: 'WooCommerce', env: deps.env, refuseRedirects: true, hopGate: (hop) => helperReadHopRefusal(base, hop) })
+      signal: AbortSignal.timeout(timeoutMs ?? READ_TIMEOUT_MS),
+    }, {
+      connectorName: 'WooCommerce',
+      // A longer read also needs the transport's own limit raised (30 seconds unless set); everything else of the environment stays.
+      env: timeoutMs === undefined ? deps.env : { ...process.env, ...deps.env, CONNECTOR_FETCH_TIMEOUT_MS: String(timeoutMs) },
+      refuseRedirects: true, hopGate: (hop) => helperReadHopRefusal(base, hop),
+    })
   } catch {
     return { ok: false, code: 'unreachable' }
   }
@@ -324,4 +331,71 @@ export async function fetchWooFixedCurrencyPriceProducts(deps: CartReferenceDeps
     rows.push({ externalProductId: id, externalParentId: parentId, currency })
   }
   return { ok: true, value: rows }
+}
+
+/** The structure of the shop's catalogue, in the shop's own ids. No name, slug or price. */
+export type WooCatalogueRead = {
+  defaultLanguage: string | null
+  /** Every product and variation that is not in the trash, drafts and private ones too. */
+  products: {
+    id: string; parentId: string | null; sku: string | null
+    group: string | null // shared by the language copies of one product; null without a translation group
+    sellable: boolean // published, and for a variation the parent too
+    categoryIds: string[]; brandIds: string[] // the product's own terms; empty on a variation, which has its parent's
+  }[]
+  /** `group` is the id of one of the copies: the default language's where there is one, else the lowest. */
+  categories: { id: string; parentId: string | null; group: string | null }[]
+  brands: { id: string; group: string | null }[]
+}
+
+const postId = (value: unknown): string => {
+  if (typeof value !== 'string' || !POST_ID_RE.test(value)) throw new Refused('unreadable')
+  return value
+}
+const optionalPostId = (value: unknown): string | null => (value === null ? null : postId(value))
+
+/** Rows with unique ids, each `group` the id of a row in the same list. */
+function catalogueRows<T extends { id: string; group: string | null }>(value: unknown, read: (row: Record<string, unknown>) => T): { rows: T[]; ids: Set<string> } {
+  if (!Array.isArray(value)) throw new Refused('unreadable')
+  const rows = value.map((raw) => read(object(raw)))
+  const ids = new Set(rows.map((row) => row.id))
+  if (ids.size !== rows.length || rows.some((row) => row.group !== null && !ids.has(row.group))) throw new Refused('unreadable')
+  return { rows, ids }
+}
+
+function catalogueOf(root: Record<string, unknown>): WooCatalogueRead {
+  const defaultLanguage = root.default_language === null ? null : text(root.default_language)
+  const term = (row: Record<string, unknown>) => ({ id: postId(row.id), group: optionalPostId(row.group) })
+  const categories = catalogueRows(root.categories, (row) => ({ ...term(row), parentId: optionalPostId(row.parent_id) }))
+  const brands = catalogueRows(root.brands, term)
+  const termsOf = (value: unknown, listed: Set<string>): string[] => {
+    if (!Array.isArray(value)) throw new Refused('unreadable')
+    return value.map((id) => (listed.has(postId(id)) ? (id as string) : refuseCatalogue()))
+  }
+  const products = catalogueRows(root.products, (row) => {
+    if (typeof row.sellable !== 'boolean') refuseCatalogue()
+    return {
+      ...term(row), parentId: optionalPostId(row.parent_id), sku: row.sku === null ? null : text(row.sku), sellable: row.sellable as boolean,
+      categoryIds: termsOf(row.category_ids, categories.ids), brandIds: termsOf(row.brand_ids, brands.ids),
+    }
+  })
+  // A parent that is not listed is in the trash; such a variation cannot be sold.
+  if (products.rows.some((row) => row.sellable && row.parentId !== null && !products.ids.has(row.parentId))) refuseCatalogue()
+  return { defaultLanguage, products: products.rows, categories: categories.rows, brands: brands.rows }
+}
+
+function refuseCatalogue(): never {
+  throw new Refused('unreadable')
+}
+
+/** The whole catalogue structure, or a failure: one bad row refuses the answer. */
+export async function fetchWooCatalogueMap(deps: CartReferenceDeps = {}): Promise<ReferenceRead<WooCatalogueRead>> {
+  const read = await helperRead(CATALOGUE_MAP_PATH, {}, deps, CATALOGUE_TIMEOUT_MS)
+  if (!read.ok) return read
+  try {
+    return { ok: true, value: catalogueOf(read.value) }
+  } catch (error) {
+    if (!(error instanceof Refused)) throw error
+    return unreadable
+  }
 }

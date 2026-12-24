@@ -9,7 +9,7 @@ const identity = (prefix: string, ids: string[]) => new Map(ids.map((id) => [id,
 const PRODUCTS = ['142849', '171047', '171048', '171049', '125480', '125481', '125482', '130104', '146338', '153551', '153555', '157609', '172100', '157607', '172091', '157611', '172092', '125276', '170471', '7269', '7270', '158748', '172115', '172116', '172117', '158742', '172112', '172113', '172114', '158755', '172118', '172119', '172120', '172094', '172097']
 const CATEGORIES = ['233', '32384', '32386', '32388']
 const BRANDS = ['284', '6159', '6173', '6187']
-const maps: WooIdMaps = { productIdByExternal: identity('p', PRODUCTS), categoryIdByExternal: identity('c', CATEGORIES), brandIdByExternal: identity('', BRANDS) }
+const maps: WooIdMaps = { productIdByExternal: identity('p', PRODUCTS), categoryIdByExternal: identity('c', CATEGORIES), brandIdByExternal: identity('', BRANDS), sellableProductIds: new Set(['999']) }
 
 /** A row in the shape the plugin sends (the table's columns plus usage_limit_reached), JSON columns as text. */
 function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -229,9 +229,13 @@ test('folds Polylang copies to one product', () => {
 test('a filter naming a product the IMS does not hold is refused', () => {
   assert.deepEqual(refused([row({ id: '4', filters: productsIn(['125480', '999']) })]), [{ ruleId: '4', why: 'unknown_product' }])
   assert.deepEqual(why(row({ filters: productsIn(['125480'], [999]) })), ['unknown_product'])
-  assert.deepEqual(why(row({ filters: '{"1":{"type":"product_category","method":"not_in_list","value":["999"]}}' })), ['unknown_category'])
-  assert.deepEqual(why(row({ filters: '{"1":{"type":"pwb-brand","method":"in_list","value":["999"]}}' })), ['unknown_brand'])
-  assert.deepEqual(why(bxgy({ ...BXGY, ranges: { 1: { ...BXGY.ranges[1], categories: ['999'] } } })), ['unknown_category'])
+  // 999 is sellable in the shop; 998 is not in its list, or cannot be sold: it can be in no basket and is left out.
+  assert.deepEqual(parsed([row({ filters: productsIn(['125480', '998']) })])[0]!.filters, [{ kind: 'products', method: 'in_list', productIds: ['p125480'] }])
+  // A category or brand in no term list matches nothing in the shop.
+  assert.deepEqual(parsed([row({ filters: '{"1":{"type":"product_category","method":"not_in_list","value":["999","233"]}}' })])[0]!.filters, [{ kind: 'categories', method: 'not_in_list', categoryIds: ['c233'] }])
+  assert.deepEqual(parsed([row({ filters: '{"1":{"type":"pwb-brand","method":"in_list","value":["999"]}}' })])[0]!.filters, [{ kind: 'brands', method: 'in_list', brandIds: [] }])
+  const gone = parsed([bxgy({ ...BXGY, ranges: { 1: { ...BXGY.ranges[1], categories: ['999'] } } })])[0]!
+  assert.deepEqual(gone.type === 'buy_x_get_y' && gone.get.from, { kind: 'cheapest_in_categories', categoryIds: [] })
   assert.deepEqual(parsed([row({ filters: '{"1":{"type":"product_category","method":"in_list","value":["233"]}}' })])[0]!.filters, [{ kind: 'categories', method: 'in_list', categoryIds: ['c233'] }])
 })
 

@@ -26,10 +26,11 @@
  *   1b. Warehouse (WMS) Status — renders the live WMS order status that IMS pushes
  *      onto the WC order as `_oti_wms_*` meta: an order-edit meta box + an orders-list
  *      "Warehouse" column. Read-only; WMS-neutral.
- *   1c. Cart Reference Reads (1.6.0) — three signed, GET-only routes for the IMS cart engine: the enabled discount rules
+ *   1c. Cart Reference Reads (1.6.0) — four signed, GET-only routes for the IMS cart engine: the enabled discount rules
  *      (GET /wp-json/oti/v1/cart-reference/discount-rules) and the role slugs of named user ids
  *      (GET /wp-json/oti/v1/cart-reference/customer-roles?ids=) and which products hold a fixed price in another currency
- *      (GET /wp-json/oti/v1/cart-reference/fixed-price-products). They write nothing but the single-use nonce claim.
+ *      (GET /wp-json/oti/v1/cart-reference/fixed-price-products) and the structure of the catalogue: product ids with translation
+ *      groups and terms, category and brand ids (GET /wp-json/oti/v1/cart-reference/catalogue-map). They write nothing but the single-use nonce claim.
  *   3. Partial-Shipment Receiver — signed REST endpoint
  *      POST /wp-json/oti/v1/order/{id}/partial-shipment that IMS posts each
  *      despatched part of a split fulfilment to (WMS-neutral: Mintsoft or any future WMS,
@@ -364,6 +365,11 @@ add_action('rest_api_init', function () {
         'methods'             => 'GET',
         'permission_callback' => 'oti_verify_cart_reference_signature',
         'callback'            => 'oti_handle_cart_fixed_price_products',
+    ]);
+    register_rest_route(OTI_FX_NAMESPACE, '/cart-reference/catalogue-map', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_cart_catalogue_map',
     ]);
     register_rest_route(OTI_FX_NAMESPACE, '/order/(?P<order_id>\d+)/withdrawal-outcome', [
         'methods'             => 'POST',
@@ -1421,12 +1427,144 @@ if (!function_exists('oti_handle_cart_fixed_price_products')) {
     }
 }
 
+if (!function_exists('oti_cart_translation_groups')) {
+    /**
+     * Polylang's translation groups of one kind: each row's description is a serialised language => id map (with a `sync` entry in some).
+     * `$known` holds the ids that are listed. Returns id => group, the default language's member where there is one, else the lowest, for
+     * the listed members. Null when a description cannot be decoded or two groups put one id in different groups. No object is unserialised.
+     */
+    function oti_cart_translation_groups(array $rows, $taxonomy, array $known, $default)
+    {
+        $groups = [];
+        foreach ($rows as $row) {
+            if ($row['taxonomy'] !== $taxonomy) {
+                continue;
+            }
+            $members = @unserialize((string) $row['description'], ['allowed_classes' => false]);
+            if (!is_array($members)) {
+                return null;
+            }
+            $ids = [];
+            foreach ($members as $language => $id) {
+                if ($language === 'sync') {
+                    continue;
+                }
+                if (!(is_int($id) || (is_string($id) && ctype_digit($id))) || (int) $id < 1) {
+                    return null;
+                }
+                if (isset($known[(int) $id])) {
+                    $ids[$language] = (int) $id;
+                }
+            }
+            if (!$ids) {
+                continue;
+            }
+            $group = $default !== null && isset($ids[$default]) ? $ids[$default] : min($ids);
+            foreach ($ids as $id) {
+                if (isset($groups[$id]) && $groups[$id] !== $group) {
+                    return null;
+                }
+                $groups[$id] = $group;
+            }
+        }
+        return $groups;
+    }
+}
+
+if (!function_exists('oti_handle_cart_catalogue_map')) {
+    /**
+     * The structure of the catalogue: every product and variation (drafts and private ones included, trash and auto-drafts not) with its
+     * parent, SKU, translation group, whether it can be sold and its own category and brand ids, and every category and brand. No name,
+     * slug or price. Read straight from the database, because the REST lists are filtered by language, in a fixed number of queries. A
+     * failed query or an undecodable group fails the whole read: never a partial list.
+     */
+    function oti_handle_cart_catalogue_map(WP_REST_Request $request)
+    {
+        global $wpdb;
+        $failed = new WP_Error('oti_cart_catalogue_unreadable', 'The catalogue could not be read', ['status' => 500]);
+        $listed = "p.post_type IN ('product', 'product_variation') AND p.post_status NOT IN ('trash', 'auto-draft')";
+        $queries = [
+            'posts'      => "SELECT p.ID AS id, p.post_type, p.post_status, p.post_parent FROM {$wpdb->posts} p WHERE {$listed} ORDER BY p.ID ASC",
+            'skus'       => "SELECT m.post_id, m.meta_value FROM {$wpdb->postmeta} m INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id WHERE m.meta_key = '_sku' AND {$listed}",
+            'terms'      => "SELECT term_id, taxonomy, parent FROM {$wpdb->term_taxonomy} WHERE taxonomy IN ('product_cat', 'pwb-brand') ORDER BY term_id ASC",
+            'own_terms'  => "SELECT tr.object_id, tt.term_id, tt.taxonomy FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id WHERE tt.taxonomy IN ('product_cat', 'pwb-brand') AND p.post_type = 'product' AND p.post_status NOT IN ('trash', 'auto-draft') ORDER BY tr.object_id ASC, tt.term_id ASC",
+            'groups'     => "SELECT taxonomy, description FROM {$wpdb->term_taxonomy} WHERE taxonomy IN ('post_translations', 'term_translations')",
+        ];
+        $read = [];
+        foreach ($queries as $name => $query) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL -- read only; no input reaches a query.
+            $rows = $wpdb->get_results($query, ARRAY_A);
+            if (!is_array($rows) || $wpdb->last_error !== '') {
+                return $failed;
+            }
+            $read[$name] = $rows;
+        }
+
+        $posts = [];
+        foreach ($read['posts'] as $row) {
+            $posts[(int) $row['id']] = $row;
+        }
+        $categories = [];
+        $brands = [];
+        foreach ($read['terms'] as $row) {
+            if ($row['taxonomy'] === 'product_cat') {
+                $categories[(int) $row['term_id']] = (int) $row['parent'];
+            } else {
+                $brands[(int) $row['term_id']] = true;
+            }
+        }
+        $default = function_exists('pll_default_language') ? pll_default_language() : null;
+        $default = is_string($default) && $default !== '' ? $default : null;
+        $post_groups = oti_cart_translation_groups($read['groups'], 'post_translations', $posts, $default);
+        $term_groups = oti_cart_translation_groups($read['groups'], 'term_translations', $categories + $brands, $default);
+        if ($post_groups === null || $term_groups === null) {
+            return $failed;
+        }
+
+        $skus = [];
+        foreach ($read['skus'] as $row) {
+            $skus[(int) $row['post_id']] = (string) $row['meta_value'];
+        }
+        $own = [];
+        foreach ($read['own_terms'] as $row) {
+            $own[(int) $row['object_id']][$row['taxonomy']][] = (string) (int) $row['term_id'];
+        }
+        $id_or_null = static function ($id) {
+            return (int) $id > 0 ? (string) (int) $id : null;
+        };
+
+        $products = [];
+        foreach ($posts as $id => $row) {
+            $variation = $row['post_type'] === 'product_variation';
+            $parent = $variation ? (int) $row['post_parent'] : 0;
+            $products[] = [
+                'id'           => (string) $id,
+                'parent_id'    => $id_or_null($parent),
+                'sku'          => isset($skus[$id]) && $skus[$id] !== '' ? $skus[$id] : null,
+                'group'        => $id_or_null($post_groups[$id] ?? 0),
+                'sellable'     => $row['post_status'] === 'publish' && (!$variation || (isset($posts[$parent]) && $posts[$parent]['post_status'] === 'publish')),
+                'category_ids' => $own[$id]['product_cat'] ?? [],
+                'brand_ids'    => $own[$id]['pwb-brand'] ?? [],
+            ];
+        }
+        $category_rows = [];
+        foreach ($categories as $id => $parent) {
+            $category_rows[] = ['id' => (string) $id, 'parent_id' => $id_or_null($parent), 'group' => $id_or_null($term_groups[$id] ?? 0)];
+        }
+        $brand_rows = [];
+        foreach (array_keys($brands) as $id) {
+            $brand_rows[] = ['id' => (string) $id, 'group' => $id_or_null($term_groups[$id] ?? 0)];
+        }
+        return new WP_REST_Response(['ok' => true, 'default_language' => $default, 'products' => $products, 'categories' => $category_rows, 'brands' => $brand_rows], 200);
+    }
+}
+
 /* ============================================================
  * Signed GET reads are never cached (1.6.0)
  * ============================================================ */
 
 // The signature of these reads is in request headers, which a page cache does not key on: a stored answer could be served to an unsigned request.
-const OTI_SIGNED_READ_ROUTES = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products'];
+const OTI_SIGNED_READ_ROUTES = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products', '/oti/v1/cart-reference/catalogue-map'];
 add_filter('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3);
 
 if (!function_exists('oti_never_cache_signed_reads')) {

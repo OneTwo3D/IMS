@@ -79,7 +79,8 @@ function isNamed(products: Products, line: QuoteLine, productIds: string[]): boo
   return productIds.includes(line.productId) || (parent != null && productIds.includes(parent))
 }
 
-const inCategories = (line: QuoteLine, categoryIds: string[]) => line.categoryIds.some((id) => categoryIds.includes(id))
+/** WooCommerce compares a product's categories and all their parents (wc_get_product_cat_ids, discounts 878, 1116). */
+const inCategories = (line: QuoteLine, categoryIds: string[]) => line.categoryIdsWithAncestors.some((id) => categoryIds.includes(id))
 
 const isProductCoupon = (coupon: FoundCoupon) => coupon.kind === 'percent' || coupon.kind === 'fixed_product'
 

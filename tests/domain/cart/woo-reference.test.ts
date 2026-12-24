@@ -54,11 +54,11 @@ function port(byCode: Record<string, Record<string, unknown>>, down = false): Wo
   }
 }
 
-const couponMaps = { productIdByExternal: new Map([['1', 'a'], ['2', 'a'], ['3', 'b']]), categoryIdByExternal: new Map([['10', 'cat']]) }
+const couponMaps = { productIdByExternal: new Map([['1', 'a'], ['2', 'a'], ['3', 'b']]), categoryIdByExternal: new Map([['10', 'cat']]), sellableProductIds: new Set(['999']) }
 
 async function facts(overrides: Record<string, unknown>, code = CODES.percent) {
   const { wooCouponsSource } = await load()
-  const [fact] = await wooCouponsSource(port({ [code]: coupon(overrides) }), couponMaps)([code])
+  const [fact] = await wooCouponsSource(port({ [code]: coupon(overrides) }), async () => couponMaps)([code])
   return fact!
 }
 const found = async (overrides: Record<string, unknown>, code?: string) => {
@@ -86,7 +86,7 @@ test('a coupon the engine cannot express is unsupported', async () => {
   assert.deepEqual(await facts({ limit_usage_to_x_items: 1 }), { index: 0, state: 'unsupported', why: 'item_limit' })
   assert.deepEqual(await facts({ usage_limit_per_user: 1 }), { index: 0, state: 'unsupported', why: 'per_user_limit' })
   for (const overrides of [
-    { amount: '' }, { amount: 'ten' }, { product_ids: [999] }, { excluded_product_ids: [999] }, { product_categories: [999] }, { excluded_product_categories: [999] },
+    { amount: '' }, { amount: 'ten' }, { product_ids: [999] }, { excluded_product_ids: [999] }, { product_categories: [999] },
     { minimum_amount: 'x' }, { date_expires_gmt: 'soon' }, { exclude_sale_items: 'no' }, { meta_data: [{ key: '_coupon_currency_data', value: 'junk' }] },
     { meta_data: [{ key: '_coupon_currency_data', value: { EUR: { coupon_amount: 'x' } } }] },
   ]) assert.deepEqual(await facts(overrides), { index: 0, state: 'unsupported', why: 'other' }, JSON.stringify(overrides))
@@ -115,7 +115,7 @@ test('_coupon_currency_data fills perCurrency', async () => {
 function judge(fact: CouponFact) {
   const product: ProductFact = {
     productId: 'a', sku: 'A', name: 'A', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '10', salePriceBase: null,
-    salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null,
+    salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null,
     weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false,
   }
   const input: QuoteInput = {
@@ -164,14 +164,14 @@ test('email_restrictions non-empty sets emailRestricted', async () => {
 
 test('the returned facts carry index, never the code', async () => {
   const { wooCouponsSource } = await load()
-  const result = await wooCouponsSource(port({ [CODES.percent]: coupon(), [CODES.credit]: coupon({ discount_type: 'smart_coupon' }) }), couponMaps)([CODES.percent, 'nothing-secretcode', CODES.credit])
+  const result = await wooCouponsSource(port({ [CODES.percent]: coupon(), [CODES.credit]: coupon({ discount_type: 'smart_coupon' }) }), async () => couponMaps)([CODES.percent, 'nothing-secretcode', CODES.credit])
   assert.deepEqual(result.map((f) => [f.index, f.state]), [[0, 'found'], [1, 'not_found'], [2, 'found']])
   assert.doesNotMatch(JSON.stringify(result), /secretcode/)
 })
 
 test('a coupon read that fails is unsupported for every code, never not found', async () => {
   const { wooCouponsSource } = await load()
-  assert.deepEqual(await wooCouponsSource(port({}, true), couponMaps)(['a', 'b']), [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'unsupported', why: 'other' }])
+  assert.deepEqual(await wooCouponsSource(port({}, true), async () => couponMaps)(['a', 'b']), [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'unsupported', why: 'other' }])
 })
 
 const row = (zoneId: string, instance: number, overrides: Partial<WooFreeShippingRow> = {}): WooFreeShippingRow => ({
@@ -257,30 +257,30 @@ const price = (id: string, currency: string) => ({ id, parent_id: null, currency
 test('maps the four language copies of one product to one IMS product id with its currencies', async () => {
   const { wooFixedPriceProductsSource } = await load()
   const maps = { productIdByExternal: new Map([['11', 'a'], ['12', 'a'], ['13', 'a'], ['14', 'a']]) }
-  const source = wooFixedPriceProductsSource(answer({ ok: true, products: [price('11', 'USD'), price('12', 'EUR'), price('13', 'EUR'), price('14', 'USD')] }), maps)
+  const source = wooFixedPriceProductsSource(answer({ ok: true, products: [price('11', 'USD'), price('12', 'EUR'), price('13', 'EUR'), price('14', 'USD')] }), async () => maps)
   assert.deepEqual(await source(), new Map([['a', ['EUR', 'USD']]]))
 })
 
 test('a product the IMS does not hold is left out', async () => {
   const { wooFixedPriceProductsSource } = await load()
-  const source = wooFixedPriceProductsSource(answer({ ok: true, products: [price('99', 'EUR')] }), { productIdByExternal: new Map() })
+  const source = wooFixedPriceProductsSource(answer({ ok: true, products: [price('99', 'EUR')] }), async () => ({ productIdByExternal: new Map() }))
   assert.deepEqual(await source(), new Map())
 })
 
 test('a read failure throws and is never an empty map', async () => {
   const { wooFixedPriceProductsSource } = await load()
   const maps = { productIdByExternal: new Map<string, string>() }
-  await assert.rejects(wooFixedPriceProductsSource(answer({}, 500), maps)(), /woo_fixed_prices_unreachable/)
-  await assert.rejects(wooFixedPriceProductsSource(answer({ ok: true }), maps)(), /woo_fixed_prices_unreadable/)
+  await assert.rejects(wooFixedPriceProductsSource(answer({}, 500), async () => maps)(), /woo_fixed_prices_unreachable/)
+  await assert.rejects(wooFixedPriceProductsSource(answer({ ok: true }), async () => maps)(), /woo_fixed_prices_unreadable/)
 })
 
 test('nothing is written to the database', async () => {
   const { wooFixedPriceProductsSource, wooRulesSource, wooCouponsSource, wooBalanceProvider, wooMarkupsSource, wooRolesSource } = await load()
   dbUse.length = 0
-  await wooFixedPriceProductsSource(answer({ ok: true, products: [price('1', 'EUR')] }), { productIdByExternal: new Map([['1', 'a']]) })()
+  await wooFixedPriceProductsSource(answer({ ok: true, products: [price('1', 'EUR')] }), async () => ({ productIdByExternal: new Map([['1', 'a']]) }))()
   assert.equal((await wooRulesSource({ maps: async () => maps, read: answer({ ok: true, rules: [] }) })(new Date())).ok, true)
   const shop = port({ [CODES.credit]: coupon({ discount_type: 'smart_coupon' }) })
-  assert.equal((await wooCouponsSource(shop, couponMaps)([CODES.credit]))[0]!.state, 'found')
+  assert.equal((await wooCouponsSource(shop, async () => couponMaps)([CODES.credit]))[0]!.state, 'found')
   assert.equal((await wooBalanceProvider(shop).balances([CODES.credit], 'EUR')).ok, true)
   await wooMarkupsSource(aelia([{ currency: 'EUR', rate: '1.17', markup: '2%' }]))()
   await wooRolesSource({ read: answer({ ok: true, roles: { '7': ['customer'] } }), externalIds: async () => [7] })({ kind: 'customer', customerId: 'one' })
@@ -297,7 +297,7 @@ test('roles: the shop account of a customer is read from the WooCommerce custome
   assert.deepEqual(dbUse, ['shoppingCustomerLink'])
 })
 
-const maps = { productIdByExternal: new Map<string, string>(), categoryIdByExternal: new Map<string, string>(), brandIdByExternal: new Map<string, string>() }
+const maps = { productIdByExternal: new Map<string, string>(), categoryIdByExternal: new Map<string, string>(), brandIdByExternal: new Map<string, string>(), sellableProductIds: new Set<string>() }
 
 test('a rules read failure is a refusal', async () => {
   const { wooRulesSource } = await load()
@@ -314,6 +314,19 @@ test('an unexpected error while the rules are read into the engine is a refusal,
   const full = Object.fromEntries(['apply_to', 'cart_adjustments', 'buy_x_get_x_adjustments', 'buy_x_get_y_adjustments', 'bulk_adjustments', 'set_adjustments', 'other_discounts', 'date_from', 'date_to', 'usage_limits', 'rule_language', 'additional', 'max_discount_sum', 'modified_on'].map((key) => [key, null]))
   const broken = { ...maps, productIdByExternal: { get: () => { throw new TypeError('boom') } } as never }
   assert.deepEqual(await wooRulesSource({ maps: async () => broken, read: answer({ ok: true, rules: [{ ...full, ...rule }] }) })(new Date('2026-12-24T10:00:00Z')), { ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] })
+})
+
+test('the maps are asked for once per read, and without them nothing is judged or given', async () => {
+  const { wooCouponsSource, wooFixedPriceProductsSource } = await load()
+  let asked = 0
+  const source = wooCouponsSource(port({ [CODES.percent]: coupon(), [CODES.credit]: coupon() }), async () => { asked++; return couponMaps })
+  await source([CODES.percent, CODES.credit])
+  assert.equal(asked, 1)
+  await source([CODES.percent])
+  assert.equal(asked, 2)
+  const down = async (): Promise<never> => { throw new Error('no maps') }
+  assert.deepEqual(await wooCouponsSource(port({ [CODES.percent]: coupon() }), down)([CODES.percent, 'unknown']), [{ index: 0, state: 'unsupported', why: 'other' }, { index: 1, state: 'not_found' }])
+  await assert.rejects(wooFixedPriceProductsSource(answer({ ok: true, products: [] }), down)(), /no maps/)
 })
 
 test('roles: a guest has none to read, a customer is looked up by the shop id, and a failure throws', async () => {

@@ -42,7 +42,9 @@ export type QuoteLine = {
   rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price lost to a cart-coupon rule); the shop shows it in the item price, not as a discount
   taxRateId: string | null; taxRate: string // fraction, e.g. '0.2'
   tax: string // 4 decimals, not rounded to the penny
-  hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; categoryIds: string[]
+  hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null
+  categoryIds: string[] // the product's own categories: what discount rules compare
+  categoryIdsWithAncestors: string[] // those and every parent of them: what coupon restrictions compare
 }
 
 export type QuoteFee = {
@@ -97,7 +99,7 @@ export type ProductFact = {
   productId: string; sku: string; name: string; type: string; lifecycleStatus: string; sellable: boolean
   salesPriceBase: string | null; salePriceBase: string | null; salesPriceTaxInclusive: boolean; taxCategory: TaxCategory
   parentProductId: string | null // the VARIABLE parent; null for a simple product
-  categoryIds: string[]; brandIds: string[] // brandIds: filled where the IMS holds the brand
+  categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[] // canonical shop term ids, as on QuoteLine; a variant carries its parent's
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; oversellAllowed: boolean
   lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
   shippingClass: string | null; originCode: string | null; isBackorder: boolean

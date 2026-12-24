@@ -11,7 +11,7 @@ const quote: CompleteQuote = {
   lines: [{
     productId: 'p1', sku: 'SKU-1', description: 'Part', quantity: 3, unitPrice: '4.99', priceSource: 'base', onSale: false,
     regularUnitPrice: '4.99', ruleDiscount: '1.497', couponDiscount: '0.00', net: '13.473', rulePriceChange: '1.497',
-    taxRateId: 't1', taxRate: '0.2', tax: '2.6946', hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', categoryIds: ['c1'],
+    taxRateId: 't1', taxRate: '0.2', tax: '2.6946', hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'],
   }],
   fees: [{ kind: 'duty_fee', label: 'Duty', net: '2.00', taxable: false, taxRateId: null, taxRate: '0', tax: '0.00', components: { duty: '1.00', tax: '0.50', handling: '0.50' } }],
   shipping: { optionId: 'A', label: 'A', courierKey: null, net: '3.95', taxRateId: 't1', taxRate: '0.2', tax: '0.7900' },
@@ -41,7 +41,7 @@ test('quoteHash ignores the trace and key order', () => {
 })
 
 test('quoteHash of a fixed quote does not move', () => {
-  assert.equal(quoteHash(quote), 'e125305dd2d56b4100d1768292256bd2d62def37d8dc267a45887b49ed9b1de4')
+  assert.equal(quoteHash(quote), '05e28264468c814dc1101292f80f7acdd1f49e7505f17ffad96884b08a5cc04e')
 })
 
 test('quoteHash changes when any amount changes by 0.01', () => {

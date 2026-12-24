@@ -55,7 +55,7 @@ test('the plugin is 1.6.0, in the header and in what the probe reports, and has 
 })
 
 test('the routes are GET only and use the signed permission callback', () => {
-  for (const [route, callback] of [['/cart-reference/discount-rules', 'oti_handle_cart_discount_rules'], ['/cart-reference/customer-roles', 'oti_handle_cart_customer_roles'], ['/cart-reference/fixed-price-products', 'oti_handle_cart_fixed_price_products']]) {
+  for (const [route, callback] of [['/cart-reference/discount-rules', 'oti_handle_cart_discount_rules'], ['/cart-reference/customer-roles', 'oti_handle_cart_customer_roles'], ['/cart-reference/fixed-price-products', 'oti_handle_cart_fixed_price_products'], ['/cart-reference/catalogue-map', 'oti_handle_cart_catalogue_map']]) {
     const registrations = PHP.split('register_rest_route(').slice(1).filter((block) => block.startsWith(`OTI_FX_NAMESPACE, '${route}'`))
     assert.equal(registrations.length, 1, route)
     const block = registrations[0]!.slice(0, registrations[0]!.indexOf(']);'))
@@ -83,6 +83,9 @@ test('the signature binds method, path, timestamp and a single-use nonce inside 
   assert.deepEqual(verify({ ts, signature: sign(ts, 'GET', RULES) }), { first: 'ok', second: 'oti_cart_replayed' })
   assert.equal(verify({ ts, route: '/oti/v1/cart-reference/customer-roles', ids: '12,13', signature: sign(ts, 'GET', `${ROLES}?ids=12,13`) }).first, 'ok')
   assert.equal(verify({ ts, route: '/oti/v1/cart-reference/customer-roles', signature: sign(ts, 'GET', RULES) }).first, 'oti_cart_bad_sig', 'signed for the other route')
+  const map = '/oti/v1/cart-reference/catalogue-map'
+  assert.equal(verify({ ts, route: map, signature: sign(ts, 'GET', `/wp-json${map}`) }).first, 'ok')
+  assert.equal(verify({ ts, route: map, signature: sign(ts, 'GET', RULES) }).first, 'oti_cart_bad_sig')
   assert.equal(verify({ ts, method: 'POST', signature: sign(ts, 'GET', RULES) }).first, 'oti_cart_bad_sig')
   assert.equal(verify({ ts: ts - 61, signature: sign(ts - 61, 'GET', RULES) }).first, 'oti_cart_stale')
   assert.equal(verify({ ts, signature: '' }).first, 'oti_cart_missing_sig')
@@ -136,13 +139,13 @@ test('the roles handler accepts at most 100 numeric ids and returns role slugs o
 })
 
 test('no handler writes anything', () => {
-  const body = phpFunction('oti_handle_cart_discount_rules') + phpFunction('oti_handle_cart_customer_roles') + phpFunction('oti_handle_cart_fixed_price_products') + phpFunction('oti_cart_priced_currencies')
+  const body = phpFunction('oti_handle_cart_discount_rules') + phpFunction('oti_handle_cart_customer_roles') + phpFunction('oti_handle_cart_fixed_price_products') + phpFunction('oti_cart_priced_currencies') + phpFunction('oti_handle_cart_catalogue_map') + phpFunction('oti_cart_translation_groups')
   for (const forbidden of ['update_option', 'add_option', 'delete_option', 'update_meta', 'update_user', '->insert(', '->update(', '->delete(', '->query(', '->save(']) {
     assert.ok(!body.includes(forbidden), forbidden)
   }
 })
 
-const SIGNED_READS = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products']
+const SIGNED_READS = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products', '/oti/v1/cart-reference/catalogue-map']
 
 function postDispatch(route: string, status: number) {
   return php(`${STUBS}
@@ -280,4 +283,124 @@ test('a user_role condition keeps its operator and roles and no other option', (
 
 test('conditions that cannot be read fail the rules read rather than leave the shop unredacted', () => {
   for (const bad of ['not json', '"text"', '5', '[1]', '{"1":{"options":{}}}', '{"1":{"type":5}}']) assert.equal(redacted(bad), 'oti_cart_rules_unreadable', bad)
+})
+
+// --- The catalogue map ---
+
+type Shop = {
+  posts: [id: number, type: string, status: string, parent: number][]
+  skus?: [post: number, sku: string][]
+  terms?: [termTaxonomyId: number, termId: number, taxonomy: string, parent: number, description: string][]
+  related?: [object: number, termTaxonomyId: number][]
+}
+const serialised = (members: Record<string, number>) => `a:${Object.keys(members).length}:{${Object.entries(members).map(([k, v]) => `s:${k.length}:"${k}";i:${v};`).join('')}}`
+const group = (ttid: number, taxonomy: 'post_translations' | 'term_translations', members: Record<string, number>): NonNullable<Shop['terms']>[number] => [ttid, ttid, taxonomy, 0, serialised(members)]
+
+/** Runs the handler's own queries on a small database, then the handler on what they returned. */
+function catalogue(shop: Shop, options: { language?: string | null; failing?: number; nothing?: number } = {}) {
+  const run = (answers: Record<string, unknown[]>) => php(`${STUBS}
+${options.language === null ? '' : `function pll_default_language() { return ${JSON.stringify(options.language ?? 'en')}; }`}
+class FakeWpdb { public $posts = 'wp_posts'; public $postmeta = 'wp_postmeta'; public $term_taxonomy = 'wp_term_taxonomy'; public $term_relationships = 'wp_term_relationships';
+  public $last_error = ''; public $queries = [];
+  function get_results($q, $output = null) { $n = count($this->queries); $this->queries[] = $q;
+    $this->last_error = $n === ${options.failing ?? -1} ? 'server has gone away' : '';
+    if ($n === ${options.nothing ?? -1}) { return null; }
+    $answers = json_decode(${JSON.stringify(JSON.stringify(answers)).replaceAll('$', '\\$')}, true);
+    return $answers[$q] ?? []; } }
+$wpdb = new FakeWpdb();
+if (!defined('ARRAY_A')) { define('ARRAY_A', 'ARRAY_A'); }
+${phpFunction('oti_cart_translation_groups')}
+${phpFunction('oti_handle_cart_catalogue_map')}
+$resp = oti_handle_cart_catalogue_map(new WP_REST_Request('GET', '/oti/v1/cart-reference/catalogue-map'));
+echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'queries' => $wpdb->queries]);`) as { code: number | string; data: Record<string, unknown> | null; queries: string[] }
+
+  const db = new DatabaseSync(':memory:')
+  db.exec('CREATE TABLE wp_posts (ID INTEGER, post_type TEXT, post_status TEXT, post_parent INTEGER, post_title TEXT); CREATE TABLE wp_postmeta (post_id INTEGER, meta_key TEXT, meta_value TEXT)')
+  db.exec('CREATE TABLE wp_term_taxonomy (term_taxonomy_id INTEGER, term_id INTEGER, taxonomy TEXT, parent INTEGER, description TEXT); CREATE TABLE wp_term_relationships (object_id INTEGER, term_taxonomy_id INTEGER)')
+  for (const [id, type, status, parent] of shop.posts) db.prepare('INSERT INTO wp_posts VALUES (?, ?, ?, ?, ?)').run(id, type, status, parent, `Name of ${id}`)
+  for (const [post, sku] of shop.skus ?? []) {
+    db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?)').run(post, '_sku', sku)
+    db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?)').run(post, '_price', '12.34')
+  }
+  for (const row of shop.terms ?? []) db.prepare('INSERT INTO wp_term_taxonomy VALUES (?, ?, ?, ?, ?)').run(...row)
+  for (const row of shop.related ?? []) db.prepare('INSERT INTO wp_term_relationships VALUES (?, ?)').run(...row)
+
+  // The first pass only collects the queries; each is then run for real and answered with text values, as wpdb gives them.
+  const { queries } = run({})
+  const answers = Object.fromEntries(queries.map((query) => [query, (db.prepare(query).all() as Record<string, unknown>[]).map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, v === null ? null : String(v)])))]))
+  return run(answers)
+}
+
+const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], ...over })
+
+const SHOP_DB: Shop = {
+  posts: [
+    [10, 'product', 'publish', 0], [11, 'product', 'publish', 0], [20, 'product', 'draft', 0], [30, 'product', 'private', 0], [40, 'product', 'publish', 0],
+    [21, 'product_variation', 'publish', 20], [41, 'product_variation', 'publish', 40], [42, 'product_variation', 'private', 40], [51, 'product_variation', 'publish', 50],
+    [50, 'product', 'trash', 0], [60, 'product', 'auto-draft', 0], [70, 'post', 'publish', 0], [80, 'shop_coupon', 'publish', 0],
+  ],
+  skus: [[10, 'ABC'], [11, 'ABC'], [41, 'VAR-1'], [40, ''], [50, 'GONE'], [70, 'NOT-A-PRODUCT']],
+  terms: [
+    // Categories: 100 (en copy, the higher id) and 90 (de) are one group, 110 is its child; 120/121 are a group with no English member.
+    [1, 90, 'product_cat', 0, 'A German category name'], [2, 100, 'product_cat', 0, ''], [3, 110, 'product_cat', 100, ''], [4, 121, 'product_cat', 0, ''], [5, 120, 'product_cat', 0, ''],
+    [6, 200, 'pwb-brand', 0, ''], [7, 201, 'pwb-brand', 0, ''], [8, 300, 'product_tag', 0, ''],
+    group(500, 'term_translations', { de: 90, en: 100 }), group(501, 'term_translations', { de: 121, fr: 120 }), group(502, 'term_translations', { en: 201, de: 999 }),
+    // Posts: 10 (de) and 11 (en); a group of pages that holds nothing listed.
+    group(600, 'post_translations', { de: 10, en: 11 }), group(601, 'post_translations', { en: 70, de: 71 }), group(602, 'post_translations', { en: 41 }),
+    [603, 603, 'post_translations', 0, 'a:2:{s:2:"de";i:40;s:4:"sync";a:1:{s:2:"de";s:2:"en";}}'],
+  ],
+  related: [[10, 1], [11, 2], [11, 3], [11, 6], [11, 8], [40, 4], [41, 2], [20, 7], [50, 2], [70, 2]],
+}
+
+test('catalogue map: every product and variation that is not trash, with translation groups, sellability and its own terms only', () => {
+  const out = catalogue(SHOP_DB)
+  assert.equal(out.code, 200)
+  assert.deepEqual(out.data, {
+    ok: true,
+    default_language: 'en',
+    products: [
+      product('10', { sku: 'ABC', group: '11', category_ids: ['90'] }),
+      product('11', { sku: 'ABC', group: '11', category_ids: ['100', '110'], brand_ids: ['200'] }),
+      product('20', { sellable: false, brand_ids: ['201'] }),
+      product('21', { parent_id: '20', sellable: false }),
+      product('30', { sellable: false }),
+      product('40', { group: '40', category_ids: ['121'] }),
+      product('41', { parent_id: '40', sku: 'VAR-1', group: '41' }),
+      product('42', { parent_id: '40', sellable: false }),
+      product('51', { parent_id: '50', sellable: false }),
+    ],
+    categories: [
+      { id: '90', parent_id: null, group: '100' }, { id: '100', parent_id: null, group: '100' }, { id: '110', parent_id: '100', group: null },
+      { id: '120', parent_id: null, group: '120' }, { id: '121', parent_id: null, group: '120' },
+    ],
+    brands: [{ id: '200', group: null }, { id: '201', group: '201' }],
+  })
+  // No name, title or price reaches the answer, and the number of queries does not depend on the number of products.
+  assert.doesNotMatch(JSON.stringify(out.data), /Name of|German category|12\.34|NOT-A-PRODUCT|GONE/)
+  assert.equal(out.queries.length, 5)
+  assert.equal(catalogue({ posts: [[1, 'product', 'publish', 0]] }).queries.length, 5)
+})
+
+test('catalogue map: without Polylang every group is null, and without brands the list is empty', () => {
+  const out = catalogue({ posts: [[10, 'product', 'publish', 0]], terms: [[1, 100, 'product_cat', 0, '']], related: [[10, 1]] }, { language: null })
+  assert.deepEqual(out.data, { ok: true, default_language: null, products: [product('10', { category_ids: ['100'] })], categories: [{ id: '100', parent_id: null, group: null }], brands: [] })
+})
+
+test('catalogue map: a translation group that cannot be decoded, or two that disagree, fail the whole read', () => {
+  const posts: Shop['posts'] = [[10, 'product', 'publish', 0], [11, 'product', 'publish', 0], [12, 'product', 'publish', 0]]
+  for (const description of ['', 'junk', 'b:0;', 's:2:"en";', 'a:1:{s:2:"en";', 'O:8:"stdClass":0:{}', 'a:1:{s:2:"en";O:8:"stdClass":0:{}}', 'a:1:{s:2:"en";s:3:"ten";}', 'a:1:{s:2:"en";i:0;}', 'a:1:{s:2:"en";a:0:{}}']) {
+    for (const taxonomy of ['post_translations', 'term_translations']) {
+      assert.equal(catalogue({ posts, terms: [[600, 600, taxonomy, 0, description]] }).code, 'oti_cart_catalogue_unreadable', `${taxonomy} ${description}`)
+    }
+  }
+  assert.equal(catalogue({ posts, terms: [group(600, 'post_translations', { en: 10, de: 11 }), group(601, 'post_translations', { en: 12, de: 11 })] }).code, 'oti_cart_catalogue_unreadable')
+  assert.equal(catalogue({ posts, terms: [[600, 600, 'post_translations', 0, 'a:0:{}']] }).code, 200)
+  assert.ok(phpFunction('oti_cart_translation_groups').includes("['allowed_classes' => false]"))
+})
+
+test('catalogue map: a database error in any of its queries is an error, never a partial list', () => {
+  for (let query = 0; query < 5; query++) {
+    assert.equal(catalogue(SHOP_DB, { failing: query }).code, 'oti_cart_catalogue_unreadable', `error in query ${query}`)
+    assert.equal(catalogue(SHOP_DB, { nothing: query }).code, 'oti_cart_catalogue_unreadable', `no result of query ${query}`)
+  }
 })

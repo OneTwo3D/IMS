@@ -14,10 +14,13 @@ import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } f
  * the stored number is London wall clock, and it is turned into the real instant here. Both ends count; the shop's clock has whole seconds, so
  * the end includes the whole of its second. `modified_on` is the same wall clock as text (Rule.php 1430).
  *
- * BRANDS. The IMS holds no brand of a product (no field, and the WooCommerce import reads no `pwb-brand` terms). `brandIds` therefore carry
- * the external term ids: `brandIdByExternal` maps a term id to the value ProductFact.brandIds carries, which is the term id itself. A caller
- * that does not know which products hold a term leaves it out of the map, and a rule naming it is refused: a brand filter over products
- * without brands would silently match nothing.
+ * IDS. The maps come from the shop's own lists (providers/woo-catalogue.ts). Category and brand ids are the canonical shop term ids, the same
+ * ids ProductFact carries (the IMS holds neither). A named id the IMS cannot resolve:
+ *  - a product the shop does not list, or cannot sell (not published, or a variation of one that is not), can be in no basket: it is left out;
+ *  - a sellable one means the IMS is missing a link, and leaving it out would misprice: `unknown_product`;
+ *  - a category or brand in no term list matches nothing in the shop: it is left out.
+ * A list emptied this way stays the list it was: "in list" matches nothing, "not in list" excludes nothing, a condition is never met and
+ * cheapest-in-categories gives nothing.
  *
  * WHICH SECTIONS COUNT. The shop works out every adjustment section of a rule, whatever its discount type (WDR/Helpers/Rule.php 610-640, and
  * the PRO classes hook in the same way), so a rule with an active section beside its own is refused.
@@ -31,12 +34,13 @@ import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } f
 export type WooIdMaps = {
   productIdByExternal: Map<string, string> // every language copy of a product to the one IMS product
   categoryIdByExternal: Map<string, string>
-  brandIdByExternal: Map<string, string> // see BRANDS above
+  brandIdByExternal: Map<string, string> // see IDS above
+  sellableProductIds: ReadonlySet<string> // the shop ids of every product and variation it can sell
 }
 
 export type RuleRefusal =
   | 'row' | 'rule_language' | 'max_discount_sum' | 'type unknown' | `type ${(typeof KNOWN_TYPES)[number]}`
-  | 'filter' | 'condition' | 'condition_relationship' | 'unknown_product' | 'unknown_category' | 'unknown_brand'
+  | 'filter' | 'condition' | 'condition_relationship' | 'unknown_product'
   | 'adjustment' | 'extra_adjustment' | 'apply_as_cart_rule' | 'operator' | 'range' | 'buy_x_get_y'
   | 'exclusive_products' | 'same_cart_label' | 'date' | 'rules_unreadable' | 'maps_unreadable'
 
@@ -90,16 +94,28 @@ function adjustment(type: unknown, value: unknown, why: RuleRefusal = 'adjustmen
 
 const POST_ID_RE = /^[1-9]\d{0,17}$/
 
-/** The IMS ids of a list of external ids, each once. An id the map lacks is a refusal, never dropped. */
-function ids(list: unknown, map: Map<string, string>, unknownWhy: RuleRefusal, why: RuleRefusal): string[] {
-  const out = new Set<string>()
-  for (const raw of entries(list, why)) {
+/** A list of external ids as the shop stores them; anything that is no id refuses. */
+function externalIds(list: unknown, why: RuleRefusal): string[] {
+  return entries(list, why).map((raw) => {
     const external = typeof raw === 'number' ? String(raw) : raw
-    if (typeof external !== 'string' || !POST_ID_RE.test(external)) refuse(why)
-    out.add(map.get(external as string) ?? refuse(unknownWhy))
+    return typeof external === 'string' && POST_ID_RE.test(external) ? external : refuse(why)
+  })
+}
+
+/** The IMS products of a list of external ids, each once. See IDS above for one the IMS does not hold. */
+function productsOf(list: unknown[], maps: WooIdMaps, why: RuleRefusal): string[] {
+  const out = new Set<string>()
+  for (const external of externalIds(list, why)) {
+    const id = maps.productIdByExternal.get(external)
+    if (id !== undefined) out.add(id)
+    else if (maps.sellableProductIds.has(external)) refuse('unknown_product')
   }
   return [...out]
 }
+
+/** The canonical term ids of a list of external ids, each once. */
+const termsOf = (list: unknown, map: Map<string, string>, why: RuleRefusal): string[] =>
+  [...new Set(externalIds(list, why).flatMap((external) => map.get(external) ?? []))]
 
 const method = (value: unknown, why: RuleRefusal): 'in_list' | 'not_in_list' => {
   if (blank(value) || value === 'in_list') return 'in_list'
@@ -116,10 +132,10 @@ function filterOf(raw: unknown, maps: WooIdMaps): RuleFilter {
     case 'products': {
       // The variants the shop stored with the filter are added to the named products (Filter.php 104-106).
       const listed = [...entries(filter.value, 'filter'), ...entries(filter.product_variants, 'filter')]
-      return { kind: 'products', method: how, productIds: ids(listed, maps.productIdByExternal, 'unknown_product', 'filter') }
+      return { kind: 'products', method: how, productIds: productsOf(listed, maps, 'filter') }
     }
-    case 'product_category': return { kind: 'categories', method: how, categoryIds: ids(filter.value, maps.categoryIdByExternal, 'unknown_category', 'filter') }
-    case 'pwb-brand': return { kind: 'brands', method: how, brandIds: ids(filter.value, maps.brandIdByExternal, 'unknown_brand', 'filter') }
+    case 'product_category': return { kind: 'categories', method: how, categoryIds: termsOf(filter.value, maps.categoryIdByExternal, 'filter') }
+    case 'pwb-brand': return { kind: 'brands', method: how, brandIds: termsOf(filter.value, maps.brandIdByExternal, 'filter') }
     case 'product_sku': {
       const skus = entries(filter.value, 'filter')
       if (!skus.every((sku): sku is string => typeof sku === 'string' && sku !== '')) refuse('filter')
@@ -148,8 +164,9 @@ function conditionOf(raw: unknown, maps: WooIdMaps): RuleCondition | null {
     const quantity = integer(options.qty, 'condition')
     if (quantity < 1) refuse('condition')
     const listed = [...entries(options.value, 'condition'), ...entries(options.product_variants, 'condition')]
-    const productIds = ids(listed, maps.productIdByExternal, 'unknown_product', 'condition')
-    if (productIds.length === 0) refuse('condition')
+    // A list emptied of products that can be in no basket is a condition that is never met; a list that named none cannot be judged.
+    if (listed.length === 0) refuse('condition')
+    const productIds = productsOf(listed, maps, 'condition')
     return { kind: 'cart_products', productIds, minQuantity: options.cartqty === 'greater_than' ? quantity + 1 : quantity }
   }
   return refuse('condition')
@@ -203,7 +220,7 @@ function buyXGetY(section: Obj, maps: WooIdMaps): Shape {
     buy: { quantity: integer(range.from, 'buy_x_get_y'), maxQuantity: blank(range.to) || String(range.to) === '0' ? null : integer(range.to, 'buy_x_get_y') },
     get: {
       // The range's `products` list is not read for this type (PRO/Rules/BuyXGetYCheapestFromCategories.php 42-45, Cheapest.php 322-330).
-      from: { kind: 'cheapest_in_categories', categoryIds: ids(range.categories, maps.categoryIdByExternal, 'unknown_category', 'buy_x_get_y') },
+      from: { kind: 'cheapest_in_categories', categoryIds: termsOf(range.categories, maps.categoryIdByExternal, 'buy_x_get_y') },
       quantity: integer(range.free_qty, 'buy_x_get_y'),
       adjustment: adjustment(range.free_type, range.free_value, 'buy_x_get_y'),
     },

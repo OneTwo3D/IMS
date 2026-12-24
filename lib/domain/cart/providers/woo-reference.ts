@@ -23,7 +23,7 @@ import type { RulesFact } from '../rules/types'
 // --- Discount rules ---
 
 /**
- * `maps` is the caller's: the IMS holds no external category ids and one external id per product, so it cannot be read from the database alone.
+ * `maps` comes from `wooCatalogueSource` (woo-catalogue.ts) and is asked for once per read, here as in every source below, so none keeps a stale one.
  * The returned function takes the quote's `pricedAt` as `at`: it decides which rules are left out as already over, and the engine judges the
  * rest at that same instant.
  */
@@ -53,7 +53,7 @@ export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: Ca
 
 // --- Coupons ---
 
-export type CouponIdMaps = Pick<WooIdMaps, 'productIdByExternal' | 'categoryIdByExternal'>
+export type CouponIdMaps = Pick<WooIdMaps, 'productIdByExternal' | 'categoryIdByExternal' | 'sellableProductIds'>
 type FoundCoupon = Extract<CouponFact, { state: 'found' }>
 
 const KINDS: Record<string, FoundCoupon['kind']> = { percent: 'percent', fixed_cart: 'fixed_cart', fixed_product: 'fixed_product', smart_coupon: 'store_credit' }
@@ -88,10 +88,30 @@ function gmtInstant(value: unknown): string | null {
   return new Date(`${value as string}Z`).toISOString()
 }
 
-/** The IMS ids of a restriction. One the IMS does not hold cannot be dropped: an emptied list would mean "no restriction". */
-function mapped(list: unknown, map: Map<string, string>): string[] {
+/** The entries of a restriction as shop ids; anything that is no id cannot be judged. */
+function shopIds(list: unknown): string[] {
   if (!Array.isArray(list)) unsupported()
-  return [...new Set((list as unknown[]).map((id) => map.get(String(id)) ?? unsupported()))]
+  return (list as unknown[]).map((id) => (/^[1-9]\d{0,17}$/.test(String(id)) ? String(id) : unsupported()))
+}
+
+/**
+ * The IMS products of a restriction. A product the shop does not list or cannot sell can be in no basket and is left out; a sellable one the
+ * IMS does not hold is a missing link and cannot be.
+ */
+function mappedProducts(list: unknown, maps: CouponIdMaps): string[] {
+  const ids = shopIds(list).flatMap((id) => maps.productIdByExternal.get(id) ?? (maps.sellableProductIds.has(id) ? unsupported() : []))
+  return [...new Set(ids)]
+}
+
+/** The canonical term ids of a restriction; a term in no list matches nothing in the shop and is left out. */
+const mappedTerms = (list: unknown, map: Map<string, string>): string[] => [...new Set(shopIds(list).flatMap((id) => map.get(id) ?? []))]
+
+/**
+ * A list that restricts what the coupon applies to. Empty means "no restriction" to the engine, so one that named something and has nothing
+ * left, a coupon that applies to no basket, is unsupported instead. An emptied exclusion list just excludes nothing.
+ */
+function including(list: unknown, mapped: string[]): string[] {
+  return mapped.length === 0 && (list as unknown[]).length > 0 ? unsupported() : mapped
 }
 
 /** Aelia's own amounts per currency. The entry of the shop's base currency is not used: there the coupon's own amount counts. */
@@ -128,10 +148,10 @@ function couponOf(index: number, code: string, row: unknown, maps: CouponIdMaps)
     expiresAt: gmtInstant(coupon.date_expires_gmt),
     minimumSpend: spendLimit(coupon.minimum_amount),
     maximumSpend: spendLimit(coupon.maximum_amount),
-    productIds: mapped(coupon.product_ids, maps.productIdByExternal),
-    excludedProductIds: mapped(coupon.excluded_product_ids, maps.productIdByExternal),
-    categoryIds: mapped(coupon.product_categories, maps.categoryIdByExternal),
-    excludedCategoryIds: mapped(coupon.excluded_product_categories, maps.categoryIdByExternal),
+    productIds: including(coupon.product_ids, mappedProducts(coupon.product_ids, maps)),
+    excludedProductIds: mappedProducts(coupon.excluded_product_ids, maps),
+    categoryIds: including(coupon.product_categories, mappedTerms(coupon.product_categories, maps.categoryIdByExternal)),
+    excludedCategoryIds: mappedTerms(coupon.excluded_product_categories, maps.categoryIdByExternal),
     excludeSaleItems: flag(coupon.exclude_sale_items),
     individualUse: flag(coupon.individual_use),
     freeShipping: flag(coupon.free_shipping),
@@ -143,16 +163,23 @@ function couponOf(index: number, code: string, row: unknown, maps: CouponIdMaps)
   }
 }
 
-export function wooCouponsSource(port: WooGetPort, maps: CouponIdMaps): (codes: string[]) => Promise<CouponFact[]> {
+export function wooCouponsSource(port: WooGetPort, maps: () => Promise<CouponIdMaps>): (codes: string[]) => Promise<CouponFact[]> {
   return async (codes) => {
     const read = await readWooCoupons(port, codes)
     // The reader is all or nothing: a code that could not be read leaves every code unjudged, which makes the quote incomplete.
     if (!read.ok) return codes.map((_, index) => ({ index, state: 'unsupported', why: 'other' }))
+    let ids: CouponIdMaps | null
+    try {
+      ids = await maps()
+    } catch {
+      ids = null
+    }
     return codes.map((code, index): CouponFact => {
       const row = read.value[index]
       if (row === null) return { index, state: 'not_found' }
+      if (!ids) return { index, state: 'unsupported', why: 'other' }
       try {
-        return couponOf(index, code, row, maps)
+        return couponOf(index, code, row, ids)
       } catch (error) {
         if (!(error instanceof Unsupported)) throw error
         return { index, state: 'unsupported', why: error.why }
@@ -189,14 +216,15 @@ export function wooRolesSource(deps: { read?: CartReferenceDeps; externalIds?: (
 
 // --- Fixed prices the shop still holds in another currency ---
 
-/** IMS product id to the currencies with a fixed price, sorted. A product the IMS does not hold is left out. Throws on a failed read. */
-export function wooFixedPriceProductsSource(port: CartReferenceDeps, maps: Pick<WooIdMaps, 'productIdByExternal'>): () => Promise<Map<string, string[]>> {
+/** IMS product id to the currencies with a fixed price, sorted. A product the IMS does not hold is left out. Throws on a failed read, of the maps too. */
+export function wooFixedPriceProductsSource(port: CartReferenceDeps, maps: () => Promise<Pick<WooIdMaps, 'productIdByExternal'>>): () => Promise<Map<string, string[]>> {
   return async () => {
     const read = await fetchWooFixedCurrencyPriceProducts(port)
     if (!read.ok) throw new Error(`woo_fixed_prices_${read.code}`)
+    const { productIdByExternal } = await maps()
     const held = new Map<string, Set<string>>()
     for (const { externalProductId, currency } of read.value) {
-      const productId = maps.productIdByExternal.get(externalProductId)
+      const productId = productIdByExternal.get(externalProductId)
       if (productId !== undefined) held.set(productId, (held.get(productId) ?? new Set()).add(currency))
     }
     return new Map([...held].map(([productId, currencies]) => [productId, [...currencies].sort()]))

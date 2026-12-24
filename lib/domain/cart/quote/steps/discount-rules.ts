@@ -13,7 +13,8 @@ import type { ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteS
  *    not: a mu-plugin of the shop keeps the rules on for those.
  * 2. Filters (WDR/Helpers/Filter.php 65, 184, 341, 368): an including filter that matches lets the product in, every excluding filter must
  *    pass, excluding filters alone match nothing, and a rule without filters matches every product. A product filter that names a parent takes
- *    its variants; so does a SKU filter with the parent's SKU (found only when the parent is among the product facts).
+ *    its variants; so does a SKU filter with the parent's SKU (found only when the parent is among the product facts). Categories are the
+ *    product's OWN, no parents (`categoryIds`; WDR/Helpers/Woocommerce.php 286-303), here and for buy X get Y (PRO/Rules/Cheapest.php 323).
  * 3. Per unit, from the regular price, not rounded (WDR/Helpers/Rule.php 993): percentage, at most 100; flat, at most the price; fixed price,
  *    the price less the smaller of value and price. A negative value gives nothing.
  * 4. One rule per line, the biggest discount, no stacking (WDR/Controllers/DiscountCalculator.php 1149). A tie goes to the lowest priority

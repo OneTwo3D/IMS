@@ -22,7 +22,7 @@ const input: QuoteInput = {
 const product = (over: Partial<ProductFact> = {}): ProductFact => ({
   productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
-  parentProductId: null, categoryIds: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
+  parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false, ...over,
 })
 
@@ -48,7 +48,7 @@ test('prices a GBP line at the list price', () => {
     unitPrice: '4.99', priceSource: 'base', onSale: false, regularUnitPrice: '4.99',
     ruleDiscount: '0.00', couponDiscount: '0.00', net: '14.97', rulePriceChange: '0.00',
     taxRateId: null, taxRate: '0', tax: '0.0000',
-    hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', categoryIds: ['c1'],
+    hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'],
   })
 })
 

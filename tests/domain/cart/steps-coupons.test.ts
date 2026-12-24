@@ -22,6 +22,7 @@ const product = (productId: string, price: string, over: Partial<ProductFact> = 
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false,
   lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false, ...over,
+  categoryIdsWithAncestors: over.categoryIdsWithAncestors ?? over.categoryIds ?? [],
 })
 
 const vat = (countryCode: string, rate: number): TaxRateCandidate => ({
