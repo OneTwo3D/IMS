@@ -40,6 +40,10 @@ test('quoteHash ignores the trace and key order', () => {
   assert.equal(quoteHash(reversedKeys(quote) as CompleteQuote), hash)
 })
 
+test('quoteHash of a fixed quote does not move', () => {
+  assert.equal(quoteHash(quote), 'e125305dd2d56b4100d1768292256bd2d62def37d8dc267a45887b49ed9b1de4')
+})
+
 test('quoteHash changes when any amount changes by 0.01', () => {
   const hash = quoteHash(quote)
   // Every decimal string outside the trace: the path to it, so each can be moved on its own.

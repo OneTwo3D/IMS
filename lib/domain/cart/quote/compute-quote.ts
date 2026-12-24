@@ -1,3 +1,4 @@
+import { applyLines } from './steps/lines'
 import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep } from './types'
 
 /** The calculation of a quote: pure, the same input and facts give the same quote. */
@@ -12,7 +13,7 @@ const notYetWritten: QuoteStep = (state) => state
 
 /** In the order they run; the number is the step of the trace. */
 const STEPS: QuoteStep[] = [
-  notYetWritten, // 1 lines and prices
+  applyLines, // 1 lines and prices
   notYetWritten, // resolveCoupons: before step 2, because an accepted ordinary coupon switches the discount rules off
   notYetWritten, // 2 discount rules
   notYetWritten, // 3 coupons
@@ -35,8 +36,6 @@ export function emptyState(): QuoteState {
 /** Decides complete or incomplete. Complete needs no reason, a grand total and an amount due. */
 export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
   const reasons = [...new Set(state.reasons)]
-  // Lines were asked for, no step priced one and none said why.
-  if (reasons.length === 0 && state.lines.length === 0) reasons.push('product_unavailable')
   reasons.sort((a, b) => REASON_ORDER[a] - REASON_ORDER[b])
 
   const body = {

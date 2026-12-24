@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
+import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
+import type { FxFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
+
+const input: QuoteInput = {
+  lines: [{ productId: 'p1', quantity: 1 }],
+  customer: { kind: 'guest' },
+  customerType: 'private',
+  vatNumber: null,
+  eori: null,
+  shipTo: { country: 'GB', postcode: 'CB1 1AA' },
+  billTo: null,
+  currency: 'GBP',
+  codes: [],
+  shippingOptionId: null,
+  pricedAt: '2026-12-24T10:00:00.000Z',
+}
+
+const product = (over: Partial<ProductFact> = {}): ProductFact => ({
+  productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
+  salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
+  parentProductId: null, categoryIds: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false, ...over,
+})
+
+const rate = (surchargePercent: string): FxFact => ({ ok: true, rate: '1.17300000', surchargePercent, asOf: '2026-12-24T00:00:00.000Z' })
+
+type Case = { quantity?: number; currency?: string; product?: Partial<ProductFact>; fx?: FxFact }
+
+function run({ quantity = 1, currency = 'GBP', product: over, fx }: Case = {}) {
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product(over)], fx }
+  return applyLines(emptyState(), { ...input, currency, lines: [{ productId: 'p1', quantity }] }, facts)
+}
+
+const onlyLine = (c: Case) => {
+  const state = run(c)
+  assert.deepEqual(state.reasons, [])
+  assert.equal(state.lines.length, 1)
+  return state.lines[0]
+}
+
+test('prices a GBP line at the list price', () => {
+  assert.deepEqual(onlyLine({ quantity: 3 }), {
+    productId: 'p1', sku: 'SKU-1', description: 'Part', quantity: 3,
+    unitPrice: '4.99', priceSource: 'base', onSale: false, regularUnitPrice: '4.99',
+    ruleDiscount: '0.00', couponDiscount: '0.00', net: '14.97', rulePriceChange: '0.00',
+    taxRateId: null, taxRate: '0', tax: '0.0000',
+    hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', categoryIds: ['c1'],
+  })
+})
+
+test('uses the sale price when one is set', () => {
+  const sale = onlyLine({ product: { salesPriceBase: '12.49', salePriceBase: '9.99' } })
+  assert.deepEqual([sale.unitPrice, sale.regularUnitPrice, sale.onSale, sale.net], ['9.99', '12.49', true, '9.99'])
+  const plain = onlyLine({ product: { salesPriceBase: '12.49' } })
+  assert.deepEqual([plain.unitPrice, plain.regularUnitPrice, plain.onSale], ['12.49', '12.49', false])
+})
+
+test('converts at the plain rate when the currency has no surcharge', () => {
+  const line = onlyLine({ currency: 'EUR', fx: rate('0') })
+  assert.deepEqual([line.unitPrice, line.priceSource], ['5.85', 'converted'])
+})
+
+test('adds the surcharge once', () => {
+  const state = run({ currency: 'EUR', fx: rate('2') })
+  assert.equal(state.lines[0].unitPrice, '5.97')
+  assert.deepEqual(state.trace, [{ step: 1, code: 'converted', detail: { rate: '1.17300000', surchargePercent: '2' } }])
+})
+
+test('rounds once, after the surcharge', () => {
+  assert.equal(onlyLine({ currency: 'EUR', fx: rate('2'), product: { salesPriceBase: '3.33' } }).unitPrice, '3.98')
+})
+
+test('the sale price is converted the same way', () => {
+  const line = onlyLine({ currency: 'EUR', fx: rate('2'), product: { salesPriceBase: '12.49', salePriceBase: '9.99' } })
+  assert.deepEqual([line.unitPrice, line.regularUnitPrice, line.onSale], ['11.95', '14.94', true])
+})
+
+test('the unit price is rounded before the quantity', () => {
+  assert.equal(onlyLine({ quantity: 3, currency: 'EUR', fx: rate('2'), product: { salesPriceBase: '3.33' } }).net, '11.94')
+})
+
+test('a missing rate is incomplete, not 1:1', () => {
+  for (const fx of [{ ok: false } as const, undefined]) {
+    const state = run({ currency: 'EUR', fx })
+    assert.deepEqual(state.reasons, ['no_exchange_rate'])
+    assert.deepEqual(state.lines, [])
+    assert.deepEqual(state.trace, [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'no_exchange_rate' } }])
+  }
+})
+
+test('a GBP quote needs no rate', () => {
+  assert.equal(onlyLine({ fx: { ok: false } }).unitPrice, '4.99')
+})
+
+test('quantity 1 and 9999 are priced', () => {
+  assert.equal(onlyLine({ quantity: 1 }).net, '4.99')
+  assert.equal(onlyLine({ quantity: 9999 }).net, '49895.01')
+})
+
+const refused: [string, Case, string][] = [
+  ['quantity 0', { quantity: 0 }, 'quantity'],
+  ['quantity -1', { quantity: -1 }, 'quantity'],
+  ['quantity 1.5', { quantity: 1.5 }, 'quantity'],
+  ['quantity 10000', { quantity: 10000 }, 'quantity'],
+  ['a VARIABLE parent', { product: { type: 'VARIABLE' } }, 'variable_parent'],
+  ['a product that is not sellable', { product: { sellable: false } }, 'not_sellable'],
+  ['a product with no price', { product: { salesPriceBase: null } }, 'no_price'],
+  ['a sale price without a list price', { product: { salesPriceBase: null, salePriceBase: '9.99' } }, 'no_price'],
+  ['a price that includes VAT', { product: { salesPriceTaxInclusive: true } }, 'tax_inclusive_price'],
+  ['a product with no fact', { product: { productId: 'other' } }, 'unknown_product'],
+]
+
+for (const [name, c, why] of refused) {
+  test(`refuses ${name}`, () => {
+    const state = run(c)
+    assert.deepEqual(state.reasons, ['product_unavailable'])
+    assert.deepEqual(state.lines, [])
+    assert.deepEqual(state.trace, [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why } }])
+  })
+}
+
+test('a refused line leaves the others priced, in basket order', () => {
+  const lines = [{ productId: 'p2', quantity: 1 }, { productId: 'gone', quantity: 1 }, { productId: 'p1', quantity: 2 }]
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product(), product({ productId: 'p2' })] }
+  const state = applyLines(emptyState(), { ...input, lines }, facts)
+  assert.deepEqual(state.lines.map((l) => [l.productId, l.quantity]), [['p2', 1], ['p1', 2]])
+  assert.deepEqual(state.reasons, ['product_unavailable'])
+})
+
+test('the same product on two input lines is merged into one line with the summed quantity', () => {
+  const lines = [{ productId: 'p1', quantity: 2 }, { productId: 'p1', quantity: 3 }]
+  const state = applyLines(emptyState(), { ...input, lines }, { baseCurrency: 'GBP', products: [product()] })
+  assert.deepEqual(state.lines.map((l) => [l.productId, l.quantity, l.net]), [['p1', 5, '24.95']])
+})
+
+test('merged input lines are refused when one quantity is bad or the sum is above 9999', () => {
+  for (const quantities of [[3, -1], [2.5, 2.5], [5000, 5000]]) {
+    const lines = quantities.map((quantity) => ({ productId: 'p1', quantity }))
+    const state = applyLines(emptyState(), { ...input, lines }, { baseCurrency: 'GBP', products: [product()] })
+    assert.deepEqual(state.lines, [], quantities.join('+'))
+    assert.deepEqual(state.trace, [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'quantity' } }])
+  }
+})
+
+test('computeQuote runs the step', () => {
+  const quote = computeQuote(input, { baseCurrency: 'GBP', products: [product()] })
+  assert.deepEqual(quote.lines.map((l) => l.net), ['4.99'])
+  assert.ok(quote.status === 'incomplete')
+  assert.deepEqual(quote.reasons, []) // until the total step is written
+})

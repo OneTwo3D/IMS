@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { computeQuote, emptyState, finishQuote } from '../../../lib/domain/cart/quote/compute-quote'
-import { ENGINE_VERSION, type QuoteFacts, type QuoteInput, type QuoteState } from '../../../lib/domain/cart/quote/types'
+import { ENGINE_VERSION, type ProductFact, type QuoteFacts, type QuoteInput, type QuoteState } from '../../../lib/domain/cart/quote/types'
 import { sumExact, sumMoney, toExact, toMoney, toMoneyHalfDown } from '../../../lib/domain/cart/quote/money'
 import { failingDuty, failingShipping, fixedBalances, fixedBusinessId, fixedDuty, fixedShipping } from '../../../lib/domain/cart/providers/test-providers'
 import type { DutyRequest, ShippingRequest } from '../../../lib/domain/cart/providers/types'
@@ -19,6 +19,13 @@ const input: QuoteInput = {
   codes: [],
   shippingOptionId: null,
   pricedAt: '2026-12-24T10:00:00.000Z',
+}
+
+const part: ProductFact = {
+  productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
+  salesPriceBase: '12.49', salePriceBase: '9.99', salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
+  parentProductId: null, categoryIds: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false,
 }
 
 function frozenCopy<T>(value: T): T {
@@ -42,7 +49,7 @@ test('computeQuote with no lines is incomplete', () => {
 })
 
 test('computeQuote with lines and no ship-to is incomplete with no_address', () => {
-  const quote = computeQuote({ ...input, shipTo: null }, {})
+  const quote = computeQuote({ ...input, shipTo: null }, { baseCurrency: 'GBP', products: [part] })
   assert.ok(quote.status === 'incomplete')
   assert.deepEqual(quote.reasons, ['no_address'])
 })
@@ -60,10 +67,16 @@ test('a basket whose lines no step priced is never complete', () => {
 })
 
 test('computeQuote is pure', () => {
-  const facts: QuoteFacts = { customerRoles: ['customer'], shipping: { ok: false, reason: 'not_requested', code: 'x' } }
-  const first = computeQuote(input, facts)
-  assert.deepEqual(computeQuote(input, facts), first)
-  assert.deepEqual(computeQuote(frozenCopy(input), frozenCopy(facts)), first)
+  const facts: QuoteFacts = {
+    customerRoles: ['customer'], shipping: { ok: false, reason: 'not_requested', code: 'x' },
+    baseCurrency: 'GBP', fx: { ok: true, rate: '1.17300000', surchargePercent: '2', asOf: input.pricedAt },
+    products: [part],
+  }
+  const eur: QuoteInput = { ...input, currency: 'EUR' }
+  const first = computeQuote(eur, facts)
+  assert.equal(first.lines.length, 1)
+  assert.deepEqual(computeQuote(eur, facts), first)
+  assert.deepEqual(computeQuote(frozenCopy(eur), frozenCopy(facts)), first)
 })
 
 test('a new state has both coupon flags off and nothing in it', () => {
@@ -121,6 +134,15 @@ test('toExact keeps fractions', () => {
   assert.equal(toExact('13.4'), '13.40')
   assert.equal(toExact('13.470'), '13.47')
   assert.equal(toExact('0.00000001'), '0.00000001')
+})
+
+test('a missing amount never becomes zero', () => {
+  for (const bad of [null, undefined, '', '  ', 'abc', Number.NaN, Number.POSITIVE_INFINITY]) {
+    const value = bad as unknown as string
+    for (const call of [() => toMoney(value), () => toMoneyHalfDown(value), () => toExact(value), () => sumMoney(['1.00', value]), () => sumExact([value])]) {
+      assert.throws(call, Error, String(bad))
+    }
+  }
 })
 
 test('sums are exact decimals', () => {

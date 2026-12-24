@@ -489,6 +489,8 @@ IMS has two switches for its own cart engine, which will price a basket in IMS. 
 
 Both are administrator switches with no settings screen: they are set on the server with `npm run settings:set ... --yes --confirm-admin`.
 
+The cart engine also reads `cart_currency_surcharges` (default `{}`). Shop prices are kept in GBP; a price in another currency is the GBP price converted at the day's exchange rate, plus that currency's **surcharge**, a percentage. The value is a JSON object of currency code to percentage written as text, for example `{"EUR":"2","USD":"2","NOK":"2"}`. A currency that is not named has no surcharge. Each code is three capital letters and not GBP; each percentage is from 0 to 20 with at most 2 decimals. If the stored value does not follow these rules, no currency except GBP can be priced. The surcharge changes shop prices only: it never changes the accounting exchange rate, invoices, Xero or stock values. There is no screen for this setting yet, and `npm run settings:set` does not accept it.
+
 ### Cron jobs
 
 The system relies on scheduled jobs to keep external systems in sync and to maintain data hygiene. They are managed on **Settings > System > Scheduler**: each job has an on/off switch and a frequency, grouped by area (System, WooCommerce, Xero, Mintsoft and WMS groups only appear when that plugin is on). Change what you need and press **Save & Apply**; the system writes the schedule into the server's crontab. Each cron endpoint requires the `CRON_SECRET` bearer header in the request.
