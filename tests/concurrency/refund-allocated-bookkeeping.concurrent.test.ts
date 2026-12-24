@@ -246,6 +246,13 @@ async function scenario(rig: Rig, options: Options) {
     await ship(first)
   }
 
+  /** A returns-inbox parcel of `units` line units, logged and not yet restocked: one row per component. */
+  const logParcel = async (units: number) => {
+    for (const part of parts) {
+      await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `AB-${randomUUID()}`, orderId: order.id, productId: part.productId, qty: D(units * part.factor), warehouseId: returns.id, receivedAt: new Date(), status: 'NEW' } })
+    }
+  }
+
   const request = (qty: number, how: RefundOptions = {}, settings: typeof accountingSettings = accountingSettings) => rig.createSalesOrderRefund(db, {
     orderId: order.id,
     lines: [{ lineId, productId: product.id, description: 'ab', qty, totalBase: qty * 10 }],
@@ -461,7 +468,7 @@ async function scenario(rig: Rig, options: Options) {
   return {
     db, rig, orderId: order.id, main: main.id, second: second.id, parts,
     edit, add, remove, takeOff, deallocate, held,
-    allocate, release, batch, confirm, dispatch, overShip, ship, startShipped, refund, refundFailingStaging, retry, post,
+    allocate, release, batch, confirm, dispatch, overShip, ship, startShipped, logParcel, refund, refundFailingStaging, retry, post,
     stockIn, stockOut, lateCost, lastShipmentJournal, openFindings, journals, figures, allocated, steps, booked, rows, revalue, forgetPostedPrices, growLine, clean,
   }
 }
@@ -482,13 +489,6 @@ async function withOrder<T>(options: Options, body: (s: Scenario) => Promise<T>)
 
 /** The plan's end figures: sales, COGS and the change in Inventory; Allocated Inventory and Unearned end at zero. */
 const end = (sales: number, cogs: number) => ({ sales, cogs, inventory: -cogs + 0, allocated: 0, unearned: 0 })
-
-/**
- * A shop refund with nothing back before the rest ships: COGS is the 4 units that leave, and Allocated ends at 0. The
- * shop refund is booked against the SHIPPED units, so it reverses no Unearned Revenue for the unit that then never
- * ships and 10 stays deferred (sales 30). That is the revenue side's booking of shop refunds, not Allocated Inventory.
- */
-const SHOP_NOTHING_BACK = { sales: 30, cogs: 16, inventory: -16, allocated: 0, unearned: -10 }
 
 async function checkEnd(s: Scenario, label: string, expected: ReturnType<typeof end>) {
   const actual = await s.figures()
@@ -684,12 +684,15 @@ for (const [suffix, options] of variants(true)) {
         await s.refund(1, { source })
         await s.release()
         await s.ship(2)
-        await checkEnd(s, `10 ${source}${suffix}`, source === 'ims' ? end(40, 16) : SHOP_NOTHING_BACK)
+        // A shop refund cancels the unshipped unit first, so it ends as the refund made in IMS does.
+        await checkEnd(s, `10 ${source}${suffix}`, end(40, 16))
       })
     })
     test(`case 11: ship 2, refund 1 shipped unit with a return, ship 3 [${source}${suffix}]`, { skip }, async () => {
       await withOrder(options, async (s) => {
         await s.startShipped(2)
+        // A shop refund returns a shipped unit only where its parcel was logged first; without one it cancels an unshipped unit.
+        if (source === 'shop') await s.logParcel(1)
         await s.refund(1, { source, withReturn: true })
         await s.release()
         await s.ship(3)
@@ -699,9 +702,8 @@ for (const [suffix, options] of variants(true)) {
   }
 }
 
-// An IMS refund with no return books the unit as never to be sent (case 10), so "nothing back" for a SHIPPED unit is the
-// shop's booking. The order then owes only 2 more units, not 3 (demand netting cancels one for any refund with nothing
-// back, and dispatch refuses the third), so case 12 and the shop form of case 10 are the same sequence.
+// A shop refund with no logged return cancels an unshipped unit, so the order then owes only 2 more units, not 3 (dispatch
+// refuses the third): case 12 and the shop form of case 10 are the same sequence.
 test('case 12: ship 2, refund 1 shipped unit with nothing back, ship what is still owed [shop]', { skip }, async () => {
   await withOrder({}, async (s) => {
     await s.startShipped(2)
@@ -709,7 +711,7 @@ test('case 12: ship 2, refund 1 shipped unit with nothing back, ship what is sti
     await s.release()
     await assert.rejects(s.overShip(3), /would ship more than remains after refunds/)
     await s.ship(2)
-    await checkEnd(s, '12 shop', SHOP_NOTHING_BACK)
+    await checkEnd(s, '12 shop', end(40, 16))
   })
 })
 
