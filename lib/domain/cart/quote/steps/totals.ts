@@ -10,7 +10,8 @@ import type { QuoteFacts, QuoteState, QuoteStep, QuoteTotals } from '../types'
  * - goods subtotal, rule, coupon, goods net: a line was left out. All but the subtotal also where a rule or coupon could not be judged.
  * - shipping: no option is chosen.
  * - fees: as the goods net, or the duty step could not work out every fee.
- * - tax: as the fees, or shipping is not chosen, or a rate is missing. Where VAT is removed or the goods are exported it is zero whatever else is.
+ * - tax: as the fees, or shipping is not chosen, or a rate is missing. Where VAT is removed or the goods are exported it is zero whatever else is,
+ *   except an export decided by the value of the goods (Norway) while the goods are not wholly known.
  * The grand total is given only to a quote with no reason and all of these. A total below zero cannot come from the earlier steps and is thrown.
  *
  * `taxByRate` groups by rate id and rate, in the order the rates first apply (lines, shipping, taxable fees), and keeps a 0% rate. Each entry is
@@ -50,7 +51,9 @@ export const applyTotals: QuoteStep = (state, input, facts) => {
   const feesKnown = wholeGoods && state.feesComplete
   const { goodsSubtotal, ruleDiscountTotal, couponDiscountTotal, goodsNet, shippingNet } = state.totals
 
-  const noVat = state.treatment !== null && (state.treatment.vatRemoved || state.treatment.scheme === 'export')
+  // An export reached by a value threshold (Norway) is known only with the goods: with less of them it could be a scheme that charges VAT.
+  const { treatment } = state
+  const noVat = treatment !== null && (treatment.vatRemoved || (treatment.scheme === 'export' && (treatment.thresholdCurrency === null || wholeGoods)))
   const parts = noVat ? [] : feesKnown && state.treatment && state.shipping ? taxParts(state, facts) : null
   const tax = parts && add(parts.map((part) => part.tax))
 

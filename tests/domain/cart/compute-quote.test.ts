@@ -228,7 +228,7 @@ test('every quote is complete with all its totals, or incomplete with reasons th
     {}, { lines: [] }, { lines: line('off') }, { lines: [...line('p1'), ...line('off')] }, { lines: line('p1', 0) }, { lines: line('dear') },
     { shipTo: null }, { shippingOptionId: null }, { shippingOptionId: 'none' }, { pricedAt: 'soon' },
     ...['GB', 'DE', 'MC', 'NO', 'US', 'CH', 'CA', 'JE', 'PT', 'ZZ', ''].flatMap((country) => [{ shipTo: { country } }, { shipTo: { country }, lines: line('dear') }]),
-    { shipTo: { country: 'ES', postcode: '35001' } }, { shipTo: { country: 'DE' }, customerType: 'business' as const },
+    { shipTo: { country: 'ES', postcode: '35001' } }, { shipTo: { country: 'ES' } }, { shipTo: { country: 'ES', postcode: '28001' } }, { shipTo: { country: 'DE' }, customerType: 'business' as const },
     { codes: ['a', 'b'] }, { codes: ['b'] }, { codes: ['a', 'b'], lines: [] }, { codes: ['a', 'b'], shipTo: { country: 'DE' } },
   ]
   const facts: QuoteFacts[] = [

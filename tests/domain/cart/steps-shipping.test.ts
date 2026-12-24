@@ -297,6 +297,14 @@ test('a price with more than 2 decimals, a repeated id and a free shipping id ma
   }
 })
 
+test('a price that is a number, not text, makes the answer unreadable', () => {
+  const value = [{ ...A, net: 3.95 as unknown as string }]
+  const result = quote({ price: '10.00', facts: { shipping: { ok: true, value } }, input: { shippingOptionId: 'A' } })
+  assert.deepEqual(result.reasons, ['shipping_unavailable'])
+  assert.deepEqual(traced(result), [['shipping_provider_unreadable', { why: 'unreadable' }]])
+  assert.equal('grandTotal' in result.totals, false)
+})
+
 test('every shipping_unavailable is explained in the trace', () => {
   const of = (facts: Partial<QuoteFacts>) => traced(quote({ price: '10.00', facts, input: { shippingOptionId: 'A' } }))
   assert.deepEqual(of({ shipping: { ok: true, value: [] } }), [['shipping_provider_unreadable', { why: 'empty' }]])

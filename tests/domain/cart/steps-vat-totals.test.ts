@@ -197,7 +197,7 @@ test('a taxable fee with no standard rate leaves the quote incomplete and the ta
 // --- Regions with their own VAT ---
 
 const REGIONS: [string, string | null, string | null, string][] = [
-  ['ES', 'GC', null, 'canary_islands'], ['ES', 'tf', null, 'canary_islands'], ['ES', 'ES-CE', null, 'ceuta'], ['ES', 'ML', null, 'melilla'],
+  ['ES', 'GC', null, 'canary_islands'], ['ES', 'CN', null, 'canary_islands'], ['ES', 'es-cn', '28001', 'canary_islands'], ['ES', 'tf', null, 'canary_islands'], ['ES', 'ES-CE', null, 'ceuta'], ['ES', 'ML', null, 'melilla'],
   ['ES', null, '35001', 'canary_islands'], ['ES', null, ' 38 001', 'canary_islands'], ['ES', null, '51001', 'ceuta'], ['ES', null, '52001', 'melilla'],
   ['PT', 'PT-30', null, 'madeira'], ['PT', 'PT-20', null, 'azores'], ['PT', null, '9000-123', 'madeira'], ['PT', null, '9500', 'azores'], ['PT', null, '9999-999', 'azores'],
 ]
@@ -215,9 +215,39 @@ test('a region with VAT of its own is never charged the mainland rate', () => {
 })
 
 test('the mainland is charged its rate', () => {
-  for (const [country, state, postcode] of [['ES', 'M', '28001'], ['ES', null, null], ['PT', null, '1000-001'], ['PT', 'PT-11', '8999'], ['FR', null, '35000'], ['FR', 'GC', '97100']] as const) {
+  for (const [country, state, postcode] of [
+    ['ES', 'M', '28001'], ['ES', 'Las Palmas', '28001'], ['ES', null, 'ES-28 001'], ['PT', null, '1000-001'], ['PT', 'PT-11', '8999'], ['PT', 'Madeira', '1000001'],
+    ['FR', null, null], ['FR', null, '35000'], ['FR', 'GC', '97100'],
+  ] as const) {
     const result = complete({ input: { shipTo: { country, state, postcode } }, facts: { euFeeConfig: {} } })
     assert.ok(result.lines[0]!.taxRateId, `${country} ${postcode}`)
+  }
+})
+
+const NOT_JUDGED: [string, string | null, string | null][] = [
+  ['ES', null, null], ['ES', null, '3501'], ['ES', null, '350011'], ['ES', 'Las Palmas', null], ['ES', 'M', null], ['ES', null, 'SW1A 35001'],
+  ['PT', null, null], ['PT', 'Madeira', null], ['PT', null, '9'], ['PT', null, '90001'], ['PT', 'PT-11', null],
+]
+
+test('a Spanish or Portuguese address whose region cannot be told is not quoted with VAT', () => {
+  for (const [country, state, postcode] of NOT_JUDGED) {
+    const at = `${country} ${state} ${postcode}`
+    const result = incomplete({ input: { shipTo: { country, state, postcode } }, facts: { euFeeConfig: {}, shipping: ships('3.95') } })
+    assert.deepEqual(result.reasons, ['tax_rate_missing'], at)
+    assert.deepEqual(vatTrace(result).filter(([code]) => code !== 'vat_rate_missing'), [['vat_region_not_judged', { country }]], at)
+    assert.deepEqual([...result.lines, result.shipping!, ...result.fees].map((l) => l.taxRateId), [null, null, null, null], at)
+    assert.equal('taxTotal' in result.totals, false, at)
+    for (const text of [state, postcode]) if (text && text.length > 2) assert.ok(!JSON.stringify(result.trace).includes(text), `no address text: ${at}`)
+  }
+})
+
+test('an accepted business needs no postcode', () => {
+  for (const postcode of [null, '9']) {
+    const result = complete({
+      input: { customerType: 'business', shipTo: { country: 'PT', postcode } },
+      facts: { businessId: { state: 'valid', identifier: { kind: 'eori', value: 'PT1' } } },
+    })
+    assert.equal(result.totals.taxTotal, '0.00')
   }
 })
 
@@ -244,6 +274,33 @@ test('with no treatment the tax step adds nothing of its own and leaves tax out'
   assert.equal(result.treatment, null)
   assert.deepEqual(vatTrace(result), [])
   for (const key of ['feesNet', 'taxByRate', 'taxTotal'] as const) assert.equal(key in result.totals, false, key)
+})
+
+// Norway's scheme follows the value of the goods: VOEC up to 3000 NOK (VAT charged), an export above it (none).
+const norway = (facts: Partial<QuoteFacts>): Basket => ({
+  products: [product('A', '230.00')], country: 'NO', input: { codes: ['X'] },
+  facts: {
+    thresholdFx: { ok: true, currency: 'NOK', rate: '13.5' }, taxRates: [vat('NO', 0.25)],
+    dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, ...facts,
+  },
+})
+
+test('where the goods value decides the scheme, a Norwegian export has no tax total while the goods are not wholly known', () => {
+  for (const facts of [
+    { coupons: [{ index: 0, state: 'unsupported' as const, why: 'other' as const }] },
+    { coupons: [], rules: { ok: false as const, unsupported: [{ ruleId: '9', why: 'x' }] } },
+  ]) {
+    const result = incomplete(norway(facts))
+    assert.equal(result.treatment!.scheme, 'export')
+    for (const key of ['taxByRate', 'taxTotal'] as const) assert.equal(key in result.totals, false, key)
+  }
+  const judged = complete(norway({ coupons: [tenPercentCoupon] }))
+  assert.deepEqual([judged.treatment!.scheme, judged.totals.taxTotal], ['voec', '51.75'])
+})
+
+test('an export without a threshold has no VAT whatever the goods are', () => {
+  const result = incomplete({ ...norway({ coupons: [{ index: 0, state: 'unsupported', why: 'other' }] }), country: 'US' })
+  assert.deepEqual([result.totals.taxByRate, result.totals.taxTotal], [[], '0.00'])
 })
 
 test('a basket with a line left out has no goods, fee or tax totals', () => {

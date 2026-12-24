@@ -50,7 +50,11 @@ export const applyVat: QuoteStep = (state, input, facts) => {
     return fee
   })
 
-  const region: QuoteTraceEntry[] = vat.specialRegion ? [{ step: 7, code: 'special_vat_region', detail: { ...vat.specialRegion } }] : []
+  const region: QuoteTraceEntry[] = []
+  if (vat.specialRegion) {
+    const { country, region: name } = vat.specialRegion
+    region.push(name ? { step: 7, code: 'special_vat_region', detail: { country, region: name } } : { step: 7, code: 'vat_region_not_judged', detail: { country } })
+  }
   const reasons: QuoteState['reasons'] = missing.length > 0 && !state.reasons.includes('tax_rate_missing') ? [...state.reasons, 'tax_rate_missing'] : state.reasons
   return { ...state, lines, shipping, fees, reasons, trace: [...state.trace, ...region, ...missing] }
 }

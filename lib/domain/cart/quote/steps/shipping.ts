@@ -18,7 +18,7 @@ import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteSta
  * `no_address`, with no option at all, free or not.
  */
 
-const isPrice = (net: string) => /^\d+(\.\d{1,2})?$/.test(net)
+const isPrice = (net: unknown) => typeof net === 'string' && /^\d+(\.\d{1,2})?$/.test(net) // text: a number is not a price
 const isFreeShippingId = (id: string) => /^free_shipping:\d+$/.test(id) // the engine's own options; a provider never gives one
 
 /** The provider's options, or null with the trace entry that says why its answer cannot be used. */

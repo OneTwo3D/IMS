@@ -607,3 +607,12 @@ test('shipping that includes duties: the handling fee needs its rate, and is con
 test('over the threshold before the handling fee takes effect there is the duty alone', () => {
   assert.deepEqual(fees(over({}, {}, { input: { pricedAt: '2026-10-01T10:00:00.000Z' } })), [dutyFee('3.86', { duty: '3.86', handling: '0.00', tax: '0.00' })])
 })
+
+test('fee settings that are no plain object are unusable, whatever keys they show', () => {
+  class Settings { dutyEnabled = false; uhfEnabled = false }
+  for (const value of [new Map([['dutyEnabled', false], ['uhfEnabled', false]]), new Date(0), new Settings(), Object.create({ dutyEnabled: false })]) {
+    unusable({ facts: settings(value) }, 'euFeeConfig')
+    assert.equal('grandTotal' in quote({ facts: settings(value) }).totals, false)
+  }
+  assert.deepEqual(fees({ facts: settings(Object.assign(Object.create(null), { dutyEnabled: false })) }).map((f) => f.kind), ['uhf'])
+})

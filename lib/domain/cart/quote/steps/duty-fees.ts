@@ -58,7 +58,9 @@ const SETTING_RULES: Record<keyof EuFeeConfig, (value: unknown) => boolean> = {
  * module does not have (a misspelt one) is unusable too; its text is not repeated.
  */
 function unusableSettings(config: unknown): string[] {
-  if (typeof config !== 'object' || config === null || Array.isArray(config)) return ['euFeeConfig']
+  // A plain object only: a Map, a Date or a class instance would show no keys of its own, and the module's defaults would apply unasked.
+  const prototype: unknown = typeof config === 'object' && config !== null ? Object.getPrototypeOf(config) : undefined
+  if (prototype !== Object.prototype && prototype !== null) return ['euFeeConfig']
   const values = config as Record<string, unknown>
   const bad = Object.entries(SETTING_RULES).filter(([key, isUsable]) => Object.hasOwn(values, key) && !isUsable(values[key])).map(([key]) => key)
   return Object.keys(values).some((key) => !Object.hasOwn(SETTING_RULES, key)) ? [...bad, 'unknown_key'] : bad

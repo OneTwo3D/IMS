@@ -13,7 +13,8 @@ import type { QuoteAddress, QuoteFacts, QuoteInput, QuoteState } from './types'
  * - Shipping takes the standard rate when any line is STANDARD (or there is no line), else the highest line rate.
  * - A rate that is not configured is null, never zero.
  * - The Canary Islands, Ceuta, Melilla, Madeira and the Azores have rates other than their mainland's, and IMS tax rates have no region: every rate
- *   there is null and `specialRegion` says which it is.
+ *   there is null and `specialRegion` says which it is. So is every rate for a Spanish or Portuguese address that names neither such a region nor a
+ *   well-formed postcode, with a null `region`: whether it is mainland cannot be told.
  *
  * `tax` is not rounded. What WooCommerce credits (`get_cart_contents_tax()`, `get_shipping_tax()`; class-wc-cart-totals.php calculate_item_totals,
  * get_merged_taxes and get_shipping_from_cart) is a sum of each line's tax passed through `round_line_tax`, and of each shipping tax passed through
@@ -31,23 +32,33 @@ export type ShipmentVat = {
   specialRegion: SpecialVatRegion | null
 }
 
-export type SpecialVatRegion = { country: 'ES' | 'PT'; region: 'canary_islands' | 'ceuta' | 'melilla' | 'madeira' | 'azores' }
+/** `region` null: the address does not show whether it is in such a region. */
+export type SpecialVatRegion = { country: 'ES' | 'PT'; region: 'canary_islands' | 'ceuta' | 'melilla' | 'madeira' | 'azores' | null }
 
-const ES_STATES: Record<string, SpecialVatRegion['region']> = { GC: 'canary_islands', TF: 'canary_islands', CE: 'ceuta', ML: 'melilla' }
-const ES_POSTCODES: Record<string, SpecialVatRegion['region']> = { '35': 'canary_islands', '38': 'canary_islands', '51': 'ceuta', '52': 'melilla' }
-const PT_STATES: Record<string, SpecialVatRegion['region']> = { '20': 'azores', '30': 'madeira' }
+type Region = NonNullable<SpecialVatRegion['region']>
+
+const ES_STATES: Record<string, Region> = { CN: 'canary_islands', GC: 'canary_islands', TF: 'canary_islands', CE: 'ceuta', ML: 'melilla' }
+const ES_POSTCODES: Record<string, Region> = { '35': 'canary_islands', '38': 'canary_islands', '51': 'ceuta', '52': 'melilla' }
+const PT_STATES: Record<string, Region> = { '20': 'azores', '30': 'madeira' }
+const POSTCODE = { ES: /^\d{5}$/, PT: /^\d{4}(\d{3})?$/ }
 const AZORES_FROM = 9500 // postcodes 9000 to 9499 are Madeira's
 
-/** Read from the state (with or without the country prefix) or the postcode; either is enough. */
+/**
+ * Null for a mainland address and for any other country. A listed state (with or without the country prefix) is enough; else a well-formed postcode
+ * decides; else it is not judged.
+ */
 function specialVatRegion(address: QuoteAddress | null): SpecialVatRegion | null {
   const country = address ? destinationCountry(address.country) : null
   if (country !== 'ES' && country !== 'PT') return null
   const state = (address!.state ?? '').trim().toUpperCase().replace(`${country}-`, '')
-  const digits = (address!.postcode ?? '').replace(/\D/g, '')
   const states = country === 'ES' ? ES_STATES : PT_STATES
-  let region = Object.hasOwn(states, state) ? states[state] : undefined
-  if (!region && country === 'ES' && /^\d{5}$/.test(digits)) region = ES_POSTCODES[digits.slice(0, 2)]
-  if (!region && country === 'PT' && /^9\d{3}(\d{3})?$/.test(digits)) region = Number(digits.slice(0, 4)) < AZORES_FROM ? 'madeira' : 'azores'
+  if (Object.hasOwn(states, state)) return { country, region: states[state]! }
+
+  const postcode = (address!.postcode ?? '').toUpperCase().replace(/[\s.-]/g, '').replace(new RegExp(`^${country}`), '')
+  if (!POSTCODE[country].test(postcode)) return { country, region: null }
+  let region: Region | undefined
+  if (country === 'ES') region = ES_POSTCODES[postcode.slice(0, 2)]
+  else if (postcode.startsWith('9')) region = Number(postcode.slice(0, 4)) < AZORES_FROM ? 'madeira' : 'azores'
   return region ? { country, region } : null
 }
 
