@@ -186,7 +186,10 @@ async function storedTimeoutMs(): Promise<number> {
   return ms >= MIN_TIMEOUT_MS && ms <= MAX_TIMEOUT_MS ? ms : DEFAULT_TIMEOUT_MS
 }
 
-const failed = (code: string) => ({ ok: false as const, reason: code === 'unconfigured' || code === 'timeout' ? code : ('error' as const), code })
+const failed = (code: string) => {
+  const reason: 'timeout' | 'error' | 'unconfigured' = code === 'unconfigured' || code === 'timeout' ? code : 'error'
+  return { ok: false as const, reason, code }
+}
 
 /** `useDailyBudget`: true for the comparison run and staff test quotes, false for live checkout. */
 export function dutifyDutyProvider(options: { useDailyBudget: boolean }, deps: DutifyProviderDeps = {}): DutyProvider {
