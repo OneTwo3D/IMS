@@ -54,7 +54,7 @@ async function openRig() {
 type Rig = Awaited<ReturnType<typeof openRig>>
 
 /** An order of 3 kits (and, with `looseC1`, a separate line of that many C1), allocated, shipped and journaled by the app. */
-async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean } = {}) {
+async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean; spare?: number; returnToMain?: boolean } = {}) {
   const { Prisma, db } = rig
   const D = (v: string | number) => new Prisma.Decimal(String(v))
   const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
@@ -70,8 +70,10 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
     return product.id
   }
   const loose = options.looseC1 ?? 0
-  const c1 = await component('C1', 2, KITS + loose)
-  const c2 = await component('C2', 1, KITS * 2)
+  const spare = options.spare ?? 0
+  const c1 = await component('C1', 2, KITS + loose + spare)
+  const c2 = await component('C2', 1, KITS * 2 + spare)
+  const returnWarehouseId = options.returnToMain ? main.id : returns.id
   const kit = await db.product.create({
     data: { sku: `KIT-${suffix}`, name: 'kit', type: 'KIT', productComponents: { create: [{ componentId: c1, qty: D(1) }, { componentId: c2, qty: D(2) }] } },
     select: { id: true },
@@ -111,7 +113,7 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
   const request = (items: Item[], settings: typeof accountingSettings = accountingSettings, dialog = false) => rig.createSalesOrderRefund(db, {
     orderId: order.id,
     lines: items.map((item) => ({ lineId: item.lineId, productId: item.productId, description: 'kit test', qty: item.qty, totalBase: item.qty * 10 })),
-    reason: 'Customer return', creditNotePrefix: `KT${suffix.slice(0, 6)}-`, returnWarehouseId: returns.id, externalRefundId: dialog ? undefined : ++externalRefundId,
+    reason: 'Customer return', creditNotePrefix: `KT${suffix.slice(0, 6)}-`, returnWarehouseId, externalRefundId: dialog ? undefined : ++externalRefundId,
     accountingSettings: settings, activeAccountingConnector: 'xero',
   })
   const refund = async (items: Item[]) => {
@@ -155,7 +157,32 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
     }]
   }))) as Record<'c1' | 'c2', { movements: number; moved: number; movedValue: number; level: number; layerQty: number; layerValue: number }>
 
+  const extraOrderIds: string[] = []
+  /** Another order for the same component, allocated and packed in the main warehouse; the returned function ships it. */
+  const packedOrder = async (productId: string) => {
+    const other = await db.salesOrder.create({
+      data: {
+        orderNumber: `KD-${randomUUID().slice(0, 8)}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: D(1),
+        subtotalForeign: D(10), totalForeign: D(10), subtotalBase: D(10), taxBase: D(0), totalBase: D(10), paidAt: new Date(),
+        lines: { create: [line(productId, 1)] },
+      },
+      select: { id: true },
+    })
+    extraOrderIds.push(other.id)
+    assert.equal((await rig.allocateSalesOrder(db, { orderId: other.id })).success, true)
+    const { createdShipments } = await rig.confirmSalesOrderShipments(db, other.id)
+    for (const targetStatus of ['PICKING', 'PACKED']) assert.equal((await rig.transitionShipmentStatus(db, { shipmentId: createdShipments[0]!.id, targetStatus })).success, true)
+    return () => rig.transitionShipmentStatus(db, { shipmentId: createdShipments[0]!.id, targetStatus: 'SHIPPED' })
+  }
+
   const clean = async () => {
+    for (const id of extraOrderIds) {
+      await db.shipmentLine.deleteMany({ where: { shipment: { orderId: id } } }).catch(() => {})
+      await db.shipment.deleteMany({ where: { orderId: id } }).catch(() => {})
+      await db.orderAllocation.deleteMany({ where: { orderId: id } }).catch(() => {})
+      await db.salesOrderLine.deleteMany({ where: { orderId: id } }).catch(() => {})
+      await db.salesOrder.delete({ where: { id } }).catch(() => {})
+    }
     const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })).map((r) => r.id)
     await db.accountingSyncLog.deleteMany({ where: { OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: { in: refundIds } }] } }).catch(() => {})
     await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
@@ -185,7 +212,7 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
     for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
   }
 
-  return { rig, db, orderId: order.id, returnsId: returns.id, c1, c2, kitLineId, looseLineId, kitId: kit.id, request, refund, refundFailingStaging, debited, returned, clean }
+  return { rig, db, orderId: order.id, returnsId: returns.id, c1, c2, kitLineId, looseLineId, kitId: kit.id, request, packedOrder, mainId: main.id, refund, refundFailingStaging, debited, returned, clean }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
 
@@ -519,4 +546,44 @@ for (const recorded of [false, true]) {
       assert.deepEqual(await arrivedOnly(s), before)
     })
   })
+}
+
+/** Staging sleeps where it writes the refund line's cost snapshot: after it has taken its locks, before it restocks. */
+async function pausingStaging(s: Scenario, ms: number, body: (paused: () => Promise<void>) => Promise<void>) {
+  await s.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION test_pause_staging() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(${ms / 1000}); RETURN NEW; END $$`)
+  await s.db.$executeRawUnsafe('CREATE TRIGGER test_pause_staging BEFORE UPDATE OF "costLayerSnapshot" ON sales_order_refund_lines FOR EACH ROW EXECUTE FUNCTION test_pause_staging()')
+  try {
+    await body(async () => {
+      for (let i = 0; i < 400; i += 1) {
+        const rows = await s.db.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event = 'PgSleep'`
+        if (rows[0].n > 0) return
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      assert.fail('PRECONDITION: staging reached the pause')
+    })
+  } finally {
+    await s.db.$executeRawUnsafe('DROP TRIGGER test_pause_staging ON sales_order_refund_lines')
+    await s.db.$executeRawUnsafe('DROP FUNCTION test_pause_staging()')
+  }
+}
+
+// The deadlock detector runs after one second: the shorter pause makes the dispatch its victim without the lock order, the longer one the refund.
+for (const ms of [500, 1600]) {
+  for (const path of ['first attempt', 'retry'] as const) {
+    test(`a dispatch from the return warehouse during a refund's ${path} (${ms} ms in staging) waits for it: both succeed`, { skip }, async () => {
+      await withOrder({ spare: 5, returnToMain: true }, async (s) => {
+        const ship = await s.packedOrder(s.c1)
+        const retryId = path === 'retry' ? await s.refundFailingStaging([kitItem(s, KITS)]) : null
+        await pausingStaging(s, ms, async (paused) => {
+          const refunding = retryId ? retryOf(s, retryId) : s.request([kitItem(s, KITS)])
+          await paused()
+          const [refunded, shipped] = await Promise.all([refunding, ship()])
+          assert.equal(shipped.success, true, `dispatch (${JSON.stringify(shipped)})`)
+          assert.equal(refunded.success, true, JSON.stringify(refunded))
+          if (refunded.success && 'accountingWarning' in refunded) assert.equal(refunded.accountingWarning, undefined)
+        })
+        assert.equal(await s.db.stockMovement.count({ where: { productId: { in: [s.c1, s.c2] }, type: 'RETURN_INBOUND', toWarehouseId: s.mainId } }), 2)
+      })
+    })
+  }
 }

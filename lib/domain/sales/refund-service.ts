@@ -11,7 +11,7 @@ import type { AccountingSettings } from '@/lib/accounting'
 import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase } from '@/lib/currencies/stored-document-rate'
-import { copyCostLayerSourceLinesProportionally } from '@/lib/cost-layers'
+import { copyCostLayerSourceLinesProportionally, lockStockLevelRow } from '@/lib/cost-layers'
 import {
   parseCostLayerSnapshot,
   recordedPostedBasis,
@@ -108,7 +108,7 @@ import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
-import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { lockSalesOrder, lockStockLevels } from '@/lib/domain/sales/allocation-service'
 
 export const REFUND_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 export { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
@@ -573,6 +573,24 @@ async function lockCostLayers(
   await tx.$queryRaw(
     Prisma.sql`SELECT id FROM "cost_layers" WHERE id IN (${Prisma.join(ids)}) FOR UPDATE`,
   )
+}
+
+/**
+ * The return warehouse's stock rows are locked BEFORE any cost layer, in productId order: the order dispatch and transfers use (order, then
+ * stock levels, then layers). A product the refund restocks gets its row created so it can be locked; another of the order's products is
+ * only locked where it already has one.
+ */
+async function lockReturnStockLevels(
+  tx: Prisma.TransactionClient,
+  warehouseId: string,
+  restockRows: ReadonlyArray<RefundReturnRow>,
+  orderProductIds: ReadonlyArray<string>,
+): Promise<void> {
+  const restocked = new Set(restockRows.map((row) => row.productId))
+  for (const productId of [...new Set([...restocked, ...orderProductIds])].sort()) {
+    if (restocked.has(productId)) await lockStockLevelRow(tx, productId, warehouseId)
+    else await lockStockLevels(tx, [productId], [warehouseId])
+  }
 }
 
 function aggregateRefundReturnRows(
@@ -1927,6 +1945,8 @@ async function stageRefundAccountingReversals(
     refundId: string
     refundLines: CreatedRefundLine[]
     returnWarehouseId?: string
+    /** The rows the restock that follows in this transaction is expected to book: their return-warehouse stock rows are locked first. */
+    restockRows?: ReadonlyArray<RefundReturnRow>
     accountingSettings: AccountingSettings
     so: {
       unearnedRevenueAmount: Prisma.Decimal | number | string | null
@@ -2169,6 +2189,9 @@ async function stageRefundAccountingReversals(
         ))
       )),
     ]))
+    if (params.returnWarehouseId && !params.returnInTransit) {
+      await lockReturnStockLevels(tx, params.returnWarehouseId, params.restockRows ?? [], (orderAccounting?.shipments ?? []).flatMap((shipment) => shipment.lines.map((line) => line.productId)))
+    }
     await lockCostLayers(tx, referencedCostLayerIds)
     const referencedCostLayers = referencedCostLayerIds.length > 0
       ? await tx.costLayer.findMany({
@@ -6624,6 +6647,7 @@ export async function createSalesOrderRefund(
       // ---------------------------------------------------------------------------------------
       const staged = await runInTransaction(client, async (tx) => {
         const result = await stageRefundAccountingReversals(tx, {
+          restockRows: txResult.fallbackReturnRows,
           orderId: input.orderId,
           orderRef: refundOrderRef,
           refundId: txResult.createdRefund.id,
@@ -7389,6 +7413,7 @@ export async function retrySalesOrderRefundAccounting(
       // A restock made late: the warehouse may have put the goods back since. If it restocked all of them, adopt those arrivals as
       // creation does (no second stock-in, no COGS reversal of our own); if only some, refuse rather than count any twice.
       let returnWarehouseId = refund.returnWarehouseId ?? undefined
+      let restockRows: RefundReturnRow[] = []
       if (await refundRestockIsOwed(tx, refund)) {
         let owedRows: RefundReturnRow[] = []
         try {
@@ -7404,7 +7429,7 @@ export async function retrySalesOrderRefundAccounting(
           returnWarehouseId = undefined
         } else if (await warehouseRestockedAny(tx, refund.orderId, owedRows)) {
           return { success: false, error: LATE_RESTOCK_ARRIVAL_REFUSAL }
-        }
+        } else restockRows = owedRows
       }
       const staged = await stageRefundAccountingReversals(tx, {
         orderId: refund.orderId,
@@ -7412,6 +7437,7 @@ export async function retrySalesOrderRefundAccounting(
         refundId: refund.id,
         refundLines,
         returnWarehouseId,
+        restockRows,
         returnInTransit: refund.returnInTransit,
         accountingSettings: input.accountingSettings,
         so: refund.order,
