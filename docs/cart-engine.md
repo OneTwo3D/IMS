@@ -431,6 +431,29 @@ Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fe
 - **An alarm on `stopped`** has to allow for `shop_unreadable` while the shop is well (a few orders that always fail to read, alone in the queue).
 - **The queue read** (orders not yet compared) is not indexed on the shop's creation date: it scans the orders table, about 13 ms at 200,000 orders.
 
+## The report and the go/no-go count
+
+**Sales → Cart comparison** (`/sales/cart-comparison`; the help article is `help-docs/cart-comparison.md`). Its actions (`app/actions/cart-comparison.ts`) check the permission `sales`, then the switch `cart_engine_enabled` (off or unreadable is "not found"). All three only read.
+
+- `getCartComparisonSummary`: the count and the lists (`comparison/report.ts`). It reads the rows of the window, the last failure of each kind and the first LIVE row; never a trace or an amount. No shop read.
+- `getCartComparisonOrder`: the rows of one order with their parts and trace.
+- `checkCartShopSettings`: run by a button only. GET reads of the shop's currency markups and free shipping methods, held against `cart_currency_surcharges` and `cart_free_shipping_methods`. A source that does not answer, or an answer without a currency, is "could not be read". Methods only in the IMS setting are not reported.
+
+**The count** (`comparison/gate.ts`, `evaluateGate`, pure). The window is the last 30 London days, today included. A LIVE row stands on the day its order was created, a REPLAY row on the day it was compared. Trade accounts and SKIPPED rows are never a failure and are not counted.
+
+- **Clean days:** the days after the last failure up to and including today; with no failure, the days from the day of the first LIVE row (compared, skipped or trade) to today; 0 without a LIVE row. 30 are needed.
+- **Orders needed:** 20 LIVE orders each in `GB`, `EU_PRIVATE` and `US`; 20 distinct orders each, LIVE or REPLAY, in `EU_BUSINESS`, `CH` and `NO`. `OTHER` needs none.
+- **Waiting:** linked WooCommerce orders created at or after `cart_comparison_started_at` with no LIVE row, the same selection as the run's, older than 48 hours, block. Without the setting nothing is waiting; a value that cannot be read, or lies ahead, blocks by itself. Where the setting is removed while LIVE rows exist, orders not yet compared no longer show as waiting.
+- **Surcharge:** a currency blocks where its latest compared LIVE row of the window (by comparison time; of one run, any) says that the surcharge used was not the shop's markup.
+- **Given up** (`not_comparable_*`) orders of the window are counted and shown, and do not block.
+- `ready` is information for the owner. Nothing reads it to switch anything on.
+
+**Limits of the count.**
+
+- A LIVE row is final, so it may come from an older engine version than the one running.
+- A replayed order's failure disappears when a later replay of it passes, and the clean days then count as if it had not been.
+- A surcharge difference with no later LIVE order in that currency leaves the count after 30 days without having been put right.
+
 ## The staff test quote
 
 **Sales → Cart test quote** (`/sales/cart-quote`; the help article is `help-docs/cart-test-quote.md`). `runTestQuote` (`app/actions/cart-quote-test.ts`) checks, in this order, the permission `sales.create`, the switch `cart_engine_enabled` (off is "not found"), and the request against a strict schema (unknown keys refused; at most 200 lines and 20 codes, quantities whole numbers from 1 to 100000). It then calls `runCartTestQuote` (`lib/domain/cart/test-quote.ts`). It stores no basket, quote or address and writes no log entry (live providers save their day's counts, and Dutify's answers for a day), and what it throws says nothing of the request or a cause.
@@ -450,5 +473,5 @@ Both are off by default, set with `npm run settings:set`, and need the administr
 
 | Setting | Effect |
 |---|---|
-| `cart_engine_enabled` | Switches the cart engine on: the staff test quote page and its menu link appear |
+| `cart_engine_enabled` | Switches the cart engine on: the staff test quote and cart comparison pages and their menu links appear |
 | `cart_comparison_enabled` | Switches on the comparison of its quotes with shop orders; needs the engine switch on |

@@ -23,6 +23,7 @@ const HELP_DOCS = [
   { slug: 'purchasing', title: 'Purchasing' },
   { slug: 'sales', title: 'Sales Orders' },
   { slug: 'cart-test-quote', title: 'Cart test quote' },
+  { slug: 'cart-comparison', title: 'Cart comparison' },
   { slug: 'customers', title: 'Customers' },
   { slug: 'manufacturing', title: 'Manufacturing' },
   { slug: 'warehouse', title: 'Warehouse' },

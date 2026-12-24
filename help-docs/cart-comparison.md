@@ -1,0 +1,44 @@
+# Cart comparison
+
+**Sales → Cart comparison** shows how the prices of the new cart engine compare with real orders of the shop, and how far the engine is from being ready to use. It is for judging the engine while it is being built.
+
+The page is **off by default**. It exists only while the cart engine is switched on (an administrator setting, `cart_engine_enabled`), for people who may see sales orders. While it is off there is no menu link and the address answers "not found".
+
+The page only reads. It starts no comparison, marks no failure as dealt with and resets no count. The orders are compared by the hourly job `cart-comparison` or by an administrator's command, both switched off until `cart_comparison_enabled` is on. No name, address, e-mail address or coupon code is shown.
+
+## Words used on the page
+
+- **New order (live):** an order placed after the comparison started, compared once, with the engine as it was at that time. The result is not worked out again.
+- **Replayed order:** an older order, priced again with its own prices and shipping. Replaying it again replaces the earlier result.
+- **Same amounts:** lines, discounts, shipping, duty, fees, VAT and total are equal to the penny.
+- **Passed:** the amounts differ, and a price, discount rule or coupon has changed since the order. With the order's own prices and discounts the engine gets the same amounts.
+- **Failed:** the amounts differ and nothing explains it as a change since the order.
+- **Not compared:** the order cannot be compared, for the reason shown. It counts neither way.
+
+## Ready or not ready
+
+The count looks at the last 30 days (London days, today included). It reads **Ready** only when all of these hold:
+
+- 30 days in a row without a failure. A new order counts on the day it was placed, a replayed order on the day it was replayed. The days before the first compared new order do not count.
+- At least 20 live orders each for the United Kingdom, EU private customers and the United States.
+- At least 20 orders each, new or replayed, for EU business customers, Switzerland and Norway. An order compared both ways counts once.
+- No order has waited more than two days to be compared.
+- The currency surcharge setting of this system agrees with the currency plugin of the shop in the latest compared new order of each currency.
+
+What is not met is listed under the heading. Orders of trade accounts are shown separately and are not counted. New orders that were given up after seven days (for example because a provider did not answer) are counted on the page and do not stop the result from reading **Ready**.
+
+**Ready** is information only. Nothing is switched on by it.
+
+## Limits
+
+- A new order's result stays as it is, even when a later version of the engine would price the order differently.
+- A replayed order's failure disappears when a later replay of the same order passes.
+- A surcharge difference leaves the list after 30 days even when no later order in that currency was compared.
+
+## What else the page shows
+
+- **Match rate** for new and for replayed orders, never rounded up.
+- **Differences by cause**, failures first.
+- **Failing orders.** The order number opens the comparison of that order: the amounts of WooCommerce and of this system for each part, and how this system worked them out. From there a link opens the sales order. At most 200 orders are listed; the page says how many there are.
+- **Currencies and prices:** orders where this system holds another exchange rate than the order, the surcharge used per currency beside the shop's markup, and products with a fixed price in another currency.
+- **Shop settings now.** The button **Check the shop settings now** reads the shop's surcharges and free shipping methods and shows where the settings here differ. Nothing is changed. Where the shop does not answer, it reads **could not be read**, which does not mean that there is no difference. Free shipping methods that exist only in the setting here are not listed.
