@@ -201,6 +201,12 @@ export const FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY = 918_274_801
  * Every single-bigint domain above, for the uniqueness test. A new lock MUST be
  * declared here — the test fails on any module that writes its own key literal.
  */
+/**
+ * THE CART COMPARISON's single-runner lock: held (session, TRY form, pinned connection) by the hourly job and by `npm run cart:compare` for the
+ * whole run, so two runs do not ask the providers (one of them billed) about the same orders. Its own domain.
+ */
+export const CART_COMPARISON_LOCK_KEY = 918_274_901
+
 export const SINGLE_KEY_ADVISORY_LOCKS = {
   ACCOUNTING_WRITE_LOCK_KEY,
   PAYMENT_WRITE_LOCK_KEY,
@@ -215,6 +221,7 @@ export const SINGLE_KEY_ADVISORY_LOCKS = {
   INVARIANT_WARNING_BASELINE_LOCK_KEY,
   INVENTORY_SNAPSHOT_FLOOR_LOCK_KEY,
   FIRST_LOAD_WMS_ARCHIVE_LOCK_KEY,
+  CART_COMPARISON_LOCK_KEY,
 } as const
 
 /**

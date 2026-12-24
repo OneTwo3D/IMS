@@ -30,6 +30,13 @@ export type CronFieldDeclaration = {
 
 export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = {
   'account-balance-snapshot': { consumed: ['errors'] },
+  'cart-comparison': {
+    consumed: ['errors', 'aborted', 'missing'],
+    breakdownOf: { errorsBy: 'errors' },
+    ignored: { failed: 'how many orders the engine priced differently from the shop: the comparison\'s finding, stored row by row, not a failure of the run' },
+    probes: { '*': { stopped: null }, errors: { errors: 1 } },
+    skipState: { skipped: 'switch_off' },
+  },
   'accounting-daily-batch': { consumed: ['errors'], skipState: { skipped: true, reason: 'x' } },
   'accounting-fx-revaluation': {
     skipState: { success: true, skipped: true, reason: 'x' },

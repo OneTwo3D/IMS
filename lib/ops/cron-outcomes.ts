@@ -1,3 +1,5 @@
+import type { CartComparisonJobResult } from '@/lib/domain/cart/comparison/job'
+import type { ComparisonSummary } from '@/lib/domain/cart/comparison/run'
 import type { WmsOrderReconcileResult } from '@/lib/domain/wms/order-reconcile-sweep'
 import type { WmsOrderPushSweepResult } from '@/lib/domain/wms/order-push-sweep'
 import type { WmsOrderStatusSweepResult } from '@/lib/domain/wms/order-status-sweep'
@@ -156,11 +158,17 @@ type ReconciliationPackCronResult = {
   sequence: Ret<typeof runScheduledReconciliationPack>['record']['sequence']
   recorded: boolean
 }
+type CartComparisonCronResult = CartComparisonJobResult | { aborted: 'run_failed' }
 type InvoiceDocumentsCronResult = Ret<typeof runInvoiceDocumentSweep> & { health: Ret<typeof getInvoiceDocumentHealth> }
 type XeroChartSyncCronResult = Ret<typeof syncChartOfAccounts> | Skip
 type WritersCheckCronResult = Ret<typeof runWritersCheckRecord>
 
 export const cronOutcomes = {
+  // a skip by design (`skipped` as text); aborted: the run threw; stopped (a budget, a key or setting named in `missing`, a shop or provider that cannot be reached) or errors: a failed run. `failed` counts orders judged a difference, which is data
+  'cart-comparison': (r: CartComparisonCronResult) => {
+    const run = r as Partial<ComparisonSummary>
+    return from(r, 'aborted' in r || (run.stopped ?? null) !== null || (run.errors ?? 0) > 0 || run.missing !== undefined ? 'failed' : null)
+  },
   // errors: string[] (a vendor read that failed)
   'account-balance-snapshot': (r: Ret<typeof syncAccountingAccountBalanceSnapshots>) => from(r, structural(r)),
   // errors: string[]

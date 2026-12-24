@@ -582,6 +582,7 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/wms-order-status` | Refresh cached WMS order statuses that power the sales-list status chips | Every 15 min | Off |
 | `/api/cron/wms-order-reconcile` | Daily order-level check of IMS against the WMS (orders never pushed, deleted in the WMS, cancelled but still active there) | Daily at 05:30 | Off |
 | `/api/cron/wms-watchdog` | Hourly checks for purchase-order receipts overdue with no warehouse booking, and warehouse bindings whose stock sync went quiet; alerts administrators once per breach | Hourly (at :15) | On |
+| `/api/cron/cart-comparison` | Price new store orders with the cart engine and record how the amounts differ. For testing the engine; does nothing unless the cart engine and its comparison are both switched on, which they are not | Hourly (at :17) | Off |
 | `/api/cron/email-outbox` | Send queued emails | Hourly | Not in the Scheduler list; schedule it from the server's own cron |
 | `/api/cron/hs-classify` | Background HS-code classification sweep | Every 15-30 min | Not in the Scheduler list; schedule it from the server's own cron |
 

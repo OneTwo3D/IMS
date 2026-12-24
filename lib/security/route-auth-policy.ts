@@ -227,6 +227,10 @@ export const apiRouteAuthPolicy = {
     access: 'admin-fresh',
     reason: 'Remote backup upload is restricted through requireApiFreshAdmin.',
   },
+  '/api/cron/cart-comparison': {
+    access: 'cron-secret',
+    reason: 'Cron endpoint guarded by verifyCron.',
+  },
   '/api/cron/accounting-daily-batch': {
     access: 'cron-secret',
     reason: 'Cron endpoint guarded by verifyCron.',

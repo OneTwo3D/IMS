@@ -84,6 +84,10 @@ const valueSetting = (key: string, defaultValue: string, valueRule: string, pars
   key, kind: 'value', allowed: [], defaultValue, valueRule, parse, adminOnly: true, noScreen: true,
 })
 
+const roleSlugs = (raw: string) => {
+  const roles = raw.split(',').map((role) => role.trim()).filter(Boolean)
+  return roles.every((role) => /^[a-z0-9_-]{1,64}$/i.test(role)) ? roles.join(',') : null
+}
 const wholeBetween = (min: number, max: number) => (raw: string) => (/^\d{1,9}$/.test(raw) && Number(raw) >= min && Number(raw) <= max ? raw : null)
 const callCount = (key: string, defaultValue: string) => valueSetting(key, defaultValue, 'a whole number from 0 to 999999999', wholeBetween(0, 999_999_999))
 const timeLimit = (key: string, defaultValue: string, min: number, max: number) =>
@@ -193,6 +197,8 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   jsonSetting('cart_free_shipping_methods', '[]', 'a JSON array of free shipping methods, each with id ("free_shipping:<number>"), labels (en, de, fr, es), courierKey (text or null), countries, requires (none, coupon, min_amount, either or both), minAmount (text, or null where no minimum is needed) and ignoreDiscounts, with no id or country in two methods (see docs/cart-engine.md)'),
   // The plain settings of the cart engine's shipping and duty providers (lib/domain/cart/, lib/connectors/calcurates/, lib/connectors/dutify/).
   // ADMIN: they change what a basket costs and what the providers bill. Literals, held equal to the readers' keys by tests.
+  valueSetting('cart_comparison_max_orders_per_run', '25', 'a whole number from 1 to 200', wholeBetween(1, 200)),
+  valueSetting('cart_comparison_trade_roles', '', 'WordPress role slugs separated by commas, or empty for none', roleSlugs),
   jsonSetting('cart_eu_fee_settings', 'none: not set, and the comparison run is then refused', 'a JSON object of the EU customs fee settings: dutyPerUnit, uhfPerUnit, thresholdEur and dutyFallbackPercent as text, hsDigits as a whole number, dutyEnabled, uhfEnabled, chargeUncoded and dutyFeeLineTaxable as true or false, uhfOverThreshold as "wclc" or "dutify", uhfEffective as an ISO date; {} states that the built-in values apply (see docs/cart-engine.md)'),
   timeLimit('cart_shipping_timeout_ms', '10000', 1, 60_000),
   callCount('cart_shipping_daily_call_budget', '50'),

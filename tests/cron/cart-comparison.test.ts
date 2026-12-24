@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+
+process.env.CRON_SECRET = 'test-cron-secret-0123456789abcdef0123456789abcdef'
+
+const state = { enabled: true, locked: false, released: 0, ports: 0, runs: [] as unknown[], stored: null as string | null, throws: false }
+const SUMMARY = { compared: 1, matched: 1, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, errorsBy: { read: 0, catalogue: 0, quote: 0, save: 0 }, gaveUp: 0, outOfRegion: 0, more: false, stopped: null }
+
+mock.module('@/lib/cron-rate-limit', { namedExports: { enforceCronRateLimit: async () => null, CRON_RATE_LIMIT_FIFTEEN_MINUTE_MAX: 1 } })
+mock.module('@/lib/maintenance-mode', { namedExports: { getMaintenanceModeResponse: async () => null } })
+mock.module('@/lib/activity-log', { namedExports: { logActivity: async () => {} } })
+mock.module('@/lib/domain/cart/settings', { namedExports: { isCartComparisonEnabled: async () => state.enabled } })
+mock.module('@/lib/settings-store', { namedExports: { getSettingValue: async () => state.stored } })
+mock.module('@/lib/db/pinned-advisory-lock', {
+  namedExports: { acquirePinnedAdvisoryLockOrNull: async () => (state.locked ? null : { release: async () => { state.released++ } }) },
+})
+mock.module('@/lib/domain/cart/comparison/live-ports', { namedExports: { comparisonLivePorts: () => { state.ports++; return { id: 'ports' } } } })
+mock.module('@/lib/domain/cart/comparison/run', {
+  namedExports: {
+    runCartComparison: async (ports: unknown, options: unknown) => {
+      if (state.throws) throw new Error('Quillfeather at 1 Secretive Lane')
+      state.runs.push({ ports, options })
+      return SUMMARY
+    },
+  },
+})
+
+const load = async () => (await import('@/app/api/cron/cart-comparison/route')).GET
+const request = (auth = `Bearer ${process.env.CRON_SECRET}`) => new Request('http://ims.example.invalid/api/cron/cart-comparison', { headers: { authorization: auth } })
+const reset = () => Object.assign(state, { enabled: true, locked: false, released: 0, ports: 0, runs: [], stored: null, throws: false })
+const call = async () => {
+  const response = await (await load())(request())
+  return { status: response.status, body: await response.json() }
+}
+
+test('the route refuses without the cron secret', async () => {
+  reset()
+  assert.equal((await (await load())(request('Bearer nope'))).status, 401)
+  assert.deepEqual([state.ports, state.runs.length], [0, 0])
+})
+
+test("with either switch off it answers { skipped: 'switch_off' } and calls no port", async () => {
+  reset()
+  state.enabled = false
+  assert.deepEqual(await call(), { status: 200, body: { skipped: 'switch_off' } })
+  assert.deepEqual([state.ports, state.runs.length, state.released], [0, 0, 0])
+})
+
+test('with both on it runs a LIVE comparison under the lock, with the stored cap', async () => {
+  reset()
+  assert.deepEqual(await call(), { status: 200, body: SUMMARY })
+  const { options, ports } = state.runs[0] as { options: { kind: string; maxOrders: number; now: Date }; ports: unknown }
+  assert.deepEqual([options.kind, options.maxOrders, options.now instanceof Date, ports], ['LIVE', 25, true, { id: 'ports' }])
+  assert.equal(state.released, 1)
+  state.stored = '7'
+  await call()
+  assert.equal((state.runs[1] as { options: { maxOrders: number } }).options.maxOrders, 7)
+})
+
+test('a run already going answers skipped and calls no port', async () => {
+  reset()
+  state.locked = true
+  assert.deepEqual(await call(), { status: 200, body: { skipped: 'already_running' } })
+  assert.deepEqual([state.ports, state.runs.length], [0, 0])
+})
+
+test('a run that throws is a failed run whose answer holds no error text, and the lock is let go', async () => {
+  reset()
+  state.throws = true
+  assert.deepEqual(await call(), { status: 500, body: { aborted: 'run_failed' } })
+  assert.equal(state.released, 1)
+})
+
+test('the outcome: stopped, unconfigured and errors fail; a skip is skipped; the rest is ok', async () => {
+  const { cronOutcome } = await import('@/lib/ops/cron-outcomes')
+  const of = (result: object) => cronOutcome('cart-comparison', result as never)
+  assert.equal(of(SUMMARY), 'ok')
+  assert.equal(of({ ...SUMMARY, failed: 3, notCompared: 2 }), 'ok', 'an order judged a failure is data, not a failed run')
+  assert.equal(of({ ...SUMMARY, errors: 1 }), 'failed')
+  assert.equal(of({ ...SUMMARY, stopped: 'budget_spent' }), 'failed')
+  assert.equal(of({ ...SUMMARY, stopped: 'unconfigured', missing: 'dutify_api_key' }), 'failed')
+  assert.equal(of({ aborted: 'run_failed' }), 'failed')
+  assert.equal(of({ skipped: 'switch_off' }), 'skipped')
+  assert.equal(of({ skipped: 'already_running' }), 'skipped')
+})
+
+test('the job is registered off, hourly at :17', async () => {
+  await import('@/lib/cron-jobs')
+  const { getAllCronJobs } = await import('@/lib/cron-registry')
+  const job = getAllCronJobs().find((entry) => entry.slug === 'cart-comparison')
+  assert.deepEqual(job && [job.settingKey, job.module, job.moduleLabel, job.defaultSchedule, job.defaultEnabled], ['cart_comparison', 'cart', 'Cart engine', '17 * * * *', false])
+})
