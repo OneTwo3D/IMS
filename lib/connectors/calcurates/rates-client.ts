@@ -9,6 +9,7 @@
  * budget BEFORE it is sent, so a failed call counts too; live checkout is not budgeted.
  */
 
+import { CART_ROWS, takeBudgetedCall } from '@/lib/connectors/daily-call-counter'
 import { connectorFetch } from '@/lib/security/connector-fetch'
 
 export const CALCURATES_DEFAULT_BASE_URL = 'https://api.calcurates.com'
@@ -19,8 +20,7 @@ export const CALCURATES_BASE_URL_SETTING = 'calcurates_base_url'
 export const SHIPPING_BUDGET_SETTING = 'cart_shipping_daily_call_budget'
 const DEFAULT_DAILY_BUDGET = 50
 /** The counter of one UTC day is the settings row of this prefix and the date. */
-export const SHIPPING_CALLS_PREFIX = 'cart_shipping_calls:'
-const KEPT_DAYS = 7
+export const SHIPPING_CALLS_PREFIX = CART_ROWS.shippingCalls
 
 export type CalcuratesFailureCode = 'unconfigured' | 'timeout' | `http_${number}` | 'unreachable' | 'unreadable' | 'budget_spent'
 export type CalcuratesRatesResult = { ok: true; data: unknown } | { ok: false; code: CalcuratesFailureCode }
@@ -40,32 +40,9 @@ async function storedConfig(): Promise<{ key: string; baseUrl: string }> {
   }
 }
 
-const dayKey = (date: Date): string => `${SHIPPING_CALLS_PREFIX}${date.toISOString().slice(0, 10)}`
-const whole = (value: string): number | null => (/^\d{1,9}$/.test(value) ? Number(value) : null)
-
-/**
- * Counts one call against the day's budget, or refuses it. One at a time (advisory lock held to the end of the transaction), so two callers
- * at one below the budget cannot both go. A budget that is set but is not a whole number is 0; a counter that cannot be read is spent.
- */
+/** Counts one call against the day's budget of Calcurates calls, or refuses it (lib/connectors/daily-call-counter.ts). */
 export async function takeDailyCall(now: Date = new Date(), lockTimeoutMs?: number): Promise<boolean> {
-  const { db } = await import('@/lib/db')
-  return db.$transaction(async (tx) => {
-    // A caller with a time limit does not wait for the lock past it.
-    if (lockTimeoutMs !== undefined) await tx.$executeRaw`SELECT set_config('lock_timeout', ${String(Math.max(1, Math.ceil(lockTimeoutMs)))}, true)`
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${SHIPPING_CALLS_PREFIX}))`
-    const set = await tx.setting.findUnique({ where: { key: SHIPPING_BUDGET_SETTING } })
-    const budget = set ? whole(set.value) ?? 0 : DEFAULT_DAILY_BUDGET
-    const key = dayKey(now)
-    const row = await tx.setting.findUnique({ where: { key } })
-    const used = row ? whole(row.value) : 0
-    await tx.setting.deleteMany({
-      where: { key: { startsWith: SHIPPING_CALLS_PREFIX, lt: dayKey(new Date(now.getTime() - KEPT_DAYS * 86_400_000)) } },
-    })
-    if (used === null || used >= budget) return false
-    const value = String(used + 1)
-    await tx.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
-    return true
-  })
+  return takeBudgetedCall({ prefix: SHIPPING_CALLS_PREFIX, budgetSetting: SHIPPING_BUDGET_SETTING, defaultBudget: DEFAULT_DAILY_BUDGET, now, lockTimeoutMs })
 }
 
 /** The address the key is sent to: https only. */

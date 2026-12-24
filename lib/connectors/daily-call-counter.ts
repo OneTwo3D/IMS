@@ -1,0 +1,91 @@
+/**
+ * THE DAILY COUNTERS OF THE CART ENGINE'S PROVIDER CALLS (Calcurates, Dutify), and the removal of the engine's old rows. Both are rows of the
+ * settings table: the counter of one UTC day is the row of its prefix and the date.
+ *
+ * A call is counted BEFORE it is sent, so a failed call counts too. Counting of one prefix goes one at a time (advisory lock held to the end of
+ * the transaction), so two callers at one below a budget cannot both go.
+ *
+ * The database client is loaded inside the functions: a connector whose tests pass their own counter must not load it.
+ */
+
+import type { Prisma } from '@/app/generated/prisma/client'
+
+export const CART_ROWS = {
+  shippingCalls: 'cart_shipping_calls:',
+  dutyCalls: 'cart_duty_calls:',
+  dutyLiveCalls: 'cart_duty_live_calls:',
+  dutyCache: 'cart_duty_cache:',
+} as const
+
+export type CounterPrefix = typeof CART_ROWS.shippingCalls | typeof CART_ROWS.dutyCalls | typeof CART_ROWS.dutyLiveCalls
+
+const KEPT_DAYS = 7
+const dayOf = (date: Date): string => date.toISOString().slice(0, 10)
+/** A count or a budget as stored: a whole number, else null. */
+export const wholeNumber = (value: string): number | null => (/^\d{1,9}$/.test(value) ? Number(value) : null)
+
+type SettingClient = Pick<Prisma.TransactionClient, 'setting'>
+
+/**
+ * Removes the engine's rows that are more than 7 days old: a counter by the date in its name, a cached duty answer by when it was written. The
+ * prefixes are compared here, not only in the query: `_` in a LIKE pattern matches any character.
+ */
+export async function pruneCartRows(client: SettingClient, now: Date): Promise<void> {
+  const prefixes: string[] = Object.values(CART_ROWS)
+  const cutoff = new Date(now.getTime() - KEPT_DAYS * 86_400_000)
+  const rows = await client.setting.findMany({ where: { OR: prefixes.map((startsWith) => ({ key: { startsWith } })) }, select: { key: true, updatedAt: true } })
+  const old = rows.filter(({ key, updatedAt }) => {
+    const prefix = prefixes.find((candidate) => key.startsWith(candidate))
+    if (prefix === undefined) return false
+    return prefix === CART_ROWS.dutyCache ? updatedAt < cutoff : key.slice(prefix.length) < dayOf(cutoff)
+  })
+  if (old.length > 0) await client.setting.deleteMany({ where: { key: { in: old.map((row) => row.key) } } })
+}
+
+/** Runs `work` on the day's counter of `prefix`, one caller at a time. `lockTimeoutMs`: a caller with a time limit does not wait for the lock past it. */
+async function onCounter<T>(
+  prefix: CounterPrefix,
+  now: Date,
+  lockTimeoutMs: number | undefined,
+  work: (tx: Prisma.TransactionClient, key: string, used: string | null) => Promise<T>,
+): Promise<T> {
+  const { db } = await import('@/lib/db')
+  return db.$transaction(async (tx) => {
+    if (lockTimeoutMs !== undefined) await tx.$executeRaw`SELECT set_config('lock_timeout', ${String(Math.max(1, Math.ceil(lockTimeoutMs)))}, true)`
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${prefix}))`
+    const key = `${prefix}${dayOf(now)}`
+    const row = await tx.setting.findUnique({ where: { key } })
+    await pruneCartRows(tx, now)
+    return work(tx, key, row?.value ?? null)
+  })
+}
+
+const write = (tx: SettingClient, key: string, count: number) =>
+  tx.setting.upsert({ where: { key }, create: { key, value: String(count) }, update: { value: String(count) } })
+
+/**
+ * Counts one call against the day's budget, or refuses it. A budget that is set but is not a whole number is 0; a counter that cannot be read is
+ * spent.
+ */
+export async function takeBudgetedCall(
+  { prefix, budgetSetting, defaultBudget, now = new Date(), lockTimeoutMs }:
+  { prefix: CounterPrefix; budgetSetting: string; defaultBudget: number; now?: Date; lockTimeoutMs?: number },
+): Promise<boolean> {
+  return onCounter(prefix, now, lockTimeoutMs, async (tx, key, stored) => {
+    const set = await tx.setting.findUnique({ where: { key: budgetSetting } })
+    const budget = set ? wholeNumber(set.value) ?? 0 : defaultBudget
+    const used = stored === null ? 0 : wholeNumber(stored)
+    if (used === null || used >= budget) return false
+    await write(tx, key, used + 1)
+    return true
+  })
+}
+
+/** Counts one call that no budget can stop, and returns the day's count with it. A counter that cannot be read starts again. */
+export async function countCall({ prefix, now = new Date(), lockTimeoutMs }: { prefix: CounterPrefix; now?: Date; lockTimeoutMs?: number }): Promise<number> {
+  return onCounter(prefix, now, lockTimeoutMs, async (tx, key, stored) => {
+    const count = (wholeNumber(stored ?? '') ?? 0) + 1
+    await write(tx, key, count)
+    return count
+  })
+}
