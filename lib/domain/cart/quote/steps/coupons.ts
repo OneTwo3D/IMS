@@ -174,36 +174,41 @@ export const resolveCoupons: QuoteStep = (state, input, facts) => {
   }
 }
 
-const pennies = (value: Decimal) => value.mul(100).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP).toNumber()
+const pennies = (value: Decimal) => value.mul(100).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP)
+const fromPennies = (value: Decimal) => value.div(100).toFixed(2)
 
 /** A line in whole pennies: the item's price, and what rules and earlier coupons have taken off it. */
-type Work = { line: QuoteLine; price: number; taken: number; coupons: number }
+type Work = { line: QuoteLine; price: Decimal; taken: Decimal; coupons: Decimal }
 
-const left = (work: Work) => Math.max(0, work.price - work.taken)
+const total = (amounts: Decimal[]) => amounts.reduce((sum, amount) => sum.add(amount), toDecimal(0))
+const couponTotal = (lines: Work[]) => total(lines.map((work) => work.coupons))
 
-function take(work: Work, amount: number): number {
-  const part = Math.min(amount, left(work))
-  work.taken += part
-  work.coupons += part
+const left = (work: Work) => (work.price.gt(work.taken) ? work.price.sub(work.taken) : toDecimal(0))
+
+function take(work: Work, amount: Decimal): Decimal {
+  const rest = left(work)
+  const part = amount.lt(rest) ? amount : rest
+  work.taken = work.taken.add(part)
+  work.coupons = work.coupons.add(part)
   return part
 }
 
 /** The amount for each unit of each line, as far as the line has it. Returns what was taken. */
-const perUnit = (lines: Work[], amount: number) => lines.reduce((sum, work) => sum + take(work, amount * work.line.quantity), 0)
+const perUnit = (lines: Work[], amount: Decimal) => total(lines.map((work) => take(work, amount.mul(work.line.quantity))))
 
-function fixedBasket(lines: Work[], amount: number): void {
-  const open = lines.filter((work) => left(work) > 0)
+function fixedBasket(lines: Work[], amount: Decimal): void {
+  const open = lines.filter((work) => left(work).gt(0))
   const units = open.reduce((sum, work) => sum + work.line.quantity, 0)
-  if (units === 0 || amount <= 0) return
-  const each = Math.floor(amount / units)
-  if (each > 0) {
+  if (units === 0 || amount.lte(0)) return
+  const each = amount.div(units).toDecimalPlaces(0, Prisma.Decimal.ROUND_FLOOR)
+  if (each.gt(0)) {
     const taken = perUnit(open, each)
-    if (taken > 0 && taken < amount) fixedBasket(open, amount - taken)
+    if (taken.gt(0) && taken.lt(amount)) fixedBasket(open, amount.sub(taken))
     return
   }
   let missing = amount
   for (const work of open) {
-    for (let unit = 0; unit < work.line.quantity && missing > 0; unit++) missing -= take(work, 1)
+    for (let unit = 0; unit < work.line.quantity && missing.gt(0); unit++) missing = missing.sub(take(work, toDecimal(1)))
   }
 }
 
@@ -215,7 +220,7 @@ export const applyCoupons: QuoteStep = (state, input, facts) => {
     line,
     price: pennies(itemPrice(line)),
     taken: pennies(requireDecimal(line.ruleDiscount).sub(requireDecimal(line.rulePriceChange))),
-    coupons: 0,
+    coupons: toDecimal(0),
   }))
   // Highest unit price first; the sort is stable, so equal prices keep the basket order.
   const dearestFirst = [...lines].sort((a, b) => itemPrice(b.line).mul(a.line.quantity).comparedTo(itemPrice(a.line).mul(b.line.quantity)))
@@ -231,8 +236,8 @@ export const applyCoupons: QuoteStep = (state, input, facts) => {
   const trace: QuoteTraceEntry[] = []
   for (const { index, coupon, amount: signed } of coupons) {
     const amount = signed.lt(0) ? toDecimal(0) : signed
-    const before = lines.reduce((sum, work) => sum + work.coupons, 0)
-    const targets = dearestFirst.filter((work) => left(work) > 0 && takesLine(products, coupon, work.line))
+    const before = couponTotal(lines)
+    const targets = dearestFirst.filter((work) => left(work).gt(0) && takesLine(products, coupon, work.line))
     if (coupon.kind === 'fixed_cart') {
       fixedBasket(dearestFirst, pennies(amount))
     } else if (coupon.kind === 'fixed_product') {
@@ -241,17 +246,16 @@ export const applyCoupons: QuoteStep = (state, input, facts) => {
       // Kept in basket order: sharePercentCoupon orders them itself.
       const shared = lines.filter((work) => targets.includes(work))
       const shares = sharePercentCoupon(
-        shared.map((work) => ({ amount: toExact(itemPrice(work.line)), quantity: work.line.quantity, taken: toDecimal(work.taken).div(100).toFixed(2) })),
+        shared.map((work) => ({ amount: toExact(itemPrice(work.line)), quantity: work.line.quantity, taken: fromPennies(work.taken) })),
         { part: toExact(amount), of: '100' },
       )
       shared.forEach((work, i) => take(work, pennies(requireDecimal(shares[i]))))
     }
-    const taken = lines.reduce((sum, work) => sum + work.coupons, 0) - before
-    trace.push({ step: 3, code: 'coupon_applied', detail: { index, amount: toDecimal(taken).div(100).toFixed(2) } })
+    trace.push({ step: 3, code: 'coupon_applied', detail: { index, amount: fromPennies(couponTotal(lines).sub(before)) } })
   }
 
   const applied = lines.map(({ line, coupons: taken }) => {
-    const couponDiscount = toDecimal(taken).div(100)
+    const couponDiscount = taken.div(100)
     const net = requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.ruleDiscount)).sub(couponDiscount)
     // A penny rounded up on a price with a fraction of a penny leaves nothing, not less than nothing.
     return { ...line, couponDiscount: couponDiscount.toFixed(2), net: toExact(net.lt(0) ? toDecimal(0) : net) }
