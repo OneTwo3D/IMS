@@ -1,0 +1,165 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
+import assert from 'node:assert/strict'
+import test, { mock } from 'node:test'
+import { openShopRefundRig, shopRefundScenario, BATCH_TYPES, type ShopRefundScenario } from './shop-refund-fixtures'
+
+/**
+ * THE ALLOCATION EDITOR WHILE A REFUND WAITS. The batch has posted the order's Allocated Inventory, the refund's staging
+ * fails, a person edits the reservation, then the retry runs. Finished, the order must end as it does without the edit:
+ * nothing in 1210 or Unearned, the COGS of what shipped, and no reservation left. This is why neither the editor nor
+ * "add allocation" waits for the refund, unlike the allocator and "deallocate". After a shipment the editor refuses by
+ * its own rule, so the matrix with one unit shipped only checks that the order still ends at zero.
+ */
+
+const RUN = process.env.RUN_DB_CONCURRENCY_TESTS === '1'
+const skip = !RUN && 'set RUN_DB_CONCURRENCY_TESTS=1'
+
+const session = { user: { id: 'refund-edit-user', role: 'ADMIN' } }
+const permitted = async () => session
+mock.module('next/cache', { namedExports: { revalidatePath: () => undefined, revalidateTag: () => undefined } })
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: permitted, requireInternalUser: permitted, requireRole: permitted, requireFreshPermission: permitted } })
+mock.module('@/lib/auth', { namedExports: { auth: async () => session } })
+
+const editor = () => import('@/app/actions/allocation')
+
+type Edit = {
+  name: string
+  /** Line units on the main and second warehouse before the batch posts (all 5 on main when not given). */
+  before?: [number, number]
+  run: (w: World) => Promise<{ success: boolean; error?: string } | null>
+}
+
+type World = {
+  s: ShopRefundScenario
+  second: string
+  /** The editor on every component row in `warehouse`: `units` line units at `to`. */
+  update: (warehouse: string, to: string, units: number) => Promise<{ success: boolean; error?: string }>
+  held: (warehouse: string) => Promise<number>
+  add: (warehouse: string, units: number) => Promise<{ success: boolean; error?: string }>
+}
+
+const EDITS: Edit[] = [
+  { name: 'no edit', run: async () => null },
+  { name: 'reduce by 2', run: async (w) => w.update(w.s.mainId, w.s.mainId, (await w.held(w.s.mainId)) - 2) },
+  { name: 'move all to the second warehouse', run: async (w) => w.update(w.s.mainId, w.second, await w.held(w.s.mainId)) },
+  { name: 'move into the row already there', before: [3, 2], run: async (w) => w.update(w.s.mainId, w.second, await w.held(w.s.mainId)) },
+  { name: 'remove', run: async (w) => w.update(w.s.mainId, w.s.mainId, 0) },
+  { name: 'add 2 (to 3 held)', before: [3, 0], run: async (w) => w.add(w.second, 2) },
+]
+
+// A kit's reservation cannot be edited one component row at a time (the editor's own rule), so the matrix is on a product.
+for (const sent of [0, 1]) {
+  for (const refunded of [5 - sent, 2]) {
+    for (const when of ['retry', 'batch then retry'] as const) {
+      for (const edit of EDITS) {
+        test(`${edit.name}: ${sent} shipped, refund ${refunded} of 5, ${when}`, { skip }, async () => {
+          const s = await shopRefundScenario(await openShopRefundRig(), {})
+          const db = s.db
+          const added: { rate?: string; warehouse?: string } = {}
+          try {
+            await db.user.upsert({ where: { id: session.user.id }, create: { id: session.user.id, email: 'refund-edit@example.invalid', name: 'refund edit', passwordHash: 'x' }, update: {} })
+            const zero = await db.taxRate.create({ data: { name: `zero ${s.orderId}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
+            added.rate = zero.id
+            await db.salesOrderLine.updateMany({ where: { orderId: s.orderId }, data: { taxRateId: zero.id } })
+            // The fixture clears the batch and return rows of earlier files; the editor's own reversals are cleared here.
+            await db.accountingSyncLog.deleteMany({ where: { type: 'ALLOCATION_REVERSAL' } })
+            const second = (await db.warehouse.create({ data: { code: `E2${s.orderId.slice(-8)}`, name: `edit second ${s.orderId}`, availableForSale: true }, select: { id: true } })).id
+            added.warehouse = second
+            for (const part of s.parts) {
+              await db.costLayer.create({ data: { productId: part.productId, warehouseId: second, receivedQty: 10 * part.factor, remainingQty: 10 * part.factor, unitCostBase: part.unitCost } })
+              await db.stockLevel.create({ data: { productId: part.productId, warehouseId: second, quantity: 10 * part.factor, reservedQty: 0 } })
+            }
+            const rowsIn = (warehouseId: string) => db.orderAllocation.findMany({ where: { orderId: s.orderId, warehouseId } })
+            const post = () => db.accountingSyncLog.updateMany({ where: { status: 'PENDING' }, data: { status: 'SYNCED' } })
+            const w: World = {
+              s, second,
+              held: async (warehouseId) => Number((await rowsIn(warehouseId)).find((row) => row.productId === s.parts[0]!.productId)?.qty ?? 0) / s.parts[0]!.factor,
+              update: async (from, to, units) => {
+                let result: { success: boolean; error?: string } = { success: false, error: 'no row' }
+                for (const part of s.parts) {
+                  const row = (await rowsIn(from)).find((candidate) => candidate.productId === part.productId)
+                  assert.ok(row, 'there is a row to edit')
+                  result = await (await editor()).updateAllocation(row.id, to, units * part.factor)
+                  if (!result.success) return result
+                }
+                return result
+              },
+              add: async (warehouseId, units) => (await editor()).addAllocation(s.orderId, s.lineId, s.productId, warehouseId, units),
+            }
+            if (edit.before) {
+              const [main, other] = edit.before
+              assert.equal((await w.update(s.mainId, s.mainId, main)).success, true)
+              if (other) assert.equal((await w.add(second, other)).success, true)
+            }
+            if (sent > 0) {
+              const { createdShipments } = await s.rig.confirmSalesOrderShipments(db, s.orderId)
+              const mine = (await db.shipment.findMany({ where: { id: { in: createdShipments.map((row) => row.id) }, warehouseId: s.mainId }, select: { id: true } }))[0]!
+              await db.shipmentLine.updateMany({ where: { shipmentId: mine.id }, data: { qty: sent } })
+              await db.shipment.deleteMany({ where: { orderId: s.orderId, id: { not: mine.id } } })
+              await s.dispatch(mine.id)
+            }
+            await s.batch()
+            const posted = (await db.accountingSyncLog.findMany({ where: { type: 'DAILY_BATCH_INVENTORY_ALLOC' }, select: { payload: true } }))
+              .flatMap((row) => (row.payload as { lines?: Array<{ accountCode: string; debit?: number }> }).lines ?? []).filter((line) => line.accountCode === '1210').reduce((sum, line) => sum + (line.debit ?? 0), 0)
+            assert.ok(posted > 0, 'the batch posted the Allocated amount before the refund')
+            const refundId = await s.refundWaiting(refunded, { inIms: true, noWarehouse: true })
+            const edited = await edit.run(w)
+            await post()
+            if (when === 'batch then retry') await s.batch()
+            const { retryRefundAccounting } = await import('@/app/actions/sales')
+            const retried = await retryRefundAccounting(refundId)
+            await post()
+
+            // Finish the order: allocate what it still owes, ship it, journal it.
+            await s.rig.allocateSalesOrder(db, { orderId: s.orderId })
+            await post()
+            await s.batch()
+            const owed = 5 - refunded
+            if (owed > sent) {
+              const { createdShipments } = await s.rig.confirmSalesOrderShipments(db, s.orderId)
+              for (const shipment of createdShipments) await s.dispatch(shipment.id)
+              await s.batch()
+            }
+
+            const refunds = await db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })
+            const rows = await db.accountingSyncLog.findMany({
+              where: { type: { not: 'CREDIT_NOTE' }, OR: [{ type: { in: [...BATCH_TYPES, 'ALLOCATION_REVERSAL'] } }, { referenceId: { in: refunds.map((refund) => refund.id) } }] },
+              select: { payload: true, settlementBasis: true },
+            })
+            const lines = rows.filter((row) => row.settlementBasis !== 'HELD_SHADOW').flatMap((row) => (row.payload as { lines?: Array<{ accountCode: string; debit?: number; credit?: number }> }).lines ?? [])
+            const net = (code: string) => Math.round(lines.filter((l) => l.accountCode === code).reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
+            const stock = await s.stockNow()
+            const got = {
+              '1210': net('2100') === 0 ? net('1210') : `${net('1210')} (2100 ${net('2100')})`,
+              cogs: net('5000'),
+              shipped: await s.shippedUnits(),
+              onHand: stock.map((part) => part.onHand),
+              reserved: stock.map((part) => part.reserved),
+              rows: await db.orderAllocation.count({ where: { orderId: s.orderId, qty: { gt: 0 } } }),
+            }
+            const outcome = edited === null ? 'none' : edited.success ? 'made' : `refused: ${edited.error?.slice(0, 60)}`
+            if (sent === 0) assert.ok(edited === null || edited.success, `the edit is made (${outcome})`)
+            assert.equal(retried.success, true, retried.error)
+            assert.deepEqual(got, {
+              '1210': 0, cogs: owed * 4, shipped: owed,
+              onHand: s.parts.map(() => 15 - owed), reserved: s.parts.map(() => 0),
+              rows: got.rows,
+            })
+          } finally {
+            await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: s.orderId } } })
+            await db.accountingSyncLog.deleteMany({ where: { type: 'ALLOCATION_REVERSAL' } })
+            await s.clean()
+            // Rows no order owns: none may be left for a later file in the same database.
+            if (added.warehouse) {
+              await db.costLayer.deleteMany({ where: { warehouseId: added.warehouse } })
+              await db.stockLevel.deleteMany({ where: { warehouseId: added.warehouse } })
+              await db.warehouse.deleteMany({ where: { id: added.warehouse } })
+            }
+            if (added.rate) await db.taxRate.delete({ where: { id: added.rate } })
+            await db.user.deleteMany({ where: { id: session.user.id } })
+          }
+        })
+      }
+    }
+  }
+}

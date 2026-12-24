@@ -1,6 +1,6 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
 import assert from 'node:assert/strict'
-import test, { mock } from 'node:test'
+import test, { mock, type TestContext } from 'node:test'
 import { canMarkShipped, canRefundOrder } from '@/lib/domain/sales/fulfilment-summary'
 import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { BATCH_TYPES, withShopOrder, type ShopRefundScenario } from './shop-refund-fixtures'
@@ -224,8 +224,10 @@ async function shipOnlyLineA(s: ShopRefundScenario, lineB: string) {
 }
 
 /** Moves one unit of the line's reservation (of each component) to a second warehouse, with the stock behind it. */
-async function splitOverTwoWarehouses(s: ShopRefundScenario, lineId: string) {
+async function splitOverTwoWarehouses(t: TestContext, s: ShopRefundScenario, lineId: string) {
   const second = await s.db.warehouse.create({ data: { code: `W2${s.orderId.slice(-8)}`, name: `second ${s.orderId}`, availableForSale: true }, select: { id: true } })
+  // Runs after the scenario has removed the order and the product's stock.
+  t.after(() => s.db.warehouse.delete({ where: { id: second.id } }))
   const rows = await s.db.orderAllocation.findMany({ where: { orderId: s.orderId, lineId } })
   assert.ok(rows.length > 0, 'the line is allocated')
   for (const row of rows) {
@@ -249,13 +251,13 @@ async function splitOverTwoWarehouses(s: ShopRefundScenario, lineId: string) {
  */
 for (const kit of [false, true]) {
   for (const where of ['shop', 'IMS'] as const) {
-    test(`a refund waiting for its accounting (${kit ? 'kit' : 'product'}, ${where} refund): Shipped is refused until the retry succeeds`, { skip }, async () => {
+    test(`a refund waiting for its accounting (${kit ? 'kit' : 'product'}, ${where} refund): Shipped is refused until the retry succeeds`, { skip }, async (t) => {
       await withShopOrder({ kit, lines: [2, 3] }, async (s) => {
         await s.batch()
         const [, lineB] = s.lines
         await shipOnlyLineA(s, lineB!)
         await s.batch()
-        await splitOverTwoWarehouses(s, lineB!)
+        await splitOverTwoWarehouses(t, s, lineB!)
         // Nothing releases B's reservation here: the refund is left exactly as a failed second step leaves it.
         const refundId = await s.refundWaiting(3, { inIms: where === 'IMS', ...(where === 'IMS' ? { noWarehouse: true } : {}), lines: [{ lineId: lineB!, qty: 3 }] })
         assert.equal((await (await actions()).getSalesOrder(s.orderId))!.refundWaitingAccounting, true)

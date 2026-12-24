@@ -36,14 +36,18 @@ type World = ShopRefundScenario
 
 async function withOrder(options: ShopRefundOptions, body: (s: World) => Promise<void>) {
   const s = await shopRefundScenario(await openShopRefundRig(), options)
+  let zeroRateId: string | undefined
   try {
     // The IMS action's retry fence prices the credit note from the line's VAT rate: a zero rate, as the order carries no tax.
     const zero = await s.db.taxRate.create({ data: { name: `zero ${s.orderId}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
+    zeroRateId = zero.id
     await s.db.salesOrderLine.updateMany({ where: { orderId: s.orderId }, data: { taxRateId: zero.id } })
     await body(s)
   } finally {
     await s.db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: s.orderId } } })
     await s.clean()
+    // After the order: an active rate with no country left behind changes what a later file in the same database resolves.
+    if (zeroRateId) await s.db.taxRate.delete({ where: { id: zeroRateId } })
   }
 }
 
