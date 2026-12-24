@@ -16,6 +16,7 @@ import { CART_FREE_SHIPPING_METHODS_KEY, parseFreeShippingMethods } from './free
 import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from './shop-rate'
 import { applyCoupons } from './steps/coupons'
 import { acceptedCredits } from './steps/credit'
+import { inDate } from './steps/discount-rules'
 import { buildDutyRequest, type EuFeeConfigFact } from './steps/duty-fees'
 import { buildShippingRequest } from './steps/shipping'
 import { applyTaxTreatment } from './steps/tax-treatment'
@@ -195,7 +196,7 @@ async function readThresholdFx(client: QuoteDeps['db'], input: QuoteInput, at: D
 async function checkBusinessId(input: QuoteInput, deps: QuoteDeps): Promise<BusinessIdFact> {
   const country = input.shipTo ? destinationCountry(input.shipTo.country) : null
   const identified = Boolean(input.vatNumber?.trim() || input.eori?.trim())
-  if (input.customerType !== 'business' || country === null || !EU27.has(country) || !identified) return { state: 'not_checked' }
+  if (input.lines.length === 0 || input.customerType !== 'business' || country === null || !EU27.has(country) || !identified) return { state: 'not_checked' }
   return attempt(() => deps.businessIds.check({ vatNumber: input.vatNumber, eori: input.eori, country }), { state: 'unavailable' } as const)
 }
 
@@ -231,7 +232,7 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
   // The shop's catalogue. A product the basket names whose terms it does not tell has terms that are not known, which is not none.
   let termsUnknown = false
   if (!isGiven('products') && products.length > 0) {
-    const read = await attempt(deps.catalogue, { ok: false, code: 'unreadable' } as const)
+    const read = await attempt(() => deps.catalogue(), { ok: false, code: 'unreadable' } as const)
     const termsOf = (productId: string) => (read.ok ? wooTermsOf(read.value, productId) : null)
     termsUnknown = products.some((product) => ids.includes(product.productId) && termsOf(product.productId) === null)
     products = products.map((product) => ({ ...product, ...termsOf(product.productId) }))
@@ -250,15 +251,15 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
     fact('customerRoles', () => (customer.kind === 'guest' ? [] : attempt(() => deps.roles(customer), undefined))),
     fact('businessId', () => checkBusinessId(input, deps)),
   ])
-  const needsTerms = termsUnknown && rules?.ok === true && rules.rules.some(ruleNeedsTerms)
+  const needsTerms = termsUnknown && rules?.ok === true && rules.rules.some((rule) => inDate(rule, input.pricedAt) && ruleNeedsTerms(rule))
   set('rules', needsTerms ? refusedRules('product_terms_unknown') : rules)
   set('coupons', termsUnknown
     ? coupons?.map((coupon): CouponFact => (couponNeedsTerms(coupon) ? { index: coupon.index, state: 'unsupported', why: 'other' } : coupon))
     : coupons)
   set('customerRoles', roles)
   set('businessId', businessId)
-  set('dutyConfig', await fact('dutyConfig', () => (deps.dutyConfig ? attempt(deps.dutyConfig, undefined) : undefined)))
-  set('euFeeConfig', await fact('euFeeConfig', () => (deps.euFeeConfig ? attempt(deps.euFeeConfig, undefined) : undefined)))
+  set('dutyConfig', await fact('dutyConfig', () => (deps.dutyConfig ? attempt(() => deps.dutyConfig!(), undefined) : undefined)))
+  set('euFeeConfig', await fact('euFeeConfig', () => (deps.euFeeConfig ? attempt(() => deps.euFeeConfig!(), undefined) : undefined)))
 
   // The providers. With no line or no known country there is nothing to ask about yet.
   set('shipping', await fact('shipping', async () => {

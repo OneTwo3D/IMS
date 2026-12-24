@@ -100,8 +100,8 @@ function unreadableDate(rule: DiscountRule, pricedAt: string): boolean {
   return dates.length > 0 && [pricedAt, ...dates].some((date) => Number.isNaN(Date.parse(date)))
 }
 
-/** Dates are compared with the quote's instant; both ends count. */
-function inDate(rule: DiscountRule, pricedAt: string): boolean {
+/** Dates are compared with the quote's instant; both ends count. The gathering asks it too: a rule out of date needs no shop terms. */
+export function inDate(rule: DiscountRule, pricedAt: string): boolean {
   const at = Date.parse(pricedAt)
   return (rule.dateFrom === null || Date.parse(rule.dateFrom) <= at) && (rule.dateTo === null || at <= Date.parse(rule.dateTo))
 }

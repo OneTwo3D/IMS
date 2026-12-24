@@ -140,6 +140,7 @@ function couponOf(index: number, code: string, row: unknown, maps: CouponIdMaps)
   const set = (value: unknown) => value !== null && value !== 0
   if (set(coupon.limit_usage_to_x_items)) unsupported('item_limit')
   if (set(coupon.usage_limit_per_user)) unsupported('per_user_limit')
+  if (flag(coupon.other_restrictions)) unsupported('other') // a limit an add-on plugin keeps in coupon meta
   const { usage_limit: limit, usage_count: used } = coupon
   if (set(limit) && (typeof limit !== 'number' || typeof used !== 'number')) unsupported()
   return {

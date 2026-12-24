@@ -387,3 +387,8 @@ test('a plain number without a rate is a mismatch', async () => {
   for (const rates of [{}, { EUR: '0' }, { EUR: '' }]) assert.equal(surchargeMismatches({ EUR: '0' }, {}, ['EUR'], rates as Record<string, string>).length, 1)
   assert.equal(surchargeMismatches({ EUR: 'unreadable' }, {}, ['EUR'], RATES).length, 1)
 })
+
+test('a coupon limited by an add-on plugin is unsupported', async () => {
+  assert.deepEqual(await facts({ meta_data: [{ key: 'exclude_product_brands', value: ['5'] }] }), { index: 0, state: 'unsupported', why: 'other' })
+  assert.equal((await facts({ meta_data: [{ key: 'exclude_product_brands', value: [] }] })).state, 'found')
+})

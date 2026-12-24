@@ -1,6 +1,6 @@
 import type { ShippingOption, ShippingRequest } from '../../providers/types'
 import { destinationCountry } from '../destination'
-import { acceptedBusinessId, businessVatRemoved, discountedSubtotal, displayedSubtotal } from '../displayed-subtotal'
+import { acceptedBusinessId, businessVatRemoved, discountedSubtotal, displayedSubtotal, subtotalRateUnknown } from '../displayed-subtotal'
 import { freeShippingOption } from '../free-shipping'
 import { toMoney } from '../money'
 import { providerFailure } from '../provider-failure'
@@ -15,6 +15,10 @@ import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteSta
  * need the provider. An answer cannot be read when a price is not a plain amount of at most 2 decimals, an id is repeated, or an id has the form of
  * a free shipping method's. A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` too. The trace says which.
  *
+ * A free-shipping minimum that decides while the subtotal lacks a VAT rate it needs (`subtotalRateUnknown`) is not judged: the free option is
+ * listed as the subtotal without that VAT gives it, and the quote is `tax_rate_missing` (trace `free_shipping_minimum_not_judged`).
+ * A request left unmade because a product's terms are not known is traced under `product_terms_unknown`: no provider was called.
+ *
  * Without an address or without a priced line the step does nothing: the quote already has its reason. A country that is no known code is
  * `no_address`, with no option at all, free or not.
  */
@@ -28,6 +32,7 @@ function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): 
   if (!answer) return unusable('shipping_provider_not_gathered', {})
   if (!answer.ok) {
     if (answer.reason === 'not_requested') return unusable('shipping_provider_not_gathered', {}) // nothing was asked: no failure of the provider
+    if (answer.code === 'product_terms_unknown') return unusable('product_terms_unknown', {}) // ours, from the gathering: the provider was not called
     return unusable('provider_failed', { provider: 'shipping', ...providerFailure(answer) })
   }
   const options = answer.value
@@ -59,14 +64,23 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
     reasons.push('no_exchange_rate')
     trace.push({ step: 4, code: 'free_shipping_no_rate', detail: {} })
   } else {
+    let minimumDecides = false
     free = freeShippingOption(facts.freeShipping, {
       country: input.shipTo.country,
       locale: input.locale ?? 'en',
       subtotalBeforeDiscounts: displayedSubtotal(state, input, facts),
       subtotalAfterDiscounts: discountedSubtotal(state, input, facts),
       couponGrants: state.freeShippingByCoupon,
-      minAmountInQuoteCurrency: (gbp) => (isBase ? toMoney(gbp) : toQuoteCurrency(gbp, fx!)),
+      // Called only where the minimum decides.
+      minAmountInQuoteCurrency: (gbp) => {
+        minimumDecides = true
+        return isBase ? toMoney(gbp) : toQuoteCurrency(gbp, fx!)
+      },
     })
+    if (minimumDecides && subtotalRateUnknown(state, input, facts)) {
+      reasons.push('tax_rate_missing')
+      trace.push({ step: 4, code: 'free_shipping_minimum_not_judged', detail: {} })
+    }
   }
 
   const shippingOptions = [...(free ? [free] : []), ...(provided ?? [])]
@@ -78,7 +92,7 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
     ...state,
     shippingOptions,
     // taxRate and tax are set by the VAT step
-    shipping: chosen ? { optionId: chosen.id, label: chosen.label, courierKey: chosen.courierKey, net: net!, taxRateId: null, taxRate: '0', tax: '0' } : null,
+    shipping: chosen ? { optionId: chosen.id, label: chosen.label, courierKey: chosen.courierKey, net: net!, taxRateId: null, taxRate: null, tax: null } : null,
     totals: net === null ? state.totals : { ...state.totals, shippingNet: net },
     reasons: [...state.reasons, ...reasons],
     trace: [...state.trace, ...trace],

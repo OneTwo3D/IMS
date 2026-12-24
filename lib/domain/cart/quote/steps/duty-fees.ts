@@ -23,6 +23,7 @@ import { thresholdRate } from './tax-treatment'
  * - A chosen option that includes duties: no duty fee; in the EU the handling fee, which is not duty, is charged alone.
  * - Monaco is charged as France. No other fees anywhere.
  *
+ * No duty quote is asked for where the quote cannot be complete anyway (`cannotBeComplete`); the trace says `duty_not_asked`.
  * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete. So is one whose fee or
  * duty settings hold a value that cannot be used: the module would read it as "not owed" or throw.
  *
@@ -86,8 +87,9 @@ const isPartBasket = (state: QuoteState) => state.reasons.includes('product_unav
 const includesDuties = (state: QuoteState) => state.shippingOptions.find((option) => option.id === state.shipping?.optionId)?.dutiesIncluded === true
 
 function fee(kind: QuoteFee['kind'], net: Money, taxable: boolean, rate: VatRate | null, components: QuoteFee['components'] = null): QuoteFee {
-  const applied = taxable && rate ? rate : { taxRateId: null, taxRate: '0' }
-  return { kind, label: LABELS[kind], net, taxable, taxRateId: applied.taxRateId, taxRate: applied.taxRate, tax: '0', components }
+  // Taxable and no rate: not known. Not taxable: no rate to apply.
+  const applied = !taxable ? { taxRateId: null, taxRate: '0', tax: '0' } : rate ? { ...rate, tax: '0' } : { taxRateId: null, taxRate: null, tax: null }
+  return { kind, label: LABELS[kind], net, taxable, taxRateId: applied.taxRateId, taxRate: applied.taxRate, tax: applied.tax, components }
 }
 
 // --- The EU rule ---
@@ -226,6 +228,12 @@ function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quot
   return { fees: [fee('duty_fee', net, taxable, eu?.standard ?? null, { ...components, tax })], trace }
 }
 
+/** A reason the quote already has, or a VAT rate of the goods or the shipping that the VAT step will find missing. */
+function cannotBeComplete(state: QuoteState, input: QuoteInput, facts: QuoteFacts): boolean {
+  const { lines, shipping } = shipmentVat(state, input, facts)
+  return state.reasons.length > 0 || shipping === null || lines.includes(null)
+}
+
 function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts, eu: EuContext | null): Outcome {
   // Without a chosen option there is nothing to ask about; the shipping step has given the reason.
   if (!state.shipping) return notAsked('shipping_not_chosen')
@@ -237,7 +245,10 @@ function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
   if (!facts.dutyConfig) return incomplete('duty_unavailable', 'duty_settings_not_gathered')
   if (typeof facts.dutyConfig.includeHandling !== 'boolean') return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'includeHandling' })
   if (!isAssignedIsoAlpha2(facts.dutyConfig.exportCountry)) return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'exportCountry' })
-  if (!facts.duty || (!facts.duty.ok && facts.duty.reason === 'not_requested')) return incomplete('duty_unavailable', 'duty_not_gathered')
+  if (!facts.duty || (!facts.duty.ok && facts.duty.reason === 'not_requested')) {
+    // Nothing is asked for a quote that cannot be complete anyway, and not asking adds no reason of its own.
+    return cannotBeComplete(state, input, facts) ? notAsked('quote_incomplete') : incomplete('duty_unavailable', 'duty_not_gathered')
+  }
   if (!facts.duty.ok) return incomplete('duty_unavailable', 'provider_failed', { provider: 'duty', ...providerFailure(facts.duty) })
   if (!isReadable(facts.duty.value, input.currency)) return incomplete('duty_unavailable', 'duty_answer_unreadable')
   return quotedFee(state, input, facts, facts.duty.value, eu)
@@ -268,7 +279,7 @@ export function needsDutyAnswer(state: QuoteState, input: QuoteInput, facts: Quo
 /**
  * What the duty provider is asked, from the state after step 5, as the shop's plugin builds it. Null where the duty step would not use an answer
  * (`needsDutyAnswer`): not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option, an option that
- * includes duties, duty or fee settings that are missing or unusable, or a fee rate that is missing. An origin country that is none is sent as unknown.
+ * includes duties, duty or fee settings that are missing or unusable, a fee rate that is missing, or a quote that cannot be complete anyway. An origin country that is none is sent as unknown.
  */
 export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): DutyRequest | null {
   const { treatment, shipping } = state

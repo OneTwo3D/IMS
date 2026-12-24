@@ -386,3 +386,44 @@ for (const [name, value] of [['null', null], ['an object', { length: 1 }], ['tex
     assert.deepEqual(traced(result), [['shipping_provider_unreadable', { why: 'unreadable' }]])
   })
 }
+
+// --- A free-shipping minimum that cannot be judged ---
+
+const overVat: FreeShippingMethod = { ...uk, id: 'free_shipping:200', countries: ['NO'], requires: 'min_amount', minAmount: '450.00' }
+const norway = (basket: Basket) => quote({
+  price: '200.00', quantities: [2], methods: [overVat], ...basket, input: { shipTo: { country: 'NO' }, shippingOptionId: 'A', ...basket.input },
+  facts: { thresholdFx: { ok: true, currency: 'NOK', rate: '13.5' }, dutyConfig: { ddpCountries: [], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }, ...basket.facts },
+})
+const notJudged = (result: { trace: { code: string }[] }) => result.trace.filter((t) => t.code === 'free_shipping_minimum_not_judged').length
+
+test('a free shipping minimum is not judged while the subtotal lacks a VAT rate', () => {
+  // 2 x 200.00 = 400.00 without VAT; with a 25% rate it would be 500.00, over the 450.00 minimum. No NO rate is configured.
+  const result = norway({})
+  assert.deepEqual(result.reasons, ['tax_rate_missing'])
+  assert.equal(notJudged(result), 1)
+  assert.deepEqual(result.trace.filter((t) => t.code === 'free_shipping_minimum_not_judged'), [{ step: 4, code: 'free_shipping_minimum_not_judged', detail: {} }])
+})
+
+test('a missing rate has no effect where no minimum decides', () => {
+  for (const over of [{ requires: 'coupon' as const, minAmount: null }, { requires: 'none' as const, minAmount: null }, { requires: 'either' as const }, { requires: 'both' as const }]) {
+    const granting = over.requires === 'either'
+    const result = norway({ methods: [{ ...overVat, ...over }], coupons: granting ? [freeShippingCoupon] : [] })
+    assert.equal(notJudged(result), 0, over.requires)
+    assert.ok(!result.reasons.includes('tax_rate_missing'), over.requires)
+  }
+  // With the rate the free option is offered and nothing is missing.
+  const rated = norway({ facts: { taxRates: [vat('GB'), vat('NO')] } })
+  assert.deepEqual([rated.reasons, notJudged(rated), rated.shippingOptions[0]!.id], [[], 0, 'free_shipping:200'])
+})
+
+test('shipping not asked for unknown product terms is traced under its own code, not as a provider failure', () => {
+  const result = quote({ price: '10.00', facts: { shipping: { ok: false, reason: 'error', code: 'product_terms_unknown' } } })
+  assert.deepEqual(result.reasons, ['shipping_unavailable'])
+  assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'product_terms_unknown', detail: {} }])
+})
+
+test('the chosen option has no VAT rate before the VAT step: not known, not 0', () => {
+  const { input, facts } = setup({ price: '10.00', input: { shippingOptionId: 'A' } })
+  const state = [applyLines, applyShipping].reduce((current, step) => step(current, input, facts), emptyState())
+  assert.deepEqual([state.shipping!.taxRate, state.shipping!.tax], [null, null])
+})

@@ -53,9 +53,9 @@ export const applyVat: QuoteStep = (state, input, facts) => {
   const fees = state.fees.map((fee) => {
     if (!fee.taxable) return { ...fee, tax: '0.0000' }
     // The duty step gives a taxable fee no rate id when the destination has no standard rate.
-    if (fee.taxRateId !== null) return { ...fee, ...taxed(fee.net, { taxRateId: fee.taxRateId, taxRate: fee.taxRate }) }
+    if (fee.taxRateId !== null && fee.taxRate !== null) return { ...fee, ...taxed(fee.net, { taxRateId: fee.taxRateId, taxRate: fee.taxRate }) }
     miss({ for: 'fee', kind: fee.kind })
-    return fee
+    return { ...fee, ...NOT_KNOWN }
   })
 
   const region: QuoteTraceEntry[] = vat.problems.map((code) => ({ step: 7 as const, code, detail: {} }))

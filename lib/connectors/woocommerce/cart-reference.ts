@@ -180,7 +180,34 @@ const COUPON_FIELDS = [
 /** The one coupon meta key passed on: Aelia's per-currency amounts. */
 const COUPON_CURRENCY_META = '_coupon_currency_data'
 
-/** The coupon row without its code, its e-mail addresses and every other meta entry; null when the answer is not the one asked for. */
+/** Meta of add-on plugins that limits a coupon where it holds anything but nothing: Perfect Brands, WooCommerce brands. */
+const RESTRICTION_LIST_META = new Set(['_pwb_coupon_restriction', '_pwb_coupon_exclude_brands', 'product_brands', 'exclude_product_brands'])
+/** Smart Coupons' location restrictions, but the one entry that only says where to look. */
+const isLocationMeta = (key: string) => key.startsWith('sa_cbl_') && key !== 'sa_cbl_locations_lookup_in'
+const QUANTITY_META = 'wc_sc_product_quantity_restrictions'
+const PRICE_OF_PRODUCT_META = 'is_pick_price_of_product'
+
+const isEmptyValue = (value: unknown): boolean => value === '' || value === null || (typeof value === 'object' && Object.keys(value as object).length === 0)
+
+/** Whether any `min` or `max`, at any depth, holds something but nothing or zero. */
+function holdsQuantityLimit(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false
+  return Object.entries(value).some(([key, entry]) => (key === 'min' || key === 'max' ? !['', 0, '0', null].includes(entry as string) : holdsQuantityLimit(entry)))
+}
+
+/** Whether a coupon meta entry is a restriction the REST fields do not show. A shape that cannot be read counts as one. */
+function isOtherRestriction(key: unknown, value: unknown): boolean {
+  if (typeof key !== 'string') return false
+  if (key === PRICE_OF_PRODUCT_META) return !(value === '' || value === 'no' || value === null)
+  // The entry itself is a structure or empty; a lone number or text in its place cannot be read.
+  if (key === QUANTITY_META) return !isEmptyValue(value) && (typeof value !== 'object' || holdsQuantityLimit(value))
+  return (RESTRICTION_LIST_META.has(key) || isLocationMeta(key)) && !isEmptyValue(value)
+}
+
+/**
+ * The coupon row without its code, its e-mail addresses and every other meta entry; `other_restrictions` says whether one of those limited it.
+ * Null when the answer is not the one asked for.
+ */
 function reduceCoupon(raw: unknown, code: string): Record<string, unknown> | null {
   const row = record(raw)
   // A missing field is never read as "no restriction".
@@ -193,6 +220,7 @@ function reduceCoupon(raw: unknown, code: string): Record<string, unknown> | nul
   const out: Record<string, unknown> = {}
   for (const field of COUPON_FIELDS) if (field !== 'code' && field !== 'email_restrictions' && field !== 'meta_data') out[field] = row[field]
   out.email_restricted = Object.values(restrictions).length > 0
+  out.other_restrictions = row.meta_data.some((entry) => isOtherRestriction(record(entry)?.key, record(entry)?.value))
   out.meta_data = row.meta_data.flatMap((entry) => {
     const meta = record(entry)
     return meta?.key === COUPON_CURRENCY_META ? [{ key: COUPON_CURRENCY_META, value: meta.value }] : []
@@ -202,8 +230,8 @@ function reduceCoupon(raw: unknown, code: string): Record<string, unknown> | nul
 
 /**
  * One request per code. `value[i]` belongs to `codes[i]`: null when the shop has no published coupon of that code, else the REST fields of
- * COUPON_FIELDS without `code`, with `email_restricted: boolean` in place of `email_restrictions` and only the currency entry in
- * `meta_data`. `used_by` is never asked for. All or nothing: the first code that cannot be read fails the call, and the reason names its
+ * COUPON_FIELDS without `code`, with `email_restricted: boolean` in place of `email_restrictions`, `other_restrictions: boolean` and only
+ * the currency entry in `meta_data`. `used_by` is never asked for. All or nothing: the first code that cannot be read fails the call, and the reason names its
  * position (`unreachable:0`, `unreadable:2`), never the code.
  */
 export async function readWooCoupons(port: WooGetPort, codes: string[]): Promise<{ ok: true; value: unknown[] } | { ok: false; reason: string }> {

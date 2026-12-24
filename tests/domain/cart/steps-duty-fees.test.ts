@@ -73,7 +73,7 @@ const unavailable = (basket: Basket, traceCode: string, reason = 'duty_unavailab
 }
 
 const flat = (kind: 'duty_flat' | 'uhf', label: string, net: string, rate = '0.21', taxRateId: string | null = 'vat-DE') =>
-  ({ kind, label, net, taxable: true, taxRateId, taxRate: rate, tax: taxRateId === null ? '0' : (Number(net) * Number(rate)).toFixed(4), components: null }) // '0': no rate to tax it with
+  ({ kind, label, net, taxable: true, taxRateId, taxRate: taxRateId === null ? null : rate, tax: taxRateId === null ? null : (Number(net) * Number(rate)).toFixed(4), components: null }) // null: no rate to tax it with
 const dutyFee = (net: string, components: { duty: string; tax: string; handling: string }) =>
   ({ kind: 'duty_fee', label: 'Import Duty', net, taxable: false, taxRateId: null, taxRate: '0', tax: '0.0000', components })
 

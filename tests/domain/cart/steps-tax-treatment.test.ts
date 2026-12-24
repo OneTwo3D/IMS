@@ -322,7 +322,7 @@ test('mainland Spain takes 21% and Portugal 23% whatever the row order', () => {
 })
 
 test('two rates that differ with none, or two, named for the country are not known', () => {
-  for (const rates of [[named('es', 'CI VAT', 0), named('es', 'Spain', 0.21)], [ES[1]!, { ...ES[1]!, id: 'again', rate: 0.1 }], [ES[1]!, named('es', 'es vat', 0.1, { name: 'ES VAT ' })].slice(0, 1).concat({ ...ES[1]!, id: 'b', rate: 0.1 })]) {
+  for (const rates of [[named('es', 'CI VAT', 0), named('es', 'Spain', 0.21)], [ES[1]!, { ...ES[1]!, id: 'again', rate: 0.1 }]]) {
     for (const list of [rates, [...rates].reverse()]) assert.equal(chosen(list, 'ES').matched, 'fallback')
   }
   const global = named('x', 'Taxes & Duties', 0, { countryCode: null, taxCategory: 'ZERO' })
@@ -331,6 +331,12 @@ test('two rates that differ with none, or two, named for the country are not kno
   const zeros = [named('de', 'a', 0, { taxCategory: 'ZERO' }), named('de', 'b', 0.05, { taxCategory: 'ZERO' }), global]
   assert.equal(chosen(zeros, 'DE', 'ZERO').matched, 'fallback')
   assert.equal(chosen([named('mc', 'a', 0.2), named('mc', 'b', 0.1), named('fr', 'FR VAT', 0.2)], 'MC').matched, 'fallback')
+})
+
+test('the name is matched exactly: a row with a trailing space is not the one named for the country', () => {
+  const spaced = named('es', 'ES VAT ', 0.1)
+  for (const rates of [[ES[0]!, spaced, ES[1]!], [ES[1]!, spaced, ES[0]!]]) assert.equal(chosen(rates, 'ES').taxRateId, 'ES VAT')
+  assert.equal(chosen([ES[0]!, spaced], 'ES').matched, 'fallback')
 })
 
 test('equal percentages take the first in the order given', () => {

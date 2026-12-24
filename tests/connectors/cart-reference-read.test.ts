@@ -394,3 +394,31 @@ test('catalogue map: a sellable variation with no parent is refused', async () =
   // Control: the helper sends a variation without a listed parent as not sellable, which is an answer.
   assert.equal((await read(false)).ok, true)
 })
+
+test('coupons: a restriction that an add-on plugin keeps in coupon meta is flagged, without its keys or values', async () => {
+  const flagged = async (meta: [string, unknown][]) => {
+    const meta_data = meta.map(([key, value], id) => ({ id, key, value }))
+    const result = await readWooCoupons(port(() => [coupon({ meta_data })]).port, ['test-code-a'])
+    assert.ok(result.ok)
+    const row = result.value[0] as Record<string, unknown>
+    assert.deepEqual(row.meta_data, [], 'no restriction is passed on')
+    assert.ok(!JSON.stringify(row).includes('wc_sc') && !JSON.stringify(row).includes('secret-value'))
+    return row.other_restrictions
+  }
+  const none: [string, unknown][] = []
+  assert.equal(await flagged(none), false)
+  const lists = ['_pwb_coupon_restriction', '_pwb_coupon_exclude_brands', 'product_brands', 'exclude_product_brands', 'sa_cbl_billing_locations', 'sa_cbl_shipping_locations']
+  for (const key of lists) {
+    for (const empty of ['', null, [], {}]) assert.equal(await flagged([[key, empty]]), false, `${key} ${JSON.stringify(empty)}`)
+    for (const limit of [['secret-value'], { 0: 'secret-value' }, 'secret-value', 0, false]) assert.equal(await flagged([[key, limit]]), true, `${key} ${JSON.stringify(limit)}`)
+  }
+  // Where to look is not a limit.
+  assert.equal(await flagged([['sa_cbl_locations_lookup_in', { address: 'billing' }]]), false)
+  const quantities = 'wc_sc_product_quantity_restrictions'
+  const smart = (min: unknown, max: unknown) => ({ type: 'cart', values: { condition: 'all', total: { min: '', max: '' }, product: { 12: { min, max } } } })
+  for (const empty of ['', null, [], {}, smart('', ''), smart(0, '0'), { type: 'cart', values: { total: { min: 0, max: '' } } }]) assert.equal(await flagged([[quantities, empty]]), false, JSON.stringify(empty))
+  for (const limit of [smart('2', ''), smart('', 3), smart({ a: 1 }, ''), { values: { total: { min: '1', max: '' } } }, 'a:1:{s:3:"min";i:2;}', 5]) assert.equal(await flagged([[quantities, limit]]), true, JSON.stringify(limit))
+  for (const [value, expected] of [['yes', true], ['', false], ['no', false], [null, false], [['yes'], true], [true, true]] as const) assert.equal(await flagged([['is_pick_price_of_product', value]]), expected, JSON.stringify(value))
+  // One limit among empty entries is a limit, also where the key is held twice.
+  assert.equal(await flagged([['product_brands', []], ['product_brands', ['secret-value']]]), true)
+})

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet: all nine steps of the calculation and the gathering of their facts are written, but nothing calls them yet: there are no live providers and no maker of the dependencies.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. All nine steps of the calculation and the gathering of their facts are written; no page, job or screen calls them, and there are no live providers and no maker of the dependencies yet.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -95,7 +95,7 @@ A rule is refused, and one refused rule refuses the whole set, when `rules/types
 
 The shop stores rule dates as its own clock time (Europe/London); they are turned into real instants, both ends included.
 
-A coupon is unsupported when it is of another type, limits the number of items or the uses per customer, names a sellable product the IMS does not hold, restricts itself to products or categories that are all gone, or has an amount that cannot be read, or the maps could not be had. A code starting `wlr-` is a loyalty coupon.
+A coupon is unsupported when it is of another type, limits the number of items or the uses per customer, names a sellable product the IMS does not hold, restricts itself to products or categories that are all gone, carries a restriction an add-on plugin keeps in its meta (brands, product quantities, locations, price of product), or has an amount that cannot be read, or the maps could not be had. A code starting `wlr-` is a loyalty coupon.
 
 `surchargeMismatches` compares the setting `cart_currency_surcharges` with the currency plugin's markup: a percentage must be equal; a plain number is an amount added to the rate and must come within 0.05 percentage points; a plain number without a rate is a mismatch. `freeShippingMismatches` lists the enabled free-shipping methods of the shop that the setting does not hold or holds with other countries, requirement, minimum or discount switch; zone 0 is exempt, and labels are not compared.
 
@@ -104,7 +104,8 @@ A coupon is unsupported when it is of another type, limits the number of items o
 Step 4 (`quote/steps/shipping.ts`) lists the options and applies the one the customer chose (`shippingOptionId`). The free option of the destination, where there is one, comes first; then the shipping provider's. Nothing is chosen for the customer. The chosen price is `shipping.net` and `totals.shippingNet`; its VAT is for step 7.
 
 - No offered option chosen is `shipping_not_chosen`, also for an id that is not offered.
-- A provider that failed, was not asked, listed nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of 0. An answer cannot be read when it is not a list of options, a price is not a plain amount of at most 2 decimals, two options have one id, or an id has the form of a free shipping method's (`free_shipping:<n>`). The free option does not need the provider: when it is chosen, a provider failure adds no reason. The trace says what happened: `provider_failed`, `shipping_provider_unreadable` or `shipping_provider_not_gathered`.
+- A provider that failed, was not asked, listed nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of 0. An answer cannot be read when it is not a list of options, a price is not a plain amount of at most 2 decimals, two options have one id, or an id has the form of a free shipping method's (`free_shipping:<n>`). The free option does not need the provider: when it is chosen, a provider failure adds no reason. The trace says what happened: `provider_failed`, `shipping_provider_unreadable`, `shipping_provider_not_gathered` or `product_terms_unknown` (the provider was not called because a product's categories are not known).
+- A free-shipping minimum that decides while the subtotal lacks a VAT rate it needs is not judged: the quote is `tax_rate_missing` (trace `free_shipping_minimum_not_judged`), and the free option is listed only if the minimum is met without that VAT. A method that asks for no amount, or whose coupon already decides, is not affected.
 - A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` as well (trace `free_shipping_unreadable`): it is not read as "no free shipping".
 - Without an address or without a priced line the step does nothing; the quote already has its reason.
 - A country that is no known ISO code is `no_address`: no option is listed, free or not, and no request is made.
@@ -176,6 +177,7 @@ Step 6 (`quote/steps/duty-fees.ts`) charges what the shop's landed cost plugin (
 - **Duty Fee.** duty + excise + additional charges + the import VAT that the VAT on goods and shipping does not cover (that VAT is never netted off the duty) + the quote's handling where `dutyConfig.includeHandling`. 0.01 or less is not a line. `components` are `duty` (duty, excise, additional charges and handling), `handling` (the Union handling fee without VAT) and `tax` (the rest); they add up to `net`. The trace says what happened: `duty_fee_charged` with the VAT credit used and what became of the handling fee (`kept`, `added`, `replaced` or `none`), `duty_fee_not_charged`, `duty_quote_priced_nothing`.
 - **Union handling fee in a duty quote.** `DutyQuote.unionHandling` is the part of `additional` that is that fee. In `dutify` mode (or where our fee is not owed) it is kept and the standard VAT is added on it, outside the VAT credit. In `wclc` mode ours replaces it. A quote without it gets ours in both modes, also a quote that priced nothing. `null` with additional charges means they were not fully itemised: nothing of ours is added, they count as duty (trace `union_fee_unidentified`, only where a fee of ours would be owed). Where VAT on the handling fee is due and the destination's standard rate is missing or 0%, the quote is `tax_rate_missing`, for a kept fee as for one of ours. A destination outside the EU never gets the fee.
 - **Failures.** A duty provider that failed, was not asked or answered something that cannot be read (not an object, an amount that is not a plain number of zero or more with at most 2 decimals, another currency, amounts in an answer that says it priced nothing) is `duty_unavailable`. So are missing duty settings, and a fee threshold that does not fit the treatment. The shop estimates a percentage of the goods there (5% today); the engine never does. An all-zero answer is an answer.
+- **Not asked for a lost quote.** Where the quote already has a reason, or a VAT rate of the goods or the shipping is missing or its region is not judged, no duty quote is asked for and no Duty Fee is listed (trace `duty_not_asked`, `quote_incomplete`); not asking adds no `duty_unavailable`.
 - **Shipping.** A Duty Fee needs the chosen option: without one nothing is asked (trace `duty_not_asked`) and the reason is the shipping step's. Where the option includes duties there is no Duty Fee; in the EU the handling fee is still charged, alone, as it is not duty. The flat fees do not depend on shipping.
 - **VAT.** `quote/shipment-vat.ts` gives the VAT of the lines and of the shipping, for this step's credit and for step 7: the destination's rate for each product's tax category, shipping at the standard rate when any line has it and else at the highest line rate, nothing where VAT is removed or the goods are exported. A rate that is needed and missing is `tax_rate_missing`. A fee carries its rate; its `tax` is set in step 7 and `totals.feesNet` in step 8.
 - **Monaco** is charged as France, businesses too, and the duty provider is asked about France (`importCountry` `FR`).
@@ -188,7 +190,7 @@ Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the cho
 
 - **Rounding.** The shop's checkout rounds VAT once per order (its setting "round tax at subtotal" is on; checked against paid amounts). Some stored orders were re-rounded per line after payment, so a stored total can differ from the paid one by a few pence. The engine rounds once per order (`vatRounding` `at_subtotal`, also when none is given); `per_line` rounds each line's, fee's and shipping's tax to the penny before summing, for comparing with such orders.
 - A line's, shipping's and fee's `tax` is text of 4 decimals. Totals are summed from the unrounded amounts, never from these texts (two lines of 0.945 and 2.745 at 21% total 4.46; from the texts they would be 4.47).
-- A rate that is needed and missing is `tax_rate_missing`, with a `vat_rate_missing` trace entry naming the line, the shipping or the fee. A 0% rate is a rate. A line or shipping without a rate shows `taxRate` and `tax` as null, not as 0.
+- A rate that is needed and missing is `tax_rate_missing`, with a `vat_rate_missing` trace entry naming the line, the shipping or the fee. A 0% rate is a rate. A line, shipping or taxable fee without a rate shows `taxRate` and `tax` as null, not as 0; lines and shipping are null until this step has run.
 - A configured rate that is no fraction from 0 to below 1 counts as not configured (trace `vat_rate_unusable`).
 - **Other territories (open point).** The French overseas departments, Åland, Livigno, Büsingen, Heligoland and Mount Athos have VAT of their own and are charged the mainland rate today.
 - Without a tax treatment the step does nothing: the quote has its reason already.
@@ -201,7 +203,7 @@ Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the cho
 
 - A country can hold two rates of one category that differ (a mainland and a territory rate). The one named exactly `<CC> VAT` (upper-case country code) is taken. Where that is not exactly one, the rate is not known: `tax_rate_missing`, with the trace entry `vat_rate_ambiguous`. Rates that charge the same: the first in the order they were gathered.
 - A reverse-charge rate is never a candidate.
-- A rate without a country counts for a known country only outside the STANDARD category (the zero-rated class is one shared rate), and only in the UK VAT area and the EU. A country without a STANDARD rate of its own is `tax_rate_missing`, not 0%.
+- A rate without a country counts for a known country only outside the STANDARD category and only in the UK VAT area and the EU. The IMS holds its ZERO rate for GB only, so a zero-rated product to any EU country, or to Norway under VOEC, is `tax_rate_missing`. A country without a STANDARD rate of its own is `tax_rate_missing`, not 0%.
 
 ## Gathering the facts
 
@@ -230,16 +232,17 @@ In this order:
 
 The settings are read as their rows, never through the helper that lets an environment variable stand in.
 
-- **Unknown categories and brands are not "none".** Where a basket product's terms are not known (or the catalogue cannot be read) and a discount rule filters by category or brand, or takes the cheapest in categories, the rules become a refusal (`product_terms_unknown`). A coupon that includes or excludes categories becomes `unsupported`. Without such a need the quote goes on. The shipping request carries category ids, so shipping is then not asked: `{ ok: false, reason: 'error', code: 'product_terms_unknown' }`.
+- **Unknown categories and brands are not "none".** Where a basket product's terms are not known (or the catalogue cannot be read) and a discount rule in date at `pricedAt` filters by category or brand, or takes the cheapest in categories, the rules become a refusal (`product_terms_unknown`). A coupon that includes or excludes categories becomes `unsupported`. Without such a need the quote goes on. The shipping request carries category ids, so shipping is then not asked: `{ ok: false, reason: 'error', code: 'product_terms_unknown' }`.
 - **Variants.** A variant with no HS code, country of origin, weight or size of its own takes its parent's, field by field. A product is `sellable` when its status allows it and it is active. The length is the stored depth. `shippingClass`, `originCode` and `isBackorder` are not filled yet.
-- **Providers.** A request that cannot be made or is not needed gives `{ ok: false, reason: 'not_requested' }`, which is no failure. A provider that throws gives `{ ok: false, reason: 'error', code: 'provider_threw' }`; what it threw is not read. Every failed answer is traced `provider_failed { provider, reason, code }` in its step (4 shipping, 6 duty, 9 balances), so that a later run can tell a quote worth trying again. Timeouts are the providers' own.
-- **Replay.** The facts are plain data: stored as JSON and read back they give the same quote. The one exception is `euFeeConfig.uhfEffective`, a date object, which whoever replays must turn back into one. A fact that was left out is gathered again unless the replay supplies it.
+- **Providers.** A request that cannot be made or is not needed gives `{ ok: false, reason: 'not_requested' }`, which is no failure. A provider that throws gives `{ ok: false, reason: 'error', code: 'provider_threw' }`; what it threw is not read. A business identifier is not checked for an empty basket. Every failed answer of a provider that was called is traced `provider_failed { provider, reason, code }` in its step (4 shipping, 6 duty, 9 balances), so that a later run can tell a quote worth trying again. Timeouts are the providers' own.
+- **Replay.** The facts are plain data: stored as JSON and read back they give the same quote. The one exception is `euFeeConfig.uhfEffective`, a date object, which whoever replays must turn back into one. A fact that was left out is gathered again unless the replay supplies it, so a run that must call nothing also gives `deps` whose database and sources fail when called, and checks that none was.
 
 ### Open points
 
 - The product import does not read the start and end dates of a sale, so a stored sale price counts as active; and it keeps the old list price when the shop empties it.
 - A refused coupon is provisional while no country is known.
 - Gift cards are not marked on products yet and count towards the thresholds.
+- There is no ZERO tax rate outside GB, so a basket with a zero-rated product cannot be quoted to an EU country or to Norway under VOEC.
 
 ## Totals
 

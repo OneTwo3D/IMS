@@ -47,7 +47,7 @@ test('prices a GBP line at the list price', () => {
     productId: 'p1', sku: 'SKU-1', description: 'Part', quantity: 3,
     unitPrice: '4.99', priceSource: 'base', onSale: false, regularUnitPrice: '4.99',
     ruleDiscount: '0.00', couponDiscount: '0.00', net: '14.97', rulePriceChange: '0.00',
-    taxRateId: null, taxRate: '0', tax: '0.0000',
+    taxRateId: null, taxRate: null, tax: null,
     hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'],
   })
 })

@@ -192,6 +192,8 @@ test('a taxable fee with no standard rate leaves the quote incomplete and the ta
   assert.ok(vatTrace(result).some(([, detail]) => (detail as { for: string }).for === 'fee'))
   assert.equal(result.totals.feesNet, '5.00')
   assert.equal('taxTotal' in result.totals, false)
+  // Not known, as for lines and shipping: never 0.
+  assert.deepEqual(result.fees.map((f) => [f.taxable, f.taxRate, f.tax]), [[true, null, null], [true, null, null]])
 })
 
 // --- Regions with their own VAT ---

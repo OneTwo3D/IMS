@@ -50,7 +50,8 @@ export type QuoteLine = {
 
 export type QuoteFee = {
   kind: 'duty_flat' | 'uhf' | 'duty_fee' // the stored SalesOrderLine.wclcFeeKind values
-  label: string; net: Money; taxable: boolean; taxRateId: string | null; taxRate: string; tax: string
+  label: string; net: Money; taxable: boolean; taxRateId: string | null
+  taxRate: string | null; tax: string | null // both null where the fee is taxable and no rate is known, as on a line
   components: { duty: Money; tax: Money; handling: Money } | null
 }
 

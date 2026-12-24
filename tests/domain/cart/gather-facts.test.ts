@@ -38,7 +38,15 @@ function fakeDb(products: Row[], settings: Record<string, string> = {}) {
   const fxRows = Object.entries(FX).map(([toCurrency, rate], i) => ({ fromCurrency: 'GBP', toCurrency, rate: dec(rate), fetchedAt: new Date('2026-11-30T00:00:00Z'), source: 'manual', manualOverride: false, seq: BigInt(i) }))
   return {
     product: { findMany: async ({ where }: { where: { id: { in: string[] } } }) => products.filter((p) => where.id.in.includes(p.id as string)) },
-    taxRate: { findMany: async () => RATES },
+    // The query is asserted, not imitated: the database test runs it for real, and only where that suite is enabled.
+    taxRate: {
+      findMany: async (args: { where: unknown; orderBy: unknown; select: { components: { where: unknown; orderBy: unknown } } }) => {
+        assert.deepEqual(args.where, { active: true, usedFor: { in: ['SALES', 'BOTH'] } })
+        assert.deepEqual(args.orderBy, [{ countryCode: 'asc' }, { taxCategory: 'asc' }, { name: 'asc' }, { id: 'asc' }])
+        assert.deepEqual([args.select.components.where, args.select.components.orderBy], [{ active: true }, [{ sortOrder: 'asc' }, { name: 'asc' }]])
+        return RATES
+      },
+    },
     organisation: { findFirst: async () => ({ baseCurrency: 'GBP' }) },
     setting: {
       findUnique: async ({ where }: { where: { key: string } }) => (Object.hasOwn(settings, where.key) ? { key: where.key, value: settings[where.key] } : null),
@@ -240,7 +248,10 @@ test('unknown terms without a rule or coupon that needs them leave only shipping
   assert.equal(facts.coupons![0]!.state, 'found')
   assert.deepEqual(facts.shipping, { ok: false, reason: 'error', code: 'product_terms_unknown' })
   assert.equal(s.shipping.calls.length, 0)
-  assert.deepEqual(incomplete(computeQuote({ ...input, codes: ['X'] }, facts)).reasons, ['shipping_unavailable'])
+  const result = incomplete(computeQuote({ ...input, codes: ['X'] }, facts))
+  assert.deepEqual(result.reasons, ['shipping_unavailable'])
+  assert.deepEqual(result.trace.filter((t) => t.step === 4), [{ step: 4, code: 'product_terms_unknown', detail: {} }])
+  assert.equal(result.trace.some((t) => t.code === 'provider_failed'), false)
 })
 
 test('unknown terms where a category rule or coupon decides leave the quote incomplete', async () => {
@@ -347,4 +358,87 @@ test('with the products overridden too, the catalogue is not read and rules and 
   const facts = await gatherQuoteFacts({ ...input, codes: ['X'] }, s.deps)
   assert.deepEqual([facts.rules, facts.coupons, s.calls.catalogue], [overrides.rules, overrides.coupons, 0])
   complete(computeQuote({ ...input, codes: ['X'] }, facts))
+})
+
+// --- Calls that are not worth making ---
+
+test('a rule that is over or has not started needs no shop terms', async () => {
+  const dated = (dateFrom: string | null, dateTo: string | null) => rule({ filters: [{ kind: 'categories', method: 'in_list', categoryIds: ['c1'] }], dateFrom, dateTo })
+  for (const out of [dated(null, '2020-01-01T00:00:00.000Z'), dated('2027-01-01T00:00:00.000Z', null)]) {
+    const facts = await gatherQuoteFacts(input, setup({ known: [], rules: [out] }).deps)
+    assert.deepEqual(facts.rules, { ok: true, rules: [out] })
+  }
+  // Both ends count, as in the discount step.
+  for (const current of [dated(AT, null), dated(null, AT)]) {
+    const facts = await gatherQuoteFacts(input, setup({ known: [], rules: [current] }).deps)
+    assert.equal(facts.rules!.ok, false)
+  }
+})
+
+test('duty is not asked where the quote cannot be complete anyway, and the reasons are as if it had been', async () => {
+  const dear = [row('p1', { salesPriceBase: dec('900') })]
+  const hopeless: [string, QuoteInput, Setup][] = [
+    ['unreadable rule set', to('US'), { deps: { rules: async () => ({ ok: false, unsupported: [{ ruleId: '1', why: 'filter' }] }) } }],
+    ['region with its own VAT', { ...input, shipTo: { country: 'ES', postcode: '35001' } }, {}],
+    ['region not judged', to('ES'), {}],
+    ['no VAT rate', to('IT'), {}],
+  ]
+  for (const [label, given, over] of hopeless) {
+    const s = setup({ products: dear, ...over })
+    const facts = await gatherQuoteFacts(given, s.deps)
+    assert.equal(s.duty.calls.length, 0, label)
+    const result = incomplete(computeQuote(given, facts))
+    const answered = incomplete(computeQuote(given, { ...facts, duty: { ok: true, value: DUTY } }))
+    assert.deepEqual(result.reasons, answered.reasons, label)
+    assert.ok(!result.reasons.includes('duty_unavailable'), label)
+    assert.deepEqual(result.trace.filter((t) => t.step === 6).map((t) => [t.code, t.detail]), [['duty_not_asked', { why: 'quote_incomplete' }]], label)
+    assert.equal('feesNet' in result.totals, false, `${label}: a fee may be owed and is not listed`)
+  }
+})
+
+test('an empty basket asks no business identifier service', async () => {
+  const s = setup()
+  await gatherQuoteFacts(to('DE', { lines: [], customerType: 'business', vatNumber: 'DE1' }), s.deps)
+  assert.deepEqual(s.providerCalls(), [0, 0, 0, 0])
+})
+
+test('the catalogue and the settings sources are called as methods of the dependencies', async () => {
+  const base = setup().deps
+  class Deps {
+    readonly ids = ['p1']
+    async catalogue() { return { ok: true as const, value: catalogue(this.ids) } }
+    async dutyConfig() { return { ddpCountries: this.ids, includeHandling: true, transportMode: 'courier' as const, preferentialRates: false, exportCountry: 'GB' } }
+    async euFeeConfig() { return { hsDigits: this.ids.length + 5 } }
+  }
+  const made = new Deps()
+  const deps: QuoteDeps = Object.assign(made, { db: base.db, shipping: base.shipping, duty: base.duty, balances: base.balances, businessIds: base.businessIds, rules: base.rules, coupons: base.coupons, roles: base.roles })
+  const facts = await gatherQuoteFacts(to('DE'), deps)
+  assert.deepEqual(facts.products![0]!.categoryIds, ['c1'])
+  assert.deepEqual([facts.dutyConfig!.ddpCountries, facts.euFeeConfig], [['p1'], { hsDigits: 6 }])
+})
+
+// --- Replay through the overrides alone ---
+
+/** Everything that could reach outside throws, so a replay that asks for anything fails. */
+const nothingOutside = (overrides: QuoteDeps['overrides']): QuoteDeps => {
+  const nothing = (): never => { throw new Error('a replay reached outside') }
+  return { db: {} as never, shipping: { options: nothing }, duty: { quote: nothing }, balances: { balances: nothing }, businessIds: { check: nothing }, catalogue: nothing, rules: nothing, coupons: nothing, roles: nothing, overrides }
+}
+
+test('a stored copy replays a quote with EU fees', async () => {
+  const s = setup({ products: [row('p1', { salesPriceBase: dec('100') })] })
+  const given = to('DE', { lines: [{ productId: 'p1', quantity: 1 }] })
+  const facts = await gatherQuoteFacts(given, s.deps)
+  const first = complete(computeQuote(given, facts))
+  assert.deepEqual(first.fees.map((f) => f.kind), ['duty_flat', 'uhf'])
+  assert.deepEqual(await quote(given, nothingOutside(JSON.parse(JSON.stringify(facts)))), first)
+})
+
+test('a stored copy replays a quote with a percent coupon', async () => {
+  const s = setup({ coupons: [coupon(0)] })
+  const given = { ...input, codes: ['X'] }
+  const facts = await gatherQuoteFacts(given, s.deps)
+  const first = complete(computeQuote(given, facts))
+  assert.equal(first.totals.couponDiscountTotal, '20.00') // 10% of 2 x 100.00
+  assert.deepEqual(await quote(given, nothingOutside(JSON.parse(JSON.stringify(facts)))), first)
 })

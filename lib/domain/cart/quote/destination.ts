@@ -78,8 +78,8 @@ const isForSales = (rate: TaxRateCandidate) =>
  *   area, so it is never without VAT for want of a rate of its own.
  * - Two rates of one country and category that differ are settled by name (`onePerCountry`). A reverse charge rate is no candidate.
  * - A rate without a country applies to the UK VAT area and the EU, never to an export destination; for a known country only outside the standard
- *   category (the zero-rated class is one shared rate): a country without a standard rate of its own has none. Where no country is known yet, it
- *   applies in any category.
+ *   category: a country without a standard rate of its own has none. Where no country is known yet, it applies in any category. The IMS holds its
+ *   ZERO rate for GB only, so today a zero-rated product to any EU country, or to Norway under VOEC, has no rate (`tax_rate_missing`).
  * - A rate that is no fraction from 0 to below 1 counts as not configured.
  */
 export function pickDestinationRate({ productCategory, country, rates }: { productCategory: TaxCategory; country: string; rates: TaxRateCandidate[] }): ResolvedTaxRate {
