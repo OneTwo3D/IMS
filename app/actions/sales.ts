@@ -5335,9 +5335,9 @@ export async function retryRefundAccounting(
   } catch (e) {
     const auditContext = await loadRefundAuditContext(refundId).catch(() => null)
     await db.salesOrderRefund.updateMany({
-      where: { id: refundId, deletedAt: null }, // a soft-deleted refund is not re-armed for retry
+      // Neither a soft-deleted refund nor one a concurrent retry has finished is re-armed.
+      where: { id: refundId, deletedAt: null, accountingRetryRequired: true },
       data: {
-        accountingRetryRequired: true,
         accountingWarning: String(e),
       },
     }).catch(() => undefined)

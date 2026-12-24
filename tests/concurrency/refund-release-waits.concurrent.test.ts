@@ -471,3 +471,55 @@ test('deallocating refuses while a refund waits, and the retry then ends at zero
     assert.equal((await s.stockOf()).reserved, 0)
   })
 })
+
+// ---------------------------------------------------------------------------
+// A retry that loses, and a release nobody is owed
+// ---------------------------------------------------------------------------
+
+const flags = (s: World, refundId: string) => s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { accountingRetryRequired: true, accountingWarning: true } })
+
+/** The service's retry against a client whose transaction fails, as a retry that lost to a concurrent one can. */
+async function losingRetry(s: World, refundId: string) {
+  const { getAccountingSettings } = await import('@/lib/accounting')
+  const client = new Proxy(s.db, { get: (target, key) => key === '$transaction' ? async () => { throw new Error('could not serialize') } : Reflect.get(target, key) })
+  const { retrySalesOrderRefundAccounting } = await import('@/lib/domain/sales/refund-service')
+  return retrySalesOrderRefundAccounting(client, { refundId, accountingSettings: await getAccountingSettings(), activeAccountingConnector: 'xero' })
+}
+
+test('a failing retry writes on a waiting refund and leaves a finished one alone', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    const refundId = await s.refundWaiting(2, { inIms: true, noWarehouse: true })
+    assert.equal((await losingRetry(s, refundId)).success, false)
+    assert.match(String((await flags(s, refundId)).accountingWarning), /could not serialize/)
+    await retry(refundId)
+    const finished = await flags(s, refundId)
+    assert.equal(finished.accountingRetryRequired, false)
+    assert.equal((await losingRetry(s, refundId)).success, false)
+    assert.deepEqual(await flags(s, refundId), finished)
+    // The action's own catch: the settings read fails before the service is reached.
+    const delegate = s.db.setting as unknown as Record<'findMany' | 'findUnique', unknown>
+    const { findMany, findUnique } = delegate
+    delegate.findMany = delegate.findUnique = async () => { throw new Error('settings unavailable') }
+    try {
+      const failed = await (await actions()).retryRefundAccounting(refundId)
+      assert.match(String(failed.error), /settings unavailable/)
+    } finally {
+      Object.assign(delegate, { findMany, findUnique })
+    }
+    assert.deepEqual(await flags(s, refundId), finished)
+  })
+})
+
+test('a retry releases nothing when this refund\'s release is not owed', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    const refundId = await s.refundWaiting(2, { inIms: true, noWarehouse: true })
+    // Already finished, as a release row the drain has completed is.
+    await s.db.integrationOutbox.updateMany({ where: { operation: 'refund.reservation-release', payloadJson: { path: ['orderId'], equals: s.orderId } }, data: { status: 'SUCCEEDED' } })
+    const before = await rowsOf(s)
+    await retry(refundId)
+    assert.deepEqual(await rowsOf(s), before)
+    assert.equal((await s.stockOf()).reserved, 5)
+  })
+})

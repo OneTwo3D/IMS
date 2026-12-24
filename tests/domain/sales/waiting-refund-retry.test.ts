@@ -4,25 +4,36 @@ import test from 'node:test'
 import {
   retryWaitingRefundAccounting,
   selectWaitingRefundsForRun,
+  waitingRefundCursor,
+  WAITING_REFUND_RETRY_TIME_BUDGET_MS,
   WAITING_REFUND_RETRY_LIMIT,
   WAITING_REFUND_RETRY_MIN_AGE_MS,
   type WaitingRefundRetryDeps,
 } from '@/lib/domain/sales/waiting-refund-retry'
 
-const candidates = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `r${i}`, accountingWarning: null }))
+const made = (i: number) => new Date(Date.UTC(2026, 0, 1, 0, i))
+const candidates = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `r${i}`, createdAt: made(i), accountingWarning: null }))
+const after = (i: number) => waitingRefundCursor(candidates(i + 1)[i]!)
 const ids = (rows: Array<{ id: string }>) => rows.map((row) => row.id)
 
-test('everything is taken while it fits, whatever the cursor says', () => {
-  assert.deepEqual(ids(selectWaitingRefundsForRun(candidates(3), 'r1', 3)), ['r0', 'r1', 'r2'])
+test('after a run that reached the newest, the oldest is first again', () => {
+  assert.deepEqual(ids(selectWaitingRefundsForRun(candidates(3), after(2), 3)), ['r0', 'r1', 'r2'])
+  assert.deepEqual(ids(selectWaitingRefundsForRun(candidates(3), null, 3)), ['r0', 'r1', 'r2'])
 })
 
 test('more than one run takes: each run starts after the last and wraps, so every refund is reached', () => {
   const waiting = candidates(5)
   assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, null, 2)), ['r0', 'r1'])
-  assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, 'r1', 2)), ['r2', 'r3'])
-  assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, 'r3', 2)), ['r4', 'r0'])
-  // The refund the cursor names is no longer waiting: start at the oldest.
-  assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, 'gone', 2)), ['r0', 'r1'])
+  assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, after(1), 2)), ['r2', 'r3'])
+  assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, after(3), 2)), ['r4', 'r0'])
+})
+
+test('the cursor\'s refund has left the list: the run goes on from its place, not from the oldest', () => {
+  const waiting = candidates(5).filter((refund) => refund.id !== 'r2')
+  assert.deepEqual(ids(selectWaitingRefundsForRun(waiting, after(2), 2)), ['r3', 'r4'])
+  // Same instant: the id decides.
+  const twins = ['a', 'c', 'd'].map((id) => ({ id, createdAt: made(0), accountingWarning: null }))
+  assert.deepEqual(ids(selectWaitingRefundsForRun(twins, waitingRefundCursor({ id: 'b', createdAt: made(0), accountingWarning: null }), 1)), ['c'])
 })
 
 function deps(count: number, overrides: Partial<WaitingRefundRetryDeps> = {}) {
@@ -69,4 +80,13 @@ test('two runs over more refunds than one takes reach them all, though every one
   await retryWaitingRefundAccounting(d)
   await retryWaitingRefundAccounting(d)
   assert.equal(new Set(seen.retried).size, WAITING_REFUND_RETRY_LIMIT + 3)
+})
+
+test('no further refund is started after the time budget, and the next run goes on from there', async () => {
+  let now = 0
+  const { deps: d, seen } = deps(5, { clock: () => now, retry: async (id) => { seen.retried.push(id); now += WAITING_REFUND_RETRY_TIME_BUDGET_MS / 2; return { success: true } } })
+  assert.deepEqual(await retryWaitingRefundAccounting(d), { attempted: 2, succeeded: 2, refused: 0 })
+  assert.equal(seen.cursor.at(-1), after(1), 'the cursor is only as far as what was attempted')
+  await retryWaitingRefundAccounting(d)
+  assert.deepEqual(seen.retried, ['r0', 'r1', 'r2', 'r3'])
 })
