@@ -29,10 +29,10 @@ export const CATALOGUE_MAP_PATH = '/wp-json/oti/v1/cart-reference/catalogue-map'
 /** The `ids` of the roles read: 1 to 100 comma-separated numbers, at most 700 characters. */
 export const CUSTOMER_ROLE_IDS_RE = /^(?=.{1,700}$)[0-9]+(?:,[0-9]+){0,99}$/
 const READ_TIMEOUT_MS = 15_000
+
 /**
- * A random query parameter on the two reads an older plugin also serves. Plugins before 1.6.0 do not mark their answers as not cacheable
- * and ignore the parameter (it is not part of either signature): a page cache that stores REST answers by address then stores each of ours
- * under an address nobody else knows, never under the bare one.
+ * A random query parameter on the Aelia rates and incumbents reads, which a plugin before 1.5.4 also serves (it has no cart reference reads). A plugin before 1.5.4 does not mark its answers as not cacheable and ignores the parameter (it is not part of any signature): a page cache that stores
+ * REST answers by address then stores each of ours under an address nobody else knows, never under the bare one.
  */
 export const NO_CACHE_PARAM = 'oti_nc'
 const NO_CACHE_VALUE_RE = /^[0-9a-f]{32}$/

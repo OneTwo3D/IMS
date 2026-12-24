@@ -4140,8 +4140,9 @@ test('o3d-hqvrp.38 r2: staging takes the SAME per-order row lock Group B takes, 
     lines: [{ lineId: 'line-2', productId: 'product-2', description: 'Product 2', qty: 1, totalBase: 50 }],
     reason: 'Unshipped remainder', creditNotePrefix: 'CN-', accountingSettings,
   })
-  // One for the refund-creation transaction and one for the staging transaction that computes and records the reversal.
-  assert.equal(orderLocks.length, 2)
+  // One for the refund-creation transaction, then two in the staging transaction: before it reads whether a retry already staged the refund,
+  // and the one taken by the staging that computes and records the reversal.
+  assert.equal(orderLocks.length, 3)
 })
 
 test('o3d-hqvrp.38 r2: one line with 2 of 3 units shipped and the unshipped unit refunded counts as complete, so the sweep fires', async () => {

@@ -1,5 +1,7 @@
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
+import { Prisma } from '@/app/generated/prisma/client'
+import { STOCK_TRACKED_PRODUCT_TYPES } from '@/lib/domain/inventory/backorder-policy'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
@@ -288,6 +290,11 @@ export type AccountingInvariantRows = {
    * orders and their pass JSON is never held in memory. Optional for pure-evaluator fixtures (absent = not checked); the DB loader always builds it.
    */
   allocationDebitPasses?: AllocationDebitPassTally
+  /**
+   * Refunds that should have restocked at once, no longer owe accounting, and show neither a return movement nor a record of what
+   * they restocked, although what they refund had shipped: their restock failed and the accounting was released anyway. Optional for fixtures; the DB loader always reads it.
+   */
+  unbookedRefundRestocks?: Array<{ id: string; orderId: string; creditNoteNumber: string | null }>
 }
 
 /**
@@ -361,6 +368,12 @@ type AccountingInvariantClient = {
   accountingSyncLog: {
     findMany(args: unknown): Promise<AccountingSyncLogRow[]>
   }
+  // The unbooked-restock read: the oldest movement kept, the refunds' return movements and what had shipped. Optional: a double without them reports none.
+  stockMovement?: {
+    findFirst(args: unknown): Promise<{ createdAt: Date } | null>
+    findMany(args: unknown): Promise<Array<{ referenceId: string | null }>>
+  }
+  shipmentLine?: { findMany(args: unknown): Promise<Array<{ lineId: string; shipment: { shippedAt: Date | null } }>> }
   // Reads outbound_shadow_writes for the held-batch proof. Optional: a double without it simply proves nothing (nothing is held).
   $queryRaw?: ShadowEvidenceClient['$queryRaw']
   // o3d-o97 r4: the refusal query, and REQUIRED — unlike `setting` below, which has a documented
@@ -664,6 +677,17 @@ export function tallyAllocationDebitPasses(tally: AllocationDebitPassTally, orde
 export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, options: { now?: Date } = {}): AccountingInvariantFinding[] {
   const findings: AccountingInvariantFinding[] = []
   const syncLogIndex = buildLiveSyncLogIndex(rows.syncLogs)
+
+  for (const refund of rows.unbookedRefundRestocks ?? []) {
+    findings.push({
+      severity: 'warning',
+      code: 'refund_return_stock_not_booked',
+      orderId: refund.orderId,
+      refundId: refund.id,
+      message: `Refund ${refund.creditNoteNumber ?? refund.id} names a return warehouse but no returned stock was ever booked for it, while its accounting is no longer pending. Check the order's return movements and the warehouse count, and book any missing units with a stock adjustment.`,
+      details: {},
+    })
+  }
 
   for (const shipment of rows.postedShipments) {
     // A release record for an order with nothing to ship: no cost of goods ever, and no journal when refunds had
@@ -1497,6 +1521,69 @@ async function resolveSyncLogRetentionMonths(
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SYNC_LOG_RETENTION_MONTHS
 }
 
+/** Refunds read per page by the unbooked-restock read, which also bounds each id list it then asks about. */
+export const UNBOOKED_RESTOCK_PAGE = 500
+
+/** Movement types history imports write under; retention keeps them for ever, so they say nothing about how far back it has deleted. */
+const RETAINED_MOVEMENT_REFERENCE_TYPES = ['WcHistorical', 'WcInitialImport', 'CsvHistorical']
+
+/**
+ * A restock that failed after its refund committed, with the accounting released since: nothing else shows it (no movement, level or layer).
+ * Reported only where it can be PROVED: the refund is newer than the oldest movement retention has kept (so its movements cannot have been
+ * deleted), and it names units of a stock product that had shipped before it.
+ */
+async function loadUnbookedRefundRestocks(client: AccountingInvariantClient): Promise<Array<{ id: string; orderId: string; creditNoteNumber: string | null }>> {
+  if (!client.stockMovement || !client.shipmentLine) return []
+  const oldest = await client.stockMovement.findFirst({
+    where: { OR: [{ referenceType: null }, { referenceType: { notIn: RETAINED_MOVEMENT_REFERENCE_TYPES } }] },
+    orderBy: { createdAt: 'asc' },
+    select: { createdAt: true },
+  })
+  if (!oldest) return []
+  const unbooked: Array<{ id: string; orderId: string; creditNoteNumber: string | null }> = []
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrderRefund.findMany({
+      where: {
+        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: { equals: false },
+        returnShipmentQty: { equals: Prisma.DbNull },
+        createdAt: { gt: oldest.createdAt },
+        lines: { some: { salesOrderLineId: { not: null }, qty: { gt: 0 } } },
+      },
+      select: { id: true, orderId: true, creditNoteNumber: true, createdAt: true, lines: { select: { salesOrderLineId: true, qty: true } } },
+      orderBy: { id: 'asc' },
+      take: UNBOOKED_RESTOCK_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    }) as unknown as Array<{ id: string; orderId: string; creditNoteNumber: string | null; createdAt: Date; lines: Array<{ salesOrderLineId: string | null; qty: DecimalLike }> }>
+    if (page.length > 0) {
+      const booked = new Set((await client.stockMovement.findMany({
+        where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: page.map((refund) => refund.id) } },
+        select: { referenceId: true },
+      })).map((movement) => movement.referenceId))
+      const candidates = page.filter((refund) => !booked.has(refund.id))
+      const lineIdsOf = (refund: (typeof page)[number]) => refund.lines.flatMap((line) => line.salesOrderLineId && decimalToNumber(line.qty) > 0 ? [line.salesOrderLineId] : [])
+      const shipped = new Map<string, Date>()
+      for (const ids of chunkOrderIds([...new Set(candidates.flatMap(lineIdsOf))])) {
+        const rows = await client.shipmentLine.findMany({
+          where: { lineId: { in: ids }, shipment: { status: 'SHIPPED' }, product: { type: { in: [...STOCK_TRACKED_PRODUCT_TYPES] } } },
+          select: { lineId: true, shipment: { select: { shippedAt: true } } },
+        })
+        for (const row of rows) {
+          const at = row.shipment.shippedAt
+          if (at && (!shipped.has(row.lineId) || at < shipped.get(row.lineId)!)) shipped.set(row.lineId, at)
+        }
+      }
+      for (const refund of candidates) {
+        if (lineIdsOf(refund).some((lineId) => { const at = shipped.get(lineId); return at != null && at <= refund.createdAt })) {
+          unbooked.push({ id: refund.id, orderId: refund.orderId, creditNoteNumber: refund.creditNoteNumber })
+        }
+      }
+    }
+    if (page.length < UNBOOKED_RESTOCK_PAGE) break
+    cursor = page[page.length - 1].id
+  }
+  return unbooked
+}
+
 /** Orders read per page by the stranded invoice-basis deferral read. */
 export const STRANDED_DEFERRAL_PAGE = 500
 
@@ -1862,7 +1949,8 @@ export async function collectAccountingInvariantRows(
       durablyShadowedBatchRefs = []
     }
   }
-  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, historicalBatchCutoff: retentionCutoff }
+  const unbookedRefundRestocks = await loadUnbookedRefundRestocks(client)
+  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
 }
 
 /**

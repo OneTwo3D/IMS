@@ -149,10 +149,11 @@ const SIGNED_READS = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart
 
 function postDispatch(route: string, status: number) {
   return php(`${STUBS}
-${constant('OTI_SIGNED_READ_ROUTES')}
+const OTI_FX_NAMESPACE = 'oti/v1';
 $GLOBALS['actions'] = [];
 function do_action($name, $arg = null) { $GLOBALS['actions'][] = [$name, $arg]; }
 class FakeResponse { public $headers = []; function __construct(public $status) {} function header($k, $v) { $this->headers[$k] = $v; } }
+${phpFunction('oti_mark_response_uncacheable')}
 ${phpFunction('oti_never_cache_signed_reads')}
 $r = oti_never_cache_signed_reads(new FakeResponse(${status}), null, new WP_REST_Request('GET', ${JSON.stringify(route)}));
 echo json_encode(['headers' => (object) $r->headers, 'actions' => $GLOBALS['actions'], 'donotcache' => defined('DONOTCACHEPAGE') && DONOTCACHEPAGE === true]);`)
@@ -161,7 +162,7 @@ echo json_encode(['headers' => (object) $r->headers, 'actions' => $GLOBALS['acti
 for (const route of SIGNED_READS) {
   test(`no answer of ${route} may be cached, a refusal included`, () => {
     for (const status of [200, 401, 500]) {
-      assert.deepEqual(postDispatch(route, status), { headers: { 'Cache-Control': 'no-store, private' }, actions: [['litespeed_control_set_nocache', 'oti signed read']], donotcache: true })
+      assert.deepEqual(postDispatch(route, status), { headers: { 'Cache-Control': 'no-store, no-cache, private' }, actions: [['litespeed_control_set_nocache', 'oti signed read']], donotcache: true })
     }
     assert.deepEqual(postDispatch(`${route.toUpperCase()}/`, 200).donotcache, true)
   })

@@ -1557,28 +1557,55 @@ if (!function_exists('oti_handle_cart_catalogue_map')) {
 }
 
 /* ============================================================
- * Signed GET reads are never cached (1.6.0)
+ * Signed GET reads are never cached (1.5.4)
  * ============================================================ */
 
 // The signature of these reads is in request headers, which a page cache does not key on: a stored answer could be served to an unsigned request.
-const OTI_SIGNED_READ_ROUTES = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products', '/oti/v1/cart-reference/catalogue-map'];
+// Every answer of the namespace is marked, so a route added later is covered, and so are a 404 and a GET URL answered as another method (`?_method=`).
 add_filter('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3);
 
-if (!function_exists('oti_never_cache_signed_reads')) {
-    /** Marks every answer of a signed read, refusals included, as not to be stored by the browser, a proxy, LiteSpeed or a page cache plugin. */
-    function oti_never_cache_signed_reads($response, $server, $request)
+if (!function_exists('oti_mark_response_uncacheable')) {
+    /**
+     * Mark the current response as not to be stored by the browser, a proxy, LiteSpeed or a page cache plugin. Safe on a host without
+     * LiteSpeed: the action has no listener.
+     *
+     * Pass the WP_REST_Response when there is one. The header is ALSO sent directly, because `?_envelope` replaces the response object
+     * after `rest_post_dispatch` and because output that ends in `exit` never returns to REST.
+     *
+     * @param WP_REST_Response|null $response
+     * @return WP_REST_Response|null the same object
+     */
+    function oti_mark_response_uncacheable($response = null, string $reason = 'oti signed read')
     {
-        if (!in_array(strtolower(rtrim((string) $request->get_route(), '/')), OTI_SIGNED_READ_ROUTES, true)) {
-            return $response;
-        }
         if (!defined('DONOTCACHEPAGE')) {
             define('DONOTCACHEPAGE', true);
         }
-        do_action('litespeed_control_set_nocache', 'oti signed read');
+        do_action('litespeed_control_set_nocache', $reason);
+        $cache_control = 'no-store, no-cache, private';
         if (is_object($response) && method_exists($response, 'header')) {
-            $response->header('Cache-Control', 'no-store, private');
+            $response->header('Cache-Control', $cache_control);
+        }
+        if (!headers_sent()) {
+            header('Cache-Control: ' . $cache_control);
         }
         return $response;
+    }
+}
+
+if (!function_exists('oti_never_cache_signed_reads')) {
+    /**
+     * Marks every answer in this plugin's namespace, refusals included: `rest_post_dispatch` also receives the WP_Error of a
+     * permission_callback (which refuses before the route's callback runs) and `rest_no_route`. WordPress matches routes without
+     * regard to case.
+     */
+    function oti_never_cache_signed_reads($response, $server, $request)
+    {
+        $route = strtolower(rtrim((string) $request->get_route(), '/'));
+        $root = '/' . OTI_FX_NAMESPACE;
+        if ($route !== $root && strpos($route, $root . '/') !== 0) {
+            return $response;
+        }
+        return oti_mark_response_uncacheable($response);
     }
 }
 
@@ -1945,6 +1972,8 @@ if (!function_exists('oti_proxy_invoice_pdf')) {
         }
 
         nocache_headers();
+        // This ends in exit, so `rest_post_dispatch` never sees it.
+        oti_mark_response_uncacheable(null, 'oti invoice pdf');
         header('Content-Type: application/pdf');
         header('Content-Disposition: inline; filename="invoice-' . $order_id . '.pdf"');
         echo $pdf;
