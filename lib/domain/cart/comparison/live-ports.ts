@@ -14,10 +14,11 @@ import { readProducts, type QuoteDeps } from '../quote/gather-facts'
 import { LiveSettingMissing, liveCouponsSource, liveQuoteDeps, readLiveFeeSettings } from '../quote/live-deps'
 import type { ProductFact } from '../quote/types'
 import type { WooIdMaps } from '../rules/parse-woo-rules'
+import { parseFreeShippingMethods } from '../quote/free-shipping'
 import { CART_FREE_SHIPPING_METHODS_KEY } from '../settings'
 import { comparisonDbPorts } from './db-ports'
 import { couponKeyOf, orderCouponCodes, taxRateOf, type ReplayCatalogue, type ReplayProduct } from './from-wc-order'
-import type { ComparisonPorts } from './run'
+import { OurFault, type ComparisonPorts } from './run'
 import { shopOrderGet, shopProductGet, type ShopOrderRead, type ShopProductRead } from './shop-reads'
 
 /**
@@ -32,7 +33,8 @@ export type ShopReads = {
   openPort: () => WooGetPort
   order: (externalOrderId: string) => Promise<ShopOrderRead>
   product: (productId: number, variationId: number) => Promise<ShopProductRead>
-  catalogue: QuoteDeps['catalogue']
+  /** `ours`: the IMS side of the catalogue could not be read, not the shop. */
+  catalogue: () => Promise<Awaited<ReturnType<QuoteDeps['catalogue']>> & { ours?: true }>
   ruleRows: () => ReturnType<typeof fetchWooDiscountRuleRows>
   roles: (customerIds: number[]) => ReturnType<typeof fetchWooCustomerRoles>
   fixedPrices: (maps: () => Promise<WooIdMaps>) => Promise<Map<string, string[]>>
@@ -103,15 +105,23 @@ function renewing(open: () => WooGetPort): WooGetPort {
 const limited = (rate: Record<string, unknown>) =>
   [rate.state, rate.postcode, rate.city, rate.postcodes, rate.cities].some((value) => (Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value !== ''))
 
+const RATE_RE = /^\d+(\.\d+)?$/
+
+/** Whether every field a rate is judged by is there and of its kind: a partial row is never read as a 0% rate without a country. */
+const usable = (t: Record<string, unknown> | null): t is Record<string, unknown> =>
+  t !== null && typeof t === 'object' && Number.isSafeInteger(t.id) && (t.id as number) > 0 && typeof t.rate === 'string' && RATE_RE.test(t.rate)
+  && [t.country, t.class, t.name].every((value) => typeof value === 'string') && typeof t.compound === 'boolean' && typeof t.shipping === 'boolean' && Number.isSafeInteger(t.priority)
+
 async function readTaxes(port: WooGetPort): Promise<{ ok: true; rates: RecordedTaxRate[]; limited: number } | { ok: false }> {
   const rates: RecordedTaxRate[] = []
   let left = 0
   for (let page = 1; page <= MAX_TAX_PAGES; page++) {
     const answer = await port.get('taxes', { per_page: String(TAX_PAGE_SIZE), page: String(page), _fields: TAX_FIELDS })
     if (!answer.ok || answer.status !== 200 || !Array.isArray(answer.body)) return { ok: false }
-    for (const t of answer.body as Record<string, unknown>[]) {
-      if (limited(t)) left++
-      else rates.push({ id: Number(t.id), country: String(t.country ?? ''), state: '', rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
+    for (const t of answer.body as (Record<string, unknown> | null)[]) {
+      if (t !== null && typeof t === 'object' && limited(t)) left++
+      else if (!usable(t)) return { ok: false }
+      else rates.push({ id: t.id as number, country: t.country as string, state: '', rate: t.rate as string, name: t.name as string, class: t.class as string, compound: t.compound as boolean, shipping: t.shipping as boolean, priority: t.priority as number })
     }
     if (answer.body.length < TAX_PAGE_SIZE) return { ok: true, rates, limited: left }
   }
@@ -129,6 +139,9 @@ async function storedFreeShipping(client: typeof db): Promise<unknown[] | undefi
     return undefined
   }
 }
+
+/** A read of our own database or settings: what it throws is our fault, not the shop's. */
+const ours = <T>(read: Promise<T>): Promise<T> => read.catch(() => { throw new OurFault() })
 
 class NotRead extends Error {
   constructor(readonly code: string) {
@@ -150,7 +163,10 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
   const freeShipping = shared(() => storedFreeShipping(client))
   const maps = async () => {
     const read = await catalogue()
-    if (!read.ok) throw new Error(`woo_catalogue_${read.code}`)
+    if (!read.ok) {
+      if (read.ours) throw new OurFault()
+      throw new Error(`woo_catalogue_${read.code}`)
+    }
     return read.value.maps
   }
   const products = new Map<string, () => Promise<ShopProductRead>>()
@@ -163,7 +179,8 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
 
   const catalogueOf: ComparisonPorts['catalogue'] = async (order) => {
     const reads = await shop()
-    const [read, rows, rates, fee, free] = await Promise.all([catalogue(), ruleRows(), taxes(), fees(), freeShipping()])
+    const [read, rows, rates, fee, free] = await Promise.all([catalogue(), ruleRows(), taxes(), ours(fees()), ours(freeShipping())])
+    if (!read.ok && read.ours) throw new OurFault()
     if (!read.ok) throw new NotRead(`catalogue_${read.code}`)
     if (!rows.ok) throw new NotRead(`rules_${rows.code}`)
     if (!rates.ok) throw new NotRead('taxes_unreadable')
@@ -172,7 +189,7 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     const lines = (order.line_items ?? []).map((line) => ({ productId: Number(line.product_id) || 0, variationId: Number(line.variation_id) || 0 }))
       .filter((line) => line.productId > 0)
     const ids = [...new Set(lines.flatMap((line) => productIdByExternal.get(String(line.variationId || line.productId)) ?? []))]
-    const facts = new Map((await readProducts(client, ids)).map((fact) => [fact.productId, fact]))
+    const facts = new Map((await ours(readProducts(client, ids))).map((fact) => [fact.productId, fact]))
     // Without its categories a product cannot be judged by rules and coupons: it stays unmapped.
     const withTerms = (fact: ProductFact) => {
       const terms = wooTermsOf(read.value, fact.productId)
@@ -250,6 +267,9 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
         if (error instanceof LiveSettingMissing) return error.setting
         throw error
       }
+      // A stored value that cannot be used is named here; no row is judged by the engine itself.
+      const free = await client.setting.findUnique({ where: { key: CART_FREE_SHIPPING_METHODS_KEY } })
+      if (free && !parseFreeShippingMethods(free.value).ok) return CART_FREE_SHIPPING_METHODS_KEY
       for (const key of WC_KEYS) if (!(await configured(key))) return key
       return null
     },

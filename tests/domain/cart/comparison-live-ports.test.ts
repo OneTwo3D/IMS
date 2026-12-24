@@ -279,3 +279,53 @@ test('every page of VAT rates is read, and more pages than the cap is refused', 
   assert.equal(refused.ok ? 'ok' : refused.code, 'taxes_unreadable')
   assert.equal(endless.asked.length, 50)
 })
+
+// --- Leftovers of the review ---
+
+/** A LIVE queue of old orders over these ports; what a run does with a fault of our own. */
+async function oursQueue(deps: Partial<LivePortsDeps>, over: Partial<ShopReads> = {}) {
+  const orders = Array.from({ length: 6 }, () => order({ date_created_gmt: '2026-12-01T10:00:00' }))
+  const shop = fakeShop({ order: async (id) => ({ ok: true, order: orders[Number(id)]! }), ...over })
+  const rows: ComparisonRow[] = []
+  const summary = await runCartComparison({
+    ...portsOf(shop.shop, deps),
+    missingSetting: async () => null, startLiveComparison: async () => true, recordPriceObservations: async () => {}, pricesInForce: async () => new Map(), imsSurcharges: async () => ({}),
+    imsFxRate: async () => null, tradeRoles: async () => [], olderOrders: async () => [],
+    pendingOrders: async () => orders.map((_, i) => ({ salesOrderId: `so-${i}`, externalOrderId: String(i), orderCreatedAt: '2026-12-01T10:00:00.000Z' })),
+    save: async (row: ComparisonRow) => { rows.push(row) },
+  }, { kind: 'LIVE', maxOrders: 10, now: new Date('2026-12-28T00:00:00Z') })
+  return { summary, rows }
+}
+
+test('a database or settings fault while the catalogue is built is ours, not the shop\'s, and gives nothing up', async () => {
+  const broken = { ...(client() as object), product: { findMany: async () => { throw new Error('timeout') } } } as never
+  const noSettingTable = { ...(client() as object), setting: { findUnique: async () => { throw new Error('timeout') } } } as never
+  const cases: [string, Partial<LivePortsDeps>, Partial<ShopReads>][] = [
+    ['products', { client: broken }, {}],
+    ['fee settings', { stored: async () => { throw new Error('timeout') } }, {}],
+    ['free shipping setting', { client: noSettingTable }, {}],
+    ['product links', {}, { catalogue: async () => ({ ok: false, code: 'unreadable', ours: true }) }],
+  ]
+  for (const [name, deps, over] of cases) {
+    const { summary, rows } = await oursQueue(deps, over)
+    assert.deepEqual([summary.stopped, summary.gaveUp, rows.length, summary.errorsBy.catalogue > 0, summary.errorsBy.catalogue === summary.errors], ['errors', 0, 0, true, true], `${name} ${JSON.stringify(summary)}`)
+  }
+  const fixed = await oursQueue({}, { catalogue: async () => ({ ok: false, code: 'unreadable', ours: true }), fixedPrices: async (maps) => { await maps(); return new Map() } })
+  assert.equal(fixed.summary.stopped, 'errors')
+})
+
+test('a VAT rate row that cannot be used is a failed read', async () => {
+  const good = rate(1)
+  for (const bad of [{ id: 1 }, { ...good, id: 'x' }, { ...good, country: null }, { ...good, rate: '' }, { ...good, rate: 'twenty' }, { ...good, rate: 20 }, { ...good, class: undefined }, { ...good, name: undefined }, { ...good, compound: 'no' }, { ...good, shipping: undefined }, { ...good, priority: 'x' }, null]) {
+    const answer = await portsOf(fakeShop({}, [bad]).shop).catalogue(order())
+    assert.equal(answer.ok ? 'ok' : answer.code, 'taxes_unreadable', JSON.stringify(bad))
+  }
+})
+
+test('a malformed free shipping setting is named as missing', async () => {
+  const of = (value?: string) => portsOf(fakeShop().shop, { client: client(value === undefined ? {} : { cart_free_shipping_methods: value }) }).missingSetting('LIVE')
+  assert.equal(await of(), null)
+  assert.equal(await of('[]'), null)
+  assert.equal(await of('nonsense'), 'cart_free_shipping_methods')
+  assert.equal(await of('[{"id":"x"}]'), 'cart_free_shipping_methods')
+})

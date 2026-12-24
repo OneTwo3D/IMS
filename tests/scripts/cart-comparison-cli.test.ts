@@ -14,7 +14,8 @@ async function cli(argv: string[], over: Partial<CartCompareCliOptions> = {}, su
   const code = await runCartCompareCli({
     argv, now: NOW,
     stdout: { log: (line: string) => out.push(line) }, stderr: { error: (line: string) => err.push(line) }, disconnect: async () => {},
-    under: (run) => run(),
+    under: (run) => run(() => false),
+    maintenance: async () => ({ enabled: false }),
     ports: () => { calls.ports++; return { save: async () => { calls.saved++ } } as never },
     run: (async (ports: { save: (row: unknown) => Promise<void> }, options: unknown) => { calls.options = options; await ports.save(ROW); return summary }) as never,
     dutyLeft: async () => ({ left: 22, budget: 25 }),
@@ -31,14 +32,16 @@ test('a LIVE run prints the Dutify calls left first, each saved case with its ma
   assert.match(lines[0]!, /Dutify calls left today: 22 of 25/)
   assert.equal(lines[1], 'so-1 FAIL unexplained marks: limited_tax_rates,edited_since_order')
   assert.match(lines[2]!, /"compared":1/)
-  assert.deepEqual(calls.options, { kind: 'LIVE', maxOrders: 3, now: NOW, selection: undefined })
+  const { lockLost, ...options } = calls.options as { lockLost?: () => boolean }
+  assert.deepEqual(options, { kind: 'LIVE', maxOrders: 3, now: NOW, selection: undefined })
+  assert.equal(lockLost?.(), false)
   assert.equal(calls.saved, 1)
 })
 
 test('a REPLAY takes whole days and regions, and says when orders are left', async () => {
   const { code, out, calls } = await cli(['--replay', '--from', '2026-11-01', '--to', '2026-11-30', '--regions', 'US,EU_PRIVATE'], {}, { ...SUMMARY, more: true })
   assert.equal(code, 0)
-  assert.deepEqual(calls.options, { kind: 'REPLAY', maxOrders: 25, now: NOW, selection: { from: new Date('2026-11-01T00:00:00.000Z'), to: new Date('2026-11-30T23:59:59.999Z'), regions: ['US', 'EU_PRIVATE'] } })
+  assert.deepEqual({ ...(calls.options as object), lockLost: undefined }, { kind: 'REPLAY', maxOrders: 25, now: NOW, lockLost: undefined, selection: { from: new Date('2026-11-01T00:00:00.000Z'), to: new Date('2026-11-30T23:59:59.999Z'), regions: ['US', 'EU_PRIVATE'] } })
   assert.match(out, /never replayed/)
 })
 
@@ -83,4 +86,22 @@ test('--regions with no region in it is refused and names the regions, not taken
     assert.deepEqual([code, calls.ports], [3, 0], JSON.stringify(regions))
     assert.match(err, /--regions names no region\. Allowed: GB, EU_PRIVATE/)
   }
+})
+
+test('an unreadable counter leaves no calls and an empty stored budget is none, as the client counts them', async () => {
+  const client = (rows: Record<string, string>) => ({ setting: { findUnique: async ({ where }: { where: { key: string } }) => (Object.hasOwn(rows, where.key) ? { value: rows[where.key] } : null) } }) as never
+  assert.deepEqual(await dutyCallsLeft(NOW, client({ 'cart_duty_calls:2026-12-28': 'x' })), { left: 0, budget: 25 })
+  assert.deepEqual(await dutyCallsLeft(NOW, client({ cart_duty_daily_call_budget: '' })), { left: 0, budget: 0 })
+})
+
+test('it refuses in maintenance mode, as the route does, before any port or number is read', async () => {
+  let read = 0
+  let locked = 0
+  const { code, err, calls } = await cli(['--live'], {
+    maintenance: async () => ({ enabled: true }),
+    under: (async () => { locked++; return { skipped: 'switch_off' } }) as never,
+    dutyLeft: async () => { read++; return { left: 0, budget: 0 } },
+  })
+  assert.deepEqual([code, calls.ports, read, locked], [3, 0, 0, 0])
+  assert.match(err, /maintenance/)
 })

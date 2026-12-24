@@ -10,6 +10,7 @@ import type { ShadowWcCredentials } from '@/lib/tax/eu-vat-shadow-http'
 export type ShopCredentials = Extract<ShadowWcCredentials, { ok: true }>
 type Fetch = typeof connectorFetch
 
+// A ceiling only: what limits the read is connectorFetch's own limit (CONNECTOR_FETCH_TIMEOUT_MS, 30 seconds unless set), which is shorter.
 const TIMEOUT_MS = 60_000
 const CODE_RE = /^[a-z0-9_]{1,64}$/
 

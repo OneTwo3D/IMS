@@ -378,3 +378,23 @@ test('an export takes no rate of another country: the home zero-rated output rat
   assert.equal(chosen(rows, 'IM').taxRateId, 'GB Standard')
 })
 
+
+test('a 0% row of the destination in another category does not answer a taxed category', () => {
+  const rows = [named('gb', 'GB Standard', 0.2), named('ch', 'CH Zero', 0, { taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT' })]
+  for (const category of ['STANDARD', 'REDUCED', 'SECOND_REDUCED'] as const) {
+    const picked = chosen(rows, 'CH', category)
+    assert.deepEqual([picked.matched, picked.taxRateId], ['fallback', null], category)
+  }
+  assert.deepEqual([chosen(rows, 'CH', 'ZERO').matched, chosen(rows, 'CH', 'ZERO').taxRateId], ['exact', 'CH Zero'])
+})
+
+test('MC and DE take no rate of another country either, and XI, no known code, only the rate without a country', () => {
+  const rows = [
+    named('gb', 'GB Standard', 0.2), named('gb', 'GB Zero', 0, { taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT' }),
+    named('gb', 'Taxes & Duties', 0, { countryCode: null, accountingTaxType: 'NONE' }),
+  ]
+  for (const country of ['MC', 'DE']) {
+    for (const category of ['STANDARD', 'REDUCED', 'ZERO'] as const) assert.deepEqual([chosen(rows, country, category).matched, chosen(rows, country, category).taxRateId], ['fallback', null], `${country} ${category}`)
+  }
+  assert.equal(chosen(rows, 'XI').taxRateId, 'Taxes & Duties')
+})

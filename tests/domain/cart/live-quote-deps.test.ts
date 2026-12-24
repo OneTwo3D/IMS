@@ -67,3 +67,20 @@ test('the live coupon source throws where the shop cannot be read, and passes a 
   const facts: CouponFact[] = await odd(['A', 'B'])
   assert.deepEqual(facts.map((fact) => fact.state), ['not_found', 'unsupported'])
 })
+
+test('a failed catalogue read is not remembered, a good one is', async () => {
+  for (const how of ['refused', 'thrown'] as const) {
+    let reads = 0
+    const catalogue = async () => {
+      if (++reads > 1) return { ok: true as const, value: { maps: {}, termsByProductId: new Map() } as never }
+      if (how === 'thrown') throw new Error('down')
+      return { ok: false as const, code: 'unreachable' as const }
+    }
+    const { shop: _unused, ...rest } = seams()
+    const deps = await liveQuoteDeps({ useDailyBudget: true }, { ...rest, catalogue })
+    await deps.catalogue().then((answer) => assert.equal(answer.ok, false), () => assert.equal(how, 'thrown'))
+    assert.equal((await deps.catalogue()).ok, true, how)
+    await deps.catalogue()
+    assert.equal(reads, 2, how)
+  }
+})

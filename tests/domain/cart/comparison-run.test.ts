@@ -1137,3 +1137,32 @@ test('a coupon the live quote says changed counts as changed', async () => {
   await h.run()
   assert.deepEqual(verdictOf(only(h.rows)).slice(0, 2), ['PASS_INPUT_CHANGED', 'rule_or_coupon_changed'])
 })
+
+// --- Leftovers of the review ---
+
+test('a lost lock stops the run before the next order, with a code word', async () => {
+  let asked = 0
+  const h = harness({ orders: many(5) })
+  const summary = await h.run({ lockLost: () => asked++ >= 2 })
+  assert.deepEqual([summary.stopped, summary.compared, h.rows.length], ['lock_lost', 2, 2])
+  const old = harness({ orders: many(5, { date_created_gmt: OLD }), ports: { pendingOrders: async () => old.refs.map((ref) => ({ ...ref, orderCreatedAt: `${OLD}Z` })) } })
+  assert.equal((await old.run({ lockLost: () => true })).compared, 0)
+})
+
+test('an early skip does not end a streak that holds a failed catalogue read, and nothing is given up', async () => {
+  for (const early of [{ status: 'cancelled' }, { created_via: 'ebay' }]) {
+    const orders = [...'goocooc' + 'ooc'].map((c, i) => wcOrder(c === 'g' ? {} : { date_created_gmt: OLD, ...(c === 'c' ? early : {}), id: 500 + i }))
+    let reads = 0
+    const h: ReturnType<typeof harness> = harness({ orders, ports: {
+      catalogue: async () => (reads++ === 0 ? { ok: true, value: catalogueOf() } : { ok: false, code: 'http_500' }),
+    } })
+    const summary = await h.run()
+    assert.deepEqual([summary.stopped, summary.gaveUp], ['shop_unreadable', 0], JSON.stringify([early, summary]))
+    assert.deepEqual(h.rows.filter((row) => row.skipReason?.startsWith('not_comparable_')), [])
+  }
+})
+
+test('an order whose line list is malformed is counted under the quote step', async () => {
+  const summary = await harness({ orders: [wcOrder({ line_items: [null] })] }).run()
+  assert.deepEqual(summary.errorsBy, { read: 0, catalogue: 0, quote: 1, save: 0 })
+})

@@ -35,3 +35,13 @@ test('only a probe that did not end the streak counts towards the three of a run
   const three: OrderEvent[] = ['shop', 'shop', 'shop']
   assert.deepEqual(answers([...three, 'neutral', 'neutral', 'compared', ...three, 'neutral', ...three]).slice(5), ['go', 'go', 'go', 'probe', 'shop', 'shop', 'shop', 'shop'])
 })
+
+test('an early skip ends a streak of failed order reads only', () => {
+  assert.deepEqual(answers(['shop', 'shop', 'early', 'shop', 'shop']), ['go', 'go', 'go', 'go', 'go'])
+  assert.deepEqual(answers(['shop_data', 'shop_data', 'early', 'shop_data']), ['go', 'go', 'go', 'probe'])
+  assert.deepEqual(answers(['shop', 'shop_data', 'early', 'shop', 'shop']), ['go', 'go', 'go', 'probe', 'shop'])
+  assert.deepEqual(answers(['shop_data', 'shop_data', 'skipped', 'shop_data']), ['go', 'go', 'go', 'go'])
+  assert.deepEqual(answers(['shop_data', 'shop_data', 'shop_data', 'shop_data']), ['go', 'go', 'probe', 'shop'])
+  // What a streak held is gone with it.
+  assert.deepEqual(answers(['shop_data', 'compared', 'shop', 'shop', 'early', 'shop']), ['go', 'go', 'go', 'go', 'go', 'go'])
+})

@@ -1,8 +1,9 @@
 import { pathToFileURL } from 'node:url'
 
-import { CART_ROWS, wholeNumber } from '@/lib/connectors/daily-call-counter'
-import { DUTY_BUDGET_SETTING } from '@/lib/connectors/dutify/landed-cost-client'
+import { budgetedCallsLeft, wholeNumber } from '@/lib/connectors/daily-call-counter'
+import { DUTY_CALL_BUDGET } from '@/lib/connectors/dutify/landed-cost-client'
 import { db } from '@/lib/db'
+import { getMaintenanceModeState } from '@/lib/maintenance-mode'
 import { storedMaxOrders, underComparisonLock } from '@/lib/domain/cart/comparison/job'
 import { comparisonLivePorts } from '@/lib/domain/cart/comparison/live-ports'
 import type { Region } from '@/lib/domain/cart/comparison/region'
@@ -12,7 +13,7 @@ import { MAX_ORDERS_PER_RUN, runCartComparison, type ComparisonKind, type Compar
  * `npm run cart:compare -- --live [--max <n>]`
  * `npm run cart:compare -- --replay --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--regions <list>] [--max <n>]`
  *
- * One comparison run by hand (docs/cart-engine.md). Refused while either cart switch is off or while another run is going. It reads the connected
+ * One comparison run by hand (docs/cart-engine.md). Refused in maintenance mode, while either cart switch is off or while another run is going. It reads the connected
  * shop, asks Calcurates (LIVE only) and Dutify, which bills each request, and writes comparison rows. Prints ids, verdicts and code words only.
  * Exit codes: 0 done, 3 usage or refused, 5 stopped, errors or failed.
  */
@@ -21,7 +22,6 @@ const USAGE = 'Usage: npm run cart:compare -- --live [--max <n>]\n'
   + '       npm run cart:compare -- --replay --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--regions <list>] [--max <n>]\n'
   + `<n> is 1 to ${MAX_ORDERS_PER_RUN}. Regions, separated by commas (without --regions: all): GB, EU_PRIVATE, EU_BUSINESS, US, CH, NO, OTHER.`
 const REGIONS: readonly Region[] = ['GB', 'EU_PRIVATE', 'US', 'EU_BUSINESS', 'CH', 'NO', 'OTHER']
-const DEFAULT_DUTY_BUDGET = 25
 
 type Arguments = { kind: ComparisonKind; max?: number; selection?: OrderSelection }
 
@@ -57,11 +57,7 @@ function parseArguments(argv: readonly string[]): Arguments | { refused: string 
 
 /** What the day's budget of billed duty calls still allows the comparison run and the staff test quotes, as the client counts it. */
 export async function dutyCallsLeft(now: Date, client: Pick<typeof db, 'setting'> = db): Promise<{ left: number; budget: number }> {
-  const stored = async (key: string) => (await client.setting.findUnique({ where: { key } }))?.value
-  const set = await stored(DUTY_BUDGET_SETTING)
-  const budget = set ? wholeNumber(set) ?? 0 : DEFAULT_DUTY_BUDGET
-  const used = wholeNumber((await stored(`${CART_ROWS.dutyCalls}${now.toISOString().slice(0, 10)}`)) ?? '') ?? 0
-  return { left: Math.max(0, budget - used), budget }
+  return budgetedCallsLeft(client, { ...DUTY_CALL_BUDGET, now })
 }
 
 export type CartCompareCliOptions = {
@@ -75,6 +71,7 @@ export type CartCompareCliOptions = {
   run?: typeof runCartComparison
   dutyLeft?: (now: Date) => Promise<{ left: number; budget: number }>
   maxOrders?: () => Promise<number>
+  maintenance?: () => Promise<{ enabled: boolean }>
   disconnect?: () => Promise<void>
 }
 
@@ -89,7 +86,12 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
     return 3
   }
   try {
-    const result = await (options.under ?? underComparisonLock)(async () => {
+    // As the route: during a restore or a migration nothing is read or written.
+    if ((await (options.maintenance ?? getMaintenanceModeState)()).enabled) {
+      stderr.error('Refused: the system is in maintenance mode.')
+      return 3
+    }
+    const result = await (options.under ?? underComparisonLock)(async (lockLost) => {
       const { left, budget } = await (options.dutyLeft ?? dutyCallsLeft)(now)
       stdout.log(`Dutify calls left today: ${left} of ${budget}`)
       const ports = (options.ports ?? comparisonLivePorts)()
@@ -101,7 +103,7 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
         },
       }
       const maxOrders = args.max ?? (await (options.maxOrders ?? storedMaxOrders)())
-      return (options.run ?? runCartComparison)(printed, { kind: args.kind, maxOrders, now, selection: args.selection })
+      return (options.run ?? runCartComparison)(printed, { kind: args.kind, maxOrders, now, selection: args.selection, lockLost })
     })
     if (typeof result.skipped === 'string') {
       stderr.error(result.skipped === 'switch_off'

@@ -43,8 +43,10 @@ async function storedKey(): Promise<string> {
   return (await getSettingValue(DUTIFY_KEY_SETTING)) ?? ''
 }
 
-const storedTake = (lockTimeoutMs: number) =>
-  takeBudgetedCall({ prefix: CART_ROWS.dutyCalls, budgetSetting: DUTY_BUDGET_SETTING, defaultBudget: DEFAULT_DAILY_BUDGET, lockTimeoutMs })
+/** The budget of the billed calls the comparison run and the staff test quotes make, as it is counted. */
+export const DUTY_CALL_BUDGET = { prefix: CART_ROWS.dutyCalls, budgetSetting: DUTY_BUDGET_SETTING, defaultBudget: DEFAULT_DAILY_BUDGET }
+
+const storedTake = (lockTimeoutMs: number) => takeBudgetedCall({ ...DUTY_CALL_BUDGET, lockTimeoutMs })
 
 async function storedLiveCount(lockTimeoutMs: number): Promise<{ count: number; level: number }> {
   const count = await countCall({ prefix: CART_ROWS.dutyLiveCalls, lockTimeoutMs })

@@ -80,13 +80,23 @@ export type LiveQuoteSeams = {
   shipping?: typeof calcuratesShippingProvider
   duty?: typeof dutifyDutyProvider
   stored?: () => Promise<ReadonlyMap<string, string>>
+  /** The catalogue read behind the shop's sources; not used with `shop`. */
+  catalogue?: QuoteDeps['catalogue']
 }
 
-function connectedShop(): CartShopSources {
+/** One catalogue read shared while it is good: a refused or thrown one is asked again, so that it does not fail every later quote. */
+function connectedShop(read: QuoteDeps['catalogue'] = wooCatalogueSource()): CartShopSources {
   const port = createStoredWooPort()
-  const read = wooCatalogueSource()
   let shared: ReturnType<typeof read> | undefined
-  return wooShopSources(port, () => (shared ??= read()), liveCouponsSource)
+  const catalogue = () => {
+    if (shared) return shared
+    const asked = read()
+    shared = asked
+    const forget = () => { if (shared === asked) shared = undefined }
+    asked.then((answer) => { if (!answer.ok) forget() }, forget)
+    return asked
+  }
+  return wooShopSources(port, catalogue, liveCouponsSource)
 }
 
 /**
@@ -97,7 +107,7 @@ export async function liveQuoteDeps(options: { useDailyBudget: boolean }, seams:
   const { dutyConfig, euFeeConfig } = await readLiveFeeSettings(seams.stored)
   return {
     db,
-    ...(seams.shop ?? connectedShop)(),
+    ...(seams.shop ? seams.shop() : connectedShop(seams.catalogue)),
     shipping: (seams.shipping ?? calcuratesShippingProvider)(options),
     duty: (seams.duty ?? dutifyDutyProvider)(options),
     businessIds: { check: async () => ({ state: 'not_checked' }) },

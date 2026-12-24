@@ -136,7 +136,7 @@ test('the source joins the shop read with the shop ids the IMS products hold, an
   assert.deepEqual(productQueries, [{ where: { externalProductId: { not: null } }, select: { id: true, externalProductId: true } }])
   assert.deepEqual(await wooCatalogueSource({ read: answer({}, 404) })(), { ok: false, code: 'helper_too_old' })
   dbDown = true
-  assert.deepEqual(await wooCatalogueSource({ read: answer(BODY) })(), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await wooCatalogueSource({ read: answer(BODY) })(), { ok: false, code: 'unreadable', ours: true })
   dbDown = false
 })
 

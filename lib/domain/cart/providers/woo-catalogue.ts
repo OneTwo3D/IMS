@@ -97,10 +97,10 @@ async function productLinks(): Promise<WooProductLink[]> {
   return rows.map((row) => ({ productId: row.id, externalProductId: String(row.externalProductId) }))
 }
 
-/** Reads the shop and the IMS each time it is called. A failed read of either is a failure, never an empty catalogue. */
+/** Reads the shop and the IMS each time it is called. A failed read of either is a failure, never an empty catalogue; `ours`: the IMS's failed. */
 export function wooCatalogueSource(
   deps: { read?: CartReferenceDeps; links?: () => Promise<WooProductLink[]> } = {},
-): () => Promise<{ ok: true; value: WooCatalogue } | { ok: false; code: ReferenceFailure }> {
+): () => Promise<{ ok: true; value: WooCatalogue } | { ok: false; code: ReferenceFailure; ours?: true }> {
   return async () => {
     const read = await fetchWooCatalogueMap(deps.read)
     if (!read.ok) return read
@@ -108,7 +108,7 @@ export function wooCatalogueSource(
     try {
       links = await (deps.links ?? productLinks)()
     } catch {
-      return { ok: false, code: 'unreadable' }
+      return { ok: false, code: 'unreadable', ours: true }
     }
     return { ok: true, value: buildWooCatalogue(read.value, links) }
   }

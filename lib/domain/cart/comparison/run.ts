@@ -93,8 +93,16 @@ export type ComparisonPorts = {
   save: (row: ComparisonRow) => Promise<void>
 }
 
-export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection }
-export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable' | 'provider_unavailable' | 'errors'
+/** `lockLost`: whether the run no longer holds the lock that keeps a second run away; asked before each order. */
+export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection; lockLost?: () => boolean }
+
+/** A database or settings fault met through a port: ours, never a failed read of the shop. */
+export class OurFault extends Error {
+  constructor() {
+    super('our_fault')
+  }
+}
+export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable' | 'provider_unavailable' | 'errors' | 'lock_lost'
 export type ErrorStep = 'read' | 'catalogue' | 'quote' | 'save'
 export type ComparisonSummary = {
   compared: number; matched: number; passed: number; failed: number; skipped: number; notCompared: number; errors: number
@@ -325,7 +333,8 @@ class Retried extends Error {
 async function fromShop<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read()
-  } catch {
+  } catch (error) {
+    if (error instanceof OurFault) throw error
     throw new Retried('shop')
   }
 }
@@ -510,7 +519,7 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
 
 type Outcome = ComparisonStatus | 'out_of_region'
 /** What is known of an order when it throws: its record, whether the shop gave all that was asked, and whether it was the save. */
-type Seen = { order?: WcFullOrder; readWell?: boolean; saveThrew?: boolean; step: ErrorStep }
+type Seen = { order?: WcFullOrder; readWell?: boolean; saveThrew?: boolean; skippedEarly?: boolean; step: ErrorStep }
 
 async function compareOrder(ports: ComparisonPorts, run: RunWide, options: ComparisonOptions, ref: OrderRef, seen: Seen): Promise<Outcome> {
   const read = await fromShop(() => ports.readOrder(ref.externalOrderId))
@@ -521,12 +530,15 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
   if (regions.length > 0 && !regions.includes(regionOfOrder(order))) return 'out_of_region'
 
   // What the order shows by itself (an eBay order, a cancelled one, a blank amount) is skipped whatever the shop's catalogue says, so it is not read.
+  seen.step = 'quote'
   const early = channelSkip(order.created_via) ?? orderOnlySkip(order)
   let judged: Judged
   let catalogue: ReplayCatalogue | null = null
   let limitedTaxRates = 0
-  if (early) judged = skipped(early)
-  else {
+  if (early) {
+    seen.skippedEarly = true
+    judged = skipped(early)
+  } else {
     seen.step = 'catalogue'
     const shop = await fromShop(() => ports.catalogue(order))
     if (!shop.ok) throw new Retried('shop')
@@ -582,9 +594,10 @@ function givenUp(options: ComparisonOptions, ref: OrderRef, order: WcFullOrder |
 const STOPPED_BY: Record<FaultKind, StopReason> = { shop: 'shop_unreadable', provider: 'provider_unavailable', errors: 'errors' }
 
 /** What an order that was not judged adds to the faults in a row. */
-function eventOf(reason: Retried['reason'] | null, saveFailed: boolean): OrderEvent {
+function eventOf(reason: Retried['reason'] | null, saveFailed: boolean, step: ErrorStep): OrderEvent {
   if (saveFailed || reason === null) return 'errors'
-  return reason === 'shop' || reason === 'provider' ? reason : 'neutral'
+  if (reason === 'shop') return step === 'read' ? 'shop' : 'shop_data'
+  return reason === 'provider' ? reason : 'neutral'
 }
 
 export async function runCartComparison(ports: ComparisonPorts, options: ComparisonOptions): Promise<ComparisonSummary> {
@@ -606,8 +619,8 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   let shop: Pick<RunWide, 'fixed' | 'markups'>
   try {
     shop = { fixed: live ? await ports.fixedPriceProducts() : new Map(), markups: await ports.aeliaMarkups() }
-  } catch {
-    return { ...summary, stopped: 'shop_unreadable' }
+  } catch (error) {
+    return { ...summary, stopped: error instanceof OurFault ? 'errors' : 'shop_unreadable' }
   }
   const run: RunWide = { ...shop, surcharges: await ports.imsSurcharges(), tradeRoles: await ports.tradeRoles() }
 
@@ -634,6 +647,10 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   let batch: OrderRef[] = []
   let probe = false
   while (!summary.stopped && summary.compared + summary.skipped < cap) {
+    if (options.lockLost?.()) {
+      summary.stopped = 'lock_lost'
+      break
+    }
     if (batch.length === 0) {
       try {
         batch = [...(await nextBatch())]
@@ -658,11 +675,11 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
         summary.compared++
         summary[outcome === 'MATCH' ? 'matched' : outcome === 'FAIL' ? 'failed' : 'passed']++
       }
-      event = outcome === 'out_of_region' || outcome === 'SKIPPED' ? 'skipped' : 'compared'
+      event = outcome === 'out_of_region' || outcome === 'SKIPPED' ? (seen.skippedEarly ? 'early' : 'skipped') : 'compared'
     } catch (error) {
       const reason = error instanceof Retried ? error.reason : null
-      // A verdict at hand is not turned into a give-up because it could not be saved.
-      const row = seen.saveThrew ? null : givenUp(options, ref, seen.order, reason ?? 'error')
+      // A verdict at hand is not turned into a give-up because it could not be saved, nor is an order given up for a fault of our own.
+      const row = seen.saveThrew || error instanceof OurFault ? null : givenUp(options, ref, seen.order, reason ?? 'error')
       const saved = row !== null && (await ports.save(row).then(() => true, () => false))
       if (saved) {
         summary.skipped++
@@ -671,7 +688,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
       else failedAt(seen.step)
       if (live && reason === 'shop') shopFailed.push({ ref, order: seen.order })
       if (reason && ENDS_THE_RUN.has(reason)) summary.stopped = reason as StopReason
-      event = eventOf(reason, row !== null && !saved)
+      event = eventOf(reason, row !== null && !saved, seen.step)
     }
     oneReadWell ||= seen.readWell === true
     const answer = streak.after(event, batch.length > 0)
@@ -681,7 +698,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
 
   // An old order whose shop read failed is given up only where the shop gave another in this run, and not where the run stopped because the
   // shop could not be read: else it may be the shop that is down.
-  for (const { ref, order } of oneReadWell && summary.stopped !== 'shop_unreadable' ? shopFailed : []) {
+  for (const { ref, order } of oneReadWell && summary.stopped !== 'shop_unreadable' && summary.stopped !== 'lock_lost' ? shopFailed : []) {
     const row = givenUp(options, ref, order, 'shop_read')
     if (!row) continue
     summary.notCompared--

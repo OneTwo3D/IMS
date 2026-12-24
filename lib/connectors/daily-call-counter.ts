@@ -70,6 +70,20 @@ async function onCounter<T>(
 const write = (tx: SettingClient, key: string, count: number) =>
   tx.setting.upsert({ where: { key }, create: { key, value: String(count) }, update: { value: String(count) } })
 
+// A budget that is set but is not a whole number is 0; a counter that cannot be read is spent (null).
+const budgetOf = (set: { value: string } | null, fallback: number) => (set ? wholeNumber(set.value) ?? 0 : fallback)
+const usedOf = (stored: string | null) => (stored === null ? 0 : wholeNumber(stored))
+
+/** What the day's budget still allows, as `takeBudgetedCall` reads budget and counter. Counts and writes nothing. */
+export async function budgetedCallsLeft(
+  client: SettingClient,
+  { prefix, budgetSetting, defaultBudget, now }: { prefix: CounterPrefix; budgetSetting: string; defaultBudget: number; now: Date },
+): Promise<{ left: number; budget: number }> {
+  const budget = budgetOf(await client.setting.findUnique({ where: { key: budgetSetting } }), defaultBudget)
+  const used = usedOf((await client.setting.findUnique({ where: { key: `${prefix}${dayOf(now)}` } }))?.value ?? null)
+  return { left: used === null ? 0 : Math.max(0, budget - used), budget }
+}
+
 /**
  * Counts one call against the day's budget, or refuses it. A budget that is set but is not a whole number is 0; a counter that cannot be read is
  * spent.
@@ -80,8 +94,8 @@ export async function takeBudgetedCall(
 ): Promise<boolean> {
   return onCounter(prefix, now, lockTimeoutMs, async (tx, key, stored) => {
     const set = await tx.setting.findUnique({ where: { key: budgetSetting } })
-    const budget = set ? wholeNumber(set.value) ?? 0 : defaultBudget
-    const used = stored === null ? 0 : wholeNumber(stored)
+    const budget = budgetOf(set, defaultBudget)
+    const used = usedOf(stored)
     if (used === null || used >= budget) return false
     await write(tx, key, used + 1)
     return true

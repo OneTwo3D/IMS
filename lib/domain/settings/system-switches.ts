@@ -195,11 +195,13 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // Their keys and parsers are in lib/domain/cart/; literals here, held equal by tests.
   jsonSetting('cart_currency_surcharges', '{}', 'a JSON object of currency code (three capital letters, not the base currency) to percentage written as text, from "0" to "20" with at most 2 decimals, for example {"EUR":"2"}'),
   jsonSetting('cart_free_shipping_methods', '[]', 'a JSON array of free shipping methods, each with id ("free_shipping:<number>"), labels (en, de, fr, es), courierKey (text or null), countries, requires (none, coupon, min_amount, either or both), minAmount (text, or null where no minimum is needed) and ignoreDiscounts, with no id or country in two methods (see docs/cart-engine.md)'),
-  // The plain settings of the cart engine's shipping and duty providers (lib/domain/cart/, lib/connectors/calcurates/, lib/connectors/dutify/).
-  // ADMIN: they change what a basket costs and what the providers bill. Literals, held equal to the readers' keys by tests.
+  // The comparison run's cap and trade roles, and the EU customs fee settings the engine prices with. ADMIN: they change what the run does and
+  // what a basket costs. Literals, held equal to the readers' keys by tests.
   valueSetting('cart_comparison_max_orders_per_run', '25', 'a whole number from 1 to 200', wholeBetween(1, 200)),
   valueSetting('cart_comparison_trade_roles', '', 'WordPress role slugs separated by commas, or empty for none', roleSlugs),
   jsonSetting('cart_eu_fee_settings', 'none: not set, and the comparison run is then refused', 'a JSON object of the EU customs fee settings: dutyPerUnit, uhfPerUnit, thresholdEur and dutyFallbackPercent as text, hsDigits as a whole number, dutyEnabled, uhfEnabled, chargeUncoded and dutyFeeLineTaxable as true or false, uhfOverThreshold as "wclc" or "dutify", uhfEffective as an ISO date; {} states that the built-in values apply (see docs/cart-engine.md)'),
+  // The plain settings of the cart engine's shipping and duty providers (lib/domain/cart/, lib/connectors/calcurates/, lib/connectors/dutify/).
+  // ADMIN: they change what a basket costs and what the providers bill. Literals, held equal to the readers' keys by tests.
   timeLimit('cart_shipping_timeout_ms', '10000', 1, 60_000),
   callCount('cart_shipping_daily_call_budget', '50'),
   timeLimit('cart_duty_timeout_ms', '8000', 1000, 30_000),

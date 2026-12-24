@@ -21,18 +21,21 @@ export type CartComparisonJobResult = CartComparisonSkip | ComparisonSummary
 
 export type CartComparisonRun = { kind: ComparisonKind; maxOrders?: number; selection?: OrderSelection }
 
-/** Runs `run` alone: with either switch off, or while another run holds the lock, no port is called. */
-export async function underComparisonLock<T>(run: () => Promise<T>): Promise<T | CartComparisonSkip> {
+/**
+ * Runs `run` alone: with either switch off, or while another run holds the lock, no port is called. `run` is given `lockLost`: the lock ends
+ * with its connection, and the run has to stop then.
+ */
+export async function underComparisonLock<T>(run: (lockLost: () => boolean) => Promise<T>): Promise<T | CartComparisonSkip> {
   if (!(await isCartComparisonEnabled())) return { skipped: 'switch_off' }
   const lock = await acquirePinnedAdvisoryLockOrNull(CART_COMPARISON_LOCK_KEY)
   if (!lock) return { skipped: 'already_running' }
   try {
-    return await run()
+    return await run(() => lock.lost)
   } finally {
     await lock.release()
   }
 }
 
 export async function runCartComparisonJob({ kind, maxOrders, selection }: CartComparisonRun): Promise<CartComparisonJobResult> {
-  return underComparisonLock(async () => runCartComparison(comparisonLivePorts(), { kind, maxOrders: maxOrders ?? (await storedMaxOrders()), now: new Date(), selection }))
+  return underComparisonLock(async (lockLost) => runCartComparison(comparisonLivePorts(), { kind, maxOrders: maxOrders ?? (await storedMaxOrders()), now: new Date(), selection, lockLost }))
 }
