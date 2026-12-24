@@ -2,8 +2,9 @@ import { EU27, IOSS_THRESHOLD_EUR, VOEC_THRESHOLD_NOK } from '@/lib/domain/accou
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { destinationCountry, isEuDestination } from '../destination'
 import { businessVatRemoved } from '../displayed-subtotal'
-import { requireDecimal, toMoney } from '../money'
+import { requireDecimal, sumMoney, toMoney } from '../money'
 import type { IncompleteReason, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment, ThresholdFxFact } from '../types'
+import { virtualLines } from '../virtual'
 
 /**
  * Step 5: tax treatment and delivery terms.
@@ -17,8 +18,10 @@ import type { IncompleteReason, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreat
  * - Norway: VOEC up to and including 3000 NOK, else an export. Whatever the customer type: the business rule is for the EU only.
  * - Everywhere else: an export, DDP where duty is quoted for the country, else DDU.
  *
- * The value compared is `goodsNet` (after rules and coupons, before shipping), at the plain exchange rate, to 2 decimals. A missing rate or missing
- * duty settings leave the treatment out, with a reason; neither is guessed. A country that is no known code is `no_address`.
+ * The value compared is that of the goods that cross the border (after rules and coupons, before shipping), at the plain exchange rate, to 2
+ * decimals: `goodsNet` less the virtual lines, which are never shipped (`virtual_lines_not_in_customs_value`). The shop's thresholds may count them;
+ * how they do was not read. A missing rate or missing duty settings leave the treatment out, with a reason; neither is guessed. An export of virtual
+ * goods only needs no duty settings. A country that is no known code is `no_address`.
  */
 
 const UK_VAT_AREA = ['GB', 'IM']
@@ -60,23 +63,33 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
   const exportTerms = (): TaxTreatment['deliveryTerms'] | undefined =>
     facts.dutyConfig && (facts.dutyConfig.ddpCountries.some((country) => destinationCountry(country) === destination) ? 'DDP' : 'DDU')
 
+  const isVirtual = virtualLines(facts)
+  const virtual = state.lines.filter(isVirtual).length
+  const customsNet = virtual === 0 ? goodsNet : sumMoney(state.lines.filter((line) => !isVirtual(line)).map((line) => line.net))
+  const noteVirtual = () => {
+    if (virtual > 0) trace.push({ step: 5, code: 'virtual_lines_not_in_customs_value', detail: { count: virtual } })
+  }
+  const exported = (measured: Partial<TaxTreatment> = {}): QuoteState => {
+    const deliveryTerms = exportTerms() ?? (state.shippingNotNeeded ? null : undefined) // nothing shipped: no duty, so no setting is wanted
+    if (deliveryTerms === undefined) return without('duty_unavailable', 'export_duty_settings_missing')
+    if (deliveryTerms === 'DDP' && measured.thresholdCurrency === undefined) noteVirtual()
+    return treated({ scheme: 'export', deliveryTerms, ...measured })
+  }
+
   const eu = isEuDestination(destination)
   if (EU27.has(destination) && input.customerType === 'business') {
     trace.push({ step: 5, code: 'business_id_not_accepted', detail: { state: facts.businessId?.state ?? 'not_gathered' } })
   }
   const threshold = eu ? EUR : destination === 'NO' ? NOK : null
-  if (!threshold) {
-    const deliveryTerms = exportTerms()
-    return deliveryTerms === undefined ? without('duty_unavailable', 'export_duty_settings_missing') : treated({ scheme: 'export', deliveryTerms })
-  }
+  if (!threshold) return exported()
 
   const rate = thresholdRate(facts.thresholdFx, threshold.currency)
   if (rate === null) return without('no_exchange_rate', 'threshold_rate_missing', { currency: threshold.currency })
-  const convertedValue = toMoney(requireDecimal(goodsNet).mul(rate))
-  const measured = { thresholdCurrency: threshold.currency, intrinsicValue: goodsNet, convertedValue }
+  const convertedValue = toMoney(requireDecimal(customsNet).mul(rate))
+  const measured = { thresholdCurrency: threshold.currency, intrinsicValue: customsNet, convertedValue }
+  noteVirtual()
   const over = toDecimal(convertedValue).gt(threshold.limit)
   if (eu) return treated({ scheme: over ? 'eu_ddp' : 'eu_ioss', deliveryTerms: 'DDP', ...measured })
   if (!over) return treated({ scheme: 'voec', deliveryTerms: 'DDP', ...measured })
-  const deliveryTerms = exportTerms()
-  return deliveryTerms === undefined ? without('duty_unavailable', 'export_duty_settings_missing') : treated({ scheme: 'export', deliveryTerms, ...measured })
+  return exported(measured)
 }

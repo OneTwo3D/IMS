@@ -525,16 +525,10 @@ test('with a line left out, the virtual lines that remain do not say that nothin
   assert.ok(!result.trace.some((entry) => entry.code === 'shipping_not_needed'))
 })
 
-test('a basket of virtual lines to a delivered-duty-paid destination is asked for duty, with no shipping', () => {
-  const { input, facts } = setup({ products: [virtual('G', { salesPriceBase: '200.00' })], input: { shipTo: { country: 'CH', postcode: '8001' } } })
-  const result = computeQuote(input, { ...facts, dutyConfig: { ddpCountries: ['CH'], exportCountry: 'GB', includeHandling: false, transportMode: 'courier', preferentialRates: false } })
-  assert.ok(!result.trace.some((entry) => entry.code === 'duty_not_asked' && entry.detail.why === 'shipping_not_chosen'), JSON.stringify(result.trace))
-})
-
-test('what the duty provider is asked for a basket with nothing to ship holds a shipping of 0', () => {
+test('the duty provider is not asked about a basket with nothing to ship', () => {
   const { input, facts } = setup({ products: [virtual('G', { salesPriceBase: '200.00' })], input: { shipTo: { country: 'CH', postcode: '8001' } } })
   const known: QuoteFacts = { ...facts, dutyConfig: { ddpCountries: ['CH'], exportCountry: 'GB', includeHandling: false, transportMode: 'courier', preferentialRates: false } }
-  assert.equal(buildDutyRequest(runSteps(input, known, applyTaxTreatment), input, known)?.shippingNet, '0.00')
+  assert.equal(buildDutyRequest(runSteps(input, known, applyTaxTreatment), input, known), null)
 })
 
 test('a shipping price refused for want of a weight names the lines without one', () => {

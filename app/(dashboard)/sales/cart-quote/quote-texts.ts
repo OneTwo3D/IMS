@@ -49,6 +49,7 @@ const TRACE: Record<string, string> = {
   business_id_unverified: 'The business identifier is accepted but not verified',
   business_id_not_accepted: 'The business identifier is not accepted',
   duty_not_asked: 'No duty quote was asked for',
+  virtual_lines_not_in_customs_value: 'Virtual products are left out of the value for customs and of duty',
   duty_fee_charged: 'Duty fee charged',
   duty_fee_not_charged: 'No duty fee to charge',
   duty_included_in_shipping: 'Duty is included in the shipping price',

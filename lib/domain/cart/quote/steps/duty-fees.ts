@@ -7,6 +7,7 @@ import { requireDecimal, toExact, toMoney } from '../money'
 import { providerFailure } from '../provider-failure'
 import { countedTax, shipmentVat, type VatRate } from '../shipment-vat'
 import type { IncompleteReason, Money, QuoteFacts, QuoteFee, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment } from '../types'
+import { virtualLines } from '../virtual'
 import { thresholdRate } from './tax-treatment'
 
 /**
@@ -22,6 +23,9 @@ import { thresholdRate } from './tax-treatment'
  *   is asked in 'wclc' mode for that). Additional charges that are not fully itemised count as duty and nothing is added to them.
  * - A chosen option that includes duties: no duty fee; in the EU the handling fee, which is not duty, is charged alone.
  * - Monaco is charged as France. No other fees anywhere.
+ * - Virtual lines never cross a border: they are in neither the fee rule's lines nor the duty request. A basket of virtual lines only owes nothing:
+ *   no fee, no duty question, no reason. (The shop's plugin sends only lines that need shipping.) Their VAT still counts towards the credit above, as
+ *   the shop's cart tax does.
  *
  * No duty quote is asked for where the quote cannot be complete anyway (`cannotBeComplete`); the trace says `duty_not_asked`.
  * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete. So is one whose fee or
@@ -95,7 +99,7 @@ function fee(kind: QuoteFee['kind'], net: Money, taxable: boolean, rate: VatRate
 // --- The EU rule ---
 
 /** What every question to the EU customs module shares. `toQuote` converts its EUR figures, rounding a total once. */
-type EuContext = { state: QuoteState; treatment: TaxTreatment; at: Date; config: EuFeeConfigFact; standard: VatRate | null; toQuote: (eur: Decimal) => Money }
+type EuContext = { lines: QuoteState['lines']; treatment: TaxTreatment; at: Date; config: EuFeeConfigFact; standard: VatRate | null; toQuote: (eur: Decimal) => Money }
 
 function euContext(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts): EuContext | Outcome {
   if (!facts.euFeeConfig) return incomplete('duty_unavailable', 'fee_settings_not_gathered') // never the module's defaults unasked: the shop's differ
@@ -106,7 +110,9 @@ function euContext(state: QuoteState, treatment: TaxTreatment, input: QuoteInput
   const at = new Date(input.pricedAt)
   if (Number.isNaN(at.getTime())) return incomplete('duty_unavailable', 'pricing_instant_unreadable') // the fee's date could not be judged
   const { standard } = shipmentVat(state, input, facts)
-  return { state, treatment, at, config: facts.euFeeConfig, standard, toQuote: (eur) => toMoney(eur.div(toDecimal(rate))) }
+  const isVirtual = virtualLines(facts)
+  const lines = state.lines.filter((line) => !isVirtual(line))
+  return { lines, treatment, at, config: facts.euFeeConfig, standard, toQuote: (eur) => toMoney(eur.div(toDecimal(rate))) }
 }
 
 function askModule(eu: EuContext, dutyFee?: { quote?: DutyQuoteState; calcuratesStandDown?: boolean }, over: EuFeeConfigFact = {}): EuFeeResult {
@@ -114,7 +120,7 @@ function askModule(eu: EuContext, dutyFee?: { quote?: DutyQuoteState; calcurates
     destinationCountry: customsCountry(eu.treatment),
     customer: 'private', // a business that is not charged has another scheme
     consignmentValueEur: eu.treatment.convertedValue,
-    lines: eu.state.lines.map((line) => ({ hsCodes: line.hsCodes })),
+    lines: eu.lines.map((line) => ({ hsCodes: line.hsCodes })),
     at: eu.at,
     standardVatRatePercent: eu.standard ? toDecimal(eu.standard.taxRate).mul(100) : null,
     config: { ...eu.config, ...over },
@@ -236,7 +242,7 @@ function cannotBeComplete(state: QuoteState, input: QuoteInput, facts: QuoteFact
 
 function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts, eu: EuContext | null): Outcome {
   // Without a chosen option there is nothing to ask about; the shipping step has given the reason.
-  if (!state.shipping && !state.shippingNotNeeded) return notAsked('shipping_not_chosen')
+  if (!state.shipping) return notAsked('shipping_not_chosen')
   if (isPartBasket(state)) return notAsked('part_basket') // the quote has its reason from the line left out
   if (includesDuties(state)) {
     const alone = eu ? handlingAlone(eu) : {}
@@ -264,7 +270,8 @@ function outcome(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
 export const applyDutyAndFees: QuoteStep = (state, input, facts) => {
   const { treatment } = state
   if (!input.shipTo || !treatment || state.lines.length === 0) return state
-  if (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment)) return { ...state, feesComplete: true }
+  // Nothing is shipped (virtual lines only), so nothing is imported.
+  if (state.shippingNotNeeded || (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment))) return { ...state, feesComplete: true }
   const { fees = [], reasons = [], trace = [], unknown = false } = outcome(state, treatment, input, facts)
   return { ...state, fees: [...state.fees, ...fees], feesComplete: !unknown, reasons: [...state.reasons, ...reasons], trace: [...state.trace, ...trace] }
 }
@@ -284,9 +291,10 @@ export function needsDutyAnswer(state: QuoteState, input: QuoteInput, facts: Quo
 export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): DutyRequest | null {
   const { treatment, shipping } = state
   const settings = facts.dutyConfig
-  if (!needsDutyAnswer(state, input, facts) || !input.shipTo || !treatment || (!shipping && !state.shippingNotNeeded) || !settings) return null
+  if (!needsDutyAnswer(state, input, facts) || !input.shipTo || !treatment || !shipping || !settings) return null
 
-  const lines: DutyRequest['lines'] = state.lines.map((line) => {
+  const isVirtual = virtualLines(facts)
+  const lines: DutyRequest['lines'] = state.lines.filter((line) => !isVirtual(line)).map((line) => {
     const code = line.hsCodes.map((raw) => raw.replace(/\D/g, '')).find((digits) => digits !== '')
     const origin = line.countryOfOrigin?.trim().toUpperCase() ?? ''
     const weight = line.weightKg?.trim() ?? ''
@@ -306,7 +314,7 @@ export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: Qu
     importCountry: customsCountry(treatment),
     importState: input.shipTo.state?.trim().toUpperCase() || null,
     currency: input.currency,
-    shippingNet: shipping?.net ?? toMoney('0'), // nothing shipped
+    shippingNet: shipping.net,
     importType: treatment.scheme === 'export' && input.customerType === 'business' ? 'commercial' : 'private',
     transportMode: settings.transportMode,
     preferentialRates: settings.preferentialRates,
