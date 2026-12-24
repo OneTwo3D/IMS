@@ -206,9 +206,11 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
     }
     return ids
   }
+  /** The adjustment reason of a restock: its account is the credit side of the journal for units no refund covers. */
+  const reason = await db.adjustmentReason.create({ data: { name: `returned ${suffix}`, accountCode: '4900' }, select: { id: true } })
   const restock = async (ids: string[]) => {
     for (const id of ids) {
-      await db.$transaction((tx) => rig.restockWmsReturnInboxTx(tx, { id, warehouseId: returns.id }, { receiptAccounting: { connector: 'xero', syncEnabled: true }, conditionCheck: false, connector: 'mintsoft', connectorLabel: 'Mintsoft' }), { timeout: 30_000 })
+      await db.$transaction((tx) => rig.restockWmsReturnInboxTx(tx, { id, warehouseId: returns.id, adjustmentReasonId: reason.id }, { receiptAccounting: { connector: 'xero', syncEnabled: true }, conditionCheck: false, connector: 'mintsoft', connectorLabel: 'Mintsoft' }), { timeout: 30_000 })
     }
   }
   const arrive = async (units: number) => { const ids = await parcel(units); await restock(ids); return ids }
@@ -249,6 +251,17 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
     for (const one of all.slice(1)) assert.deepEqual(one, all[0], 'every component of the kit reads the same')
     return all[0]!
   }
+  /** The stock-gain journal lines of the restocks of this order's parcels, net by account (DR - CR). */
+  const restockJournal = async () => {
+    const inboxIds = (await db.wmsReturnsInbox.findMany({ where: { orderId: order.id }, select: { id: true } })).map((r) => r.id)
+    const rows = await db.accountingSyncLog.findMany({ where: { type: 'INVENTORY_ADJUSTMENT', referenceId: { in: inboxIds } }, select: { payload: true } })
+    const byAccount: Record<string, number> = {}
+    for (const line of rows.flatMap((row) => (row.payload as { lines: JournalLine[] }).lines)) byAccount[line.accountCode] = (byAccount[line.accountCode] ?? 0) + (line.debit ?? 0) - (line.credit ?? 0)
+    return byAccount
+  }
+  /** On hand in the return warehouse, in line units. */
+  const returnedOnHand = async () => Number((await db.stockLevel.findUnique({ where: { productId_warehouseId: { productId: parts[0]!.productId, warehouseId: returns.id } }, select: { quantity: true } }))?.quantity ?? 0) / parts[0]!.factor
+  const refundWarehouses = async () => (await db.salesOrderRefund.findMany({ where: { orderId: order.id }, orderBy: { createdAt: 'asc' }, select: { returnWarehouseId: true } })).map((r) => (r.returnWarehouseId ? 'returns' : null))
   const activity = (action: string) => db.activityLog.findMany({ where: { entityId: order.id, action }, select: { description: true, level: true, metadata: true } })
 
   const clean = async () => {
@@ -282,6 +295,7 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
     await db.stockLevel.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
     await db.productComponent.deleteMany({ where: { productId: product.id } }).catch(() => {})
     await db.warehouse.deleteMany({ where: { id: { in: [main.id, returns.id] } } }).catch(() => {})
+    await db.adjustmentReason.deleteMany({ where: { id: reason.id } }).catch(() => {})
     for (const id of [...productIds].reverse()) await db.product.delete({ where: { id } }).catch(() => {})
     await db.setting.deleteMany({ where: { key: { in: settings.map(([key]) => key) } } })
     for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
@@ -290,7 +304,7 @@ export async function shopRefundScenario(rig: ShopRefundRig, options: ShopRefund
   return {
     rig, db, orderId: order.id, lineId, lines: order.lines.map((l) => l.id), productId: product.id, parts, mainId: main.id, returnsId: returns.id,
     allocate, addStock, batch, draft, dispatch, ship, move, shippedUnits, request, refund, refundFailingStaging, retry, release, queueReversals,
-    parcel, restock, arrive, balances, net, stored, netted, stockOf, stockNow, activity, clean,
+    parcel, restock, arrive, restockJournal, returnedOnHand, refundWarehouses, balances, net, stored, netted, stockOf, stockNow, activity, clean,
   }
 }
 export type ShopRefundScenario = Awaited<ReturnType<typeof shopRefundScenario>>

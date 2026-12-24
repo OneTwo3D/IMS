@@ -72,8 +72,10 @@ test('a refund that adopts its arrival in Retry Accounting does not end the peg 
       assert.deepEqual(await pegging.createPeg({ salesOrderLineId: s.lineId, purchaseOrderLineId: po.lines[0]!.id, qty: 2 }), { success: true })
       const peg = () => s.db.salesOrderLinePeg.findFirstOrThrow({ where: { salesOrderLineId: s.lineId } })
 
+      // The returned unit is logged before the refund, restocked after it, so Retry Accounting is where the refund adopts it.
+      const parcel = await s.parcel(1)
       const refundId = await s.refundFailingStaging(1)
-      await s.arrive(1)
+      await s.restock(parcel)
       await s.retry(refundId)
       assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refundId } }), 1, 'PRECONDITION: the retry adopted the arrival')
       assert.deepEqual(await s.netted(), [0])
@@ -100,3 +102,315 @@ test('a refund that adopts its arrival in Retry Accounting does not end the peg 
     }
   })
 })
+
+/** Ledger balances an order ends with. */
+const books = (cogs: number, sales: number) => ({ unearned: 0, allocated: 0, cogs, sales })
+
+/** Ships whatever is still to send, then lets the batch journal it. */
+async function shipRest(s: ShopRefundScenario) {
+  await s.ship()
+  await s.batch()
+  await s.batch() // a rerun adds nothing
+}
+
+async function nothingLeftToShip(s: ShopRefundScenario) {
+  await assert.rejects(s.rig.confirmSalesOrderShipments(s.db, s.orderId), /already covered|No allocations/)
+  await s.batch()
+}
+
+for (const transit of [false, true]) {
+  for (const kit of [false, true]) {
+    const label = `${transit ? 'transit on' : 'transit off'}, ${kit ? 'kit' : 'product'}`
+    const on = (name: string, body: (s: ShopRefundScenario) => Promise<void>) =>
+      test(`${name} (${label})`, { skip }, async () => {
+        await withShopOrder({ kit, transit }, async (s) => {
+          await threeShipped(s)
+          await body(s)
+        })
+      })
+
+    on('refund 2, no parcel: both cancelled, nothing booked, order closed', async (s) => {
+      await s.refund(2)
+      assert.deepEqual(await s.stored(), [2])
+      assert.deepEqual(await s.netted(), [2])
+      assert.deepEqual(await s.refundWarehouses(), [null], 'nothing came back, so no return warehouse is kept')
+      await nothingLeftToShip(s)
+      assert.deepEqual(await s.balances(), books(12, 30))
+      assert.deepEqual(await s.stockOf(), { onHand: 2, layers: 2, reserved: 0 })
+      assert.equal(await s.returnedOnHand(), 0)
+    })
+
+    on('refund 1, no parcel: one more unit ships', async (s) => {
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [1])
+      await shipRest(s)
+      assert.equal(await s.shippedUnits(), 4)
+      assert.deepEqual(await s.balances(), books(16, 40))
+      assert.deepEqual(await s.stockOf(), { onHand: 1, layers: 1, reserved: 0 })
+    })
+
+    on('refund 1 with no return warehouse: the same', async (s) => {
+      await s.refund(1, { noWarehouse: true })
+      assert.deepEqual(await s.stored(), [1])
+      await shipRest(s)
+      assert.deepEqual(await s.balances(), books(16, 40))
+      assert.deepEqual(await s.stockOf(), { onHand: 1, layers: 1, reserved: 0 })
+    })
+
+    on('refund 3, no parcel: two cancelled, one returned', async (s) => {
+      await s.refund(3)
+      assert.deepEqual(await s.stored(), [2])
+      assert.deepEqual(await s.refundWarehouses(), ['returns'])
+      await nothingLeftToShip(s)
+      assert.deepEqual(await s.balances(), books(8, 20))
+      // In transit the returned unit is expected, not yet on hand.
+      assert.equal(await s.returnedOnHand(), transit ? 0 : 1)
+      if (transit) assert.equal(await s.net('1250'), 4)
+      assert.equal((await s.stockOf()).reserved, 0)
+    })
+
+    on('a parcel logged and still open before the refund: a return, and both unshipped units still ship', async (s) => {
+      const parcel = await s.parcel(1)
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [0])
+      assert.deepEqual(await s.netted(), [0], 'a logged parcel came back, so it cancels no demand')
+      if (transit) await s.restock(parcel)
+      else await assert.rejects(s.restock(parcel), /already/i, 'the refund already booked this unit')
+      assert.deepEqual(await s.netted(), [0])
+      assert.equal(await s.returnedOnHand(), 1, 'one unit, once')
+      await shipRest(s)
+      assert.equal(await s.shippedUnits(), 5)
+      assert.deepEqual(await s.balances(), books(16, 40))
+    })
+
+    on('a parcel already restocked before the refund: the refund adopts it, the unit is in stock once', async (s) => {
+      await s.arrive(1)
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [0])
+      assert.deepEqual(await s.netted(), [0])
+      assert.equal(await s.returnedOnHand(), 1)
+      assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refund: { orderId: s.orderId } } }), kit ? 2 : 1)
+      await shipRest(s)
+      assert.equal(await s.shippedUnits(), 5)
+      assert.deepEqual(await s.balances(), books(20, 40))
+    })
+
+    on('a parcel that arrives after its unit was cancelled can still be booked into stock', async (s) => {
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [1])
+      const parcel = await s.parcel(1)
+      await s.restock(parcel)
+      assert.equal(await s.returnedOnHand(), 1)
+      const journal = await s.restockJournal()
+      assert.deepEqual(journal, { '1200': 4, '4900': -4 }, 'Dr Inventory / Cr the stock-gain account')
+      await assert.rejects(s.restock(parcel), /already/i, 'the same row twice')
+      await s.restock(await s.parcel(1))
+      assert.equal(await s.returnedOnHand(), 2, 'a second real parcel books in')
+      assert.deepEqual(await s.stored(), [1], 'a later parcel never changes the number')
+      await shipRest(s)
+      assert.deepEqual(await s.balances(), books(16, 40))
+    })
+
+    on('partial refunds 1 then 1: both cancelled', async (s) => {
+      await s.refund(1)
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [1, 1])
+      await nothingLeftToShip(s)
+      assert.deepEqual(await s.balances(), books(12, 30))
+      assert.deepEqual(await s.stockOf(), { onHand: 2, layers: 2, reserved: 0 })
+    })
+
+    on('partial refunds 3 then 1: two cancelled, then two returned', async (s) => {
+      await s.refund(3)
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [2, 0])
+      await nothingLeftToShip(s)
+      assert.deepEqual(await s.balances(), books(4, 10))
+      assert.equal(await s.returnedOnHand(), transit ? 0 : 2)
+    })
+
+    on('a restocked parcel of 2, then two refunds of 1: two units in stock, not four', async (s) => {
+      await s.arrive(2)
+      await s.refund(1)
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [0, 0])
+      assert.equal(await s.returnedOnHand(), 2)
+      await shipRest(s)
+      assert.equal(await s.shippedUnits(), 5)
+    })
+
+    on('staging fails, the rest ships, then Retry Accounting: the number stands', async (s) => {
+      const refundId = await s.refundFailingStaging(1)
+      await s.ship()
+      await s.batch()
+      await s.retry(refundId)
+      await s.batch()
+      assert.deepEqual(await s.stored(), [1])
+      assert.deepEqual(await s.balances(), books(16, 40))
+      assert.deepEqual(await s.stockOf(), { onHand: 1, layers: 1, reserved: 0 })
+    })
+
+    on('a redelivered refund after more has shipped changes nothing', async (s) => {
+      const externalRefundId = 900_000_000 + Math.floor(Math.random() * 90_000_000)
+      const first = await s.refund(1, { externalRefundId })
+      await shipRest(s)
+      const again = await s.request(1, { externalRefundId })
+      assert.equal(again.success && again.createdRefund.id, first.createdRefund.id, JSON.stringify(again))
+      assert.deepEqual(await s.stored(), [1])
+      assert.deepEqual(await s.balances(), books(16, 40))
+    })
+
+    on('a packed unit counts as unshipped: the old parcel is refused', async (s) => {
+      const packed = await s.draft()
+      await s.move(packed, ['PICKING', 'PACKED'])
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [1])
+      const refused = await s.rig.transitionShipmentStatus(s.db, { shipmentId: packed, targetStatus: 'SHIPPED' })
+      assert.equal(refused.success, false)
+      assert.match(refused.success ? '' : refused.error, /Reopen for repack/)
+      // LIMIT, pinned: an order with a dispatched shipment cannot reopen another one (existing rule), so this parcel stays packed.
+      const reopened = await s.rig.reopenShipmentForRepack(s.db, packed)
+      assert.equal(reopened.success === false && reopened.code, 'UNREOPENABLE_SIBLING')
+      assert.equal(await s.shippedUnits(), 3)
+    })
+
+    test(`nothing shipped, a packed unit: refused, then repacked (${label})`, { skip }, async () => {
+      await withShopOrder({ kit, transit }, async (s) => {
+        await s.batch()
+        const packed = await s.draft()
+        await s.move(packed, ['PICKING', 'PACKED'])
+        await s.refund(1)
+        assert.deepEqual(await s.stored(), [1])
+        const refused = await s.rig.transitionShipmentStatus(s.db, { shipmentId: packed, targetStatus: 'SHIPPED' })
+        assert.match(refused.success ? '' : refused.error, /Reopen for repack/)
+        // The button on the shipment: reopen, re-allocate and release the refunded reservation.
+        const { reopenShipmentForRepackAction } = await import('@/app/actions/allocation')
+        const reopened = await reopenShipmentForRepackAction(packed)
+        assert.equal(reopened.success, true, JSON.stringify(reopened))
+        await shipRest(s)
+        assert.equal(await s.shippedUnits(), 4)
+        assert.deepEqual(await s.balances(), books(16, 40))
+        assert.equal((await s.stockOf()).reserved, 0)
+      })
+    })
+
+    on('a fraction: 1.5 cancelled, 0.5 ships', async (s) => {
+      if (kit) return // a kit ships in whole kits
+      await s.refund(1.5)
+      assert.deepEqual(await s.stored(), [1.5])
+      await shipRest(s)
+      assert.equal(await s.shippedUnits(), 3.5)
+      assert.deepEqual(await s.balances(), books(14, 35))
+    })
+
+    on('with no return warehouse only a restocked parcel counts', async (s) => {
+      await s.parcel(1)
+      await s.refund(1, { noWarehouse: true })
+      assert.deepEqual(await s.stored(), [1], 'an open parcel has nowhere to be booked')
+      await s.arrive(1)
+      await s.refund(1, { noWarehouse: true })
+      assert.deepEqual(await s.stored(), [1, 0])
+    })
+
+    on('a dismissed, replaced or inspect parcel proves nothing', async (s) => {
+      for (const status of ['DISMISSED', 'REPLACED', 'INSPECT'] as const) await s.parcel(1, status)
+      await s.refund(2)
+      assert.deepEqual(await s.stored(), [2])
+    })
+
+    on('a parcel closed as Refunded only is used once', async (s) => {
+      await s.parcel(1, 'REFUNDED_ONLY')
+      await s.refund(1)
+      await s.refund(1)
+      assert.deepEqual(await s.stored(), [0, 1])
+    })
+  }
+}
+
+test('the same product on two lines: each line is split by its own despatch', { skip }, async () => {
+  await withShopOrder({ lines: [3, 2] }, async (s) => {
+    const byQty = await s.db.salesOrderLine.findMany({ where: { orderId: s.orderId }, select: { id: true, qty: true } })
+    const lineA = byQty.find((l) => Number(l.qty) === 3)!.id
+    const lineB = byQty.find((l) => Number(l.qty) === 2)!.id
+    await s.batch()
+    const draft = await s.draft()
+    await s.db.shipmentLine.deleteMany({ where: { shipmentId: draft, lineId: lineB } })
+    await s.dispatch(draft)
+    await s.batch()
+    await s.refund(1, { lines: [{ lineId: lineB, qty: 1 }] })
+    await s.refund(1, { lines: [{ lineId: lineA, qty: 1 }] })
+    assert.deepEqual(await s.stored(), [1, 0])
+    await shipRest(s)
+    assert.equal(await s.shippedUnits(), 4)
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 12, sales: 30 })
+  })
+})
+
+test('restocked parcels that cover only part of the return: booked, with a warning naming the units', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(5)
+    await s.batch()
+    await s.arrive(1)
+    await s.refund(2)
+    assert.equal(await s.returnedOnHand(), 3, 'the known limit: the parcel and the refund both book a unit')
+    const warnings = await s.activity('refund_return_possibly_counted_twice')
+    assert.equal(warnings.length, 1)
+    assert.equal(warnings[0]!.level, 'WARNING')
+    assert.match(warnings[0]!.description, /1 x /)
+  })
+})
+
+/** Waits until `count` backends are blocked behind `pid`, directly or through each other. */
+async function waitForBlocked(s: ShopRefundScenario, count: number) {
+  for (let i = 0; i < 400; i += 1) {
+    const rows = await s.db.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0`
+    if (rows[0]!.n >= count) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.fail(`PRECONDITION: ${count} transactions are waiting on the order`)
+}
+
+for (const first of ['refund', 'despatch'] as const) {
+  test(`a refund against the despatch of the last unit, ${first} first, 10 times`, { skip }, async () => {
+    for (let round = 0; round < 10; round += 1) {
+      await withShopOrder({}, async (s) => {
+        await s.batch()
+        await s.ship(4)
+        await s.batch()
+        const last = await s.draft()
+        await s.move(last, ['PICKING', 'PACKED'])
+        let release!: () => void
+        const released = new Promise<void>((resolve) => { release = resolve })
+        let held!: () => void
+        const holding = new Promise<void>((resolve) => { held = resolve })
+        const blocker = s.db.$transaction(async (tx) => {
+          await s.rig.lockSalesOrder(tx, s.orderId)
+          held()
+          await released
+        }, { timeout: 30_000 })
+        await holding
+        const refund = () => s.request(1)
+        const despatch = () => s.rig.transitionShipmentStatus(s.db, { shipmentId: last, targetStatus: 'SHIPPED' })
+        const one = first === 'refund' ? refund() : despatch()
+        await waitForBlocked(s, 1)
+        const two = first === 'refund' ? despatch() : refund()
+        await waitForBlocked(s, 2)
+        release()
+        const [a, b] = await Promise.all([one, two, blocker])
+        const refunded = (first === 'refund' ? a : b) as Awaited<ReturnType<typeof refund>>
+        const moved = (first === 'refund' ? b : a) as Awaited<ReturnType<typeof despatch>>
+        assert.equal(refunded.success, true, JSON.stringify(refunded))
+        if (first === 'refund') {
+          assert.equal(moved.success, false, 'the cancelled unit does not leave')
+          assert.deepEqual(await s.stored(), [1])
+          assert.equal(await s.returnedOnHand(), 0)
+        } else {
+          assert.equal(moved.success, true, JSON.stringify(moved))
+          assert.deepEqual(await s.stored(), [0])
+          assert.equal(await s.returnedOnHand(), 1)
+        }
+      })
+    }
+  })
+}
