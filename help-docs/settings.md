@@ -260,11 +260,21 @@ A VAT rate row on **Settings > Accounting > Tax** is a **tax profile**, not just
 
 #### Which rate a sales line gets
 
-IMS picks a sales line's VAT rate from the destination **country** (the shipping address, else the billing address, else the company's country) and the product's tax category. It applies to a line on a sales order you create or edit (unless you chose a rate on the line), to a WooCommerce line whose store tax rate has no mapping, and to the VAT taken out of VAT-inclusive list prices for margins.
+IMS picks a sales line's VAT rate from the destination **country** (the shipping address, else the billing address, else the company's country; a blank country counts as missing) and the product's tax category. A WooCommerce line does not use the company's country: with no country on either address it has no destination. It applies to a line on a sales order you create or edit (unless you chose a rate on the line), to a WooCommerce line whose store tax rate has no mapping, and to the VAT taken out of VAT-inclusive list prices for margins.
 
 1. A rate for that country and category.
 2. Otherwise the general rate (no country code) for the category.
 3. Otherwise the order's default VAT rate (or, for margins, no rate at all).
+
+**Exports.** For a destination outside UK VAT and the EU (Jersey and Guernsey included), when steps 2 and 3 end on a 0% rate whose accounting tax type is not `ZERORATEDOUTPUT` (for example a general "No VAT" rate), the line takes your 0% `ZERORATEDOUTPUT` sales rate instead, whichever country or category that rate is set up for. A country you have set up a sales rate above 0% for, in any category (for example Norway or Monaco), is not an export in this sense: nothing is replaced for it, so add its reduced and zero rates too. This does not replace a rate above 0%, a reverse-charge rate, a rate chosen on the line or mapped from the shop, or the rate of an EXEMPT product; gift-card and no-tax fee lines from WooCommerce stay on "No VAT". With no `ZERORATEDOUTPUT` rate nothing changes.
+
+On a sales order you create in IMS with no order VAT (no default VAT rate, or one that is "No VAT") to such a destination, shipping (fees included) and an order discount are invoiced on `ZERORATEDOUTPUT` too, but only when every goods line is on it. With a taxed line, or with only EXEMPT, gift-card or no-tax lines (or no lines), they are not changed: choose an order default VAT rate. A refund raised before the invoice is sent uses the same code.
+
+Existing manual export orders that already store the "No VAT" rate on a line keep it: pick the VAT rate again on the order (in **Edit**, set the line's VAT to **Auto**).
+
+Changing the destination country of a manual draft is done with **Edit order**, which chooses the rates again. **Edit addresses & notes** refuses the change on a draft that has not been invoiced. Where **Edit order** is not available for the draft, the message says why: remove the payment if a payment is all that stops it, or **Clone** the order (More actions) and change the country on the copy.
+
+On a confirmed order, **Edit addresses & notes** saves the change and does not choose the VAT rates again. When the old destination was an export and goods on `ZERORATEDOUTPUT` would get another rate at the new one, it shows a warning (also written to the activity log): the invoice stays zero-rated. Once it is in the accounting system, open it there and check its VAT: if VAT is due, correct that invoice in the accounting system; do not raise a second one.
 
 **When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included). Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line.
 
@@ -277,11 +287,14 @@ Country codes are matched whatever their letter case. A rate whose country is st
 IMS warns, without blocking or holding the order, when:
 
 - several rates matched and they differ in percentage, accounting tax type or reverse charge (the message names the one used and the others);
-- a UK (including the Isle of Man) or EU destination has no rate of its own, so a general rate was used.
+- a UK (including the Isle of Man) or EU destination has no rate of its own, so a general rate was used;
+- the destination country is text IMS does not recognise as a country (for example "Germny"), so a general rate was used.
 
 Nothing is said when a destination outside the UK and the EU (Jersey and Guernsey included) takes a general rate, or when a ZERO or EXEMPT product takes a 0% rate.
 
 **Orders already in IMS** keep their stored rates. Two things re-read the choice for lines IMS priced (not lines with a mapped WooCommerce rate): releasing a held sales invoice, which reports the order as changed if a line now resolves differently, and the rewrite of an unpaid order after a WooCommerce edit, which gives its lines the rate chosen now.
+
+When you edit a saved order, a line with no stored VAT rate shows the rate that saving will apply, with a warning if that differs from the stored figure.
 
 On the sales order form the warning is the yellow triangle beside the line's VAT rate (hover to read it). For a saved order, and for a WooCommerce import, it is a **Warning** entry on the [Activity](activity-log.md) page under the **sales** tag (`tax_rate_choice_warning`), one per order save or import. It is not shown on the order's own page.
 

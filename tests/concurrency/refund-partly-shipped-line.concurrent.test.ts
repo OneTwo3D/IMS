@@ -460,33 +460,28 @@ test('refund before anything is deferred or journaled: the booking is still reco
   })
 })
 
-test('a storefront refund keeps the shipped-first booking, with and without a return warehouse', { skip }, async () => {
+test('a storefront refund cancels an unshipped unit first, with and without a return warehouse', { skip }, async () => {
   for (const withReturn of [false, true]) {
     await threeShipped({}, async (s) => {
       await s.refund(1, { storefront: true, withReturn })
-      assert.deepEqual(await s.booked(), [0], `withReturn=${withReturn}`)
+      assert.deepEqual(await s.booked(), [1], `withReturn=${withReturn}`)
       await s.ship(1)
       await s.batch()
-      await s.ship(1)
-      await s.batch()
-      // All 5 ship; a returned unit is out of COGS.
-      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: withReturn ? 16 : 20, sales: 40 }, `withReturn=${withReturn}`)
+      // 4 of 5 ship, and nothing came back.
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 }, `withReturn=${withReturn}`)
     })
   }
 })
 
-test('a storefront refund whose shipped unit is parked for unknown cost stays shipped-first', { skip }, async () => {
+test('a storefront refund whose returned unit is parked for unknown cost still cancels the unshipped ones', { skip }, async () => {
   await threeShipped({}, async (s) => {
     await s.db.shipmentLine.updateMany({ where: { shipment: { orderId: s.orderId } }, data: { costLayerSnapshot: [] } })
-    await s.refund(1, { storefront: true, withReturn: true })
+    await s.refund(3, { storefront: true, withReturn: true })
     assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_return_parked_unknown_cost' } }), 1)
     assert.equal(await s.restocked(), 0)
-    assert.deepEqual(await s.booked(), [0])
-    assert.deepEqual(await s.balances(), { unearned: -20, allocated: 8, cogs: 12, sales: 20 }, 'two units still to ship')
-    await s.ship(2)
-    await s.batch()
-    // The parked unit's cost stays in COGS until it is known.
-    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 20, sales: 40 })
+    assert.deepEqual(await s.booked(), [2])
+    // Nothing is left to ship. The parked unit's cost stays in COGS until it is known.
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 12, sales: 20 })
   })
 })
 

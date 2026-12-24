@@ -115,6 +115,13 @@ async function scenario(options: Options) {
     assert.equal(result.success, true, `allocate (${JSON.stringify(result)})`)
   }
 
+  /** A returned parcel of `units` of the sold unit, logged in the returns inbox and not yet restocked. */
+  const logParcel = async (units: number) => {
+    for (const [i, productId] of leaves.entries()) {
+      await db.wmsReturnsInbox.create({ data: { connector: 'mintsoft', externalReturnId: `CS-${randomUUID()}`, orderId: order.id, productId, qty: D(factors[i]!).mul(units), warehouseId: returnWarehouseId, receivedAt: new Date(), status: 'NEW' } })
+    }
+  }
+
   let lastRefundId = ''
   let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
   const refund = async (qty: number, returned = false) => {
@@ -221,7 +228,7 @@ async function scenario(options: Options) {
     assert.equal(await db.shipment.count({ where: { orderId: order.id, status: 'PENDING' } }), 0, 'no draft shipment')
   }
 
-  return { createRefused, orderId: order.id, allocate, addStock, refund, release, rows, create, ship, shipsExactly, clean }
+  return { createRefused, orderId: order.id, allocate, addStock, refund, logParcel, release, rows, create, ship, shipsExactly, clean }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
 
@@ -308,6 +315,8 @@ for (const released of [true, false]) {
       await s.ship((await s.create()).shipments)
       await s.addStock(0, 2)
       await s.allocate()
+      // The parcel is logged first: a shop refund without one would cancel an unshipped unit instead.
+      await s.logParcel(1)
       await s.refund(1, true)
       if (released) await s.release()
       assert.deepEqual(await s.rows(), [5, 0])

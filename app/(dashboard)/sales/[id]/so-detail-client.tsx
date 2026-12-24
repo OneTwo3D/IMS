@@ -523,12 +523,16 @@ function AddressesDialog({ order, onClose }: { order: SoDetail; onClose: () => v
   const [notes, setNotes] = useState(order.notes ?? '')
   const [internal, setInternal] = useState(order.internalNotes ?? '')
   const [error, setError] = useState('')
+  // Saved, with something the operator must read before the dialog goes.
+  const [warning, setWarning] = useState('')
   const [confirmDesync, setConfirmDesync] = useState(false)
   function save(acknowledged: boolean) {
     if (order.hasExternalSource && !acknowledged) { setConfirmDesync(true); return }
     startTransition(async () => {
       const r = await updateSalesOrderAddressesAndNotes(order.id, { billingAddress: billing, shippingAddress: shipping, notes, internalNotes: internal }, order.updatedAt, order.hasExternalSource ? { acknowledgeShopDesync: acknowledged } : undefined)
-      if (r.success) { router.refresh(); onClose() } else setError(r.error ?? 'Failed')
+      if (!r.success) { setError(r.error ?? 'Failed'); return }
+      if (r.warning) { setError(''); setWarning(r.warning); return }
+      router.refresh(); onClose()
     })
   }
   return (
@@ -544,9 +548,16 @@ function AddressesDialog({ order, onClose }: { order: SoDetail; onClose: () => v
       <div className="space-y-1.5"><Label>Private Notes (internal only)</Label>
         <Textarea value={internal} onChange={(e) => setInternal(e.target.value)} rows={2} className="text-sm resize-none" /></div>
       {error && <p className="text-sm text-destructive">{error}</p>}
+      {warning && <p className="text-sm text-amber-700 dark:text-amber-300" role="alert" data-testid="address-edit-warning">Saved. {warning}</p>}
       <DialogFooter>
-        <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
-        <Button onClick={() => save(false)} disabled={isPending}>{isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Save</Button>
+        {warning ? (
+          <Button onClick={() => { router.refresh(); onClose() }}>Close</Button>
+        ) : (
+          <>
+            <Button variant="outline" onClick={onClose} disabled={isPending}>Cancel</Button>
+            <Button onClick={() => save(false)} disabled={isPending}>{isPending && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Save</Button>
+          </>
+        )}
       </DialogFooter>
       {confirmDesync && (
         <Dialog open onOpenChange={() => {}}><DialogContent showCloseButton={false}>
@@ -1207,6 +1218,7 @@ function ShipmentsPanel({
                     recoveryOutstanding: s.repackRecoveryOutstanding,
                     orderHasCommittedShipment: s.orderHasCommittedShipment,
                     orderHasUnreopenableCommitment: s.orderHasUnreopenableCommitment,
+                    holdsMoreThanRemains: s.holdsMoreThanRemains,
                   })
                   return (
                     <>

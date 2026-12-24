@@ -642,7 +642,7 @@ function createClient(state: State): RefundServiceClient {
                 allocatedReliefAmount: refund.allocatedReliefAmount ?? null,
                 // The remainder sweep's durable inputs. A selected column the fixture does not carry reads as NULL (absent).
                 ...Object.fromEntries(
-                  (['unearnedReversedAmount', 'reversalStagingState', 'returnShipmentQty', 'returnCostSplit', 'chargeback'] as const)
+                  (['unearnedReversedAmount', 'reversalStagingState', 'returnShipmentQty', 'returnCostSplit', 'chargeback', 'externalRefundId'] as const)
                     .filter((column) => (select.refunds as { select?: Record<string, boolean> } | undefined)?.select?.[column])
                     .map((column) => [column, (refund as Record<string, unknown>)[column] ?? null]),
                 ),
@@ -9959,14 +9959,14 @@ test('[o3d-zvec.21 f] a refund over-stating shipped units (ship 3, refund 5) nev
   assert.equal(shippedUnits(state), 3, 'PRECONDITION: 3 shipped')
   const first = await createSalesOrderRefund(createClient(state), wooRefundInput(3, 9009))
   assert.equal(first.success, true)
-  assert.equal(stockOnHand(state), 3, 'PRECONDITION: the first refund restocked all 3 shipped units')
+  assert.equal(stockOnHand(state), 1, 'PRECONDITION: the first refund cancelled the 2 unshipped units and returned 1')
 
-  // A second, distinct refund of the remaining 2 (unshipped) units: nothing shipped remains to restock.
+  // A second, distinct refund of the remaining 2 units: both had shipped.
   const second = await createSalesOrderRefund(createClient(state), wooRefundInput(2, 9010))
 
   assert.equal(second.success, true, `refund must not throw / fail (${second.success ? '' : second.error})`)
-  assert.equal(stockOnHand(state), 3, 'the already-restocked shipped units are not restocked again')
-  assert.equal(state.refunds[1].returnWarehouseId, null, 'the second refund carries no return warehouse: no shipped quantity left')
+  assert.equal(stockOnHand(state), 3, 'the 3 shipped units and no more: 5 refunded, 3 restocked')
+  assert.equal(state.refunds[1].returnWarehouseId, 'warehouse-returns')
 })
 
 test('[o3d-zvec.21 g] the accounting RETRY of a Woo refund covering a shipped AND a wholly-unshipped line does not throw and does not restock twice', async () => {
@@ -9978,9 +9978,10 @@ test('[o3d-zvec.21 g] the accounting RETRY of a Woo refund covering a shipped AN
   })
   state.orders[0].totalBase = 110
   const created = await createSalesOrderRefund(createClient(state), {
-    ...wooRefundInput(3, 9011),
+    ...wooRefundInput(5, 9011),
     lines: [
-      { lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 3, totalBase: 60 },
+      // All 5 of line 1, of which 3 shipped: 2 are cancelled and 3 returned.
+      { lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 5, totalBase: 100 },
       { lineId: 'line-2', productId: 'product-2', description: 'Product 2', qty: 1, totalBase: 10 },
     ],
   })
@@ -10038,15 +10039,16 @@ test('[o3d-zvec.21 h] two lines of the SAME product: successive refunds of line 
     lines: [{ lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 1, totalBase: 20 }],
   })
 
+  // A shop refund cancels the unshipped unit first, so it is the SECOND refund of A that reaches the shipped one.
   const first = await refundA(9021)
   assert.equal(first.success, true)
-  assert.equal(stockOnHand(state), 1, 'PRECONDITION: the first refund restocked A\'s one shipped unit')
+  assert.equal(stockOnHand(state), 0, 'PRECONDITION: the first refund cancelled A\'s unshipped unit')
+  assert.equal(state.refunds[0].returnWarehouseId, null, 'and records no return warehouse')
 
   const second = await refundA(9022)
 
   assert.equal(second.success, true, `refund must not fail (${second.success ? '' : second.error})`)
-  assert.equal(stockOnHand(state), 1, 'A has no shipped unit left: the second refund must not consume B\'s')
-  assert.equal(state.refunds[1].returnWarehouseId, null, 'and records no return warehouse')
+  assert.equal(stockOnHand(state), 1, 'the second refund returns A\'s one shipped unit and never B\'s')
 })
 
 test('[o3d-zvec.21 i] an earlier UNLINKED return that took line B\'s unit does not exhaust line A\'s cap', async () => {
@@ -10121,14 +10123,15 @@ test('[o3d-zvec.21 j] successive one-kit refunds of a part-shipped kit (accounti
 
   const first = await refundOneKit(9041)
   assert.equal(first.success, true, `PRECONDITION: first refund recorded (${first.success ? '' : first.error})`)
-  assert.equal(stockOnHand(state), 2, 'PRECONDITION: the first refund returned both shipped components')
+  // A shop refund cancels the unshipped kit first, so it is the SECOND refund that reaches the shipped one.
+  assert.equal(stockOnHand(state), 0, 'PRECONDITION: the first refund cancelled the unshipped kit')
   // The queued accounting of the first refund completes before the second is raised (that gate is not under test).
   for (const refund of state.refunds) refund.accountingRetryRequired = false
 
   const second = await refundOneKit(9042)
 
   assert.equal(second.success, true, `refund must not fail (${second.success ? '' : second.error})`)
-  assert.equal(stockOnHand(state), 2, 'the second kit never shipped: no component may be restocked for it')
+  assert.equal(stockOnHand(state), 2, 'the second refund returns the one shipped kit and no more')
 })
 
 test('[o3d-zvec.21 k] same product AND description, different PRICES: an unlinked refund priced for B takes B\'s stock and B\'s COGS, and the cap debits B', async () => {
@@ -11408,7 +11411,8 @@ test('[o3d-hqvrp.26] a refund of shipped units with no stock return posts no COG
 test('[o3d-hqvrp.32] a return of a not-yet-journaled shipment restocks at the dispatch cost with a cost layer', async () => {
   const state = unshippedRefundState(3)
   state.shipments[0].lines[0].costLayerSnapshot = [{ costLayerId: 'layer-1', qty: 3, unitCostBase: 7 }]
-  const result = await createSalesOrderRefund(createClient(state), wooRefundInput(2, 4001))
+  // 3 of 5 shipped: a shop refund of 4 cancels the 2 unshipped units and returns 2.
+  const result = await createSalesOrderRefund(createClient(state), wooRefundInput(4, 4001))
   assert.equal(result.success, true)
   assert.equal(stockOnHand(state), 2)
   assert.equal(state.costLayers.filter((layer) => layer.id.startsWith('return-layer-')).length, 1)
@@ -11418,7 +11422,7 @@ test('[o3d-hqvrp.32] a return of a not-yet-journaled shipment restocks at the di
 test('[o3d-hqvrp.32] a storefront return whose shipped units have no cost on record is parked with a WARNING, never restocked costless', async () => {
   const state = unshippedRefundState(3)
   state.shipments[0].lines[0].costLayerSnapshot = []
-  const result = await createSalesOrderRefund(createClient(state), wooRefundInput(2, 4002))
+  const result = await createSalesOrderRefund(createClient(state), wooRefundInput(4, 4002))
   assert.equal(result.success, true)
   assert.equal(stockOnHand(state), 0)
   assert.equal(state.refunds[0].returnWarehouseId ?? null, null)

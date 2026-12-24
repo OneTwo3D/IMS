@@ -153,6 +153,11 @@ export type RepackControlInput = {
    * still-committed shipment into a draft nothing will ever finish.
    */
   orderHasUnreopenableCommitment: boolean
+  /**
+   * Does THIS picked or packed shipment hold units a refund removed? Then it can never be dispatched as it is, and reopening it
+   * releases those units without the re-allocation, so a dispatched sibling is no bar.
+   */
+  holdsMoreThanRemains?: boolean
 }
 
 /** A cancelled order takes the discard path instead: reopening would leave a draft on an order that
@@ -169,7 +174,8 @@ export function repackReopenControlIsAvailable(input: RepackControlInput): boole
   // consumes the last state from which the order could still be dispatched as packed. Withholding
   // the FINISH control in that state describes the dead end; withholding this one is what keeps the
   // order out of it.
-  if (input.orderHasUnreopenableCommitment) return false
+  // The one exception: a parcel that could never be dispatched anyway.
+  if (input.orderHasUnreopenableCommitment && !input.holdsMoreThanRemains) return false
   return REOPENABLE_SHIPMENT_STATUSES.has(input.shipmentStatus)
 }
 

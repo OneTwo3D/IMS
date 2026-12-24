@@ -85,6 +85,7 @@ When something goes wrong, three places hold the information you need:
 - The refund names a return warehouse, but the order has no shipment yet: nothing has left the warehouse, so there is no stock movement to reverse. IMS never restocks from an allocation.
 - Either: refund as cash-only (set the return warehouse to none), which releases the reserved stock; or wait until the order has shipped and refund the shipped units with a return warehouse.
 - On a partly shipped order a refund with a return warehouse is accepted: units that never shipped only release their reservation (see *Refunds on a partly shipped order* in Sales Orders).
+- A WooCommerce refund cancelled units although the customer sent goods back: the parcel was not logged before the refund. Book the parcel in through the Returns inbox or the scanner. The stock is added then. The cancelled quantity does not change.
 
 ### Invoice number out of sequence
 - The system uses a per-prefix counter. Manual invoice creation may have skipped a number if a previous attempt errored mid-create. The activity log shows the gap.
