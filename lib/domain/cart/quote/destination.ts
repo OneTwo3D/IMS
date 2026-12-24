@@ -22,11 +22,11 @@ const FOLLOWS: Record<string, string> = { MC: 'FR', IM: 'GB' }
 /**
  * The sales VAT rate of a destination, for the subtotals and the VAT step. Monaco uses its own rate where there is one, else the French one, and the
  * Isle of Man its own, else the GB one: each is in that country's VAT area, so it is never without VAT for want of a rate of its own. A rate without
- * a country applies to the UK VAT area and the EU only, never to an export destination.
+ * a country applies to the UK VAT area and the EU, and where no country is known yet; never to an export destination.
  */
 export function pickDestinationRate({ productCategory, country, rates }: { productCategory: TaxCategory; country: string; rates: TaxRateCandidate[] }): ResolvedTaxRate {
   const code = destinationCountry(country)
-  const home = code !== null && (code === 'GB' || code === 'IM' || isEuDestination(code))
+  const home = code === null || code === 'GB' || code === 'IM' || isEuDestination(code)
   const applicable = home ? rates : rates.filter((rate) => rate.countryCode !== null)
   const pick = (destination: string | null) =>
     pickTaxRate({ productCategory, destinationCountry: destination, usedFor: 'SALES', rates: applicable, orderDefault: { id: null, name: null, rate: 0, accountingTaxType: null } })

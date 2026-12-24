@@ -1,5 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { isAssignedIsoAlpha2 } from '@/lib/iso-3166-1-alpha2'
 import { computeEuCustomsFees, DEFAULT_EU_FEE_CONFIG, type DutyQuoteState, type EuFeeConfig, type EuFeeResult } from '@/lib/trade/eu-customs-fees'
 import type { DutyQuote, DutyRequest } from '../../providers/types'
 import { requireDecimal, toExact, toMoney } from '../money'
@@ -52,11 +53,15 @@ const SETTING_RULES: Record<keyof EuFeeConfig, (value: unknown) => boolean> = {
   dutyFeeLineTaxable: isSwitch,
 }
 
-/** The keys of the fee settings that cannot be used. A key that is present must hold a value: undefined would overwrite the module's default. */
+/**
+ * The keys of the fee settings that cannot be used. A key that is present must hold a value: undefined would overwrite the module's default. A key the
+ * module does not have (a misspelt one) is unusable too; its text is not repeated.
+ */
 function unusableSettings(config: unknown): string[] {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) return ['euFeeConfig']
   const values = config as Record<string, unknown>
-  return Object.entries(SETTING_RULES).filter(([key, isUsable]) => Object.hasOwn(values, key) && !isUsable(values[key])).map(([key]) => key)
+  const bad = Object.entries(SETTING_RULES).filter(([key, isUsable]) => Object.hasOwn(values, key) && !isUsable(values[key])).map(([key]) => key)
+  return Object.keys(values).some((key) => !Object.hasOwn(SETTING_RULES, key)) ? [...bad, 'unknown_key'] : bad
 }
 
 type Outcome = { fees?: QuoteFee[]; reasons?: IncompleteReason[]; trace?: QuoteTraceEntry[] }
@@ -65,6 +70,10 @@ const entry = (code: string, detail: QuoteTraceEntry['detail'] = {}): QuoteTrace
 const incomplete = (reason: IncompleteReason, code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ reasons: [reason], trace: [entry(code, detail)] })
 const noted = (code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ trace: [entry(code, detail)] })
 const vatMissing = (where: string) => incomplete('tax_rate_missing', 'vat_rate_missing', { for: where })
+
+/** What became of the Union handling fee on a charged Duty Fee: the quote's is kept, ours is added or replaces the quote's, or there is none. */
+type Handling = 'kept' | 'added' | 'replaced' | 'none'
+const charged = (vatCredit: Decimal, handling: Handling) => entry('duty_fee_charged', { vatCredit: toMoney(vatCredit), handling })
 
 const needsDutyQuote = (treatment: TaxTreatment) => treatment.scheme === 'eu_ddp' || (treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP')
 const isEuScheme = (treatment: TaxTreatment) => treatment.scheme === 'eu_ioss' || treatment.scheme === 'eu_ddp'
@@ -131,7 +140,10 @@ function handlingAlone(eu: EuContext): Outcome {
   const net = eu.toQuote(owed.gross)
   if (toDecimal(net).lte(PENNY)) return {}
   const handling = eu.toQuote(owed.handlingComponent)
-  return { fees: [fee('duty_fee', net, false, null, { duty: '0.00', handling, tax: toMoney(toDecimal(net).sub(toDecimal(handling))) })] }
+  return {
+    fees: [fee('duty_fee', net, false, null, { duty: '0.00', handling, tax: toMoney(toDecimal(net).sub(toDecimal(handling))) })],
+    trace: [charged(ZERO, 'added')],
+  }
 }
 
 // --- The duty quote ---
@@ -161,10 +173,12 @@ function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quot
   if (parts.some((part) => part === null)) return vatMissing('goods_and_shipping')
   const storeVat = parts.reduce((total, part) => total.add(facts.vatRounding === 'per_line' ? part!.tax.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : part!.tax), ZERO)
   const salesTax = amount('salesTax')
-  const uncredited = salesTax.sub(storeVat.lt(salesTax) ? storeVat : salesTax)
+  const credit = storeVat.lt(salesTax) ? storeVat : salesTax
+  const uncredited = salesTax.sub(credit)
 
   // The Union handling fee: the quote's, ours, or neither.
-  const trace: QuoteTraceEntry[] = []
+  const trace: QuoteTraceEntry[] = quote.state === 'none' ? [entry('duty_quote_priced_nothing')] : []
+  let handled: Handling = 'none'
   let moved = ZERO // the quote's fee, taken out of its additional charges
   let kept = ZERO // the quote's fee where it stays, net
   let keptVat = ZERO
@@ -176,7 +190,7 @@ function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quot
     if (result.regime !== 'over_threshold') return unpriced(result)
     const owed = result.overThresholdUhf
     const ambiguous = quote.unionHandling === null && amount('additional').gt(0)
-    if (ambiguous) trace.push(entry('union_fee_unidentified'))
+    if (ambiguous && owed) trace.push(entry('union_fee_unidentified'))
     const theirs = toDecimal(quote.unionHandling ?? '0')
     moved = theirs.lt(amount('additional')) ? theirs : amount('additional')
     const mode = eu.config.uhfOverThreshold ?? DEFAULT_EU_FEE_CONFIG.uhfOverThreshold
@@ -185,17 +199,23 @@ function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quot
     const added = ambiguous || kept.gt(0) ? null : owed
     taxable = added?.placement === 'uhf_only_line' ? false : (eu.config.dutyFeeLineTaxable ?? DEFAULT_EU_FEE_CONFIG.dutyFeeLineTaxable)
     if (added && result.vatRateMissing) return vatMissing('handling_fee')
+    // A kept fee on a line that is not taxed gets its VAT here: a 0% rate is none, as the module reads it for a fee of ours.
+    const grossesKept = kept.gt(0) && !taxable
     if ((taxable || kept.gt(0)) && !eu.standard) return vatMissing('handling_fee')
-    if (kept.gt(0) && !taxable) keptVat = toDecimal(toMoney(kept.mul(toDecimal(eu.standard!.taxRate))))
+    if (grossesKept && !toDecimal(eu.standard!.taxRate).gt(0)) return vatMissing('handling_fee')
+    if (grossesKept) keptVat = toDecimal(toMoney(kept.mul(toDecimal(eu.standard!.taxRate))))
     if (added) {
       ours = toDecimal(eu.toQuote(added.gross))
       oursNet = toDecimal(eu.toQuote(added.handlingComponent))
     }
+    if (kept.gt(0)) handled = 'kept'
+    else if (added) handled = moved.gt(0) ? 'replaced' : 'added'
   }
 
   const duty = amount('duty').add(amount('excise')).add(amount('additional').sub(moved)).add(includeHandling ? amount('handling') : ZERO)
   const net = toMoney(duty.add(uncredited).add(kept).add(keptVat).add(ours))
-  if (toDecimal(net).lte(PENNY)) return { trace }
+  if (toDecimal(net).lte(PENNY)) return { trace: [...trace, entry('duty_fee_not_charged', { why: 'a_penny_or_less' })] }
+  trace.push(charged(credit, handled))
   const components = { duty: toMoney(duty), handling: toMoney(kept.add(oursNet)) }
   const tax = toMoney(toDecimal(net).sub(toDecimal(components.duty)).sub(toDecimal(components.handling)))
   return { fees: [fee('duty_fee', net, taxable, eu?.standard ?? null, { ...components, tax })], trace }
@@ -211,6 +231,7 @@ function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
   }
   if (!facts.dutyConfig) return incomplete('duty_unavailable', 'duty_settings_not_gathered')
   if (typeof facts.dutyConfig.includeHandling !== 'boolean') return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'includeHandling' })
+  if (!isAssignedIsoAlpha2(facts.dutyConfig.exportCountry)) return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'exportCountry' })
   if (!facts.duty) return incomplete('duty_unavailable', 'duty_not_gathered')
   if (!facts.duty.ok) {
     const { reason, code } = facts.duty
@@ -240,13 +261,14 @@ export const applyDutyAndFees: QuoteStep = (state, input, facts) => {
 /**
  * What the duty provider is asked, from the state after step 5, as the shop's plugin builds it. Null where no quote is needed or nothing true can be
  * asked: not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option, an option that includes duties, or
- * no duty settings.
+ * no duty settings, or an export country that is no ISO code. An origin country that is none is sent as unknown.
  */
 export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): DutyRequest | null {
   const { treatment, shipping } = state
   const settings = facts.dutyConfig
   if (!input.shipTo || !treatment || !needsDutyQuote(treatment) || !shipping || !settings) return null
   if (state.lines.length === 0 || isPartBasket(state) || includesDuties(state)) return null
+  if (!isAssignedIsoAlpha2(settings.exportCountry)) return null
 
   const lines: DutyRequest['lines'] = state.lines.map((line) => {
     const code = line.hsCodes.map((raw) => raw.replace(/\D/g, '')).find((digits) => digits !== '')
@@ -259,7 +281,7 @@ export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: Qu
       quantity: line.quantity,
       hsCode: code?.slice(0, HS_DIGITS_SENT) ?? null,
       hsCountry: null, // the shop's setting is empty: a code is sent as the worldwide subheading
-      originCountry: /^[A-Z]{2}$/.test(origin) ? origin : null,
+      originCountry: isAssignedIsoAlpha2(origin) ? origin : null,
       weightKg: /^\d+(\.\d+)?$/.test(weight) ? toDecimal(weight).mul(line.quantity).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toFixed() : null,
     }
   })

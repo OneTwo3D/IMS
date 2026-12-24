@@ -298,3 +298,10 @@ test('the threshold compares the surcharged price at the plain rate', () => {
   const result = quote({ price: '100.00', country: 'DE', input: { currency: 'USD' }, facts: { fx, thresholdFx: { ok: true, currency: 'EUR', rate: '1.16' } } })
   assert.deepEqual([result.treatment!.intrinsicValue, result.treatment!.convertedValue, result.treatment!.scheme], ['130.00', '150.80', 'eu_ddp'])
 })
+
+test('with no country or an unknown one, a rate without a country still applies; an export never takes it', () => {
+  const global: TaxRateCandidate = { ...vat('GB', 0.2), id: 'vat-any', countryCode: null }
+  const pick = (country: string) => pickDestinationRate({ productCategory: 'STANDARD', country, rates: [global] }).taxRateId
+  assert.deepEqual(['', 'ZZ'].map(pick), ['vat-any', 'vat-any'])
+  assert.equal(pick('US'), null)
+})

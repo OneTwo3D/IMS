@@ -506,3 +506,105 @@ for (const [name, value] of [['null', null], ['text', 'ok'], ['a number', 0], ['
     unavailable(us({}, { duty: { ok: true, value: value as unknown as DutyQuote } }), 'duty_answer_unreadable')
   })
 }
+
+// --- What the trace says about a Duty Fee ---
+
+const detailOf = (basket: Basket, code: string) => quote(basket).trace.filter((t) => t.step === 6 && t.code === code).map((t) => t.detail)
+
+test('a charged Duty Fee says the VAT credit used and what became of the handling fee', () => {
+  const charged = (basket: Basket) => detailOf(basket, 'duty_fee_charged')
+  assert.deepEqual(charged(over()), [{ vatCredit: '43.86', handling: 'added' }]) // the store VAT is 43.8606, the quote's 43.86
+  assert.deepEqual(charged(over({ salesTax: '50.00' })), [{ vatCredit: '43.86', handling: 'added' }])
+  assert.deepEqual(charged(over({ salesTax: '10.00' })), [{ vatCredit: '10.00', handling: 'added' }])
+  assert.deepEqual(charged(over({ additional: '2.00', unionHandling: '2.00' })), [{ vatCredit: '43.86', handling: 'kept' }])
+  assert.deepEqual(charged(over({ additional: '1.50', unionHandling: '1.50' }, { euFeeConfig: {} })), [{ vatCredit: '43.86', handling: 'replaced' }])
+  assert.deepEqual(charged(over({}, { euFeeConfig: { uhfEnabled: false } })), [{ vatCredit: '43.86', handling: 'none' }])
+  assert.deepEqual(charged(us({ additional: '75.51' })), [{ vatCredit: '0.00', handling: 'none' }])
+  const shipping = { ok: true as const, value: [option({ dutiesIncluded: true })] }
+  assert.deepEqual(charged(over({}, { shipping })), [{ vatCredit: '0.00', handling: 'added' }])
+})
+
+test('a Duty Fee of a penny or less, and a quote that priced nothing, are in the trace', () => {
+  assert.deepEqual(codes(quote(us({ duty: '0.01' }))), ['duty_fee_not_charged'])
+  assert.deepEqual(codes(quote(us({ state: 'none' }))), ['duty_quote_priced_nothing', 'duty_fee_not_charged'])
+  const nothing = over({ state: 'none', duty: '0.00', salesTax: '0.00' })
+  assert.deepEqual(codes(quote(nothing)), ['duty_quote_priced_nothing', 'duty_fee_charged'])
+})
+
+test('an unidentified Union fee is noted only where a Union fee is owed', () => {
+  const basket = over({ additional: '3.00', unionHandling: null }, { euFeeConfig: { uhfEnabled: false } })
+  assert.ok(!codes(quote(basket)).includes('union_fee_unidentified'))
+  assert.ok(!codes(quote(us({ additional: '3.00', unionHandling: null }))).includes('union_fee_unidentified'))
+})
+
+test('a 0% standard rate stops a kept handling fee as it stops a missing one', () => {
+  const zero = { taxRates: [vat('DE', 0)] }
+  for (const parts of [{ additional: '2.00', unionHandling: '2.00' }, {}]) {
+    unavailable(over(parts, zero), 'vat_rate_missing', 'tax_rate_missing')
+  }
+})
+
+test('a fee setting that is not known is unusable, and its name is not repeated', () => {
+  unusable({ facts: settings({ uhfPerUnt: '2' }) }, 'unknown_key')
+  unusable({ facts: settings({ uhfPerUnt: '2', other: true }) }, 'unknown_key')
+})
+
+test('an origin country that is no ISO code is not sent', () => {
+  for (const countryOfOrigin of ['UK', 'ZZ', 'EL']) {
+    assert.equal(request({ country: 'US', products: [product('A', '100.00', { countryOfOrigin })] })!.lines[0]!.originCountry, null, countryOfOrigin)
+  }
+})
+
+test('an export country that is no ISO code leaves the request unmade and says so', () => {
+  for (const exportCountry of ['UK', 'ZZ', '', 'gb']) {
+    const bad = { ...dutyConfig, exportCountry }
+    assert.equal(request({ country: 'US', facts: { dutyConfig: bad } }), null, exportCountry)
+    unusable(us({}, { dutyConfig: bad }), 'exportCountry', 'duty_setting_unusable')
+  }
+})
+
+// --- Further cases of the rules ---
+
+test('exactly 150 EUR is flat fees; a penny more needs the duty quote', () => {
+  assert.deepEqual(fees({ products: [product('A', '150.00')] }).map((f) => f.kind), ['duty_flat', 'uhf'])
+  unavailable({ products: [product('A', '150.01')], facts: { duty: { ok: false, reason: 'error', code: 'x' } } }, 'duty_provider_failed')
+})
+
+test('Monaco over the threshold is charged at the French rate', () => {
+  // store VAT 41.772 of 43.86; the handling fee grossed by 20%: 3.86 + 2.088 + 2.40 = 8.348
+  assert.deepEqual(fees(over({}, {}, { country: 'MC' })), [dutyFee('8.35', { duty: '3.86', handling: '2.00', tax: '2.49' })])
+})
+
+test('the Isle of Man, Jersey and Guernsey have no fees', () => {
+  for (const country of ['IM', 'JE', 'GG']) assert.deepEqual(fees({ country, facts: { euFeeConfig: undefined } }), [], country)
+})
+
+test('a kept handling fee in a GBP quote', () => {
+  const result = fees(over(
+    { duty: '3.00', salesTax: '0.00', additional: '1.71', unionHandling: '1.71', currency: 'GBP' },
+    { thresholdFx: { ok: true, currency: 'EUR', rate: '1.17' } },
+    { products: [product('A', '200.00')], input: { currency: 'GBP' } },
+  ))
+  assert.deepEqual(result, [dutyFee('5.07', { duty: '3.00', handling: '1.71', tax: '0.36' })])
+})
+
+test('a kept fee on a taxable line stays net; a priced-nothing quote still gives a non-taxable line', () => {
+  const euFeeConfig = { ...SHOP, dutyFeeLineTaxable: true }
+  assert.deepEqual(fees(over({ additional: '2.00', unionHandling: '2.00' }, { euFeeConfig })), [
+    { ...dutyFee('5.86', { duty: '3.86', handling: '2.00', tax: '0.00' }), taxable: true, taxRateId: 'vat-DE', taxRate: '0.21' },
+  ])
+  assert.deepEqual(fees(over({ state: 'none', duty: '0.00', salesTax: '0.00' }, { euFeeConfig: { dutyFeeLineTaxable: true } })), [
+    dutyFee('2.42', { duty: '0.00', handling: '2.00', tax: '0.42' }),
+  ])
+})
+
+test('shipping that includes duties: the handling fee needs its rate, and is converted', () => {
+  const shipping = { ok: true as const, value: [option({ dutiesIncluded: true })] }
+  unavailable(over({}, { shipping, taxRates: [] }), 'vat_rate_missing', 'tax_rate_missing')
+  const gbp = over({}, { shipping, thresholdFx: { ok: true, currency: 'EUR', rate: '1.17' } }, { products: [product('A', '200.00')], input: { currency: 'GBP' } })
+  assert.deepEqual(fees(gbp).map((f) => f.net), ['2.07'])
+})
+
+test('over the threshold before the handling fee takes effect there is the duty alone', () => {
+  assert.deepEqual(fees(over({}, {}, { input: { pricedAt: '2026-10-01T10:00:00.000Z' } })), [dutyFee('3.86', { duty: '3.86', handling: '0.00', tax: '0.00' })])
+})
