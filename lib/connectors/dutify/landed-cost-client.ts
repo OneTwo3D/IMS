@@ -19,6 +19,8 @@ export const DUTY_BUDGET_SETTING = 'cart_duty_daily_call_budget'
 export const DUTY_ALERT_SETTING = 'cart_duty_live_alert_calls'
 const DEFAULT_DAILY_BUDGET = 25
 const DEFAULT_ALERT_LEVEL = 100
+// The live count only warns, so it may not use up the time of the call.
+const LIVE_COUNT_LIMIT_MS = 1000
 
 export type DutifyResult = { ok: true; attributes: Record<string, unknown>; included: unknown[] } | { ok: false; code: string }
 /** Test seams. Absent = the stored settings, the stored counters, the real notification and the real transport. */
@@ -68,6 +70,13 @@ async function answerOf(res: Response): Promise<DutifyResult> {
   }
 }
 
+/** `work`, or a rejection after `ms`. What `work` does later, a rejection too, is ignored. */
+function atMost<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const slow = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('slow')), ms) })
+  return Promise.race([work, slow]).finally(() => clearTimeout(timer))
+}
+
 /** `timeoutMs` is the limit of the whole call: the key, the wait for the count, the request and its answer. */
 export async function fetchDutifyQuote(
   payload: unknown,
@@ -110,7 +119,9 @@ export async function fetchDutifyQuote(
       }
     } else {
       try {
-        const { count, level } = await within((deps.countLive ?? storedLiveCount)(left()))
+        // Never more than half of what is left, so that a slow counter leaves time for the request.
+        const limit = Math.min(LIVE_COUNT_LIMIT_MS, Math.ceil((endsAt - Date.now()) / 2))
+        const { count, level } = await within(atMost((deps.countLive ?? storedLiveCount)(limit), limit))
         // Exactly one call of a day is given this count, so the notification goes once.
         if (count === level + 1) {
           alerting = (deps.notify ?? storedNotify)(
@@ -119,7 +130,7 @@ export async function fetchDutifyQuote(
           ).catch(() => console.warn('[dutify] alert_failed'))
         }
       } catch {
-        console.warn('[dutify] count_failed') // live checkout is not stopped by its counter
+        console.warn('[dutify] count_failed') // live checkout is not stopped by a counter that fails or is slow
       }
     }
     if (late()) return timedOut // counted, not sent

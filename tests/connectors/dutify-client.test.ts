@@ -198,3 +198,37 @@ test('a failed notification does not fail the quote, and a hanging one does not 
   assert.equal((await fetchDutifyQuote(PAYLOAD, { ...OPTIONS, timeoutMs: 60 }, { ...deps, notify: () => new Promise<void>(() => {}) })).ok, true)
   assert.equal(sent.length, 2)
 })
+
+test('a slow live counter does not use up the time limit: the request is still sent', async () => {
+  const { fetchDutifyQuote } = await load()
+  for (const timeoutMs of [5000, 1000]) {
+    const { deps } = setup()
+    let lockTimeout = 0
+    const countLive = (ms: number) => { lockTimeout = ms; return new Promise<never>(() => {}) }
+    const started = Date.now()
+    const result = await fetchDutifyQuote(PAYLOAD, { ...OPTIONS, timeoutMs }, { ...deps, countLive })
+    assert.equal(result.ok, true, `${timeoutMs}: ${JSON.stringify(result)}`)
+    assert.equal(sent.length, 1)
+    assert.ok(Date.now() - started < 2000)
+    assert.ok(lockTimeout > 0 && lockTimeout <= 1000, `lock timeout ${lockTimeout}`)
+    assert.ok(logged.some((line) => /count_failed/.test(line)), logged.join('\n'))
+  }
+})
+
+test('a live count that fails after its limit raises nothing', async () => {
+  const { fetchDutifyQuote } = await load()
+  const { deps } = setup()
+  let failLate: (error: Error) => void = () => {}
+  const countLive = () => new Promise<never>((_, reject) => { failLate = reject })
+  assert.equal((await fetchDutifyQuote(PAYLOAD, { ...OPTIONS, timeoutMs: 1000 }, { ...deps, countLive })).ok, true)
+  failLate(new Error(KEY))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+})
+
+test('a hanging budgeted count sends nothing', async () => {
+  const { fetchDutifyQuote } = await load()
+  const { deps } = setup()
+  const takeCall = () => new Promise<never>(() => {})
+  assert.deepEqual(await fetchDutifyQuote(PAYLOAD, { timeoutMs: 60, useDailyBudget: true }, { ...deps, takeCall }), { ok: false, code: 'timeout' })
+  assert.equal(sent.length, 0)
+})
