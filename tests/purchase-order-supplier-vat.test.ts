@@ -38,12 +38,12 @@ test('server PO actions resolve line VAT from the supplier/order default, not de
 test('PO form previews line VAT as the order/supplier default for purchases', async () => {
   const text = await source(FORM)
 
-  // resolveRateClientSide short-circuits the purchase path to the order default
-  // before any destination/category steps.
+  // resolveRateClientSide returns the order default and nothing else: it is given no country and no category.
   assert.match(
     text,
-    /if \(usedFor === 'PURCHASE'\) \{[\s\S]*?taxRateId: orderDefault\.id[\s\S]*?taxRateValue: orderDefault\.rate[\s\S]*?\}/,
+    /function resolveRateClientSide\(\s*orderDefault: [^)]*\): ResolvedRate \{\s*return \{\s*taxRateId: orderDefault\.id,\s*taxRateValue: orderDefault\.rate,/,
   )
+  assert.doesNotMatch(text, /countryCode\.toLowerCase\(\)/)
 })
 
 test('PO edit mode tracks the supplier rate so "No VAT" sticks on reopen', async () => {

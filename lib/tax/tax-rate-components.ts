@@ -1,4 +1,5 @@
-import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
+// The browser entry: this module reaches the sales order form through the VAT rate picker, and the server Prisma client cannot be bundled there.
+import { Prisma } from '@/app/generated/prisma/browser'
 
 export type TaxRateComponentInput = {
   id?: string
@@ -46,17 +47,18 @@ export function effectiveTaxRateFromComponents(
   const activeComponents = components.filter((component) => component.active ?? true)
   if (activeComponents.length === 0) return null
 
-  let effectiveRate = toDecimal(0)
+  let effectiveRate = new Prisma.Decimal(0)
   for (const component of activeComponents) {
-    const rate = toDecimal(component.rate)
+    if (!Number.isFinite(component.rate)) throw new Error(`Invalid tax component rate: ${component.rate}`)
+    const rate = new Prisma.Decimal(component.rate)
     if (component.compoundOnPrevious) {
-      effectiveRate = effectiveRate.plus(rate.times(toDecimal(1).plus(effectiveRate)))
+      effectiveRate = effectiveRate.plus(rate.times(new Prisma.Decimal(1).plus(effectiveRate)))
     } else {
       effectiveRate = effectiveRate.plus(rate)
     }
   }
 
-  return roundQuantity(effectiveRate, 4).toNumber()
+  return effectiveRate.toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toNumber()
 }
 
 export function taxRateIsCompoundProfile(components: Array<{ compoundOnPrevious?: boolean; active?: boolean }>): boolean {

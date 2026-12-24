@@ -26,6 +26,11 @@ export function isExportDestination(country: string | null | undefined): boolean
   return !UK_COUNTRIES.has(code) && !EU_COUNTRIES.has(code)
 }
 
+/** True only for a known destination country inside the UK or the EU (by the same sets). */
+export function isUkOrEuDestination(country: string | null | undefined): boolean {
+  return /^[A-Za-z]{2}$/.test((country ?? '').trim()) && !isExportDestination(country)
+}
+
 export type ExportZeroRateCandidate = {
   id: string
   rate: number

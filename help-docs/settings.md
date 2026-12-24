@@ -258,6 +258,23 @@ A VAT rate row on **Settings > Accounting > Tax** is a **tax profile**, not just
 | **Reporting category** | The rate editor offers None, Domestic, Reverse charge, EC sales and OSS. Used to group/filter the VAT analytics report and to place the rate in the right tab of the VAT rate differences report; the report category also feeds the VAT reports. Two more categories, **IOSS** and **VOEC**, exist for EU and Norway sales collected at the till under those schemes; they are set by the EU VAT set-up done by an administrator, not chosen in the editor (see "EU IOSS / VOEC" below). |
 | **Components** | Ordered breakdown for compound or multi-element taxes (e.g. Canada `GST 5% + PST 7%`). See below. |
 
+#### Which rate a sales line gets
+
+IMS picks a sales line's VAT rate from the destination **country** (the shipping address, else the billing address, else the company's country) and the product's tax category. It applies to a line on a sales order you create or edit (unless you chose a rate on the line), to a WooCommerce line whose store tax rate has no mapping, and to the VAT taken out of VAT-inclusive list prices for margins.
+
+1. A rate for that country and category.
+2. Otherwise the general rate (no country code) for the category.
+3. Otherwise the order's default VAT rate (or, for margins, no rate at all).
+
+**When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included); equal rates are settled by name. Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line. Stored rates and existing orders are not changed by this rule.
+
+IMS warns, without blocking or holding the order, when:
+
+- several rates matched and they differ in percentage or accounting tax type (the message names the one used and the others);
+- a UK or EU destination has no rate of its own, so the general rate was used. An export outside the UK and the EU on the general rate is expected and is not warned about.
+
+On the sales order form the warning is the yellow triangle beside the line's VAT rate (hover to read it). For a saved order, and for a WooCommerce import, it is a **Warning** entry on the [Activity](activity-log.md) page under the **sales** tag (`tax_rate_choice_warning`), one per order save or import. It is not shown on the order's own page.
+
 #### Tax components (compound + multi-element)
 
 When a jurisdiction layers multiple taxes onto the same goods value (e.g. Canada GST + PST, India IGST split), add the components in **Settings > Accounting > Tax**, **Edit** the rate, **Tax Components**. Each component carries:
