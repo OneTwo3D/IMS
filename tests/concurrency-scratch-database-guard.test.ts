@@ -238,6 +238,7 @@ test('the data probe exempts the migration-seeded tables ONLY in the application
     { schema: 'public', name: 'migration_verification_passes', kind: 'r' },
     { schema: 'public', name: 'settings', kind: 'r' },
     { schema: 'public', name: 'shopping_status_mappings', kind: 'r' },
+    { schema: 'public', name: 'supplier_return_reasons', kind: 'r' },
     { schema: 'public', name: 'products', kind: 'r' },
     { schema: 'tenant', name: 'settings', kind: 'r' },
     { schema: 'tenant', name: 'migration_verification_passes', kind: 'r' },
@@ -245,7 +246,7 @@ test('the data probe exempts the migration-seeded tables ONLY in the application
     { schema: 'public', name: 'report_cache', kind: 'm' },
   ]
   const probe = buildPopulatedTableProbe(relations, 'public')
-  assert.deepEqual(probe.exempted, ['public._prisma_migrations', 'public.migration_verification_passes', 'public.settings', 'public.shopping_status_mappings'])
+  assert.deepEqual(probe.exempted, ['public._prisma_migrations', 'public.migration_verification_passes', 'public.settings', 'public.shopping_status_mappings', 'public.supplier_return_reasons'])
   assert.deepEqual(probe.probed, ['public.products', 'tenant.settings', 'tenant.migration_verification_passes', 'tenant.products', 'public.report_cache'])
   const ims = buildPopulatedTableProbe(
     [{ schema: 'ims', name: 'settings', kind: 'r' }, { schema: 'public', name: 'settings', kind: 'r' }],

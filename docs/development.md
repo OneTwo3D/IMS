@@ -362,8 +362,8 @@ hands each tenant database to the role in its own `DATABASE_URL`, so "only the o
 excludes nobody who can read a `.env`. What the stamp costs instead is that `npm run db:stamp-scratch`
 **must be given the database name as an argument**, which must equal `current_database()`, and it
 **refuses a database that holds application data** — rows in any table (or materialized view) other
-than the three a fresh `prisma migrate deploy` seeds, and only in the application's own schema
-(`<schema>._prisma_migrations`, `.settings`, `.shopping_status_mappings`, measured 2026-09-17) — or that
+than those a fresh `prisma migrate deploy` writes, and only in the application's own schema
+(`<schema>._prisma_migrations`, `.migration_verification_passes`, `.settings`, `.shopping_status_mappings`, `.supplier_return_reasons`) — or that
 has foreign tables at all, or a table whose row-level-security policy applies to the stamper's role, or
 a session whose `search_path` is not pinned. A wrong `DATABASE_URL` supplies none of that. Both of its
 connections pin `row_security=off` and `search_path=pg_catalog` and assert both before any statement,
