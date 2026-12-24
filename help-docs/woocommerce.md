@@ -894,6 +894,22 @@ A single companion WordPress plugin provides every WC-side hook IMS uses. The pl
 - **FX rate receiver (RETIRED in plugin 1.3.0)** — `POST /wp-json/oti/v1/fx-rates` still exists and is still signature-checked (an unsigned request is a 401, which is what **Check helper plugin** relies on), but a signed push is refused with **HTTP 410 and the code `oti_fx_push_retired`** and NOTHING is written (no Aelia option, no `oti_fx_*` option). Aelia is the exchange-rate master (owner ruling 2026-10-24), so the store itself fences every IMS push, whatever state IMS's own lock is in. Plugin 1.3.0 also **no longer hooks the `wc_aelia_currencyswitcher_exchange_rate` filter** (the hook is removed, not made a pass-through), so IMS-stored rates can never override Aelia's on the store, stale or not; it no longer flushes Aelia's caches either. The options earlier versions left (`oti_fx_rates`, `oti_fx_base_currency`, `oti_fx_last_push`) are untouched and nothing writes them any more; a site admin can delete those three options (for example `wp option delete oti_fx_rates`) whenever they like, or leave them. IMS treats the refusal as terminal: one request, no retry, a `SKIPPED` row in the push log (never FAILED, no WARNING), and **Push Now** reports it.
 - **Aelia rate read (plugin 1.3.0)** — exposes `GET /wp-json/oti/v1/aelia-rates`, a READ-ONLY endpoint (it writes nothing) signed the same way as the other endpoints (HMAC-SHA256 of the empty body in `X-OTI-Signature`). It returns Aelia's base currency and, per currency, `rate`, `markup` (Aelia's `rate_markup`), `set_manually`, `decimals` when Aelia holds one, and Aelia's own last-update time. It reads Aelia's settings option `wc_aelia_currency_switcher` (`exchange_rates`) and the store currency (`woocommerce_currency`).
 
+- **Cart reference reads (plugin 1.6.0)** — two GET-only routes for the cart engine, which is built and switched off (see below).
+
+### Cart reference reads (plugin 1.6.0, built, not used yet)
+
+The IMS can read, without changing anything in the shop, what its cart engine needs to copy the shop's prices. Nothing calls these reads yet. Every request is a `GET`.
+
+| Read | Where it comes from | What is returned |
+|---|---|---|
+| Discount rules | helper plugin, `GET /wp-json/oti/v1/cart-reference/discount-rules` | The enabled, not deleted Woo Discount Rules rows: the columns that decide a price or show that a rule cannot be copied, and `usage_limit_reached` (yes or no). No title, description, author, used coupons or usage count |
+| Customer roles | helper plugin, `GET /wp-json/oti/v1/cart-reference/customer-roles?ids=` | Role slugs of at most 100 user ids per request. No name, e-mail address or login |
+| Coupons | WooCommerce REST API, `coupons?code=`, one request per code | The fields a coupon is judged by. E-mail restrictions are reduced to yes or no inside the reader; `used_by` is not asked for; the code is not passed on |
+| Free shipping | WooCommerce REST API, shipping zones with their locations and methods | The `free_shipping` methods of every zone, the rest-of-the-world zone included. `min_amount` is in GBP |
+| Fixed currency prices | WooCommerce REST API, products and variants | Which products and variants still hold an Aelia fixed price in another currency. No price |
+
+The two helper-plugin routes are signed with the webhook secret over the timestamp, method, path and a single-use nonce, inside a 60 second window (the `ids` of the roles request are not part of the signature). **They work only after the owner has installed plugin 1.6.0 on the store**; the IMS release does not install it. Until then the reads answer `helper_too_old`. The other three reads use the WooCommerce API key IMS already holds. A coupon code is part of the request address, so it can appear in the shop's own web server log.
+
 ### Partial-shipment signature (plugin 1.5.3)
 
 The partial-shipment route used to check an HMAC of the request body only. The order id (in the URL) was not covered and there was no timestamp or nonce, so a captured signed request could be replayed for ever, or pointed at a different order. Plugin **1.5.3** closes that: it **requires** `X-OTI-Signature-V2`, an HMAC-SHA256 of `timestamp \n POST \n /wp-json/oti/v1/order/{id}/partial-shipment \n nonce \n body` (headers `X-OTI-Timestamp` and `X-OTI-Nonce`), refuses a timestamp more than 300 seconds from the store's clock, and accepts each nonce once. The old body-only `X-OTI-Signature` is ignored by 1.5.3.

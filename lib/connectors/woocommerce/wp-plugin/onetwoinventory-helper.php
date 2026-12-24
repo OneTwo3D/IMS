@@ -6,7 +6,7 @@
  *              buttons to WooCommerce, and accepts FX rate pushes from IMS so
  *              the storefront's multi-currency display matches the rates used
  *              in IMS and Xero.
- * Version:     1.5.3
+ * Version:     1.6.0
  * Author:      One Two Enterprises Ltd
  * Requires PHP: 7.4
  * Requires at least: 6.0
@@ -26,6 +26,9 @@
  *   1b. Warehouse (WMS) Status — renders the live WMS order status that IMS pushes
  *      onto the WC order as `_oti_wms_*` meta: an order-edit meta box + an orders-list
  *      "Warehouse" column. Read-only; WMS-neutral.
+ *   1c. Cart Reference Reads (1.6.0) — two signed, GET-only routes for the IMS cart engine: the enabled discount rules
+ *      (GET /wp-json/oti/v1/cart-reference/discount-rules) and the role slugs of named user ids
+ *      (GET /wp-json/oti/v1/cart-reference/customer-roles?ids=). They write nothing but the single-use nonce claim.
  *   3. Partial-Shipment Receiver — signed REST endpoint
  *      POST /wp-json/oti/v1/order/{id}/partial-shipment that IMS posts each
  *      despatched part of a split fulfilment to (WMS-neutral: Mintsoft or any future WMS,
@@ -344,6 +347,17 @@ add_action('rest_api_init', function () {
         'methods'             => 'GET',
         'permission_callback' => 'oti_verify_incumbents_signature',
         'callback'            => 'oti_handle_incumbents',
+    ]);
+    // READ ONLY (1.6.0): reference data for the IMS cart engine. Own verifier: method, path, timestamp and a single-use nonce.
+    register_rest_route(OTI_FX_NAMESPACE, '/cart-reference/discount-rules', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_cart_discount_rules',
+    ]);
+    register_rest_route(OTI_FX_NAMESPACE, '/cart-reference/customer-roles', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_cart_customer_roles',
     ]);
     register_rest_route(OTI_FX_NAMESPACE, '/order/(?P<order_id>\d+)/withdrawal-outcome', [
         'methods'             => 'POST',
@@ -1162,7 +1176,7 @@ if (!function_exists('oti_handle_incumbents')) {
         }
         return new WP_REST_Response([
             'ok'            => true,
-            'plugin_version' => '1.5.3',
+            'plugin_version' => '1.6.0',
             'generated_at'  => time(),
             'bridge'        => [
                 'slug'                   => OTI_BRIDGE_PLUGIN_SLUG,
@@ -1180,6 +1194,84 @@ if (!function_exists('oti_handle_incumbents')) {
                 'order_note_off_present' => $xeroom_off !== null && $xeroom_off !== false,
             ],
         ], 200);
+    }
+}
+
+/* ============================================================
+ * Module 5b — Cart reference reads (READ ONLY, 1.6.0)
+ * ============================================================ */
+
+// How far the signed timestamp of a cart reference read may be from this server's clock, in seconds.
+const OTI_CART_REFERENCE_WINDOW = 60;
+
+if (!function_exists('oti_verify_cart_reference_signature')) {
+    /**
+     * The scheme of the incumbents probe: HMAC-SHA256, hex, of "timestamp \n METHOD \n path \n nonce" with the shared secret, headers
+     * X-OTI-Signature, X-OTI-Timestamp and X-OTI-Nonce. The path is the route asked for, so a signature for one route does not open the other.
+     */
+    function oti_verify_cart_reference_signature(WP_REST_Request $request)
+    {
+        $secret = get_option(OTI_FX_SECRET_OPT, '');
+        if (!is_string($secret) || $secret === '') {
+            return new WP_Error('oti_cart_no_secret', 'onetwoInventory shared secret not configured', ['status' => 401]);
+        }
+        $signature = $request->get_header('x-oti-signature');
+        $ts_header = $request->get_header('x-oti-timestamp');
+        $nonce     = $request->get_header('x-oti-nonce');
+        if (!$signature || !$ts_header || !ctype_digit((string) $ts_header) || !is_string($nonce) || !preg_match('/^[0-9a-f]{16,64}$/', $nonce)) {
+            return new WP_Error('oti_cart_missing_sig', 'Missing signature, timestamp or nonce', ['status' => 401]);
+        }
+        $timestamp = (int) $ts_header;
+        if (abs(time() - $timestamp) > OTI_CART_REFERENCE_WINDOW) {
+            return new WP_Error('oti_cart_stale', 'Timestamp outside the window', ['status' => 401]);
+        }
+        $path = '/wp-json' . $request->get_route();
+        $expected = hash_hmac('sha256', $timestamp . "\n" . strtoupper($request->get_method()) . "\n" . $path . "\n" . $nonce, $secret);
+        if (!hash_equals($expected, (string) $signature)) {
+            return new WP_Error('oti_cart_bad_sig', 'Invalid signature', ['status' => 401]);
+        }
+        if (!oti_claim_nonce('cart', $nonce, OTI_CART_REFERENCE_WINDOW)) {
+            return new WP_Error('oti_cart_replayed', 'Request already used', ['status' => 401]);
+        }
+        return true;
+    }
+}
+
+if (!function_exists('oti_handle_cart_discount_rules')) {
+    /**
+     * The enabled, not deleted rows of Woo Discount Rules, with the columns that decide a price or show that a rule cannot be copied. No
+     * title, description, author, used coupons or usage count. usage_limit_reached is the shop's own test (its front-end query), as 0 or 1.
+     */
+    function oti_handle_cart_discount_rules(WP_REST_Request $request)
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'wdr_rules';
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL -- read only; the only variable is the table prefix.
+        $rows = $wpdb->get_results("SELECT id, enabled, deleted, exclusive, priority, apply_to, filters, conditions, product_adjustments, cart_adjustments, buy_x_get_x_adjustments, buy_x_get_y_adjustments, bulk_adjustments, set_adjustments, other_discounts, date_from, date_to, usage_limits, rule_language, additional, max_discount_sum, discount_type, modified_on, CASE WHEN (usage_limits > used_limits OR used_limits IS NULL OR usage_limits = 0) THEN 0 ELSE 1 END AS usage_limit_reached FROM {$table} WHERE enabled = 1 AND deleted = 0 ORDER BY priority ASC, id ASC", ARRAY_A);
+        if (!is_array($rows) || $wpdb->last_error !== '') {
+            // A missing or changed table is an error: an empty list would mean "the shop has no rules".
+            return new WP_Error('oti_cart_rules_unreadable', 'The discount rules could not be read', ['status' => 500]);
+        }
+        return new WP_REST_Response(['ok' => true, 'rules' => $rows], 200);
+    }
+}
+
+if (!function_exists('oti_handle_cart_customer_roles')) {
+    /** The role slugs of at most 100 users, by numeric id (`ids`, comma separated). Nothing else about a user; an unknown id is left out. */
+    function oti_handle_cart_customer_roles(WP_REST_Request $request)
+    {
+        $raw = $request->get_param('ids');
+        if (!is_string($raw) || strlen($raw) > 700 || !preg_match('/^[0-9]+(,[0-9]+)*\z/', $raw) || count(explode(',', $raw)) > 100) {
+            return new WP_Error('oti_cart_bad_ids', 'ids must be 1 to 100 numbers separated by commas', ['status' => 400]);
+        }
+        $roles = [];
+        foreach (explode(',', $raw) as $id) {
+            $user = (int) $id > 0 ? get_userdata((int) $id) : false;
+            if ($user) {
+                $roles[(string) (int) $id] = array_values(array_map('strval', (array) $user->roles));
+            }
+        }
+        return new WP_REST_Response(['ok' => true, 'roles' => (object) $roles], 200);
     }
 }
 

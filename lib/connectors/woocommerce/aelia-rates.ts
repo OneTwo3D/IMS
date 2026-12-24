@@ -5,7 +5,7 @@
  * shared secret (`wc_webhook_secret`).
  *
  * THE TRANSPORT GUARDS. Every request is `connectorFetch` (URL and DNS validation, size and time bounds, the outbound-write hold on each hop). On top of that this module gives the seam a `hopGate`
- * built from HELPER_READ_ALLOWLIST: the GET allowlist for the plugin's own namespace, ONE path with FIXED parameters (none). Anything else, any other method, a foreign origin, a query string,
+ * built from HELPER_READ_ALLOWLIST: the GET allowlist for the plugin's own namespace, exact paths, each with the parameters it may carry (only the customer-roles read has one, `ids`). Anything else, any other method, a foreign origin, any other query,
  * credentials in the URL, a fragment or a redirect is refused BEFORE it is sent, and `refuseRedirects` makes a redirect an error whose target is never requested. The method is not a parameter
  * of this module: a write cannot be asked for through it.
  *
@@ -21,12 +21,19 @@ import { validateWooCommerceBaseUrl } from './url-safety'
 export const AELIA_RATES_PATH = '/wp-json/oti/v1/aelia-rates'
 /** The incumbents probe (incumbent-plugins.ts): READ ONLY, signed over method, path, timestamp and nonce. */
 export const INCUMBENTS_PATH = '/wp-json/oti/v1/incumbents'
+/** The cart engine's two reference reads (cart-reference.ts): READ ONLY, signed like the incumbents probe. */
+export const DISCOUNT_RULES_PATH = '/wp-json/oti/v1/cart-reference/discount-rules'
+export const CUSTOMER_ROLES_PATH = '/wp-json/oti/v1/cart-reference/customer-roles'
+/** The `ids` of the roles read: 1 to 100 comma-separated numbers, at most 700 characters. */
+export const CUSTOMER_ROLE_IDS_RE = /^(?=.{1,700}$)[0-9]+(?:,[0-9]+){0,99}$/
 const READ_TIMEOUT_MS = 15_000
 
-/** The GET allowlist for the helper plugin's namespace: exact path -> the query parameters allowed on it (name -> the one value it may carry). Adding a read adds a row HERE. */
-export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readonly<Record<string, string>> }> = [
+/** The GET allowlist for the helper plugin's namespace: exact path -> the query parameters allowed on it (name -> the one value, or the pattern, it may carry). Adding a read adds a row HERE. */
+export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readonly<Record<string, string | RegExp>> }> = [
   { path: AELIA_RATES_PATH, params: {} },
   { path: INCUMBENTS_PATH, params: {} },
+  { path: DISCOUNT_RULES_PATH, params: {} },
+  { path: CUSTOMER_ROLES_PATH, params: { ids: CUSTOMER_ROLE_IDS_RE } },
 ]
 
 /** The decision the hop gate makes for one hop. A string refuses the hop (nothing is sent). Exported so a test drives it directly. */
@@ -39,7 +46,9 @@ export function helperReadHopRefusal(base: URL, hop: { method: string; url: URL;
   if (!rule) return 'path'
   const seen = new Set<string>()
   for (const [name, value] of hop.url.searchParams) {
-    if (seen.has(name) || rule.params[name] !== value) return 'parameter'
+    const allowed = Object.hasOwn(rule.params, name) ? rule.params[name] : undefined
+    const matches = allowed instanceof RegExp ? allowed.test(value) : allowed === value
+    if (seen.has(name) || !matches) return 'parameter'
     seen.add(name)
   }
   return null

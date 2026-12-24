@@ -34,7 +34,7 @@ Two input lines of one product become one line. A line that cannot be priced is 
 
 ## Discount rules
 
-Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin does; the header of that file holds the details and the source lines. The rule model is `rules/types.ts`. Nothing reads rules from the shop yet.
+Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin does; the header of that file holds the details and the source lines. The rule model is `rules/types.ts`. The shop's rows can be read (see Reading the shop), but nothing turns them into rules yet.
 
 - An accepted ordinary coupon switches every rule off (trace `rules_off_by_coupon`). Loyalty coupons and store credit do not.
 - Each line gets at most one rule, the one with the biggest discount; a tie goes to the lowest priority number, then the lowest id. An exclusive rule that matches a line replaces the whole rule set.
@@ -49,7 +49,7 @@ Each rule that wins a line leaves a `rule_applied` trace entry with the rule, th
 
 ## Coupons
 
-Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that file holds the details and the source lines. Nothing reads coupons from the shop yet. A coupon is known by its position in the entered codes: no code is kept in the facts, the quote or the trace.
+Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that file holds the details and the source lines. The shop's coupons can be read (see Reading the shop), but nothing turns them into coupon facts yet. A coupon is known by its position in the entered codes: no code is kept in the facts, the quote or the trace.
 
 - Codes are resolved before the discount rules (`resolveCoupons`). An accepted ordinary coupon (not a loyalty coupon, not store credit) switches the rules off and is judged on the basket without them; loyalty coupons and store credit are judged on the basket as it then is.
 - While a quote is incomplete because a line was refused, `rejectedCodes` is provisional: coupons are judged on the lines that are left, so a code can be refused that the whole basket would take, or the other way round.
@@ -61,6 +61,28 @@ Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that
 - A coupon the engine cannot judge makes the quote incomplete with `unsupported_coupon`: one it does not understand or was not given, one whose usage limit is reached, one bound to an e-mail address (store credit bound to an address is taken, with the trace entry `credit_email_restricted`; enforcing the address is not built).
 
 A line's `net` is never below 0. Where a line has a fraction of a penny, a coupon can take under a penny more than is left of it. Each total is also rounded on its own, so `goodsSubtotal` less the rule and coupon totals can differ from `goodsNet` by a whole penny (a subtotal of 10.00 with a rule discount of 0.005 gives a rule total of 0.01 and a `goodsNet` of 10.00). Read each total as it is; never derive one from the others.
+
+## Reading the shop
+
+`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods and leftover fixed currency prices, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Nothing calls it yet. Rules and roles need helper plugin 1.6.0 on the store, which the owner installs.
+
+## Free shipping in the shop
+
+The step that offers free shipping is not written yet, and nothing reads the setting `cart_free_shipping_methods`. This is its value, as the type `FreeShippingMethod` (`quote/free-shipping.ts`), from the shop's zones read on 2026-12-24:
+
+```json
+[
+  {"id": "free_shipping:127", "labels": {"en": "Free shipping - 2 to 3 business days", "de": "Free shipping - 2 to 3 business days", "fr": "Free shipping - 2 to 3 business days", "es": "Free shipping - 2 to 3 business days"}, "courierKey": null, "countries": ["GB"], "requires": "either", "minAmount": "30", "ignoreDiscounts": true},
+  {"id": "free_shipping:152", "labels": {"en": "Free shipping", "de": "Free shipping", "fr": "Free shipping", "es": "Free shipping"}, "courierKey": null, "countries": ["GG", "IM", "JE"], "requires": "coupon", "minAmount": "50", "ignoreDiscounts": true},
+  {"id": "free_shipping:153", "labels": {"en": "Free shipping", "de": "Free shipping", "fr": "Free shipping", "es": "Free shipping"}, "courierKey": null, "countries": ["*"], "requires": "coupon", "minAmount": "0", "ignoreDiscounts": false}
+]
+```
+
+- The minimum is GBP. Method 127 is met by 30 GBP of goods **or** a coupon, discounts ignored. Methods 152 and 153 need a coupon; their `minAmount` is what the shop stores and is not used.
+- The World zone holds the six continents apart from Antarctica, so it is entered as `*`.
+- Method 160 (UK, "Add-on Order") is switched off in the shop and is not entered. Method 156 (the shop's zone 0, the rest of the world outside those continents) is not entered either.
+- The switch of a method is the one the REST API reports. The currency switcher keeps the settings in force in a copy per currency (`..._settings_GBP`), which is what the API returned; the `enabled: no` inside that copy means nothing, and the plain option without the currency is out of date.
+- Still open: the German, French and Spanish labels (the English title stands in for them above and staff must replace it) and which courier service sends a free order (`courierKey`).
 
 ## Complete and incomplete
 

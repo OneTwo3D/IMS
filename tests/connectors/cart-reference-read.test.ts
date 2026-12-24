@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import test from 'node:test'
+
+import { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, HELPER_READ_ALLOWLIST, helperReadHopRefusal } from '@/lib/connectors/woocommerce/aelia-rates'
+import {
+  fetchWooCustomerRoles,
+  fetchWooDiscountRuleRows,
+  readWooCoupons,
+  readWooFixedCurrencyPriceProducts,
+  readWooFreeShippingMethods,
+  signCartReferenceRead,
+} from '@/lib/connectors/woocommerce/cart-reference'
+import type { WooGetPort, WooPage } from '@/lib/reconciliation-pack/woo-source'
+
+const SECRET = 'sekret-value'
+const settings = { url: 'https://shop.example.com', secret: SECRET }
+const BASE = new URL('https://shop.example.com/')
+const hop = (url: string, method = 'GET', redirectCount = 0) => ({ method, url: new URL(url), redirectCount })
+
+type Sent = { url: URL; init: RequestInit; options: { refuseRedirects?: boolean; hopGate?: (h: ReturnType<typeof hop>) => string | null } }
+function fake(respond: (url: URL) => Response) {
+  const sent: Sent[] = []
+  const fetchImpl = (async (url: URL, init: RequestInit, options: Sent['options']) => { sent.push({ url: new URL(url), init, options }); return respond(new URL(url)) }) as never
+  return { sent, deps: { fetchImpl, settings, now: () => 1_700_000_000_000, nonce: () => 'ab'.repeat(16) } }
+}
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+const RULE_ROW = { id: '3', enabled: '1', deleted: '0', exclusive: '0', priority: '2', apply_to: null, filters: '{}', conditions: '[]', product_adjustments: '', cart_adjustments: null, buy_x_get_x_adjustments: null, buy_x_get_y_adjustments: null, bulk_adjustments: '{}', set_adjustments: '', other_discounts: null, date_from: null, date_to: null, usage_limits: '0', rule_language: null, additional: null, max_discount_sum: null, discount_type: 'wdr_simple_discount', modified_on: '2026-01-02 03:04:05', usage_limit_reached: '0' }
+
+test('signs method, path, timestamp and nonce', async () => {
+  const { sent, deps } = fake(() => json({ ok: true, rules: [] }))
+  assert.deepEqual(await fetchWooDiscountRuleRows(deps), { ok: true, value: [] })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.url.href, `https://shop.example.com${DISCOUNT_RULES_PATH}`)
+  assert.equal(sent[0]!.init.method, 'GET')
+  assert.equal(sent[0]!.init.body, undefined)
+  const headers = sent[0]!.init.headers as Record<string, string>
+  assert.equal(headers['X-OTI-Timestamp'], '1700000000')
+  assert.equal(headers['X-OTI-Nonce'], 'ab'.repeat(16))
+  const expected = createHmac('sha256', SECRET).update(`1700000000\nGET\n${DISCOUNT_RULES_PATH}\n${'ab'.repeat(16)}`).digest('hex')
+  assert.equal(headers['X-OTI-Signature'], expected)
+  assert.equal(signCartReferenceRead(DISCOUNT_RULES_PATH, { timestamp: 1_700_000_000, nonce: 'ab'.repeat(16) }, SECRET), expected)
+  assert.equal(sent[0]!.options.refuseRedirects, true)
+  assert.equal(sent[0]!.options.hopGate!(hop(sent[0]!.url.href)), null)
+})
+
+test('the allowlist: the rules path takes no parameter, the roles path only ids of digits and commas', () => {
+  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH])
+  const rules = `https://shop.example.com${DISCOUNT_RULES_PATH}`
+  const roles = `https://shop.example.com${CUSTOMER_ROLES_PATH}`
+  assert.equal(helperReadHopRefusal(BASE, hop(rules)), null)
+  assert.equal(helperReadHopRefusal(BASE, hop(`${rules}?ids=1`)), 'parameter')
+  assert.equal(helperReadHopRefusal(BASE, hop(`${roles}?ids=1%2C22`)), null)
+  for (const query of ['ids=', 'ids=a', 'ids=1,', 'ids=1&ids=2', 'ids=1&x=1', `ids=${'1'.repeat(701)}`, `ids=${Array.from({ length: 101 }, () => 1).join(',')}`]) {
+    assert.equal(helperReadHopRefusal(BASE, hop(`${roles}?${query}`)), 'parameter', query.slice(0, 30))
+  }
+})
+
+test('refuses a redirect, a foreign origin and any method but GET before sending', async () => {
+  const { sent, deps } = fake(() => json({ ok: true, rules: [] }))
+  await fetchWooDiscountRuleRows(deps)
+  const gate = sent[0]!.options.hopGate!
+  const good = `https://shop.example.com${DISCOUNT_RULES_PATH}`
+  assert.equal(gate(hop(good, 'GET', 1)), 'redirect')
+  assert.equal(gate(hop(`https://evil.example.com${DISCOUNT_RULES_PATH}`)), 'origin')
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) assert.equal(gate(hop(good, method)), 'method', method)
+})
+
+test('a 404 from an older helper is helper_too_old; other failures have their own closed codes', async () => {
+  const cases: Array<[number, string]> = [[404, 'helper_too_old'], [401, 'unauthorised'], [403, 'unauthorised'], [500, 'unreachable']]
+  for (const [status, code] of cases) assert.deepEqual(await fetchWooDiscountRuleRows(fake(() => json({}, status)).deps), { ok: false, code })
+  assert.deepEqual(await fetchWooDiscountRuleRows(fake(() => new Response('<html>')).deps), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await fetchWooDiscountRuleRows(fake(() => json({ ok: true })).deps), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await fetchWooDiscountRuleRows(fake(() => { throw new Error('boom') }).deps), { ok: false, code: 'unreachable' })
+  assert.deepEqual(await fetchWooDiscountRuleRows({ settings: { url: '', secret: '' } }), { ok: false, code: 'not_configured' })
+  assert.deepEqual(await fetchWooCustomerRoles([1], fake(() => json({}, 404)).deps), { ok: false, code: 'helper_too_old' })
+})
+
+test('an error result never contains the response body or the secret', async () => {
+  for (const respond of [() => json({ leak: 'BODY-TEXT', secret: SECRET }, 500), () => new Response(`BODY-TEXT ${SECRET}`), (): Response => { throw new Error(`BODY-TEXT ${SECRET}`) }]) {
+    const result = JSON.stringify(await fetchWooDiscountRuleRows(fake(respond).deps))
+    assert.ok(!result.includes('BODY-TEXT') && !result.includes(SECRET), result)
+  }
+})
+
+test('rule rows keep only the known columns, with usage_limit_reached as a yes or no', async () => {
+  const { deps } = fake(() => json({ ok: true, rules: [{ ...RULE_ROW, title: 'TITLE', used_limits: '4', created_by: '1' }, { ...RULE_ROW, id: '4', usage_limit_reached: '1' }] }))
+  const result = await fetchWooDiscountRuleRows(deps)
+  assert.ok(result.ok)
+  assert.deepEqual(result.value, [{ ...RULE_ROW, usage_limit_reached: false }, { ...RULE_ROW, id: '4', usage_limit_reached: true }])
+  const missing = Object.fromEntries(Object.entries(RULE_ROW).filter(([key]) => key !== 'filters'))
+  assert.deepEqual(await fetchWooDiscountRuleRows(fake(() => json({ ok: true, rules: [missing] })).deps), { ok: false, code: 'unreadable' })
+})
+
+test('customer roles: ids are sent in batches of at most 100, and only asked-for ids are accepted', async () => {
+  const { sent, deps } = fake((url) => json({ ok: true, roles: Object.fromEntries(url.searchParams.get('ids')!.split(',').map((id) => [id, ['customer']])) }))
+  const ids = Array.from({ length: 150 }, (_, i) => i + 1)
+  const result = await fetchWooCustomerRoles([...ids, 1], deps)
+  assert.ok(result.ok && Object.keys(result.value).length === 150)
+  assert.deepEqual(sent.map((s) => s.url.searchParams.get('ids')!.split(',').length), [100, 50])
+  for (const s of sent) assert.equal(s.options.hopGate!(hop(s.url.href)), null)
+  // long ids are cut by length as well
+  const long = fake(() => json({ ok: true, roles: {} }))
+  await fetchWooCustomerRoles(Array.from({ length: 100 }, (_, i) => 1_000_000_000 + i), long.deps)
+  assert.ok(long.sent.length === 2 && long.sent.every((s) => s.url.searchParams.get('ids')!.length <= 700))
+
+  assert.deepEqual(await fetchWooCustomerRoles([], fake(() => { throw new Error('never') }).deps), { ok: true, value: {} })
+  assert.deepEqual(await fetchWooCustomerRoles([0], deps), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await fetchWooCustomerRoles([1], fake(() => json({ ok: true, roles: { 2: ['administrator'] } })).deps), { ok: false, code: 'unreadable' })
+})
+
+type Asked = { collection: string; params: Record<string, string> }
+function port(answer: (collection: string, params: Readonly<Record<string, string>>) => unknown) {
+  const asked: Asked[] = []
+  const p: WooGetPort = {
+    async get(collection, params): Promise<WooPage> {
+      asked.push({ collection, params: { ...params } })
+      const body = answer(collection, params)
+      if (body === undefined) return { ok: false }
+      if (body !== null && typeof body === 'object' && 'rows' in body) {
+        const { rows, total, pages } = body as { rows: unknown[]; total: number; pages: number }
+        return { ok: true, status: 200, total: String(total), totalPages: String(pages), body: rows }
+      }
+      return { ok: true, status: 200, total: null, totalPages: null, body }
+    },
+  }
+  return { asked, port: p }
+}
+
+const coupon = (over: Record<string, unknown> = {}) => ({
+  code: 'test-code-a', discount_type: 'percent', amount: '10.00', date_expires_gmt: null, minimum_amount: '0.00', maximum_amount: '0.00', product_ids: [], excluded_product_ids: [], product_categories: [], excluded_product_categories: [],
+  exclude_sale_items: false, individual_use: false, free_shipping: true, usage_limit: null, usage_count: 0, usage_limit_per_user: null, limit_usage_to_x_items: null, email_restrictions: ['someone@example.test'],
+  meta_data: [{ id: 1, key: 'other', value: 'x' }, { id: 2, key: '_coupon_currency_data', value: { EUR: { coupon_amount: '12' } } }], date_modified_gmt: '2026-01-01T00:00:00', ...over,
+})
+
+test('coupons: one request per code, only the named fields, and no e-mail address or code leaves the reader', async () => {
+  const p = port((_c, params) => (params.code === 'TEST-CODE-A' ? [coupon()] : params.code === 'test-code-b' ? [coupon({ code: 'test-code-b', email_restrictions: [] })] : []))
+  const result = await readWooCoupons(p.port, ['TEST-CODE-A', 'nope', '  ', 'test-code-b'])
+  assert.ok(result.ok)
+  assert.deepEqual(p.asked.map((a) => [a.collection, a.params.code]), [['coupons', 'TEST-CODE-A'], ['coupons', 'nope'], ['coupons', 'test-code-b']])
+  assert.equal(p.asked[0]!.params._fields, 'code,discount_type,amount,date_expires_gmt,minimum_amount,maximum_amount,product_ids,excluded_product_ids,product_categories,excluded_product_categories,exclude_sale_items,individual_use,free_shipping,usage_limit,usage_count,usage_limit_per_user,limit_usage_to_x_items,email_restrictions,meta_data,date_modified_gmt')
+  assert.equal(result.value.length, 4)
+  assert.equal(result.value[1], null)
+  assert.equal(result.value[2], null)
+  const first = result.value[0] as Record<string, unknown>
+  assert.equal(first.email_restricted, true)
+  assert.equal(first.free_shipping, true)
+  assert.deepEqual(first.meta_data, [{ key: '_coupon_currency_data', value: { EUR: { coupon_amount: '12' } } }])
+  assert.ok(!('email_restrictions' in first) && !('code' in first) && !('used_by' in first))
+  assert.equal((result.value[3] as Record<string, unknown>).email_restricted, false)
+  assert.ok(!JSON.stringify(result).includes('example.test'))
+})
+
+test('coupons: a failed or odd answer is a failure, never "not found"', async () => {
+  const noRestrictions = Object.fromEntries(Object.entries(coupon()).filter(([key]) => key !== 'email_restrictions'))
+  for (const [answer, reason] of [[undefined, 'read_failed'], [{}, 'unreadable'], [[coupon(), coupon()], 'unreadable'], [[coupon({ code: 'another' })], 'unreadable'], [[noRestrictions], 'unreadable']] as const) {
+    assert.deepEqual(await readWooCoupons(port(() => answer).port, ['test-code-a']), { ok: false, reason })
+  }
+  assert.deepEqual(await readWooCoupons(port(() => []).port, ['x'.repeat(129)]), { ok: false, reason: 'code_unsendable' })
+})
+
+const setting = (value: string) => ({ id: 'x', value })
+const method = (instance: number, over: Record<string, unknown> = {}) => ({ instance_id: instance, method_id: 'free_shipping', title: `Free ${instance}`, enabled: true, order: 1, settings: { requires: setting('coupon'), min_amount: setting('0'), ignore_discounts: setting('no') }, ...over })
+const SHOP: Record<string, unknown> = {
+  'shipping/zones': [{ id: 0, order: 0 }, { id: 13, order: 1 }],
+  'shipping/zones/0/methods': [method(156)],
+  'shipping/zones/0/locations': [],
+  'shipping/zones/13/methods': [
+    { instance_id: 5, method_id: 'flat_rate', title: 'Flat', enabled: true, order: 2, settings: {} },
+    method(127, { settings: { requires: setting('either'), min_amount: setting('30'), ignore_discounts: setting('yes') } }),
+    method(160, { enabled: false, settings: [] }),
+  ],
+  'shipping/zones/13/locations': [{ type: 'country', code: 'GB' }],
+}
+
+test('reads zones, locations and methods and returns the free_shipping rows only', async () => {
+  const p = port((c) => SHOP[c])
+  const result = await readWooFreeShippingMethods(p.port)
+  assert.ok(result.ok)
+  assert.deepEqual(result.value.map((r) => r.id), ['free_shipping:156', 'free_shipping:127', 'free_shipping:160'])
+  assert.deepEqual(result.value[1], { zoneId: '13', zoneOrder: 1, locations: [{ type: 'country', code: 'GB' }], id: 'free_shipping:127', title: 'Free 127', enabled: true, requires: 'either', minAmount: '30', ignoreDiscounts: true })
+  assert.ok(p.asked.every((a) => a.params._fields !== undefined))
+  // zone 0 is read even when the zone list leaves it out
+  const without = port((c) => (c === 'shipping/zones' ? [{ id: 13, order: 1 }] : SHOP[c]))
+  const again = await readWooFreeShippingMethods(without.port)
+  assert.ok(again.ok && again.value.some((r) => r.zoneId === '0'))
+})
+
+test('a method with no stored settings is returned with requires \'\' and minAmount null, never dropped', async () => {
+  const result = await readWooFreeShippingMethods(port((c) => SHOP[c]).port)
+  assert.ok(result.ok)
+  const bare = result.value.find((r) => r.id === 'free_shipping:160')!
+  assert.deepEqual([bare.enabled, bare.requires, bare.minAmount, bare.ignoreDiscounts], [false, '', null, false])
+})
+
+test('free shipping: a failed or odd read is a failure, never an empty list', async () => {
+  assert.deepEqual(await readWooFreeShippingMethods(port(() => undefined).port), { ok: false, reason: 'read_failed' })
+  assert.deepEqual(await readWooFreeShippingMethods(port((c) => (c === 'shipping/zones/13/locations' ? undefined : SHOP[c])).port), { ok: false, reason: 'read_failed' })
+  assert.deepEqual(await readWooFreeShippingMethods(port(() => ({})).port), { ok: false, reason: 'unreadable' })
+  assert.deepEqual(await readWooFreeShippingMethods(port((c) => (c === 'shipping/zones/0/methods' ? [method(1, { enabled: 'yes' })] : SHOP[c])).port), { ok: false, reason: 'unreadable' })
+})
+
+const page = (rows: unknown[]) => ({ rows, total: rows.length, pages: rows.length ? 1 : 0 })
+const meta = (key: string, value: unknown) => ({ id: 1, key, value })
+const CATALOGUE: Record<string, unknown> = {
+  products: page([
+    { id: 10, variations: [], meta_data: [meta('_regular_currency_prices', '{"EUR":"12.50","USD":"","GBP":"9"}'), meta('_sale_currency_prices', { EUR: '11' })] },
+    { id: 11, variations: [], meta_data: [meta('_regular_currency_prices', '[]'), meta('_sale_currency_prices', ''), meta('other', { EUR: '1' })] },
+    { id: 12, variations: [21, 22], meta_data: [] },
+  ]),
+  'products/12/variations': page([
+    { id: 21, meta_data: [meta('variable_regular_currency_prices', '{"USD":"5"}'), meta('variable_sale_currency_prices', '{"NOK":0}')] },
+    { id: 22, meta_data: [] },
+  ]),
+}
+
+test('fixed prices: products and variants with a non-empty price in another currency, and no price', async () => {
+  const p = port((c) => CATALOGUE[c])
+  const result = await readWooFixedCurrencyPriceProducts(p.port)
+  assert.deepEqual(result, { ok: true, value: [{ externalProductId: '10', currency: 'EUR' }, { externalProductId: '21', currency: 'NOK' }, { externalProductId: '21', currency: 'USD' }] })
+  assert.deepEqual(p.asked.map((a) => [a.collection, a.params.status, a.params._fields]), [['products', 'any', 'id,variations,meta_data'], ['products/12/variations', 'any', 'id,meta_data']])
+})
+
+test('fixed prices: a failed read or an unreadable value is a failure, never an empty list', async () => {
+  const failed = await readWooFixedCurrencyPriceProducts(port((c) => (c === 'products' ? CATALOGUE[c] : undefined)).port)
+  assert.equal(failed.ok, false)
+  const odd = await readWooFixedCurrencyPriceProducts(port(() => page([{ id: 1, variations: [], meta_data: [meta('_regular_currency_prices', 'not json')] }])).port)
+  assert.equal(odd.ok, false)
+})

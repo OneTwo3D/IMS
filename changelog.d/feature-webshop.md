@@ -8,3 +8,4 @@
 - The quote applies discount rules (simple, quantity tiers, buy X get Y) as the shop does. Rules are not yet read from anywhere, so nothing changes.
 - Buy X get Y rules count each basket line or the filtered lines together, as the shop's rule says; a rule with a date that cannot be read makes the quote incomplete instead of being dropped.
 - The quote applies coupons (percent, fixed basket, fixed product, free shipping) as the shop does, checks expiry, spend limits including VAT and product restrictions, and keeps store credit for payment. Coupons are not yet read from anywhere, so nothing changes.
+- Read-only WooCommerce reads for the cart engine: discount rules, customer roles, coupons, free-shipping methods and leftover fixed currency prices. Nothing calls them yet. Rules and roles need onetwoInventory Helper 1.6.0 on the store, which the owner installs; the IMS release does not.
