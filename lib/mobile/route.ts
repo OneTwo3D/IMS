@@ -59,7 +59,7 @@ export async function isMobileApiEnabled(): Promise<boolean> {
   return (await getSettingValue('mobile_api_enabled')) === 'true'
 }
 
-/** Switch and version checks that every mobile route shares, including the unauthenticated `pair`. Returns a refusal, or null to carry on. */
+/** The switch and version checks for a route outside `mobileRoute` (the unauthenticated `pair`). Returns a refusal, or null to carry on. */
 export async function mobileGate(req: Request, options: { versionHeaderRequired: boolean }): Promise<Response | null> {
   return (await switchRefusal()) ?? versionRefusal(req, options)
 }
