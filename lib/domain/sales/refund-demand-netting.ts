@@ -15,7 +15,7 @@ import { lineFulfillmentRequirementQuantities, refundLineResolvableLine } from '
  * demand and the order read as complete.
  *
  * The returned portion is MEASURED, never presumed: only the RETURN_INBOUND movements that have
- * committed for a restocking refund count, and per order line the cumulative returned units are capped
+ * committed for a restocking refund, and the returns-inbox units a refund adopted, count, and per order line the cumulative returned units are capped
  * at the units that actually SHIPPED. A chargeback (the customer keeps the goods), a refund with no
  * return warehouse and a refund whose restock is still awaiting an accounting retry (no movement yet)
  * return nothing, so their whole quantity is a cancellation. Everything above the shipped quantity is
@@ -34,6 +34,10 @@ type RefundNettingMarks = {
   accountingRetryRequired?: boolean | null
   /** Routed in transit: no RETURN_INBOUND of its own; its returned units are the ones the physical-return proof shows back. */
   returnInTransit?: boolean | null
+  /** Set on a shop (storefront) refund: its stored unshipped number caps what can have come back. */
+  externalRefundId?: number | null
+  /** Returns-inbox units this refund adopted. They came back, although the refund keeps no return warehouse and books no movement. */
+  inboxAdoptions?: ReadonlyArray<{ qty: Prisma.Decimal | number | string; inbox: { productId: string | null } }> | null
 }
 
 export type RefundLineForNetting = {
@@ -44,6 +48,8 @@ export type RefundLineForNetting = {
   qty: Prisma.Decimal | number | string
   refundId?: string
   refund?: RefundNettingMarks | null
+  /** Units of this line recorded as cancelled before shipping (NULL: a refund older than the column). */
+  bookedUnshippedQty?: Prisma.Decimal | number | string | null
 }
 
 type NettingClient = {
@@ -53,7 +59,7 @@ type NettingClient = {
 }
 
 function mayHaveReturned(refund: RefundNettingMarks | null | undefined): boolean {
-  return !!refund && !!refund.returnWarehouseId && !refund.chargeback
+  return !!refund && (!!refund.returnWarehouseId || !!refund.inboxAdoptions?.length) && !refund.chargeback
 }
 
 export type NettingOptions = {
@@ -104,7 +110,18 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
   }
   // A restock still owed has booked nothing yet (it books all its movements at once).
   const booked = new Set(movements.map((movement) => movement.referenceId))
-  const restockAwaited = (line: T) => !!options.awaitedAsReturned && !line.refund?.returnInTransit && !!line.refund?.accountingRetryRequired && !booked.has(line.refundId ?? '')
+  const restockAwaited = (line: T) => !!options.awaitedAsReturned && !line.refund?.returnInTransit && !!line.refund?.returnWarehouseId && !!line.refund?.accountingRetryRequired && !booked.has(line.refundId ?? '')
+  // Adopted returns-inbox units are this refund's too (once per refund: its lines share one refund record).
+  const adoptionsAdded = new Set<string>()
+  for (const line of marked) {
+    if (!line.refundId || adoptionsAdded.has(line.refundId)) continue
+    adoptionsAdded.add(line.refundId)
+    for (const adoption of line.refund?.inboxAdoptions ?? []) {
+      if (!adoption.inbox.productId) continue
+      const k = budgetKey(`refund:${line.refundId}`, adoption.inbox.productId)
+      budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(toDecimal(adoption.qty as never)))
+    }
+  }
   // In-transit refunds: the units proven physically back are this refund's budget (the unattributed per-refund pool).
   const inTransitRefundIds = [...new Set(marked.filter((line) => line.refund?.returnInTransit && line.refundId).map((line) => line.refundId as string))]
   if (inTransitRefundIds.length > 0) {
@@ -172,6 +189,10 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
     // At most what actually shipped, across every refund on the line.
     const shippedRoom = (shippedUnits ?? new Prisma.Decimal(0)).sub(returnedByLine.get(lineId) ?? new Prisma.Decimal(0))
     cameBackUnits = Prisma.Decimal.min(cameBackUnits, shippedRoom)
+    // A shop refund recorded how many of these units had not shipped: at most the rest came back.
+    if (line.refund?.externalRefundId != null && line.bookedUnshippedQty != null) {
+      cameBackUnits = Prisma.Decimal.min(cameBackUnits, qty.sub(toDecimal(line.bookedUnshippedQty as never)))
+    }
     if (cameBackUnits.lt(0)) cameBackUnits = new Prisma.Decimal(0)
     returnedByLine.set(lineId, (returnedByLine.get(lineId) ?? new Prisma.Decimal(0)).add(cameBackUnits))
     for (const [componentId, factor] of perUnit) {
@@ -194,7 +215,8 @@ export type NettedRefundLine = {
   productId: string | null
   qty: Prisma.Decimal | number | string
   refundId: string
-  refund: { orderId: string; returnWarehouseId: string | null; chargeback: boolean | null; accountingRetryRequired: boolean | null; returnInTransit?: boolean | null }
+  refund: RefundNettingMarks & { orderId: string; returnWarehouseId: string | null; chargeback: boolean | null; accountingRetryRequired: boolean | null }
+  bookedUnshippedQty?: Prisma.Decimal | number | string | null
 }
 
 type RefundLineReader = {
@@ -215,7 +237,14 @@ export async function loadNettedRefundLines(client: unknown, where: unknown, opt
       productId: true,
       qty: true,
       refundId: true,
-      refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true, returnInTransit: true } },
+      bookedUnshippedQty: true,
+      refund: {
+        select: {
+          orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true, returnInTransit: true,
+          externalRefundId: true,
+          inboxAdoptions: { select: { qty: true, inbox: { select: { productId: true } } } },
+        },
+      },
     },
   } as never)
   return netRefundLinesForDemand(client, rows, options)
