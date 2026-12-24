@@ -1520,6 +1520,19 @@ async function logSalesOrderTaxWarnings(
       },
     })
   }
+  // One entry for the order, however many lines share the choice (a fallback line has its own entry above; a rate chosen on the line carries no warning).
+  const choiceWarnings = [...new Set(lineResolved.flatMap((r) => (r.matched !== 'fallback' && r.warning ? [r.warning] : [])))]
+  if (choiceWarnings.length > 0) {
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: so.id,
+      action: 'tax_rate_choice_warning',
+      tag: 'sales',
+      level: 'WARNING',
+      description: `Sales order ${getSalesOrderReference(so)}: ${choiceWarnings.join(' ')}`,
+      metadata: { orderNumber: so.orderNumber, destCountry, warnings: choiceWarnings },
+    })
+  }
   // Aggregated warning when any line fell back to the order default.
   const fallbackLines = lineResolved
     .map((r, i) => ({ r, sku: input.lines[i].sku, cat: productCategoryById.get(input.lines[i].productId) ?? 'STANDARD' }))
@@ -1537,19 +1550,6 @@ async function logSalesOrderTaxWarnings(
         destCountry,
         lines: fallbackLines.map((x) => ({ sku: x.sku, category: x.cat })),
       },
-    })
-  }
-  // One entry for the order, however many lines share the choice (a fallback line has its own entry above; a rate chosen on the line carries no warning).
-  const choiceWarnings = [...new Set(lineResolved.flatMap((r) => (r.matched !== 'fallback' && r.warning ? [r.warning] : [])))]
-  if (choiceWarnings.length > 0) {
-    await logActivity({
-      entityType: 'SALES_ORDER',
-      entityId: so.id,
-      action: 'tax_rate_choice_warning',
-      tag: 'sales',
-      level: 'WARNING',
-      description: `Sales order ${getSalesOrderReference(so)}: ${choiceWarnings.join(' ')}`,
-      metadata: { orderNumber: so.orderNumber, destCountry, warnings: choiceWarnings },
     })
   }
 }

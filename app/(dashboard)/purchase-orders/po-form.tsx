@@ -400,6 +400,8 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
 
   const purchaseRates = taxRates.filter((t) => t.usedFor === 'PURCHASE' || t.usedFor === 'BOTH')
 
+  const destWarehouse = warehouses.find((w) => w.id === destinationWarehouseId)
+
   const orderDefault = {
     id: taxRateId || null,
     name: selectedTaxRate?.name ?? null,
