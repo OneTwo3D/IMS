@@ -5,7 +5,7 @@ The API the handheld scanner app uses. The app is built against these shapes: ch
 ## Switch, versioning, authentication
 
 - The setting `mobile_api_enabled` (default off) turns the whole API on. While it is off every address answers `404`, with the one exception under [Repeating a write](#repeating-a-write).
-- Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent).
+- Every request sends `X-Api-Version: 1` (`426 unsupported_version` otherwise; `pair` checks it only when sent, and [`GET /app`](#app-update) does not check it).
 - Every request except `pair` sends `Authorization: Bearer <device token>`. A missing, unknown, revoked or expired token is `401`; a pairing expires when unused for more than 30 days, or 365 days after pairing, and the device must pair again.
 - A paired scanner acts with the Warehouse role (read-only for a Finance or Read-only user's scanner). After a PIN sign-in it acts with the operator's own current role, which may allow more or less than that (see [PIN sign-in](#pin-sign-in)).
 - While the scanner's "Ask for a PIN" switch is on, receiving a purchase order, a write-off, a stock change, a barcode change and a return with `confirmExtra: true` need a PIN sign-in (`403 pin_required`). While it is off, nothing does, and `POST /operator` is refused.
@@ -62,6 +62,7 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `POST /operator` | `{ pin, userId? }` | `{ operator: { name, role, expiresAt } }` |
 | `DELETE /operator` | | `204` |
 | `GET /meta` | | `Meta` |
+| `GET /app` | | the newest scanner app (APK), see [App update](#app-update) |
 | `GET /lookup?code=` | | `{ matchedBy: "barcode" \| "sku" \| "mpn" \| null, matches: ProductCard[] }` (no match: empty list) |
 | `GET /products/changes?since=&cursor=` | both optional | `{ items: CatalogueItem[], nextCursor: string \| null, syncedAt }`, 500 a page |
 | `GET /products/:id` | | `ProductCard` |
@@ -97,6 +98,13 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 `syncedAt` goes back to the start of the oldest database transaction still open when the page was read, and at least 5 seconds, so a change that commits late is sent next time. While another database role has a session on the IMS database, whose transaction start PostgreSQL does not show, it goes back at least 15 minutes. Such a role's transaction that stays open longer than that while changing products could still be missed.
 
 `GET /pos/:id` and `POST /pos/:id/receive` refuse (`422 refused`) an order whose destination is a warehouse run by an external warehouse system; `GET /pos/expected` leaves such orders out. A receipt already committed is still acknowledged.
+
+## App update
+
+- `GET /meta` has `app: { version, size } | null`: the newest scanner app on this server (the one Settings > Scanners offers), `size` in bytes. `null` when there is none, or the folder cannot be read. A server without this field offers no updates.
+- `GET /app` answers that file (`application/vnd.android.package-archive`, with `Content-Length`). `HEAD` answers the headers only.
+- It needs the device token like every other request (`401 unauthorized`) and no PIN sign-in. It answers `404 not_found` when there is no file, and while the API is off.
+- It **ignores `X-Api-Version`**: an app the server has become too new for is refused `GET /meta` with `426 unsupported_version`, and can still download its successor.
 
 ## Returns
 
@@ -263,6 +271,7 @@ type ProductCard = CatalogueItem & {
 }
 type Meta = {
   apiVersion: 1; serverVersion: string
+  app: { version: string; size: number } | null  // see App update
   device: { id: string; name: string }
   operator: { name: string; role: string; expiresAt: string } | null  // null while pinRequired is false
   pinRequired: boolean

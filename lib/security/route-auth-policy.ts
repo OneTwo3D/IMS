@@ -43,6 +43,10 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Authenticated by the paired device token (mobileRoute) rather than the session cookie; PIN sign-in is rate limited per device.',
   },
+  '/api/mobile/v1/app': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute, any X-Api-Version so an outdated app can update); downloads the newest scanner app APK, no file name or path from the client; no PIN.',
+  },
   '/api/mobile/v1/meta': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); what the scanner needs to start: warehouses, reasons, operator.',

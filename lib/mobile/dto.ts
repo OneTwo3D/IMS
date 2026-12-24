@@ -29,6 +29,8 @@ export type ProductCard = CatalogueItem & {
 export type Meta = {
   apiVersion: 1
   serverVersion: string
+  /** The newest scanner app on this server (GET /app downloads it); null when there is none. */
+  app: { version: string; size: number } | null
   device: { id: string; name: string }
   operator: { name: string; role: string; expiresAt: string } | null
   pinRequired: boolean
