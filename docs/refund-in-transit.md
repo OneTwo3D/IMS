@@ -214,10 +214,61 @@ Group B relieves it once. With `refund_returns_in_transit_enabled` off, a return
 own return credit (DR Inventory / CR COGS in the same journal). A dispatched line with no cost on record cannot take a
 return at all. The recorded `booked_unshipped_qty` never counts a dispatched unit.
 
-Two known faults in this window (after dispatch, before the daily batch journals the shipment), both older than the rule
-above. With the setting **on**, that return credit does not happen and the arrival posts nothing for the unit, so its cost
-stays in COGS and Inventory ends below the stock value. With the setting on or off, a **full** refund with no return books
-no COGS at all for what was dispatched. Both need correcting in the ledger where they occur.
+A **full** refund with no return keeps the order's deferral and allocation stamps while a dispatched shipment is still
+waiting for the batch (only the value of what never shipped is given back to Inventory), so Group B books its COGS as
+usual and the batch preview lists it. A refund that un-staged the order, or one made before the batch ever deferred it, is
+costed straight out of Inventory when the batch journals the shipment. The withheld-allocation release waits until the
+batch has journaled.
+
+A full refund made before this rule, whose dispatched shipment the batch never journaled, is picked up by the next run
+(order with an accounting invoice): its cost is booked then. Check for a manual COGS journal for it first, so that the
+cost is not booked twice.
+
+The exception is a fully refunded, never deferred order whose goods came back but whose refund does not record what came
+back from the waiting shipment (no return cost split and no list of the shipments the units came from that is clear of
+it; in transit, no early credit). A refund that returned nothing from the waiting shipments does not count. The order's
+shipments are left uncosted, and the batch logs `daily_batch_full_refund_return_not_costed` once for the order; a refund
+whose accounting is still to be staged is not reported until it has been. If some dispatched goods did not come back,
+book their cost to COGS by journal.
+
+The same warning names a fully refunded order that still carries its inventory allocation stamp but not its revenue
+deferral stamp: neither pass of the batch takes its dispatched shipments.
+
+**A refund still waiting to queue its journals** (its staging committed, the accounting retry has not run) is netted out
+of the deferral by the batch and its preview from the amount recorded on the refund, so the batch does not release
+revenue the retry is about to reverse.
+
+**In transit, the COGS of a dispatched unit is reversed early.** With the setting on there is nothing back on the shelf
+for Group B's return credit to debit Inventory with, so the refund itself reverses the unit with the usual in-transit
+`COGS_REVERSAL` (DR Stock in Transit / CR COGS), and the return document records that journal. Arrival, write-off and
+accounting retry then work as for a journaled unit, and the document covers journaled and unjournaled units alike.
+
+- **COGS reads low until the next daily batch**, which debits it for the shipment. A period closed between the two
+  carries the credit without the debit.
+- Only units the batch will cost are reversed: the order is deferred, or carries the invoice IMS raised **when the
+  refund is made**. With neither, nothing is credited and the arrival only books the stock.
+- **Known fault: an invoice raised after such a refund.** The batch then journals the shipment's full cost and nothing
+  credits the returned units, so COGS is too high by their cost until someone corrects it. A full refund is not affected:
+  its shipments are left uncosted (above). For a partial refund the batch logs
+  `daily_batch_in_transit_return_cogs_not_credited` once for the order, with the amount (the issued cost recorded on the
+  refund) and the journal to enter by hand, all CR COGS: DR Stock in Transit while the parcel is outstanding, DR
+  Inventory once it has arrived, nothing for units written off. Where the return is part arrived, part written off, or
+  the refund recorded a transit debit for other units, it gives the total and asks for the return to be checked.
+  - With no transit debit on the return document, an arrival and a write-off post **no journal**. So after a DR Stock in
+    Transit correction, the arrival needs a second journal, DR Inventory / CR Stock in Transit, and a write-off reverses
+    the first. Nothing IMS posts later repeats the correction.
+  - A journal entered outside IMS has no sub-ledger row, so the COGS and Stock in Transit reconciliations show it.
+- The unit is valued at the issued cost on the shipment line. A landed cost that lands later stays in COGS, as for a
+  journaled unit.
+- A shipment line with no cost snapshot (costed by the batch from the allocation) is not reversed. The refund logs
+  `refund_in_transit_cogs_not_reversed`; move its cost out of COGS by journal once the batch has run.
+- Whether a refund is in transit is what was recorded on it, not the setting when the batch runs, so switching the
+  setting in between neither repeats nor drops the reversal.
+
+In-transit refunds made before this rule are not restated: their returned cost is still in COGS and needs a journal.
+
+A lost Group A2 journal is rebuilt for a fully refunded order that keeps its stamps for Group B (no unresolved
+allocation basis on any of its refunds, and a dispatched shipment relieved through Allocated Inventory).
 
 The Unearned sweep still asks only about journaled shipments: a refund that brought nothing back counts against what is
 not journaled, however much of it was recorded. So a unit on a pick that is then cancelled does not leave Unearned

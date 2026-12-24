@@ -764,3 +764,29 @@ test('[db] L6: a POSTED decision whose journal is later released BY STANDING (pr
     await d.db.activityLog.deleteMany({ where: { entityId: fx.journalIds[1] } })
   })
 })
+
+test('[db] a withheld full refund is not released while a dispatched shipment still waits for the daily batch', { skip }, async (t) => {
+  const d = await deps()
+  await withSettings(d, async () => {
+    const fx = await seed(d, 'confirmed')
+    const suffix = randomUUID().replace(/-/g, '').slice(0, 10)
+    const product = await d.db.product.create({ data: { sku: `RG-${suffix}`, name: `rg ${suffix}`, type: 'SIMPLE' }, select: { id: true } })
+    t.after(async () => {
+      await d.db.shipmentLine.deleteMany({ where: { shipment: { orderId: fx.orderId } } }).catch(() => {})
+      await d.db.salesOrderLine.deleteMany({ where: { orderId: fx.orderId } }).catch(() => {})
+      await cleanup(d, fx)
+      await d.db.product.delete({ where: { id: product.id } }).catch(() => {})
+    })
+    const line = await d.db.salesOrderLine.create({ data: { orderId: fx.orderId, productId: product.id, description: 'rg', qty: 1, unitPriceForeign: 1, unitPriceBase: 1, taxForeign: 0, taxBase: 0, totalForeign: 1, totalBase: 1 }, select: { id: true } })
+    const waiting = await d.db.shipment.create({
+      data: { orderId: fx.orderId, warehouseId: fx.warehouseId, status: 'SHIPPED', shippedAt: new Date(), lines: { create: [{ lineId: line.id, productId: product.id, qty: 1, costLayerSnapshot: [] }] } },
+      select: { id: true },
+    })
+    const held = await scheduled(d, fx)
+    assert.equal(held.released.length, 0)
+    assert.match(held.stillWithheld[0]?.reason ?? '', /waiting for the daily batch/)
+    assert.equal((await reversals(d, fx)).length, 0)
+    await d.db.shipment.update({ where: { id: waiting.id }, data: { shipmentJournalDate: new Date(), allocatedReliefAmount: 1, allocatedReliefSyncLogId: fx.journalIds[1], allocatedReliefConnector: 'xero', allocatedReliefAccountCode: ALLOCATED } })
+    assert.equal((await scheduled(d, fx)).released.length, 1, 'released once the batch has journaled it')
+  })
+})

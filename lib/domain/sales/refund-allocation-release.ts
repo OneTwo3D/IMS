@@ -380,6 +380,11 @@ async function releaseOne(
       return { released: false as const, reason: 'the refund is also withheld for a reason this release does not re-check (relief on another connector or account, relief naming no journal, relief larger than its journal, or an earlier refund\'s reversal that is unproved): its note is left untouched; see the finding on the order' }
     }
 
+    // Goods that left and are still waiting for the daily batch keep their Allocated debit for it (DR COGS); crediting the
+    // whole open balance now would give it back to Inventory. Released on a later pass.
+    const awaitingBatch = await tx.shipment.count({ where: { orderId, status: 'SHIPPED', shipmentJournalDate: null, cogsRelievedFromInventoryAt: null, lines: { some: { qty: { gt: 0 } } } } })
+    if (awaitingBatch > 0) return { released: false as const, reason: 'a dispatched shipment of this order is waiting for the daily batch; the release is retried after it has been journaled' }
+
     // EVERY journal the refusal may depend on must read confirmed, judged now, under the lock. Nothing is queued while one does not.
     const assessment = await assessJournalsOfOrder(tx, orderId)
     if (assessment.unconfirmed.length > 0) {

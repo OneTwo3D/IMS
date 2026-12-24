@@ -33,7 +33,7 @@ import {
   type UnearnedReversalSyncRow,
 } from '@/lib/domain/accounting/deferred-trueup'
 import { LEDGER_STANDING_SELECT } from '@/lib/domain/accounting/ledger-standing'
-import { groupBShipmentBelongsToPass, groupBShipmentWhere, groupBShipmentWhereAfterStamps } from '@/lib/domain/accounting/daily-batch-group-b-lock'
+import { groupBShipmentBelongsToPass, groupBShipmentWhere, groupBShipmentWhereAfterStamps, loadFullOrdersWithUnrecordedReturns } from '@/lib/domain/accounting/daily-batch-group-b-lock'
 import { ALLOCATED_OPENING_REFERENCE_PREFIX } from '@/lib/domain/accounting/allocated-opening-journal'
 import { getXeroSettings } from '@/lib/connectors/xero/settings'
 import {
@@ -400,7 +400,9 @@ async function computePreview(): Promise<DailyBatchPreview> {
  * `journaled` maps each shipment it will cost to the revenue share it records on it.
  */
 async function previewDirectCostPass(limit: number, settings: Awaited<ReturnType<typeof getXeroSettings>>) {
-  const direct = await previewGroupBPasses({ mode: 'direct', limit, settings, where: groupBShipmentWhere('direct') })
+  const unrecorded = (await loadFullOrdersWithUnrecordedReturns(db)).map((order) => order.orderId)
+  const where = unrecorded.length > 0 ? { AND: [groupBShipmentWhere('direct'), { orderId: { notIn: unrecorded } }] } : groupBShipmentWhere('direct')
+  const direct = await previewGroupBPasses({ mode: 'direct', limit, settings, where })
   const journaled = new Map([...direct.results].map(([id, result]) => [id, result.revenue] as const))
   return { ...direct, journaled }
 }
@@ -676,7 +678,7 @@ async function previewGroupBPass(
     // soft-delete exception (ledger cascade): includes soft-deleted refunds on purpose, their credit-note and reversal rows are still in the ledger and must be netted.
     const bRefunds = await db.salesOrderRefund.findMany({
       where: { orderId: { in: bOrderIds } },
-      select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true },
+      select: { id: true, orderId: true, unearnedReversedAmount: true, accountingRetryRequired: true, reversalStagingState: true, deletedAt: true },
     })
     for (const record of bRefunds.length === 0 ? [] : await findDurableShadowRecords(db, 'xero', [{ subjectType: 'SalesOrderRefund', exactIds: bRefunds.map((refund) => refund.id), operations: ['inventory.journals'] }])) bShadowedRefundIds.add(record.subjectId)
     for (const refund of bRefunds) bRefundsByOrder.set(refund.orderId, [...(bRefundsByOrder.get(refund.orderId) ?? []), { ...refund, shadowed: bShadowedRefundIds.has(refund.id) }])

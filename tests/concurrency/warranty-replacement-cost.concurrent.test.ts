@@ -475,3 +475,49 @@ for (const mixed of [false, true]) {
     }
   })
 }
+
+// TWO LINES OF ONE SKU ON ONE COST LAYER, ONE OF THEM A WARRANTY LINE, RETURNED IN TRANSIT BEFORE THE BATCH: each returned unit
+// comes off its own line's account.
+for (const { warrantyIs, returned, expected } of [
+  { warrantyIs: 2, returned: [2], expected: { cogs: 12, warranty: 0 } },
+  { warrantyIs: 1, returned: [2], expected: { cogs: 0, warranty: 12 } },
+  { warrantyIs: 1, returned: [1, 2], expected: { cogs: 0, warranty: 0 } },
+] as const) {
+  test(`in-transit return before the batch, same SKU on two lines, line ${warrantyIs} warranty, line(s) ${returned.join(' and ')} returned: each account gives back its own`, { skip }, async () => {
+    const rig = await openRig()
+    const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+    let fx: Fixture | undefined
+    try {
+      await clean(rig, undefined)
+      await setup(rig)
+      for (const [key, value] of [['xero_transit_account', '1250'], ['plugin_xero_enabled', 'true']] as const) await rig.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+      fx = await seed(rig, suffix, { withPaidLine: false, stamp: warrantyIs === 1 })
+      // Line 1 is the seeded line, now 3 units at 4; line 2 is 2 more units of the same product from the same layer.
+      const { Prisma, db } = rig
+      const D = (v: number) => new Prisma.Decimal(v)
+      await db.costLayer.update({ where: { id: fx.warranty.layerId }, data: { receivedQty: D(5), unitCostBase: D(4) } })
+      await db.salesOrderLine.update({ where: { id: fx.warrantyLineId }, data: { qty: D(3), totalForeign: D(30), totalBase: D(30), discountAmount: D(0), couponDiscountAmount: D(0) } })
+      const second = await db.salesOrderLine.create({
+        data: { orderId: fx.orderId, productId: fx.warranty.productId, description: 'second', qty: D(2), unitPriceForeign: D(10), unitPriceBase: D(10), taxForeign: D(0), taxBase: D(0), totalForeign: D(20), totalBase: D(20), warrantyReplacement: warrantyIs === 2 },
+        select: { id: true },
+      })
+      await db.salesOrder.update({ where: { id: fx.orderId }, data: { subtotalForeign: D(50), totalForeign: D(50), subtotalBase: D(50), totalBase: D(50) } })
+      await db.shipmentLine.deleteMany({ where: { shipmentId: fx.shipmentId } })
+      for (const [lineId, qty] of [[fx.warrantyLineId, 3], [second.id, 2]] as const) {
+        await db.shipmentLine.create({ data: { shipmentId: fx.shipmentId, lineId, productId: fx.warranty.productId, qty: D(qty), costLayerSnapshot: [{ costLayerId: fx.warranty.layerId, qty: String(qty), unitCostBase: '4' }] } })
+      }
+      const lines = returned.map((which) => ({ lineId: which === 1 ? fx!.warrantyLineId : second.id, productId: fx!.warranty.productId, description: `line ${which}`, qty: which === 1 ? 3 : 2, totalBase: which === 1 ? 30 : 20 }))
+      const { syncs } = await inTransitRefund(rig, fx, suffix, lines)
+      assert.deepEqual((await rig.runDailyBatchSync()).errors, [])
+      const all = [...await journals(rig), ...syncs.filter((sync) => sync.type === 'COGS_REVERSAL').map((sync) => ({ type: sync.type, lines: sync.payload.lines }))]
+      assert.deepEqual({ cogs: net(all, '5000'), warranty: net(all, '360') }, expected)
+    } finally {
+      await rig.db.setting.deleteMany({ where: { key: { in: [IN_TRANSIT_SWITCH, 'xero_transit_account', 'plugin_xero_enabled'] } } }).catch(() => {})
+      await rig.db.returnExpectationLine.deleteMany({ where: { expectation: { orderId: fx?.orderId } } }).catch(() => {})
+      await rig.db.returnExpectation.deleteMany({ where: { orderId: fx?.orderId } }).catch(() => {})
+      await rig.db.transitSubledgerMovement.deleteMany({ where: { sourceType: 'CUSTOMER_RETURN_IN_TRANSIT' } }).catch(() => {})
+      await clean(rig, fx)
+      await close(rig)
+    }
+  })
+}
