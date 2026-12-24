@@ -91,6 +91,14 @@ export const apiRouteAuthPolicy = {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); receives a transfer into its own destination; needs stock_control.transfer.',
   },
+  '/api/mobile/v1/pos/incomplete': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); what is outstanding on partly received orders, no costs; needs purchasing.',
+  },
+  '/api/mobile/v1/pos/lines/[poLineId]/short': {
+    access: 'mobile-device',
+    reason: 'Scanner API: authenticated by the paired device token (mobileRoute); notes a short PO line as coming later, books nothing; needs purchasing.receive.',
+  },
   '/api/mobile/v1/moves': {
     access: 'mobile-device',
     reason: 'Scanner API: authenticated by the paired device token (mobileRoute); stock moves and write-offs; a write-off needs the operator PIN session.',

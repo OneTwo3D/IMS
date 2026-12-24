@@ -62,12 +62,14 @@ import { toInventoryConstraintMessage } from '@/lib/domain/inventory/prisma-erro
 // alignment lands units by crediting wms_asn_line_maps.qtyAccountedViaSnapshot and never writes qtyReceived.
 import {
   derivePurchaseOrderReceiptStatus,
+  hasPoOutstandingQty,
   loadPurchaseOrderLineLandedQty,
   loadPurchaseOrderLineOutstandingQty,
   PO_LANDED_QTY_EPSILON,
   requirePoLineLandedQty,
   requirePoLineOutstandingQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
+import { loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
 import { isPurchasableProductStatus } from '@/lib/products/lifecycle'
 import { SYSTEM_IMPORT, withSystemActor, type SystemImportContext } from '@/lib/first-load/apply/system-import-capability'
 import { updatePreferredSuppliersForPlacedPurchaseOrder } from '@/lib/domain/purchasing/preferred-supplier'
@@ -287,6 +289,8 @@ export type PoLineRow = {
   taxRatePercent: number | null
   /** Short label for the rate (e.g. "REDUCED 5%"). Null when no per-line rate. */
   taxRateName: string | null
+  /** "Coming later", noted from the handheld scanner; only while something is outstanding. Set by getPurchaseOrder. */
+  comingLater?: { note: string | null; at: string; by: string } | null
 }
 
 export type PoRow = {
@@ -897,6 +901,26 @@ async function latestBillPaymentSyncRows(
   return out
 }
 
+/** The scanner's "coming later" notes of an order's lines that still have something outstanding. */
+async function loadComingLaterForDetail(
+  poStatus: string,
+  lines: ReadonlyArray<{ id: string; qty: Prisma.Decimal; qtyReceived: Prisma.Decimal }>,
+): Promise<Map<string, NonNullable<PoLineRow['comingLater']>>> {
+  const notes = await loadCurrentShortNotes(db, lines.map((line) => line.id))
+  if (notes.size === 0) return new Map()
+  const noted = lines.filter((line) => notes.has(line.id))
+  const [outstanding, users] = await Promise.all([
+    loadPurchaseOrderLineOutstandingQty(db, noted.map((line) => ({ id: line.id, qty: line.qty, qtyReceived: line.qtyReceived, poStatus }))),
+    db.user.findMany({ where: { id: { in: [...new Set([...notes.values()].map((note) => note.createdById))] } }, select: { id: true, name: true } }),
+  ])
+  const names = new Map(users.map((user) => [user.id, user.name]))
+  return new Map(noted.flatMap((line) => {
+    if (!hasPoOutstandingQty(requirePoLineOutstandingQty(outstanding, line.id))) return []
+    const note = notes.get(line.id)!
+    return [[line.id, { note: note.note, at: note.createdAt.toISOString(), by: names.get(note.createdById) ?? 'a former user' }] as const]
+  }))
+}
+
 export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
   // o3d-512h round 3 — see getPurchaseOrders: an unscoped read by id was the
   // cross-supplier leak. SUPPLIER holds no 'purchasing'.
@@ -1125,9 +1149,11 @@ export async function getPurchaseOrder(id: string): Promise<PoDetail | null> {
     }
   })
 
+  const comingLater = await loadComingLaterForDetail(po.status, po.lines)
   const mappedLines = po.lines.map((line) => mapLine(line, po.expectedDelivery)).map((line) => {
     return {
       ...line,
+      comingLater: comingLater.get(line.id) ?? null,
       grossUnitCostBase: grossUnitCostBaseByLine.get(line.id)?.toNumber() ?? line.unitCostBase,
       qtyBilled: qtyBilledByLine.get(line.id) ?? 0,
     }
