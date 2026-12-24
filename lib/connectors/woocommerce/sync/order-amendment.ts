@@ -310,7 +310,7 @@ export type AmendmentDeps = {
   /** `unreadable`: the warehouse could not be read (a transient failure), as opposed to it saying the order is closed. */
   warehouseGate(orderId: string): Promise<{ ok: true; externalOrderId: string | null } | { ok: false; externalOrderId: string | null; unreadable?: boolean }>
   warehouseLink(orderId: string): Promise<{ connector: string; externalOrderId: string; externalOrderNumber: string | null } | null>
-  createRefund(orderId: string, lines: RefundRequestLine[], reason: string, caps: RefundQtyCap[]): Promise<{ success: boolean; error?: string }>
+  createRefund(orderId: string, lines: RefundRequestLine[], reason: string, caps: RefundQtyCap[]): Promise<{ success: boolean; error?: string; warning?: string }>
   raiseTask(task: Parameters<typeof raiseWmsOperatorTask>[1]): Promise<boolean>
   log(entry: { orderId: string; level: 'INFO' | 'WARNING'; action: string; description: string; metadata?: Record<string, unknown> }): Promise<void>
 }
@@ -650,7 +650,8 @@ export async function applyWcOrderAmendment(orderId: string, wcOrder: WcFullOrde
         }
         refundedLines = lines.length
         refundRecorded = true
-        await deps.log({ orderId, level: 'INFO', action: 'wc_order_amendment_refunded', description: `A paid order was reduced in WooCommerce. IMS recorded the reduction through the refund path (${lines.map((l) => `${l.qty} unit(s)`).join(', ')}); the paid amount was not edited.`, metadata: { lines: toRefund } })
+        // The refund records no return warehouse, so no goods are booked back; a warning (accounting not handed off) still has to reach the order.
+        await deps.log({ orderId, level: result.warning ? 'WARNING' : 'INFO', action: 'wc_order_amendment_refunded', description: `A paid order was reduced in WooCommerce. IMS recorded the reduction through the refund path (${lines.map((l) => `${l.qty} unit(s)`).join(', ')}); the paid amount was not edited.${result.warning ? ` Warning: ${result.warning}` : ''}`, metadata: { lines: toRefund } })
       }
 
       let taskRaised = false

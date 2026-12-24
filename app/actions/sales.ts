@@ -3988,6 +3988,8 @@ export async function createRefund(
   error?: string
   warning?: string
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
+  /** Stock this refund booked itself, and whether booking it FAILED (the goods are then not in stock). Absent on a replay. */
+  returnStock?: { bookedUnits: number; notBooked: boolean }
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
@@ -4443,6 +4445,8 @@ export async function createRefund(
     return {
       success: true,
       warning: [accountingWarning, exchangeWarning].filter(Boolean).join('; ') || undefined,
+      // What happened to the goods, for callers that report it. Absent for a replay, which booked nothing itself and does not know.
+      ...(refundResult.replayed ? {} : { returnStock: { bookedUnits: refundResult.returnedRows.reduce((sum, row) => sum + Number(row.qty), 0), notBooked: refundResult.returnStockNotBooked === true } }),
       recordedNetForeign: Math.round(refundResult.createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) * 10000) / 10000,
       ...(exchangeDone ? { exchange: { lineCount: exchangeDone.lineCount, replacementGrossForeign: exchangeDone.replacementGross } } : {}),
     }

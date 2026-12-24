@@ -54,6 +54,17 @@ test('a reduction on a PAID order goes through the refund path: 2 unshipped unit
   assert.equal(calls.tasks.length, 0, 'the refund path raises its own warehouse note; no second task')
 })
 
+test('a warning from the refund reaches the order log', async () => {
+  const logged: Array<{ level: string; description: string }> = []
+  const { d } = deps(facts(), {
+    createRefund: async () => ({ success: true, warning: 'accounting was not queued' }),
+    log: async (e) => { if (e.action === 'wc_order_amendment_refunded') logged.push(e) },
+  })
+  await applyWcOrderAmendment('o1', wc(3), diffs, 'fp', d)
+  assert.equal(logged[0]?.level, 'WARNING')
+  assert.match(logged[0]?.description ?? '', /Warning: accounting was not queued/)
+})
+
 test('a line WooCommerce removed entirely is refunded in full (unshipped units)', async () => {
   const { d, calls } = deps(facts())
   await applyWcOrderAmendment('o1', wc(null), [{ field: 'LINE_REMOVED', label: 'x', woocommerce: 'not on the order', ims: '5 x RED' }], 'fp', d)

@@ -520,6 +520,8 @@ export type CreateSalesOrderRefundResult =
       accountingSyncs: RefundAccountingSyncRequest[]
       accountingWarning?: string
       returnedRows: Array<{ productId: string; sku: string; qty: number }>
+      /** A restock-at-once refund whose stock could not be booked: the goods are NOT in stock until the accounting retry books them. */
+      returnStockNotBooked?: boolean
       /** True when this is an idempotent replay of an already-recorded refund (duplicate
        *  external delivery), not a newly created one — callers skip one-time side effects. */
       replayed?: boolean
@@ -6649,6 +6651,7 @@ export async function createSalesOrderRefund(
   let accountingSyncs: RefundAccountingSyncRequest[] = []
   let accountingWarning: string | undefined
   let returnedRows = txResult.returnedRows
+  let returnStockNotBooked = false
   if ((txResult.so.revenueDeferredDate || txResult.costedShipmentsOnlyStaging) && input.accountingSettings) {
     try {
       // ---------------------------------------------------------------------------------------
@@ -6818,8 +6821,9 @@ export async function createSalesOrderRefund(
       // bcz9.4: the COGS subledger row is recorded later, atomically with queuing the
       // COGS_REVERSAL sync (queueRefundAccountingActions), not here at staging.
     } catch (error) {
+      returnStockNotBooked = Boolean(txResult.restockWarehouseId) && !txResult.returnInTransit
       accountingWarning = error instanceof LateRestockArrivalError ? error.message : accountingWarningMessage(error)
-      if (txResult.restockWarehouseId && !txResult.returnInTransit && !(error instanceof LateRestockArrivalError)) accountingWarning += ' The returned stock has not been booked either; retrying the refund accounting books it.'
+      if (returnStockNotBooked && !(error instanceof LateRestockArrivalError)) accountingWarning += ' The returned goods are NOT in stock yet: use "Retry Accounting" on the order to book them.'
       await client.salesOrderRefund.update({
         where: { id: txResult.createdRefund.id },
         data: {
@@ -6844,6 +6848,7 @@ export async function createSalesOrderRefund(
     accountingSyncs,
     accountingWarning,
     returnedRows,
+    returnStockNotBooked,
     releaseEligible: txResult.releaseEligible,
     releaseUnmatchedAnomaly: txResult.releaseUnmatchedAnomaly,
   }

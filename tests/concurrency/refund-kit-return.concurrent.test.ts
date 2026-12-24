@@ -1,7 +1,7 @@
 import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified (o3d-yvn8)
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { config } from 'dotenv'
 
 /**
@@ -618,12 +618,38 @@ for (const all of [true, false]) {
       assert.deepEqual(result.returnedRows, [])
       if (all) {
         assert.equal(result.accountingWarning, undefined)
+        assert.equal(result.returnStockNotBooked, false)
         assert.equal(s.debited(result.accountingSyncs, '1200'), 0)
         assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_adopted_returns_inbox' } }), 1)
       } else {
         assert.match(result.accountingWarning ?? '', /count them twice/)
+        assert.equal(result.returnStockNotBooked, true)
         assert.deepEqual(result.accountingSyncs, [])
       }
     })
   })
 }
+
+test('the refund action says that the goods are not in stock when booking them failed, and what it booked when it did not', { skip }, async () => {
+  mock.module('../../lib/domain/sales/post-refund-release.ts', { namedExports: { releaseReservationsAfterRefund: async () => undefined } })
+  mock.module('next/cache', { namedExports: { revalidatePath: () => {}, revalidateTag: () => {}, unstable_cache: (fn: unknown) => fn } })
+  const { createRefund } = await import('../../app/actions/sales.ts')
+  const { INTERNAL_ACTION_BYPASS } = await import('../../lib/internal-action-bypass.ts')
+  for (const failing of [true, false]) {
+    await withOrder({}, async (s) => {
+      // The action fences the credit note's VAT, so the order's line names a tax rate.
+      const taxRate = await s.db.taxRate.create({ data: { name: `KIT-ZERO-${randomUUID().slice(0, 8)}`, rate: new s.rig.Prisma.Decimal(0), accountingTaxType: 'ZERORATEDOUTPUT', reverseCharge: false }, select: { id: true } })
+      await s.db.salesOrderLine.update({ where: { id: s.kitLineId }, data: { taxRateId: taxRate.id } })
+      const act = () => createRefund(s.orderId, [{ lineId: s.kitLineId, productId: s.kitId, description: 'kit test', qty: KITS, totalBase: KITS * 10, lineKind: 'sale' }],
+        'Customer return', s.returnsId, { internalBypassToken: INTERNAL_ACTION_BYPASS, externalRefundId: Math.floor(Math.random() * 1_000_000_000) })
+      let result!: Awaited<ReturnType<typeof createRefund>>
+      if (failing) await failingOnce(s, async () => { result = await act() })
+      else result = await act()
+      assert.equal(result.success, true, result.error)
+      assert.deepEqual(result.returnStock, { bookedUnits: failing ? 0 : 9, notBooked: failing })
+      if (failing) assert.match(result.warning ?? '', /NOT in stock yet: use "Retry Accounting"/)
+      await s.db.salesOrderLine.update({ where: { id: s.kitLineId }, data: { taxRateId: null } })
+      await s.db.taxRate.delete({ where: { id: taxRate.id } })
+    })
+  }
+})

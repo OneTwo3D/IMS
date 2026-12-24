@@ -49,11 +49,14 @@ export async function resolveReturnReasonId(
 }
 
 /** What the `refund_synced` activity says about stock: what actually happened, not what the sync hoped for. */
-export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean): string {
+export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean, returnStock?: { bookedUnits: number; notBooked: boolean }): string {
   if (!hasQtyRefund) return '(monetary only)'
-  return hasReturnWarehouse
-    ? '(with returned quantity; shipped units were restocked into the default return warehouse, units not yet shipped are not restocked)'
-    : '(with returned quantity; NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed)'
+  if (!hasReturnWarehouse) return '(with returned quantity; NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed)'
+  if (returnStock?.notBooked) return '(with returned quantity; the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order)'
+  if (!returnStock) return '(with returned quantity; check the order for the stock it booked)'
+  return returnStock.bookedUnits > 0
+    ? `(with returned quantity; ${returnStock.bookedUnits} shipped unit(s) were restocked into the default return warehouse, units not yet shipped are not restocked)`
+    : '(with returned quantity; this refund booked no stock: the units are in transit, were already restocked by the warehouse, or had not shipped)'
 }
 
 /**
@@ -1954,9 +1957,9 @@ export async function syncWcRefund(
       entityId: so.id,
       action: 'refund_synced',
       tag: 'sync',
-      level: 'INFO',
-      description: `Synced WC refund for order #${so.externalOrderNumber} — ${refundAmountForeign.toFixed(2)} ${refundSyncedNote(hasQtyRefund, returnWarehouseId !== undefined)}`,
-      metadata: { externalRefundId: wcRefund.id, amount: refundAmountForeign, hasQtyRefund, returnWarehouseResolved: returnWarehouseId !== undefined },
+      level: result.returnStock?.notBooked ? 'WARNING' : 'INFO',
+      description: `Synced WC refund for order #${so.externalOrderNumber} — ${refundAmountForeign.toFixed(2)} ${refundSyncedNote(hasQtyRefund, returnWarehouseId !== undefined, result.returnStock)}${result.warning ? ` Warning: ${result.warning}` : ''}`,
+      metadata: { externalRefundId: wcRefund.id, amount: refundAmountForeign, hasQtyRefund, returnWarehouseResolved: returnWarehouseId !== undefined, ...(result.returnStock ? { returnStock: result.returnStock } : {}) },
       resolveUser: false,
     })
 

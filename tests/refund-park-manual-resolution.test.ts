@@ -104,7 +104,7 @@ const state: {
   taxRates: TaxRateRow[]
   reverseChargeSalesTaxType: string
   createRefundCalls: Array<{ orderId: string; lines: unknown[]; reason: string; returnWarehouseId: unknown; options: { externalRefundId?: number; enforcePerTargetBalances?: boolean } }>
-  createRefundResult: { success: boolean; error?: string }
+  createRefundResult: { success: boolean; error?: string; warning?: string; returnStock?: { bookedUnits: number; notBooked: boolean } }
   parkUpdates: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }>
   activity: Array<Record<string, unknown>>
   syncRefundsCalls: number
@@ -292,7 +292,7 @@ test.beforeEach(() => {
   state.taxRates = TAX_RATES.map((taxRate) => ({ ...taxRate }))
   state.reverseChargeSalesTaxType = ''
   state.createRefundCalls = []
-  state.createRefundResult = { success: true }
+  state.createRefundResult = { success: true, returnStock: { bookedUnits: 2, notBooked: false } }
   state.parkUpdates = []
   state.activity = []
   state.syncRefundsCalls = 0
@@ -400,6 +400,15 @@ test('recording an ITEMISED park brings its units back into stock (o3d-w00 Codex
   assert.equal(logged?.metadata?.restockedUnits, 2)
   assert.equal(logged?.metadata?.returnWarehouseId, 'return-wh')
   assert.match(String(logged?.description), /2 unit\(s\) were returned to stock/)
+})
+
+test('recording a park whose stock could not be booked does not say the units were returned to stock', async () => {
+  state.park = { ...ITEMISED_PARK }
+  state.createRefundResult = { success: true, warning: 'staging failed', returnStock: { bookedUnits: 0, notBooked: true } }
+  assert.equal((await recordRefundParkManually('park-1', SETTLING_ALLOCATION, 'WC refund 7101')).success, true)
+  const logged = state.activity[0] as { description?: string }
+  assert.match(String(logged?.description), /NOT in stock yet.*Retry Accounting.*Warning: staging failed/)
+  assert.doesNotMatch(String(logged?.description), /returned to stock/)
 })
 
 test('units on a line nobody credited ARE returned (o3d-w00 Codex r8 #2)', async () => {
