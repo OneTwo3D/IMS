@@ -11,10 +11,11 @@ import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '..
 import { classify, type ChangeEvidence, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
-  BASE_CURRENCY, discountSourcesOf, identityOf, instantOf, legacyDutySkip, quoteInputFromWcOrder, saleRunsAt, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
+  BASE_CURRENCY, discountSourcesOf, identityOf, instantOf, legacyDutySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
   type DiscountSources, type ReplayCatalogue, type ReplayMode, type WcOrderFacts, type WooParts,
 } from './from-wc-order'
 import { regionOf, type Region } from './region'
+import { faultStreak, type FaultKind, type OrderEvent } from './streak'
 import { redactTrace } from './trace-redaction'
 
 /**
@@ -34,6 +35,8 @@ const GIVE_UP_AFTER_MS = 7 * 24 * 60 * 60 * 1000
 
 export type ComparisonKind = 'LIVE' | 'REPLAY'
 export type OrderRef = { salesOrderId: string; externalOrderId: string; orderCreatedAt: string }
+/** `replayed`: the order has a REPLAY row. */
+export type OlderOrderRef = OrderRef & { replayed: boolean }
 export type OrderSelection = { from: Date; to: Date; regions: Region[] }
 
 export type ComparisonRow = {
@@ -53,7 +56,7 @@ export type PriceInForce = { regularPrice: string | null; salePrice: string | nu
 export type ComparisonPorts = {
   /** The setting or key a run of this kind cannot do without, by name, or null. Asked before anything else. */
   missingSetting: (kind: ComparisonKind) => Promise<string | null>
-  /** LIVE only: states when the comparison was first on, where nothing states it yet; never overwrites. False where what is stated cannot be read. */
+  /** LIVE only: states when the comparison was first on, where nothing states it yet; never overwrites. False where what is stated is no date or lies ahead. */
   startLiveComparison: (now: Date) => Promise<boolean>
   /** LIVE only: a row per product whose GBP regular or sale price differs from its latest one. */
   recordPriceObservations: (now: Date) => Promise<void>
@@ -71,7 +74,7 @@ export type ComparisonPorts = {
   /** WooCommerce orders not yet compared LIVE, oldest first. */
   pendingOrders: (limit: number) => Promise<OrderRef[]>
   /** Orders of the selection without those of `tried`; never compared first, then the longest ago compared. */
-  olderOrders: (selection: OrderSelection, limit: number, tried: string[]) => Promise<OrderRef[]>
+  olderOrders: (selection: OrderSelection, limit: number, tried: string[]) => Promise<OlderOrderRef[]>
   /** `code` is a word, never a message. 'not_found': the shop's own answer that it has no such order, which is no failed read. */
   readOrder: (externalOrderId: string) => Promise<{ ok: true; order: WcFullOrder } | { ok: false; code: string }>
   /**
@@ -91,12 +94,12 @@ export type ComparisonPorts = {
 }
 
 export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection }
-export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable'
+export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable' | 'provider_unavailable' | 'errors'
 export type ComparisonSummary = {
   compared: number; matched: number; passed: number; failed: number; skipped: number; notCompared: number; errors: number
   /** Of `skipped`: orders given up after seven days. */
   gaveUp: number
-  /** REPLAY: orders read from the shop that are in none of the regions asked for, and whether orders of the selection were left untried. */
+  /** REPLAY: orders read from the shop that are in none of the regions asked for, and whether orders never replayed were left untried. */
   outOfRegion: number; more: boolean
   stopped: StopReason | null; missing?: string
 }
@@ -403,14 +406,13 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   const recorded = quoteInputFromWcOrder(order, catalogue, 'recorded_prices_and_discounts')
   const priced = recorded.skip === null ? runSteps(recorded.input, recorded.overrides, applyLines).lines : null
   const history = await ports.pricesInForce(live.quote.lines.map((line) => line.productId), new Date(createdAt))
-  // The engine given the price in force at the order in place of the live one: same order, currency and rate; a sale only within its dates.
+  // The engine given the price in force at the order in place of the live one: same order, currency and rate, the products as the live quote had them.
+  // The IMS stores no sale dates and the live quote takes a stored sale price as active, so the shop's dates are not applied here either.
   const earlier = runSteps(live.input, {
     ...live.facts,
     products: (live.facts.products ?? []).flatMap((product) => {
       const then = history.get(product.productId)
-      if (!then?.changedSince) return []
-      const onSale = saleRunsAt(catalogue.products[product.productId], Date.parse(createdAt))
-      return [{ ...product, salesPriceBase: then.regularPrice, salePriceBase: onSale ? then.salePrice : null }]
+      return then?.changedSince ? [{ ...product, salesPriceBase: then.regularPrice, salePriceBase: then.salePrice }] : []
     }),
   }, applyLines).lines
   const changed = discountEvidenceOf(ruleChangedSince(facts.marks, live.quote, live.facts.rules, createdAt), discountSourcesOf(order, catalogue), live, createdAt)
@@ -500,8 +502,10 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
 }
 
 type Outcome = ComparisonStatus | 'out_of_region'
+/** What is known of an order when it throws: its record, whether the shop gave all that was asked, and whether it was the save. */
+type Seen = { order?: WcFullOrder; readWell?: boolean; saveThrew?: boolean }
 
-async function compareOrder(ports: ComparisonPorts, run: RunWide, options: ComparisonOptions, ref: OrderRef, seen: { order?: WcFullOrder }): Promise<Outcome> {
+async function compareOrder(ports: ComparisonPorts, run: RunWide, options: ComparisonOptions, ref: OrderRef, seen: Seen): Promise<Outcome> {
   const read = await fromShop(() => ports.readOrder(ref.externalOrderId))
   if (!read.ok) throw new Retried(read.code === 'not_found' ? 'not_found' : 'shop')
   const { order } = read
@@ -521,14 +525,23 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
     catalogue = shop.value
     limitedTaxRates = shop.limitedTaxRates ?? 0
     judged = options.kind === 'LIVE' ? await judgeLive(ports, run, order, catalogue) : await judgeReplay(ports, order, catalogue)
+    seen.readWell = true
   }
   const row = await rowOf(ports, run, options, ref, order, judged, catalogue, limitedTaxRates)
-  await ports.save(row)
+  try {
+    await ports.save(row)
+  } catch (error) {
+    seen.saveThrew = true
+    throw error
+  }
   return row.status
 }
 
-/** The words of an order's own state, for which it is given up once it is old; never a fault of the run, the key or a read. */
-const OWN_STATE: ReadonlySet<string> = new Set(['provider', 'business_id', 'balances', 'not_found', 'error'])
+/**
+ * The words for which an old order is given up: its own state, and a failed shop read where another order was read well in the same run
+ * (`shop_read`, decided at the end of the run). Never a fault of the run, the key or a settings read.
+ */
+const OWN_STATE: ReadonlySet<string> = new Set(['provider', 'business_id', 'balances', 'not_found', 'error', 'shop_read'])
 
 /**
  * The row of a LIVE order that is given up: nothing was compared. Null where it is not to be given up. `order` is absent where the shop's record
@@ -555,7 +568,13 @@ function givenUp(options: ComparisonOptions, ref: OrderRef, order: WcFullOrder |
   }
 }
 
-const SHOP_FAILURES_TO_STOP = 3
+const STOPPED_BY: Record<FaultKind, StopReason> = { shop: 'shop_unreadable', provider: 'provider_unavailable', errors: 'errors' }
+
+/** What an order that was not judged adds to the faults in a row. */
+function eventOf(reason: Retried['reason'] | null, saveFailed: boolean): OrderEvent {
+  if (saveFailed || reason === null) return 'errors'
+  return reason === 'shop' || reason === 'provider' ? reason : 'neutral'
+}
 
 export async function runCartComparison(ports: ComparisonPorts, options: ComparisonOptions): Promise<ComparisonSummary> {
   const summary: ComparisonSummary = {
@@ -582,52 +601,82 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   const run: RunWide = { ...shop, surcharges: await ports.imsSurcharges(), tradeRoles: await ports.tradeRoles() }
 
   const tried: string[] = []
-  async function* queue() {
+  let pendingRead = false
+  const nextBatch = async (): Promise<OrderRef[]> => {
     if (live) {
-      yield* await ports.pendingOrders(Math.min(MAX_PENDING, PENDING_PER_CAP * cap))
-      return
+      if (pendingRead) return []
+      pendingRead = true
+      return ports.pendingOrders(Math.min(MAX_PENDING, PENDING_PER_CAP * cap))
     }
     // Page on: an order outside the regions saves no row and would otherwise come first for ever.
-    while (tried.length < MAX_REPLAY_READS) {
-      const batch = await ports.olderOrders(selection!, Math.min(MAX_ORDERS_PER_RUN, MAX_REPLAY_READS - tried.length), [...tried])
-      if (batch.length === 0) return
-      yield* batch
-    }
+    if (tried.length >= MAX_REPLAY_READS) return []
+    return ports.olderOrders(selection!, Math.min(MAX_ORDERS_PER_RUN, MAX_REPLAY_READS - tried.length), [...tried])
   }
 
-  let shopFailures = 0
-  for await (const ref of queue()) {
-    if (summary.compared + summary.skipped >= cap) break
+  const streak = faultStreak()
+  const shopFailed: { ref: OrderRef; order?: WcFullOrder }[] = []
+  let oneReadWell = false
+  let batch: OrderRef[] = []
+  let probe = false
+  while (!summary.stopped && summary.compared + summary.skipped < cap) {
+    if (batch.length === 0) batch = [...(await nextBatch())]
+    if (batch.length === 0) break
+    const ref = probe ? batch.pop()! : batch.shift()!
     tried.push(ref.salesOrderId)
-    const seen: { order?: WcFullOrder } = {}
+    const seen: Seen = {}
+    let event: OrderEvent
     try {
       const outcome = await compareOrder(ports, run, options, ref, seen)
-      if (outcome === 'out_of_region') {
-        summary.outOfRegion++
-        continue
-      }
-      shopFailures = 0
-      if (outcome === 'SKIPPED') summary.skipped++
+      if (outcome === 'out_of_region') summary.outOfRegion++
+      else if (outcome === 'SKIPPED') summary.skipped++
       else {
         summary.compared++
         summary[outcome === 'MATCH' ? 'matched' : outcome === 'FAIL' ? 'failed' : 'passed']++
       }
+      event = outcome === 'out_of_region' || outcome === 'SKIPPED' ? 'skipped' : 'compared'
     } catch (error) {
       const reason = error instanceof Retried ? error.reason : null
-      // An error that is no retry says nothing of the shop: the count of its failures is left as it is.
-      if (reason) shopFailures = reason === 'shop' ? shopFailures + 1 : 0
-      const row = givenUp(options, ref, seen.order, reason ?? 'error')
+      // A verdict at hand is not turned into a give-up because it could not be saved.
+      const row = seen.saveThrew ? null : givenUp(options, ref, seen.order, reason ?? 'error')
       const saved = row !== null && (await ports.save(row).then(() => true, () => false))
       if (saved) {
         summary.skipped++
         summary.gaveUp++
       } else if (reason) summary.notCompared++
       else summary.errors++
+      if (live && reason === 'shop') shopFailed.push({ ref, order: seen.order })
       if (reason && ENDS_THE_RUN.has(reason)) summary.stopped = reason as StopReason
-      if (shopFailures >= SHOP_FAILURES_TO_STOP) summary.stopped = 'shop_unreadable'
-      if (summary.stopped) break
+      event = eventOf(reason, row !== null && !saved)
+    }
+    oneReadWell ||= seen.readWell === true
+    const answer = streak.after(event, batch.length > 0)
+    probe = answer === 'probe'
+    if (answer !== 'go' && answer !== 'probe') summary.stopped ??= STOPPED_BY[answer]
+  }
+
+  // An old order whose shop read failed is given up only where the shop gave another in this run: else it may be the shop that is down.
+  for (const { ref, order } of oneReadWell ? shopFailed : []) {
+    const row = givenUp(options, ref, order, 'shop_read')
+    if (!row) continue
+    summary.notCompared--
+    try {
+      await ports.save(row)
+      summary.skipped++
+      summary.gaveUp++
+    } catch {
+      summary.errors++
     }
   }
-  if (!live) summary.more = (await ports.olderOrders(selection!, 1, [...tried])).length > 0
+
+  if (!live) {
+    try {
+      // Those never replayed come first.
+      const next = (await ports.olderOrders(selection!, 1, [...tried]))[0]
+      summary.more = next !== undefined && !next.replayed
+    } catch {
+      summary.errors++
+      summary.more = true
+    }
+  }
   return summary
 }

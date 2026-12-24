@@ -85,8 +85,15 @@ test('cart comparison in the database', { skip }, async (t) => {
       assert.deepEqual(await ports.pendingOrders(200), [], value)
       assert.equal((await db.setting.findUnique({ where: { key: STARTED } }))?.value, value, 'never overwritten')
     }
-    await setting(STARTED, '2026-12-20')
-    assert.equal(await ports.startLiveComparison(new Date('2026-12-02T00:00:00Z')), true, 'a date set by hand')
+    const now = new Date('2026-12-21T00:00:00Z')
+    for (const value of ['2026-02-30', '2026-13-01T00:00:00Z', '2026-12-20T24:00:00Z', '2062-01-01', '2026-12-22T00:00:00Z']) {
+      await setting(STARTED, value)
+      assert.equal(await ports.startLiveComparison(now), false, value)
+    }
+    for (const value of ['2026-12-20', '2024-02-29', '2026-12-21T01:00:00+01:00', '2026-12-21T00:00:30Z']) {
+      await setting(STARTED, value)
+      assert.equal(await ports.startLiveComparison(now), true, value)
+    }
   })
 
   await t.test('pending orders: WooCommerce links, not linked by hand, created since the start, not yet compared, oldest first', async () => {
@@ -135,6 +142,8 @@ test('cart comparison in the database', { skip }, async (t) => {
     // Replayed ones come last, the longest ago compared first.
     await ports.save(rowOf(us.id, { kind: 'REPLAY', comparedAt: new Date('2026-12-27T00:00:00Z') }))
     assert.deepEqual(await of([]), [de.id, ch.id, unknown.id, us.id, gb.id])
+    const replayed = (await ports.olderOrders({ ...window, regions: [] }, 200, [])).filter((ref) => made.orders.includes(ref.salesOrderId))
+    assert.deepEqual(replayed.map((ref) => ref.replayed), [false, false, false, true, true])
   })
 
   await t.test('a price observation is added only when a price changes, and a first one is no change', async () => {

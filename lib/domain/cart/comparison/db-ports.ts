@@ -46,11 +46,17 @@ function mayBeIn(regions: Region[], shipping: Prisma.JsonValue, billing: Prisma.
 }
 
 // A date, or an instant with its zone: what `Date` would otherwise make of other text is not what was meant.
-const STARTED_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/
+// Two runs at once have clocks a moment apart: the one that did not write the start must not find it ahead of itself.
+const START_CLOCK_SLACK_MS = 60_000
+const STARTED_RE = /^(\d{4}-\d{2}-\d{2})(T([01]\d|2[0-3]):\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/
 
 async function startedAt(client: typeof db): Promise<Date | null> {
   const value = await settingValue(client, CART_COMPARISON_STARTED_AT_KEY)
-  const started = new Date(value && STARTED_RE.test(value) ? value : '')
+  const day = value ? STARTED_RE.exec(value)?.[1] : undefined
+  // `Date` reads 30 February as 2 March: the day has to come back as it was written.
+  const midnight = new Date(day ?? '')
+  if (Number.isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return null
+  const started = new Date(value!)
   return Number.isNaN(started.getTime()) ? null : started
 }
 
@@ -68,7 +74,8 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
     startLiveComparison: async (now) => {
       // Of two runs at once, the first insert stands.
       await client.setting.createMany({ data: [{ key: CART_COMPARISON_STARTED_AT_KEY, value: now.toISOString() }], skipDuplicates: true })
-      return (await startedAt(client)) !== null
+      const started = await startedAt(client)
+      return started !== null && started.getTime() <= now.getTime() + START_CLOCK_SLACK_MS
     },
 
     recordPriceObservations: async (now) => {
@@ -135,7 +142,8 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
       const within = orders.filter((order) => mayBeIn(regions, order.shippingAddress, order.billingAddress))
       // Never replayed first (0), then the longest ago; the sort keeps the order of creation among equals.
       const comparedAt = (order: (typeof within)[number]) => order.cartComparisonResults[0]?.comparedAt.getTime() ?? 0
-      return within.sort((a, b) => comparedAt(a) - comparedAt(b)).slice(0, limit).map(refOf)
+      return within.sort((a, b) => comparedAt(a) - comparedAt(b)).slice(0, limit)
+        .map((order) => ({ ...refOf(order), replayed: order.cartComparisonResults.length > 0 }))
     },
 
     save: async (row) => {

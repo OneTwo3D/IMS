@@ -509,12 +509,6 @@ function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact
   return { ...fact, salesPriceBase: own, salePriceBase: null }
 }
 
-/** Whether the product's sale, as the shop dates it now, ran at the instant. No product: there are no dates to stop it. */
-export function saleRunsAt(product: Pick<ReplayProduct, 'saleFrom' | 'saleTo'> | undefined, at: number): boolean {
-  const [from, to] = [saleInstant(product?.saleFrom ?? null, -Infinity), saleInstant(product?.saleTo ?? null, Infinity)]
-  return from !== null && to !== null && from <= at && at <= to
-}
-
 /** Every amount the order is read from is a number: a blank one is a skip, not a throw. */
 function hasBlankAmount(order: Order): boolean {
   const is = (value: unknown) => typeof value === 'number' || (typeof value === 'string' && DECIMAL_RE.test(value))
