@@ -83,8 +83,8 @@ type Where = 'shop' | 'IMS'
 type Rest = 'dismissed' | 'new' | 'late'
 
 /**
- * 2 units shipped, the other 3 packed, then a refund that returns the 2 shipped units (a shop refund also cancels 2 of the packed
- * ones, so its parcel has to be reopened). `failing`: the refund's second step fails and one of the two units is restocked from the
+ * 2 units shipped, the other 3 packed, then a refund that returns the 2 shipped units (a shop refund of all 5 also cancels the 3
+ * packed ones, so its parcel has to be reopened; an IMS refund of 2 leaves the parcel to be sent). `failing`: the refund's second step fails and one of the two units is restocked from the
  * returns inbox before the retry; the other unit's parcel is dismissed, still new, or not logged yet.
  */
 async function packedParcel(kit: boolean, where: Where, failing: false | Rest) {
@@ -95,7 +95,7 @@ async function packedParcel(kit: boolean, where: Where, failing: false | Rest) {
     await s.batch()
     const packed = await s.draft()
     await s.move(packed, ['PICKING', 'PACKED'])
-    const qty = where === 'shop' ? 4 : 2
+    const qty = where === 'shop' ? 5 : 2
     const how = where === 'shop' ? {} : { inIms: true }
     let refundId: string
     let restParcel: string[] = []
@@ -109,7 +109,7 @@ async function packedParcel(kit: boolean, where: Where, failing: false | Rest) {
       assert.equal((await retryState(s, refundId)).accountingRetryRequired, false)
       assert.equal(await adoptedUnits(s, refundId), s.parts.reduce((sum, part) => sum + part.factor, 0), 'one unit is taken over')
       assert.equal(await refundMovements(s, refundId), s.parts.reduce((sum, part) => sum + part.factor, 0), 'the other is booked in by the refund')
-      assert.deepEqual(await s.netted(), [where === 'shop' ? 2 : 0], 'the returned units cancel no demand, the unshipped ones do')
+      assert.deepEqual(await s.netted(), [where === 'shop' ? 3 : 0], 'the returned units cancel no demand, the unshipped ones do')
       const took = await s.activity('refund_adopted_returns_inbox')
       assert.equal(took.length, 1)
       const each = s.parts.reduce((sum, part) => sum + part.factor, 0)
@@ -135,7 +135,9 @@ async function packedParcel(kit: boolean, where: Where, failing: false | Rest) {
       const { reopenShipmentForRepackAction } = await import('@/app/actions/allocation')
       const reopened = await reopenShipmentForRepackAction(packed)
       assert.equal(reopened.success, true, JSON.stringify(reopened))
-      await s.ship()
+      // What is left of the parcel is a draft again: pack and send it.
+      // Everything unsent was cancelled, so nothing is left of the parcel or to build.
+      assert.equal(await s.db.shipment.count({ where: { orderId: s.orderId, status: { not: 'SHIPPED' } } }), 0)
     } else {
       await s.move(packed, ['SHIPPED'])
     }
@@ -226,7 +228,7 @@ test('two order lines of one product, one adopted unit: each returned unit count
 test('a kit of which only one component arrived: that component is taken over, the other booked in', { skip }, async () => {
   await withOrder({ kit: true }, async (s) => {
     await s.batch()
-    await s.ship(3)
+    await s.ship()
     await s.batch()
     const refundId = await s.refundWaiting(1)
     const [first] = await s.parcel(1)
@@ -236,7 +238,6 @@ test('a kit of which only one component arrived: that component is taken over, t
     const moved = async (productId: string) => Number((await s.db.stockMovement.aggregate({ where: { referenceId: refundId, productId }, _sum: { qty: true } }))._sum.qty ?? 0)
     assert.deepEqual([await moved(c0!.productId), await moved(c1!.productId)], [0, 2])
     assert.deepEqual(await s.netted(), [0], 'the whole kit came back')
-    await s.ship(2)
     await s.batch()
     // Component 0 costs 2: that is what stays for the hand-posted reclass.
     assert.equal(await owedByHand(s), 2)
@@ -262,7 +263,7 @@ function beforeStaging(s: World, between: () => Promise<void>): World['db'] {
 test('one of two units arrives between the refund and its first staging: the refund takes it over at once', { skip }, async () => {
   await withOrder({}, async (s) => {
     await s.batch()
-    await s.ship(3)
+    await s.ship()
     await s.batch()
     const result = await s.request(2, { client: beforeStaging(s, async () => { await s.arrive(1) }) })
     assert.equal(result.success, true, result.success ? '' : result.error)
@@ -274,7 +275,6 @@ test('one of two units arrives between the refund and its first staging: the ref
     await s.db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
     await s.release()
     assert.equal(await adoptedUnits(s, result.createdRefund.id), 1)
-    await s.ship(2)
     await s.batch()
     assert.deepEqual(await books(s), { unearned: 0, allocated: 0, cogs: (5 - 1) * 4 })
     assert.equal(await owedByHand(s), 4)
@@ -282,25 +282,27 @@ test('one of two units arrives between the refund and its first staging: the ref
   })
 })
 
-test('returns in transit, 1 of 2 units arrived before the retry: the return document expects only the rest', { skip }, async () => {
+test('returns in transit: the warehouse cannot book a parcel in while the refund waits, so there is never a partial arrival to finish', { skip }, async () => {
   await withOrder({ transit: true }, async (s) => {
     await s.batch()
-    await s.ship(3)
+    await s.ship()
     await s.batch()
     const refundId = await s.refundWaiting(2)
-    await s.arrive(1)
+    const parcel = await s.parcel(1)
+    await assert.rejects(s.restock(parcel), /awaiting_refund_valuation/)
     await retry(refundId)
+    await s.restock(parcel)
     const lines = await s.db.returnExpectationLine.findMany({ where: { expectation: { refundId } }, select: { qty: true, qtyReceived: true } })
     assert.deepEqual(
       { expected: lines.reduce((sum, l) => sum + Number(l.qty), 0), received: lines.reduce((sum, l) => sum + Number(l.qtyReceived), 0) },
       { expected: 2, received: 1 },
     )
-    assert.equal(await adoptedUnits(s, refundId), 0, 'an in-transit refund receives the arrival against its document instead')
+    assert.equal(await adoptedUnits(s, refundId), 0, 'an in-transit refund receives the arrival against its document')
     await s.arrive(1)
     assert.equal(await s.returnedOnHand(), 2)
-    await s.ship(2)
     await s.batch()
     assert.deepEqual(await books(s), { unearned: 0, allocated: 0, cogs: (5 - 2) * 4 })
+    assert.equal((await s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { accountingRetryRequired: true } })).accountingRetryRequired, false)
     await s.db.setting.update({ where: { key: TRANSIT_SWITCH }, data: { value: 'false' } })
   })
 })
@@ -320,7 +322,7 @@ async function loseDeferral(s: World, data: { paidAt?: null } = {}) {
 test('arrivals before the batch has seen the dispatch: refused with a text that says it finishes by itself, and it does after the batch', { skip }, async () => {
   await withOrder({}, async (s) => {
     await s.batch()
-    await s.ship(3)
+    await s.ship()
     const refundId = await s.refundWaiting(2)
     await s.arrive(1)
     await loseDeferral(s, { paidAt: null })
@@ -345,7 +347,7 @@ test('arrivals before the batch has seen the dispatch: refused with a text that 
 test('arrivals where no batch will change anything: refused with the text that says it cannot be finished in the app', { skip }, async () => {
   await withOrder({}, async (s) => {
     await s.batch()
-    await s.ship(3)
+    await s.ship()
     await s.batch()
     const refundId = await s.refundWaiting(2)
     await s.arrive(1)
