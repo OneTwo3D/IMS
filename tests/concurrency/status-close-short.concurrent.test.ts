@@ -216,6 +216,33 @@ test('a short despatch warns with the two ways to finish the order', { skip }, a
   })
 })
 
+/** Ships line A alone: line B is taken off the draft before it is dispatched, so B stays allocated and unshipped. */
+async function shipOnlyLineA(s: ShopRefundScenario, lineB: string) {
+  const shipmentId = await s.draft()
+  await s.db.shipmentLine.deleteMany({ where: { shipmentId, lineId: lineB } })
+  await s.dispatch(shipmentId)
+}
+
+/** Moves one unit of the line's reservation (of each component) to a second warehouse, with the stock behind it. */
+async function splitOverTwoWarehouses(s: ShopRefundScenario, lineId: string) {
+  const second = await s.db.warehouse.create({ data: { code: `W2${s.orderId.slice(-8)}`, name: `second ${s.orderId}`, availableForSale: true }, select: { id: true } })
+  const rows = await s.db.orderAllocation.findMany({ where: { orderId: s.orderId, lineId } })
+  assert.ok(rows.length > 0, 'the line is allocated')
+  for (const row of rows) {
+    const units = Number(row.qty) / 3
+    const layer = await s.db.costLayer.findFirstOrThrow({ where: { productId: row.productId, warehouseId: row.warehouseId, remainingQty: { gte: units } } })
+    await s.db.costLayer.update({ where: { id: layer.id }, data: { remainingQty: { decrement: units }, receivedQty: { decrement: units } } })
+    await s.db.costLayer.create({ data: { productId: row.productId, warehouseId: second.id, receivedQty: units, remainingQty: units, unitCostBase: layer.unitCostBase } })
+    await s.db.stockLevel.update({ where: { productId_warehouseId: { productId: row.productId, warehouseId: row.warehouseId } }, data: { quantity: { decrement: units }, reservedQty: { decrement: units } } })
+    await s.db.stockLevel.create({ data: { productId: row.productId, warehouseId: second.id, quantity: units, reservedQty: units } })
+    // The amount the batch posted for the row is split with it.
+    const posted = row.allocationBatchAmount == null ? null : Number(row.allocationBatchAmount)
+    const moved = posted == null ? null : Math.round(posted / Number(row.qty) * units * 1e4) / 1e4
+    await s.db.orderAllocation.update({ where: { id: row.id }, data: { qty: { decrement: units }, ...(moved == null ? {} : { allocationBatchAmount: posted! - moved }) } })
+    await s.db.orderAllocation.create({ data: { orderId: row.orderId, lineId: row.lineId, productId: row.productId, warehouseId: second.id, qty: units, allocationBatchAmount: moved, fulfillmentGraphVersion: row.fulfillmentGraphVersion } })
+  }
+}
+
 /**
  * Line A (2 units) ships; line B (3 units) is refunded but the refund's accounting fails. Closing now would trim B's
  * allocation and its posted amount, the retry would relieve nothing and Allocated Inventory would stay at 12.
@@ -225,10 +252,12 @@ for (const kit of [false, true]) {
     test(`a refund waiting for its accounting (${kit ? 'kit' : 'product'}, ${where} refund): Shipped is refused until the retry succeeds`, { skip }, async () => {
       await withShopOrder({ kit, lines: [2, 3] }, async (s) => {
         await s.batch()
-        await s.ship(2)
-        await s.batch()
         const [, lineB] = s.lines
-        const refundId = await s.refundFailingStaging(3, { inIms: where === 'IMS', lines: [{ lineId: lineB!, qty: 3 }] })
+        await shipOnlyLineA(s, lineB!)
+        await s.batch()
+        await splitOverTwoWarehouses(s, lineB!)
+        // Nothing releases B's reservation here: the refund is left exactly as a failed second step leaves it.
+        const refundId = await s.refundWaiting(3, { inIms: where === 'IMS', ...(where === 'IMS' ? { noWarehouse: true } : {}), lines: [{ lineId: lineB!, qty: 3 }] })
         assert.equal((await (await actions()).getSalesOrder(s.orderId))!.refundWaitingAccounting, true)
         const before = await snapshot(s)
 
