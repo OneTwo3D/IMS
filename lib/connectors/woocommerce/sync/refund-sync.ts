@@ -49,15 +49,24 @@ export async function resolveReturnReasonId(
 }
 
 /** What the `refund_synced` activity says about stock: what actually happened, not what the sync hoped for. */
-export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean, returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true }): string {
+export function refundSyncedNote(
+  hasQtyRefund: boolean,
+  hasReturnWarehouse: boolean,
+  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true; cancelledUnits?: number; returnedUnits?: number; alreadyRestocked?: true },
+): string {
   if (!hasQtyRefund) return '(monetary only)'
-  if (!hasReturnWarehouse) return '(with returned quantity; NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed)'
-  if (returnStock?.refusedForArrivals) return '(with returned quantity; this refund did NOT book the returned goods: returned units of the order were restocked after it was recorded, so see the warning before adding any stock)'
-  if (returnStock?.notBooked) return '(with returned quantity; the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order)'
-  if (!returnStock) return '(with returned quantity; check the order for the stock it booked)'
-  return returnStock.bookedUnits > 0
-    ? `(with returned quantity; ${returnStock.bookedUnits} shipped unit(s) were restocked into the default return warehouse, units not yet shipped are not restocked)`
-    : '(with returned quantity; this refund booked no stock: the units are in transit, were already restocked by the warehouse, or had not shipped)'
+  const parts: string[] = []
+  if (returnStock?.cancelledUnits) parts.push(`${returnStock.cancelledUnits} unit(s) had not shipped and were cancelled`)
+  const returned = returnStock?.returnedUnits
+  const nothingReturned = returned === 0
+  if (returnStock?.refusedForArrivals) parts.push('this refund did NOT book the returned goods: returned units of the order were restocked after it was recorded, so see the warning before adding any stock')
+  else if (returnStock?.notBooked) parts.push('the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order')
+  else if (returnStock?.alreadyRestocked) parts.push(`${returned} returned unit(s) were already restocked from the returns inbox`)
+  else if (!nothingReturned && !hasReturnWarehouse) parts.push('NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed')
+  else if (!returnStock) parts.push('check the order for the stock it booked')
+  else if (returnStock.bookedUnits > 0) parts.push(`${returnStock.bookedUnits} shipped unit(s) were restocked into the default return warehouse`)
+  else if (!nothingReturned) parts.push('this refund booked no stock for the returned units yet: check the order')
+  return `(with returned quantity${parts.length ? `; ${parts.join('; ')}` : ''})`
 }
 
 /**
@@ -1950,7 +1959,8 @@ export async function syncWcRefund(
     }
     // A refund with returned quantities and NO active default return warehouse restocked nothing and reversed no shipped COGS (refund-service
     // does both only with a warehouse). Say so on the order and raise ONE task per refund, so a person books the units in by hand.
-    if (hasQtyRefund && returnWarehouseId === undefined) {
+    // Nothing to raise where every unit was cancelled before shipping, or the returns inbox had already restocked what came back.
+    if (hasQtyRefund && returnWarehouseId === undefined && result.returnStock?.returnedUnits !== 0 && !result.returnStock?.alreadyRestocked) {
       await recordRefundWithoutReturnWarehouse({ client, writeActivity, orderId: so.id, orderNumber: so.externalOrderNumber, externalOrderId, wcRefundId: wcRefund.id, amount: refundAmountForeign.toFixed(2) })
     }
     await writeActivity({

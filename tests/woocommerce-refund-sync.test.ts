@@ -177,6 +177,8 @@ function makeOrder(input: {
 }
 
 function makeDependencies(options: {
+  /** What the refund says became of the units. */
+  unitSplit?: { cancelledUnits: number; returnedUnits: number; alreadyRestocked?: true }
   alwaysMissExistingRefund?: boolean
   /** No active default return warehouse is configured: the warehouse lookup finds nothing. */
   noReturnWarehouse?: boolean
@@ -366,7 +368,7 @@ function makeDependencies(options: {
       }
       refunds.push({ id: `refund-${refunds.length + 1}`, externalRefundId: createOptions?.externalRefundId ?? 0, orderId: 'so-1' })
       // A fresh refund always says what it booked (createRefund leaves it out only on a replay).
-      return { success: true, returnStock: { bookedUnits: _returnWarehouseId ? 1 : 0, notBooked: false } }
+      return { success: true, returnStock: { bookedUnits: _returnWarehouseId && !options.unitSplit ? 1 : 0, notBooked: false, ...options.unitSplit } }
     },
     async logActivity(input) {
       activityLogs.push(input)
@@ -418,6 +420,21 @@ test('a refund with quantities and NO return warehouse still applies, but warns,
   assert.equal(state.raisedTasks.length, 1)
   assert.equal(state.raisedTasks[0]!.reason, 'REFUND_NO_RETURN_WAREHOUSE')
   assert.equal(state.createRefundOptionsSeen.length, 1)
+})
+
+test('no return warehouse task where every unit was cancelled before shipping, or the returns inbox had already restocked what came back', async () => {
+  for (const [unitSplit, note] of [
+    [{ cancelledUnits: 1, returnedUnits: 0 }, /1 unit\(s\) had not shipped and were cancelled\)/],
+    [{ cancelledUnits: 0, returnedUnits: 1, alreadyRestocked: true as const }, /1 returned unit\(s\) were already restocked from the returns inbox/],
+  ] as const) {
+    const state = makeDependencies({ noReturnWarehouse: true, unitSplit })
+    await syncWcRefund(1001, makeRefund(), state.dependencies)
+    const actions = state.activityLogs as Array<{ action: string; description: string }>
+    assert.deepEqual(actions.map((a) => a.action), ['refund_synced'])
+    assert.match(actions[0]!.description, note)
+    assert.doesNotMatch(actions[0]!.description, /NO default return warehouse/)
+    assert.equal(state.raisedTasks.length, 0)
+  }
 })
 
 test('with a return warehouse the same refund raises no task and the activity says the shipped units were restocked into it', async () => {

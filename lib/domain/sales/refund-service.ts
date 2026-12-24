@@ -506,6 +506,22 @@ class ReturnExchangeRefusedError extends Error {
   }
 }
 
+/** `cancelledUnits` had not shipped; `returnedUnits` came back, or are booked as coming back; `alreadyRestocked`: the returns inbox had booked those into stock. */
+export type RefundUnitSplit = { cancelledUnits: number; returnedUnits: number; alreadyRestocked?: true }
+
+function refundUnitSplit(refundLines: readonly RefundRequestLine[], bookedUnshipped: readonly number[], adopted: boolean): RefundUnitSplit {
+  let cancelledUnits = 0
+  let returnedUnits = 0
+  for (const [index, line] of refundLines.entries()) {
+    if (!line.productId || line.qty <= 0 || (line.lineKind ?? 'sale') !== 'sale') continue
+    const cancelled = bookedUnshipped[index] ?? 0
+    cancelledUnits += cancelled
+    returnedUnits += line.qty - cancelled
+  }
+  const round = (value: number) => Math.max(0, Math.round(value * 1e4) / 1e4)
+  return { cancelledUnits: round(cancelledUnits), returnedUnits: round(returnedUnits), ...(adopted && returnedUnits > 0 ? { alreadyRestocked: true as const } : {}) }
+}
+
 export type CreateSalesOrderRefundResult =
   | { success: false; error: string; conflict?: RefundCreationConflict; quarantine?: true }
   | {
@@ -531,6 +547,8 @@ export type CreateSalesOrderRefundResult =
       returnStockNotBooked?: boolean
       /** The stock was not booked because returned units were restocked after the refund was recorded: "Retry Accounting" alone does not help. */
       returnStockRefusedForArrivals?: true
+      /** What became of the refunded product units, in order-line units. Absent on a replay. */
+      unitSplit?: RefundUnitSplit
       /** A retry staged this refund before its own first attempt could: that retry owns the accounting flag and booked the stock. */
       stagedElsewhere?: true
       /** True when this is an idempotent replay of an already-recorded refund (duplicate
@@ -1975,7 +1993,7 @@ async function loggedReturnUnitsByRefundLine(
   const perLine: Array<{ index: number; qty: number; requirements: Array<{ productId: string; factor: number }> }> = []
   for (const [index, refundLine] of wanted) {
     const sourceLine = refundLine.lineId
-      ? order?.lines.find((line) => line.id === refundLine.lineId)
+      ? order?.lines?.find((line) => line.id === refundLine.lineId)
       : sortLinesForRefundLine((order?.lines ?? []).filter((line) => line.productId === refundLine.productId), refundLine)[0]
     const requirements = sourceLine?.productId ? await readLineRequirements(tx, sourceLine) : null
     const positive = (requirements ?? []).map((r) => ({ productId: r.productId, factor: r.factor.toNumber() })).filter((r) => r.factor > 0)
@@ -6878,6 +6896,7 @@ export async function createSalesOrderRefund(
       fallbackReturnRows,
       restockWarehouseId,
       returnInTransit,
+      unitSplit: refundUnitSplit(refundLines, bookedUnshipped, inboxAdoptions.length > 0),
       costedShipmentsOnlyStaging,
       returnedRows,
     }
@@ -7148,6 +7167,7 @@ export async function createSalesOrderRefund(
     returnedRows,
     returnStockNotBooked,
     ...(returnStockRefusedForArrivals ? { returnStockRefusedForArrivals: true as const } : {}),
+    unitSplit: txResult.unitSplit,
     ...(stagedElsewhere ? { stagedElsewhere: true as const } : {}),
     releaseEligible: txResult.releaseEligible,
     releaseUnmatchedAnomaly: txResult.releaseUnmatchedAnomaly,
