@@ -14,6 +14,7 @@
 
 import { createHmac, randomBytes } from 'node:crypto'
 
+import { decodeHtmlEntities } from '@/lib/products/category-name'
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
 import { getSettingValues } from '@/lib/settings-store'
 import type { WooGetPort } from '@/lib/reconciliation-pack/woo-source'
@@ -25,7 +26,13 @@ export { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH }
 
 const READ_TIMEOUT_MS = 15_000
 
-export type ReferenceRead<T> = { ok: true; value: T } | { ok: false; code: 'not_configured' | 'unreachable' | 'unauthorised' | 'unreadable' | 'helper_too_old' }
+/**
+ * The one vocabulary of failures of the reads in this file. The helper reads give it as `code`; the REST reads, which only learn from their
+ * port that a request failed, give `unreachable` or `unreadable` as `reason` (the coupon read with the position of the code, `unreadable:2`).
+ */
+export type ReferenceFailure = 'not_configured' | 'unreachable' | 'unauthorised' | 'unreadable' | 'helper_too_old'
+export type ReferenceRead<T> = { ok: true; value: T } | { ok: false; code: ReferenceFailure }
+type RestFailure = Extract<ReferenceFailure, 'unreachable' | 'unreadable'>
 
 export type CartReferenceDeps = {
   /** Test seam: the fetch seam itself. */
@@ -171,11 +178,14 @@ function reduceCoupon(raw: unknown, code: string): Record<string, unknown> | nul
   const row = record(raw)
   // A missing field is never read as "no restriction".
   if (!row || !COUPON_FIELDS.every((field) => Object.hasOwn(row, field))) return null
-  if (typeof row.code !== 'string' || row.code.trim().toLowerCase() !== code.trim().toLowerCase()) return null
-  if (!Array.isArray(row.email_restrictions) || !Array.isArray(row.meta_data)) return null
+  // WordPress stores some characters of a code as HTML entities.
+  if (typeof row.code !== 'string' || decodeHtmlEntities(row.code).trim().toLowerCase() !== code.trim().toLowerCase()) return null
+  // PHP writes a list with a gap in its keys as an object.
+  const restrictions = Array.isArray(row.email_restrictions) ? row.email_restrictions : record(row.email_restrictions)
+  if (!restrictions || !Array.isArray(row.meta_data)) return null
   const out: Record<string, unknown> = {}
   for (const field of COUPON_FIELDS) if (field !== 'code' && field !== 'email_restrictions' && field !== 'meta_data') out[field] = row[field]
-  out.email_restricted = row.email_restrictions.length > 0
+  out.email_restricted = Object.values(restrictions).length > 0
   out.meta_data = row.meta_data.flatMap((entry) => {
     const meta = record(entry)
     return meta?.key === COUPON_CURRENCY_META ? [{ key: COUPON_CURRENCY_META, value: meta.value }] : []
@@ -186,29 +196,40 @@ function reduceCoupon(raw: unknown, code: string): Record<string, unknown> | nul
 /**
  * One request per code. `value[i]` belongs to `codes[i]`: null when the shop has no published coupon of that code, else the REST fields of
  * COUPON_FIELDS without `code`, with `email_restricted: boolean` in place of `email_restrictions` and only the currency entry in
- * `meta_data`. `used_by` is never asked for.
+ * `meta_data`. `used_by` is never asked for. All or nothing: the first code that cannot be read fails the call, and the reason names its
+ * position (`unreachable:0`, `unreadable:2`), never the code.
  */
 export async function readWooCoupons(port: WooGetPort, codes: string[]): Promise<{ ok: true; value: unknown[] } | { ok: false; reason: string }> {
   const value: unknown[] = []
-  for (const code of codes) {
+  for (const [index, code] of codes.entries()) {
+    const failed = (failure: RestFailure) => ({ ok: false, reason: `${failure}:${index}` }) as const
     // A blank `code` is no filter to WooCommerce: it would answer with every coupon.
     if (code.trim() === '') { value.push(null); continue }
-    if (!WOO_CODE_VALUE_RE.test(code)) return { ok: false, reason: 'code_unsendable' }
-    const page = await port.get('coupons', { code, _fields: COUPON_FIELDS.join(',') })
-    if (!page.ok || page.status !== 200) return { ok: false, reason: 'read_failed' }
-    if (!Array.isArray(page.body) || page.body.length > 1) return { ok: false, reason: 'unreadable' }
+    if (!WOO_CODE_VALUE_RE.test(code)) return failed('unreadable')
+    let page: Awaited<ReturnType<WooGetPort['get']>>
+    try {
+      page = await port.get('coupons', { code, _fields: COUPON_FIELDS.join(',') })
+    } catch {
+      return failed('unreachable')
+    }
+    if (!page.ok || page.status !== 200) return failed('unreachable')
+    if (!Array.isArray(page.body) || page.body.length > 1) return failed('unreadable')
     if (page.body.length === 0) { value.push(null); continue }
     const coupon = reduceCoupon(page.body[0], code)
-    if (!coupon) return { ok: false, reason: 'unreadable' }
+    if (!coupon) return failed('unreadable')
     value.push(coupon)
   }
   return { ok: true, value }
 }
 
+/**
+ * One `free_shipping` method of one zone. Zone 0 (the rest of the world) carries `zoneOrder` 0, but WooCommerce tries it last, after every
+ * other zone: do not sort by `zoneOrder` alone.
+ */
 export type WooFreeShippingRow = { zoneId: string; zoneOrder: number; locations: { type: string; code: string }[]; id: string; title: string; enabled: boolean; requires: string; minAmount: string | null; ignoreDiscounts: boolean }
 
 class Refused extends Error {
-  constructor(readonly reason: 'read_failed' | 'unreadable') { super(reason) }
+  constructor(readonly reason: RestFailure) { super(reason) }
 }
 
 function whole(value: unknown): number {
@@ -230,14 +251,14 @@ function object(value: unknown): Record<string, unknown> {
 /** A shipping zone list: not paged by WooCommerce, so one request gives all of it. */
 async function zoneList(port: WooGetPort, path: 'shipping/zones' | `shipping/zones/${number}/${'locations' | 'methods'}`, fields: string): Promise<unknown[]> {
   const page = await port.get(path, { _fields: fields })
-  if (!page.ok || page.status !== 200) throw new Refused('read_failed')
+  if (!page.ok || page.status !== 200) throw new Refused('unreachable')
   if (!Array.isArray(page.body)) throw new Refused('unreadable')
   return page.body
 }
 
-/** A method setting's value; undefined when the method has no such setting. A method with no settings at all has `[]`. */
+/** A method setting's value; undefined when the method has no such setting. A method with no settings stored has `[]` or `{}`; a missing field is unreadable. */
 function methodSetting(settings: unknown, name: string): string | undefined {
-  if (settings === undefined || (Array.isArray(settings) && settings.length === 0)) return undefined
+  if (Array.isArray(settings) && settings.length === 0) return undefined
   const setting = object(settings)[name]
   return setting === undefined ? undefined : text(object(setting).value)
 }
@@ -278,7 +299,7 @@ export async function readWooFreeShippingMethods(port: WooGetPort): Promise<{ ok
     }
     return { ok: true, value: rows }
   } catch (error) {
-    return { ok: false, reason: error instanceof Refused ? error.reason : 'read_failed' }
+    return { ok: false, reason: error instanceof Refused ? error.reason : 'unreachable' }
   }
 }
 

@@ -80,7 +80,7 @@ The step that offers free shipping is not written yet, and nothing reads the set
 
 - The minimum is GBP. Method 127 is met by 30 GBP of goods **or** a coupon, discounts ignored. Methods 152 and 153 need a coupon; their `minAmount` is what the shop stores and is not used.
 - The World zone holds the six continents apart from Antarctica, so it is entered as `*`.
-- Method 160 (UK, "Add-on Order") is switched off in the shop and is not entered. Method 156 (the shop's zone 0, the rest of the world outside those continents) is not entered either.
+- Method 160 (UK, "Add-on Order") is switched off in the shop and is not entered. Method 156 (the shop's zone 0, the rest of the world) is not entered either: the World zone covers all six inhabited continents, so no normal order reaches zone 0. It is enabled in the shop, so a check of the setting against the shop has to exempt zone 0.
 - The switch of a method is the one the REST API reports. The currency switcher keeps the settings in force in a copy per currency (`..._settings_GBP`), which is what the API returned; the `enabled: no` inside that copy means nothing, and the plain option without the currency is out of date.
 - Still open: the German, French and Spanish labels (the English title stands in for them above and staff must replace it) and which courier service sends a free order (`courierKey`).
 

@@ -7,7 +7,8 @@
  *
  *     GET  <store base>/wp-json/wc/v3/<a listed collection, see isWooReadCollection>?<only the parameters of WOO_READ_PARAMS>
  *
- * (`code`, on `coupons` only, is the one parameter whose value may be any printable text) with plain-valued parameters and the store's own origin, and `refuseRedirects`, so a redirect is an error and its target is never
+ * on the store's own origin, with plain-valued parameters (the one exception: `code`, on `coupons` only, may be any printable text), and
+ * `refuseRedirects`, so a redirect is an error and its target is never
  * requested. The method is not a parameter of this module at all: a write cannot be asked for through it. The credentials are read
  * only on the first request (woo-credentials.ts) and only into the Authorization header; nothing about a response but its status,
  * the two pagination headers and the parsed JSON is returned, and no error text, URL or body is kept.
