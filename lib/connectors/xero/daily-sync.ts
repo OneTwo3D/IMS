@@ -97,6 +97,7 @@ import {
 import { GRIR_BALANCE_SOURCE_TYPES } from '@/lib/domain/accounting/grir-subledger-movement'
 import { buildGrirReclassJournal, buildGrirReclassReferenceId, grirAccountMappingRefusal, netGrirMovements } from '@/lib/domain/accounting/grir-reclass-journal'
 import { resolveWarrantyCostAccount, warrantyCostOfShipment } from '@/lib/domain/accounting/warranty-coupons'
+import { warnUncreditedInTransitReturns } from '@/lib/domain/accounting/uncredited-in-transit-returns'
 import { loadUnjournaledReturnCredits, unjournaledReturnKey } from '@/lib/domain/accounting/unjournaled-return-cogs'
 import { clampRecreateWindowToCutoff, recreateRetentionWindow } from '@/lib/domain/accounting/daily-batch-retention'
 import { dailyBatchReferenceDate } from '@/lib/domain/accounting/daily-batch-reference'
@@ -3428,6 +3429,17 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           data: { remainingQty: { decrement } },
         })
       }
+
+      // With the journal that books their full cost: returns held in transit that nothing has credited.
+      await warnUncreditedInTransitReturns(tx, {
+        journaled: processedShipments.map((shipment) => ({ id: shipment.id, orderId: shipment.orderId })),
+        accounts: {
+          cogs: settings.xero_cogs_account,
+          inventory: settings.xero_inventory_account,
+          transit: settings.xero_transit_account,
+          warranty: resolveWarrantyCostAccount(settings.xero_warranty_cost_account),
+        },
+      })
 
       return processedShipmentCount
     }, GROUP_B_TX_OPTIONS)

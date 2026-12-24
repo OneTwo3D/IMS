@@ -2007,6 +2007,8 @@ async function unjournaledInTransitReturnUnits(
     shipments: ReadonlyArray<{ id: string; lines: ReadonlyArray<{ id: string; lineId: string; productId: string; costLayerSnapshot: Prisma.JsonValue | null }> }>
     /** The units staging took from journaled shipments. */
     journaledRows: RefundReturnRow[]
+    /** A fully refunded, never deferred order: the batch leaves such a shipment uncosted (`loadFullOrdersWithUnrecordedReturns`). */
+    neverJournaled: boolean
   },
 ): Promise<Array<{ row: RefundReturnRow & { sourceCostLayerId: string }; shipmentLineId: string }>> {
   if (params.shipments.length === 0) return []
@@ -2037,7 +2039,9 @@ async function unjournaledInTransitReturnUnits(
         action: 'refund_in_transit_cogs_not_reversed',
         tag: 'accounting',
         level: 'WARNING',
-        description: `Refund ${params.refundId} did not reverse the COGS of ${uncosted.map((u) => `${u.qty} x product ${u.productId}`).join(', ')}: the shipment carries no cost snapshot, so what the daily batch will book for it is not known yet. Once the batch has journaled it, move the returned cost from COGS to Stock in Transit (or Inventory, if it has arrived) by journal.`,
+        description: withLedgerCheck(`Refund ${params.refundId} did not reverse the COGS of ${uncosted.map((u) => `${u.qty} x product ${u.productId}`).join(', ')}: the shipment carries no cost snapshot. ${params.neverJournaled
+          ? 'The order is fully refunded and was never deferred, so the daily batch will not journal this shipment and there is nothing to reverse for the returned goods. If some dispatched goods did not come back, book their cost to COGS by hand.'
+          : 'What the daily batch will book for it is not known yet. Once the batch has journaled it, move the returned cost from COGS to Stock in Transit (or Inventory, if it has arrived) by hand; the batch then logs the amount.'}`),
         metadata: { orderId: params.orderId, refundId: params.refundId, uncosted },
       },
     })
@@ -3630,6 +3634,7 @@ async function stageRefundAccountingReversals(
         refundLines: params.refundLines,
         shipments: unjournaledDispatched.filter((shipment) => !shipment.cogsRelievedFromInventoryAt),
         journaledRows,
+        neverJournaled: params.newStatus === 'REFUNDED' && !orderAccounting?.revenueDeferredDate,
       })
       for (const { row, shipmentLineId } of units) {
         if (!row.refundLineId || row.unitCostBase == null) continue

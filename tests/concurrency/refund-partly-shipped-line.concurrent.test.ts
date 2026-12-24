@@ -1488,6 +1488,71 @@ test('in transit: an order IMS has not invoiced is never journaled, so nothing i
   }))
 })
 
+/** A return in transit refunded while the order had no invoice: nothing is credited, and the invoice comes later. */
+async function uncreditedReturn(body: (s: Scenario) => Promise<void>) {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: null } })
+    await s.ship(5)
+    await s.refund(1, { withReturn: true })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { accountingInvoiceId: `INV-late-${s.orderId}` } })
+    await body(s)
+  }))
+}
+const uncreditedWarnings = async (s: Scenario) => (await s.db.activityLog.findMany({ where: { entityId: s.orderId, action: 'daily_batch_in_transit_return_cogs_not_credited' } }))
+  .map((entry) => ({ text: entry.description, amounts: (entry.metadata as { refunds: Array<{ amount: string | null }> }).refunds.map((refund) => refund.amount) }))
+
+test('in transit: an invoice after a partial return: one warning with the journal, and the arrival posts nothing', { skip }, async () => {
+  await uncreditedReturn(async (s) => {
+    await s.batch()
+    await s.batch()
+    const [warning, ...more] = await uncreditedWarnings(s)
+    assert.equal(more.length, 0, 'once')
+    assert.deepEqual(warning.amounts, ['4.00'])
+    assert.match(warning.text, /DR Stock in Transit \(1250\) \/ CR COGS \(5000\) for 4\.00/)
+    assert.match(warning.text, /posts nothing when it arrives/)
+    assert.match(warning.text, /^BEFORE acting on this/)
+    await s.arrive(1)
+    // Neither Inventory nor Stock in Transit moved: the correction is the operator's two journals, and nothing repeats them.
+    assert.deepEqual([await s.net('5000'), await s.net('1250'), await s.inventory()], [20, 0, -20])
+    assert.equal(await s.db.accountingSyncLog.count({ where: { type: 'STOCK_RECEIPT' } }), 0)
+    assert.equal((await s.document())[0].transitJournalKey, null)
+    await s.batch()
+    assert.equal((await uncreditedWarnings(s)).length, 1)
+  })
+})
+
+test('in transit: an invoice after a partial return that has arrived: the warning debits Inventory', { skip }, async () => {
+  await uncreditedReturn(async (s) => {
+    await s.arrive(1)
+    await s.batch()
+    const [warning] = await uncreditedWarnings(s)
+    assert.match(warning.text, /DR Inventory \(1200\) \/ CR COGS \(5000\) for 4\.00/)
+  })
+})
+
+test('in transit: a partial return written off before a late invoice needs no journal', { skip }, async () => {
+  await uncreditedReturn(async (s) => {
+    await s.writeOff(1)
+    await s.batch()
+    const [warning] = await uncreditedWarnings(s)
+    assert.match(warning.text, /journal nothing/)
+    assert.equal(await s.db.accountingSyncLog.count({ where: { type: 'INVENTORY_ADJUSTMENT' } }), 0)
+  })
+})
+
+test('in transit: a credited return, and one whose retry will credit it, are not warned about', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(5)
+    await s.refund(1, { withReturn: true })
+    const refundId = await s.refundFailingStaging(1, { withReturn: true })
+    await s.batch()
+    assert.deepEqual(await uncreditedWarnings(s), [])
+    await s.retry(refundId)
+    assert.equal(await s.net('5000'), 12)
+  }))
+})
+
 test('in transit: a shipment with no cost on record cannot take a return', { skip }, async () => {
   await inTransit(() => withOrder({}, async (s) => {
     await s.batch()

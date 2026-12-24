@@ -243,8 +243,16 @@ accounting retry then work as for a journaled unit, and the document covers jour
 - Only units the batch will cost are reversed: the order is deferred, or carries the invoice IMS raised **when the
   refund is made**. With neither, nothing is credited and the arrival only books the stock.
 - **Known fault: an invoice raised after such a refund.** The batch then journals the shipment's full cost and nothing
-  credits the returned units, so COGS is too high by their cost. Move it from COGS to Stock in Transit (or Inventory, if
-  the parcel has arrived) by journal. A full refund is not affected: its shipments are left uncosted (above).
+  credits the returned units, so COGS is too high by their cost until someone corrects it. A full refund is not affected:
+  its shipments are left uncosted (above). For a partial refund the batch logs
+  `daily_batch_in_transit_return_cogs_not_credited` once for the order, with the amount (the issued cost recorded on the
+  refund) and the journal to enter by hand, all CR COGS: DR Stock in Transit while the parcel is outstanding, DR
+  Inventory once it has arrived, nothing for units written off. Where the return is part arrived, part written off, or
+  the refund recorded a transit debit for other units, it gives the total and asks for the return to be checked.
+  - With no transit debit on the return document, an arrival and a write-off post **no journal**. So after a DR Stock in
+    Transit correction, the arrival needs a second journal, DR Inventory / CR Stock in Transit, and a write-off reverses
+    the first. Nothing IMS posts later repeats the correction.
+  - A journal entered outside IMS has no sub-ledger row, so the COGS and Stock in Transit reconciliations show it.
 - The unit is valued at the issued cost on the shipment line. A landed cost that lands later stays in COGS, as for a
   journaled unit.
 - A shipment line with no cost snapshot (costed by the batch from the allocation) is not reversed. The refund logs

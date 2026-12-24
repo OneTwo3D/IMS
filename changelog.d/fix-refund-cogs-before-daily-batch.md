@@ -4,3 +4,4 @@
 - With returns held in transit, a return of a dispatched unit the daily batch has not journaled yet now moves its cost from Cost of Goods Sold to Stock in Transit when the refund is made, and the return document covers it. Cost of Goods Sold reads low until the next batch. Refunds made before this change are not restated.
 - The daily batch rebuilds a lost inventory allocation journal for a fully refunded order whose dispatched goods it still accounts for.
 - The daily batch and its preview no longer recognise revenue that a refund still waiting to queue its journals is going to reverse.
+- With returns held in transit, an order invoiced only after a partial return is now named in a warning when the daily batch books it, with the journal that takes the returned cost back out of Cost of Goods Sold.
