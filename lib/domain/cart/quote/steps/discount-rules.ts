@@ -44,9 +44,9 @@ import type { ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteS
  * their parent, not through the shop's variant choice; and an exclusive named-product rule counts once its range is met in the shop, even with no
  * named product in the basket, while here it counts only when it gives a line a discount.
  *
- * Anything rules/types.ts cannot express is unsupported and must be reported by the importer: among others rule languages, a maximum discount sum,
- * usage limits, bulk or buy X get Y counted per variable product, conditions joined by "or", and two cart-coupon rules with one label (the shop
- * collapses them into one coupon).
+ * Anything rules/types.ts cannot express is unsupported and is reported by the importer (rules/parse-woo-rules.ts): among others rule languages,
+ * a maximum discount sum, bulk or buy X get Y counted per variable product, conditions joined by "or", and two cart-coupon rules with one label
+ * (the shop collapses them into one coupon). A rule whose usage limit is reached is left out.
  */
 
 const GUEST_ROLE = 'woo_discount_rules_guest'

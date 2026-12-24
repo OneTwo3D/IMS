@@ -34,7 +34,7 @@ Two input lines of one product become one line. A line that cannot be priced is 
 
 ## Discount rules
 
-Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin does; the header of that file holds the details and the source lines. The rule model is `rules/types.ts`. The shop's rows can be read (see Reading the shop), but nothing turns them into rules yet.
+Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin does; the header of that file holds the details and the source lines. The rule model is `rules/types.ts`; `rules/parse-woo-rules.ts` turns the shop's rows into it (see Loading rules, coupons and balances).
 
 - An accepted ordinary coupon switches every rule off (trace `rules_off_by_coupon`). Loyalty coupons and store credit do not.
 - Each line gets at most one rule, the one with the biggest discount; a tie goes to the lowest priority number, then the lowest id. An exclusive rule that matches a line replaces the whole rule set.
@@ -49,7 +49,7 @@ Each rule that wins a line leaves a `rule_applied` trace entry with the rule, th
 
 ## Coupons
 
-Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that file holds the details and the source lines. The shop's coupons can be read (see Reading the shop), but nothing turns them into coupon facts yet. A coupon is known by its position in the entered codes: no code is kept in the facts, the quote or the trace.
+Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that file holds the details and the source lines. The shop's coupons are turned into coupon facts by `providers/woo-reference.ts` (see Loading rules, coupons and balances). A coupon is known by its position in the entered codes: no code is kept in the facts, the quote or the trace.
 
 - Codes are resolved before the discount rules (`resolveCoupons`). An accepted ordinary coupon (not a loyalty coupon, not store credit) switches the rules off and is judged on the basket without them; loyalty coupons and store credit are judged on the basket as it then is.
 - While a quote is incomplete because a line was refused, `rejectedCodes` is provisional: coupons are judged on the lines that are left, so a code can be refused that the whole basket would take, or the other way round.
@@ -64,7 +64,32 @@ A line's `net` is never below 0. Where a line has a fraction of a penny, a coupo
 
 ## Reading the shop
 
-`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods and leftover fixed currency prices, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Nothing calls it yet. Rules, roles and fixed currency prices need helper plugin 1.6.0 on the store, which the owner installs.
+`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods and leftover fixed currency prices, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Only the loaders below call it, and nothing calls them yet. Rules, roles and fixed currency prices need helper plugin 1.6.0 on the store, which the owner installs.
+
+## Loading rules, coupons and balances
+
+Each loader reads when it is called, keeps the answer in memory and writes nothing. No page or job calls one yet.
+
+| Loader | Gives | When the read fails |
+|---|---|---|
+| `wooRulesSource` | the discount rules as a `RulesFact` | a refusal with `rules_unreadable` |
+| `wooCouponsSource` | one `CouponFact` per entered code | every code `unsupported` |
+| `wooRolesSource` | the customer's shop roles (none for a guest) | it throws, also for a customer without exactly one shop account |
+| `wooBalanceProvider` | store credit left, in GBP or the coupon's own value for the currency | `error`, never zero |
+| `wooFixedPriceProductsSource` | IMS products that still hold a fixed price in another currency | it throws |
+| `wooMarkupsSource` | the currency plugin's markup per currency | it throws |
+
+The shop names products, categories and brands by its own ids, so the rules and coupon loaders take maps to the IMS ids from their caller. **Nothing builds these maps yet, and the IMS cannot build them from what it stores:** it keeps no shop id for a category and one shop id per product, while the shop has a copy of each product per language and its rules name the copies.
+
+A rule is refused, and one refused rule refuses the whole set, when `rules/types.ts` cannot express it: a rule language, a maximum discount sum, another discount type, filter or condition, conditions joined by "or", an adjustment of a second kind on one rule, quantity ranges that overlap, buy X get Y with named or free products or with anything but the cheapest in categories, an exclusive rule that names products, two cart-coupon rules with one label, a date that cannot be read, or a product, category or brand the maps do not hold. A rule whose usage limit is reached is left out. An expired rule that cannot be expressed still refuses the set, because the shop keeps it enabled and a quote can be priced at an earlier instant. The reason is one of a fixed list of words and never holds shop text.
+
+The shop stores rule dates as its own clock time (Europe/London); they are turned into real instants, both ends included.
+
+The IMS holds no product brand. A brand filter carries the shop's brand term ids, and whatever gathers the product facts must put the same ids in `brandIds`; a term missing from the brand map refuses the rule.
+
+A coupon is unsupported when it is of another type, limits the number of items or the uses per customer, names a product or category the maps do not hold, or has an amount that cannot be read. A code starting `wlr-` is a loyalty coupon.
+
+`surchargeMismatches` compares the setting `cart_currency_surcharges` with the currency plugin's markup: a percentage must be equal; a plain number is an amount added to the rate and must come within 0.05 percentage points; a plain number without a rate is a mismatch. `freeShippingMismatches` lists the enabled free-shipping methods of the shop that the setting does not hold or holds with other countries, requirement, minimum or discount switch; zone 0 is exempt, and labels are not compared.
 
 ## Free shipping in the shop
 
