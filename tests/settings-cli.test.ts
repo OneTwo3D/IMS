@@ -91,6 +91,18 @@ test('the comparison switch refuses to turn on while the engine is off', async (
   assert.equal(ok.f.settings.get('cart_comparison_enabled')!.value, 'true')
 })
 
+test('the engine switch refuses to turn off while the comparison switch is on', async () => {
+  const argv = ['--key', 'cart_engine_enabled', '--value', 'false', ...SET, '--yes', '--confirm-admin']
+  const refused = await run('set', argv, fakeDb({ cart_engine_enabled: 'true', cart_comparison_enabled: 'true' }))
+  assert.equal(refused.code, 3)
+  assert.match(refused.err, /cart_comparison_enabled/)
+  assert.equal(refused.f.transactions, 0)
+  assert.equal(refused.f.settings.get('cart_engine_enabled')!.value, 'true')
+  const ok = await run('set', argv, fakeDb({ cart_engine_enabled: 'true', cart_comparison_enabled: 'false' }))
+  assert.equal(ok.code, 0, ok.err)
+  assert.equal(ok.f.settings.get('cart_engine_enabled')!.value, 'false')
+})
+
 // [mutation: the first-load archive switch defaults on, or is not ADMIN] (it lets an operator command write to the LIVE warehouse)
 test('the first-load archive write switch is off by default and ADMIN: --yes alone is refused', async () => {
   const def = findSwitch('first_load_mintsoft_archive_enabled')!
