@@ -1,6 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- response bodies are asserted key by key */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test, { mock } from 'node:test'
 
 /**
@@ -61,7 +64,7 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     const p = await mkProduct('read', { warehouseId: goodsIn.id, qty: 3 })
     const m = await call(meta.GET, device.token)
     assert.equal(m.status, 200)
-    assert.deepEqual(keys(m.body), ['adjustReasons', 'apiVersion', 'device', 'goodsInWarehouseId', 'moveTargets', 'operator', 'parcel', 'pinRequired', 'push', 'quarantine', 'returnReasons', 'returns', 'scrapReasons', 'serverVersion', 'stockCounts', 'stockWarehouses'])
+    assert.deepEqual(keys(m.body), ['adjustReasons', 'apiVersion', 'app', 'device', 'goodsInWarehouseId', 'moveTargets', 'operator', 'parcel', 'pinRequired', 'push', 'quarantine', 'returnReasons', 'returns', 'scrapReasons', 'serverVersion', 'stockCounts', 'stockWarehouses'])
     assert.equal(m.body.pinRequired, true)
     assert.equal(m.body.operator, null)
     assert.equal(m.body.goodsInWarehouseId, goodsIn.id)
@@ -341,5 +344,63 @@ test('scanner API: reads, moves, write-offs and barcodes', { skip }, async (t) =
     assert.deepEqual([res.status, res.body.error.code], [403, 'forbidden'])
     const m = await call(meta.GET, d.token)
     assert.deepEqual([m.status, m.body.moveTargets], [200, []])
+  })
+
+  await t.test('app update: meta names the newest build and GET app downloads it, for any X-Api-Version', async (s) => {
+    const appRoute = await route('app')
+    const previousRoot = process.env.UPLOAD_STORAGE_DIR
+    const root = mkdtempSync(path.join(os.tmpdir(), 'mobile-app-update-'))
+    process.env.UPLOAD_STORAGE_DIR = root
+    s.after(async () => {
+      if (previousRoot === undefined) delete process.env.UPLOAD_STORAGE_DIR
+      else process.env.UPLOAD_STORAGE_DIR = previousRoot
+      rmSync(root, { recursive: true, force: true })
+      await setSwitch(true)
+    })
+    // requirePin is on and nobody is signed in: the download needs no PIN.
+    const d = await mkDevice()
+    const get = (token: string | null, version: string | null = '1', method = 'GET') => {
+      const headers: Record<string, string> = {}
+      if (token) headers.authorization = `Bearer ${token}`
+      if (version !== null) headers['x-api-version'] = version
+      return appRoute.GET(new Request('https://ims.example.test/api/mobile/v1/app', { method, headers }), { params: Promise.resolve({}) }) as Promise<Response>
+    }
+    const refusal = async (res: Response) => [res.status, (await res.json()).error.code]
+
+    const before = await call(meta.GET, d.token)
+    assert.deepEqual([before.status, before.body.app], [200, null])
+    const none = await get(d.token)
+    assert.equal(none.status, 404)
+    assert.deepEqual(await none.json(), { error: { code: 'not_found', message: 'No scanner app has been uploaded to this server.' } })
+
+    mkdirSync(path.join(root, 'scanner-app'))
+    writeFileSync(path.join(root, 'scanner-app', 'ims-scanner-0.5.9-release.apk'), 'old')
+    writeFileSync(path.join(root, 'scanner-app', 'ims-scanner-0.6.0-release.apk'), 'newest build')
+    assert.deepEqual((await call(meta.GET, d.token)).body.app, { version: '0.6.0', size: 12 })
+
+    for (const version of ['1', '999', 'nonsense', null]) {
+      const res = await get(d.token, version)
+      assert.equal(res.status, 200, `version ${version}`)
+      assert.equal(res.headers.get('content-type'), 'application/vnd.android.package-archive')
+      assert.equal(res.headers.get('content-length'), '12')
+      assert.equal(res.headers.get('cache-control'), 'private, no-store')
+      assert.equal(await res.text(), 'newest build')
+    }
+    const head = await get(d.token, '1', 'HEAD')
+    assert.deepEqual([head.status, head.headers.get('content-length'), head.body], [200, '12', null])
+
+    // Only this address ignores the version.
+    for (const version of ['999', null]) {
+      const res = await call(meta.GET, d.token, { version })
+      assert.deepEqual([res.status, res.body.error.code], [426, 'unsupported_version'], `version ${version}`)
+    }
+
+    for (const token of [null, 'not-a-token']) assert.deepEqual(await refusal(await get(token, '999')), [401, 'unauthorized'])
+    await db.mobileDevice.update({ where: { id: d.deviceId }, data: { revokedAt: new Date() } })
+    assert.deepEqual(await refusal(await get(d.token)), [401, 'unauthorized'])
+
+    const live = await mkDevice()
+    await setSwitch(false)
+    for (const token of [live.token, null]) assert.deepEqual(await refusal(await get(token, '999')), [404, 'not_found'])
   })
 })

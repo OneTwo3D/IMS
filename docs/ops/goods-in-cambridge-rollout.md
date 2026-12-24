@@ -116,6 +116,8 @@ container path `/var/lib/onetwoinventory/uploads` is `/srv/ims/state/uploads`, s
   leading zeros. Anything else is ignored, including debug builds, `.part` files and symbolic links.
 - The highest version number is offered (`0.10.0` is newer than `0.9.0`), whatever the file dates say. To withdraw a version,
   delete its file.
+- Publishing reaches every paired scanner at once: from app version 0.6.0 the app shows an **Update** button when a newer version is
+  in the folder. Deleting the file stops the offer, but a scanner that has already updated keeps the new version.
 - The application's user must be able to read the file (uid 1001 in the container).
 - Copy to a temporary name in the folder, then rename, so that a half-copied file is never offered.
 
