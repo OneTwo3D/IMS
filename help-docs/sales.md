@@ -121,7 +121,7 @@ Sales orders use the canonical sales order workflow documented in `docs/workflow
 
 A shop order that the storefront still holds as unpaid is imported as **Pending Payment** and its stock is reserved straight away. It **stays Pending Payment** while it has no payment recorded: allocating it (on import, **Allocate** / **Re-Allocate**, the sweeps) reserves the stock but does not move it to Allocated, so it never looks ready to fulfil. An **Awaiting payment** badge shows beside the status on the order page and in the sales list.
 
-- **Fulfilment is refused until it is paid.** **Create Shipments**, **Start Picking** / **Mark Packed** / **Ship**, and the order's Start Picking / Start Packing / Mark Shipped actions are disabled (the tooltip says why) and the server refuses them too. Warehouse-reported progress is still recorded.
+- **Fulfilment is refused until it is paid.** **Create Shipments**, **Start Picking** / **Mark Packed** / **Ship**, and the order's **Mark as shipped** button are disabled (the tooltip says why) and the server refuses them too. Warehouse-reported progress is still recorded.
 - **When payment arrives** (the store reports the order paid, or you record the payment) the order moves to Processing and is allocated again at once, taking the normal Allocated status. Recording a payment that covers the total, or **Mark paid**, does the same.
 - **Orders made in IMS** (manual or B2B orders on invoice or credit terms) are not shop orders and are not affected: they are fulfilled without a payment as before. So are orders you hand-linked to a storefront order.
 - **Cash on delivery or a bank transfer the store never marks paid:** record the payment (or **Mark paid**) so the order can be fulfilled.
@@ -267,9 +267,17 @@ Services and fees on an order (a delivery charge, for example) never need a ship
 
 **A return of goods that already shipped does not cancel the rest.** If part of a line has shipped and some of those shipped units come back (a refund that restocks them), the units still to send stay owed: the remainder can still be packed, dispatched and counted, and the order is not closed as complete. A refund that returned nothing (for example the cancellation of units that never shipped) still reduces what is owed. A chargeback ends what is owed altogether (see *Chargeback on a partly shipped order*).
 
-**Closing an order gives back its unshipped reservation.** When an order is set to **Shipped**, **Completed** or **Delivered** while its allocation is larger than what shipped (for example after you close it short), the unshipped part of the allocation is released and the stock becomes available again. What a picked or packed shipment still holds is kept. If the release cannot be made the status change still goes through and the allocation is left as it was.
+**Finishing an order that was only partly shipped.** An order that still owes units cannot be set to **Shipped**: IMS refuses and names the units. Doing it would leave their allocated stock value and deferred revenue open in the accounts.
 
-**Despatches reported by the warehouse (Mintsoft).** The goods have already left, so IMS records what it can. If the order is **On Hold** or **Pending payment** and already has shipments, the shipments are marked shipped and stock and cost are booked as normal, but the order itself is left exactly as it is (it is not marked Shipped, the hold is not released, nothing is sent to the storefront), and an administrator gets a "Despatch on an order that is not ready to ship" notice and an activity-log warning. Review the order, release or finalise it, then set it to Shipped if it should be closed. If the order is a **Draft**, or has no shipment yet, IMS does not record the despatch (doing so would finalise the draft or lift the hold): it appears as a stuck despatch under **Sync > Exceptions** for you to decide what to do.
+1. If the rest will be sent, ship it (**Create Shipments**, then **Ship**). The order moves to Shipped by itself.
+2. If the rest will never be sent, use **Refund** on the order for those units and answer that the goods did **not** come back. This creates a credit note and releases the stock.
+3. Then press **Mark as shipped**. The button appears once every shipment has left and nothing is owed. It needs the permission to process sales. For a shop order it also completes the order in WooCommerce, which can email the customer.
+
+A partial refund of an amount only (no quantities) does not reduce what is owed.
+
+**Closing an order gives back its unshipped reservation.** When an order is set to **Shipped**, **Completed** or **Delivered** while its allocation is larger than what shipped, the unshipped part of the allocation is released and the stock becomes available again. What a picked or packed shipment still holds is kept. If the release cannot be made the status change still goes through and the allocation is left as it was.
+
+**Despatches reported by the warehouse (Mintsoft).** The goods have already left, so IMS records what it can. If the order is **On Hold** or **Pending payment** and already has shipments, the shipments are marked shipped and stock and cost are booked as normal, but the order itself is left exactly as it is (it is not marked Shipped, the hold is not released, nothing is sent to the storefront), and an administrator gets a "Despatch on an order that is not ready to ship" notice and an activity-log warning. Review the order, release or finalise it, then use **Mark as shipped** if nothing is left to send. If the order is a **Draft**, or has no shipment yet, IMS does not record the despatch (doing so would finalise the draft or lift the hold): it appears as a stuck despatch under **Sync > Exceptions** for you to decide what to do.
 
 This flow works seamlessly with the multi-shipment system. Each round of allocation and confirmation creates new shipments without affecting previously shipped items.
 
@@ -567,7 +575,7 @@ chargeback, shipped units are counted first. A refund from the shop follows its 
 they were booked. A refund whose accounting released Allocated Inventory cannot be deleted afterwards, and that now includes a refund
 without a return on a partly shipped line.
 
-A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. For a WooCommerce refund see *Which units a WooCommerce refund cancels*. The refund button is available once an order has shipped, or to top up an order that is already partly refunded.
+A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. For a WooCommerce refund see *Which units a WooCommerce refund cancels*. The refund button is available once an order has shipped, on a partly shipped order that is still Allocated, Picking or Packing, or to top up an order that is already partly refunded.
 
 #### Which units a WooCommerce refund cancels
 

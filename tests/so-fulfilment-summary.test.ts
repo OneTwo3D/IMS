@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
+import { canMarkShipped, canRefundOrder, describeOwedUnits, summariseFulfilment } from '../lib/domain/sales/fulfilment-summary'
 import { packingSlipRefusal, orderPackingSlipAvailable, packingSlipUrl, selectShipmentsForSlip } from '../lib/domain/sales/packing-slip-scope'
 
 test('no summary for statuses that already say it, or with no shipments', () => {
@@ -41,4 +41,40 @@ test('cancelled orders get no packing slip (route refusal and button rule agree)
   assert.match(packingSlipRefusal('CANCELLED') ?? '', /cancelled/)
   assert.equal(packingSlipRefusal('ALLOCATED'), null)
   assert.equal(orderPackingSlipAvailable('CANCELLED'), false)
+})
+
+test('Refund is offered from Shipped on, on a partly shipped order in fulfilment, and to top up a partial refund', () => {
+  const statuses = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
+  for (const status of statuses) {
+    for (const refundStatus of ['NONE', 'PARTIAL', 'FULL']) {
+      for (const partlyShipped of [false, true]) {
+        const dispatched = ['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(status)
+        const working = ['ALLOCATED', 'PICKING', 'PACKING'].includes(status)
+        const expected = refundStatus === 'PARTIAL' || (refundStatus === 'NONE' && (dispatched || (working && partlyShipped)))
+        assert.equal(canRefundOrder({ status, refundStatus, partlyShipped, exchangeOffered: false }), expected, `${status} ${refundStatus} partly=${partlyShipped}`)
+        assert.equal(canRefundOrder({ status, refundStatus, partlyShipped, exchangeOffered: true }), true, 'an offered exchange opens the dialog')
+      }
+    }
+  }
+})
+
+test('Mark as shipped needs every parcel dispatched and nothing owed', () => {
+  const statuses = ['DRAFT', 'PENDING_PAYMENT', 'ON_HOLD', 'PROCESSING', 'ALLOCATED', 'PICKING', 'PACKING', 'SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
+  const parcels: Array<[string, string[]]> = [['none', []], ['none shipped', ['PENDING']], ['part', ['SHIPPED', 'PACKED']], ['part with a draft', ['SHIPPED', 'PENDING']], ['all', ['SHIPPED', 'SHIPPED']]]
+  for (const status of statuses) {
+    for (const [name, shipmentStatuses] of parcels) {
+      for (const outstandingQty of [null, 0, 3]) {
+        const expected = ['ALLOCATED', 'PICKING', 'PACKING'].includes(status) && name === 'all' && outstandingQty === 0
+        assert.equal(canMarkShipped({ status, shipmentStatuses, outstandingQty }), expected, `${status} ${name} ${outstandingQty}`)
+      }
+    }
+  }
+})
+
+test('the refusal names each order line once, and a kit line without a component count', () => {
+  assert.equal(describeOwedUnits([{ lineId: 'a', label: 'SKU-A', outstandingQty: 3 }]), 'SKU-A (3 outstanding)')
+  assert.equal(
+    describeOwedUnits([{ lineId: 'k', label: 'KIT', outstandingQty: 3 }, { lineId: 'k', label: 'KIT', outstandingQty: 6 }, { lineId: 'b', label: 'SKU-B', outstandingQty: 1 }]),
+    'KIT (kit parts outstanding), SKU-B (1 outstanding)',
+  )
 })

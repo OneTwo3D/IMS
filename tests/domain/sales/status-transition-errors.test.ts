@@ -41,6 +41,8 @@ test('UNMET PREREQUISITES stay transient — they describe a state that changes'
     'Cannot start picking — no products have been allocated. Allocate stock first.',
     'Shipments are required before an order can be marked as shipped',
     'Ship individual shipments first — not all shipments are shipped yet',
+    'This order still owes units that have not shipped: SKU (3 outstanding). Ship them (Create Shipments), or refund them if they will not be sent. Then mark the order as shipped.',
+    'An order can be completed only after it has shipped',
   ]) {
     assert.equal(isPermanentStatusTransitionError(new Error(message)), false, message)
   }

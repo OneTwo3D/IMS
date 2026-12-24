@@ -29,6 +29,7 @@ import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
 import { findOrderShipmentShortfall } from '@/lib/domain/sales/shipment-service'
+import { owedUnitsRefusal } from '@/lib/domain/sales/fulfilment-summary'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { entersFulfilment, reconcileAllocationBeforeFulfilment, recordShortfallUnderLock } from '@/lib/fulfillment/pre-fulfilment-reallocation'
 import { freshAuthFailureResult, requireFreshPermission, requireInternalUser, requirePermission } from '@/lib/auth/server'
@@ -3101,6 +3102,13 @@ export async function applySalesOrderStatusTransition(
               const awaiting = await awaitingShopPaymentRefusal(lockedTx, id)
               if (awaiting) throw new Error(awaiting)
             }
+            // Only the full bypass can ask for this from an unshipped status, and nothing should.
+            if (
+              (targetStatus === 'COMPLETED' || targetStatus === 'DELIVERED')
+              && beforeStatus !== 'SHIPPED' && beforeStatus !== 'COMPLETED' && beforeStatus !== 'DELIVERED'
+            ) {
+              throw new Error('An order can be completed only after it has shipped')
+            }
             if (targetStatus === 'PICKING') {
               const allocCount = await lockedTx.orderAllocation.count({ where: { orderId: id } })
               if (allocCount === 0) {
@@ -3117,6 +3125,10 @@ export async function applySalesOrderStatusTransition(
               if (unshipped > 0) {
                 throw new Error('Ship individual shipments first — not all shipments are shipped yet')
               }
+              // Closing a short order would leave the accounting of the unshipped units open (Allocated Inventory,
+              // Unearned Revenue). Not permanent: it clears once the rest is shipped or refunded.
+              const owed = await findOrderShipmentShortfall(lockedTx, id)
+              if (owed) throw new Error(owedUnitsRefusal(owed))
               // o3d-zvec.15: the durable storefront completion commits WITH the SHIPPED flip (order row
               // already locked by updateSalesOrderStatusUnderLock; the outbox row is a leaf), and the push
               // itself happens after the commit.
