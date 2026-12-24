@@ -1,5 +1,5 @@
 import type { TaxCategory } from '@/app/generated/prisma/client'
-import { isUkOrEuDestination } from '@/lib/tax/export-shipping-zero-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, expectsOwnSalesVatRate } from '@/lib/tax/export-shipping-zero-rate'
 import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
 
 /**
@@ -70,15 +70,24 @@ const effectiveRate = (row: TaxRateCandidate): number => effectiveTaxRateFromCom
 const compareText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 const describe = (row: TaxRateCandidate): string => `${row.name} ${Number((effectiveRate(row) * 100).toFixed(2))}%`
 
+const hasType = (row: TaxRateCandidate): boolean => (row.accountingTaxType ?? '').trim() !== ''
+/** Between equal effective rates: not reverse-charge first, then one with an accounting type, then name, then id. */
+const compareEqualRates = (a: TaxRateCandidate, b: TaxRateCandidate): number =>
+  Number(a.reverseCharge) - Number(b.reverseCharge) || Number(hasType(b)) - Number(hasType(a)) || compareText(a.name, b.name) || compareText(a.id, b.id)
+const isZeroRatedOutput = (row: TaxRateCandidate): boolean => effectiveRate(row) === 0 && row.accountingTaxType === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE
+
 /**
- * One rate out of the rows that match the same step, never "the first in the list": the highest effective rate (components included), then name, then id.
- * The extra rates of a country are regional reductions (Azores, Canary Islands) and only the country is known here, so the highest is the mainland one.
- * `others` are the rows that would have charged or posted differently; an exact duplicate (same effective rate and tax type) is not one.
+ * One rate out of the rows that match the same step, never "the first in the list".
+ *  - 'country': the HIGHEST effective rate (components included). The extra rates of a country are regional reductions (Azores, Canary Islands) and only the country is known here, so the highest is the mainland one.
+ *  - 'general' (no country): the LOWEST. These rates catch the destinations with no rate of their own, exports above all; among 0% rates ZERORATEDOUTPUT first.
+ * `others` are the rows that would have charged or posted differently; an exact duplicate (same effective rate, tax type and reverse charge) is not one.
  */
-function chooseRate(matches: TaxRateCandidate[]): { chosen: TaxRateCandidate; others: TaxRateCandidate[] } | null {
-  const [chosen, ...rest] = [...matches].sort((a, b) => effectiveRate(b) - effectiveRate(a) || compareText(a.name, b.name) || compareText(a.id, b.id))
+function chooseRate(matches: TaxRateCandidate[], step: 'country' | 'general'): { chosen: TaxRateCandidate; others: TaxRateCandidate[] } | null {
+  const [chosen, ...rest] = [...matches].sort((a, b) => step === 'country'
+    ? effectiveRate(b) - effectiveRate(a) || compareEqualRates(a, b)
+    : effectiveRate(a) - effectiveRate(b) || Number(isZeroRatedOutput(b)) - Number(isZeroRatedOutput(a)) || compareEqualRates(a, b))
   if (!chosen) return null
-  return { chosen, others: rest.filter((r) => effectiveRate(r) !== effectiveRate(chosen) || r.accountingTaxType !== chosen.accountingTaxType) }
+  return { chosen, others: rest.filter((r) => effectiveRate(r) !== effectiveRate(chosen) || r.accountingTaxType !== chosen.accountingTaxType || r.reverseCharge !== chosen.reverseCharge) }
 }
 
 function resolvedTaxRateFromCandidate(
@@ -122,9 +131,11 @@ export function pickTaxRate(args: {
   const salesOrPurchase = usedFor.toLowerCase()
   const inCountry = (category: TaxCategory) => chooseRate(applicable.filter(
     (r) => r.countryCode != null && r.countryCode.toLowerCase() === destCountry && r.taxCategory === category,
-  ))
+  ), 'country')
+  // A ZERO or EXEMPT product on a 0% rate is as intended, whatever else matched.
+  const zeroAsIntended = (row: TaxRateCandidate): boolean => (productCategory === 'ZERO' || productCategory === 'EXEMPT') && effectiveRate(row) === 0
   const tieWarnings = (pick: { chosen: TaxRateCandidate; others: TaxRateCandidate[] }, what: string): string[] =>
-    pick.others.length === 0 ? [] : [`Several ${what} match ${destCountry ? destCountry.toUpperCase() : 'unknown country'}: ${describe(pick.chosen)} is used (also ${pick.others.map(describe).join(', ')}).`]
+    pick.others.length === 0 || zeroAsIntended(pick.chosen) ? [] : [`Several ${what} match ${destCountry ? destCountry.toUpperCase() : 'unknown country'}: ${describe(pick.chosen)} is used (also ${pick.others.map(describe).join(', ')}).`]
 
   // Step 1: exact (country + category)
   if (destCountry) {
@@ -143,11 +154,14 @@ export function pickTaxRate(args: {
   }
 
   // Step 3: global rate for the category
-  const global = chooseRate(applicable.filter((r) => r.countryCode == null && r.taxCategory === productCategory))
+  const global = chooseRate(applicable.filter((r) => r.countryCode == null && r.taxCategory === productCategory), 'general')
   if (global) {
-    const warnings = tieWarnings(global, `general ${salesOrPurchase} VAT rates`)
-    // A UK or EU destination is expected to have its own rate; outside them the general (0%) rate is the right one.
-    if (isUkOrEuDestination(destCountry)) {
+    // A UK or EU destination is expected to have its own rate. Elsewhere the general rate is the right one and nothing is said, so a run of exports writes no entries.
+    // With no usable country there is nothing to expect, but a choice between general rates is still named.
+    const expectsOwn = expectsOwnSalesVatRate(destCountry)
+    const elsewhere = !expectsOwn && /^[a-z]{2}$/.test(destCountry ?? '')
+    const warnings = elsewhere ? [] : tieWarnings(global, `general ${salesOrPurchase} VAT rates`)
+    if (expectsOwn && !zeroAsIntended(global.chosen)) {
       const category = productCategory === 'STANDARD' ? '' : ` (${productCategory})`
       warnings.unshift(`No ${salesOrPurchase} VAT rate for ${destCountry!.toUpperCase()}${category}; the general rate ${describe(global.chosen)} is used.`)
     }

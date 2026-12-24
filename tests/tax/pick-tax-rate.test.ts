@@ -5,8 +5,9 @@ import { pickTaxRate, type TaxRateCandidate } from '@/lib/tax/pick-tax-rate'
 import * as resolver from '@/lib/tax/resolve-rate'
 
 /**
- * WHICH VAT RATE A SALES LINE GETS WHEN A COUNTRY HAS SEVERAL: the highest effective rate, then the name, then the id - never the order the rows were read in. The extra rates are regional reductions
- * and the picker only knows the country, so the highest is the mainland one. A tie, and a UK or EU destination that lands on the country-less general rate, are warned about.
+ * WHICH VAT RATE A SALES LINE GETS WHEN SEVERAL MATCH - never the order the rows were read in. For a COUNTRY the highest effective rate: the extra rates are regional reductions and the picker only
+ * knows the country, so the highest is the mainland one. Among the country-less GENERAL rates the lowest: they catch exports. Equal rates: not reverse-charge first, then one with an accounting
+ * type, then name, then id.
  */
 
 type Extra = Partial<TaxRateCandidate>
@@ -67,21 +68,76 @@ test('a rate not used for sales is neither picked nor named', () => {
   assert.doesNotMatch(picked.warning!, /purchases/)
 })
 
-test('several general rates: the highest, with a warning', () => {
-  const picked = pickInEveryOrder([rate('z', 'Zero', 0, null), rate('s', 'EU Standard', 0.2, null)], 'us')
-  assert.equal(picked.taxRateId, 's')
-  assert.equal(picked.matched, 'global')
-  assert.equal(picked.warning, 'Several general sales VAT rates match US: EU Standard 20% is used (also Zero 0%).')
+/** The four rates prisma/seed.ts creates: UK rates stored in upper case with no category (so STANDARD), and two general ones. */
+const SEED = [
+  rate('uks', 'UK Standard Rate (20%)', 0.2, 'GB', { accountingTaxType: null, usedFor: 'BOTH' }),
+  rate('ukr', 'UK Reduced Rate (5%)', 0.05, 'GB', { accountingTaxType: null, usedFor: 'BOTH' }),
+  rate('zero', 'Zero Rated (0%)', 0, null, { accountingTaxType: null, usedFor: 'BOTH' }),
+  rate('eu', 'EU Standard Rate (20%)', 0.2, null, { accountingTaxType: null, usedFor: 'BOTH' }),
+]
+
+test('several general rates: the LOWEST - an export with the seed rates gets 0%, not the EU 20%', () => {
+  for (const country of ['us', 'zz']) {
+    const picked = pickInEveryOrder(SEED, country)
+    assert.equal(picked.taxRateId, 'zero', country)
+    assert.equal(picked.taxRateValue, 0)
+    assert.equal(picked.matched, 'global')
+    assert.equal(picked.warning, null, 'an export writes no warning, however many general rates there are')
+  }
 })
 
-test('a UK or EU destination on the general rate is warned about; an export is not', () => {
-  const general = [rate('z', 'Zero Rated', 0, null)]
-  for (const country of ['gb', 'de', 'GB', 'xi']) {
-    const picked = pickInEveryOrder(general, country)
-    assert.equal(picked.matched, 'global')
-    assert.equal(picked.warning, `No sales VAT rate for ${country.toUpperCase()}; the general rate Zero Rated 0% is used.`, country)
+test('the seed rates for an EU country without a rate: 0%, warned; for the UK: its highest rate', () => {
+  const de = pickInEveryOrder(SEED, 'de')
+  assert.equal(de.taxRateId, 'zero')
+  assert.equal(de.warning, 'No sales VAT rate for DE; the general rate Zero Rated (0%) 0% is used. Several general sales VAT rates match DE: Zero Rated (0%) 0% is used (also EU Standard Rate (20%) 20%).')
+  assert.equal(pickInEveryOrder(SEED, 'gb').taxRateId, 'uks')
+})
+
+test('no destination at all: the lowest general rate, and the tie is still named', () => {
+  const picked = pickInEveryOrder(SEED, null)
+  assert.equal(picked.taxRateId, 'zero')
+  assert.equal(picked.warning, 'Several general sales VAT rates match unknown country: Zero Rated (0%) 0% is used (also EU Standard Rate (20%) 20%).')
+})
+
+test('general 0% rates: ZERORATEDOUTPUT first', () => {
+  const rates = [rate('n', 'A none', 0, null, { accountingTaxType: 'NONE' }), rate('z', 'Zero Rated', 0, null, { accountingTaxType: 'ZERORATEDOUTPUT' })]
+  assert.equal(pickInEveryOrder(rates, 'us').taxRateId, 'z')
+  // Not for a country rate, and not above 0%: the ordinary rules then.
+  assert.equal(pickInEveryOrder(rates.map((r) => ({ ...r, countryCode: 'PT' })), 'pt').taxRateId, 'n')
+  assert.equal(pickInEveryOrder(rates.map((r) => ({ ...r, rate: 0.1 })), 'us').taxRateId, 'n')
+})
+
+test('equal rates, both steps: not reverse-charge, then with an accounting type, then name, then id', () => {
+  for (const country of ['ES', null]) {
+    const to = country?.toLowerCase() ?? 'us'
+    const rc = rate('a', 'A reverse', 0.21, country, { reverseCharge: true })
+    const untyped = rate('b', 'B untyped', 0.21, country, { accountingTaxType: null })
+    const typed = rate('c', 'C typed', 0.21, country)
+    assert.equal(pickInEveryOrder([rc, untyped, typed], to).taxRateId, 'c', to)
+    assert.equal(pickInEveryOrder([rc, untyped], to).taxRateId, 'b', to)
   }
-  for (const country of ['us', 'ch', 'no', null]) assert.equal(pickInEveryOrder(general, country).warning, null, String(country))
+})
+
+test('rows that differ only in reverse charge are not exact duplicates', () => {
+  const picked = pickInEveryOrder([rate('a', 'ES RC', 0.21, 'ES', { accountingTaxType: 'T', reverseCharge: true }), rate('b', 'ES VAT', 0.21, 'ES', { accountingTaxType: 'T' })], 'es')
+  assert.equal(picked.taxRateId, 'b')
+  assert.match(picked.warning!, /also ES RC 21%/)
+})
+
+test('Jersey and Guernsey count as outside (no warning), the Isle of Man as the UK', () => {
+  const general = [rate('z', 'Zero Rated', 0, null)]
+  for (const country of ['je', 'gg']) assert.equal(pickInEveryOrder(general, country).warning, null, country)
+  assert.match(pickInEveryOrder(general, 'im').warning!, /No sales VAT rate for IM/)
+})
+
+test('a ZERO or EXEMPT product on a 0% rate is never warned about', () => {
+  for (const category of ['ZERO', 'EXEMPT'] as const) {
+    const general = [rate('z', 'Zero', 0, null, { taxCategory: category }), rate('y', 'Zero too', 0, null, { taxCategory: category })]
+    assert.equal(pickInEveryOrder(general, 'de', { category }).warning, null, category)
+    assert.equal(pickInEveryOrder(general.map((r) => ({ ...r, countryCode: 'DE' })), 'de', { category }).warning, null, category)
+    // Above 0% it is warned about like any other.
+    assert.match(pickInEveryOrder([rate('t', 'Taxed', 0.1, null, { taxCategory: category })], 'de', { category }).warning!, /No sales VAT rate for DE/)
+  }
 })
 
 test('a category with no rate of its own names the category', () => {

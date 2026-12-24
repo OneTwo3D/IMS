@@ -269,7 +269,8 @@ test('sales_order_discount_tax_apportion_enabled ON: a mixed-rate order with a d
   t.after(async () => { await db.setting.deleteMany({ where: { key: KEY } }); await db.taxRate.deleteMany({ where: { id: { in: extraRates } } }); await w.teardown() })
   await enableXeroInvoicing(w)
   for (const [key, value] of [['xero_discount_account', '270']] as const) { await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } }); w.settingKeys.push(key) }
-  const mkRate = async (name: string, rate: string, code: string) => { const r = await db.taxRate.create({ data: { name: `${name} ${w.tag}`, rate, usedFor: 'SALES', taxCategory: 'STANDARD', accountingTaxType: code, active: true }, select: { id: true } }); extraRates.push(r.id); return r.id }
+  // Country-bound, so only the lines that name them use them: as GENERAL rates the lower ones would take the line the resolver prices.
+  const mkRate = async (name: string, rate: string, code: string) => { const r = await db.taxRate.create({ data: { name: `${name} ${w.tag}`, rate, usedFor: 'SALES', countryCode: 'ZZ', taxCategory: 'STANDARD', accountingTaxType: code, active: true }, select: { id: true } }); extraRates.push(r.id); return r.id }
   const five = await mkRate('ZQEC Red 5', '0.05', 'ADRED5')
   const zero = await mkRate('ZQEC Zero', '0', 'ADZERO')
   const { createSalesOrder } = await import('@/app/actions/sales')

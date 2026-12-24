@@ -266,12 +266,22 @@ IMS picks a sales line's VAT rate from the destination **country** (the shipping
 2. Otherwise the general rate (no country code) for the category.
 3. Otherwise the order's default VAT rate (or, for margins, no rate at all).
 
-**When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included); equal rates are settled by name. Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line. Stored rates and existing orders are not changed by this rule.
+**When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included). Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line.
+
+**When there are several general rates** (no country code), the one with the **lowest effective rate** is used, because these are the rates that catch destinations with no rate of their own, exports above all. Among 0% rates, one on the accounting tax type `ZERORATEDOUTPUT` comes first. An EU country that has no rate of its own therefore gets the lowest general rate too, with a warning: give every country you charge VAT in its own rate.
+
+Between equal rates, in both cases: a rate that is not reverse charge, then one with an accounting tax type, then the first by name.
+
+Country codes are matched whatever their letter case. A rate whose country is stored in upper case (for example the seeded UK rates) was not found before for manual sales orders, WooCommerce imports or margins, and now is. A WooCommerce order to such a country that charged no VAT and names no mapped tax rate therefore resolves the country's rate, and its sales invoice is held because it would not total the order.
 
 IMS warns, without blocking or holding the order, when:
 
-- several rates matched and they differ in percentage or accounting tax type (the message names the one used and the others);
-- a UK or EU destination has no rate of its own, so the general rate was used. An export outside the UK and the EU on the general rate is expected and is not warned about.
+- several rates matched and they differ in percentage, accounting tax type or reverse charge (the message names the one used and the others);
+- a UK (including the Isle of Man) or EU destination has no rate of its own, so a general rate was used.
+
+Nothing is said when a destination outside the UK and the EU (Jersey and Guernsey included) takes a general rate, or when a ZERO or EXEMPT product takes a 0% rate.
+
+**Orders already in IMS** keep their stored rates. Two things re-read the choice for lines IMS priced (not lines with a mapped WooCommerce rate): releasing a held sales invoice, which reports the order as changed if a line now resolves differently, and the rewrite of an unpaid order after a WooCommerce edit, which gives its lines the rate chosen now.
 
 On the sales order form the warning is the yellow triangle beside the line's VAT rate (hover to read it). For a saved order, and for a WooCommerce import, it is a **Warning** entry on the [Activity](activity-log.md) page under the **sales** tag (`tax_rate_choice_warning`), one per order save or import. It is not shown on the order's own page.
 
