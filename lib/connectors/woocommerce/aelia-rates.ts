@@ -12,7 +12,7 @@
  * This module only fetches and returns the parsed JSON; it decides nothing about the rates (lib/currencies/aelia-ingest.ts validates every field).
  */
 
-import { createHmac } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
 import { getSettingValues } from '@/lib/settings-store'
@@ -27,11 +27,19 @@ export const CUSTOMER_ROLES_PATH = '/wp-json/oti/v1/cart-reference/customer-role
 /** The `ids` of the roles read: 1 to 100 comma-separated numbers, at most 700 characters. */
 export const CUSTOMER_ROLE_IDS_RE = /^(?=.{1,700}$)[0-9]+(?:,[0-9]+){0,99}$/
 const READ_TIMEOUT_MS = 15_000
+/**
+ * A random query parameter on the two reads an older plugin also serves. Plugins before 1.6.0 do not mark their answers as not cacheable
+ * and ignore the parameter (it is not part of either signature): a page cache that stores REST answers by address then stores each of ours
+ * under an address nobody else knows, never under the bare one.
+ */
+export const NO_CACHE_PARAM = 'oti_nc'
+const NO_CACHE_VALUE_RE = /^[0-9a-f]{32}$/
+export const noCacheValue = (): string => randomBytes(16).toString('hex')
 
 /** The GET allowlist for the helper plugin's namespace: exact path -> the query parameters allowed on it (name -> the one value, or the pattern, it may carry). Adding a read adds a row HERE. */
 export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readonly<Record<string, string | RegExp>> }> = [
-  { path: AELIA_RATES_PATH, params: {} },
-  { path: INCUMBENTS_PATH, params: {} },
+  { path: AELIA_RATES_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
+  { path: INCUMBENTS_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
   { path: DISCOUNT_RULES_PATH, params: {} },
   { path: CUSTOMER_ROLES_PATH, params: { ids: CUSTOMER_ROLE_IDS_RE } },
 ]
@@ -82,6 +90,7 @@ export async function readAeliaRatesFromWc(deps: AeliaRatesReadDeps = {}): Promi
 
   const base = new URL(validated.normalizedUrl)
   const endpoint = new URL(validated.normalizedUrl.replace(/\/+$/, '') + AELIA_RATES_PATH)
+  endpoint.searchParams.set(NO_CACHE_PARAM, noCacheValue())
   const signature = createHmac('sha256', secret).update('').digest('hex')
   const send = deps.fetchImpl ?? connectorFetch
   let res: Response

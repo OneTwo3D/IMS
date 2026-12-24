@@ -1276,6 +1276,32 @@ if (!function_exists('oti_handle_cart_customer_roles')) {
 }
 
 /* ============================================================
+ * Signed GET reads are never cached (1.6.0)
+ * ============================================================ */
+
+// The signature of these reads is in request headers, which a page cache does not key on: a stored answer could be served to an unsigned request.
+const OTI_SIGNED_READ_ROUTES = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products'];
+add_filter('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3);
+
+if (!function_exists('oti_never_cache_signed_reads')) {
+    /** Marks every answer of a signed read, refusals included, as not to be stored by the browser, a proxy, LiteSpeed or a page cache plugin. */
+    function oti_never_cache_signed_reads($response, $server, $request)
+    {
+        if (!in_array(strtolower(rtrim((string) $request->get_route(), '/')), OTI_SIGNED_READ_ROUTES, true)) {
+            return $response;
+        }
+        if (!defined('DONOTCACHEPAGE')) {
+            define('DONOTCACHEPAGE', true);
+        }
+        do_action('litespeed_control_set_nocache', 'oti signed read');
+        if (is_object($response) && method_exists($response, 'header')) {
+            $response->header('Cache-Control', 'no-store, private');
+        }
+        return $response;
+    }
+}
+
+/* ============================================================
  * Module 6 — Withdrawal outcome
  * ============================================================ */
 

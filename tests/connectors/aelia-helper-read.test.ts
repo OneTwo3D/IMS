@@ -16,8 +16,10 @@ const BASE = new URL('https://shop.example.com/')
 const hop = (url: string, method = 'GET', redirectCount = 0) => ({ method, url: new URL(url), redirectCount })
 const GOOD = `https://shop.example.com${AELIA_RATES_PATH}`
 
-test('the first two read paths take NO parameters (the incumbents probe is the second); the cart reference paths follow', () => {
-  assert.deepEqual(HELPER_READ_ALLOWLIST.slice(0, 2), [{ path: '/wp-json/oti/v1/aelia-rates', params: {} }, { path: '/wp-json/oti/v1/incumbents', params: {} }])
+test('the first two read paths take only the cache-buster (the incumbents probe is the second); the cart reference paths follow', () => {
+  assert.deepEqual(HELPER_READ_ALLOWLIST.slice(0, 2), [{ path: '/wp-json/oti/v1/aelia-rates', params: { oti_nc: /^[0-9a-f]{32}$/ } }, { path: '/wp-json/oti/v1/incumbents', params: { oti_nc: /^[0-9a-f]{32}$/ } }])
+  assert.equal(helperReadHopRefusal(BASE, hop(`${GOOD}?oti_nc=${'a'.repeat(32)}`)), null)
+  assert.equal(helperReadHopRefusal(BASE, hop(`${GOOD}?oti_nc=x`)), 'parameter')
 })
 
 test('hop gate: the one allowed request passes; every other shape is refused before it is sent', () => {
@@ -51,7 +53,10 @@ test('the read: a GET with an empty body, signed with HMAC-SHA256 of the empty b
   const result = await readAeliaRatesFromWc({ fetchImpl, settings: { url: 'https://shop.example.com', secret: 'sekret' } })
   assert.deepEqual(result, { ok: true, body: { ok: true, rates: [] } })
   assert.equal(seen.length, 1)
-  assert.equal(seen[0].url, `https://shop.example.com${AELIA_RATES_PATH}`)
+  // a new address every time, so a page cache of an older plugin has nothing an unsigned request could be served
+  assert.match(seen[0].url, new RegExp(`^https://shop\\.example\\.com${AELIA_RATES_PATH}\\?oti_nc=[0-9a-f]{32}$`))
+  await readAeliaRatesFromWc({ fetchImpl, settings: { url: 'https://shop.example.com', secret: 'sekret' } })
+  assert.notEqual(seen[1].url, seen[0].url)
   assert.equal(seen[0].init.method, 'GET')
   assert.equal(seen[0].init.body, undefined)
   assert.equal((seen[0].init.headers as Record<string, string>)['X-OTI-Signature'], createHmac('sha256', 'sekret').update('').digest('hex'))

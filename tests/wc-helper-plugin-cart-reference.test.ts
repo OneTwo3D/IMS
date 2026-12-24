@@ -129,3 +129,34 @@ test('neither handler writes anything', () => {
     assert.ok(!body.includes(forbidden), forbidden)
   }
 })
+
+const SIGNED_READS = ['/oti/v1/aelia-rates', '/oti/v1/incumbents', '/oti/v1/cart-reference/discount-rules', '/oti/v1/cart-reference/customer-roles', '/oti/v1/cart-reference/fixed-price-products']
+
+function postDispatch(route: string, status: number) {
+  return php(`${STUBS}
+${constant('OTI_SIGNED_READ_ROUTES')}
+$GLOBALS['actions'] = [];
+function do_action($name, $arg = null) { $GLOBALS['actions'][] = [$name, $arg]; }
+class FakeResponse { public $headers = []; function __construct(public $status) {} function header($k, $v) { $this->headers[$k] = $v; } }
+${phpFunction('oti_never_cache_signed_reads')}
+$r = oti_never_cache_signed_reads(new FakeResponse(${status}), null, new WP_REST_Request('GET', ${JSON.stringify(route)}));
+echo json_encode(['headers' => (object) $r->headers, 'actions' => $GLOBALS['actions'], 'donotcache' => defined('DONOTCACHEPAGE') && DONOTCACHEPAGE === true]);`)
+}
+
+for (const route of SIGNED_READS) {
+  test(`no answer of ${route} may be cached, a refusal included`, () => {
+    for (const status of [200, 401, 500]) {
+      assert.deepEqual(postDispatch(route, status), { headers: { 'Cache-Control': 'no-store, private' }, actions: [['litespeed_control_set_nocache', 'oti signed read']], donotcache: true })
+    }
+    assert.deepEqual(postDispatch(`${route.toUpperCase()}/`, 200).donotcache, true)
+  })
+}
+
+test('the no-cache filter is hooked, covers every signed GET route the plugin registers, and leaves other routes alone', () => {
+  assert.match(PHP, /^add_filter\('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3\);$/m)
+  const registered = [...PHP.matchAll(/register_rest_route\(OTI_FX_NAMESPACE, '([^']+)', \[([\s\S]*?)\n    \]\);/g)]
+    .filter(([, , body]) => /'methods'\s*=> 'GET'/.test(body!) && !body!.includes('oti_can_download_invoice_pdf'))
+    .map(([, path]) => `/oti/v1${path}`)
+  for (const route of registered) assert.ok(SIGNED_READS.includes(route), route)
+  assert.deepEqual(postDispatch('/wc/v3/products', 200), { headers: {}, actions: [], donotcache: false })
+})

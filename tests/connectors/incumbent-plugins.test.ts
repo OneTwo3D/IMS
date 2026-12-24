@@ -81,7 +81,7 @@ test('the fetch: one signed GET with timestamp, nonce and signature headers, red
   const result = await fetchIncumbentsProbe({ fetchImpl, settings: { url: 'https://shop.example.com', secret: 'sekret' }, now: () => 1_800_000_000_000, nonce: () => 'c'.repeat(32) })
   assert.equal(result.ok, true)
   assert.equal(seen.length, 1)
-  assert.equal(seen[0]!.url, `https://shop.example.com${INCUMBENTS_PATH}`)
+  assert.match(seen[0]!.url, new RegExp(`^https://shop\\.example\\.com${INCUMBENTS_PATH}\\?oti_nc=[0-9a-f]{32}$`))
   assert.equal(seen[0]!.init.method, 'GET')
   assert.equal(seen[0]!.init.body, undefined)
   const headers = seen[0]!.init.headers as Record<string, string>

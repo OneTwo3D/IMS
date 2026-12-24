@@ -19,7 +19,7 @@ import { createHmac, randomBytes } from 'node:crypto'
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
 import { getSettingValues } from '@/lib/settings-store'
 import { validateWooCommerceBaseUrl } from './url-safety'
-import { helperReadHopRefusal, INCUMBENTS_PATH } from './aelia-rates'
+import { helperReadHopRefusal, INCUMBENTS_PATH, NO_CACHE_PARAM, noCacheValue } from './aelia-rates'
 
 export { INCUMBENTS_PATH }
 /** The replay window of the probe in the plugin (OTI_INCUMBENTS_WINDOW). */
@@ -108,6 +108,7 @@ export async function fetchIncumbentsProbe(deps: IncumbentsProbeDeps = {}): Prom
 
   const base = new URL(validated.normalizedUrl)
   const endpoint = new URL(validated.normalizedUrl.replace(/\/+$/, '') + INCUMBENTS_PATH)
+  endpoint.searchParams.set(NO_CACHE_PARAM, noCacheValue())
   const timestamp = Math.floor((deps.now ?? Date.now)() / 1000)
   const nonce = (deps.nonce ?? (() => randomBytes(16).toString('hex')))()
   let res: Response

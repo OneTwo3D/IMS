@@ -910,6 +910,10 @@ The IMS can read, without changing anything in the shop, what its cart engine ne
 
 The two helper-plugin routes are signed with the webhook secret over the timestamp, method, path and a single-use nonce, inside a 60 second window (the `ids` of the roles request are not part of the signature). **They work only after the owner has installed plugin 1.6.0 on the store**; the IMS release does not install it. Until then the reads answer `helper_too_old`. The other three reads use the WooCommerce API key IMS already holds. A coupon code is part of the request address, so it can appear in the shop's own web server log.
 
+### Signed reads are never cached
+
+The helper plugin's signed `GET` routes carry the signature in request headers. A page cache keys on the address only, so a stored answer could be served to a request with no signature. From plugin 1.6.0 every answer of these routes (Aelia rates, the incumbents probe and the three cart reference reads), refusals included, says `Cache-Control: no-store, private`, asks LiteSpeed not to cache it and sets `DONOTCACHEPAGE`. For the two routes that plugins before 1.6.0 already serve (Aelia rates and incumbents), IMS also puts a random `oti_nc` parameter on every request, which those plugins ignore: a cache then holds each answer under an address nobody else knows. That relies on the cache not being set to ignore unknown query parameters. If the store caches REST answers, exclude `/wp-json/oti/` from the cache as well.
+
 ### Partial-shipment signature (plugin 1.5.3)
 
 The partial-shipment route used to check an HMAC of the request body only. The order id (in the URL) was not covered and there was no timestamp or nonce, so a captured signed request could be replayed for ever, or pointed at a different order. Plugin **1.5.3** closes that: it **requires** `X-OTI-Signature-V2`, an HMAC-SHA256 of `timestamp \n POST \n /wp-json/oti/v1/order/{id}/partial-shipment \n nonce \n body` (headers `X-OTI-Timestamp` and `X-OTI-Nonce`), refuses a timestamp more than 300 seconds from the store's clock, and accepts each nonce once. The old body-only `X-OTI-Signature` is ignored by 1.5.3.
