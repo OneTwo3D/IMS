@@ -108,11 +108,13 @@ for (const kit of [false, true]) {
       })
     })
 
-    test(`2 of 5 shipped (${label}): refund the 3 in IMS, then Shipped and Completed leave nothing open`, { skip }, async () => {
+    test(`2 of 5 shipped (${label}): refund the 3 in IMS, then Shipped and Completed leave nothing open`, { skip }, async (t) => {
       await withShopOrder({ kit }, async (s) => {
         await twoShipped(s, journaled)
         // The IMS action prices its credit note from the line's VAT rate: a zero rate, as the order carries no tax.
         const zero = await s.db.taxRate.create({ data: { name: `zero ${s.orderId}`, rate: 0, accountingTaxType: 'ZERORATEDOUTPUT' }, select: { id: true } })
+        // An active rate without a country is a candidate for every order: left behind, it changes what later files resolve.
+        t.after(() => s.db.taxRate.delete({ where: { id: zero.id } }))
         await s.db.salesOrderLine.update({ where: { id: s.lineId }, data: { taxRateId: zero.id } })
         const { createRefund } = await actions()
         const refunded = await createRefund(s.orderId, [{ lineId: s.lineId, productId: s.productId, description: 'sh', qty: 3, totalBase: 30 }], 'Not sending the rest', undefined, { goodsCameBack: false })
