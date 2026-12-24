@@ -11,7 +11,7 @@ import type { AccountingSettings } from '@/lib/accounting'
 import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase } from '@/lib/currencies/stored-document-rate'
-import { copyCostLayerSourceLinesProportionally, lockStockLevelRow } from '@/lib/cost-layers'
+import { copyCostLayerSourceLinesProportionally } from '@/lib/cost-layers'
 import {
   parseCostLayerSnapshot,
   recordedPostedBasis,
@@ -590,8 +590,8 @@ async function lockReturnStockLevels(
 ): Promise<void> {
   const restocked = new Set(restockRows.map((row) => row.productId))
   for (const productId of [...new Set([...restocked, ...orderProductIds])].sort()) {
-    if (restocked.has(productId)) await lockStockLevelRow(tx, productId, warehouseId)
-    else await lockStockLevels(tx, [productId], [warehouseId])
+    if (restocked.has(productId)) await tx.stockLevel.upsert({ where: { productId_warehouseId: { productId, warehouseId } }, create: { productId, warehouseId, quantity: 0, reservedQty: 0 }, update: { quantity: { increment: 0 } } })
+    await lockStockLevels(tx, [productId], [warehouseId])
   }
 }
 

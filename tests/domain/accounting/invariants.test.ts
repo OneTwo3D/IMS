@@ -1385,7 +1385,7 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
       { accountingRetryRequired: true, deletedAt: null },
       // Restocks that never happened although the accounting was released: bounded to rows with no restock record.
       {
-        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: false,
+        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: { equals: false },
         returnShipmentQty: { equals: Prisma.DbNull },
         createdAt: { gt: new Date('2026-01-01T00:00:00.000Z') },
         lines: { some: { salesOrderLineId: { not: null }, qty: { gt: 0 } } },

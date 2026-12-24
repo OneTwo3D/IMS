@@ -1544,7 +1544,7 @@ async function loadUnbookedRefundRestocks(client: AccountingInvariantClient): Pr
   for (let cursor: string | undefined; ;) {
     const page = await client.salesOrderRefund.findMany({
       where: {
-        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: false,
+        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: { equals: false },
         returnShipmentQty: { equals: Prisma.DbNull },
         createdAt: { gt: oldest.createdAt },
         lines: { some: { salesOrderLineId: { not: null }, qty: { gt: 0 } } },
