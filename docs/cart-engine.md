@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first two steps of the calculation are written: it cannot produce a complete quote.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first three steps of the calculation are written: it cannot produce a complete quote.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -14,7 +14,7 @@ Money is exact decimal text (`quote/money.ts`). `quoteHash` identifies a complet
 
 ## The steps
 
-Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 and 2 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
+Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 to 3 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
 
 1. Lines and prices.
 2. Discount rules. Coupons are resolved before this step, because an accepted ordinary coupon switches the rules off.
@@ -47,6 +47,18 @@ Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin do
 
 Each rule that wins a line leaves a `rule_applied` trace entry with the rule, the product and the amount before penny rounding.
 
+## Coupons
+
+Step 3 (`quote/steps/coupons.ts`) does what WooCommerce does; the header of that file holds the details and the source lines. Nothing reads coupons from the shop yet. A coupon is known by its position in the entered codes: no code is kept in the facts, the quote or the trace.
+
+- Codes are resolved before the discount rules (`resolveCoupons`). An accepted ordinary coupon (not a loyalty coupon, not store credit) switches the rules off and is judged on the basket without them; loyalty coupons and store credit are judged on the basket as it then is.
+- A refused code is listed in `rejectedCodes` and takes nothing off: `not_found`, `expired`, `minimum_spend`, `maximum_spend`, `not_applicable`, `individual_use` or `already_applied` (the same code twice).
+- Minimum and maximum spend compare the goods including VAT at the destination's rate (`quote/displayed-subtotal.ts`): after price-change rules, before coupons and cart-coupon rules, without shipping. A validated EU business pays no VAT there.
+- Fixed product coupons apply first, then percent, then fixed basket; each percent or product coupon works on the price before the others and none takes more than is left of a line. A percent coupon's total rounds an exact half down; a fixed basket amount is spread over the units, the rest penny by penny, over every line whatever its product restrictions.
+- A fixed amount and the spend limits are the coupon's own value for the quote currency where it has one, else the GBP value converted like a price. A percentage is never converted.
+- Store credit is not a discount; it is kept for the payment step. A free-shipping coupon takes its amount off and opens free shipping in step 4.
+- A coupon the engine cannot judge makes the quote incomplete with `unsupported_coupon`: one it does not understand or was not given, one whose usage limit is reached, one bound to an e-mail address (store credit bound to an address is taken, with the trace entry `credit_email_restricted`; enforcing the address is not built).
+
 ## Complete and incomplete
 
 A quote is complete, with a grand total and an amount due, or incomplete, with reasons and no grand total. A step that cannot run adds its reason and the later steps still run where they can. Each reason is listed once, in this order:
@@ -58,7 +70,7 @@ A quote is complete, with a grand total and an amount due, or incomplete, with r
 | `product_unavailable` | A line cannot be sold or priced |
 | `no_exchange_rate` | No rate for the quote currency |
 | `unsupported_rule` | A discount rule the engine does not understand |
-| `unsupported_coupon` | A coupon the engine does not understand |
+| `unsupported_coupon` | A coupon the engine cannot judge |
 | `shipping_unavailable` | No shipping options could be had |
 | `shipping_not_chosen` | No offered shipping option is chosen |
 | `tax_rate_missing` | No VAT rate for the destination |

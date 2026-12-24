@@ -53,6 +53,11 @@ export function shopRate(fx: Rate): string {
   return requireDecimal(fx.rate).mul(requireDecimal(fx.surchargePercent).div(100).add(1)).toFixed()
 }
 
+/** The rate of the facts where one can be used: a missing rate and one of zero or less are no rate. */
+export function usableRate(facts: { fx?: FxFact }): Rate | null {
+  return facts.fx?.ok && toDecimal(facts.fx.rate).gt(0) ? facts.fx : null
+}
+
 /** A GBP amount in the quote currency, rounded once. */
 export function toQuoteCurrency(amountBase: string, fx: Rate): Money {
   return toMoney(requireDecimal(amountBase).mul(shopRate(fx)))

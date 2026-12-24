@@ -1,0 +1,271 @@
+import { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { displayedSubtotalExact } from '../displayed-subtotal'
+import { requireDecimal, sumExact, sumMoney, toExact, toMoney } from '../money'
+import { sharePercentCoupon } from '../percent-coupon'
+import { toQuoteCurrency, usableRate } from '../shop-rate'
+import type { CouponFact, Money, ProductFact, QuoteFacts, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
+import { applyDiscountRules } from './discount-rules'
+
+/**
+ * Step 3: coupons, as WooCommerce 11.3.2 does it (read on 2026-12-24; below, `discounts` is includes/class-wc-discounts.php, `totals` is
+ * includes/class-wc-cart-totals.php, `cart` is includes/class-wc-cart.php and `coupon` is includes/class-wc-coupon.php). All in whole pennies.
+ *
+ * 1. Order: fixed product, then percent, then fixed basket coupons; the same type smallest amount first (totals 369-438; the shop breaks a tie by
+ *    the newest coupon, which is not known here, so the order of the codes decides). Lines are taken by unit price, highest first (discounts
+ *    93, 294). Not sequential: a percent or product coupon works on the price before other coupons (discounts 380, 443), capped at what is left.
+ * 2. Percent: per line floor(line x percent), capped at what is left of it; the coupon's total is the sum of the line amounts x percent, rounded
+ *    half DOWN, and the missing pennies go out one at a time (discounts 362-417, 564-592; percent-coupon.ts).
+ * 3. Fixed product: the amount for each unit, capped at what is left of the line (discounts 428-468).
+ * 4. Fixed basket: floor(amount / number of units) for each unit, repeated while a penny per unit fits, then penny by penny (discounts 479-509).
+ *    It goes over every line with something left, also lines its product restrictions name no part of (discounts 332).
+ * 5. Validity, in this order (discounts 1265-1278): usage limit, expiry (refused after the instant), minimum and maximum spend, then the products.
+ *    Minimum and maximum spend compare with the displayed subtotal, including VAT (discounts 754-810, 1222; cart 1121). A coupon needs one line of
+ *    its products and one of its categories (discounts 820, 869); a percent or product coupon needs one line it applies to (978, 1021-1061 in
+ *    coupon) and leaves excluded and sale lines out; a basket coupon or store credit is refused by one excluded or sale line (1028-1170).
+ * 6. Individual use: it removes the coupons applied before it, and a coupon after it is refused (cart 2127-2190). Loyalty coupons and store credit
+ *    combine with everything (a mu-plugin of the shop).
+ * 7. Amount, minimum and maximum come from the coupon's own value for the quote currency where it has one, else the GBP value converted
+ *    (shop-rate.ts). A percentage is never converted.
+ *
+ * Unlike the shop, a used-up coupon and one bound to an e-mail address make the quote incomplete (usage counts and addresses are not judged here);
+ * store credit bound to an address is taken and noted.
+ *
+ * Beside a cart-coupon rule (a loyalty coupon keeps the rules on) the rules' amounts are already on the lines: a coupon takes at most what they
+ * left. The shop sorts the rules' percent coupons in among the real ones; each line ends at the same total, but where a line is used up, how it is
+ * split between rule and coupon can differ.
+ */
+
+export type { CouponFact }
+
+type FoundCoupon = Extract<CouponFact, { state: 'found' }>
+type AcceptedCoupon = { index: number; coupon: FoundCoupon }
+
+const RANK: Record<FoundCoupon['kind'], number> = { fixed_product: 1, percent: 2, fixed_cart: 3, store_credit: 4 }
+
+const positive = (value: Money | null): Money | null => (value !== null && requireDecimal(value).gt(0) ? value : null)
+
+const isBase = (input: QuoteInput, facts: QuoteFacts) => input.currency === facts.baseCurrency
+
+/** The amount and spend limits of a coupon in the quote currency; a percentage stays as it is. Needs a usable rate outside the base currency. */
+export function couponAmounts(coupon: FoundCoupon, input: QuoteInput, facts: QuoteFacts): { amount: string; minimumSpend: Money | null; maximumSpend: Money | null } {
+  const own = coupon.perCurrency[input.currency]
+  const convert = (value: string) => {
+    if (isBase(input, facts)) return toMoney(value)
+    const fx = usableRate(facts)
+    if (!fx) throw new TypeError('No exchange rate for a coupon amount')
+    return toQuoteCurrency(value, fx)
+  }
+  const limit = (key: 'minimumSpend' | 'maximumSpend') => {
+    const base = coupon[key]
+    return positive(own?.[key] != null ? toMoney(own[key]) : base === null ? null : convert(base))
+  }
+  const amount = coupon.kind === 'percent' ? coupon.amount : own?.amount != null ? toMoney(own.amount) : convert(coupon.amount)
+  return { amount, minimumSpend: limit('minimumSpend'), maximumSpend: limit('maximumSpend') }
+}
+
+type Products = Map<string, ProductFact>
+
+/** The product itself or its variable parent is named. */
+function isNamed(products: Products, line: QuoteLine, productIds: string[]): boolean {
+  const parent = products.get(line.productId)?.parentProductId
+  return productIds.includes(line.productId) || (parent != null && productIds.includes(parent))
+}
+
+const inCategories = (line: QuoteLine, categoryIds: string[]) => line.categoryIds.some((id) => categoryIds.includes(id))
+
+const isProductCoupon = (coupon: FoundCoupon) => coupon.kind === 'percent' || coupon.kind === 'fixed_product'
+
+/** Whether a percent or product coupon applies to the line. */
+function takesLine(products: Products, coupon: FoundCoupon, line: QuoteLine): boolean {
+  const { productIds, categoryIds } = coupon
+  const listed =
+    (productIds.length === 0 && categoryIds.length === 0) || isNamed(products, line, productIds) || inCategories(line, categoryIds)
+  return listed && !isNamed(products, line, coupon.excludedProductIds) && !inCategories(line, coupon.excludedCategoryIds) && !(coupon.excludeSaleItems && line.onSale)
+}
+
+/** Why the basket refuses the coupon, or null. */
+function refusal(state: QuoteState, input: QuoteInput, facts: QuoteFacts, coupon: FoundCoupon): string | null {
+  if (coupon.expiresAt !== null && Date.parse(input.pricedAt) > Date.parse(coupon.expiresAt)) return 'expired'
+  const { minimumSpend, maximumSpend } = couponAmounts(coupon, input, facts)
+  const subtotal = displayedSubtotalExact(state, input, facts)
+  if (minimumSpend !== null && requireDecimal(minimumSpend).gt(subtotal)) return 'minimum_spend'
+  if (maximumSpend !== null && requireDecimal(maximumSpend).lt(subtotal)) return 'maximum_spend'
+
+  const products: Products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
+  const { lines } = state
+  const none = (test: (line: QuoteLine) => boolean) => !lines.some(test)
+  if (coupon.productIds.length > 0 && none((line) => isNamed(products, line, coupon.productIds))) return 'not_applicable'
+  if (coupon.categoryIds.length > 0 && none((line) => !(coupon.excludeSaleItems && line.onSale) && inCategories(line, coupon.categoryIds))) return 'not_applicable'
+  if (isProductCoupon(coupon)) return none((line) => takesLine(products, coupon, line)) ? 'not_applicable' : null
+  const excluded = lines.some(
+    (line) => (coupon.excludeSaleItems && line.onSale) || isNamed(products, line, coupon.excludedProductIds) || inCategories(line, coupon.excludedCategoryIds),
+  )
+  return excluded ? 'not_applicable' : null
+}
+
+/** Whether the coupon's dates can be read. */
+const readable = (coupon: FoundCoupon, input: QuoteInput) =>
+  coupon.expiresAt === null || (!Number.isNaN(Date.parse(coupon.expiresAt)) && !Number.isNaN(Date.parse(input.pricedAt)))
+
+const isOrdinary = (coupon: FoundCoupon) => coupon.origin === 'ordinary' && coupon.kind !== 'store_credit'
+
+/** Codes are compared as the shop compares them, without case; they are never stored. */
+const sameCode = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()
+
+/**
+ * Decides which codes are accepted. Runs before the discount rules, because an accepted ordinary coupon switches them off: ordinary coupons are
+ * judged on the basket without rules, then loyalty coupons and store credit on the basket as it will then be.
+ */
+export const resolveCoupons: QuoteStep = (state, input, facts) => {
+  if (input.codes.length === 0) return state
+  if (!isBase(input, facts) && !usableRate(facts)) return { ...state, reasons: [...state.reasons, 'no_exchange_rate'] }
+
+  const rejected: QuoteState['rejectedCodes'] = []
+  const trace: QuoteTraceEntry[] = []
+  let accepted: AcceptedCoupon[] = []
+  let unsupported = false
+  const incomplete = (index: number, why: string) => {
+    unsupported = true
+    trace.push({ step: 3, code: 'coupon_unsupported', detail: { index, why } })
+  }
+
+  const found: AcceptedCoupon[] = []
+  input.codes.forEach((_, index) => {
+    const fact = facts.coupons?.find((c) => c.index === index)
+    if (!fact) return incomplete(index, 'not gathered')
+    if (fact.state === 'not_found') return rejected.push({ index, reason: 'not_found' })
+    if (fact.state === 'unsupported') return incomplete(index, fact.why)
+    found.push({ index, coupon: fact })
+  })
+
+  const judge = ({ index, coupon }: AcceptedCoupon, basket: QuoteState) => {
+    if (coupon.usageLimitReached) return incomplete(index, 'usage limit reached')
+    if (!readable(coupon, input)) return incomplete(index, 'unreadable date')
+    const reason = refusal(basket, input, facts, coupon)
+    if (reason !== null) return rejected.push({ index, reason })
+    if (coupon.emailRestricted && coupon.kind !== 'store_credit') return incomplete(index, 'email restricted')
+    if (accepted.some((other) => sameCode(input.codes[other.index], input.codes[index]))) return rejected.push({ index, reason: 'already_applied' })
+    if (isOrdinary(coupon)) {
+      if (coupon.individualUse) {
+        rejected.push(...accepted.filter((other) => isOrdinary(other.coupon)).map((other) => ({ index: other.index, reason: 'individual_use' })))
+        accepted = accepted.filter((other) => !isOrdinary(other.coupon))
+      } else if (accepted.some((other) => isOrdinary(other.coupon) && other.coupon.individualUse)) {
+        return rejected.push({ index, reason: 'individual_use' })
+      }
+    }
+    if (coupon.emailRestricted) trace.push({ step: 3, code: 'credit_email_restricted', detail: { index } })
+    accepted.push({ index, coupon })
+  }
+
+  for (const entry of found.filter((e) => isOrdinary(e.coupon))) judge(entry, state)
+  const ordinaryCouponAccepted = accepted.length > 0
+  const basket = ordinaryCouponAccepted ? state : applyDiscountRules(state, input, facts)
+  for (const entry of found.filter((e) => !isOrdinary(e.coupon))) judge(entry, basket)
+
+  return {
+    ...state,
+    ordinaryCouponAccepted,
+    freeShippingByCoupon: accepted.some((a) => a.coupon.freeShipping),
+    acceptedCoupons: accepted.map((a) => a.index).sort((a, b) => a - b),
+    rejectedCodes: [...state.rejectedCodes, ...rejected].sort((a, b) => a.index - b.index),
+    reasons: unsupported ? [...state.reasons, 'unsupported_coupon'] : state.reasons,
+    trace: [...state.trace, ...trace],
+  }
+}
+
+const pennies = (value: Decimal) => value.mul(100).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP).toNumber()
+
+/** A line in whole pennies: the item's price, and what rules and earlier coupons have taken off it. */
+type Work = { line: QuoteLine; price: number; taken: number; coupons: number }
+
+const left = (work: Work) => Math.max(0, work.price - work.taken)
+
+function take(work: Work, amount: number): number {
+  const part = Math.min(amount, left(work))
+  work.taken += part
+  work.coupons += part
+  return part
+}
+
+/** The amount for each unit of each line, as far as the line has it. Returns what was taken. */
+const perUnit = (lines: Work[], amount: number) => lines.reduce((sum, work) => sum + take(work, amount * work.line.quantity), 0)
+
+function fixedBasket(lines: Work[], amount: number): void {
+  const open = lines.filter((work) => left(work) > 0)
+  const units = open.reduce((sum, work) => sum + work.line.quantity, 0)
+  if (units === 0 || amount <= 0) return
+  const each = Math.floor(amount / units)
+  if (each > 0) {
+    const taken = perUnit(open, each)
+    if (taken > 0 && taken < amount) fixedBasket(open, amount - taken)
+    return
+  }
+  let missing = amount
+  for (const work of open) {
+    for (let unit = 0; unit < work.line.quantity && missing > 0; unit++) missing -= take(work, 1)
+  }
+}
+
+export const applyCoupons: QuoteStep = (state, input, facts) => {
+  if (state.lines.length === 0) return state
+  const products: Products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
+  const itemPrice = (line: QuoteLine) => requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.rulePriceChange))
+  const lines: Work[] = state.lines.map((line) => ({
+    line,
+    price: pennies(itemPrice(line)),
+    taken: pennies(requireDecimal(line.ruleDiscount).sub(requireDecimal(line.rulePriceChange))),
+    coupons: 0,
+  }))
+  // Highest unit price first; the sort is stable, so equal prices keep the basket order.
+  const dearestFirst = [...lines].sort((a, b) => itemPrice(b.line).mul(a.line.quantity).comparedTo(itemPrice(a.line).mul(b.line.quantity)))
+
+  const coupons = state.acceptedCoupons
+    .flatMap((index) => {
+      const fact = facts.coupons?.find((c) => c.index === index)
+      if (fact?.state !== 'found' || fact.kind === 'store_credit') return []
+      return [{ index, coupon: fact, amount: requireDecimal(couponAmounts(fact, input, facts).amount) }]
+    })
+    .sort((a, b) => RANK[a.coupon.kind] - RANK[b.coupon.kind] || a.amount.comparedTo(b.amount) || a.index - b.index)
+
+  const trace: QuoteTraceEntry[] = []
+  for (const { index, coupon, amount: signed } of coupons) {
+    const amount = signed.lt(0) ? toDecimal(0) : signed
+    const before = lines.reduce((sum, work) => sum + work.coupons, 0)
+    const targets = dearestFirst.filter((work) => left(work) > 0 && takesLine(products, coupon, work.line))
+    if (coupon.kind === 'fixed_cart') {
+      fixedBasket(dearestFirst, pennies(amount))
+    } else if (coupon.kind === 'fixed_product') {
+      perUnit(targets, pennies(amount))
+    } else {
+      // Kept in basket order: sharePercentCoupon orders them itself.
+      const shared = lines.filter((work) => targets.includes(work))
+      const shares = sharePercentCoupon(
+        shared.map((work) => ({ amount: toExact(itemPrice(work.line)), quantity: work.line.quantity, taken: toDecimal(work.taken).div(100).toFixed(2) })),
+        { part: toExact(amount), of: '100' },
+      )
+      shared.forEach((work, i) => take(work, pennies(requireDecimal(shares[i]))))
+    }
+    const taken = lines.reduce((sum, work) => sum + work.coupons, 0) - before
+    trace.push({ step: 3, code: 'coupon_applied', detail: { index, amount: toDecimal(taken).div(100).toFixed(2) } })
+  }
+
+  const applied = lines.map(({ line, coupons: taken }) => {
+    const couponDiscount = toDecimal(taken).div(100)
+    const net = requireDecimal(line.unitPrice).mul(line.quantity).sub(requireDecimal(line.ruleDiscount)).sub(couponDiscount)
+    // A penny rounded up on a price with a fraction of a penny leaves nothing, not less than nothing.
+    return { ...line, couponDiscount: couponDiscount.toFixed(2), net: toExact(net.lt(0) ? toDecimal(0) : net) }
+  })
+  return {
+    ...state,
+    lines: applied,
+    totals: {
+      ...state.totals,
+      goodsSubtotal: toMoney(sumExact(applied.map((l) => toExact(requireDecimal(l.unitPrice).mul(l.quantity))))),
+      ruleDiscountTotal: toMoney(sumExact(applied.map((l) => l.ruleDiscount))),
+      couponDiscountTotal: sumMoney(applied.map((l) => l.couponDiscount)),
+      goodsNet: toMoney(sumExact(applied.map((l) => l.net))),
+    },
+    trace: [...state.trace, ...trace],
+  }
+}

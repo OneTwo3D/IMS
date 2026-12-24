@@ -1,6 +1,6 @@
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { toExact, toMoney } from '../money'
-import { toQuoteCurrency } from '../shop-rate'
+import { toQuoteCurrency, usableRate } from '../shop-rate'
 import type { ProductFact, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTraceEntry } from '../types'
 
 /**
@@ -46,7 +46,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   // No base currency in the facts: nothing counts as base, so a price needs a rate.
   const isBase = input.currency === facts.baseCurrency
-  const fx = facts.fx?.ok && toDecimal(facts.fx.rate).gt(0) ? facts.fx : null // a rate of zero or less is no rate
+  const fx = usableRate(facts)
 
   const lines: QuoteLine[] = []
   const reasons: QuoteState['reasons'] = []

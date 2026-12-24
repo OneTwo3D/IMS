@@ -1,3 +1,4 @@
+import { applyCoupons, resolveCoupons } from './steps/coupons'
 import { applyDiscountRules } from './steps/discount-rules'
 import { applyLines } from './steps/lines'
 import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep } from './types'
@@ -15,9 +16,9 @@ const notYetWritten: QuoteStep = (state) => state
 /** In the order they run; the number is the step of the trace. */
 const STEPS: QuoteStep[] = [
   applyLines, // 1 lines and prices
-  notYetWritten, // resolveCoupons: before step 2, because an accepted ordinary coupon switches the discount rules off
+  resolveCoupons, // before step 2, because an accepted ordinary coupon switches the discount rules off
   applyDiscountRules, // 2 discount rules
-  notYetWritten, // 3 coupons
+  applyCoupons, // 3 coupons
   notYetWritten, // 4 shipping
   notYetWritten, // 5 tax treatment
   notYetWritten, // 6 duty and fees
@@ -29,7 +30,7 @@ const STEPS: QuoteStep[] = [
 export function emptyState(): QuoteState {
   return {
     fxRateToBase: null, lines: [], fees: [], shipping: null, shippingOptions: [], treatment: null, rejectedCodes: [], trace: [],
-    reasons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false,
+    reasons: [], acceptedCoupons: [], ordinaryCouponAccepted: false, freeShippingByCoupon: false,
     totals: {}, credit: { applied: [], total: '0.00' }, amountDue: null,
   }
 }

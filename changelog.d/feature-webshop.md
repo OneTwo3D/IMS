@@ -7,3 +7,4 @@
 - A sale price counts only when it is below the list price, a rate of zero or less counts as no rate, and a negative price refuses the line.
 - The quote applies discount rules (simple, quantity tiers, buy X get Y) as the shop does. Rules are not yet read from anywhere, so nothing changes.
 - Buy X get Y rules count each basket line or the filtered lines together, as the shop's rule says; a rule with a date that cannot be read makes the quote incomplete instead of being dropped.
+- The quote applies coupons (percent, fixed basket, fixed product, free shipping) as the shop does, checks expiry, spend limits including VAT and product restrictions, and keeps store credit for payment. Coupons are not yet read from anywhere, so nothing changes.

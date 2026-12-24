@@ -83,6 +83,7 @@ export type Quote = CompleteQuote | IncompleteQuote
 /** What the steps take and return. A step returns a new state and never changes the one it was given. */
 export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedAt'> & {
   reasons: IncompleteReason[] // may repeat and be in any order; the result lists each once, in a fixed order
+  acceptedCoupons: number[] // positions in input.codes, set when coupons are resolved; store credit among them is used as payment
   ordinaryCouponAccepted: boolean // set when coupons are resolved, before the discount rules run
   freeShippingByCoupon: boolean
   totals: Partial<CompleteQuote['totals']>
