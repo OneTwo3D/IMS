@@ -40,15 +40,18 @@ async function seedWorld() {
   // Only the rates below are active: any other general rate in the shared scratch database would change the choice.
   const others = await db.taxRate.findMany({ where: { active: true }, select: { id: true } })
   await db.taxRate.updateMany({ where: { id: { in: others.map((r) => r.id) } }, data: { active: false } })
-  const mkRate = (name: string, rate: string, countryCode: string | null, taxCategory: 'STANDARD' | 'ZERO', accountingTaxType: string, usedFor = 'SALES') =>
+  const mkRate = (name: string, rate: string, countryCode: string | null, taxCategory: 'STANDARD' | 'ZERO' | 'REDUCED', accountingTaxType: string, usedFor = 'SALES') =>
     db.taxRate.create({ data: { name: `${name} ${tag}`, rate, countryCode, taxCategory, accountingTaxType, usedFor, active: true }, select: { id: true, name: true } })
   const general = await mkRate('Taxes & Duties', '0', null, 'STANDARD', 'NONE', 'BOTH')
   const gbStandard = await mkRate('GB Standard', '0.2', 'gb', 'STANDARD', 'OUTPUT2')
   const gbZero = await mkRate('Zero Rated (0%)', '0', 'gb', 'ZERO', 'ZERORATEDOUTPUT')
   const de = await mkRate('DE VAT', '0.19', 'de', 'STANDARD', 'OSSOUTPUT')
+  // Countries IMS charges VAT in although they are outside the UK and the EU: only a standard rate each.
+  const no = await mkRate('NO VAT', '0.25', 'no', 'STANDARD', 'OUTPUT')
+  const mc = await mkRate('MC VAT', '0.2', 'mc', 'STANDARD', 'OUTPUT')
   const warehouse = await db.warehouse.create({ data: { code: `MX${tag.slice(0, 8)}`, name: `Export ${tag}`, active: true, availableForSale: true }, select: { id: true } })
-  const mkProduct = (k: string, taxCategory: 'STANDARD' | 'EXEMPT') => db.product.create({ data: { sku: `MX-${k}-${tag}`, name: k, type: 'SIMPLE', taxCategory }, select: { id: true, sku: true } })
-  const products = { standard: await mkProduct('STD', 'STANDARD'), exempt: await mkProduct('EXM', 'EXEMPT') }
+  const mkProduct = (k: string, taxCategory: 'STANDARD' | 'EXEMPT' | 'REDUCED' | 'ZERO') => db.product.create({ data: { sku: `MX-${k}-${tag}`, name: k, type: 'SIMPLE', taxCategory }, select: { id: true, sku: true } })
+  const products = { standard: await mkProduct('STD', 'STANDARD'), exempt: await mkProduct('EXM', 'EXEMPT'), reduced: await mkProduct('RED', 'REDUCED'), zero: await mkProduct('ZRO', 'ZERO') }
   for (const p of Object.values(products)) await db.stockLevel.create({ data: { productId: p.id, warehouseId: warehouse.id, quantity: 100 } })
   const orderIds: string[] = []
   const teardown = async () => {
@@ -59,7 +62,7 @@ async function seedWorld() {
     await db.stockLevel.deleteMany({ where: { warehouseId: warehouse.id } })
     await db.product.deleteMany({ where: { id: { in: Object.values(products).map((p) => p.id) } } })
     await db.warehouse.deleteMany({ where: { id: warehouse.id } })
-    await db.taxRate.deleteMany({ where: { id: { in: [general.id, gbStandard.id, gbZero.id, de.id] } } })
+    await db.taxRate.deleteMany({ where: { id: { in: [general.id, gbStandard.id, gbZero.id, de.id, no.id, mc.id] } } })
     await db.taxRate.updateMany({ where: { id: { in: others.map((r) => r.id) } }, data: { active: true } })
     if (org) await db.organisation.update({ where: { id: org.id }, data: { country: org.country } })
     if (madeOrg) await db.organisation.delete({ where: { id: madeOrg.id } })
@@ -67,13 +70,13 @@ async function seedWorld() {
     for (const r of leftover) await db.setting.create({ data: { key: r.key, value: r.value } })
     await db.user.deleteMany({ where: { id: 'test-user' } })
   }
-  return { db, tag, warehouseId: warehouse.id, products, rates: { general, gbStandard, gbZero, de }, orderIds, teardown }
+  return { db, tag, warehouseId: warehouse.id, products, rates: { general, gbStandard, gbZero, de, no, mc }, orderIds, teardown }
 }
 
 type World = Awaited<ReturnType<typeof seedWorld>>
 type Payload = SalesDocumentTaxTypeInput & { lines: Array<{ taxType?: string; taxRateId?: string }>; shippingTaxType?: string; discountTaxType?: string }
 
-async function order(w: World, country: string | null, extra: Record<string, unknown> = {}, product: 'standard' | 'exempt' = 'standard') {
+async function order(w: World, country: string | null, extra: Record<string, unknown> = {}, product: keyof World['products'] = 'standard') {
   const { createSalesOrder } = await import('@/app/actions/sales')
   const address = country === null ? { line1: '1 Test St' } : { line1: '1 Test St', country }
   const created = await createSalesOrder({
@@ -192,4 +195,97 @@ test('a shop line with no rate id: an export is zero-rated, a gift card stays on
   const resolution = await resolveWcOrderTaxResolution(wcOrder as never, mappedLines)
   const types = await resolveWcInvoiceTaxTypes({ wcOrder: wcOrder as never, mappedLines, resolution, reverseChargeSalesTaxType: undefined, shippingForeign: 0, currency: 'GBP' })
   assert.deepEqual(types.lines.map((l) => l.type), ['ZERORATEDOUTPUT', 'NONE', 'NONE', null])
+})
+
+const goods = (w: World, product: keyof World['products'], extra: Record<string, unknown> = {}) =>
+  ({ productId: w.products[product].id, sku: w.products[product].sku, description: 'Goods', qty: 1, unitPriceForeign: 10, ...extra })
+
+test('a destination with a sales rate of its own above 0% takes no export rate, on goods of any category or on shipping', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  for (const country of ['NO', 'MC', 'Norway']) {
+    for (const product of ['standard', 'reduced', 'zero'] as const) {
+      const r = await order(w, country, {}, product)
+      const where = `${country} ${product}`
+      if (product !== 'zero') assert.notEqual(r.payload.lines[0]!.taxType, 'ZERORATEDOUTPUT', where)
+      assert.notEqual(r.payload.shippingTaxType, 'ZERORATEDOUTPUT', `${where} shipping`)
+    }
+    const discounted = await order(w, country, { orderDiscountForeign: 1, orderDiscountStr: '1' }, 'reduced')
+    assert.notEqual(discounted.payload.discountTaxType, 'ZERORATEDOUTPUT', `${country} discount`)
+    assert.notEqual(discounted.refusal, null, `${country}: a line with no code is still refused, not posted at zero`)
+  }
+})
+
+test('shipping and discount take the export rate only when every goods line is on it', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const discount = { orderDiscountForeign: 1, orderDiscountStr: '1' }
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ['a chosen 20% line', { lines: [goods(w, 'standard', { taxRateId: w.rates.gbStandard.id })] }],
+    ['a zero-rated and a 20% line', { lines: [goods(w, 'standard'), goods(w, 'standard', { taxRateId: w.rates.gbStandard.id })] }],
+    ['a zero-rated and an EXEMPT line', { lines: [goods(w, 'standard'), goods(w, 'exempt')] }],
+    ['only an EXEMPT line', { lines: [goods(w, 'exempt')] }],
+  ]
+  for (const [label, extra] of cases) {
+    const r = await order(w, 'US', { ...extra, ...discount })
+    assert.notEqual(r.payload.shippingTaxType, 'ZERORATEDOUTPUT', `${label} shipping`)
+    assert.notEqual(r.payload.discountTaxType, 'ZERORATEDOUTPUT', `${label} discount`)
+  }
+})
+
+test('the addresses edit refuses to move a manual draft to another country, and nothing else', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const { createSalesOrder, updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
+  const address = (country: string) => ({ line1: '1 Test St', country })
+  const draft = async (country: string) => {
+    const created = await createSalesOrder({ customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: address(country), shippingAddress: address(country), pricesIncludeVat: false, isDraft: true, lines: [goods(w, 'standard')] } as never)
+    assert.equal(created.success, true, created.error)
+    w.orderIds.push(created.order!.id)
+    return created.order!.id
+  }
+  const edit = async (id: string, billing: string, shipping: string) => {
+    const { updatedAt } = await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } })
+    return updateSalesOrderAddressesAndNotes(id, { billingAddress: address(billing), shippingAddress: address(shipping) }, updatedAt.toISOString())
+  }
+  for (const [from, to] of [['US', 'GB'], ['US', 'DE'], ['GB', 'US']] as const) {
+    const id = await draft(from)
+    const r = await edit(id, to, to)
+    assert.equal(r.success, false, `${from} to ${to}`)
+    assert.match(r.error!, /with Edit \(the full order edit\), which chooses the rates again/)
+    assert.equal(((await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { shippingAddress: true } })).shippingAddress as { country: string }).country, from)
+  }
+  const same = await draft('US')
+  for (const [billing, shipping] of [['US', 'United States'], ['GB', 'us']] as const) {
+    const r = await edit(same, billing, shipping)
+    assert.equal(r.success, true, `${billing}/${shipping}: ${r.error}`)
+  }
+  const shop = await draft('US')
+  await w.db.shoppingOrderLink.create({ data: { orderId: shop, connector: 'woocommerce', externalOrderId: `MX-${w.tag}` } })
+  const moved = await edit(shop, 'GB', 'GB')
+  assert.equal(moved.success, true, moved.error)
+})
+
+test('a refund raised before the invoice is sent credits shipping and discount on the invoice codes', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  for (const [key, value] of [['xero_sync_credit_note', 'submitted']] as const) await w.db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  t.after(() => w.db.setting.deleteMany({ where: { key: 'xero_sync_credit_note' } }))
+  const { createRefund } = await import('@/app/actions/sales')
+  const sold = await order(w, 'US', { orderDiscountForeign: 1, orderDiscountStr: '1' })
+  const line = await w.db.salesOrderLine.findFirstOrThrow({ where: { orderId: sold.id }, select: { id: true } })
+  const refunded = await createRefund(sold.id, [
+    { lineId: line.id, productId: w.products.standard.id, description: 'Goods', qty: 1, totalBase: 10, lineKind: 'sale' },
+    { description: 'Shipping', qty: 1, totalBase: 5, lineKind: 'shipping' },
+  ] as never, 'test')
+  assert.equal(refunded.success, true, refunded.error)
+  const note = await w.db.accountingSyncLog.findFirstOrThrow({ where: { type: 'CREDIT_NOTE', referenceId: { in: (await w.db.salesOrderRefund.findMany({ where: { orderId: sold.id }, select: { id: true } })).map((r) => r.id) } } })
+  w.orderIds.push(note.referenceId!)
+  const payload = note.payload as unknown as { lines: Array<{ description?: string; taxType?: string }> }
+  assert.deepEqual(payload.lines.map((l) => l.taxType), payload.lines.map(() => 'ZERORATEDOUTPUT'), JSON.stringify(payload.lines))
+  assert.ok(payload.lines.length >= 2)
 })

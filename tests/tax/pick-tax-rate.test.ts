@@ -220,6 +220,18 @@ test('resolve-rate re-exports the same picker', () => {
   assert.equal(typeof resolver.taxRateMatchesUsedFor, 'function')
 })
 
+test('a country with a sales rate of its own above 0% takes no export rate for any category, the effective rate from components counting', () => {
+  const standard = rate('no', 'NO VAT', 0.25, 'no', { accountingTaxType: 'OUTPUT' })
+  const stacked = rate('mc', 'MC stacked', 0, 'mc', { taxCategory: 'REDUCED', accountingTaxType: 'OUTPUT', components: [component('one', 0.06)] })
+  for (const [country, own] of [['no', standard], ['Norway', standard], ['mc', stacked]] as const) {
+    for (const category of ['REDUCED', 'ZERO'] as const) {
+      assert.notEqual(pick(country, { category, rates: [...STORE, own] }).accountingTaxType, 'ZERORATEDOUTPUT', `${country} ${category}`)
+    }
+  }
+  // A purchase rate, or a 0% rate of its own in another category, does not make it a VAT country.
+  assert.equal(pick('us', { rates: [...STORE, rate('buy', 'US purchases', 0.1, 'us', { usedFor: 'PURCHASE' }), rate('r0', 'US zero reduced', 0, 'us', { taxCategory: 'REDUCED' })] }).taxRateId, 'gbz')
+})
+
 test('the sales form uses the shared picker, not a copy, and the picker imports nothing server-only', () => {
   const form = readFileSync('app/(dashboard)/sales/so-form.tsx', 'utf8')
   assert.match(form, /from '@\/lib\/tax\/pick-tax-rate'/)

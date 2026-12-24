@@ -97,7 +97,8 @@ function resolveRateClientSide(
     productCategory: category,
     destinationCountry: toIsoCountryCode(destinationCountry) ?? destinationCountry,
     usedFor,
-    rates: rates.filter((r) => r.active),
+    // Active rows with their active components only, as the server reads them.
+    rates: rates.filter((r) => r.active).map((r) => ({ ...r, components: r.components.filter((c) => c.active) })),
     orderDefault,
   })
   return { taxRateId: resolved.taxRateId, taxRateValue: resolved.taxRateValue, taxRateName: resolved.taxRateName, warning: resolved.warning }

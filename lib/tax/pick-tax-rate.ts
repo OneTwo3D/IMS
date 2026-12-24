@@ -1,5 +1,5 @@
 import type { TaxCategory } from '@/app/generated/prisma/client'
-import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, expectsOwnSalesVatRate, isRecognisedCountry, pickExportZeroRate, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, expectsOwnSalesVatRate, isRecognisedCountry, pickExportZeroRateFor, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
 
 /**
@@ -132,15 +132,14 @@ type PickTaxRateArgs = {
 
 /**
  * The general 0% "No VAT" rate cannot be sent on a goods line, so an export takes the store's zero-rated output rate (the one untaxed export shipping takes, `pickExportZeroRate`), wherever that rate's own country and category.
- * Left alone: a rate above 0%, the destination country's own rate, a reverse-charge rate, a purchase, an EXEMPT product, and everything when there is no zero-rated output rate.
+ * Left alone: a rate above 0%, a reverse-charge rate, a purchase, an EXEMPT product, a destination with a sales rate of its own above 0% in any category (or whose own rate matched), and everything when there is no zero-rated output rate.
  */
 function withExportZeroRate(args: PickTaxRateArgs, resolved: ResolvedTaxRate): ResolvedTaxRate {
   if (args.usedFor !== 'SALES' || args.productCategory === 'EXEMPT' || !takesExportZeroRate(args.destinationCountry)) return resolved
   if (resolved.matched !== 'global' && resolved.matched !== 'fallback') return resolved
   if (resolved.taxRateValue !== 0 || resolved.reverseCharge || resolved.accountingTaxType === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE) return resolved
-  const picked = pickExportZeroRate(args.rates
-    .filter((row) => taxRateMatchesUsedFor(row.usedFor, 'SALES'))
-    .map((row) => ({ row, id: row.id, rate: effectiveRate(row), accountingTaxType: row.accountingTaxType, reverseCharge: row.reverseCharge, countryCode: row.countryCode, active: true })))
+  const picked = pickExportZeroRateFor(args.destinationCountry, args.rates
+    .map((row) => ({ row, id: row.id, rate: effectiveRate(row), accountingTaxType: row.accountingTaxType, reverseCharge: row.reverseCharge, countryCode: row.countryCode, usedFor: row.usedFor, active: true })))
   return picked ? resolvedTaxRateFromCandidate(picked.row, 'global', []) : resolved
 }
 

@@ -133,7 +133,7 @@ import {
 import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase, usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { toIsoCountryCode } from '@/lib/countries'
-import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, pickExportZeroRate, salesDestinationCountryText, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
+import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
 import {
   buildChargebackRefundLines,
   createSalesOrderRefund,
@@ -1289,27 +1289,6 @@ async function discountSplitTaxCodeRefusalFor(
 }
 
 /**
- * The destination country a sales order's VAT is chosen by: the shipping address, else the billing address, else the company's country (salesDestinationCountryText), as a lower-case ISO-2 code;
- * free text IMS cannot read is returned lower-cased, and the rate choice warns on it.
- */
-async function salesOrderDestinationCountry(shippingAddress: unknown, billingAddress: unknown): Promise<string | null> {
-  let raw = salesDestinationCountryText(
-    (shippingAddress as { country?: string | null } | null | undefined)?.country,
-    (billingAddress as { country?: string | null } | null | undefined)?.country,
-  )
-  if (!raw) {
-    try {
-      const { getOrganisation } = await import('./company')
-      const org = await getOrganisation()
-      raw = org?.country ?? null
-    } catch { /* Fallback to null — resolver will use order default */ }
-  }
-  // Normalize free-text country values ("United Kingdom", "UK", "gb") to
-  // the lowercase ISO-2 code the resolver compares against.
-  return (toIsoCountryCode(raw) ?? raw)?.toLowerCase() || null
-}
-
-/**
  * Everything a sales order's write needs that is READ rather than computed, then the pure builder: the table FX rate (a missing rate refuses), the lines' products (sellable only), each line's tax rate
  * (manual override, else the category / destination resolver, else the order default), the inclusive-prices-without-a-rate refusal and the caller's tax assertions. Shared by createSalesOrder and
  * updateSalesOrder so an edited draft is priced by the same path as a fresh one (no second pricing path). Writes nothing.
@@ -2125,7 +2104,7 @@ export async function updateSalesOrderAddressesAndNotes(
       await lockSalesOrder(tx, id)
       const current = await tx.salesOrder.findUnique({
         where: { id },
-        select: { status: true, erasedAt: true, updatedAt: true, orderNumber: true, externalOrderNumber: true, _count: { select: { shoppingLinks: true } }, wmsOrderPush: { select: { externalOrderId: true } } },
+        select: { status: true, erasedAt: true, updatedAt: true, orderNumber: true, externalOrderNumber: true, billingAddress: true, shippingAddress: true, accountingInvoiceId: true, _count: { select: { shoppingLinks: true } }, wmsOrderPush: { select: { externalOrderId: true } } },
       })
       if (!current) return { error: 'Order not found' } as const
       const block = resolveSalesOrderAddressEditBlock({ status: current.status, erased: current.erasedAt !== null })
@@ -2138,6 +2117,19 @@ export async function updateSalesOrderAddressesAndNotes(
       if (desyncRefusal) return { error: desyncRefusal } as const
       const stale = staleEditRefusal(current, expectedUpdatedAt)
       if (stale) return { error: stale } as const
+      // THE VAT RATES FOLLOW THE DESTINATION, and this edit does not choose them again. So a manual draft (not yet invoiced) may not move its destination country here while the full edit, which does, is open to it.
+      // Where the full edit is blocked or not offered, this stays the only way to correct an address. A shop order's rates come from the shop.
+      if (current.status === 'DRAFT' && current._count.shoppingLinks === 0 && !current.accountingInvoiceId) {
+        const before = await salesOrderDestinationCountry(current.shippingAddress, current.billingAddress, tx)
+        const after = await salesOrderDestinationCountry(input.shippingAddress, input.billingAddress, tx)
+        if (before !== after) {
+          const guard = await tx.salesOrder.findUniqueOrThrow({ where: { id }, select: EDIT_GUARD_SELECT })
+          const { gate } = await readOrderEditGateInput(tx, id, guard)
+          if (!resolveSalesOrderEditBlock(gate)) {
+            return { error: `This change moves the order's destination from ${before?.toUpperCase() ?? 'no country'} to ${after?.toUpperCase() ?? 'no country'}, which can change its VAT rates. Change the country with Edit (the full order edit), which chooses the rates again. Nothing was changed.` } as const
+          }
+        }
+      }
       await tx.salesOrder.update({
         where: { id },
         data: {
@@ -2310,24 +2302,21 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   // Each group's code is read from its rate now (refreshedDiscountSplit), as the goods lines' codes are and as the finalisation check reads it, so the two cannot disagree.
   const storedDiscountSplit = discountForeign > 0 ? parseDiscountTaxSplit(so.discountTaxSplit) : null
   const discountSplit = storedDiscountSplit ? await refreshedDiscountSplit(reader, storedDiscountSplit) : null
-  // AN EXPORT WITH NO ORDER VAT (lib/tax/export-shipping-zero-rate.ts): shipping and the header discount would go out with no code, or on "No VAT", and be refused. Untaxed export shipping is zero-rated, and so is a discount
-  // whose goods lines are all zero-rated output (checked below, once the lines' codes are known). An order default with any real code of its own is left alone.
-  const orderDefaultHasNoCode = !orderDefaultTaxType?.trim() || isNoTaxType(orderDefaultTaxType)
-  const exportZeroRate = vatPct === 0 && orderDefaultHasNoCode && (shippingSendForeign > 0 || discountForeign > 0)
-    && takesExportZeroRate(await salesOrderDestinationCountry(so.shippingAddress, so.billingAddress))
-    ? pickExportZeroRate((await reader.taxRate.findMany({
-        where: { active: true, accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
-        select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
-      })).map((r) => ({ ...r, rate: Number(r.rate) })))
-    : null
-  // The rate shipping's code is read from, and the code it carries now.
-  const shippingRate = exportZeroRate && shippingSendForeign > 0 ? exportZeroRate : orderDefaultRate
-
   // AN UPDATE OF A POSTED INVOICE KEEPS ITS POSTED CODES (owner ruling: a later remap only affects new invoices). Each line whose VAT rate the posted record names is sent on the code that rate's lines were posted
   // on; a new rate, a line with no rate and the no-tax fee take the current code. The same for the discount's per-rate parts, the single header-rate discount and shipping. With no usable record (none, an update in
   // flight, an unreadable one) every code is the current one, as before, and the update writes an activity WARNING saying so (below). A first post has no accounting invoice id and reads nothing.
   const postedRecord = so.accountingInvoiceId ? await readPostedInvoiceRecord(reader, so.id, so.accountingInvoiceId, { reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType, allowPendingUpdate: true }) : null
   let posted = postedRecord?.codes ?? null
+  // AN EXPORT WITH NO ORDER VAT (lib/tax/export-order-zero-rate.ts): shipping and the header discount would go out with no code, or on "No VAT", and be refused; they take the zero-rated output rate the goods are on.
+  const exportZeroRate = shippingSendForeign > 0 || discountForeign > 0
+    ? await loadExportOrderZeroRate(reader, so, {
+        orderDefaultTaxType,
+        // The code each goods line is SENT on (the posted one on an update).
+        lineTaxType: (l) => updateLineTaxType(posted, l.taxRateId, resolveSalesLineTaxType({ baseTaxType: l.taxRate?.accountingTaxType ?? orderDefaultTaxType, reverseCharge: l.taxRate?.reverseCharge, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType })),
+      })
+    : null
+  // The rate shipping's code is read from.
+  const shippingRate = exportZeroRate && shippingSendForeign > 0 ? exportZeroRate : orderDefaultRate
   // The reason the update falls back to the current codes (the warning's), when it does.
   let postedFallbackReason: string | null = postedRecord && posted === null ? (postedRecord.reason ?? 'no-record') : null
   // THE POSTED CODES THIS BUILD WOULD KEEP: those of the lines' rates the record names, shipping and the header discount (only while the default rate is the one they were read from), and the discount parts of the split.
@@ -2395,10 +2384,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   // to its own rate, takes the current code, as it always did).
   const shippingCurrentType = shippingRate?.accountingTaxType ?? undefined
   const shippingSentType = postedShippingTaxType(posted, shippingRate?.id ?? null) ?? shippingCurrentType
-  // Every goods line zero-rated output: the discount comes off zero-rated goods.
-  const discountRate = exportZeroRate && discountForeign > 0 && so.lines.every((l) => l.taxRate?.accountingTaxType === exportZeroRate.accountingTaxType)
-    ? exportZeroRate
-    : orderDefaultRate
+  const discountRate = exportZeroRate && discountForeign > 0 ? exportZeroRate : orderDefaultRate
   const discountCurrentType = discountRate?.accountingTaxType ?? undefined
   const discountSentType = postedHeaderDiscountTaxType(posted, discountRate?.id ?? null) ?? discountCurrentType
   const currentPartType = (rateId: string): string | null => {

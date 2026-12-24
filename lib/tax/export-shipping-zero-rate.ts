@@ -87,3 +87,16 @@ export function pickExportZeroRate<T extends ExportZeroRateCandidate>(rates: rea
   const rank = (r: T): number => ((r.countryCode ?? '').trim() === '' ? 0 : r.countryCode!.trim().toUpperCase() === 'GB' ? 1 : 2)
   return [...matching].sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0]
 }
+
+/**
+ * The zero-rated output rate a destination takes instead of having no usable code: `pickExportZeroRate`'s choice among the sales rates, or null when the destination does not take it
+ * (`takesExportZeroRate`) or has a sales rate OF ITS OWN above 0%, of any category: a country IMS charges VAT in (Norway, Monaco) is not zero-rated by default. `rate` is the effective rate, components included.
+ */
+export function pickExportZeroRateFor<T extends ExportZeroRateCandidate & { usedFor: string }>(destination: string | null | undefined, rates: readonly T[]): T | null {
+  const text = (destination ?? '').trim()
+  if (!takesExportZeroRate(text)) return null
+  const code = toIsoCountryCode(text) ?? text.toUpperCase()
+  const sales = rates.filter((r) => (r.usedFor || 'BOTH').toUpperCase() !== 'PURCHASE')
+  if (sales.some((r) => r.active && r.rate > 0 && (r.countryCode ?? '').trim().toUpperCase() === code)) return null
+  return pickExportZeroRate(sales)
+}

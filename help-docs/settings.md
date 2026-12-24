@@ -266,9 +266,13 @@ IMS picks a sales line's VAT rate from the destination **country** (the shipping
 2. Otherwise the general rate (no country code) for the category.
 3. Otherwise the order's default VAT rate (or, for margins, no rate at all).
 
-**Exports.** For a destination outside UK VAT and the EU (Jersey and Guernsey included), when steps 2 and 3 end on a 0% rate whose accounting tax type is not `ZERORATEDOUTPUT` (for example a general "No VAT" rate), the line takes your 0% `ZERORATEDOUTPUT` sales rate instead, whichever country or category that rate is set up for. This does not replace a rate above 0%, a rate you set up for the destination country itself, a reverse-charge rate, a rate chosen on the line or mapped from the shop, or the rate of an EXEMPT product; gift-card and no-tax fee lines from WooCommerce stay on "No VAT". With no `ZERORATEDOUTPUT` rate nothing changes.
+**Exports.** For a destination outside UK VAT and the EU (Jersey and Guernsey included), when steps 2 and 3 end on a 0% rate whose accounting tax type is not `ZERORATEDOUTPUT` (for example a general "No VAT" rate), the line takes your 0% `ZERORATEDOUTPUT` sales rate instead, whichever country or category that rate is set up for. A country you have set up a sales rate above 0% for, in any category (for example Norway or Monaco), is not an export in this sense: nothing is replaced for it, so add its reduced and zero rates too. This does not replace a rate above 0%, a reverse-charge rate, a rate chosen on the line or mapped from the shop, or the rate of an EXEMPT product; gift-card and no-tax fee lines from WooCommerce stay on "No VAT". With no `ZERORATEDOUTPUT` rate nothing changes.
 
-On a sales order you create in IMS with no order VAT (no default VAT rate, or one that is "No VAT") to such a destination, shipping (fees included) is invoiced on `ZERORATEDOUTPUT` too, and so is an order discount when every line is on it.
+On a sales order you create in IMS with no order VAT (no default VAT rate, or one that is "No VAT") to such a destination, shipping (fees included) and an order discount are invoiced on `ZERORATEDOUTPUT` too, but only when every goods line is on it. With a taxed line, or with only EXEMPT, gift-card or no-tax lines (or no lines), they are not changed: choose an order default VAT rate. A refund raised before the invoice is sent uses the same code.
+
+Existing manual export orders that already store the "No VAT" rate on a line keep it: pick the VAT rate again on the order (in **Edit**, set the line's VAT to **Auto**).
+
+Changing the destination country of a manual draft is done with **Edit**, which chooses the rates again; the addresses-and-notes edit refuses it while **Edit** is available.
 
 **When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included). Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line.
 

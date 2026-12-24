@@ -96,9 +96,12 @@ export async function resolveLineTaxRateBatch<L extends { id: string; productCat
             }
           : undefined,
         { countryCode: null, taxCategory: { in: distinctCategories } },
-        // The zero-rated output rates an export falls to (pickTaxRate), whatever their country or category.
+        // For an export (pickTaxRate): the zero-rated output rates it falls to, whatever their country or category, and EVERY rate of the destination, so a country with a taxed rate of its own is seen.
         usedFor === 'SALES' && takesExportZeroRate(destinationCountry)
           ? { accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false }
+          : undefined,
+        usedFor === 'SALES' && takesExportZeroRate(destinationCountry)
+          ? { countryCode: { equals: destinationCountry!, mode: 'insensitive' as const } }
           : undefined,
       ].filter(Boolean) as Array<Record<string, unknown>>,
     },
