@@ -374,12 +374,12 @@ because of the other and neither could ever be reopened. **Reopen the second shi
 shipment on the order has to be back to a draft before the refunded units' reservation can be
 released.
 
-That exception applies **only to a picking or packed sibling**, because only those can be reopened
-afterwards. If the order carries a **dispatched** shipment, **Reopen for repack** is not offered at
-all, on any shipment on that order — and if you invoke it another way IMS refuses and changes
-nothing. Reopening there would turn a shipment that can still go out into a draft that stock could
-never be re-allocated to: the re-allocation is refused while any shipment on the order is not a
-draft, and a dispatched shipment can never go back to being one. See the warning below.
+**When the order carries a dispatched shipment**, the order cannot be re-allocated: a dispatched
+shipment can never go back to being a draft. So **Reopen for repack** is offered only on a picking or
+packed shipment that holds units a refund removed, which could not be dispatched anyway. Reopening it
+turns it back into a draft and, in the same step, releases the refunded units' reservation. Then unpack
+the parcel and use **Create Shipments** to build what is still owed. Any other shipment on such an order
+is not offered the button: it can be dispatched as it is.
 
 Once nothing committed is left, the draft shows a **Finish repack recovery** button, which runs the
 missing re-netting and releases the refunded units' reservation. It is a different button from
@@ -396,14 +396,11 @@ along with the reservation. **"Create Shipments" is not a substitute** — it re
 already-netted quantity without releasing the stale reservation.
 
 **Do not dispatch the second shipment instead of reopening it.** A dispatched shipment still counts
-as committed for this check *and* can never be reopened afterwards, so dispatching it closes the only
-door: the order can then no longer be reopened for repack, and neither button is shown in that state,
-rather than one being shown and doing nothing — IMS will not let you reopen anything else on that
-order either, so an order that is already in that position cannot be made worse by a click. The
-refunded units' reservation is **not** left stranded by this: a refund on an order whose other shipment
-has been dispatched releases the refunded units' unshipped reservation automatically (the refund
-itself trims it, and the refund-reservation-release backstop resolves the row), without any action
-from you. Only the repack reopen itself is a dead end.
+as committed for this check *and* can never be reopened afterwards. After that the order cannot be
+re-allocated, and only a shipment that holds refunded units can still be reopened. A draft already
+reopened then shows no **Finish repack recovery** button. The refunded units' reservation is **not**
+left stranded by this: a refund on an order whose other shipment has been dispatched releases the
+refunded units' unshipped reservation automatically, without any action from you.
 
 If a release row has a status this version of IMS does not recognise (typically written by a newer
 version before a rollback), IMS cannot finish it and shows no button for it. Dispatch is refused and the
@@ -587,8 +584,11 @@ refund when it is recorded and never worked out again. A later parcel does not c
 inbox or the scanner. The order activity says how many units were cancelled and what happened to the returned ones.
 
 - If the warehouse sends a cancelled unit anyway, check the activity log. For a full refund IMS adds a warning asking whether the units left.
-- A picked or packed parcel that now holds cancelled units cannot be dispatched. Use **Reopen for repack**. An order with a dispatched shipment
-  cannot reopen another one.
+- A picked or packed parcel that now holds cancelled units cannot be dispatched. Use **Reopen for repack**, unpack the cancelled units, then use
+  **Create Shipments**. This also works when another shipment of the order has already been dispatched.
+- If a refund withdrew a draft or a parcel and the warehouse then reports the order sent, IMS adds a warning asking whether the cancelled units
+  left.
+- With no return warehouse, the task says which returned units are already in stock from the Returns inbox. Add only the others.
 - A restocked parcel is adopted by the refund, so it is not booked twice. Adoption takes all the returned units or none. If restocked parcels
   cover only some of them, IMS books them all and warns which units may be counted twice. Count the stock and record a stock adjustment if it is
   too high.

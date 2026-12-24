@@ -1178,22 +1178,27 @@ async function guardUnscopedDespatch(update: ExternalFulfillmentUpdate, order: R
   return scopeMismatchRefusal(update, order.id, orderRef, link.scopeFrozenAt ? 'a change to the order after it was sent could not be applied in the warehouse (it was already past New)' : 'the order is now split across warehouses although the warehouse was sent the whole order', link.scopeVersion)
 }
 
+/** Actions that say a parcel the warehouse may already have been told about was taken back from the order. */
+const WITHDRAWN_DRAFT_ACTIONS = ['pending_shipments_retired', 'shipment_reopened_for_repack']
+
 /**
  * A despatch that was ACCEPTED for an order with units cancelled before they were sent (a chargeback, a full refund without
- * a return, or a full shop refund, which may return some units and cancel the rest). IMS booked no stock or cost for those units, so unless the warehouse's quantities show that only booked units
+ * a return, a full shop refund, which may return some units and cancel the rest, or any refund once a draft or parcel of the order was withdrawn). IMS booked no stock or cost for those units, so unless the warehouse's quantities show that only booked units
  * went, a person is asked to check. It never changes the outcome. Logged once per order.
  */
 async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate): Promise<void> {
   const action = 'external_fulfillment_cancelled_units_check'
   const order = await lookUpExternalFulfillmentOrder(update.source, update.lookup)
   if (!order || 'unsupportedReason' in order) return
+  // After a draft or parcel was withdrawn, a partial refund counts too: the warehouse may have sent what the old one held.
+  const withdrawn = await db.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: order.id, action: { in: WITHDRAWN_DRAFT_ACTIONS } }, select: { id: true } })
   const cancelled = await db.salesOrderRefundLine.findMany({
     where: {
       bookedUnshippedQty: { gt: 0 },
       refund: {
         orderId: order.id,
         deletedAt: null,
-        OR: [{ chargeback: true }, { returnWarehouseId: null, order: { refundStatus: 'FULL' } }, { externalRefundId: { not: null }, order: { refundStatus: 'FULL' } }],
+        OR: withdrawn ? undefined : [{ chargeback: true }, { returnWarehouseId: null, order: { refundStatus: 'FULL' } }, { externalRefundId: { not: null }, order: { refundStatus: 'FULL' } }],
       },
     },
     select: { salesOrderLineId: true, bookedUnshippedQty: true },

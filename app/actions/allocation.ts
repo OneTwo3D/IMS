@@ -69,6 +69,7 @@ import {
   type OrderCompletionAuthority,
   SHIPMENT_TX_OPTIONS,
   type ShipmentTransitionResult,
+  findShipmentsHoldingMoreThanRemains,
 } from '@/lib/domain/sales/shipment-service'
 import { SNAPSHOT_RUNNING_MARK, tryLockInventorySnapshotFloorShared } from '@/lib/domain/sales/despatch-instant'
 import { countResumableRefundReservationReleases, resolveRefundReservationReleaseOutbox } from '@/lib/domain/sales/refund-reservation-release-outbox'
@@ -255,6 +256,8 @@ export type ShipmentRow = {
    * for the same reason as the field above: one refresh channel, so the controls cannot go stale.
    */
   orderHasUnreopenableCommitment: boolean
+  /** This picked or packed shipment holds units a refund removed, so it may be reopened even beside a dispatched one. */
+  holdsMoreThanRemains: boolean
   warehouseId: string
   warehouseCode: string
   warehouseName: string
@@ -357,8 +360,10 @@ export async function getOrderShipments(orderId: string): Promise<ShipmentRow[]>
   const { orderHasCommittedShipment, orderHasUnreopenableCommitment } = summariseRepackBlockers(
     rows.map((s) => String(s.status)),
   )
+  const overFull = orderHasUnreopenableCommitment ? await findShipmentsHoldingMoreThanRemains(db, orderId) : new Set<string>()
   return rows.map((s) => ({
     id: s.id,
+    holdsMoreThanRemains: overFull.has(s.id),
     repackRecoveryOutstanding: outstandingReleases > 0,
     orderHasCommittedShipment,
     orderHasUnreopenableCommitment,
@@ -1703,7 +1708,13 @@ export async function reopenShipmentForRepackAction(
       let orderId: string
       let orderRef: string
       let resumed = false
-      if (reopened.success) {
+      if (reopened.success && reopened.released) {
+        // Beside a dispatched shipment: the reopen already released the cancelled units, so only the refunds' release jobs are left.
+        for (const refund of await tx.salesOrderRefund.findMany({ where: { orderId: reopened.orderId }, select: { id: true } })) {
+          await resolveRefundReservationReleaseOutbox(refund.id, { client: tx })
+        }
+        return { kind: 'released' as const, orderId: reopened.orderId, orderRef: reopened.orderRef, released: reopened.released }
+      } else if (reopened.success) {
         orderId = reopened.orderId
         orderRef = reopened.orderRef
       } else if (reopened.code === 'ALREADY_PENDING' && reopened.orderId && reopened.orderRef) {
@@ -1768,6 +1779,23 @@ export async function reopenShipmentForRepackAction(
     }, REPACK_TX_OPTIONS)
 
     if (outcome.kind === 'refused') return { success: false, error: outcome.error }
+    if (outcome.kind === 'released') {
+      revalidateSalesAllocationPaths(outcome.orderId)
+      if (outcome.released.syncProductIds.length > 0) {
+        try {
+          await enqueueStockSync(outcome.released.syncProductIds, 'IMS_CHANGE')
+        } catch (syncError) {
+          console.error(syncError)
+        }
+      }
+      const labels = outcome.released.retiredTrackingNumbers
+      return {
+        success: true,
+        orderId: outcome.orderId,
+        warning: `The refunded units of order ${outcome.orderRef} were released. Unpack this parcel, then use "Create Shipments" to build what is still owed.`
+          + (labels.length > 0 ? ` Cancel the unused label(s) with the carrier: ${labels.join(', ')}.` : ''),
+      }
+    }
 
     const { orderId, orderRef, realloc, resumed } = outcome
     revalidateSalesAllocationPaths(orderId)

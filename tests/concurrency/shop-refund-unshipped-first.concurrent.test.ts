@@ -268,10 +268,12 @@ for (const transit of [false, true]) {
       const refused = await s.rig.transitionShipmentStatus(s.db, { shipmentId: packed, targetStatus: 'SHIPPED' })
       assert.equal(refused.success, false)
       assert.match(refused.success ? '' : refused.error, /Reopen for repack/)
-      // LIMIT, pinned: an order with a dispatched shipment cannot reopen another one (existing rule), so this parcel stays packed.
-      const reopened = await s.rig.reopenShipmentForRepack(s.db, packed)
-      assert.equal(reopened.success === false && reopened.code, 'UNREOPENABLE_SIBLING')
       assert.equal(await s.shippedUnits(), 3)
+      // The way out beside a dispatched shipment: reopen, which releases the cancelled unit, then build the parcel again.
+      await repackAndShipRest(s, packed)
+      assert.equal(await s.shippedUnits(), 4)
+      assert.deepEqual(await s.balances(), books(16, 40))
+      assert.equal((await s.stockOf()).reserved, 0)
     })
 
     test(`nothing shipped, a packed unit: refused, then repacked (${label})`, { skip }, async () => {
@@ -534,3 +536,237 @@ for (const transit of [false, true]) {
     })
   }
 }
+
+// A unit an earlier refund returned belongs to the parcel that refund used, not to whichever parcel was restocked.
+for (const transit of [false, true]) {
+  for (const kit of [false, true]) {
+    const label = `${transit ? 'transit on' : 'transit off'}, ${kit ? 'kit' : 'product'}`
+
+    test(`a refund used an open parcel; a second parcel restocked later is still free for the next refund (${label})`, { skip }, async () => {
+      await withShopOrder({ kit, transit }, async (s) => {
+        await threeShipped(s)
+        await s.parcel(1)
+        await s.refund(1)
+        await s.arrive(1)
+        await s.refund(1)
+        assert.deepEqual(await s.stored(), [0, 0], 'two logged parcels, two returned units')
+        await shipRest(s)
+        assert.equal(await s.shippedUnits(), 5)
+      })
+    })
+
+    test(`a parcel of 3 that stood for a refund of 2 still offers its third unit once restocked (${label})`, { skip }, async () => {
+      await withShopOrder({ kit, transit }, async (s) => {
+        await threeShipped(s)
+        const parcel = await s.parcel(3)
+        await s.refund(2)
+        await s.restock(parcel)
+        await s.refund(1)
+        assert.deepEqual(await s.stored(), [0, 0], 'the parcel held three units')
+        await shipRest(s)
+        assert.equal(await s.shippedUnits(), 5)
+      })
+    })
+  }
+}
+
+for (const kit of [false, true]) {
+  test(`6 shipped, parcel of 3, refund 2, restock, refund 4: the unit that is in stock twice is named (${kit ? 'kit' : 'product'})`, { skip }, async () => {
+    await withShopOrder({ kit, ordered: 6 }, async (s) => {
+      await s.batch()
+      await s.ship(6)
+      await s.batch()
+      const parcel = await s.parcel(3)
+      await s.refund(2)
+      await s.restock(parcel)
+      await s.refund(4)
+      assert.equal(await s.returnedOnHand(), 7, 'adoption is all or nothing: one unit is booked twice')
+      const warnings = await s.activity('refund_return_possibly_counted_twice')
+      assert.equal(warnings.length, 1, 'and a person is told')
+      assert.match(warnings[0]!.description, kit ? /1 x .*2 x |2 x .*1 x / : /1 x /)
+    })
+  })
+}
+
+/** Reopens a parcel through the button's action, then builds and dispatches what is still owed. */
+async function repackAndShipRest(s: ShopRefundScenario, shipmentId: string) {
+  const { reopenShipmentForRepackAction } = await import('@/app/actions/allocation')
+  const reopened = await reopenShipmentForRepackAction(shipmentId)
+  assert.equal(reopened.success, true, JSON.stringify(reopened))
+  await shipRest(s)
+  return reopened
+}
+const settled = async (s: ShopRefundScenario, shipped: number, sales = shipped * 10) => {
+  assert.equal(await s.shippedUnits(), shipped)
+  assert.deepEqual(await s.balances(), books(shipped * 4, sales))
+  assert.equal((await s.stockOf()).reserved, 0)
+  assert.equal(await s.db.orderAllocation.count({ where: { orderId: s.orderId, qty: { lte: 0 } } }), 0)
+}
+
+for (const kit of [false, true]) {
+  for (const status of ['PICKING', 'PACKED'] as const) {
+    test(`a ${status} parcel holding cancelled units beside a dispatched one is repacked and sent (${kit ? 'kit' : 'product'})`, { skip }, async () => {
+      await withShopOrder({ kit }, async (s) => {
+        await threeShipped(s)
+        const parcel = await s.draft()
+        await s.move(parcel, status === 'PICKING' ? ['PICKING'] : ['PICKING', 'PACKED'])
+        await s.db.shipment.update({ where: { id: parcel }, data: { trackingNumber: 'TRACK-1' } })
+        await s.refund(1)
+        await repackAndShipRest(s, parcel)
+        await settled(s, 4)
+        const trail = JSON.stringify([...await s.activity('shipment_reopened_for_repack'), ...await s.activity('pending_shipments_retired'), ...await s.activity('pending_shipments_replaced'), ...await s.db.shipment.findMany({ where: { orderId: s.orderId }, select: { trackingNumber: true } })])
+        assert.match(trail, /TRACK-1/, 'the label is kept or named')
+      })
+    })
+  }
+}
+
+test('a packed parcel that holds nothing cancelled, beside a dispatched one, still cannot be reopened', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await threeShipped(s)
+    const parcel = await s.draft(1)
+    await s.move(parcel, ['PICKING', 'PACKED'])
+    await s.refund(1)
+    const reopened = await s.rig.reopenShipmentForRepack(s.db, parcel)
+    assert.equal(reopened.success === false && reopened.code, 'UNREOPENABLE_SIBLING')
+    await s.dispatch(parcel).catch(() => {})
+    const moved = await s.rig.transitionShipmentStatus(s.db, { shipmentId: parcel, targetStatus: 'SHIPPED' })
+    assert.equal(await s.shippedUnits(), 4, JSON.stringify(moved))
+  })
+})
+
+test('a packed parcel of two lines of which only one holds a cancelled unit is repacked', { skip }, async () => {
+  await withShopOrder({ lines: [3, 2] }, async (s) => {
+    const byQty = await s.db.salesOrderLine.findMany({ where: { orderId: s.orderId }, select: { id: true, qty: true } })
+    const lineB = byQty.find((l) => Number(l.qty) === 2)!.id
+    await s.batch()
+    const first = await s.draft()
+    await s.db.shipmentLine.updateMany({ where: { shipmentId: first }, data: { qty: 1 } })
+    await s.dispatch(first)
+    await s.batch()
+    const parcel = await s.draft()
+    await s.move(parcel, ['PICKING', 'PACKED'])
+    await s.refund(1, { lines: [{ lineId: lineB, qty: 1 }] })
+    await repackAndShipRest(s, parcel)
+    await settled(s, 4)
+  })
+})
+
+for (const which of ['the packed one', 'the picking one'] as const) {
+  test(`a third parcel in picking: ${which} can be repacked, the other stays`, { skip }, async () => {
+    await withShopOrder({}, async (s) => {
+      await s.batch()
+      await s.ship(2)
+      await s.batch()
+      const picking = await s.draft(1)
+      await s.move(picking, ['PICKING'])
+      const packed = await s.draft(2)
+      await s.move(packed, ['PICKING', 'PACKED'])
+      await s.refund(1)
+      const [again, other] = which === 'the packed one' ? [packed, picking] : [picking, packed]
+      const { reopenShipmentForRepackAction } = await import('@/app/actions/allocation')
+      assert.equal((await reopenShipmentForRepackAction(again)).success, true)
+      assert.notEqual((await s.db.shipment.findUnique({ where: { id: other }, select: { status: true } }))?.status, 'PENDING')
+      await s.move(other, which === 'the packed one' ? ['PACKED', 'SHIPPED'] : ['SHIPPED'])
+      // The packed parcel alone is everything still owed; the picking one was one of the two it left to rebuild.
+      if (which === 'the packed one') await shipRest(s)
+      else { await nothingLeftToShip(s); await s.batch() }
+      await settled(s, 4)
+    })
+  })
+}
+
+for (const against of ['despatch', 'refund'] as const) {
+  test(`repacking against a ${against} at the same time, 6 times`, { skip }, async () => {
+    for (let round = 0; round < 6; round += 1) {
+      await withShopOrder({}, async (s) => {
+        await threeShipped(s)
+        const parcel = await s.draft()
+        await s.move(parcel, ['PICKING', 'PACKED'])
+        await s.refund(1)
+        const { reopenShipmentForRepackAction } = await import('@/app/actions/allocation')
+        const other = against === 'despatch'
+          ? s.rig.transitionShipmentStatus(s.db, { shipmentId: parcel, targetStatus: 'SHIPPED' }).catch((e: Error) => ({ success: false as const, error: e.message }))
+          : s.request(1)
+        const [reopened, result] = await Promise.all([reopenShipmentForRepackAction(parcel), other])
+        assert.equal(reopened.success, true, JSON.stringify(reopened))
+        if (against === 'despatch') assert.equal(result.success, false, 'the over-full parcel never leaves')
+        else {
+          assert.equal(result.success, true, JSON.stringify(result))
+          const made = result as Awaited<ReturnType<typeof s.request>>
+          if (made.success) {
+            await s.queueReversals(made.accountingSyncs)
+            await s.db.salesOrderRefund.update({ where: { id: made.createdRefund.id }, data: { accountingRetryRequired: false } })
+            await s.release()
+          }
+        }
+        await shipRest(s).catch(async (e: Error) => { if (against === 'despatch') throw e; await nothingLeftToShip(s) })
+        // The harness does not count the second refund's credit note, so the sales figure stays at the first one's.
+        await settled(s, against === 'despatch' ? 4 : 3, 40)
+      })
+    }
+  })
+}
+
+/** The harness releases the reservation itself, so the refunds' release jobs are closed as the app's release closes them. */
+async function resolveReleases(s: ShopRefundScenario) {
+  const { resolveRefundReservationReleaseOutbox } = await import('@/lib/domain/sales/refund-reservation-release-outbox')
+  for (const refund of await s.db.salesOrderRefund.findMany({ where: { orderId: s.orderId }, select: { id: true } })) await resolveRefundReservationReleaseOutbox(refund.id, { client: s.db })
+}
+
+for (const shippedBefore of [0, 3]) {
+  test(`a partial refund that retired a draft, ${shippedBefore} shipped before: the warehouse reporting the order sent asks about the cancelled unit`, { skip }, async () => {
+    await withShopOrder({}, async (s) => {
+      await s.batch()
+      if (shippedBefore) { await s.ship(shippedBefore); await s.batch() }
+      await s.draft()
+      await s.refund(1)
+      assert.equal((await s.activity('pending_shipments_retired')).length, 1, 'PRECONDITION: the refund retired the draft')
+      await resolveReleases(s)
+      // With a dispatched shipment on the order the operator builds the new one; with none the despatch builds it.
+      if (shippedBefore) await s.draft()
+      const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+      const outcome = await applyExternalFulfillmentUpdate({ source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED' })
+      assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+      assert.equal(await s.shippedUnits(), 4)
+      const rows = await s.activity('external_fulfillment_cancelled_units_check')
+      assert.equal(rows.length, 1)
+      assert.match(String(rows[0]!.description), /1 x /)
+    })
+  })
+}
+
+test('a partial refund before any shipment existed: a warehouse despatch asks nothing', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await s.batch()
+    await s.refund(1)
+    await resolveReleases(s)
+    const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+    const outcome = await applyExternalFulfillmentUpdate({ source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED' })
+    assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+    assert.equal((await s.activity('external_fulfillment_cancelled_units_check')).length, 0)
+  })
+})
+
+test('no return warehouse and a restocked parcel too small to adopt: the task says how many are already in stock', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await threeShipped(s)
+    await s.arrive(1)
+    const result = await s.refund(5, { noWarehouse: true })
+    const sync = await import('@/lib/connectors/woocommerce/sync/refund-sync')
+    const returnStock = { bookedUnits: 0, notBooked: false, ...(result.unitSplit as object), alreadyInStock: (result as { alreadyInStock?: Array<{ sku: string; qty: number }> }).alreadyInStock }
+    const written: string[] = []
+    const wcRefundId = 800_000_000 + Math.floor(Math.random() * 90_000_000)
+    await sync.recordRefundWithoutReturnWarehouse({
+      client: s.db, orderId: s.orderId, orderNumber: 'N', externalOrderId: 1, wcRefundId, amount: '50',
+      writeActivity: (async (entry: { description: string }) => { written.push(entry.description) }) as never,
+      units: sync.returnWarehouseTaskUnits?.(returnStock),
+    })
+    const task = await s.db.wmsOperatorTask.findFirst({ where: { orderId: s.orderId }, select: { queryText: true } })
+    const sku = (await s.db.product.findUniqueOrThrow({ where: { id: s.productId }, select: { sku: true } })).sku
+    const expected = `1 of these unit(s) (1 x ${sku}) are already in stock from the Returns inbox. Add only the other 2 by stock adjustment.`
+    assert.ok(written[0]?.includes(expected), written[0])
+    assert.ok(task?.queryText.includes(expected), task?.queryText)
+    assert.equal((await s.activity('refund_return_possibly_counted_twice')).length, 1)
+  })
+})

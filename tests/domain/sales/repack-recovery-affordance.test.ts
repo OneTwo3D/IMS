@@ -370,3 +370,11 @@ test('o3d-2k5r r4 evidence: an order with no refunds asks the outbox nothing', a
   assert.equal(await countResumableRefundReservationReleases('order-1', { client }), 0)
   assert.deepEqual(counted, [])
 })
+
+test('beside a dispatched shipment, only a parcel holding refunded units offers Reopen for repack', () => {
+  const input = { orderStatus: PROCESSING, recoveryOutstanding: true, ...summariseRepackBlockers(['SHIPPED', 'PACKED']) }
+  assert.deepEqual(repackControlsFor({ ...input, shipmentStatus: 'PACKED', holdsMoreThanRemains: true }), ['reopen'])
+  assert.deepEqual(repackControlsFor({ ...input, shipmentStatus: 'PICKING', holdsMoreThanRemains: true }), ['reopen'])
+  assert.deepEqual(repackControlsFor({ ...input, shipmentStatus: 'PACKED' }), [])
+  assert.deepEqual(repackControlsFor({ ...input, shipmentStatus: 'SHIPPED', holdsMoreThanRemains: true }), [])
+})

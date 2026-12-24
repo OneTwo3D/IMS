@@ -4005,7 +4005,7 @@ export async function createRefund(
    * Stock this refund booked itself, and whether it was NOT booked (the goods are then not in stock), with `refusedForArrivals` when a retry alone
    * will not book it; and what became of the refunded units (see `RefundUnitSplit`). Absent on a replay.
    */
-  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true } & Partial<RefundUnitSplit>
+  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true; alreadyInStock?: Array<{ sku: string; qty: number }> } & Partial<RefundUnitSplit>
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
@@ -4470,6 +4470,7 @@ export async function createRefund(
           notBooked: refundResult.returnStockNotBooked === true,
           ...(refundResult.returnStockRefusedForArrivals ? { refusedForArrivals: true as const } : {}),
           ...refundResult.unitSplit,
+          ...(refundResult.alreadyInStock ? { alreadyInStock: refundResult.alreadyInStock } : {}),
         },
       }),
       recordedNetForeign: Math.round(refundResult.createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) * 10000) / 10000,

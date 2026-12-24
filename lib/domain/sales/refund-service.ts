@@ -565,6 +565,8 @@ export type CreateSalesOrderRefundResult =
       returnStockRefusedForArrivals?: true
       /** What became of the refunded product units, in order-line units. Absent on a replay. */
       unitSplit?: RefundUnitSplit
+      /** Returned units the returns inbox had already put into stock although this refund did not adopt them. */
+      alreadyInStock?: Array<{ sku: string; qty: number }>
       /** A retry staged this refund before its own first attempt could: that retry owns the accounting flag and booked the stock. */
       stagedElsewhere?: true
       /** True when this is an idempotent replay of an already-recorded refund (duplicate
@@ -5878,9 +5880,10 @@ export async function createSalesOrderRefund(
       if (inboxAdoptions.length > 0) restockWarehouseId = undefined
     }
     const returnInTransit = Boolean(restockWarehouseId) && await readReturnsInTransitEnabled(tx)
-    // Adoption is all or nothing. Where restocked arrivals cover only some of the units a shop refund is about to book, say which may be counted twice.
+    // Adoption is all or nothing. Where restocked arrivals cover only some of the returned units of a shop refund, say which are already in
+    // stock: the refund books them again, or (with no return warehouse) a person adding stock for it must not.
     const possiblyCountedTwice: Array<{ productId: string; qty: number }> = []
-    if (storefrontRefund && restockWarehouseId && restockableRows?.length) {
+    if (storefrontRefund && inboxAdoptions.length === 0 && (restockWarehouseId || !effectiveReturnWarehouseId) && restockableRows?.length) {
       const free = await loadFreeLoggedReturnUnits(tx, { orderId: input.orderId, productIds: restockableRows.map((row) => row.productId), includeOpen: false })
       for (const [productId, units] of free) {
         const returned = restockableRows.filter((row) => row.productId === productId).reduce((sum, row) => sum + row.qty, 0)
@@ -5888,6 +5891,7 @@ export async function createSalesOrderRefund(
         if (qty > 0) possiblyCountedTwice.push({ productId, qty })
       }
     }
+    let alreadyInStock: Array<{ sku: string; qty: number }> = []
 
     // o3d-w00 #2/#5 + o3d-iup: fail closed on a monetary-only (unlinked) SALE line the order can't tax
     // uniformly. Such a line is an un-attributable goods amount; posting it under one header rate would
@@ -6795,7 +6799,8 @@ export async function createSalesOrderRefund(
     }
     if (possiblyCountedTwice.length > 0) {
       const products = await tx.product.findMany({ where: { id: { in: possiblyCountedTwice.map((p) => p.productId) } }, select: { id: true, sku: true } })
-      const units = possiblyCountedTwice.map((p) => `${p.qty} x ${products.find((product) => product.id === p.productId)?.sku ?? p.productId}`).join(', ')
+      alreadyInStock = possiblyCountedTwice.map((p) => ({ sku: products.find((product) => product.id === p.productId)?.sku ?? p.productId, qty: p.qty }))
+      const units = alreadyInStock.map((p) => `${p.qty} x ${p.sku}`).join(', ')
       await tx.activityLog.create({
         data: {
           entityType: 'SALES_ORDER',
@@ -6803,7 +6808,9 @@ export async function createSalesOrderRefund(
           action: 'refund_return_possibly_counted_twice',
           tag: 'sales',
           level: 'WARNING',
-          description: `Refund ${creditNoteNumber ?? createdRefund.id} books returned stock. Some returned units of this order had already been restocked from the returns inbox, so these units may now be in stock twice: ${units}. Count the stock and record a stock adjustment if it is too high.`,
+          description: restockWarehouseId
+            ? `Refund ${creditNoteNumber ?? createdRefund.id} books returned stock. Some returned units of this order had already been restocked from the returns inbox, so these units may now be in stock twice: ${units}. Count the stock and record a stock adjustment if it is too high.`
+            : `Refund ${creditNoteNumber ?? createdRefund.id} booked no stock because no return warehouse is set. Some returned units of this order are already in stock from the returns inbox: ${units}. Do not add these again.`,
           metadata: { orderId: input.orderId, refundId: createdRefund.id, units: possiblyCountedTwice },
         },
       })
@@ -6929,6 +6936,7 @@ export async function createSalesOrderRefund(
         caps: refundLines.map((line, index) => line.qty - (bookedUnshipped[index] ?? 0)),
         loadFree: () => adoptedUnitsByProduct(tx, inboxAdoptions),
       })),
+      alreadyInStock,
       costedShipmentsOnlyStaging,
       returnedRows,
     }
@@ -7200,6 +7208,7 @@ export async function createSalesOrderRefund(
     returnStockNotBooked,
     ...(returnStockRefusedForArrivals ? { returnStockRefusedForArrivals: true as const } : {}),
     unitSplit: txResult.unitSplit,
+    ...(txResult.alreadyInStock?.length ? { alreadyInStock: txResult.alreadyInStock } : {}),
     ...(stagedElsewhere ? { stagedElsewhere: true as const } : {}),
     releaseEligible: txResult.releaseEligible,
     releaseUnmatchedAnomaly: txResult.releaseUnmatchedAnomaly,

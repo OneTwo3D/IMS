@@ -211,6 +211,42 @@ export async function queueReturnRestockValueJournal(
 export type InboxAdoption = { inboxId: string; qty: number }
 
 /**
+ * Takes the units live refunds restocked themselves off the restocked rows the parcel ledger says they used, and returns the ones
+ * that stand on no parcel at all (charged oldest first by the caller).
+ *
+ * A booking on an OPEN parcel (or one closed without a restock) costs no restocked row anything. On a RESTOCKED row, the units the
+ * restock did not book (quantity less its movements) are already off what is free; only a booking beyond those is taken off. Those
+ * unbooked units also stand for bookings the ledger could not place (see `bookedByRefundCover`).
+ */
+async function chargeRefundRestockedUnits(
+  tx: Prisma.TransactionClient,
+  params: { orderId: string; productId: string; restocked: number; free: Array<{ id: string; free: number }> },
+): Promise<number> {
+  if (!(params.restocked > 0)) return 0
+  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId] })
+  const rows = await tx.wmsReturnsInbox.findMany({
+    where: { orderId: params.orderId, productId: params.productId, status: 'RESTOCKED' },
+    select: { id: true, qty: true },
+  })
+  const movements = new Map<string, number>()
+  for (const g of await tx.stockMovement.groupBy({
+    by: ['referenceId'],
+    where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: rows.map((r) => r.id) }, productId: params.productId },
+    _sum: { qty: true },
+  })) movements.set(g.referenceId ?? '', Number(g._sum.qty ?? 0))
+  let unplaced = params.restocked
+  for (const units of ledger.bookingsByParcel.values()) unplaced -= Number(units)
+  for (const row of rows) {
+    const placed = Number(ledger.bookingsByParcel.get(row.id) ?? 0)
+    const unbooked = Math.max(0, Number(row.qty ?? 0) - (movements.get(row.id) ?? 0))
+    unplaced -= Math.max(0, unbooked - placed)
+    const entry = params.free.find((candidate) => candidate.id === row.id)
+    if (entry) entry.free = Math.max(0, entry.free - Math.max(0, placed - unbooked))
+  }
+  return Math.max(0, unplaced)
+}
+
+/**
  * The order's RESTOCKED returns-inbox rows of a product, each with the units it put into stock that nothing has claimed yet (see
  * `findRestockedInboxesToAdopt`), oldest first. The caller holds the order row lock.
  */
@@ -240,7 +276,8 @@ async function loadFreeRestockedRows(
   })) adoptedByInbox.set(g.inboxId, Number(g._sum.qty ?? 0))
   const free = inboxes.map((i) => ({ id: i.id, free: Math.max(0, (movementByInbox.get(i.id) ?? 0) - (adoptedByInbox.get(i.id) ?? 0)) }))
 
-  // Claims not tied to a row: expectation receipts and units live refunds restocked themselves, charged to the oldest rows first.
+  // Claims not tied to a row: expectation receipts, and units live refunds restocked themselves that the parcel ledger places nowhere,
+  // charged to the oldest rows first.
   const receivedByExpectations = Number((await tx.returnExpectationLine.aggregate({
     where: { productId, expectation: { orderId: params.orderId } },
     _sum: { qtyReceived: true },
@@ -259,7 +296,9 @@ async function loadFreeRestockedRows(
     row.free -= used
     pinnedTotal += pinned
   }
-  let claims = Math.max(0, receivedByExpectations - pinnedTotal) + Math.max(0, restockedByRefunds)
+  // What a refund restocked itself is first the parcel the ledger gives it: an open parcel, or a restocked one. Only the rest is charged here.
+  const unplaced = await chargeRefundRestockedUnits(tx, { orderId: params.orderId, productId, restocked: restockedByRefunds, free })
+  let claims = Math.max(0, receivedByExpectations - pinnedTotal) + unplaced
   for (const row of free) {
     const used = Math.min(row.free, claims)
     row.free -= used
@@ -348,6 +387,7 @@ async function returnedByRefundsSince(tx: Prisma.TransactionClient, params: { or
  * WHAT IS LEFT TO ADOPT, per product: the units the order's RESTOCKED inbox rows put into stock, LESS EVERY EXISTING CLAIM ON THEM:
  *   - units the order's return expectations already received (an arrival matched to an expectation is that expectation's, not free),
  *   - units live refunds on the order already restocked themselves (the legacy restock-at-once refund's RETURN_INBOUND movements),
+ *     taken off the parcel the ledger gives them (see `chargeRefundRestockedUnits`),
  *   - units earlier live refunds already adopted, counted PER INBOX ROW (`sales_order_refund_inbox_adoptions`, so a row consumed in full is never adopted again
  *     and a partly consumed row offers only what is left). A soft-deleted refund's adoptions release their units.
  * Claims that are not tied to a row are charged against the oldest rows first, so what remains is a conservative, never an optimistic, figure.
