@@ -23,10 +23,15 @@ export interface ShippingProvider { options(req: ShippingRequest): Promise<Provi
 export type DutyRequest = {
   exportCountry: string; importCountry: string; importState: string | null; currency: string
   shippingNet: Money; importType: 'private' | 'commercial'; transportMode: 'postal' | 'courier' | 'freight'; preferentialRates: boolean
-  lines: { key: string; title: string; unitPrice: string; quantity: number; hsCode: string | null; hsCountry: string | null; originCountry: string | null; weightKg: string | null }[]
+  lines: { key: string; title: string; unitPrice: string; quantity: number; hsCode: string | null; hsCountry: string | null; originCountry: string | null; weightKg: string | null }[] // weightKg: of the whole line
 }
 
-export type DutyQuote = { state: 'usable' | 'none'; duty: Money; salesTax: Money; additional: Money; excise: Money; handling: Money; currency: string }
+export type DutyQuote = {
+  state: 'usable' | 'none'; duty: Money; salesTax: Money; additional: Money; excise: Money; handling: Money; currency: string
+  // The part of `additional` that is the EU Union handling fee: '0.00' when the itemised charges hold none, null when positive additional charges
+  // could not be fully itemised.
+  unionHandling: Money | null
+}
 
 export interface DutyProvider { quote(req: DutyRequest): Promise<ProviderResult<DutyQuote>> }
 

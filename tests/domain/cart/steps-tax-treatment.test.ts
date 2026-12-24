@@ -41,9 +41,12 @@ function quote({ price = '10.00', country = 'GB', input: over, facts: factsOver 
   const result = computeQuote(
     { ...base, shipTo: { country }, ...over },
     {
-      baseCurrency: 'GBP', products: [product(price)], rules: { ok: true, rules: [] }, taxRates: [], freeShipping: { ok: true, methods: [] },
+      baseCurrency: 'GBP', products: [product(price)], rules: { ok: true, rules: [] }, taxRates: [vat('DE', 0.19), vat('FR', 0.2), vat('GR', 0.24)], freeShipping: { ok: true, methods: [] },
       shipping: { ok: true, value: [{ id: 'A', label: 'A', courierKey: null, net: '3.95', dutiesIncluded: false, source: 'provider' }] },
-      thresholdFx: eur, dutyConfig, ...factsOver,
+      thresholdFx: eur, dutyConfig, euFeeConfig: {},
+      // For step 6, so that a treatment over the threshold has its duty answer: nothing owed.
+      duty: { ok: true, value: { state: 'none', duty: '0.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: over?.currency ?? 'GBP' } },
+      ...factsOver,
     },
   )
   assert.ok(result.status === 'incomplete') // the VAT and total steps are not written yet

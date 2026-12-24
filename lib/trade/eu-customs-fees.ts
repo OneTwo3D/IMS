@@ -2,11 +2,10 @@
  * EU low-value-consignment customs fees, as a PURE rule: the EUR 3 flat-rate duty and the EUR 2 Union
  * handling fee (UHF).
  *
- * *** NOT WIRED IN. NOTHING CALLS THIS MODULE UNTIL THE SWITCHOVER. ***
- * WooCommerce (the wclc plugin) keeps CALCULATING these fees and IMS keeps MIRRORING the fee lines it
- * reports (standing ruling D5: IMS never recomputes). This file only prepares the rule, so that it exists,
- * is specified and is tested, for the day IMS becomes the order/fee source. It must not be imported by order
- * import, checkout or any push until then; the unit tests are its only caller.
+ * The one caller is the cart engine's duty and fee step (lib/domain/cart/quote/steps/duty-fees.ts), which prices a quote with it; the engine is
+ * switched off, so nothing a customer sees uses it yet. Imported WooCommerce orders do not: there WooCommerce (the wclc plugin) calculates the fees
+ * and IMS mirrors the fee lines it reports (standing ruling D5: IMS never recomputes). It must not be imported by order import or any push. A test
+ * keeps the list of callers.
  *
  * The rule mirrors wclc exactly (includes/class-wclc-hs-surcharge.php, class-wclc-union-handling-fee.php,
  * class-wclc-duty-fee.php, class-wclc-calculator.php), and tests/trade/eu-customs-fees.test.ts holds the

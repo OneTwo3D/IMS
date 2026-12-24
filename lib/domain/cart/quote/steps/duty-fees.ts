@@ -1,0 +1,247 @@
+import { Prisma } from '@/app/generated/prisma/client'
+import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
+import { computeEuCustomsFees, DEFAULT_EU_FEE_CONFIG, type DutyQuoteState, type EuFeeConfig, type EuFeeResult } from '@/lib/trade/eu-customs-fees'
+import type { DutyQuote, DutyRequest } from '../../providers/types'
+import { requireDecimal, toExact, toMoney } from '../money'
+import { shipmentVat, type VatRate } from '../shipment-vat'
+import type { IncompleteReason, Money, QuoteFacts, QuoteFee, QuoteInput, QuoteState, QuoteStep, QuoteTraceEntry, TaxTreatment } from '../types'
+import { thresholdRate } from './tax-treatment'
+
+/**
+ * Step 6: duty and fees, as the shop's landed cost plugin charges them (wclc 1.1.9; read 2026-12-24: class-wclc-calculator.php,
+ * class-wclc-hs-surcharge.php, class-wclc-union-handling-fee.php, class-wclc-duty-fee.php, class-wclc-duty-request.php, class-wclc-dutify-client.php).
+ * The one caller of the EU customs rule (lib/trade/eu-customs-fees.ts): units, dates, the threshold and the amounts of our own fees are its.
+ *
+ * - `eu_ioss`: a flat duty and, from its date, the Union handling fee, two taxable lines. Shipping plays no part.
+ * - `eu_ddp` and an export delivered duty paid: one Duty Fee line from the duty quote: duty + excise + additional charges + the import VAT the VAT
+ *   on goods and shipping does not cover (never netted off the duty) + the quote's handling where the settings include it.
+ *   The quote's Union handling fee is taken out of the additional charges. In 'dutify' mode, or where ours is not owed, it is kept and the standard
+ *   VAT is added on it, outside that credit; in 'wclc' mode ours replaces it. Where the quote carries none, ours is added in both modes (the module
+ *   is asked in 'wclc' mode for that). Additional charges that are not fully itemised count as duty and nothing is added to them.
+ * - A chosen option that includes duties: no duty fee; in the EU the handling fee, which is not duty, is charged alone.
+ * - Monaco is charged as France. No other fees anywhere.
+ *
+ * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete.
+ *
+ * A fee carries its rate; its `tax` and `totals.feesNet` are for the later steps.
+ */
+
+export type EuFeeConfigFact = Partial<EuFeeConfig>
+
+const LABELS: Record<QuoteFee['kind'], string> = { duty_flat: 'EU Import Duty', uhf: 'EU Customs Fee', duty_fee: 'Import Duty' }
+const HS_DIGITS_SENT = 6
+const ZERO = toDecimal(0)
+const PENNY = toDecimal('0.01')
+
+type Outcome = { fees?: QuoteFee[]; reasons?: IncompleteReason[]; trace?: QuoteTraceEntry[] }
+
+const entry = (code: string, detail: QuoteTraceEntry['detail'] = {}): QuoteTraceEntry => ({ step: 6, code, detail })
+const incomplete = (reason: IncompleteReason, code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ reasons: [reason], trace: [entry(code, detail)] })
+const noted = (code: string, detail?: QuoteTraceEntry['detail']): Outcome => ({ trace: [entry(code, detail)] })
+const vatMissing = (where: string) => incomplete('tax_rate_missing', 'vat_rate_missing', { for: where })
+
+const needsDutyQuote = (treatment: TaxTreatment) => treatment.scheme === 'eu_ddp' || (treatment.scheme === 'export' && treatment.deliveryTerms === 'DDP')
+const isEuScheme = (treatment: TaxTreatment) => treatment.scheme === 'eu_ioss' || treatment.scheme === 'eu_ddp'
+/** Monaco is in the French customs territory: the fee rule and the duty provider are asked about France. */
+const customsCountry = (treatment: TaxTreatment) => (treatment.destination === 'MC' ? 'FR' : treatment.destination)
+const isPartBasket = (state: QuoteState) => state.reasons.includes('product_unavailable') || state.reasons.includes('no_exchange_rate')
+const includesDuties = (state: QuoteState) => state.shippingOptions.find((option) => option.id === state.shipping?.optionId)?.dutiesIncluded === true
+
+function fee(kind: QuoteFee['kind'], net: Money, taxable: boolean, rate: VatRate | null, components: QuoteFee['components'] = null): QuoteFee {
+  const applied = taxable && rate ? rate : { taxRateId: null, taxRate: '0' }
+  return { kind, label: LABELS[kind], net, taxable, taxRateId: applied.taxRateId, taxRate: applied.taxRate, tax: '0', components }
+}
+
+// --- The EU rule ---
+
+/** What every question to the EU customs module shares. `toQuote` converts its EUR figures, rounding a total once. */
+type EuContext = { state: QuoteState; treatment: TaxTreatment; at: Date; config: EuFeeConfigFact; standard: VatRate | null; toQuote: (eur: Decimal) => Money }
+
+function euContext(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts): EuContext | Outcome {
+  if (!facts.euFeeConfig) return incomplete('duty_unavailable', 'fee_settings_not_gathered') // never the module's defaults unasked: the shop's differ
+  const rate = thresholdRate(facts.thresholdFx, 'EUR')
+  if (rate === null) return incomplete('no_exchange_rate', 'fee_rate_missing')
+  const at = new Date(input.pricedAt)
+  if (Number.isNaN(at.getTime())) return incomplete('duty_unavailable', 'pricing_instant_unreadable') // the fee's date could not be judged
+  const { standard } = shipmentVat(state, input, facts)
+  return { state, treatment, at, config: facts.euFeeConfig, standard, toQuote: (eur) => toMoney(eur.div(toDecimal(rate))) }
+}
+
+function askModule(eu: EuContext, dutyFee?: { quote?: DutyQuoteState; calcuratesStandDown?: boolean }, over: EuFeeConfigFact = {}): EuFeeResult {
+  return computeEuCustomsFees({
+    destinationCountry: customsCountry(eu.treatment),
+    customer: 'private', // a business that is not charged has another scheme
+    consignmentValueEur: eu.treatment.convertedValue,
+    lines: eu.state.lines.map((line) => ({ hsCodes: line.hsCodes })),
+    at: eu.at,
+    standardVatRatePercent: eu.standard ? toDecimal(eu.standard.taxRate).mul(100) : null,
+    config: { ...eu.config, ...over },
+    dutyFee,
+  })
+}
+
+/** The module's regime does not fit the treatment, or it could not price: its threshold differs, or the value is unknown. */
+const unpriced = (result: EuFeeResult) => incomplete('duty_unavailable', 'duty_regime_unpriced', { regime: result.regime, why: result.reason ?? null })
+
+function flatFees(eu: EuContext): Outcome {
+  const result = askModule(eu)
+  if (result.regime !== 'flat_rate') return unpriced(result)
+  const fees: QuoteFee[] = []
+  if (result.duty) fees.push(fee('duty_flat', eu.toQuote(result.duty.net), true, eu.standard))
+  if (result.uhf) fees.push(fee('uhf', eu.toQuote(result.uhf.net), true, eu.standard))
+  if (fees.length > 0 && !eu.standard) return { ...vatMissing('flat_fees'), fees }
+  return { fees, trace: [entry('flat_fees', { units: result.units })] }
+}
+
+/** The handling fee alone on a Duty Fee line, where shipping already includes the duty. */
+function handlingAlone(eu: EuContext): Outcome {
+  const result = askModule(eu, { calcuratesStandDown: true })
+  if (result.regime !== 'over_threshold') return unpriced(result)
+  const owed = result.overThresholdUhf
+  if (!owed) return {}
+  if (result.vatRateMissing) return vatMissing('handling_fee')
+  const net = eu.toQuote(owed.gross)
+  if (toDecimal(net).lte(PENNY)) return {}
+  const handling = eu.toQuote(owed.handlingComponent)
+  return { fees: [fee('duty_fee', net, false, null, { duty: '0.00', handling, tax: toMoney(toDecimal(net).sub(toDecimal(handling))) })] }
+}
+
+// --- The duty quote ---
+
+const AMOUNTS = ['duty', 'salesTax', 'additional', 'excise', 'handling'] as const
+
+const isAmount = (value: unknown): value is string => typeof value === 'string' && /^\d+(\.\d+)?$/.test(value)
+
+/** The provider's answer is checked, not trusted: plain amounts of zero or more in the quote's currency, and none above zero in one that priced nothing. */
+function isReadable(quote: DutyQuote, currency: string): boolean {
+  if (quote.currency !== currency || (quote.state !== 'usable' && quote.state !== 'none')) return false
+  const amounts: unknown[] = AMOUNTS.map((key) => quote[key])
+  if (quote.unionHandling !== null) amounts.push(quote.unionHandling)
+  if (!amounts.every(isAmount)) return false
+  return quote.state !== 'none' || amounts.every((amount) => toDecimal(amount as string).isZero())
+}
+
+/** The Duty Fee of a usable quote. `eu` is null outside the EU, where there is no Union handling fee to tell apart. */
+function quotedFee(state: QuoteState, input: QuoteInput, facts: QuoteFacts, quote: DutyQuote, eu: EuContext | null): Outcome {
+  const amount = (key: (typeof AMOUNTS)[number]) => requireDecimal(quote[key])
+  const includeHandling = facts.dutyConfig!.includeHandling
+
+  // The VAT this quote already charges, on goods and shipping.
+  const vat = shipmentVat(state, input, facts)
+  const parts = [...vat.lines, vat.shipping]
+  if (parts.some((part) => part === null)) return vatMissing('goods_and_shipping')
+  const storeVat = parts.reduce((total, part) => total.add(facts.vatRounding === 'per_line' ? part!.tax.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : part!.tax), ZERO)
+  const salesTax = amount('salesTax')
+  const uncredited = salesTax.sub(storeVat.lt(salesTax) ? storeVat : salesTax)
+
+  // The Union handling fee: the quote's, ours, or neither.
+  const trace: QuoteTraceEntry[] = []
+  let moved = ZERO // the quote's fee, taken out of its additional charges
+  let kept = ZERO // the quote's fee where it stays, net
+  let keptVat = ZERO
+  let ours = ZERO // our fee as it goes on the line
+  let oursNet = ZERO
+  let taxable = false
+  if (eu) {
+    const result = askModule(eu, { quote: quote.state }, { uhfOverThreshold: 'wclc' }) // 'wclc': whether ours is owed, and what it adds
+    if (result.regime !== 'over_threshold') return unpriced(result)
+    const owed = result.overThresholdUhf
+    const ambiguous = quote.unionHandling === null && amount('additional').gt(0)
+    if (ambiguous) trace.push(entry('union_fee_unidentified'))
+    const theirs = toDecimal(quote.unionHandling ?? '0')
+    moved = theirs.lt(amount('additional')) ? theirs : amount('additional')
+    const mode = eu.config.uhfOverThreshold ?? DEFAULT_EU_FEE_CONFIG.uhfOverThreshold
+    const replace = mode !== 'dutify' && owed !== null && !ambiguous
+    kept = replace ? ZERO : moved
+    const added = ambiguous || kept.gt(0) ? null : owed
+    taxable = added?.placement === 'uhf_only_line' ? false : (eu.config.dutyFeeLineTaxable ?? DEFAULT_EU_FEE_CONFIG.dutyFeeLineTaxable)
+    if (added && result.vatRateMissing) return vatMissing('handling_fee')
+    if ((taxable || kept.gt(0)) && !eu.standard) return vatMissing('handling_fee')
+    if (kept.gt(0) && !taxable) keptVat = toDecimal(toMoney(kept.mul(toDecimal(eu.standard!.taxRate))))
+    if (added) {
+      ours = toDecimal(eu.toQuote(added.gross))
+      oursNet = toDecimal(eu.toQuote(added.handlingComponent))
+    }
+  }
+
+  const duty = amount('duty').add(amount('excise')).add(amount('additional').sub(moved)).add(includeHandling ? amount('handling') : ZERO)
+  const net = toMoney(duty.add(uncredited).add(kept).add(keptVat).add(ours))
+  if (toDecimal(net).lte(PENNY)) return { trace }
+  const components = { duty: toMoney(duty), handling: toMoney(kept.add(oursNet)) }
+  const tax = toMoney(toDecimal(net).sub(toDecimal(components.duty)).sub(toDecimal(components.handling)))
+  return { fees: [fee('duty_fee', net, taxable, eu?.standard ?? null, { ...components, tax })], trace }
+}
+
+function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts, eu: EuContext | null): Outcome {
+  // Without a chosen option there is nothing to ask about; the shipping step has given the reason.
+  if (!state.shipping) return noted('duty_not_asked', { why: 'shipping_not_chosen' })
+  if (isPartBasket(state)) return noted('duty_not_asked', { why: 'part_basket' }) // the quote has its reason from the line left out
+  if (includesDuties(state)) {
+    const alone = eu ? handlingAlone(eu) : {}
+    return { ...alone, trace: [entry('duty_included_in_shipping'), ...(alone.trace ?? [])] }
+  }
+  if (!facts.dutyConfig) return incomplete('duty_unavailable', 'duty_settings_not_gathered')
+  if (!facts.duty) return incomplete('duty_unavailable', 'duty_not_gathered')
+  if (!facts.duty.ok) {
+    const { reason, code } = facts.duty
+    return incomplete('duty_unavailable', 'duty_provider_failed', { reason, code: /^[a-z0-9_]{1,60}$/.test(code) ? code : 'other' })
+  }
+  if (!isReadable(facts.duty.value, input.currency)) return incomplete('duty_unavailable', 'duty_answer_unreadable')
+  return quotedFee(state, input, facts, facts.duty.value, eu)
+}
+
+function outcome(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts): Outcome {
+  if (!isEuScheme(treatment)) return dutyFee(state, treatment, input, facts, null)
+  const eu = euContext(state, treatment, input, facts)
+  if (!('config' in eu)) return eu
+  return treatment.scheme === 'eu_ioss' ? flatFees(eu) : dutyFee(state, treatment, input, facts, eu)
+}
+
+export const applyDutyAndFees: QuoteStep = (state, input, facts) => {
+  const { treatment } = state
+  if (!input.shipTo || !treatment || state.lines.length === 0) return state
+  if (treatment.scheme !== 'eu_ioss' && !needsDutyQuote(treatment)) return state
+  const { fees = [], reasons = [], trace = [] } = outcome(state, treatment, input, facts)
+  return { ...state, fees: [...state.fees, ...fees], reasons: [...state.reasons, ...reasons], trace: [...state.trace, ...trace] }
+}
+
+// --- The request to the provider ---
+
+/**
+ * What the duty provider is asked, from the state after step 5, as the shop's plugin builds it. Null where no quote is needed or nothing true can be
+ * asked: not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option, an option that includes duties, or
+ * no duty settings.
+ */
+export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): DutyRequest | null {
+  const { treatment, shipping } = state
+  const settings = facts.dutyConfig
+  if (!input.shipTo || !treatment || !needsDutyQuote(treatment) || !shipping || !settings) return null
+  if (state.lines.length === 0 || isPartBasket(state) || includesDuties(state)) return null
+
+  const lines: DutyRequest['lines'] = state.lines.map((line) => {
+    const code = line.hsCodes.map((raw) => raw.replace(/\D/g, '')).find((digits) => digits !== '')
+    const origin = line.countryOfOrigin?.trim().toUpperCase() ?? ''
+    const weight = line.weightKg?.trim() ?? ''
+    return {
+      key: line.productId,
+      title: line.description,
+      unitPrice: toExact(requireDecimal(line.net).div(line.quantity).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP)),
+      quantity: line.quantity,
+      hsCode: code?.slice(0, HS_DIGITS_SENT) ?? null,
+      hsCountry: null, // the shop's setting is empty: a code is sent as the worldwide subheading
+      originCountry: /^[A-Z]{2}$/.test(origin) ? origin : null,
+      weightKg: /^\d+(\.\d+)?$/.test(weight) ? toDecimal(weight).mul(line.quantity).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP).toFixed() : null,
+    }
+  })
+  return {
+    exportCountry: settings.exportCountry,
+    importCountry: customsCountry(treatment),
+    importState: input.shipTo.state?.trim().toUpperCase() || null,
+    currency: input.currency,
+    shippingNet: shipping.net,
+    importType: treatment.scheme === 'export' && input.customerType === 'business' ? 'commercial' : 'private',
+    transportMode: settings.transportMode,
+    preferentialRates: settings.preferentialRates,
+    lines,
+  }
+}

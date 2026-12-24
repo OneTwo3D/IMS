@@ -3,6 +3,7 @@ import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
 import type { BalanceFact, DutyQuote, ShippingOption } from '../providers/types'
 import type { RulesFact } from '../rules/types'
 import type { FreeShippingFact } from './free-shipping'
+import type { EuFeeConfigFact } from './steps/duty-fees' // through the step, the one importer of the fee module
 
 /** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
 
@@ -151,7 +152,7 @@ export type QuoteFacts = {
   duty?: ProviderResult<DutyQuote>
   balances?: ProviderResult<BalanceFact[]>
   businessId?: BusinessIdFact
-  euFeeConfig?: unknown // typed when the duty and fee step is written: the module that owns the type may not be imported before then
+  euFeeConfig?: EuFeeConfigFact // the shop's fee settings; needed for an EU destination, where {} means the module's defaults
   dutyConfig?: DutyConfigFact
   baseCurrency?: string
 }

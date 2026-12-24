@@ -156,7 +156,7 @@ test('the test providers return what they were given and record their calls', as
   const shippingRequest = { currency: 'GBP' } as ShippingRequest
   const dutyRequest = { currency: 'USD' } as DutyRequest
   const options = [{ id: 'A', label: 'A', courierKey: null, net: '3.95', dutiesIncluded: false, source: 'provider' as const }]
-  const dutyQuote = { state: 'none' as const, duty: '0.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', currency: 'USD' }
+  const dutyQuote = { state: 'none' as const, duty: '0.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'USD' }
 
   const shipping = fixedShipping(options)
   assert.deepEqual(await shipping.options(shippingRequest), { ok: true, value: options })

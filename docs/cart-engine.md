@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first five steps of the calculation are written: it cannot produce a complete quote.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first six steps of the calculation are written: it cannot produce a complete quote.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -14,7 +14,7 @@ Money is exact decimal text (`quote/money.ts`). `quoteHash` identifies a complet
 
 ## The steps
 
-Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 to 5 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
+Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 to 6 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
 
 1. Lines and prices.
 2. Discount rules. Coupons are resolved before this step, because an accepted ordinary coupon switches the rules off.
@@ -158,6 +158,28 @@ Step 5 (`quote/steps/tax-treatment.ts`) decides the scheme and the delivery term
 - A missing threshold rate is `no_exchange_rate`; missing duty settings for an export are `duty_unavailable`; a country that is no known ISO code (also `XI`: an address in Northern Ireland carries `GB`) is `no_address`. The treatment is then left out.
 - While a line is left out of the quote, the treatment is provisional: it is judged on the lines that are left.
 
+## Duty and fees
+
+Step 6 (`quote/steps/duty-fees.ts`) charges what the shop's landed cost plugin (`wclc` 1.1.9) charges; the header of that file holds the details and the source files. It is the only code that calls the EU customs rule (`lib/trade/eu-customs-fees.ts`), which decides the units, the date of the handling fee, the threshold and the amounts of our own fees. A test keeps that list of callers. Imported WooCommerce orders do not use it: they keep the shop's own fee lines.
+
+| Scheme | Fees |
+|---|---|
+| `domestic`, `eu_business`, `voec`, export DDU | none |
+| `eu_ioss` | `duty_flat` "EU Import Duty" (3 EUR a unit) and, from 1 November 2026, `uhf` "EU Customs Fee" (2 EUR a unit), both taxable at the destination's standard rate |
+| `eu_ddp`, export DDP | one `duty_fee` "Import Duty" from the duty quote |
+
+- A unit is a distinct HS code (6 digits) or a line with no code. Virtual goods such as gift cards are not marked anywhere yet, so they are counted and are sent to the duty provider (open point).
+- **Fee settings.** `QuoteFacts.euFeeConfig` holds the shop's settings of the rule. An IOSS or EU DDP quote without it is `duty_unavailable`: the live shop differs from the module's defaults (`uhfOverThreshold` is `dutify` there), so the defaults are used only where `{}` is passed. No other destination needs it. Gathering it is not written.
+- **Amounts.** The rule's figures are EUR. They are converted at the threshold's plain rate (`thresholdFx`), each amount of a line rounded once, half up. Open point: the shop converts the amount per unit through its currency plugin before it multiplies; whether that rounds or adds the surcharge has not been checked.
+- **Duty Fee.** duty + excise + additional charges + the import VAT that the VAT on goods and shipping does not cover (that VAT is never netted off the duty) + the quote's handling where `dutyConfig.includeHandling`. 0.01 or less is not a line. `components` are `duty` (duty, excise, additional charges and handling), `handling` (the Union handling fee without VAT) and `tax` (the rest); they add up to `net`.
+- **Union handling fee in a duty quote.** `DutyQuote.unionHandling` is the part of `additional` that is that fee. In `dutify` mode (or where our fee is not owed) it is kept and the standard VAT is added on it, outside the VAT credit. In `wclc` mode ours replaces it. A quote without it gets ours in both modes, also a quote that priced nothing. `null` with additional charges means they were not fully itemised: nothing of ours is added, they count as duty (trace `union_fee_unidentified`). A destination outside the EU never gets the fee.
+- **Failures.** A duty provider that failed, was not asked or answered something that cannot be read (an amount that is not a plain number of zero or more, another currency, amounts in an answer that says it priced nothing) is `duty_unavailable`. So are missing duty settings, and a fee threshold that does not fit the treatment. The shop estimates a percentage of the goods there (5% today); the engine never does. An all-zero answer is an answer.
+- **Shipping.** A Duty Fee needs the chosen option: without one nothing is asked (trace `duty_not_asked`) and the reason is the shipping step's. Where the option includes duties there is no Duty Fee; in the EU the handling fee is still charged, alone, as it is not duty. The flat fees do not depend on shipping.
+- **VAT.** `quote/shipment-vat.ts` gives the VAT of the lines and of the shipping, for this step's credit and for step 7: the destination's rate for each product's tax category, shipping at the standard rate when any line has it and else at the highest line rate, nothing where VAT is removed or the goods are exported. A rate that is needed and missing is `tax_rate_missing`. A fee carries its rate; its `tax` and `totals.feesNet` are still to be set.
+- **Monaco** is charged as France, businesses too, and the duty provider is asked about France (`importCountry` `FR`).
+
+`buildDutyRequest` makes the provider's request for `eu_ddp` and DDP exports (CH and US at any value): each line's name, net unit price to 4 decimals, quantity, first HS code cut to 6 digits, country of origin and the weight of the whole line; the chosen shipping price; `commercial` only for a business customer in an export. There is no request without a chosen option, for one that includes duties, without duty settings or for a part of a basket. No provider is called yet.
+
 ## Complete and incomplete
 
 A quote is complete, with a grand total and an amount due, or incomplete, with reasons and no grand total. A step that cannot run adds its reason and the later steps still run where they can. Each reason is listed once, in this order:
@@ -173,7 +195,7 @@ A quote is complete, with a grand total and an amount due, or incomplete, with r
 | `shipping_unavailable` | No shipping options could be had |
 | `shipping_not_chosen` | No offered shipping option is chosen |
 | `tax_rate_missing` | No VAT rate for the destination |
-| `duty_unavailable` | Duty is due and could not be quoted, or the duty settings were not gathered |
+| `duty_unavailable` | Duty is due and could not be quoted, or the duty or fee settings were not gathered |
 | `balance_unavailable` | A store credit balance could not be used |
 
 ## Switches

@@ -1,6 +1,7 @@
 import { destinationCountry } from './destination'
 import { applyCoupons, resolveCoupons } from './steps/coupons'
 import { applyDiscountRules } from './steps/discount-rules'
+import { applyDutyAndFees } from './steps/duty-fees'
 import { applyLines } from './steps/lines'
 import { applyShipping } from './steps/shipping'
 import { applyTaxTreatment } from './steps/tax-treatment'
@@ -24,7 +25,7 @@ const STEPS: QuoteStep[] = [
   applyCoupons, // 3 coupons
   applyShipping, // 4 shipping
   applyTaxTreatment, // 5 tax treatment
-  notYetWritten, // 6 duty and fees
+  applyDutyAndFees, // 6 duty and fees
   notYetWritten, // 7 VAT
   notYetWritten, // 8 total
   notYetWritten, // 9 credit and gift cards, as payment

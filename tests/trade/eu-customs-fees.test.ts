@@ -1,9 +1,9 @@
 /**
- * Parity table for the (unused, prepare-only) EU customs fee rule against wclc.
+ * Parity table for the EU customs fee rule against wclc.
  *
  * Every row below is a case from wclc's own test suite (tests/run-tests.php on origin/main: the `uhf:`,
  * `uhf over threshold:`, `hs surcharge:` and `count_distinct_hs_codes:` groups), restated as input -> expected
- * fee. The module is called by nothing but this file.
+ * fee. In production code only the cart engine's duty and fee step calls the module.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -379,8 +379,8 @@ test('invariant: any result whose UHF sits on a non-taxable line is grossed, acr
   }
 })
 
-// --- the module is unused until the switchover ----------------------------------------------------
-test('unused until switchover: no production source imports the module', () => {
+// --- only the cart engine calls the module --------------------------------------------------------
+test('only the cart engine imports the module', () => {
   const root = process.cwd()
   const importers: string[] = []
   let scanned = 0
@@ -396,5 +396,5 @@ test('unused until switchover: no production source imports the module', () => {
   }
   for (const dir of ['lib', 'app', 'scripts']) walk(path.join(root, dir))
   assert.ok(scanned > 500, `the scan must be non-vacuous (scanned ${scanned})`)
-  assert.deepEqual(importers, [])
+  assert.deepEqual(importers, ['lib/domain/cart/quote/steps/duty-fees.ts'])
 })

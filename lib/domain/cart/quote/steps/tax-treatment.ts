@@ -29,7 +29,7 @@ const EUR: Threshold = { currency: 'EUR', limit: IOSS_THRESHOLD_EUR }
 const NOK: Threshold = { currency: 'NOK', limit: VOEC_THRESHOLD_NOK }
 
 /** The rate, only when it is for the threshold's currency and above zero. */
-function thresholdRate(fact: ThresholdFxFact | undefined, currency: Threshold['currency']): string | null {
+export function thresholdRate(fact: ThresholdFxFact | undefined, currency: Threshold['currency']): string | null {
   if (!fact?.ok || fact.currency !== currency || !/^\d+(\.\d+)?$/.test(fact.rate) || !toDecimal(fact.rate).gt(0)) return null
   return fact.rate
 }
