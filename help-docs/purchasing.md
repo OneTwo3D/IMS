@@ -102,6 +102,10 @@ Purchase orders use the canonical purchase workflow documented in `docs/workflow
 | **Cancelled** | The PO was cancelled before anything was received. |
 
 
+### Quotes entered by the supplier in the supplier portal
+
+On a request in **RFQ Sent** the supplier enters a price for each item. The price boxes start empty. Every item on the request must be quoted, once, with a unit price above 0. A supplier who is giving an item at no cost ticks **Free of charge** on that line; a zero or empty price without the tick is refused and names the item, so a forgotten price cannot replace your cost with 0.00. A request with no items cannot be quoted. A quote that is refused changes nothing on the order.
+
 ## Purchase Order Approval
 
 An optional gate on large orders. It is **off by default**: until an administrator sets a threshold, nothing about sending a purchase order changes.

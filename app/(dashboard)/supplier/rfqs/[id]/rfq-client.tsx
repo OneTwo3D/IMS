@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table'
 import { submitSupplierQuote, type SupplierPoRow, type SupplierRfqLine } from '@/app/actions/supplier-portal'
+import { supplierQuoteLinesRefusal } from '@/lib/domain/purchasing/supplier-quote-lines'
 
 type Props = {
   po: SupplierPoRow
@@ -24,20 +25,34 @@ export function SupplierRfqClient({ po, lines }: Props) {
   const [shippingCost, setShippingCost] = useState('')
   const [shippingMethod, setShippingMethod] = useState('')
   const [quoteLines, setQuoteLines] = useState(
-    lines.map((l) => ({ lineId: l.id, qty: l.qty, unitPrice: 0 })),
+    // Prices start empty: a price the supplier has not typed is never sent as 0.
+    lines.map((l) => ({ lineId: l.id, qty: l.qty, unitPrice: '', freeOfCharge: false })),
   )
 
-  function updateLine(lineId: string, field: 'qty' | 'unitPrice', value: number) {
-    setQuoteLines((prev) => prev.map((l) => l.lineId === lineId ? { ...l, [field]: value } : l))
+  function updateLine(lineId: string, change: Partial<{ qty: number; unitPrice: string; freeOfCharge: boolean }>) {
+    setQuoteLines((prev) => prev.map((l) => l.lineId === lineId ? { ...l, ...change } : l))
   }
 
   function handleSubmit() {
     setError('')
     if (!supplierRef.trim()) { setError('Please enter your PO/reference number'); return }
+    const entered = quoteLines.map((l) => ({
+      lineId: l.lineId,
+      qty: l.qty,
+      unitPrice: l.freeOfCharge ? 0 : l.unitPrice.trim() === '' ? null : Number(l.unitPrice),
+      freeOfCharge: l.freeOfCharge,
+    }))
+    const refusal = supplierQuoteLinesRefusal(
+      lines.map((l) => ({ id: l.id, label: `${l.productName} (${l.productSku})` })),
+      entered,
+    )
+    if (refusal) { setError(refusal); return }
+    const noQty = lines.find((_, i) => !(entered[i].qty > 0))
+    if (noQty) { setError(`Enter your quantity for ${noQty.productName} (${noQty.productSku}).`); return }
 
     startTransition(async () => {
       const result = await submitSupplierQuote(po.id, {
-        lines: quoteLines,
+        lines: entered.map((l) => ({ ...l, unitPrice: l.unitPrice ?? 0 })),
         supplierRef: supplierRef.trim(),
         expectedDelivery,
         shippingCost: parseFloat(shippingCost) || 0,
@@ -94,7 +109,7 @@ export function SupplierRfqClient({ po, lines }: Props) {
           <TableBody>
             {lines.map((l, i) => {
               const ql = quoteLines[i]
-              const lineTotal = (ql?.qty ?? 0) * (ql?.unitPrice ?? 0)
+              const lineTotal = (ql?.qty ?? 0) * (ql?.freeOfCharge ? 0 : Number(ql?.unitPrice || 0))
               return (
                 <TableRow key={l.id}>
                   <TableCell className="px-4">{l.productName}</TableCell>
@@ -102,12 +117,16 @@ export function SupplierRfqClient({ po, lines }: Props) {
                   <TableCell className="px-4 text-right tabular-nums">{l.qty}</TableCell>
                   {canQuote && <>
                     <TableCell className="px-4">
-                      <Input type="number" min={0} value={ql?.qty ?? l.qty} onChange={(e) => updateLine(l.id, 'qty', Number(e.target.value))} className="h-7 w-20 text-xs text-right font-mono ml-auto" />
+                      <Input type="number" min={0} value={ql?.qty ?? l.qty} onChange={(e) => updateLine(l.id, { qty: Number(e.target.value) })} className="h-7 w-20 text-xs text-right font-mono ml-auto" />
                     </TableCell>
                     <TableCell className="px-4">
-                      <Input type="number" min={0} step={0.01} value={ql?.unitPrice || ''} onChange={(e) => updateLine(l.id, 'unitPrice', Number(e.target.value))} placeholder="0.00" className="h-7 w-24 text-xs text-right font-mono ml-auto" />
+                      <Input type="number" min={0} step={0.01} value={ql?.freeOfCharge ? '' : ql?.unitPrice ?? ''} disabled={ql?.freeOfCharge} onChange={(e) => updateLine(l.id, { unitPrice: e.target.value })} aria-label={`Unit price for ${l.productName}`} className="h-7 w-24 text-xs text-right font-mono ml-auto" />
+                      <label className="mt-1 flex items-center justify-end gap-1 text-xs text-muted-foreground">
+                        <input type="checkbox" checked={ql?.freeOfCharge ?? false} onChange={(e) => updateLine(l.id, { freeOfCharge: e.target.checked, unitPrice: '' })} />
+                        Free of charge
+                      </label>
                     </TableCell>
-                    <TableCell className="px-4 text-right font-mono text-xs">{lineTotal > 0 ? lineTotal.toFixed(2) : '—'}</TableCell>
+                    <TableCell className="px-4 text-right font-mono text-xs">{lineTotal > 0 ? lineTotal.toFixed(2) : ql?.freeOfCharge ? '0.00' : '—'}</TableCell>
                   </>}
                 </TableRow>
               )

@@ -12,6 +12,7 @@ import { assertSupplierOwnsResource, SupplierPortalAccessError, type SupplierPor
 import { sessionAccessDenial } from '@/lib/auth/session-state'
 import { applyHeaderOrderDiscount, resolveHeaderOrderDiscountForeign } from '@/lib/domain/purchasing/order-discount'
 import { calcRequotedLineAmounts } from '@/lib/domain/purchasing/quote-line-amounts'
+import { supplierQuoteLinesRefusal } from '@/lib/domain/purchasing/supplier-quote-lines'
 import { SUPPLIER_QUOTABLE_STATUSES, SUPPLIER_RFQ_VIEWABLE_STATUSES, supplierSentPurchaseOrderWhere } from '@/lib/domain/purchasing/supplier-portal-visibility'
 import { planQuotedShipping, SUPPLIER_QUOTE_SHIPPING_SETTING_KEY, SUPPLIER_QUOTED_SHIPPING_DESCRIPTION, type RefusedShippingReplace } from '@/lib/domain/purchasing/quote-shipping'
 import { readPoEditFacts } from '@/lib/domain/purchasing/po-edit-plan'
@@ -88,6 +89,7 @@ const supplierQuoteSchema = z.object({
     lineId: z.string().min(1),
     unitPrice: z.number().finite().min(0).max(1_000_000),
     qty: z.number().finite().positive().max(1_000_000),
+    freeOfCharge: z.boolean().optional().default(false),
   })).max(500),
 })
 
@@ -100,6 +102,9 @@ const supplierProductEditSchema = z.object({
     .regex(/^[A-Za-z0-9._:/#@+ -]*$/, 'Supplier SKU contains unsupported characters')
     .optional(),
 })
+
+/** A quote the order does not allow. Its text is for the supplier. */
+class SupplierQuoteRefusal extends Error {}
 
 function roundDecimalString(value: ReturnType<typeof toDecimal>, precision: number): string {
   return roundQuantity(value, precision).toString()
@@ -292,6 +297,8 @@ export type SupplierQuoteLine = {
   lineId: string
   unitPrice: number
   qty: number
+  /** The supplier states this line is supplied at no cost: the only way a price of 0 is accepted. */
+  freeOfCharge?: boolean
 }
 
 export async function submitSupplierQuote(
@@ -344,15 +351,22 @@ export async function submitSupplierQuote(
         throw new Error(`Purchase order ${lockedPo.reference} has no valid FX rate; ask finance to refresh the RFQ before submitting a quote.`)
       }
       const effectiveFxRate = fxRate
+      // Read under the order lock: the quote must cover exactly the lines the order has now.
+      const orderLines = await tx.purchaseOrderLine.findMany({
+        where: { poId },
+        // o3d-4rp: the line's own rate, falling back to the order rate — the same precedence
+        // resolvePurchaseLineTaxRates gives createPurchaseOrder.
+        select: { id: true, taxRate: { select: { rate: true } }, product: { select: { sku: true, name: true } } },
+        orderBy: { sortOrder: 'asc' },
+      })
+      const refusal = supplierQuoteLinesRefusal(
+        orderLines.map((l) => ({ id: l.id, label: `${l.product.name} (${l.product.sku})` })),
+        safeData.lines,
+      )
+      if (refusal) throw new SupplierQuoteRefusal(refusal)
+      const orderLineById = new Map(orderLines.map((l) => [l.id, l]))
       for (const line of safeData.lines) {
-        // Verify line belongs to this PO (prevent cross-PO manipulation)
-        const poLine = await tx.purchaseOrderLine.findFirst({
-          where: { id: line.lineId, poId },
-          // o3d-4rp: the line's own rate, falling back to the order rate — the same precedence
-          // resolvePurchaseLineTaxRates gives createPurchaseOrder.
-          select: { id: true, taxRate: { select: { rate: true } } },
-        })
-        if (!poLine) continue
+        const poLine = orderLineById.get(line.lineId)!
 
         // o3d-4rp: RECOMPUTE THE LINE TAX ON THE REQUOTED PRICE. Previously qty/unitCost/total were
         // rewritten here and taxForeign/taxBase were left at the ORIGINAL RFQ prices, then summed
@@ -498,6 +512,7 @@ export async function submitSupplierQuote(
     return { success: true }
   } catch (e) {
     if (e instanceof SupplierPortalAccessError) return { success: false, error: 'RFQ not found or not accessible' }
+    if (e instanceof SupplierQuoteRefusal) return { success: false, error: e.message }
     return { success: false, error: String(e) }
   }
 }
