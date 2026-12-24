@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { cappedRelievedQty, reduceSnapshotTailByQty, refundRelievedQtyByAllocation, unaccountedAllocationQty } from '@/lib/cost-layer-snapshots'
+import { evaluateAccountingInvariantRows } from '@/lib/domain/accounting/invariants'
+
+const pin = (costLayerId: string, qty: number, unitCostBase: number) => ({ costLayerId, qty: String(qty), unitCostBase: String(unitCostBase) })
+
+test('the units refunds relieved are summed per allocation row, from allocation entries only', () => {
+  const relieved = refundRelievedQtyByAllocation([
+    { costLayerSnapshot: [{ ...pin('l1', 1, 4), source: 'allocation', orderAllocationId: 'a1' }, { ...pin('l1', 3, 4), source: 'shipment', shipmentLineId: 's1' }] },
+    { costLayerSnapshot: [{ ...pin('l2', 2, 6), source: 'allocation', orderAllocationId: 'a1' }, { ...pin('l2', 1, 6), source: 'allocation', orderAllocationId: 'a2' }] },
+    { costLayerSnapshot: null },
+  ])
+  assert.deepEqual([...relieved].map(([id, qty]) => [id, qty.toNumber()]), [['a1', 3], ['a2', 1]])
+})
+
+test('relieved units count against a row only up to what it pins', () => {
+  assert.equal(cappedRelievedQty([pin('l1', 2, 4)], 5).toNumber(), 2)
+  assert.equal(cappedRelievedQty([], 5).toNumber(), 0)
+  assert.equal(cappedRelievedQty([pin('l1', 2, 4)], undefined).toNumber(), 0)
+})
+
+test('a row that grew after a refund owes the grown units: the relieved pin is not one of them', () => {
+  // 5 pinned, 2 refunded (row 3), grown to 5: the 2 added units are not recorded yet.
+  const snapshot = [pin('l1', 5, 4)]
+  assert.equal(unaccountedAllocationQty({ allocatedQty: 5, snapshot, shippedQty: 0 }).toNumber(), 0)
+  assert.equal(unaccountedAllocationQty({ allocatedQty: 5, snapshot, shippedQty: 0, relievedQty: 2 }).toNumber(), 2)
+})
+
+test('units that will never ship come off the newest pins', () => {
+  const rest = reduceSnapshotTailByQty([pin('l1', 3, 4), pin('l2', 2, 6)], 3)
+  assert.deepEqual(rest.map((entry) => [entry.costLayerId, Number(entry.qty)]), [['l1', 2]])
+})
+
+test('a finished, refunded order with Allocated Inventory still open is reported, and only then', () => {
+  const findings = (over: Record<string, unknown>) => evaluateAccountingInvariantRows({
+    salesOrders: [], postedShipments: [], syncLogs: [], unresolvedAllocationBasisRefunds: [], reversalNeverRecordedRefunds: [],
+    finishedRefundedAllocations: [{
+      id: 'so-1', orderNumber: 'SO-1', externalOrderNumber: null, status: 'SHIPPED', inventoryAllocatedDate: new Date(),
+      allocationBatchAmount: '20', allocationDebitStanding: 'CONFIRMED_POSTED', allocationReversalAmount: '4',
+      revenueDeferralUnwoundAmount: null, revenueDeferralUnwindOwedAt: null,
+      shipments: [{ status: 'SHIPPED', shipmentJournalDate: new Date() }], refunds: [{ accountingRetryRequired: false }],
+      allocationShipmentRelief: [{ allocatedReliefAmount: '12' }], allocationRefundRelief: [{ allocatedReliefAmount: null }], ...over,
+    } as never],
+  }).filter((finding) => finding.code === 'allocated_inventory_refunded_order_open')
+
+  assert.deepEqual(findings({}).map((finding) => [finding.severity, (finding.details as { openAllocated: number }).openAllocated]), [['warning', 4]])
+  assert.equal(findings({ allocationRefundRelief: [{ allocatedReliefAmount: '4' }] }).length, 0, 'closed')
+  assert.equal(findings({ allocationRefundRelief: [{ allocatedReliefAmount: '8' }] }).length, 1, 'over-relieved')
+  assert.equal(findings({ status: 'ALLOCATED' }).length, 0, 'still to ship')
+  assert.equal(findings({ allocationDebitStanding: 'NOT_POSTED' }).length, 0, 'no debit reached the ledger')
+  assert.equal(findings({ shipments: [{ status: 'SHIPPED', shipmentJournalDate: null }] }).length, 0, 'a dispatch not yet journaled')
+  assert.equal(findings({ refunds: [{ accountingRetryRequired: true }] }).length, 0, 'an unresolved refund')
+})

@@ -284,6 +284,8 @@ export type AccountingInvariantRows = {
    * Optional for pure-evaluator fixtures; the DB loader always reads it.
    */
   strandedInvoiceBasisDeferrals?: StrandedInvoiceBasisDeferralRow[]
+  /** Finished, refunded orders carrying an A2 debit: their Allocated Inventory should be closed. Report-only. */
+  finishedRefundedAllocations?: StrandedInvoiceBasisDeferralRow[]
   /**
    * The outcome of `sales_order_allocation_passes_do_not_account_for_amount` over every order with a recorded A2 debit above zero.
    * A tally, not the rows: the loader evaluates each page as it reads it (see {@link tallyAllocationDebitPasses}), so the lifetime set of
@@ -612,6 +614,9 @@ function refundsAllNettedIntoDeferral(order: SalesOrderAccountingRow): boolean {
  * days covers a weekend of nightly retries; past it the finding is reported again, worded as "the unwind is still owed".
  */
 export const UNWIND_OWED_SUPPRESSION_DAYS = 3
+
+/** Nothing more will ship from an order in one of these. */
+const FINISHED_ORDER_STATUSES = ['SHIPPED', 'COMPLETED', 'DELIVERED', 'CANCELLED']
 
 /**
  * The pass-history check, one page of orders at a time. The proof refuses (fails closed, GBP 0.00 credited) unless the passes sum to the
@@ -1479,6 +1484,30 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
     })
   }
 
+  // A finished order with a refund should hold nothing in Allocated Inventory. The shipped-order residue scan leaves refunded
+  // orders out, so this is their check. Report only: a cost that changed between the reclassification and dispatch also shows here.
+  for (const order of rows.finishedRefundedAllocations ?? []) {
+    if (order.allocationDebitStanding !== 'CONFIRMED_POSTED' || order.inventoryAllocatedDate == null) continue
+    if (!FINISHED_ORDER_STATUSES.includes(order.status)) continue
+    // An invoice that is gone is the check above, and a dispatch not yet journaled or a refund not yet accounted still has relief to come.
+    if (order.revenueDeferralUnwindOwedAt != null || order.revenueDeferralUnwoundAmount != null) continue
+    if ((order.shipments ?? []).some((shipment) => (shipment as { status?: string }).status === 'SHIPPED' && !shipment.shipmentJournalDate)) continue
+    const refunds = order.refunds ?? []
+    if (refunds.length === 0 || refunds.some((refund) => refund.accountingRetryRequired)) continue
+    const relieved = [...(order.allocationShipmentRelief ?? []), ...(order.allocationRefundRelief ?? [])]
+      .reduce((sum, row) => sum + decimalToNumber(row.allocatedReliefAmount ?? 0), 0)
+    const openAllocated = Math.round((decimalToNumber(order.allocationBatchAmount ?? 0) - decimalToNumber(order.allocationReversalAmount ?? 0) - relieved) * 100) / 100
+    if (Math.abs(openAllocated) <= 0.01) continue
+    const label = order.orderNumber ?? order.externalOrderNumber ?? order.id.slice(0, 8)
+    findings.push({
+      severity: 'warning',
+      code: 'allocated_inventory_refunded_order_open',
+      orderId: order.id,
+      message: withLedgerCheck(`Sales order ${label} is finished and refunded, but its Group A2 Allocated Inventory debit less every reversal, shipment relief and refund relief is £${openAllocated.toFixed(2)}, not zero. A cost that changed between the reclassification and dispatch can explain it; check the order's journals before posting anything by hand.`),
+      details: { status: order.status, openAllocated, allocationBatchAmount: decimalToNumber(order.allocationBatchAmount ?? 0), allocationReversalAmount: decimalToNumber(order.allocationReversalAmount ?? 0) },
+    })
+  }
+
   // o3d-9su94: orders left out of the stranded-Allocated arithmetic above because their A2 journal is not proved posted (a HELD_SHADOW under the
   // producer hold, or a failed / expired / unnamed journal). Stated, not dropped: one info finding names how many and which.
   if (allocationShadowExcluded.length > 0) {
@@ -1693,6 +1722,34 @@ export async function collectAccountingInvariantRows(
     cursor = page[page.length - 1].id
   }
   await stampAllocationDebitStanding(client, strandedInvoiceBasisDeferrals)
+  const finishedRefundedAllocations: StrandedInvoiceBasisDeferralRow[] = []
+  for (let cursor: string | undefined; ;) {
+    const page = await client.salesOrder.findMany({
+      where: { status: { in: FINISHED_ORDER_STATUSES }, inventoryAllocatedDate: { not: null }, refunds: { some: { deletedAt: null } } },
+      select: {
+        id: true,
+        orderNumber: true,
+        externalOrderNumber: true,
+        status: true,
+        revenueDeferralUnwoundAmount: true,
+        revenueDeferralUnwindOwedAt: true,
+        inventoryAllocatedDate: true,
+        allocationBatchAmount: true,
+        allocationBatchPasses: true,
+        allocationBatchSyncLogId: true,
+        allocationReversalAmount: true,
+        shipments: { select: { status: true, shipmentJournalDate: true, allocatedReliefAmount: true } },
+        refunds: { where: { deletedAt: null }, select: { accountingRetryRequired: true, allocatedReliefAmount: true } },
+      },
+      orderBy: { id: 'asc' },
+      take: STRANDED_DEFERRAL_PAGE,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    }) as unknown as Array<StrandedInvoiceBasisDeferralRow & { id: string; shipments: Array<{ allocatedReliefAmount: DecimalLike | null }>; refunds: Array<{ allocatedReliefAmount: DecimalLike | null }> }>
+    for (const order of page) finishedRefundedAllocations.push({ ...order, allocationShipmentRelief: order.shipments, allocationRefundRelief: order.refunds } as StrandedInvoiceBasisDeferralRow)
+    if (page.length < STRANDED_DEFERRAL_PAGE) break
+    cursor = page[page.length - 1].id
+  }
+  await stampAllocationDebitStanding(client, finishedRefundedAllocations)
   // Every order with a recorded A2 debit, any status and age, in id-ordered pages: the check is about the order's own columns, not the sync-log window.
   // Each page is judged as it is read and dropped; only the findings and counters are kept.
   const allocationDebitPasses = emptyAllocationDebitPassTally()
@@ -1949,7 +2006,7 @@ export async function collectAccountingInvariantRows(
     }
   }
   const unbookedRefundRestocks = await loadUnbookedRefundRestocks(client)
-  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
+  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
 }
 
 /**
