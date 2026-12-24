@@ -1,0 +1,146 @@
+import type { TaxCategory } from '@/app/generated/prisma/client'
+import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
+import type { BalanceFact, DutyQuote, ShippingOption } from '../providers/types'
+import type { RulesFact } from '../rules/types'
+import type { FreeShippingFact } from './free-shipping'
+
+/** Types of the cart quote: input, facts, working state and result. See docs/cart-engine.md. */
+
+export const ENGINE_VERSION = 1
+
+export type Money = string // decimal string, exactly 2 decimals, quote currency
+export type ExactAmount = string // decimal string, quote currency, at least 2 decimals, never rounded: '13.47' or '13.473'
+
+export type QuoteAddress = { country: string; state?: string | null; postcode?: string | null; city?: string | null; line1?: string | null; line2?: string | null; company?: string | null }
+
+export type QuoteInput = {
+  lines: { productId: string; quantity: number }[]
+  customer: { kind: 'guest' } | { kind: 'customer'; customerId: string }
+  customerType: 'private' | 'business'
+  vatNumber: string | null
+  eori: string | null
+  shipTo: QuoteAddress | null
+  billTo: QuoteAddress | null
+  currency: string
+  codes: string[]
+  shippingOptionId: string | null
+  pricedAt: string // ISO instant
+  locale?: 'en' | 'de' | 'fr' | 'es' // language of option labels; absent is 'en'
+}
+
+export type ProviderResult<T> = { ok: true; value: T } | { ok: false; reason: 'timeout' | 'error' | 'unconfigured' | 'not_requested'; code: string }
+
+export type IncompleteReason =
+  | 'no_lines' | 'no_address' | 'product_unavailable' | 'no_exchange_rate' | 'unsupported_rule' | 'unsupported_coupon'
+  | 'shipping_unavailable' | 'shipping_not_chosen' | 'tax_rate_missing' | 'duty_unavailable' | 'balance_unavailable'
+
+export type QuoteLine = {
+  productId: string; sku: string; description: string; quantity: number
+  unitPrice: Money; priceSource: 'base' | 'converted'; onSale: boolean // 'base': the quote is in GBP; 'converted': GBP price × rate × (1 + surcharge)
+  regularUnitPrice: Money // equals unitPrice unless onSale; rule percentages work on this one
+  ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
+  rulePriceChange: ExactAmount // the part of ruleDiscount that came from an applyAs 'price' rule; the shop shows it as a lower item price, not as a discount
+  taxRateId: string | null; taxRate: string // fraction, e.g. '0.2'
+  tax: string // 4 decimals, not rounded to the penny
+  hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; categoryIds: string[]
+}
+
+export type QuoteFee = {
+  kind: 'duty_flat' | 'uhf' | 'duty_fee' // the stored SalesOrderLine.wclcFeeKind values
+  label: string; net: Money; taxable: boolean; taxRateId: string | null; taxRate: string; tax: string
+  components: { duty: Money; tax: Money; handling: Money } | null
+}
+
+export type TaxTreatment = {
+  scheme: 'domestic' | 'eu_ioss' | 'eu_ddp' | 'eu_business' | 'voec' | 'export'
+  deliveryTerms: 'DDP' | 'DDU' | null
+  destination: string; vatRemoved: boolean
+  thresholdCurrency: 'EUR' | 'NOK' | null; intrinsicValue: Money | null; convertedValue: string | null
+}
+
+export type QuoteTotals = {
+  goodsSubtotal: Money; ruleDiscountTotal: Money; couponDiscountTotal: Money; goodsNet: Money
+  shippingNet: Money; feesNet: Money
+  taxByRate: { taxRateId: string | null; rate: string; tax: Money }[]; taxTotal: Money
+}
+
+export type QuoteTraceEntry = { step: 1|2|3|4|5|6|7|8|9; code: string; detail: Record<string, string | number | boolean | null> }
+
+type QuoteBody = {
+  engineVersion: number; currency: string; pricedAt: string; fxRateToBase: string | null
+  lines: QuoteLine[]; fees: QuoteFee[]
+  shipping: { optionId: string; label: string; courierKey: string | null; net: Money; taxRateId: string | null; taxRate: string; tax: string } | null
+  shippingOptions: ShippingOption[]
+  treatment: TaxTreatment | null
+  rejectedCodes: { index: number; reason: string }[] // position in input.codes, never the code itself
+  trace: QuoteTraceEntry[]
+}
+
+export type CompleteQuote = QuoteBody & { status: 'complete'; totals: QuoteTotals & { grandTotal: Money }; credit: { applied: { index: number; amount: Money }[]; total: Money }; amountDue: Money }
+export type IncompleteQuote = QuoteBody & { status: 'incomplete'; reasons: IncompleteReason[]; totals: Partial<QuoteTotals> }
+export type Quote = CompleteQuote | IncompleteQuote
+
+/** What the steps take and return. A step returns a new state and never changes the one it was given. */
+export type QuoteState = Omit<QuoteBody, 'engineVersion' | 'currency' | 'pricedAt'> & {
+  reasons: IncompleteReason[] // may repeat and be in any order; the result lists each once, in a fixed order
+  ordinaryCouponAccepted: boolean // set when coupons are resolved, before the discount rules run
+  freeShippingByCoupon: boolean
+  totals: Partial<CompleteQuote['totals']>
+  credit: CompleteQuote['credit']
+  amountDue: Money | null
+}
+
+export type QuoteStep = (state: QuoteState, input: QuoteInput, facts: QuoteFacts) => QuoteState
+
+export type ProductFact = {
+  productId: string; sku: string; name: string; type: string; lifecycleStatus: string; sellable: boolean
+  salesPriceBase: string | null; salePriceBase: string | null; salesPriceTaxInclusive: boolean; taxCategory: TaxCategory
+  parentProductId: string | null // the VARIABLE parent; null for a simple product
+  categoryIds: string[]; brandIds: string[] // brandIds: filled where the IMS holds the brand
+  hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; oversellAllowed: boolean
+  lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
+  shippingClass: string | null; originCode: string | null; isBackorder: boolean
+}
+
+// rate: 1 base unit = rate quote-currency units, exactly as fx_rates stores it (before any surcharge).
+// surchargePercent: '0' when none; always '0' for the base currency
+export type FxFact = { ok: true; rate: string; surchargePercent: string; asOf: string } | { ok: false }
+
+export type CouponFact = { index: number } & (
+  | {
+      state: 'found'; kind: 'percent' | 'fixed_cart' | 'fixed_product' | 'store_credit'; amount: string
+      expiresAt: string | null; minimumSpend: string | null; maximumSpend: string | null
+      productIds: string[]; excludedProductIds: string[]; categoryIds: string[]; excludedCategoryIds: string[]
+      excludeSaleItems: boolean; individualUse: boolean; freeShipping: boolean
+      origin: 'ordinary' | 'loyalty' // 'loyalty': a generated loyalty points coupon (code starts with wlr-)
+      perCurrency: Record<string, { amount: string | null; minimumSpend: string | null; maximumSpend: string | null }> // a value here is used as it is; null and a missing currency fall back to conversion
+      usageLimitReached: boolean; emailRestricted: boolean; modifiedAt: string | null
+    }
+  | { state: 'not_found' }
+  | { state: 'unsupported'; why: string }
+)
+
+export type ThresholdFxFact = { ok: true; currency: 'EUR' | 'NOK'; rate: string } | { ok: false } // threshold-currency units per one quote-currency unit
+export type BusinessIdFact = { state: 'valid' | 'invalid' | 'unavailable' | 'not_checked' }
+export type DutyConfigFact = { ddpCountries: string[]; includeHandling: boolean; transportMode: 'postal' | 'courier' | 'freight'; preferentialRates: boolean; exportCountry: string }
+export type VatRoundingFact = 'at_subtotal' | 'per_line'
+
+/** Everything a quote needs from outside, gathered before the calculation. */
+export type QuoteFacts = {
+  products?: ProductFact[]
+  fx?: FxFact
+  thresholdFx?: ThresholdFxFact
+  rules?: RulesFact
+  customerRoles?: string[]
+  coupons?: CouponFact[]
+  taxRates?: TaxRateCandidate[]
+  vatRounding?: VatRoundingFact
+  shipping?: ProviderResult<ShippingOption[]>
+  freeShipping?: FreeShippingFact
+  duty?: ProviderResult<DutyQuote>
+  balances?: ProviderResult<BalanceFact[]>
+  businessId?: BusinessIdFact
+  euFeeConfig?: unknown // typed when the duty and fee step is written: the module that owns the type may not be imported before then
+  dutyConfig?: DutyConfigFact
+  baseCurrency?: string
+}
