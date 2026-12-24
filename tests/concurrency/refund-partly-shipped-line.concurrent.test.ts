@@ -1276,6 +1276,68 @@ test('in transit: an invoice that arrives after a full refund does not cost the 
 })
 
 
+// A REFUND THAT RETURNED NOTHING SAYS SO: no split, and a claim list naming no shipment still waiting. It must not hold the
+// order's cost back.
+test('a refund of no units with a return warehouse does not stop a full refund being costed', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.ship(5)
+    const nothing = await s.rig.createSalesOrderRefund(s.db, {
+      orderId: s.orderId, lines: [{ lineId: s.lineId, productId: s.productId, description: 'ps', qty: 0, totalBase: 10 }],
+      reason: 'Goodwill', creditNotePrefix: `PZ${s.orderId.slice(-8)}-`, returnWarehouseId: s.returnsId, accountingSettings, activeAccountingConnector: 'xero',
+    })
+    assert.equal(nothing.success, true, nothing.success ? '' : nothing.error)
+    s.creditNote(10)
+    await s.db.salesOrderRefund.updateMany({ where: { orderId: s.orderId }, data: { accountingRetryRequired: false } })
+    const rest = await s.rig.createSalesOrderRefund(s.db, {
+      orderId: s.orderId, lines: [{ lineId: s.lineId, productId: s.productId, description: 'ps', qty: 5, totalBase: 40 }],
+      reason: 'Customer refund', creditNotePrefix: `PY${s.orderId.slice(-8)}-`, accountingSettings, activeAccountingConnector: 'xero',
+    })
+    assert.equal(rest.success, true, rest.success ? '' : rest.error)
+    s.creditNote(40)
+    await s.batch()
+    assert.equal(await s.net('5000'), 20)
+    assert.equal((await notCosted(s)).warnings, 0)
+  })
+})
+
+test('an earlier return from journaled shipments that left no split does not stop the later shipment being costed', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { paidAt: null } })
+    await s.ship(3)
+    await s.batch()
+    await s.refund(2, { withReturn: true })
+    // What earlier code left: the claim list, and no split.
+    await s.db.salesOrderRefund.updateMany({ where: { orderId: s.orderId }, data: { returnCostSplit: s.rig.Prisma.DbNull } })
+    await s.ship(2)
+    await s.refund(3)
+    await s.batch()
+    assert.equal(await s.net('5000'), 12, '12 journaled, 8 returned, 8 more dispatched')
+    assert.equal((await notCosted(s)).warnings, 0)
+  })
+})
+
+test('in transit: a full refund still waiting for its retry is not reported as never costed, and is costed after it', { skip }, async () => {
+  await inTransit(() => withOrder({}, async (s) => {
+    await s.ship(5)
+    const refundId = await s.refundFailingStaging(5, { withReturn: true })
+    await s.batch()
+    assert.deepEqual(await notCosted(s), { journaled: 0, warnings: 0 })
+    await s.retry(refundId)
+    await s.batch()
+    assert.deepEqual(await notCosted(s), { journaled: 1, warnings: 0 })
+  }))
+})
+
+test('a full order that kept its allocation stamp but not its revenue stamp is named: neither pass will cost it', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.ship(5)
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { refundStatus: 'FULL', inventoryAllocatedDate: new Date() } })
+    await s.batch()
+    await s.batch()
+    assert.deepEqual(await notCosted(s), { journaled: 0, warnings: 1 })
+  })
+})
+
 test('a full refund of a wholly dispatched order in status SHIPPED: the true-up recognises no revenue', { skip }, async () => {
   await dispatchedNotJournaled(5, async (s) => {
     await dispatchedStatus(s)

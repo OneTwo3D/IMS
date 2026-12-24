@@ -2026,7 +2026,9 @@ async function unjournaledInTransitReturnUnits(
   for (const row of added) {
     const shipment = params.shipments.find((candidate) => candidate.id === row.shipmentId)
     if (!shipment || !row.sourceCostLayerId) continue
-    const line = shipment.lines.find((candidate) => candidate.productId === row.productId
+    // The shipment line of the refunded order line: two lines can share a product and a cost layer and book to different accounts.
+    const orderLineId = params.refundLines.find((refundLine) => refundLine.id === row.refundLineId)?.lineId
+    const line = shipment.lines.find((candidate) => (!orderLineId || candidate.lineId === orderLineId) && candidate.productId === row.productId
       && parseCostLayerSnapshot(candidate.costLayerSnapshot).some((entry) => entry.costLayerId === row.sourceCostLayerId))
     if (line) units.push({ row: { ...row, sourceCostLayerId: row.sourceCostLayerId }, shipmentLineId: line.id })
     else uncosted.push({ productId: row.productId, qty: row.qty, shipmentId: shipment.id })

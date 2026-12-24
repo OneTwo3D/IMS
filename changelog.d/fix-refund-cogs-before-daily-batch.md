@@ -6,3 +6,6 @@
 - The daily batch and its preview no longer recognise revenue that a refund still waiting to queue its journals is going to reverse.
 - With returns held in transit, an order invoiced only after a partial return is now named in a warning when the daily batch books it, with the journal that takes the returned cost back out of Cost of Goods Sold.
 - A full refund of dispatched units that the batch has not journaled no longer also credits Allocated Inventory for units the batch will credit itself, when it costs them from the allocation (no cost snapshot, or a late landed cost): allocation units are now valued at the price recorded on each unit.
+- A refund that returned nothing, or only units already journaled, no longer stops the daily batch booking the cost of a fully refunded order's dispatched goods.
+- With returns held in transit, a returned unit dispatched before the batch ran is now credited against its own order line, so a warranty line and an ordinary line of the same product no longer credit each other's account.
+- The daily batch no longer reports a fully refunded order as not costed while the refund's accounting is still waiting to be retried, and it now names a fully refunded order that neither of its passes can cost.

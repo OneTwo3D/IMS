@@ -225,9 +225,14 @@ A full refund made before this rule, whose dispatched shipment the batch never j
 cost is not booked twice.
 
 The exception is a fully refunded, never deferred order whose goods came back but whose refund does not record what came
-back from the waiting shipment (no return cost split; in transit, no early credit). Its shipments are left uncosted, and
-the batch logs `daily_batch_full_refund_return_not_costed` once for the order. If some dispatched goods did not come
-back, book their cost to COGS by journal.
+back from the waiting shipment (no return cost split and no list of the shipments the units came from that is clear of
+it; in transit, no early credit). A refund that returned nothing from the waiting shipments does not count. The order's
+shipments are left uncosted, and the batch logs `daily_batch_full_refund_return_not_costed` once for the order; a refund
+whose accounting is still to be staged is not reported until it has been. If some dispatched goods did not come back,
+book their cost to COGS by journal.
+
+The same warning names a fully refunded order that still carries its inventory allocation stamp but not its revenue
+deferral stamp: neither pass of the batch takes its dispatched shipments.
 
 **A refund still waiting to queue its journals** (its staging committed, the accounting retry has not run) is netted out
 of the deferral by the batch and its preview from the amount recorded on the refund, so the batch does not release

@@ -87,7 +87,8 @@ const GROUP_B_DIRECT_SHAPE = {
   shipmentJournalDate: null,
   order: {
     // A fully refunded order with no stamp is one Group A1 will never defer (it skips it), so whatever left is costed here,
-    // however it was paid. One whose A2 debit still stands belongs to the paid pass instead.
+    // however it was paid. One that still carries its A2 stamp is not taken here: with its A1 stamp too it is the paid
+    // pass's, and without it NEITHER pass takes it (`loadFullOrdersNeitherPassCosts` names those).
     OR: [{ refundStatus: { not: 'FULL' } }, { inventoryAllocatedDate: null }],
     // The invoice (`accountingInvoiceId`) is what put this order's revenue in Sales, and what makes the order
     // undeletable under a journal (see Group A1). A shipment of an order IMS has not invoiced waits for it.
@@ -164,12 +165,16 @@ export function groupBWillCostDispatched(order: { revenueDeferredDate: Date | nu
  * that are back, or already in Stock in Transit, so the direct pass leaves them as they were: not costed, and reported.
  * Every full refund of an order that was never deferred takes the direct pass, so no other shape needs this.
  *
- * Recorded means: the return cost split (restocked at once), or, in transit, a staged snapshot entry for every waiting
- * shipment the returned units came from.
+ * Recorded means: the return cost split (restocked at once); or a list of the shipments the returned units came from that
+ * names none still waiting (a refund that returned nothing, or only units already journaled); or, in transit, a staged
+ * snapshot entry for every waiting shipment it names.
+ *
+ * `reportRefundIds` leaves out a refund whose accounting is still to be staged (its first attempt or a retry): the order
+ * is left alone this run all the same, but nothing is wrong with it yet.
  */
 export async function loadFullOrdersWithUnrecordedReturns(
   client: Pick<Prisma.TransactionClient, 'salesOrder'>,
-): Promise<Array<{ orderId: string; orderNumber: string | null; refundIds: string[] }>> {
+): Promise<Array<{ orderId: string; orderNumber: string | null; refundIds: string[]; reportRefundIds: string[] }>> {
   const orders = await client.salesOrder.findMany({
     where: {
       refundStatus: 'FULL',
@@ -184,7 +189,10 @@ export async function loadFullOrdersWithUnrecordedReturns(
       shipments: { where: { status: 'SHIPPED', shipmentJournalDate: null }, select: { id: true, lines: { select: { id: true } } } },
       refunds: {
         where: { deletedAt: null, chargeback: false, returnWarehouseId: { not: null } },
-        select: { id: true, returnInTransit: true, returnCostSplit: true, returnShipmentQty: true, lines: { select: { costLayerSnapshot: true } } },
+        select: {
+          id: true, returnInTransit: true, returnCostSplit: true, returnShipmentQty: true, accountingRetryRequired: true, reversalStagingState: true,
+          lines: { select: { costLayerSnapshot: true } },
+        },
       },
     },
   })
@@ -192,15 +200,39 @@ export async function loadFullOrdersWithUnrecordedReturns(
     const shipmentIdByLineId = new Map((order.shipments ?? []).flatMap((shipment) => shipment.lines.map((line) => [line.id, shipment.id] as const)))
     const waiting = new Set((order.shipments ?? []).map((shipment) => shipment.id))
     const unrecorded = (order.refunds ?? []).filter((refund) => {
-      if (!refund.returnInTransit) return refund.returnCostSplit == null
+      if (!refund.returnInTransit && refund.returnCostSplit != null) return false
       if (!Array.isArray(refund.returnShipmentQty)) return true
+      const claims = refund.returnShipmentQty as Array<{ shipmentId?: string }>
+      if (!refund.returnInTransit) return claims.some((claim) => !!claim.shipmentId && waiting.has(claim.shipmentId))
       const credited = new Set(refund.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot))
         .flatMap((entry) => (entry.source === 'shipment' && entry.shipmentLineId ? [shipmentIdByLineId.get(entry.shipmentLineId)] : [])))
-      return (refund.returnShipmentQty as Array<{ shipmentId?: string }>)
+      return claims
         .some((claim) => !!claim.shipmentId && waiting.has(claim.shipmentId) && !credited.has(claim.shipmentId))
     })
-    return unrecorded.length === 0 ? [] : [{ orderId: order.id, orderNumber: order.orderNumber, refundIds: unrecorded.map((refund) => refund.id) }]
+    if (unrecorded.length === 0) return []
+    const reportRefundIds = unrecorded.filter((refund) => !(refund.accountingRetryRequired && refund.reversalStagingState !== 'STAGED')).map((refund) => refund.id)
+    return [{ orderId: order.id, orderNumber: order.orderNumber, refundIds: unrecorded.map((refund) => refund.id), reportRefundIds }]
   })
+}
+
+/**
+ * Invoiced, fully refunded orders that carry the A2 stamp but no A1 stamp, with dispatched shipments not journaled: the
+ * paid pass needs both stamps and the direct pass needs neither, so no batch will cost what left. Read only to name them.
+ */
+export async function loadFullOrdersNeitherPassCosts(
+  client: Pick<Prisma.TransactionClient, 'salesOrder'>,
+): Promise<Array<{ orderId: string; orderNumber: string | null }>> {
+  const orders = await client.salesOrder.findMany({
+    where: {
+      refundStatus: 'FULL',
+      revenueDeferredDate: null,
+      inventoryAllocatedDate: { not: null },
+      accountingInvoiceId: { not: null },
+      shipments: { some: { status: 'SHIPPED', shipmentJournalDate: null } },
+    },
+    select: { id: true, orderNumber: true },
+  })
+  return orders.map((order) => ({ orderId: order.id, orderNumber: order.orderNumber }))
 }
 
 /** One pass of Group B: `direct` runs before Group A1 and A2, `paid` after them (ACC-H12). */
