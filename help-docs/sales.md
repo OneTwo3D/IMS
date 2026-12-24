@@ -378,7 +378,8 @@ released.
 shipment can never go back to being a draft. So **Reopen for repack** is offered only on a picking or
 packed shipment that holds units a refund removed, which could not be dispatched anyway. Reopening it
 turns it back into a draft and, in the same step, releases the refunded units' reservation. Then unpack
-the parcel and use **Create Shipments** to build what is still owed. Any other shipment on such an order
+the parcel and use **Create Shipments** to build what is still owed. It is refused while a refund on the order still has accounting to
+finish: use **Retry Accounting** first. Any other shipment on such an order
 is not offered the button: it can be dispatched as it is.
 
 Once nothing committed is left, the draft shows a **Finish repack recovery** button, which runs the

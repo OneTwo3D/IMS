@@ -621,6 +621,23 @@ for (const kit of [false, true]) {
   }
 }
 
+test('a parcel is not reopened beside a dispatched one while a refund still owes its accounting', { skip }, async () => {
+  await withShopOrder({}, async (s) => {
+    await threeShipped(s)
+    const parcel = await s.draft()
+    await s.move(parcel, ['PICKING', 'PACKED'])
+    const refundId = await s.refundFailingStaging(1)
+    const { reopenShipmentForRepackAction } = await import('@/app/actions/allocation')
+    const refused = await reopenShipmentForRepackAction(parcel)
+    assert.equal(refused.success, false)
+    assert.match(String(refused.error), /accounting to finish.*Retry Accounting/)
+    assert.equal((await s.db.shipment.findUnique({ where: { id: parcel }, select: { status: true } }))?.status, 'PACKED')
+    await s.retry(refundId)
+    await repackAndShipRest(s, parcel)
+    await settled(s, 4)
+  })
+})
+
 test('a packed parcel that holds nothing cancelled, beside a dispatched one, still cannot be reopened', { skip }, async () => {
   await withShopOrder({}, async (s) => {
     await threeShipped(s)
@@ -688,8 +705,9 @@ for (const against of ['despatch', 'refund'] as const) {
         const other = against === 'despatch'
           ? s.rig.transitionShipmentStatus(s.db, { shipmentId: parcel, targetStatus: 'SHIPPED' }).catch((e: Error) => ({ success: false as const, error: e.message }))
           : s.request(1)
-        const [reopened, result] = await Promise.all([reopenShipmentForRepackAction(parcel), other])
-        assert.equal(reopened.success, true, JSON.stringify(reopened))
+        const [first, result] = await Promise.all([reopenShipmentForRepackAction(parcel), other])
+        if (against === 'despatch') assert.equal(first.success, true, JSON.stringify(first))
+        else if (!first.success) assert.match(String(first.error), /accounting to finish/)
         if (against === 'despatch') assert.equal(result.success, false, 'the over-full parcel never leaves')
         else {
           assert.equal(result.success, true, JSON.stringify(result))
@@ -699,6 +717,8 @@ for (const against of ['despatch', 'refund'] as const) {
             await s.db.salesOrderRefund.update({ where: { id: made.createdRefund.id }, data: { accountingRetryRequired: false } })
             await s.release()
           }
+          // Refused while the second refund was still queueing its accounting: the same click works afterwards.
+          if (!first.success) assert.equal((await reopenShipmentForRepackAction(parcel)).success, true)
         }
         await shipRest(s).catch(async (e: Error) => { if (against === 'despatch') throw e; await nothingLeftToShip(s) })
         // The harness does not count the second refund's credit note, so the sales figure stays at the first one's.

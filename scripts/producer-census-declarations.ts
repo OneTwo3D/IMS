@@ -99,6 +99,8 @@ export const DECLARATIONS: readonly Declaration[] = [
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/actions/allocation.ts::reopenShipmentForRepackAction::enqueueStockSync#1', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
     'Asks the shopping facade to push this product\'s stock to the storefront.'),
+  d('app/actions/allocation.ts::reopenShipmentForRepackAction::enqueueStockSync#2', 'woocommerce', 'stock', 'queue-producer', 'not-applicable',
+    'Asks the shopping facade to push this product\'s stock to the storefront.'),
   d('app/actions/allocation.ts::updateShipmentStatus::queueDispatchEmailIfEligible#1', 'customer-email', 'despatch', 'queue-producer', 'not-applicable',
     'Queues the despatch e-mail when a shipment is dispatched (setting-gated).'),
   d('app/actions/allocation.ts::updateShipmentStatus::queueStorefrontPartialShipmentEmailIfEligible#1', 'customer-email', 'partial-shipment', 'queue-producer', 'not-applicable',

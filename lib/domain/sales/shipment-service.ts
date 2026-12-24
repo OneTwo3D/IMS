@@ -1054,6 +1054,15 @@ export async function reopenShipmentForRepack(
       }
     }
 
+    // The release below re-files the posted allocation records. A refund that has not finished its accounting still has to read
+    // them, so it must finish first.
+    if (releaseInstead && await tx.salesOrderRefund.count({ where: { orderId: shipment.orderId, deletedAt: null, accountingRetryRequired: true } }) > 0) {
+      return {
+        success: false as const,
+        error: `A refund on order ${orderRef} still has accounting to finish. Use "Retry Accounting" on the order, then reopen this parcel. Nothing was changed.`,
+      }
+    }
+
     const previousStatus = String(shipment.status)
     await markWmsScopeDirtyInTx(tx, shipment.orderId)
     await tx.shipment.update({
