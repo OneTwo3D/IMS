@@ -5,3 +5,4 @@
 - A first skeleton of the quote calculation and its types, described in `docs/cart-engine.md`. It cannot produce a complete quote yet.
 - Cart lines are priced from the GBP list or sale price, and in another currency at the exchange rate plus a per-currency surcharge (`cart_currency_surcharges`, a reserved setting with no screen yet). The surcharge does not touch the accounting rate.
 - A sale price counts only when it is below the list price, a rate of zero or less counts as no rate, and a negative price refuses the line.
+- The quote applies discount rules (simple, quantity tiers, buy X get Y) as the shop does. Rules are not yet read from anywhere, so nothing changes.

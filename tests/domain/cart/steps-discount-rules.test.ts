@@ -1,0 +1,362 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
+import { sharePercentCoupon } from '../../../lib/domain/cart/quote/percent-coupon'
+import { applyDiscountRules } from '../../../lib/domain/cart/quote/steps/discount-rules'
+import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
+import type { ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
+import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } from '../../../lib/domain/cart/rules/types'
+
+const PRICED_AT = '2026-12-24T10:00:00.000Z'
+
+const input: QuoteInput = {
+  lines: [],
+  customer: { kind: 'guest' },
+  customerType: 'private',
+  vatNumber: null,
+  eori: null,
+  shipTo: { country: 'GB', postcode: 'CB1 1AA' },
+  billTo: null,
+  currency: 'GBP',
+  codes: [],
+  shippingOptionId: null,
+  pricedAt: PRICED_AT,
+}
+
+const product = (productId: string, price: string, over: Partial<ProductFact> = {}): ProductFact => ({
+  productId, sku: `SKU-${productId}`, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
+  salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
+  parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false, ...over,
+})
+
+type Common = Pick<DiscountRule, 'id' | 'priority' | 'exclusive' | 'filters' | 'conditions' | 'modifiedAt' | 'applyAs' | 'dateFrom' | 'dateTo'>
+const common = (over: Partial<Common>): Common => ({
+  id: '1', priority: 1, exclusive: false, filters: [{ kind: 'all_products' }], conditions: [], modifiedAt: null,
+  applyAs: 'cart_coupon', dateFrom: null, dateTo: null, ...over,
+})
+
+const percent = (value: string): Adjustment => ({ type: 'percentage', value })
+const flat = (value: string): Adjustment => ({ type: 'flat', value })
+const simple = (adjustment: Adjustment, over: Partial<Common> = {}): DiscountRule => ({ ...common(over), type: 'simple', adjustment })
+const bulk = (ranges: [number, number | null, string][], countBy: 'line' | 'filter_set' = 'line', over: Partial<Common> = {}): DiscountRule => ({
+  ...common(over), type: 'bulk', countBy, ranges: ranges.map(([from, to, value]) => ({ from, to, adjustment: percent(value) })),
+})
+type BuyXGetY = Extract<DiscountRule, { type: 'buy_x_get_y' }>
+const buyXGetY = (spec: Pick<BuyXGetY, 'buy' | 'get'> & { recursive?: boolean }, over: Partial<Common> = {}): DiscountRule => ({
+  ...common(over), type: 'buy_x_get_y', buy: spec.buy, get: spec.get, recursive: spec.recursive ?? false,
+})
+const only = (...productIds: string[]): RuleFilter[] => [{ kind: 'products', method: 'in_list', productIds }]
+
+type Basket = {
+  products: ProductFact[]
+  quantities?: number[] // by position in products; 1 where not given, 0 leaves the product out of the basket
+  rules?: DiscountRule[]
+  facts?: Partial<QuoteFacts>
+  input?: Partial<QuoteInput>
+  ordinaryCoupon?: boolean
+}
+
+function run({ products, quantities = [], rules = [], facts: over, input: inputOver, ordinaryCoupon = false }: Basket) {
+  const lines = products.map((p, i) => ({ productId: p.productId, quantity: quantities[i] ?? 1 })).filter((l) => l.quantity > 0)
+  const quoteInput = { ...input, ...inputOver, lines }
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products, rules: { ok: true, rules }, ...over }
+  const priced = applyLines(emptyState(), quoteInput, facts)
+  return applyDiscountRules({ ...priced, ordinaryCouponAccepted: ordinaryCoupon }, quoteInput, facts)
+}
+
+const discounts = (basket: Basket) => run(basket).lines.map((l) => l.ruleDiscount)
+const applied = (basket: Basket) => run(basket).trace.filter((t) => t.code === 'rule_applied').map((t) => t.detail)
+
+test('a simple 10% rule on all products', () => {
+  const [line] = run({ products: [product('A', '4.99')], quantities: [3], rules: [simple(percent('10'))] }).lines
+  assert.deepEqual([line.unitPrice, line.ruleDiscount, line.net, line.rulePriceChange], ['4.99', '1.50', '13.47', '0.00'])
+})
+
+test('the same rule as a price change keeps the fractions', () => {
+  const [line] = run({ products: [product('A', '4.99')], quantities: [3], rules: [simple(percent('10'), { applyAs: 'price' })] }).lines
+  assert.deepEqual([line.unitPrice, line.ruleDiscount, line.rulePriceChange, line.net], ['4.99', '1.497', '1.497', '13.473'])
+})
+
+// The shop sets the item price of a line that a cart-coupon rule wins to the price the rule was worked from, the regular one, before the coupon.
+test('a cart-coupon rule on a sale item starts from the regular price, not the sale price', () => {
+  const [line] = run({ products: [product('A', '12.49', { salePriceBase: '9.99' })], rules: [simple(percent('10'))] }).lines
+  assert.deepEqual([line.unitPrice, line.ruleDiscount, line.rulePriceChange, line.net], ['9.99', '-1.25', '-2.50', '11.24'])
+})
+
+test('a price-change rule on a sale item replaces the sale price', () => {
+  const [line] = run({ products: [product('A', '12.49', { salePriceBase: '9.99' })], rules: [simple(percent('10'), { applyAs: 'price' })] }).lines
+  assert.deepEqual([line.ruleDiscount, line.rulePriceChange, line.net], ['-1.251', '-1.251', '11.241'])
+})
+
+test('a line gets the biggest discount only', () => {
+  const basket = { products: [product('A', '10.00')], rules: [simple(percent('10'), { id: '1', priority: 1 }), simple(percent('20'), { id: '2', priority: 2 })] }
+  assert.deepEqual(discounts(basket), ['2.00'])
+  assert.deepEqual(applied(basket), [{ ruleId: '2', productId: 'A', amount: '2.00' }])
+})
+
+test('a tie goes to the lowest priority number, then the lowest id', () => {
+  const products = [product('A', '10.00')]
+  const byPriority = { products, rules: [simple(percent('10'), { id: '1', priority: 5 }), simple(flat('1.00'), { id: '2', priority: 3 })] }
+  assert.deepEqual(discounts(byPriority), ['1.00'])
+  assert.deepEqual(applied(byPriority).map((d) => d.ruleId), ['2'])
+  assert.deepEqual(applied({ products, rules: [simple(percent('10'), { id: '12' }), simple(flat('1.00'), { id: '9' })] }).map((d) => d.ruleId), ['9'])
+})
+
+test('a flat amount is per unit and is not converted', () => {
+  const basket = { products: [product('A', '4.99')], quantities: [3], rules: [simple(flat('1.00'))] }
+  assert.deepEqual(discounts(basket), ['3.00'])
+  const fx = { ok: true as const, rate: '1.17300000', surchargePercent: '2', asOf: PRICED_AT }
+  assert.deepEqual(discounts({ ...basket, input: { currency: 'EUR' }, facts: { fx } }), ['3.00'])
+})
+
+test('a fixed price is the price less the smaller of the value and the price', () => {
+  const rule = (value: string) => [simple({ type: 'fixed_price', value }, { applyAs: 'price' })]
+  const products = [product('A', '10.00')]
+  assert.deepEqual(discounts({ products, quantities: [2], rules: rule('7.00') }), ['6.00'])
+  assert.deepEqual(discounts({ products, quantities: [2], rules: rule('12.00') }), ['0.00'])
+})
+
+test('a percentage above 100 is 100 and a negative amount gives nothing', () => {
+  const products = [product('A', '10.00')]
+  assert.deepEqual(discounts({ products, rules: [simple(percent('150'))] }), ['10.00'])
+  assert.deepEqual(discounts({ products, rules: [simple(flat('-1.00'))] }), ['0.00'])
+})
+
+test('a cart-coupon rule is shared with another variant of the same product', () => {
+  const basket = {
+    products: [product('A', '10.00', { parentProductId: 'P' }), product('B', '30.00', { parentProductId: 'P' })],
+    rules: [simple(percent('10'), { filters: only('A') })],
+  }
+  assert.deepEqual(discounts(basket), ['0.25', '0.75'])
+  assert.deepEqual(applied(basket), [{ ruleId: '1', productId: 'A', amount: '1.00' }])
+})
+
+test('the coupon is shared by the prices as the price-change rules leave them', () => {
+  const lines = run({
+    products: [product('A', '10.00', { parentProductId: 'P' }), product('B', '30.00', { parentProductId: 'P' })],
+    rules: [simple(percent('10'), { id: '1', filters: only('A') }), simple(percent('50'), { id: '2', filters: only('B'), applyAs: 'price' })],
+  }).lines
+  assert.deepEqual(lines.map((l) => [l.ruleDiscount, l.rulePriceChange, l.net]), [['0.40', '0.00', '9.60'], ['15.60', '15.00', '14.40']])
+})
+
+test('an ordinary coupon switches the rules off', () => {
+  const state = run({ products: [product('A', '4.99')], quantities: [3], rules: [simple(percent('10'))], ordinaryCoupon: true })
+  assert.deepEqual(state.lines.map((l) => [l.ruleDiscount, l.net]), [['0.00', '14.97']])
+  assert.deepEqual(state.trace, [{ step: 2, code: 'rules_off_by_coupon', detail: {} }])
+  assert.deepEqual(state.reasons, [])
+})
+
+test('a rule outside its dates does nothing', () => {
+  const basket = (over: Partial<Common>) => ({ products: [product('A', '10.00')], rules: [simple(percent('10'), over)] })
+  const before = basket({ dateTo: '2026-12-24T09:59:59.000Z' })
+  assert.deepEqual(discounts(before), ['0.00'])
+  assert.deepEqual(run(before).reasons, [])
+  assert.deepEqual(discounts(basket({ dateTo: PRICED_AT })), ['1.00'])
+  assert.deepEqual(discounts(basket({ dateFrom: PRICED_AT })), ['1.00'])
+  assert.deepEqual(discounts(basket({ dateFrom: '2026-12-24T10:00:01.000Z' })), ['0.00'])
+  assert.deepEqual(discounts(basket({ dateFrom: 'soon' })), ['0.00'])
+})
+
+const tiers: [number, number | null, string][] = [[5, 9, '5'], [10, null, '10']]
+
+test('a bulk rule picks the range by quantity', () => {
+  const at = (quantity: number) => discounts({ products: [product('A', '10.00')], quantities: [quantity], rules: [bulk(tiers)] })
+  assert.deepEqual([at(5), at(10), at(4)], [['2.50'], ['10.00'], ['0.00']])
+})
+
+test('a quantity past the last range gets nothing', () => {
+  const at = (quantity: number) => discounts({ products: [product('A', '10.00')], quantities: [quantity], rules: [bulk([[2, 5, '5'], [6, 10, '10']])] })
+  assert.deepEqual([at(10), at(11)], [['10.00'], ['0.00']])
+})
+
+test('a bulk rule counts all filtered lines together', () => {
+  const products = [product('A', '10.00'), product('B', '20.00')]
+  const ranges: [number, number | null, string][] = [[2, 5, '5'], [6, 10, '10']]
+  assert.deepEqual(discounts({ products, rules: [bulk(ranges, 'filter_set')] }), ['0.50', '1.00'])
+  assert.deepEqual(discounts({ products, rules: [bulk(ranges, 'line')] }), ['0.00', '0.00'])
+})
+
+const filtered: [string, RuleFilter['kind'], RuleFilter, Partial<ProductFact>, Partial<ProductFact>][] = [
+  ['a category', 'categories', { kind: 'categories', method: 'in_list', categoryIds: ['c1'] }, { categoryIds: ['c1', 'c9'] }, { categoryIds: ['c2'] }],
+  ['a brand', 'brands', { kind: 'brands', method: 'in_list', brandIds: ['b1'] }, { brandIds: ['b1'] }, { brandIds: [] }],
+  ['a SKU', 'skus', { kind: 'skus', method: 'in_list', skus: ['SKU-A'] }, {}, {}],
+  ['a not-on-sale', 'on_sale', { kind: 'on_sale', method: 'not_in_list' }, {}, { salePriceBase: '9.00' }],
+]
+
+for (const [name, kind, filter, inside, outside] of filtered) {
+  test(`${name} filter only touches the lines it takes (${kind})`, () => {
+    // Beside all_products, so that the excluding filter has an including one next to it.
+    const filters: RuleFilter[] = kind === 'on_sale' ? [{ kind: 'all_products' }, filter] : [filter]
+    const basket = { products: [product('A', '10.00', inside), product('B', '10.00', outside)], rules: [simple(percent('10'), { filters, applyAs: 'price' })] }
+    assert.deepEqual(discounts(basket), ['1.00', '0.00'])
+  })
+}
+
+test('an on-sale filter takes only the items on sale', () => {
+  const products = [product('A', '10.00', { salePriceBase: '9.00' }), product('B', '10.00')]
+  const rules = [simple(percent('20'), { filters: [{ kind: 'on_sale', method: 'in_list' }], applyAs: 'price' })]
+  assert.deepEqual(run({ products, rules }).lines.map((l) => l.net), ['8.00', '10.00'])
+})
+
+test('a rule with excluding filters only matches nothing; beside all_products it takes every other product', () => {
+  const excluding: RuleFilter = { kind: 'products', method: 'not_in_list', productIds: ['A'] }
+  const products = [product('A', '10.00'), product('B', '10.00')]
+  assert.deepEqual(discounts({ products, rules: [simple(percent('10'), { filters: [excluding] })] }), ['0.00', '0.00'])
+  assert.deepEqual(discounts({ products, rules: [simple(percent('10'), { filters: [{ kind: 'all_products' }, excluding] })] }), ['0.00', '1.00'])
+})
+
+test('a rule without filters takes every product', () => {
+  assert.deepEqual(discounts({ products: [product('A', '10.00')], rules: [simple(percent('10'), { filters: [] })] }), ['1.00'])
+})
+
+test('a product filter and a SKU filter on the parent reach its variants', () => {
+  const variant = product('A', '10.00', { parentProductId: 'P' })
+  const parent = product('P', '10.00', { type: 'VARIABLE' })
+  const other = product('B', '10.00')
+  const basket = (filters: RuleFilter[]) => ({ products: [variant, parent, other], quantities: [1, 0, 1], rules: [simple(percent('10'), { filters })] })
+  assert.deepEqual(discounts(basket(only('P'))), ['1.00', '0.00'])
+  assert.deepEqual(discounts(basket([{ kind: 'skus', method: 'in_list', skus: ['SKU-P'] }])), ['1.00', '0.00'])
+  assert.deepEqual(discounts(basket([{ kind: 'all_products' }, { kind: 'products', method: 'not_in_list', productIds: ['P'] }])), ['0.00', '1.00'])
+  assert.deepEqual(discounts(basket([{ kind: 'all_products' }, { kind: 'skus', method: 'not_in_list', skus: ['SKU-P'] }])), ['0.00', '1.00'])
+})
+
+test('a cart-products condition needs the other product', () => {
+  const rules = [simple(percent('10'), { filters: only('A'), conditions: [{ kind: 'cart_products', productIds: ['B'], minQuantity: 1 }] })]
+  const products = [product('A', '10.00'), product('B', '10.00')]
+  assert.deepEqual(discounts({ products, quantities: [1, 0], rules }), ['0.00'])
+  assert.deepEqual(discounts({ products, rules }), ['1.00', '0.00'])
+})
+
+test('a cart-products condition counts the listed products together, variants under their parent', () => {
+  const rules = [simple(percent('10'), { filters: only('A'), conditions: [{ kind: 'cart_products', productIds: ['P', 'C'], minQuantity: 3 }] })]
+  const products = [product('A', '10.00'), product('B', '10.00', { parentProductId: 'P' }), product('C', '10.00')]
+  assert.deepEqual(discounts({ products, quantities: [1, 1, 1], rules }), ['0.00', '0.00', '0.00'])
+  assert.deepEqual(discounts({ products, quantities: [1, 2, 1], rules }), ['1.00', '0.00', '0.00'])
+})
+
+test('a role condition applies only to a customer with the role', () => {
+  const basket = (method: 'in_list' | 'not_in_list', roles: string[], facts: Partial<QuoteFacts> = {}, customer: QuoteInput['customer'] = { kind: 'customer', customerId: 'u1' }) => {
+    const condition: RuleCondition = { kind: 'customer_role', method, roles }
+    return discounts({ products: [product('A', '10.00')], rules: [simple(percent('10'), { conditions: [condition] })], facts, input: { customer } })
+  }
+  assert.deepEqual(basket('in_list', ['wholesale'], { customerRoles: ['customer'] }), ['0.00'])
+  assert.deepEqual(basket('in_list', ['wholesale'], { customerRoles: ['customer', 'wholesale'] }), ['1.00'])
+  assert.deepEqual(basket('not_in_list', ['wholesale'], { customerRoles: ['customer'] }), ['1.00'])
+  assert.deepEqual(basket('not_in_list', ['wholesale']), ['0.00']) // roles not known: not met
+  assert.deepEqual(basket('in_list', ['woo_discount_rules_guest'], {}, { kind: 'guest' }), ['1.00'])
+  assert.deepEqual(basket('not_in_list', ['wholesale'], {}, { kind: 'guest' }), ['1.00'])
+})
+
+const oneFree = (buy: number, recursive = false) =>
+  buyXGetY({ buy: { quantity: buy, maxQuantity: null }, get: { from: { kind: 'products', productIds: ['A'] }, quantity: 1, adjustment: 'free' }, recursive }, { filters: only('A') })
+
+test('buy 2 get 1 free of the same product', () => {
+  const at = (quantity: number, recursive = false) => discounts({ products: [product('A', '6.00')], quantities: [quantity], rules: [oneFree(2, recursive)] })
+  assert.deepEqual([at(3), at(1), at(6)], [['6.00'], ['0.00'], ['6.00']])
+  assert.deepEqual([at(6, true), at(1, true)], [['18.00'], ['0.00']]) // once for every full `buy.quantity` in the basket
+})
+
+const kitRule = (quantity = 1) =>
+  buyXGetY(
+    { buy: { quantity: 1, maxQuantity: 1 }, get: { from: { kind: 'cheapest_in_categories', categoryIds: ['C'] }, quantity, adjustment: percent('10') } },
+    { id: '17', filters: only('KIT'), applyAs: 'price' },
+  )
+const kitBasket = [product('KIT', '100.00'), product('P12', '12.00', { categoryIds: ['C'] }), product('P8', '8.00', { categoryIds: ['C'] })]
+
+test('the cheapest product in the categories is reduced', () => {
+  const lines = run({ products: kitBasket, quantities: [1, 1, 2], rules: [kitRule()] }).lines
+  assert.deepEqual(lines.map((l) => [l.ruleDiscount, l.net]), [['0.00', '100.00'], ['0.00', '12.00'], ['0.80', '15.20']])
+  assert.deepEqual(discounts({ products: kitBasket, quantities: [2, 1, 2], rules: [kitRule()] }), ['0.00', '0.00', '0.00'])
+})
+
+test('units the cheapest product does not have go to the next cheapest', () => {
+  assert.deepEqual(discounts({ products: kitBasket, quantities: [1, 2, 2], rules: [kitRule(3)] }), ['0.00', '1.20', '1.60'])
+})
+
+test('the cheapest product is found by the price it sells at, and reduced from its regular price', () => {
+  const products = [kitBasket[0], kitBasket[1], product('P8', '20.00', { salePriceBase: '8.00', categoryIds: ['C'] })]
+  const lines = run({ products, rules: [kitRule()] }).lines
+  assert.deepEqual([lines[2].net, lines[2].ruleDiscount], ['18.00', '-10.00'])
+  assert.equal(lines[1].ruleDiscount, '0.00')
+})
+
+test('the cheapest-product discount competes with other rules averaged over the line', () => {
+  const basket = { products: kitBasket, quantities: [1, 0, 2], rules: [kitRule(), simple(percent('8'), { id: '2', priority: 20, filters: only('P8') })] }
+  assert.deepEqual(discounts(basket), ['0.00', '1.28']) // 8% on two units beats 10% on one
+  assert.deepEqual(applied(basket).map((d) => d.ruleId), ['2'])
+})
+
+test('an exclusive rule replaces the whole rule set', () => {
+  const rules = [simple(percent('5'), { id: '1', priority: 9, exclusive: true, filters: only('A') }), simple(percent('10'), { id: '2', priority: 1, filters: only('B') })]
+  const products = [product('A', '10.00'), product('B', '10.00')]
+  assert.deepEqual(discounts({ products, rules }), ['0.50', '0.00'])
+  assert.deepEqual(discounts({ products, quantities: [0, 1], rules }), ['1.00'])
+})
+
+test('of two exclusive rules the one that matches the earlier line stands', () => {
+  const rules = [simple(percent('5'), { id: '1', priority: 1, exclusive: true, filters: only('B') }), simple(percent('10'), { id: '2', priority: 2, exclusive: true, filters: only('A') })]
+  assert.deepEqual(discounts({ products: [product('A', '10.00'), product('B', '10.00')], rules }), ['1.00', '0.00'])
+})
+
+test('unsupported rules make the quote incomplete', () => {
+  const rules: RulesFact = { ok: false, unsupported: [{ ruleId: '7', why: 'type set_discount' }] }
+  const state = run({ products: [product('A', '10.00')], facts: { rules } })
+  assert.deepEqual(state.reasons, ['unsupported_rule'])
+  assert.deepEqual(state.lines.map((l) => l.ruleDiscount), ['0.00'])
+  assert.deepEqual(state.trace, [{ step: 2, code: 'rule_unsupported', detail: { ruleId: '7', why: 'type set_discount' } }])
+})
+
+test('rules that were not gathered are not read as no rules', () => {
+  assert.deepEqual(run({ products: [product('A', '10.00')], facts: { rules: undefined } }).reasons, ['unsupported_rule'])
+})
+
+test('a rule never makes a line negative', () => {
+  for (const applyAs of ['cart_coupon', 'price'] as const) {
+    const [line] = run({ products: [product('A', '4.99')], quantities: [3], rules: [simple(flat('20.00'), { applyAs })] }).lines
+    assert.deepEqual([line.ruleDiscount, line.net], ['14.97', '0.00'], applyAs)
+  }
+})
+
+test('every applied rule leaves a trace entry with the amount before penny rounding', () => {
+  const state = run({ products: [product('A', '4.99')], quantities: [3], rules: [simple(percent('10'), { id: '19' })] })
+  assert.deepEqual(state.trace, [{ step: 2, code: 'rule_applied', detail: { ruleId: '19', productId: 'A', amount: '1.497' } }])
+})
+
+test('the step does not change the state it was given', () => {
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product('A', '10.00')], rules: { ok: true, rules: [simple(percent('10'))] } }
+  const quoteInput = { ...input, lines: [{ productId: 'A', quantity: 1 }] }
+  const state = applyLines(emptyState(), quoteInput, facts)
+  const before = structuredClone(state)
+  applyDiscountRules(state, quoteInput, facts)
+  assert.deepEqual(state, before)
+})
+
+test('computeQuote runs the step', () => {
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product('A', '10.00')], rules: { ok: true, rules: [simple(percent('10'))] } }
+  assert.deepEqual(computeQuote({ ...input, lines: [{ productId: 'A', quantity: 1 }] }, facts).lines.map((l) => l.net), ['9.00'])
+})
+
+const coupon = (lines: [string, number, string?][], part: string, of = '100') =>
+  sharePercentCoupon(lines.map(([amount, quantity, taken]) => ({ amount, quantity, taken: taken ?? '0.00' })), { part, of })
+
+// Totals and the split seen on orders of the shop.
+test('a percent coupon is shared as the shop shares it', () => {
+  assert.deepEqual(coupon([['39.92', 2]], '5'), ['2.00'])
+  assert.deepEqual(coupon([['72.87', 3]], '5'), ['3.64'])
+  assert.deepEqual(coupon([['29.68', 1], ['20.86', 1]], '5'), ['1.49', '1.04'])
+})
+
+test('a percent coupon total rounds half down', () => {
+  assert.deepEqual(coupon([['14.95', 1]], '10'), ['1.49'])
+})
+
+test('the missing pennies go to the dearest unit first, one for each unit', () => {
+  assert.deepEqual(coupon([['0.99', 1], ['1.99', 1], ['9.99', 3]], '10'), ['0.09', '0.19', '1.02'])
+})
+
+test('a percent coupon takes no more than is left of a line, and a used-up line is left out', () => {
+  assert.deepEqual(coupon([['10.00', 1, '9.50']], '10'), ['0.50'])
+  assert.deepEqual(coupon([['10.00', 1, '10.00'], ['9.99', 1]], '10'), ['0.00', '1.00'])
+})

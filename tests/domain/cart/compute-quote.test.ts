@@ -49,7 +49,7 @@ test('computeQuote with no lines is incomplete', () => {
 })
 
 test('computeQuote with lines and no ship-to is incomplete with no_address', () => {
-  const quote = computeQuote({ ...input, shipTo: null }, { baseCurrency: 'GBP', products: [part] })
+  const quote = computeQuote({ ...input, shipTo: null }, { baseCurrency: 'GBP', products: [part], rules: { ok: true, rules: [] } })
   assert.ok(quote.status === 'incomplete')
   assert.deepEqual(quote.reasons, ['no_address'])
 })

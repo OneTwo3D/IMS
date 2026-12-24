@@ -39,7 +39,7 @@ export type QuoteLine = {
   unitPrice: Money; priceSource: 'base' | 'converted'; onSale: boolean // 'base': the quote is in GBP; 'converted': GBP price × rate × (1 + surcharge)
   regularUnitPrice: Money // equals unitPrice unless onSale; rule percentages work on this one
   ruleDiscount: ExactAmount; couponDiscount: Money; net: ExactAmount // net = unitPrice × quantity − ruleDiscount − couponDiscount; ruleDiscount can be negative
-  rulePriceChange: ExactAmount // the part of ruleDiscount that came from an applyAs 'price' rule; the shop shows it as a lower item price, not as a discount
+  rulePriceChange: ExactAmount // the part of ruleDiscount that is a change of the item price (an applyAs 'price' rule, or a sale price lost to a cart-coupon rule); the shop shows it in the item price, not as a discount
   taxRateId: string | null; taxRate: string // fraction, e.g. '0.2'
   tax: string // 4 decimals, not rounded to the penny
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; categoryIds: string[]

@@ -1,3 +1,4 @@
+import { applyDiscountRules } from './steps/discount-rules'
 import { applyLines } from './steps/lines'
 import { ENGINE_VERSION, type CompleteQuote, type IncompleteReason, type Quote, type QuoteFacts, type QuoteInput, type QuoteState, type QuoteStep } from './types'
 
@@ -15,7 +16,7 @@ const notYetWritten: QuoteStep = (state) => state
 const STEPS: QuoteStep[] = [
   applyLines, // 1 lines and prices
   notYetWritten, // resolveCoupons: before step 2, because an accepted ordinary coupon switches the discount rules off
-  notYetWritten, // 2 discount rules
+  applyDiscountRules, // 2 discount rules
   notYetWritten, // 3 coupons
   notYetWritten, // 4 shipping
   notYetWritten, // 5 tax treatment

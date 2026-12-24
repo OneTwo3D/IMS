@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first step of the calculation is written: it cannot produce a complete quote.
+The IMS's own basket arithmetic for a future webshop: from a basket, a customer, addresses and codes it works out a **quote** (lines, discounts, shipping, VAT, duty and fees, total, amount due) that can be explained line by line. It is built in stages and **switched off**. No page, job or screen uses it yet, and only the first two steps of the calculation are written: it cannot produce a complete quote.
 
 Code is in `lib/domain/cart/`. It may import IMS domain code; no other code under `lib/` may import it (lint and a test enforce this).
 
@@ -14,7 +14,7 @@ Money is exact decimal text (`quote/money.ts`). `quoteHash` identifies a complet
 
 ## The steps
 
-Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Step 1 is written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
+Each step takes a working state, the input and the facts, and returns a new state with its trace entries. Steps 1 and 2 are written; the others are still to be written. Until the total step is, a basket with no fault is incomplete with an empty list of reasons.
 
 1. Lines and prices.
 2. Discount rules. Coupons are resolved before this step, because an accepted ordinary coupon switches the rules off.
@@ -31,6 +31,20 @@ Each step takes a working state, the input and the facts, and returns a new stat
 Shop prices exist in GBP only. A sale price below the list price replaces it (one equal to or above it does not count); the importer does not read sale dates, so a stored sale price is taken as active. In another currency each unit price is the GBP price × the day's exchange rate × (1 + the currency's surcharge), rounded once to 2 decimals before it is multiplied by the quantity (`quote/shop-rate.ts`). The surcharges are in the setting `cart_currency_surcharges` (see `docs/settings.md`); they change shop prices only, never the accounting rate.
 
 Two input lines of one product become one line. A line that cannot be priced is left out of the quote rather than priced at zero, with a `line_refused` trace entry naming the product and why: `quantity` (not a whole number from 1 to 9999, on any input line or in the sum), `unknown_product`, `variable_parent`, `not_sellable`, `tax_inclusive_price`, `no_price` (no list price, or a negative list or sale price; a price of 0 is a price) or `no_exchange_rate` (also for a rate of zero or less).
+
+## Discount rules
+
+Step 2 (`quote/steps/discount-rules.ts`) does what the shop's discount plugin does; the header of that file holds the details and the source lines. The rule model is `rules/types.ts`. Nothing reads rules from the shop yet.
+
+- An accepted ordinary coupon switches every rule off (trace `rules_off_by_coupon`). Loyalty coupons and store credit do not.
+- Each line gets at most one rule, the one with the biggest discount; a tie goes to the lowest priority number, then the lowest id. An exclusive rule that matches a line replaces the whole rule set.
+- Percentages are taken from the regular price. Flat and fixed-price amounts are per unit and are never converted.
+- `applyAs 'price'` changes the item price and keeps fractions of a penny. On a sale item it replaces the sale price and can end above it.
+- `applyAs 'cart_coupon'` takes the amount off as a percent coupon, rounded half down to the penny and shared over every line of the same parent product (`quote/percent-coupon.ts`). The item price of a line that wins such a rule is the regular price, so a sale item loses its sale price first.
+- A line's `ruleDiscount` includes `rulePriceChange`, the part that is a change of the item price; both are negative where a rule raises a sale price.
+- Rules that were not gathered, or that contain one the engine does not understand, make the quote incomplete with `unsupported_rule`; no rule is then applied.
+
+Each rule that wins a line leaves a `rule_applied` trace entry with the rule, the product and the amount before penny rounding.
 
 ## Complete and incomplete
 

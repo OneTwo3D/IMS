@@ -147,7 +147,7 @@ test('merged input lines are refused when one quantity is bad or the sum is abov
 })
 
 test('computeQuote runs the step', () => {
-  const quote = computeQuote(input, { baseCurrency: 'GBP', products: [product()] })
+  const quote = computeQuote(input, { baseCurrency: 'GBP', products: [product()], rules: { ok: true, rules: [] } })
   assert.deepEqual(quote.lines.map((l) => l.net), ['4.99'])
   assert.ok(quote.status === 'incomplete')
   assert.deepEqual(quote.reasons, []) // until the total step is written
