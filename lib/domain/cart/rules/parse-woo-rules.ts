@@ -4,7 +4,9 @@ import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } f
  * THE SHOP'S DISCOUNT RULE ROWS AS THE ENGINE'S RULES. Woo Discount Rules 2.6.18 (WDR: woo-discount-rules/v2/App, PRO: woo-discount-rules-pro/App). Pure.
  *
  * Whatever rules/types.ts cannot express is refused, never approximated, and ONE refusal refuses the whole set. `why` is one of the words
- * written here; no text of the shop reaches it.
+ * written here; no text of the shop reaches it. One exception: a rule that was already over at the pricing instant is left out instead of
+ * refusing, whatever is wrong with it, provided both its dates can be read. A rule the engine can express stays in the set, over or not, and
+ * the engine judges it by the quote's instant. A rule not yet started is not left out.
  *
  * DATES AND CHANGE TIMES. The shop saves a date as strtotime() of the site's wall clock (WDR/Helpers/Rule.php 1310-1313, WordPress runs PHP in
  * UTC) and compares it with current_time('timestamp'), the wall clock of now counted as if it were UTC (WDR/Models/DBTable.php 191-194). So
@@ -17,8 +19,12 @@ import type { Adjustment, DiscountRule, RuleCondition, RuleFilter, RulesFact } f
  * without brands would silently match nothing.
  *
  * WHICH SECTIONS COUNT. The shop works out every adjustment section of a rule, whatever its discount type (WDR/Helpers/Rule.php 610-640, and
- * the PRO classes hook in the same way), so a rule with an active section beside its own is refused. Titles are not sent by the plugin: a
- * cart-coupon rule without a label is named by its title in the shop, so two without a label count as sharing one.
+ * the PRO classes hook in the same way), so a rule with an active section beside its own is refused.
+ *
+ * CART-COUPON LABELS. The shop makes one coupon of the rules that share a label (WDR/Controllers/ManageDiscount.php 922: the label through
+ * the filter `woocommerce_coupon_code`, then lower case). A label PHP finds empty ('' or '0') is replaced by the rule's title
+ * (WDR/Helpers/Helper.php 237-253), which the plugin does not send. That filter runs WooCommerce's coupon-code sanitiser, which is not
+ * reproduced here, so a label with `&` or `<` cannot be compared either. Both are refused when there is more than one cart-coupon rule.
  */
 
 export type WooIdMaps = {
@@ -31,7 +37,7 @@ export type RuleRefusal =
   | 'row' | 'rule_language' | 'max_discount_sum' | 'type unknown' | `type ${(typeof KNOWN_TYPES)[number]}`
   | 'filter' | 'condition' | 'condition_relationship' | 'unknown_product' | 'unknown_category' | 'unknown_brand'
   | 'adjustment' | 'extra_adjustment' | 'apply_as_cart_rule' | 'operator' | 'range' | 'buy_x_get_y'
-  | 'exclusive_products' | 'same_cart_label' | 'date' | 'rules_unreadable'
+  | 'exclusive_products' | 'same_cart_label' | 'date' | 'rules_unreadable' | 'maps_unreadable'
 
 const KNOWN_TYPES = [
   'wdr_simple_discount', 'wdr_bulk_discount', 'wdr_buy_x_get_y_discount', 'wdr_buy_x_get_x_discount', 'wdr_set_discount', 'wdr_cart_discount', 'wdr_free_shipping',
@@ -205,7 +211,7 @@ function buyXGetY(section: Obj, maps: WooIdMaps): Shape {
 }
 
 /** The adjustment of the rule's own type, how it is applied, and the label of its cart coupon. */
-function shapeOf(row: Obj, type: (typeof KNOWN_TYPES)[number], maps: WooIdMaps): { shape: Shape; applyAs: DiscountRule['applyAs']; label: string } {
+function shapeOf(row: Obj, type: (typeof KNOWN_TYPES)[number], maps: WooIdMaps): { shape: Shape; applyAs: DiscountRule['applyAs']; label: string | null } {
   const [product, cart, bulk, set, getX, getY] = [
     'product_adjustments', 'cart_adjustments', 'bulk_adjustments', 'set_adjustments', 'buy_x_get_x_adjustments', 'buy_x_get_y_adjustments',
   ].map((column) => json(row[column], 'adjustment'))
@@ -217,12 +223,18 @@ function shapeOf(row: Obj, type: (typeof KNOWN_TYPES)[number], maps: WooIdMaps):
   if (type !== 'wdr_bulk_discount' && hasRanges(bulk)) refuse('extra_adjustment')
   if (type !== 'wdr_buy_x_get_y_discount' && !blank(getY.type) && hasRanges(getY)) refuse('extra_adjustment')
 
-  if (type === 'wdr_buy_x_get_y_discount') return { shape: buyXGetY(getY, maps), applyAs: 'price', label: '' }
+  if (type === 'wdr_buy_x_get_y_discount') return { shape: buyXGetY(getY, maps), applyAs: 'price', label: null }
   const section = type === 'wdr_simple_discount' ? product : bulk
   const shape: Shape = type === 'wdr_simple_discount'
     ? { type: 'simple', adjustment: adjustment(product.type, product.value) }
     : { type: 'bulk', countBy: countBy(bulk.operator), ranges: bulkRanges(bulk) }
-  return { shape, applyAs: cartRule(section.apply_as_cart_rule), label: typeof section.cart_label === 'string' ? section.cart_label.trim().toLowerCase() : '' }
+  return { shape, applyAs: cartRule(section.apply_as_cart_rule), label: labelOf(section.cart_label) }
+}
+
+/** The cart coupon's label as far as it can be compared; null where the shop names the coupon by the rule's title instead. */
+function labelOf(value: unknown): string | null {
+  const text = typeof value === 'string' || typeof value === 'number' ? String(value).trim().toLowerCase() : ''
+  return text === '' || text === '0' ? null : text
 }
 
 /** How far London's clock is ahead of UTC at an instant, in milliseconds. */
@@ -239,6 +251,9 @@ const HOUR = 3_600_000
 /**
  * The instant at which London's clock reads `wall` (milliseconds, the wall clock counted as UTC). A start takes the first such instant and an
  * end the last whole second of the last one; a time the spring change skips is the change itself.
+ *
+ * The autumn change repeats an hour, and in it the shop's own clock can leave a range and enter it again; here a rule simply runs from the
+ * first pass of its start to the last pass of its end.
  */
 function londonInstant(wall: number, edge: 'start' | 'end'): number {
   const at = [wall - HOUR, wall].filter((instant) => instant + londonOffset(instant) === wall)
@@ -260,11 +275,23 @@ function changeTime(value: unknown): string | null {
   return Number.isNaN(wall) ? null : new Date(londonInstant(wall, 'start')).toISOString()
 }
 
-type Parsed = { rule: DiscountRule; label: string }
+/** Whether the rule's end had passed at `at`. A date that cannot be read is never over. */
+function alreadyOver(row: Obj, at: Date): boolean {
+  try {
+    dateOf(row.date_from, 'start')
+    const end = dateOf(row.date_to, 'end')
+    return end !== null && Date.parse(end) < at.getTime()
+  } catch (error) {
+    if (!(error instanceof Refused)) throw error
+    return false
+  }
+}
+
+type Parsed = { rule: DiscountRule; label: string | null }
 
 function ruleOf(row: Obj, id: string, maps: WooIdMaps): Parsed {
   if (!blank(row.rule_language) && Object.keys(json(row.rule_language, 'rule_language')).length > 0) refuse('rule_language')
-  if (!blank(row.max_discount_sum) && !/^0(\.0+)?$/.test(String(row.max_discount_sum))) refuse('max_discount_sum')
+  if (!blank(row.max_discount_sum) && String(row.max_discount_sum) !== '0') refuse('max_discount_sum')
   const type = KNOWN_TYPES.find((known) => known === row.discount_type) ?? refuse('type unknown')
   const { shape, applyAs, label } = shapeOf(row, type, maps)
 
@@ -288,7 +315,8 @@ function ruleOf(row: Obj, id: string, maps: WooIdMaps): Parsed {
   }
 }
 
-export function parseWooRules(rows: unknown[], maps: WooIdMaps): RulesFact {
+/** `at` is the pricing instant, which decides only what is left out as already over. */
+export function parseWooRules(rows: unknown[], maps: WooIdMaps, at: Date): RulesFact {
   const unsupported: { ruleId: string; why: RuleRefusal }[] = []
   const parsed: Parsed[] = []
   for (const raw of rows) {
@@ -304,13 +332,15 @@ export function parseWooRules(rows: unknown[], maps: WooIdMaps): RulesFact {
       parsed.push(ruleOf(row, id, maps))
     } catch (error) {
       if (!(error instanceof Refused)) throw error
-      unsupported.push({ ruleId: id, why: error.why })
+      if (!alreadyOver(row, at)) unsupported.push({ ruleId: id, why: error.why })
     }
   }
-  // The shop collapses cart coupons of one label into one.
-  const coupons = parsed.filter((p) => p.rule.applyAs === 'cart_coupon')
+  // The shop collapses cart coupons of one label into one. A rule already over takes part in none.
+  const coupons = parsed.filter(({ rule }) => rule.applyAs === 'cart_coupon' && !(rule.dateTo !== null && Date.parse(rule.dateTo) < at.getTime()))
+  // A label that cannot be compared could be any other rule's, so then every one of them is refused.
+  const unknown = coupons.some(({ label }) => label === null || /[&<]/.test(label))
   for (const { rule, label } of coupons) {
-    if (coupons.some((other) => other.rule !== rule && other.label === label)) unsupported.push({ ruleId: rule.id, why: 'same_cart_label' })
+    if (coupons.length > 1 && (unknown || coupons.some((other) => other.rule !== rule && other.label === label))) unsupported.push({ ruleId: rule.id, why: 'same_cart_label' })
   }
   return unsupported.length > 0 ? { ok: false, unsupported } : { ok: true, rules: parsed.map((p) => p.rule) }
 }

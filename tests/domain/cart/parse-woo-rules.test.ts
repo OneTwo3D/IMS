@@ -6,7 +6,7 @@ import type { DiscountRule, RulesFact } from '@/lib/domain/cart/rules/types'
 
 /** External ids used below, each mapped to an IMS id. */
 const identity = (prefix: string, ids: string[]) => new Map(ids.map((id) => [id, `${prefix}${id}`]))
-const PRODUCTS = ['142849', '171047', '171048', '171049', '125480', '125481', '125482', '130104', '146338', '153551', '153555', '157609', '172100', '157607', '172091', '157611', '172092', '125276', '170471', '7269', '7270', '158748', '172115']
+const PRODUCTS = ['142849', '171047', '171048', '171049', '125480', '125481', '125482', '130104', '146338', '153551', '153555', '157609', '172100', '157607', '172091', '157611', '172092', '125276', '170471', '7269', '7270', '158748', '172115', '172116', '172117', '158742', '172112', '172113', '172114', '158755', '172118', '172119', '172120', '172094', '172097']
 const CATEGORIES = ['233', '32384', '32386', '32388']
 const BRANDS = ['284', '6159', '6173', '6187']
 const maps: WooIdMaps = { productIdByExternal: identity('p', PRODUCTS), categoryIdByExternal: identity('c', CATEGORIES), brandIdByExternal: identity('', BRANDS) }
@@ -40,13 +40,15 @@ const bxgy = (adjustments: unknown = BXGY, overrides: Record<string, unknown> = 
     filters: '{"1":{"type":"product_sku","method":"in_list","value":["71796153980-01","71796153980-02"],"product_variants":[]}}', ...overrides,
   })
 
-function parsed(rows: unknown[], useMaps = maps): DiscountRule[] {
-  const fact = parseWooRules(rows, useMaps)
+const AT = new Date('2026-12-24T10:00:00Z')
+
+function parsed(rows: unknown[], useMaps = maps, at = AT): DiscountRule[] {
+  const fact = parseWooRules(rows, useMaps, at)
   assert.ok(fact.ok, JSON.stringify(fact))
   return fact.rules
 }
-const refused = (rows: unknown[], useMaps = maps) => {
-  const fact: RulesFact = parseWooRules(rows, useMaps)
+const refused = (rows: unknown[], useMaps = maps, at = AT) => {
+  const fact: RulesFact = parseWooRules(rows, useMaps, at)
   assert.equal(fact.ok, false, JSON.stringify(fact))
   return fact.ok ? [] : fact.unsupported
 }
@@ -149,7 +151,7 @@ test('a rule whose usage limit is reached is left out', () => {
 })
 
 test('refuses any other discount type', () => {
-  assert.deepEqual(parseWooRules([row({ id: '1' }), row({ id: '9', discount_type: 'wdr_set_discount' })], maps), { ok: false, unsupported: [{ ruleId: '9', why: 'type wdr_set_discount' }] })
+  assert.deepEqual(parseWooRules([row({ id: '1' }), row({ id: '9', discount_type: 'wdr_set_discount' })], maps, AT), { ok: false, unsupported: [{ ruleId: '9', why: 'type wdr_set_discount' }] })
   for (const type of ['wdr_cart_discount', 'wdr_free_shipping', 'wdr_buy_x_get_x_discount']) assert.deepEqual(why(row({ discount_type: type })), [`type ${type}`])
   // Text from the shop is never copied into the reason.
   for (const type of ['my secret type', null, 7]) assert.deepEqual(why(row({ discount_type: type })), ['type unknown'])
@@ -167,7 +169,8 @@ test('refuses an unknown filter, an unknown condition and a date-limited rule wh
 
 test('refuses what the rule types cannot express', () => {
   assert.deepEqual(why(row({ rule_language: '["de"]' })), ['rule_language'])
-  assert.deepEqual(why(row({ max_discount_sum: '5' })), ['max_discount_sum'])
+  for (const sum of ['5', '0.00', '0.0', 0.5]) assert.deepEqual(why(row({ max_discount_sum: sum })), ['max_discount_sum'], String(sum))
+  for (const sum of [null, '', '0', 0]) assert.equal(parsed([row({ max_discount_sum: sum })]).length, 1, String(sum))
   const two = '{"1":{"type":"user_role","options":{"operator":"in_list","value":["customer"]}},"2":{"type":"user_role","options":{"operator":"in_list","value":["wholesale"]}}}'
   assert.deepEqual(why(row({ conditions: two, additional: '{"condition_relationship":"or"}' })), ['condition_relationship'])
   assert.equal(parsed([row({ conditions: two })])[0]!.conditions.length, 2)
@@ -234,4 +237,91 @@ test('a filter naming a product the IMS does not hold is refused', () => {
 
 test('a row that is not a row refuses the set', () => {
   for (const bad of [null, 'x', row({ id: 'abc' }), row({ priority: null }), row({ exclusive: '2' }), row({ usage_limit_reached: undefined })]) assert.deepEqual(refused([bad]).map((u) => u.why), ['row'])
+})
+
+test('a cart-coupon rule the shop names by its title is refused beside any other cart-coupon rule', () => {
+  const coupon = (id: string, label: unknown) => row({ id, product_adjustments: JSON.stringify({ type: 'percentage', value: '10', apply_as_cart_rule: '1', cart_label: label }) })
+  for (const label of ['', '0', ' ', 0, undefined]) {
+    assert.deepEqual(refused([coupon('1', label), coupon('2', 'Sale')]), [{ ruleId: '1', why: 'same_cart_label' }, { ruleId: '2', why: 'same_cart_label' }], String(label))
+    assert.equal(parsed([coupon('1', label), row({ id: '2' })]).length, 2, String(label))
+  }
+  assert.equal(parsed([coupon('1', 'Sale'), coupon('2', 'Other'), coupon('3', '00')]).length, 3)
+})
+
+test('a label the shop may rewrite is refused beside another cart-coupon rule', () => {
+  for (const label of ['Nuts & Bolts', 'Under <5']) {
+    const one = row({ id: '1', product_adjustments: cartRule(label) })
+    assert.deepEqual(refused([one, row({ id: '2', product_adjustments: cartRule('Other') })]).map((u) => u.why), ['same_cart_label', 'same_cart_label'], label)
+    assert.equal(parsed([one, row({ id: '2' })]).length, 2, label)
+  }
+})
+
+// 2026-01-01 00:00 to 2026-01-31 23:59, London wall clock.
+const JANUARY = { date_from: String(Date.UTC(2026, 0, 1) / 1000), date_to: String(Date.UTC(2026, 0, 31, 23, 59) / 1000) }
+
+test('a rule that cannot be expressed is left out when it is already over, and refuses the set otherwise', () => {
+  const bad = (over: Record<string, unknown>) => row({ id: '9', discount_type: 'wdr_set_discount', ...JANUARY, ...over })
+  assert.deepEqual(parsed([bad({}), row({ id: '2' })]).map((r) => r.id), ['2'])
+  for (const other of [{ discount_type: 'wdr_simple_discount', filters: productsIn(['999']) }, { discount_type: 'wdr_simple_discount', priority: null }, { date_from: null }]) {
+    assert.deepEqual(parsed([bad(other)]), [], JSON.stringify(other))
+  }
+  // The last instant still counts; the next one is over.
+  const end = Date.parse('2026-01-31T23:59:00.999Z')
+  assert.deepEqual(refused([bad({})], maps, new Date(end)), [{ ruleId: '9', why: 'type wdr_set_discount' }])
+  assert.deepEqual(parsed([bad({})], maps, new Date(end + 1)), [])
+  // Not yet started is no reason, and a date that cannot be read is never "over".
+  assert.equal(refused([bad({})], maps, new Date('2025-06-01T00:00:00Z')).length, 1)
+  assert.equal(refused([bad({ date_to: null })]).length, 1)
+  assert.equal(refused([bad({ date_to: 'soon' })]).length, 1)
+  assert.equal(refused([bad({ date_from: 'soon' })]).length, 1)
+})
+
+test('an expressible rule stays when over, and its label collides with nothing', () => {
+  const coupon = (id: string, over: Record<string, unknown> = {}) => row({ id, product_adjustments: cartRule('Sale'), ...over })
+  assert.deepEqual(parsed([coupon('1', JANUARY), coupon('2')]).map((r) => r.id), ['1', '2'])
+  assert.equal(refused([coupon('1', JANUARY), coupon('2')], maps, new Date('2026-01-15T00:00:00Z')).length, 2)
+})
+
+const LIVE_ROW = {
+  enabled: '1', deleted: '0', exclusive: '0', apply_to: null, conditions: '[]', cart_adjustments: '[]', buy_x_get_x_adjustments: '[]', buy_x_get_y_adjustments: '[]',
+  product_adjustments: '{"cart_label":""}', bulk_adjustments: '{"cart_label":""}', set_adjustments: '{"cart_label":""}', other_discounts: null, date_from: null, date_to: null,
+  usage_limits: '0', rule_language: '[]', additional: '{"condition_relationship":"and"}', max_discount_sum: null, modified_on: null, usage_limit_reached: false,
+}
+const percentage = (value: string) => ({ type: 'percentage', value })
+const COMMON = { exclusive: false, conditions: [], modifiedAt: null, dateFrom: null, dateTo: null }
+const imsIds = (...external: string[]) => external.map((id) => `p${id}`)
+
+test('the live rows of rules 12, 17, 20 and 22 parse to exactly these rules', () => {
+  const rows = [
+    { ...LIVE_ROW, id: '12', priority: '2', discount_type: 'wdr_bulk_discount',
+      filters: '{"1":{"type":"products","method":"in_list","value":["125480"],"product_variants":[125482,125481],"product_variants_for_sale_badge":[]}}',
+      bulk_adjustments: '{"operator":"product_cumulative","ranges":{"1":{"from":"4","to":"6","type":"percentage","value":"10","label":""},"2":{"from":"7","to":"15","type":"percentage","value":"15","label":""},"3":{"from":"16","to":"","type":"percentage","value":"20","label":""}},"apply_as_cart_rule":"1","cart_label":"Gates Multi-Buy"}' },
+    { ...LIVE_ROW, id: '17', priority: '13', discount_type: 'wdr_buy_x_get_y_discount',
+      filters: '{"1":{"type":"product_sku","method":"in_list","value":["71796153980-01","71796153980-02"],"product_variants":[]}}',
+      buy_x_get_y_adjustments: '{"type":"bxgy_category","operator":"product","mode":"cheapest","ranges":{"1":{"from":"1","to":"1","products":["125276","170471","170472","170473"],"categories":["233","32384","32386","32388"],"free_qty":"1","free_type":"percentage","free_value":"10","product_varients":[],"product_variants_for_sale_badge":[]}}}' },
+    { ...LIVE_ROW, id: '20', priority: '16', discount_type: 'wdr_bulk_discount',
+      filters: '{"1":{"type":"products","method":"in_list","value":["158748","172115","172116","172117","158742","172112","172113","172114","158755","172118","172119","172120"],"product_variants":[],"product_variants_for_sale_badge":[]}}',
+      bulk_adjustments: '{"operator":"product_cumulative","ranges":{"1":{"from":"2","to":"5","type":"percentage","value":"5","label":"5% off"},"2":{"from":"6","to":"10","type":"percentage","value":"10","label":"10% off"}},"apply_as_cart_rule":"1","cart_label":"Air Filtration Multi-buy"}' },
+    { ...LIVE_ROW, id: '22', priority: '18', discount_type: 'wdr_simple_discount', date_from: '1795737660', date_to: '1796083140',
+      filters: '{"1":{"type":"product_on_sale","method":"not_in_list"},"2":{"type":"products","method":"not_in_list","value":["142849","171047","171048","171049"],"product_variants":[],"product_variants_for_sale_badge":[]},"3":{"type":"pwb-brand","method":"in_list","value":["284","6159","6173","6187"],"product_variants":[]}}',
+      product_adjustments: '{"type": "percentage", "value": "20", "apply_as_cart_rule": "1", "cart_label": "Black Friday LDO Discount"}' },
+  ]
+  assert.deepEqual(parsed(rows), [
+    { ...COMMON, id: '12', priority: 2, applyAs: 'cart_coupon', type: 'bulk', countBy: 'filter_set',
+      filters: [{ kind: 'products', method: 'in_list', productIds: imsIds('125480', '125482', '125481') }],
+      ranges: [{ from: 4, to: 6, adjustment: percentage('10') }, { from: 7, to: 15, adjustment: percentage('15') }, { from: 16, to: null, adjustment: percentage('20') }] },
+    { ...COMMON, id: '17', priority: 13, applyAs: 'price', type: 'buy_x_get_y', countBy: 'line', buy: { quantity: 1, maxQuantity: 1 }, recursive: false,
+      filters: [{ kind: 'skus', method: 'in_list', skus: ['71796153980-01', '71796153980-02'] }],
+      get: { from: { kind: 'cheapest_in_categories', categoryIds: ['c233', 'c32384', 'c32386', 'c32388'] }, quantity: 1, adjustment: percentage('10') } },
+    { ...COMMON, id: '20', priority: 16, applyAs: 'cart_coupon', type: 'bulk', countBy: 'filter_set',
+      filters: [{ kind: 'products', method: 'in_list', productIds: imsIds('158748', '172115', '172116', '172117', '158742', '172112', '172113', '172114', '158755', '172118', '172119', '172120') }],
+      ranges: [{ from: 2, to: 5, adjustment: percentage('5') }, { from: 6, to: 10, adjustment: percentage('10') }] },
+    { ...COMMON, id: '22', priority: 18, applyAs: 'cart_coupon', type: 'simple', adjustment: percentage('20'),
+      dateFrom: new Date(1795737660_000).toISOString(), dateTo: new Date(1796083140_999).toISOString(),
+      filters: [
+        { kind: 'on_sale', method: 'not_in_list' },
+        { kind: 'products', method: 'not_in_list', productIds: imsIds('142849', '171047', '171048', '171049') },
+        { kind: 'brands', method: 'in_list', brandIds: ['284', '6159', '6173', '6187'] },
+      ] },
+  ])
 })

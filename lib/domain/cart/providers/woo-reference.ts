@@ -12,7 +12,7 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import type { WooGetPort } from '@/lib/reconciliation-pack/woo-source'
 import type { FreeShippingFact, FreeShippingMethod } from '../quote/free-shipping'
 import type { CouponFact, QuoteInput, UnsupportedCouponWhy } from '../quote/types'
-import { parseWooRules, type WooIdMaps } from '../rules/parse-woo-rules'
+import { parseWooRules, type RuleRefusal, type WooIdMaps } from '../rules/parse-woo-rules'
 import type { RulesFact } from '../rules/types'
 
 /**
@@ -23,15 +23,23 @@ import type { RulesFact } from '../rules/types'
 // --- Discount rules ---
 
 /** `maps` is the caller's: the IMS holds no external category ids and one external id per product, so it cannot be read from the database alone. */
-export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: CartReferenceDeps }): () => Promise<RulesFact> {
-  return async () => {
-    const unreadable: RulesFact = { ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] }
+export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: CartReferenceDeps }): (at: Date) => Promise<RulesFact> {
+  return async (at) => {
+    const failed = (why: RuleRefusal): RulesFact => ({ ok: false, unsupported: [{ ruleId: '*', why }] })
+    let rows: Awaited<ReturnType<typeof fetchWooDiscountRuleRows>>
     try {
-      const rows = await fetchWooDiscountRuleRows(deps.read)
-      return rows.ok ? parseWooRules(rows.value, await deps.maps()) : unreadable
+      rows = await fetchWooDiscountRuleRows(deps.read)
     } catch {
-      return unreadable
+      return failed('rules_unreadable')
     }
+    if (!rows.ok) return failed('rules_unreadable')
+    let maps: WooIdMaps
+    try {
+      maps = await deps.maps()
+    } catch {
+      return failed('maps_unreadable')
+    }
+    return parseWooRules(rows.value, maps, at)
   }
 }
 
@@ -89,7 +97,8 @@ function perCurrency(metaData: unknown): FoundCoupon['perCurrency'] {
     if (currency === 'GBP') continue
     if (!/^[A-Z]{3}$/.test(currency) || !isObject(amounts)) unsupported()
     const row = amounts as Obj
-    out[currency] = { amount: optionalAmount(row.coupon_amount), minimumSpend: spendLimit(row.minimum_amount), maximumSpend: spendLimit(row.maximum_amount) }
+    // Only an empty value falls back to the converted GBP limit: a stored "0" is this currency's own "no limit".
+    out[currency] = { amount: optionalAmount(row.coupon_amount), minimumSpend: optionalAmount(row.minimum_amount), maximumSpend: optionalAmount(row.maximum_amount) }
   }
   return out
 }

@@ -3,13 +3,27 @@ import test, { mock } from 'node:test'
 
 import type { WooFreeShippingRow } from '@/lib/connectors/woocommerce/cart-reference'
 import type { FreeShippingFact } from '@/lib/domain/cart/quote/free-shipping'
+import { emptyState } from '@/lib/domain/cart/quote/compute-quote'
+import { resolveCoupons } from '@/lib/domain/cart/quote/steps/coupons'
+import { applyLines } from '@/lib/domain/cart/quote/steps/lines'
+import type { CouponFact, ProductFact, QuoteFacts, QuoteInput } from '@/lib/domain/cart/quote/types'
 import type { WooGetPort, WooPage } from '@/lib/reconciliation-pack/woo-source'
 
 // Every use of the database is counted: none of these loaders may write, and only the roles lookup may read.
 const dbUse: string[] = []
+const linkQueries: unknown[] = []
+const shoppingCustomerLink = {
+  findMany: async (args: unknown) => { linkQueries.push(args); return [{ externalCustomerId: '7' }] },
+}
 mock.module('@/lib/db', {
   namedExports: {
-    db: new Proxy({}, { get: (_target, name) => { dbUse.push(String(name)); throw new Error('no database in this test') } }),
+    db: new Proxy({}, {
+      get: (_target, name) => {
+        dbUse.push(String(name))
+        if (name === 'shoppingCustomerLink') return shoppingCustomerLink
+        throw new Error('no database in this test')
+      },
+    }),
   },
 })
 
@@ -97,6 +111,35 @@ test('_coupon_currency_data fills perCurrency', async () => {
   assert.deepEqual((await found({ meta_data: [{ key: '_coupon_currency_data', value: '' }] })).perCurrency, {})
 })
 
+/** A EUR basket of one 10 GBP product (12 EUR) with one coupon, through steps 1 and 3. */
+function judge(fact: CouponFact) {
+  const product: ProductFact = {
+    productId: 'a', sku: 'A', name: 'A', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '10', salePriceBase: null,
+    salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], brandIds: [], hsCodes: [], countryOfOrigin: null,
+    weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false,
+  }
+  const input: QuoteInput = {
+    lines: [{ productId: 'a', quantity: 1 }], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null,
+    shipTo: { country: 'FR' }, billTo: null, currency: 'EUR', codes: ['SAVE'], shippingOptionId: null, pricedAt: '2026-12-24T10:00:00.000Z',
+  }
+  const facts: QuoteFacts = {
+    baseCurrency: 'GBP', products: [product], rules: { ok: true, rules: [] }, coupons: [fact],
+    fx: { ok: true, rate: '1.2', surchargePercent: '0', asOf: '2026-12-24' },
+    taxRates: [{ id: 'fr', name: 'FR', rate: 0.2, accountingTaxType: null, countryCode: 'FR', taxCategory: 'STANDARD', usedFor: 'SALES', isCompound: false, reverseCharge: false, reportingCategory: null, components: [] }],
+  }
+  return [applyLines, resolveCoupons].reduce((state, step) => step(state, input, facts), emptyState())
+}
+
+test('a per-currency minimum of "0" is no minimum, not "convert the GBP one"', async () => {
+  const eur = (minimum_amount: string) => [{ key: '_coupon_currency_data', value: { EUR: { minimum_amount, maximum_amount: '' } } }]
+  const zero = await found({ minimum_amount: '50', meta_data: eur('0') })
+  assert.deepEqual(zero.perCurrency.EUR, { amount: null, minimumSpend: '0', maximumSpend: null })
+  assert.deepEqual(judge(zero).acceptedCoupons, [0])
+  // An empty value falls back to the converted GBP minimum of 60 EUR.
+  const empty = judge(await found({ minimum_amount: '50', meta_data: eur('') }))
+  assert.deepEqual(empty.rejectedCodes, [{ index: 0, reason: 'minimum_spend' }])
+})
+
 test('usage_count at usage_limit sets usageLimitReached', async () => {
   assert.equal((await found({ usage_limit: 3, usage_count: 3 })).usageLimitReached, true)
   assert.equal((await found({ usage_limit: 3, usage_count: 2 })).usageLimitReached, false)
@@ -167,6 +210,18 @@ test("a store-credit coupon's amount is its balance, in GBP", async () => {
   assert.deepEqual(await provider.balances([CODES.percent, 'unknown', CODES.credit], 'EUR'), { ok: true, value: [{ index: 2, balance: '25.50', currency: 'GBP' }] })
 })
 
+test('malformed currency data is a failed read, never the GBP amount', async () => {
+  const { wooBalanceProvider } = await load()
+  for (const value of ['junk', 5, ['x'], { EUR: 'junk' }, { EUR: [] }, { EUR: { coupon_amount: 30 } }, { EUR: { coupon_amount: 'x' } }]) {
+    const provider = wooBalanceProvider(port({ [CODES.credit]: coupon({ discount_type: 'smart_coupon', meta_data: [{ key: '_coupon_currency_data', value }] }) }))
+    assert.deepEqual(await provider.balances([CODES.credit], 'EUR'), { ok: false, reason: 'error', code: 'woo_unreadable' }, JSON.stringify(value))
+  }
+  for (const value of ['', null, [], {}, { USD: { coupon_amount: '1' } }]) {
+    const provider = wooBalanceProvider(port({ [CODES.credit]: coupon({ discount_type: 'smart_coupon', meta_data: [{ key: '_coupon_currency_data', value }] }) }))
+    assert.deepEqual(await provider.balances([CODES.credit], 'EUR'), { ok: true, value: [{ index: 0, balance: '10.00', currency: 'GBP' }] }, JSON.stringify(value))
+  }
+})
+
 test('a value for the quote currency in _coupon_currency_data is used instead, in that currency', async () => {
   const { wooBalanceProvider } = await load()
   const meta_data = [{ key: '_coupon_currency_data', value: { EUR: { coupon_amount: '30' }, USD: { coupon_amount: '' } } }]
@@ -210,20 +265,37 @@ test('a read failure throws and is never an empty map', async () => {
 })
 
 test('nothing is written to the database', async () => {
-  const { wooFixedPriceProductsSource } = await load()
+  const { wooFixedPriceProductsSource, wooRulesSource, wooCouponsSource, wooBalanceProvider, wooMarkupsSource, wooRolesSource } = await load()
   dbUse.length = 0
   await wooFixedPriceProductsSource(answer({ ok: true, products: [price('1', 'EUR')] }), { productIdByExternal: new Map([['1', 'a']]) })()
+  assert.equal((await wooRulesSource({ maps: async () => maps, read: answer({ ok: true, rules: [] }) })(new Date())).ok, true)
+  const shop = port({ [CODES.credit]: coupon({ discount_type: 'smart_coupon' }) })
+  assert.equal((await wooCouponsSource(shop, couponMaps)([CODES.credit]))[0]!.state, 'found')
+  assert.equal((await wooBalanceProvider(shop).balances([CODES.credit], 'EUR')).ok, true)
+  await wooMarkupsSource(aelia([{ currency: 'EUR', rate: '1.17', markup: '2%' }]))()
+  await wooRolesSource({ read: answer({ ok: true, roles: { '7': ['customer'] } }), externalIds: async () => [7] })({ kind: 'customer', customerId: 'one' })
   assert.deepEqual(dbUse, [])
+})
+
+test('roles: the shop account of a customer is read from the WooCommerce customer link', async () => {
+  const { wooRolesSource } = await load()
+  dbUse.length = 0
+  linkQueries.length = 0
+  const source = wooRolesSource({ read: answer({ ok: true, roles: { '7': ['wholesale'] } }) })
+  assert.deepEqual(await source({ kind: 'customer', customerId: 'cust-1' }), ['wholesale'])
+  assert.deepEqual(linkQueries, [{ where: { customerId: 'cust-1', connector: 'woocommerce' }, select: { externalCustomerId: true } }])
+  assert.deepEqual(dbUse, ['shoppingCustomerLink'])
 })
 
 const maps = { productIdByExternal: new Map<string, string>(), categoryIdByExternal: new Map<string, string>(), brandIdByExternal: new Map<string, string>() }
 
 test('a rules read failure is a refusal', async () => {
   const { wooRulesSource } = await load()
-  const failed = { ok: false, unsupported: [{ ruleId: '*', why: 'rules_unreadable' }] }
-  assert.deepEqual(await wooRulesSource({ maps: async () => maps, read: answer({}, 500) })(), failed)
-  assert.deepEqual(await wooRulesSource({ maps: async () => { throw new Error('no maps') }, read: answer({ ok: true, rules: [] }) })(), failed)
-  assert.deepEqual(await wooRulesSource({ maps: async () => maps, read: answer({ ok: true, rules: [] }) })(), { ok: true, rules: [] })
+  const failed = (why: string) => ({ ok: false, unsupported: [{ ruleId: '*', why }] })
+  const at = new Date('2026-12-24T10:00:00Z')
+  assert.deepEqual(await wooRulesSource({ maps: async () => maps, read: answer({}, 500) })(at), failed('rules_unreadable'))
+  assert.deepEqual(await wooRulesSource({ maps: async () => { throw new Error('no maps') }, read: answer({ ok: true, rules: [] }) })(at), failed('maps_unreadable'))
+  assert.deepEqual(await wooRulesSource({ maps: async () => maps, read: answer({ ok: true, rules: [] }) })(at), { ok: true, rules: [] })
 })
 
 test('roles: a guest has none to read, a customer is looked up by the shop id, and a failure throws', async () => {

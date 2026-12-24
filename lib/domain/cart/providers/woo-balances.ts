@@ -17,12 +17,19 @@ const isObject = (value: unknown): value is Obj => value !== null && typeof valu
 
 const failure = (code: 'woo_unreachable' | 'woo_unreadable') => ({ ok: false, reason: 'error', code }) as const
 
-/** The coupon's own amount for the currency; undefined where it holds none. */
-function ownAmount(coupon: Obj, currency: string): unknown {
-  const meta = Array.isArray(coupon.meta_data) ? coupon.meta_data.find((entry) => isObject(entry) && entry.key === CURRENCY_META) : undefined
-  const value = isObject(meta) && isObject(meta.value) ? meta.value[currency] : undefined
-  const amount = isObject(value) ? value.coupon_amount : undefined
-  return amount === '' || amount === null ? undefined : amount
+const empty = (value: unknown) => value === undefined || value === null || value === '' || (Array.isArray(value) && value.length === 0)
+
+/** The coupon's own amount for the currency: null where it holds none, `malformed` where its currency data cannot be read. */
+function ownAmount(coupon: Obj, currency: string): { amount: unknown } | null | 'malformed' {
+  if (!Array.isArray(coupon.meta_data)) return 'malformed'
+  const meta = coupon.meta_data.find((entry) => isObject(entry) && entry.key === CURRENCY_META) as Obj | undefined
+  const value = meta?.value
+  if (empty(value)) return null
+  if (!isObject(value)) return 'malformed'
+  const entry = value[currency]
+  if (entry === undefined) return null
+  if (!isObject(entry)) return 'malformed'
+  return empty(entry.coupon_amount) ? null : { amount: entry.coupon_amount }
 }
 
 export function wooBalanceProvider(port: WooGetPort): BalanceProvider {
@@ -33,10 +40,11 @@ export function wooBalanceProvider(port: WooGetPort): BalanceProvider {
       const balances: BalanceFact[] = []
       for (const [index, coupon] of read.value.entries()) {
         if (!isObject(coupon) || coupon.discount_type !== 'smart_coupon') continue
-        const own = currency === 'GBP' ? undefined : ownAmount(coupon, currency)
-        const amount = own ?? coupon.amount
+        const own = currency === 'GBP' ? null : ownAmount(coupon, currency)
+        if (own === 'malformed') return failure('woo_unreadable')
+        const amount = own ? own.amount : coupon.amount
         if (typeof amount !== 'string' || !AMOUNT_RE.test(amount)) return failure('woo_unreadable')
-        balances.push({ index, balance: toMoney(amount), currency: own === undefined ? 'GBP' : currency })
+        balances.push({ index, balance: toMoney(amount), currency: own ? currency : 'GBP' })
       }
       return { ok: true, value: balances }
     },
