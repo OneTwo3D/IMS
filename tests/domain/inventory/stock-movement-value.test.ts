@@ -256,7 +256,7 @@ test('all stock movement enum values are covered by the reporting value contract
 // coverage of the call-site set — that is the census test immediately below.
 test('active stock movement writer files route reporting values through the helper', () => {
   const writerFilesByType: Partial<Record<StockMovementType, string[]>> = {
-    ADJUSTMENT: ['app/actions/stock.ts', 'app/actions/purchase-orders.ts'],
+    ADJUSTMENT: ['app/actions/stock.ts', 'lib/domain/purchasing/purchase-return.ts'],
     OPENING_STOCK: ['lib/domain/inventory/opening-stock.ts'],
     PRODUCTION_IN: ['app/actions/manufacturing.ts'],
     PRODUCTION_OUT: ['app/actions/manufacturing.ts'],
@@ -308,7 +308,7 @@ const EXPECTED_BUILDER_CALL_SITES: Record<string, Record<string, number>> = {
   // Reached via the from-consumed form, which delegates to the from-total form: eight.
   buildStockMovementValueFieldsFromConsumed: {
     'app/actions/manufacturing.ts': 2,
-    'app/actions/purchase-orders.ts': 1,
+    'lib/domain/purchasing/purchase-return.ts': 1,
     'app/actions/stock.ts': 1,
     'lib/domain/inventory/transfer-execution.ts': 1,
     'lib/domain/inventory/stock-adjustment-apply.ts': 1,

@@ -324,7 +324,7 @@ const MANUAL_PRODUCERS: Record<string, Record<string, number>> = {
   // RETIRED: cancelling a part-received order no longer reverses stock or queues a journal (it closes short), so nothing
   // raises INVENTORY_ADJUSTMENT/PurchaseOrder any more. The kind stays declared so a row already in the inbox is still markable.
   purchase_order_cancellation_reversal: {},
-  supplier_return_reversal: { 'app/actions/purchase-orders.ts': 1 },
+  supplier_return_reversal: { 'lib/domain/purchasing/purchase-return.ts': 1 },
   /**
    * o3d-j625 r32 (merge with o3d-8f0p6 #713) — A SECOND SITE RAISES THIS POSTING, AND THE KIND STAYS `manual`.
    *
