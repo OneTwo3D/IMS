@@ -69,7 +69,7 @@ echo json_encode(['out' => $out, 'defined' => DONOTCACHEPAGE, 'actions' => $GLOB
   assert.deepEqual(result, { out: null, defined: false, actions: [['litespeed_control_set_nocache', ['why']]] })
 })
 
-test('the filter is registered late on rest_post_dispatch with the request, every GET route is in the filtered namespace, and the PDF output marks itself before exit', () => {
+test('the filter is registered on rest_post_dispatch with the request, every GET route is in the filtered namespace, and the PDF output marks itself before exit', () => {
   assert.match(PHP, /^add_filter\('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3\);$/m)
   const gets = [...PHP.matchAll(/register_rest_route\(([A-Z_]+), '([^']+)', \[\s*'methods'\s*=>\s*'GET'/g)]
   assert.deepEqual(gets.map((m) => [m[1], m[2]]), [['OTI_FX_NAMESPACE', '/aelia-rates'], ['OTI_FX_NAMESPACE', '/invoice-pdf/(?P<order_id>\\d+)'], ['OTI_FX_NAMESPACE', '/incumbents']])

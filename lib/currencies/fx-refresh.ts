@@ -234,18 +234,18 @@ function countFxPushErrors(results: ReadonlyArray<{ errors: string[] }>): { fail
 const AELIA_OLD_UPDATE_WARNING_MS = 48 * 60 * 60 * 1000
 
 /**
- * WARN, NEVER REFUSE: the rates just read are stored and used as usual. Called once per refresh that read Aelia, so it repeats no more often than the refresh runs. An old update time means either that
+ * THE WARNING ITSELF REFUSES NOTHING: what is stored is decided by lib/currencies/aelia-ingest.ts, which refuses an answer older than the newest stored Aelia rate. Called once per refresh that read Aelia, so it repeats no more often than the refresh runs. An old update time means either that
  * the store's currency switcher stopped updating or that the answer came from a cache.
  */
 async function warnIfAeliaUpdateIsOld(updatedAt: Date): Promise<void> {
   const ageMs = Date.now() - updatedAt.getTime()
   if (ageMs <= AELIA_OLD_UPDATE_WARNING_MS) return
-  const message = `Aelia last updated its exchange rates ${Math.floor(ageMs / 3_600_000)} hours ago (${updatedAt.toISOString()}). The rates are still used. Check the currency switcher's rate update on the store, and that the onetwoInventory Helper plugin is 1.5.4 or later.`
+  const message = `Aelia last updated its exchange rates ${Math.floor(ageMs / 3_600_000)} hours ago (${updatedAt.toISOString()}). IMS keeps using the latest rates it has stored; rates older than those are refused. Check the currency switcher's rate update on the store, and that the onetwoInventory Helper plugin is 1.5.4 or later.`
   try {
     await logActivity({ entityType: 'SYNC', tag: 'sync', action: 'fx_rates_fetched', level: 'WARNING', description: message })
     await notifyActiveAdmins({ type: 'warning', title: 'Aelia exchange rates are old', message, actionUrl: '/settings/accounting?tab=fx-rates' })
   } catch (e) {
-    // The rates are stored: a warning that cannot be written must not turn the refresh into a failure.
+    // The read is already dealt with: a warning that cannot be written must not turn the refresh into a failure.
     console.error('[fx-refresh] could not warn about old Aelia rates:', e)
   }
 }
