@@ -4,5 +4,6 @@
 - Retry Accounting also books the missing stock of a refund left in that state by an earlier build and still waiting. If the warehouse has restocked the returned goods in the meantime, they are not booked twice.
 - A refund that was already released without its stock is not repaired automatically. The accounting invariant report now lists it as `refund_return_stock_not_booked`.
 - Booking a refund's returned stock no longer deadlocks against a dispatch or transfer from the same warehouse.
-- Goods the warehouse restocks between the refund being saved and its stock being booked are not booked twice.
+- Goods the warehouse restocks between the refund being saved and its stock being booked are not booked twice. If only part of them has arrived, the stock and reversals are held (the credit note can still be queued) until the rest arrives and Retry Accounting succeeds. Goods restocked before the refund are treated as before, including the known double count when returns in transit is off.
+- A Retry Accounting run while a refund is still being recorded no longer books its stock a second time.
 - A WooCommerce refund sync and a hand-recorded parked refund now say when the returned goods are not in stock yet, instead of reporting them as restocked.

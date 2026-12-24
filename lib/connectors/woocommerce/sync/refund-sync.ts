@@ -49,9 +49,10 @@ export async function resolveReturnReasonId(
 }
 
 /** What the `refund_synced` activity says about stock: what actually happened, not what the sync hoped for. */
-export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean, returnStock?: { bookedUnits: number; notBooked: boolean }): string {
+export function refundSyncedNote(hasQtyRefund: boolean, hasReturnWarehouse: boolean, returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true }): string {
   if (!hasQtyRefund) return '(monetary only)'
   if (!hasReturnWarehouse) return '(with returned quantity; NO default return warehouse is set, so nothing was restocked and no cost of goods sold was reversed)'
+  if (returnStock?.refusedForArrivals) return '(with returned quantity; this refund did NOT book the returned goods: returned units of the order were restocked after it was recorded, so see the warning before adding any stock)'
   if (returnStock?.notBooked) return '(with returned quantity; the returned goods are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order)'
   if (!returnStock) return '(with returned quantity; check the order for the stock it booked)'
   return returnStock.bookedUnits > 0

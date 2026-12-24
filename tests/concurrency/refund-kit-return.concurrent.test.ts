@@ -544,7 +544,7 @@ for (const recorded of [false, true]) {
       const retried = await retryOf(s, refundId)
       assert.equal(retried.success, false)
       assert.match(retried.success ? '' : retried.error, /count them twice/)
-      assert.match(retried.success ? '' : retried.error, /until an administrator clears it: there is no screen for that/)
+      assert.match(retried.success ? '' : retried.error, /the credit note can still be\)\. Retrying succeeds once the rest/)
       assert.deepEqual(await arrivedOnly(s), before)
     })
   })
@@ -569,10 +569,12 @@ async function pausingStaging(s: Scenario, ms: number, body: (paused: () => Prom
   }
 }
 
+// Guards for the restock now made inside staging: a build that restocks in the refund's creation transaction cannot deadlock here, so these
+// pass there too. On this build, without the stock rows locked before the cost layers, they deadlock.
 // The deadlock detector runs after one second: the shorter pause makes the dispatch its victim without the lock order, the longer one the refund.
 for (const ms of [500, 1600]) {
   for (const path of ['first attempt', 'retry'] as const) {
-    test(`a dispatch from the return warehouse during a refund's ${path} (${ms} ms in staging) waits for it: both succeed`, { skip }, async () => {
+    test(`guard: a dispatch from the return warehouse during a refund's ${path} (${ms} ms in staging) waits for it: both succeed`, { skip }, async () => {
       await withOrder({ spare: 5, returnToMain: true }, async (s) => {
         const ship = await s.packedOrder(s.c1)
         const retryId = path === 'retry' ? await s.refundFailingStaging([kitItem(s, KITS)]) : null
@@ -624,11 +626,114 @@ for (const all of [true, false]) {
       } else {
         assert.match(result.accountingWarning ?? '', /count them twice/)
         assert.equal(result.returnStockNotBooked, true)
+        assert.equal(result.returnStockRefusedForArrivals, true)
         assert.deepEqual(result.accountingSyncs, [])
       }
     })
   })
 }
+
+// Units the warehouse restocked BEFORE the refund was recorded: the refund decided about them then. With returns in transit off it restocks
+// its own units all the same (the documented double count), and nothing is held or refused afterwards.
+for (const full of [false, true]) {
+  for (const path of ['first attempt', 'retry'] as const) {
+    test(`${full ? 'every unit' : 'one unit'} restocked before the refund does not hold its ${path}: booked as without that arrival, order not blocked`, { skip }, async () => {
+      await withOrder({}, async (s) => {
+        await arrive(s, s.c1, full ? 3 : 1)
+        if (full) await arrive(s, s.c2, 6)
+        if (path === 'retry') {
+          const refundId = await s.refundFailingStaging([kitItem(s, KITS)])
+          const retried = await retryOf(s, refundId)
+          assert.equal(retried.success, true, retried.success ? '' : retried.error)
+          await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: false } })
+        } else {
+          const result = await s.refund([kitItem(s, 2)])
+          assert.equal(result.returnStockNotBooked, false)
+          await s.db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
+          await s.refund([kitItem(s, 1)])
+        }
+        assert.deepEqual((await arrivedOnly(s)).map(([moved]) => moved), full ? [6, 12] : [4, 6])
+        assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refund: { orderId: s.orderId } } }), 0)
+      })
+    })
+  }
+}
+
+test('an arrival from before the refund is left alone while the ones scanned in after it are adopted by the retry', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await arrive(s, s.c1, 1)
+    const refundId = await s.refundFailingStaging([kitItem(s, 1)])
+    await arrive(s, s.c1, 1)
+    await arrive(s, s.c2, 2)
+    const later = await s.db.wmsReturnsInbox.findMany({ where: { orderId: s.orderId }, orderBy: { createdAt: 'asc' }, select: { id: true } })
+    const retried = await retryOf(s, refundId)
+    assert.equal(retried.success, true, retried.success ? '' : retried.error)
+    assert.deepEqual(await arrivedOnly(s), [[2, 2], [2, 2]])
+    const adopted = await s.db.salesOrderRefundInboxAdoption.findMany({ where: { refundId }, select: { inboxId: true } })
+    assert.deepEqual(adopted.map((a) => a.inboxId).sort(), later.slice(1).map((inbox) => inbox.id).sort())
+  })
+})
+
+test('with returns in transit on, a refund still adopts at creation what the warehouse restocked before it', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.db.setting.update({ where: { key: SWITCH }, data: { value: 'true' } })
+    await arrive(s, s.c1, 3)
+    await arrive(s, s.c2, 6)
+    const result = await s.refund([kitItem(s, KITS)])
+    assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
+    assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refundId: result.createdRefund.id } }), 2)
+  })
+})
+
+for (const scanned of [false, true]) {
+  test(`a retry that runs between the refund and its first staging${scanned ? ', after the goods were scanned in,' : ''} books once: the first attempt stops`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      const client = beforeStaging(s, async () => {
+        if (scanned) {
+          await arrive(s, s.c1, 3)
+          await arrive(s, s.c2, 6)
+        }
+        const { id } = await s.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+        const retried = await retryOf(s, id)
+        assert.equal(retried.success, true, retried.success ? '' : retried.error)
+      })
+      const result = await s.request([kitItem(s, KITS)], accountingSettings, false, client)
+      assert.equal(result.success, true, result.success ? '' : result.error)
+      if (!result.success) return
+      assert.equal(result.stagedElsewhere, true)
+      assert.equal(result.accountingWarning, undefined)
+      assert.deepEqual(result.accountingSyncs, [])
+      assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
+    })
+  })
+}
+
+test('a retry that starts while the first staging is under way waits for it and does not stage the refund again', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    // One row per time staging writes a refund line's cost snapshot.
+    await s.db.$executeRawUnsafe('CREATE TABLE test_staging_writes (n int)')
+    await s.db.$executeRawUnsafe('CREATE OR REPLACE FUNCTION test_count_staging() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO test_staging_writes VALUES (1); RETURN NEW; END $$')
+    await s.db.$executeRawUnsafe('CREATE TRIGGER test_count_staging AFTER UPDATE OF "costLayerSnapshot" ON sales_order_refund_lines FOR EACH ROW EXECUTE FUNCTION test_count_staging()')
+    try {
+      await pausingStaging(s, 800, async (paused) => {
+        const first = s.request([kitItem(s, KITS)])
+        await paused()
+        const { id } = await s.db.salesOrderRefund.findFirstOrThrow({ where: { orderId: s.orderId }, select: { id: true } })
+        const [refunded, retried] = await Promise.all([first, retryOf(s, id)])
+        assert.equal(refunded.success, true)
+        assert.equal(retried.success, true, retried.success ? '' : retried.error)
+      })
+      const writes = await s.db.$queryRaw<Array<{ n: number }>>`SELECT count(*)::int AS n FROM test_staging_writes`
+      assert.equal(writes[0].n, 1, 'staged once')
+    } finally {
+      await s.db.$executeRawUnsafe('DROP TRIGGER test_count_staging ON sales_order_refund_lines')
+      await s.db.$executeRawUnsafe('DROP FUNCTION test_count_staging()')
+      await s.db.$executeRawUnsafe('DROP TABLE test_staging_writes')
+    }
+    assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
+    assert.equal(await s.db.stockMovement.count({ where: { productId: { in: [s.c1, s.c2] }, type: 'RETURN_INBOUND' } }), 2)
+  })
+})
 
 test('the invariants report only what can be proved: shipped stock, on a refund newer than the movements retention kept', { skip }, async () => {
   await withOrder({}, async (s) => {

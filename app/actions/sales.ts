@@ -3987,9 +3987,9 @@ export async function createRefund(
   success: boolean
   error?: string
   warning?: string
+  /** Stock this refund booked itself, and whether it was NOT booked (the goods are then not in stock), with `refusedForArrivals` when a retry alone will not book it. Absent on a replay. */
+  returnStock?: { bookedUnits: number; notBooked: boolean; refusedForArrivals?: true }
   /** The NET the server recorded (sum of the refund's lines in the order currency, discount reversal included), for the dialog to compare with its preview. */
-  /** Stock this refund booked itself, and whether booking it FAILED (the goods are then not in stock). Absent on a replay. */
-  returnStock?: { bookedUnits: number; notBooked: boolean }
   recordedNetForeign?: number
   conflict?: RefundCreationConflict
   quarantine?: true
@@ -4345,7 +4345,8 @@ export async function createRefund(
     // reached the queue - and this call would erase it together with `accountingRetrySyncs`, the only record
     // of the reversal, while `allocatedReliefAmount` stood. The refund's own retry replays the recorded syncs
     // and is what clears it; a replay discharges nothing it did not hand off.
-    if (!accountingWarning && !refundResult.replayed && handOffSettlement) {
+    // Nor where a retry staged this refund first: that retry hands off what it staged and discharges the flag itself.
+    if (!accountingWarning && !refundResult.replayed && !refundResult.stagedElsewhere && handOffSettlement) {
       const discharge = await clearRefundAccountingRetryState(refundResult.createdRefund.id, handOffSettlement)
       if (!discharge.discharged) {
         // The flag stays set (nothing was discharged); say so on the row and in the result.
@@ -4445,8 +4446,14 @@ export async function createRefund(
     return {
       success: true,
       warning: [accountingWarning, exchangeWarning].filter(Boolean).join('; ') || undefined,
-      // What happened to the goods, for callers that report it. Absent for a replay, which booked nothing itself and does not know.
-      ...(refundResult.replayed ? {} : { returnStock: { bookedUnits: refundResult.returnedRows.reduce((sum, row) => sum + Number(row.qty), 0), notBooked: refundResult.returnStockNotBooked === true } }),
+      // What happened to the goods, for callers that report it. Absent for a replay (or where a retry booked them), which does not know.
+      ...(refundResult.replayed || refundResult.stagedElsewhere ? {} : {
+        returnStock: {
+          bookedUnits: refundResult.returnedRows.reduce((sum, row) => sum + Number(row.qty), 0),
+          notBooked: refundResult.returnStockNotBooked === true,
+          ...(refundResult.returnStockRefusedForArrivals ? { refusedForArrivals: true as const } : {}),
+        },
+      }),
       recordedNetForeign: Math.round(refundResult.createdRefundLines.reduce((sum, line) => sum + line.totalForeign, 0) * 10000) / 10000,
       ...(exchangeDone ? { exchange: { lineCount: exchangeDone.lineCount, replacementGrossForeign: exchangeDone.replacementGross } } : {}),
     }
