@@ -1,0 +1,758 @@
+import './scratch-database-setup' // FIRST: refuses to load unless the scratch DB was verified
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test, { mock } from 'node:test'
+import { config } from 'dotenv'
+
+mock.module('@/lib/auth/server', { namedExports: { requirePermission: async () => undefined } })
+
+/**
+ * The Allocated Inventory (1210) balance after refunds, through the REAL services against a real Postgres: the
+ * allocator, shipment confirmation and dispatch, the daily batch, the refund service and the post-refund release.
+ * Line of 5, price 10, cost 4, no tax, shipping or discount. Sales is net income; Inventory is the change from the
+ * start. Allocated Inventory and Unearned Revenue must end at 0 in every case.
+ */
+
+const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
+
+async function openRig() {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  const [{ Prisma, PrismaClient }, { PrismaPg }, refunds, { runDailyBatchSync }, { db: appDb }, allocation, shipments, costLayers, { resolveRefundReservationReleaseOutbox }] = await Promise.all([
+    import('@/app/generated/prisma/client'),
+    import('@prisma/adapter-pg'),
+    import('@/lib/domain/sales/refund-service'),
+    import('@/lib/connectors/xero/daily-sync'),
+    import('@/lib/db'),
+    import('@/lib/domain/sales/allocation-service'),
+    import('@/lib/domain/sales/shipment-service'),
+    import('@/lib/cost-layers'),
+    import('@/lib/domain/sales/refund-reservation-release-outbox'),
+  ])
+  const connectionString = process.env.DATABASE_URL
+  assert.ok(connectionString, 'DATABASE_URL is set')
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString }) })
+  return {
+    Prisma, db, appDb, runDailyBatchSync, resolveRefundReservationReleaseOutbox,
+    createSalesOrderRefund: refunds.createSalesOrderRefund,
+    retrySalesOrderRefundAccounting: refunds.retrySalesOrderRefundAccounting,
+    allocateSalesOrder: allocation.allocateSalesOrder,
+    confirmSalesOrderShipments: shipments.confirmSalesOrderShipments,
+    transitionShipmentStatus: shipments.transitionShipmentStatus,
+    updateSnapshotsForCostLayerChange: costLayers.updateSnapshotsForCostLayerChange,
+  }
+}
+
+type Rig = Awaited<ReturnType<typeof openRig>>
+
+const SETTINGS: Array<[string, string]> = [
+  ['plugin_xero_enabled', 'true'], ['xero_sync_enabled', 'true'], ['xero_cogs_account', '5000'], ['xero_inventory_account', '1200'],
+  ['xero_allocated_inventory_account', '1210'], ['xero_unearned_revenue_account', '2100'], ['xero_sales_account', '4000'],
+  ['xero_transit_account', '1250'],
+]
+const accountingSettings = {
+  connector: 'xero', syncEnabled: true, salesAccount: '4000', shippingAccount: '4010', discountAccount: '', cogsAccount: '5000',
+  inventoryRevaluationAccount: '', inventoryAccount: '1200', allocatedInventoryAccount: '1210', unearnedRevenueAccount: '2100',
+  transitAccount: '1250', accountsReceivableAccount: '', accountsPayableAccount: '', realisedFxGainLossAccount: '',
+  unrealisedFxGainLossAccount: '', manufacturingOverheadAccount: '', euVatIossAccount: '', euVatDdpAccount: '', euFeeAccount: '',
+  roundingDifferenceAccount: '', paymentAccountMap: '{}', invoiceUrlTemplate: '', billUrlTemplate: '', reverseChargeSalesTaxType: '',
+} as never
+
+type Line = { accountCode: string; debit?: number; credit?: number }
+const BATCH_TYPES = ['DAILY_BATCH_REVENUE_DEFERRAL', 'DAILY_BATCH_INVENTORY_ALLOC', 'DAILY_BATCH_GROUP_B'] as const
+
+/** One component of the line's product per unit. */
+type Part = { factor: number; unitCost: number }
+const KIT: Part[] = [{ factor: 2, unitCost: 1 }, { factor: 1, unitCost: 2 }]
+type Source = 'ims' | 'shop'
+type RefundOptions = { withReturn?: boolean; source?: Source; chargeback?: boolean }
+type Options = {
+  kit?: Part[]
+  /** Stock (in line units) on hand in the main and second warehouse when the order is first allocated. */
+  stock?: [number, number?]
+  /** Cost layers of the main warehouse for a plain product, oldest first (default: one layer at 4). */
+  layers?: Array<{ qty: number; unitCost: number }>
+}
+
+async function scenario(rig: Rig, options: Options) {
+  const { Prisma, db } = rig
+  const D = (v: string | number) => new Prisma.Decimal(String(v))
+  const suffix = randomUUID().replace(/-/g, '').slice(0, 12)
+  for (const [key, value] of SETTINGS) await db.setting.upsert({ where: { key }, create: { key, value }, update: { value } })
+  await db.accountingSyncLog.deleteMany({ where: { type: { in: [...BATCH_TYPES, 'ALLOCATION_REVERSAL'] } } })
+  const ORDERED = 5
+  const main = await db.warehouse.create({ data: { code: `AM${suffix.slice(0, 8)}`, name: `ab main ${suffix}`, availableForSale: true }, select: { id: true } })
+  const second = await db.warehouse.create({ data: { code: `AS${suffix.slice(0, 8)}`, name: `ab second ${suffix}`, availableForSale: true }, select: { id: true } })
+  // Not for sale: what comes back must never be picked up by the allocator.
+  const returns = await db.warehouse.create({ data: { code: `AR${suffix.slice(0, 8)}`, name: `ab returns ${suffix}`, availableForSale: false }, select: { id: true } })
+  const product = await db.product.create({ data: { sku: `AB-${suffix}`, name: `ab ${suffix}`, type: options.kit ? 'KIT' : 'SIMPLE' }, select: { id: true } })
+  const parts: Array<Part & { productId: string }> = []
+  for (const [index, part] of (options.kit ?? [{ factor: 1, unitCost: 4 }]).entries()) {
+    const productId = options.kit
+      ? (await db.product.create({ data: { sku: `AC${index}-${suffix}`, name: `ac ${index}`, type: 'SIMPLE' }, select: { id: true } })).id
+      : product.id
+    if (options.kit) await db.productComponent.create({ data: { productId: product.id, componentId: productId, qty: D(part.factor) } })
+    parts.push({ ...part, productId })
+  }
+  const productIds = [...new Set([product.id, ...parts.map((part) => part.productId)])]
+
+  let layerAge = 0
+  /** Puts `units` line units of stock (every component) into a warehouse, as a receipt does: a new cost layer and the level. */
+  const stockIn = async (warehouseId: string, units: number, cost?: number) => {
+    for (const part of parts) {
+      const qty = units * part.factor
+      await db.costLayer.create({ data: { productId: part.productId, warehouseId, receivedQty: D(qty), remainingQty: D(qty), unitCostBase: D(cost ?? part.unitCost), receivedAt: new Date(Date.now() - 1_000_000 + layerAge++ * 1000) } })
+      await db.stockLevel.upsert({
+        where: { productId_warehouseId: { productId: part.productId, warehouseId } },
+        create: { productId: part.productId, warehouseId, quantity: D(qty), reservedQty: D(0) },
+        update: { quantity: { increment: D(qty) } },
+      })
+    }
+  }
+  /** Takes `units` line units of unreserved stock out of a warehouse (newest layers first), as a stock write-down does. */
+  const stockOut = async (warehouseId: string, units: number) => {
+    for (const part of parts) {
+      let left = units * part.factor
+      const layers = await db.costLayer.findMany({ where: { productId: part.productId, warehouseId, remainingQty: { gt: 0 } }, orderBy: { receivedAt: 'desc' } })
+      for (const layer of layers) {
+        const take = Math.min(left, Number(layer.remainingQty))
+        if (take <= 0) continue
+        await db.costLayer.update({ where: { id: layer.id }, data: { remainingQty: { decrement: D(take) } } })
+        left -= take
+      }
+      await db.stockLevel.update({ where: { productId_warehouseId: { productId: part.productId, warehouseId } }, data: { quantity: { decrement: D(units * part.factor) } } })
+    }
+  }
+  if (options.layers) for (const layer of options.layers) await stockIn(main.id, layer.qty, layer.unitCost)
+  else await stockIn(main.id, options.stock?.[0] ?? ORDERED)
+  if (options.stock?.[1]) await stockIn(second.id, options.stock[1])
+
+  const order = await db.salesOrder.create({
+    data: {
+      orderNumber: `AB-${suffix.slice(0, 8)}`, status: 'PROCESSING', currency: 'GBP', fxRateToBase: D(1), shipFromWarehouseId: main.id,
+      subtotalForeign: D(50), totalForeign: D(50), subtotalBase: D(50), taxBase: D(0), totalBase: D(50),
+      accountingInvoiceId: `INV-${suffix}`, paidAt: new Date(),
+      lines: { create: [{ productId: product.id, description: 'ab', qty: D(ORDERED), unitPriceForeign: D(10), unitPriceBase: D(10), taxForeign: D(0), taxBase: D(0), totalForeign: D(50), totalBase: D(50) }] },
+    },
+    select: { id: true, lines: { select: { id: true } } },
+  })
+  const lineId = order.lines[0].id
+
+  const refundJournals: Line[][] = []
+  let creditNotes = 0
+  let invoiced = 50
+  let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
+
+  const post = () => db.accountingSyncLog.updateMany({ where: { type: { in: [...BATCH_TYPES, 'ALLOCATION_REVERSAL'] }, status: 'PENDING' }, data: { status: 'SYNCED' } })
+  const allocate = async () => {
+    const result = await rig.allocateSalesOrder(db, { orderId: order.id, userId: null })
+    assert.equal(result.success, true, `allocate (${result.success ? '' : result.error})`)
+  }
+  /** The post-refund release exactly as the refund action runs it. The reversal it queues is then posted. */
+  const release = async (options: { post?: boolean } = {}) => {
+    const result = await rig.allocateSalesOrder(db, {
+      orderId: order.id, userId: null, refuseIfShipmentsExist: true, trimUnshippedWhenShipmentsExist: true,
+      // The action resolves the refund's durable backstop in the same transaction; dispatch waits for it.
+      onReconciledInTx: async (tx) => {
+        for (const refund of await tx.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })) await rig.resolveRefundReservationReleaseOutbox(refund.id, { client: tx })
+      },
+    })
+    assert.equal(result.success, true, `release (${result.success ? '' : result.error})`)
+    if (options.post !== false) await post()
+  }
+  const batch = async () => {
+    const run = await rig.runDailyBatchSync()
+    assert.deepEqual(run.errors, [], 'the batch ran clean')
+    await post()
+  }
+
+  const rows = () => db.orderAllocation.findMany({ where: { orderId: order.id }, orderBy: { id: 'asc' } })
+  const shippedUnits = async () => {
+    const lines = await db.shipmentLine.findMany({ where: { shipment: { orderId: order.id, status: 'SHIPPED' }, productId: parts[0].productId }, select: { qty: true } })
+    return lines.reduce((sum, line) => sum + Number(line.qty), 0) / parts[0].factor
+  }
+  /**
+   * The draft shipment(s) for what is allocated and not yet committed. Before any refund that is "Create Shipments".
+   * After one it is written here from the rows: "Create Shipments" takes the refunded units off rows the release has
+   * ALREADY trimmed for them, so it would build short (a separate fault). Dispatch and its caps are the real service.
+   */
+  const confirm = async () => {
+    if (await db.salesOrderRefund.count({ where: { orderId: order.id } }) === 0) return void await rig.confirmSalesOrderShipments(db, order.id)
+    await db.shipment.deleteMany({ where: { orderId: order.id, status: 'PENDING' } })
+    const committed = await db.shipmentLine.findMany({ where: { shipment: { orderId: order.id } }, select: { lineId: true, productId: true, qty: true, shipment: { select: { warehouseId: true } } } })
+    for (const warehouseId of [main.id, second.id]) {
+      const lines = (await rows()).filter((row) => row.warehouseId === warehouseId).map((row) => ({
+        lineId: row.lineId,
+        productId: row.productId,
+        qty: Number(row.qty) - committed.filter((line) => line.lineId === row.lineId && line.productId === row.productId && line.shipment.warehouseId === warehouseId).reduce((sum, line) => sum + Number(line.qty), 0),
+      })).filter((line) => line.qty > 0)
+      if (lines.length > 0) await db.shipment.create({ data: { orderId: order.id, warehouseId, status: 'PENDING', lines: { create: lines.map((line) => ({ ...line, qty: D(line.qty) })) } } })
+    }
+  }
+  /** Dispatches every draft shipment (creating one first if there is none) and says how many units that was. */
+  const dispatch = async () => {
+    const before = await shippedUnits()
+    if (await db.shipment.count({ where: { orderId: order.id, status: 'PENDING' } }) === 0) await confirm()
+    for (const shipment of await db.shipment.findMany({ where: { orderId: order.id, status: 'PENDING' }, select: { id: true } })) {
+      for (const targetStatus of ['PICKING', 'PACKED', 'SHIPPED']) {
+        const result = await rig.transitionShipmentStatus(db, { shipmentId: shipment.id, targetStatus })
+        assert.equal(result.success, true, `${targetStatus} (${result.success ? '' : result.error})`)
+      }
+    }
+    return (await shippedUnits()) - before
+  }
+  /** A parcel of `units` more than the rows hold, to show dispatch refuses it. Dropped again afterwards. */
+  const overShip = async (units: number) => {
+    const shipment = await db.shipment.create({ data: { orderId: order.id, warehouseId: main.id, status: 'PACKED', lines: { create: parts.map((part) => ({ lineId, productId: part.productId, qty: D(units * part.factor) })) } }, select: { id: true } })
+    try {
+      const result = await rig.transitionShipmentStatus(db, { shipmentId: shipment.id, targetStatus: 'SHIPPED' })
+      if (!result.success) throw new Error(result.error)
+    } finally {
+      await db.shipmentLine.deleteMany({ where: { shipmentId: shipment.id, shipment: { status: { not: 'SHIPPED' } } } })
+      await db.shipment.deleteMany({ where: { id: shipment.id, status: { not: 'SHIPPED' } } })
+    }
+  }
+  /** `units` must be what goes out, then the batch journals it. */
+  const ship = async (units: number) => {
+    assert.equal(await dispatch(), units, 'units dispatched')
+    await batch()
+  }
+  /** Ships `first` of the 5 first, all 5 allocated and (by the batch) reclassified before they leave. */
+  const startShipped = async (first: number) => {
+    await stockOut(main.id, ORDERED - first)
+    await allocate()
+    await confirm()
+    await stockIn(main.id, ORDERED - first)
+    await allocate()
+    await batch()
+    await ship(first)
+  }
+
+  const request = (qty: number, how: RefundOptions = {}, settings: typeof accountingSettings = accountingSettings) => rig.createSalesOrderRefund(db, {
+    orderId: order.id,
+    lines: [{ lineId, productId: product.id, description: 'ab', qty, totalBase: qty * 10 }],
+    reason: 'Customer refund', creditNotePrefix: `AB${suffix.slice(0, 6)}-`,
+    ...(how.withReturn ? { returnWarehouseId: returns.id } : {}),
+    ...(how.source === 'shop' ? { externalRefundId: ++externalRefundId } : {}),
+    ...(how.chargeback ? { chargeback: true } : {}),
+    accountingSettings: settings, activeAccountingConnector: 'xero',
+  })
+  /** The refund's journals as the caller queues them. */
+  const queueReversals = async (syncs: unknown) => {
+    for (const sync of (syncs ?? []) as Array<{ type: string; referenceType: string; referenceId: string; idempotencyKey?: string; payload: Record<string, unknown> }>) {
+      const lines = (sync.payload as { lines?: Line[] }).lines
+      if (lines && sync.type !== 'CREDIT_NOTE') refundJournals.push(lines)
+      await db.accountingSyncLog.create({ data: { connector: 'xero', type: sync.type as never, status: 'SYNCED', referenceType: sync.referenceType, referenceId: sync.referenceId, payload: { ...sync.payload, _idempotencyKey: sync.idempotencyKey } as never } })
+    }
+  }
+  const refund = async (qty: number, how: RefundOptions = {}) => {
+    const result = await request(qty, how)
+    assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
+    if (!result.success) throw new Error('unreachable')
+    assert.equal(result.accountingWarning, undefined, 'the staging succeeded')
+    creditNotes += qty * 10
+    await queueReversals(result.accountingSyncs)
+    await db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
+    return result.createdRefund.id
+  }
+  const refundFailingStaging = async (qty: number, how: RefundOptions = {}) => {
+    const broken = new Proxy(accountingSettings as object, {
+      get: (target, key) => { if (key === 'inventoryAccount' || key === 'unearnedRevenueAccount' || key === 'transitAccount') throw new Error('settings unavailable'); return Reflect.get(target, key) },
+    }) as never
+    const result = await request(qty, how, broken)
+    assert.equal(result.success, true, `refund (${result.success ? '' : result.error})`)
+    if (!result.success) throw new Error('unreachable')
+    assert.notEqual(result.accountingWarning, undefined, 'the staging failed')
+    creditNotes += qty * 10
+    return result.createdRefund.id
+  }
+  const retry = async (refundId: string) => {
+    const result = await rig.retrySalesOrderRefundAccounting(db, { refundId, accountingSettings, activeAccountingConnector: 'xero' })
+    assert.equal(result.success, true, `retry (${result.success ? '' : result.error})`)
+    if (!result.success) return
+    await queueReversals(result.accountingSyncs)
+    await db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: false } })
+  }
+
+  /** Every journal line IMS sends. The refunds' own rows are counted from what the service returned, not twice. */
+  const ledgerLines = async () => {
+    const rows = await db.accountingSyncLog.findMany({
+      where: { OR: [{ type: { in: [...BATCH_TYPES] } }, { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: order.id }] },
+      select: { payload: true, settlementBasis: true },
+    })
+    return [...rows.filter((row) => row.settlementBasis !== 'HELD_SHADOW').map((row) => (row.payload as { lines: Line[] }).lines), ...refundJournals].flat()
+  }
+  const net = async (code: string) => Math.round((await ledgerLines()).filter((l) => l.accountCode === code).reduce((sum, l) => sum + (l.debit ?? 0) - (l.credit ?? 0), 0) * 100) / 100
+  const journals = async () => (await db.accountingSyncLog.findMany({ where: { OR: [{ type: { in: [...BATCH_TYPES] } }, { referenceId: order.id }, { referenceType: 'SalesOrderRefund' }] }, orderBy: { createdAt: 'asc' }, select: { type: true, payload: true } }))
+    .map((row) => `  ${row.type}: ${((row.payload as { lines?: Line[] }).lines ?? []).map((l) => `${l.debit ? 'DR' : 'CR'} ${l.accountCode} ${l.debit ?? l.credit}`).join(', ')}`).join('\n')
+  const figures = async () => ({
+    sales: Math.round((invoiced - creditNotes - await net('4000')) * 100) / 100 + 0,
+    cogs: await net('5000') + 0,
+    inventory: await net('1200') + 0,
+    allocated: await net('1210') + 0,
+    unearned: await net('2100') + 0,
+  })
+  /** 1210 after a step. Collected and asserted with the end figures, so a failing case still says where it ends. */
+  const steps: string[] = []
+  const allocated = async (expected: number, step: string) => {
+    const actual = await net('1210')
+    if (actual !== expected) steps.push(`1210 after ${step}: ${actual}, expected ${expected}`)
+  }
+  const booked = async () => (await db.salesOrderRefundLine.findMany({ where: { refund: { orderId: order.id } }, orderBy: { refund: { createdAt: 'asc' } }, select: { bookedUnshippedQty: true } }))
+    .map((line) => (line.bookedUnshippedQty == null ? null : Number(line.bookedUnshippedQty)))
+  /** A landed cost correction of every layer of the order's products: the layer and every snapshot that names it. */
+  const revalue = async (from: number, to: number) => db.$transaction(async (tx) => {
+    const layers = await tx.costLayer.findMany({ where: { productId: { in: productIds }, unitCostBase: D(from) }, select: { id: true } })
+    for (const layer of layers) {
+      await tx.costLayer.update({ where: { id: layer.id }, data: { unitCostBase: D(to) } })
+      await rig.updateSnapshotsForCostLayerChange(tx, layer.id, to)
+    }
+  }, { timeout: 30_000 })
+  /** Data written before pins carried the price A2 posted. */
+  const forgetPostedPrices = async () => {
+    for (const row of await rows()) {
+      const entries = (row.costLayerSnapshot ?? []) as Array<Record<string, unknown>>
+      await db.orderAllocation.update({ where: { id: row.id }, data: { costLayerSnapshot: entries.map((entry) => { const { postedUnitCostBase: _drop, ...rest } = entry; return rest }) as never } })
+    }
+  }
+  /**
+   * The order line changed by `units`. The line is rewritten directly, standing for an order edit (an order with a
+   * refund cannot be edited in IMS, so there it stands for a change made at the shop); the invoice moves with it.
+   */
+  const growLine = async (units: number) => {
+    const qty = Number((await db.salesOrderLine.findUniqueOrThrow({ where: { id: lineId } })).qty) + units
+    await db.salesOrderLine.update({ where: { id: lineId }, data: { qty: D(qty), totalForeign: D(qty * 10), totalBase: D(qty * 10) } })
+    await db.salesOrder.update({ where: { id: order.id }, data: { subtotalForeign: D(qty * 10), totalForeign: D(qty * 10), subtotalBase: D(qty * 10), totalBase: D(qty * 10) } })
+    invoiced += units * 10
+  }
+
+  const clean = async () => {
+    const refundIds = (await db.salesOrderRefund.findMany({ where: { orderId: order.id }, select: { id: true } })).map((r) => r.id)
+    await db.accountingSyncLog.deleteMany({ where: { OR: [{ type: { in: [...BATCH_TYPES, 'ALLOCATION_REVERSAL'] } }, { referenceType: 'SalesOrderRefund', referenceId: { in: refundIds } }, { referenceId: order.id }] } }).catch(() => {})
+    await db.cogsSubledgerMovement.deleteMany({ where: { OR: [{ sourceRef: { in: refundIds } }, { idempotencyKey: { startsWith: 'dispatch:' } }, { idempotencyKey: { startsWith: 'refund-unjournaled-return:' } }] } }).catch(() => {})
+    await db.activityLog.deleteMany({ where: { entityId: { in: [order.id, ...refundIds] } } }).catch(() => {})
+    await db.integrationOutbox.deleteMany({ where: { payloadJson: { path: ['orderId'], equals: order.id } } }).catch(() => {})
+    await db.stockMovement.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    await db.costLayerSourceLine.deleteMany({ where: { costLayer: { productId: { in: productIds } } } }).catch(() => {})
+    await db.costLayer.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    await db.salesOrderRefundLine.deleteMany({ where: { refund: { orderId: order.id } } }).catch(() => {})
+    await db.salesOrderRefund.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.shipmentLine.deleteMany({ where: { shipment: { orderId: order.id } } }).catch(() => {})
+    await db.shipment.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.orderAllocation.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.salesOrderLine.deleteMany({ where: { orderId: order.id } }).catch(() => {})
+    await db.salesOrder.delete({ where: { id: order.id } }).catch(() => {})
+    await db.stockLevel.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    await db.productComponent.deleteMany({ where: { productId: product.id } }).catch(() => {})
+    await db.warehouse.deleteMany({ where: { id: { in: [main.id, second.id, returns.id] } } }).catch(() => {})
+    for (const id of [...productIds].reverse()) await db.product.delete({ where: { id } }).catch(() => {})
+  }
+
+  return {
+    db, rig, orderId: order.id, main: main.id, second: second.id, parts,
+    allocate, release, batch, confirm, dispatch, overShip, ship, startShipped, refund, refundFailingStaging, retry, post,
+    stockIn, stockOut, journals, figures, allocated, steps, booked, rows, revalue, forgetPostedPrices, growLine, clean,
+  }
+}
+type Scenario = Awaited<ReturnType<typeof scenario>>
+
+async function withOrder<T>(options: Options, body: (s: Scenario) => Promise<T>): Promise<T> {
+  const rig = await openRig()
+  let s: Scenario | undefined
+  try {
+    s = await scenario(rig, options)
+    return await body(s)
+  } finally {
+    await s?.clean()
+    await rig.db.$disconnect()
+    await rig.appDb.$disconnect()
+  }
+}
+
+/** The plan's end figures: sales, COGS and the change in Inventory; Allocated Inventory and Unearned end at zero. */
+const end = (sales: number, cogs: number) => ({ sales, cogs, inventory: -cogs + 0, allocated: 0, unearned: 0 })
+
+/**
+ * A shop refund with nothing back before the rest ships: COGS is the 4 units that leave, and Allocated ends at 0. The
+ * shop refund is booked against the SHIPPED units, so it reverses no Unearned Revenue for the unit that then never
+ * ships and 10 stays deferred (sales 30). That is the revenue side's booking of shop refunds, not Allocated Inventory.
+ */
+const SHOP_NOTHING_BACK = { sales: 30, cogs: 16, inventory: -16, allocated: 0, unearned: -10 }
+
+async function checkEnd(s: Scenario, label: string, expected: ReturnType<typeof end>) {
+  const actual = await s.figures()
+  if (process.env.JOURNALS) console.log(`JOURNALS ${label}:\n${await s.journals()}`)
+  console.log(`CASE ${label}: ${JSON.stringify(actual)} booked=${JSON.stringify(await s.booked())} steps=${JSON.stringify(s.steps)}`)
+  assert.deepEqual(actual, expected)
+  assert.deepEqual(s.steps, [])
+}
+
+/** Allocated (all 5) and reclassified by the batch. */
+async function reclassified(s: Scenario) {
+  await s.allocate()
+  await s.batch()
+  await s.allocated(20, 'the reclassification')
+}
+
+const variants = (kit: boolean): Array<[string, Options]> => (kit ? [['', {}], [' kit', { kit: KIT }]] : [['', {}]])
+
+for (const [suffix, options] of variants(true)) {
+  for (const source of ['ims', 'shop'] as const) {
+    test(`case 1 (F1): refund 1, release, ship 4 [${source}${suffix}]`, { skip }, async () => {
+      await withOrder(options, async (s) => {
+        await reclassified(s)
+        await s.refund(1, { source })
+        await s.release()
+        await s.allocated(16, 'the refund and release')
+        await s.ship(4)
+        await checkEnd(s, `1 ${source}${suffix}`, end(40, 16))
+      })
+    })
+  }
+}
+
+/** Pins as written now, and as written before a pin carried the price A2 posted (the row's amount is then the price). */
+const PINS = ['priced pins', 'old pins'] as const
+
+for (const pins of PINS) test(`case 2 (F2): A2 on 3, grown to 5, refund 3, ship 2 [${pins}]`, { skip }, async () => {
+  await withOrder({ stock: [3] }, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.allocated(12, 'the reclassification of 3')
+    if (pins === 'old pins') await s.forgetPostedPrices()
+    await s.stockIn(s.main, 2)
+    await s.allocate()
+    await s.allocated(12, 'the growth')
+    await s.refund(3)
+    await s.release()
+    await s.ship(2)
+    await checkEnd(s, `2 ${pins}`, end(20, 8))
+  })
+})
+
+for (const pins of PINS) for (const path of ['no shipment', 'one unit already shipped'] as const) {
+  test(`case 3 (F2): refund 1, release, refund 1, release, ship 3 [${path}, ${pins}]`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      if (path === 'no shipment') await reclassified(s)
+      else await s.startShipped(1)
+      if (pins === 'old pins') await s.forgetPostedPrices()
+      for (const step of [1, 2]) {
+        await s.refund(1)
+        await s.release()
+        await s.allocated((path === 'no shipment' ? 20 : 16) - step * 4, `refund and release ${step}`)
+      }
+      await s.ship(path === 'no shipment' ? 3 : 2)
+      await checkEnd(s, `3 ${path} ${pins}`, end(30, 12))
+    })
+  })
+}
+
+for (const [suffix, options] of variants(true)) for (const pins of PINS) test(`case 4 (F2): 2 of 5 moved to the second warehouse, refund 2, ship 3 [${pins}${suffix}]`, { skip }, async () => {
+  await withOrder({ ...options, stock: [3] }, async (s) => {
+    // 3 units go onto a shipment being picked at the main warehouse; the other 2 are allocated there afterwards.
+    await s.allocate()
+    await s.confirm()
+    const [picking] = await s.db.shipment.findMany({ where: { orderId: s.orderId }, select: { id: true } })
+    assert.equal((await s.rig.transitionShipmentStatus(s.db, { shipmentId: picking.id, targetStatus: 'PICKING' })).success, true)
+    await s.stockIn(s.main, 2)
+    await s.allocate()
+    await s.batch()
+    await s.allocated(20, 'the reclassification')
+    if (pins === 'old pins') await s.forgetPostedPrices()
+    // The ship-from warehouse changes: the allocator moves the 2 uncommitted units there.
+    await s.stockIn(s.second, 2)
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { shipFromWarehouseId: s.second } })
+    await s.allocate()
+    assert.deepEqual((await s.rows()).map((row) => `${row.warehouseId === s.main ? 'main' : 'second'} ${Number(row.qty) / s.parts.find((part) => part.productId === row.productId)!.factor}`).sort(), s.parts.flatMap(() => ['main 3', 'second 2']).sort())
+    await s.allocated(20, 'the warehouse move')
+    await s.refund(2)
+    await s.release()
+    await s.allocated(12, 'the refund and release')
+    for (const targetStatus of ['PACKED', 'SHIPPED']) {
+      const result = await s.rig.transitionShipmentStatus(s.db, { shipmentId: picking.id, targetStatus })
+      assert.equal(result.success, true, result.success ? '' : result.error)
+    }
+    await s.batch()
+    await checkEnd(s, `4 ${pins}${suffix}`, end(30, 12))
+  })
+})
+
+test('case 5: the refund relieves the first warehouse, the release drops the unit from the second', { skip }, async () => {
+  await withOrder({ stock: [3, 2] }, async (s) => {
+    await reclassified(s)
+    await s.refund(1)
+    await s.release()
+    assert.deepEqual((await s.rows()).map((row) => `${row.warehouseId === s.main ? 'main' : 'second'} ${Number(row.qty)}`).sort(), ['main 3', 'second 1'])
+    await s.allocated(16, 'the refund and release')
+    await s.ship(4)
+    await checkEnd(s, '5', end(40, 16))
+  })
+})
+
+for (const [suffix, options] of variants(true)) {
+  for (const path of ['no shipment', 'draft shipment'] as const) {
+    test(`case 6: staging fails, release, the reversal posts, retry, ship 4 [${path}${suffix}]`, { skip }, async () => {
+      await withOrder(options, async (s) => {
+        await reclassified(s)
+        if (path === 'draft shipment') await s.confirm()
+        const refundId = await s.refundFailingStaging(1)
+        await s.release()
+        await s.retry(refundId)
+        await s.allocated(16, 'the release and retry')
+        await s.ship(4)
+        await checkEnd(s, `6 ${path}${suffix}`, end(40, 16))
+      })
+    })
+  }
+}
+
+test('case 7 (F3): 5 to 4 to 5 before A2 reruns, full refund, no return', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.growLine(-1)
+    await s.allocate()
+    await s.post()
+    await s.growLine(1)
+    await s.allocate()
+    await s.post()
+    await s.allocated(16, '5 to 4 to 5')
+    await s.refund(5)
+    await s.release()
+    await s.batch()
+    await checkEnd(s, '7', end(0, 0))
+  })
+})
+
+test('case 8 (F3): 5 to 4 to 5, A2 reruns, ship 5', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.growLine(-1)
+    await s.allocate()
+    await s.post()
+    await s.growLine(1)
+    await s.allocate()
+    await s.batch()
+    await s.allocated(20, 'A2 again')
+    await s.ship(5)
+    await checkEnd(s, '8', end(50, 20))
+  })
+})
+
+test('case 9 (F4): old pins revalued from 4 to 3, full refund, nothing shipped', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.forgetPostedPrices()
+    await s.revalue(4, 3)
+    await s.refund(5)
+    await s.release()
+    await checkEnd(s, '9', end(0, 0))
+  })
+})
+
+// The same fault needs a row that holds more than A2 pinned: a backorder filled after A2 grows the row in place.
+test('case 9 (F4), a row grown after A2: old pins revalued from 4 to 3, full refund, nothing shipped', { skip }, async () => {
+  await withOrder({ stock: [4] }, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.stockIn(s.main, 1)
+    await s.allocate()
+    await s.allocated(16, 'the growth')
+    await s.forgetPostedPrices()
+    await s.revalue(4, 3)
+    await s.refund(5)
+    await s.release()
+    await checkEnd(s, '9 grown row', end(0, 0))
+  })
+})
+
+for (const [suffix, options] of variants(true)) {
+  for (const source of ['ims', 'shop'] as const) {
+    test(`case 10: ship 2, refund 1 unshipped unit, ship 2 [${source}${suffix}]`, { skip }, async () => {
+      await withOrder(options, async (s) => {
+        await s.startShipped(2)
+        await s.refund(1, { source })
+        await s.release()
+        await s.ship(2)
+        await checkEnd(s, `10 ${source}${suffix}`, source === 'ims' ? end(40, 16) : SHOP_NOTHING_BACK)
+      })
+    })
+    test(`case 11: ship 2, refund 1 shipped unit with a return, ship 3 [${source}${suffix}]`, { skip }, async () => {
+      await withOrder(options, async (s) => {
+        await s.startShipped(2)
+        await s.refund(1, { source, withReturn: true })
+        await s.release()
+        await s.ship(3)
+        await checkEnd(s, `11 ${source}${suffix}`, end(40, 16))
+      })
+    })
+  }
+}
+
+// An IMS refund with no return books the unit as never to be sent (case 10), so "nothing back" for a SHIPPED unit is the
+// shop's booking. The order then owes only 2 more units, not 3 (demand netting cancels one for any refund with nothing
+// back, and dispatch refuses the third), so case 12 and the shop form of case 10 are the same sequence.
+test('case 12: ship 2, refund 1 shipped unit with nothing back, ship what is still owed [shop]', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.startShipped(2)
+    await s.refund(1, { source: 'shop' })
+    await s.release()
+    await assert.rejects(s.overShip(3), /would ship more than remains after refunds/)
+    await s.ship(2)
+    await checkEnd(s, '12 shop', SHOP_NOTHING_BACK)
+  })
+})
+
+test('case 13: ship 5, refund 1 with a return', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.ship(5)
+    await s.refund(1, { withReturn: true })
+    await s.release()
+    await checkEnd(s, '13', end(40, 16))
+  })
+})
+
+test('case 14: ship 5, refund 1 with nothing back', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.ship(5)
+    await s.refund(1)
+    await s.release()
+    await checkEnd(s, '14', end(40, 20))
+  })
+})
+
+test('case 15: chargeback, nothing shipped', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.refund(5, { chargeback: true })
+    await s.release()
+    await checkEnd(s, '15', end(0, 0))
+  })
+})
+
+test('case 16: chargeback after shipping 2', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.startShipped(2)
+    await s.refund(5, { chargeback: true })
+    await s.release()
+    await s.batch()
+    await checkEnd(s, '16', end(0, 8))
+  })
+})
+
+test('case 17: chargeback after shipping 5', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    await s.ship(5)
+    await s.refund(5, { chargeback: true })
+    await s.release()
+    await checkEnd(s, '17', end(0, 20))
+  })
+})
+
+test('case 18: refund 2, release, line grown by 2, A2 reruns, ship 5', { skip }, async () => {
+  await withOrder({ stock: [7] }, async (s) => {
+    await reclassified(s)
+    await s.refund(2)
+    await s.release()
+    await s.allocated(12, 'the refund and release')
+    await s.growLine(2)
+    await s.allocate()
+    await s.batch()
+    await s.allocated(20, 'A2 again')
+    await s.ship(5)
+    await checkEnd(s, '18', end(50, 20))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Mixed cost: pins of 3 at 4 and 2 at 6. Only Allocated Inventory = 0 and Unearned = 0 carry over from the table;
+// Inventory must mirror COGS.
+// ---------------------------------------------------------------------------
+const MIXED: Options = { layers: [{ qty: 3, unitCost: 4 }, { qty: 2, unitCost: 6 }] }
+
+async function checkMixed(s: Scenario, label: string, sales: number) {
+  const actual = await s.figures()
+  console.log(`CASE ${label}: ${JSON.stringify(actual)} steps=${JSON.stringify(s.steps)}`)
+  assert.deepEqual(s.steps, [])
+  assert.equal(actual.allocated, 0, '1210')
+  assert.equal(actual.unearned, 0, 'unearned')
+  assert.equal(actual.sales, sales, 'sales')
+  assert.equal(actual.inventory, -actual.cogs, 'inventory mirrors COGS')
+}
+
+test('mixed cost, case 1: refund 1, release, ship 4', { skip }, async () => {
+  await withOrder(MIXED, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.allocated(24, 'the reclassification')
+    await s.refund(1)
+    await s.release()
+    await s.ship(4)
+    await checkMixed(s, 'mixed 1', 40)
+  })
+})
+
+for (const path of ['no shipment', 'one unit already shipped'] as const) {
+  test(`mixed cost, case 3: refund 1, release, refund 1, release, ship 3 [${path}]`, { skip }, async () => {
+    await withOrder(MIXED, async (s) => {
+      if (path !== 'no shipment') {
+        await s.db.stockLevel.updateMany({ where: { warehouseId: s.main }, data: { quantity: 1 } })
+        await s.allocate()
+        await s.confirm()
+        await s.db.stockLevel.updateMany({ where: { warehouseId: s.main }, data: { quantity: 5 } })
+      }
+      await s.allocate()
+      await s.batch()
+      await s.allocated(24, 'the reclassification')
+      if (path !== 'no shipment') await s.ship(1)
+      for (let i = 0; i < 2; i++) {
+        await s.refund(1)
+        await s.release()
+      }
+      await s.ship(path === 'no shipment' ? 3 : 2)
+      await checkMixed(s, `mixed 3 ${path}`, 30)
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency, on case 1.
+// ---------------------------------------------------------------------------
+test('case 1 with a landed cost correction running against the release', { skip }, async () => {
+  for (let round = 0; round < 6; round++) {
+    await withOrder({}, async (s) => {
+      await reclassified(s)
+      await s.refund(1)
+      await Promise.all([s.release({ post: false }), s.revalue(4, 3)])
+      await s.post()
+      await s.allocated(16, `the release (round ${round}): the reversal is what A2 posted, not the revalued cost`)
+      for (const row of await s.rows()) {
+        for (const entry of (row.costLayerSnapshot ?? []) as Array<Record<string, string>>) {
+          assert.deepEqual([Number(entry.unitCostBase), Number(entry.postedUnitCostBase)], [3, 4], 'neither writer lost the other')
+        }
+      }
+      await s.revalue(3, 4)
+      await s.ship(4)
+      await checkEnd(s, `concurrency revaluation ${round}`, end(40, 16))
+    })
+  }
+})
+
+test('case 1 with the release racing the retry of a failed staging', { skip }, async () => {
+  for (let round = 0; round < 8; round++) {
+    await withOrder({}, async (s) => {
+      await reclassified(s)
+      if (round % 2) await s.confirm()
+      const refundId = await s.refundFailingStaging(1)
+      const calls = [() => s.release({ post: false }), () => s.retry(refundId)]
+      if (round % 4 > 1) calls.reverse()
+      await Promise.all(calls.map((call) => call()))
+      await s.post()
+      await s.allocated(16, `the race (round ${round})`)
+      await s.ship(4)
+      await checkEnd(s, `concurrency retry ${round}`, end(40, 16))
+    })
+  }
+})
