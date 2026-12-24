@@ -75,10 +75,14 @@ export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
   return { ...body, status: 'incomplete', reasons, totals }
 }
 
-export function computeQuote(input: QuoteInput, facts: QuoteFacts): Quote {
+/** The steps in their order, up to and including `through`: the gathering of the facts runs them this far to make a provider's request. */
+export function runSteps(input: QuoteInput, facts: QuoteFacts, through: QuoteStep = applyCredit): QuoteState {
   const reasons: IncompleteReason[] = []
   if (input.lines.length === 0) reasons.push('no_lines')
   if (!input.shipTo || destinationCountry(input.shipTo.country) === null) reasons.push('no_address') // here too: with every line refused no step reads the country
-  const state = STEPS.reduce((current, step) => step(current, input, facts), { ...emptyState(), reasons })
-  return finishQuote(input, state)
+  return STEPS.slice(0, STEPS.indexOf(through) + 1).reduce((current, step) => step(current, input, facts), { ...emptyState(), reasons })
+}
+
+export function computeQuote(input: QuoteInput, facts: QuoteFacts): Quote {
+  return finishQuote(input, runSteps(input, facts))
 }

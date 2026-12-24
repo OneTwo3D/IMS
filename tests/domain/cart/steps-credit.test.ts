@@ -123,8 +123,8 @@ test('a balance in a third currency is balance_unavailable', () => {
 })
 
 test('a balance failure is incomplete', () => {
-  refused({ facts: { balances: { ok: false, reason: 'timeout', code: 'woo_unreachable' } } }, 'balance_provider_failed', { reason: 'timeout', code: 'woo_unreachable' })
-  refused({ facts: { balances: { ok: false, reason: 'error', code: 'Ann, 1 Road' } } }, 'balance_provider_failed', { reason: 'error', code: 'other' })
+  refused({ facts: { balances: { ok: false, reason: 'timeout', code: 'woo_unreachable' } } }, 'provider_failed', { provider: 'balances', reason: 'timeout', code: 'woo_unreachable' })
+  refused({ facts: { balances: { ok: false, reason: 'error', code: 'Ann, 1 Road' } } }, 'provider_failed', { provider: 'balances', reason: 'error', code: 'other' })
   refused({}, 'balance_not_gathered')
 })
 
@@ -190,6 +190,6 @@ test('a balance that needs a rate that is missing is no_exchange_rate', () => {
 })
 
 test('a provider reason that is not known is not copied, and a missing code is said to be missing', () => {
-  refused({ facts: { balances: { ok: false, reason: 'secret text', code: 'x' } as never } }, 'balance_provider_failed', { reason: 'other', code: 'x' })
-  refused({ facts: { balances: { ok: false, reason: 'error' } as never } }, 'balance_provider_failed', { reason: 'error', code: 'missing' })
+  refused({ facts: { balances: { ok: false, reason: 'secret text', code: 'x' } as never } }, 'provider_failed', { provider: 'balances', reason: 'other', code: 'x' })
+  refused({ facts: { balances: { ok: false, reason: 'error' } as never } }, 'provider_failed', { provider: 'balances', reason: 'error', code: 'missing' })
 })

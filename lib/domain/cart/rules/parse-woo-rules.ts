@@ -42,7 +42,7 @@ export type RuleRefusal =
   | 'row' | 'rule_language' | 'max_discount_sum' | 'type unknown' | `type ${(typeof KNOWN_TYPES)[number]}`
   | 'filter' | 'condition' | 'condition_relationship' | 'unknown_product'
   | 'adjustment' | 'extra_adjustment' | 'apply_as_cart_rule' | 'operator' | 'range' | 'buy_x_get_y'
-  | 'exclusive_products' | 'same_cart_label' | 'date' | 'rules_unreadable' | 'maps_unreadable'
+  | 'exclusive_products' | 'same_cart_label' | 'date' | 'rules_unreadable' | 'maps_unreadable' | 'product_terms_unknown'
 
 const KNOWN_TYPES = [
   'wdr_simple_discount', 'wdr_bulk_discount', 'wdr_buy_x_get_y_discount', 'wdr_buy_x_get_x_discount', 'wdr_set_discount', 'wdr_cart_discount', 'wdr_free_shipping',

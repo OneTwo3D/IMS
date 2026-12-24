@@ -237,10 +237,8 @@ function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
   if (!facts.dutyConfig) return incomplete('duty_unavailable', 'duty_settings_not_gathered')
   if (typeof facts.dutyConfig.includeHandling !== 'boolean') return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'includeHandling' })
   if (!isAssignedIsoAlpha2(facts.dutyConfig.exportCountry)) return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'exportCountry' })
-  if (!facts.duty) return incomplete('duty_unavailable', 'duty_not_gathered')
-  if (!facts.duty.ok) {
-    return incomplete('duty_unavailable', 'duty_provider_failed', providerFailure(facts.duty))
-  }
+  if (!facts.duty || (!facts.duty.ok && facts.duty.reason === 'not_requested')) return incomplete('duty_unavailable', 'duty_not_gathered')
+  if (!facts.duty.ok) return incomplete('duty_unavailable', 'provider_failed', { provider: 'duty', ...providerFailure(facts.duty) })
   if (!isReadable(facts.duty.value, input.currency)) return incomplete('duty_unavailable', 'duty_answer_unreadable')
   return quotedFee(state, input, facts, facts.duty.value, eu)
 }
@@ -262,17 +260,20 @@ export const applyDutyAndFees: QuoteStep = (state, input, facts) => {
 
 // --- The request to the provider ---
 
+/** Whether the duty step would use a provider's answer: asked of the step itself, so that its condition is stated once. */
+export function needsDutyAnswer(state: QuoteState, input: QuoteInput, facts: QuoteFacts): boolean {
+  return applyDutyAndFees(state, input, { ...facts, duty: undefined }).trace.some((t) => t.step === 6 && t.code === 'duty_not_gathered')
+}
+
 /**
- * What the duty provider is asked, from the state after step 5, as the shop's plugin builds it. Null where no quote is needed or nothing true can be
- * asked: not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option, an option that includes duties, or
- * no duty settings, or an export country that is no ISO code. An origin country that is none is sent as unknown.
+ * What the duty provider is asked, from the state after step 5, as the shop's plugin builds it. Null where the duty step would not use an answer
+ * (`needsDutyAnswer`): not `eu_ddp` or an export delivered duty paid, no lines or a part of the basket only, no chosen option, an option that
+ * includes duties, duty or fee settings that are missing or unusable, or a fee rate that is missing. An origin country that is none is sent as unknown.
  */
 export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): DutyRequest | null {
   const { treatment, shipping } = state
   const settings = facts.dutyConfig
-  if (!input.shipTo || !treatment || !needsDutyQuote(treatment) || !shipping || !settings) return null
-  if (state.lines.length === 0 || isPartBasket(state) || includesDuties(state)) return null
-  if (!isAssignedIsoAlpha2(settings.exportCountry)) return null
+  if (!needsDutyAnswer(state, input, facts) || !input.shipTo || !treatment || !shipping || !settings) return null
 
   const lines: DutyRequest['lines'] = state.lines.map((line) => {
     const code = line.hsCodes.map((raw) => raw.replace(/\D/g, '')).find((digits) => digits !== '')

@@ -260,7 +260,9 @@ test('a rate without a country never applies to an export destination', () => {
     assert.deepEqual([picked.matched, picked.taxRateId], ['fallback', null], country)
   }
   for (const country of ['GB', 'IM', 'DE', 'MC']) {
-    assert.equal(pickDestinationRate({ productCategory: 'STANDARD', country, rates: [global] }).taxRateId, 'vat-any', country)
+    const zero = { ...global, rate: 0, taxCategory: 'ZERO' as const }
+    assert.equal(pickDestinationRate({ productCategory: 'ZERO', country, rates: [zero] }).taxRateId, 'vat-any', country)
+    assert.equal(pickDestinationRate({ productCategory: 'STANDARD', country, rates: [global] }).matched, 'fallback', country)
   }
 })
 
@@ -303,4 +305,53 @@ test('with no country or an unknown one, a rate without a country still applies;
   const pick = (country: string) => pickDestinationRate({ productCategory: 'STANDARD', country, rates: [global] }).taxRateId
   assert.deepEqual(['', 'ZZ'].map(pick), ['vat-any', 'vat-any'])
   assert.equal(pick('US'), null)
+})
+
+// --- Two rates for one country, and rates without a country ---
+
+const named = (countryCode: string, name: string, rate: number, over: Partial<TaxRateCandidate> = {}): TaxRateCandidate => ({ ...vat('GB', rate), id: name, name, countryCode, ...over })
+const chosen = (rates: TaxRateCandidate[], country: string, productCategory: TaxRateCandidate['taxCategory'] = 'STANDARD') =>
+  pickDestinationRate({ productCategory, country, rates })
+
+const ES = [named('es', 'CI VAT', 0), named('es', 'ES VAT', 0.21)]
+const PT = [named('pt', 'PT VAT', 0.23), named('pt', 'PT-30 VAT', 0.22)]
+
+test('mainland Spain takes 21% and Portugal 23% whatever the row order', () => {
+  for (const rates of [ES, [...ES].reverse()]) assert.equal(chosen(rates, 'ES').taxRateId, 'ES VAT')
+  for (const rates of [PT, [...PT].reverse()]) assert.equal(chosen(rates, 'PT').taxRateId, 'PT VAT')
+})
+
+test('two rates that differ with none, or two, named for the country are not known', () => {
+  for (const rates of [[named('es', 'CI VAT', 0), named('es', 'Spain', 0.21)], [ES[1]!, { ...ES[1]!, id: 'again', rate: 0.1 }], [ES[1]!, named('es', 'es vat', 0.1, { name: 'ES VAT ' })].slice(0, 1).concat({ ...ES[1]!, id: 'b', rate: 0.1 })]) {
+    for (const list of [rates, [...rates].reverse()]) assert.equal(chosen(list, 'ES').matched, 'fallback')
+  }
+  const global = named('x', 'Taxes & Duties', 0, { countryCode: null, taxCategory: 'ZERO' })
+  assert.equal(chosen([global, { ...global, id: 'five', rate: 0.05 }], 'DE', 'ZERO').matched, 'fallback')
+  // An ambiguous rate of the country is not replaced by the shared one, nor by the French one for Monaco.
+  const zeros = [named('de', 'a', 0, { taxCategory: 'ZERO' }), named('de', 'b', 0.05, { taxCategory: 'ZERO' }), global]
+  assert.equal(chosen(zeros, 'DE', 'ZERO').matched, 'fallback')
+  assert.equal(chosen([named('mc', 'a', 0.2), named('mc', 'b', 0.1), named('fr', 'FR VAT', 0.2)], 'MC').matched, 'fallback')
+})
+
+test('equal percentages take the first in the order given', () => {
+  assert.equal(chosen([named('es', 'one', 0.21), named('es', 'two', 0.21)], 'ES').taxRateId, 'one')
+})
+
+test('a reverse charge rate is no candidate', () => {
+  const reverse = named('de', 'DE reverse', 0, { reverseCharge: true })
+  assert.equal(chosen([reverse, named('de', 'DE VAT', 0.19)], 'DE').taxRateId, 'DE VAT')
+  assert.equal(chosen([reverse], 'DE').matched, 'fallback')
+})
+
+test('a country-less rate counts for a known country only outside the standard category', () => {
+  const standard = named('x', 'Taxes & Duties', 0, { countryCode: null })
+  const zero = { ...standard, id: 'zero', taxCategory: 'ZERO' as const }
+  for (const country of ['GB', 'IM', 'DE', 'MC', 'ES']) {
+    assert.equal(chosen([standard], country).matched, 'fallback', country)
+    assert.equal(chosen([standard, zero], country, 'ZERO').taxRateId, 'zero', country)
+  }
+})
+
+test('a lower-case country code matches', () => {
+  assert.equal(chosen([named('de', 'DE VAT', 0.19)], 'DE').taxRateId, 'DE VAT')
 })

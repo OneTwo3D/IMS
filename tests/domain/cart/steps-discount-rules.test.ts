@@ -265,9 +265,21 @@ test('a role condition applies only to a customer with the role', () => {
   assert.deepEqual(basket('in_list', ['wholesale'], { customerRoles: ['customer'] }), ['0.00'])
   assert.deepEqual(basket('in_list', ['wholesale'], { customerRoles: ['customer', 'wholesale'] }), ['1.00'])
   assert.deepEqual(basket('not_in_list', ['wholesale'], { customerRoles: ['customer'] }), ['1.00'])
-  assert.deepEqual(basket('not_in_list', ['wholesale']), ['0.00']) // roles not known: not met
+  assert.deepEqual(basket('not_in_list', ['wholesale']), ['0.00']) // roles not known: refused, see the next test
   assert.deepEqual(basket('in_list', ['woo_discount_rules_guest'], {}, { kind: 'guest' }), ['1.00'])
   assert.deepEqual(basket('not_in_list', ['wholesale'], {}, { kind: 'guest' }), ['1.00'])
+})
+
+test('a role condition with the roles of a customer not known refuses the rules', () => {
+  const condition: RuleCondition = { kind: 'customer_role', method: 'not_in_list', roles: ['wholesale'] }
+  const basket = { products: [product('A', '10.00')], input: { customer: { kind: 'customer' as const, customerId: 'u1' } } }
+  const refused = run({ ...basket, rules: [simple(percent('10'), { conditions: [condition] })] })
+  assert.deepEqual(refused.reasons, ['unsupported_rule'])
+  assert.deepEqual(refused.trace.filter((t) => t.step === 2).map((t) => [t.code, t.detail]), [['rule_unsupported', { ruleId: '1', why: 'customer_roles_unknown' }]])
+  assert.equal(refused.lines[0]!.ruleDiscount, '0.00')
+  assert.deepEqual(run({ ...basket, rules: [simple(percent('10'))] }).reasons, [], 'no rule asks for a role')
+  const over = simple(percent('10'), { conditions: [condition], dateTo: '2026-01-01T00:00:00.000Z' })
+  assert.deepEqual(run({ ...basket, rules: [over] }).reasons, [], 'a rule that is over decides nothing')
 })
 
 const oneFree = (buy: number, recursive = false) =>

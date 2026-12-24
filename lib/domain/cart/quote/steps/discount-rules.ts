@@ -283,6 +283,15 @@ export const applyDiscountRules: QuoteStep = (state: QuoteState, input, facts) =
     return { ...state, reasons: [...state.reasons, 'unsupported_rule'], trace: [...state.trace, ...trace] }
   }
 
+  // A role condition cannot be judged for a customer whose roles are not known: neither "has" nor "has not".
+  if (input.customer.kind === 'customer' && !facts.customerRoles) {
+    const asking = facts.rules.rules.filter((rule) => inDate(rule, input.pricedAt) && rule.conditions.some((c) => c.kind === 'customer_role'))
+    if (asking.length > 0) {
+      const trace: QuoteTraceEntry[] = asking.map((rule) => ({ step: 2, code: 'rule_unsupported', detail: { ruleId: rule.id, why: 'customer_roles_unknown' } }))
+      return { ...state, reasons: [...state.reasons, 'unsupported_rule'], trace: [...state.trace, ...trace] }
+    }
+  }
+
   const basket: Basket = { lines: state.lines, products: new Map((facts.products ?? []).map((p) => [p.productId, p])), input, facts }
   const won = winners(basket, facts.rules.rules)
   const trace: QuoteTraceEntry[] = won.flatMap((winner, i) =>

@@ -1,6 +1,6 @@
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
 import { Prisma } from '@/app/generated/prisma/client'
-import { destinationCountry, pickDestinationRate, UNUSABLE_RATE } from './destination'
+import { destinationCountry, pickDestinationRate, AMBIGUOUS_RATE, UNUSABLE_RATE } from './destination'
 import { requireDecimal } from './money'
 import type { QuoteAddress, QuoteFacts, QuoteInput, QuoteState } from './types'
 
@@ -30,7 +30,7 @@ export type ShipmentVat = {
   lines: (VatPart | null)[] // in the order of state.lines
   shipping: VatPart | null // on state.shipping's price; on nothing while no option is chosen
   specialRegion: SpecialVatRegion | null
-  unusable: boolean // a configured rate that is needed holds a value that cannot be used
+  problems: ('vat_rate_unusable' | 'vat_rate_ambiguous')[] // why configured rates that are needed are not known
 }
 
 /** `region` null: the address does not show whether it is in such a region. */
@@ -75,17 +75,18 @@ const on = (rate: VatRate | null, net: Decimal): VatPart | null => rate && { ...
 export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFacts): ShipmentVat {
   const shippingNet = state.shipping ? requireDecimal(state.shipping.net) : toDecimal(0)
   if (state.treatment?.vatRemoved || state.treatment?.scheme === 'export') {
-    return { standard: NO_VAT, lines: state.lines.map((line) => on(NO_VAT, requireDecimal(line.net))), shipping: on(NO_VAT, shippingNet), specialRegion: null, unusable: false }
+    return { standard: NO_VAT, lines: state.lines.map((line) => on(NO_VAT, requireDecimal(line.net))), shipping: on(NO_VAT, shippingNet), specialRegion: null, problems: [] }
   }
   const specialRegion = specialVatRegion(input.shipTo)
-  if (specialRegion) return { standard: null, lines: state.lines.map(() => null), shipping: null, specialRegion, unusable: false }
+  if (specialRegion) return { standard: null, lines: state.lines.map(() => null), shipping: null, specialRegion, problems: [] }
 
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   const categories = state.lines.map((line) => products.get(line.productId)?.taxCategory ?? 'STANDARD')
-  let unusable = false
+  const problems = new Set<ShipmentVat['problems'][number]>()
   const rateOf = (productCategory: (typeof categories)[number]): VatRate | null => {
     const picked = pickDestinationRate({ productCategory, country: input.shipTo?.country ?? '', rates: facts.taxRates ?? [] })
-    if (picked.warning === UNUSABLE_RATE) unusable = true
+    if (picked.warning === UNUSABLE_RATE) problems.add('vat_rate_unusable')
+    if (picked.warning === AMBIGUOUS_RATE) problems.add('vat_rate_ambiguous')
     return picked.matched === 'fallback' ? null : { taxRateId: picked.taxRateId, taxRate: String(picked.taxRateValue) }
   }
   const standard = rateOf('STANDARD')
@@ -98,7 +99,7 @@ export function shipmentVat(state: QuoteState, input: QuoteInput, facts: QuoteFa
       ? rates.reduce((highest, rate) => (toDecimal(rate!.taxRate).gt(toDecimal(highest!.taxRate)) ? rate : highest))
       : null
   }
-  return { standard, lines: state.lines.map((line, i) => on(rates[i]!, requireDecimal(line.net))), shipping: on(shippingRate, shippingNet), specialRegion, unusable }
+  return { standard, lines: state.lines.map((line, i) => on(rates[i]!, requireDecimal(line.net))), shipping: on(shippingRate, shippingNet), specialRegion, problems: [...problems] }
 }
 
 /** Every line of the input is priced, and no rule or coupon that could change what it comes to is left unjudged. */

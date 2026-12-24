@@ -274,12 +274,14 @@ test('a fee of a penny or less is not a line', () => {
 // --- Failures ---
 
 test('a duty provider failure is incomplete, never an estimate', () => {
-  for (const reason of ['timeout', 'error', 'unconfigured', 'not_requested'] as const) {
-    unavailable(us({}, { duty: { ok: false, reason, code: 'dutify_500' } }), 'duty_provider_failed')
-    unavailable(over({}, { duty: { ok: false, reason, code: 'dutify_500' } }), 'duty_provider_failed')
+  for (const reason of ['timeout', 'error', 'unconfigured'] as const) {
+    unavailable(us({}, { duty: { ok: false, reason, code: 'dutify_500' } }), 'provider_failed')
+    unavailable(over({}, { duty: { ok: false, reason, code: 'dutify_500' } }), 'provider_failed')
   }
+  // Nothing was asked: no failure of the provider, but still no answer.
+  unavailable(us({}, { duty: { ok: false, reason: 'not_requested', code: 'not_requested' } }), 'duty_not_gathered')
   const result = quote(us({}, { duty: { ok: false, reason: 'error', code: 'Ann at 1 Road' } }))
-  assert.deepEqual(result.trace.filter((t) => t.step === 6).map((t) => t.detail), [{ reason: 'error', code: 'other' }])
+  assert.deepEqual(result.trace.filter((t) => t.step === 6).map((t) => t.detail), [{ provider: 'duty', reason: 'error', code: 'other' }])
   unavailable(us({}, { duty: undefined }), 'duty_not_gathered')
 })
 
@@ -566,7 +568,7 @@ test('an export country that is no ISO code leaves the request unmade and says s
 
 test('exactly 150 EUR is flat fees; a penny more needs the duty quote', () => {
   assert.deepEqual(fees({ products: [product('A', '150.00')] }).map((f) => f.kind), ['duty_flat', 'uhf'])
-  unavailable({ products: [product('A', '150.01')], facts: { duty: { ok: false, reason: 'error', code: 'x' } } }, 'duty_provider_failed')
+  unavailable({ products: [product('A', '150.01')], facts: { duty: { ok: false, reason: 'error', code: 'x' } } }, 'provider_failed')
 })
 
 test('Monaco over the threshold is charged at the French rate', () => {

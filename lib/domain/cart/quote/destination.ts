@@ -21,6 +21,8 @@ const FOLLOWS: Record<string, string> = { MC: 'FR', IM: 'GB' }
 
 /** The `warning` of a result that is not known because the configured value cannot be used. */
 export const UNUSABLE_RATE = 'unusable_rate'
+/** The `warning` of a result that is not known because a country has two rates that differ and none of them is the one to take. */
+export const AMBIGUOUS_RATE = 'ambiguous_rate'
 
 const NO_RATE = { id: null, name: null, rate: 0, accountingTaxType: null }
 
@@ -41,27 +43,70 @@ function effectiveRate(rate: TaxRateCandidate): number | null {
 }
 
 /**
- * The sales VAT rate of a destination, for the subtotals and the VAT step. Monaco uses its own rate where there is one, else the French one, and the
- * Isle of Man its own, else the GB one: each is in that country's VAT area, so it is never without VAT for want of a rate of its own. A rate without
- * a country applies to the UK VAT area and the EU, and where no country is known yet; never to an export destination.
+ * One row for each country and category: where its rates charge different percentages, the one named exactly `<CC> VAT` (the country code in upper
+ * case); where that is not exactly one of them, the first stands for the group and is in `ambiguous`. Never simply the first of two that differ.
+ */
+function onePerCountry(rates: TaxRateCandidate[]): { rows: TaxRateCandidate[]; ambiguous: Set<TaxRateCandidate> } {
+  const groups = new Map<string, TaxRateCandidate[]>()
+  for (const rate of rates) {
+    const key = JSON.stringify([rate.countryCode?.toUpperCase() ?? null, rate.taxCategory])
+    groups.set(key, [...(groups.get(key) ?? []), rate])
+  }
+  const ambiguous = new Set<TaxRateCandidate>()
+  const rows = [...groups.values()].map((group) => {
+    if (new Set(group.map((rate) => effectiveRate(rate)?.toFixed(6) ?? 'unusable')).size === 1) return group[0]!
+    const country = group[0]!.countryCode?.toUpperCase()
+    const named = country === undefined ? [] : group.filter((rate) => rate.name === `${country} VAT`)
+    if (named.length === 1) return named[0]!
+    ambiguous.add(group[0]!)
+    return group[0]!
+  })
+  return { rows, ambiguous }
+}
+
+/** Whether a row is one of the sales side at all (the resolver's own rule, asked of the row by itself). */
+const isForSales = (rate: TaxRateCandidate) =>
+  pickTaxRate({
+    productCategory: rate.taxCategory, destinationCountry: null, usedFor: 'SALES', orderDefault: NO_RATE,
+    rates: [{ ...rate, countryCode: null, rate: 0, components: [] }],
+  }).matched !== 'fallback'
+
+/**
+ * The sales VAT rate of a destination, for the subtotals and the VAT step. `matched: 'fallback'` is "not known", never 0%.
+ *
+ * - Monaco uses its own rate where there is one, else the French one, and the Isle of Man its own, else the GB one: each is in that country's VAT
+ *   area, so it is never without VAT for want of a rate of its own.
+ * - Two rates of one country and category that differ are settled by name (`onePerCountry`). A reverse charge rate is no candidate.
+ * - A rate without a country applies to the UK VAT area and the EU, never to an export destination; for a known country only outside the standard
+ *   category (the zero-rated class is one shared rate): a country without a standard rate of its own has none. Where no country is known yet, it
+ *   applies in any category.
+ * - A rate that is no fraction from 0 to below 1 counts as not configured.
  */
 export function pickDestinationRate({ productCategory, country, rates }: { productCategory: TaxCategory; country: string; rates: TaxRateCandidate[] }): ResolvedTaxRate {
   const code = destinationCountry(country)
   const home = code === null || code === 'GB' || code === 'IM' || isEuDestination(code)
-  const applicable = home ? rates : rates.filter((rate) => rate.countryCode !== null)
+  const applicable = rates.filter((rate) => {
+    if (rate.reverseCharge || !isForSales(rate)) return false
+    if (rate.countryCode !== null) return true
+    return home && (code === null || rate.taxCategory !== 'STANDARD')
+  })
+  const { rows, ambiguous } = onePerCountry(applicable)
   const unusable = new Set<TaxRateCandidate>()
-  const candidates = applicable.map((rate) => {
+  const candidates = rows.map((rate) => {
     if (effectiveRate(rate) !== null) return rate
     const stand = { ...rate, rate: 0, components: [] } // the resolver must not read the bad value
     unusable.add(stand)
+    if (ambiguous.has(rate)) ambiguous.add(stand)
     return stand
   })
   const pick = (destination: string | null): ResolvedTaxRate => {
     const picked = pickTaxRate({ productCategory, destinationCountry: destination, usedFor: 'SALES', rates: candidates, orderDefault: NO_RATE })
     const row = picked.matched === 'fallback' ? undefined : candidates.find((rate) => rate.id === picked.taxRateId)
+    if (row && ambiguous.has(row)) return notKnown(picked, AMBIGUOUS_RATE)
     return row && unusable.has(row) ? notKnown(picked, UNUSABLE_RATE) : picked
   }
   const own = pick(code)
   const follows = code === null ? undefined : FOLLOWS[code]
-  return follows === undefined || own.matched === 'exact' || own.matched === 'country_standard' || own.warning === UNUSABLE_RATE ? own : pick(follows)
+  const settled = own.matched === 'exact' || own.matched === 'country_standard' || own.warning === UNUSABLE_RATE || own.warning === AMBIGUOUS_RATE
+  return follows === undefined || settled ? own : pick(follows)
 }

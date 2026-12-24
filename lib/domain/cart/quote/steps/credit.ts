@@ -35,10 +35,8 @@ const failed = (code: string, detail: QuoteTraceEntry['detail'] = {}): Read => (
 
 /** What each accepted credit is worth in the quote currency. */
 function worthOf(indexes: number[], input: QuoteInput, facts: QuoteFacts): Read {
-  if (!facts.balances) return failed('balance_not_gathered')
-  if (!facts.balances.ok) {
-    return failed('balance_provider_failed', providerFailure(facts.balances))
-  }
+  if (!facts.balances || (!facts.balances.ok && facts.balances.reason === 'not_requested')) return failed('balance_not_gathered')
+  if (!facts.balances.ok) return failed('provider_failed', { provider: 'balances', ...providerFailure(facts.balances) })
   const balances = readBalances(facts.balances.value, input, facts)
   if (!balances) return failed('balance_answer_unreadable')
   const worth: { index: number; amount: Money }[] = []
@@ -56,11 +54,18 @@ function worthOf(indexes: number[], input: QuoteInput, facts: QuoteFacts): Read 
   return { worth }
 }
 
-export const applyCredit: QuoteStep = (state, input, facts) => {
-  const indexes = state.acceptedCoupons
+/** The accepted codes that are store credit, in the order of the codes: the ones a balance is needed for. */
+export function acceptedCredits(state: QuoteState, facts: QuoteFacts): number[] {
+  return state.acceptedCoupons
     .filter((index) => facts.coupons?.some((c) => c.index === index && c.state === 'found' && c.kind === 'store_credit'))
     .sort((a, b) => a - b)
+}
+
+export const applyCredit: QuoteStep = (state, input, facts) => {
+  const indexes = acceptedCredits(state, facts)
   const { grandTotal } = state.totals
+  // Balances are not asked for where there is nothing to pay towards yet (no lines or no address): no reason beside the one the quote has.
+  if (grandTotal === undefined && facts.balances?.ok === false && facts.balances.reason === 'not_requested') return state
   const read: Read = indexes.length === 0 ? { worth: [] } : worthOf(indexes, input, facts)
   if ('failed' in read) {
     const reason: QuoteState['reasons'][number] = read.failed.code === 'balance_rate_missing' ? 'no_exchange_rate' : 'balance_unavailable'

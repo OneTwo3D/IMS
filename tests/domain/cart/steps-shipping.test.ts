@@ -103,7 +103,8 @@ test('a provider failure is incomplete, never free', () => {
     assert.equal(result.shipping, null)
     assert.equal(result.totals.shippingNet, undefined)
     assert.deepEqual(result.shippingOptions, [])
-    assert.ok(result.trace.some((t) => t.step === 4 && t.code === 'shipping_provider_failed' && t.detail.reason === reason))
+    const expected = reason === 'not_requested' ? ['shipping_provider_not_gathered', undefined] : ['provider_failed', reason] // nothing asked is no failure
+    assert.ok(result.trace.some((t) => t.step === 4 && t.code === expected[0] && t.detail.reason === expected[1]), reason)
   }
 })
 
@@ -316,7 +317,7 @@ test('every shipping_unavailable is explained in the trace', () => {
 test('the trace holds the provider failure code, or "other" for text that is not a code', () => {
   for (const [code, traceCode] of [['calcurates_500', 'calcurates_500'], ['Basket of Ann <ann@example.com>', 'other'], ['', 'other']]) {
     const result = quote({ price: '10.00', facts: { shipping: { ok: false, reason: 'error', code: code! } } })
-    assert.deepEqual(traced(result), [['shipping_provider_failed', { reason: 'error', code: traceCode }]])
+    assert.deepEqual(traced(result), [['provider_failed', { provider: 'shipping', reason: 'error', code: traceCode }]])
   }
 })
 

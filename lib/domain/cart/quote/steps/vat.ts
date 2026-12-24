@@ -58,7 +58,7 @@ export const applyVat: QuoteStep = (state, input, facts) => {
     return fee
   })
 
-  const region: QuoteTraceEntry[] = vat.unusable ? [{ step: 7, code: 'vat_rate_unusable', detail: {} }] : []
+  const region: QuoteTraceEntry[] = vat.problems.map((code) => ({ step: 7 as const, code, detail: {} }))
   if (vat.specialRegion) {
     const { country, region: name } = vat.specialRegion
     region.push(name ? { step: 7, code: 'special_vat_region', detail: { country, region: name } } : { step: 7, code: 'vat_region_not_judged', detail: { country } })

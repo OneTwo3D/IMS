@@ -26,7 +26,10 @@ const isFreeShippingId = (id: string) => /^free_shipping:\d+$/.test(id) // the e
 function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): { options: ShippingOption[] | null; trace: QuoteTraceEntry[] } {
   const unusable = (code: string, detail: QuoteTraceEntry['detail']) => ({ options: null, trace: [{ step: 4 as const, code, detail }] })
   if (!answer) return unusable('shipping_provider_not_gathered', {})
-  if (!answer.ok) return unusable('shipping_provider_failed', providerFailure(answer))
+  if (!answer.ok) {
+    if (answer.reason === 'not_requested') return unusable('shipping_provider_not_gathered', {}) // nothing was asked: no failure of the provider
+    return unusable('provider_failed', { provider: 'shipping', ...providerFailure(answer) })
+  }
   const options = answer.value
   if (!Array.isArray(options) || !options.every((option) => typeof option === 'object' && option !== null)) {
     return unusable('shipping_provider_unreadable', { why: 'unreadable' })

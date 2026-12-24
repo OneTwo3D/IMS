@@ -479,3 +479,13 @@ test('shipping takes the highest of several non-standard rates into the totals',
   })
   assert.deepEqual([result.shipping!.taxRateId, result.totals.taxTotal], ['gb-red', '1.00'])
 })
+
+test('a country with only the country-less standard rate is tax_rate_missing, never 0%', () => {
+  const result = incomplete({ facts: { taxRates: [vat('GB', 0, { countryCode: null })] } })
+  assert.deepEqual(result.reasons, ['tax_rate_missing'])
+})
+
+test('two rates of a country with no one to take say so', () => {
+  const result = incomplete({ facts: { taxRates: [vat('GB'), vat('GB', 0.1, { id: 'other' })] } })
+  assert.deepEqual(vatTrace(result)[0], ['vat_rate_ambiguous', {}])
+})

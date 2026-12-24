@@ -224,15 +224,16 @@ const EXPLAINS: Record<string, IncompleteReason[]> = {
   coupon_no_rate: ['no_exchange_rate'], free_shipping_no_rate: ['no_exchange_rate'], threshold_rate_missing: ['no_exchange_rate'], fee_rate_missing: ['no_exchange_rate'], balance_rate_missing: ['no_exchange_rate'],
   rule_unsupported: ['unsupported_rule'], rules_unusable: ['unsupported_rule'],
   coupon_unsupported: ['unsupported_coupon'],
-  shipping_provider_failed: ['shipping_unavailable'], shipping_provider_unreadable: ['shipping_unavailable'], shipping_provider_not_gathered: ['shipping_unavailable'], free_shipping_unreadable: ['shipping_unavailable'],
-  vat_rate_missing: ['tax_rate_missing'], coupon_spend_not_judged: ['tax_rate_missing'], vat_rate_unusable: ['tax_rate_missing'],
+  provider_failed: ['shipping_unavailable', 'duty_unavailable', 'balance_unavailable'], shipping_provider_unreadable: ['shipping_unavailable'], shipping_provider_not_gathered: ['shipping_unavailable'], free_shipping_unreadable: ['shipping_unavailable'],
+  vat_rate_missing: ['tax_rate_missing'], coupon_spend_not_judged: ['tax_rate_missing'], vat_rate_unusable: ['tax_rate_missing'], vat_rate_ambiguous: ['tax_rate_missing'],
   export_duty_settings_missing: ['duty_unavailable'], fee_settings_not_gathered: ['duty_unavailable'], fee_setting_unusable: ['duty_unavailable'], duty_regime_unpriced: ['duty_unavailable'], pricing_instant_unreadable: ['duty_unavailable'],
-  duty_settings_not_gathered: ['duty_unavailable'], duty_setting_unusable: ['duty_unavailable'], duty_not_gathered: ['duty_unavailable'], duty_provider_failed: ['duty_unavailable'], duty_answer_unreadable: ['duty_unavailable'],
-  balance_not_gathered: ['balance_unavailable'], balance_provider_failed: ['balance_unavailable'], balance_answer_unreadable: ['balance_unavailable'], balance_missing: ['balance_unavailable'],
+  duty_settings_not_gathered: ['duty_unavailable'], duty_setting_unusable: ['duty_unavailable'], duty_not_gathered: ['duty_unavailable'], duty_answer_unreadable: ['duty_unavailable'],
+  balance_not_gathered: ['balance_unavailable'], balance_answer_unreadable: ['balance_unavailable'], balance_missing: ['balance_unavailable'],
 }
 
 /** A failed provider is no reason where the free option, which needs none, is chosen. */
-const excused = (code: string, result: Quote) => code.startsWith('shipping_provider_') && (result.shipping?.optionId.startsWith('free_shipping:') ?? false)
+const excused = (entry: Quote['trace'][number], result: Quote) =>
+  (entry.code.startsWith('shipping_provider_') || entry.detail.provider === 'shipping') && (result.shipping?.optionId.startsWith('free_shipping:') ?? false)
 
 /** The grand total again, from the parts of the quote. Floating point is close enough to check two decimals. */
 function summed(result: Quote, perLine: boolean): number {
@@ -277,9 +278,10 @@ test('every quote is complete with all its totals, or incomplete with reasons th
         assert.doesNotThrow(() => { result = computeQuote(asked, given) }, at)
         const codes = result.trace.map((t) => t.code)
         const reasons = result.status === 'incomplete' ? result.reasons : []
-        for (const code of codes) {
-          if (!Object.hasOwn(EXPLAINS, code) || excused(code, result)) continue
-          assert.ok(EXPLAINS[code]!.some((reason) => reasons.includes(reason)), `${code} without its reason: ${at}`)
+        for (const entry of result.trace) {
+          if (!Object.hasOwn(EXPLAINS, entry.code) || excused(entry, result)) continue
+          const expected = entry.code === 'provider_failed' ? [`${entry.detail.provider === 'balances' ? 'balance' : entry.detail.provider}_unavailable` as IncompleteReason] : EXPLAINS[entry.code]!
+          assert.ok(expected.some((reason) => reasons.includes(reason)), `${entry.code} without its reason: ${at}`)
         }
         if (result.status === 'complete') {
           done++
