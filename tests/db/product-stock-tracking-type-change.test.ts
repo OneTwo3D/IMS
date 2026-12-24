@@ -54,7 +54,9 @@ test('product stock tracking type change', { skip }, async (t) => {
     const byProduct = { productId: { in: products } }
     await db.activityLog.deleteMany({ where: { OR: [{ entityId: { in: products } }, { description: { contains: RUN } }] } })
     await db.shoppingSyncLog.deleteMany({ where: { entityId: { in: products } } })
-    await db.salesOrderLine.deleteMany({ where: byProduct })
+    await db.shipmentLine.deleteMany({ where: { shipment: { order: { orderNumber: { startsWith: RUN } } } } })
+    await db.shipment.deleteMany({ where: { order: { orderNumber: { startsWith: RUN } } } })
+    await db.salesOrderLine.deleteMany({ where: { order: { orderNumber: { startsWith: RUN } } } })
     await db.salesOrder.deleteMany({ where: { orderNumber: { startsWith: RUN } } })
     await db.stockMovement.deleteMany({ where: byProduct })
     await db.costLayer.deleteMany({ where: byProduct })
@@ -358,5 +360,117 @@ test('product stock tracking type change', { skip }, async (t) => {
     assert.match(result.error, /has stock history/)
     assert.equal(await typeOf(p), 'NON_INVENTORY')
     assert.deepEqual(await logsOf(p), [])
+  })
+
+  // A closed order with one line per product, and the accounting state the daily batch works from.
+  type Books = { deferred?: boolean; allocated?: boolean; invoiced?: boolean; refundStatus?: 'FULL' | 'PARTIAL'; shipped?: 'unjournaled' | 'journaled' | 'release'; recipeStored?: boolean }
+  async function closed(products: P[], books: Books) {
+    serial += 1
+    const orderNumber = `${RUN}-CL${serial}`
+    const order = await db.salesOrder.create({
+      data: {
+        orderNumber, status: 'COMPLETED', currency: 'GBP', fxRateToBase: 1, subtotalForeign: 10, subtotalBase: 10, totalForeign: 10, totalBase: 10,
+        paidAt: new Date(), shippedAt: new Date(),
+        refundStatus: books.refundStatus ?? 'NONE',
+        accountingInvoiceId: books.invoiced || books.deferred ? `${orderNumber}-INV` : null,
+        revenueDeferredDate: books.deferred ? new Date() : null,
+        unearnedRevenueAmount: books.deferred ? 10 : null,
+        inventoryAllocatedDate: books.allocated ? new Date() : null,
+        lines: {
+          create: products.map((product) => ({
+            productId: product.id, description: 'x', qty: 1, unitPriceForeign: 1, unitPriceBase: 1, totalForeign: 1, totalBase: 1,
+            ...(books.recipeStored ? { fulfillmentRequirements: { productId: product.id, requirements: [] } } : {}),
+          })),
+        },
+      },
+    })
+    if (books.shipped) {
+      await db.shipment.create({
+        data: {
+          orderId: order.id, warehouseId: warehouse.id, status: 'SHIPPED', shippedAt: new Date(),
+          releaseOnly: books.shipped === 'release',
+          shipmentJournalDate: books.shipped === 'journaled' ? new Date() : null,
+        },
+      })
+    }
+    return orderNumber
+  }
+  const unbooked = (order: string) => new RegExp(`is on order ${order}, which is not fully booked in the accounts yet$`)
+
+  await t.test('NON_INVENTORY -> SIMPLE: an order the accounts still have to release without a shipment is refused', async () => {
+    for (const books of [{ deferred: true, allocated: true }, { deferred: true }, { invoiced: true }] satisfies Books[]) {
+      const p = await mk('NON_INVENTORY')
+      const number = await closed([p, await mk('NON_INVENTORY')], books)
+      await refused(p, 'SIMPLE', unbooked(number))
+    }
+  })
+
+  await t.test('NON_INVENTORY -> SIMPLE: orders that are booked, or will never be posted, do not block', async () => {
+    const p = await mk('NON_INVENTORY')
+    await closed([p], {}) // nothing was ever posted for it (posting off, or before posting started)
+    await closed([p], { deferred: true, allocated: true, shipped: 'release' })
+    await closed([p], { deferred: true, allocated: true, shipped: 'journaled' })
+    await closed([p], { deferred: true, allocated: true, refundStatus: 'FULL' })
+    await closed([p, await mk('SIMPLE')], { deferred: true, allocated: true }) // never owed a no-shipment release
+    await allowed(p, 'SIMPLE')
+  })
+
+  await t.test('SIMPLE -> NON_INVENTORY: an unshipped closed order that would then be released without its cost is refused', async () => {
+    for (const books of [{ deferred: true, allocated: true }, { deferred: true }, { invoiced: true }] satisfies Books[]) {
+      const p = await mk('SIMPLE')
+      const number = await closed([p, await mk('NON_INVENTORY')], books)
+      await refused(p, 'NON_INVENTORY', unbooked(number))
+    }
+    const many = await mk('SIMPLE')
+    for (let i = 0; i < 4; i += 1) await closed([many], { deferred: true, allocated: true })
+    const result = await edit(many, 'NON_INVENTORY')
+    assert.match(result.error, /is on orders \S+, \S+, \S+ and 1 more, which are not fully booked in the accounts yet$/)
+  })
+
+  await t.test('SIMPLE -> NON_INVENTORY: shipped orders waiting for the shipment batch, and orders never posted, do not block', async () => {
+    const p = await mk('SIMPLE')
+    await closed([p], {})
+    await closed([p], { deferred: true, allocated: true, shipped: 'unjournaled' })
+    await closed([p], { invoiced: true, shipped: 'unjournaled' })
+    await closed([p, await mk('SIMPLE')], { deferred: true, allocated: true })
+    await allowed(p, 'NON_INVENTORY')
+    // The shipped one still has a shipment, so the no-shipment release cannot take it as well.
+    const { NO_SHIPMENT_RELEASE_ORDER_WHERE } = await import('@/lib/domain/accounting/no-shipment-release')
+    const released = await db.salesOrder.count({ where: { AND: [NO_SHIPMENT_RELEASE_ORDER_WHERE, { lines: { some: { productId: p.id } } }, { shipments: { some: {} } }] } })
+    assert.equal(released, 0)
+  })
+
+  await t.test('a kit order shipped but not journaled, with no stored recipe, is refused both directions', async () => {
+    for (const [from, to] of [['NON_INVENTORY', 'SIMPLE'], ['SIMPLE', 'NON_INVENTORY']] as const) {
+      const part = await mk(from)
+      const kit = await kitWith(part, await mk('SIMPLE'))
+      const number = await closed([kit], { deferred: true, allocated: true, shipped: 'unjournaled' })
+      await refused(part, to, unbooked(number))
+      const stored = await mk(from)
+      const storedKit = await kitWith(stored, await mk('SIMPLE'))
+      await closed([storedKit], { deferred: true, allocated: true, shipped: 'unjournaled', recipeStored: true })
+      await closed([storedKit], { deferred: true, allocated: true, shipped: 'journaled' })
+      await allowed(stored, to)
+    }
+  })
+
+  await t.test('stock rows that cancel out across warehouses still block', async () => {
+    const { validateProductStructureChange } = await import('@/lib/products/type-transforms')
+    const rollback = new Error('rollback')
+    for (const [from, to] of [['NON_INVENTORY', 'SIMPLE'], ['SIMPLE', 'NON_INVENTORY']] as const) {
+      const p = await mk(from)
+      let message = ''
+      // Negative rows are refused by database checks, so they are lifted inside a transaction that is rolled back.
+      await assert.rejects(db.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe('ALTER TABLE stock_levels DROP CONSTRAINT stock_levels_quantity_nonnegative, DROP CONSTRAINT stock_levels_reserved_nonnegative, DROP CONSTRAINT stock_levels_reserved_qty_lte_quantity')
+        await tx.stockLevel.create({ data: { productId: p.id, warehouseId: warehouse.id, quantity: 5, reservedQty: 2 } })
+        await tx.stockLevel.create({ data: { productId: p.id, warehouseId: warehouse2.id, quantity: -5, reservedQty: -2 } })
+        const result = await validateProductStructureChange({ productId: p.id, type: to, client: tx, allowStockTrackingChange: true })
+        message = result.ok ? '' : result.message ?? ''
+        throw rollback
+      }), rollback)
+      assert.match(message, /has stock on hand \(5 and -5\)/)
+      assert.match(message, /has reserved stock \(2 and -2\)/)
+    }
   })
 })

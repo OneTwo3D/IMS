@@ -1,5 +1,6 @@
 import { ProductType, type Prisma } from '@/app/generated/prisma/client'
 import { collectFulfillmentAffectedRootProducts } from '@/lib/products/component-graph-edit-guard'
+import { unbookedNoShipmentOrderWhere, unjournaledKitOrderWhere } from '@/lib/domain/accounting/unbooked-orders'
 import { findKitConversionRefusal, isKitIgnoredComponentType } from '@/lib/products/kit-component-policy'
 import { stockTrackingChange, type StockTrackingChange } from '@/lib/products/stock-tracking-change'
 import { db } from '@/lib/db'
@@ -26,7 +27,7 @@ const TRANSFORMABLE_TYPES = new Set<ProductType>([ProductType.SIMPLE, ProductTyp
 export type ProductStructureClient = Pick<
   typeof db,
   'product' | 'productComponent' | 'stockLevel' | 'salesOrderLine' | 'purchaseOrderLine' | 'productionOrder' | 'stockTransferLine'
-  | 'stockMovement' | 'costLayer'
+  | 'stockMovement' | 'costLayer' | 'salesOrder'
 >
 
 type ProductStructureInput = {
@@ -381,6 +382,14 @@ function nameSome(values: string[]): string {
   return `${unique.slice(0, 3).join(', ')}${more}`
 }
 
+/** The total of the nonzero quantities, or each of them when their signs differ; '' when all are zero. */
+function describeQuantities(quantities: number[]): string {
+  const nonzero = quantities.filter((quantity) => quantity !== 0)
+  if (nonzero.length === 0) return ''
+  if (nonzero.some((quantity) => quantity < 0) && nonzero.some((quantity) => quantity > 0)) return nonzero.join(' and ')
+  return String(Number(nonzero.reduce((sum, quantity) => sum + quantity, 0).toFixed(6)))
+}
+
 /** "open order 1" / "open orders 1, 2". */
 function namedDocuments(noun: string, values: string[]): string {
   return `${noun}${new Set(values).size === 1 ? '' : 's'} ${nameSome(values)}`
@@ -407,11 +416,15 @@ async function findStockTrackingChangeBlockers(
 ): Promise<string[]> {
   const reasons: string[] = []
 
-  const stock = await client.stockLevel.aggregate({ where: { productId }, _sum: { quantity: true, reservedQty: true } })
-  const onHand = Number(stock._sum.quantity ?? 0)
-  const reserved = Number(stock._sum.reservedQty ?? 0)
-  if (onHand !== 0) reasons.push(`has stock on hand (${onHand})`)
-  if (reserved !== 0) reasons.push(`has reserved stock (${reserved})`)
+  // Row by row: quantities in different warehouses must not cancel each other out.
+  const stock = await client.stockLevel.findMany({
+    where: { productId, OR: [{ quantity: { not: 0 } }, { reservedQty: { not: 0 } }] },
+    select: { quantity: true, reservedQty: true },
+  })
+  const onHand = describeQuantities(stock.map((row) => Number(row.quantity)))
+  const reserved = describeQuantities(stock.map((row) => Number(row.reservedQty)))
+  if (onHand) reasons.push(`has stock on hand (${onHand})`)
+  if (reserved) reasons.push(`has reserved stock (${reserved})`)
 
   if (change === 'start') {
     const movements = await client.stockMovement.count({ where: { productId } })
@@ -474,6 +487,19 @@ async function findStockTrackingChangeBlockers(
       const kits = kitLines.map((line) => line.product?.sku ?? '')
       reasons.push(`is part of ${namedDocuments('kit', kits)} on ${namedDocuments('open order', kitLines.map(orderRef))}`)
     }
+  }
+
+  // Closed orders the daily batch has not finished, which this change would leave unbooked or book without cost.
+  const unbooked = await client.salesOrder.findMany({
+    where: {
+      status: { notIn: [...OPEN_SALES_ORDER_STATUSES] },
+      OR: [unbookedNoShipmentOrderWhere(productId), ...(kitIds.length > 0 ? [unjournaledKitOrderWhere(kitIds)] : [])],
+    },
+    select: { id: true, orderNumber: true, externalOrderNumber: true },
+  })
+  if (unbooked.length > 0) {
+    const orders = unbooked.map((order) => orderRef({ orderId: order.id, order }))
+    reasons.push(`is on ${namedDocuments('order', orders)}, which ${new Set(orders).size === 1 ? 'is' : 'are'} not fully booked in the accounts yet`)
   }
 
   // A kit must keep at least one stock-tracked component (same policy).

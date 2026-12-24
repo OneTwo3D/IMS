@@ -349,6 +349,7 @@ On the product page you can change a product between **Simple** and **Non-Invent
 - is on an open sales order, open manufacturing order or open stock transfer
 - has had goods received on any purchase order, even a closed one (an open purchase order with nothing received does not block)
 - is part of a kit that is on an open sales order
+- is on a closed order that is not fully booked in the accounts yet (see below)
 
 **Simple to Non-Inventory** stops stock tracking. It is blocked if the product:
 
@@ -356,8 +357,16 @@ On the product page you can change a product between **Simple** and **Non-Invent
 - is on an open sales order, purchase order, manufacturing order or stock transfer
 - is part of a kit that is on an open sales order
 - is the only stock-tracked component of a kit
+- is on a closed order that is not fully booked in the accounts yet (see below)
 
-Closed orders, past stock movements and used-up cost records do not block it.
+Stock is checked warehouse by warehouse, so quantities in two warehouses never cancel each other out. Past stock movements, used-up cost records and closed orders that are booked do not block it.
+
+**Closed orders not fully booked in the accounts yet.** The change is blocked, and the order is named, while the daily accounting batch still has work on it that the change would upset:
+
+- an order with nothing else to ship, no shipment, and revenue still to be released (either direction)
+- a kit order whose shipment is not journaled yet and that has no record of what the kit contained
+
+Once the daily batch has booked the order, the change is allowed. An order that IMS never posted an invoice for does not block. An order invoiced by IMS but not yet paid stays blocked until it is paid and booked.
 
 The refusal is shown under **Type** and names up to three of the documents in the way.
 
