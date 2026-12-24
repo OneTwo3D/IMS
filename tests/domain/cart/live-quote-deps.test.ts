@@ -76,7 +76,8 @@ test('a failed catalogue read is not remembered, a good one is', async () => {
       if (how === 'thrown') throw new Error('down')
       return { ok: false as const, code: 'unreachable' as const }
     }
-    const { shop: _unused, ...rest } = seams()
+    const rest: Partial<ReturnType<typeof seams>> = seams()
+    delete rest.shop
     const deps = await liveQuoteDeps({ useDailyBudget: true }, { ...rest, catalogue })
     await deps.catalogue().then((answer) => assert.equal(answer.ok, false), () => assert.equal(how, 'thrown'))
     assert.equal((await deps.catalogue()).ok, true, how)
