@@ -1184,6 +1184,30 @@ export async function recordedAllocatedRelief(
 }
 
 /**
+ * How much of the open balance can be nothing but rounding: half a penny for every amount against this order's debit that
+ * was rounded on its own (each Group A2 pass, reversal, journaled shipment and refund). Never enough to cover a unit.
+ */
+async function allocatedRoundingAllowance(tx: Prisma.TransactionClient, orderId: string, pendingReversals = 0): Promise<Prisma.Decimal> {
+  const [order, reversals, shipments, refunds] = await Promise.all([
+    tx.salesOrder.findUnique({ where: { id: orderId }, select: { allocationBatchPasses: true } }),
+    tx.accountingSyncLog.count({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId } }),
+    tx.shipment.count({ where: { orderId, shipmentJournalDate: { not: null } } }),
+    tx.salesOrderRefund.count({ where: { orderId } }),
+  ])
+  const passes = parseAllocationDebitPasses(order?.allocationBatchPasses)?.length || 1
+  return toDecimal('0.005').mul(passes + reversals + shipments + refunds + pendingReversals)
+}
+
+/** Does any row still pin a unit Group A2 reclassified and no refund has taken? */
+async function rowsPinAccountedUnits(tx: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  const rows = await tx.orderAllocation.findMany({ where: { orderId }, select: { id: true, costLayerSnapshot: true } })
+  const relieved = await loadRefundRelievedEntriesByAllocation(tx, orderId)
+  return rows.some((row) => sumCostLayerSnapshotQty(
+    splitSnapshotByRefunds(parseCostLayerSnapshot(row.costLayerSnapshot), relieved.get(row.id) ?? []).rest,
+  ).gt(ALLOCATION_EPSILON_DECIMAL))
+}
+
+/**
  * What `reverseOrphanedAllocationPosting` did (o3d-04dyj MED-4): `reversed` - a reversal journal was queued;
  * `nothing_open` - nothing needed reversing (no posted amount, or every pound already relieved by reversals, shipments or
  * refunds); `not_reversed` - it REFUSED (no ledger, accounts unmapped, unreadable relief, unproved debit, not queued) and
@@ -1710,8 +1734,17 @@ async function reverseOrphanedAllocationPostingInner(
     })
     return 'nothing_open'
   }
-  const amount = Math.min(snapshotAmount, openAllocatedContra)
-  if (amount < snapshotAmount && !wholeOpenDebit) {
+  // THE CLOSING REVERSAL. Each reversal is rounded to pence on its own, so several of them can leave a penny or two that no
+  // later one names (or ask for a penny more than is open). When this one takes the last reclassified unit off the rows and
+  // nothing else claims the debit (every relief readable), it takes what is open, so the account ends at exactly nothing.
+  // Only rounding is swept up: a larger remainder (a refused or unevidenced reversal) is still owed by whoever was told so.
+  let closing = false
+  const remainder = toDecimal(openAllocatedContra).sub(wholeOpenDebit ? openAllocatedContra : snapshotAmount)
+  if (!wholeOpenDebit && !remainder.eq(0) && !recordedRelief.unreadable && unevidenced.length === 0) {
+    closing = remainder.abs().lte(await allocatedRoundingAllowance(tx, orderId, 1)) && !(await rowsPinAccountedUnits(tx, orderId))
+  }
+  const amount = closing ? openAllocatedContra : Math.min(snapshotAmount, openAllocatedContra)
+  if (amount < snapshotAmount && !wholeOpenDebit && !closing) {
     await tx.activityLog.create({
       data: withScannerActivity({
         entityType: 'SALES_ORDER',
@@ -2381,7 +2414,10 @@ export async function resetAllocationAccountingIfStaged(
   })
 }
 
-/** Has a reversal been raised for this order, and does nothing of A2's recorded debit stand any more? False wherever that cannot be read. */
+/**
+ * Has a reversal been raised for this order, and does nothing but rounding of A2's recorded debit stand any more? A relief
+ * that cannot be read does not matter: it could only make the open balance smaller than the recorded figures already do.
+ */
 async function reversalsClosedTheDebit(
   tx: Prisma.TransactionClient,
   orderId: string,
@@ -2390,13 +2426,13 @@ async function reversalsClosedTheDebit(
   const reversed = toDecimal(so.allocationReversalAmount ?? 0)
   if (so.allocationBatchAmount == null || reversed.lte(0)) return false
   const relief = await recordedAllocatedRelief(tx, orderId)
-  if (relief.unreadable) return false
-  return allocationOpenBalanceFromSources({
+  const open = allocationOpenBalanceFromSources({
     recordedDebit: Number(so.allocationBatchAmount),
     groupBRelief: relief.groupB,
     refundRelief: relief.refunds,
     reversalRelief: reversed,
-  }) <= 0
+  })
+  return open <= 0 || toDecimal(open).lte(await allocatedRoundingAllowance(tx, orderId))
 }
 
 /**

@@ -628,7 +628,7 @@ async function applyAllocationUpdateInTx(
   // release exists to stop, arriving through a TOCTOU instead of through the floor.
   const locked = await tx.orderAllocation.findUnique({
     where: { id: allocationId },
-    select: { id: true, orderId: true, lineId: true, productId: true, warehouseId: true, qty: true, fulfillmentGraphVersion: true },
+    select: { id: true, orderId: true, lineId: true, productId: true, warehouseId: true, qty: true, fulfillmentGraphVersion: true, createdAt: true },
   })
   if (!locked) {
     throw new Error('This allocation no longer exists — someone else changed it while you were editing. Reload and retry.')
@@ -825,7 +825,7 @@ async function applyAllocationUpdateInTx(
       // Group A2 would debit that many units a second time.
       await tx.orderAllocation.delete({ where: { id: allocationId } })
       await tx.orderAllocation.create({
-        data: { orderId: locked.orderId, lineId: locked.lineId, productId: locked.productId, warehouseId: newWarehouseId, qty: requestedQty, fulfillmentGraphVersion: locked.fulfillmentGraphVersion },
+        data: { orderId: locked.orderId, lineId: locked.lineId, productId: locked.productId, warehouseId: newWarehouseId, qty: requestedQty, fulfillmentGraphVersion: locked.fulfillmentGraphVersion, createdAt: locked.createdAt },
       })
     } else {
       await tx.orderAllocation.update({ where: { id: allocationId }, data: { qty: requestedQty } })
