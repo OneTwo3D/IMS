@@ -26,6 +26,15 @@ export function isExportDestination(country: string | null | undefined): boolean
   return !UK_COUNTRIES.has(code) && !EU_COUNTRIES.has(code)
 }
 
+/** Jersey and Guernsey are outside UK VAT, so a general 0% rate is right there: they expect no rate of their own. */
+const NO_OWN_SALES_VAT_RATE: ReadonlySet<string> = new Set(['JE', 'GG'])
+
+/** True only for a known destination that should have its own sales VAT rate: the UK (with the Isle of Man) or the EU. The export rule above keeps its own sets. */
+export function expectsOwnSalesVatRate(country: string | null | undefined): boolean {
+  const code = (country ?? '').trim().toUpperCase()
+  return /^[A-Z]{2}$/.test(code) && !isExportDestination(code) && !NO_OWN_SALES_VAT_RATE.has(code)
+}
+
 export type ExportZeroRateCandidate = {
   id: string
   rate: number

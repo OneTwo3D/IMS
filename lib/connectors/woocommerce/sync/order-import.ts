@@ -907,7 +907,10 @@ export async function resolveWcOrderTaxResolution(wcOrder: WcFullOrder, mappedLi
     const resolved = lineTaxResolved[idx]
     return lineSources[idx] === 'woo-rate' && mappedLines[idx]?.isFeeLine !== true && resolved && resolved.taxRateValue === 0 && !resolved.reverseCharge ? [resolved] : []
   })
-  return { wcResolvedById, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
+  // What the resolver had to choose between, on the lines it priced (a fallback line is in `taxFallbackLines`). Recorded on the order; never a reason to block or hold it.
+  const taxChoiceWarnings = [...new Set(lineTaxResolved.flatMap((resolved, idx) =>
+    lineSources[idx] === 'category' && 'warning' in resolved && resolved.warning ? [resolved.warning] : []))]
+  return { taxChoiceWarnings, wcResolvedById, exportZeroRate, namedZeroRates, orderDefaultTaxRateId, orderDefaultSource: (resolvedOrderDefault.source ?? 'default') as 'mapped' | 'default', taxRateName, taxRateValue, accountingTaxType, destCountry, taxFallbackLines, lineTaxResolved, lineSources }
 }
 
 export type WcOrderTaxResolution = Awaited<ReturnType<typeof resolveWcOrderTaxResolution>>
@@ -3892,7 +3895,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     // 2. Otherwise, fall back to the IMS resolver on (productCategory,
     //    shippingCountry, SALES).
     const taxResolution = await resolveWcOrderTaxResolution(wcOrder, mappedLines)
-    const { orderDefaultTaxRateId, taxRateName, taxRateValue, destCountry, taxFallbackLines, lineTaxResolved } = taxResolution
+    const { orderDefaultTaxRateId, taxRateName, taxRateValue, destCountry, taxFallbackLines, taxChoiceWarnings, lineTaxResolved } = taxResolution
     if (shouldBlockWcTaxRateFallback(taxFallbackLines)) {
       const description = `Blocked WooCommerce order ${wcOrder.number} import because ${taxFallbackLines.length} line(s) would use the order default tax rate.`
       // RECORDED, NOT JUST LOGGED. A bare `{ success: false }` left the order with no durable trace,
@@ -4454,6 +4457,24 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
           externalOrderNumber: wcOrder.number,
           destCountry,
           lines: taxFallbackLines,
+        },
+      })
+    }
+
+    if (taxChoiceWarnings.length > 0) {
+      await logActivity({
+        entityType: 'SALES_ORDER',
+        entityId: so.id,
+        action: 'tax_rate_choice_warning',
+        tag: 'sales',
+        level: 'WARNING',
+        description: `WooCommerce order ${wcOrder.number}: ${taxChoiceWarnings.join(' ')}`,
+        metadata: {
+          connector: 'woocommerce',
+          externalOrderId: String(wcOrder.id),
+          externalOrderNumber: wcOrder.number,
+          destCountry,
+          warnings: taxChoiceWarnings,
         },
       })
     }

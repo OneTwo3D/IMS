@@ -75,6 +75,8 @@ export type OrderSpec = {
   customerNote?: string
   /** a line with no tax at all (a zero-rated or exempt product) */
   noTaxOnLines?: boolean
+  /** Billing and shipping country; default: IE for a euro order, else GB. */
+  country?: string
 }
 
 const money = (minor: number): string => (minor / 100).toFixed(2)
@@ -91,7 +93,7 @@ function address(spec: OrderSpec, kind: 'billing' | 'shipping'): WcAddress {
     city: 'Cambridge',
     state: '',
     postcode: 'CB1 1AA',
-    country: spec.currency === 'EUR' ? 'IE' : 'GB',
+    country: spec.country ?? (spec.currency === 'EUR' ? 'IE' : 'GB'),
   }
   return kind === 'billing' ? { ...base, email: spec.email ?? `fixture+${spec.id}@example.invalid`, phone: '01223 000000' } : base
 }
@@ -272,7 +274,7 @@ function named(): FixtureOrder[] {
     o({ id: 5010, status: 'processing', currency: 'USD', createdOffsetMinutes: 10, customerId: 85, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1300 }], shipping: { title: 'International', minor: 900 } }, 'imports', 'A US-dollar order. IMS holds a GBP-to-USD rate for it in a normal run; with the rate left out (a dedicated arm) the import cannot convert it, queues it for retry after the next FX-rate refresh, and the pass still ends COMPLETE.'),
     o({ id: 5011, status: 'processing', createdOffsetMinutes: 11, customerId: 86, pricesIncludeTax: true, lines: [{ sku: SKU_PLENTY, qty: 3, unitMinor: 1667 }], shipping: { title: 'Flat rate', minor: 499 } }, 'imports', 'Store that enters prices inclusive of tax (prices_include_tax true).'),
     o({ id: 5012, status: 'processing', createdOffsetMinutes: 12, customerId: 87, lines: [{ sku: SKU_STOCKED, qty: 50, unitMinor: 1000 }] }, 'imports-with-unallocatable-lines', 'Bigger than the stock IMS holds for the SKU: imports, cannot be fully allocated.'),
-    o({ id: 5013, status: 'processing', createdOffsetMinutes: 13, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000 }], noTaxOnLines: true, customerNote: 'Zero-rated export, no VAT lines' }, 'imports', 'Guest order with no tax lines at all.'),
+    o({ id: 5013, status: 'processing', createdOffsetMinutes: 13, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000 }], country: 'US', noTaxOnLines: true, customerNote: 'Zero-rated export, no VAT lines' }, 'imports', 'Guest order with no tax lines at all.'),
     { ...o({ id: 5014, status: 'processing', createdOffsetMinutes: 14, customerId: 88, lines: [{ sku: SKU_PLENTY, qty: 1, unitMinor: 1000, rateId: WC_RATE_UNMAPPED }], shipping: { title: 'Flat rate', minor: 499, rateId: WC_RATE_UNMAPPED } }, 'imports', 'Taxed at a WooCommerce rate id IMS has no mapping for: imports, and IMS resolves the rate itself from the product category and destination.'), expectedHeldInvoiceActions: ['wc_invoice_tax_does_not_reconcile'], expectedUnmappedRateIds: [WC_RATE_UNMAPPED] },
     o({ id: 5015, status: 'pending', createdOffsetMinutes: 15, lines: [{ sku: SKU_UNSTOCKED, qty: 2, unitMinor: 1500 }], paid: false, paymentMethod: 'bacs' }, 'imports-with-unallocatable-lines', 'Pending-payment guest order for the SKU IMS holds but has no stock of.'),
     // Statuses the owner decision abandons: present in the store, never asked for.
