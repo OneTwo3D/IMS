@@ -127,7 +127,7 @@ type State = {
    * real `claimIntegrationOutboxWork` (see `releaseOutboxClient`). The concurrency regression needs
    * the drain's claim and the dispatch fence's count to be looking at one row, not two copies.
    */
-  refunds?: Array<{ id: string; orderId: string }>
+  refunds?: Array<{ id: string; orderId: string; accountingRetryRequired?: boolean; accountingRetrySyncs?: null; reversalStagingState?: string }>
   releaseOutbox?: Array<
     { idempotencyKey: string; status: string } & Partial<Omit<IntegrationOutboxRow, 'idempotencyKey' | 'status'>>
   >
@@ -323,7 +323,7 @@ function createClient(state: State, options: ClientOptions = {}): ShipmentServic
     salesOrderRefund: {
       findMany: async ({ where }: { where: { orderId: string } }) => (state.refunds ?? [])
         .filter((refund) => refund.orderId === where.orderId)
-        .map((refund) => ({ id: refund.id })),
+        .map((refund) => ({ ...refund })),
     },
     integrationOutbox: {
       // o3d-2k5r r7: BOTH `in` filters are honoured, because both are load-bearing. A double that
@@ -2938,6 +2938,26 @@ test('o3d-2k5r r9: a backstop row carrying a status THIS BINARY DOES NOT KNOW st
   assert.match((result as { error: string }).error, /Deploy the version that recognises/)
   assert.equal(state.shipments[1].status, 'PACKED')
   assert.equal(state.movements.length, 0)
+})
+
+test('the release row of a refund WAITING for its accounting does not fence the dispatch; the same row of a staged refund does', async () => {
+  const run = async (reversalStagingState: string) => {
+    const state = partlyRefundedTwoShipmentOrder({
+      shipments: [
+        { id: 'shipment-a', orderId: 'order-1', warehouseId: 'warehouse-1', status: 'PENDING', trackingNumber: null, shippingService: null },
+        { id: 'shipment-b', orderId: 'order-1', warehouseId: 'warehouse-1', status: 'PACKED', trackingNumber: null, shippingService: null },
+      ],
+      refunds: [{ id: 'refund-1', orderId: 'order-1', accountingRetryRequired: true, reversalStagingState }],
+      releaseOutbox: [{ idempotencyKey: 'sales:refund.reservation-release:refund-1', status: 'RETRYABLE_FAILED' }],
+    })
+    return { state, result: await transitionShipmentStatus(createClient(state), { shipmentId: 'shipment-b', targetStatus: 'SHIPPED' }) }
+  }
+  const waiting = await run('NOT_STAGED')
+  assert.equal(waiting.result.success, true, JSON.stringify(waiting.result))
+  assert.equal(waiting.state.shipments[1].status, 'SHIPPED')
+  const staged = await run('STAGED')
+  assert.equal(staged.result.success, false)
+  assert.equal(staged.state.shipments[1].status, 'PACKED')
 })
 
 const RELEASE_OUTBOX_EPOCH = new Date('2026-08-27T10:00:00.000Z')

@@ -91,3 +91,10 @@ test('a failure to WRITE the warning never throws — a committed refund must no
   const outcome = await releaseReservationsAfterRefund({ orderId: 'so-5', eligible: true }, deps)
   assert.deepEqual(outcome, { released: false, warned: true, refused: false, reconciled: false })
 })
+
+test('a release that waits for another refund\'s accounting warns nobody and stays pending', async () => {
+  const { deps, warnings } = makeDeps({ allocate: async () => ({ success: false, committed: false, waitingForRefund: true, error: 'waiting' }) })
+  const outcome = await releaseReservationsAfterRefund({ orderId: 'so-7', refundId: 'r-7', eligible: true }, deps)
+  assert.deepEqual(outcome, { released: false, warned: false, refused: false, reconciled: false })
+  assert.equal(warnings.length, 0)
+})
