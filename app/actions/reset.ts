@@ -186,6 +186,7 @@ async function clearTransactionScope(guards: ResetGuards) {
   await db.stockLevel.deleteMany({})
   await db.inventoryTransitSnapshot.deleteMany({})
   await db.stockTransferTransitRevaluation.deleteMany({})
+  await db.parcelLineSave.deleteMany({})
   await db.stockTransferLine.deleteMany({})
   await db.stockTransfer.deleteMany({})
   await db.stockCountLineSave.deleteMany({})

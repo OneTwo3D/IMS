@@ -173,30 +173,47 @@ export type ParcelLineInput = { requestId: string; productId: string; qty: numbe
 
 const lineQty = (qty: number) => new Prisma.Decimal(qty).toDecimalPlaces(4)
 
-async function openParcelQty(route: ParcelRoute, productId: string): Promise<Prisma.Decimal> {
-  const lines = await db.stockTransferLine.findMany({
-    where: { productId, transfer: { parcelOpenKey: parcelOpenKey(route.from.id, route.to.id), status: 'DRAFT' } },
+type ParcelReadClient = Pick<typeof db, 'parcelLineSave' | 'stockTransferLine'>
+
+/**
+ * Whether this requestId has already saved a line. It never writes: true when that parcel still holds the saved figure (also after
+ * it was sent or cancelled), 409 `changed` when it no longer does, 409 `conflict` when the id saved something else, and false when
+ * the id has saved nothing. A repeat is so never applied a second time.
+ */
+export async function isParcelLineSaved(input: ParcelLineInput, client: ParcelReadClient = db): Promise<boolean> {
+  const save = await client.parcelLineSave.findUnique({ where: { requestId: input.requestId } })
+  if (!save) return false
+  if (save.productId !== input.productId || !save.qty.equals(lineQty(input.qty)) || !save.expectedQty.equals(lineQty(input.expectedQty))) {
+    throw requestIdConflict()
+  }
+  const lines = await client.stockTransferLine.findMany({
+    where: { transferId: save.transferId, productId: save.productId },
     select: { productId: true, qty: true },
   })
-  return byProduct(lines).get(productId) ?? new Prisma.Decimal(0)
-}
-
-/** Whether the parcel already holds exactly this figure, which is what a repeat of a saved request finds. */
-export async function isParcelLineSet(input: ParcelLineInput): Promise<boolean> {
-  const route = await findParcelRoute()
-  return route !== null && (await openParcelQty(route, input.productId)).equals(lineQty(input.qty))
+  if (!(byProduct(lines).get(save.productId) ?? new Prisma.Decimal(0)).equals(save.qty)) throw changed()
+  return true
 }
 
 /**
- * Sets the new total of one product in the parcel, in this order: already that figure: nothing is written; the figure is not the
- * one the operator was shown: 409 `changed`; otherwise it is set. The first line makes the draft.
+ * Sets the new total of one product in the parcel, in this order: this requestId saved it already: nothing is written; the figure
+ * is not the one the operator was shown: 409 `changed`, also when it happens to be the new figure; otherwise it is set. The first
+ * line makes the draft. Every save on a parcel is remembered by its requestId, in the same transaction.
  */
 export async function setParcelLine(input: ParcelLineInput, userId: string): Promise<void> {
   const route = await findParcelRoute()
   if (!route) throw refused(NOT_AVAILABLE)
   for (let attempt = 1; ; attempt++) {
     try {
-      await db.$transaction((tx) => setParcelLineInTx(tx, route, input, userId), TX_OPTIONS)
+      await db.$transaction(async (tx) => {
+        try {
+          await claimRequestId(tx, input.requestId, 'parcel_line')
+        } catch (error) {
+          throw error instanceof RequestIdClaimedError ? requestIdConflict() : error
+        }
+        // Another copy of this request may have saved it while this one waited.
+        if (await isParcelLineSaved(input, tx)) return
+        await setParcelLineInTx(tx, route, input, userId)
+      }, TX_OPTIONS)
       return
     } catch (error) {
       // Another scanner made the draft in the meantime (or the generated reference was taken): look again.
@@ -230,8 +247,14 @@ async function setParcelLineInTx(
 
   const own = draft?.lines.filter((line) => line.productId === input.productId) ?? []
   const current = byProduct(own).get(input.productId) ?? new Prisma.Decimal(0)
-  if (current.equals(qty)) return
   if (!current.equals(lineQty(input.expectedQty))) throw changed()
+  const remember = (transferId: string) => tx.parcelLineSave.create({
+    data: { requestId: input.requestId, transferId, productId: input.productId, qty, expectedQty: lineQty(input.expectedQty) },
+  })
+  if (current.equals(qty)) {
+    if (draft) await remember(draft.id)
+    return
+  }
 
   const product = await tx.product.findUnique({
     where: { id: input.productId },
@@ -260,6 +283,7 @@ async function setParcelLineInTx(
       },
       select: { id: true, reference: true },
     })
+    await remember(created.id)
     await logActivityInTransaction(tx, {
       userId, entityType: 'STOCK_TRANSFER', entityId: created.id, action: 'created', tag: 'stock',
       description: `Started parcel ${created.reference} from ${route.from.name} to ${route.to.name} on the scanner`,
@@ -275,6 +299,7 @@ async function setParcelLineInTx(
       await tx.stockTransferLine.create({ data: { transferId: draft.id, productId: input.productId, sku: product.sku, productName: product.name, qty } })
     }
     await tx.stockTransfer.update({ where: { id: draft.id }, data: { updatedAt: new Date() } })
+    await remember(draft.id)
   }
   await logActivityInTransaction(tx, {
     userId, entityType: 'PRODUCT', entityId: input.productId, action: 'parcel_line_set', tag: 'stock',

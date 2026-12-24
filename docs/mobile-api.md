@@ -49,7 +49,7 @@ A repeated `POST /quarantine/holds` must name the same `productId`, `qty` and `r
 
 A repeated `POST /returns` must name the same `orderId`, `rma` and lines (products, quantities, `reasonId`s; `confirmExtra` is not compared); it answers the same lines, books nothing and queues the store stock sync again unless writes are refused just then.
 
-A repeated `POST /parcel/dispatch` must name the same `parcelId`, lines, `carrier` and `trackingNumber`; it answers the same `reference` with the present state of the notice, moves nothing and never starts a notice. A parcel line save and a notice retry are not remembered by `requestId`: see [Parcel to the 3PL](#parcel-to-the-3pl).
+A repeated `POST /parcel/dispatch` must name the same `parcelId`, lines, `carrier` and `trackingNumber`; it answers the same `reference` with the present state of the notice, moves nothing and never starts a notice. A repeated `PUT /parcel/lines/:productId` must name the same product, `qty` and `expectedQty`. It writes nothing: it answers success while the parcel it saved still holds `qty` for that product (also when that parcel has since been sent or cancelled), and `409 changed` once it does not (a later save, or an edit in the IMS). A notice retry is not remembered by `requestId`: see [Parcel to the 3PL](#parcel-to-the-3pl).
 
 A repeated receipt answers `warnings: []`; the warnings of the first call are not stored. `PUT /products/:id/barcode` succeeds again while the product carries that barcode.
 
@@ -156,10 +156,16 @@ Stock sent from the Restock warehouse to the 3PL. A parcel is an ordinary IMS st
 - `sent` holds the last 5 dispatched scanner parcels (in transit or received), and every older one still in transit without a confirmed notice, newest first. `message` is `null` when `notice` is `SENT`.
 - `notice` is `SENT` only when the IMS holds a notice the 3PL has confirmed. `MISSING` means **not confirmed**: the 3PL may or may not have it. Show it as "Notice not confirmed".
 
-**`PUT /parcel/lines/:productId`** sets the product's new total in the parcel (0 takes it out). `expectedQty` is the figure the operator was shown. In this order: the parcel already holds `qty`: `200`, nothing written; it does not hold `expectedQty`: `409 changed`; otherwise it is set. The first line makes the draft. The `requestId` is echoed, not stored, so a late repeat of a save whose parcel has since been sent adds to a new parcel. Refusals:
+**`PUT /parcel/lines/:productId`** sets the product's new total in the parcel (0 takes it out). `expectedQty` is the figure the operator was shown. In this order: this `requestId` has saved the line already: see [Repeating a write](#repeating-a-write), nothing written; the parcel does not hold `expectedQty`: `409 changed`, also when it holds `qty` (two scanners that each added a unit both send the same new total); it holds `qty` already (`qty` equal to `expectedQty`): `200`, the figure stays; otherwise it is set. The first line makes the draft. So after a lost reply, repeat the same request: a new `requestId` with the old `expectedQty` is `409 changed` even when the first save went through.
+
+A removal (`qty` 0) is repeated like any other save: the same `requestId` answers `200` while the product is still out of that parcel. A `PUT` with `qty` and `expectedQty` 0 while there is no open parcel writes and remembers nothing.
+
+Refusals:
 
 - `400 invalid`: a negative figure or a malformed body.
 - `404 not_found`: unknown product.
+- `409 changed`: the parcel does not hold `expectedQty`, or a repeat finds a newer figure. Fetch `GET /parcel` again.
+- `409 conflict`: the `requestId` saved another product or other figures, or was used for another kind of write.
 - `422 refused`: a fraction ("The 3PL takes whole units only."); and, only when putting more in: an archived product, a product not linked to a 3PL product (named), or less free in Restock than `qty` (named). Taking units out is always allowed.
 
 **`POST /parcel/dispatch`** sends the parcel as shown: it dispatches the transfer and then asks for the goods-in notice (one parcel; the carrier as sent). `lines` must be every product of the parcel with its total. `carrier` at most 60 and `trackingNumber` at most 100 characters after trimming; empty means none. Once the stock has left the answer is `200`, also when the notice failed (`notice: "MISSING"` with `message`). Refusals, after each of which nothing has moved:
@@ -218,7 +224,7 @@ type PushState = {
 | `RETURN_REQUEST` | A customer's return (withdrawal) request is recorded as submitted | `Return request, order <number>` | empty |
 | `PAIRING_EXPIRY` | This device's pairing ends within 5 days | `Scanner pairing expires soon` / `Scanner pairing ends soon` | `Open the IMS Scanner app before <date> to stay paired.` / `This pairing ends on <date>. Before then, pair the IMS Scanner app again with a new code.` |
 
-`PAIRING_EXPIRY` (`typeName` `Scanner pairing`, no `path`, no `po`) is not one of the types of `GET /push` and cannot be switched on or off; `PUT /push` refuses its id. It goes only to the device concerned, if that has an `fid` and at least one type on. Before the unused limit (30 days) it is sent once per stretch without use: any authenticated request starts a new one, and a warning still waiting is then dropped. Receiving it is not a request and does not extend the pairing. Before the age limit (365 days) it is sent once. `<date>` is in the organisation's time zone. App 0.5.1 shows it as any other notification (channel "Scanner pairing"; a tap opens the full IMS).
+`PAIRING_EXPIRY` (`typeName` `Scanner pairing`, no `path`, no `po`) is not one of the types of `GET /push` and cannot be switched on or off; `PUT /push` refuses its id. It goes only to the device concerned, if that has an `fid` and at least one type on. Before the unused limit (30 days) it is sent once per stretch without use: any authenticated request starts a new one, and a warning still waiting is then dropped. Receiving it is not a request and does not extend the pairing. Before the age limit (365 days) it is sent once. `<date>` is in the organisation's time zone. The app shows it as any other notification (channel "Scanner pairing"). Since app 0.5.2 a tap opens the app's Settings, where "Pair again" is.
 
 The text passes through Google: it holds document numbers, unit counts, the order value and bell titles only, never a customer name, address, e-mail address or free text. Events are found once a minute by the `mobile-push` cron job, so an order that is processed and despatched within the same minute is not announced.
 
