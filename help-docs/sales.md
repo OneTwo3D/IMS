@@ -419,11 +419,6 @@ reduced the allocation, the units left are all drafted; if the release has not r
 allocated are left out of the draft. A line with less stock allocated than it is owed is drafted at what is
 allocated.
 
-**Create Shipments** takes each refunded unit off once. If the reservation release after the refund has already
-reduced the allocation, the units left are all drafted; if the release has not run, the refunded units still
-allocated are left out of the draft. A line with less stock allocated than it is owed is drafted at what is
-allocated.
-
 A **dispatched** shipment cannot be reopened — the goods have gone, and the way back is a refund or a
 return. A refund on an order that has a dispatched shipment releases the refunded units' unshipped
 reservation automatically; no reopen is needed for that. A **cancelled** order uses **Discard shipments** above instead.
