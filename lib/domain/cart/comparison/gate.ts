@@ -1,0 +1,124 @@
+import { businessDateYmd } from '@/lib/business-date'
+import { parseOptionalDateOnly, UTC_DAY_MS } from '@/lib/domain/math/date-window'
+import { londonPeriod } from '@/lib/domain/math/london-period'
+import type { ComparisonCause, ComparisonStatus } from './classify'
+import type { Region } from './region'
+
+/**
+ * THE GO/NO-GO COUNT of the cart comparison. Pure. Days are London business days, today included. `ready` is information for the owner: nothing
+ * reads it to switch anything on. See docs/cart-engine.md.
+ */
+
+export const GATE_DAYS = 30
+export const GATE_MIN_ORDERS = 20
+export const GATE_LIVE_REGIONS: readonly Region[] = ['GB', 'EU_PRIVATE', 'US']
+export const GATE_REPLAY_REGIONS: readonly Region[] = ['EU_BUSINESS', 'CH', 'NO']
+/** A comparison row as the count reads it. `region` is null only on a SKIPPED row. */
+export type GateRow = {
+  salesOrderId: string; kind: 'LIVE' | 'REPLAY'; status: ComparisonStatus; cause: ComparisonCause | null; skipReason: string | null; region: Region | null
+  tradeAccount: boolean; currency: string | null; surchargeDiffers: boolean; orderCreatedAt: Date; comparedAt: Date
+}
+/**
+ * `uncomparedOlderThanTwoDays` is null where it is not known. `gaveUp`: LIVE orders of the window that were given up, which do not block. The rows
+ * given have to hold, besides those of the window, the last failure and the first LIVE row there is.
+ */
+export type GateReport = {
+  ready: boolean; cleanDays: number; lastFailureDay: string | null
+  counts: Record<Region, { live: number; replay: number; needed: number; met: boolean }>
+  uncomparedOlderThanTwoDays: number | null; tradeAccount: { compared: number; failed: number }; fixedCurrencyPrice: number; surchargeMismatch: string[]; gaveUp: number; blockers: string[]
+}
+export const ALL_REGIONS: readonly Region[] = [...GATE_LIVE_REGIONS, ...GATE_REPLAY_REGIONS, 'OTHER']
+const TWO_DAYS_MS = 2 * UTC_DAY_MS
+/** The reason a LIVE row holds of an order that was given up (run.ts). */
+export const GIVEN_UP_PREFIX = 'not_comparable_'
+
+export type GateWindow = { from: Date; toExclusive: Date; today: Date }
+
+/** The last `GATE_DAYS` London days up to and including today. `today` is the day's label. */
+export function gateWindow(now: Date): GateWindow {
+  const period = londonPeriod({}, now, GATE_DAYS)
+  return { from: period.dateFrom, toExclusive: period.dateToExclusive, today: period.toLabel }
+}
+
+type Dated = Pick<GateRow, 'kind' | 'orderCreatedAt' | 'comparedAt'>
+
+/** The instant a row stands for: a LIVE order's creation, a replay's comparison. */
+export const rowInstant = (row: Dated): Date => (row.kind === 'LIVE' ? row.orderCreatedAt : row.comparedAt)
+
+export function inGateWindow(row: Dated, window: GateWindow): boolean {
+  const at = rowInstant(row)
+  return at >= window.from && at < window.toExclusive
+}
+
+/** Whether a row holds a verdict on the engine: skipped orders say nothing. */
+export const isCompared = (row: Pick<GateRow, 'status'>) => row.status !== 'SKIPPED'
+
+const dayLabel = (instant: Date) => parseOptionalDateOnly(businessDateYmd(instant))!
+const earliest = (days: Date[]) => days.reduce<Date | null>((found, day) => (found === null || day < found ? day : found), null)
+const latest = (days: Date[]) => days.reduce<Date | null>((found, day) => (found === null || day > found ? day : found), null)
+
+/**
+ * The currencies whose latest compared LIVE row of the window says that the surcharge is not the shop's markup. By the time of the comparison: a
+ * run stamps all its rows alike, and then one that differs is enough.
+ */
+function surchargeMismatches(rows: GateRow[], window: GateWindow): string[] {
+  const found = new Map<string, { at: number; differs: boolean }>()
+  for (const row of rows) {
+    if (row.kind !== 'LIVE' || !isCompared(row) || row.currency === null || row.comparedAt < window.from) continue
+    const at = row.comparedAt.getTime()
+    const held = found.get(row.currency)
+    if (!held || at > held.at) found.set(row.currency, { at, differs: row.surchargeDiffers })
+    else if (at === held.at) held.differs ||= row.surchargeDiffers
+  }
+  return [...found].flatMap(([currency, { differs }]) => (differs ? [currency] : [])).sort()
+}
+
+const orders = (rows: GateRow[]) => new Set(rows.map((row) => row.salesOrderId)).size
+
+/** `pending`: the orders not yet compared LIVE; null where they cannot be told. */
+export function evaluateGate(rows: GateRow[], pending: { orderCreatedAt: Date }[] | null, now: Date): GateReport {
+  const window = gateWindow(now)
+  const within = rows.filter((row) => inGateWindow(row, window))
+  const compared = within.filter(isCompared)
+  const own = compared.filter((row) => !row.tradeAccount)
+  const trade = compared.filter((row) => row.tradeAccount)
+
+  const failed = latest(rows.filter((row) => row.status === 'FAIL' && !row.tradeAccount).map((row) => dayLabel(rowInstant(row))))
+  const first = earliest(rows.filter((row) => row.kind === 'LIVE').map((row) => dayLabel(row.orderCreatedAt)))
+  // Days after the last failure up to today; with none, from the day of the first LIVE order to today.
+  const since = (day: Date) => Math.round((window.today.getTime() - day.getTime()) / UTC_DAY_MS)
+  const cleanDays = first === null ? 0 : Math.max(0, failed === null ? since(first) + 1 : since(failed))
+
+  const counts = Object.fromEntries(ALL_REGIONS.map((region) => {
+    const here = own.filter((row) => row.region === region)
+    const live = here.filter((row) => row.kind === 'LIVE')
+    const replay = here.filter((row) => row.kind === 'REPLAY')
+    const needed = region === 'OTHER' ? 0 : GATE_MIN_ORDERS
+    const counted = GATE_REPLAY_REGIONS.includes(region) ? orders(here) : orders(live)
+    return [region, { live: orders(live), replay: orders(replay), needed, met: counted >= needed }]
+  })) as GateReport['counts']
+
+  const uncompared = pending === null ? null : pending.filter((order) => now.getTime() - order.orderCreatedAt.getTime() > TWO_DAYS_MS).length
+  const surchargeMismatch = surchargeMismatches(rows, window)
+
+  const blockers: string[] = []
+  if (cleanDays < GATE_DAYS) blockers.push(`${GATE_DAYS} days in a row without a failure are needed; ${cleanDays} so far`)
+  for (const region of ALL_REGIONS) {
+    const { live, needed, met } = counts[region]
+    if (met) continue
+    blockers.push(GATE_REPLAY_REGIONS.includes(region)
+      ? `${region} needs ${needed} orders (live or replayed) in the last ${GATE_DAYS} days; ${orders(own.filter((row) => row.region === region))} so far`
+      : `${region} needs ${needed} live orders in the last ${GATE_DAYS} days; ${live} so far`)
+  }
+  if (uncompared === null) blockers.push('the start of the comparison cannot be read, so it is not known which orders are still to be compared')
+  else if (uncompared > 0) blockers.push(`${uncompared} ${uncompared === 1 ? 'order has' : 'orders have'} waited more than two days to be compared`)
+  for (const currency of surchargeMismatch) blockers.push(`the surcharge for ${currency} is not Aelia's markup`)
+
+  return {
+    ready: blockers.length === 0, cleanDays, lastFailureDay: failed === null ? null : failed.toISOString().slice(0, 10), counts,
+    uncomparedOlderThanTwoDays: uncompared,
+    tradeAccount: { compared: trade.length, failed: trade.filter((row) => row.status === 'FAIL').length },
+    fixedCurrencyPrice: orders(own.filter((row) => row.cause === 'fixed_currency_price')), surchargeMismatch,
+    gaveUp: orders(within.filter((row) => row.kind === 'LIVE' && row.skipReason?.startsWith(GIVEN_UP_PREFIX))), blockers,
+  }
+}
