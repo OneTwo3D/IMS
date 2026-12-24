@@ -134,7 +134,7 @@ const taxRateOf = (rate: RecordedTaxRate): TaxRateCandidate[] => {
 
 export function replayCatalogueOf(recording: WooRecording, settings: ReplaySettings = {}): ReplayCatalogue {
   const shop = recording.shop
-  if (recording.schemaVersion !== 2 || !shop) throw new Error('A schema 1 recording holds no prices and cannot be replayed; record the store again')
+  if (recording.schemaVersion !== 2 || !shop) throw new Error('A schema 1 recording holds no prices and cannot be replayed: a schema 2 recording is needed')
   // One product of the replay for each translation group of the shop's catalogue; language copies follow it (never a SKU match).
   const links = [...new Set(shop.catalogueMap.products.map((product) => product.group ?? product.id))].map((id) => ({ productId: `wc-${id}`, externalProductId: id }))
   const { maps, termsByProductId } = buildWooCatalogue(shop.catalogueMap, links)
