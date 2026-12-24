@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 
 /**
@@ -44,8 +45,8 @@ test('the plugin is 1.6.0, in the header and in what the probe reports, and has 
   assert.equal(lint.status, 0, lint.stdout + lint.stderr)
 })
 
-test('both routes are GET only and use the signed permission callback', () => {
-  for (const [route, callback] of [['/cart-reference/discount-rules', 'oti_handle_cart_discount_rules'], ['/cart-reference/customer-roles', 'oti_handle_cart_customer_roles']]) {
+test('the routes are GET only and use the signed permission callback', () => {
+  for (const [route, callback] of [['/cart-reference/discount-rules', 'oti_handle_cart_discount_rules'], ['/cart-reference/customer-roles', 'oti_handle_cart_customer_roles'], ['/cart-reference/fixed-price-products', 'oti_handle_cart_fixed_price_products']]) {
     const registrations = PHP.split('register_rest_route(').slice(1).filter((block) => block.startsWith(`OTI_FX_NAMESPACE, '${route}'`))
     assert.equal(registrations.length, 1, route)
     const block = registrations[0]!.slice(0, registrations[0]!.indexOf(']);'))
@@ -123,8 +124,8 @@ test('the roles handler accepts at most 100 numeric ids and returns role slugs o
   }
 })
 
-test('neither handler writes anything', () => {
-  const body = phpFunction('oti_handle_cart_discount_rules') + phpFunction('oti_handle_cart_customer_roles')
+test('no handler writes anything', () => {
+  const body = phpFunction('oti_handle_cart_discount_rules') + phpFunction('oti_handle_cart_customer_roles') + phpFunction('oti_handle_cart_fixed_price_products') + phpFunction('oti_cart_priced_currencies')
   for (const forbidden of ['update_option', 'add_option', 'delete_option', 'update_meta', 'update_user', '->insert(', '->update(', '->delete(', '->query(', '->save(']) {
     assert.ok(!body.includes(forbidden), forbidden)
   }
@@ -159,4 +160,63 @@ test('the no-cache filter is hooked, covers every signed GET route the plugin re
     .map(([, path]) => `/oti/v1${path}`)
   for (const route of registered) assert.ok(SIGNED_READS.includes(route), route)
   assert.deepEqual(postDispatch('/wc/v3/products', 200), { headers: {}, actions: [], donotcache: false })
+})
+
+type Stored = [post: number, type: string, status: string, parent: number, key: string, value: string | null]
+function fixedPrices(rows: unknown[] | null, lastError = '') {
+  return php(`${STUBS}
+class FakeWpdb { public $posts = 'wp_posts'; public $postmeta = 'wp_postmeta'; public $last_error = ''; public $prepared = null;
+  function prepare($q, ...$a) { $this->prepared = [$q, $a]; return $q; }
+  function get_results($q, $output = null) { $this->last_error = ${JSON.stringify(lastError)}; return json_decode(${JSON.stringify(JSON.stringify(rows))}, true); } }
+$wpdb = new FakeWpdb();
+if (!defined('ARRAY_A')) { define('ARRAY_A', 'ARRAY_A'); }
+${constant('OTI_FIXED_PRICE_META_KEYS')}
+${phpFunction('oti_cart_priced_currencies')}
+${phpFunction('oti_handle_cart_fixed_price_products')}
+$resp = oti_handle_cart_fixed_price_products(new WP_REST_Request('GET', '/oti/v1/cart-reference/fixed-price-products'));
+echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'prepared' => $wpdb->prepared]);`) as { code: number | string; data: { ok: boolean; products: unknown[] } | null; prepared: [string, string[]] }
+}
+const row = (id: number, value: string | null, type = 'product', parent = 0) => ({ id: String(id), post_type: type, post_parent: String(parent), meta_value: value })
+
+test('fixed prices: one prepared read of the four meta keys over products and variants, without trash and auto-draft', () => {
+  const [query, args] = fixedPrices([]).prepared
+  assert.deepEqual(args, ['_regular_currency_prices', '_sale_currency_prices', 'variable_regular_currency_prices', 'variable_sale_currency_prices'])
+  // the query is run on a small database, so the filter itself is observed
+  const db = new DatabaseSync(':memory:')
+  db.exec('CREATE TABLE wp_posts (ID INTEGER, post_type TEXT, post_status TEXT, post_parent INTEGER); CREATE TABLE wp_postmeta (meta_id INTEGER, post_id INTEGER, meta_key TEXT, meta_value TEXT)')
+  const stored: Stored[] = [
+    [1, 'product', 'publish', 0, '_regular_currency_prices', 'a'], [2, 'product', 'draft', 0, '_sale_currency_prices', 'b'], [3, 'product_variation', 'private', 2, 'variable_regular_currency_prices', 'c'],
+    [4, 'product_variation', 'publish', 2, 'variable_sale_currency_prices', 'd'], [5, 'product', 'trash', 0, '_regular_currency_prices', 'x'], [6, 'product', 'auto-draft', 0, '_regular_currency_prices', 'x'],
+    [7, 'shop_coupon', 'publish', 0, '_regular_currency_prices', 'x'], [8, 'product', 'publish', 0, '_price', 'x'],
+  ]
+  for (const [index, [id, type, status, parent, key, value]] of stored.entries()) {
+    db.prepare('INSERT INTO wp_posts VALUES (?, ?, ?, ?)').run(id, type, status, parent)
+    db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?, ?)').run(index, id, key, value)
+  }
+  const found = db.prepare(query.replace(/%s/g, '?')).all(...args) as { id: number }[]
+  assert.deepEqual(found.map((r) => Number(r.id)), [1, 2, 3, 4])
+})
+
+test('fixed prices: id, parent id and currency where a price is non-empty, from JSON or a serialised array, and no price', () => {
+  const out = fixedPrices([
+    row(10, '{"EUR":"12.50","USD":"","GBP":"9","NOK":null}'), row(10, '{"EUR":"11"}'), row(11, '[]'), row(12, ''), row(13, null), row(14, '{}'),
+    row(21, 'a:2:{s:3:"USD";s:1:"5";s:3:"EUR";s:0:"";}', 'product_variation', 12), row(22, '{"NOK":0}', 'product_variation', 12), row(23, 's:12:"{"SEK":"40"}";', 'product'),
+  ])
+  assert.equal(out.code, 200)
+  assert.deepEqual(out.data, { ok: true, products: [
+    { id: '10', parent_id: null, currency: 'EUR' }, { id: '21', parent_id: '12', currency: 'USD' }, { id: '22', parent_id: '12', currency: 'NOK' }, { id: '23', parent_id: null, currency: 'SEK' },
+  ] })
+  assert.deepEqual(fixedPrices([]).data, { ok: true, products: [] })
+})
+
+test('fixed prices: a value that cannot be decoded fails the read, and an object is never unserialised', () => {
+  for (const value of ['not json', '"EUR"', '12', 'true', '["5"]', '{"eur":"5"}', '{"EUR":["5"]}', '{"EUR":true}', 'a:1:{s:3:"EUR";', 'O:8:"stdClass":0:{}', 'a:1:{s:3:"EUR";O:8:"stdClass":0:{}}', 'C:11:"ArrayObject":0:{}', 'b:0;']) {
+    assert.equal(fixedPrices([row(10, '{"EUR":"1"}'), row(11, value)]).code, 'oti_cart_prices_unreadable', value)
+  }
+  assert.ok(phpFunction('oti_cart_priced_currencies').includes("['allowed_classes' => false]"))
+})
+
+test('fixed prices: a failed database read is an error, never an empty list', () => {
+  assert.equal(fixedPrices([], 'server has gone away').code, 'oti_cart_prices_unreadable')
+  assert.equal(fixedPrices(null).code, 'oti_cart_prices_unreadable')
 })

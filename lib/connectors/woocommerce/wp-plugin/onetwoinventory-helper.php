@@ -26,9 +26,10 @@
  *   1b. Warehouse (WMS) Status — renders the live WMS order status that IMS pushes
  *      onto the WC order as `_oti_wms_*` meta: an order-edit meta box + an orders-list
  *      "Warehouse" column. Read-only; WMS-neutral.
- *   1c. Cart Reference Reads (1.6.0) — two signed, GET-only routes for the IMS cart engine: the enabled discount rules
+ *   1c. Cart Reference Reads (1.6.0) — three signed, GET-only routes for the IMS cart engine: the enabled discount rules
  *      (GET /wp-json/oti/v1/cart-reference/discount-rules) and the role slugs of named user ids
- *      (GET /wp-json/oti/v1/cart-reference/customer-roles?ids=). They write nothing but the single-use nonce claim.
+ *      (GET /wp-json/oti/v1/cart-reference/customer-roles?ids=) and which products hold a fixed price in another currency
+ *      (GET /wp-json/oti/v1/cart-reference/fixed-price-products). They write nothing but the single-use nonce claim.
  *   3. Partial-Shipment Receiver — signed REST endpoint
  *      POST /wp-json/oti/v1/order/{id}/partial-shipment that IMS posts each
  *      despatched part of a split fulfilment to (WMS-neutral: Mintsoft or any future WMS,
@@ -358,6 +359,11 @@ add_action('rest_api_init', function () {
         'methods'             => 'GET',
         'permission_callback' => 'oti_verify_cart_reference_signature',
         'callback'            => 'oti_handle_cart_customer_roles',
+    ]);
+    register_rest_route(OTI_FX_NAMESPACE, '/cart-reference/fixed-price-products', [
+        'methods'             => 'GET',
+        'permission_callback' => 'oti_verify_cart_reference_signature',
+        'callback'            => 'oti_handle_cart_fixed_price_products',
     ]);
     register_rest_route(OTI_FX_NAMESPACE, '/order/(?P<order_id>\d+)/withdrawal-outcome', [
         'methods'             => 'POST',
@@ -1272,6 +1278,92 @@ if (!function_exists('oti_handle_cart_customer_roles')) {
             }
         }
         return new WP_REST_Response(['ok' => true, 'roles' => (object) $roles], 200);
+    }
+}
+
+// The currency switcher's product meta keys that hold a fixed price per currency (products, then variants).
+const OTI_FIXED_PRICE_META_KEYS = ['_regular_currency_prices', '_sale_currency_prices', 'variable_regular_currency_prices', 'variable_sale_currency_prices'];
+
+if (!function_exists('oti_cart_priced_currencies')) {
+    /**
+     * The currencies other than GBP that have a non-empty price in one stored value: a currency => price map as JSON text or as a
+     * serialised array. An object is never unserialised. Null when the value cannot be read that way.
+     */
+    function oti_cart_priced_currencies($stored)
+    {
+        $raw = trim((string) $stored);
+        if ($raw === '') {
+            return [];
+        }
+        if (preg_match('/^(?:[abdisOCE]:|N;)/', $raw)) {
+            if (preg_match('/(?:^|[;{])[OCE]:\+?\d+:"/', $raw)) {
+                return null;
+            }
+            $value = @unserialize($raw, ['allowed_classes' => false]);
+            if ($value === false) {
+                return null;
+            }
+            if (is_string($value)) {
+                $value = json_decode($value, true);
+                if (json_last_error() !== JSON_ERROR_NONE) {
+                    return null;
+                }
+            }
+        } else {
+            $value = json_decode($raw, true);
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                return null;
+            }
+        }
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value)) {
+            return null;
+        }
+        $currencies = [];
+        foreach ($value as $currency => $price) {
+            if ($price === null || (is_string($price) && trim($price) === '')) {
+                continue;
+            }
+            if (!is_string($currency) || !preg_match('/^[A-Z]{3}\z/', $currency) || !(is_string($price) || is_int($price) || is_float($price))) {
+                return null;
+            }
+            if ($currency !== 'GBP') {
+                $currencies[] = $currency;
+            }
+        }
+        return $currencies;
+    }
+}
+
+if (!function_exists('oti_handle_cart_fixed_price_products')) {
+    /**
+     * Which products and variants (drafts and private ones included, trash and auto-drafts not) still hold a fixed price in a currency
+     * other than GBP: post id, parent id of a variant, currency. No price. Read straight from the database, because the REST product list
+     * is filtered by language. A value that cannot be decoded fails the whole read.
+     */
+    function oti_handle_cart_fixed_price_products(WP_REST_Request $request)
+    {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL -- read only; the meta keys are prepared.
+        $rows = $wpdb->get_results($wpdb->prepare("SELECT p.ID AS id, p.post_type, p.post_parent, m.meta_value FROM {$wpdb->postmeta} m INNER JOIN {$wpdb->posts} p ON p.ID = m.post_id WHERE m.meta_key IN (%s, %s, %s, %s) AND p.post_type IN ('product', 'product_variation') AND p.post_status NOT IN ('trash', 'auto-draft') ORDER BY p.ID ASC", ...OTI_FIXED_PRICE_META_KEYS), ARRAY_A);
+        if (!is_array($rows) || $wpdb->last_error !== '') {
+            return new WP_Error('oti_cart_prices_unreadable', 'The fixed currency prices could not be read', ['status' => 500]);
+        }
+        $products = [];
+        foreach ($rows as $row) {
+            $id = (int) $row['id'];
+            $currencies = oti_cart_priced_currencies($row['meta_value']);
+            if ($currencies === null) {
+                return new WP_Error('oti_cart_prices_unreadable', 'A fixed currency price of post ' . $id . ' could not be decoded', ['status' => 500]);
+            }
+            $parent = $row['post_type'] === 'product_variation' && (int) $row['post_parent'] > 0 ? (string) (int) $row['post_parent'] : null;
+            foreach ($currencies as $currency) {
+                $products[$id . ':' . $currency] = ['id' => (string) $id, 'parent_id' => $parent, 'currency' => $currency];
+            }
+        }
+        return new WP_REST_Response(['ok' => true, 'products' => array_values($products)], 200);
     }
 }
 

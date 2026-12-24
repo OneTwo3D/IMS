@@ -2,9 +2,9 @@
  * WHAT THE IMS CART ENGINE READS FROM THE SHOP: discount rules, customer roles, coupons, free-shipping methods and the products that
  * still hold a fixed price in another currency. READ ONLY: every request is a GET and nothing here has a method parameter.
  *
- * Two transports, both guarded. Rules and roles come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner),
+ * Two transports, both guarded. Rules, roles and the fixed-price list come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner),
  * signed like the incumbents probe over `timestamp \n GET \n path \n nonce` and held to HELPER_READ_ALLOWLIST (aelia-rates.ts). Coupons,
- * shipping zones and product meta come from the WooCommerce REST API through the caller's `WooGetPort` (GET only, a short list of paths).
+ * and shipping zones come from the WooCommerce REST API through the caller's `WooGetPort` (GET only, a short list of paths).
  *
  * This module returns plain data in the shop's own terms; it does not know the cart engine's types (code under lib/ may not import them).
  * A failed or unreadable answer is a failure with a closed code, never an empty result, and no error carries a response body, a URL or
@@ -15,12 +15,12 @@ import { createHmac, randomBytes } from 'node:crypto'
 
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
 import { getSettingValues } from '@/lib/settings-store'
-import { createWooPagedReader, type WooGetPort, type WooSourceOptions } from '@/lib/reconciliation-pack/woo-source'
+import type { WooGetPort } from '@/lib/reconciliation-pack/woo-source'
 import { WOO_CODE_VALUE_RE } from '@/lib/reconciliation-pack/woo-transport'
-import { CUSTOMER_ROLES_PATH, CUSTOMER_ROLE_IDS_RE, DISCOUNT_RULES_PATH, helperReadHopRefusal } from './aelia-rates'
+import { CUSTOMER_ROLES_PATH, CUSTOMER_ROLE_IDS_RE, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, helperReadHopRefusal } from './aelia-rates'
 import { validateWooCommerceBaseUrl } from './url-safety'
 
-export { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH }
+export { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH }
 
 const READ_TIMEOUT_MS = 15_000
 
@@ -80,7 +80,11 @@ async function helperRead(path: string, query: Readonly<Record<string, string>>,
   // WordPress answers 404 for a route no installed plugin registers.
   if (res.status === 404) return { ok: false, code: 'helper_too_old' }
   if (res.status === 401 || res.status === 403) return { ok: false, code: 'unauthorised' }
-  if (res.status < 200 || res.status > 299) return { ok: false, code: 'unreachable' }
+  if (res.status < 200 || res.status > 299) {
+    // The plugin says with its own code that it could not read what was asked for (`oti_cart_..._unreadable`); nothing else of the body is kept.
+    const code = record(await res.json().catch(() => null))?.code
+    return typeof code === 'string' && /^oti_cart_[a-z]+_unreadable$/.test(code) ? unreadable : { ok: false, code: 'unreachable' }
+  }
   let body: unknown
   try { body = await res.json() } catch { return unreadable }
   const root = record(body)
@@ -275,55 +279,25 @@ export async function readWooFreeShippingMethods(port: WooGetPort): Promise<{ ok
   }
 }
 
-/** The currency switcher's product meta keys that hold a fixed price per currency (products, then variants). */
-const FIXED_PRICE_META: ReadonlySet<string> = new Set(['_regular_currency_prices', '_sale_currency_prices', 'variable_regular_currency_prices', 'variable_sale_currency_prices'])
-const SHOP_BASE_CURRENCY = 'GBP'
-/** Product meta is large, so fewer rows a page than the reconciliation walks; variants need one walk per parent, so a larger budget. */
-const FIXED_PRICE_WALK: WooSourceOptions = { perPage: 50, budget: 3000 }
+const POST_ID_RE = /^[1-9][0-9]{0,17}$/
 
-/** The currencies other than GBP with a non-empty price in one meta value (a map, or its JSON text). Throws on any other shape. */
-function pricedCurrencies(value: unknown): string[] {
-  let map: unknown = value
-  if (typeof value === 'string') {
-    if (value.trim() === '') return []
-    map = JSON.parse(value)
+/**
+ * The products and variants of the shop that still hold a fixed price in a currency other than GBP, one row per id and currency; a
+ * variant also carries its parent's id. No price is returned. An empty list comes only from a read that succeeded.
+ */
+export async function fetchWooFixedCurrencyPriceProducts(deps: CartReferenceDeps = {}): Promise<ReferenceRead<{ externalProductId: string; externalParentId: string | null; currency: string }[]>> {
+  const read = await helperRead(FIXED_PRICE_PRODUCTS_PATH, {}, deps)
+  if (!read.ok) return read
+  if (!Array.isArray(read.value.products)) return unreadable
+  const rows: { externalProductId: string; externalParentId: string | null; currency: string }[] = []
+  for (const raw of read.value.products) {
+    const row = record(raw)
+    if (!row) return unreadable
+    const { id, parent_id: parentId, currency } = row
+    if (typeof id !== 'string' || !POST_ID_RE.test(id)) return unreadable
+    if (parentId !== null && (typeof parentId !== 'string' || !POST_ID_RE.test(parentId))) return unreadable
+    if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)) return unreadable
+    rows.push({ externalProductId: id, externalParentId: parentId, currency })
   }
-  if (map === null || (Array.isArray(map) && map.length === 0)) return []
-  return Object.entries(object(map)).flatMap(([currency, price]) => {
-    if (price === null || (typeof price === 'string' && price.trim() === '')) return []
-    if (!/^[A-Z]{3}$/.test(currency) || (typeof price !== 'string' && typeof price !== 'number')) throw new Refused('unreadable')
-    return currency === SHOP_BASE_CURRENCY ? [] : [currency]
-  })
-}
-
-type PricedRecord = { id: string; currencies: string[]; variations: number[] }
-
-/** Reduces a product or variant to its id, the currencies it is priced in and its variant ids: no price is kept. */
-function parsePricedRecord(raw: unknown): PricedRecord {
-  const row = object(raw)
-  const id = whole(row.id)
-  if (id === 0 || !Array.isArray(row.meta_data)) throw new Refused('unreadable')
-  const currencies = new Set<string>()
-  for (const entry of row.meta_data) {
-    const meta = object(entry)
-    if (FIXED_PRICE_META.has(text(meta.key))) for (const currency of pricedCurrencies(meta.value)) currencies.add(currency)
-  }
-  const variations = row.variations ?? []
-  if (!Array.isArray(variations)) throw new Refused('unreadable')
-  return { id: String(id), currencies: [...currencies].sort(), variations: variations.map(whole) }
-}
-
-/** The products and variants of the shop that still hold a fixed price in a currency other than GBP, one row per id and currency. */
-export async function readWooFixedCurrencyPriceProducts(port: WooGetPort, options: WooSourceOptions = {}): Promise<{ ok: true; value: { externalProductId: string; currency: string }[] } | { ok: false; reason: string }> {
-  const read = createWooPagedReader(port, { ...FIXED_PRICE_WALK, ...options })
-  const products = await read('products', { status: 'any', _fields: 'id,variations,meta_data' }, parsePricedRecord)
-  if (!products.ok) return { ok: false, reason: products.reason }
-  const found = [...products.rows]
-  for (const parent of products.rows) {
-    if (parent.variations.length === 0) continue
-    const variants = await read(`products/${Number(parent.id)}/variations`, { status: 'any', _fields: 'id,meta_data' }, parsePricedRecord)
-    if (!variants.ok) return { ok: false, reason: variants.reason }
-    found.push(...variants.rows)
-  }
-  return { ok: true, value: found.flatMap((product) => product.currencies.map((currency) => ({ externalProductId: product.id, currency }))) }
+  return { ok: true, value: rows }
 }

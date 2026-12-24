@@ -258,22 +258,6 @@ function reasonOf(error: unknown): PackReasonCode {
   return error instanceof Stop ? error.reason : 'SOURCE_UNREADABLE'
 }
 
-/**
- * ONE proven walk of a paged collection (the header, page and id rules above; not read twice), for reference reads that nothing is
- * compared against. All walks of one reader share its request budget and pacing. `extra` must name `_fields`; `parse` throws on a row
- * it cannot read, and the walk then gives no rows at all.
- */
-export function createWooPagedReader(port: WooGetPort, options: WooSourceOptions = {}) {
-  const walker = makeWalker(port, options)
-  return async <T extends { id: string }>(collection: WooCollection, extra: Readonly<Record<string, string>>, parse: (raw: unknown) => T): Promise<{ ok: true; rows: T[] } | { ok: false; reason: PackReasonCode }> => {
-    try {
-      return { ok: true, rows: (await walkOnce(walker, collection, extra, parse)).rows }
-    } catch (error) {
-      return { ok: false, reason: reasonOf(error) }
-    }
-  }
-}
-
 export type WooOrdersRead = {
   /** Every order of every requested status, ascending by id within a status. */
   orders: WooOrderRow[]

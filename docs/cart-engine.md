@@ -64,7 +64,7 @@ A line's `net` is never below 0. Where a line has a fraction of a penny, a coupo
 
 ## Reading the shop
 
-`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods and leftover fixed currency prices, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Nothing calls it yet. Rules and roles need helper plugin 1.6.0 on the store, which the owner installs.
+`lib/connectors/woocommerce/cart-reference.ts` reads discount rules, customer roles, coupons, free-shipping methods and leftover fixed currency prices, all with `GET` (see `docs/woocommerce.md`). It returns the shop's own shapes, and a failed read is a failure, never an empty list. Nothing calls it yet. Rules, roles and fixed currency prices need helper plugin 1.6.0 on the store, which the owner installs.
 
 ## Free shipping in the shop
 

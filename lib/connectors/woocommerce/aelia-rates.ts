@@ -21,9 +21,10 @@ import { validateWooCommerceBaseUrl } from './url-safety'
 export const AELIA_RATES_PATH = '/wp-json/oti/v1/aelia-rates'
 /** The incumbents probe (incumbent-plugins.ts): READ ONLY, signed over method, path, timestamp and nonce. */
 export const INCUMBENTS_PATH = '/wp-json/oti/v1/incumbents'
-/** The cart engine's two reference reads (cart-reference.ts): READ ONLY, signed like the incumbents probe. */
+/** The cart engine's three reference reads (cart-reference.ts): READ ONLY, signed like the incumbents probe. */
 export const DISCOUNT_RULES_PATH = '/wp-json/oti/v1/cart-reference/discount-rules'
 export const CUSTOMER_ROLES_PATH = '/wp-json/oti/v1/cart-reference/customer-roles'
+export const FIXED_PRICE_PRODUCTS_PATH = '/wp-json/oti/v1/cart-reference/fixed-price-products'
 /** The `ids` of the roles read: 1 to 100 comma-separated numbers, at most 700 characters. */
 export const CUSTOMER_ROLE_IDS_RE = /^(?=.{1,700}$)[0-9]+(?:,[0-9]+){0,99}$/
 const READ_TIMEOUT_MS = 15_000
@@ -42,6 +43,7 @@ export const HELPER_READ_ALLOWLIST: ReadonlyArray<{ path: string; params: Readon
   { path: INCUMBENTS_PATH, params: { [NO_CACHE_PARAM]: NO_CACHE_VALUE_RE } },
   { path: DISCOUNT_RULES_PATH, params: {} },
   { path: CUSTOMER_ROLES_PATH, params: { ids: CUSTOMER_ROLE_IDS_RE } },
+  { path: FIXED_PRICE_PRODUCTS_PATH, params: {} },
 ]
 
 /** The decision the hop gate makes for one hop. A string refuses the hop (nothing is sent). Exported so a test drives it directly. */

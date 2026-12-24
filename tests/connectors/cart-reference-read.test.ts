@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import test from 'node:test'
 
-import { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, HELPER_READ_ALLOWLIST, helperReadHopRefusal } from '@/lib/connectors/woocommerce/aelia-rates'
+import { CUSTOMER_ROLES_PATH, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, HELPER_READ_ALLOWLIST, helperReadHopRefusal } from '@/lib/connectors/woocommerce/aelia-rates'
 import {
   fetchWooCustomerRoles,
   fetchWooDiscountRuleRows,
   readWooCoupons,
-  readWooFixedCurrencyPriceProducts,
+  fetchWooFixedCurrencyPriceProducts,
   readWooFreeShippingMethods,
   signCartReferenceRead,
 } from '@/lib/connectors/woocommerce/cart-reference'
@@ -46,7 +46,10 @@ test('signs method, path, timestamp and nonce', async () => {
 })
 
 test('the allowlist: the rules path takes no parameter, the roles path only ids of digits and commas', () => {
-  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH])
+  assert.deepEqual(HELPER_READ_ALLOWLIST.map((r) => r.path).slice(2), [DISCOUNT_RULES_PATH, CUSTOMER_ROLES_PATH, FIXED_PRICE_PRODUCTS_PATH])
+  assert.equal(FIXED_PRICE_PRODUCTS_PATH, '/wp-json/oti/v1/cart-reference/fixed-price-products')
+  assert.equal(helperReadHopRefusal(BASE, hop(`https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}`)), null)
+  assert.equal(helperReadHopRefusal(BASE, hop(`https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}?page=2`)), 'parameter')
   const rules = `https://shop.example.com${DISCOUNT_RULES_PATH}`
   const roles = `https://shop.example.com${CUSTOMER_ROLES_PATH}`
   assert.equal(helperReadHopRefusal(BASE, hop(rules)), null)
@@ -118,10 +121,6 @@ function port(answer: (collection: string, params: Readonly<Record<string, strin
       asked.push({ collection, params: { ...params } })
       const body = answer(collection, params)
       if (body === undefined) return { ok: false }
-      if (body !== null && typeof body === 'object' && 'rows' in body) {
-        const { rows, total, pages } = body as { rows: unknown[]; total: number; pages: number }
-        return { ok: true, status: 200, total: String(total), totalPages: String(pages), body: rows }
-      }
       return { ok: true, status: 200, total: null, totalPages: null, body }
     },
   }
@@ -201,30 +200,22 @@ test('free shipping: a failed or odd read is a failure, never an empty list', as
   assert.deepEqual(await readWooFreeShippingMethods(port((c) => (c === 'shipping/zones/0/methods' ? [method(1, { enabled: 'yes' })] : SHOP[c])).port), { ok: false, reason: 'unreadable' })
 })
 
-const page = (rows: unknown[]) => ({ rows, total: rows.length, pages: rows.length ? 1 : 0 })
-const meta = (key: string, value: unknown) => ({ id: 1, key, value })
-const CATALOGUE: Record<string, unknown> = {
-  products: page([
-    { id: 10, variations: [], meta_data: [meta('_regular_currency_prices', '{"EUR":"12.50","USD":"","GBP":"9"}'), meta('_sale_currency_prices', { EUR: '11' })] },
-    { id: 11, variations: [], meta_data: [meta('_regular_currency_prices', '[]'), meta('_sale_currency_prices', ''), meta('other', { EUR: '1' })] },
-    { id: 12, variations: [21, 22], meta_data: [] },
-  ]),
-  'products/12/variations': page([
-    { id: 21, meta_data: [meta('variable_regular_currency_prices', '{"USD":"5"}'), meta('variable_sale_currency_prices', '{"NOK":0}')] },
-    { id: 22, meta_data: [] },
-  ]),
-}
-
-test('fixed prices: products and variants with a non-empty price in another currency, and no price', async () => {
-  const p = port((c) => CATALOGUE[c])
-  const result = await readWooFixedCurrencyPriceProducts(p.port)
-  assert.deepEqual(result, { ok: true, value: [{ externalProductId: '10', currency: 'EUR' }, { externalProductId: '21', currency: 'NOK' }, { externalProductId: '21', currency: 'USD' }] })
-  assert.deepEqual(p.asked.map((a) => [a.collection, a.params.status, a.params._fields]), [['products', 'any', 'id,variations,meta_data'], ['products/12/variations', 'any', 'id,meta_data']])
+test('fixed prices: one signed helper read; ids, parent id and currency only', async () => {
+  const { sent, deps } = fake(() => json({ ok: true, products: [{ id: '10', parent_id: null, currency: 'EUR', price: '12.50' }, { id: '21', parent_id: '12', currency: 'USD' }] }))
+  assert.deepEqual(await fetchWooFixedCurrencyPriceProducts(deps), { ok: true, value: [{ externalProductId: '10', externalParentId: null, currency: 'EUR' }, { externalProductId: '21', externalParentId: '12', currency: 'USD' }] })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.url.href, `https://shop.example.com${FIXED_PRICE_PRODUCTS_PATH}`)
+  assert.equal(sent[0]!.options.hopGate!(hop(sent[0]!.url.href)), null)
+  assert.equal((sent[0]!.init.headers as Record<string, string>)['X-OTI-Signature'], signCartReferenceRead(FIXED_PRICE_PRODUCTS_PATH, { timestamp: 1_700_000_000, nonce: 'ab'.repeat(16) }, SECRET))
+  assert.deepEqual(await fetchWooFixedCurrencyPriceProducts(fake(() => json({ ok: true, products: [] })).deps), { ok: true, value: [] })
 })
 
-test('fixed prices: a failed read or an unreadable value is a failure, never an empty list', async () => {
-  const failed = await readWooFixedCurrencyPriceProducts(port((c) => (c === 'products' ? CATALOGUE[c] : undefined)).port)
-  assert.equal(failed.ok, false)
-  const odd = await readWooFixedCurrencyPriceProducts(port(() => page([{ id: 1, variations: [], meta_data: [meta('_regular_currency_prices', 'not json')] }])).port)
-  assert.equal(odd.ok, false)
+test('fixed prices: a failed or odd read is a failure, never an empty list', async () => {
+  const read = (respond: () => Response) => fetchWooFixedCurrencyPriceProducts(fake(respond).deps)
+  assert.deepEqual(await read(() => json({ code: 'rest_no_route' }, 404)), { ok: false, code: 'helper_too_old' })
+  assert.deepEqual(await read(() => json({ code: 'oti_cart_prices_unreadable', message: 'post 11' }, 500)), { ok: false, code: 'unreadable' })
+  assert.deepEqual(await read(() => json({ code: 'internal_server_error' }, 500)), { ok: false, code: 'unreachable' })
+  for (const body of [{ ok: true }, { ok: true, products: [{ id: 'x', parent_id: null, currency: 'EUR' }] }, { ok: true, products: [{ id: '1', currency: 'EUR' }] }, { ok: true, products: [{ id: '1', parent_id: null, currency: 'euro' }] }, { ok: true, products: [null] }]) {
+    assert.deepEqual(await read(() => json(body)), { ok: false, code: 'unreadable' }, JSON.stringify(body))
+  }
 })

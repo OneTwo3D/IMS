@@ -89,7 +89,7 @@ test('the hop gate refuses everything but a GET to a listed collection on the st
   for (const url of [
     'https://shop.example/wp-json/wc/v3/orders/12', 'https://shop.example/wp-json/wc/v3/orders/12/notes', 'https://shop.example/wp-json/wc/v3/orders/', 'https://shop.example/wp-json/wc/v3/coupons/12',
     'https://shop.example/wp-json/wc/v3/customers', 'https://shop.example/wp-json/wc/v3/system_status', 'https://shop.example/wp-json/wc/v3', 'https://shop.example/wp-json/wc/v2/orders', 'https://shop.example/wp-json/wp/v2/users',
-    'https://shop.example/wp-json/wc/v3/orders/../customers', 'https://shop.example/wp-json/wc/v3/products/1/variations/2', 'https://shop.example/wp-json/wc/v3/products/x/variations', 'https://shop.example/wp-json/wc/v3/shipping/zones/1', 'https://shop.example/wp-json/wc/v3/shipping/zones/1/methods/2', 'https://shop.example/wp-json/wc/v3/shipping_methods', 'https://shop.example/wp-json/wc/v3/Orders', 'https://shop.example/other', 'https://shop.example/',
+    'https://shop.example/wp-json/wc/v3/orders/../customers', 'https://shop.example/wp-json/wc/v3/products/1/variations', 'https://shop.example/wp-json/wc/v3/shipping/zones/1', 'https://shop.example/wp-json/wc/v3/shipping/zones/1/methods/2', 'https://shop.example/wp-json/wc/v3/shipping_methods', 'https://shop.example/wp-json/wc/v3/Orders', 'https://shop.example/other', 'https://shop.example/',
   ]) assert.equal(hop(url), 'path', url)
   for (const url of [
     'https://shop.example/wp-json/wc/v3/orders?context=edit', 'https://shop.example/wp-json/wc/v3/orders?consumer_key=x', 'https://shop.example/wp-json/wc/v3/orders?_method=DELETE', 'https://shop.example/wp-json/wc/v3/orders?status=a&status=b',
@@ -287,7 +287,7 @@ test('requestedFields and projectToRequested, directly', () => {
 test('coupons and shipping/zones are allowed GET collections', () => {
   const base = new URL('https://shop.example')
   const hop = (path: string) => wooHopRefusal(base, { method: 'GET', url: new URL(`https://shop.example/wp-json/wc/v3/${path}`), redirectCount: 0 })
-  for (const path of ['coupons?code=a&_fields=id', 'shipping/zones?_fields=id,order', 'shipping/zones/0/locations', 'shipping/zones/13/methods', 'products/12/variations?page=1']) assert.equal(hop(path), null, path)
+  for (const path of ['coupons?code=a&_fields=id', 'shipping/zones?_fields=id,order', 'shipping/zones/0/locations', 'shipping/zones/13/methods']) assert.equal(hop(path), null, path)
 })
 
 test('POST, PUT and DELETE to coupons are refused', () => {

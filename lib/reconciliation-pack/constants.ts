@@ -458,9 +458,9 @@ export const WOO_MIN_REQUEST_INTERVAL_MS = 250
 export const WOO_REQUEST_TIMEOUT_MS = 60_000
 /** The only collections the vendor transport will ask for. */
 export const WOO_READ_COLLECTIONS = ['orders', 'products', 'taxes', 'coupons', 'shipping/zones'] as const
-export type WooCollection = (typeof WOO_READ_COLLECTIONS)[number] | `shipping/zones/${number}/${'locations' | 'methods'}` | `products/${number}/variations`
-/** The only paths under a numbered record the transport will ask for: a zone's locations and methods, and a product's variants. */
-const WOO_READ_SUBCOLLECTION_RE = /^(?:shipping\/zones\/(?:0|[1-9][0-9]{0,17})\/(?:locations|methods)|products\/[1-9][0-9]{0,17}\/variations)$/
+export type WooCollection = (typeof WOO_READ_COLLECTIONS)[number] | `shipping/zones/${number}/${'locations' | 'methods'}`
+/** The only paths under a numbered record the transport will ask for: a zone's locations and methods. */
+const WOO_READ_SUBCOLLECTION_RE = /^shipping\/zones\/(?:0|[1-9][0-9]{0,17})\/(?:locations|methods)$/
 export function isWooReadCollection(path: string): boolean {
   return (WOO_READ_COLLECTIONS as readonly string[]).includes(path) || WOO_READ_SUBCOLLECTION_RE.test(path)
 }
