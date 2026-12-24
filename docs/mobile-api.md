@@ -33,11 +33,13 @@ Every error has the body `{ "error": { "code": "...", "message": "..." } }`. A b
 
 ## Repeating a write
 
-A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`, and the three parcel writes) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
+A stock write (`POST /moves`, `POST /pos/:id/receive`, `POST /transfers/:id/receive`, `POST /counts`, `PUT /counts/:id/lines/:productId`, `POST /adjustments`, `POST /quarantine/holds`, `POST /returns`, and the three parcel writes) carries a client-generated UUID `requestId`, echoed in the reply. `200` is sent only after the booking has committed.
 
 If the reply is lost, send the same body again, with the same `requestId`. A request that already committed answers success again, and books nothing more (the one exception is a parcel line save whose figure has changed since: `409 changed` with `saved: true`, below). This answer comes before every refusal that depends on state: a completed order, no outstanding quantity, no free stock, an expired PIN sign-in, the role, or the API having been switched off. Only the version header and the device token are checked first. The same `requestId` with different content is `409 conflict`.
 
 A repeated move, write-off, receipt or stock change also finishes the follow-up work (releasing or allocating reservations, queuing the store stock sync) in case the first call stopped after booking. It works on current stock and books and logs nothing again. While the API is switched off, or for a receipt, write-off, stock change or confirmed extra return while a needed PIN sign-in is missing or expired, the repeat answers success and does none of that work; the scheduled reallocation sweep and daily stock reconcile are what catch it up.
+
+A repeated `POST /transfers/:id/receive` must name the same transfer, lines and quantities (the order of the lines is free). It answers success whatever the transfer's status, the destination or the role are by then, also for the receipt that completed the transfer; `complete` is the state of the transfer now, so it may be `true` where the first answer was `false`. It finishes the follow-up work (allocating backorders, queuing the store stock sync) except while the API is switched off.
 
 A repeated write-off must name the same `reasonId` as the booking; the reason may have been renamed, edited or removed since. The booked reason id is kept in the Activity log, so once that entry has been removed by log retention (30 days by default) the repeat answers `409 conflict` and books nothing.
 
@@ -73,6 +75,9 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 | `GET /pos/expected` | | `{ items: ExpectedPo[] }`: goods orders sent, shipped or partly received, into warehouses the IMS runs itself; earliest expected first, undated last |
 | `GET /pos/:id` | | `PoForReceipt` |
 | `POST /pos/:id/receive` | `{ requestId, lines: [{ poLineId, qty }] }` | `{ requestId, warnings: string[] }`, always into the order's own destination warehouse; `403 pin_required` without a PIN sign-in while the scanner asks for one |
+| `GET /transfers/expected` | | `{ items: ExpectedTransfer[] }`, see [Receiving a transfer](#receiving-a-transfer) |
+| `GET /transfers/:id` | | `TransferForReceipt` |
+| `POST /transfers/:id/receive` | `{ requestId, lines: [{ lineId, qty }] }` | `{ requestId, complete: boolean }` |
 | `POST /adjustments` | `{ requestId, productId, warehouseId, fromQty, toQty, reasonId }` | `{ requestId, qty, replayed }`, see [Changing a product's stock](#changing-a-products-stock) |
 | `GET /push` | | `PushState`, see [Push notifications](#push-notifications) |
 | `PUT /push` | `{ fid?, on?: { [typeId]: boolean } }` | `PushState` |
@@ -98,6 +103,18 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 `syncedAt` goes back to the start of the oldest database transaction still open when the page was read, and at least 5 seconds, so a change that commits late is sent next time. While another database role has a session on the IMS database, whose transaction start PostgreSQL does not show, it goes back at least 15 minutes. Such a role's transaction that stays open longer than that while changing products could still be missed.
 
 `GET /pos/:id` and `POST /pos/:id/receive` refuse (`422 refused`) an order whose destination is a warehouse run by an external warehouse system; `GET /pos/expected` leaves such orders out. A receipt already committed is still acknowledged.
+
+## Receiving a transfer
+
+`GET /meta` has `transfers: boolean`: `true` when the role may transfer stock (`stock_control.transfer`, which the Warehouse role has). A server without this field has no `/transfers` routes. All three need that permission (`403 forbidden`) and no PIN sign-in: stock only changes place. No response carries a cost or price.
+
+- `GET /transfers/expected` lists transfers with status `IN_TRANSIT`, at least one line outstanding, and a destination that is active and not run by a 3PL (neither a binding's warehouse nor its returns warehouse). The source may be a 3PL warehouse (a returns warehouse such as RXT2). Oldest dispatch first, undated last. `linesOpen` counts the lines with something outstanding.
+- `GET /transfers/:id` answers `404 not_found` for an unknown id, and `422 refused` for a destination that is 3PL-run or not active, or a transfer that is not `IN_TRANSIT`. `lines` are all lines of the transfer, by SKU, including those with `qtyOutstanding` `"0"`. `name` and `sku` are as stored on the transfer; `barcode` and `imageUrl` may be `null`.
+- `qtySent` is what was dispatched. `qtyOutstanding` is what has not arrived by any route (a receipt on either side, or units the warehouse connector booked in), cut to 4 decimals.
+- `POST /transfers/:id/receive` books into the transfer's own destination, in one transaction for all lines; what did not arrive stays in transit. 1 to 200 lines (send more in further calls), each `lineId` once, `qty` at least 0.0001 with at most 4 decimals, else `400 invalid`.
+- It is the transfers page's partial receipt with one difference: if any line is above what is outstanding when the booking is made, also because someone else received it a moment earlier, the answer is `422 refused` and nothing is booked. The message names the lines. (The page reduces the figure and says so.) Fetch `GET /transfers/:id` again.
+- `422 refused` also: a line that is not on the transfer, a transfer that is not `IN_TRANSIT`, a destination that is 3PL-run or not active. `404 not_found`: unknown transfer.
+- Receiving cannot be undone on the scanner. A transfer that was partly received can no longer be cancelled.
 
 ## App update
 
@@ -279,6 +296,7 @@ type Meta = {
   moveTargets: { id: string; code: string; name: string; type: 'STANDARD' | 'QUARANTINE' | 'RESTOCK' }[]
   scrapReasons: { id: string; name: string }[]
   stockCounts: true
+  transfers: boolean
   push: boolean
   quarantine: { id: string; code: string; name: string } | null
   returns: boolean
@@ -293,6 +311,13 @@ type QuarantineItem = {
 }
 type QuarantineHold = { id: string; qty: string; reason: string; at: string; by: string }
 type CountWarehouse = { id: string; code: string; name: string }
+type ExpectedTransfer = {
+  id: string; reference: string; from: CountWarehouse; to: CountWarehouse
+  dispatchedAt: string | null; courier: string | null; trackingNumber: string | null; linesOpen: number
+}
+type TransferForReceipt = ExpectedTransfer & {
+  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qtySent: string; qtyOutstanding: string }[]
+}
 type ParcelItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string }
 type ParcelView = {
   parcel: { id: string; reference: string; lines: ParcelItem[] } | null

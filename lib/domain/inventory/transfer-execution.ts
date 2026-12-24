@@ -4,19 +4,22 @@ import { recreateTransferCostLayersFromSnapshotSlice } from '@/lib/domain/invent
 import { sliceTransferSnapshotForReceipt } from '@/lib/domain/wms/asn-reconciliation'
 import {
   absorbWmsSnapshotCreditIntoQtyReceived,
+  isTransferLineFullyLanded,
   loadTransferLineLandedQty,
   requireLandedQty,
   transferLineOutstandingQty,
   type TransferLineLandedQty,
 } from '@/lib/domain/inventory/transfer-landed-quantity'
+import { planTransferPartialReceipt } from '@/lib/domain/inventory/transfer-partial-receipt'
 import { releaseReservedForTransferInTx } from '@/lib/domain/inventory/transfer-reserved-release'
 import type { ReservedRelease, ReservedStockPolicy } from '@/lib/domain/inventory/transfer-reserved-types'
 import { validateSkipWmsGoodsIn } from '@/lib/domain/wms/transfer-skip-goods-in'
 import { lockWmsAsnLineMapsForTransferLines } from '@/lib/domain/wms/transfer-asn-lock-order'
 import { isStockMovementIdempotencyConflict } from '@/lib/domain/inventory/stock-movement-idempotency'
+import { transferReceiptMovementKey } from '@/lib/domain/inventory/transfer-receipt-replay'
 import { canDispatchTransferQty, isCostLayerCoverageSufficient } from '@/lib/domain/inventory/transfer-availability'
 import { validateStockTransferStatusTransition } from '@/lib/domain/workflows/action-guards'
-import { addMoney, multiplyMoney, toDecimal } from '@/lib/domain/math/decimal'
+import { addMoney, floorQuantity, multiplyMoney, toDecimal } from '@/lib/domain/math/decimal'
 import { serializeCostLayerSnapshot } from '@/lib/cost-layer-snapshots'
 import { buildStockMovementValueFieldsFromConsumed, buildStockMovementValueFieldsFromTotal } from '@/lib/domain/inventory/stock-movement-value'
 import { withSavepoint } from '@/lib/db/savepoint'
@@ -437,4 +440,153 @@ export async function receiveTransferInTx(tx: Prisma.TransactionClient, id: stri
     data: { status: 'RECEIVED', completedAt: new Date() },
   })
   if (updated.count === 0) throw new Error('Transfer was already received')
+}
+
+/** A receipt the transfer's state does not allow. Its text is shown to the operator and carries no cost or price. */
+export class TransferReceiptRefusal extends Error {
+  constructor(message: string, readonly reason: 'not_found' | 'refused' = 'refused') {
+    super(message)
+    this.name = 'TransferReceiptRefusal'
+  }
+}
+
+/** What a caller of `receiveTransferPartialInTx` may look at, under the locks, before anything is booked. */
+export type TransferReceiptCheck = (state: {
+  toWarehouseId: string
+  lines: Array<{ id: string; sku: string; outstanding: ReturnType<typeof transferLineOutstandingQty> }>
+}) => Promise<void>
+
+/**
+ * Books part (or all) of an in-transit transfer into its destination: the engine of the transfers page's partial receipt and of the
+ * scanner's. `token` makes each line idempotent. A figure above what is outstanding is cut down to it and named in `shortfalls`;
+ * a caller that must not do that throws from `check`, which runs under the same locks as the booking.
+ */
+export async function receiveTransferPartialInTx(
+  tx: Prisma.TransactionClient,
+  input: { id: string; requested: ReadonlyArray<{ lineId: string; qty: number }>; token: string; check?: TransferReceiptCheck },
+): Promise<{ receivedProductIds: string[]; bookedCount: number; shortfalls: string[]; completed: boolean }> {
+  const { id, requested, token, check } = input
+  let bookedCount = 0
+  await tx.$queryRaw`SELECT id FROM stock_transfers WHERE id = ${id} FOR UPDATE`
+  const transfer = await tx.stockTransfer.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      reference: true,
+      status: true,
+      toWarehouseId: true,
+      completedAt: true,
+      lines: { select: { id: true, productId: true, sku: true, qty: true, qtyReceived: true, costLayerSnapshot: true } },
+    },
+  })
+  if (!transfer) throw new TransferReceiptRefusal('Transfer not found', 'not_found')
+  if (transfer.status !== 'IN_TRANSIT') throw new TransferReceiptRefusal('Only in-transit transfers can be partially received.')
+
+  const lineById = new Map(transfer.lines.map((l) => [l.id, l]))
+  // Fail loudly on lines that aren't part of this transfer (no silent skip).
+  for (const item of requested) {
+    if (!lineById.has(item.lineId)) throw new TransferReceiptRefusal(`Transfer line ${item.lineId} is not part of this transfer.`)
+  }
+
+  // STEP 4 of the global transfer/ASN lock order, before the stock-level lock
+  // below (6oyu.19, Codex round-9). Like the cancellation path this one only
+  // READS the ASN rows, and like it the read is what the receipt is sized from:
+  // an alignment crediting them in between offers up quantity that has already
+  // landed and been layered.
+  await lockWmsAsnLineMapsForTransferLines(tx, transfer.lines.map((line) => line.id))
+
+  // 6oyu.19 (Codex r6): cap against what has already LANDED, from the one
+  // definition — `qtyReceived` alone offers up quantity a WMS alignment has
+  // already booked in and layered.
+  const landedByLineId = await loadTransferLineLandedQty(tx, transfer.lines)
+  const outstandingOf = (lineId: string) =>
+    transferLineOutstandingQty(lineById.get(lineId)!.qty, requireLandedQty(landedByLineId, lineId))
+  if (check) {
+    await check({
+      toWarehouseId: transfer.toWarehouseId,
+      lines: transfer.lines.map((l) => ({ id: l.id, sku: l.sku, outstanding: outstandingOf(l.id) })),
+    })
+  }
+  const { plan } = planTransferPartialReceipt(
+    transfer.lines.map((l) => ({ id: l.id, qty: Number(l.qty), landed: requireLandedQty(landedByLineId, l.id) })),
+    requested.map((r) => ({ lineId: r.lineId, qty: r.qty })),
+  )
+  const shortfalls = requested.flatMap((item) => {
+    const line = lineById.get(item.lineId)!
+    const outstanding = outstandingOf(line.id)
+    return toDecimal(item.qty).gt(outstanding) ? [`${line.sku}: ${item.qty} entered, ${outstanding.toNumber()} still outstanding`] : []
+  })
+  // Empty plan = the selected lines are already fully received (e.g. an
+  // idempotent retry whose first submit completed them) — a no-op success,
+  // not an error.
+  const planProductIds = [...new Set(plan.map((p) => lineById.get(p.lineId)!.productId))]
+  await tx.stockLevel.createMany({
+    data: planProductIds.map((productId) => ({ productId, warehouseId: transfer.toWarehouseId, quantity: 0 })),
+    skipDuplicates: true,
+  })
+  await tx.$queryRaw`
+    SELECT "productId", "warehouseId"
+    FROM stock_levels
+    WHERE "productId" = ANY(${planProductIds}::text[])
+      AND "warehouseId" = ${transfer.toWarehouseId}
+    ORDER BY "productId", "warehouseId"
+    FOR UPDATE
+  `
+
+  for (const planLine of plan) {
+    const line = lineById.get(planLine.lineId)!
+    // Exact-decimal cap against the locked remaining, so qtyReceived reaches
+    // its line qty precisely (no JS-float drift on Decimal(12,4) quantities).
+    const qtyReceivedDecimal = toDecimal(line.qtyReceived)
+    const alreadyLanded = requireLandedQty(landedByLineId, line.id)
+    const remainingDecimal = transferLineOutstandingQty(line.qty, alreadyLanded)
+    let receiveDecimal = toDecimal(planLine.receiveQty)
+    if (receiveDecimal.gt(remainingDecimal)) receiveDecimal = remainingDecimal
+    // Floor to the transfer line's 4dp precision so the SAME value drives both
+    // the receipt movement and the qtyReceived set (no movement-vs-qtyReceived
+    // drift), and a sub-0.0001 request can never round UP and over-book — it
+    // floors to 0 and is skipped below.
+    receiveDecimal = floorQuantity(receiveDecimal, 4)
+    if (receiveDecimal.lte(0)) continue
+
+    const { booked } = await applyTransferLineReceipt(tx, {
+      transferId: id,
+      transferLineId: line.id,
+      transferReference: transfer.reference,
+      toWarehouseId: transfer.toWarehouseId,
+      productId: line.productId,
+      snapshot: line.costLayerSnapshot,
+      alreadyLanded,
+      qtyToReceive: receiveDecimal.toNumber(),
+      idempotencyKey: transferReceiptMovementKey(token, line.id),
+    })
+    if (!booked) continue // retry of an already-booked line — don't double-count
+
+    await tx.stockTransferLine.update({
+      where: { id: line.id },
+      data: { qtyReceived: addMoney(qtyReceivedDecimal, receiveDecimal).toFixed(4) },
+    })
+    bookedCount++
+  }
+
+  // Recompute completion from the locked, updated rows (Decimal-exact) rather
+  // than the float plan, so the RECEIVED flip is precise.
+  const updatedLines = await tx.stockTransferLine.findMany({
+    where: { transferId: id },
+    select: { id: true, qty: true, qtyReceived: true },
+  })
+  // Completion is a question about LANDED quantity, not about one column: a line
+  // whose units arrived via a WMS stock-sync alignment has a qtyReceived of zero
+  // and is nonetheless fully accounted for (6oyu.19 Codex r6).
+  const updatedLanded = await loadTransferLineLandedQty(tx, updatedLines)
+  const completed = updatedLines.every((l) => isTransferLineFullyLanded(l.qty, requireLandedQty(updatedLanded, l.id)))
+  if (completed) {
+    const closed = await tx.stockTransfer.updateMany({
+      where: { id, status: 'IN_TRANSIT' },
+      data: { status: 'RECEIVED', completedAt: transfer.completedAt ?? new Date() },
+    })
+    if (closed.count === 0) throw new Error('Transfer was already received')
+  }
+
+  return { receivedProductIds: planProductIds, bookedCount, shortfalls, completed }
 }

@@ -287,6 +287,16 @@ The scanner app can pack stock from the **Restock** warehouse and send it to the
 - **Notice not confirmed.** The stock has left, but the warehouse system has not confirmed the notice. Press **Try again** on the scanner, or open the transfer's **ASN** button here. It may already be at the warehouse; a retry looks first and does not create a second one. If an attempt did not finish, or you want to cancel the dispatch after a rejected attempt, use the ASN button and **Retire reservation** (see [Cancelling](#cancelling)).
 - Editing or cancelling the draft here is allowed. Once it is dispatched or cancelled, or its warehouses are changed, the scanner starts a new parcel.
 
+### Receiving a transfer with the handheld scanner
+
+The scanner app can receive a transfer that is **In Transit** into a warehouse IMS manages itself (active, and not run by a 3PL such as Mintsoft), for example returns brought from the 3PL's returns warehouse to your own. The source may be a 3PL warehouse. It needs the permission to transfer stock (Admin, Manager and Warehouse have it) and no PIN sign-in, because stock only changes place. Transfers **to** a 3PL warehouse are not offered.
+
+- Scan the items as they come out of the parcel and confirm. What you did not confirm stays in transit, and can be received later on the scanner or on this page.
+- It is the same booking as **Receive Partial**, with one difference: if a quantity is above what is still outstanding (also because someone received it here a moment earlier), **nothing** is booked and the scanner says which line. Let it reload the transfer and count again.
+- Units the warehouse stock sync has already booked in are not offered again.
+- **It cannot be undone on the scanner**, and a transfer that was partly received can no longer be cancelled. Correct a mistake with a stock adjustment or a transfer back.
+- A transfer from a 3PL warehouse: IMS tells the 3PL nothing. Ask them to send the goods, and press **Dispatch** only once they confirm that the parcel has left.
+
 ### Importing transfers from CSV
 
 **Template**, **Export** and **Import** sit above the list. The columns are `transferKey`, `fromWarehouseCode`, `toWarehouseCode`, `status`, `sku`, `qty` and `notes`. `status` can be Draft, In Transit or Received. Rows that share a `transferKey` become the lines of one transfer, and a transfer is created whole or not at all.
