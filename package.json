@@ -62,6 +62,7 @@
     "storefront:hand-send": "tsx scripts/storefront-hand-send-list.ts",
     "settings:set": "tsx scripts/settings-cli.ts set",
     "cart:secret:set": "tsx scripts/cart-secret-cli.ts",
+    "cart:compare": "tsx scripts/cart-comparison.ts",
     "writers:attest": "tsx scripts/writers-attest.ts",
     "writers:check": "tsx scripts/writers-check.ts",
     "read-sync:status": "tsx scripts/read-sync-status.ts",

@@ -384,7 +384,7 @@ differences expected on real orders are in the [README there](../tests/fixtures/
 
 ## The comparison run
 
-`runCartComparison` (`comparison/run.ts`) quotes past orders and saves one judged row each. It is pure: the shop, the providers, the database and the time come through `ComparisonPorts`, whose behaviour each member states. `comparison/db-ports.ts` is the database side. **Nothing calls the run yet:** the shop and provider side, the scheduled job and the script are not built.
+`runCartComparison` (`comparison/run.ts`) quotes past orders and saves one judged row each. It is pure: the shop, the providers, the database and the time come through `ComparisonPorts`, whose behaviour each member states. `comparison/db-ports.ts` is the database side. `comparison/live-ports.ts` adds the connected shop and the providers, one instance per run; the hourly job and `npm run cart:compare` call it (below), and both are off while the cart switches are.
 
 - **Kinds.** `LIVE`: new orders, with the engine as it is now. `REPLAY`: older orders with their own prices, discounts computed by the shop's current rules and coupons, and their own shipping; no shipping, rules, coupons, balance or identifier source may be reached, and duty is asked where due.
 - **Which orders.** WooCommerce links only, never hand-linked ones; "created" is the shop's creation date; an order the IMS holds without one is never pending and is counted nowhere. LIVE: created at or after `cart_comparison_started_at` (written once, by the first LIVE run; a date or an instant with its zone; no real date, or one more than a minute ahead of the run, stops it as `unconfigured`) with no LIVE row, oldest first. A run asks for four times `maxOrders`, at most 400. REPLAY: a date range and regions; orders without a REPLAY row first, then the longest ago compared. A replay run reads on until `maxOrders`, the end of the selection or 1000 orders read from the shop; `outOfRegion` counts the orders read that are in none of the regions, `more` says that orders never replayed were left untried; a failed read of it counts as an error and gives `more: true`. A LIVE row is final; a REPLAY row is replaced when the order is replayed again. Orders outside the regions save no row and are read again by the next run, so more than 1000 of them ahead of an order hide it: take a shorter date range.
@@ -398,6 +398,37 @@ differences expected on real orders are in the [README there](../tests/fixtures/
 - **Accepted limits of these stops.** Three faults on the last places of a REPLAY page stop the run although more pages follow. Probes that say nothing (orders gone from the shop, outside the regions under a provider streak) use up the three. Many orders whose save or shop read always fails slow the queue down: until the age limit for reads (which does not act in a run that ends as `shop_unreadable`), without end for saves, which give no order up; where they fill the whole batch asked for, nothing is compared and nothing given up. Three unreadable orders alone in the queue stop each run as `shop_unreadable` although the shop is well, so an alarm on `stopped` should allow for that. Orders given up at the end of a run come on top of `maxOrders`. While only a provider is down, each order can still make a paid call that fails: up to three per order that counts towards `maxOrders` (75 at the default of 25, 15 at 5, about 600 at 200), bounded by the provider's daily budget. A save that fails there counts in `errors` and does not stop the run.
 - **The row** (`cart_comparison_results`): ids, verdict, region, currency, the seven amounts, code words (`marks`), both exchange rates, the surcharge used and whether the setting disagrees with the currency plugin, both tax schemes and the redacted quote. No name, address, postcode, e-mail, VAT number, coupon code or credit balance. A trade account (a role in `cart_comparison_trade_roles`) is marked. An order that names a customer the shop no longer has is compared without roles and marked `customer_missing`. A run's summary counts `errors` by step (`errorsBy`: `read`, `catalogue`, `quote`, `save`).
 - **Price observations** (`cart_price_observations`): at the start of each LIVE run, a row for every product whose GBP regular or sale price differs from its latest one. A product's first row is a starting point, not a change. A change is dated when it was observed, not when it was made: an order placed between the two has the new price, the observation in force still holds the old one, and the order then fails rather than passes. That window is up to an hour with hourly runs, and as long as any gap in them.
+
+### Running it
+
+**Switches.** `cart_engine_enabled` and `cart_comparison_enabled` both have to be `true`; both are off. With either off the job answers `{ "skipped": "switch_off" }`, the script refuses, and nothing is read from the shop or a provider.
+
+**The job** `cart-comparison` (`/api/cron/cart-comparison`, **Settings > System > Scheduler**, group *Cart engine*) is registered switched off, hourly at :17 (`17 * * * *`), and runs LIVE. **By hand:** `npm run cart:compare -- --live [--max <n>]`, or `npm run cart:compare -- --replay --from <date> --to <date> [--regions <list>] [--max <n>]` (dates of the shop's order creation in UTC, both days included; regions `GB`, `EU_PRIVATE`, `EU_BUSINESS`, `US`, `CH`, `NO`, `OTHER`, none meaning all). The script first prints how many Dutify calls are left today, then one line per saved order (id, verdict, cause or skip reason, marks) and the run's summary; it exits 0, 3 (refused) or 5 (stopped, errors or failed).
+
+**One run at a time.** Job and script hold one advisory lock for the whole run; the second answers `already_running`.
+
+**Settings** (`npm run settings:set`, administrator):
+
+| Setting | Meaning |
+|---|---|
+| `cart_comparison_max_orders_per_run` | Default 25, 1 to 200. `--max` overrides it for one run |
+| `cart_comparison_trade_roles` | Role slugs of the shop, separated by commas, whose orders are marked as trade. Default none |
+| `cart_comparison_started_at` | Written by the first LIVE run; orders created before it are never compared LIVE |
+
+Before a LIVE run `calcurates_website_key`, `dutify_api_key`, the duty and EU fee settings, `wc_url`, `wc_consumer_key`, `wc_consumer_secret` and `wc_webhook_secret` have to be stored (a REPLAY needs all but the Calcurates key). Where one is not, the run stops as `unconfigured` and names it.
+
+**What it reads of the shop** (GET only): per run, at most once each, the catalogue structure, the discount rules, the VAT rates, the fixed prices and the currency markups; per order, the order, the prices and sale dates of its products (each product once per run), its coupons and its customer's roles. The live quote reads coupons again. A failed read is not remembered: the next order asks again.
+
+**Answer and outcome.** The job's answer is the summary, or `skipped`, or `{ "aborted": "run_failed" }` (something threw; no text of it is returned or logged). A run that `stopped` for any reason, that has `errors` or that was aborted is a failed run (HTTP 500). Orders counted in `failed` are findings, not a failure of the run.
+
+**Runbook.**
+
+- **First LIVE run: a small cap** (`npm run cart:compare -- --live --max 3`). The run has never been run against the real shop and providers. Read the saved rows before raising the cap or switching the job on. Dutify bills each request.
+- **`maxOrders` counts orders judged or skipped**, not orders tried: an order left for later does not count, so a LIVE run tries up to four times the cap (at most 400), and a REPLAY reads up to 1000 orders from the shop. Orders given up at the end of a run come on top.
+- **`more`** (REPLAY) says orders never replayed were left. Do not repeat a run on `more` alone: repeat while the runs still compare orders. A run that `stopped` can have `more: false` with orders left.
+- **Given up.** An order already more than 7 days old is given up at its first try, so after a pause check `gaveUp`; a REPLAY can still judge those orders.
+- **An alarm on `stopped`** has to allow for `shop_unreadable` while the shop is well (a few orders that always fail to read, alone in the queue).
+- **The queue read** (orders not yet compared) is not indexed on the shop's creation date: it scans the orders table, about 13 ms at 200,000 orders.
 
 ## The staff test quote
 

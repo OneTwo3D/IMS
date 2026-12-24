@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { dutyCallsLeft, runCartCompareCli, type CartCompareCliOptions } from '@/scripts/cart-comparison'
+
+const SUMMARY = { compared: 1, matched: 0, passed: 0, failed: 1, skipped: 0, notCompared: 0, errors: 0, errorsBy: { read: 0, catalogue: 0, quote: 0, save: 0 }, gaveUp: 0, outOfRegion: 0, more: false, stopped: null }
+const ROW = { salesOrderId: 'so-1', status: 'FAIL', cause: 'unexplained', skipReason: null, marks: ['limited_tax_rates', 'edited_since_order'] }
+const NOW = new Date('2026-12-28T09:00:00Z')
+
+async function cli(argv: string[], over: Partial<CartCompareCliOptions> = {}, summary: object = SUMMARY) {
+  const out: string[] = []
+  const err: string[] = []
+  const calls: { options?: unknown; ports: number; saved: number } = { ports: 0, saved: 0 }
+  const code = await runCartCompareCli({
+    argv, now: NOW,
+    stdout: { log: (line: string) => out.push(line) }, stderr: { error: (line: string) => err.push(line) }, disconnect: async () => {},
+    under: (run) => run(),
+    ports: () => { calls.ports++; return { save: async () => { calls.saved++ } } as never },
+    run: (async (ports: { save: (row: unknown) => Promise<void> }, options: unknown) => { calls.options = options; await ports.save(ROW); return summary }) as never,
+    dutyLeft: async () => ({ left: 22, budget: 25 }),
+    maxOrders: async () => 25,
+    ...over,
+  })
+  return { code, out: out.join('\n'), err: err.join('\n'), calls }
+}
+
+test('a LIVE run prints the Dutify calls left first, each saved case with its marks, then the summary', async () => {
+  const { code, out, calls } = await cli(['--live', '--max', '3'])
+  assert.equal(code, 0)
+  const lines = out.split('\n')
+  assert.match(lines[0]!, /Dutify calls left today: 22 of 25/)
+  assert.equal(lines[1], 'so-1 FAIL unexplained marks: limited_tax_rates,edited_since_order')
+  assert.match(lines[2]!, /"compared":1/)
+  assert.deepEqual(calls.options, { kind: 'LIVE', maxOrders: 3, now: NOW, selection: undefined })
+  assert.equal(calls.saved, 1)
+})
+
+test('a REPLAY takes whole days and regions, and says when orders are left', async () => {
+  const { code, out, calls } = await cli(['--replay', '--from', '2026-11-01', '--to', '2026-11-30', '--regions', 'US,EU_PRIVATE'], {}, { ...SUMMARY, more: true })
+  assert.equal(code, 0)
+  assert.deepEqual(calls.options, { kind: 'REPLAY', maxOrders: 25, now: NOW, selection: { from: new Date('2026-11-01T00:00:00.000Z'), to: new Date('2026-11-30T23:59:59.999Z'), regions: ['US', 'EU_PRIVATE'] } })
+  assert.match(out, /never replayed/)
+})
+
+test('it refuses while a switch is off or a run is going, before any port or number is read', async () => {
+  for (const skipped of ['switch_off', 'already_running'] as const) {
+    let read = 0
+    const { code, out, err, calls } = await cli(['--live'], { under: (async () => ({ skipped })) as never, dutyLeft: async () => { read++; return { left: 0, budget: 0 } } })
+    assert.deepEqual([code, out, calls.ports, read], [3, '', 0, 0])
+    assert.match(err, skipped === 'switch_off' ? /cart_comparison_enabled/ : /already/)
+  }
+})
+
+test('a stopped run, one with errors and a thrown one exit 5 without the error text', async () => {
+  assert.equal((await cli(['--live'], {}, { ...SUMMARY, stopped: 'budget_spent' })).code, 5)
+  assert.equal((await cli(['--live'], {}, { ...SUMMARY, errors: 1 })).code, 5)
+  const thrown = await cli(['--live'], { run: (async () => { throw new TypeError('Quillfeather at 1 Secretive Lane') }) as never })
+  assert.equal(thrown.code, 5)
+  assert.ok(!`${thrown.out}${thrown.err}`.includes('Quillfeather'))
+})
+
+test('a command line that is not one of the two forms is refused with the usage', async () => {
+  const replay = ['--replay', '--from', '2026-11-01', '--to', '2026-11-30']
+  for (const argv of [[], ['--live', '--replay'], ['--live', '--from', '2026-11-01'], ['--replay'], ['--replay', '--from', '2026-11-31', '--to', '2026-12-01'],
+    ['--replay', '--from', '2026-12-01', '--to', '2026-11-01'], [...replay, '--regions', 'EU'], ['--live', '--max', '0'], ['--live', '--max', '201'], ['--live', '--max'], ['--live', '--other']]) {
+    const { code, err, calls } = await cli(argv)
+    assert.deepEqual([code, calls.ports], [3, 0], argv.join(' '))
+    assert.match(err, /Usage: npm run cart:compare/)
+  }
+})
+
+test('the Dutify calls left are the stored budget less the calls counted today', async () => {
+  const client = (rows: Record<string, string>) => ({ setting: { findUnique: async ({ where }: { where: { key: string } }) => (Object.hasOwn(rows, where.key) ? { value: rows[where.key] } : null) } }) as never
+  assert.deepEqual(await dutyCallsLeft(NOW, client({})), { left: 25, budget: 25 })
+  assert.deepEqual(await dutyCallsLeft(NOW, client({ cart_duty_daily_call_budget: '10', 'cart_duty_calls:2026-12-28': '4', 'cart_duty_calls:2026-12-27': '9' })), { left: 6, budget: 10 })
+  assert.deepEqual(await dutyCallsLeft(NOW, client({ 'cart_duty_calls:2026-12-28': '99' })), { left: 0, budget: 25 })
+  assert.deepEqual(await dutyCallsLeft(NOW, client({ cart_duty_daily_call_budget: 'many' })), { left: 0, budget: 0 })
+})
