@@ -13,6 +13,8 @@ import {
   type SwitchWriteClient,
 } from '@/lib/domain/settings/system-switches'
 import { CART_FREE_SHIPPING_METHODS_KEY, parseFreeShippingMethods } from '@/lib/domain/cart/quote/free-shipping'
+import { parseEuFeeSettings } from '@/lib/domain/cart/quote/steps/duty-fees'
+import { CART_EU_FEE_SETTINGS_KEY } from '@/lib/domain/cart/settings'
 import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from '@/lib/domain/cart/quote/shop-rate'
 
 /**
@@ -35,6 +37,7 @@ type CliDb = SwitchWriteClient & Parameters<typeof readSwitch>[0] & { organisati
 
 /** The reader's parser of each JSON-valued setting. A key without one here has every value refused. */
 async function jsonParser(def: SwitchDefinition, db: CliDb): Promise<((value: string) => boolean) | undefined> {
+  if (def.key === CART_EU_FEE_SETTINGS_KEY) return (value) => parseEuFeeSettings(value).ok
   if (def.key === CART_FREE_SHIPPING_METHODS_KEY) return (value) => parseFreeShippingMethods(value).ok
   if (def.key !== CART_CURRENCY_SURCHARGES_KEY) return undefined
   const { resolveBaseCurrencyCode } = await import('@/lib/base-currency')

@@ -30,6 +30,9 @@ export const CART_DUTY_SETTINGS = {
   preferentialRates: 'cart_duty_preferential_rates', includeHandling: 'cart_duty_include_handling',
 } as const
 
+/** The EU customs fee settings, a reserved row that is not a switch; its parser is in quote/steps/duty-fees.ts. No row is no setting: never a default. */
+export const CART_EU_FEE_SETTINGS_KEY = 'cart_eu_fee_settings'
+
 /** The country the goods leave from. Not a setting: every parcel of the shop's duty quotes leaves Great Britain. */
 const EXPORT_COUNTRY = 'GB'
 
@@ -43,8 +46,8 @@ export async function isDutyConfigStored(): Promise<boolean> {
  * The stored duty settings. A value that cannot be read is refused with an error that names the setting, so that a quote goes without duty
  * settings and is incomplete. Handling is null without its row (or one that is not exactly `true` or `false`): there is no safe default.
  */
-export async function readDutyConfig(): Promise<DutyConfigFact> {
-  const [countries, mode, preferential, handling] = await Promise.all(Object.values(CART_DUTY_SETTINGS).map((key) => getSettingValue(key)))
+export async function readDutyConfig(read: (key: string) => Promise<string | null> = getSettingValue): Promise<DutyConfigFact> {
+  const [countries, mode, preferential, handling] = await Promise.all(Object.values(CART_DUTY_SETTINGS).map((key) => read(key)))
   const ddpCountries = parseCountryList(countries ?? '')
   if (ddpCountries === null) throw new Error(`${CART_DUTY_SETTINGS.ddpCountries} is not a list of country codes`)
   const transportMode = mode ?? 'courier'

@@ -57,7 +57,7 @@ const LEASE_SETTING_KEYS = ['mintsoft_auth_lock'] as const
  * The cart engine's JSON-valued settings and what each holds. Literals: nothing under `lib/` outside the cart engine may import it (checked against its
  * own constants by `tests/settings/reserved-setting-keys.test.ts`).
  */
-const CART_ENGINE_SETTING_KEYS = [['cart_currency_surcharges', 'currency surcharges'], ['cart_free_shipping_methods', 'free shipping methods']] as const
+const CART_ENGINE_SETTING_KEYS = [['cart_currency_surcharges', 'currency surcharges'], ['cart_free_shipping_methods', 'free shipping methods'], ['cart_eu_fee_settings', 'EU customs fee settings']] as const
 
 /**
  * Families whose keys are BUILT at run time and so can never appear in any exact list.

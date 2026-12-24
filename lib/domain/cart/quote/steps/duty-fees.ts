@@ -324,3 +324,25 @@ export function buildDutyRequest(state: QuoteState, input: QuoteInput, facts: Qu
     lines,
   }
 }
+
+const INSTANT_RE = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2}))?$/
+
+/** The stored JSON of the EU fee settings: an object of the module's settings, `uhfEffective` as an ISO date or instant. The value is never repeated. */
+export function parseEuFeeSettings(raw: string): { ok: true; value: EuFeeConfigFact } | { ok: false } {
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return { ok: false }
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.hasOwn(value, '__proto__')) return { ok: false }
+  const settings = { ...(value as Record<string, unknown>) }
+  if (typeof settings.uhfEffective === 'string') {
+    const day = INSTANT_RE.exec(settings.uhfEffective)?.[1]
+    const midnight = new Date(day ?? '')
+    // `Date` reads 30 February as 2 March: the day has to come back as it was written.
+    if (Number.isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) return { ok: false }
+    settings.uhfEffective = new Date(settings.uhfEffective)
+  }
+  return unusableSettings(settings).length === 0 ? { ok: true, value: settings as EuFeeConfigFact } : { ok: false }
+}

@@ -7,9 +7,9 @@ import { failingDuty, failingShipping, fixedDuty, fixedShipping } from './provid
 import { calcuratesShippingProvider } from './providers/calcurates-shipping'
 import { dutifyDutyProvider } from './providers/dutify-duty'
 import type { BusinessIdValidator, DutyProvider, ShippingOption, ShippingProvider } from './providers/types'
-import { wooBalanceProvider } from './providers/woo-balances'
 import { wooCatalogueSource } from './providers/woo-catalogue'
-import { wooCouponsSource, wooRolesSource, wooRulesSource } from './providers/woo-reference'
+import { wooCouponsSource } from './providers/woo-reference'
+import { wooShopSources } from './quote/live-deps'
 import { quote, type QuoteDeps } from './quote/gather-facts'
 import { isDutyConfigStored, readDutyConfig } from './settings'
 import type { EuFeeConfigFact } from './quote/steps/duty-fees'
@@ -67,16 +67,9 @@ export type CartQuoteSources = Pick<QuoteDeps, 'catalogue' | 'rules' | 'coupons'
 
 /** The connected shop's, GET requests only. One catalogue read serves the quote, its rules and its coupons: make one of these for each quote. */
 export function shopSources(): CartQuoteSources {
-  const port = createStoredWooPort()
   const read = wooCatalogueSource()
   let shared: ReturnType<typeof read> | undefined
-  const catalogue = () => (shared ??= read())
-  const maps = async () => {
-    const answer = await catalogue()
-    if (!answer.ok) throw new Error(`woo_catalogue_${answer.code}`)
-    return answer.value.maps
-  }
-  return { catalogue, rules: wooRulesSource({ maps }), coupons: wooCouponsSource(port, maps), roles: wooRolesSource(), balances: wooBalanceProvider(port) }
+  return wooShopSources(createStoredWooPort(), () => (shared ??= read()), wooCouponsSource)
 }
 
 const amount = (value: string) => toDecimal(value).toFixed(2)
