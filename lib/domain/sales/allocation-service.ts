@@ -1184,6 +1184,30 @@ export async function recordedAllocatedRelief(
 }
 
 /**
+ * How much of the open balance can be nothing but rounding: half a penny for every amount against this order's debit that
+ * was rounded on its own (each Group A2 pass, reversal, journaled shipment and refund). Never enough to cover a unit.
+ */
+async function allocatedRoundingAllowance(tx: Prisma.TransactionClient, orderId: string, pendingReversals = 0): Promise<Prisma.Decimal> {
+  const [order, reversals, shipments, refunds] = await Promise.all([
+    tx.salesOrder.findUnique({ where: { id: orderId }, select: { allocationBatchPasses: true } }),
+    tx.accountingSyncLog.count({ where: { type: 'ALLOCATION_REVERSAL', referenceType: 'SalesOrder', referenceId: orderId } }),
+    tx.shipment.count({ where: { orderId, shipmentJournalDate: { not: null } } }),
+    tx.salesOrderRefund.count({ where: { orderId } }),
+  ])
+  const passes = parseAllocationDebitPasses(order?.allocationBatchPasses)?.length || 1
+  return toDecimal('0.005').mul(passes + reversals + shipments + refunds + pendingReversals)
+}
+
+/** Does any row still pin a unit Group A2 reclassified and no refund has taken? */
+async function rowsPinAccountedUnits(tx: Prisma.TransactionClient, orderId: string): Promise<boolean> {
+  const rows = await tx.orderAllocation.findMany({ where: { orderId }, select: { id: true, costLayerSnapshot: true } })
+  const relieved = await loadRefundRelievedEntriesByAllocation(tx, orderId)
+  return rows.some((row) => sumCostLayerSnapshotQty(
+    splitSnapshotByRefunds(parseCostLayerSnapshot(row.costLayerSnapshot), relieved.get(row.id) ?? []).rest,
+  ).gt(ALLOCATION_EPSILON_DECIMAL))
+}
+
+/**
  * What `reverseOrphanedAllocationPosting` did (o3d-04dyj MED-4): `reversed` - a reversal journal was queued;
  * `nothing_open` - nothing needed reversing (no posted amount, or every pound already relieved by reversals, shipments or
  * refunds); `not_reversed` - it REFUSED (no ledger, accounts unmapped, unreadable relief, unproved debit, not queued) and
@@ -1710,8 +1734,17 @@ async function reverseOrphanedAllocationPostingInner(
     })
     return 'nothing_open'
   }
-  const amount = Math.min(snapshotAmount, openAllocatedContra)
-  if (amount < snapshotAmount && !wholeOpenDebit) {
+  // THE CLOSING REVERSAL. Each reversal is rounded to pence on its own, so several of them can leave a penny or two that no
+  // later one names (or ask for a penny more than is open). When this one takes the last reclassified unit off the rows and
+  // nothing else claims the debit (every relief readable), it takes what is open, so the account ends at exactly nothing.
+  // Only rounding is swept up: a larger remainder (a refused or unevidenced reversal) is still owed by whoever was told so.
+  let closing = false
+  const remainder = toDecimal(openAllocatedContra).sub(wholeOpenDebit ? openAllocatedContra : snapshotAmount)
+  if (!wholeOpenDebit && !remainder.eq(0) && !recordedRelief.unreadable && unevidenced.length === 0) {
+    closing = !(await rowsPinAccountedUnits(tx, orderId)) && remainder.abs().lte(await allocatedRoundingAllowance(tx, orderId, 1))
+  }
+  const amount = closing ? openAllocatedContra : Math.min(snapshotAmount, openAllocatedContra)
+  if (amount < snapshotAmount && !wholeOpenDebit && !closing) {
     await tx.activityLog.create({
       data: withScannerActivity({
         entityType: 'SALES_ORDER',
@@ -2102,6 +2135,11 @@ async function declaresUnaccountedAllocationQty(
  * schema does not support mixed staged/unstaged snapshots for one order.
  *
  * Safe to call unconditionally; no-ops when inventoryAllocatedDate is null.
+ *
+ * WITHOUT `nextAllocations` IT CLEARS EVERY ROW'S PINS where the debit stands: the caller must have READ
+ * them first, and must be about to delete the rows. A caller that keeps any row (a one-row edit, a
+ * release of some units) must not call it that way: it reads the record under lock, changes the rows,
+ * re-files them and then declares what is left ({@link handBackEditedAllocationsToA2}).
  * Must run inside the same transaction as the allocation mutation.
  *
  * ---------------------------------------------------------------------------
@@ -2123,8 +2161,8 @@ async function declaresUnaccountedAllocationQty(
  *
  * The permit is CALLER-DECLARED, in the same sense as r2's completion authority: `nextAllocations`
  * is the caller stating what it is about to write, and this function checks it against the
- * database's own record of what was posted. A caller that declares nothing — `updateAllocation`,
- * `addAllocation`, the cancellation and teardown releases — is refused the JOURNAL-SAFE PATH
+ * database's own record of what was posted. A caller that declares nothing — the cancellation and
+ * teardown releases, and the one-row editor through `assertOneRowAllocationEditAllowed` — is refused the JOURNAL-SAFE PATH
  * exactly as before, because none of them can show what the order will be left holding. It is no
  * longer refused the record: since r9 the blanket reset clears the stamp alone and leaves every
  * row's posted evidence where it stands.
@@ -2164,6 +2202,7 @@ export async function resetAllocationAccountingIfStaged(
       // whether the debit it stands for is still in a ledger.
       allocationBatchAmount: true,
       allocationBatchSyncLogId: true,
+      allocationReversalAmount: true,
     },
   })
   if (!so?.inventoryAllocatedDate) return
@@ -2267,6 +2306,12 @@ export async function resetAllocationAccountingIfStaged(
       return
     }
     if (declared.accountedQty.lte(0)) {
+      // Nothing is pinned either when every unit A2 debited has since been taken off the order and reversed (the last row
+      // deleted or released, the order deallocated). Then nothing stands, so what is allocated now is new: hand it back.
+      if (await reversalsClosedTheDebit(tx, orderId, so)) {
+        await unstage()
+        return
+      }
       await tx.activityLog.create({
         data: withScannerActivity({
           entityType: 'SALES_ORDER',
@@ -2326,6 +2371,7 @@ export async function resetAllocationAccountingIfStaged(
   // Kept from r9 is the half the merged rule does not cover: the row is not the only place the
   // record can die. Where the row itself is DESTROYED — the deallocation teardown, the manual
   // editor, the rebalancer — the units are orphaned and their debit is stranded, so those paths
+  // (only the teardown and the cancellation come through this branch; the other two re-file)
   // raise `reverseOrphanedAllocationPosting` rather than relying on a record that no longer exists.
   const stagedDebit = await resolveStagedAllocationDebit(tx, so)
   if (stagedDebit.standing) {
@@ -2365,6 +2411,53 @@ export async function resetAllocationAccountingIfStaged(
     // longer holds is the revaluation defect in miniature. The ORDER-level record is the one that
     // has to survive, and above it does.
     data: { costLayerSnapshot: Prisma.DbNull, allocationBatchAmount: null },
+  })
+}
+
+/**
+ * Has a reversal been raised for this order, and does nothing but rounding of A2's recorded debit stand any more? A relief
+ * that cannot be read does not matter: it could only make the open balance smaller than the recorded figures already do.
+ */
+async function reversalsClosedTheDebit(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  so: { allocationBatchAmount: Prisma.Decimal | number | null; allocationReversalAmount?: Prisma.Decimal | number | null },
+): Promise<boolean> {
+  const reversed = toDecimal(so.allocationReversalAmount ?? 0)
+  if (so.allocationBatchAmount == null || reversed.lte(0)) return false
+  const relief = await recordedAllocatedRelief(tx, orderId)
+  const open = allocationOpenBalanceFromSources({
+    recordedDebit: Number(so.allocationBatchAmount),
+    groupBRelief: relief.groupB,
+    refundRelief: relief.refunds,
+    reversalRelief: reversed,
+  })
+  return open <= 0 || toDecimal(open).lte(await allocatedRoundingAllowance(tx, orderId))
+}
+
+/**
+ * The manual allocation editor and "add allocation" change one row at a time, so neither can declare the order's whole set
+ * before writing. Both stay refused once a shipment of a stamped order has been journaled.
+ */
+export async function assertOneRowAllocationEditAllowed(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
+  const so = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { inventoryAllocatedDate: true } })
+  if (!so?.inventoryAllocatedDate) return
+  const journaled = await tx.shipment.findFirst({ where: { orderId, shipmentJournalDate: { not: null } }, select: { id: true } })
+  if (journaled) await assertJournalSafeAllocationChange(tx, orderId, undefined)
+}
+
+/**
+ * AFTER a one-row edit has written its rows and re-filed their records: hand the order back to Group A2 only if the rows
+ * now hold quantity nothing has reclassified. Units kept stay pinned and are not debited again. The rows are the declared
+ * set, read back as persisted, and the rule is the re-allocation's own ({@link resetAllocationAccountingIfStaged}).
+ */
+export async function handBackEditedAllocationsToA2(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
+  const rows = await tx.orderAllocation.findMany({
+    where: { orderId },
+    select: { lineId: true, productId: true, warehouseId: true, qty: true },
+  })
+  await resetAllocationAccountingIfStaged(tx, orderId, {
+    nextAllocations: rows.map((row) => ({ ...row, qty: toDecimal(row.qty) })),
   })
 }
 

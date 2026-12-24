@@ -1838,8 +1838,7 @@ test('o3d-0i5y r10: a MERGE carries the source row\'s record onto the row that i
 test('o3d-0i5y r10 (GUARD): moving a row to an empty warehouse reverses nothing', async () => {
   // The guard against the opposite failure — a reversal fired on a plain warehouse move would
   // credit Allocated Inventory for units that are still on the order and still going to ship.
-  // Labelled a guard rather than a revert-detector: an in-place move keeps the row (and therefore
-  // its record) whatever the carry-over decides, so this passes under every mutation of the fix.
+  // The move writes a new row, so the record reaches it through the carry-over.
   seedLines(10)
   state.stockLevels = [
     { productId: 'product-1', warehouseId: 'warehouse-1', quantity: 20, reservedQty: 10 },
