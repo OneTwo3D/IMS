@@ -4,3 +4,4 @@
 - Retry Accounting also books the missing stock of a refund left in that state by an earlier build and still waiting. If the warehouse has restocked the returned goods in the meantime, they are not booked twice.
 - A refund that was already released without its stock is not repaired automatically. The accounting invariant report now lists it as `refund_return_stock_not_booked`.
 - Booking a refund's returned stock no longer deadlocks against a dispatch or transfer from the same warehouse.
+- Goods the warehouse restocks between the refund being saved and its stock being booked are not booked twice.

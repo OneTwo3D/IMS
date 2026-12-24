@@ -110,7 +110,7 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
   const productIds = [c1, c2, kit.id]
   let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
   type Item = { lineId: string; productId: string; qty: number }
-  const request = (items: Item[], settings: typeof accountingSettings = accountingSettings, dialog = false) => rig.createSalesOrderRefund(db, {
+  const request = (items: Item[], settings: typeof accountingSettings = accountingSettings, dialog = false, client: typeof db = db) => rig.createSalesOrderRefund(client, {
     orderId: order.id,
     lines: items.map((item) => ({ lineId: item.lineId, productId: item.productId, description: 'kit test', qty: item.qty, totalBase: item.qty * 10 })),
     reason: 'Customer return', creditNotePrefix: `KT${suffix.slice(0, 6)}-`, returnWarehouseId, externalRefundId: dialog ? undefined : ++externalRefundId,
@@ -520,6 +520,7 @@ test('the warehouse restocked every unit before the retry: the retry adopts the 
     assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
     assert.equal(s.debited(retried.accountingSyncs, '1200'), 0)
     assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refundId } }), 2)
+    assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_adopted_returns_inbox' } }), 1)
     assert.deepEqual(retried.returnedRows, [])
   })
 })
@@ -543,6 +544,7 @@ for (const recorded of [false, true]) {
       const retried = await retryOf(s, refundId)
       assert.equal(retried.success, false)
       assert.match(retried.success ? '' : retried.error, /count them twice/)
+      assert.match(retried.success ? '' : retried.error, /until an administrator clears it: there is no screen for that/)
       assert.deepEqual(await arrivedOnly(s), before)
     })
   })
@@ -586,4 +588,42 @@ for (const ms of [500, 1600]) {
       })
     })
   }
+}
+
+/** The client, with something done between the refund's own commit and the staging transaction that follows it. */
+function beforeStaging(s: Scenario, between: () => Promise<void>) {
+  let transactions = 0
+  return new Proxy(s.db as object, {
+    get: (target, key) => {
+      if (key !== '$transaction') return Reflect.get(target, key)
+      return async (...args: unknown[]) => {
+        if (++transactions === 2) await between()
+        return (s.db.$transaction as (...a: unknown[]) => unknown).apply(s.db, args)
+      }
+    },
+  }) as Scenario['db']
+}
+
+for (const all of [true, false]) {
+  test(`${all ? 'every unit' : 'some units'} scanned in between the refund and its staging ${all ? 'are adopted' : 'hold the restock'}: nothing is booked twice`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      const client = beforeStaging(s, async () => {
+        await arrive(s, s.c1, 3)
+        if (all) await arrive(s, s.c2, 6)
+      })
+      const result = await s.request([kitItem(s, KITS)], accountingSettings, false, client)
+      assert.equal(result.success, true, result.success ? '' : result.error)
+      if (!result.success) return
+      assert.deepEqual(await arrivedOnly(s), all ? [[3, 3], [6, 6]] : [[3, 3], [0, 0]])
+      assert.deepEqual(result.returnedRows, [])
+      if (all) {
+        assert.equal(result.accountingWarning, undefined)
+        assert.equal(s.debited(result.accountingSyncs, '1200'), 0)
+        assert.equal(await s.db.activityLog.count({ where: { entityId: s.orderId, action: 'refund_adopted_returns_inbox' } }), 1)
+      } else {
+        assert.match(result.accountingWarning ?? '', /count them twice/)
+        assert.deepEqual(result.accountingSyncs, [])
+      }
+    })
+  })
 }

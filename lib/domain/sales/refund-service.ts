@@ -731,9 +731,45 @@ async function warehouseRestockedAny(tx: Prisma.TransactionClient, orderId: stri
   return false
 }
 
-const LATE_RESTOCK_ARRIVAL_REFUSAL = withLedgerCheck('The returned stock of this refund was never booked, and the warehouse has since restocked returned units of the same order '
-  + '(returns inbox or return scan), so booking it now could count them twice. Nothing was booked or queued. Check the order\'s return movements, '
-  + 'book any units still missing with a stock adjustment, raise the reversals by hand, then clear this flag by hand.')
+/**
+ * For a restock made after the refund committed: the warehouse may have put the goods back since. All of them: the refund adopts those
+ * arrivals as creation does (no second stock-in, and staging then posts no reversal of its own). Some only: refused, so none is counted twice.
+ */
+async function adoptArrivalsBeforeRestock(
+  tx: Prisma.TransactionClient,
+  params: { refundId: string; orderId: string; orderRef: string; creditNoteNumber: string | null; rows: ReadonlyArray<RefundReturnRow> },
+): Promise<'none' | 'adopted' | 'refused'> {
+  const adoptions = await findRestockedInboxesToAdopt(tx, { orderId: params.orderId, lines: params.rows })
+  if (!adoptions?.length) return (await warehouseRestockedAny(tx, params.orderId, params.rows)) ? 'refused' : 'none'
+  await tx.salesOrderRefundInboxAdoption.createMany({ data: adoptions.map((a) => ({ refundId: params.refundId, inboxId: a.inboxId, qty: a.qty })) })
+  await tx.salesOrderRefund.update({ where: { id: params.refundId }, data: { returnWarehouseId: null, returnCostSplit: Prisma.DbNull } })
+  await logAdoptedReturnsInbox(tx, { ...params, adoptions })
+  await raiseAdoptionReclassTask(tx, { refundId: params.refundId, orderId: params.orderId, orderRef: params.orderRef, adoptions, rows: params.rows })
+  return 'adopted'
+}
+
+async function logAdoptedReturnsInbox(
+  tx: Prisma.TransactionClient,
+  params: { refundId: string; orderId: string; creditNoteNumber: string | null; adoptions: readonly InboxAdoption[] },
+): Promise<void> {
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER', entityId: params.orderId, action: 'refund_adopted_returns_inbox', tag: 'sales', level: 'INFO',
+      description: `Refund ${params.creditNoteNumber ?? params.refundId} adopted ${params.adoptions.length} returns-inbox arrival(s) the warehouse had already restocked: no new stock, return expectation or stock-in-transit entry was created for those units.`,
+      metadata: { refundId: params.refundId, adoptions: [...params.adoptions] },
+    },
+  })
+}
+
+const LATE_RESTOCK_ARRIVAL_REFUSAL = withLedgerCheck('The returned stock of this refund has not been booked, and the warehouse has since restocked returned units of the same order '
+  + '(returns inbox or return scan), so booking it now could count them twice. Nothing was booked or queued. Check the order\'s return movements, correct any units still missing with a stock adjustment, and have the reversals posted by hand in the accounting system. '
+  + 'This refund stays on the accounting retry list, and further refunds on the order stay blocked, until an administrator clears it: there is no screen for that.')
+
+class LateRestockArrivalError extends Error {
+  constructor() {
+    super(LATE_RESTOCK_ARRIVAL_REFUSAL)
+  }
+}
 
 /**
  * A refund whose journals were recorded while its restock failed (an earlier build ran them in separate transactions): books the missing stock
@@ -6483,13 +6519,7 @@ export async function createSalesOrderRefund(
     // valued now, there being nothing later to price it.
     if (inboxAdoptions.length > 0) {
       await tx.salesOrderRefundInboxAdoption.createMany({ data: inboxAdoptions.map((a) => ({ refundId: createdRefund.id, inboxId: a.inboxId, qty: a.qty })) })
-      await tx.activityLog.create({
-        data: {
-          entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_adopted_returns_inbox', tag: 'sales', level: 'INFO',
-          description: `Refund ${creditNoteNumber ?? createdRefund.id} adopted ${inboxAdoptions.length} returns-inbox arrival(s) the warehouse had already restocked: no new stock, return expectation or stock-in-transit entry was created for those units.`,
-          metadata: { refundId: createdRefund.id, adoptions: inboxAdoptions },
-        },
-      })
+      await logAdoptedReturnsInbox(tx, { refundId: createdRefund.id, orderId: input.orderId, creditNoteNumber, adoptions: inboxAdoptions })
       // The restock may already have booked Dr Inventory / Cr the stock-gain reason; this refund returns no stock of its own. IMS posts nothing for the margin:
       // it raises ONE owed-posting record naming the refund, rows and quantities for a person to reclass by hand.
       const adoptedRows = restockableRows ?? await buildRefundFallbackReturnRows(tx, input.orderId, createdRefundLines, createdRefund.id, { skipUnshipped: storefrontRefund })
@@ -6646,13 +6676,23 @@ export async function createSalesOrderRefund(
       // transaction has just rolled back.
       // ---------------------------------------------------------------------------------------
       const staged = await runInTransaction(client, async (tx) => {
+        // Goods scanned in since the refund committed: the same check the retry makes, before anything is staged or restocked.
+        let restockWarehouseId = txResult.returnInTransit ? undefined : txResult.restockWarehouseId
+        if (restockWarehouseId) {
+          const arrivals = await adoptArrivalsBeforeRestock(tx, {
+            refundId: txResult.createdRefund.id, orderId: input.orderId, orderRef: refundOrderRef,
+            creditNoteNumber: txResult.creditNoteNumber, rows: txResult.fallbackReturnRows,
+          })
+          if (arrivals === 'refused') throw new LateRestockArrivalError()
+          if (arrivals === 'adopted') restockWarehouseId = undefined
+        }
         const result = await stageRefundAccountingReversals(tx, {
           restockRows: txResult.fallbackReturnRows,
           orderId: input.orderId,
           orderRef: refundOrderRef,
           refundId: txResult.createdRefund.id,
           refundLines: txResult.createdRefundLines,
-          returnWarehouseId: txResult.restockWarehouseId,
+          returnWarehouseId: txResult.returnInTransit ? txResult.restockWarehouseId : restockWarehouseId,
           returnInTransit: txResult.returnInTransit,
           accountingSettings: input.accountingSettings!,
           so: txResult.so,
@@ -6763,10 +6803,10 @@ export async function createSalesOrderRefund(
         })
         // The restock commits with the staged journals: if it fails, none of them is recorded and the retry redoes both.
         // restockWarehouseId is undefined for a chargeback, so no inbound movement (the customer keeps the goods).
-        const restocked = txResult.restockWarehouseId && !txResult.returnInTransit
+        const restocked = restockWarehouseId
           ? await restockRefundReturnTx(tx, {
             refundId: txResult.createdRefund.id,
-            warehouseId: txResult.restockWarehouseId,
+            warehouseId: restockWarehouseId,
             stagedRows: result.snapshotReturnRows ?? [],
             fallbackRows: txResult.fallbackReturnRows,
           })
@@ -6778,8 +6818,8 @@ export async function createSalesOrderRefund(
       // bcz9.4: the COGS subledger row is recorded later, atomically with queuing the
       // COGS_REVERSAL sync (queueRefundAccountingActions), not here at staging.
     } catch (error) {
-      accountingWarning = accountingWarningMessage(error)
-      if (txResult.restockWarehouseId && !txResult.returnInTransit) accountingWarning += ' The returned stock has not been booked either; retrying the refund accounting books it.'
+      accountingWarning = error instanceof LateRestockArrivalError ? error.message : accountingWarningMessage(error)
+      if (txResult.restockWarehouseId && !txResult.returnInTransit && !(error instanceof LateRestockArrivalError)) accountingWarning += ' The returned stock has not been booked either; retrying the refund accounting books it.'
       await client.salesOrderRefund.update({
         where: { id: txResult.createdRefund.id },
         data: {
@@ -7421,15 +7461,12 @@ export async function retrySalesOrderRefundAccounting(
         } catch (error) {
           if (!isRefundReturnSourceError(error)) throw error
         }
-        const adoptions = await findRestockedInboxesToAdopt(tx, { orderId: refund.orderId, lines: owedRows })
-        if (adoptions?.length) {
-          await tx.salesOrderRefundInboxAdoption.createMany({ data: adoptions.map((a) => ({ refundId: refund.id, inboxId: a.inboxId, qty: a.qty })) })
-          await tx.salesOrderRefund.update({ where: { id: refund.id }, data: { returnWarehouseId: null, returnCostSplit: Prisma.DbNull } })
-          await raiseAdoptionReclassTask(tx, { refundId: refund.id, orderId: refund.orderId, orderRef: refundOrderRef, adoptions, rows: owedRows })
-          returnWarehouseId = undefined
-        } else if (await warehouseRestockedAny(tx, refund.orderId, owedRows)) {
-          return { success: false, error: LATE_RESTOCK_ARRIVAL_REFUSAL }
-        } else restockRows = owedRows
+        const arrivals = await adoptArrivalsBeforeRestock(tx, {
+          refundId: refund.id, orderId: refund.orderId, orderRef: refundOrderRef, creditNoteNumber: refund.creditNoteNumber, rows: owedRows,
+        })
+        if (arrivals === 'refused') return { success: false, error: LATE_RESTOCK_ARRIVAL_REFUSAL }
+        if (arrivals === 'adopted') returnWarehouseId = undefined
+        else restockRows = owedRows
       }
       const staged = await stageRefundAccountingReversals(tx, {
         orderId: refund.orderId,
