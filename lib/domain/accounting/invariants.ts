@@ -1,5 +1,6 @@
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
+import { Prisma } from '@/app/generated/prisma/client'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
 import { allocationDebitRecreateTargets, allocationPassRaisedNoJournalByDesign, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { decimalToNumber, type DecimalLike } from '@/lib/decimal'
@@ -288,6 +289,11 @@ export type AccountingInvariantRows = {
    * orders and their pass JSON is never held in memory. Optional for pure-evaluator fixtures (absent = not checked); the DB loader always builds it.
    */
   allocationDebitPasses?: AllocationDebitPassTally
+  /**
+   * Refunds that should have restocked at once, no longer owe accounting, and show neither a return movement nor a record of what
+   * they restocked: their restock failed and the accounting was released anyway. Optional for fixtures; the DB loader always reads it.
+   */
+  unbookedRefundRestocks?: Array<{ id: string; orderId: string; creditNoteNumber: string | null }>
 }
 
 /**
@@ -361,6 +367,8 @@ type AccountingInvariantClient = {
   accountingSyncLog: {
     findMany(args: unknown): Promise<AccountingSyncLogRow[]>
   }
+  // Which of the refunds that look unbooked have a return movement. Optional: a double without it reports none.
+  stockMovement?: { findMany(args: unknown): Promise<Array<{ referenceId: string | null }>> }
   // Reads outbound_shadow_writes for the held-batch proof. Optional: a double without it simply proves nothing (nothing is held).
   $queryRaw?: ShadowEvidenceClient['$queryRaw']
   // o3d-o97 r4: the refusal query, and REQUIRED — unlike `setting` below, which has a documented
@@ -664,6 +672,17 @@ export function tallyAllocationDebitPasses(tally: AllocationDebitPassTally, orde
 export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, options: { now?: Date } = {}): AccountingInvariantFinding[] {
   const findings: AccountingInvariantFinding[] = []
   const syncLogIndex = buildLiveSyncLogIndex(rows.syncLogs)
+
+  for (const refund of rows.unbookedRefundRestocks ?? []) {
+    findings.push({
+      severity: 'warning',
+      code: 'refund_return_stock_not_booked',
+      orderId: refund.orderId,
+      refundId: refund.id,
+      message: `Refund ${refund.creditNoteNumber ?? refund.id} names a return warehouse but no returned stock was ever booked for it, while its accounting is no longer pending. Check the order's return movements and the warehouse count, and book any missing units with a stock adjustment.`,
+      details: {},
+    })
+  }
 
   for (const shipment of rows.postedShipments) {
     // A release record for an order with nothing to ship: no cost of goods ever, and no journal when refunds had
@@ -1862,7 +1881,22 @@ export async function collectAccountingInvariantRows(
       durablyShadowedBatchRefs = []
     }
   }
-  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, historicalBatchCutoff: retentionCutoff }
+  // A restock that failed after its refund committed, with the accounting released since: nothing else shows it (no movement, level or layer).
+  const restockCandidates = await client.salesOrderRefund.findMany({
+    where: {
+      deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: false,
+      returnShipmentQty: { equals: Prisma.DbNull },
+      lines: { some: { productId: { not: null }, qty: { gt: 0 } } },
+    },
+    select: { id: true, orderId: true, creditNoteNumber: true },
+  })
+  const restocked = restockCandidates.length === 0 || !client.stockMovement ? null : await client.stockMovement.findMany({
+    where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: restockCandidates.map((refund) => refund.id) } },
+    select: { referenceId: true },
+  })
+  const restockedIds = new Set(restocked?.map((movement) => movement.referenceId))
+  const unbookedRefundRestocks = restocked ? restockCandidates.filter((refund) => !restockedIds.has(refund.id)) : []
+  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
 }
 
 /**

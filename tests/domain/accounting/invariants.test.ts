@@ -1,3 +1,4 @@
+import { Prisma } from '@/app/generated/prisma/client'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -1380,6 +1381,12 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
       // exactly the row this set exists for, so the per-order query's `refundStatus` exclusion
       // would remove every one of them.
       { accountingRetryRequired: true, deletedAt: null },
+      // Restocks that never happened although the accounting was released: bounded to rows with no restock record.
+      {
+        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: false,
+        returnShipmentQty: { equals: Prisma.DbNull },
+        lines: { some: { productId: { not: null }, qty: { gt: 0 } } },
+      },
     ],
   )
 

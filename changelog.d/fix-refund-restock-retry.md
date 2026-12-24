@@ -1,0 +1,5 @@
+### A failed restock on a refund is no longer lost
+
+- If booking the returned stock of a refund failed (for example a deadlock or a timeout), a later accounting retry reported success and posted the cost back to Inventory although no stock had been booked. The stock is now booked together with the refund's accounting reversals: if it fails, nothing is queued and **Retry Accounting** books both. A refund with no reversals to stage is not recorded at all when its stock cannot be booked.
+- Retry Accounting also books the missing stock of a refund left in that state by an earlier build and still waiting. If the warehouse has restocked the returned goods in the meantime, they are not booked twice.
+- A refund that was already released without its stock is not repaired automatically. The accounting invariant report now lists it as `refund_return_stock_not_booked`.

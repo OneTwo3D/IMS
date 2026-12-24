@@ -599,6 +599,14 @@ Every unit that is restocked carries a cost layer at the **issued cost** of the 
 
 A refund you record by hand with a return warehouse on an order that has **no shipment at all** is refused with *"Cannot return refunded stock before the order has shipped"*: there is no stock movement to reverse, and IMS never restocks from an allocation. Process it as cash-only by leaving the return warehouse unset (on a partly shipped order, the units that never shipped only release their reservation; see *Refunds on a partly shipped order*). A WooCommerce refund cannot be refused: units that never shipped are not restocked, and if nothing it refunds has shipped, no return warehouse is recorded at all.
 
+### A refund whose returned stock could not be booked
+
+The returned stock is booked together with what depends on it. If booking it fails while the refund also has accounting reversals to stage, the refund is kept, none of the reversals is queued, and the refund shows an accounting warning; **Retry Accounting** books the stock and queues the reversals in one step. If there are no reversals to stage, the refund is not recorded at all and you can simply record it again.
+
+Retry Accounting also books the stock for an older refund that is still waiting with its reversals recorded but no stock booked. Before booking late, it looks for returned units of the same order that the warehouse has since restocked (returns inbox or return scan). If they cover everything the refund returns and the reversals were not yet recorded, the refund adopts that arrival (no second stock-in, no reversal of its own; see *A refund adopts a return the warehouse already restocked*). Otherwise the retry is refused and books nothing: check the order's return movements, correct the stock with an adjustment, raise the reversals by hand and clear the flag. A stock adjustment you made by hand cannot be recognised, so do not add the units yourself while the refund is waiting for its retry.
+
+A refund whose accounting is no longer pending but whose returned stock was never booked appears in the accounting invariant report as `refund_return_stock_not_booked`. IMS does not correct it by itself: check the return movements and the warehouse count, and book any missing units with a stock adjustment.
+
 ### Warehouse-scoped idempotency
 
 The refund return-stock movement is bound by `(refundId, refundLineId, warehouseId, productId)`, so each component of a returned kit gets its own movement. It also means split returns to different warehouses don't collide — you can return part of an order to Warehouse A and part to Warehouse B in the same refund without idempotency conflicts.

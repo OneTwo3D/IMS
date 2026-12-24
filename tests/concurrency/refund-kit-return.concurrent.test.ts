@@ -108,10 +108,10 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
   const productIds = [c1, c2, kit.id]
   let externalRefundId = Math.floor(Math.random() * 1_000_000_000)
   type Item = { lineId: string; productId: string; qty: number }
-  const request = (items: Item[], settings: typeof accountingSettings = accountingSettings) => rig.createSalesOrderRefund(db, {
+  const request = (items: Item[], settings: typeof accountingSettings = accountingSettings, dialog = false) => rig.createSalesOrderRefund(db, {
     orderId: order.id,
     lines: items.map((item) => ({ lineId: item.lineId, productId: item.productId, description: 'kit test', qty: item.qty, totalBase: item.qty * 10 })),
-    reason: 'Customer return', creditNotePrefix: `KT${suffix.slice(0, 6)}-`, returnWarehouseId: returns.id, externalRefundId: ++externalRefundId,
+    reason: 'Customer return', creditNotePrefix: `KT${suffix.slice(0, 6)}-`, returnWarehouseId: returns.id, externalRefundId: dialog ? undefined : ++externalRefundId,
     accountingSettings: settings, activeAccountingConnector: 'xero',
   })
   const refund = async (items: Item[]) => {
@@ -185,7 +185,7 @@ async function scenario(rig: Rig, options: { looseC1?: number; journal?: boolean
     for (const row of previous) await db.setting.create({ data: { key: row.key, value: row.value } })
   }
 
-  return { rig, db, orderId: order.id, returnsId: returns.id, c1, c2, kitLineId, looseLineId, kitId: kit.id, refund, refundFailingStaging, debited, returned, clean }
+  return { rig, db, orderId: order.id, returnsId: returns.id, c1, c2, kitLineId, looseLineId, kitId: kit.id, request, refund, refundFailingStaging, debited, returned, clean }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
 
@@ -350,3 +350,173 @@ test('deleting a kit refund takes back the stock and layers of both components',
     assert.deepEqual(await s.returned(), whole(0, 0, 0, 0))
   })
 })
+
+// A restock that fails must never leave accounting that can be released for stock nobody booked.
+
+/** The next RETURN_INBOUND movement insert fails, once (a sequence is not rolled back with its transaction). */
+async function failingOnce(s: Scenario, body: () => Promise<void>) {
+  await s.db.$executeRawUnsafe('CREATE SEQUENCE IF NOT EXISTS test_return_failure')
+  await s.db.$executeRawUnsafe('ALTER SEQUENCE test_return_failure RESTART')
+  await s.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION test_fail_return_once() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN IF NEW.type = 'RETURN_INBOUND' AND nextval('test_return_failure') = 1 THEN RAISE EXCEPTION 'forced return movement failure'; END IF; RETURN NEW; END $$`)
+  await s.db.$executeRawUnsafe('CREATE TRIGGER test_fail_return_once BEFORE INSERT ON stock_movements FOR EACH ROW EXECUTE FUNCTION test_fail_return_once()')
+  try {
+    await body()
+  } finally {
+    await s.db.$executeRawUnsafe('DROP TRIGGER test_fail_return_once ON stock_movements')
+    await s.db.$executeRawUnsafe('DROP FUNCTION test_fail_return_once()')
+    await s.db.$executeRawUnsafe('DROP SEQUENCE test_return_failure')
+  }
+}
+const retryOf = (s: Scenario, refundId: string) => s.rig.retrySalesOrderRefundAccounting(s.db, { refundId, accountingSettings, activeAccountingConnector: 'xero' })
+const nothing = () => whole(0, 0, 0, 0)
+
+for (const dialog of [false, true]) {
+  for (const kind of ['kit', 'simple product'] as const) {
+    test(`a ${dialog ? 'dialog' : 'storefront'} ${kind} refund whose restock fails once releases nothing, and the retry books stock and journals together`, { skip }, async () => {
+      await withOrder({ looseC1: 2 }, async (s) => {
+        const items = kind === 'kit' ? [kitItem(s, KITS)] : [{ lineId: s.looseLineId!, productId: s.c1, qty: 2 }]
+        const expected = kind === 'kit' ? whole(3, 6) : whole(2, 0, 1, 0)
+        const value = kind === 'kit' ? 12 : 4
+        let refundId = ''
+        await failingOnce(s, async () => {
+          const result = await s.request(items, accountingSettings, dialog)
+          assert.equal(result.success, true, result.success ? '' : result.error)
+          if (!result.success) return
+          refundId = result.createdRefund.id
+          assert.match(result.accountingWarning ?? '', /forced return movement failure/)
+          assert.deepEqual(result.accountingSyncs, [])
+          assert.deepEqual(result.returnedRows, [])
+        })
+        assert.deepEqual(await s.returned(), nothing())
+        const before = await s.db.salesOrderRefund.findUniqueOrThrow({ where: { id: refundId }, select: { accountingRetryRequired: true, accountingRetrySyncs: true } })
+        assert.deepEqual(before, { accountingRetryRequired: true, accountingRetrySyncs: null })
+        const retried = await retryOf(s, refundId)
+        assert.equal(retried.success, true, retried.success ? '' : retried.error)
+        if (!retried.success) return
+        assert.deepEqual(await s.returned(), expected)
+        assert.equal(s.debited(retried.accountingSyncs, '1200'), value)
+        assert.equal(retried.returnedRows.reduce((sum, row) => sum + row.qty, 0), kind === 'kit' ? 9 : 2, 'reported, for the shop stock push and backorders')
+        const again = await retryOf(s, refundId)
+        assert.equal(again.success, true, again.success ? '' : again.error)
+        if (again.success) assert.deepEqual(again.returnedRows, [])
+        assert.deepEqual(await s.returned(), expected)
+      })
+    })
+  }
+}
+
+test('with no accounting to follow, a failed restock records no refund at all, and doing it again books it once', { skip }, async () => {
+  await withOrder({ journal: false }, async (s) => {
+    await failingOnce(s, async () => {
+      await assert.rejects(s.request([kitItem(s, KITS)], accountingSettings, true), /forced return movement failure/)
+    })
+    assert.equal(await s.db.salesOrderRefund.count({ where: { orderId: s.orderId } }), 0)
+    assert.deepEqual(await s.returned(), nothing())
+    const result = await s.request([kitItem(s, KITS)], accountingSettings, true)
+    assert.equal(result.success, true, result.success ? '' : result.error)
+    assert.deepEqual(await s.returned(), whole(3, 6))
+  })
+})
+
+/** What an earlier build left when its separate restock transaction failed: the journals recorded, no stock, no restock record. */
+async function loseRestock(s: Scenario, refundId: string) {
+  await s.db.stockMovement.deleteMany({ where: { referenceId: refundId, type: 'RETURN_INBOUND' } })
+  await s.db.costLayer.deleteMany({ where: { warehouseId: s.returnsId } })
+  await s.db.stockLevel.deleteMany({ where: { warehouseId: s.returnsId } })
+  await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { returnShipmentQty: s.rig.Prisma.DbNull } })
+}
+const unbooked = async (s: Scenario, refundId: string) => {
+  const { collectAccountingInvariantRows, evaluateAccountingInvariantRows } = await import('@/lib/domain/accounting/invariants')
+  const findings = evaluateAccountingInvariantRows(await collectAccountingInvariantRows(s.db as never))
+  return findings.filter((f) => f.code === 'refund_return_stock_not_booked' && f.refundId === refundId).length
+}
+
+for (const dialog of [false, true]) {
+  test(`recorded journals with the restock missing (${dialog ? 'dialog' : 'storefront'}): the retry books it before handing them back`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      const result = await s.request([kitItem(s, KITS)], accountingSettings, dialog)
+      assert.equal(result.success, true, result.success ? '' : result.error)
+      if (!result.success) return
+      const refundId = result.createdRefund.id
+      await loseRestock(s, refundId)
+      await failingOnce(s, async () => {
+        const failed = await retryOf(s, refundId)
+        assert.equal(failed.success, false, 'the journals are held while the stock cannot be booked')
+      })
+      assert.deepEqual(await s.returned(), nothing())
+      const retried = await retryOf(s, refundId)
+      assert.equal(retried.success, true, retried.success ? '' : retried.error)
+      if (!retried.success) return
+      assert.equal(s.debited(retried.accountingSyncs, '1200'), 12)
+      assert.deepEqual(retried.returnedRows.map((row) => row.qty).sort(), [3, 6])
+      assert.deepEqual(await s.returned(), whole(3, 6))
+      await retryOf(s, refundId)
+      assert.deepEqual(await s.returned(), whole(3, 6))
+    })
+  })
+}
+
+test('a refund already released with its restock missing is reported by the accounting invariants', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    const result = await s.refund([kitItem(s, KITS)])
+    const refundId = result.createdRefund.id
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { accountingRetryRequired: false } })
+    assert.equal(await unbooked(s, refundId), 0, 'a restocked refund is not reported')
+    await loseRestock(s, refundId)
+    assert.equal(await unbooked(s, refundId), 1)
+  })
+})
+
+/** The warehouse books returned units in through the returns inbox. */
+async function arrive(s: Scenario, productId: string, qty: number) {
+  const inbox = await s.db.wmsReturnsInbox.create({
+    data: { connector: 'mintsoft', externalReturnId: `late-${randomUUID()}`, orderId: s.orderId, productId, qty: new s.rig.Prisma.Decimal(qty), warehouseId: s.returnsId, status: 'NEW' },
+    select: { id: true },
+  })
+  await s.db.$transaction((tx) => s.rig.restockWmsReturnInboxTx(tx, { id: inbox.id, warehouseId: s.returnsId }, { receiptAccounting: { connector: 'xero', syncEnabled: true }, conditionCheck: false, connector: 'mintsoft', connectorLabel: 'Mintsoft' }))
+}
+const arrivedOnly = async (s: Scenario) => Object.values(await s.returned()).map((c) => [c.moved, c.level])
+
+test('the warehouse restocked every unit before the retry: the retry adopts the arrival and books no second stock-in or reversal', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    let refundId = ''
+    await failingOnce(s, async () => {
+      const result = await s.request([kitItem(s, KITS)])
+      if (result.success) refundId = result.createdRefund.id
+    })
+    await arrive(s, s.c1, 3)
+    await arrive(s, s.c2, 6)
+    const retried = await retryOf(s, refundId)
+    assert.equal(retried.success, true, retried.success ? '' : retried.error)
+    if (!retried.success) return
+    assert.deepEqual(await arrivedOnly(s), [[3, 3], [6, 6]])
+    assert.equal(s.debited(retried.accountingSyncs, '1200'), 0)
+    assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refundId } }), 2)
+    assert.deepEqual(retried.returnedRows, [])
+  })
+})
+
+for (const recorded of [false, true]) {
+  test(`the warehouse restocked ${recorded ? 'every unit after the journals were recorded' : 'only some units'} before the retry: it refuses and books nothing`, { skip }, async () => {
+    await withOrder({}, async (s) => {
+      let refundId = ''
+      if (recorded) {
+        refundId = (await s.refund([kitItem(s, KITS)])).createdRefund.id
+        await loseRestock(s, refundId)
+        await arrive(s, s.c2, 6)
+      } else {
+        await failingOnce(s, async () => {
+          const result = await s.request([kitItem(s, KITS)])
+          if (result.success) refundId = result.createdRefund.id
+        })
+      }
+      await arrive(s, s.c1, 3)
+      const before = await arrivedOnly(s)
+      const retried = await retryOf(s, refundId)
+      assert.equal(retried.success, false)
+      assert.match(retried.success ? '' : retried.error, /count them twice/)
+      assert.deepEqual(await arrivedOnly(s), before)
+    })
+  })
+}
