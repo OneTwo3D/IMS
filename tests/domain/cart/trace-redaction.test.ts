@@ -19,6 +19,9 @@ const leaks = (value: unknown) => {
   return Object.values(SECRET).filter((secret) => text.toLowerCase().includes(secret.toLowerCase()))
 }
 
+/** The redacted result, as the tests read it. */
+type Redacted = Quote & { lines: Record<string, unknown>[] }
+
 function quoteOfAnOrder(): Quote {
   const address = { first_name: SECRET.firstName, last_name: SECRET.lastName, company: SECRET.company, address_1: SECRET.line1, address_2: '', city: SECRET.city, state: '', postcode: SECRET.postcode, country: 'GB', email: SECRET.email }
   const order = {
@@ -47,7 +50,7 @@ function quoteOfAnOrder(): Quote {
 test('a quote of a real-shaped order keeps its SKUs, amounts, rule ids and step codes and nothing of the customer', () => {
   const quote = quoteOfAnOrder()
   assert.equal(quote.status, 'complete', JSON.stringify(quote.trace))
-  const redacted = redactTrace(quote) as Record<string, any>
+  const redacted = redactTrace(quote) as Redacted
   assert.deepEqual(leaks(redacted), [])
   assert.equal(redacted.lines[0].sku, 'INV-10')
   assert.equal(redacted.lines[0].unitPrice, '4.99')
@@ -81,7 +84,7 @@ function poisoned(): Quote {
 }
 
 test('no label, description, unknown field, unknown detail key or misshapen value carries a secret through', () => {
-  const redacted = redactTrace(poisoned()) as Record<string, any>
+  const redacted = redactTrace(poisoned()) as Redacted
   assert.deepEqual(leaks(redacted), [])
   assert.deepEqual(redacted.trace[0], { step: 2, code: 'rule_applied', detail: { ruleId: '7', productId: 'wc-10', amount: '1.00' } })
   assert.deepEqual(redacted.trace[1].detail, { index: 0, why: 'usage limit reached' })
@@ -96,7 +99,9 @@ test('no label, description, unknown field, unknown detail key or misshapen valu
   assert.deepEqual(redacted.treatment, poisoned().treatment)
   assert.deepEqual(redacted.rejectedCodes, [{ index: 1, reason: 'not_found' }])
   assert.ok(!('description' in redacted.lines[0]) && !('customerName' in redacted.lines[0]))
-  const { description: _d, customerName: _c, ...kept } = (poisoned().lines[0] as never) as Record<string, unknown>
+  const kept: Record<string, unknown> = { ...poisoned().lines[0]! }
+  delete kept.description
+  delete kept.customerName
   assert.deepEqual(redacted.lines[0], kept)
   // The result is a new object.
   const quote = poisoned()
@@ -104,7 +109,9 @@ test('no label, description, unknown field, unknown detail key or misshapen valu
 })
 
 test('an incomplete quote without totals is redacted without a throw', () => {
-  const { totals: _t, credit: _c, amountDue: _a, ...body } = quoteOfAnOrder() as Extract<Quote, { status: 'complete' }>
+  const body: Record<string, unknown> = { ...quoteOfAnOrder() }
+  delete body.credit
+  delete body.amountDue
   const quote = { ...body, status: 'incomplete', reasons: ['no_address', SECRET.email], totals: {}, shipping: null, treatment: null } as unknown as IncompleteQuote
   const redacted = redactTrace(quote) as Record<string, unknown>
   assert.deepEqual([redacted.status, redacted.reasons, redacted.totals, redacted.shipping, redacted.treatment], ['incomplete', ['no_address', 'redacted'], {}, null, null])

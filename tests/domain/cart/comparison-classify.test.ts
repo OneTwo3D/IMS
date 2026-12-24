@@ -34,8 +34,10 @@ const WOO: WooParts = { linePrices: '10.00', discounts: '0.00', shipping: '5.00'
 const woo = (over: Partial<WooParts> = {}): WooParts => ({ ...WOO, ...over })
 
 function incomplete(...reasons: IncompleteReason[]): IncompleteQuote {
-  const { totals, credit: _credit, amountDue: _due, status: _status, ...body } = quoteOf()
-  return { ...body, status: 'incomplete', reasons, totals: { goodsNet: totals.goodsNet } }
+  const body: Partial<CompleteQuote> = quoteOf()
+  delete body.credit
+  delete body.amountDue
+  return { ...(body as CompleteQuote), status: 'incomplete', reasons, totals: { goodsNet: body.totals!.goodsNet } }
 }
 
 const NONE: ChangeEvidence = { priceChangedSince: false, ruleOrCouponChangedSince: false, manualEdit: false, fixedCurrencyPrice: false }
