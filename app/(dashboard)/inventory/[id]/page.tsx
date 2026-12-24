@@ -19,6 +19,7 @@ import { DeleteVariantButton } from '@/components/inventory/delete-variant-butto
 import { ShoppingProductLinkButton } from '@/components/inventory/shopping-product-link-button'
 import { StockFlowButton } from '@/components/inventory/stock-flow-dialog'
 import { Badge } from '@/components/ui/badge'
+import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
 import { StockDetailPopup } from '@/components/inventory/stock-detail-popups'
 import { LocationBuffer } from '@/components/inventory/location-buffer'
@@ -139,8 +140,10 @@ export default async function ProductDetailPage({
 
   return (
     <div className="space-y-6">
-      {/* Breadcrumb + title — sticky so the Save action stays visible while scrolling */}
-      <div className="sticky top-0 z-10 -mx-3 sm:-mx-4 md:-mx-6 border-b bg-background px-3 sm:px-4 md:px-6 py-3">
+      {/* Breadcrumb + title — sticky so the Save action stays visible while scrolling. On a small screen the header
+          scrolls away; in edit mode only the Cancel/Save row stays. `contents` removes the header's and the title row's
+          boxes there, so that the row can stick for the whole page: a sticky element cannot leave its parent's box. */}
+      <div className={cn('sticky top-0 z-10 -mx-3 sm:-mx-4 md:-mx-6 border-b bg-background px-3 sm:px-4 md:px-6 py-3', editMode ? 'compact:contents' : 'compact:static')}>
         <nav className="flex items-center gap-1 text-sm text-muted-foreground mb-2">
           <Link href="/inventory" className="hover:text-foreground">Inventory</Link>
           {product.parentId && product.parentSku && (
@@ -154,26 +157,33 @@ export default async function ProductDetailPage({
           <ChevronRight className="h-4 w-4" />
           <span className="text-foreground">{product.sku}</span>
         </nav>
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-2xl font-semibold">{product.name}</h1>
-          <Badge variant={STATUS_VARIANTS[product.lifecycleStatus]}>
-            {STATUS_LABELS[product.lifecycleStatus]}
-          </Badge>
-          <Badge variant="secondary">{TYPE_LABELS[product.type]}</Badge>
-          {product.categoryName && <Badge variant="outline">{product.categoryName}</Badge>}
-          {hasStoreLink && <ShoppingProductLinkButton sku={product.sku} />}
-          {product.type !== 'VARIABLE' && product.type !== 'NON_INVENTORY' && (
-            <StockFlowButton productId={id} />
-          )}
-          {product.parentId && (
-            <DeleteVariantButton
-              variantId={id}
-              variantSku={product.sku}
-              parentId={product.parentId}
-            />
-          )}
+        <div className={cn('flex items-center gap-3 flex-wrap', editMode && 'compact:contents')}>
+          <div className={cn('contents', editMode && 'compact:mb-3 compact:flex compact:flex-wrap compact:items-center compact:gap-3')}>
+            <h1 className="text-2xl font-semibold">{product.name}</h1>
+            <Badge variant={STATUS_VARIANTS[product.lifecycleStatus]}>
+              {STATUS_LABELS[product.lifecycleStatus]}
+            </Badge>
+            <Badge variant="secondary">{TYPE_LABELS[product.type]}</Badge>
+            {product.categoryName && <Badge variant="outline">{product.categoryName}</Badge>}
+            {hasStoreLink && <ShoppingProductLinkButton sku={product.sku} />}
+            {product.type !== 'VARIABLE' && product.type !== 'NON_INVENTORY' && (
+              <StockFlowButton productId={id} />
+            )}
+            {product.parentId && (
+              <DeleteVariantButton
+                variantId={id}
+                variantSku={product.sku}
+                parentId={product.parentId}
+              />
+            )}
+          </div>
           {/* Edit mode: Save (portaled here from the inline ProductForm) sits top-right on the name row */}
-          <div className="ml-auto flex items-center gap-2">
+          <div
+            className={cn(
+              'ml-auto flex items-center gap-2',
+              editMode && 'compact:sticky compact:-top-3 compact:sm:-top-4 compact:md:-top-6 compact:z-20 compact:-mx-3 compact:sm:-mx-4 compact:md:-mx-6 compact:mb-6 compact:justify-end compact:gap-4 compact:border-b compact:bg-background compact:px-3 compact:sm:px-4 compact:md:px-6 compact:py-2',
+            )}
+          >
             {editMode ? (
               <>
                 <LeaveEditLink href={`/inventory/${id}`} className="text-sm text-muted-foreground hover:text-foreground">
