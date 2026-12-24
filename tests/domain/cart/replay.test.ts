@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
@@ -6,7 +8,7 @@ import { offlineQuoteDeps, paidTotalOf, quoteInputFromWcOrder, quotePartsOf, rep
 import { computeQuote } from '@/lib/domain/cart/quote/compute-quote'
 import { quote } from '@/lib/domain/cart/quote/gather-facts'
 import type { CompleteQuote, ProductFact } from '@/lib/domain/cart/quote/types'
-import type { WooRecording } from '@/lib/ops/woo-recording'
+import { validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 
 // Every order, product, coupon and rule here is invented.
 
@@ -276,4 +278,75 @@ test('recordedDuty takes the duty fee from the order', async () => {
   const got = await quote(read.input, deps)
   assert.deepEqual([calls, got.status], [[], 'complete'])
   assert.deepEqual(quotePartsOf(got as CompleteQuote), wooPartsOf(o))
+})
+
+// --- The cases in tests/fixtures/cart-replay (see the README there) ---
+
+const CASE_DIR = path.join(process.cwd(), 'tests/fixtures/cart-replay')
+const RULE_TYPES = ['wdr_simple_discount', 'wdr_bulk_discount', 'wdr_buy_x_get_y_discount'] // the set discount is out: no paid order used it
+const COUPON_TYPES = ['percent', 'fixed_cart', 'fixed_product', 'store_credit']
+
+type Case = {
+  name: string; orderId: number; sum: string[]; discounts?: 'recorded'; reason?: string
+  rules?: Record<string, unknown>[]; coupons?: NonNullable<WooRecording['shop']>['coupons']; settings?: ReplaySettings // in place of the file's
+}
+type CaseFile = { real?: boolean; settings?: ReplaySettings; recording: WooRecording; cases: Case[] }
+
+const caseFiles = () => (existsSync(CASE_DIR) ? readdirSync(CASE_DIR).filter((name) => name.endsWith('.json')).sort() : [])
+  .map((name) => ({ name, file: JSON.parse(readFileSync(path.join(CASE_DIR, name), 'utf8')) as CaseFile }))
+
+async function replayCase(file: CaseFile, one: Case) {
+  const recording = validateRecording(file.recording)
+  const shop = recording.shop!
+  const order = recording.orders.find((o) => o.id === one.orderId) as unknown as WcFullOrder
+  assert.ok(order, `${one.name}: the recording holds no order ${one.orderId}`)
+  const shopCatalogue = replayCatalogueOf({ ...recording, shop: { ...shop, rules: one.rules ?? shop.rules, coupons: one.coupons ?? shop.coupons } }, one.settings ?? file.settings)
+  const mode = one.discounts === 'recorded' ? 'recorded_prices_and_discounts' : 'recorded_prices'
+  const read = quoteInputFromWcOrder(order, shopCatalogue, mode, { recordedShipping: true, recordedDuty: true })
+  assert.equal(read.skip, null, one.name)
+  const { deps, calls } = offlineQuoteDeps(read.overrides)
+  const got = await quote(read.input, deps)
+  assert.deepEqual(calls, [], one.name)
+  assert.equal(got.status, 'complete', `${one.name}: ${JSON.stringify(got.status === 'incomplete' ? got.reasons : [])}`)
+  return { got: got as CompleteQuote, order, shopCatalogue }
+}
+
+test('each case in tests/fixtures/cart-replay/*.json matches to the penny on every part', async () => {
+  const files = caseFiles()
+  assert.ok(files.flatMap(({ file }) => file.cases).length > 0, 'the directory holds no case')
+  const computed = new Set<string>()
+  for (const { name, file } of files) {
+    assert.ok(file.cases.length > 0, `${name} holds no case`)
+    for (const one of file.cases) {
+      if (one.discounts !== undefined) {
+        assert.equal(one.discounts, 'recorded', one.name)
+        assert.ok(one.reason?.trim(), `${one.name}: recorded discounts need a reason`)
+      }
+      const { got, order, shopCatalogue } = await replayCase(file, one)
+      assert.deepEqual(quotePartsOf(got), wooPartsOf(order), `${name}: ${one.name}`)
+      if (!file.real || one.discounts === 'recorded') continue
+      for (const entry of got.trace) {
+        if (entry.code !== 'rule_applied') continue
+        computed.add(String(shopCatalogue.ruleRows.find((row) => String(row.id) === entry.detail.ruleId)?.discount_type))
+      }
+      for (const line of order.coupon_lines ?? []) {
+        const row = shopCatalogue.coupons[String((line as { code?: unknown }).code).replace(/-store_credit$/i, '')]
+        if (row) computed.add(String(row.discount_type) === 'smart_coupon' ? 'store_credit' : String(row.discount_type))
+      }
+    }
+  }
+  // Starts to apply with the first real case.
+  if (files.some(({ file }) => file.real)) {
+    assert.deepEqual([...RULE_TYPES, ...COUPON_TYPES].filter((type) => !computed.has(type)), [], 'types without a case with computed discounts')
+  }
+})
+
+test('the synthetic case (the worked basket of the engine as a hand-written order): all seven parts equal', async () => {
+  const file = caseFiles().find(({ name }) => name === 'synthetic.json')?.file
+  assert.ok(file, 'synthetic.json is missing')
+  const { got, order } = await replayCase(file, file.cases[0]!)
+  // 3 x 4.99 + 12.49 = 27.46; shipping 3.95; VAT 31.41 x 0.2 = 6.282 -> 6.28; total 37.69.
+  const expected = { linePrices: '27.46', discounts: '0.00', shipping: '3.95', duty: '0.00', fees: '0.00', vat: '6.28', total: '37.69' }
+  assert.deepEqual(wooPartsOf(order), expected)
+  assert.deepEqual(quotePartsOf(got), expected)
 })

@@ -288,6 +288,12 @@ A quote is complete, with every total, a treatment, shipping and an amount due, 
 - **Skipped, never guessed:** cancelled, failed, no lines, a product the catalogue map does not resolve, and an unsupported line (no unit price, one product at two prices, a store-credit fee line, two shipping methods, conflicting coupon records).
 - **Open:** the shop's shipping methods are not mapped to the provider's option ids; a replay uses the order's own shipping line. A recording holds no fee, duty or free-shipping settings: a caller states them, or the fee module's defaults apply.
 
+### Replay cases
+
+`tests/fixtures/cart-replay/*.json` holds orders that are replayed by the test suite with recorded prices, shipping and duty fee and **computed** discounts; each must
+match on all seven parts. The committed cases are invented (the repository is public). The format, when a case may take its discounts from the order, and the
+differences expected on real orders are in the [README there](../tests/fixtures/cart-replay/README.md).
+
 ## Switches
 
 Both are off by default, set with `npm run settings:set`, and need the administrator confirmation.
