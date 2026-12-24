@@ -1,0 +1,230 @@
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+
+import { fetchDutifyQuote, type DutifyResult } from '../../../lib/connectors/dutify/landed-cost-client'
+import { buildDutifyPayload, dutifyDutyProvider, type DutyCache } from '../../../lib/domain/cart/providers/dutify-duty'
+import type { DutyQuote, DutyRequest } from '../../../lib/domain/cart/providers/types'
+
+/** The duty provider: the payload the shop's duty plugin builds, the answer read strictly, one paid request per consignment and day. */
+
+const DIR = path.join(process.cwd(), 'tests/fixtures/dutify')
+const fixture = (name: string) => JSON.parse(readFileSync(path.join(DIR, name), 'utf8'))
+
+const line = (over: Partial<DutyRequest['lines'][number]> = {}): DutyRequest['lines'][number] => ({
+  key: 'ref-eu-1', title: '3D printer extruder hotend assembly', unitPrice: '194.19', quantity: 1, hsCode: '848590', hsCountry: null, originCountry: 'ES', weightKg: '0.5', ...over,
+})
+const request = (over: Partial<DutyRequest> = {}): DutyRequest => ({
+  exportCountry: 'GB', importCountry: 'DE', importState: null, currency: 'EUR', shippingNet: '32.80', importType: 'private', transportMode: 'courier',
+  preferentialRates: false, lines: [line()], ...over,
+})
+const us = (over: Partial<DutyRequest> = {}) =>
+  request({ importCountry: 'US', importState: 'CA', currency: 'USD', lines: [line({ key: 'ref-us-1', originCountry: 'CN' })], ...over })
+
+const answerOf = (name: string): DutifyResult => {
+  const body = fixture(name)
+  return { ok: true, attributes: body.data.attributes, included: body.included }
+}
+const answer = (attributes: Record<string, unknown> = {}, included: unknown[] = []): DutifyResult => ({
+  ok: true, included,
+  attributes: { currency_code: 'EUR', duty_total: '1.00', sales_tax_total: '2.00', additional_tax_and_charges_total: '0.0', excise_total: '0.0', handling_fee_total: '0.0', ...attributes },
+})
+
+function setup(result: DutifyResult = answer()) {
+  const rows = new Map<string, { quote: DutyQuote; at: number }>()
+  const sent: { payload: unknown; options: unknown }[] = []
+  const state = { result, now: new Date('2031-05-01T00:00:00Z') }
+  const cache: DutyCache = {
+    read: async (hash, now) => {
+      const row = rows.get(hash)
+      return row && now.getTime() - row.at < 86_400_000 ? row.quote : null
+    },
+    write: async (hash, quote, now) => { rows.set(hash, { quote, at: now.getTime() }) },
+  }
+  const deps = { cache, timeoutMs: async () => 8000, now: () => state.now, quote: async (payload: unknown, options: unknown) => { sent.push({ payload, options }); return state.result } }
+  const ask = (req: DutyRequest = request(), useDailyBudget = true) => dutifyDutyProvider({ useDailyBudget }, deps).quote(req)
+  return { deps, ask, sent, rows, state }
+}
+const valueOf = async (result: DutifyResult, req: DutyRequest = request()) => {
+  const got = await setup(result).ask(req)
+  assert.ok(got.ok, JSON.stringify(got))
+  return got.value
+}
+const UNREADABLE = { ok: false, reason: 'error', code: 'dutify_unreadable' }
+
+test('builds the payload wclc builds', () => {
+  const cases: [string, DutyRequest][] = [
+    ['eu-cif-es-origin.request.json', request()],
+    ['us-fob.request.json', us()],
+    ['eu-tca-gb-origin.request.json', request({ preferentialRates: true, lines: [line({ key: 'ref-tca-1', originCountry: 'GB', unitPrice: '167.12' })] })],
+  ]
+  for (const [name, req] of cases) assert.deepEqual(buildDutifyPayload(req), fixture(name), name)
+})
+
+test('what is not known is sent as unknown or left out, and nothing personal is sent', () => {
+  const req = request({
+    shippingNet: '0.00', preferentialRates: true,
+    lines: [line({ hsCode: null, hsCountry: 'DE', originCountry: null, weightKg: null, title: '  ' }), line({ key: 'b', hsCountry: 'GB' })],
+  })
+  const { data } = buildDutifyPayload(req) as { data: Record<string, unknown> & { line_items: Record<string, unknown>[] } }
+  assert.ok(!('shipping_cost' in data))
+  assert.equal(data.import_state_code, '')
+  assert.deepEqual(data.line_items[0], { origin_country_code: null, certificate_of_origin: true, unit_price: 194.19, quantity: 1, product_title: 'Product ref-eu-1', external_id: 'ref-eu-1' })
+  assert.equal(data.line_items[1]!.product_classification_hs_country_code, 'GB')
+  assert.deepEqual(Object.keys(data).sort(), ['description', 'export_country_code', 'import_country_code', 'import_state_code', 'import_type', 'input_currency_code', 'line_items', 'mode_of_transport'])
+})
+
+test('reads the five totals', async () => {
+  const eu = await valueOf(answerOf('eu-cif-es-origin.json'))
+  assert.deepEqual(eu, { state: 'usable', duty: '3.86', salesTax: '43.86', additional: '0.00', excise: '0.00', handling: '0.00', currency: 'EUR', unionHandling: '0.00' })
+  const american = await valueOf(answerOf('us-fob.json'), us())
+  assert.deepEqual([american.additional, american.unionHandling, american.currency], ['75.51', '0.00', 'USD'])
+  assert.equal((await valueOf(answerOf('eu-uhf-de-two-lines.json'))).unionHandling, '4.00')
+  assert.equal((await valueOf(answer({ duty_total: 1.005, currency_code: ' eur ' }))).duty, '1.01')
+})
+
+test('a missing total is unusable', async () => {
+  for (const total of ['duty_total', 'sales_tax_total', 'additional_tax_and_charges_total', 'excise_total', 'handling_fee_total', 'currency_code']) {
+    const result = answer()
+    assert.ok(result.ok)
+    delete result.attributes[total]
+    assert.deepEqual(await setup(result).ask(), UNREADABLE, total)
+  }
+})
+
+test('a negative total is unusable, and so is one that is no amount or in another currency', async () => {
+  for (const bad of ['-1.00', -1, '', ' 1', '1,00', '1e3', 'NaN', Infinity, null, true, ['1']]) {
+    assert.deepEqual(await setup(answer({ excise_total: bad })).ask(), UNREADABLE, String(bad))
+  }
+  for (const currency_code of ['USD', '', 5]) assert.deepEqual(await setup(answer({ currency_code })).ask(), UNREADABLE, String(currency_code))
+})
+
+test('all five totals zero is an answer of none', async () => {
+  const zero = { duty_total: '0.0', sales_tax_total: '0', additional_tax_and_charges_total: 0, excise_total: '0.00', handling_fee_total: '0.0' }
+  assert.deepEqual(await valueOf(answer(zero)), { state: 'none', duty: '0.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', currency: 'EUR', unionHandling: '0.00' })
+  const small = await valueOf(answer({ ...zero, duty_total: '0.001' }))
+  assert.deepEqual([small.state, small.duty], ['usable', '0.00'])
+})
+
+test('the combined total is never read', async () => {
+  const plain = await valueOf(answer())
+  assert.deepEqual(await valueOf(answer({ combined_duties_total: '999.00', landed_cost_total: 'nonsense' })), plain)
+})
+
+test('the Union handling fee is told apart only where the additional charges are fully itemised', async () => {
+  const item = (name: unknown, total_value: unknown) => ({ type: 'additional_tax_and_charge', attributes: { name, total_value } })
+  const of = async (total: string, included: unknown[]) => (await valueOf(answer({ additional_tax_and_charges_total: total }, included))).unionHandling
+  assert.equal(await of('6.00', [item('European Union Handling Fee (UHF)', '4.0'), item('Another charge', '2.00')]), '4.00')
+  assert.equal(await of('6.00', [item('union handling fee', 2), item('Customs (uhf)', '2'), item('Other', '2')]), '4.00')
+  assert.equal(await of('6.01', [item('UHF handling', '6.00')]), '0.00', 'a penny of rounding is allowed')
+  for (const malformed of [item('', '2.00'), item(5, '2.00'), item('X', 'two'), item('X', '-2'), { type: 'additional_tax_and_charge' }]) {
+    assert.equal(await of('6.00', [item('(UHF)', '4.00'), malformed]), null, JSON.stringify(malformed))
+  }
+  assert.equal(await of('6.00', [item('(UHF)', '4.00')]), null, 'an incomplete sum')
+  assert.equal(await of('6.00', []), null, 'nothing included')
+  assert.equal(await of('6.00', [null, 'x', { type: 'calculation_note' }]), null)
+})
+
+test('a failure keeps its code, and its reason where there is one for it', async () => {
+  for (const [code, reason] of [['unconfigured', 'unconfigured'], ['timeout', 'timeout'], ['budget_spent', 'error'], ['dutify_http_500', 'error'], ['dutify_auth', 'error']] as const) {
+    assert.deepEqual(await setup({ ok: false, code }).ask(), { ok: false, reason, code })
+  }
+  const thrown = setup()
+  thrown.deps.quote = async () => { throw new Error('secret text') }
+  assert.deepEqual(await thrown.ask(), { ok: false, reason: 'error', code: 'dutify_network' })
+})
+
+test('the same canonical consignment is asked once per day', async () => {
+  const s = setup()
+  const first = await s.ask()
+  const again = await s.ask(request({ lines: [line({ key: 'another-basket', title: 'renamed' })] }))
+  assert.deepEqual([s.sent.length, again], [1, first])
+  s.state.now = new Date('2031-05-01T23:59:59Z')
+  await s.ask()
+  assert.equal(s.sent.length, 1)
+  s.state.now = new Date('2031-05-02T00:00:00Z')
+  await s.ask()
+  assert.equal(s.sent.length, 2)
+})
+
+test('the order of the lines makes no difference; everything that can change the answer does', async () => {
+  const s = setup()
+  const a = line({ key: 'a' })
+  const b = line({ key: 'b', hsCode: '903180' })
+  await s.ask(request({ lines: [a, b] }))
+  await s.ask(request({ lines: [b, a] }))
+  assert.equal(s.sent.length, 1)
+  const variants: Partial<DutyRequest>[] = [
+    { exportCountry: 'DE' }, { importCountry: 'FR' }, { importState: 'BY' }, { importType: 'commercial' }, { transportMode: 'postal' }, { preferentialRates: true },
+    { shippingNet: '33.00' }, { lines: [{ ...a, quantity: 2 }, b] }, { lines: [{ ...a, unitPrice: '194.1901' }, b] }, { lines: [{ ...a, weightKg: null }, b] },
+    { lines: [{ ...a, originCountry: null }, b] }, { lines: [{ ...a, hsCountry: 'GB' }, b] }, { lines: [{ ...a, hsCode: '848599' }, b] }, { lines: [a] },
+  ]
+  for (const variant of variants) await s.ask(request({ lines: [a, b], ...variant }))
+  assert.equal(s.sent.length, 1 + variants.length)
+})
+
+test('shipping is left out of the key for the United States only, and titles count only without a code', async () => {
+  const american = setup(answer({ currency_code: 'USD' }))
+  await american.ask(us({ shippingNet: '32.80' }))
+  await american.ask(us({ shippingNet: '100.00' }))
+  assert.equal(american.sent.length, 1)
+  assert.equal((american.sent[0]!.payload as { data: { shipping_cost: number } }).data.shipping_cost, 32.8)
+  const german = setup()
+  await german.ask(request({ shippingNet: '32.80' }))
+  await german.ask(request({ shippingNet: '100.00' }))
+  assert.equal(german.sent.length, 2)
+  const uncoded = setup()
+  await uncoded.ask(request({ lines: [line({ hsCode: null, title: 'A bicycle' })] }))
+  await uncoded.ask(request({ lines: [line({ hsCode: null, title: '  a   BICYCLE ' })] }))
+  assert.equal(uncoded.sent.length, 1)
+  await uncoded.ask(request({ lines: [line({ hsCode: null, title: 'A handbag' })] }))
+  assert.equal(uncoded.sent.length, 2)
+})
+
+test('within one run the same consignment is sent once, and a failure is not kept', async () => {
+  const s = setup({ ok: false, code: 'timeout' })
+  s.deps.cache = { read: async () => null, write: async () => {} }
+  const provider = dutifyDutyProvider({ useDailyBudget: true }, s.deps)
+  await provider.quote(request())
+  s.state.result = answer()
+  assert.equal((await provider.quote(request())).ok, true)
+  assert.equal((await provider.quote(request())).ok, true)
+  assert.equal(s.sent.length, 2)
+  assert.equal(s.rows.size, 0)
+})
+
+test('only an answer is kept for the day, and a cache that fails does not fail the quote', async () => {
+  const failed = setup({ ok: false, code: 'dutify_http_500' })
+  await failed.ask()
+  const unreadable = setup(answer({ duty_total: '-1' }))
+  await unreadable.ask()
+  assert.equal(failed.rows.size + unreadable.rows.size, 0)
+  const broken = setup()
+  broken.deps.cache = { read: async () => { throw new Error('no database') }, write: async () => { throw new Error('no database') } }
+  assert.equal((await broken.ask()).ok, true)
+})
+
+test('a cached answer counts in neither counter', async () => {
+  let budgeted = 0
+  let live = 0
+  let fetched = 0
+  const body = JSON.stringify({ data: { type: 'landed_cost_result', attributes: (answer() as { attributes: unknown }).attributes } })
+  const s = setup()
+  const client = {
+    apiKey: async () => 'k',
+    takeCall: async () => (budgeted += 1, true),
+    countLive: async () => (live += 1, { count: live, level: 100 }),
+    fetchImpl: (async () => (fetched += 1, new Response(body, { status: 200 }))) as never,
+  }
+  s.deps.quote = (payload, options) => fetchDutifyQuote(payload, options as { timeoutMs: number; useDailyBudget: boolean }, client)
+  for (const useDailyBudget of [true, true, false]) assert.equal((await s.ask(request(), useDailyBudget)).ok, true)
+  assert.deepEqual([budgeted, live, fetched], [1, 0, 1])
+})
+
+test('the fixtures hold no address, telephone number, ticket id or key', () => {
+  for (const name of readdirSync(DIR)) {
+    const text = readFileSync(path.join(DIR, name), 'utf8')
+    for (const banned of ['@', '+44', 'o3d-', 'X-API-KEY']) assert.ok(!text.includes(banned), `${name}: ${banned}`)
+  }
+})

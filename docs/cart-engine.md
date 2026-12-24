@@ -216,6 +216,17 @@ Step 6 (`quote/steps/duty-fees.ts`) charges what the shop's landed cost plugin (
 
 `buildDutyRequest` makes the provider's request for `eu_ddp` and DDP exports (CH and US at any value): each line's name, net unit price to 4 decimals, quantity, first HS code cut to 6 digits, country of origin and the weight of the whole line; the chosen shipping price; `commercial` only for a business customer in an export. There is no request without a chosen option, for one that includes duties, without duty settings, with an export country that is no ISO code or for a part of a basket. A country of origin that is no ISO code is sent as not known. No live provider exists yet.
 
+### Duty quotes from Dutify
+
+`lib/domain/cart/providers/dutify-duty.ts` asks and reads; `lib/connectors/dutify/landed-cost-client.ts` makes the one call (`POST https://dutify.com/api/v1/landed_cost_calculator`). **Every request is billed**: one attempt, counted before it is sent.
+
+- **What is sent**, as the shop's duty plugin sends it: export and import country, state, currency, transport mode, import type, shipping price (left out when 0), and per line the origin, unit price, quantity, title, HS code, weight of the whole line and the line key; the description `IMS cart engine`. No order number, name, street, postcode or city. No Dutify classification id (the IMS stores none), so a product for which the shop has one can be quoted differently.
+- **What is read.** HTTP 2xx with a `landed_cost_result` that has all five totals (duty, sales tax, additional charges, excise, handling), each an amount of 0 or more, in the currency asked; anything else is `dutify_unreadable`, never 0. The combined totals are not read. All five 0 is an answer of its own. The Union handling fee is named only where the additional charges are fully itemised.
+- **Paid once a day.** An answer is kept 24 hours (`cart_duty_cache:<hash>`) under what can change it: not the line keys, a title only for a line without an HS code, and not the shipping price for the United States. Two equal requests at the same moment can both be sent.
+- **Budget and alert.** The comparison run and staff test quotes are counted under `cart_duty_calls:<UTC date>` and stop at `cart_duty_daily_call_budget`. Live checkout (not built) is counted under `cart_duty_live_calls:<UTC date>` with no cut-off; the call that takes a day past `cart_duty_live_alert_calls` notifies the active administrators once. A cached answer counts in neither.
+- **Failures** carry a code only: `unconfigured`, `timeout`, `budget_spent`, `dutify_auth`, `dutify_quota`, `dutify_rate_limited`, `dutify_http_<status>`, `dutify_network`, `dutify_unreadable`, `dutify_bad_request`. The quote is then `duty_unavailable`; no estimate takes its place. A redirect is refused.
+- **Cleanup.** Each write of a counter or a kept answer deletes the engine's rows of this kind, Calcurates counters included, that are more than 7 days old.
+
 ## VAT
 
 Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the chosen shipping and of each fee (none on a fee that is not taxable). Lines and shipping take their rates from `quote/shipment-vat.ts`, as step 6 does; a fee has the rate step 6 gave it.
