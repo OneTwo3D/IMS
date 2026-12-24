@@ -248,24 +248,30 @@ export function accountedAllocationQty(input: {
 }
 
 /**
- * THE PINS OF AN ALLOCATION ROW HAVE ONE MEANING: every unit Group A2 debited for the row that has
- * not been reversed. A unit that has since shipped, or that a refund has relieved, STAYS in the pins
- * and is netted when they are read, by the row id the shipment or refund entry names. This is the
- * refunded half of that netting: per allocation row id, the units refunds have relieved from it
- * (`source: 'allocation'` entries of the order's live refund lines). A row's quantity has already lost
- * those units, so it can hold `qty + relieved` units of pins. Cap it at what the row pins.
+ * The pins refunds took off each allocation row without them ever shipping: the `source: 'allocation'` entries of the
+ * order's live refund lines, by the row they name.
+ */
+export function refundRelievedEntriesByAllocation(
+  refundLines: ReadonlyArray<{ costLayerSnapshot: unknown }>,
+): Map<string, CostLayerSnapshotEntry[]> {
+  const relieved = new Map<string, CostLayerSnapshotEntry[]>()
+  for (const line of refundLines) {
+    for (const entry of parseCostLayerSnapshot(line.costLayerSnapshot)) {
+      if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
+      relieved.set(entry.orderAllocationId, [...(relieved.get(entry.orderAllocationId) ?? []), entry])
+    }
+  }
+  return relieved
+}
+
+/**
+ * {@link refundRelievedEntriesByAllocation} as units per row. A row's quantity has already lost those units, so it can
+ * hold `qty + relieved` units of pins. Cap it at what the row pins.
  */
 export function refundRelievedQtyByAllocation(
   refundLines: ReadonlyArray<{ costLayerSnapshot: unknown }>,
 ): Map<string, Decimal> {
-  const relieved = new Map<string, Decimal>()
-  for (const line of refundLines) {
-    for (const entry of parseCostLayerSnapshot(line.costLayerSnapshot)) {
-      if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
-      relieved.set(entry.orderAllocationId, (relieved.get(entry.orderAllocationId) ?? toDecimal(0)).add(toDecimal(entry.qty)))
-    }
-  }
-  return relieved
+  return new Map([...refundRelievedEntriesByAllocation(refundLines)].map(([id, entries]) => [id, sumCostLayerSnapshotQty(entries)]))
 }
 
 /** {@link refundRelievedQtyByAllocation} for one row, never more than the row pins (a cleared pin cannot be relieved). */
@@ -338,6 +344,49 @@ export function reduceSnapshotByQty(
     qtyToRemove = qtyToRemove.sub(take)
   }
   return remaining.filter((entry) => toDecimal(entry.qty).gt('0.0000001'))
+}
+
+/**
+ * Splits a row's pins into what refunds took off it and what is left. Each refunded entry comes off the pin of the cost
+ * layer it names, newest first; only what no such pin holds comes off by quantity, newest first. Every reader of pins
+ * net of refunds goes through here, so none of them relieves a different unit from the one the refund credited.
+ * `copied` is told which pin each returned entry stands for.
+ */
+export function splitSnapshotByRefunds(
+  entries: CostLayerSnapshotEntry[],
+  refunded: ReadonlyArray<{ costLayerId: string; qty: DecimalInput }>,
+  copied?: (source: CostLayerSnapshotEntry, copy: CostLayerSnapshotEntry) => void,
+): { rest: CostLayerSnapshotEntry[]; relieved: CostLayerSnapshotEntry[] } {
+  const left = entries.map((entry) => toDecimal(entry.qty))
+  const takeNewestFirst = (qty: Decimal, costLayerId?: string): Decimal => {
+    let wanted = qty
+    for (let index = entries.length - 1; index >= 0 && wanted.gt(0); index--) {
+      if (costLayerId !== undefined && entries[index].costLayerId !== costLayerId) continue
+      const take = left[index].lt(wanted) ? left[index] : wanted
+      if (take.lte(0)) continue
+      left[index] = left[index].sub(take)
+      wanted = wanted.sub(take)
+    }
+    return wanted
+  }
+  let unmatched = toDecimal(0)
+  for (const entry of refunded) unmatched = unmatched.add(takeNewestFirst(toDecimal(entry.qty), entry.costLayerId))
+  takeNewestFirst(unmatched)
+
+  const rest: CostLayerSnapshotEntry[] = []
+  const relieved: CostLayerSnapshotEntry[] = []
+  entries.forEach((entry, index) => {
+    const add = (to: CostLayerSnapshotEntry[], qty: Decimal) => {
+      const rounded = roundQuantity(qty, 6)
+      if (!rounded.gt('0.0000001')) return
+      const copy = { ...entry, qty: rounded.toFixed(6) }
+      copied?.(entry, copy)
+      to.push(copy)
+    }
+    add(rest, left[index])
+    add(relieved, toDecimal(entry.qty).sub(left[index]))
+  })
+  return { rest, relieved }
 }
 
 export function takeFromSnapshotEntries(

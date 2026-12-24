@@ -18,7 +18,7 @@ const skip = process.env.RUN_DB_CONCURRENCY_TESTS !== '1'
 async function openRig() {
   config({ path: '.env.local', quiet: true })
   config({ quiet: true })
-  const [{ Prisma, PrismaClient }, { PrismaPg }, refunds, { runDailyBatchSync }, { db: appDb }, allocation, shipments, costLayers, { resolveRefundReservationReleaseOutbox }] = await Promise.all([
+  const [{ Prisma, PrismaClient }, { PrismaPg }, refunds, { runDailyBatchSync }, { db: appDb }, allocation, shipments, costLayers, { resolveRefundReservationReleaseOutbox }, invariants] = await Promise.all([
     import('@/app/generated/prisma/client'),
     import('@prisma/adapter-pg'),
     import('@/lib/domain/sales/refund-service'),
@@ -28,6 +28,7 @@ async function openRig() {
     import('@/lib/domain/sales/shipment-service'),
     import('@/lib/cost-layers'),
     import('@/lib/domain/sales/refund-reservation-release-outbox'),
+    import('@/lib/domain/accounting/invariants'),
   ])
   const connectionString = process.env.DATABASE_URL
   assert.ok(connectionString, 'DATABASE_URL is set')
@@ -40,6 +41,9 @@ async function openRig() {
     confirmSalesOrderShipments: shipments.confirmSalesOrderShipments,
     transitionShipmentStatus: shipments.transitionShipmentStatus,
     updateSnapshotsForCostLayerChange: costLayers.updateSnapshotsForCostLayerChange,
+    refreshShipmentCogsForCostLayerChange: costLayers.refreshShipmentCogsForCostLayerChange,
+    collectAccountingInvariantRows: invariants.collectAccountingInvariantRows,
+    evaluateAccountingInvariantRows: invariants.evaluateAccountingInvariantRows,
   }
 }
 
@@ -195,7 +199,8 @@ async function scenario(rig: Rig, options: Options) {
     if (await db.shipment.count({ where: { orderId: order.id, status: 'PENDING' } }) === 0) await confirm()
     for (const shipment of await db.shipment.findMany({ where: { orderId: order.id, status: 'PENDING' }, select: { id: true } })) {
       for (const targetStatus of ['PICKING', 'PACKED', 'SHIPPED']) {
-        const result = await rig.transitionShipmentStatus(db, { shipmentId: shipment.id, targetStatus })
+        // The order is promoted in the same transaction, as the app's shipment buttons do.
+        const result = await rig.transitionShipmentStatus(db, { shipmentId: shipment.id, targetStatus, completion: {} })
         assert.equal(result.success, true, `${targetStatus} (${result.success ? '' : result.error})`)
       }
     }
@@ -308,6 +313,40 @@ async function scenario(rig: Rig, options: Options) {
       await rig.updateSnapshotsForCostLayerChange(tx, layer.id, to)
     }
   }, { timeout: 30_000 })
+  /**
+   * A freight cost arriving late on the layers costing `from`: the layer (bought on a purchase order), every snapshot
+   * that names it, and the dispatched shipments' COGS with their share still to be credited to Stock in Transit.
+   */
+  const purchaseOrders: Array<{ id: string; supplierId: string }> = []
+  const lateCost = async (from: number, to: number) => {
+    const supplier = await db.supplier.create({ data: { name: `ab supplier ${suffix}` }, select: { id: true } })
+    const layers = await db.costLayer.findMany({ where: { productId: { in: productIds }, unitCostBase: D(from) }, select: { id: true, productId: true, receivedQty: true } })
+    for (const [index, layer] of layers.entries()) {
+      const money = D(Number(layer.receivedQty) * from)
+      const po = await db.purchaseOrder.create({
+        data: {
+          reference: `ABPO-${suffix}-${index}`, supplierId: supplier.id, currency: 'GBP', fxRateToBase: D(1), subtotalForeign: money, subtotalBase: money, totalForeign: money, totalBase: money,
+          lines: { create: [{ productId: layer.productId, qty: layer.receivedQty, unitCostForeign: D(from), unitCostBase: D(from), totalForeign: money, totalBase: money }] },
+        },
+        select: { id: true, lines: { select: { id: true } } },
+      })
+      purchaseOrders.push({ id: po.id, supplierId: supplier.id })
+      await db.$transaction(async (tx) => {
+        await tx.costLayer.update({ where: { id: layer.id }, data: { unitCostBase: D(to), poLineId: po.lines[0].id } })
+        await rig.updateSnapshotsForCostLayerChange(tx, layer.id, to)
+        await rig.refreshShipmentCogsForCostLayerChange(tx, layer.id, { accountingSettings, offsetCostDeltaToTransit: true, isDailyBatchPostingEnabled: async () => true })
+      }, { timeout: 30_000 })
+    }
+  }
+  /** The lines of the last shipment journal. */
+  const lastShipmentJournal = async () => {
+    const log = await db.accountingSyncLog.findFirstOrThrow({ where: { type: 'DAILY_BATCH_GROUP_B' }, orderBy: { createdAt: 'desc' }, select: { payload: true } })
+    return (log.payload as { lines: Line[] }).lines.map((l) => `${l.debit ? 'DR' : 'CR'} ${l.accountCode} ${l.debit ?? l.credit}`).sort()
+  }
+  /** What the refunded-order check says about this order, from the database. */
+  const openFindings = async () => rig.evaluateAccountingInvariantRows(await rig.collectAccountingInvariantRows(db as never))
+    .filter((finding) => finding.orderId === order.id && finding.code === 'allocated_inventory_refunded_order_open')
+    .map((finding) => (finding.details as { openAllocated: number }).openAllocated)
   /** Data written before pins carried the price A2 posted. */
   const forgetPostedPrices = async () => {
     for (const row of await rows()) {
@@ -344,6 +383,12 @@ async function scenario(rig: Rig, options: Options) {
     await db.salesOrderLine.deleteMany({ where: { orderId: order.id } }).catch(() => {})
     await db.salesOrder.delete({ where: { id: order.id } }).catch(() => {})
     await db.stockLevel.deleteMany({ where: { productId: { in: productIds } } }).catch(() => {})
+    for (const po of purchaseOrders) {
+      await db.transitSubledgerMovement.deleteMany({ where: { sourceRef: po.id } }).catch(() => {})
+      await db.purchaseOrderLine.deleteMany({ where: { poId: po.id } }).catch(() => {})
+      await db.purchaseOrder.delete({ where: { id: po.id } }).catch(() => {})
+      await db.supplier.delete({ where: { id: po.supplierId } }).catch(() => {})
+    }
     await db.productComponent.deleteMany({ where: { productId: product.id } }).catch(() => {})
     await db.warehouse.deleteMany({ where: { id: { in: [main.id, second.id, returns.id] } } }).catch(() => {})
     for (const id of [...productIds].reverse()) await db.product.delete({ where: { id } }).catch(() => {})
@@ -352,7 +397,7 @@ async function scenario(rig: Rig, options: Options) {
   return {
     db, rig, orderId: order.id, main: main.id, second: second.id, parts,
     allocate, release, batch, confirm, dispatch, overShip, ship, startShipped, refund, refundFailingStaging, retry, post,
-    stockIn, stockOut, journals, figures, allocated, steps, booked, rows, revalue, forgetPostedPrices, growLine, clean,
+    stockIn, stockOut, lateCost, lastShipmentJournal, openFindings, journals, figures, allocated, steps, booked, rows, revalue, forgetPostedPrices, growLine, clean,
   }
 }
 type Scenario = Awaited<ReturnType<typeof scenario>>
@@ -717,6 +762,86 @@ for (const path of ['no shipment', 'one unit already shipped'] as const) {
     })
   })
 }
+
+// ---------------------------------------------------------------------------
+// Refunds are netted by the layer they name, newest pin first, everywhere the pins are read.
+// ---------------------------------------------------------------------------
+test('mixed cost, case 1 with a late landed cost on the old layer before the shipment is journaled', { skip }, async () => {
+  await withOrder(MIXED, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.allocated(24, 'the reclassification')
+    await s.refund(1)
+    await s.release()
+    await s.allocated(18, 'the refund of the unit at 6')
+    assert.equal(await s.dispatch(), 4, 'units dispatched')
+    await s.lateCost(4, 5)
+    await s.batch()
+    const journal = await s.lastShipmentJournal()
+    const figures = await s.figures()
+    console.log(`CASE late cost: ${JSON.stringify(figures)} shipment journal=${JSON.stringify(journal)}`)
+    assert.deepEqual(journal, ['CR 1210 18', 'CR 1250 3', 'CR 4000 40', 'DR 2100 40', 'DR 5000 21'])
+    assert.deepEqual([figures.allocated, figures.cogs, figures.inventory, figures.unearned], [0, 21, -18, 0])
+  })
+})
+
+test('mixed cost: a second refund does not take the pin the first one took, after the line grew', { skip }, async () => {
+  await withOrder({ layers: [{ qty: 3, unitCost: 4 }, { qty: 2, unitCost: 6 }, { qty: 4, unitCost: 8 }] }, async (s) => {
+    await s.allocate()
+    await s.batch()
+    await s.allocated(24, 'the reclassification')
+    await s.refund(1)
+    await s.release()
+    await s.allocated(18, 'the first refund')
+    await s.growLine(1)
+    await s.allocate()
+    await s.batch()
+    await s.allocated(22, 'the grown unit is reclassified at 4')
+    await s.refund(1)
+    await s.release()
+    await s.allocated(18, 'the second refund takes the unit at 4')
+    await s.ship(4)
+    const figures = await s.figures()
+    console.log(`CASE second refund: ${JSON.stringify(figures)} steps=${JSON.stringify(s.steps)}`)
+    assert.deepEqual(s.steps, [])
+    assert.deepEqual([figures.allocated, figures.cogs, figures.inventory, figures.sales], [0, 18, -18, 40])
+  })
+})
+
+test('the shipment journal does not net a deleted refund out of the pins', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    assert.equal(await s.dispatch(), 5, 'units dispatched')
+    // Both set by hand. A soft-deleted refund row naming a pin (IMS refuses to delete a refund that released Allocated
+    // Inventory), and a shipment with no cost snapshot, which the journal costs from the pins still standing.
+    const [row] = await s.rows()
+    await s.db.salesOrderRefund.create({
+      data: {
+        orderId: s.orderId, creditNoteNumber: `ABDEL-${s.orderId.slice(-8)}`, totalForeign: 10, totalBase: 10, deletedAt: new Date(),
+        lines: { create: [{ description: 'ab', qty: 1, unitPriceForeign: 10, unitPriceBase: 10, totalForeign: 10, totalBase: 10, costLayerSnapshot: [{ costLayerId: (row.costLayerSnapshot as Array<{ costLayerId: string }>)[0].costLayerId, qty: '1', unitCostBase: '4', orderAllocationId: row.id, source: 'allocation' }] }] },
+      },
+    })
+    await s.db.shipmentLine.updateMany({ where: { shipment: { orderId: s.orderId } }, data: { costLayerSnapshot: s.rig.Prisma.DbNull } })
+    await s.db.shipment.updateMany({ where: { orderId: s.orderId }, data: { cogsBatchAmount: null } })
+    // Such a shipment consumed no layer when it left; the journal does that for it.
+    await s.db.costLayer.updateMany({ where: { id: (row.costLayerSnapshot as Array<{ costLayerId: string }>)[0].costLayerId }, data: { remainingQty: 5 } })
+    await s.batch()
+    assert.ok((await s.lastShipmentJournal()).includes('CR 1210 20'), 'all 5 pinned units are relieved')
+  })
+})
+
+test('the refunded-order check reads the database: silent when closed, reports a finished order left open', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await reclassified(s)
+    const refundId = await s.refund(1)
+    await s.release()
+    await s.ship(4)
+    assert.deepEqual(await s.openFindings(), [], 'closed at 0')
+    // Set by hand, standing for any path that loses the refund's relief.
+    await s.db.salesOrderRefund.update({ where: { id: refundId }, data: { allocatedReliefAmount: 0 } })
+    assert.deepEqual(await s.openFindings(), [4])
+  })
+})
 
 // ---------------------------------------------------------------------------
 // Concurrency, on case 1.

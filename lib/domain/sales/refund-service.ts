@@ -18,6 +18,8 @@ import {
   reduceSnapshotByCostLayer,
   reduceSnapshotByQty,
   reduceSnapshotTailByQty,
+  refundRelievedEntriesByAllocation,
+  splitSnapshotByRefunds,
   serializeCostLayerSnapshot,
   sumCostLayerSnapshot,
   sumCostLayerSnapshotQty,
@@ -3392,16 +3394,14 @@ async function stageRefundAccountingReversals(
               reduceSnapshotByCostLayer(available, [{ costLayerId: entry.costLayerId, qty: entry.qty }]),
             )
           }
-          if (entry.source === 'allocation' && entry.orderAllocationId) {
-            const available = allocationAvailability.get(entry.orderAllocationId) ?? []
-            // Qty-based, consistent with the shipment relief above (scjz.21).
-            allocationAvailability.set(
-              entry.orderAllocationId,
-              reduceSnapshotTailByQty(available, entry.qty),
-            )
-          }
         }
       }
+    }
+
+    // What earlier refunds took off each row, netted as every reader of the pins nets it.
+    const priorRefundLinesOfOrder = (orderAccounting?.refunds ?? []).flatMap((refund) => refund.lines)
+    for (const [allocationId, relieved] of refundRelievedEntriesByAllocation(priorRefundLinesOfOrder)) {
+      allocationAvailability.set(allocationId, splitSnapshotByRefunds(allocationAvailability.get(allocationId) ?? [], relieved).rest)
     }
 
     const consumeShipmentCostForLine = (lineId: string, qty: number): CostLayerSnapshotEntry[] => {

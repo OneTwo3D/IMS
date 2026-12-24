@@ -56,7 +56,9 @@ import {
   sumCostLayerSnapshotQty,
   takeFromSnapshotEntries,
   unaccountedAllocationQty,
+  refundRelievedEntriesByAllocation,
   refundRelievedQtyByAllocation,
+  splitSnapshotByRefunds,
   unrecordedShipmentEntries,
   type CostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
@@ -634,17 +636,9 @@ export function buildAllocationAvailability(
     }
   }
 
-  for (const priorRefundLine of priorRefundLines) {
-    for (const entry of parseCostLayerSnapshot(priorRefundLine.costLayerSnapshot)) {
-      if (entry.source !== 'allocation' || !entry.orderAllocationId) continue
-      const available = allocationAvailability.get(entry.orderAllocationId) ?? []
-      // Qty-based, matching the shipment relief above, so allocation availability
-      // tracking is consistent and order-independent in total relieved qty (scjz.21).
-      allocationAvailability.set(
-        entry.orderAllocationId,
-        reduceSnapshotByQty(available, entry.qty),
-      )
-    }
+  // Not FIFO like the shipments above: a refund's units never ship, and it says which pins they were.
+  for (const [allocationId, relieved] of refundRelievedEntriesByAllocation(priorRefundLines)) {
+    allocationAvailability.set(allocationId, splitSnapshotByRefunds(allocationAvailability.get(allocationId) ?? [], relieved).rest)
   }
   return allocationAvailability
 }
@@ -2750,6 +2744,7 @@ export async function runDailyBatchSync(): Promise<XeroDailyBatchResult> {
           where: {
             refund: {
               orderId: { in: orderIds },
+              deletedAt: null,
             },
           },
           select: {

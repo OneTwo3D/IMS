@@ -83,12 +83,13 @@ import {
   reduceSnapshotByQty,
   serializeCostLayerSnapshot,
   sumCostLayerSnapshotQty,
+  splitSnapshotByRefunds,
   sumPostedCostLayerSnapshot,
   takeFromSnapshotEntries,
   type CostLayerSnapshotEntry,
   type SerializedCostLayerSnapshotEntry,
 } from '@/lib/cost-layer-snapshots'
-import { loadRefundRelievedQtyByAllocation } from '@/lib/domain/sales/refund-relieved-units'
+import { loadRefundRelievedEntriesByAllocation } from '@/lib/domain/sales/refund-relieved-units'
 import { businessDateYmd } from '@/lib/business-date'
 import { buildAllocationDebitUnstageUpdate, parseAllocationDebitPasses, sumAllocationDebitPasses } from '@/lib/domain/accounting/allocation-debit-passes'
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
@@ -690,8 +691,8 @@ export type AccountedRecordCarryOver = {
 export function planAccountedRecordCarryOver(
   existing: ReadonlyArray<{ id?: string; lineId: string; productId: string; warehouseId: string; costLayerSnapshot?: Prisma.JsonValue | null; allocationBatchAmount?: Prisma.Decimal | number | string | null }>,
   next: ReadonlyArray<{ lineId: string; productId: string; warehouseId: string; qty: Prisma.Decimal }>,
-  /** Units refunds have relieved from each existing row, by row id ({@link refundRelievedQtyByAllocation}). */
-  relievedByAllocationId: ReadonlyMap<string, Prisma.Decimal> = new Map(),
+  /** The pins refunds have relieved from each existing row, by row id ({@link refundRelievedEntriesByAllocation}). */
+  relievedByAllocationId: ReadonlyMap<string, ReadonlyArray<CostLayerSnapshotEntry>> = new Map(),
 ): AccountedRecordCarryOver {
   const nextQtyByKey = new Map<string, Prisma.Decimal>()
   for (const row of next) {
@@ -721,14 +722,18 @@ export function planAccountedRecordCarryOver(
         if (entry.postedUnitCostBase == null) rowPriceByEntry.set(entry, rowPrice)
       }
     }
-    const relieved = cappedRelievedQty(entries, row.id == null ? undefined : relievedByAllocationId.get(row.id))
+    // The row's pins with and without the ones its refunds took, each keeping its row price.
+    const { rest: unrelieved, relieved: relievedPins } = splitSnapshotByRefunds(entries, (row.id == null ? undefined : relievedByAllocationId.get(row.id)) ?? [], (source, copy) => {
+      const price = rowPriceByEntry.get(source)
+      if (price != null) rowPriceByEntry.set(copy, price)
+    })
+    const relieved = sumCostLayerSnapshotQty(relievedPins)
     const key = allocationScopeKey(row)
     const surviving = nextQtyByKey.get(key)
     if (surviving === undefined) {
       // The row goes. What refunds relieved from it is already reversed by them, so it leaves with the
       // row; only the rest can move, or be owed a reversal.
-      // The relieved units are the newest pins (see reduceSnapshotTailByQty).
-      addToPool(row.lineId, row.productId, withoutFromFront([...entries].reverse(), relieved, rowPriceByEntry).reverse())
+      addToPool(row.lineId, row.productId, unrelieved)
       continue
     }
     relievedByKey.set(key, relieved)
@@ -745,9 +750,11 @@ export function planAccountedRecordCarryOver(
     // FIFO from the FRONT, so the units this row keeps are the ones recorded earliest — which is
     // where A2 writes its `source: 'shipment'` entries, the record of units that have already left.
     // Trimming those off would re-present dispatched units as never accounted.
-    const { taken } = takePricedFromSnapshotEntries(entries, capacity, rowPriceByEntry)
-    plan.set(key, { entries: taken, write: serializeCostLayerSnapshot(taken), amount: pricedPinsAmount(taken, rowPriceByEntry) })
-    addToPool(row.lineId, row.productId, withoutFromFront(entries, sumCostLayerSnapshotQty(taken), rowPriceByEntry))
+    // The relieved pins stay with the row their refund names; only the others can move.
+    const { taken } = takePricedFromSnapshotEntries(unrelieved, surviving, rowPriceByEntry)
+    const held = [...taken, ...relievedPins]
+    plan.set(key, { entries: held, write: serializeCostLayerSnapshot(held), amount: pricedPinsAmount(held, rowPriceByEntry) })
+    addToPool(row.lineId, row.productId, withoutFromFront(unrelieved, sumCostLayerSnapshotQty(taken), rowPriceByEntry))
   }
 
   for (const [lineProduct, stranded] of poolByLineProduct) {
@@ -1007,7 +1014,7 @@ export async function refileAccountedRecordsForScope(
   const { records, orphaned } = planAccountedRecordCarryOver(
     base,
     writtenRows.map((row) => ({ ...row, qty: toDecimal(row.qty) })),
-    await loadRefundRelievedQtyByAllocation(tx, orderId),
+    await loadRefundRelievedEntriesByAllocation(tx, orderId),
   )
   for (const row of writtenRows) {
     // `write` is null for a row that already holds its own record and must simply be left alone;
@@ -2019,12 +2026,12 @@ async function declaresUnaccountedAllocationQty(
 
   const [rowsWithIds, relievedByAllocationId] = await Promise.all([
     tx.orderAllocation.findMany({ where: { orderId }, select: { id: true, lineId: true, productId: true, warehouseId: true } }),
-    loadRefundRelievedQtyByAllocation(tx, orderId),
+    loadRefundRelievedEntriesByAllocation(tx, orderId),
   ])
   const relievedByKey = new Map<string, Prisma.Decimal>()
   for (const row of rowsWithIds) {
     const relieved = relievedByAllocationId.get(row.id)
-    if (relieved) relievedByKey.set(allocationScopeKey(row), relieved)
+    if (relieved) relievedByKey.set(allocationScopeKey(row), sumCostLayerSnapshotQty(relieved))
   }
 
   const [persisted, shippedLines] = await Promise.all([
@@ -4967,7 +4974,7 @@ export async function allocateSalesOrder(
       const { records: accountedRecords, orphaned: orphanedRecord } = planAccountedRecordCarryOver(
         lockedRecordBase,
         persistedAllocations,
-        await loadRefundRelievedQtyByAllocation(tx, orderId),
+        await loadRefundRelievedEntriesByAllocation(tx, orderId),
       )
 
       await resetAllocationAccountingIfStaged(tx, orderId, {
