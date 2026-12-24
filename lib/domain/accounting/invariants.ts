@@ -1,6 +1,7 @@
 import { isOperatorClosedPreCutoffRow, OPERATOR_CLOSED_PRE_CUTOFF_WHERE } from '@/lib/domain/accounting/pre-cutoff-closed-row'
 import { db } from '@/lib/db'
 import { Prisma } from '@/app/generated/prisma/client'
+import { isCreditNotePostingEnabled, refundCreditNoteHandedOff } from '@/lib/domain/sales/refund-credit-note-evidence'
 import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import { STOCK_TRACKED_PRODUCT_TYPES } from '@/lib/domain/inventory/backorder-policy'
 // decimal-boundary-ok: report-only (accounting invariant finding details)
@@ -260,6 +261,8 @@ export type AccountingInvariantRows = {
    * own predicate): A2 stamps them at zero cost and raises no journal for them. Optional: absent = none.
    */
   nothingToShipOrderIds?: string[]
+  /** Read only where a refund says it is waiting. Optional: absent = credit notes post. */
+  creditNotePostingEnabled?: boolean
   /**
    * The daily batch references (of the unpaid orders read) whose posting the producer hold recorded as a shadow, PROVEN by the
    * durable shadow record (the sync rows expire with retention; the record does not). Optional: absent or empty = no batch is known
@@ -1144,7 +1147,13 @@ export function evaluateAccountingInvariantRows(rows: AccountingInvariantRows, o
       if (!hasPostedShipment) continue
 
       // A refund waiting for a journal to post has nothing to re-queue yet, and says why: that is not a fault to alert on.
+      // The text alone proves nothing: it also needs evidence that the credit note was handed off.
       const waitsForJournal = refund.accountingRetrySyncs == null && refund.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED
+        && refundCreditNoteHandedOff({
+          accountingCreditNoteId: refund.accountingCreditNoteId,
+          creditNoteRows: rows.syncLogs.filter((log) => log.type === 'CREDIT_NOTE' && log.referenceType === 'SalesOrderRefund' && log.referenceId === refund.id),
+          postingEnabled: rows.creditNotePostingEnabled !== false,
+        })
       if (refund.accountingRetryRequired && !waitsForJournal && (!refund.accountingWarning?.trim() || refundRetryTypes.size === 0)) {
         findings.push({
           severity: 'critical',
@@ -2009,7 +2018,10 @@ export async function collectAccountingInvariantRows(
     }
   }
   const unbookedRefundRestocks = await loadUnbookedRefundRestocks(client)
-  return { salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
+  const anyWaiting = (salesOrders as SalesOrderAccountingRow[]).some((order) => order.refunds?.some((refund) => refund.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED))
+  const creditNotePostingEnabled = anyWaiting ? await isCreditNotePostingEnabled() : undefined
+
+  return { creditNotePostingEnabled, salesOrders, postedShipments, syncLogs, nothingToShipOrderIds, durablyShadowedBatchRefs, unresolvedAllocationBasisRefunds, reversalNeverRecordedRefunds, strandedInvoiceBasisDeferrals, finishedRefundedAllocations, allocationDebitPasses, unbookedRefundRestocks, historicalBatchCutoff: retentionCutoff }
 }
 
 /**

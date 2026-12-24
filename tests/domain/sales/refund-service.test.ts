@@ -1,3 +1,4 @@
+import { WAITING_REFUND_JOURNAL_UNSETTLED } from '@/lib/domain/sales/waiting-refund-text'
 import assert from 'node:assert/strict'
 import { numberingFake } from '../../helpers/numbering-fake.ts'
 import { shadowEvidenceFake, type FakeShadowRecord } from '../../helpers/shadow-evidence-fake'
@@ -4528,7 +4529,19 @@ test('an ALLOCATION_REVERSAL journal retention has swept is still counted, and s
   )
 })
 
-test('an ALLOCATION_REVERSAL that has not settled makes the refund REFUSE rather than guess (o3d-xlk7)', async () => {
+/** A refund recorded while a journal of its order can still post WAITS: saved, nothing staged, no note, and it says so. */
+function assertWaitsForJournal(state: State, result: Awaited<ReturnType<typeof createSalesOrderRefund>>) {
+  assert.equal(result.success, true)
+  assert.equal(result.success && result.accountingWaiting, true)
+  assert.equal(result.success && result.accountingWarning, WAITING_REFUND_JOURNAL_UNSETTLED)
+  assert.equal(findAllocatedInventoryCredit(result), null, 'nothing is credited to an account whose open balance is not yet knowable')
+  const refund = state.refunds.find((row) => row.id !== 'refund-prior')!
+  assert.equal(refund.accountingRetryRequired, true)
+  assert.equal(refund.allocationBasisUnresolved ?? null, null)
+  assert.notEqual(state.orders[0].inventoryAllocatedDate, null, 'the A2 stamp survives, so the retry reads the same order')
+}
+
+test('an ALLOCATION_REVERSAL that has not settled makes the refund WAIT rather than guess (o3d-xlk7)', async () => {
   // A queued or abandoned reversal is pounds that may or may not have left the account, and this
   // repository has established both halves: a FAILED row does not prove nothing posted (o3d-ju8t),
   // and CANCELLED is an abandonment written by a sweep or an operator who cannot see whether the
@@ -4548,13 +4561,7 @@ test('an ALLOCATION_REVERSAL that has not settled makes the refund REFUSE rather
     activeAccountingConnector: 'xero',
   })
 
-  assert.equal(result.success, true)
-  assert.equal(findAllocatedInventoryCredit(result), null, 'nothing is credited to an account whose balance is unknown')
-  assert.match(
-    String(state.refunds[0].allocationBasisUnresolved),
-    /Allocated Inventory reversal journal\(s\) recorded PENDING, not SYNCED/,
-  )
-  assert.notEqual(state.orders[0].inventoryAllocatedDate, null, 'and the A2 stamp survives so the order stays reportable')
+  assertWaitsForJournal(state, result)
 })
 
 test('a full refund on an order A2 never staged posts NO allocation reversal (o3d-o97)', async () => {
@@ -7050,10 +7057,8 @@ test('a PENDING A2 batch is queued, not posted, so nothing is reversed yet (o3d-
 
   const result = await createSalesOrderRefund(createClient(state), { orderId: 'order-1', activeAccountingConnector: 'xero', accountingSettings, ...monetaryFullRefund() })
 
-  assert.equal(result.success, true)
   assert.equal(state.orders[0].refundStatus, 'FULL')
-  assert.equal(findAllocatedInventoryCredit(result), null, 'the pounds have not moved, so there are none to move back')
-  assert.match(String(state.refunds[0].allocationBasisUnresolved), /is PENDING, not SYNCED/)
+  assertWaitsForJournal(state, result)
 })
 
 test('the A2 record names WHICH LEDGER it was raised against, and a reversal will not cross ledgers (o3d-o97 r3)', async () => {
@@ -7333,11 +7338,8 @@ test("Group B's recorded relief is not relief until its journal POSTS — a queu
 
   const result = await createSalesOrderRefund(createClient(state), { orderId: 'order-1', activeAccountingConnector: 'xero', accountingSettings, ...monetaryFullRefund() })
 
-  assert.equal(result.success, true)
   assert.equal(state.orders[0].refundStatus, 'FULL')
-  assert.equal(findAllocatedInventoryCredit(result), null, 'not £20 — the open balance is not knowable while that credit is queued')
-  assert.notEqual(state.orders[0].inventoryAllocatedDate, null, 'the A2 stamp survives the refusal, so the order stays reportable')
-  assert.match(String(state.refunds[0].allocationBasisUnresolved), /for shipment shipment-1 is PENDING, not SYNCED/)
+  assertWaitsForJournal(state, result) // not £20: the open balance is not knowable while that credit is queued
 })
 
 test("a refusal WITHHOLDS the line reversal instead of un-capping it (o3d-o97 r4)", async () => {
@@ -7362,10 +7364,7 @@ test("a refusal WITHHOLDS the line reversal instead of un-capping it (o3d-o97 r4
     accountingSettings,
   })
 
-  assert.equal(result.success, true)
-  assert.equal(findAllocatedInventoryCredit(result), null, 'nothing is credited to an account whose open balance is unknown')
-  assert.notEqual(state.orders[0].inventoryAllocatedDate, null, 'and the A2 stamp survives so the order stays reportable')
-  assert.match(String(state.refunds[0].allocationBasisUnresolved), /is PENDING, not SYNCED/)
+  assertWaitsForJournal(state, result)
 })
 
 test("a CANCELLED Group B journal is NOT evidence of no relief — it refuses (o3d-o97 r5)", async () => {
@@ -7497,10 +7496,8 @@ test("a prior refund's QUEUED reversal is not relief either (o3d-o97 r4)", async
 
   const result = await createSalesOrderRefund(createClient(state), { orderId: 'order-1', activeAccountingConnector: 'xero', accountingSettings, ...monetaryFullRefund(75) })
 
-  assert.equal(result.success, true)
   assert.equal(state.orders[0].refundStatus, 'FULL')
-  assert.equal(findAllocatedInventoryCredit(result), null, 'not £30 — how much is open is not knowable while that credit is queued')
-  assert.match(String(state.refunds.find((refund) => refund.id !== 'refund-prior')!.allocationBasisUnresolved), /is PENDING, not SYNCED/)
+  assertWaitsForJournal(state, result) // not £30: how much is open is not knowable while that credit is queued
 })
 
 test('an order whose rows PARTLY recorded their basis apportions only the unrecorded remainder (o3d-o97 r4)', async () => {
@@ -10327,6 +10324,8 @@ for (const testCase of STANDING_REVERSALS) {
 
     const result = await createSalesOrderRefund(createClient(state), { ...COMPLETE_REFUND })
 
+    // A row that can still post is waited for, not written off with a note.
+    if (testCase.standing === 'LIVE_WORK') return assertWaitsForJournal(state, result)
     assert.equal(result.success, true)
     assert.equal(findAllocatedInventoryCredit(result), testCase.resolves ? (testCase.credit ?? 10) : null, `standing ${testCase.standing}`)
     if (testCase.resolves) {
@@ -10787,11 +10786,12 @@ async function retryRefund2(state: State) {
     accountingSettings,
     activeAccountingConnector: 'xero',
   })
+  if (!result.success && result.waiting) return { credit: null, note: '', waiting: true }
   assert.equal(result.success, true, 'PRECONDITION: the retry re-staged the current refund')
   const sync = result.success ? result.accountingSyncs.find((entry) => entry.type === 'UNEARNED_REV_REVERSAL') : undefined
   const lines = (sync?.payload as { lines?: Array<{ accountCode?: string; credit?: number }> } | undefined)?.lines ?? []
   const credit = lines.find((line) => line.accountCode === accountingSettings.allocatedInventoryAccount && line.credit != null)?.credit ?? null
-  return { credit, note: String(state.refunds.find((refund) => refund.id === 'refund-2')!.allocationBasisUnresolved ?? '') }
+  return { credit, note: String(state.refunds.find((refund) => refund.id === 'refund-2')!.allocationBasisUnresolved ?? ''), waiting: false }
 }
 
 test('[o3d-fj4m] a prior refund that STILL OWES its accounting, with no journal on record, is REFUSED as relief - not counted as retention', async () => {
@@ -10852,7 +10852,9 @@ for (const arm of MIXED_ARMS) {
     const { ledgerStanding } = await import('@/lib/domain/accounting/ledger-standing')
     assert.deepEqual(arm.rows.map((row) => ledgerStanding(row as never)), arm.standings, 'PRECONDITION: the fixture rows have the standings the arm names')
     const state = priorRefundOwingState({ priorFlag: false, rows: arm.rows })
-    const { credit } = await retryRefund2(state)
+    const { credit, waiting } = await retryRefund2(state)
+    // Every attempt that is unproved can still post: the retry waits. An assertion never settles, so that one finishes with its note.
+    assert.equal(waiting, arm.standings.includes('LIVE_WORK') || arm.standings.includes('UNKNOWN'))
     console.log(`o3d-fj4m mixed ${arm.name}: credit=${credit}`)
     assert.equal(credit, arm.credit)
   })

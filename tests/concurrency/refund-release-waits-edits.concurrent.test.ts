@@ -256,7 +256,8 @@ test('two automatic runs while the reversal is on its way change nothing and log
       assert.deepEqual(await stillWaiting(s, refundId), WAITING)
     }
     assert.equal(await logged(), 1)
-    assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId } }), 0, 'nothing was queued')
+    assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId, type: { not: 'CREDIT_NOTE' } } }), 0, 'no reversal was queued')
+    assert.equal(await s.db.accountingSyncLog.count({ where: { referenceId: refundId, type: 'CREDIT_NOTE' } }), 1, 'the credit note it never had is queued, once')
     await post(s.db)
     assert.deepEqual(await retryWaitingRefundAccounting(), { attempted: 1, succeeded: 1, refused: 0 })
     await post(s.db)

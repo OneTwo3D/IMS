@@ -589,7 +589,7 @@ export type CreateSalesOrderRefundResult =
 
 export type RetrySalesOrderRefundAccountingResult =
   /** `notWaiting`: there was nothing for this run to do (gone, discharged, or no longer waiting). */
-  | { success: false; error: string; notWaiting?: true }
+  | { success: false; error: string; notWaiting?: true; waiting?: true }
   | {
       success: true
       orderId: string
@@ -8094,6 +8094,6 @@ export async function retrySalesOrderRefundAccounting(
         accountingWarning: warning,
       },
     })
-    return { success: false, error: warning }
+    return { success: false, error: warning, ...(error instanceof UnsettledJournalError ? { waiting: true as const } : {}) }
   }
 }

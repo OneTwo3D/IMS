@@ -464,6 +464,8 @@ test('with a return warehouse the same refund raises no task and the activity sa
 
 test('the stock note advises a retry where booking the goods failed', () => {
   assert.match(refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true }), /NOT in stock yet.*Retry Accounting/)
+  assert.match(refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true, waiting: true }), /not in stock yet: IMS books them when it finishes/)
+  assert.doesNotMatch(refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true, waiting: true }), /Retry Accounting/)
 })
 
 test('a monetary-only refund with no return warehouse is not a warning: no quantities, nothing to restock', async () => {

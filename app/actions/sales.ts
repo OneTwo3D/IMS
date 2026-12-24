@@ -75,7 +75,8 @@ import {
 } from '@/lib/domain/accounting/payment-ledger-hold'
 import { UNCLAIMED_ATTEMPT_REVISION } from '@/lib/domain/accounting/sync-log-attempt'
 import { ATTEMPT_PROVEN_NEVER_MADE_WHERE } from '@/lib/domain/accounting/money-attempt-provenance'
-import { UNPROVEN_CANCELLED_WHERE, WORK_SLOT_OCCUPIED_WHERE, isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
+import { LEDGER_STANDING_SELECT, UNPROVEN_CANCELLED_WHERE, WORK_SLOT_OCCUPIED_WHERE, isShadowedObligation } from '@/lib/domain/accounting/ledger-standing'
+import { isCreditNotePostingEnabled, refundCreditNoteHandedOff } from '@/lib/domain/sales/refund-credit-note-evidence'
 import { xeroBeforeCutoffRefusal } from '@/lib/domain/accounting/xero-producer-seam'
 import {
   queueAccountingSync,
@@ -3353,6 +3354,31 @@ async function clearRefundAccountingRetryState(
   return dischargeRefundAccountingObligation(db, refundId, settlement)
 }
 
+/** The CREDIT_NOTE sync rows of one refund, with what says whether each may post or has posted. */
+async function readRefundCreditNoteRows(refundId: string) {
+  return db.accountingSyncLog.findMany({
+    where: { type: 'CREDIT_NOTE', referenceType: 'SalesOrderRefund', referenceId: refundId },
+    select: LEDGER_STANDING_SELECT,
+  })
+}
+
+/**
+ * A retry that ends in waiting queues no reversal, but the refund's credit note may never have been queued (the first
+ * hand-off failed). Queued here, once: only where the refund has no credit-note row and no stored credit note id.
+ * Returns the failure to keep on the refund, or null.
+ */
+async function queueMissingRefundCreditNote(refundId: string, accountingSettings: AccountingSettings, creditNotePostingEnabled: boolean): Promise<string | null> {
+  if (!creditNotePostingEnabled) return null
+  const refund = await db.salesOrderRefund.findUnique({ where: { id: refundId }, select: { accountingCreditNoteId: true } })
+  if (refund?.accountingCreditNoteId || (await readRefundCreditNoteRows(refundId)).length > 0) return null
+  try {
+    await queueRefundAccountingActions({ ...await loadRefundAccountingQueueInput(refundId, []), accountingSettings })
+    return null
+  } catch (error) {
+    return formatRefundAccountingQueueError(error)
+  }
+}
+
 async function queueRefundAccountingActions(input: {
   orderId: string
   refundId: string
@@ -4622,11 +4648,16 @@ export async function raiseChargebackForReversedOrder(
   // poll returns the benign "already exists".
   const existingChargeback = await db.salesOrderRefund.findFirst({
     where: { orderId, chargeback: true, deletedAt: null }, // a soft-deleted chargeback is not the order's chargeback
-    select: { id: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true, accountingWarning: true },
+    select: { id: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true, accountingWarning: true, accountingCreditNoteId: true },
   })
   if (existingChargeback) {
-    // Waiting for a journal to post is not an unfinished hand-off: the credit note is raised and the release job finishes the rest.
+    // Waiting for a journal to post is not an unfinished hand-off where the credit note was handed off: the release job finishes the rest.
     const waitsForJournal = isWaitingRefund(existingChargeback) && existingChargeback.accountingWarning === WAITING_REFUND_JOURNAL_UNSETTLED
+      && refundCreditNoteHandedOff({
+        accountingCreditNoteId: existingChargeback.accountingCreditNoteId,
+        creditNoteRows: await readRefundCreditNoteRows(existingChargeback.id),
+        postingEnabled: await isCreditNotePostingEnabled(),
+      })
     if (existingChargeback.accountingRetryRequired && !waitsForJournal) {
       return { raised: false, error: 'chargeback exists but its accounting reversal is still pending retry' }
     }
@@ -5234,7 +5265,9 @@ export async function retryRefundAccounting(
     if (!result.success) {
       // Somebody else got there first: nothing to report.
       if (result.notWaiting) return { success: false, error: result.error, skipped: true }
-      if (!await storeRefusal(result.error)) return { success: false, error: result.error }
+      // Waiting is no reason to leave the credit note unqueued; a failure to queue it is kept instead of the waiting text.
+      const refusal = (result.waiting ? await queueMissingRefundCreditNote(refundId, accountingSettings, creditNotePostingEnabled) : null) ?? result.error
+      if (!await storeRefusal(refusal)) return { success: false, error: refusal }
       const auditContext = await loadRefundAuditContext(refundId)
       await logActivity({
         entityType: 'SALES_ORDER',
@@ -5242,10 +5275,10 @@ export async function retryRefundAccounting(
         action: 'refund_accounting_retry_failed',
         tag: 'accounting',
         level: 'WARNING',
-        description: (await refundOrderIsErasedOrUnknown(auditContext?.orderId ?? null)) ? 'Failed to retry refund accounting; detail withheld for an erased order' : result.error,
+        description: (await refundOrderIsErasedOrUnknown(auditContext?.orderId ?? null)) ? 'Failed to retry refund accounting; detail withheld for an erased order' : refusal,
         metadata: { refundId, orderNumber: auditContext?.refundOrderRef },
       })
-      return result
+      return { success: false, error: refusal }
     }
 
     const handOffSettlement = await queueRefundAccountingActions({
