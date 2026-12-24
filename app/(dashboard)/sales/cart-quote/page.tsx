@@ -24,8 +24,9 @@ export default async function CartQuotePage() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Enter a basket to see what the new cart engine would charge. Nothing is saved: no order, no quote, no log entry. Discount rules, coupons, customer roles,
-        the catalogue and store-credit balances are read from the connected shop. Shipping prices, the duty quote and the business identifier check are test values
+        Enter a basket to see what the new cart engine would charge. With typed prices nothing is saved: no order, no quote, no log entry. Discount rules, coupons, customer roles,
+        the catalogue and store-credit balances are read from the connected shop. Shipping prices are test values you type, or asked from Calcurates: then
+        the delivery address is sent to Calcurates and the day&apos;s count of requests is saved. The duty quote and the business identifier check are test values
         you type; duty is worked out with test settings too (delivered duty paid to Switzerland and the United States, by courier, handling included, exported
         from Great Britain, EU fees at their defaults).
       </p>

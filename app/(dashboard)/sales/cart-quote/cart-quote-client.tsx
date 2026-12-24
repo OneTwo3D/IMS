@@ -18,8 +18,8 @@ import type { Quote, QuoteLine } from '@/lib/domain/cart/quote/types'
 
 import {
   EMPTY_FORM, STEP_NAMES, addShippingRow, applyCustomer, buildRequest, codesProblem, detailText, differsFromPriced, discountUnknown, dropUnpricedChoice,
-  enterChoice, feeUnknown, latestOnly, leaveShippingPrice, money, percent, pricedShippingRows, pricedSummary, reasonSentence, rejectionText,
-  removeShippingRow, setShippingRow, afterQuote, silentSources, taxRows, traceText, type BasketFormState,
+  enterChoice, feeUnknown, isOutdated, latestOnly, leaveShippingPrice, money, percent, pricedShippingRows, pricedSummary, reasonSentence, rejectionText,
+  removeShippingRow, setShippingRow, afterQuote, silentSources, taxRows, traceText, type BasketFormState, type ListedOption,
 } from './quote-texts'
 
 export type QuoteCustomer = {
@@ -27,7 +27,7 @@ export type QuoteCustomer = {
   shippingAddress: AddressData | null; billingAddress: AddressData | null
 }
 type CurrencyOption = { code: string; name: string }
-type OfferedOption = { id: string; label: string; net: string; source: string }
+type OfferedOption = { id: string; label: string; net: string; source: string } & ListedOption
 
 const DUTY_FIELDS = [
   ['duty', 'Duty'], ['salesTax', 'Import sales tax'], ['additional', 'Additional charges'], ['unionHandling', 'Union handling fee within the additional charges'],
@@ -223,8 +223,8 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offere
             <option value="">None chosen</option>
             {rows.map((row) => <option key={row.key} value={row.key}>{row.label} ({row.net})</option>)}
             {unpricedChoice && <option value={unpricedChoice.key}>Shipping price {form.shipping.indexOf(unpricedChoice) + 1} (no price yet)</option>}
-            {quoted.map((option) => <option key={option.id} value={option.id}>{option.label} ({option.net})</option>)}
-            {free.map((option) => <option key={option.id} value={option.id}>{option.label} (free shipping)</option>)}
+            {quoted.map((option) => <option key={option.id} value={option.id}>{option.label} ({isOutdated(option, form) ? 'earlier price, not current' : option.net})</option>)}
+            {free.map((option) => <option key={option.id} value={option.id}>{option.label} (free shipping{isOutdated(option, form) ? ', not current' : ''})</option>)}
           </Select>
         </Field>
       </fieldset>

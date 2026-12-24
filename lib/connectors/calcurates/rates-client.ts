@@ -27,7 +27,7 @@ export type CalcuratesRatesResult = { ok: true; data: unknown } | { ok: false; c
 /** Test seams. Absent = the stored settings, the stored counter and the real transport. */
 export type CalcuratesDeps = {
   config?: () => Promise<{ key: string; baseUrl: string }>
-  takeCall?: () => Promise<boolean>
+  takeCall?: (lockTimeoutMs: number) => Promise<boolean>
   fetchImpl?: typeof connectorFetch
 }
 
@@ -47,9 +47,11 @@ const whole = (value: string): number | null => (/^\d{1,9}$/.test(value) ? Numbe
  * Counts one call against the day's budget, or refuses it. One at a time (advisory lock held to the end of the transaction), so two callers
  * at one below the budget cannot both go. A budget that is set but is not a whole number is 0; a counter that cannot be read is spent.
  */
-export async function takeDailyCall(now: Date = new Date()): Promise<boolean> {
+export async function takeDailyCall(now: Date = new Date(), lockTimeoutMs?: number): Promise<boolean> {
   const { db } = await import('@/lib/db')
   return db.$transaction(async (tx) => {
+    // A caller with a time limit does not wait for the lock past it.
+    if (lockTimeoutMs !== undefined) await tx.$executeRaw`SELECT set_config('lock_timeout', ${String(Math.max(1, Math.ceil(lockTimeoutMs)))}, true)`
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${SHIPPING_CALLS_PREFIX}))`
     const set = await tx.setting.findUnique({ where: { key: SHIPPING_BUDGET_SETTING } })
     const budget = set ? whole(set.value) ?? 0 : DEFAULT_DAILY_BUDGET
@@ -76,50 +78,69 @@ function ratesUrl(baseUrl: string): URL | null {
   }
 }
 
+/** `timeoutMs` is the limit of the whole call: the settings reads, the wait for the count, the request and its answer. */
 export async function fetchCalcuratesRates(
   body: unknown,
   options: { timeoutMs: number; useDailyBudget: boolean },
   deps: CalcuratesDeps = {},
 ): Promise<CalcuratesRatesResult> {
-  let key: string
-  let url: URL | null
-  try {
-    const config = await (deps.config ?? storedConfig)()
-    key = config.key
-    url = ratesUrl(config.baseUrl)
-  } catch {
-    return { ok: false, code: 'unconfigured' }
-  }
-  if (!key || !url) return { ok: false, code: 'unconfigured' }
+  // Our own timer: AbortSignal.timeout does not keep the process alive while a settings read hangs.
+  const deadline = new AbortController()
+  const endsAt = Date.now() + options.timeoutMs
+  const timer = setTimeout(() => deadline.abort(), options.timeoutMs)
+  const { signal } = deadline
+  const expired = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true }))
+  expired.catch(() => {})
+  const within = <T>(work: Promise<T>): Promise<T> => Promise.race([work, expired])
+  const late = () => signal.aborted || Date.now() >= endsAt
+  const timedOut = { ok: false, code: 'timeout' } as const
 
-  if (options.useDailyBudget) {
-    try {
-      if (!(await (deps.takeCall ?? takeDailyCall)())) return { ok: false, code: 'budget_spent' }
-    } catch {
-      return { ok: false, code: 'budget_spent' } // uncounted is not sent
-    }
-  }
-
-  const signal = AbortSignal.timeout(options.timeoutMs)
   try {
-    const res = await (deps.fetchImpl ?? connectorFetch)(url, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-API-Key': key },
-      body: JSON.stringify(body),
-      signal,
-    }, {
-      connectorName: 'Calcurates',
-      refuseRedirects: true,
-      // Above our own signal, which decides; the transport's own limit (30 seconds unless set) must not cut a longer one short.
-      env: { ...process.env, CONNECTOR_FETCH_TIMEOUT_MS: String(options.timeoutMs + 1000) },
-    })
-    if (res.status !== 200) return { ok: false, code: `http_${res.status}` }
+    let key: string
+    let url: URL | null
     try {
-      return { ok: true, data: await res.json() }
+      const config = await within((deps.config ?? storedConfig)())
+      key = config.key
+      url = ratesUrl(config.baseUrl)
     } catch {
-      return { ok: false, code: 'unreadable' }
+      return late() ? timedOut : { ok: false, code: 'unconfigured' }
     }
-  } catch {
-    return { ok: false, code: signal.aborted ? 'timeout' : 'unreachable' }
+    if (late()) return timedOut
+    if (!key || !url) return { ok: false, code: 'unconfigured' }
+
+    if (options.useDailyBudget) {
+      try {
+        // The lock is given a little longer than we wait, so that our timer decides.
+        const take = deps.takeCall ?? ((ms: number) => takeDailyCall(new Date(), ms))
+        if (!(await within(take(Math.max(0, endsAt - Date.now()) + 100)))) return { ok: false, code: 'budget_spent' }
+      } catch {
+        return late() ? timedOut : { ok: false, code: 'budget_spent' } // uncounted is not sent
+      }
+      if (late()) return timedOut // counted, not sent
+    }
+
+    try {
+      const res = await (deps.fetchImpl ?? connectorFetch)(url, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-API-Key': key },
+        body: JSON.stringify(body),
+        signal,
+      }, {
+        connectorName: 'Calcurates',
+        refuseRedirects: true,
+        // Above our own signal, which decides; the transport's own limit (30 seconds unless set) must not cut a longer one short.
+        env: { ...process.env, CONNECTOR_FETCH_TIMEOUT_MS: String(options.timeoutMs + 1000) },
+      })
+      if (res.status !== 200) return { ok: false, code: `http_${res.status}` }
+      try {
+        return { ok: true, data: await res.json() }
+      } catch {
+        return { ok: false, code: 'unreadable' }
+      }
+    } catch {
+      return signal.aborted ? timedOut : { ok: false, code: 'unreachable' }
+    }
+  } finally {
+    clearTimeout(timer)
   }
 }

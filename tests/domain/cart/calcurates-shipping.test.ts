@@ -280,3 +280,71 @@ test('the eight groups, the methods of a table and the stores of a pickup stay s
     assert.deepEqual(await provider(response({ flatRates: [flat(1)], ...over })).options(), UNREADABLE, JSON.stringify(over))
   }
 })
+
+// --- Left over from the review of the Calcurates prices ---
+
+const table = (rate: unknown, additionalText?: unknown) => ({
+  shippingOptions: {
+    flatRates: [{ id: 1, name: 'Flat', success: true, rate, ...(additionalText === undefined ? {} : { additionalText }) }],
+    freeShipping: [], tableRates: [], carriers: [], inStorePickups: [], rateShopping: [], mergedShippingOptions: [], cheapestMergedShippingOptions: [],
+  },
+})
+const eur = (cost: unknown) => ({ cost, currency: 'EUR' })
+
+test('an additional text given as plain text counts like a list of one; any other type is unreadable', async () => {
+  const text = await provider(ok(table(eur(5), 'VAT paid'))).options()
+  assert.ok(text.ok)
+  assert.deepEqual([text.value[0]!.label, text.value[0]!.courierKey], ['Flat(VAT paid)', 'calcurates:1(VAT paid)'])
+  for (const none of [null, undefined]) {
+    const result = await provider(ok(table(eur(5), none))).options()
+    assert.equal(result.ok && result.value[0]!.label, 'Flat', String(none))
+  }
+  for (const other of [1, true, { a: 'b' }]) {
+    assert.deepEqual(await provider(ok(table(eur(5), other))).options(), { ok: false, reason: 'error', code: 'calcurates_unreadable' }, JSON.stringify(other))
+  }
+})
+
+test('a cost of more than 9 digits, or a positive one that rounds to nothing, is not a price', async () => {
+  for (const cost of [1e9, 1e300, 1e-7, 0.004]) {
+    assert.deepEqual(await provider(ok(table(eur(cost)))).options(), { ok: false, reason: 'error', code: 'calcurates_unreadable' }, String(cost))
+  }
+  for (const [cost, net] of [[999999999, '999999999.00'], [0.005, '0.01'], [0, '0.00']] as const) {
+    const result = await provider(ok(table(eur(cost)))).options()
+    assert.equal(result.ok && result.value[0]!.net, net, String(cost))
+  }
+})
+
+test('a basket without lines, or a quantity that is no whole number above 0, is not sent', async () => {
+  const p = provider(ok(fixture('gb').response))
+  for (const lines of [[], [line({ quantity: 0 })], [line({ quantity: 1.5 })], [line({ quantity: -1 })], [line(), line({ productId: 'p2', quantity: NaN })]]) {
+    assert.deepEqual(await p.options(ask({ lines })), { ok: false, reason: 'error', code: 'calcurates_bad_line' }, JSON.stringify(lines.map((l) => l.quantity)))
+  }
+  assert.equal(p.calls.length, 0)
+})
+
+test('the postcode, city and address lines are sent trimmed', () => {
+  const { shipTo } = bodyOf(ask({ shipTo: { country: 'DE', postcode: ' 00000 ', city: ' Musterstadt ', line1: ' Beispielweg 1 ', line2: ' Hof ' } }))
+  assert.deepEqual([shipTo.postalCode, shipTo.city, shipTo.addressLine1, shipTo.addressLine2], ['00000', 'Musterstadt', 'Beispielweg 1', 'Hof'])
+})
+
+// The shapes of the published specification (every required member of each group). They are not real answers.
+test('a successful rate of each of the eight groups, as the specification gives it, is one option', async () => {
+  const rate = { currency: 'EUR', cost: 5, tax: null }
+  const origin = { id: 1, code: 'CBG', name: 'Origin', isDefault: true }
+  const flat = (id: number) => ({ id, code: `flat_${id}`, name: `Flat ${id}`, success: true, rate })
+  const free = { id: 2, code: 'free_2', name: 'Free', success: true, rate: { currency: 'EUR', cost: 0 } }
+  const tableRate = { id: 3, name: 'Table', success: true, methods: [{ id: 30, code: 'method_30', name: 'Method', success: true, rate }] }
+  const service = (id: number) => ({ id, code: `s_${id}`, serviceCode: 'GROUND', name: `Service ${id}`, origin, success: true, products: [] })
+  const carrier = (id: number) => ({ id, providerCode: 'dhl', carrierCode: 'dhl', accountNumber: 'ACCOUNT', name: `Carrier ${id}`, success: true, rates: [{ services: [service(id * 10)], success: true, rate }] })
+  const pickup = { id: 5, name: 'Pickup', success: true, stores: [{ id: 50, code: 'store_50', name: 'Store', success: true, origin, rate }] }
+  const merged = (id: number) => ({ id, name: `Merged ${id}`, success: true, flatRates: [], freeShipping: [], tableRates: [], carriers: [], inStorePickups: [], rateShopping: [], rate })
+  const data = {
+    shippingOptions: {
+      flatRates: [flat(1)], freeShipping: [free], tableRates: [tableRate], carriers: [carrier(4)], inStorePickups: [pickup],
+      rateShopping: [{ id: 6, name: 'Shopping', success: true, carriers: [carrier(7)] }], mergedShippingOptions: [merged(8)], cheapestMergedShippingOptions: [merged(9)],
+    },
+  }
+  const result = await provider(ok(data)).options()
+  assert.ok(result.ok, JSON.stringify(result))
+  assert.deepEqual(result.value.map((o) => o.id).sort(), ['calcurates:1', 'calcurates:2', 'calcurates:3_30', 'calcurates:4_40', 'calcurates:5_50', 'calcurates:6_7_70', 'calcurates:8', 'calcurates:9'])
+})

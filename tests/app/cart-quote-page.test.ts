@@ -659,3 +659,88 @@ test('a result for a basket with nothing to ship says so', async () => {
   assert.match(html, /Nothing has to be shipped: every product in this basket is virtual\./)
   assert.doesNotMatch(await resultView(complete), /Nothing has to be shipped/)
 })
+
+// --- Left over from the review of the Calcurates prices ---
+
+test('a refused key and too many requests have their own words', async () => {
+  const { silentSources } = await texts()
+  const failed = (code: string) => silentSources([{ step: 4, code: 'provider_failed', detail: { provider: 'shipping', code } }]).join(' ')
+  assert.equal(failed('http_401'), 'Calcurates refused the key.')
+  assert.equal(failed('http_403'), 'Calcurates refused the key.')
+  assert.equal(failed('http_429'), 'Calcurates refused the request: too many requests.')
+  assert.match(failed('calcurates_bad_line'), /whole quantity/)
+})
+
+test('a product without a weight is named from the trace', async () => {
+  const { silentSources } = await texts()
+  const said = silentSources([
+    { step: 4, code: 'provider_failed', detail: { provider: 'shipping', code: 'calcurates_weight_missing' } },
+    { step: 4, code: 'shipping_weight_missing', detail: { productId: 'p1', sku: 'SKU-1' } },
+    { step: 4, code: 'shipping_weight_missing', detail: { productId: 'p2', sku: 'SKU-2' } },
+  ]).join(' ')
+  assert.match(said, /no weight/)
+  assert.match(said, /Without one: SKU-1, SKU-2\./)
+})
+
+test('the page says that shipping from Calcurates sends the address and saves a count', async () => {
+  engineOn = true
+  authorized = true
+  const html = render(await (await page())())
+  assert.doesNotMatch(html, /Nothing is saved:/)
+  assert.match(html, /the delivery address is sent to Calcurates/)
+  assert.match(html, /count of requests/)
+})
+
+test('options of an earlier calculation are not shown as current after a change or a failed run', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { BasketForm } = await client()
+  const { basket } = await mounted()
+  const chosen = { ...EMPTY_FORM, country: 'DE', providers: 'live' as const, shippingOptionId: calcurates.id }
+  const listed = (form: object) => render(React.createElement(BasketForm, { initial: form as never, customers: [], currencies: [], offered: basket().offered as never, pending: false, onSubmit() {} }))
+  answerQuote = async () => ({ ...complete, shippingOptions: [calcurates] })
+  await basket().onSubmit(chosen)
+  assert.match(listed(chosen), /Example Post \(7\.15\)/)
+  for (const changed of [{ currency: 'USD' }, { postcode: '00000' }, { lines: [{ productId: 'p1', label: 'Widget', quantity: '2' }] }]) {
+    const html = listed({ ...chosen, ...changed })
+    assert.doesNotMatch(html, /7\.15/, JSON.stringify(changed))
+    assert.match(html, /Example Post \(earlier price, not current\)/)
+  }
+  for (const run of [failedRun('provider_failed', { provider: 'shipping', code: 'timeout' }), { ...complete, shippingOptions: [], trace: [{ step: 4, code: 'shipping_not_needed', detail: {} }] }]) {
+    answerQuote = async () => run
+    await basket().onSubmit(chosen)
+    assert.match(listed(chosen), /Example Post \(earlier price, not current\)/)
+    assert.doesNotMatch(listed(chosen), /7\.15/)
+  }
+})
+
+test('a run in which every line is refused asks no source, so the chosen option stays', async () => {
+  const { EMPTY_FORM } = await texts()
+  const { page, basket } = await mounted()
+  const chosen = { ...EMPTY_FORM, providers: 'live' as const, shippingOptionId: calcurates.id }
+  answerQuote = async () => ({ ...complete, shippingOptions: [calcurates] })
+  await basket().onSubmit(chosen)
+  answerQuote = async () => ({ ...incomplete, reasons: ['no_exchange_rate'], lines: [], shippingOptions: [], trace: [{ step: 1, code: 'line_refused', detail: { productId: 'p1' } }] })
+  await basket().onSubmit(chosen)
+  assert.equal(basket().initial.shippingOptionId, calcurates.id)
+  assert.deepEqual(basket().offered.map((o) => o.id), [calcurates.id])
+  assert.doesNotMatch(page.render().html, /no longer offered/)
+})
+
+test('changing the source in the form starts Calcurates with no choice and typed prices with the first row', async () => {
+  const { BasketForm } = await client()
+  const { EMPTY_FORM } = await texts()
+  const { mountClientComponent } = await import('@/tests/fixtures/render-client-component')
+  const changes: { providers: string; shippingOptionId: string }[] = []
+  const mountedForm = mountClientComponent(BasketForm, { customers: [], currencies: [], offered: [], pending: false, initial: EMPTY_FORM, onChange: (next: never) => changes.push(next), onSubmit() {} })
+  const find = (node: unknown): { props: { onChange: (event: unknown) => void } } | null => {
+    if (Array.isArray(node)) return node.reduce<{ props: { onChange: (event: unknown) => void } } | null>((found, child) => found ?? find(child), null)
+    if (!node || typeof node !== 'object') return null
+    const element = node as { props?: Record<string, unknown> }
+    if (element.props?.id === 'cq-providers' && element.props.onChange) return element as never
+    return element.props ? find(element.props.children) : null
+  }
+  const choose = (value: string) => find(mountedForm.render().tree)!.props.onChange({ target: { value } })
+  choose('live')
+  choose('test')
+  assert.deepEqual(changes.map((c) => [c.providers, c.shippingOptionId]), [['live', ''], ['test', 'row-1']])
+})

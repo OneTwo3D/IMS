@@ -128,3 +128,17 @@ test('the website key is stored encrypted and no generic read or command gives o
   const { SENSITIVE_SETTING_KEYS } = await import('@/lib/settings-store')
   assert.ok(SENSITIVE_SETTING_KEYS.has('calcurates_website_key'))
 })
+
+test('the time limit covers the settings reads and the count; too late is timeout and nothing is sent', async () => {
+  reset()
+  const { fetchCalcuratesRates } = await load()
+  const never = () => new Promise<never>(() => {})
+  const short = { timeoutMs: 30, useDailyBudget: true }
+  const late = <T>(value: T) => () => new Promise<T>((resolve) => setTimeout(() => resolve(value), 80))
+  assert.deepEqual(await fetchCalcuratesRates(BODY, short, { config: never, takeCall: async () => true }), { ok: false, code: 'timeout' })
+  assert.deepEqual(await fetchCalcuratesRates(BODY, short, { config, takeCall: never }), { ok: false, code: 'timeout' })
+  assert.deepEqual(await fetchCalcuratesRates(BODY, short, { config, takeCall: late(true) }), { ok: false, code: 'timeout' })
+  assert.deepEqual(await fetchCalcuratesRates(BODY, short, { config: late({ key: KEY, baseUrl: 'https://api.calcurates.com' }), takeCall: async () => true }), { ok: false, code: 'timeout' })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(sent.length, 0)
+})

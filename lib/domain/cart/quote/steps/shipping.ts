@@ -122,6 +122,15 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
   if (!chosen) reasons.push(provided ? 'shipping_not_chosen' : 'shipping_unavailable')
   const net = chosen ? toMoney(chosen.net) : null
 
+  // Which lines have no weight, where that is why there is no price: the provider's code says only that one has none.
+  if (facts.shipping && !facts.shipping.ok && facts.shipping.code === 'calcurates_weight_missing') {
+    const virtual = new Set((facts.products ?? []).filter((product) => product.virtual === true).map((product) => product.productId))
+    for (const line of state.lines) {
+      if (virtual.has(line.productId) || Number(line.weightKg?.trim() || '0') > 0) continue
+      trace.push({ step: 4, code: 'shipping_weight_missing', detail: { productId: line.productId, sku: line.sku } })
+    }
+  }
+
   return {
     ...state,
     shippingOptions,

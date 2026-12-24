@@ -536,3 +536,9 @@ test('what the duty provider is asked for a basket with nothing to ship holds a 
   const known: QuoteFacts = { ...facts, dutyConfig: { ddpCountries: ['CH'], exportCountry: 'GB', includeHandling: false, transportMode: 'courier', preferentialRates: false } }
   assert.equal(buildDutyRequest(runSteps(input, known, applyTaxTreatment), input, known)?.shippingNet, '0.00')
 })
+
+test('a shipping price refused for want of a weight names the lines without one', () => {
+  const products = [product('A', '10.00', { weightKg: '0.5' }), product('B', '10.00'), product('C', '10.00', { weightKg: '0' }), product('V', '10.00', { virtual: true })]
+  const result = quote({ products, facts: { shipping: { ok: false, reason: 'error', code: 'calcurates_weight_missing' } } })
+  assert.deepEqual(result.trace.filter((t) => t.code === 'shipping_weight_missing').map((t) => t.detail), [{ productId: 'B', sku: 'SKU-B' }, { productId: 'C', sku: 'SKU-C' }])
+})

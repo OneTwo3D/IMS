@@ -41,6 +41,7 @@ const TRACE: Record<string, string> = {
   shipping_provider_unreadable: 'The shipping answer cannot be read',
   product_terms_unknown: "The shop's categories or origins of a product are not known",
   shipping_price_no_rate: 'No exchange rate for the shipping prices',
+  shipping_weight_missing: 'A product has no weight',
   provider_failed: 'A source did not answer',
   free_shipping_unreadable: 'The free shipping setting cannot be read',
   free_shipping_no_rate: 'No exchange rate for the free shipping minimum',
@@ -91,6 +92,10 @@ const SHIPPING_FAILURES: Record<string, string> = {
   timeout: 'Calcurates did not answer in time.',
   calcurates_no_address: 'Calcurates needs a country and a postcode to price shipping.',
   calcurates_weight_missing: 'A product in the basket has no weight, so shipping cannot be priced.',
+  calcurates_bad_line: 'A line of the basket has no whole quantity, so shipping cannot be priced.',
+  http_401: 'Calcurates refused the key.',
+  http_403: 'Calcurates refused the key.',
+  http_429: 'Calcurates refused the request: too many requests.',
   calcurates_unreadable: "Calcurates' answer could not be read.",
   budget_spent: "Today's allowance of Calcurates requests for test quotes is used up, or could not be counted.",
 }
@@ -98,6 +103,7 @@ const shippingFailure = (code: string) => (Object.hasOwn(SHIPPING_FAILURES, code
 
 /** Why something could not be worked out, told from the trace, one sentence each. */
 export function silentSources(trace: QuoteTraceEntry[]): string[] {
+  const unweighed = [...new Set(trace.filter((entry) => entry.code === 'shipping_weight_missing').map((entry) => String(entry.detail.sku)))]
   const sentences = trace.flatMap(({ code, detail }) => {
     if (detail.why === 'rules_unreadable') return ["The shop's discount rules did not answer (is the shop connected?)."]
     if (detail.why === 'maps_unreadable' || detail.why === 'product_terms_unknown' || code === 'product_terms_unknown') {
@@ -105,7 +111,10 @@ export function silentSources(trace: QuoteTraceEntry[]): string[] {
     }
     if (detail.why === 'customer_roles_unknown') return ["The customer's roles could not be read from the shop."]
     if (code === 'coupon_unsupported' && detail.why === 'other') return ["A code could not be read or judged from the shop's coupons."]
-    if (code === 'provider_failed' && detail.provider === 'shipping') return [shippingFailure(String(detail.code))]
+    if (code === 'provider_failed' && detail.provider === 'shipping') {
+      const named = detail.code === 'calcurates_weight_missing' && unweighed.length > 0 ? ` Without one: ${unweighed.join(', ')}.` : ''
+      return [shippingFailure(String(detail.code)) + named]
+    }
     if (code === 'shipping_provider_unreadable') return [detail.why === 'empty' ? 'Calcurates offered no shipping option for this basket and address.' : 'The shipping answer could not be read.']
     if (code === 'shipping_price_no_rate') return ["There is no exchange rate to turn the shipping prices into the quote's currency."]
     if (code === 'provider_failed' && detail.provider === 'duty') return ['No test duty quote was given.']
@@ -269,6 +278,17 @@ const CALCURATES_SILENT = ({ code, detail }: QuoteTraceEntry) =>
   code === 'shipping_provider_not_gathered' || code === 'product_terms_unknown' || code === 'shipping_price_no_rate' ||
   (code === 'provider_failed' && detail.provider === 'shipping') || (code === 'shipping_provider_unreadable' && detail.why !== 'empty')
 
+/** What the prices of the offered options depend on: an option priced for another basket, address or currency is not current. */
+export const optionBasis = (form: BasketFormState): string => JSON.stringify([
+  form.providers, form.currency, codesOf(form.codes), form.customerId, form.customerType, form.vatNumber, form.eori,
+  form.country, form.state, form.postcode, form.city, form.line1, form.line2, form.company,
+  form.lines.map((line) => [line.productId, line.quantity]),
+].map((value) => (typeof value === 'string' ? value.trim() : value)))
+
+export type ListedOption = { basis?: string; stale?: boolean } // stale: the last quote did not say that this is still offered
+
+export const isOutdated = (option: ListedOption, form: BasketFormState) => option.stale === true || (option.basis !== undefined && option.basis !== optionBasis(form))
+
 /**
  * The options the form lists after a quote, and the choice. Where the quote does not say what a source offers (it failed or was not asked, or
  * nothing has to be shipped), the source's earlier options and a choice of one of them stay: the next good answer settles it.
@@ -277,14 +297,16 @@ export function afterQuote<T extends { id: string; source: string }>(form: Baske
   const live = form.providers === 'live'
   const step4 = quote.trace.filter((entry) => entry.step === 4)
   const notJudged = step4.some((entry) => entry.code === 'shipping_not_needed') ||
-    (quote.status === 'incomplete' && quote.reasons.some((reason) => reason === 'no_address' || reason === 'no_lines'))
+    (quote.status === 'incomplete' && (quote.lines.length === 0 || quote.reasons.some((reason) => reason === 'no_address' || reason === 'no_lines')))
   const silent = {
     free_shipping: notJudged || step4.some((entry) => entry.code === 'free_shipping_unreadable' || entry.code === 'free_shipping_no_rate'),
     provider: live && (notJudged || step4.some(CALCURATES_SILENT)),
   }
   // Typed rows are listed by the form itself; free shipping and Calcurates' options are chosen by their own ids.
   const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping' || live)
-  const offered = [...listed, ...before.filter((option) => silent[option.source === 'free_shipping' ? 'free_shipping' : 'provider'] && !listed.some((now) => now.id === option.id))]
+  const basis = optionBasis(form)
+  const kept_before = before.filter((option) => silent[option.source === 'free_shipping' ? 'free_shipping' : 'provider'] && !listed.some((now) => now.id === option.id))
+  const offered = [...listed.map((option) => ({ ...option, basis })), ...kept_before.map((option) => ({ ...option, stale: true }))]
   const kept = silent[isFreeId(form.shippingOptionId) ? 'free_shipping' : 'provider']
   return { offered, settle: (current: BasketFormState) => (kept ? { form: current, dropped: false } : settleChoice(current, offered)) }
 }

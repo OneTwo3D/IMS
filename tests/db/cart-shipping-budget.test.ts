@@ -77,3 +77,32 @@ test('the daily allowance of Calcurates calls', { skip }, async (t) => {
     assert.deepEqual(kept, ['2031-03-03', '2031-03-09', '2031-03-10'])
   })
 })
+
+test('a held count is waited for no longer than the time limit of the call', { skip }, async () => {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  const { db } = await import('@/lib/db')
+  const { fetchCalcuratesRates, takeDailyCall } = await import('@/lib/connectors/calcurates/rates-client')
+  let release = () => {}
+  let held = () => {}
+  const locked = new Promise<void>((resolve) => { held = resolve })
+  const holder = db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${PREFIX}))`
+    held()
+    await new Promise<void>((resolve) => { release = resolve })
+  }, { timeout: 20_000 })
+  await locked
+  const started = Date.now()
+  let sends = 0
+  const result = await fetchCalcuratesRates({}, { timeoutMs: 300, useDailyBudget: true }, {
+    config: async () => ({ key: 'k', baseUrl: 'https://api.calcurates.com' }),
+    fetchImpl: async () => { sends += 1; return new Response('{}') },
+  })
+  assert.deepEqual(result, { ok: false, code: 'timeout' })
+  assert.equal(sends, 0)
+  assert.ok(Date.now() - started < 3000)
+  await assert.rejects(takeDailyCall(new Date('2031-03-10T00:00:00Z'), 100), 'the lock is given up, not waited for')
+  release()
+  await holder
+  await db.setting.deleteMany({ where: { key: { startsWith: PREFIX } } })
+})

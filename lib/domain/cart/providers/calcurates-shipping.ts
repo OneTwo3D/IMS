@@ -37,7 +37,8 @@ const number = (value: string | null): number | undefined => (value !== null && 
  *
  * `is_featured` must be present: the two catch-all packing rules match it true and false and use the same boxes, so a product without it
  * would match neither. `virtual` is always false: a virtual line is
- * never sent (buildShippingRequest leaves it out). `downloadable`: the engine cannot tell it yet, and the shop leaves such products out of the request.
+ * never sent (buildShippingRequest leaves it out). `downloadable`: the engine cannot tell it, and the shop's plugin leaves such lines out of the
+ * request (RatesRequestBodyBuilder.php). The shop has no downloadable product (live count 0), so there is no field for it.
  */
 export const CALCURATES_ATTRIBUTES: ReadonlyArray<readonly [string, (line: Line) => unknown]> = [
   ['sku', (line) => line.sku],
@@ -57,6 +58,8 @@ const filled = (value: string | null | undefined): boolean => Boolean(value?.tri
 export function buildCalcuratesBody(req: ShippingRequest): { ok: true; body: unknown } | { ok: false; code: string } {
   const { shipTo } = req
   if (!filled(shipTo.country) || !filled(shipTo.postcode)) return { ok: false, code: 'calcurates_no_address' }
+  if (req.lines.length === 0 || !req.lines.every((line) => Number.isInteger(line.quantity) && line.quantity > 0)) return { ok: false, code: 'calcurates_bad_line' }
+  const trimmed = (value: string | null | undefined) => value?.trim() ?? ''
   const products: unknown[] = []
   for (const [index, line] of req.lines.entries()) {
     if (line.originCodes === null) return { ok: false, code: 'product_terms_unknown' }
@@ -78,8 +81,8 @@ export function buildCalcuratesBody(req: ShippingRequest): { ok: true; body: unk
       promoCode: null, // no rule reads it
       // Whether states are needed is not known: what the address holds is sent. No person's name or telephone number is ever sent.
       shipTo: {
-        country: shipTo.country, city: shipTo.city ?? '', contactName: null, companyName: req.companyName ?? '', contactPhone: '', regionCode: shipTo.state ?? '',
-        regionName: null, postalCode: shipTo.postcode, addressLine1: shipTo.line1 ?? '', addressLine2: shipTo.line2 ?? '', vatNumber: req.vatNumberForRates || null,
+        country: shipTo.country, city: trimmed(shipTo.city), contactName: null, companyName: req.companyName ?? '', contactPhone: '', regionCode: shipTo.state ?? '',
+        regionName: null, postalCode: trimmed(shipTo.postcode), addressLine1: trimmed(shipTo.line1), addressLine2: trimmed(shipTo.line2), vatNumber: req.vatNumberForRates || null,
       },
       products,
       customerGroup: 'guest', // no rule reads it
@@ -114,7 +117,10 @@ const priority = (value: unknown): number | null => (typeof value === 'number' &
 function labelOf(rate: Obj): string | null {
   const name = [rate.displayName, rate.name].find((value): value is string => typeof value === 'string' && value !== '')
   if (name === undefined) return null
-  const text = Array.isArray(rate.additionalText) ? rate.additionalText.filter((value): value is string => typeof value === 'string') : []
+  // The specification gives a list; one plain text counts as a list of one. Another type is an answer of another shape.
+  const given = typeof rate.additionalText === 'string' ? [rate.additionalText] : rate.additionalText
+  if (given !== undefined && given !== null && !Array.isArray(given)) throw new Unreadable()
+  const text = Array.isArray(given) ? given.filter((value): value is string => typeof value === 'string' && value !== '') : []
   return text.length > 0 ? `${name}(${text.join('\n')})` : name
 }
 
@@ -162,13 +168,17 @@ function succeeded(data: unknown): Found[] {
   return found
 }
 
+const MAX_COST = 1_000_000_000 // 10 digits before the point
+
 /** Cost as money and its currency, or null where the rate has no usable price. The number is rounded as written, half up. */
 function priceOf(rate: unknown): { net: string; currency: string } | null {
   if (rate === null || typeof rate !== 'object') return null
   const { cost, currency } = rate as Obj
-  if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0) return null
+  // A cost of more than 9 digits is no price, and neither is a positive one that would round to free.
+  if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0 || cost >= MAX_COST) return null
   if (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency)) return null
-  return { net: toDecimal(cost).toFixed(2, Prisma.Decimal.ROUND_HALF_UP), currency: currency.toUpperCase() }
+  const net = toDecimal(cost).toFixed(2, Prisma.Decimal.ROUND_HALF_UP)
+  return cost > 0 && net === '0.00' ? null : { net, currency: currency.toUpperCase() }
 }
 
 /** No priority comes last; otherwise the smaller first. */

@@ -2607,7 +2607,7 @@ Two commands, both read-only against the store:
 ```bash
 # 1. Record. GET requests only, with the READ-ONLY key (never a read/write key). The env file is mode 600 and holds
 #    WOO_URL=https://... WOO_CONSUMER_KEY=ck_... WOO_CONSUMER_SECRET=cs_... WOO_WEBHOOK_SECRET=... ; --out must be OUTSIDE the checkout.
-#    The webhook secret signs the helper plugin's reads, so the store needs onetwoInventory Helper 1.6.0 or later.
+#    The webhook secret signs the helper plugin's reads, so the store needs onetwoInventory Helper 1.6.0 or later (1.7.0 or later for a recording that holds shipping origins).
 npm run record:woo-store -- --env-file <file> --out <recording.json>
 # For the cart replay, chosen past orders instead: add --orders <ids.txt> (one shop order id per line).
 

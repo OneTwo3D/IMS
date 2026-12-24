@@ -897,7 +897,7 @@ A single companion WordPress plugin provides every WC-side hook IMS uses. The pl
 
 - **Cart reference reads (plugin 1.6.0; 1.7.0 adds shipping classes, origins and virtual products)** — four GET-only routes for the cart engine, which is built and switched off (see below).
 
-### Cart reference reads (plugin 1.6.0, built, not used yet)
+### Cart reference reads (plugin 1.6.0 and 1.7.0, used only by the staff test quote)
 
 The IMS can read, without changing anything in the shop, what its cart engine needs to copy the shop's prices. Nothing calls these reads yet. Every request is a `GET`.
 
