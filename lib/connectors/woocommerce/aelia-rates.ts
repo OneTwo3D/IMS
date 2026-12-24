@@ -15,7 +15,6 @@
 import { createHmac, randomBytes } from 'node:crypto'
 
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
-import { getSettingValues } from '@/lib/settings-store'
 import { validateWooCommerceBaseUrl } from './url-safety'
 
 export const AELIA_RATES_PATH = '/wp-json/oti/v1/aelia-rates'
@@ -84,6 +83,8 @@ export async function readAeliaRatesFromWc(deps: AeliaRatesReadDeps = {}): Promi
   if (deps.settings) {
     ({ url, secret } = deps.settings)
   } else {
+    // Loaded here, not at the top: the store recorder reaches this file through cart-reference.ts and must not load the database client.
+    const { getSettingValues } = await import('@/lib/settings-store')
     const config = await getSettingValues(['wc_url', 'wc_webhook_secret'])
     url = config.get('wc_url') ?? ''
     secret = config.get('wc_webhook_secret') ?? ''

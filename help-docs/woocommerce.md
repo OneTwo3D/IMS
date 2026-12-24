@@ -912,6 +912,19 @@ The IMS can read, without changing anything in the shop, what its cart engine ne
 
 The four helper-plugin routes are signed with the webhook secret over the timestamp, method, path and a single-use nonce, inside a 60 second window; on the roles request the `ids` are signed with the path. **They work only after the owner has installed plugin 1.6.0 on the store**; the IMS release does not install it. Until then the reads answer `helper_too_old`. Like every answer of the helper plugin's routes, theirs are never cached (see plugin 1.5.4 above). The coupon and free-shipping reads use the WooCommerce API key IMS already holds. A coupon code is part of the request address, so it can appear in the shop's own web server log.
 
+### Recording for the cart replay (schema 2)
+
+`npm run record:woo-store` (see [Installation](installation.md#replaying-a-recording-of-the-real-store)) writes a recording that holds enough of the shop to price its past orders again offline. It is read only, and it has not yet been run against the shop. It needs helper plugin 1.6.0 and the webhook secret. Schema 1 recordings still work for the import rehearsal; the cart replay refuses them, because they hold no prices.
+
+| Added in schema 2 | What is kept |
+|---|---|
+| Products (line products and variation parents) | Regular and sale price (GBP) with the sale dates and change time, category ids, weight and sizes, HS code and country of origin, tax and shipping class. No name or description |
+| Catalogue structure | The catalogue map read above, SKUs replaced as on the order lines |
+| Discount rules | The rule rows; a cart label becomes `rule-label-<n>`, and any text that is not an identifier, number or date is blanked |
+| Coupons used by the orders | The fields a coupon is judged by, under `coupon-<n>`. Of e-mail restrictions only whether there is one; no `used_by`, no description |
+| Customer roles | Per placeholder customer: `customer`, `subscriber`, `wholesale`, anything else as `other` |
+| Order meta | Also the gateway's fee, net amount and payout currency (`_paypal_*`, `_stripe_*`), and whether a line carries Woo Discount Rules' price record (`_wdr_discounts`, a flag only) |
+
 ### Partial-shipment signature (plugin 1.5.3)
 
 The partial-shipment route used to check an HMAC of the request body only. The order id (in the URL) was not covered and there was no timestamp or nonce, so a captured signed request could be replayed for ever, or pointed at a different order. Plugin **1.5.3** closes that: it **requires** `X-OTI-Signature-V2`, an HMAC-SHA256 of `timestamp \n POST \n /wp-json/oti/v1/order/{id}/partial-shipment \n nonce \n body` (headers `X-OTI-Timestamp` and `X-OTI-Nonce`), refuses a timestamp more than 300 seconds from the store's clock, and accepts each nonce once. The old body-only `X-OTI-Signature` is ignored by 1.5.3.

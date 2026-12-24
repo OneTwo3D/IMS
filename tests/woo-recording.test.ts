@@ -3,12 +3,13 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { RECORDED_FEE_KINDS, assertNoPersonalData, censusRecording, newRedactionContext, recordedPastEnd, redactOrder, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { RECORDED_FEE_KINDS, WOO_RECORDING_SCHEMA, assertNoPersonalData, censusRecording, closedCustomerRoles, newRedactionContext, recordedCatalogueEntry, recordedCoupon, recordedPastEnd, redactOrder, redactRuleRows, redactShopCatalogue, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
+import { specialVatRegion } from '@/lib/domain/cart/quote/shipment-vat'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
-import { parseRecordArgs } from '@/scripts/record-woo-store'
+import { buildRecording, parseRecordArgs, type RecorderSources } from '@/scripts/record-woo-store'
 
 const REAL_EMAIL = 'Jane.Doe@real-shop.example'
 const REAL_NAME = 'Jane'
@@ -97,7 +98,7 @@ test('redaction keeps what the import and the money arithmetic need, and renumbe
   assert.equal(a.meta_data.find((m) => m.key === '_ebay_user_id')!.value, 'redacted', 'a plugin value is replaced, its key stays')
   assert.deepEqual(a.meta_data.find((m) => m.key === '_plugin_blob')!.value, {}, 'an object value keeps its type, loses its content')
   assert.equal('_links' in (a as unknown as Record<string, unknown>), false)
-  assert.equal((a.coupon_lines[0] as { code: string }).code.startsWith('COUPON'), true)
+  assert.match((a.coupon_lines[0] as { code: string }).code, /^coupon-\d+/)
   // The same buyer keeps ONE placeholder across orders (customer matching stays observable); a guest stays a guest.
   assert.equal(a.billing.email, b.billing.email)
   assert.equal(a.customer_id, b.customer_id)
@@ -509,4 +510,209 @@ test('privacy: a field named like a built-in object member is redacted like any 
       for (const object of [out, out.line_items[0], out.shipping_lines[0], out.tax_lines[0], out.coupon_lines[0]]) assert.equal(Object.getPrototypeOf(object), Object.prototype, name)
     }
   }
+})
+
+// --- Schema 2: what a replay of the recording through the cart engine needs ---
+
+const restProduct = {
+  sku: 'WIDGET-1', type: 'simple', status: 'publish', manage_stock: true, stock_quantity: 4, parent_id: 0,
+  regular_price: '12.49', sale_price: '9.99', date_on_sale_from_gmt: '2026-01-01T00:00:00', date_on_sale_to_gmt: null, date_modified_gmt: '2026-11-02T09:00:00',
+  categories: [{ id: 15, name: 'Widgets', slug: 'widgets' }], weight: '0.25', dimensions: { length: '10', width: '5', height: '' },
+  tax_class: '', shipping_class: 'small', description: 'Ask Jane Doerington', customs_commodity_code: '8477900000', customs_country_of_origin: 'CN',
+  meta_data: [{ id: 1, key: '_supplier_contact', value: REAL_EMAIL }],
+}
+
+test('schema 2 keeps prices, categories, weight, HS code and origin in the catalogue', () => {
+  const ctx = newRedactionContext(900_000)
+  const entry = recordedCatalogueEntry(ctx, { productId: 10, variationId: 0 }, restProduct)
+  assert.deepEqual(entry, {
+    productId: 10, variationId: 0, sku: 'WIDGET-1', type: 'simple', status: 'publish', manageStock: true, stockQuantity: 4, parentId: 0,
+    regularPrice: '12.49', salePrice: '9.99', saleFrom: '2026-01-01T00:00:00', saleTo: null, modifiedAt: '2026-11-02T09:00:00',
+    categoryIds: ['15'], weight: '0.25', length: '10', width: '5', height: null, hsCode: '8477900000', countryOfOrigin: 'CN', taxClass: '', shippingClass: 'small',
+  })
+  // Free text never comes with it, a price that is no amount is not read as none, and the catalogue structure uses the same SKU replacement.
+  assert.doesNotMatch(JSON.stringify(entry), /doerington|real-shop/i)
+  assert.equal(recordedCatalogueEntry(ctx, { productId: 10, variationId: 0 }, { ...restProduct, regular_price: REAL_EMAIL }).regularPrice, 'redacted')
+  assert.equal(recordedCatalogueEntry(ctx, { productId: 10, variationId: 11 }, { ...restProduct, parent_id: undefined }).parentId, 10)
+  const map = redactShopCatalogue(ctx, {
+    defaultLanguage: 'en',
+    products: [{ id: '10', parentId: null, variation: false, sku: 'Nozzle 0.4 mm', group: null, sellable: true, categoryIds: ['15'], brandIds: [] }],
+    categories: [{ id: '15', parentId: null, group: null }], brands: [],
+  })
+  assert.equal(map.products[0]!.sku, redactSku(ctx, 'Nozzle 0.4 mm'))
+  assert.equal(map.categories.length, 1)
+})
+
+test('schema 2 keeps a customer role only from the closed list', () => {
+  assert.deepEqual(closedCustomerRoles(['customer', 'subscriber', 'wholesale']), ['customer', 'subscriber', 'wholesale'])
+  assert.deepEqual(closedCustomerRoles(['jane_doerington_vip', 'shop_manager', 'customer']), ['customer', 'other'])
+  assert.deepEqual(closedCustomerRoles([]), [])
+})
+
+test('coupon codes are replaced by coupon-<n> and the same code maps to the same placeholder in orders and in the coupon list', () => {
+  const ctx = newRedactionContext(900_000)
+  // The rule rows are redacted first: a cart label is how the shop names a rule's virtual coupon line.
+  const [rule] = redactRuleRows(ctx, [{
+    id: '3', enabled: '1', deleted: '0', exclusive: '0', priority: '1', apply_to: null, usage_limit_reached: false,
+    filters: JSON.stringify([{ type: 'product_sku', method: 'in_list', value: ['Nozzle 0.4 mm'] }]),
+    product_adjustments: JSON.stringify({ type: 'percentage', value: '5', cart_label: 'Doerington Days', apply_as_cart_rule: '1' }),
+    conditions: '[]', date_from: null, date_to: null, modified_on: '2026-11-01 10:00:00', additional: JSON.stringify({ condition_relationship: 'and', note: 'for Jane' }),
+  }])
+  const coupons = (order: WcFullOrder, codes: string[]) => {
+    order.coupon_lines = codes.map((code, i) => ({ id: 50 + i, code, discount: '1.00', discount_tax: '0.20', meta_data: [] })) as unknown as WcFullOrder['coupon_lines']
+    return order
+  }
+  const read = (order: WcFullOrder, index: number) => redactOrder(ctx, order, index).coupon_lines.map((line) => (line as { code: string }).code)
+  const first = read(coupons(personal(1, 0), ['JANE10', 'doerington days', 'wlr-abc-def']), 0)
+  const second = read(coupons(personal(2, 0), ['SPRING', 'jane10 ']), 1)
+  assert.deepEqual(first, ['coupon-1', 'rule-label-1', 'wlr-coupon-2'])
+  assert.deepEqual(second, ['coupon-3', 'coupon-1'])
+  const listed = recordedCoupon(ctx, 'Jane10', { discount_type: 'percent', amount: '10', email_restricted: false, meta_data: [] })
+  assert.equal(listed.code, 'coupon-1')
+  assert.equal(JSON.parse(rule!.product_adjustments as string).cart_label, 'rule-label-1')
+  assert.equal(JSON.parse(rule!.filters as string)[0].value[0], redactSku(ctx, 'Nozzle 0.4 mm'))
+  assert.equal(rule!.modified_on, '2026-11-01 10:00:00')
+  assert.doesNotMatch(JSON.stringify(rule), /doerington|for jane/i)
+  // A store-credit code keeps its marker.
+  assert.match(read(coupons(personal(3, 0), ['gift card 99']), 2)[0]!, /^coupon-\d+-STORE_CREDIT$/)
+})
+
+test('a coupon row keeps what the engine judges it by, and no e-mail address: only whether there is a restriction', () => {
+  const ctx = newRedactionContext(900_000)
+  const { row } = recordedCoupon(ctx, 'jane10', {
+    discount_type: 'percent', amount: '10', date_expires_gmt: null, minimum_amount: '20.00', maximum_amount: '', product_ids: [10], excluded_product_ids: [],
+    product_categories: [15], excluded_product_categories: [], exclude_sale_items: false, individual_use: true, free_shipping: false, usage_limit: 5, usage_count: 1,
+    usage_limit_per_user: null, limit_usage_to_x_items: null, date_modified_gmt: '2026-11-02T09:00:00', other_restrictions: false,
+    email_restrictions: [REAL_EMAIL], used_by: [REAL_EMAIL, '77'], description: `For ${REAL_NAME}`,
+    meta_data: [{ key: '_coupon_currency_data', value: { EUR: { coupon_amount: '12', minimum_amount: '', maximum_amount: REAL_EMAIL } } }, { key: 'gift_to', value: REAL_EMAIL }],
+  })
+  assert.equal(row.email_restricted, true)
+  assert.deepEqual(row.meta_data, [{ key: '_coupon_currency_data', value: { EUR: { coupon_amount: '12', minimum_amount: '', maximum_amount: 'redacted' } } }])
+  assert.deepEqual([row.amount, row.product_ids, row.product_categories, row.usage_limit, row.individual_use], ['10', [10], [15], 5, true])
+  const text = JSON.stringify(row)
+  assert.doesNotMatch(text, /jane|real-shop|used_by|email_restrictions|description/i)
+  // The scan knows the addresses it was shown: one that survived elsewhere refuses the recording.
+  assert.throws(() => assertNoPersonalData(ctx, `${text} ${REAL_EMAIL}`), /personal data survived redaction/)
+})
+
+test('a schema 1 recording still validates', () => {
+  const recording = JSON.parse(readFileSync('tests/fixtures/woo-import/recorded-open-orders.json', 'utf8')) as WooRecording
+  assert.equal(recording.schemaVersion, 1)
+  assert.equal(validateRecording(recording).orders.length, recording.orders.length)
+  assert.equal(WOO_RECORDING_SCHEMA, 2)
+  const shop = { catalogueMap: { defaultLanguage: null, products: [], categories: [], brands: [] }, rules: [], coupons: [], customerRoles: {}, parents: [] }
+  assert.equal(validateRecording({ ...recording, schemaVersion: 2, shop }).schemaVersion, 2)
+  assert.throws(() => validateRecording({ ...recording, schemaVersion: 2 }), /shop/)
+  assert.throws(() => validateRecording({ ...recording, schemaVersion: 3, shop }), /not a WooCommerce recording/)
+})
+
+test('assertNoPersonalData still throws when a postcode, a coupon code or an email survives', () => {
+  const ctx = newRedactionContext(900_000)
+  const order = personal(4740, 0)
+  const out = JSON.stringify(redactOrder(ctx, order, 0))
+  assertNoPersonalData(ctx, out)
+  for (const left of ['ZZ1 9ZZ', 'jane-doe-10', REAL_EMAIL]) assert.throws(() => assertNoPersonalData(ctx, `${out} ${left} `), /survived redaction/, left)
+})
+
+test('Spain and Portugal: a fixed postcode of the same VAT region, never the customer\'s digits', () => {
+  const ctx = newRedactionContext(900_000)
+  const written = (country: string, postcode: string, state = '') => {
+    const order = personal(4750, 0)
+    order.billing = { ...order.billing, country, postcode, state }
+    order.shipping = { ...order.shipping, country, postcode, state }
+    const out = redactOrder(ctx, order, 0)
+    assertNoPersonalData(ctx, JSON.stringify(out))
+    return (out.shipping as { postcode: string }).postcode
+  }
+  const cases: [string, string, string, string?][] = [
+    ['ES', '28013', '28001'], ['ES', '35500', '35001'], ['ES', '38700', '35001'], ['ES', '51005', '51001'], ['ES', '52006', '52001'], ['ES', 'no code here', '35001', 'TF'],
+    ['PT', '4100-129', '1000-001'], ['PT', '9050-021', '9000-001'], ['PT', '9700-045', '9500-001'],
+    // Where the customer's postcode IS the representative, a second one of the region is written.
+    ['ES', '28001', '28002'], ['PT', '1000-001', '1000-002'], ['ES', 'ES-35001', '35002'],
+  ]
+  for (const [country, from, expected, state] of cases) {
+    const got = written(country, from, state)
+    assert.equal(got, expected, `${country} ${from}`)
+    const region = (postcode: string) => specialVatRegion({ country, postcode, state })?.region ?? 'mainland'
+    assert.equal(region(got), region(from), `${country} ${from}: the VAT region`)
+  }
+  // A postcode that shows no region stays one that shows none.
+  assert.equal(written('ES', 'around the corner'), 'FX1 1AA')
+  assert.equal(written('PT', ''), '')
+  assert.equal(written('FR', '28013'), 'FX1 1AA')
+})
+
+test('schema 2 keeps what the parts of an order are read from, and nothing typed beside it', () => {
+  const order = personal(4760, 0)
+  order.shipping_lines.push({ id: 90, method_title: 'Shipped by FedEx', method_id: 'flat', total: '0.00', total_tax: '0.00', taxes: [], meta_data: [] } as never)
+  order.fee_lines = ['EU Import Duty', 'Import Duty', 'EU Duty', `Duty for ${REAL_SURNAME}`].map((name, i) => ({ id: 70 + i, name, total: '1.00', total_tax: '0.00', taxes: [], meta_data: [] })) as never
+  order.line_items[0]!.meta_data.push({ id: 91, key: '_wdr_discounts', value: { initial_price: 20, saved: [`rule for ${REAL_SURNAME}`] } } as never)
+  order.meta_data.push(
+    { id: 92, key: '_stripe_fee', value: '0.52' } as never, { id: 93, key: '_stripe_net', value: '30.28' } as never, { id: 94, key: '_stripe_currency', value: 'EUR' } as never,
+    { id: 95, key: '_paypal_fee', value: REAL_EMAIL } as never, { id: 96, key: '_paypal_currency', value: REAL_NAME } as never, { id: 97, key: '_vat_number', value: '' } as never,
+  )
+  const ctx = newRedactionContext(900_000)
+  const out = redactOrder(ctx, order, 0)
+  assertNoPersonalData(ctx, JSON.stringify(out))
+  assert.deepEqual(out.shipping_lines.map((l) => l.method_title), ['Shipping', 'Shipped by FedEx'])
+  assert.deepEqual(out.fee_lines.map((l) => l.name), ['EU Import Duty', 'Import Duty', 'EU Duty', 'Fee'])
+  assert.equal(out.line_items[0]!.meta_data.find((m) => m.key === '_wdr_discounts')!.value, 1)
+  const meta = (key: string) => out.meta_data.find((m) => m.key === key)!.value
+  assert.deepEqual(['_stripe_fee', '_stripe_net', '_stripe_currency', '_paypal_fee', '_paypal_currency', '_vat_number', '_billing_vat_number'].map(meta), ['0.52', '30.28', 'EUR', 'redacted', 'redacted', '', 'redacted'])
+})
+
+/** A shop that answers the recorder's reads; `asked` lists them. */
+function recorderShop(over: Partial<RecorderSources> = {}): { sources: RecorderSources; asked: string[] } {
+  const asked: string[] = []
+  const order = personal(4770, 321)
+  order.coupon_lines = [
+    { id: 11, code: 'JANE10', discount: '1.00', discount_tax: '0.20', meta_data: [] },
+    { id: 12, code: 'doerington days', discount: '1.00', discount_tax: '0.20', meta_data: [] },
+  ] as never
+  const bodies: Record<string, unknown> = {
+    'products/10/variations/11': { ...restProduct, sku: 'WIDGET-1-RED', categories: undefined },
+    'products/10': { ...restProduct, sku: 'WIDGET', type: 'variable' },
+    taxes: [{ id: 226, country: 'FR', state: '', rate: '20.0000', name: 'FR VAT', class: 'standard', compound: false, shipping: true, priority: 1 }],
+  }
+  const sources: RecorderSources = {
+    get: async (route, query) => {
+      asked.push(route)
+      const page = query?.page ?? '1'
+      if (route === 'orders') return { status: 200, body: page === '1' ? [order] : [], total: 1, totalPages: 1 }
+      if (route === 'taxes') return { status: 200, body: page === '1' ? bodies.taxes : [], total: 1, totalPages: 1 }
+      if (route === 'coupons') {
+        return { status: 200, body: [Object.fromEntries((query!._fields!.split(',')).map((field) => [field, field === 'code' ? query!.code : field === 'email_restrictions' || field === 'meta_data' || field.endsWith('_ids') || field.endsWith('categories') ? [] : field === 'discount_type' ? 'percent' : field === 'amount' ? '10' : field.startsWith('date') || field.endsWith('amount') ? '' : field.startsWith('usage') || field.startsWith('limit') ? null : false]))], total: null, totalPages: null }
+      }
+      return { status: route in bodies ? 200 : 404, body: bodies[route] ?? null, total: null, totalPages: null }
+    },
+    rules: async () => ({ ok: true, value: [{ id: '3', filters: '[]', product_adjustments: JSON.stringify({ type: 'percentage', value: '5', cart_label: 'Doerington Days' }), usage_limit_reached: false }] }),
+    catalogueMap: async () => ({ ok: true, value: { defaultLanguage: 'en', products: [{ id: '10', parentId: null, variation: false, sku: 'WIDGET', group: null, sellable: true, categoryIds: ['15'], brandIds: [] }], categories: [{ id: '15', parentId: null, group: null }], brands: [] } }),
+    roles: async (ids) => ({ ok: true, value: Object.fromEntries(ids.map((id) => [String(id), ['customer', 'jane_vip']])) }),
+    ...over,
+  }
+  return { sources, asked }
+}
+
+test('the recorder writes schema 2: the shop part with placeholders, and nothing personal', async () => {
+  const { sources, asked } = recorderShop()
+  const { recording, serialised } = await buildRecording(sources, ['processing'], () => {})
+  assert.equal(validateRecording(JSON.parse(serialised)).schemaVersion, 2)
+  assert.deepEqual(recording.catalogue.map((entry) => entry.sku), ['WIDGET-1-RED'])
+  assert.deepEqual(recording.shop!.parents.map((entry) => entry.sku), ['WIDGET'])
+  assert.deepEqual(recording.orders[0]!.coupon_lines.map((line) => (line as { code: string }).code), ['coupon-1', 'rule-label-1'])
+  // A rule's label is no coupon: only the real code is asked for, and listed.
+  assert.equal(asked.filter((route) => route === 'coupons').length, 1)
+  assert.deepEqual(recording.shop!.coupons.map((coupon) => coupon.code), ['coupon-1'])
+  assert.deepEqual(recording.shop!.customerRoles, { 500001: ['customer', 'other'] })
+  assert.doesNotMatch(serialised, /jane|doerington|real-shop/i)
+})
+
+test('a shop read that fails stops the recording: nothing partial is produced', async () => {
+  for (const source of ['rules', 'catalogueMap', 'roles'] as const) {
+    const { sources } = recorderShop({ [source]: async () => ({ ok: false, code: 'helper_too_old' }) })
+    await assert.rejects(buildRecording(sources, ['processing'], () => {}), /Helper plugin 1\.6\.0 or later/, source)
+  }
+  const { sources } = recorderShop()
+  const get = sources.get
+  await assert.rejects(buildRecording({ ...sources, get: async (route, query) => (route === 'coupons' ? { status: 500, body: null, total: null, totalPages: null } : get(route, query)) }, ['processing'], () => {}), /coupons could not be read/)
 })

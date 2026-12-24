@@ -982,6 +982,7 @@ const NOT_CARRIED: Record<string, string> = {
   WOO_URL: 'recorder tooling (scripts/record-woo-store.ts reads its own mode-600 env file, never the process environment of a deployment)',
   WOO_CONSUMER_KEY: 'recorder tooling (see WOO_URL)',
   WOO_CONSUMER_SECRET: 'recorder tooling (see WOO_URL)',
+  WOO_WEBHOOK_SECRET: 'recorder tooling (see WOO_URL)',
   // cutover tooling paths: written by the cutover scripts, not by an operator
   OTI_CRONTAB_LOCK_PATH: 'cutover tooling path', OTI_CRONTAB_LOCK_WAIT_MS: 'cutover tooling', OTI_CRON_LOG_PATH: 'cutover tooling path', OTI_CUTOVER_STATE_ROOT: 'cutover tooling path',
   // loosening settings whose absence TIGHTENS: dropping is fail-closed, the value stays in the backup

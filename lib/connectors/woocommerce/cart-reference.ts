@@ -16,7 +16,6 @@ import { createHmac, randomBytes } from 'node:crypto'
 
 import { decodeHtmlEntities } from '@/lib/products/category-name'
 import { connectorFetch, type ConnectorFetchOptions } from '@/lib/security/connector-fetch'
-import { getSettingValues } from '@/lib/settings-store'
 import type { WooGetPort } from '@/lib/reconciliation-pack/woo-source'
 import { WOO_CODE_VALUE_RE } from '@/lib/reconciliation-pack/woo-transport'
 import { CATALOGUE_MAP_PATH, CUSTOMER_ROLES_PATH, CUSTOMER_ROLE_IDS_RE, DISCOUNT_RULES_PATH, FIXED_PRICE_PRODUCTS_PATH, helperReadHopRefusal } from './aelia-rates'
@@ -61,6 +60,8 @@ async function helperRead(path: string, query: Readonly<Record<string, string>>,
   try {
     if (deps.settings) ({ url, secret } = deps.settings)
     else {
+      // Loaded here, not at the top: the store recorder imports this file and passes `settings`, and must not load the database client.
+      const { getSettingValues } = await import('@/lib/settings-store')
       const config = await getSettingValues(['wc_url', 'wc_webhook_secret'])
       url = config.get('wc_url') ?? ''
       secret = config.get('wc_webhook_secret') ?? ''
