@@ -1390,9 +1390,10 @@ export async function updateManufacturingOrderStatus(
           })
           if (!lockedOrder) throw new Error('Order not found')
           const lockedDecision = evaluateProductionOrderCancellation(lockedOrder.status)
-          if (!lockedDecision.allowed || lockedDecision.action !== 'release-reservations') {
-            // Already cancelled/completed by a concurrent request — nothing to release.
-            return
+          // Completed or cancelled by a concurrent request since the read above: refused, nothing to release.
+          if (!lockedDecision.allowed) throw new Error(lockedDecision.error)
+          if (lockedDecision.action !== 'release-reservations') {
+            throw new Error('The production order changed while it was being cancelled. Reload it and try again.')
           }
           // audit-H6: release exactly what was reserved by reading the frozen
           // snapshot (under the lock), not the live BOM which may have changed.
@@ -1427,7 +1428,8 @@ export async function updateManufacturingOrderStatus(
         })
       }
     } else {
-      await db.productionOrder.update({ where: { id }, data: { status } })
+      // Only start, complete and cancel exist. Any other target is refused, so a finished order cannot be reopened and completed again.
+      throw new Error('A production order can only be started, completed or cancelled.')
     }
 
     const qtyPlannedLog = Number(orderPreview.qtyPlanned)

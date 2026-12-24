@@ -380,7 +380,7 @@ test('stock adjustments: reason and unit cost required (switch on) and unchanged
       assert.match(noteOnly.message ?? '', /not a plain stock adjustment/, `${referenceType}: a note-only edit too`)
       await setSwitch(false)
       const off = await stock.updateAdjustmentMovement(movement.id, 2, null)
-      assert.doesNotMatch(off.message ?? '', /not a plain stock adjustment/, `${referenceType}: OFF is not judged by the new rule`)
+      assert.match(off.message ?? '', /not a plain stock adjustment/, `${referenceType}: refused with the switch off too`)
     }
     await setSwitch(false)
   })

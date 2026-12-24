@@ -18,8 +18,8 @@ import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
  *      blank, at the unit cost of the product's LATEST receipt or production cost layer with a non-zero cost in that warehouse, else in any
  *      warehouse; with no such layer, the latest opening-stock batch cost. Never at an average. With none of these it is refused.
  *
- * The in-place edit (updateAdjustmentMovement), with the switch ON: only a plain stock adjustment (no reference) is editable at all (a supplier
- * return, stock-count variance or WMS align-down is refused); an edit that changes the movement's value to the penny while accounting posting
+ * The in-place edit (updateAdjustmentMovement): whatever the switch says, only a plain stock adjustment (no reference) is editable at all
+ * (adjustmentEditRefusal: a supplier return, stock-count variance or WMS align-down is refused). With the switch ON: an edit that changes the movement's value to the penny while accounting posting
  * applies is refused (reverse and re-enter instead), because an in-place edit cannot post or revise a journal; and a removal edited into an
  * addition is valued at the latest costed layer, never an average, and refused when there is none. Removals keep consuming FIFO layers exactly as before.
  */
@@ -138,14 +138,23 @@ export function defaultCostCapMessage(max: number): string {
   return `Default unit costs can be looked up for at most ${max} product and warehouse pairs at a time. Ask in batches of ${max} or fewer.`
 }
 
-/** The in-place edit refused for a movement that is not a plain stock adjustment (switch on). */
-export function editNotPlainAdjustmentRefusedMessage(referenceType: string | null): string {
-  const kind = referenceType === 'PurchaseReturn' ? 'a supplier return'
-    : referenceType === 'StockCount' ? 'a stock-count variance'
-    : referenceType === 'WmsSyncJob' ? 'a warehouse sync align-down'
-    : 'a movement booked by another process'
-  return `This movement is ${kind}, not a plain stock adjustment, so it cannot be edited here. `
-    + 'Correct it from where it came from, or enter a compensating stock adjustment.'
+/**
+ * Why a stock adjustment movement cannot be edited in place, or null when it can. A movement with a reference belongs to another
+ * document (a supplier return, a stock count, a warehouse sync align-down): an edit would change stock without that document, its
+ * credit or its accounting. A plain adjustment (the form, the bulk dialog, the scanner, a CSV import) has no reference. This does
+ * not depend on any setting. Used by the server action and by the history list that hides the pencil. Pure.
+ */
+export function adjustmentEditRefusal(movement: { referenceType: string | null; referenceId: string | null }): string | null {
+  const { referenceType, referenceId } = movement
+  if (referenceType === null && referenceId === null) return null
+  const [kind, remedy] = referenceType === 'PurchaseReturn'
+    ? ['a supplier return', 'Correct it from the purchase order it was returned against. To correct only the stock on hand, enter a new stock adjustment.']
+    : referenceType === 'StockCount'
+    ? ['a stock-count variance', 'Correct it with a new count under Stock Control > Stock Counts, or enter a compensating stock adjustment.']
+    : referenceType === 'WmsSyncJob'
+    ? ['a warehouse sync align-down', 'Check the figure at the warehouse system, then enter a compensating stock adjustment.']
+    : ['a movement booked by another process', 'Correct it from where it came from, or enter a compensating stock adjustment.']
+  return `This movement is ${kind}, not a plain stock adjustment, so it cannot be edited here. ${remedy}`
 }
 
 /** The in-place edit refused because it would change a value the ledger should see (switch on, accounting posting applies). */

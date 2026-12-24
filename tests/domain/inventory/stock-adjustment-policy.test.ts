@@ -4,7 +4,7 @@ import {
   getLatestLayerUnitCost,
   defaultCostCapMessage,
   editChangesValueRefusedMessage,
-  editNotPlainAdjustmentRefusedMessage,
+  adjustmentEditRefusal,
   matchAdjustmentReason,
   missingReasonMessage,
   readStockAdjustmentReasonCostRequired,
@@ -138,9 +138,9 @@ test('LOW-10: the reason is read back from the note prefix (longest name wins) f
 
 test('LOW-12 and MED-3: the cap and edit refusals say what to do', () => {
   assert.match(defaultCostCapMessage(200), /at most 200 .* batches of 200/)
-  assert.match(editNotPlainAdjustmentRefusedMessage('PurchaseReturn'), /supplier return/)
-  assert.match(editNotPlainAdjustmentRefusedMessage('StockCount'), /stock-count variance/)
-  assert.match(editNotPlainAdjustmentRefusedMessage('WmsSyncJob'), /align-down/)
-  assert.match(editNotPlainAdjustmentRefusedMessage('Other'), /another process/)
+  assert.match(adjustmentEditRefusal({ referenceType: 'PurchaseReturn', referenceId: 'x' }) ?? '', /supplier return/)
+  assert.match(adjustmentEditRefusal({ referenceType: 'StockCount', referenceId: 'x' }) ?? '', /stock-count variance/)
+  assert.match(adjustmentEditRefusal({ referenceType: 'WmsSyncJob', referenceId: 'x' }) ?? '', /align-down/)
+  assert.match(adjustmentEditRefusal({ referenceType: 'Other', referenceId: 'x' }) ?? '', /another process/)
   assert.match(editChangesValueRefusedMessage(), /Reverse this adjustment/)
 })
