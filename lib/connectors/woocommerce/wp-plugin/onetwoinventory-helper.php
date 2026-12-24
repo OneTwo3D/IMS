@@ -1248,12 +1248,13 @@ if (!function_exists('oti_verify_cart_reference_signature')) {
     }
 }
 
-// The rule condition types whose options leave the shop. Any other condition is named without its options, which can hold coupon codes or customer data.
-const OTI_CONDITION_TYPES_WITH_OPTIONS = ['cart_item_products'];
+// The rule condition types whose options leave the shop, each with the option keys passed on (null: all of them). Any other condition is named
+// without its options, which can hold coupon codes or customer data. user_role holds role slugs (and 'woo_discount_rules_guest'), no personal data.
+const OTI_CONDITION_TYPES_WITH_OPTIONS = ['cart_item_products' => null, 'user_role' => ['operator', 'value']];
 
 if (!function_exists('oti_cart_redact_conditions')) {
     /**
-     * A rule's `conditions` column with every condition cut down to its type, and its options where the type is on the list above. Null and
+     * A rule's `conditions` column with every condition cut down to its type, and the options the list above allows for that type. Null and
      * an empty value stay as they are. False when the text cannot be read as conditions: it is then not passed on at all.
      */
     function oti_cart_redact_conditions($stored)
@@ -1271,8 +1272,13 @@ if (!function_exists('oti_cart_redact_conditions')) {
                 return false;
             }
             $entry = ['type' => $condition->type];
-            if (in_array($condition->type, OTI_CONDITION_TYPES_WITH_OPTIONS, true) && isset($condition->options)) {
-                $entry['options'] = $condition->options;
+            if (array_key_exists($condition->type, OTI_CONDITION_TYPES_WITH_OPTIONS) && isset($condition->options)) {
+                $keys = OTI_CONDITION_TYPES_WITH_OPTIONS[$condition->type];
+                if ($keys === null) {
+                    $entry['options'] = $condition->options;
+                } elseif (is_object($condition->options)) {
+                    $entry['options'] = (object) array_intersect_key((array) $condition->options, array_flip($keys));
+                }
             }
             $kept[$key] = (object) $entry;
         }

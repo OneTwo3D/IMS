@@ -255,7 +255,7 @@ function redacted(conditions: string | null) {
   return out.data === null ? out.code : out.data.rules[0]!.conditions
 }
 
-test('rule conditions leave the shop with options only for cart_item_products; any other type is named and nothing more', () => {
+test('rule conditions leave the shop with options only for cart_item_products and user_role; any other type is named and nothing more', () => {
   const stored = JSON.stringify({
     1: { type: 'cart_item_products', options: { operator: 'in_list', value: ['157607'], qty: '1', product_variants: [] } },
     2: { type: 'cart_coupon', options: { operator: 'custom_coupon', custom_value: 'SECRET-COUPON' } },
@@ -266,7 +266,14 @@ test('rule conditions leave the shop with options only for cart_item_products; a
     1: { type: 'cart_item_products', options: { operator: 'in_list', value: ['157607'], qty: '1', product_variants: [] } },
     2: { type: 'cart_coupon' }, 3: { type: 'user_email' }, 4: { type: 'user_list' },
   })
-  assert.equal(redacted(JSON.stringify([{ type: 'user_role', options: { value: ['x'] } }])), '[{"type":"user_role"}]')
+  assert.equal(redacted(JSON.stringify([{ type: 'purchase_spent', options: { amount: '5' } }])), '[{"type":"purchase_spent"}]')
+})
+
+test('a user_role condition keeps its operator and roles and no other option', () => {
+  const options = { operator: 'not_in_list', value: ['wholesale', 'woo_discount_rules_guest'], custom_value: 'SECRET-COUPON', note: 'someone@example.test' }
+  assert.equal(redacted(JSON.stringify([{ type: 'user_role', options, extra: 'x' }])), '[{"type":"user_role","options":{"operator":"not_in_list","value":["wholesale","woo_discount_rules_guest"]}}]')
+  assert.equal(redacted(JSON.stringify([{ type: 'user_role' }])), '[{"type":"user_role"}]')
+  assert.equal(redacted(JSON.stringify([{ type: 'user_role', options: 'x' }])), '[{"type":"user_role"}]')
   for (const empty of [null, '', '[]']) assert.equal(redacted(empty), empty)
   assert.equal(redacted('{}'), '{}')
 })

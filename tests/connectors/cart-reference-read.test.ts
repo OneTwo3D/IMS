@@ -93,6 +93,8 @@ test('the roles read signs the ids it asks for', async () => {
   await fetchWooCustomerRoles([12, 13], deps)
   const expected = createHmac('sha256', SECRET).update(`1700000000\nGET\n${CUSTOMER_ROLES_PATH}?ids=12,13\n${'ab'.repeat(16)}`).digest('hex')
   assert.equal((sent[0]!.init.headers as Record<string, string>)['X-OTI-Signature'], expected)
+  // signed raw, sent URL-encoded: the plugin signs what get_param gives back after decoding
+  assert.equal(sent[0]!.url.search, '?ids=12%2C13')
 })
 
 test('rule rows keep only the known columns, with usage_limit_reached as a yes or no', async () => {

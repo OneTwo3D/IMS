@@ -5,7 +5,7 @@
  * shared secret (`wc_webhook_secret`).
  *
  * THE TRANSPORT GUARDS. Every request is `connectorFetch` (URL and DNS validation, size and time bounds, the outbound-write hold on each hop). On top of that this module gives the seam a `hopGate`
- * built from HELPER_READ_ALLOWLIST: the GET allowlist for the plugin's own namespace, exact paths, each with the parameters it may carry (only the customer-roles read has one, `ids`). Anything else, any other method, a foreign origin, any other query,
+ * built from HELPER_READ_ALLOWLIST: the GET allowlist for the plugin's own namespace, exact paths, each with the parameters it may carry (`ids` on the customer-roles read, the cache-buster `oti_nc` on the Aelia rates and incumbents reads, none on the others). Anything else, any other method, a foreign origin, any other query,
  * credentials in the URL, a fragment or a redirect is refused BEFORE it is sent, and `refuseRedirects` makes a redirect an error whose target is never requested. The method is not a parameter
  * of this module: a write cannot be asked for through it.
  *
