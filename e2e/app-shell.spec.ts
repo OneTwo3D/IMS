@@ -90,4 +90,16 @@ test.describe('app shell on a small screen', () => {
       await expect(page.getByRole('button', { name: 'Open search' })).toBeFocused()
     })
   }
+
+  test('the search field stays while typing when the screen becomes small', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto('/profile')
+    const search = page.getByRole('combobox', { name: /search orders, products and customers/i })
+    await search.click()
+    await page.keyboard.type('ab')
+    await page.setViewportSize({ width: 1280, height: 420 })
+    await expect(search).toBeFocused()
+    await page.keyboard.type('c')
+    await expect(search).toHaveValue('abc')
+  })
 })

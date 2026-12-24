@@ -134,7 +134,7 @@ export function GlobalSearch() {
       e.preventDefault()
       setActive((i) => (flat.length ? (i <= 0 ? flat.length - 1 : i - 1) : -1))
     } else if (e.key === 'Escape') {
-      if (expanded && !panelOpen) {
+      if (expanded && !panelOpen && toggleRef.current?.getClientRects().length) {
         e.preventDefault()
         collapse()
       } else if (open) {
@@ -216,7 +216,11 @@ export function GlobalSearch() {
               setActive(-1)
               setOpen(true)
             }}
-            onFocus={() => setOpen(true)}
+            // Expanded too: if the screen becomes small while typing (rotation, zoom, keyboard), the field must stay.
+            onFocus={() => {
+              setOpen(true)
+              setExpanded(true)
+            }}
             onKeyDown={onKeyDown}
             className="min-h-11 w-full rounded-lg border-2 border-input bg-card pl-10 pr-12 text-base text-foreground placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
           />
@@ -227,7 +231,7 @@ export function GlobalSearch() {
             /
           </kbd>
         </div>
-        <Button type="button" variant="ghost" size="icon" onClick={collapse} aria-label="Close search" className="hidden size-9 compact:inline-flex">
+        <Button type="button" variant="ghost" size="icon" onClick={collapse} onKeyDown={(e) => { if (e.key === 'Escape') collapse() }} aria-label="Close search" className="hidden size-9 compact:inline-flex">
           <X aria-hidden="true" className="size-5" />
         </Button>
         <div role="status" aria-live="polite" className="sr-only">
