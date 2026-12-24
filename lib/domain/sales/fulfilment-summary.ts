@@ -43,6 +43,75 @@ export function summariseFulfilment(
   return { label: total === 1 ? 'Ready to pick' : `Ready to pick (${total} parcels)`, tone: 'ready' }
 }
 
+/**
+ * The units an order still owes, for operator texts. A kit line has one shortfall entry per component, in component
+ * units, so it is named once and without a number (a component count is not a number of kits).
+ */
+export function describeOwedUnits(shortfall: ReadonlyArray<{ lineId: string; label: string; outstandingQty: number }>): string {
+  const byLine = new Map<string, { label: string; quantities: number[] }>()
+  for (const entry of shortfall) {
+    const line = byLine.get(entry.lineId) ?? { label: entry.label, quantities: [] }
+    line.quantities.push(entry.outstandingQty)
+    byLine.set(entry.lineId, line)
+  }
+  return [...byLine.values()]
+    .map((line) => `${line.label} (${line.quantities.length === 1 ? `${line.quantities[0]} outstanding` : 'kit parts outstanding'})`)
+    .join(', ')
+}
+
+/** `orderStatus` is the status at the refusal: the order page offers Create Shipments and Refund only while the parcels are being worked. */
+export function owedUnitsRefusal(shortfall: Parameters<typeof describeOwedUnits>[0], orderStatus: string | undefined): string {
+  const owed = `This order still owes units that have not shipped: ${describeOwedUnits(shortfall)}. `
+  return owed + (orderStatus !== undefined && SUMMARISED_ORDER_STATUSES.has(orderStatus)
+    ? 'Ship them (Create Shipments), or refund them if they will not be sent. Then mark the order as shipped.'
+    : 'It cannot be marked as shipped until they are shipped or refunded.')
+}
+
+/** Order statuses in which parcels are being worked: a partly shipped order waits in one of these. */
+const IN_FULFILMENT = SUMMARISED_ORDER_STATUSES
+
+/** Whether the order page offers Refund. */
+export function canRefundOrder(input: {
+  status: string
+  refundStatus: string
+  partlyShipped: boolean
+  exchangeOffered: boolean
+}): boolean {
+  if (input.refundStatus === 'PARTIAL' || input.exchangeOffered) return true
+  if (input.refundStatus === 'FULL') return false
+  if (['SHIPPED', 'COMPLETED', 'DELIVERED'].includes(input.status)) return true
+  return input.partlyShipped && IN_FULFILMENT.has(input.status)
+}
+
+/**
+ * Whether the order page offers "Mark as shipped": every parcel has left, nothing is still owed, and the order has not
+ * moved on by itself (the units that were never sent were refunded after the last despatch).
+ */
+export function canMarkShipped(input: {
+  status: string
+  shipmentStatuses: readonly string[]
+  outstandingQty: number | null
+  /** The server refuses a status change on an archived order. */
+  archived: boolean
+}): boolean {
+  return !input.archived
+    && IN_FULFILMENT.has(input.status)
+    && input.shipmentStatuses.length > 0
+    && input.shipmentStatuses.every((status) => status === 'SHIPPED')
+    && input.outstandingQty === 0
+}
+
+/**
+ * The confirm of "Mark as shipped". The dispatch e-mail and the WooCommerce completion both depend on settings and on the
+ * shop order, so neither is promised.
+ */
+export function markShippedConfirmText(shopOrder: boolean): string {
+  return 'Mark this order as shipped?\n\nNothing is left to send. The customer may get a dispatch e-mail.'
+    + (shopOrder
+      ? ' For a shop order IMS also asks WooCommerce to complete it. Nothing is sent while sending to WooCommerce is on hold, and an order that is cancelled or fully refunded in WooCommerce is left as it is.'
+      : '')
+}
+
 export const FULFILMENT_TONE_CLASS: Record<FulfilmentTone, string> = {
   ready: 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-900 dark:text-yellow-200',
   picking: 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-900 dark:text-blue-200',

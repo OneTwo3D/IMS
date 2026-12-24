@@ -2067,7 +2067,7 @@ export async function updateShipmentStatus(
           tag: 'sales',
           level: 'WARNING',
           description: `Order ${orderRef} has despatched every shipment raised against it but is still short: ${outstandingSummary}. `
-            + 'It has NOT been marked SHIPPED. Allocate and ship the remainder, or set the order to SHIPPED explicitly to close it short.',
+            + 'It has NOT been marked SHIPPED. Allocate and ship the remainder, or refund the units that will not be sent and then mark the order as shipped.',
           metadata: { orderNumber: orderRef, shortfall: reconciliation.shortfall },
         })
       }

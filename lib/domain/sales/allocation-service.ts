@@ -2849,7 +2849,8 @@ export async function updateSalesOrderStatusUnderLock(
   // gave back the unshipped part of its allocation: the sweep and the backorder allocator skip such
   // orders, deallocate and cancel refuse them, so the excess stayed reserved for ever (and the stock
   // invariant counts it as legitimate). Trim every allocation row down to what committed shipments
-  // cover. Best effort inside a savepoint: a reservation that cannot be released (drift) must not
+  // cover. The trim does NOT reverse the daily batch amounts of the trimmed units, so a caller closing a
+  // partly shipped order must first refuse one that still owes units. Best effort inside a savepoint: a reservation that cannot be released (drift) must not
   // block the status change a storefront or operator is reporting, so it is left as it was today.
   let releasedProductIds: string[] = []
   let releaseFailure: unknown = null

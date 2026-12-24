@@ -29,6 +29,9 @@ import type { WmsOrderStatusView } from '@/app/actions/wms-order-status'
 import { getIntegrationPluginState } from '@/lib/integration-plugins'
 import { enabledWmsConnectorId } from '@/lib/connectors/wms/enabled-connector'
 import { findOrderShipmentShortfall } from '@/lib/domain/sales/shipment-service'
+import { owedUnitsRefusal } from '@/lib/domain/sales/fulfilment-summary'
+import { findWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
+import { WAITING_REFUND_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 import { logActivity, logActivityInTransaction } from '@/lib/activity-log'
 import { entersFulfilment, reconcileAllocationBeforeFulfilment, recordShortfallUnderLock } from '@/lib/fulfillment/pre-fulfilment-reallocation'
 import { freshAuthFailureResult, requireFreshPermission, requireInternalUser, requirePermission } from '@/lib/auth/server'
@@ -386,6 +389,8 @@ export type WooDutyTaxMirror = {
 export type SoDetail = SoRow & {
   /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
   partlyShipped?: boolean
+  /** A refund on the order is saved but its accounting is not booked yet: the order cannot be marked as shipped. */
+  refundWaitingAccounting?: boolean
   /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
   handLinkedStatusHold?: { detail: string; kind: string; inWarehouse: boolean } | null
   /** The duty/tax results mirrored from WooCommerce; null when the order carries none of them. */
@@ -1202,9 +1207,11 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
 
   const handLinkedStatusHoldRow = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: so.id }, select: { errorMessage: true, payload: true } })
   const partlyShipped = await isOrderPartlyShipped(db, id)
+  const refundWaitingAccounting = (await findWaitingRefund(db, id)) !== null
 
   return {
     partlyShipped,
+    refundWaitingAccounting,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     handLinkedStatusHold: handLinkedStatusHoldRow
       ? { detail: handLinkedStatusHoldRow.errorMessage ?? '', kind: String((handLinkedStatusHoldRow.payload as { kind?: string } | null)?.kind ?? 'cancelled'), inWarehouse: (handLinkedStatusHoldRow.payload as { inWarehouse?: boolean } | null)?.inWarehouse === true }
@@ -3101,6 +3108,13 @@ export async function applySalesOrderStatusTransition(
               const awaiting = await awaitingShopPaymentRefusal(lockedTx, id)
               if (awaiting) throw new Error(awaiting)
             }
+            // Only the full bypass can ask for this from an unshipped status, and nothing should.
+            if (
+              (targetStatus === 'COMPLETED' || targetStatus === 'DELIVERED')
+              && beforeStatus !== 'SHIPPED' && beforeStatus !== 'COMPLETED' && beforeStatus !== 'DELIVERED'
+            ) {
+              throw new Error('An order can be completed only after it has shipped')
+            }
             if (targetStatus === 'PICKING') {
               const allocCount = await lockedTx.orderAllocation.count({ where: { orderId: id } })
               if (allocCount === 0) {
@@ -3117,6 +3131,12 @@ export async function applySalesOrderStatusTransition(
               if (unshipped > 0) {
                 throw new Error('Ship individual shipments first — not all shipments are shipped yet')
               }
+              // A refund whose reversals are not booked yet still needs the posted amounts that closing would trim.
+              if (await findWaitingRefund(lockedTx, id)) throw new Error(WAITING_REFUND_REFUSAL)
+              // Closing a short order would leave the accounting of the unshipped units open (Allocated Inventory,
+              // Unearned Revenue). Not permanent: it clears once the rest is shipped or refunded.
+              const owed = await findOrderShipmentShortfall(lockedTx, id)
+              if (owed) throw new Error(owedUnitsRefusal(owed, beforeStatus))
               // o3d-zvec.15: the durable storefront completion commits WITH the SHIPPED flip (order row
               // already locked by updateSalesOrderStatusUnderLock; the outbox row is a leaf), and the push
               // itself happens after the commit.
