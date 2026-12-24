@@ -918,12 +918,14 @@ The four helper-plugin routes are signed with the webhook secret over the timest
 
 | Added in schema 2 | What is kept |
 |---|---|
-| Products (line products and variation parents) | Regular and sale price (GBP) with the sale dates and change time, category ids, weight and sizes, HS code and country of origin, tax and shipping class. No name or description |
+| Products (line products and variation parents) | Regular and sale price (GBP) with the sale dates and change time, category ids, whether it is virtual, weight and sizes, HS code and country of origin, tax and shipping class. No name, description, stock or cost. A product the shop answers 404 for is listed as deleted |
 | Catalogue structure | The catalogue map read above, SKUs replaced as on the order lines |
 | Discount rules | The rule rows; a cart label becomes `rule-label-<n>`, and any text that is not an identifier, number or date is blanked |
 | Coupons used by the orders | The fields a coupon is judged by, under `coupon-<n>`. Of e-mail restrictions only whether there is one; no `used_by`, no description |
 | Customer roles | Per placeholder customer: `customer`, `subscriber`, `wholesale`, anything else as `other` |
-| Order meta | Also the gateway's fee, net amount and payout currency (`_paypal_*`, `_stripe_*`), and whether a line carries Woo Discount Rules' price record (`_wdr_discounts`, a flag only) |
+| Order meta | Also the gateway's fee and net amount (`_paypal_*`, `_stripe_*`) and Stripe's payout currency (PayPal stores none). No cost of goods |
+| A line's price record (`_wdr_discounts`) | Unit price before and after the rules, the saved amount, and per applied rule its id, type and figures. No title or label |
+| Coupon lines | Whether `coupon_info` holds id 0 (a discount rule's own coupon, named `rule-label-<n>`) or a real coupon's (replaced). The shop is asked only about real ones |
 
 ### Partial-shipment signature (plugin 1.5.3)
 

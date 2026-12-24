@@ -156,7 +156,25 @@
        {
         "id": 1,
         "key": "_wdr_discounts",
-        "value": 1
+        "value": {
+         "initial_price": 12.49,
+         "discounted_price": 11.8655,
+         "is_free_product": false,
+         "saved_amount": 1.249,
+         "applied_rules": {
+          "1": {
+           "id": 1,
+           "type": "bulk_discount",
+           "discount": {
+            "applied_in": "product_level",
+            "discount_type": "percentage",
+            "discount_value": 5,
+            "discount_quantity": 2,
+            "discount_price": 0.6245
+           }
+          }
+         }
+        }
        }
       ]
      }
@@ -237,7 +255,25 @@
        {
         "id": 1,
         "key": "_wdr_discounts",
-        "value": 1
+        "value": {
+         "initial_price": 12.49,
+         "discounted_price": 12.49,
+         "is_free_product": false,
+         "saved_amount": 0,
+         "applied_rules": {
+          "1": {
+           "id": 1,
+           "type": "bulk_discount",
+           "discount": {
+            "applied_in": "cart_level",
+            "discount_type": "percentage",
+            "discount_value": 5,
+            "discount_quantity": 2,
+            "discount_price": 0.0
+           }
+          }
+         }
+        }
        }
       ]
      }
@@ -272,7 +308,7 @@
        {
         "id": 1,
         "key": "coupon_info",
-        "value": "[1,\"rule-label-1\",\"fixed_cart\",\"1.25\"]"
+        "value": "[0,\"rule-label-1\",\"fixed_cart\",1.25]"
        }
       ]
      }
@@ -370,7 +406,25 @@
        {
         "id": 1,
         "key": "_wdr_discounts",
-        "value": 1
+        "value": {
+         "initial_price": 12,
+         "discounted_price": 11.4,
+         "is_free_product": false,
+         "saved_amount": 1.2,
+         "applied_rules": {
+          "17": {
+           "id": 17,
+           "type": "buy_x_get_y_discount",
+           "discount": {
+            "applied_in": "product_level",
+            "discount_type": "percentage",
+            "discount_value": 5,
+            "discount_quantity": 1,
+            "discount_price": 0.6
+           }
+          }
+         }
+        }
        }
       ]
      },
@@ -395,7 +449,25 @@
        {
         "id": 1,
         "key": "_wdr_discounts",
-        "value": 1
+        "value": {
+         "initial_price": 8,
+         "discounted_price": 7.2,
+         "is_free_product": false,
+         "saved_amount": 0.8,
+         "applied_rules": {
+          "17": {
+           "id": 17,
+           "type": "buy_x_get_y_discount",
+           "discount": {
+            "applied_in": "product_level",
+            "discount_type": "percentage",
+            "discount_value": 5,
+            "discount_quantity": 1,
+            "discount_price": 0.8
+           }
+          }
+         }
+        }
        }
       ]
      }
@@ -476,7 +548,25 @@
        {
         "id": 1,
         "key": "_wdr_discounts",
-        "value": 1
+        "value": {
+         "initial_price": 6,
+         "discounted_price": 5.4,
+         "is_free_product": false,
+         "saved_amount": 1.2,
+         "applied_rules": {
+          "1": {
+           "id": 1,
+           "type": "bulk_discount",
+           "discount": {
+            "applied_in": "product_level",
+            "discount_type": "percentage",
+            "discount_value": 5,
+            "discount_quantity": 2,
+            "discount_price": 0.6
+           }
+          }
+         }
+        }
        }
       ]
      },
@@ -501,7 +591,25 @@
        {
         "id": 1,
         "key": "_wdr_discounts",
-        "value": 1
+        "value": {
+         "initial_price": 6.5,
+         "discounted_price": 5.85,
+         "is_free_product": false,
+         "saved_amount": 0.65,
+         "applied_rules": {
+          "1": {
+           "id": 1,
+           "type": "bulk_discount",
+           "discount": {
+            "applied_in": "product_level",
+            "discount_type": "percentage",
+            "discount_value": 5,
+            "discount_quantity": 1,
+            "discount_price": 0.65
+           }
+          }
+         }
+        }
        }
       ]
      }
@@ -773,11 +881,628 @@
        {
         "id": 1,
         "key": "coupon_info",
-        "value": "[1,\"coupon-1\",\"percent\",\"4.00\"]"
+        "value": "[70,\"coupon-1\",\"percent\",4.0]"
        }
       ]
      }
     ],
+    "refunds": []
+   },
+   {
+    "id": 900009,
+    "status": "completed",
+    "currency": "EUR",
+    "customer_id": 0,
+    "date_created_gmt": "2026-12-24T10:00:00",
+    "total": "20.20",
+    "total_tax": "4.62",
+    "billing": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "shipping": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "meta_data": [
+     {
+      "id": 1,
+      "key": "_base_currency_exchange_rate",
+      "value": "0.80000000"
+     },
+     {
+      "id": 2,
+      "key": "smart_coupons_contribution",
+      "value": {
+       "coupon-2-STORE_CREDIT": "5.88"
+      }
+     }
+    ],
+    "line_items": [
+     {
+      "id": 1,
+      "product_id": 101,
+      "variation_id": 0,
+      "quantity": 3,
+      "subtotal": "19.08",
+      "total": "19.08",
+      "total_tax": "3.816",
+      "subtotal_tax": "3.816",
+      "sku": "INV-101",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "3.816",
+        "subtotal": "3.816"
+       }
+      ],
+      "meta_data": []
+     }
+    ],
+    "tax_lines": [
+     {
+      "id": 1,
+      "rate_id": 1,
+      "rate_percent": 20
+     }
+    ],
+    "shipping_lines": [
+     {
+      "id": 50,
+      "method_title": "Shipping",
+      "method_id": "flat_rate",
+      "instance_id": "3",
+      "total": "4.00",
+      "total_tax": "0.8",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "fee_lines": [],
+    "coupon_lines": [
+     {
+      "id": 70,
+      "code": "coupon-2-STORE_CREDIT",
+      "discount": "7.50",
+      "discount_tax": "0",
+      "meta_data": [
+       {
+        "id": 1,
+        "key": "coupon_info",
+        "value": "[70,\"coupon-2-STORE_CREDIT\",\"smart_coupon\",7.5]"
+       },
+       {
+        "id": 2,
+        "key": "discount_amount_base_currency",
+        "value": "5.88"
+       },
+       {
+        "id": 3,
+        "key": "discount_amount_tax_base_currency",
+        "value": "0"
+       }
+      ]
+     }
+    ],
+    "refunds": []
+   },
+   {
+    "id": 900010,
+    "status": "completed",
+    "currency": "GBP",
+    "customer_id": 0,
+    "date_created_gmt": "2026-11-02T10:00:00",
+    "total": "23.32",
+    "total_tax": "3.89",
+    "billing": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "shipping": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "meta_data": [],
+    "line_items": [
+     {
+      "id": 1,
+      "product_id": 102,
+      "variation_id": 0,
+      "quantity": 1,
+      "subtotal": "12.49",
+      "total": "11.49",
+      "total_tax": "2.298",
+      "subtotal_tax": "2.298",
+      "sku": "INV-102",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "2.298",
+        "subtotal": "2.298"
+       }
+      ],
+      "meta_data": []
+     },
+     {
+      "id": 2,
+      "product_id": 101,
+      "variation_id": 0,
+      "quantity": 1,
+      "subtotal": "4.99",
+      "total": "3.99",
+      "total_tax": "0.798",
+      "subtotal_tax": "0.798",
+      "sku": "INV-101",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "0.798",
+        "subtotal": "0.798"
+       }
+      ],
+      "meta_data": []
+     }
+    ],
+    "tax_lines": [
+     {
+      "id": 1,
+      "rate_id": 1,
+      "rate_percent": 20
+     }
+    ],
+    "shipping_lines": [
+     {
+      "id": 50,
+      "method_title": "Shipping",
+      "method_id": "flat_rate",
+      "instance_id": "3",
+      "total": "3.95",
+      "total_tax": "0.79",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "fee_lines": [],
+    "coupon_lines": [
+     {
+      "id": 70,
+      "code": "wlr-coupon-3",
+      "discount": "2.00",
+      "discount_tax": "0.40",
+      "meta_data": [
+       {
+        "id": 1,
+        "key": "coupon_info",
+        "value": "[70,\"wlr-coupon-3\",null,2.0]"
+       }
+      ]
+     }
+    ],
+    "refunds": []
+   },
+   {
+    "id": 900011,
+    "status": "completed",
+    "currency": "GBP",
+    "customer_id": 0,
+    "date_created_gmt": "2026-11-02T10:00:00",
+    "total": "64.70",
+    "total_tax": "10.78",
+    "billing": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "shipping": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "meta_data": [],
+    "line_items": [
+     {
+      "id": 1,
+      "product_id": 105,
+      "variation_id": 0,
+      "quantity": 2,
+      "subtotal": "40.00",
+      "total": "38.00",
+      "total_tax": "7.6",
+      "subtotal_tax": "7.6",
+      "sku": "INV-105",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "7.6",
+        "subtotal": "7.6"
+       }
+      ],
+      "meta_data": []
+     },
+     {
+      "id": 2,
+      "product_id": 101,
+      "variation_id": 0,
+      "quantity": 3,
+      "subtotal": "14.97",
+      "total": "11.97",
+      "total_tax": "2.394",
+      "subtotal_tax": "2.394",
+      "sku": "INV-101",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "2.394",
+        "subtotal": "2.394"
+       }
+      ],
+      "meta_data": []
+     }
+    ],
+    "tax_lines": [
+     {
+      "id": 1,
+      "rate_id": 1,
+      "rate_percent": 20
+     }
+    ],
+    "shipping_lines": [
+     {
+      "id": 50,
+      "method_title": "Shipping",
+      "method_id": "flat_rate",
+      "instance_id": "3",
+      "total": "3.95",
+      "total_tax": "0.79",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "fee_lines": [],
+    "coupon_lines": [
+     {
+      "id": 70,
+      "code": "coupon-4",
+      "discount": "5.00",
+      "discount_tax": "1.00",
+      "meta_data": [
+       {
+        "id": 1,
+        "key": "coupon_info",
+        "value": "[70,\"coupon-4\",\"fixed_cart\",5.0]"
+       }
+      ]
+     }
+    ],
+    "refunds": []
+   },
+   {
+    "id": 900012,
+    "status": "completed",
+    "currency": "GBP",
+    "customer_id": 0,
+    "date_created_gmt": "2026-11-02T10:00:00",
+    "total": "37.10",
+    "total_tax": "6.18",
+    "billing": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "shipping": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "GB"
+    },
+    "meta_data": [],
+    "line_items": [
+     {
+      "id": 1,
+      "product_id": 102,
+      "variation_id": 0,
+      "quantity": 2,
+      "subtotal": "24.98",
+      "total": "21.98",
+      "total_tax": "4.396",
+      "subtotal_tax": "4.396",
+      "sku": "INV-102",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "4.396",
+        "subtotal": "4.396"
+       }
+      ],
+      "meta_data": []
+     },
+     {
+      "id": 2,
+      "product_id": 101,
+      "variation_id": 0,
+      "quantity": 1,
+      "subtotal": "4.99",
+      "total": "4.99",
+      "total_tax": "0.998",
+      "subtotal_tax": "0.998",
+      "sku": "INV-101",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "0.998",
+        "subtotal": "0.998"
+       }
+      ],
+      "meta_data": []
+     }
+    ],
+    "tax_lines": [
+     {
+      "id": 1,
+      "rate_id": 1,
+      "rate_percent": 20
+     }
+    ],
+    "shipping_lines": [
+     {
+      "id": 50,
+      "method_title": "Shipping",
+      "method_id": "flat_rate",
+      "instance_id": "3",
+      "total": "3.95",
+      "total_tax": "0.79",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "fee_lines": [],
+    "coupon_lines": [
+     {
+      "id": 70,
+      "code": "coupon-5",
+      "discount": "3.00",
+      "discount_tax": "0.60",
+      "meta_data": [
+       {
+        "id": 1,
+        "key": "coupon_info",
+        "value": "[70,\"coupon-5\",\"fixed_product\",3.0]"
+       }
+      ]
+     }
+    ],
+    "refunds": []
+   },
+   {
+    "id": 900013,
+    "status": "completed",
+    "currency": "EUR",
+    "customer_id": 0,
+    "date_created_gmt": "2026-12-24T10:00:00",
+    "total": "75.60",
+    "total_tax": "0.00",
+    "billing": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "DE"
+    },
+    "shipping": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "DE"
+    },
+    "meta_data": [
+     {
+      "id": 1,
+      "key": "_base_currency_exchange_rate",
+      "value": "0.80000000"
+     },
+     {
+      "id": 2,
+      "key": "is_vat_exempt",
+      "value": "yes"
+     },
+     {
+      "id": 3,
+      "key": "_billing_vat_number",
+      "value": "redacted"
+     }
+    ],
+    "line_items": [
+     {
+      "id": 1,
+      "product_id": 101,
+      "variation_id": 0,
+      "quantity": 10,
+      "subtotal": "63.60",
+      "total": "63.60",
+      "total_tax": "0",
+      "subtotal_tax": "0",
+      "sku": "INV-101",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "0",
+        "subtotal": "0"
+       }
+      ],
+      "meta_data": []
+     }
+    ],
+    "tax_lines": [
+     {
+      "id": 1,
+      "rate_id": 1,
+      "rate_percent": 19
+     }
+    ],
+    "shipping_lines": [
+     {
+      "id": 50,
+      "method_title": "Shipping",
+      "method_id": "flat_rate",
+      "instance_id": "3",
+      "total": "12.00",
+      "total_tax": "0",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "fee_lines": [],
+    "coupon_lines": [],
+    "refunds": []
+   },
+   {
+    "id": 900014,
+    "status": "completed",
+    "currency": "EUR",
+    "customer_id": 0,
+    "date_created_gmt": "2026-12-24T10:00:00",
+    "total": "16.99",
+    "total_tax": "2.71",
+    "billing": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "DE"
+    },
+    "shipping": {
+     "first_name": "Customer",
+     "last_name": "Invented",
+     "company": "",
+     "address_1": "1 Fixture Street",
+     "address_2": "",
+     "city": "Fixtureville",
+     "state": "",
+     "postcode": "FX1 1AA",
+     "country": "DE"
+    },
+    "meta_data": [
+     {
+      "id": 1,
+      "key": "_base_currency_exchange_rate",
+      "value": "0.80000000"
+     }
+    ],
+    "line_items": [
+     {
+      "id": 1,
+      "product_id": 101,
+      "variation_id": 0,
+      "quantity": 1,
+      "subtotal": "6.36",
+      "total": "6.36",
+      "total_tax": "1.2084",
+      "subtotal_tax": "1.2084",
+      "sku": "INV-101",
+      "taxes": [
+       {
+        "id": 1,
+        "total": "1.2084",
+        "subtotal": "1.2084"
+       }
+      ],
+      "meta_data": []
+     }
+    ],
+    "tax_lines": [
+     {
+      "id": 1,
+      "rate_id": 1,
+      "rate_percent": 19
+     }
+    ],
+    "shipping_lines": [
+     {
+      "id": 50,
+      "method_title": "Shipping",
+      "method_id": "flat_rate",
+      "instance_id": "3",
+      "total": "4.00",
+      "total_tax": "0.76",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "fee_lines": [
+     {
+      "id": 60,
+      "name": "EU Import Duty",
+      "total": "3.00",
+      "total_tax": "0.57",
+      "taxes": [],
+      "meta_data": []
+     }
+    ],
+    "coupon_lines": [],
     "refunds": []
    }
   ],
@@ -1046,6 +1771,17 @@
     "state": "",
     "rate": "20.0000",
     "name": "VAT",
+    "class": "standard",
+    "compound": false,
+    "shipping": true,
+    "priority": 1
+   },
+   {
+    "id": 2,
+    "country": "DE",
+    "state": "",
+    "rate": "19.0000",
+    "name": "DE VAT",
     "class": "standard",
     "compound": false,
     "shipping": true,
@@ -1473,6 +2209,175 @@
      }
     ]
    }
+  },
+  {
+   "name": "store credit spent on a EUR order",
+   "orderId": 900009,
+   "sum": [
+    "rate 1.25 x 1.02 = 1.275; 4.99 x 1.275 = 6.36225, so 6.36; 3 x 6.36 = 19.08",
+    "shipping 4.00; VAT 23.08 x 0.2 = 4.616, so 4.62; total 27.70",
+    "credit 7.50 EUR (5.88 GBP in the contribution record): 20.20 paid; the total before credit is 27.70"
+   ],
+   "rules": [],
+   "coupons": [
+    {
+     "code": "coupon-2",
+     "row": {
+      "discount_type": "smart_coupon",
+      "amount": "7.50",
+      "date_expires_gmt": null,
+      "minimum_amount": "",
+      "maximum_amount": "",
+      "product_ids": [],
+      "excluded_product_ids": [],
+      "product_categories": [],
+      "excluded_product_categories": [],
+      "exclude_sale_items": false,
+      "individual_use": false,
+      "free_shipping": false,
+      "usage_limit": null,
+      "usage_count": 0,
+      "usage_limit_per_user": null,
+      "limit_usage_to_x_items": null,
+      "date_modified_gmt": null,
+      "email_restricted": false,
+      "other_restrictions": false,
+      "meta_data": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "a loyalty coupon whose coupon_info holds no type",
+   "orderId": 900010,
+   "sum": [
+    "12.49 + 4.99 = 17.48; 2.00 off the basket is 1.00 a unit: 11.49 and 3.99, net 15.48",
+    "VAT (15.48 + 3.95 = 19.43) x 0.2 = 3.886, so 3.89",
+    "total 23.316, so 23.32"
+   ],
+   "rules": [],
+   "coupons": [
+    {
+     "code": "wlr-coupon-3",
+     "row": {
+      "discount_type": "fixed_cart",
+      "amount": "2",
+      "date_expires_gmt": null,
+      "minimum_amount": "",
+      "maximum_amount": "",
+      "product_ids": [],
+      "excluded_product_ids": [],
+      "product_categories": [],
+      "excluded_product_categories": [],
+      "exclude_sale_items": false,
+      "individual_use": false,
+      "free_shipping": false,
+      "usage_limit": null,
+      "usage_count": 0,
+      "usage_limit_per_user": null,
+      "limit_usage_to_x_items": null,
+      "date_modified_gmt": null,
+      "email_restricted": false,
+      "other_restrictions": false,
+      "meta_data": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "a fixed basket coupon",
+   "orderId": 900011,
+   "sum": [
+    "2 x 20.00 + 3 x 4.99 = 54.97; 5.00 over 5 units is 1.00 a unit: 38.00 and 11.97",
+    "VAT (49.97 + 3.95 = 53.92) x 0.2 = 10.784, so 10.78",
+    "total 64.704, so 64.70"
+   ],
+   "rules": [],
+   "coupons": [
+    {
+     "code": "coupon-4",
+     "row": {
+      "discount_type": "fixed_cart",
+      "amount": "5",
+      "date_expires_gmt": null,
+      "minimum_amount": "",
+      "maximum_amount": "",
+      "product_ids": [],
+      "excluded_product_ids": [],
+      "product_categories": [],
+      "excluded_product_categories": [],
+      "exclude_sale_items": false,
+      "individual_use": false,
+      "free_shipping": false,
+      "usage_limit": null,
+      "usage_count": 0,
+      "usage_limit_per_user": null,
+      "limit_usage_to_x_items": null,
+      "date_modified_gmt": null,
+      "email_restricted": false,
+      "other_restrictions": false,
+      "meta_data": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "a fixed product coupon",
+   "orderId": 900012,
+   "sum": [
+    "1.50 off each of 2 units of one product: 24.98 - 3.00 = 21.98; the other line 4.99; net 26.97",
+    "VAT (26.97 + 3.95 = 30.92) x 0.2 = 6.184, so 6.18",
+    "total 37.104, so 37.10"
+   ],
+   "rules": [],
+   "coupons": [
+    {
+     "code": "coupon-5",
+     "row": {
+      "discount_type": "fixed_product",
+      "amount": "1.50",
+      "date_expires_gmt": null,
+      "minimum_amount": "",
+      "maximum_amount": "",
+      "product_ids": [
+       102
+      ],
+      "excluded_product_ids": [],
+      "product_categories": [],
+      "excluded_product_categories": [],
+      "exclude_sale_items": false,
+      "individual_use": false,
+      "free_shipping": false,
+      "usage_limit": null,
+      "usage_count": 0,
+      "usage_limit_per_user": null,
+      "limit_usage_to_x_items": null,
+      "date_modified_gmt": null,
+      "email_restricted": false,
+      "other_restrictions": false,
+      "meta_data": []
+     }
+    }
+   ]
+  },
+  {
+   "name": "an exempt EU business",
+   "orderId": 900013,
+   "sum": [
+    "4.99 x 1.275 = 6.36225, so 6.36; 10 x 6.36 = 63.60",
+    "shipping 12.00; no VAT, no duty fee",
+    "total 75.60"
+   ],
+   "rules": []
+  },
+  {
+   "name": "an old duty line under the EU low-value scheme is skipped",
+   "orderId": 900014,
+   "sum": [
+    "4.99 x 1.275 = 6.36 goods, under 150 EUR: the engine charges its own flat duty, so the old line cannot stand for it"
+   ],
+   "rules": [],
+   "skip": "legacy_duty"
   }
  ]
 }

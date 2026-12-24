@@ -2,22 +2,25 @@
 /**
  * RECORD A WOOCOMMERCE STORE FOR THE INITIAL-IMPORT REHEARSAL (npm run record:woo-store).
  *
- * READ-ONLY. Every request is a GET: open orders (the owner-decided statuses, paged exactly as the initial import pages them, until the
- * first EMPTY page, which is recorded too), each product / variation the order lines name and its parent, the coupons those orders used,
+ * READ-ONLY. Every request is a GET: the orders (by default the open ones, the owner-decided statuses, paged exactly as the initial import pages
+ * them, until the first EMPTY page, which is recorded too; with --orders, the past orders a file names, for the cart replay), each product / variation the order lines name and its parent, the coupons those orders used,
  * the tax-rate table, and from the onetwoInventory Helper plugin (1.6.0 or later) the discount rules, the catalogue structure and the
- * customers' role slugs. Nothing is written to the store, no webhook is registered, nothing is sent to any other system. A read of the
- * shop part that fails ends the run with no file.
+ * customers' role slugs. Nothing is written to the store, no webhook is registered, nothing is sent to any other system. Any read that
+ * fails ends the run with no file; a product or variation answered 404 is recorded as deleted.
  *
- *   npm run record:woo-store -- --env-file <file> --out <recording.json> [--statuses processing,pending,on-hold]
+ *   npm run record:woo-store -- --env-file <file> --out <recording.json> [--statuses processing,pending,on-hold | --orders <ids.txt>]
+ *
+ *   <ids.txt>  one shop order id per line; all statuses are asked, and every id has to come back
  *
  *   <file>  mode 600, holding WOO_URL=https://... WOO_CONSUMER_KEY=ck_... WOO_CONSUMER_SECRET=cs_... (the READ-ONLY key) and
  *           WOO_WEBHOOK_SECRET=... (signs the helper plugin's reads)
- *   <out>   must be OUTSIDE the repository checkout; written mode 600
+ *   <out>   must be OUTSIDE the repository checkout; written mode 600. Beside it `<out>.order-ids.json` (mode 600) maps the recording's order
+ *           numbers to the shop's: it names real orders, so it is private and is never copied with the recording.
  *
  * Personal data is replaced before anything is written (lib/ops/woo-recording.ts, which also refuses to write when a personal value
  * survived). The credentials are never printed; only status codes and counts are.
  */
-import { readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -29,7 +32,6 @@ import {
   type ReferenceRead,
   type WooCatalogueRead,
 } from '../lib/connectors/woocommerce/cart-reference.ts'
-import { normaliseWcCouponCode } from '../lib/connectors/woocommerce/sync/coupon-classification.ts'
 import type { WcFullOrder } from '../lib/connectors/woocommerce/sync/types.ts'
 import {
   type RecordedCatalogueEntry,
@@ -50,7 +52,7 @@ const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), 
 const PER_PAGE = 100
 const MAX_PAGES = 200
 
-type Args = { envFile: string; out: string; statuses: string[] } | { error: string }
+type Args = { envFile: string; out: string; statuses: string[]; ordersFile?: string } | { error: string }
 
 export function parseRecordArgs(argv: readonly string[]): Args {
   const get = (flag: string): string | undefined => {
@@ -60,9 +62,11 @@ export function parseRecordArgs(argv: readonly string[]): Args {
   const envFile = get('--env-file')
   const out = get('--out')
   if (!envFile || !out) return { error: '--env-file and --out are required' }
+  const ordersFile = get('--orders')
+  if (argv.includes('--orders') && (!ordersFile || argv.includes('--statuses'))) return { error: '--orders takes a file of ids and no --statuses' }
   const statuses = (get('--statuses') ?? 'processing,pending,on-hold').split(',').map((s) => s.trim()).filter(Boolean)
   if (statuses.length === 0) return { error: '--statuses is empty' }
-  return { envFile: path.resolve(envFile), out: path.resolve(out), statuses }
+  return { envFile: path.resolve(envFile), out: path.resolve(out), statuses, ...(ordersFile && { ordersFile: path.resolve(ordersFile) }) }
 }
 
 function readEnvFile(file: string): Record<string, string> {
@@ -86,7 +90,7 @@ export type RecorderSources = {
   roles: (customerIds: number[]) => Promise<ReferenceRead<Record<string, string[]>>>
 }
 
-const PRODUCT_FIELDS = 'sku,type,status,manage_stock,stock_quantity,regular_price,sale_price,date_on_sale_from_gmt,date_on_sale_to_gmt,date_modified_gmt,categories,weight,dimensions,tax_class,shipping_class,attributes,meta_data,customs_commodity_code,customs_country_of_origin,customs_description'
+const PRODUCT_FIELDS = 'sku,type,status,virtual,regular_price,sale_price,date_on_sale_from_gmt,date_on_sale_to_gmt,date_modified_gmt,categories,weight,dimensions,tax_class,shipping_class,attributes,meta_data,customs_commodity_code,customs_country_of_origin,customs_description'
 
 function helperValue<T>(read: ReferenceRead<T>, what: string): T {
   if (read.ok) return read.value
@@ -94,52 +98,89 @@ function helperValue<T>(read: ReferenceRead<T>, what: string): T {
   throw new Error(`the ${what} could not be read (${read.code}); nothing was written`)
 }
 
-/** Reads the store and returns the redacted recording and its checked text. Throws, with nothing to write, where a read of the shop fails. */
-export async function buildRecording(sources: RecorderSources, statuses: string[], report: (line: string) => void): Promise<{ recording: WooRecording; serialised: string }> {
-  const { get } = sources
+const failed = (what: string, status: number) => new Error(`${what}: HTTP ${status}; nothing was written`)
+
+type OrdersRead = { raw: WcFullOrder[]; pages: WooRecording['pages']; statuses: string[] }
+
+const pageOf = (page: number, r: Page, returned: number) => ({ page, status: r.status, returned, totalHeader: r.total, totalPagesHeader: r.totalPages, ...(r.errorCode ? { errorCode: r.errorCode } : {}) })
+
+/** The orders of the given statuses, page by page until the first empty one (or the store's refusal of a page past the last). */
+async function readByStatus(get: RecorderSources['get'], statuses: string[], report: (line: string) => void): Promise<OrdersRead> {
   const raw: WcFullOrder[] = []
   const pages: WooRecording['pages'] = []
   for (let page = 1; page <= MAX_PAGES; page += 1) {
     const r = await get('orders', { status: statuses.join(','), per_page: String(PER_PAGE), page: String(page) })
-    const orders = Array.isArray(r.body) ? (r.body as WcFullOrder[]) : []
-    pages.push({ page, status: r.status, returned: orders.length, totalHeader: r.total, totalPagesHeader: r.totalPages, ...(r.errorCode ? { errorCode: r.errorCode } : {}) })
+    const pastEnd = page > 1 && r.status === 400 && r.errorCode === 'rest_post_invalid_page_number'
+    if (!pastEnd && (r.status !== 200 || !Array.isArray(r.body))) throw failed(`orders page ${page}`, r.status)
+    const orders = pastEnd ? [] : (r.body as WcFullOrder[])
+    pages.push(pageOf(page, r, orders.length))
     report(`orders page ${page}: HTTP ${r.status}, ${orders.length} order(s)`)
-    if (r.status !== 200 || orders.length === 0) break
+    if (orders.length === 0) break
     raw.push(...orders)
   }
+  return { raw, pages, statuses }
+}
+
+/** The orders with the given ids, whatever their status, in the order asked. Every one has to come back. */
+async function readByIds(get: RecorderSources['get'], asked: number[], report: (line: string) => void): Promise<OrdersRead> {
+  const ids = [...new Set(asked)]
+  const byId = new Map<number, WcFullOrder>()
+  const pages: WooRecording['pages'] = []
+  for (let start = 0; start < ids.length; start += PER_PAGE) {
+    const page = start / PER_PAGE + 1
+    const r = await get('orders', { include: ids.slice(start, start + PER_PAGE).join(','), status: 'any', per_page: String(PER_PAGE), page: '1' })
+    if (r.status !== 200 || !Array.isArray(r.body)) throw failed(`orders batch ${page}`, r.status)
+    for (const order of r.body as WcFullOrder[]) byId.set(order.id, order)
+    pages.push(pageOf(page, r, r.body.length))
+    report(`orders batch ${page}: HTTP ${r.status}, ${r.body.length} order(s)`)
+  }
+  const missing = ids.filter((id) => !byId.has(id))
+  if (missing.length > 0) throw new Error(`order(s) ${missing.join(', ')} were asked for and did not come back; nothing was written`)
+  return { raw: ids.map((id) => byId.get(id)!), pages, statuses: ['any'] }
+}
+
+/**
+ * Reads the store and returns the redacted recording, its checked text and the map from its order numbers to the shop's. Throws, with nothing to
+ * write, where a read of the shop fails.
+ */
+export async function buildRecording(sources: RecorderSources, selection: string[] | { orderIds: number[] }, report: (line: string) => void): Promise<{ recording: WooRecording; serialised: string; idMap: Record<string, number> }> {
+  const { get } = sources
+  const { raw, pages, statuses } = Array.isArray(selection) ? await readByStatus(get, selection, report) : await readByIds(get, selection.orderIds, report)
 
   const ctx = newRedactionContext()
   // The rules first: a cart label is how a virtual coupon line of an order is named.
   const rules = redactRuleRows(ctx, helperValue(await sources.rules(), 'discount rules'))
   const catalogueMap = redactShopCatalogue(ctx, helperValue(await sources.catalogueMap(), 'catalogue structure'))
   const orders = raw.map((order, index) => redactOrder(ctx, order, index))
+  const idMap = Object.fromEntries(orders.map((order, index) => [String(order.id), raw[index]!.id]))
 
   const catalogue: RecordedCatalogueEntry[] = []
   const parents: RecordedCatalogueEntry[] = []
+  const deletedProducts: string[] = []
   const seen = new Set<string>()
   const read = async (into: RecordedCatalogueEntry[], productId: number, variationId: number) => {
     const key = `${productId}/${variationId}`
     if (!productId || seen.has(key)) return
     seen.add(key)
     const r = await get(variationId ? `products/${productId}/variations/${variationId}` : `products/${productId}`, { _fields: PRODUCT_FIELDS })
-    report(`${variationId ? 'variation' : 'product'}: HTTP ${r.status}`)
-    if (r.body) into.push(recordedCatalogueEntry(ctx, { productId, variationId }, r.body))
+    const what = variationId ? 'variation' : 'product'
+    report(`${what}: HTTP ${r.status}`)
+    if (r.status === 404) deletedProducts.push(String(variationId || productId))
+    else if (r.status !== 200 || !r.body || typeof r.body !== 'object') throw failed(what, r.status)
+    else into.push(recordedCatalogueEntry(ctx, { productId, variationId }, r.body))
   }
   const lines = raw.flatMap((order) => order.line_items)
   for (const line of lines) await read(catalogue, line.product_id, line.variation_id)
   for (const line of lines) if (line.variation_id) await read(parents, line.product_id, 0)
 
-  // Every code of the orders that is no rule's label. A code the shop has no coupon for is not listed; one it cannot answer for is
+  // Every coupon the orders used, a rule's virtual coupon left out. A code the shop has no coupon for is not listed; one it cannot answer for is
   // listed with an empty row, which a replay refuses.
-  const labels = new Set([...ctx.codePlaceholders].filter(([, placeholder]) => placeholder.startsWith('rule-label-')).map(([original]) => original))
-  const codes = [...new Map(raw.flatMap((order) => order.coupon_lines ?? []).map((line) => [normaliseWcCouponCode(String((line as { code?: unknown }).code ?? '')), String((line as { code?: unknown }).code ?? '')])).entries()]
-    .filter(([original]) => original !== '' && !labels.has(original))
   const coupons: NonNullable<WooRecording['shop']>['coupons'] = []
   const port = { get: async (route: string, query: Readonly<Record<string, string>>) => {
     const r = await get(route, { ...query })
     return r.status === 200 ? { ok: true as const, status: r.status, total: null, totalPages: null, body: r.body } : { ok: false as const }
   } }
-  for (const [, code] of codes) {
+  for (const code of ctx.askedCodes.values()) {
     const answer = await readWooCoupons(port, [code])
     if (!answer.ok && !answer.reason.startsWith('unreadable')) throw new Error('the coupons could not be read; nothing was written')
     if (!answer.ok) coupons.push(recordedCoupon(ctx, code, {}))
@@ -160,14 +201,35 @@ export async function buildRecording(sources: RecorderSources, statuses: string[
   for (let page = 1; page <= 20; page += 1) {
     const r = await get('taxes', { per_page: '100', page: String(page) })
     report(`taxes page ${page}: HTTP ${r.status}`)
-    if (!Array.isArray(r.body) || r.body.length === 0) break
+    if (r.status !== 200 || !Array.isArray(r.body)) throw failed(`taxes page ${page}`, r.status)
+    if (r.body.length === 0) break
     for (const t of r.body as Array<Record<string, unknown>>) taxRates.push({ id: Number(t.id), country: String(t.country ?? ''), state: String(t.state ?? ''), rate: String(t.rate ?? ''), name: String(t.name ?? ''), class: String(t.class ?? ''), compound: t.compound === true, shipping: t.shipping === true, priority: Number(t.priority ?? 1) })
   }
 
-  const recording: WooRecording = { schemaVersion: WOO_RECORDING_SCHEMA, recordedAt: new Date().toISOString(), method: 'GET-only', statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates, shop: { catalogueMap, rules, coupons, customerRoles, parents } }
+  const recording: WooRecording = { schemaVersion: WOO_RECORDING_SCHEMA, recordedAt: new Date().toISOString(), method: 'GET-only', statuses, perPage: PER_PAGE, pages, orders, catalogue, taxRates, shop: { catalogueMap, rules, coupons, customerRoles, parents, deletedProducts } }
   const serialised = `${JSON.stringify(recording, null, 2)}\n`
   assertNoPersonalData(ctx, serialised)
-  return { recording, serialised }
+  return { recording, serialised, idMap }
+}
+
+const insideRepository = (file: string): boolean => {
+  const rel = path.relative(REPO_ROOT, file)
+  return !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+/** Writes the recording and, beside it, the private map to the shop's order numbers: owner only, never inside the checkout, never over a file. */
+export function writeRecording(out: string, serialised: string, idMap: Record<string, number>): void {
+  if (insideRepository(out)) throw new Error('refusing: --out is inside the repository checkout; a recording must stay outside it')
+  const idFile = `${out}.order-ids.json`
+  for (const file of [out, idFile]) if (existsSync(file)) throw new Error(`${file} exists already; nothing was written`)
+  writeFileSync(out, serialised, { mode: 0o600, flag: 'wx' })
+  writeFileSync(idFile, `${JSON.stringify(idMap, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+}
+
+function readOrderIds(file: string): number[] {
+  const lines = readFileSync(file, 'utf8').split('\n').map((line) => line.trim()).filter(Boolean)
+  if (lines.length === 0 || lines.some((line) => !/^[1-9]\d{0,14}$/.test(line))) throw new Error('--orders needs a file with one order id per line')
+  return lines.map(Number)
 }
 
 async function main(argv: readonly string[]): Promise<number> {
@@ -176,8 +238,7 @@ async function main(argv: readonly string[]): Promise<number> {
     console.error(args.error)
     return 2
   }
-  const rel = path.relative(REPO_ROOT, args.out)
-  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+  if (insideRepository(args.out)) {
     console.error('refusing: --out is inside the repository checkout; a recording must stay outside it')
     return 2
   }
@@ -203,13 +264,13 @@ async function main(argv: readonly string[]): Promise<number> {
     return { status: res.status, body: res.ok ? body : null, total: num('x-wp-total'), totalPages: num('x-wp-totalpages'), errorCode }
   }
 
-  const { recording, serialised } = await buildRecording({
+  const { recording, serialised, idMap } = await buildRecording({
     get,
     rules: () => fetchWooDiscountRuleRows(helper),
     catalogueMap: () => fetchWooCatalogueMap(helper),
     roles: (ids) => fetchWooCustomerRoles(ids, helper),
-  }, args.statuses, (line) => console.error(line))
-  writeFileSync(args.out, serialised, { mode: 0o600, flag: 'wx' })
+  }, args.ordersFile ? { orderIds: readOrderIds(args.ordersFile) } : args.statuses, (line) => console.error(line))
+  writeRecording(args.out, serialised, idMap)
   console.error(`recorded ${recording.orders.length} order(s), ${recording.catalogue.length} catalogue entr(ies), ${recording.taxRates.length} tax rate(s) to ${args.out}`)
   return 0
 }

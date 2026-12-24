@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { test } from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { RECORDED_FEE_KINDS, WOO_RECORDING_SCHEMA, assertNoPersonalData, censusRecording, closedCustomerRoles, newRedactionContext, recordedCatalogueEntry, recordedCoupon, recordedPastEnd, redactOrder, redactRuleRows, redactShopCatalogue, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
+import { RECORDED_FEE_KINDS, WOO_RECORDING_SCHEMA, assertNoPersonalData, censusRecording, codePlaceholder, closedCustomerRoles, newRedactionContext, recordedCatalogueEntry, recordedCoupon, recordedPastEnd, redactOrder, redactRuleRows, redactShopCatalogue, redactSku, validateRecording, type WooRecording } from '@/lib/ops/woo-recording'
 import { classifyWcCouponLines } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import { WCLC_FEE_KINDS } from '@/lib/connectors/woocommerce/sync/field-mapping'
 import { readWcEuVatFacts } from '@/lib/connectors/woocommerce/sync/eu-vat-facts'
 import { specialVatRegion } from '@/lib/domain/cart/quote/shipment-vat'
 import { startFakeWooCommerce } from '@/tests/helpers/fake-woocommerce'
-import { buildRecording, parseRecordArgs, type RecorderSources } from '@/scripts/record-woo-store'
+import { buildRecording, parseRecordArgs, writeRecording, type RecorderSources } from '@/scripts/record-woo-store'
 
 const REAL_EMAIL = 'Jane.Doe@real-shop.example'
 const REAL_NAME = 'Jane'
@@ -526,7 +528,7 @@ test('schema 2 keeps prices, categories, weight, HS code and origin in the catal
   const ctx = newRedactionContext(900_000)
   const entry = recordedCatalogueEntry(ctx, { productId: 10, variationId: 0 }, restProduct)
   assert.deepEqual(entry, {
-    productId: 10, variationId: 0, sku: 'WIDGET-1', type: 'simple', status: 'publish', manageStock: true, stockQuantity: 4, parentId: 0,
+    productId: 10, variationId: 0, sku: 'WIDGET-1', type: 'simple', status: 'publish',  virtual: false, parentId: 0,
     regularPrice: '12.49', salePrice: '9.99', saleFrom: '2026-01-01T00:00:00', saleTo: null, modifiedAt: '2026-11-02T09:00:00',
     categoryIds: ['15'], weight: '0.25', length: '10', width: '5', height: null, hsCode: '8477900000', countryOfOrigin: 'CN', taxClass: '', shippingClass: 'small',
   })
@@ -656,7 +658,7 @@ test('schema 2 keeps what the parts of an order are read from, and nothing typed
   assertNoPersonalData(ctx, JSON.stringify(out))
   assert.deepEqual(out.shipping_lines.map((l) => l.method_title), ['Shipping', 'Shipped by FedEx'])
   assert.deepEqual(out.fee_lines.map((l) => l.name), ['EU Import Duty', 'Import Duty', 'EU Duty', 'Fee'])
-  assert.equal(out.line_items[0]!.meta_data.find((m) => m.key === '_wdr_discounts')!.value, 1)
+  assert.deepEqual(out.line_items[0]!.meta_data.find((m) => m.key === '_wdr_discounts')!.value, { initial_price: 20 }, 'only the named figures are kept')
   const meta = (key: string) => out.meta_data.find((m) => m.key === key)!.value
   assert.deepEqual(['_stripe_fee', '_stripe_net', '_stripe_currency', '_paypal_fee', '_paypal_currency', '_vat_number', '_billing_vat_number'].map(meta), ['0.52', '30.28', 'EUR', 'redacted', 'redacted', '', 'redacted'])
 })
@@ -715,4 +717,144 @@ test('a shop read that fails stops the recording: nothing partial is produced', 
   const { sources } = recorderShop()
   const get = sources.get
   await assert.rejects(buildRecording({ ...sources, get: async (route, query) => (route === 'coupons' ? { status: 500, body: null, total: null, totalPages: null } : get(route, query)) }, ['processing'], () => {}), /coupons could not be read/)
+})
+
+test('a coupon line with id 0 stays 0 and is named like a rule; a real coupon stays a coupon, whatever its name', () => {
+  const ctx = newRedactionContext(900_000)
+  redactRuleRows(ctx, [{ id: '1', product_adjustments: JSON.stringify({ cart_label: 'Autumn Days' }) }])
+  const order = personal(4780, 0)
+  order.coupon_lines = ([[0, 'autumn days'], [0, 'autumn sale off'], [4711, 'autumn days'], [4712, 'JANE10']] as const).map(([id, code], i) => (
+    { id: 80 + i, code, discount: '1.00', discount_tax: '0.00', meta_data: [{ id: 1, key: 'coupon_info', value: JSON.stringify([id, code, 'percent', 10, true]) }] }
+  )) as never
+  const lines = redactOrder(ctx, order, 0).coupon_lines as unknown as { code: string; meta_data: { value: string }[] }[]
+  assert.deepEqual(lines.map((line) => line.code), ['rule-label-1', 'rule-label-2', 'coupon-1', 'coupon-2'])
+  const ids = lines.map((line) => (JSON.parse(line.meta_data[0]!.value) as unknown[])[0] as number)
+  assert.deepEqual(ids.map((id) => id > 0), [false, false, true, true])
+  assert.ok(!ids.includes(4711) && !ids.includes(4712), 'a real coupon id is replaced')
+  assert.deepEqual([...ctx.askedCodes.values()], ['autumn days', 'JANE10'], 'no virtual line is asked about')
+})
+
+test('_wdr_discounts keeps its numbers and rule ids, and no title or label', () => {
+  const record = {
+    initial_price: 15.95, discounted_price: 14.354999999999999, initial_price_based_on_tax_settings: 19.14, saved_amount: 3.19, is_free_product: false,
+    applied_rules: { 14: { id: 14, title: `Offer for ${REAL_SURNAME}`, type: 'bulk_discount', discount: { applied_in: 'product_level', discount_type: 'percentage', discount_value: 10, discount_quantity: 2, discount_label: `For ${REAL_NAME}`, discount_price: 1.595 } } },
+  }
+  const order = personal(4781, 0)
+  order.line_items[0]!.meta_data.push({ id: 91, key: '_wdr_discounts', value: record } as never)
+  const kept = redactOrder(newRedactionContext(900_000), order, 0).line_items[0]!.meta_data.find((m) => m.key === '_wdr_discounts')!.value
+  assert.deepEqual(kept, {
+    initial_price: 15.95, discounted_price: 14.354999999999999, saved_amount: 3.19, is_free_product: false,
+    applied_rules: { 14: { id: 14, type: 'bulk_discount', discount: { applied_in: 'product_level', discount_type: 'percentage', discount_value: 10, discount_quantity: 2, discount_price: 1.595 } } },
+  })
+})
+
+test('scan: a word of the recording is no leak: keys, numbers, dates and the redactor\'s own words are not searched', () => {
+  const ctx = newRedactionContext(900_000)
+  const order = personal(4782, 321)
+  order.billing = { ...order.billing, last_name: 'Price', city: 'Order', postcode: '9000', company: 'Percent', first_name: 'Page', address_2: 'Rule' }
+  order.shipping = { ...order.billing }
+  order.line_items[0]!.name = 'x'
+  order.coupon_lines = ['2026', 'percent', 'customer'].map((code, i) => ({ id: 80 + i, code, discount: '1.00', discount_tax: '0.00', meta_data: [{ id: 1, key: 'coupon_info', value: JSON.stringify([5 + i, code, 'percent', 10]) }] })) as never
+  const out = redactOrder(ctx, order, 0)
+  const file = { recordedAt: '2026-12-01T00:00:00.000Z', price: '9000.00', total: '2026', roles: ['customer'], orders: [out], page: 1, rule: { discount_type: 'percent' } }
+  assert.doesNotThrow(() => assertNoPersonalData(ctx, JSON.stringify(file)))
+})
+
+test('scan: each kind of personal value inside longer free text is refused, naming the kind and not the value', () => {
+  const kinds: [string, string][] = [
+    ['name', REAL_SURNAME], ['address line', '12 Private Lane'], ['city', 'Smalltown'], ['postcode', 'ZZ1 9ZZ'], ['e-mail', REAL_EMAIL], ['phone', '+33 1 23 45 67 89'],
+    ['company', 'Invented Widgets Ltd'], ['order key', 'wc_order_SECRETKEY4783'], ['transaction id', 'PAYPAL-TXN-99887766'],
+  ]
+  const ctx = newRedactionContext(900_000)
+  const order = personal(4783, 0)
+  order.billing = { ...order.billing, last_name: REAL_SURNAME, address_1: '12 Private Lane', city: 'Smalltown', postcode: 'ZZ1 9ZZ', email: REAL_EMAIL, phone: '+33 1 23 45 67 89', company: 'Invented Widgets Ltd' }
+  order.order_key = 'wc_order_SECRETKEY4783'
+  order.transaction_id = 'PAYPAL-TXN-99887766'
+  redactOrder(ctx, order, 0)
+  for (const [kind, value] of kinds) {
+    for (const file of [{ note: `left with ${value}, thank you` }, { nested: [{ value: JSON.stringify(['a', `(${value})`]) }] }]) {
+      assert.throws(() => assertNoPersonalData(ctx, JSON.stringify(file)), (error: Error) => {
+        assert.match(error.message, new RegExp(`personal data survived redaction.*${kind}`), kind)
+        assert.ok(!error.message.toLowerCase().includes(value.toLowerCase()), kind)
+        return true
+      })
+    }
+  }
+  const coupon = newRedactionContext(900_000)
+  codePlaceholder(coupon, 'JANE-DOE-10')
+  assert.throws(() => assertNoPersonalData(coupon, JSON.stringify({ note: 'used jane-doe-10 today' })), /a coupon code survived redaction/)
+})
+
+test('the recorder takes chosen orders by id, keeps the id map apart, and names every id that does not come back', async () => {
+  const parsed = parseRecordArgs(['--env-file', '/a/b.env', '--out', '/c/d.json', '--orders', '/e/ids.txt'])
+  assert.equal(!('error' in parsed) && parsed.ordersFile, '/e/ids.txt')
+  assert.ok('error' in parseRecordArgs(['--env-file', '/a', '--out', '/c', '--orders', '/e', '--statuses', 'completed']))
+  const queries: Record<string, string>[] = []
+  const { sources } = recorderShop()
+  const get = sources.get
+  const answering = (ids: number[]): RecorderSources => ({
+    ...sources,
+    get: async (route, query) => {
+      if (route !== 'orders') return get(route, query)
+      queries.push(query!)
+      const asked = query!.include!.split(',').map(Number)
+      return { status: 200, body: asked.filter((id) => ids.includes(id)).map((id) => ({ ...personal(id, 0), coupon_lines: [] })), total: null, totalPages: null }
+    },
+  })
+  const many = Array.from({ length: 101 }, (_, i) => 1000 + i)
+  const { recording, idMap } = await buildRecording(answering(many), { orderIds: many }, () => {})
+  assert.deepEqual([queries.length, queries[0]!.status, queries[0]!.include!.split(',').length, queries[1]!.include], [2, 'any', 100, '1100'])
+  assert.equal(recording.orders.length, 101)
+  assert.deepEqual([idMap['900001'], idMap['900101']], [1000, 1100])
+  await assert.rejects(buildRecording(answering([1000]), { orderIds: [1000, 1001, 1002] }, () => {}), /order\(s\) 1001, 1002 .*nothing was written/)
+})
+
+test('the recording and its id map are written outside the checkout, readable by their owner only', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'woo-record-'))
+  try {
+    const out = path.join(dir, 'recording.json')
+    writeRecording(out, '{}\n', { '900001': 1000 })
+    for (const file of [out, `${out}.order-ids.json`]) assert.equal(statSync(file).mode & 0o777, 0o600, file)
+    assert.deepEqual(JSON.parse(readFileSync(`${out}.order-ids.json`, 'utf8')), { '900001': 1000 })
+    assert.throws(() => writeRecording(out, '{}\n', {}), /exists/)
+    assert.throws(() => writeRecording(path.resolve('tests/never-written.json'), '{}\n', {}), /inside the repository/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a recording holds no cost and no stock', async () => {
+  const { sources } = recorderShop()
+  const order = personal(4784, 0)
+  order.coupon_lines = []
+  order.line_items[0]!.meta_data.push({ id: 93, key: '_cogs_value_order_currency', value: '7.77' } as never)
+  ;(order.line_items[0] as unknown as Record<string, unknown>).cogs_value = 7.77
+  order.meta_data.push({ id: 98, key: '_cogs_total_value_order_currency', value: '7.77' } as never)
+  const get = sources.get
+  let fields = ''
+  const { serialised, recording } = await buildRecording({ ...sources, get: async (route, query) => {
+    if (route.startsWith('products')) fields = query!._fields!
+    return route === 'orders' ? { status: 200, body: (query!.page ?? '1') === '1' ? [order] : [], total: 1, totalPages: 1 } : get(route, query)
+  } }, ['processing'], () => {})
+  assert.doesNotMatch(serialised, /7\.77|stockQuantity|manageStock/)
+  assert.doesNotMatch(fields, /stock|cogs/)
+  assert.equal(recording.catalogue[0]!.virtual, false)
+})
+
+test('a failed product, tax or order read writes nothing; a deleted product is recorded as deleted', async () => {
+  const failing = (route: string, status: number, errorCode?: string, page?: string) => {
+    const { sources } = recorderShop()
+    const get = sources.get
+    return buildRecording({ ...sources, get: async (asked, query) => (asked === route && (page === undefined || query?.page === page) ? { status, body: null, total: null, totalPages: null, errorCode } : get(asked, query)) }, ['processing'], () => {})
+  }
+  await assert.rejects(failing('products/10/variations/11', 500), /HTTP 500.*nothing was written/)
+  await assert.rejects(failing('products/10', 403), /HTTP 403.*nothing was written/)
+  await assert.rejects(failing('taxes', 500), /HTTP 500.*nothing was written/)
+  await assert.rejects(failing('orders', 401), /HTTP 401.*nothing was written/)
+  await assert.rejects(failing('orders', 500, undefined, '2'), /HTTP 500.*nothing was written/)
+  // Past the last page the store may answer 400 with this code: that is the end, not a failure.
+  assert.equal((await failing('orders', 400, 'rest_post_invalid_page_number', '2')).recording.orders.length, 1)
+  assert.deepEqual((await failing('products/10/variations/11', 404)).recording.shop!.deletedProducts, ['11'])
+  const gone = (await failing('products/10', 404)).recording
+  assert.deepEqual([gone.shop!.deletedProducts, gone.shop!.parents], [['10'], []])
 })

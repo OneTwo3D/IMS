@@ -1,13 +1,15 @@
 import { classifyWcCouponLines, normaliseWcCouponCode, wcCouponTextSaysStoreCredit } from '@/lib/connectors/woocommerce/sync/coupon-classification'
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { LEGACY_DUTY_FEE_NAMES, type RecordedCatalogueEntry, type RecordedTaxRate, type WooRecording } from '@/lib/ops/woo-recording'
+import { couponInfoId, LEGACY_DUTY_FEE_NAMES, RECORDED_FEE_KINDS, type RecordedCatalogueEntry, type RecordedTaxRate, type WooRecording } from '@/lib/ops/woo-recording'
 import type { TaxRateCandidate } from '@/lib/tax/resolve-rate'
 import { couponFactsOf } from '../providers/woo-reference'
 import { buildWooCatalogue } from '../providers/woo-catalogue'
 import { destinationCountry, isEuDestination } from '../quote/destination'
 import { parseFreeShippingMethods } from '../quote/free-shipping'
+import { runSteps } from '../quote/compute-quote'
 import type { QuoteDeps } from '../quote/gather-facts'
+import { applyTaxTreatment } from '../quote/steps/tax-treatment'
 import { requireDecimal, sumExact, toMoney } from '../quote/money'
 import { toQuoteCurrency } from '../quote/shop-rate'
 import type { CompleteQuote, CouponFact, FxFact, Money, ProductFact, QuoteAddress, QuoteFacts, QuoteInput, ThresholdFxFact, VatRoundingFact } from '../quote/types'
@@ -27,7 +29,8 @@ import type { RulesFact } from '../rules/types'
  * unit price is converted and rounded to 2 decimals before the quantity. The evidence is EUR and USD orders; NOK rests on a single order line and is
  * NOT confirmed.
  *
- * MODES. `live`: only what the order settled is given (rate, business identifier, VAT rounding); everything else is gathered. The three recorded
+ * MODES. `live`: only what the order settled is given (rate, business identifier, VAT rounding), and the recorded shipping and duty where the
+ * options ask for them; everything else is gathered. Give its deps through `settledDeps`. The three recorded
  * modes give every fact, so that nothing outside is reached (`offlineQuoteDeps`); a fact the recording does not hold is a failed one, and the quote
  * says so. `recorded_prices` prices each line as the order did; `..._and_discounts` also takes the line amounts after discounts; `recorded_all`
  * also the shipping price and the duty fee. `recordedShipping` and `recordedDuty` take only those, in any mode.
@@ -35,7 +38,20 @@ import type { RulesFact } from '../rules/types'
  * SHIPPING METHOD (open). Which `ShippingOption.id` the engine's provider will give a shop method is not known yet, so it is not mapped. With the
  * recorded shipping, the order's shipping line becomes the one option there is, under its own id; where the recording's settings hold a free
  * shipping method of the order's id (`free_shipping:<instance>`), that id is chosen and the engine has to offer it itself. Without it,
- * `shippingOptionId` is null.
+ * `shippingOptionId` is null. This holds in `live` mode too.
+ *
+ * A RULE'S OWN COUPON is a coupon line whose `coupon_info` id is 0; only a line without a readable record is told by the name of a rule's cart
+ * label. It is no code of the quote. Where the discounts are computed, its rule has to be among the recording's: else `rule_missing`.
+ *
+ * MISSING DATA IS A SKIP, never a quote that is complete and wrong. Where the discounts are computed: a coupon the recording has no row for
+ * (`coupon_missing`; store credit needs none, its amount is on the order), and a changed line price whose rule is gone (`rule_missing`).
+ *
+ * A LINE PRICE with `_wdr_discounts` is taken from that record: `initial_price` is the unit price before the rules (ex VAT, order currency), never
+ * today's price. Its figures carry float noise, so they are read from their text and rounded to 8 decimals; `discounted_price` has to be the
+ * line's subtotal per unit, to the penny.
+ *
+ * DUTY under the EU low-value scheme (`eu_ioss`) is always the engine's own flat duty: that is what the comparison tests. An older duty line
+ * without `_wclc_fee_kind` cannot be told apart from it, so such an order is `legacy_duty`.
  *
  * HOW AN ORDER IS READ (wooPartsOf). Line subtotals already hold a price-change rule. Coupon lines are discounts, a rule's virtual coupon (named
  * by its cart label) and loyalty coupons included; a store credit line is payment, not a discount. Duty is the fee lines of a duty kind, and the
@@ -49,7 +65,17 @@ import type { RulesFact } from '../rules/types'
 
 export type ReplayMode = 'live' | 'recorded_prices' | 'recorded_prices_and_discounts' | 'recorded_all'
 export type ReplayOptions = { recordedShipping?: boolean; recordedDuty?: boolean }
-export type WcOrderFacts = { input: QuoteInput; overrides: Partial<QuoteFacts>; skip: null | 'cancelled' | 'failed' | 'no_lines' | 'unmapped_product' | 'unsupported_line' }
+export type SkipReason =
+  | 'cancelled' | 'failed' | 'no_lines' | 'unreadable_date'
+  | 'blank_amount' // an amount of the order is empty or no number
+  | 'unmapped_product' | 'deleted_product'
+  | 'bad_quantity' | 'two_prices' // one product at two prices: the engine holds one
+  | 'unpriced_line' // no unit price of 2 decimals and no record of one
+  | 'unreadable_wdr' | 'unknown_fee_kind'
+  | 'credit_conflict' // the store-credit and coupon records disagree
+  | 'no_shipping_line' | 'two_shipping_lines'
+  | 'rule_missing' | 'coupon_missing' | 'legacy_duty'
+export type WcOrderFacts = { input: QuoteInput; overrides: Partial<QuoteFacts>; skip: null | SkipReason }
 export type WooParts = { linePrices: Money; discounts: Money; shipping: Money; duty: Money; fees: Money; vat: Money; total: Money }
 
 /** What a recording does not record and a caller may state: the shop's settings. */
@@ -75,9 +101,12 @@ export type ReplayCatalogue = {
   roles: Record<string, string[]> // by the recording's placeholder customer id
   taxRates: TaxRateCandidate[]
   settings: ReplaySettings
+  deletedExternalIds: string[]
+  virtualProductIds: string[]
 }
 
 const BASE_CURRENCY = 'GBP'
+const PAID_TOLERANCE = toDecimal('0.05')
 const MARKUP_CHANGE = Date.parse('2026-12-23T13:56:00Z')
 const RECORDED_ID = 'recorded'
 const TAX_CATEGORIES: Readonly<Record<string, ProductFact['taxCategory']>> = { '': 'STANDARD', standard: 'STANDARD', 'reduced-rate': 'REDUCED', 'zero-rate': 'ZERO' }
@@ -104,6 +133,7 @@ export function replayCatalogueOf(recording: WooRecording, settings: ReplaySetti
   const { maps, termsByProductId } = buildWooCatalogue(shop.catalogueMap, links)
 
   const products: Record<string, ReplayProduct> = {}
+  const virtual: string[] = []
   const add = (entry: RecordedCatalogueEntry) => {
     const external = String(entry.variationId || entry.productId)
     const productId = maps.productIdByExternal.get(external)
@@ -112,6 +142,7 @@ export function replayCatalogueOf(recording: WooRecording, settings: ReplaySetti
     if (productId === undefined || !terms || (products[productId] && productId !== `wc-${external}`)) return
     const taxCategory = TAX_CATEGORIES[entry.taxClass ?? '']
     if (!taxCategory) return
+    if (entry.virtual) virtual.push(productId)
     products[productId] = {
       regular: entry.regularPrice ?? null, sale: entry.salePrice ?? null, saleFrom: entry.saleFrom ?? null, saleTo: entry.saleTo ?? null,
       fact: {
@@ -131,7 +162,7 @@ export function replayCatalogueOf(recording: WooRecording, settings: ReplaySetti
     productIdByExternal: Object.fromEntries(maps.productIdByExternal), categoryIdByExternal: Object.fromEntries(maps.categoryIdByExternal),
     brandIdByExternal: Object.fromEntries(maps.brandIdByExternal), sellableProductIds: [...maps.sellableProductIds], products,
     ruleRows: shop.rules, coupons: Object.fromEntries(shop.coupons.map((coupon) => [coupon.code, coupon.row])), roles: shop.customerRoles,
-    taxRates: recording.taxRates.flatMap(taxRateOf), settings,
+    taxRates: recording.taxRates.flatMap(taxRateOf), settings, deletedExternalIds: shop.deletedProducts ?? [], virtualProductIds: virtual,
   }
 }
 
@@ -162,14 +193,17 @@ const isDispatchLine = (line: { method_title?: string; total?: string }) =>
 const isDutyFee = (fee: { name?: string; meta_data?: Meta }) =>
   Boolean(meta(fee.meta_data, '_wclc_fee_kind')) || LEGACY_DUTY_FEE_NAMES.includes((fee.name ?? '').trim())
 
+const classify = (order: Order) =>
+  classifyWcCouponLines(order.coupon_lines ?? [], order.meta_data, order.fee_lines, { orderCurrency: order.currency, baseCurrency: BASE_CURRENCY })
+
 function couponsOf(order: Order) {
-  const classified = classifyWcCouponLines(order.coupon_lines ?? [], order.meta_data, order.fee_lines).lines
+  const classified = classify(order).lines
   return (order.coupon_lines ?? []).map((line, i) => ({
     code: String((line as { code?: unknown }).code ?? ''),
+    infoId: couponInfoId((line as { meta_data?: unknown }).meta_data),
     gross: sum([(line as { discount?: string }).discount ?? '0', (line as { discount_tax?: string }).discount_tax ?? '0']),
     discount: amount((line as { discount?: string }).discount ?? '0'),
     credit: classified[i]!.kind === 'STORE_CREDIT',
-    conflict: classified[i]!.creditConflict,
   }))
 }
 
@@ -204,10 +238,15 @@ export function wooPartsOf(order: WcFullOrder): WooParts {
 
 /** What the gateway says was paid: fee plus net, where both can be read and were paid out in the order's currency. Else null. */
 export function paidTotalOf(order: WcFullOrder): Money | null {
+  const total = DECIMAL_RE.test(String(order.total)) ? toDecimal(String(order.total)) : null
   const paid = ['paypal', 'stripe'].flatMap((gateway) => {
     const fee = decimalMeta(order, `_${gateway}_fee`)
     const net = decimalMeta(order, `_${gateway}_net`)
-    return fee && net && meta(order.meta_data as Meta, `_${gateway}_currency`) === order.currency ? [toMoney(fee.add(net))] : []
+    if (!fee || !net) return []
+    const currency = meta(order.meta_data as Meta, `_${gateway}_currency`)
+    // PayPal stores no payout currency: the sum counts only where it is near the stored total.
+    const counts = currency === undefined || currency === '' ? total !== null && fee.add(net).sub(total).abs().lte(PAID_TOLERANCE) : currency === order.currency
+    return counts ? [toMoney(fee.add(net))] : []
   })
   return paid.length === 1 ? paid[0]! : null
 }
@@ -274,10 +313,19 @@ const addressOf = (address: AddressFields | undefined): QuoteAddress | null =>
     ? { country: address.country, state: address.state || null, postcode: address.postcode || null, city: address.city || null, line1: address.address_1 || null, line2: address.address_2 || null, company: address.company || null }
     : null
 
-/** A settled order's coupons were usable when it was placed: usage counts and an e-mail binding are not judged again. */
+/**
+ * A settled order's coupons were usable when it was placed: usage counts and an e-mail binding are not judged again. The shop accepted the code,
+ * so one it has no coupon for now is missing data, which refuses the quote, not a code to reject.
+ */
 export function asSettled(coupons: CouponFact[]): CouponFact[] {
-  return coupons.map((coupon) => (coupon.state === 'found' ? { ...coupon, usageLimitReached: false, emailRestricted: false } : coupon))
+  return coupons.map((coupon): CouponFact => {
+    if (coupon.state === 'not_found') return { index: coupon.index, state: 'unsupported', why: 'other' }
+    return coupon.state === 'found' ? { ...coupon, usageLimitReached: false, emailRestricted: false } : coupon
+  })
 }
+
+/** The dependencies of a `live` quote of a past order: the coupons it gathers are read as `asSettled`. */
+export const settledDeps = (deps: QuoteDeps): QuoteDeps => ({ ...deps, coupons: async (codes) => asSettled(await deps.coupons(codes)) })
 
 const bare = (code: string) => normaliseWcCouponCode(code).replace(/-store_credit$/, '')
 
@@ -295,6 +343,9 @@ function ruleLabels(rows: ReplayCatalogue['ruleRows']): Set<string> {
   walk(rows, '')
   return labels
 }
+
+/** The rows the shop runs: a disabled or deleted rule gives nothing. */
+const liveRules = (rows: ReplayCatalogue['ruleRows']) => rows.filter((row) => String(row.enabled ?? '1') !== '0' && String(row.deleted ?? '0') !== '1')
 
 function couponFacts(codes: string[], catalogue: ReplayCatalogue): CouponFact[] {
   // A per-user limit is a usage count too; the shop judged it when the order was placed.
@@ -333,47 +384,94 @@ function rolesOf(order: Order, catalogue: ReplayCatalogue, rules: RulesFact): { 
   return { rules: unjudged ? { ok: false, unsupported: [{ ruleId: '*', why: 'condition' }] } : rules, roles: roles ?? [] }
 }
 
-type PricedLine = { productId: string; quantity: number; subtotal: Decimal; total: Decimal; flagged: boolean }
+/** What `_wdr_discounts` says of a line: unit prices before and after the rules, what was saved, and the rules that set the price. */
+type WdrRecord = { initial: Decimal; discounted: Decimal; saved: Decimal; priceRules: string[] }
+
+/** A figure of the record: its text through Decimal, the shop's float noise rounded away. */
+const tidy = (value: unknown): Decimal | null => {
+  const text = typeof value === 'number' ? String(value) : value
+  return typeof text === 'string' && DECIMAL_RE.test(text) ? toDecimal(text).toDecimalPlaces(8) : null
+}
+
+type AppliedRule = { id?: unknown; discount?: { applied_in?: unknown } }
+
+/** Undefined where the line holds no record, null where it holds one that cannot be read. */
+function wdrRecordOf(line: { meta_data?: unknown }): WdrRecord | null | undefined {
+  let value = meta(line.meta_data as Meta, '_wdr_discounts')
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value) } catch { return null }
+  }
+  if (!value || typeof value !== 'object') return null
+  const record = value as { initial_price?: unknown; discounted_price?: unknown; saved_amount?: unknown; applied_rules?: unknown }
+  const [initial, discounted, saved] = [tidy(record.initial_price), tidy(record.discounted_price), tidy(record.saved_amount)]
+  if (!initial || !discounted || !saved || !record.applied_rules || typeof record.applied_rules !== 'object') return null
+  const applied = Object.values(record.applied_rules as Record<string, AppliedRule>)
+  if (applied.some((rule) => !/^\d+$/.test(String(rule?.id)))) return null
+  const onPrice = applied.filter((rule) => rule.discount?.applied_in === 'product_level')
+  return { initial, discounted, saved, priceRules: (onPrice.length > 0 ? onPrice : applied).map((rule) => String(rule.id)) }
+}
+
+type PricedLine = { productId: string; quantity: number; subtotal: Decimal; total: Decimal; record?: WdrRecord }
+
+const sameRecord = (a?: WdrRecord, b?: WdrRecord) => (a && b ? a.initial.eq(b.initial) && a.discounted.eq(b.discounted) : !a && !b)
 
 /** The order's lines by product, or why they cannot be replayed. */
-function linesOf(order: Order, catalogue: ReplayCatalogue): PricedLine[] | 'unmapped_product' | 'unsupported_line' {
+function linesOf(order: Order, catalogue: ReplayCatalogue): PricedLine[] | SkipReason {
   const lines = new Map<string, PricedLine>()
   for (const line of order.line_items) {
     const external = String(line.variation_id || line.product_id)
+    if ([external, String(line.product_id)].some((id) => catalogue.deletedExternalIds.includes(id))) return 'deleted_product'
     const productId = catalogue.productIdByExternal[external]
     if (productId === undefined || !Object.hasOwn(catalogue.products, productId)) return 'unmapped_product'
     const quantity = Number(line.quantity)
-    if (!Number.isInteger(quantity) || quantity < 1) return 'unsupported_line'
-    const next = { productId, quantity, subtotal: amount(line.subtotal), total: amount(line.total), flagged: Boolean(meta(line.meta_data as Meta, '_wdr_discounts')) }
+    if (!Number.isInteger(quantity) || quantity < 1) return 'bad_quantity'
+    const subtotal = amount(line.subtotal)
+    const record = wdrRecordOf(line)
+    // The line's subtotal per unit is the price the record ends at.
+    if (record === null || (record && !subtotal.div(quantity).sub(record.discounted).abs().lt('0.005'))) return 'unreadable_wdr'
+    const next: PricedLine = { productId, quantity, subtotal, total: amount(line.total), record }
     const known = lines.get(productId)
     if (!known) lines.set(productId, next)
     else {
-      if (!known.subtotal.mul(quantity).eq(next.subtotal.mul(known.quantity))) return 'unsupported_line'
-      lines.set(productId, { ...known, quantity: known.quantity + quantity, subtotal: known.subtotal.add(next.subtotal), total: known.total.add(next.total), flagged: known.flagged || next.flagged })
+      if (!known.subtotal.mul(quantity).eq(next.subtotal.mul(known.quantity)) || !sameRecord(known.record, record)) return 'two_prices'
+      lines.set(productId, { ...known, quantity: known.quantity + quantity, subtotal: known.subtotal.add(next.subtotal), total: known.total.add(next.total) })
     }
   }
   return [...lines.values()]
 }
 
 /**
- * The product fact that prices the line as the order did: GBP prices that the engine converts back to the order's unit price. A line whose price
- * a rule changed keeps the catalogue's prices, so that the rule is applied once. Null where the line has no unit price of its own to take.
+ * The product fact that prices the line as the order did: GBP prices that the engine converts back to the order's unit price before the rules
+ * (the record's `initial_price` where there is one). Null where the line has no unit price of its own to take.
  */
 function productAtOrder(line: PricedLine, catalogue: ReplayCatalogue, fx: FxFact, at: number, ruleCoupon: boolean): ProductFact | null {
   const { fact, regular, sale, saleFrom, saleTo } = catalogue.products[line.productId]!
   const onSale = regular && sale && toDecimal(sale).lt(regular) &&
     (!saleFrom || Date.parse(`${saleFrom}Z`) <= at) && (!saleTo || at <= Date.parse(`${saleTo}Z`)) ? sale : null
-  const fromCatalogue = { ...fact, salesPriceBase: regular, salePriceBase: onSale }
-  const unit = line.subtotal.div(line.quantity)
+  const unit = line.record ? line.record.initial : line.subtotal.div(line.quantity)
   // Without a rate no line is priced; the engine says so.
-  if (!fx.ok) return fromCatalogue
+  if (!fx.ok) return { ...fact, salesPriceBase: regular, salePriceBase: onSale }
+  if (unit.decimalPlaces() > 2) return null
   const converted = (gbp: string) => (fx.rate === '1' ? toMoney(gbp) : toQuoteCurrency(gbp, fx))
   const is = (gbp: string | null) => gbp !== null && unit.eq(converted(gbp))
-  if (line.flagged && !is(regular) && !is(onSale)) return regular ? fromCatalogue : null
-  if (unit.decimalPlaces() > 2) return null
   const own = unit.div(toDecimal(fx.rate).mul(toDecimal(fx.surchargePercent).div(100).add(1))).toFixed(12)
-  if (onSale && (is(onSale) || (ruleCoupon && is(regular)))) return { ...fromCatalogue, salePriceBase: is(onSale) ? own : onSale, salesPriceBase: is(onSale) ? regular : own }
+  // A rule changed the price: the price before it is the one a rule works from.
+  if (line.record?.saved.gt(0)) return { ...fact, salesPriceBase: own, salePriceBase: onSale && toDecimal(onSale).lt(own) ? onSale : null }
+  if (onSale && (is(onSale) || (ruleCoupon && is(regular)))) return { ...fact, salesPriceBase: is(onSale) ? regular : own, salePriceBase: is(onSale) ? own : onSale }
   return { ...fact, salesPriceBase: own, salePriceBase: null }
+}
+
+/** Every amount the order is read from is a number: a blank one is a skip, not a throw. */
+function hasBlankAmount(order: Order): boolean {
+  const is = (value: unknown) => typeof value === 'number' || (typeof value === 'string' && DECIMAL_RE.test(value))
+  const unlessAbsent = (value: unknown) => value === undefined || is(value)
+  type Line = { total?: unknown; total_tax?: unknown; subtotal?: unknown; discount?: unknown; discount_tax?: unknown }
+  const lines = (order.line_items ?? []) as Line[]
+  const charges = [...(order.shipping_lines ?? []), ...(order.fee_lines ?? [])] as Line[]
+  const coupons = (order.coupon_lines ?? []) as Line[]
+  return !(is(order.total) && is(order.total_tax) && lines.every((line) => is(line.subtotal) && is(line.total) && unlessAbsent(line.total_tax)) &&
+    charges.every((line) => is(line.total) && unlessAbsent(line.total_tax)) && coupons.every((line) => unlessAbsent(line.discount) && unlessAbsent(line.discount_tax)))
 }
 
 const EMPTY_INPUT: QuoteInput = { lines: [], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null, shipTo: null, billTo: null, currency: BASE_CURRENCY, codes: [], shippingOptionId: null, pricedAt: '' }
@@ -384,20 +482,32 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   if (order.status === 'cancelled') return skipped('cancelled')
   if (order.status === 'failed') return skipped('failed')
   if ((order.line_items ?? []).length === 0) return skipped('no_lines')
-  if (Number.isNaN(Date.parse(pricedAt))) return skipped('unsupported_line')
+  if (Number.isNaN(Date.parse(pricedAt))) return skipped('unreadable_date')
+  if (hasBlankAmount(order)) return skipped('blank_amount')
   const lines = linesOf(order, catalogue)
   if (typeof lines === 'string') return skipped(lines)
-  const coupons = couponsOf(order)
-  if (coupons.some((coupon) => coupon.conflict) || (order.fee_lines ?? []).some((fee) => wcCouponTextSaysStoreCredit(fee.name ?? '', []))) return skipped('unsupported_line')
+  const kindOf = (fee: { meta_data?: unknown }) => String(meta(fee.meta_data as Meta, '_wclc_fee_kind') ?? '')
+  if ((order.fee_lines ?? []).some((fee) => kindOf(fee) !== '' && !RECORDED_FEE_KINDS.includes(kindOf(fee)))) return skipped('unknown_fee_kind')
 
   const recordedShipping = options.recordedShipping === true || mode === 'recorded_all'
   const recordedDuty = options.recordedDuty === true || mode === 'recorded_all'
   const recordedDiscounts = mode === 'recorded_prices_and_discounts' || mode === 'recorded_all'
-  const shippingLines = shippingLinesOf(order)
-  if (recordedShipping && shippingLines.length > 1) return skipped('unsupported_line')
+  const computed = mode === 'recorded_prices'
 
-  const labels = ruleLabels(catalogue.ruleRows)
-  const coded = coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !labels.has(normaliseWcCouponCode(coupon.code)))
+  const labels = ruleLabels(liveRules(catalogue.ruleRows))
+  const coupons = couponsOf(order)
+  const virtual = (coupon: (typeof coupons)[number]) =>
+    coupon.infoId === 0 || (coupon.infoId === null && labels.has(normaliseWcCouponCode(coupon.code)))
+  // A rule's coupon that is told by its name has no record of a type, which says nothing about credit.
+  const named = coupons.filter((coupon) => coupon.infoId === null && virtual(coupon) && !wcCouponTextSaysStoreCredit(coupon.code, [])).map((coupon) => coupon.code.trim())
+  if (classify(order).signalProblems.some((problem) => !named.includes(problem.code)) ||
+    (order.fee_lines ?? []).some((fee) => wcCouponTextSaysStoreCredit(fee.name ?? '', []))) return skipped('credit_conflict')
+
+  const shippingLines = shippingLinesOf(order)
+  if (shippingLines.length === 0 && !lines.every((line) => catalogue.virtualProductIds.includes(line.productId))) return skipped('no_shipping_line')
+  if (recordedShipping && shippingLines.length > 1) return skipped('two_shipping_lines')
+
+  const coded = coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !virtual(coupon))
   const codes = coded.map((coupon) => coupon.code)
   const shipTo = addressOf(order.shipping as AddressFields) ?? addressOf(order.billing as AddressFields)
   const identity = identityOf(order)
@@ -419,13 +529,47 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     pricedAt,
   }
   const settled: Partial<QuoteFacts> = { baseCurrency: BASE_CURRENCY, fx, businessId: identity.businessId, vatRounding: vatRoundingOf(order) }
-  if (mode === 'live') return { input, overrides: settled, skip: null }
+  const country = shipTo ? destinationCountry(shipTo.country) : null
+  const dutyFees = (order.fee_lines ?? []).filter(isDutyFee).filter((fee) => !['duty_flat', 'uhf'].includes(kindOf(fee)))
+
+  /** The shipping and duty taken from the order, where asked for: the same in every mode. */
+  const fromOrder = (): Partial<QuoteFacts> => {
+    const dutyTotal = sum(dutyFees.map((fee) => fee.total))
+    // With the order's own duty fee, the handling fee is inside it: none of ours beside it.
+    const fees = catalogue.settings.euFeeConfig ?? {}
+    const euFeeConfig = dutyFees.length > 0
+      ? { ...fees, uhfEnabled: false, dutyFeeLineTaxable: dutyFees.some((fee) => amount((fee as { total_tax?: string }).total_tax ?? '0').gt(0)) }
+      : fees
+    return {
+      ...(recordedShipping && {
+        shipping: option ? { ok: true as const, value: [option] } : NOT_REQUESTED,
+        ...(catalogue.settings.freeShipping && { freeShipping }),
+      }),
+      ...(recordedDuty && {
+        duty: { ok: true as const, value: { state: dutyTotal.gt(0) ? 'usable' as const : 'none' as const, duty: toMoney(dutyTotal), salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: order.currency } },
+        euFeeConfig,
+        dutyConfig: { includeHandling: false, transportMode: 'postal' as const, preferentialRates: false, exportCountry: 'GB', ...catalogue.settings.dutyConfig, ddpCountries: dutyFees.length > 0 && country ? [country] : [] },
+      }),
+    }
+  }
+  const live: WcOrderFacts = { input, overrides: { ...settled, ...fromOrder() }, skip: null }
+  const legacyDuty = recordedDuty && dutyFees.some((fee) => kindOf(fee) === '')
+  // In live mode the rest is gathered. Only an older duty line still needs the order's facts, to be judged.
+  if (mode === 'live' && !legacyDuty) return live
+
+  if (computed) {
+    const ids = new Set(liveRules(catalogue.ruleRows).map((row) => String(row.id)))
+    const renamed = coupons.some((coupon) => virtual(coupon) && !labels.has(normaliseWcCouponCode(coupon.code)))
+    const gone = lines.some((line) => line.record?.saved.gt(0) && (line.record.priceRules.length === 0 || line.record.priceRules.some((id) => !ids.has(id))))
+    if (renamed || gone) return skipped('rule_missing')
+    if (coded.some((coupon) => !coupon.credit && !Object.hasOwn(catalogue.coupons, bare(coupon.code)))) return skipped('coupon_missing')
+  }
 
   const products: ProductFact[] = []
-  const ruleCoupon = coupons.some((coupon) => labels.has(normaliseWcCouponCode(coupon.code)))
+  const ruleCoupon = coupons.some(virtual)
   for (const priced of lines) {
     const product = productAtOrder(priced, catalogue, fx, Date.parse(pricedAt), ruleCoupon)
-    if (!product) return skipped('unsupported_line')
+    if (!product) return skipped('unpriced_line')
     products.push(product)
   }
   // A rule can name the parent of a variant by its SKU.
@@ -434,22 +578,11 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     if (parent) products.push(parent.fact)
   }
 
-  const country = shipTo ? destinationCountry(shipTo.country) : null
   const { rules, roles } = rolesOf(order, catalogue, recordedDiscounts ? { ok: true, rules: [] } : rulesOf(catalogue, pricedAt))
-  const found = couponFacts(codes, catalogue)
+  // Store credit is payment: the order's own line is enough to apply it where the shop's row no longer says so.
+  const found = couponFacts(codes, catalogue).map((fact, i) => (coded[i]!.credit && !(fact.state === 'found' && fact.kind === 'store_credit') ? neutral(i, fact, true) : fact))
   const credits = creditsOf(order)
-  const dutyFees = (order.fee_lines ?? []).filter(isDutyFee).filter((fee) => !['duty_flat', 'uhf'].includes(String(meta(fee.meta_data as Meta, '_wclc_fee_kind') ?? '')))
-  const dutyTotal = sum(dutyFees.map((fee) => fee.total))
   const thresholdFx = thresholdFxOf(order, country, catalogue.settings)
-  // With the order's own duty fee, the handling fee is inside it: none of ours beside it.
-  const fees = catalogue.settings.euFeeConfig ?? {}
-  const euFeeConfig = recordedDuty && dutyFees.length > 0
-    ? { ...fees, uhfEnabled: false, dutyFeeLineTaxable: dutyFees.some((fee) => amount((fee as { total_tax?: string }).total_tax ?? '0').gt(0)) }
-    : fees
-  const dutyConfig = recordedDuty
-    ? { includeHandling: false, transportMode: 'postal' as const, preferentialRates: false, exportCountry: 'GB', ...catalogue.settings.dutyConfig, ddpCountries: dutyFees.length > 0 && country ? [country] : [] }
-    : catalogue.settings.dutyConfig
-
   const overrides: Partial<QuoteFacts> = {
     ...settled,
     products,
@@ -460,17 +593,18 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     taxRates: catalogue.taxRates,
     ...(thresholdFx && { thresholdFx }),
     freeShipping,
-    shipping: recordedShipping ? (option ? { ok: true, value: [option] } : NOT_REQUESTED) : NOT_RECORDED,
-    duty: recordedDuty
-      ? { ok: true, value: { state: dutyTotal.gt(0) ? 'usable' : 'none', duty: toMoney(dutyTotal), salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: order.currency } }
-      : NOT_RECORDED,
+    shipping: NOT_RECORDED,
+    duty: NOT_RECORDED,
+    euFeeConfig: catalogue.settings.euFeeConfig ?? {},
+    ...(catalogue.settings.dutyConfig && { dutyConfig: catalogue.settings.dutyConfig }),
+    ...fromOrder(),
     balances: credits.length > 0
       ? { ok: true, value: coded.flatMap((coupon, index) => credits.filter((credit) => credit.index === coupon.position).map((credit) => ({ index, balance: toMoney(credit.used), currency: order.currency }))) }
       : NOT_REQUESTED,
-    euFeeConfig,
-    ...(dutyConfig && { dutyConfig }),
   }
-  return { input, overrides, skip: null }
+  // An older duty line cannot be told from the flat duty the engine charges under the low-value scheme.
+  if (legacyDuty && runSteps(input, overrides, applyTaxTreatment).treatment?.scheme === 'eu_ioss') return skipped('legacy_duty')
+  return mode === 'live' ? live : { input, overrides, skip: null }
 }
 
 // --- Replay reaches nothing ---

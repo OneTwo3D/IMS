@@ -2609,12 +2609,17 @@ Two commands, both read-only against the store:
 #    WOO_URL=https://... WOO_CONSUMER_KEY=ck_... WOO_CONSUMER_SECRET=cs_... WOO_WEBHOOK_SECRET=... ; --out must be OUTSIDE the checkout.
 #    The webhook secret signs the helper plugin's reads, so the store needs onetwoInventory Helper 1.6.0 or later.
 npm run record:woo-store -- --env-file <file> --out <recording.json>
+# For the cart replay, chosen past orders instead: add --orders <ids.txt> (one shop order id per line).
 
 # 2. Replay (as the account that owns the checkout, NOT root; the recording must be readable by that account, mode 600).
 npm run rehearse:woo-import -- --recorded <recording.json> [--accounting xero] [--tax-map <file>] [--vat-settings <file>]
 ```
 
-The recorder pages the open orders exactly as the import does (`status=processing,pending,on-hold`, 100 per page) until the first EMPTY page, and records that page too, so the store's answer to a page past the last is on file. It also reads each product and variation the order lines name (and a variation's parent), the store's tax-rate table and, for the cart engine's replay (see [WooCommerce integration](woocommerce.md#recording-for-the-cart-replay-schema-2)), the coupons the orders used, the discount rules, the catalogue structure and the customers' roles. A failed read of any of the last four ends the run with no file. It contains no write: the only HTTP method in it is GET, nothing is registered with the store, and nothing is sent to Mintsoft or the accounting system. Credentials are never printed; it reports status codes and counts only.
+The recorder pages the open orders exactly as the import does (`status=processing,pending,on-hold`, 100 per page) until the first EMPTY page, and records that page too, so the store's answer to a page past the last is on file. It also reads each product and variation the order lines name (and a variation's parent), the store's tax-rate table and, for the cart engine's replay (see [WooCommerce integration](woocommerce.md#recording-for-the-cart-replay-schema-2)), the coupons the orders used, the discount rules, the catalogue structure and the customers' roles. Any failed read ends the run with no file; a product or variation the store answers 404 for is recorded as deleted, and the replay skips its orders.
+
+With `--orders <file>` it asks for exactly those orders (`orders?include=`, in batches of 100, all statuses) instead of paging by status; an id that does not come back ends the run and is listed. Beside the recording it writes `<out>.order-ids.json`, which maps the recording's order numbers to the shop's. **That file names real orders: it is private.** Like the recording it is mode 600 and never inside the checkout; do not copy or share it with the recording.
+
+A recording holds the shop's prices and discount rules. Keep it, and any replay case made from it, outside the repository. It contains no write: the only HTTP method in it is GET, nothing is registered with the store, and nothing is sent to Mintsoft or the accounting system. Credentials are never printed; it reports status codes and counts only.
 
 **Personal data is replaced before anything is written** (`lib/ops/woo-recording.ts`). A value is kept only when it comes from a fixed list or has a strict shape (money, a date, a currency or country code, a short identifier, a SKU); everything else is replaced or emptied.
 
