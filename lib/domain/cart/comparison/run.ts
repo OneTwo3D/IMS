@@ -11,7 +11,7 @@ import { ENGINE_VERSION, type Quote, type QuoteFacts, type QuoteInput } from '..
 import { classify, type ChangeEvidence, type ComparisonCause, type ComparisonSkip, type ComparisonStatus, type PartDiff } from './classify'
 import { allEqual, channelSkip, comparePartsOf, madeByStaff, storedTotalSkip, wooTreatmentOf } from './compare'
 import {
-  BASE_CURRENCY, discountSourcesOf, identityOf, instantOf, legacyDutySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
+  BASE_CURRENCY, discountSourcesOf, identityOf, instantOf, legacyDutySkip, orderOnlySkip, quoteInputFromWcOrder, settledDeps, shipToOf, shippingLinesOf, wooPartsOf,
   type DiscountSources, type ReplayCatalogue, type ReplayMode, type WcOrderFacts, type WooParts,
 } from './from-wc-order'
 import { regionOf, type Region } from './region'
@@ -520,12 +520,12 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
   const regions = options.kind === 'REPLAY' ? options.selection?.regions ?? [] : []
   if (regions.length > 0 && !regions.includes(regionOfOrder(order))) return 'out_of_region'
 
-  // An eBay order is skipped whatever the shop's catalogue says, so it is not read.
-  const channel = channelSkip(order.created_via)
+  // What the order shows by itself (an eBay order, a cancelled one, a blank amount) is skipped whatever the shop's catalogue says, so it is not read.
+  const early = channelSkip(order.created_via) ?? orderOnlySkip(order)
   let judged: Judged
   let catalogue: ReplayCatalogue | null = null
   let limitedTaxRates = 0
-  if (channel) judged = skipped(channel)
+  if (early) judged = skipped(early)
   else {
     seen.step = 'catalogue'
     const shop = await fromShop(() => ports.catalogue(order))

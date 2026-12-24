@@ -29,7 +29,7 @@ import { shopOrderGet, shopProductGet, type ShopOrderRead, type ShopProductRead 
 /** The shop as the run reads it, GET requests only. */
 export type ShopReads = {
   /** The reads of the collections a `WooGetPort` allows: coupons, VAT rates, store credit. */
-  port: WooGetPort
+  openPort: () => WooGetPort
   order: (externalOrderId: string) => Promise<ShopOrderRead>
   product: (productId: number, variationId: number) => Promise<ShopProductRead>
   catalogue: QuoteDeps['catalogue']
@@ -57,7 +57,7 @@ async function connectedShop(): Promise<ShopReads> {
   const creds = await readShadowWcCredentials()
   if (!creds.ok) throw new Error(creds.code)
   return {
-    port: createStoredWooPort(),
+    openPort: () => createStoredWooPort(),
     order: (externalOrderId) => shopOrderGet(creds, externalOrderId),
     product: (productId, variationId) => shopProductGet(creds, productId, variationId),
     catalogue: wooCatalogueSource(),
@@ -82,6 +82,22 @@ function shared<T>(read: () => Promise<T>, good: (value: T) => boolean = () => t
 }
 
 const isOk = (value: { ok: boolean }) => value.ok
+
+/**
+ * A port holds its first read of the credentials, a failed one too. After an answer that is not ok the next call gets a new port, so that one
+ * failed read does not stand for the rest of the run.
+ */
+function renewing(open: () => WooGetPort): WooGetPort {
+  let held: WooGetPort | undefined
+  return {
+    get: async (collection, params) => {
+      const port = (held ??= open())
+      const page = await port.get(collection, params)
+      if (!page.ok && held === port) held = undefined
+      return page
+    },
+  }
+}
 
 /** A state, postcode or city limit: the engine's rates have no region, so such a rate is left out and counted. */
 const limited = (rate: Record<string, unknown>) =>
@@ -123,7 +139,10 @@ class NotRead extends Error {
 export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
   const client = deps.client ?? db
   const configured = deps.configured ?? (async (key: string) => Boolean(await getSettingValue(key)))
-  const shop = shared(deps.shop ?? connectedShop)
+  const shop = shared(async () => {
+    const reads = await (deps.shop ?? connectedShop)()
+    return { ...reads, port: renewing(reads.openPort) }
+  })
   const catalogue = shared(async () => (await shop()).catalogue(), isOk)
   const ruleRows = shared(async () => (await shop()).ruleRows(), isOk)
   const taxes = shared(async () => readTaxes((await shop()).port), isOk)
@@ -150,7 +169,7 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     if (!rates.ok) throw new NotRead('taxes_unreadable')
     const { productIdByExternal, categoryIdByExternal, brandIdByExternal, sellableProductIds } = read.value.maps
 
-    const lines = order.line_items.map((line) => ({ productId: Number(line.product_id) || 0, variationId: Number(line.variation_id) || 0 }))
+    const lines = (order.line_items ?? []).map((line) => ({ productId: Number(line.product_id) || 0, variationId: Number(line.variation_id) || 0 }))
       .filter((line) => line.productId > 0)
     const ids = [...new Set(lines.flatMap((line) => productIdByExternal.get(String(line.variationId || line.productId)) ?? []))]
     const facts = new Map((await readProducts(client, ids)).map((fact) => [fact.productId, fact]))

@@ -57,12 +57,13 @@ export type ShopProduct = { regular: string | null; sale: string | null; saleFro
 export type ShopProductRead = { ok: true; product: ShopProduct | null } | { ok: false; code: string }
 
 const PRODUCT_FIELDS = 'id,virtual,regular_price,sale_price,date_on_sale_from_gmt,date_on_sale_to_gmt'
-const GONE: ReadonlySet<string> = new Set(['woocommerce_rest_product_invalid_id', 'woocommerce_rest_product_variation_invalid_id', 'woocommerce_rest_invalid_id', 'rest_post_invalid_id'])
+/** The shop's codes for a product and for a variation it does not have. A generic code does not say which id it means. */
+const GONE: ReadonlySet<string> = new Set(['woocommerce_rest_product_invalid_id', 'woocommerce_rest_product_variation_invalid_id'])
 const PRICE_RE = /^\d+(\.\d+)?$/
 
-/** Nothing stored is null, never ''; anything else that is no plain amount is refused. */
-const price = (value: unknown): string | null | undefined => (value === '' || value === null || value === undefined ? null : typeof value === 'string' && PRICE_RE.test(value) ? value : undefined)
-const dated = (value: unknown) => (typeof value === 'string' && value !== '' ? value : null)
+/** Both return undefined where the field is absent or of another kind: the answer is then refused, never read as a default. */
+const price = (value: unknown): string | null | undefined => (value === '' || value === null ? null : typeof value === 'string' && PRICE_RE.test(value) ? value : undefined)
+const dated = (value: unknown): string | null | undefined => (value === null ? null : typeof value === 'string' && value !== '' ? value : undefined)
 
 export async function shopProductGet(creds: ShopCredentials, productId: number, variationId: number, fetchImpl: Fetch = connectorFetch): Promise<ShopProductRead> {
   if (![productId, variationId].every((id) => Number.isSafeInteger(id) && id >= 0) || productId === 0) return { ok: false, code: 'bad_external_id' }
@@ -71,6 +72,10 @@ export async function shopProductGet(creds: ShopCredentials, productId: number, 
   if (!answer.ok) return answer.status === 404 && GONE.has(answer.code) ? { ok: true, product: null } : { ok: false, code: answer.code }
   const body = record(answer.body)
   const [regular, sale] = [price(body?.regular_price), price(body?.sale_price)]
-  if (!body || String(body.id) !== String(variationId || productId) || regular === undefined || sale === undefined) return { ok: false, code: 'bad_product' }
-  return { ok: true, product: { regular, sale, saleFrom: dated(body.date_on_sale_from_gmt), saleTo: dated(body.date_on_sale_to_gmt), virtual: body.virtual === true } }
+  const [saleFrom, saleTo] = [dated(body?.date_on_sale_from_gmt), dated(body?.date_on_sale_to_gmt)]
+  const virtual = body?.virtual
+  if (!body || String(body.id) !== String(variationId || productId) || regular === undefined || sale === undefined || saleFrom === undefined || saleTo === undefined || typeof virtual !== 'boolean') {
+    return { ok: false, code: 'bad_product' }
+  }
+  return { ok: true, product: { regular, sale, saleFrom, saleTo, virtual } }
 }

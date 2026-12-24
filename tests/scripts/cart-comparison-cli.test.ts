@@ -76,3 +76,11 @@ test('the Dutify calls left are the stored budget less the calls counted today',
   assert.deepEqual(await dutyCallsLeft(NOW, client({ 'cart_duty_calls:2026-12-28': '99' })), { left: 0, budget: 25 })
   assert.deepEqual(await dutyCallsLeft(NOW, client({ cart_duty_daily_call_budget: 'many' })), { left: 0, budget: 0 })
 })
+
+test('--regions with no region in it is refused and names the regions, not taken as all of them', async () => {
+  for (const regions of ['', ',', ' , ']) {
+    const { code, err, calls } = await cli(['--replay', '--from', '2026-11-01', '--to', '2026-11-30', '--regions', regions])
+    assert.deepEqual([code, calls.ports], [3, 0], JSON.stringify(regions))
+    assert.match(err, /--regions names no region\. Allowed: GB, EU_PRIVATE/)
+  }
+})

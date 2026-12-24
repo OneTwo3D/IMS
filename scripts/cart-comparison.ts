@@ -19,7 +19,7 @@ import { MAX_ORDERS_PER_RUN, runCartComparison, type ComparisonKind, type Compar
 
 const USAGE = 'Usage: npm run cart:compare -- --live [--max <n>]\n'
   + '       npm run cart:compare -- --replay --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--regions <list>] [--max <n>]\n'
-  + `<n> is 1 to ${MAX_ORDERS_PER_RUN}. Regions, separated by commas (none: all): GB, EU_PRIVATE, EU_BUSINESS, US, CH, NO, OTHER.`
+  + `<n> is 1 to ${MAX_ORDERS_PER_RUN}. Regions, separated by commas (without --regions: all): GB, EU_PRIVATE, EU_BUSINESS, US, CH, NO, OTHER.`
 const REGIONS: readonly Region[] = ['GB', 'EU_PRIVATE', 'US', 'EU_BUSINESS', 'CH', 'NO', 'OTHER']
 const DEFAULT_DUTY_BUDGET = 25
 
@@ -32,7 +32,8 @@ function dayOf(text: string | undefined): Date | null {
   return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === text ? day : null
 }
 
-function parseArguments(argv: readonly string[]): Arguments | null {
+/** `refused`: what to say beside the usage. */
+function parseArguments(argv: readonly string[]): Arguments | { refused: string } | null {
   const values: Record<string, string> = {}
   const flags: ComparisonKind[] = []
   for (let i = 0; i < argv.length; i++) {
@@ -49,6 +50,7 @@ function parseArguments(argv: readonly string[]): Arguments | null {
   const [from, to] = [dayOf(values['--from']), dayOf(values['--to'])]
   if (!from || !to || from > to) return null
   const regions = (values['--regions'] ?? '').split(',').map((region) => region.trim()).filter(Boolean)
+  if (Object.hasOwn(values, '--regions') && regions.length === 0) return { refused: `--regions names no region. Allowed: ${REGIONS.join(', ')}.` }
   if (!regions.every((region): region is Region => (REGIONS as readonly string[]).includes(region))) return null
   return { kind, max, selection: { from, to: new Date(to.getTime() + 86_400_000 - 1), regions } }
 }
@@ -81,7 +83,8 @@ export async function runCartCompareCli(options: CartCompareCliOptions = {}): Pr
   const stderr = options.stderr ?? console
   const now = options.now ?? new Date()
   const args = parseArguments(options.argv ?? process.argv.slice(2))
-  if (!args) {
+  if (!args || 'refused' in args) {
+    if (args) stderr.error(args.refused)
     stderr.error(USAGE)
     return 3
   }

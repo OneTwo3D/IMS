@@ -216,11 +216,15 @@ export const legacyDutySkip = (order: WcFullOrder, treatment: Pick<TaxTreatment,
 const classify = (order: Order) =>
   classifyWcCouponLines(order.coupon_lines ?? [], order.meta_data, order.fee_lines, { orderCurrency: order.currency, baseCurrency: BASE_CURRENCY })
 
+/** What names each coupon line; no amount is read. */
+const couponRefsOf = (order: Order) =>
+  (order.coupon_lines ?? []).map((line) => ({ code: String((line as { code?: unknown }).code ?? ''), infoId: couponInfoId((line as { meta_data?: unknown }).meta_data) }))
+
 function couponsOf(order: Order) {
   const classified = classify(order).lines
+  const refs = couponRefsOf(order)
   return (order.coupon_lines ?? []).map((line, i) => ({
-    code: String((line as { code?: unknown }).code ?? ''),
-    infoId: couponInfoId((line as { meta_data?: unknown }).meta_data),
+    ...refs[i]!,
     gross: sum([(line as { discount?: string }).discount ?? '0', (line as { discount_tax?: string }).discount_tax ?? '0']),
     discount: amount((line as { discount?: string }).discount ?? '0'),
     credit: classified[i]!.kind === 'STORE_CREDIT',
@@ -524,18 +528,18 @@ function hasBlankAmount(order: Order): boolean {
 type OrderCoupon = ReturnType<typeof couponsOf>[number]
 
 /** Whether a coupon line is a rule's own coupon, told by its record or else by the rule's cart label. */
-const ruleCouponIn = (labels: Set<string>) => (coupon: OrderCoupon) =>
+const ruleCouponIn = (labels: Set<string>) => (coupon: Pick<OrderCoupon, 'code' | 'infoId'>) =>
   coupon.infoId === 0 || (coupon.infoId === null && labels.has(normaliseWcCouponCode(coupon.code)))
 
 const isAfter = (instant: string | null, since: string) => instant !== null && Date.parse(instant) > Date.parse(since)
 
 /** The coupons the order's customer entered, in the order of the quote's codes; `position` is the coupon line's. */
-const codedCoupons = (coupons: OrderCoupon[], virtual: (coupon: OrderCoupon) => boolean) =>
+const codedCoupons = <T extends Pick<OrderCoupon, 'code' | 'infoId'>>(coupons: T[], virtual: (coupon: T) => boolean) =>
   coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !virtual(coupon))
 
 /** The codes of the order a customer entered, as they are priced: no coupon a discount rule made. Held in memory only. */
 export const orderCouponCodes = (order: Order, ruleRows: ReplayCatalogue['ruleRows']): string[] =>
-  codedCoupons(couponsOf(order), ruleCouponIn(ruleLabels(liveRules(ruleRows)))).map((coupon) => coupon.code)
+  codedCoupons(couponRefsOf(order), ruleCouponIn(ruleLabels(liveRules(ruleRows)))).map((coupon) => coupon.code)
 
 function couponChangedSince(catalogue: ReplayCatalogue, code: string, since: string): boolean {
   const modified = Object.hasOwn(catalogue.coupons, couponKeyOf(code)) ? catalogue.coupons[couponKeyOf(code)]!.date_modified_gmt : null
@@ -578,14 +582,20 @@ export function discountSourcesOf(order: WcFullOrder, catalogue: ReplayCatalogue
 
 const EMPTY_INPUT: QuoteInput = { lines: [], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null, shipTo: null, billTo: null, currency: BASE_CURRENCY, codes: [], shippingOptionId: null, pricedAt: '' }
 
+/** The skips the order shows by itself, without anything of the shop; `quoteInputFromWcOrder` judges these first. */
+export function orderOnlySkip(order: WcFullOrder): 'cancelled' | 'failed' | 'no_lines' | 'unreadable_date' | 'blank_amount' | null {
+  if (order.status === 'cancelled') return 'cancelled'
+  if (order.status === 'failed') return 'failed'
+  if ((order.line_items ?? []).length === 0) return 'no_lines'
+  if (Number.isNaN(Date.parse(instantOf(order)))) return 'unreadable_date'
+  return hasBlankAmount(order) ? 'blank_amount' : null
+}
+
 export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatalogue, mode: ReplayMode, options: ReplayOptions = {}): WcOrderFacts {
   const pricedAt = instantOf(order)
   const skipped = (skip: NonNullable<WcOrderFacts['skip']>): WcOrderFacts => ({ input: { ...EMPTY_INPUT, currency: order.currency, pricedAt }, overrides: {}, skip, marks: [] })
-  if (order.status === 'cancelled') return skipped('cancelled')
-  if (order.status === 'failed') return skipped('failed')
-  if ((order.line_items ?? []).length === 0) return skipped('no_lines')
-  if (Number.isNaN(Date.parse(pricedAt))) return skipped('unreadable_date')
-  if (hasBlankAmount(order)) return skipped('blank_amount')
+  const own = orderOnlySkip(order)
+  if (own) return skipped(own)
   const lines = linesOf(order, catalogue)
   if (typeof lines === 'string') return skipped(lines)
   if ((order.fee_lines ?? []).some((fee) => feeKindOf(fee) !== '' && !RECORDED_FEE_KINDS.includes(feeKindOf(fee)))) return skipped('unknown_fee_kind')

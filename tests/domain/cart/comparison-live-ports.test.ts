@@ -6,6 +6,7 @@ import { comparisonLivePorts, type LivePortsDeps, type ShopReads } from '@/lib/d
 import { runCartComparison, type ComparisonRow } from '@/lib/domain/cart/comparison/run'
 import { fixedDuty, fixedShipping } from '@/lib/domain/cart/providers/test-providers'
 import { liveQuoteDeps } from '@/lib/domain/cart/quote/live-deps'
+import { createWooGetPort } from '@/lib/reconciliation-pack/woo-transport'
 import type { WooCatalogue } from '@/lib/domain/cart/providers/woo-catalogue'
 import { Prisma } from '../../../app/generated/prisma/client'
 
@@ -44,7 +45,7 @@ function fakeShop(over: Partial<ShopReads> = {}, taxes: unknown[] = [{ id: 1, co
   const calls: Calls = {}
   const count = (name: string) => { calls[name] = (calls[name] ?? 0) + 1 }
   const shop: ShopReads = {
-    port: { get: async (route: string) => { count(route); return { ok: true, status: 200, total: null, totalPages: null, body: route === 'taxes' ? taxes : [COUPON] } } },
+    openPort: () => ({ get: async (route: string) => { count(route); return { ok: true, status: 200, total: null, totalPages: null, body: route === 'taxes' ? taxes : [COUPON] } } }),
     order: async () => { count('order'); return { ok: false, code: 'not_found' } },
     product: async (productId, variationId) => { count(`product ${productId}/${variationId}`); return { ok: true, product: { regular: '100', sale: null, saleFrom: null, saleTo: null, virtual: false } } },
     catalogue: async () => { count('catalogue'); return { ok: true, value: catalogue } },
@@ -102,10 +103,10 @@ test('a product or a customer the shop does not have is said to be gone, never a
 
 test('anything that cannot be read makes the catalogue not ok', async () => {
   const no = async () => ({ ok: false as const, code: 'unreachable' as const })
-  const unreadablePort = (route: string) => ({ get: async (asked: string) => (asked === route ? { ok: false as const } : { ok: true as const, status: 200, total: null, totalPages: null, body: [] }) })
+  const unreadablePort = (route: string) => () => ({ get: async (asked: string) => (asked === route ? { ok: false as const } : { ok: true as const, status: 200, total: null, totalPages: null, body: [] }) })
   const cases: [string, Partial<ShopReads>][] = [
     ['catalogue', { catalogue: no }], ['rules', { ruleRows: no }], ['product', { product: no }], ['roles', { roles: no }],
-    ['taxes', { port: unreadablePort('taxes') }], ['coupons', { port: unreadablePort('coupons') }],
+    ['taxes', { openPort: unreadablePort('taxes') }], ['coupons', { openPort: unreadablePort('coupons') }],
   ]
   for (const [name, over] of cases) {
     const answer = await portsOf(fakeShop(over).shop).catalogue(order({ customer_id: 7, coupon_lines: [{ code: 'ten', discount: '0', discount_tax: '0' }] }))
@@ -132,7 +133,7 @@ test('the whole-shop reads are made once per run, shared with the live sources, 
 
 test('the live sources count against the daily budget and their coupons throw where the shop cannot be read', async () => {
   const seen: unknown[] = []
-  const shop = fakeShop({ port: { get: async () => ({ ok: false }) } })
+  const shop = fakeShop({ openPort: () => ({ get: async () => ({ ok: false }) }) })
   const ports = portsOf(shop.shop, { liveDeps: (options, seams) => { seen.push(options); return liveQuoteDeps(options, seams) } })
   const deps = await ports.liveDeps()
   assert.deepEqual(seen, [{ useDailyBudget: true }])
@@ -171,4 +172,110 @@ test('a run over these ports, with stand-in providers, matches the order', async
   const summary = await runCartComparison(ports, { kind: 'LIVE', maxOrders: 5, now: new Date('2026-12-28T00:00:00Z') })
   assert.deepEqual([summary.matched, summary.errors, summary.notCompared], [1, 0, 0], JSON.stringify([summary, rows[0]?.parts]))
   assert.deepEqual([rows[0]!.status, rows[0]!.cause], ['MATCH', null])
+})
+
+/** A LIVE queue of these orders over the live ports; the order read answers by external id. */
+async function queue(orders: WcFullOrder[], over: Partial<ShopReads> = {}) {
+  const shop = fakeShop({ order: async (id) => ({ ok: true, order: orders[Number(id)]! }), ...over })
+  const rows: ComparisonRow[] = []
+  const summary = await runCartComparison({
+    ...portsOf(shop.shop),
+    startLiveComparison: async () => true, recordPriceObservations: async () => {}, pricesInForce: async () => new Map(), imsSurcharges: async () => ({}),
+    imsFxRate: async () => null, tradeRoles: async () => [], olderOrders: async () => [],
+    pendingOrders: async () => orders.map((_, i) => ({ salesOrderId: `so-${i}`, externalOrderId: String(i), orderCreatedAt: '2026-12-27T10:00:00.000Z' })),
+    save: async (row: ComparisonRow) => { rows.push(row) },
+  }, { kind: 'LIVE', maxOrders: 10, now: new Date('2026-12-28T00:00:00Z') })
+  return { summary, rows, productReads: Object.keys(shop.calls).filter((name) => name.startsWith('product ')), calls: shop.calls }
+}
+const blank = () => order({ coupon_lines: [{ code: 'ten', discount: '', discount_tax: '0' }] })
+
+test('four orders with a blank coupon amount are four skips, and no product is read for them', async () => {
+  const run = await queue([blank(), blank(), blank(), blank()])
+  assert.deepEqual([run.summary.stopped, run.summary.errors, run.summary.skipped], [null, 0, 4], JSON.stringify(run.summary))
+  assert.deepEqual(run.rows.map((row) => [row.status, row.skipReason]), Array(4).fill(['SKIPPED', 'blank_amount']))
+  assert.deepEqual(run.productReads, [])
+})
+
+test('a skip that needs no shop data is judged before the catalogue, whatever the shop answers', async () => {
+  const broken = async () => ({ ok: false as const, code: 'http_500' })
+  const run = await queue([
+    order({ status: 'cancelled' }), order({ status: 'failed' }), order({ line_items: [] }), order({ line_items: undefined }), order({ date_created_gmt: '' }),
+  ], { product: broken })
+  assert.deepEqual([run.summary.stopped, run.summary.errors], [null, 0], JSON.stringify(run.summary))
+  assert.deepEqual(run.rows.map((row) => row.skipReason), ['cancelled', 'failed', 'no_lines', 'no_lines', 'unreadable_date'])
+  assert.deepEqual(run.productReads, [])
+})
+
+test('the catalogue of an order with a blank coupon amount or without lines is built, not thrown', async () => {
+  const ports = portsOf(fakeShop().shop)
+  assert.deepEqual(Object.keys((await built(ports, blank())).value.coupons), ['ten'])
+  assert.deepEqual((await built(ports, order({ line_items: undefined }))).value.products, {})
+})
+
+test('a failed credentials read is not remembered for the next order', async () => {
+  let reads = 0
+  const openPort = () => createWooGetPort({
+    readCredentials: async () => {
+      if (++reads === 1) throw new Error('no connection')
+      return { baseUrl: 'https://shop.example.invalid', key: 'ck', secret: 'cs' }
+    },
+    fetchImpl: (async () => new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })) as never,
+  })
+  const ports = portsOf(fakeShop({ openPort }).shop)
+  assert.deepEqual(await ports.catalogue(order()), { ok: false, code: 'taxes_unreadable' })
+  await built(ports, order())
+  assert.equal(reads, 2)
+})
+
+const goodPage = (body: unknown) => ({ ok: true as const, status: 200, total: null, totalPages: null, body })
+const rate = (id: number) => ({ id, country: 'GB', state: '', rate: '20.0000', name: 'VAT', class: 'standard', compound: false, shipping: true, priority: 1 })
+
+test('a refused or thrown read of the catalogue, rules, VAT rates or a product is asked again', async () => {
+  for (const name of ['catalogue', 'ruleRows', 'taxes', 'product'] as const) {
+    for (const how of ['refused', 'thrown'] as const) {
+      let failures = 1
+      const fails = () => {
+        if (failures <= 0) return false
+        failures--
+        if (how === 'thrown') throw new Error('down')
+        return true
+      }
+      const base = fakeShop().shop
+      const over: Partial<ShopReads> = name === 'taxes'
+        ? { openPort: () => ({ get: async () => (fails() ? { ok: false } : goodPage([rate(1)])) }) }
+        : { [name]: async (...args: never[]) => (fails() ? { ok: false, code: 'timeout' } : (base[name] as (...a: never[]) => unknown)(...args)) }
+      const ports = portsOf(fakeShop(over).shop)
+      const first = await ports.catalogue(order()).then((answer) => answer.ok, () => false)
+      assert.equal(first, false, `${name} ${how}`)
+      assert.equal((await ports.catalogue(order())).ok, true, `${name} ${how}: asked again`)
+    }
+  }
+})
+
+test('a product the shop says is virtual is taken as virtual where the catalogue does not say', async () => {
+  const shop = fakeShop({ product: async () => ({ ok: true, product: { regular: '100', sale: null, saleFrom: null, saleTo: null, virtual: true } }) })
+  const { value } = await built(portsOf(shop.shop), order())
+  assert.deepEqual([value.virtualProductIds, value.products.p1!.fact.virtual], [['p1'], true])
+})
+
+test('every page of VAT rates is read, and more pages than the cap is refused', async () => {
+  const paged = (pageCount: number) => {
+    const asked: string[] = []
+    const openPort = () => ({
+      get: async (route: string, params: Readonly<Record<string, string>>) => {
+        asked.push(`${route} ${params.page}`)
+        const page = Number(params.page)
+        return goodPage(Array.from({ length: page < pageCount ? 100 : 1 }, (_, i) => rate(page * 1000 + i)))
+      },
+    })
+    return { asked, ports: portsOf(fakeShop({ openPort }).shop) }
+  }
+  const three = paged(3)
+  assert.equal((await built(three.ports, order())).value.taxRates.length, 201)
+  assert.deepEqual(three.asked, ['taxes 1', 'taxes 2', 'taxes 3'])
+  const endless = paged(1000)
+  const refused = await endless.ports.catalogue(order())
+  // Not the whole answer: a wrong one holds thousands of rates and the failure text would take minutes to write.
+  assert.equal(refused.ok ? 'ok' : refused.code, 'taxes_unreadable')
+  assert.equal(endless.asked.length, 50)
 })
