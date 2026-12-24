@@ -9,6 +9,7 @@ import { applyCoupons, resolveCoupons } from '../../../lib/domain/cart/quote/ste
 import { applyDiscountRules } from '../../../lib/domain/cart/quote/steps/discount-rules'
 import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
 import { applyShipping, buildShippingRequest } from '../../../lib/domain/cart/quote/steps/shipping'
+import type { DiscountRule } from '../../../lib/domain/cart/rules/types'
 import type { BusinessIdFact, CouponFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
 
@@ -242,7 +243,7 @@ function request(basket: Basket) {
 test('the shipping request carries what the shipping rules read', () => {
   const shipTo = { country: 'GB', postcode: 'CB1 1AA', company: 'Stand-in Ltd' }
   assert.deepEqual(request({ products: [sized, product('B', '5.00')], quantities: [2], coupons: [coupon({ amount: '5.00' })], input: { shipTo } }), {
-    shipTo, currency: 'GBP', customerType: 'private', vatNumberForRates: null, companyName: 'Stand-in Ltd', pricedAt: PRICED_AT,
+    shipTo: { ...shipTo, state: null, city: null, line1: null, line2: null }, currency: 'GBP', customerType: 'private', vatNumberForRates: null, companyName: 'Stand-in Ltd', pricedAt: PRICED_AT,
     lines: [
       {
         productId: 'A', sku: 'SKU-A', quantity: 2, unitPrice: '10.00', net: '16.66', weightKg: '1.2', categoryIds: ['310'], // the product's own, as the shop's shipping plugin sends them
@@ -281,4 +282,91 @@ test('the step changes neither the state nor the facts it was given', () => {
   const before = JSON.stringify([state, input, facts])
   assert.notEqual(applyShipping(state, input, facts).shipping, null)
   assert.equal(JSON.stringify([state, input, facts]), before)
+})
+
+// --- Provider answers the engine cannot use ---
+
+const traced = (result: { trace: { step: number; code: string; detail: Record<string, unknown> }[] }) =>
+  result.trace.filter((t) => t.step === 4).map((t) => [t.code, t.detail])
+
+test('a price with more than 2 decimals, a repeated id and a free shipping id make the answer unreadable', () => {
+  for (const value of [[A, option('B', '0.004')], [option('A', '7.505')], [A, option('A', '7.50')], [A, option('free_shipping:127', '1.00')]]) {
+    const result = quote({ price: '10.00', facts: { shipping: { ok: true, value } }, input: { shippingOptionId: 'A' } })
+    assert.deepEqual(result.reasons, ['shipping_unavailable'], JSON.stringify(value))
+    assert.deepEqual(result.shippingOptions, [])
+    assert.deepEqual(traced(result), [['shipping_provider_unreadable', { why: 'unreadable' }]])
+  }
+})
+
+test('every shipping_unavailable is explained in the trace', () => {
+  const of = (facts: Partial<QuoteFacts>) => traced(quote({ price: '10.00', facts, input: { shippingOptionId: 'A' } }))
+  assert.deepEqual(of({ shipping: { ok: true, value: [] } }), [['shipping_provider_unreadable', { why: 'empty' }]])
+  assert.deepEqual(of({ shipping: undefined }), [['shipping_provider_not_gathered', {}]])
+  assert.deepEqual(of({ freeShipping: { ok: false } }), [['free_shipping_unreadable', { why: 'unreadable' }]])
+  assert.deepEqual(of({ freeShipping: undefined }), [['free_shipping_unreadable', { why: 'not_gathered' }]])
+})
+
+test('the trace holds the provider failure code, or "other" for text that is not a code', () => {
+  for (const [code, traceCode] of [['calcurates_500', 'calcurates_500'], ['Basket of Ann <ann@example.com>', 'other'], ['', 'other']]) {
+    const result = quote({ price: '10.00', facts: { shipping: { ok: false, reason: 'error', code: code! } } })
+    assert.deepEqual(traced(result), [['shipping_provider_failed', { reason: 'error', code: traceCode }]])
+  }
+})
+
+test('the request carries the named address fields, the normalised country and no blank company', () => {
+  const shipTo = { country: 'uk', postcode: 'CB1 1AA', company: '  ', name: 'Somebody' }
+  const sent = request({ products: [sized], input: { shipTo } })!
+  assert.deepEqual(sent.shipTo, { country: 'GB', state: null, postcode: 'CB1 1AA', city: null, line1: null, line2: null, company: null })
+  assert.equal(sent.companyName, null)
+  const greek = request({ products: [sized], input: { shipTo: { country: 'EL', state: 'I', city: 'Athens', line1: '1 Road', line2: 'Flat 2', company: null } } })!
+  assert.deepEqual(greek.shipTo, { country: 'GR', state: 'I', postcode: null, city: 'Athens', line1: '1 Road', line2: 'Flat 2', company: null })
+  assert.equal(greek.companyName, null)
+})
+
+test('cart-coupon and price-change rules count in the free shipping subtotals', () => {
+  const rule = (applyAs: 'price' | 'cart_coupon'): DiscountRule => ({
+    id: '1', priority: 1, exclusive: false, filters: [{ kind: 'all_products' }], conditions: [], modifiedAt: null, dateFrom: null, dateTo: null,
+    applyAs, type: 'simple', adjustment: { type: 'percentage', value: '20' },
+  })
+  const run = (applyAs: 'price' | 'cart_coupon', ignoreDiscounts: boolean) =>
+    offered({ price: '30.00', methods: [{ ...uk, ignoreDiscounts }], facts: { rules: { ok: true, rules: [rule(applyAs)] } } })
+  // 30.00 is 36.00 including VAT; 20% off is 28.80. A price change counts in both figures, a cart coupon only after discounts.
+  assert.deepEqual(run('price', true), [])
+  assert.deepEqual(run('price', false), [])
+  assert.deepEqual(run('cart_coupon', true), ['free_shipping:127'])
+  assert.deepEqual(run('cart_coupon', false), [])
+})
+
+test('per_line rounds the tax of each line in the free shipping comparison', () => {
+  // 8.331 x 1.2 = 9.9972 a line: three are 29.99 unrounded, 30.00 when each line's tax (1.6662 -> 1.67) is rounded first.
+  const basket: Basket = { products: [product('A', '8.34'), product('B', '8.34'), product('C', '8.34')], methods: [uk] }
+  const lines = (vatRounding: 'at_subtotal' | 'per_line') => {
+    const { input, facts } = setup({ ...basket, facts: { vatRounding } })
+    const state = [applyLines, resolveCoupons, applyDiscountRules, applyCoupons].reduce((s, step) => step(s, input, facts), emptyState())
+    const priced = { ...state, lines: state.lines.map((l) => ({ ...l, unitPrice: '8.331', net: '8.331' })) }
+    return applyShipping(priced, input, facts).shippingOptions.map((o) => o.id).filter((id) => id.startsWith('free'))
+  }
+  assert.deepEqual(lines('at_subtotal'), [])
+  assert.deepEqual(lines('per_line'), ['free_shipping:127'])
+})
+
+test('step 4 reads country aliases', () => {
+  assert.deepEqual(offered({ input: { shipTo: { country: 'UK' } } }), ['free_shipping:127'])
+  assert.deepEqual(offered({ price: '100.00', methods: [{ ...uk, countries: ['GR'] }], input: { shipTo: { country: 'el' } } }), ['free_shipping:127'])
+})
+
+test('without an exchange rate step 4 offers no free option and builds no request', () => {
+  const { input, facts } = setup({})
+  const priced = [applyLines, resolveCoupons, applyDiscountRules, applyCoupons].reduce((s, step) => step(s, input, facts), emptyState())
+  const eur = { ...input, currency: 'EUR' }
+  const state = applyShipping(priced, eur, facts)
+  assert.deepEqual(state.reasons, ['no_exchange_rate', 'shipping_not_chosen'])
+  assert.deepEqual(state.shippingOptions.map((o) => o.id), ['A', 'B'])
+  assert.ok(state.trace.some((t) => t.step === 4 && t.code === 'free_shipping_no_rate'))
+  assert.equal(buildShippingRequest({ ...priced, reasons: ['no_exchange_rate'] }, input, facts), null)
+})
+
+test('an unknown country with every line refused gives both reasons', () => {
+  const result = quote({ products: [product('A', '10.00', { sellable: false })], input: { shipTo: { country: 'ZZ' } } })
+  assert.deepEqual(result.reasons, ['no_address', 'product_unavailable'])
 })

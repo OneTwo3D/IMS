@@ -20,6 +20,7 @@ import type { Money, QuoteFacts, QuoteInput, QuoteLine, QuoteState } from './typ
 export function acceptedBusinessId(facts: QuoteFacts): { kind: 'eori' | 'vat_number'; value: string } | null {
   const fact = facts.businessId
   if (fact?.state !== 'valid' && fact?.state !== 'unverified') return null
+  if (fact.state === 'unverified' && fact.identifier.kind !== 'eori') return null // only an EORI is accepted unchecked, whatever the data says
   return fact.identifier.value.trim() ? fact.identifier : null
 }
 

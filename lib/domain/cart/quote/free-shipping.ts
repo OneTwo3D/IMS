@@ -1,4 +1,5 @@
 import { normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
+import { isAssignedIsoAlpha2 } from '@/lib/iso-3166-1-alpha2'
 import type { ShippingOption } from '../providers/types'
 import { destinationCountry } from './destination'
 import { requireDecimal } from './money'
@@ -42,7 +43,7 @@ function hasKeys(value: unknown, keys: string[]): value is Record<string, unknow
 
 const isText = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
 
-const isCountry = (value: unknown) => typeof value === 'string' && /^[A-Z]{2}$/.test(value) && normaliseDestination(value) === value // not 'UK' or 'EL', which would match nothing
+const isCountry = (value: unknown) => typeof value === 'string' && isAssignedIsoAlpha2(value) && normaliseDestination(value) === value // not 'UK' or 'EL', which would match nothing
 
 function isMethod(value: unknown): value is FreeShippingMethod {
   if (!hasKeys(value, FIELDS)) return false

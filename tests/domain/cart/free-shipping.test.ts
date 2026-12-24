@@ -82,3 +82,9 @@ test('which subtotal is compared, and in which currency', () => {
 test('an unreadable setting offers nothing: the caller must look at it', () => {
   assert.equal(freeShippingOption({ ok: false }, { ...basket, couponGrants: true }), null)
 })
+
+test('a country that is no known code refuses the setting', () => {
+  const method = { id: 'free_shipping:1', labels: { en: 'a', de: 'b', fr: 'c', es: 'd' }, courierKey: null, countries: ['ZZ'], requires: 'none', minAmount: null, ignoreDiscounts: true }
+  assert.deepEqual(parseFreeShippingMethods(JSON.stringify([method])), { ok: false })
+  assert.equal(parseFreeShippingMethods(JSON.stringify([{ ...method, countries: ['XK'] }])).ok, true)
+})

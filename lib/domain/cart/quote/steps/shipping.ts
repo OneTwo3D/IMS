@@ -10,39 +10,48 @@ import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteSta
  * Step 4: shipping.
  *
  * The options are the free one of the destination (free-shipping.ts), first, and the provider's. None is chosen for the customer. A provider that
- * failed, answered nothing or gave a price that cannot be read is `shipping_unavailable`, never a price of zero; choosing the free option does not
- * need the provider. A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` too.
+ * failed, answered nothing or gave an answer that cannot be read is `shipping_unavailable`, never a price of zero; choosing the free option does not
+ * need the provider. An answer cannot be read when a price is not a plain amount of at most 2 decimals, an id is repeated, or an id has the form of
+ * a free shipping method's. A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` too. The trace says which.
  *
  * Without an address or without a priced line the step does nothing: the quote already has its reason. A country that is no known code is
  * `no_address`, with no option at all, free or not.
  */
 
-const isPrice = (net: string) => /^\d+(\.\d+)?$/.test(net)
+const isPrice = (net: string) => /^\d+(\.\d{1,2})?$/.test(net)
+const isFreeShippingId = (id: string) => /^free_shipping:\d+$/.test(id) // the engine's own options; a provider never gives one
 
-/** The provider's options, or null where its answer cannot be used. */
-function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): ShippingOption[] | null {
-  if (!answer?.ok || answer.value.length === 0 || !answer.value.every((option) => isPrice(option.net))) return null
-  return answer.value
+/** The provider's options, or null with the trace entry that says why its answer cannot be used. */
+function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): { options: ShippingOption[] | null; trace: QuoteTraceEntry[] } {
+  const unusable = (code: string, detail: QuoteTraceEntry['detail']) => ({ options: null, trace: [{ step: 4 as const, code, detail }] })
+  if (!answer) return unusable('shipping_provider_not_gathered', {})
+  if (!answer.ok) return unusable('shipping_provider_failed', { reason: answer.reason, code: /^[a-z0-9_]{1,60}$/.test(answer.code) ? answer.code : 'other' })
+  const options = answer.value
+  if (options.length === 0) return unusable('shipping_provider_unreadable', { why: 'empty' })
+  const ids = new Set(options.map((option) => option.id))
+  if (ids.size !== options.length || !options.every((option) => isPrice(option.net) && !isFreeShippingId(option.id))) {
+    return unusable('shipping_provider_unreadable', { why: 'unreadable' })
+  }
+  return { options, trace: [] }
 }
 
 export const applyShipping: QuoteStep = (state, input, facts) => {
   if (!input.shipTo || state.lines.length === 0) return state
   if (destinationCountry(input.shipTo.country) === null) return { ...state, reasons: [...state.reasons, 'no_address'] }
   const reasons: IncompleteReason[] = []
-  const trace: QuoteTraceEntry[] = []
-
-  const provided = providerOptions(facts.shipping)
-  if (facts.shipping?.ok === false) {
-    const { reason, code } = facts.shipping
-    trace.push({ step: 4, code: 'shipping_provider_failed', detail: { reason, code: /^[a-z0-9_]{1,60}$/.test(code) ? code : 'other' } })
-  }
+  const { options: provided, trace: providerTrace } = providerOptions(facts.shipping)
+  const trace: QuoteTraceEntry[] = [...providerTrace]
 
   let free: ShippingOption | null = null
   const isBase = input.currency === facts.baseCurrency
   const fx = usableRate(facts)
-  if (!facts.freeShipping?.ok) reasons.push('shipping_unavailable')
-  else if (!isBase && !fx) reasons.push('no_exchange_rate')
-  else {
+  if (!facts.freeShipping?.ok) {
+    reasons.push('shipping_unavailable')
+    trace.push({ step: 4, code: 'free_shipping_unreadable', detail: { why: facts.freeShipping ? 'unreadable' : 'not_gathered' } })
+  } else if (!isBase && !fx) {
+    reasons.push('no_exchange_rate')
+    trace.push({ step: 4, code: 'free_shipping_no_rate', detail: {} })
+  } else {
     free = freeShippingOption(facts.freeShipping, {
       country: input.shipTo.country,
       locale: input.locale ?? 'en',
@@ -93,9 +102,13 @@ export function buildShippingRequest(state: QuoteState, input: QuoteInput, facts
       shippingClass: product.shippingClass, originCode: product.originCode, backorder: product.isBackorder,
     })
   }
+  const { state: region, postcode, city, line1, line2 } = input.shipTo
+  const company = input.shipTo.company?.trim() ? input.shipTo.company : null
   return {
-    shipTo: input.shipTo, currency: input.currency, customerType: input.customerType,
+    // Field by field: whatever else the address carries does not go to the provider.
+    shipTo: { country: destinationCountry(input.shipTo.country)!, state: region ?? null, postcode: postcode ?? null, city: city ?? null, line1: line1 ?? null, line2: line2 ?? null, company },
+    currency: input.currency, customerType: input.customerType,
     vatNumberForRates: businessVatRemoved(input, facts) ? acceptedBusinessId(facts)!.value.trim() : null,
-    companyName: input.shipTo.company ?? null, pricedAt: input.pricedAt, lines, goodsNet,
+    companyName: company, pricedAt: input.pricedAt, lines, goodsNet,
   }
 }

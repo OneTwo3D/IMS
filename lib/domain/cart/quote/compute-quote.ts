@@ -1,3 +1,4 @@
+import { destinationCountry } from './destination'
 import { applyCoupons, resolveCoupons } from './steps/coupons'
 import { applyDiscountRules } from './steps/discount-rules'
 import { applyLines } from './steps/lines'
@@ -58,7 +59,7 @@ export function finishQuote(input: QuoteInput, state: QuoteState): Quote {
 export function computeQuote(input: QuoteInput, facts: QuoteFacts): Quote {
   const reasons: IncompleteReason[] = []
   if (input.lines.length === 0) reasons.push('no_lines')
-  if (!input.shipTo) reasons.push('no_address')
+  if (!input.shipTo || destinationCountry(input.shipTo.country) === null) reasons.push('no_address') // here too: with every line refused no step reads the country
   const state = STEPS.reduce((current, step) => step(current, input, facts), { ...emptyState(), reasons })
   return finishQuote(input, state)
 }

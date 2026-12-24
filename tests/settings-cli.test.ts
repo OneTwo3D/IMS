@@ -928,6 +928,8 @@ test('a JSON value is stored re-serialised from what was parsed, with an audit e
   const methods = await run('set', JSON_SET('cart_free_shipping_methods', JSON.stringify([METHOD], null, 2), ...WRITE))
   assert.equal(methods.code, 0, methods.err)
   assert.equal(methods.f.settings.get('cart_free_shipping_methods')!.value, JSON.stringify([METHOD]))
+  assert.equal(methods.f.audits.length, 1)
+  assert.equal((methods.f.audits[0]!.data.metadata as Record<string, unknown>).newValue, JSON.stringify([METHOD]))
 })
 
 test('a JSON value is written only with --yes and --confirm-admin', async () => {
@@ -935,6 +937,10 @@ test('a JSON value is written only with --yes and --confirm-admin', async () => 
   const dry = await run('set', JSON_SET('cart_currency_surcharges', value))
   assert.equal(dry.code, 0, dry.err)
   assert.match(dry.out, /Dry run/)
+  assert.match(dry.out, /has no settings screen/)
+  assert.doesNotMatch(dry.out, /in the screen/)
+  const methodsDry = await run('set', JSON_SET('cart_free_shipping_methods', JSON.stringify([METHOD])))
+  assert.match(methodsDry.out, /has no settings screen/)
   const noAdmin = await run('set', JSON_SET('cart_currency_surcharges', value, '--yes'))
   assert.equal(noAdmin.code, 3)
   assert.match(noAdmin.err, /--confirm-admin/)

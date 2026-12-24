@@ -2,10 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { IOSS_THRESHOLD_EUR, VOEC_THRESHOLD_NOK } from '../../../lib/domain/accounting/eu-vat-regime'
-import { computeQuote } from '../../../lib/domain/cart/quote/compute-quote'
+import { computeQuote, emptyState } from '../../../lib/domain/cart/quote/compute-quote'
 import { pickDestinationRate } from '../../../lib/domain/cart/quote/destination'
-import { businessVatRemoved, displayedSubtotal } from '../../../lib/domain/cart/quote/displayed-subtotal'
-import { emptyState } from '../../../lib/domain/cart/quote/compute-quote'
+import { acceptedBusinessId, businessVatRemoved, displayedSubtotal } from '../../../lib/domain/cart/quote/displayed-subtotal'
 import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
 import { buildShippingRequest } from '../../../lib/domain/cart/quote/steps/shipping'
 import type { BusinessIdFact, DutyConfigFact, ProductFact, QuoteFacts, QuoteInput, TaxTreatment } from '../../../lib/domain/cart/quote/types'
@@ -250,4 +249,49 @@ test('a country that is not a known code is no address, in steps 4 and 5 alike',
 
 test('lower case and the aliases UK and EL are known', () => {
   assert.deepEqual([treatment({ country: 'de' }).destination, treatment({ country: ' uk ' }).destination, treatment({ country: 'EL' }).destination], ['DE', 'GB', 'GR'])
+})
+
+test('a rate without a country never applies to an export destination', () => {
+  const global: TaxRateCandidate = { ...vat('GB', 0.2), id: 'vat-any', countryCode: null }
+  for (const country of ['JE', 'GG', 'US', 'CH', 'NO']) {
+    const picked = pickDestinationRate({ productCategory: 'STANDARD', country, rates: [global] })
+    assert.deepEqual([picked.matched, picked.taxRateId], ['fallback', null], country)
+  }
+  for (const country of ['GB', 'IM', 'DE', 'MC']) {
+    assert.equal(pickDestinationRate({ productCategory: 'STANDARD', country, rates: [global] }).taxRateId, 'vat-any', country)
+  }
+})
+
+test('the Isle of Man falls back to the GB rate, as Monaco does to the French one', () => {
+  const rates = [vat('GB', 0.2), { ...vat('GB', 0.2), id: 'vat-any', countryCode: null }]
+  assert.equal(pickDestinationRate({ productCategory: 'STANDARD', country: 'IM', rates }).taxRateId, 'vat-GB')
+  assert.equal(pickDestinationRate({ productCategory: 'STANDARD', country: 'IM', rates: [...rates, vat('IM', 0.2)] }).taxRateId, 'vat-IM')
+})
+
+test('a Monaco line in another tax category takes the French rate of that category', () => {
+  const reduced: TaxRateCandidate = { ...vat('FR', 0.055), id: 'vat-FR-reduced', taxCategory: 'REDUCED' }
+  const picked = pickDestinationRate({ productCategory: 'REDUCED', country: 'MC', rates: [vat('FR', 0.2), reduced] })
+  assert.equal(picked.taxRateId, 'vat-FR-reduced')
+})
+
+test('only an EORI is accepted unchecked', () => {
+  const businessId = { state: 'unverified', identifier: { kind: 'vat_number', value: 'FR123' } } as unknown as BusinessIdFact
+  assert.equal(acceptedBusinessId({ businessId }), null)
+  assert.deepEqual(acceptedBusinessId({ businessId: unverifiedEori }), { kind: 'eori', value: 'FR999' })
+})
+
+test('Norway above the limit needs the duty settings, and a Norwegian business is treated as any other', () => {
+  const above = { price: '4000.00', country: 'NO', facts: { thresholdFx: nok } }
+  const unknown = quote({ ...above, facts: { thresholdFx: nok, dutyConfig: undefined } })
+  assert.deepEqual([unknown.reasons, unknown.treatment], [['duty_unavailable'], null])
+  const business = { ...above, input: { customerType: 'business' as const }, facts: { thresholdFx: nok, businessId: validVat } }
+  assert.deepEqual(summary(quote(business).treatment!), ['export', 'DDU', false])
+  assert.deepEqual(summary(quote({ ...business, price: '100.00' }).treatment!), ['voec', 'DDP', false])
+})
+
+test('the threshold compares the surcharged price at the plain rate', () => {
+  // 100.00 GBP x 1.25 x 1.04 = 130.00 USD; at 1.16 EUR that is 150.80, over the limit. The surcharge is not taken out again.
+  const fx = { ok: true as const, rate: '1.25', surchargePercent: '4', asOf: base.pricedAt }
+  const result = quote({ price: '100.00', country: 'DE', input: { currency: 'USD' }, facts: { fx, thresholdFx: { ok: true, currency: 'EUR', rate: '1.16' } } })
+  assert.deepEqual([result.treatment!.intrinsicValue, result.treatment!.convertedValue, result.treatment!.scheme], ['130.00', '150.80', 'eu_ddp'])
 })
