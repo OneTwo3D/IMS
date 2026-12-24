@@ -95,8 +95,11 @@ export type ComparisonPorts = {
 
 export type ComparisonOptions = { kind: ComparisonKind; maxOrders: number; now: Date; selection?: OrderSelection }
 export type StopReason = 'budget_spent' | 'unconfigured' | 'provider_refused' | 'shop_unreadable' | 'provider_unavailable' | 'errors'
+export type ErrorStep = 'read' | 'catalogue' | 'quote' | 'save'
 export type ComparisonSummary = {
   compared: number; matched: number; passed: number; failed: number; skipped: number; notCompared: number; errors: number
+  /** `errors` by the step that threw: the shop's order record, its catalogue, the quote and judgement, or the save of the row. */
+  errorsBy: Record<ErrorStep, number>
   /** Of `skipped`: orders given up after seven days. */
   gaveUp: number
   /** REPLAY: orders read from the shop that are in none of the regions asked for, and whether orders never replayed were left untried. */
@@ -352,6 +355,8 @@ type Judged = {
   skip: ComparisonSkip | null
   /** The pass rests on a changed rule while an unchanged one took part. */
   otherSources?: boolean
+  /** The marks of the order's facts. */
+  marks?: string[]
 }
 
 const NO_EVIDENCE: ChangeEvidence = { priceChangedSince: false, ruleOrCouponChangedSince: false, manualEdit: false, fixedCurrencyPrice: false }
@@ -400,7 +405,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
   if (legacy) return skipped(legacy)
 
   const replays: Judged['replays'] = {}
-  if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null }
+  if (!differs(wooPartsOf(order), live.quote)) return { live, replays, evidence: NO_EVIDENCE, skip: null, marks: facts.marks }
 
   const createdAt = instantOf(order)
   const recorded = quoteInputFromWcOrder(order, catalogue, 'recorded_prices_and_discounts')
@@ -431,7 +436,7 @@ async function judgeLive(ports: ComparisonPorts, run: RunWide, order: WcFullOrde
     const overlay = replayOverlay(quoteInputFromWcOrder(order, catalogue, mode), live.facts, chosen?.id ?? null)
     if (overlay) replays[mode] = judgeable(await quoted(overlay.input, deps, overlay.overrides), sources, needsShipping).quote
   }
-  return { live, replays, evidence, skip: null, otherSources: changed.otherSources }
+  return { live, replays, evidence, skip: null, otherSources: changed.otherSources, marks: facts.marks }
 }
 
 /**
@@ -463,7 +468,7 @@ async function judgeReplay(ports: ComparisonPorts, order: WcFullOrder, catalogue
     const discounted = quoteInputFromWcOrder(order, catalogue, 'recorded_prices_and_discounts', { recordedShipping: true })
     if (discounted.skip === null) replays.recorded_prices_and_discounts = (await ask(discounted)).quote
   }
-  return { live, replays, evidence, skip: null, otherSources: changed.otherSources }
+  return { live, replays, evidence, skip: null, otherSources: changed.otherSources, marks: facts.marks }
 }
 
 const regionOfOrder = (order: WcFullOrder) =>
@@ -490,7 +495,9 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
     region: regionOfOrder(order), tradeAccount: roles.some((role) => run.tradeRoles.includes(role)), currency: order.currency, orderCreatedAt,
     parts: verdict.parts,
     marks: live ? [
-      ...quoteInputFromWcOrder(order, catalogue!, 'live').marks,
+      ...(judged.marks ?? []),
+      // The order names a customer the shop no longer has: compared without roles, and never as a trade account.
+      ...(order.customer_id && catalogue && !rolesOf(order, catalogue) ? ['customer_missing'] : []),
       ...(limitedTaxRates > 0 ? ['limited_tax_rates'] : []),
       ...(judged.otherSources ? ['other_discount_sources'] : []),
     ] : [],
@@ -503,7 +510,7 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
 
 type Outcome = ComparisonStatus | 'out_of_region'
 /** What is known of an order when it throws: its record, whether the shop gave all that was asked, and whether it was the save. */
-type Seen = { order?: WcFullOrder; readWell?: boolean; saveThrew?: boolean }
+type Seen = { order?: WcFullOrder; readWell?: boolean; saveThrew?: boolean; step: ErrorStep }
 
 async function compareOrder(ports: ComparisonPorts, run: RunWide, options: ComparisonOptions, ref: OrderRef, seen: Seen): Promise<Outcome> {
   const read = await fromShop(() => ports.readOrder(ref.externalOrderId))
@@ -520,14 +527,18 @@ async function compareOrder(ports: ComparisonPorts, run: RunWide, options: Compa
   let limitedTaxRates = 0
   if (channel) judged = skipped(channel)
   else {
+    seen.step = 'catalogue'
     const shop = await fromShop(() => ports.catalogue(order))
     if (!shop.ok) throw new Retried('shop')
+    seen.step = 'quote'
     catalogue = shop.value
     limitedTaxRates = shop.limitedTaxRates ?? 0
     judged = options.kind === 'LIVE' ? await judgeLive(ports, run, order, catalogue) : await judgeReplay(ports, order, catalogue)
     seen.readWell = true
   }
+  seen.step = 'quote'
   const row = await rowOf(ports, run, options, ref, order, judged, catalogue, limitedTaxRates)
+  seen.step = 'save'
   try {
     await ports.save(row)
   } catch (error) {
@@ -578,7 +589,7 @@ function eventOf(reason: Retried['reason'] | null, saveFailed: boolean): OrderEv
 
 export async function runCartComparison(ports: ComparisonPorts, options: ComparisonOptions): Promise<ComparisonSummary> {
   const summary: ComparisonSummary = {
-    compared: 0, matched: 0, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, gaveUp: 0, outOfRegion: 0, more: false, stopped: null,
+    compared: 0, matched: 0, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, errorsBy: { read: 0, catalogue: 0, quote: 0, save: 0 }, gaveUp: 0, outOfRegion: 0, more: false, stopped: null,
   }
   const { selection } = options
   if (options.kind === 'REPLAY' && !selection) throw new Error('A replay run needs a selection of orders')
@@ -600,6 +611,10 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
   }
   const run: RunWide = { ...shop, surcharges: await ports.imsSurcharges(), tradeRoles: await ports.tradeRoles() }
 
+  const failedAt = (step: ErrorStep) => {
+    summary.errors++
+    summary.errorsBy[step]++
+  }
   const tried: string[] = []
   let pendingRead = false
   const nextBatch = async (): Promise<OrderRef[]> => {
@@ -625,7 +640,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
       } catch (error) {
         // Nothing is done yet where the first page fails; after that the summary of what was done is kept.
         if (tried.length === 0) throw error
-        summary.errors++
+        failedAt('read')
         summary.stopped = 'errors'
         break
       }
@@ -633,7 +648,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
     if (batch.length === 0) break
     const ref = probe ? batch.pop()! : batch.shift()!
     tried.push(ref.salesOrderId)
-    const seen: Seen = {}
+    const seen: Seen = { step: 'read' }
     let event: OrderEvent
     try {
       const outcome = await compareOrder(ports, run, options, ref, seen)
@@ -653,7 +668,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
         summary.skipped++
         summary.gaveUp++
       } else if (reason) summary.notCompared++
-      else summary.errors++
+      else failedAt(seen.step)
       if (live && reason === 'shop') shopFailed.push({ ref, order: seen.order })
       if (reason && ENDS_THE_RUN.has(reason)) summary.stopped = reason as StopReason
       event = eventOf(reason, row !== null && !saved)
@@ -675,7 +690,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
       summary.skipped++
       summary.gaveUp++
     } catch {
-      summary.errors++
+      failedAt('save')
     }
   }
 
@@ -685,7 +700,7 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
       const next = (await ports.olderOrders(selection!, 1, [...tried]))[0]
       summary.more = next !== undefined && !next.replayed
     } catch {
-      summary.errors++
+      failedAt('read')
       summary.more = true
     }
   }

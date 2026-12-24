@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { config } from 'dotenv'
 
+import { Prisma } from '../../app/generated/prisma/client'
+
 /**
  * THE DATABASE SIDE OF THE CART COMPARISON (lib/domain/cart/comparison/db-ports.ts) and a run over it against a real database; the shop and the
  * providers are stand-ins. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
@@ -185,6 +187,10 @@ test('cart comparison in the database', { skip }, async (t) => {
     await Promise.all([ports.save(rowOf(one.id)), ports.save(rowOf(one.id))])
     await ports.save(rowOf(one.id, { kind: 'REPLAY', trace: null }))
     await ports.save(rowOf(one.id, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', surchargePercent: '2.00', recordedFxRate: '1.1730000000', imsFxRate: '1.17300000' }))
+    const replayRow = () => db.cartComparisonResult.findUniqueOrThrow({ where: { salesOrderId_kind: { salesOrderId: one.id, kind: 'REPLAY' } } })
+    assert.deepEqual((await replayRow()).trace, { status: 'complete' })
+    await ports.save(rowOf(one.id, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', surchargePercent: '2.00', recordedFxRate: '1.1730000000', imsFxRate: '1.17300000', trace: null }))
+    assert.equal((await replayRow()).trace, null, 'a second REPLAY without a trace takes the old one away')
     const stored = await db.cartComparisonResult.findMany({ where: { salesOrderId: one.id }, orderBy: { kind: 'asc' } })
     assert.deepEqual(stored.map((row) => [row.kind, row.status]), [['LIVE', 'MATCH'], ['REPLAY', 'FAIL']])
     assert.deepEqual(stored[0]!.parts, [{ part: 'total', woo: '1.00', ims: '1.00', diff: '0.00' }])
@@ -238,7 +244,11 @@ test('cart comparison in the database', { skip }, async (t) => {
       readOrder: async () => ({ ok: true as const, order: wcOrder as never }),
       catalogue: async () => ({ ok: true as const, value: { productIdByExternal: { '1': product.id }, categoryIdByExternal: {}, brandIdByExternal: {}, sellableProductIds: [product.id], products: {}, ruleRows: [], coupons: {}, roles: {}, taxRates: [], settings: {}, deletedExternalIds: [], virtualProductIds: [] } }),
       liveDeps: async () => ({
-        db,
+        // The VAT rate is stated here: the database of a test run holds none, or one of another test.
+        db: {
+          product: db.product, setting: db.setting, fxRate: db.fxRate, organisation: db.organisation,
+          taxRate: { findMany: async () => [{ id: 'vat-gb', name: 'GB VAT', rate: new Prisma.Decimal('0.2'), accountingTaxType: null, countryCode: 'GB', taxCategory: 'STANDARD', usedFor: 'BOTH', isCompound: false, reverseCharge: false, reportingCategory: null, components: [] }] },
+        } as unknown as typeof db,
         shipping: fixedShipping([{ id: 'calcurates:1', label: 'Courier', courierKey: null, net: '5.00', dutiesIncluded: false, source: 'provider' }]),
         duty: fixedDuty({ state: 'none', duty: '0.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '0.00', unionHandling: '0.00', currency: 'GBP' }),
         balances: fixedBalances([]), businessIds: fixedBusinessId({ state: 'not_checked' }),
@@ -258,6 +268,8 @@ test('cart comparison in the database', { skip }, async (t) => {
     assert.deepEqual([a.errors, b.errors, a.stopped, b.stopped], [0, 0, null, null])
     const stored = () => db.cartComparisonResult.findMany({ where: { salesOrderId: { in: [first.id, second.id] } } })
     assert.equal((await stored()).length, 2, JSON.stringify([a, b]))
+    // The order as the fake shop has it is what the engine quotes: both are a MATCH, on every part.
+    assert.deepEqual((await stored()).map((row) => [row.status, row.cause]), [['MATCH', null], ['MATCH', null]], JSON.stringify((await stored()).map((row) => row.parts)))
     const again = await go()
     assert.equal(again.compared + again.skipped + again.errors, 0, JSON.stringify(again))
     assert.equal((await stored()).length, 2)

@@ -245,7 +245,7 @@ test('an overlay replay gathers shipping, duty and what depends on them live, an
 test('a matching order runs one quote and saves one row', async () => {
   const h = harness()
   const summary = await h.run()
-  assert.deepEqual(summary, { compared: 1, matched: 1, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, gaveUp: 0, outOfRegion: 0, more: false, stopped: null })
+  assert.deepEqual(summary, { compared: 1, matched: 1, passed: 0, failed: 0, skipped: 0, notCompared: 0, errors: 0, errorsBy: { read: 0, catalogue: 0, quote: 0, save: 0 }, gaveUp: 0, outOfRegion: 0, more: false, stopped: null })
   const row = only(h.rows)
   assert.deepEqual([row.salesOrderId, row.kind, ...verdictOf(row)], ['so-1', 'LIVE', 'MATCH', null, null])
   assert.deepEqual([row.region, row.currency, row.tradeAccount, row.recordedFxRate, row.imsFxRate, row.fxRateDiffers, row.surchargePercent, row.surchargeDiffers], ['GB', 'GBP', false, null, null, false, null, false])
@@ -470,6 +470,35 @@ test('a customer the shop no longer has is compared, without roles', async () =>
   const h = harness({ orders: [wcOrder({ customer_id: 9 })] })
   const summary = await h.run()
   assert.deepEqual([summary.matched, only(h.rows).tradeAccount], [1, false])
+  assert.ok(only(h.rows).marks.includes('customer_missing'), JSON.stringify(only(h.rows).marks))
+  const there = harness({ orders: [wcOrder({ customer_id: 9 })], catalogue: catalogueOf({ roles: { '9': [] } }) })
+  await there.run()
+  const guest = harness()
+  await guest.run()
+  for (const other of [there, guest]) assert.ok(!only(other.rows).marks.includes('customer_missing'))
+})
+
+test('errors are counted by the step that threw: read, catalogue, quote and save', async () => {
+  const thrower = async (): Promise<never> => { throw new Error('Quillfeather') }
+  const zero = { read: 0, catalogue: 0, quote: 0, save: 0 }
+  // A port that answers nothing where an answer was due throws in the step that asked.
+  const nothing = (async () => undefined) as never
+  const cases: [keyof typeof zero, Partial<ComparisonPorts>][] = [
+    ['read', { readOrder: nothing }],
+    ['catalogue', { catalogue: nothing }],
+    ['quote', { liveDeps: thrower }],
+    ['save', { save: thrower }],
+  ]
+  for (const [step, ports] of cases) {
+    const summary = await harness({ ports }).run()
+    assert.deepEqual([summary.errors, summary.errorsBy], [1, { ...zero, [step]: 1 }], step)
+    assert.ok(!JSON.stringify(summary).includes('Quillfeather'))
+  }
+})
+
+test('a failed first replay page throws', async () => {
+  const h = harness({ ports: { olderOrders: async () => { throw new Error('db') } } })
+  await assert.rejects(h.run({ kind: 'REPLAY', selection: { from: new Date('2026-01-01'), to: NOW, regions: [] } }), /db/)
 })
 
 test('an order with free shipping is compared, whatever the shipping provider does', async () => {
@@ -747,6 +776,7 @@ test('a failed read of a further replay page keeps the summary', async () => {
   // Both orders of the first page are tried; the next page and the read of `more` fail.
   const summary = await replayRun(h)
   assert.deepEqual([summary.stopped, summary.compared, summary.errors, summary.more], ['errors', 2, 2, true])
+  assert.deepEqual(summary.errorsBy, { read: 2, catalogue: 0, quote: 0, save: 0 })
 })
 
 // --- Behaviours of the streak in the run ---
@@ -763,6 +793,7 @@ test('a give-up that cannot be saved is a fault, at once and at the end of the r
   } })
   const summary = await late.run()
   assert.deepEqual([summary.gaveUp, summary.notCompared, summary.errors, summary.compared], [0, 0, 1, 1])
+  assert.deepEqual(summary.errorsBy, { read: 0, catalogue: 0, quote: 0, save: 1 })
 })
 
 test('a reason that ends the run is not renamed by the streak', async () => {
