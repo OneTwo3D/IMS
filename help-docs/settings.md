@@ -272,7 +272,9 @@ On a sales order you create in IMS with no order VAT (no default VAT rate, or on
 
 Existing manual export orders that already store the "No VAT" rate on a line keep it: pick the VAT rate again on the order (in **Edit**, set the line's VAT to **Auto**).
 
-Changing the destination country of a manual draft is done with **Edit**, which chooses the rates again; the addresses-and-notes edit refuses it while **Edit** is available.
+Changing the destination country of a manual draft is done with **Edit order**, which chooses the rates again. **Edit addresses & notes** refuses the change on a draft that has not been invoiced. Where **Edit order** is not available for the draft, the message says why: remove the payment if a payment is all that stops it, or **Clone** the order (More actions) and change the country on the copy.
+
+On a confirmed order, **Edit addresses & notes** saves the change and does not choose the VAT rates again. When the old destination was an export and goods on `ZERORATEDOUTPUT` would get another rate at the new one, it shows a warning (also written to the activity log): the invoice stays zero-rated, so check the VAT and correct the invoice in the accounting system if VAT is due.
 
 **When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included). Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line.
 

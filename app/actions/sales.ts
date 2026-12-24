@@ -134,6 +134,7 @@ import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase, usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { toIsoCountryCode } from '@/lib/countries'
 import { loadExportOrderZeroRate, salesOrderDestinationCountry } from '@/lib/tax/export-order-zero-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
   buildChargebackRefundLines,
   createSalesOrderRefund,
@@ -2076,6 +2077,48 @@ export async function updateSalesOrder(id: string, input: CreateSoInput, expecte
   }
 }
 
+/** How to change the destination country of a manual draft, for the addresses edit's refusal: the full edit, or, where it is blocked, what stops it and the ways that remain. */
+function destinationChangeWayOut(gate: SalesOrderEditInput): string {
+  const block = resolveSalesOrderEditBlock(gate)
+  if (!block) return 'Change the country with Edit order, which chooses the rates again.'
+  const clone = 'Clone the order (More actions) and change the country on the copy with Edit order.'
+  // Offered only when the payment is all that stands in the way.
+  const paymentOnly = block.code === 'PAYMENT' && (gate.payments ?? 0) > 0 && !resolveSalesOrderEditBlock({ ...gate, payments: 0, paid: false })
+  const way = paymentOnly ? `Remove the payment (Payments, on this page), then use Edit order; or ${clone.charAt(0).toLowerCase()}${clone.slice(1)}` : clone
+  return `Edit order is not available: ${block.reason} ${way}`
+}
+
+/**
+ * Whether a goods line the order holds on zero-rated output would get another rate for `destination`: the shared picker's answer, so goods that are zero-rated there too (UK zero-rated goods, another
+ * export) do not count.
+ */
+async function zeroRatedGoodsWouldChange(tx: Prisma.TransactionClient, orderId: string, destination: string | null): Promise<boolean> {
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, select: { taxRateName: true, lines: { select: { id: true, taxRate: { select: { accountingTaxType: true } }, product: { select: { taxCategory: true } } } } } })
+  const zeroRated = order.lines.filter((l) => l.taxRate?.accountingTaxType === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE)
+  if (zeroRated.length === 0) return false
+  const named = order.taxRateName ? await tx.taxRate.findFirst({ where: { name: order.taxRateName, active: true }, select: taxRateProfileSelect }) : null
+  const profile = named ? resolvedTaxRateFromProfile(named, 'fallback') : null
+  const resolved = await resolveLineTaxRateBatch(
+    zeroRated.map((l) => ({ id: l.id, productCategory: l.product?.taxCategory ?? ('STANDARD' as TaxCategory) })),
+    {
+      destinationCountry: destination,
+      usedFor: 'SALES',
+      orderDefault: {
+        id: profile?.taxRateId ?? null,
+        name: profile?.taxRateName ?? order.taxRateName,
+        rate: profile?.taxRateValue ?? 0,
+        accountingTaxType: profile?.accountingTaxType ?? null,
+        isCompound: profile?.isCompound ?? false,
+        reverseCharge: profile?.reverseCharge ?? false,
+        reportingCategory: profile?.reportingCategory ?? null,
+        components: profile?.components ?? [],
+      },
+    },
+    tx,
+  )
+  return [...resolved.values()].some((r) => r.accountingTaxType !== EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE || r.taxRateValue > 0)
+}
+
 /**
  * Edit only an order's ADDRESSES and NOTES: the one edit a dispatched order allows (the goods have left, so its lines cannot change), and available to any order that is not cancelled, closed or erased.
  * Nothing about stock, money or the invoice is touched. For an order from the shop the same acknowledgement as the full edit is required (`acknowledgeShopDesync: true`), and the order is marked as edited in IMS so a later
@@ -2087,7 +2130,7 @@ export async function updateSalesOrderAddressesAndNotes(
   input: { billingAddress?: unknown; shippingAddress?: unknown; notes?: string; internalNotes?: string },
   expectedUpdatedAt: string,
   options?: UpdateSalesOrderOptions,
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; warning?: string }> {
   try {
     const session = await requirePermission('sales.create')
     const actingUserId = session.user.id ?? null
@@ -2117,17 +2160,20 @@ export async function updateSalesOrderAddressesAndNotes(
       if (desyncRefusal) return { error: desyncRefusal } as const
       const stale = staleEditRefusal(current, expectedUpdatedAt)
       if (stale) return { error: stale } as const
-      // THE VAT RATES FOLLOW THE DESTINATION, and this edit does not choose them again. So a manual draft (not yet invoiced) may not move its destination country here while the full edit, which does, is open to it.
-      // Where the full edit is blocked or not offered, this stays the only way to correct an address. A shop order's rates come from the shop.
-      if (current.status === 'DRAFT' && current._count.shoppingLinks === 0 && !current.accountingInvoiceId) {
+      // THE VAT RATES FOLLOW THE DESTINATION, and this edit does not choose them again. A manual draft (not yet invoiced) may therefore not move its destination country here, whether or not the full edit is open
+      // to it (a draft finalises on the rates it holds). A confirmed order may, with a warning when it would leave goods zero-rated as an export. A shop order's rates come from the shop.
+      let warning: string | undefined
+      if (current._count.shoppingLinks === 0) {
         const before = await salesOrderDestinationCountry(current.shippingAddress, current.billingAddress, tx)
         const after = await salesOrderDestinationCountry(input.shippingAddress, input.billingAddress, tx)
-        if (before !== after) {
+        const move = `from ${before?.toUpperCase() ?? 'no country'} to ${after?.toUpperCase() ?? 'no country'}`
+        if (before !== after && current.status === 'DRAFT' && !current.accountingInvoiceId) {
           const guard = await tx.salesOrder.findUniqueOrThrow({ where: { id }, select: EDIT_GUARD_SELECT })
           const { gate } = await readOrderEditGateInput(tx, id, guard)
-          if (!resolveSalesOrderEditBlock(gate)) {
-            return { error: `This change moves the order's destination from ${before?.toUpperCase() ?? 'no country'} to ${after?.toUpperCase() ?? 'no country'}, which can change its VAT rates. Change the country with Edit (the full order edit), which chooses the rates again. Nothing was changed.` } as const
-          }
+          return { error: `This change moves the order's destination ${move}, which can change its VAT rates, and editing the addresses does not choose them again. ${destinationChangeWayOut(gate)} Nothing was changed.` } as const
+        }
+        if (before !== after && current.status !== 'DRAFT' && before && takesExportZeroRate(before) && await zeroRatedGoodsWouldChange(tx, id, after)) {
+          warning = `This order's destination moved ${move}, but its VAT rates were not chosen again: goods are still on the zero-rated export rate, so its invoice stays zero-rated. Check the VAT for the new destination and, if VAT is due, correct the invoice in the accounting system once it is there.`
         }
       }
       await tx.salesOrder.update({
@@ -2151,7 +2197,19 @@ export async function updateSalesOrderAddressesAndNotes(
           + (current._count.shoppingLinks > 0 ? '; the operator acknowledged that the edit does not reach WooCommerce' : ''),
         metadata: { status: current.status, shopDesyncAcknowledged: current._count.shoppingLinks > 0 ? options?.acknowledgeShopDesync === true : null },
       })
-      return { ref: getSalesOrderReference({ id, ...current }), status: current.status } as const
+      if (warning) {
+        await logActivityInTransaction(tx, {
+          userId: actingUserId,
+          entityType: 'SALES_ORDER',
+          entityId: id,
+          action: 'order_destination_vat_warning',
+          tag: 'sales',
+          level: 'WARNING',
+          description: `${getSalesOrderReference({ id, ...current })}: ${warning}`,
+          metadata: { status: current.status },
+        })
+      }
+      return { ref: getSalesOrderReference({ id, ...current }), status: current.status, warning } as const
     }, STOCK_TX_OPTIONS)
     if ('error' in outcome) return { success: false, error: outcome.error }
     try { revalidatePath('/sales'); revalidatePath(`/sales/${id}`) } catch { /* cache refresh only */ }
@@ -2164,7 +2222,7 @@ export async function updateSalesOrderAddressesAndNotes(
       description: `Edited addresses and notes of sales order ${outcome.ref}`,
       metadata: { orderNumber: outcome.ref, status: outcome.status },
     })
-    return { success: true }
+    return outcome.warning ? { success: true, warning: outcome.warning } : { success: true }
   } catch (e) {
     await logActivity({
       entityType: 'SALES_ORDER',

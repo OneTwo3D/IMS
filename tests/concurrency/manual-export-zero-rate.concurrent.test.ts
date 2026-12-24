@@ -61,6 +61,7 @@ async function seedWorld() {
     await db.accountingSyncLog.deleteMany({ where: { referenceId: { in: refunds } } })
     await db.salesOrderRefundLine.deleteMany({ where: { refundId: { in: refunds } } })
     await db.salesOrderRefund.deleteMany({ where: { id: { in: refunds } } })
+    await db.payment.deleteMany({ where: { orderId: { in: orderIds } } })
     await db.salesOrderLine.deleteMany({ where: { orderId: { in: orderIds } } })
     await db.salesOrder.deleteMany({ where: { id: { in: orderIds } } })
     await db.stockLevel.deleteMany({ where: { warehouseId: warehouse.id } })
@@ -259,7 +260,7 @@ test('the addresses edit refuses to move a manual draft to another country, and 
     const id = await draft(from)
     const r = await edit(id, to, to)
     assert.equal(r.success, false, `${from} to ${to}`)
-    assert.match(r.error!, /with Edit \(the full order edit\), which chooses the rates again/)
+    assert.match(r.error!, /Change the country with Edit order, which chooses the rates again/)
     assert.equal(((await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { shippingAddress: true } })).shippingAddress as { country: string }).country, from)
   }
   const same = await draft('US')
@@ -291,4 +292,88 @@ test('a refund raised before the invoice is sent credits shipping and discount o
   const payload = note.payload as unknown as { lines: Array<{ description?: string; taxType?: string }> }
   assert.deepEqual(payload.lines.map((l) => l.taxType), payload.lines.map(() => 'ZERORATEDOUTPUT'), JSON.stringify(payload.lines))
   assert.ok(payload.lines.length >= 2)
+})
+
+const addr = (country: string) => ({ line1: '1 Test St', country })
+async function draftOrder(w: World, country: string) {
+  const { createSalesOrder } = await import('@/app/actions/sales')
+  const created = await createSalesOrder({ customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: addr(country), shippingAddress: addr(country), pricesIncludeVat: false, isDraft: true, lines: [goods(w, 'standard')] } as never)
+  assert.equal(created.success, true, created.error)
+  w.orderIds.push(created.order!.id)
+  return created.order!.id
+}
+async function move(w: World, id: string, country: string, options?: { acknowledgeShopDesync: boolean }) {
+  const { updateSalesOrderAddressesAndNotes } = await import('@/app/actions/sales')
+  const { updatedAt } = await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { updatedAt: true } })
+  return updateSalesOrderAddressesAndNotes(id, { billingAddress: addr(country), shippingAddress: addr(country) }, updatedAt.toISOString(), options)
+}
+async function fullEditTo(w: World, id: string, country: string) {
+  const { updateSalesOrder } = await import('@/app/actions/sales')
+  const { updatedAt, lines } = await w.db.salesOrder.findUniqueOrThrow({ where: { id }, select: { updatedAt: true, lines: { select: { id: true } } } })
+  const edited = await updateSalesOrder(id, { customerName: 'Export Customer', currency: 'GBP', shipFromWarehouseId: w.warehouseId, billingAddress: addr(country), shippingAddress: addr(country), pricesIncludeVat: false, lines: [goods(w, 'standard', { orderLineId: lines[0]!.id })] } as never, updatedAt.toISOString())
+  assert.equal(edited.success, true, edited.error)
+  return (await w.db.salesOrderLine.findFirstOrThrow({ where: { orderId: id }, select: { taxRateId: true } })).taxRateId
+}
+
+test('a manual draft blocked from the full edit cannot move country on the addresses edit, and the way out it names works', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const { addPayment, deletePayment, generateInvoiceNumber, cloneSalesOrder } = await import('@/app/actions/sales')
+  const paid = await draftOrder(w, 'US')
+  const payment = await addPayment({ orderId: paid, amount: 10, currency: 'GBP' })
+  assert.equal(payment.success, true, payment.error)
+  const numbered = await draftOrder(w, 'US')
+  const number = await generateInvoiceNumber(numbered)
+  assert.equal(number.success, true, number.error)
+  for (const country of ['GB', 'DE']) {
+    for (const [id, way] of [[paid, /A payment is recorded.*Remove the payment \(Payments, on this page\), then use Edit order; or clone the order/], [numbered, /An invoice number.*Clone the order \(More actions\)/]] as const) {
+      const r = await move(w, id, country)
+      assert.equal(r.success, false, country)
+      assert.match(r.error!, way)
+    }
+  }
+  assert.doesNotMatch((await move(w, numbered, 'GB')).error!, /Remove the payment/)
+  // The ways out: the payment removed, the full edit opens; a clone takes the full edit.
+  const { id: paymentId } = await w.db.payment.findFirstOrThrow({ where: { orderId: paid }, select: { id: true } })
+  const removed = await deletePayment(paymentId, paid)
+  assert.equal(removed.success, true, removed.success ? '' : removed.error)
+  assert.equal(await fullEditTo(w, paid, 'GB'), w.rates.gbStandard.id)
+  const clone = await cloneSalesOrder(numbered)
+  assert.equal(clone.success, true, clone.error)
+  w.orderIds.push(clone.newId!)
+  assert.equal(await fullEditTo(w, clone.newId!, 'GB'), w.rates.gbStandard.id)
+  // A shop order's rates come from the shop: unchanged, blocked or not.
+  const shop = await draftOrder(w, 'US')
+  await generateInvoiceNumber(shop)
+  await w.db.shoppingOrderLink.create({ data: { orderId: shop, connector: 'woocommerce', externalOrderId: `MXB-${w.tag}` } })
+  const moved = await move(w, shop, 'GB', { acknowledgeShopDesync: true })
+  assert.equal(moved.success, true, moved.error)
+  assert.equal(moved.warning, undefined)
+})
+
+test('a confirmed manual order may move, with a warning only when zero-rated export goods would take another rate', SKIP, async (t) => {
+  process.env.SETTINGS_ENCRYPTION_KEY ??= 'a1'.repeat(32)
+  const w = await seedWorld()
+  t.after(() => w.teardown())
+  const warnings = (id: string) => w.db.activityLog.findMany({ where: { entityId: id, action: 'order_destination_vat_warning', level: 'WARNING' }, select: { description: true } })
+  for (const country of ['GB', 'DE', 'NO']) {
+    const { id } = await order(w, 'US')
+    const r = await move(w, id, country)
+    assert.equal(r.success, true, r.error)
+    assert.match(r.warning ?? '', new RegExp(`from US to ${country}, but its VAT rates were not chosen again.*invoice stays zero-rated`), country)
+    assert.equal((await warnings(id)).length, 1, country)
+  }
+  for (const [label, product, to] of [['UK zero-rated goods', 'zero', 'GB'], ['another export', 'standard', 'CH']] as const) {
+    const { id } = await order(w, 'US', {}, product)
+    const r = await move(w, id, to)
+    assert.equal(r.success, true, r.error)
+    assert.equal(r.warning, undefined, label)
+    assert.equal((await warnings(id)).length, 0, label)
+  }
+  const { id: shop } = await order(w, 'US')
+  await w.db.shoppingOrderLink.create({ data: { orderId: shop, connector: 'woocommerce', externalOrderId: `MXC-${w.tag}` } })
+  const moved = await move(w, shop, 'GB', { acknowledgeShopDesync: true })
+  assert.equal(moved.success, true, moved.error)
+  assert.equal(moved.warning, undefined)
 })
