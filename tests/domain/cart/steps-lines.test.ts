@@ -152,3 +152,54 @@ test('computeQuote runs the step', () => {
   assert.ok(quote.status === 'incomplete')
   assert.deepEqual(quote.reasons, []) // until the total step is written
 })
+
+test('a sale price that is not below the list price does not count', () => {
+  for (const salePriceBase of ['4.99', '6.00']) {
+    const line = onlyLine({ quantity: 2, product: { salePriceBase } })
+    assert.deepEqual([line.unitPrice, line.regularUnitPrice, line.onSale, line.net], ['4.99', '4.99', false, '9.98'], salePriceBase)
+  }
+})
+
+test('a rate of zero or less is no rate', () => {
+  for (const value of ['0', '0.00000000', '-1.17300000']) {
+    const state = run({ currency: 'EUR', fx: { ok: true, rate: value, surchargePercent: '2', asOf: '2026-12-24T00:00:00.000Z' } })
+    assert.deepEqual([state.lines, state.reasons], [[], ['no_exchange_rate']], value)
+    assert.deepEqual(state.trace, [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'no_exchange_rate' } }])
+  }
+})
+
+test('refuses a negative list or sale price', () => {
+  for (const over of [{ salesPriceBase: '-0.01' }, { salePriceBase: '-1.00' }]) {
+    const state = run({ product: over })
+    assert.deepEqual([state.lines, state.reasons], [[], ['product_unavailable']], JSON.stringify(over))
+    assert.deepEqual(state.trace, [{ step: 1, code: 'line_refused', detail: { productId: 'p1', why: 'no_price' } }])
+  }
+})
+
+test('a price of 0 is a price', () => {
+  assert.deepEqual([onlyLine({ product: { salesPriceBase: '0' } }).unitPrice, onlyLine({ product: { salePriceBase: '0' } }).unitPrice], ['0.00', '0.00'])
+})
+
+test('facts without a base currency need a rate, also for a GBP quote', () => {
+  const state = applyLines(emptyState(), input, { products: [product()] })
+  assert.deepEqual([state.lines, state.reasons], [[], ['no_exchange_rate']])
+})
+
+test('a GBP quote is not converted when a usable rate is given', () => {
+  const state = run({ fx: rate('2') })
+  assert.deepEqual([state.lines[0].unitPrice, state.lines[0].priceSource], ['4.99', 'base'])
+  assert.deepEqual(state.trace, [])
+})
+
+test('a foreign basket traces the conversion first, then the refused lines in basket order', () => {
+  const lines = [{ productId: 'gone', quantity: 1 }, { productId: 'p1', quantity: 1 }, { productId: 'p2', quantity: 0 }]
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product(), product({ productId: 'p2' })], fx: rate('2') }
+  const state = applyLines(emptyState(), { ...input, currency: 'EUR', lines }, facts)
+  assert.deepEqual(state.lines.map((l) => l.productId), ['p1'])
+  assert.deepEqual(state.reasons, ['product_unavailable', 'product_unavailable'])
+  assert.deepEqual(state.trace, [
+    { step: 1, code: 'converted', detail: { rate: '1.17300000', surchargePercent: '2' } },
+    { step: 1, code: 'line_refused', detail: { productId: 'gone', why: 'unknown_product' } },
+    { step: 1, code: 'line_refused', detail: { productId: 'p2', why: 'quantity' } },
+  ])
+})

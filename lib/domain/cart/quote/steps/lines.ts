@@ -8,6 +8,9 @@ import type { ProductFact, QuoteInput, QuoteLine, QuoteState, QuoteStep, QuoteTr
  *
  * What the stored prices hold (read on 2026-12-24 in lib/connectors/woocommerce/sync/product-sync.ts, the product and the variation import):
  * - `salesPriceBase` is the shop's `regular_price` and `salePriceBase` its `sale_price`. An empty `sale_price` clears the stored sale price.
+ * - The reverse does not hold for the list price: when the shop empties `regular_price`, product-sync keeps the old stored `salesPriceBase` (the product update
+ *   about line 1189, the variation update about line 2199), so such a product is still priced here at its old list price.
+ * - A sale price counts only when it is below the list price, as in WooCommerce's `is_on_sale`; otherwise the line is at the list price and not on sale.
  * - The importer does not read the sale's start and end dates, so A SCHEDULED SALE IS NOT CLEARED AT IMPORT: a stored sale price is taken as active. An
  *   ended sale goes when the shop empties `sale_price` and the product is imported again; a sale scheduled for later is priced here before it starts.
  * - `sellable` is `isSellableProductStatus` (lib/products/lifecycle.ts, the rule of the sales order actions): ACTIVE or EOL.
@@ -35,6 +38,7 @@ function refusal(product: ProductFact | undefined, quantity: number): string | n
   if (!product.sellable) return 'not_sellable'
   if (product.salesPriceTaxInclusive) return 'tax_inclusive_price'
   if (product.salesPriceBase === null) return 'no_price' // a sale price alone is not enough: rule percentages need the regular price
+  if ([product.salesPriceBase, product.salePriceBase].some((price) => price !== null && toDecimal(price).lt(0))) return 'no_price'
   return null
 }
 
@@ -42,7 +46,7 @@ export const applyLines: QuoteStep = (state, input, facts) => {
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
   // No base currency in the facts: nothing counts as base, so a price needs a rate.
   const isBase = input.currency === facts.baseCurrency
-  const fx = facts.fx?.ok ? facts.fx : null
+  const fx = facts.fx?.ok && toDecimal(facts.fx.rate).gt(0) ? facts.fx : null // a rate of zero or less is no rate
 
   const lines: QuoteLine[] = []
   const reasons: QuoteState['reasons'] = []
@@ -66,10 +70,11 @@ export const applyLines: QuoteStep = (state, input, facts) => {
       continue
     }
     const price = (amountBase: string) => (isBase ? toMoney(amountBase) : toQuoteCurrency(amountBase, fx!))
-    const unitPrice = price(product.salePriceBase ?? listPrice)
+    const salePrice = product.salePriceBase !== null && toDecimal(product.salePriceBase).lt(toDecimal(listPrice)) ? product.salePriceBase : null
+    const unitPrice = price(salePrice ?? listPrice)
     lines.push({
       productId, sku: product.sku, description: product.name, quantity,
-      unitPrice, priceSource: isBase ? 'base' : 'converted', onSale: product.salePriceBase !== null,
+      unitPrice, priceSource: isBase ? 'base' : 'converted', onSale: salePrice !== null,
       regularUnitPrice: price(listPrice),
       ruleDiscount: '0.00', couponDiscount: '0.00', net: toExact(toDecimal(unitPrice).mul(quantity)), rulePriceChange: '0.00',
       taxRateId: null, taxRate: '0', tax: '0.0000', // set by the VAT step

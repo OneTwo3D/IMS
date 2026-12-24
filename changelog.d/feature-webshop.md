@@ -4,3 +4,4 @@
 - Lint and a test stop the rest of the IMS library code from depending on the cart engine.
 - A first skeleton of the quote calculation and its types, described in `docs/cart-engine.md`. It cannot produce a complete quote yet.
 - Cart lines are priced from the GBP list or sale price, and in another currency at the exchange rate plus a per-currency surcharge (`cart_currency_surcharges`, a reserved setting with no screen yet). The surcharge does not touch the accounting rate.
+- A sale price counts only when it is below the list price, a rate of zero or less counts as no rate, and a negative price refuses the line.
