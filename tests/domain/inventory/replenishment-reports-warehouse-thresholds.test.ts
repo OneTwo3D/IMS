@@ -27,7 +27,7 @@ const ovr = (warehouseId: string, over: Partial<Ovr> = {}): Ovr => ({
 function client(levels: Level[], overrides: Ovr[] = []): ReplenishmentReportClient {
   return {
     stockMovement: empty, purchaseOrderLine: empty, purchaseReceipt: empty,
-    salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, productionOrder: empty, bomItem: empty,
+    salesOrderLine: empty, orderAllocation: empty, shipmentLine: empty, salesOrderRefundLine: empty, productionOrder: empty, bomItem: empty,
     product: {
       findMany: async () => [product],
       // The consolidated view's notice: a COUNT of report products that have any non-null override.
