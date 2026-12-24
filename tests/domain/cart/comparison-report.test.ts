@@ -12,10 +12,10 @@ test('the summary reads bounded rows without the trace and the amounts, and the 
     findFirst: async (args: Args) => { calls.push([`${name}.findFirst`, args]); return null },
     findUnique: async () => null,
   })
-  const client = { cartComparisonResult: table('result'), salesOrder: table('order'), salesOrderLine: table('line'), setting: table('setting') } as never
+  const client = { cartComparisonResult: table('result'), salesOrder: { ...table('order'), count: async () => 0 }, salesOrderLine: table('line'), setting: table('setting') } as never
   const view = await readComparisonSummary(client, new Date('2026-12-28T15:00:00Z'))
   const rowReads = calls.filter(([name]) => name.startsWith('result.'))
-  assert.equal(rowReads.filter(([name]) => name === 'result.findFirst').length, 3)
+  assert.equal(rowReads.filter(([name]) => name === 'result.findFirst').length, 4)
   for (const [, args] of rowReads) assert.ok(args.select && !('trace' in args.select) && !('parts' in args.select) && args.where, JSON.stringify(args))
   const window = rowReads.filter(([name]) => name === 'result.findMany')
   assert.equal(window.length, 1)
@@ -57,3 +57,52 @@ test('a source that does not answer is "could not be read", never "no difference
   }
 })
 
+
+const NOW = new Date('2026-12-28T15:00:00Z')
+let n = 0
+const stored = (over: Record<string, unknown> = {}) => ({
+  salesOrderId: `so-${++n}`, kind: 'LIVE', status: 'MATCH', cause: null, skipReason: null, region: 'GB', tradeAccount: false, currency: 'GBP',
+  surchargeDiffers: false, surchargePercent: null, fxRateDiffers: false, orderCreatedAt: new Date('2026-12-27T10:00:00Z'), comparedAt: new Date('2026-12-27T11:00:00Z'), ...over,
+})
+function holding(rows: ReturnType<typeof stored>[], log: string[] = []) {
+  const note = <T>(name: string, answer: T) => async () => { log.push(name); return answer }
+  return {
+    cartComparisonResult: { findMany: note('result.findMany', rows), findFirst: note('result.findFirst', null) },
+    salesOrder: { findMany: note('order.findMany', []), count: note('order.count', 0) },
+    salesOrderLine: { findMany: note('line.findMany', []) },
+    setting: { findUnique: note('setting.findUnique', { value: '2026-12-01T00:00:00Z' }) },
+  } as never
+}
+
+test('the orders still to be compared are read before the rows', async () => {
+  const log: string[] = []
+  await readComparisonSummary(holding([], log), NOW)
+  assert.ok(log.indexOf('order.findMany') >= 0 && log.indexOf('order.findMany') < log.indexOf('result.findMany'), log.join(' '))
+})
+
+test('orders that were not compared are counted by kind and reason, eBay apart', async () => {
+  const skipped = (skipReason: string, over: object = {}) => stored({ status: 'SKIPPED', region: null, skipReason, ...over })
+  const view = await readComparisonSummary(holding([
+    stored(), stored({ status: 'FAIL' }), stored({ tradeAccount: true }), skipped('unmapped_product'), skipped('unmapped_product'), skipped('cancelled'), skipped('other_channel'),
+    stored({ kind: 'REPLAY' }), skipped('legacy_duty', { kind: 'REPLAY' }),
+  ]), NOW)
+  assert.deepEqual(view.notCompared, {
+    live: { skipped: 3, total: 6, ebay: 1, reasons: [{ reason: 'unmapped_product', count: 2 }, { reason: 'cancelled', count: 1 }] },
+    replay: { skipped: 1, total: 2, ebay: 0, reasons: [{ reason: 'legacy_duty', count: 1 }] },
+  })
+})
+
+test('a failure of an unknown cause or none counts as failing, and a status the code does not know matches nothing', async () => {
+  const view = await readComparisonSummary(holding([
+    stored({ status: 'FAIL', cause: 'brand_new' }), stored({ status: 'FAIL' }), stored({ status: 'PASS_INPUT_CHANGED', cause: 'price_changed' }),
+    stored({ status: 'ODD' }), stored({ kind: 'ODD' }),
+  ]), NOW)
+  assert.deepEqual(view.causes.map((cause) => [cause.cause, cause.failing]), [['brand_new', true], ['not_known', true], ['price_changed', false]])
+  assert.deepEqual(view.matchRate, { live: { matched: 1, failed: 2 }, replay: { matched: 0, failed: 0 } })
+  assert.deepEqual([view.unreadableTotal, view.unreadable.map((row) => row.kind).sort()], [2, ['LIVE', 'ODD']])
+})
+
+test('an empty markup answer is "could not be read"', async () => {
+  const check = await readShopSettingsCheck(sources({ markups: async () => ({}) }))
+  assert.deepEqual(check.surcharges, { ok: false })
+})

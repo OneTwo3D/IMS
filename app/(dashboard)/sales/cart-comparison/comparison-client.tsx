@@ -9,12 +9,23 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import type { ComparisonOrderView, ComparisonRowView, ComparisonSummaryView, ShopSettingsCheck } from '@/lib/domain/cart/comparison/report'
 
 import { STEP_NAMES, money, traceText } from '../cart-quote/quote-texts'
-import { blockerText, causeText, differenceText, kindText, markText, partText, rateText, regionText, skipText, statusText } from './comparison-texts'
+import { blockerText, causeText, differenceText, kindText, markText, partText, rateText, regionText, shareText, skipText, statusText } from './comparison-texts'
 
 const PAGE = '/sales/cart-comparison'
 /** A day written `2026-12-24`, in words. */
 const dayText = (day: string) => new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`))
-const amount = (value: string | null, currency: string | null) => (value === null || currency === null ? value ?? 'not known' : money(value, currency))
+/** A stored amount or currency that cannot be formatted is shown as it is. */
+function amount(value: string | null, currency: string | null): string {
+  if (value === null || currency === null) return value ?? 'not known'
+  try {
+    return money(value, currency)
+  } catch {
+    return `${value} ${currency}`
+  }
+}
+const orderLink = (order: { salesOrderId: string; orderNumber: string }) => (
+  <Link key="order" className="underline" href={`${PAGE}?order=${encodeURIComponent(order.salesOrderId)}`}>{order.orderNumber}</Link>
+)
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -45,7 +56,13 @@ function Gate({ summary }: { summary: ComparisonSummaryView }) {
     <Section title={gate.ready ? 'Ready' : 'Not ready'}>
       {gate.ready && <p>Every condition of the count is met. This is information only: it switches nothing on.</p>}
       {gate.blockers.length > 0 && <ul className="list-disc pl-5">{gate.blockers.map((blocker) => <li key={blocker}>{blockerText(blocker)}</li>)}</ul>}
-      <p>Days in a row without a failure: {gate.cleanDays} of 30. Last failure: {gate.lastFailureDay ? dayText(gate.lastFailureDay) : 'none'}.</p>
+      <p>
+        Not compared: new orders {shareText(summary.notCompared.live.skipped, summary.notCompared.live.total)}, replayed orders {shareText(summary.notCompared.replay.skipped, summary.notCompared.replay.total)}.
+      </p>
+      <p>
+        Days in a row without a failure: {gate.cleanDays} of 30. Last failure: {gate.lastFailureDay ? dayText(gate.lastFailureDay) : 'none'}.
+        {summary.lastFailure && <> Order of the last failure: {orderLink(summary.lastFailure)}</>}
+      </p>
       <Rows
         head={['Region', 'Live orders', 'Replayed orders', 'Needed', 'State', 'Failed']}
         rows={Object.entries(gate.counts).map(([region, count]) => ({
@@ -54,6 +71,7 @@ function Gate({ summary }: { summary: ComparisonSummaryView }) {
         }))}
       />
       <p>Waiting more than two days to be compared: {gate.uncomparedOlderThanTwoDays ?? 'not known'}</p>
+      {summary.undated > 0 && <p>Linked orders without a creation date, which cannot be placed in time: {summary.undated}</p>}
       <p>Given up: {gate.gaveUp} (new orders that could not be compared; they do not block).</p>
       <p>Trade account orders: {gate.tradeAccount.compared} compared, {gate.tradeAccount.failed} failed. They are not counted.</p>
     </Section>
@@ -69,7 +87,7 @@ function Failing({ summary }: { summary: ComparisonSummaryView }) {
           rows={summary.failing.map((order) => ({
             key: `${order.salesOrderId}/${order.kind}`,
             cells: [
-              <Link key="order" className="underline" href={`${PAGE}?order=${encodeURIComponent(order.salesOrderId)}`}>{order.orderNumber}</Link>,
+              orderLink(order),
               `${kindText(order.kind)}${order.tradeAccount ? ', trade account' : ''}`,
               order.region ? regionText(order.region) : 'not known', order.cause ? causeText(order.cause) : 'not known', order.currency ?? 'not known', dayText(order.day),
             ],
@@ -100,7 +118,6 @@ export function ShopSettingsResult({ check }: { check: ShopSettingsCheck }) {
           {freeShipping.differences.length > 0 && (
             <ul className="list-disc pl-5">{freeShipping.differences.map(({ id, what }) => <li key={id}>Method {id}: {differenceText(what)}</li>)}</ul>
           )}
-          <p className="text-muted-foreground">Methods that are only in the IMS setting are not listed.</p>
         </>
       )}
     </div>
@@ -134,15 +151,44 @@ export function ShopSettingsButton({ action }: { action: () => Promise<ShopSetti
   )
 }
 
+function Unreadable({ summary }: { summary: ComparisonSummaryView }) {
+  if (summary.unreadableTotal === 0) return null
+  return (
+    <Section title="Results that cannot be read">
+      <ul className="list-disc pl-5">
+        {summary.unreadable.map((row) => <li key={`${row.salesOrderId}/${row.kind}`}>{orderLink(row)} ({kindText(row.kind)})</li>)}
+      </ul>
+      {summary.unreadableTotal > summary.unreadable.length && <p>There are more than the ones listed: {summary.unreadableTotal} in all.</p>}
+    </Section>
+  )
+}
+
+function NotComparedReasons({ summary }: { summary: ComparisonSummaryView }) {
+  const { live, replay } = summary.notCompared
+  const reasons = [...new Set([...live.reasons, ...replay.reasons].map((row) => row.reason))]
+  const of = (kind: typeof live, reason: string) => kind.reasons.find((row) => row.reason === reason)?.count ?? 0
+  return (
+    <>
+      <p>Orders that were not compared:</p>
+      {reasons.length === 0 ? <p>None.</p> : (
+        <Rows head={['Reason', 'New orders', 'Replayed orders']} rows={reasons.map((reason) => ({ key: reason, cells: [skipText(reason), of(live, reason), of(replay, reason)] }))} />
+      )}
+      {live.ebay + replay.ebay > 0 && <p>eBay orders, which are not meant to be compared: new {live.ebay}, replayed {replay.ebay}. They are not in the figures above.</p>}
+    </>
+  )
+}
+
 export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView }) {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">Orders from {dayText(summary.from)} to {dayText(summary.to)}, London days.</p>
       <Gate summary={summary} />
+      <Unreadable summary={summary} />
       <Section title="Match rate, last 30 days">
         <p>New orders (live) {rateText(summary.matchRate.live)}</p>
         <p>Replayed orders {rateText(summary.matchRate.replay)}</p>
         <p className="text-muted-foreground">Passed orders count as matching. Trade account orders and orders that were not compared are left out.</p>
+        <NotComparedReasons summary={summary} />
       </Section>
       <Section title="Differences by cause">
         {summary.causes.length === 0 ? <p>None in these days.</p> : (
@@ -194,6 +240,7 @@ function OrderRow({ row }: { row: ComparisonRowView }) {
       )}
       {row.surchargePercent !== null && <p>Surcharge used: {row.surchargePercent}%.{row.surchargeDiffers ? " The IMS setting was not Aelia's markup." : ''}</p>}
       {(row.wooScheme || row.imsScheme) && <p>VAT treatment: WooCommerce {row.wooScheme ?? 'not known'}, IMS {row.imsScheme ?? 'not known'}.</p>}
+      {row.partsUnreadable && <p>The amounts could not be read.</p>}
       {row.parts.length > 0 && (
         <Rows
           head={['Part', 'WooCommerce', 'IMS', 'Difference']}

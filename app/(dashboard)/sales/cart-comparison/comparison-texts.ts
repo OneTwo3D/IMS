@@ -5,6 +5,7 @@ import type { MatchRate } from '@/lib/domain/cart/comparison/report'
 const textOf = (table: Record<string, string>) => (code: string) => (Object.hasOwn(table, code) ? table[code]! : code)
 
 export const causeText = textOf({
+  not_known: 'The cause is not known.',
   rounding: 'Only VAT, discounts or the total differ, by no more than 0.02.',
   price_changed: 'A price has changed since the order.',
   rule_or_coupon_changed: 'A discount rule or coupon has changed since the order.',
@@ -18,6 +19,7 @@ export const causeText = textOf({
 })
 
 export const skipText = textOf({
+  not_known: 'No reason is recorded.',
   cancelled: 'The order was cancelled.',
   failed: 'The order failed in the shop.',
   no_lines: 'The order has no products.',
@@ -84,6 +86,8 @@ const DIFFERENCES = textOf({
   requires: 'the condition differs',
   minAmount: 'the minimum amount differs',
   ignoreDiscounts: 'the way discounts count differs',
+  disabled_in_shop: 'in the IMS setting, but disabled in the shop',
+  only_in_setting: 'in the IMS setting only: the shop has no method of this id',
 })
 export const differenceText = (what: string) => what.split(', ').map(DIFFERENCES).join(', ')
 
@@ -92,4 +96,11 @@ export function rateText({ matched, failed }: MatchRate): string {
   const compared = matched + failed
   if (compared === 0) return 'no orders yet'
   return `${Math.floor((matched * 1000) / compared) / 10}% (${matched} of ${compared})`
+}
+
+/** The share that was not compared. Rounded up, and never 100% while one was compared: a few are never none. */
+export function shareText(skipped: number, total: number): string {
+  if (total === 0) return 'no orders yet'
+  const share = skipped === total ? 100 : Math.min(Math.ceil((skipped * 1000) / total) / 10, 99.9)
+  return `${share}% (${skipped} of ${total})`
 }

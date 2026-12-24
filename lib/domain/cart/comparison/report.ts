@@ -7,10 +7,9 @@ import { createStoredWooPort } from '@/lib/tax/vat-difference-run'
 import { freeShippingMismatches, surchargeMismatches, wooMarkupsSource } from '../providers/woo-reference'
 import { parseFreeShippingMethods, type FreeShippingFact } from '../quote/free-shipping'
 import { CART_FREE_SHIPPING_METHODS_KEY } from '../settings'
-import { FAILING_CAUSES, type ComparisonCause } from './classify'
-import { comparisonDbPorts, pendingOrderDates } from './db-ports'
+import { comparisonDbPorts, pendingOrderDates, undatedOrderCount } from './db-ports'
 import { BASE_CURRENCY } from './from-wc-order'
-import { ALL_REGIONS, evaluateGate, gateWindow, inGateWindow, isCompared, rowInstant, type GateReport, type GateRow } from './gate'
+import { ALL_REGIONS, FIRST_DAY_ROW, JUDGED_STATUSES, evaluateGate, gateWindow, inGateWindow, isCompared, isUnreadable, rowInstant, type GateReport, type GateRow } from './gate'
 
 /**
  * WHAT THE COMPARISON REPORT SHOWS. Reads only: nothing here writes, starts a run or marks a failure. The summary loads no quote trace and no
@@ -19,6 +18,8 @@ import { ALL_REGIONS, evaluateGate, gateWindow, inGateWindow, isCompared, rowIns
 
 export type MatchRate = { matched: number; failed: number }
 export type FailingOrder = { salesOrderId: string; orderNumber: string; kind: string; region: string | null; cause: string | null; currency: string | null; day: string; tradeAccount: boolean }
+/** Orders of the window that were not compared. `total`: compared and not compared together. eBay orders are in `ebay` only. */
+export type NotCompared = { skipped: number; total: number; ebay: number; reasons: { reason: string; count: number }[] }
 export type ComparisonSummaryView = {
   from: string; to: string; gate: GateReport
   matchRate: { live: MatchRate; replay: MatchRate }
@@ -28,10 +29,14 @@ export type ComparisonSummaryView = {
   fxRateDiffers: number
   surchargeUsed: { currency: string; percent: string | null; differs: boolean }[]
   fixedPriceProducts: { sku: string; name: string }[]
+  lastFailure: { salesOrderId: string; orderNumber: string } | null
+  unreadable: { salesOrderId: string; orderNumber: string; kind: string }[]; unreadableTotal: number
+  notCompared: { live: NotCompared; replay: NotCompared }
+  undated: number
 }
 export type ComparisonRowView = {
   kind: string; status: string; cause: string | null; skipReason: string | null; region: string | null; tradeAccount: boolean; currency: string | null
-  orderDay: string; comparedDay: string; parts: { part: string; woo: string | null; ims: string | null; diff: string | null }[]; marks: string[]
+  orderDay: string; comparedDay: string; parts: { part: string; woo: string | null; ims: string | null; diff: string | null }[]; partsUnreadable: boolean; marks: string[]
   recordedFxRate: string | null; imsFxRate: string | null; fxRateDiffers: boolean; surchargePercent: string | null; surchargeDiffers: boolean
   wooScheme: string | null; imsScheme: string | null; engineVersion: number
   trace: { step: number | null; code: string; detail: Record<string, string> }[]
@@ -59,15 +64,30 @@ const SUMMARY_FIELDS = {
 type SummaryRow = GateRow & { fxRateDiffers: boolean; surchargePercent: { toString: () => string } | null }
 
 const day = (instant: Date) => businessDateYmd(instant)
-const rate = (rows: SummaryRow[]): MatchRate => {
-  const failed = rows.filter((row) => row.status === 'FAIL').length
-  return { matched: rows.length - failed, failed }
+const rate = (rows: SummaryRow[]): MatchRate => ({
+  matched: rows.filter((row) => row.status === 'MATCH' || row.status === 'PASS_INPUT_CHANGED').length,
+  failed: rows.filter((row) => row.status === 'FAIL').length,
+})
+/** The cause of a failure that names none. */
+const NO_CAUSE = 'not_known'
+const causeOfRow = (row: SummaryRow): string | null => row.cause ?? (row.status === 'FAIL' ? NO_CAUSE : null)
+
+const EBAY_SKIP = 'other_channel'
+function notComparedOf(rows: SummaryRow[]): NotCompared {
+  const skipped = rows.filter((row) => row.status === 'SKIPPED')
+  const own = skipped.filter((row) => row.skipReason !== EBAY_SKIP)
+  const reasons = new Map<string, number>()
+  for (const row of own) reasons.set(row.skipReason ?? NO_CAUSE, (reasons.get(row.skipReason ?? NO_CAUSE) ?? 0) + 1)
+  return {
+    skipped: own.length, total: rows.length - (skipped.length - own.length), ebay: skipped.length - own.length,
+    reasons: [...reasons].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason)),
+  }
 }
-const isFailingCause = (cause: string) => FAILING_CAUSES.includes(cause as ComparisonCause)
 
 /**
- * The window's rows, with the last failure and the first LIVE row there is (single rows), which the gate needs whatever their age. The orders
- * still to be compared are read FIRST: an order compared while this reads then shows as pending, never as neither.
+ * The window's rows, with single rows the gate needs whatever their age: the last failure of each kind, the first LIVE row the days can start
+ * at, and any LIVE row. The orders still to be compared are read FIRST: an order compared while this reads then shows as pending, never as
+ * neither.
  */
 async function summaryRows(client: typeof db, from: Date) {
   const one = (args: { where: Prisma.CartComparisonResultWhereInput; orderBy: Prisma.CartComparisonResultOrderByWithRelationInput }) =>
@@ -76,6 +96,7 @@ async function summaryRows(client: typeof db, from: Date) {
     ...(await client.cartComparisonResult.findMany({ where: { OR: [{ orderCreatedAt: { gte: from } }, { comparedAt: { gte: from } }] }, select: SUMMARY_FIELDS })),
     await one({ where: { kind: 'LIVE', status: 'FAIL', tradeAccount: false }, orderBy: { orderCreatedAt: 'desc' } }),
     await one({ where: { kind: 'REPLAY', status: 'FAIL', tradeAccount: false }, orderBy: { comparedAt: 'desc' } }),
+    await one({ where: { ...FIRST_DAY_ROW, status: { in: JUDGED_STATUSES } }, orderBy: { orderCreatedAt: 'asc' } }),
     await one({ where: { kind: 'LIVE' }, orderBy: { orderCreatedAt: 'asc' } }),
   ]
   return [...new Map(found.flatMap((row) => (row ? [[`${row.salesOrderId}/${row.kind}`, row as unknown as SummaryRow] as const] : []))).values()]
@@ -87,19 +108,26 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
   const rows = await summaryRows(client, window.from)
   const gate = evaluateGate(rows, pending, now)
 
-  const within = rows.filter((row) => inGateWindow(row, window) && isCompared(row))
+  const readable = rows.filter((row) => inGateWindow(row, window) && !isUnreadable(row, window, now))
+  const within = readable.filter(isCompared)
   const own = within.filter((row) => !row.tradeAccount)
   const of = (kind: SummaryRow['kind']) => own.filter((row) => row.kind === kind)
 
-  const causes = [...new Set(own.flatMap((row) => row.cause ?? []))].map((cause) => ({
-    cause, failing: isFailingCause(cause),
-    live: of('LIVE').filter((row) => row.cause === cause).length, replay: of('REPLAY').filter((row) => row.cause === cause).length,
-  })).sort((a, b) => Number(b.failing) - Number(a.failing) || b.live + b.replay - a.live - a.replay || a.cause.localeCompare(b.cause))
+  const causes = [...new Set(own.flatMap((row) => causeOfRow(row) ?? []))].map((cause) => {
+    const here = own.filter((row) => causeOfRow(row) === cause)
+    return {
+      cause, failing: here.some((row) => row.status === 'FAIL'),
+      live: here.filter((row) => row.kind === 'LIVE').length, replay: here.filter((row) => row.kind === 'REPLAY').length,
+    }
+  }).sort((a, b) => Number(b.failing) - Number(a.failing) || b.live + b.replay - a.live - a.replay || a.cause.localeCompare(b.cause))
 
   const failures = within.filter((row) => row.status === 'FAIL').sort((a, b) => rowInstant(b).getTime() - rowInstant(a).getTime())
   const shown = failures.slice(0, FAILING_LIST_CAP)
-  const numbers = shown.length === 0 ? [] : await client.salesOrder.findMany({ where: { id: { in: shown.map((row) => row.salesOrderId) } }, select: { id: true, orderNumber: true } })
+  const unreadable = gate.unreadable.slice(0, FAILING_LIST_CAP)
+  const named = [...shown, ...unreadable, ...(gate.lastFailure ? [gate.lastFailure] : [])].map((row) => row.salesOrderId)
+  const numbers = named.length === 0 ? [] : await client.salesOrder.findMany({ where: { id: { in: named } }, select: { id: true, orderNumber: true } })
   const numberOf = new Map(numbers.map((order) => [order.id, order.orderNumber]))
+  const orderNamed = (salesOrderId: string) => ({ salesOrderId, orderNumber: numberOf.get(salesOrderId) ?? salesOrderId })
 
   const fixed = [...new Set(own.filter((row) => row.cause === 'fixed_currency_price').map((row) => row.salesOrderId))]
   const fixedOrders = fixed.length === 0 ? [] : await client.salesOrder.findMany({
@@ -129,6 +157,10 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
       currency, percent: toDecimal(row.surchargePercent!.toString()).toFixed(), differs: gate.surchargeMismatch.includes(currency),
     })),
     fixedPriceProducts: [...products.values()].map(({ sku, name }) => ({ sku, name })).sort((a, b) => a.sku.localeCompare(b.sku)),
+    lastFailure: gate.lastFailure && orderNamed(gate.lastFailure.salesOrderId),
+    unreadable: unreadable.map(({ salesOrderId, kind }) => ({ ...orderNamed(salesOrderId), kind })), unreadableTotal: gate.unreadable.length,
+    notCompared: { live: notComparedOf(readable.filter((row) => row.kind === 'LIVE')), replay: notComparedOf(readable.filter((row) => row.kind === 'REPLAY')) },
+    undated: await undatedOrderCount(client),
   }
 }
 
@@ -157,6 +189,7 @@ export async function readComparisonOrder(client: typeof db, salesOrderId: strin
     rows: rows.map((row) => ({
       kind: row.kind, status: row.status, cause: row.cause, skipReason: row.skipReason, region: row.region, tradeAccount: row.tradeAccount, currency: row.currency,
       orderDay: day(row.orderCreatedAt), comparedDay: day(row.comparedAt), parts: partsOf(row.parts), marks: list(row.marks).map(String),
+      partsUnreadable: !Array.isArray(row.parts) || (row.status !== 'SKIPPED' && row.parts.length === 0),
       recordedFxRate: row.recordedFxRate?.toString() ?? null, imsFxRate: row.imsFxRate?.toString() ?? null, fxRateDiffers: row.fxRateDiffers,
       surchargePercent: row.surchargePercent?.toString() ?? null, surchargeDiffers: row.surchargeDiffers,
       wooScheme: row.wooScheme, imsScheme: row.imsScheme, engineVersion: row.engineVersion, trace: traceOf(row.trace),

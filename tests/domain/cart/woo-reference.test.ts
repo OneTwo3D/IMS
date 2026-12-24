@@ -204,14 +204,23 @@ test('a method the setting holds with other values is a mismatch', async () => {
   assert.deepEqual(freeShippingMismatches(shop, SETTING), [
     { id: 'free_shipping:127', what: 'minAmount' },
     { id: 'free_shipping:152', what: 'countries, requires' },
+    { id: 'free_shipping:153', what: 'only_in_setting' },
   ])
-  assert.deepEqual(freeShippingMismatches([{ ...SHOP[2]!, ignoreDiscounts: false, requires: 'min_amount' }], SETTING), [{ id: 'free_shipping:127', what: 'requires, ignoreDiscounts' }])
+  assert.deepEqual(freeShippingMismatches([{ ...SHOP[2]!, ignoreDiscounts: false, requires: 'min_amount' }], SETTING), [
+    { id: 'free_shipping:127', what: 'requires, ignoreDiscounts' }, { id: 'free_shipping:152', what: 'only_in_setting' }, { id: 'free_shipping:153', what: 'only_in_setting' },
+  ])
   assert.deepEqual(freeShippingMismatches([SHOP[2]!], { ok: false }), [{ id: 'free_shipping:127', what: 'setting_unreadable' }])
 })
 
 test('a disabled method is no mismatch', async () => {
   const { freeShippingMismatches } = await load()
-  assert.deepEqual(freeShippingMismatches([row('13', 160, { enabled: false, locations: countries('GB') })], SETTING), [])
+  assert.deepEqual(freeShippingMismatches([row('13', 160, { enabled: false, locations: countries('GB') })], { ok: true, methods: [] }), [])
+})
+
+test('a method only in the setting is a mismatch, one the shop has disabled is named so', async () => {
+  const { freeShippingMismatches } = await load()
+  const shop = SHOP.map((entry) => (entry.id === 'free_shipping:127' ? { ...entry, enabled: false } : entry)).filter((entry) => entry.id !== 'free_shipping:153')
+  assert.deepEqual(freeShippingMismatches(shop, SETTING), [{ id: 'free_shipping:127', what: 'disabled_in_shop' }, { id: 'free_shipping:153', what: 'only_in_setting' }])
 })
 
 test("a store-credit coupon's amount is its balance, in GBP", async () => {

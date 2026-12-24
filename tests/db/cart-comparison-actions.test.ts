@@ -20,6 +20,7 @@ const PERSONAL = ['Quillfeather', 'quill@example.invalid', 'Secretive Lane', 'SE
 
 test('cart comparison report actions', { skip }, async (t) => {
   config({ path: '.env.local', quiet: true })
+  const { businessDateYmd } = await import('@/lib/business-date')
   config({ quiet: true })
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
 
@@ -109,6 +110,15 @@ test('cart comparison report actions', { skip }, async (t) => {
     role = 'MANAGER'
   })
 
+  await t.test('an argument that is no id is refused only after the permission and the switch', async () => {
+    role = 'SUPPLIER'
+    await setting(SWITCH, 'true')
+    await assert.rejects(actions.getCartComparisonOrder(5 as never), (error: unknown) => error instanceof PermissionDeniedError)
+    role = 'MANAGER'
+    await setting(SWITCH, null)
+    await assert.rejects(actions.getCartComparisonOrder(5 as never), isNotFound)
+  })
+
   await setting(SWITCH, 'true')
 
   await t.test('an unknown order is not found, and an argument that is no id is refused', async () => {
@@ -157,6 +167,60 @@ test('cart comparison report actions', { skip }, async (t) => {
     assert.ok(!view.failing.some((f) => f.salesOrderId === old.id))
   })
 
+  const clear = () => db.cartComparisonResult.deleteMany({ where: { salesOrderId: { in: made.orders } } })
+  const daysSince = (at: Date) => Math.round((Date.parse(businessDateYmd(new Date())) - Date.parse(businessDateYmd(at))) / 86_400_000)
+
+  await t.test('the last failure and the first new order are found however old they are', async () => {
+    await clear()
+    assert.equal(await db.cartComparisonResult.count(), 0, 'the scratch database holds no other comparison')
+    const days = (n: number) => order(n * 24)
+    const [first, second] = [await days(20), await days(10)]
+    await result(await days(60), { status: 'SKIPPED', skipReason: 'cancelled' })
+    await result(await days(50), { tradeAccount: true })
+    await result(first)
+    await result(second)
+    assert.equal((await actions.getCartComparisonSummary()).gate.cleanDays, daysSince(first.createdAt) + 1)
+
+    const [older, old, trade] = [await days(70), await days(40), await days(35)]
+    await result(older, { status: 'FAIL', cause: 'unexplained' })
+    await result(old, { status: 'FAIL', cause: 'unexplained' })
+    await result(trade, { status: 'FAIL', cause: 'unexplained', tradeAccount: true })
+    await result(await days(80))
+    const live = await actions.getCartComparisonSummary()
+    assert.deepEqual([live.gate.cleanDays, live.lastFailure], [daysSince(old.createdAt), { salesOrderId: old.id, orderNumber: old.number }])
+
+    const replayed = await days(100)
+    const comparedAt = new Date(now - 38 * 24 * HOUR)
+    await result(replayed, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', comparedAt })
+    const both = await actions.getCartComparisonSummary()
+    assert.deepEqual([both.gate.cleanDays, both.lastFailure?.salesOrderId], [daysSince(comparedAt), replayed.id])
+    await clear()
+  })
+
+  await t.test('rows that cannot be read are listed, and linked orders without a date are counted', async () => {
+    await clear()
+    const odd = await order(3)
+    await result(odd, { status: 'ERROR_NEW' })
+    await setting(STARTED, new Date(now - HOUR).toISOString())
+    const before = await actions.getCartComparisonSummary()
+    const undated = await order(2)
+    await db.salesOrder.update({ where: { id: undated.id }, data: { externalCreatedAt: null } })
+    const view = await actions.getCartComparisonSummary()
+    assert.deepEqual(view.unreadable, [{ salesOrderId: odd.id, orderNumber: odd.number, kind: 'LIVE' }])
+    assert.ok(view.gate.blockers.includes('1 result cannot be read'))
+    assert.equal(view.undated, before.undated + 1)
+    assert.ok(view.gate.blockers.some((blocker) => /no creation date/.test(blocker)), view.gate.blockers.join('; '))
+    // Entered before the start: counted, not blocking.
+    await setting(STARTED, new Date(Date.now() + 30_000).toISOString())
+    const early = await actions.getCartComparisonSummary()
+    assert.equal(early.undated, view.undated)
+    assert.ok(!early.gate.blockers.some((blocker) => /no creation date/.test(blocker)))
+    await db.salesOrder.update({ where: { id: undated.id }, data: { externalCreatedAt: undated.createdAt } })
+    await setting(STARTED, null)
+    assert.ok((await actions.getCartComparisonSummary()).gate.blockers.some((blocker) => /is not recorded/.test(blocker)))
+    await clear()
+  })
+
   await t.test('orders not yet compared: none without a start, those waiting two days with one, unknown where it cannot be read', async () => {
     const waiting = () => actions.getCartComparisonSummary().then((v) => v.gate.uncomparedOlderThanTwoDays)
     await order(72)
@@ -182,7 +246,8 @@ test('cart comparison report actions', { skip }, async (t) => {
   })
 
   await t.test('the order view gives the shop parts beside the quote\'s and the trace, and no customer field', async () => {
-    await db.cartComparisonResult.updateMany({ where: { salesOrderId: failing.id }, data: { status: 'FAIL', cause: 'unexplained' } })
+    await db.cartComparisonResult.deleteMany({ where: { salesOrderId: failing.id } })
+    await result(failing, { status: 'FAIL', cause: 'unexplained' })
     await result(failing, { kind: 'REPLAY' })
     const view = await actions.getCartComparisonOrder(failing.id)
     assert.deepEqual([view.orderNumber, view.salesOrderId, view.rows.map((r) => r.kind)], [failing.number, failing.id, ['LIVE', 'REPLAY']])

@@ -306,9 +306,12 @@ function differences(row: WooFreeShippingRow, method: FreeShippingMethod): strin
   return out
 }
 
-/** The enabled methods of the shop that the setting does not hold, or holds with other values. Labels and courier are not the shop's to say. */
+/**
+ * The differences both ways: enabled methods of the shop that the setting does not hold, or holds with other values, and methods of the setting
+ * that the shop has disabled or does not have. Labels and courier are not the shop's to say.
+ */
 export function freeShippingMismatches(shop: WooFreeShippingRow[], setting: FreeShippingFact): { id: string; what: string }[] {
-  return shop
+  const ofShop = shop
     .filter((row) => row.enabled && row.zoneId !== REST_OF_WORLD_ZONE)
     .flatMap((row) => {
       if (!setting.ok) return [{ id: row.id, what: 'setting_unreadable' }]
@@ -317,4 +320,11 @@ export function freeShippingMismatches(shop: WooFreeShippingRow[], setting: Free
       const what = differences(row, method)
       return what.length > 0 ? [{ id: row.id, what: what.join(', ') }] : []
     })
+  if (!setting.ok) return ofShop
+  const onlySetting = setting.methods.flatMap(({ id }) => {
+    const held = shop.filter((row) => row.id === id)
+    if (held.some((row) => row.enabled)) return []
+    return [{ id, what: held.length > 0 ? 'disabled_in_shop' : 'only_in_setting' }]
+  })
+  return [...ofShop, ...onlySetting]
 }

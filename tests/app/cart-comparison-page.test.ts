@@ -33,8 +33,10 @@ const emptySummary = {
   from: '2026-11-25', to: '2026-12-24',
   gate: {
     ready: false, cleanDays: 0, lastFailureDay: null, counts, uncomparedOlderThanTwoDays: 0, tradeAccount: { compared: 0, failed: 0 },
-    fixedCurrencyPrice: 0, surchargeMismatch: [], gaveUp: 0, blockers: ['30 days in a row without a failure are needed; 0 so far'],
+    fixedCurrencyPrice: 0, surchargeMismatch: [], gaveUp: 0, blockers: ['30 days in a row without a failure are needed; 0 so far'], lastFailure: null, unreadable: [],
   },
+  lastFailure: null, unreadable: [], unreadableTotal: 0, undated: 0,
+  notCompared: { live: { skipped: 0, total: 0, ebay: 0, reasons: [] }, replay: { skipped: 0, total: 0, ebay: 0, reasons: [] } },
   matchRate: { live: { matched: 0, failed: 0 }, replay: { matched: 0, failed: 0 } },
   causes: [], regions: [], failing: [], failingTotal: 0, fxRateDiffers: 0, surchargeUsed: [], fixedPriceProducts: [],
 }
@@ -45,6 +47,12 @@ const fullSummary = {
     fixedCurrencyPrice: 4, surchargeMismatch: ['NOK'], gaveUp: 6,
     counts: { ...counts, GB: { live: 22, replay: 0, needed: 20, met: true }, CH: { live: 7, replay: 9, needed: 20, met: false } },
     blockers: ['30 days in a row without a failure are needed; 12 so far', 'US needs 20 live orders in the last 30 days; 0 so far', "the surcharge for NOK is not Aelia's markup"],
+  },
+  lastFailure: { salesOrderId: 'old 1', orderNumber: 'WC-0900' },
+  unreadable: [{ salesOrderId: 'odd1', orderNumber: 'WC-0901', kind: 'LIVE' }], unreadableTotal: 1, undated: 2,
+  notCompared: {
+    live: { skipped: 900, total: 1020, ebay: 7, reasons: [{ reason: 'unmapped_product', count: 900 }] },
+    replay: { skipped: 1, total: 10000, ebay: 0, reasons: [{ reason: 'a_new_reason', count: 1 }] },
   },
   matchRate: { live: { matched: 199, failed: 1 }, replay: { matched: 2, failed: 0 } },
   causes: [{ cause: 'shipping_rate', failing: true, live: 1, replay: 0 }, { cause: 'price_changed', failing: false, live: 3, replay: 1 }],
@@ -214,7 +222,7 @@ test('the shop check says what differs, and a source that did not answer is neve
   const same = show({ surcharges: { ok: true, rows: [{ currency: 'EUR', setting: '2.5', aelia: '2.5%', differs: false }] }, freeShipping: { ok: true, differences: [] } })
   assert.match(same, /EUR 2\.5 2\.5% Same/)
   assert.match(same, /no difference in the shop's enabled methods/i)
-  assert.match(same, /only in the IMS setting are not listed/)
+  assert.doesNotMatch(same, /not listed/)
   const differs = show({ surcharges: { ok: true, rows: [{ currency: 'NOK', setting: null, aelia: null, differs: true }] }, freeShipping: { ok: true, differences: [{ id: '12', what: 'countries, minAmount' }, { id: '13', what: 'missing' }] } })
   assert.match(differs, /NOK none none Differs/)
   assert.match(differs, /Method 12: the countries differ, the minimum amount differs/)
@@ -287,4 +295,48 @@ test('the sidebar links the page only with the switch on and sales', async () =>
   const link = 'href="/sales/cart-comparison"'
   for (const role of ['ADMIN', 'MANAGER', 'FINANCE', 'WAREHOUSE', 'READONLY']) assert.ok(html(role, true).includes(link) && html(role, true).includes('Cart comparison'), role)
   for (const off of [html('ADMIN', false), html('ADMIN'), html('SUPPLIER', true)]) assert.ok(!off.includes(link))
+})
+
+// --- Fix round 1 ---
+
+test('the orders that were not compared are shown near the top and beside the match rate, never rounded down, eBay apart', async () => {
+  reset()
+  const text = words(await view())
+  const top = text.indexOf('Not compared: new orders 88.3% (900 of 1020), replayed orders 0.1% (1 of 10000)')
+  assert.ok(top >= 0 && top < text.indexOf('Days in a row'), text.slice(0, 400))
+  const rate = text.slice(text.indexOf('Match rate'), text.indexOf('Differences by cause'))
+  assert.match(rate, /A product of the order is not linked to an IMS product\. 900/)
+  assert.match(rate, /a_new_reason 0 1/)
+  assert.match(rate, /eBay orders, which are not meant to be compared: new 7, replayed 0/)
+  const { shareText } = await texts()
+  assert.deepEqual([shareText(0, 0), shareText(0, 5), shareText(1, 3), shareText(9999, 10000), shareText(5, 5)],
+    ['no orders yet', '0% (0 of 5)', '33.4% (1 of 3)', '99.9% (9999 of 10000)', '100% (5 of 5)'])
+})
+
+test('the last failure, the rows that cannot be read and the undated orders can be found', async () => {
+  reset()
+  const html = await view()
+  const text = words(html)
+  assert.match(html, /href="\/sales\/cart-comparison\?order=old%201"/)
+  assert.match(text, /Results that cannot be read/)
+  assert.match(html, /href="\/sales\/cart-comparison\?order=odd1"/)
+  assert.match(text, /Linked orders without a creation date, which cannot be placed in time: 2/)
+  summary = emptySummary
+  assert.doesNotMatch(words(await open()), /Results that cannot be read|without a creation date/)
+})
+
+test('an order with a currency or amount that cannot be formatted, or unreadable amounts, still renders', async () => {
+  const { ComparisonOrder } = await client()
+  const show = (over: object) => words(renderToStaticMarkup(React.createElement(ComparisonOrder, { order: { ...order, rows: [{ ...row, partsUnreadable: false, ...over }] } })))
+  for (const currency of ['EURO', '']) assert.match(show({ currency }), /Shipping 3\.95/, currency)
+  assert.match(show({ parts: [{ part: 'total', woo: '1,20', ims: '1e3', diff: null }] }), /Total 1,20 GBP 1e3 GBP not known/)
+  assert.match(show({ parts: [], partsUnreadable: true }), /The amounts could not be read/)
+  assert.doesNotMatch(show({}), /could not be read/)
+})
+
+test('a failure without a cause has a sentence, and the new shop differences read as words', async () => {
+  const { causeText, differenceText } = await texts()
+  assert.equal(causeText('not_known'), 'The cause is not known.')
+  assert.equal(differenceText('only_in_setting'), 'in the IMS setting only: the shop has no method of this id')
+  assert.equal(differenceText('disabled_in_shop'), 'in the IMS setting, but disabled in the shop')
 })

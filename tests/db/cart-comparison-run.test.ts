@@ -202,6 +202,29 @@ test('cart comparison in the database', { skip }, async (t) => {
     assert.deepEqual([row?.region, row?.currency, row?.trace, row?.skipReason], [null, null, null, 'not_comparable_not_found'])
   })
 
+  await t.test('a skipped replay never replaces a judged one', async () => {
+    const one = await order()
+    const stored = () => db.cartComparisonResult.findUniqueOrThrow({ where: { salesOrderId_kind: { salesOrderId: one.id, kind: 'REPLAY' } } })
+    const skippedRow = (over: object = {}) => rowOf(one.id, { kind: 'REPLAY', status: 'SKIPPED', skipReason: 'deleted_product', region: null, parts: [], trace: null, comparedAt: new Date('2026-12-29T09:00:00Z'), ...over })
+    await ports.save(skippedRow({ skipReason: 'cancelled' }))
+    await ports.save(skippedRow())
+    assert.equal((await stored()).skipReason, 'deleted_product', 'a skip replaces a skip')
+    for (const status of ['MATCH', 'PASS_INPUT_CHANGED', 'FAIL']) {
+      await ports.save(rowOf(one.id, { kind: 'REPLAY', status }))
+      const before = await stored()
+      await ports.save(skippedRow())
+      await ports.save(skippedRow({ tradeAccount: true }))
+      assert.deepEqual(await stored(), before, status)
+    }
+    await ports.save(rowOf(one.id, { kind: 'REPLAY', tradeAccount: true }))
+    assert.equal((await stored()).tradeAccount, true, 'a judged trade replay replaces the row')
+    for (let i = 0; i < 10; i++) {
+      await db.cartComparisonResult.deleteMany({ where: { salesOrderId: one.id } })
+      await Promise.all([ports.save(rowOf(one.id, { kind: 'REPLAY', status: 'FAIL' })), ports.save(skippedRow())])
+      assert.equal((await stored()).status, 'FAIL', `run ${i}`)
+    }
+  })
+
   await t.test('rate, surcharges and trade roles', async () => {
     await setting(SURCHARGES, '{"EUR":"2"}')
     assert.deepEqual(await ports.imsSurcharges(), { EUR: '2' })

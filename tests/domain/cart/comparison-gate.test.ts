@@ -172,3 +172,71 @@ test('days across the two clock changes', () => {
   assert.equal(evaluateGate([inside, outside], [], now).counts.GB.live, 1)
   assert.equal(evaluateGate([inside], [], now).cleanDays, 30)
 })
+
+// --- Fix round 1 ---
+
+test('a replay failure from before the first new order gives no clean day from before the comparison', () => {
+  const failed = row({ kind: 'REPLAY', status: 'FAIL', region: 'CH', orderCreatedAt: ago(200), comparedAt: ago(40) })
+  const report = evaluateGate([...full(2), failed], [], NOW)
+  assert.deepEqual([report.cleanDays, report.ready], [3, false])
+  assert.equal(evaluateGate(full(2), [], NOW).cleanDays, 3)
+})
+
+test('the days start at the first judged LIVE row that is not of a trade account', () => {
+  const rows = [row({ status: 'SKIPPED', orderCreatedAt: ago(60) }), row({ tradeAccount: true, orderCreatedAt: ago(50) }), row({ orderCreatedAt: ago(10) })]
+  assert.equal(evaluateGate(rows, [], NOW).cleanDays, 11)
+  assert.equal(evaluateGate(rows.slice(0, 2), [], NOW).cleanDays, 0)
+})
+
+test('a row with an unknown status or kind is no order, matches nothing and blocks', () => {
+  const odd = many(120, { status: 'ERROR_NEW' as never })
+  const report = evaluateGate([row({ orderCreatedAt: ago(29), region: 'OTHER' }), ...odd], [], NOW)
+  assert.deepEqual([report.ready, report.counts.GB.live, report.unreadable.length], [false, 0, 120])
+  assert.ok(report.blockers.includes('120 results cannot be read'))
+  const kind = row({ kind: 'ODD' as never, region: 'CH' })
+  const other = evaluateGate([...full(), kind], [], NOW)
+  assert.deepEqual([other.ready, other.counts.CH.replay, other.blockers, other.unreadable], [false, 0, ['1 result cannot be read'], [{ salesOrderId: kind.salesOrderId, kind: 'ODD' }]])
+})
+
+test('a judged row without a known region blocks; a skipped one needs none', () => {
+  for (const region of [null, 'XX' as never]) assert.deepEqual(evaluateGate([...full(), row({ region })], [], NOW).blockers, ['1 result cannot be read'], String(region))
+  assert.equal(evaluateGate([...full(), row({ status: 'SKIPPED', region: null })], [], NOW).ready, true)
+})
+
+test('a row dated more than five minutes ahead blocks and hides no surcharge mismatch', () => {
+  const in_ = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000)
+  assert.equal(evaluateGate([...full(), row({ comparedAt: in_(4) })], [], NOW).ready, true)
+  for (const over of [{ comparedAt: in_(6) }, { orderCreatedAt: in_(6), comparedAt: NOW }, { orderCreatedAt: in_(60 * 24 * 40), comparedAt: NOW }]) {
+    assert.deepEqual(evaluateGate([...full(), row(over)], [], NOW).blockers, ['1 result cannot be read'], JSON.stringify(over))
+  }
+  const nok = (over: Partial<GateRow>) => row({ currency: 'NOK', region: 'NO', ...over })
+  const report = evaluateGate([...full(), nok({ surchargeDiffers: true, comparedAt: ago(3) }), nok({ comparedAt: in_(600) })], [], NOW)
+  assert.deepEqual(report.surchargeMismatch, ['NOK'])
+})
+
+test('a waiting order dated in the future counts as waiting', () => {
+  const report = evaluateGate(full(), [{ orderCreatedAt: new Date(NOW.getTime() + 3_600_000) }], NOW)
+  assert.deepEqual([report.uncomparedOlderThanTwoDays, report.ready, report.blockers], [1, false, ['1 order waiting to be compared is dated in the future']])
+})
+
+test('a linked order without a creation date blocks', () => {
+  const report = evaluateGate(full(), [{ orderCreatedAt: null }, { orderCreatedAt: null }], NOW)
+  assert.deepEqual([report.ready, report.blockers], [false, ['2 orders have no creation date, so they cannot be compared']])
+})
+
+test('no recorded start blocks where new orders have been compared, and only there', () => {
+  const report = evaluateGate(full(), 'not_started', NOW)
+  assert.deepEqual([report.ready, report.uncomparedOlderThanTwoDays, report.blockers],
+    [false, null, ['the start of the comparison is not recorded although new orders have been compared, so it is not known which orders are still to be compared']])
+  const skippedOnly = evaluateGate([row({ status: 'SKIPPED' })], 'not_started', NOW)
+  assert.equal(skippedOnly.uncomparedOlderThanTwoDays, null)
+  const replays = evaluateGate(many(3, { kind: 'REPLAY', region: 'CH' }), 'not_started', NOW)
+  assert.equal(replays.uncomparedOlderThanTwoDays, 0)
+})
+
+test('the report names the order of the last failure', () => {
+  const old = row({ status: 'FAIL', orderCreatedAt: ago(40) })
+  const report = evaluateGate([...full(60), old, row({ status: 'FAIL', orderCreatedAt: ago(50) })], [], NOW)
+  assert.deepEqual(report.lastFailure, { salesOrderId: old.salesOrderId, kind: 'LIVE' })
+  assert.equal(evaluateGate(full(), [], NOW).lastFailure, null)
+})

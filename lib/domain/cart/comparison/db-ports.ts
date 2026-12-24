@@ -4,6 +4,7 @@ import { db } from '@/lib/db'
 import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 import { CART_CURRENCY_SURCHARGES_KEY, parseSurcharges } from '../quote/shop-rate'
 import { BASE_CURRENCY } from './from-wc-order'
+import { JUDGED_STATUSES, type Pending } from './gate'
 import { regionOf, type Region } from './region'
 import type { ComparisonPorts, ComparisonRow, OrderRef, PriceInForce } from './run'
 
@@ -64,16 +65,23 @@ async function startedAt(client: typeof db): Promise<Date | null> {
 const pendingWhere = (started: Date) =>
   ({ externalCreatedAt: { gte: started }, shoppingLinks: { some: LINKED }, cartComparisonResults: { none: { kind: 'LIVE' } } }) satisfies Prisma.SalesOrderWhereInput
 
+/** The linked orders without a creation date and without a LIVE row: no run can take them. */
+const undatedWhere = { externalCreatedAt: null, shoppingLinks: { some: LINKED }, cartComparisonResults: { none: { kind: 'LIVE' } } } satisfies Prisma.SalesOrderWhereInput
+
+export const undatedOrderCount = (client: typeof db) => client.salesOrder.count({ where: undatedWhere })
+
 /**
- * The creation date of every order not yet compared LIVE, for the report. None before the comparison has a start; null where a start is stated
- * and cannot be read, or lies ahead: what is pending is then not known.
+ * Every order not yet compared LIVE, for the report: by its creation date since the start, and with a null date those without one that the IMS
+ * took in since the start. `not_started` before the comparison has a start; null where a start is stated and cannot be read, or lies ahead:
+ * what is pending is then not known.
  */
-export async function pendingOrderDates(client: typeof db, now: Date): Promise<{ orderCreatedAt: Date }[] | null> {
-  if ((await settingValue(client, CART_COMPARISON_STARTED_AT_KEY)) === null) return []
+export async function pendingOrderDates(client: typeof db, now: Date): Promise<Pending> {
+  if ((await settingValue(client, CART_COMPARISON_STARTED_AT_KEY)) === null) return 'not_started'
   const started = await startedAt(client)
   if (!started || started.getTime() > now.getTime() + START_CLOCK_SLACK_MS) return null
-  const orders = await client.salesOrder.findMany({ where: pendingWhere(started), select: { externalCreatedAt: true } })
-  return orders.map((order) => ({ orderCreatedAt: order.externalCreatedAt! }))
+  const dated = await client.salesOrder.findMany({ where: pendingWhere(started), select: { externalCreatedAt: true } })
+  const undated = await client.salesOrder.findMany({ where: { ...undatedWhere, createdAt: { gte: started } }, select: { id: true } })
+  return [...dated.map((order) => ({ orderCreatedAt: order.externalCreatedAt })), ...undated.map(() => ({ orderCreatedAt: null }))]
 }
 
 const settingValue = async (client: typeof db, key: string) => (await client.setting.findUnique({ where: { key } }))?.value ?? null
@@ -168,7 +176,15 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
         await client.cartComparisonResult.createMany({ data: [data], skipDuplicates: true })
         return
       }
-      await client.cartComparisonResult.upsert({ where: { salesOrderId_kind: { salesOrderId: row.salesOrderId, kind: row.kind } }, create: data, update: data })
+      const key = { salesOrderId: row.salesOrderId, kind: row.kind }
+      if (!JUDGED_STATUSES.includes(row.status)) {
+        // A replay that could not compare never replaces a verdict: the stored row stays wholly as it is. Each of the two statements is safe
+        // against another run: the insert gives way to any row, and the update takes a skipped one only.
+        const inserted = await client.cartComparisonResult.createMany({ data: [data], skipDuplicates: true })
+        if (inserted.count === 0) await client.cartComparisonResult.updateMany({ where: { ...key, status: 'SKIPPED' }, data })
+        return
+      }
+      await client.cartComparisonResult.upsert({ where: { salesOrderId_kind: key }, create: data, update: data })
     },
   }
 }
