@@ -564,7 +564,6 @@ export type CreateSalesOrderRefundResult =
       returnedRows: Array<{ productId: string; sku: string; qty: number }>
       /** A restock-at-once refund whose stock could not be booked: the goods are NOT in stock until the accounting retry books them. */
       returnStockNotBooked?: boolean
-      /** The stock was not booked because returned units were restocked after the refund was recorded: "Retry Accounting" alone does not help. */
       /** What became of the refunded product units, in order-line units. Absent on a replay. */
       unitSplit?: RefundUnitSplit
       /** Returned units the returns inbox had already put into stock although this refund did not adopt them. */
@@ -3927,7 +3926,7 @@ async function stageRefundAccountingReversals(
         const unitsOf = (rows: ReadonlyArray<RefundReturnRow>) => rows.reduce((units, row) => units.set(`${row.refundLineId}|${row.productId}`, (units.get(`${row.refundLineId}|${row.productId}`) ?? 0) + row.qty), new Map<string, number>())
         const rest = unitsOf(params.restockRows ?? [])
         for (const [key, units] of unitsOf(snapshotReturnRows)) {
-          if (units > (rest.get(key) ?? 0) + 1e-6) throw new Error('The units taken over from the returns inbox could not be matched to the dispatched units, so nothing was booked')
+          if (units > (rest.get(key) ?? 0) + 1e-6) throw new Error('The units taken over from the returns inbox could not be matched to the dispatched units yet, so nothing was booked. This happens while one shipment of the order has been through the nightly accounting batch and another has not; IMS then finishes the refund by itself after the next batch')
         }
       }
     }
