@@ -27,12 +27,12 @@ import type { RulesFact } from '../rules/types'
  * The returned function takes the quote's `pricedAt` as `at`: it decides which rules are left out as already over, and the engine judges the
  * rest at that same instant.
  */
-export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: CartReferenceDeps }): (at: Date) => Promise<RulesFact> {
+export function wooRulesSource(deps: { maps: () => Promise<WooIdMaps>; read?: CartReferenceDeps; rows?: () => ReturnType<typeof fetchWooDiscountRuleRows> }): (at: Date) => Promise<RulesFact> {
   return async (at) => {
     const failed = (why: RuleRefusal): RulesFact => ({ ok: false, unsupported: [{ ruleId: '*', why }] })
     let rows: Awaited<ReturnType<typeof fetchWooDiscountRuleRows>>
     try {
-      rows = await fetchWooDiscountRuleRows(deps.read)
+      rows = await (deps.rows ? deps.rows() : fetchWooDiscountRuleRows(deps.read))
     } catch {
       return failed('rules_unreadable')
     }

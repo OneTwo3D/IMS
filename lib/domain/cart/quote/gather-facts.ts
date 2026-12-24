@@ -122,7 +122,7 @@ function productFact(row: ProductRow, parent: ProductRow | null): ProductFact {
 }
 
 /** The products of the basket that exist, and the parents of its variants (a rule can name a parent's SKU). */
-async function readProducts(client: QuoteDeps['db'], ids: string[]): Promise<ProductFact[]> {
+export async function readProducts(client: QuoteDeps['db'], ids: string[]): Promise<ProductFact[]> {
   if (ids.length === 0) return []
   const rows: ProductRow[] = await client.product.findMany({ where: { id: { in: ids } }, select: PRODUCT_FIELDS, orderBy: { id: 'asc' } })
   const byId = new Map(rows.map((row) => [row.id, row]))

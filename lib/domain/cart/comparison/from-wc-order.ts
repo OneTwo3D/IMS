@@ -122,7 +122,7 @@ const NOT_RECORDED = { ok: false, reason: 'unconfigured', code: 'not_recorded' }
 // --- The catalogue of a recording ---
 
 // The rate is a percentage and the engine's `TaxRateCandidate` takes it as a number: no money goes through this float.
-const taxRateOf = (rate: RecordedTaxRate): TaxRateCandidate[] => {
+export const taxRateOf = (rate: RecordedTaxRate): TaxRateCandidate[] => {
   const taxCategory = Object.hasOwn(TAX_CATEGORIES, rate.class) ? TAX_CATEGORIES[rate.class]! : null
   // A rate of a state only is left out: the engine's rates have no region.
   if (taxCategory === null || rate.state !== '') return []
@@ -532,6 +532,10 @@ const isAfter = (instant: string | null, since: string) => instant !== null && D
 /** The coupons the order's customer entered, in the order of the quote's codes; `position` is the coupon line's. */
 const codedCoupons = (coupons: OrderCoupon[], virtual: (coupon: OrderCoupon) => boolean) =>
   coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !virtual(coupon))
+
+/** The codes of the order a customer entered, as they are priced: no coupon a discount rule made. Held in memory only. */
+export const orderCouponCodes = (order: Order, ruleRows: ReplayCatalogue['ruleRows']): string[] =>
+  codedCoupons(couponsOf(order), ruleCouponIn(ruleLabels(liveRules(ruleRows)))).map((coupon) => coupon.code)
 
 function couponChangedSince(catalogue: ReplayCatalogue, code: string, since: string): boolean {
   const modified = Object.hasOwn(catalogue.coupons, couponKeyOf(code)) ? catalogue.coupons[couponKeyOf(code)]!.date_modified_gmt : null
