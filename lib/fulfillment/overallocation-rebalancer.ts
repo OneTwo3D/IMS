@@ -2,7 +2,6 @@ import { markWmsScopeDirtyInTx } from '@/lib/domain/wms/scope-dirty'
 import { markWcOrderDirtyForStockGuard } from '@/lib/connectors/woocommerce/sync/stock-dirty-orders'
 import { revalidatePath } from 'next/cache'
 import { Prisma } from '@/app/generated/prisma/client'
-import { buildAllocationDebitUnstageUpdate } from '@/lib/domain/accounting/allocation-debit-passes'
 import { db } from '@/lib/db'
 import { logActivity } from '@/lib/activity-log'
 import {
@@ -12,7 +11,6 @@ import {
   lockSalesOrder,
   refileAccountedRecordsForScope,
 } from '@/lib/domain/sales/allocation-service'
-import { resolveStagedAllocationDebit } from '@/lib/domain/accounting/allocated-inventory-debit'
 import { loadPeggedOrderIds, sortReleaseCandidatesPeggedLast } from '@/lib/domain/sales/peg-service'
 import { reconcilePendingShipments } from '@/lib/domain/sales/pending-shipment-reconciliation'
 import { withScannerActivity } from '@/lib/mobile/principal'
@@ -119,10 +117,6 @@ export async function releaseOverallocationsForItemInTx(
           select: {
             id: true, orderNumber: true, externalOrderNumber: true, status: true,
             inventoryAllocatedDate: true,
-            // o3d-o97 r4: what A2 recorded, so the un-stage below can tell a debit that stands
-            // from one that was never raised.
-            allocationBatchAmount: true,
-            allocationBatchSyncLogId: true,
           },
         },
       },
@@ -147,67 +141,9 @@ export async function releaseOverallocationsForItemInTx(
           select: { id: true },
         })
         if (journaled) { pending.skipped += 1; continue }
-        // o3d-o97 r4: the same rule as resetAllocationAccountingIfStaged, for the same reason —
-        // see the note there. Un-staging an order whose A2 debit still stands destroys the only
-        // record of it AND lets Group A2, which selects on `inventoryAllocatedDate: null`, raise
-        // a second debit at the new pins that nothing will ever relieve. Where the debit stands
-        // the stamp and its recorded amount are KEPT; only the pins this pass is about to change
-        // are cleared.
-        const stagedDebit = await resolveStagedAllocationDebit(tx, alloc.order)
-        if (stagedDebit.standing) {
-          await tx.activityLog.create({
-            data: withScannerActivity({
-              entityType: 'SALES_ORDER',
-              entityId: alloc.orderId,
-              action: 'allocation_accounting_stage_retained',
-              tag: 'accounting',
-              level: 'WARNING',
-              description:
-                `Over-allocation released on an order whose Group A2 posting still stands, so the A2 `
-                + `stamp and its recorded debit were KEPT rather than cleared: ${stagedDebit.reason}. `
-                + `Group A2 will not re-post this order, and the recorded debit remains available for a `
-                + `refund to reverse.`,
-            }),
-          })
-        } else {
-          await tx.salesOrder.update({
-            where: { id: alloc.orderId },
-            // o3d-0qoo: the A2 batch ref is cleared with its stamp in the same update — see the
-            // note at the REFUNDED un-stage in refund-service.ts for why the pair must move together.
-            // o3d-o97 r3: the journal attribution is cleared with the amount it describes.
-            data: {
-              inventoryAllocatedDate: null,
-              inventoryAllocatedBatchRef: null,
-              ...buildAllocationDebitUnstageUpdate(),
-            },
-          })
-        }
-        await tx.orderAllocation.updateMany({
-          where: { orderId: alloc.orderId },
-          // o3d-o97 r4: and the per-row posted basis with the pins, on both paths — the row is
-          // about to change quantity or be deleted outright, so its share of the A2 debit is no
-          // longer described by it. The ORDER-level record is the one that survives.
-          data: { costLayerSnapshot: Prisma.DbNull, allocationBatchAmount: null },
-        })
-        // o3d-0i5y r10, SUPERSEDED IN PART (rebase onto o3d-o97 / PR #635). r10 replaced this
-        // site's blanket reset with "the stamp alone", keeping every row's `costLayerSnapshot`,
-        // to stop Group A2 reading an empty row and re-posting the WHOLE order. The merged rule
-        // above removes that failure a different way — where the debit stands the STAMP is kept,
-        // so A2 (which selects on `inventoryAllocatedDate: null`) never looks at the order again
-        // and cannot re-post it at all. The record is cleared only on the branch that proves the
-        // debit is not standing, where there is nothing to preserve.
-        //
-        // What survives from r10 unchanged is the other half: the units this sweep RELEASES are
-        // orphaned — they will not ship and were not refunded — so their share of the A2 debit
-        // is stranded.
-        //
-        // o3d-0i5y r11: and it is REVERSED rather than left standing — see the re-filing below.
-        // r10 left it stranded and said why: the sweep row-locked `sales_orders` with raw SQL
-        // rather than through `lockSalesOrder`, so the enqueue's hoisted-lock assertion would
-        // have refused it. That prerequisite is fixed at the lock above, so the reversal is
-        // raised here rather than absorbed by `unaccountedAllocationQty`'s floor — which only
-        // ever stops units being posted AGAIN and says nothing about the pounds already there.
       }
+      // A stamped order keeps its stamp, its recorded debit and every row's pins: the record of this scope is read under
+      // lock below, before the row write, and re-filed after it, so only the units released here are reversed.
 
       const allocQty = Number(alloc.qty)
       const wantedRelease = Math.min(allocQty, excess)

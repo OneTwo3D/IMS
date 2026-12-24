@@ -2164,6 +2164,7 @@ export async function resetAllocationAccountingIfStaged(
       // whether the debit it stands for is still in a ledger.
       allocationBatchAmount: true,
       allocationBatchSyncLogId: true,
+      allocationReversalAmount: true,
     },
   })
   if (!so?.inventoryAllocatedDate) return
@@ -2267,6 +2268,12 @@ export async function resetAllocationAccountingIfStaged(
       return
     }
     if (declared.accountedQty.lte(0)) {
+      // Nothing is pinned either when every unit A2 debited has since been taken off the order and reversed (the last row
+      // deleted or released, the order deallocated). Then nothing stands, so what is allocated now is new: hand it back.
+      if (await reversalsClosedTheDebit(tx, orderId, so)) {
+        await unstage()
+        return
+      }
       await tx.activityLog.create({
         data: withScannerActivity({
           entityType: 'SALES_ORDER',
@@ -2365,6 +2372,50 @@ export async function resetAllocationAccountingIfStaged(
     // longer holds is the revaluation defect in miniature. The ORDER-level record is the one that
     // has to survive, and above it does.
     data: { costLayerSnapshot: Prisma.DbNull, allocationBatchAmount: null },
+  })
+}
+
+/** Has a reversal been raised for this order, and does nothing of A2's recorded debit stand any more? False wherever that cannot be read. */
+async function reversalsClosedTheDebit(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  so: { allocationBatchAmount: Prisma.Decimal | number | null; allocationReversalAmount?: Prisma.Decimal | number | null },
+): Promise<boolean> {
+  const reversed = toDecimal(so.allocationReversalAmount ?? 0)
+  if (so.allocationBatchAmount == null || reversed.lte(0)) return false
+  const relief = await recordedAllocatedRelief(tx, orderId)
+  if (relief.unreadable) return false
+  return allocationOpenBalanceFromSources({
+    recordedDebit: Number(so.allocationBatchAmount),
+    groupBRelief: relief.groupB,
+    refundRelief: relief.refunds,
+    reversalRelief: reversed,
+  }) <= 0
+}
+
+/**
+ * The manual allocation editor and "add allocation" change one row at a time, so neither can declare the order's whole set
+ * before writing. Both stay refused once a shipment of a stamped order has been journaled.
+ */
+export async function assertOneRowAllocationEditAllowed(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
+  const so = await tx.salesOrder.findUnique({ where: { id: orderId }, select: { inventoryAllocatedDate: true } })
+  if (!so?.inventoryAllocatedDate) return
+  const journaled = await tx.shipment.findFirst({ where: { orderId, shipmentJournalDate: { not: null } }, select: { id: true } })
+  if (journaled) await assertJournalSafeAllocationChange(tx, orderId, undefined)
+}
+
+/**
+ * AFTER a one-row edit has written its rows and re-filed their records: hand the order back to Group A2 only if the rows
+ * now hold quantity nothing has reclassified. Units kept stay pinned and are not debited again. The rows are the declared
+ * set, read back as persisted, and the rule is the re-allocation's own ({@link resetAllocationAccountingIfStaged}).
+ */
+export async function handBackEditedAllocationsToA2(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
+  const rows = await tx.orderAllocation.findMany({
+    where: { orderId },
+    select: { lineId: true, productId: true, warehouseId: true, qty: true },
+  })
+  await resetAllocationAccountingIfStaged(tx, orderId, {
+    nextAllocations: rows.map((row) => ({ ...row, qty: toDecimal(row.qty) })),
   })
 }
 

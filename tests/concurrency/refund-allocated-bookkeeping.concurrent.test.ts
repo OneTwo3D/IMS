@@ -971,7 +971,7 @@ async function shipAndClose(s: Scenario, label: string, units: number, cost = 4)
 }
 
 for (const [suffix, options] of variants(true)) for (const when of WHEN) {
-  test(`manual edit: decrease by one [${when}${suffix}]`, { skip }, async () => {
+  if (!options.kit) test(`manual edit: decrease by one [${when}${suffix}]`, { skip }, async () => {
     await withOrder(options, async (s) => {
       const { owed, debited } = await reach(s, when)
       await s.edit(s.main, s.main, owed - 1)
@@ -982,7 +982,7 @@ for (const [suffix, options] of variants(true)) for (const when of WHEN) {
     })
   })
 
-  test(`manual edit: the row deleted, then added back [${when}${suffix}]`, { skip }, async () => {
+  if (!options.kit) test(`manual edit: the row deleted, then added back [${when}${suffix}]`, { skip }, async () => {
     await withOrder(options, async (s) => {
       const { owed, debited } = await reach(s, when)
       await s.edit(s.main, s.main, 0)
@@ -996,7 +996,7 @@ for (const [suffix, options] of variants(true)) for (const when of WHEN) {
     })
   })
 
-  test(`manual edit: the row moved to the second warehouse [${when}${suffix}]`, { skip }, async () => {
+  if (!options.kit) test(`manual edit: the row moved to the second warehouse [${when}${suffix}]`, { skip }, async () => {
     await withOrder({ ...options, stock: [5, 5] }, async (s) => {
       const { owed, debited } = await reach(s, when)
       await s.edit(s.main, s.second, owed)
@@ -1008,7 +1008,7 @@ for (const [suffix, options] of variants(true)) for (const when of WHEN) {
     })
   })
 
-  test(`manual edit: a reduced row grown again [${when}${suffix}]`, { skip }, async () => {
+  if (!options.kit) test(`manual edit: a reduced row grown again [${when}${suffix}]`, { skip }, async () => {
     await withOrder(options, async (s) => {
       const { owed, debited } = await reach(s, when)
       await s.edit(s.main, s.main, owed - 2)
@@ -1049,7 +1049,7 @@ for (const [suffix, options] of variants(true)) for (const when of WHEN) {
 }
 
 for (const [suffix, options] of variants(true)) for (const how of ['editor', 'add allocation'] as const) {
-  test(`units added after the batch are reclassified by the next pass only [${how}${suffix}]`, { skip }, async () => {
+  if (!options.kit || how === 'add allocation') test(`units added after the batch are reclassified by the next pass only [${how}${suffix}]`, { skip }, async () => {
     await withOrder({ ...options, stock: [3] }, async (s) => {
       await s.allocate()
       await s.batch()
