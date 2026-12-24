@@ -28,7 +28,7 @@ export default async function ProfilePage() {
         {/* Save (portaled here from ProfileForm) sits top-right, matching the product page */}
         <div
           id="profile-actions"
-          className="flex items-center gap-3 compact:sticky compact:top-0 compact:z-10 compact:-mx-3 compact:sm:-mx-4 compact:md:-mx-6 compact:mb-6 compact:justify-end compact:border-b compact:bg-background compact:px-3 compact:sm:px-4 compact:md:px-6 compact:py-2"
+          className="flex items-center gap-3 compact:sticky compact:-top-3 compact:sm:-top-4 compact:md:-top-6 compact:z-10 compact:-mx-3 compact:sm:-mx-4 compact:md:-mx-6 compact:mb-6 compact:justify-end compact:border-b compact:bg-background compact:px-3 compact:sm:px-4 compact:md:px-6 compact:py-2"
         />
       </div>
 

@@ -66,3 +66,28 @@ test.describe('app shell', () => {
     await expect(page.getByRole('dialog').getByRole('link', { name: 'Inventory', exact: true })).toBeVisible()
   })
 })
+
+test.describe('app shell on a small screen', () => {
+  // The Zebra TC57 scanner in portrait, and a phone held sideways (small by height, not by width).
+  for (const viewport of [{ width: 360, height: 640 }, { width: 915, height: 412 }]) {
+    test(`fixed parts stay low at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+      await page.setViewportSize(viewport)
+      await page.goto('/profile')
+      const save = page.getByRole('button', { name: 'Save Changes' })
+      await expect(save).toBeVisible()
+      expect((await page.locator('header').boundingBox())!.height).toBeLessThanOrEqual(100)
+
+      await page.locator('#main-content').evaluate((el) => el.scrollTo(0, el.scrollHeight))
+      await expect(page.getByRole('heading', { name: 'Profile', level: 1 }).last()).not.toBeInViewport()
+      await expect(save).toBeInViewport()
+
+      const search = page.getByRole('combobox', { name: /search orders, products and customers/i })
+      await expect(search).toBeHidden()
+      await page.getByRole('button', { name: 'Open search' }).click()
+      await expect(search).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(search).toBeHidden()
+      await expect(page.getByRole('button', { name: 'Open search' })).toBeFocused()
+    })
+  }
+})

@@ -181,7 +181,7 @@ export default async function ProductDetailPage({
           <div
             className={cn(
               'ml-auto flex items-center gap-2',
-              editMode && 'compact:sticky compact:top-0 compact:z-10 compact:-mx-3 compact:sm:-mx-4 compact:md:-mx-6 compact:mb-6 compact:justify-end compact:gap-4 compact:border-b compact:bg-background compact:px-3 compact:sm:px-4 compact:md:px-6 compact:py-2',
+              editMode && 'compact:sticky compact:-top-3 compact:sm:-top-4 compact:md:-top-6 compact:z-10 compact:-mx-3 compact:sm:-mx-4 compact:md:-mx-6 compact:mb-6 compact:justify-end compact:gap-4 compact:border-b compact:bg-background compact:px-3 compact:sm:px-4 compact:md:px-6 compact:py-2',
             )}
           >
             {editMode ? (
