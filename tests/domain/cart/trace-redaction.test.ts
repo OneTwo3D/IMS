@@ -56,7 +56,7 @@ test('a quote of a real-shaped order keeps its SKUs, amounts, rule ids and step 
   assert.equal(redacted.lines[0].unitPrice, '4.99')
   assert.deepEqual(redacted.totals, quote.totals)
   assert.deepEqual(redacted.trace.map((t: QuoteTraceEntry) => [t.step, t.code]), quote.trace.map((t) => [t.step, t.code]))
-  assert.equal(redacted.shipping.net, quote.shipping!.net)
+  assert.equal(redacted.shipping!.net, quote.shipping!.net)
 })
 
 /** A quote with a secret in every place a text can be. */
