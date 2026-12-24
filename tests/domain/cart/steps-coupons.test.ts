@@ -257,10 +257,10 @@ test('the displayed subtotal takes the destination rate, per line where the shop
 
 test('no VAT is added for an EU business with a valid identifier', () => {
   const basket = (over: Basket) => rejected({ coupons: [percent('10', { minimumSpend: '30.00' })], input: { customerType: 'business', shipTo: { country: 'FR' } }, ...over })
-  assert.deepEqual(basket({ facts: { businessId: { state: 'valid' } } }), [{ index: 0, reason: 'minimum_spend' }])
+  assert.deepEqual(basket({ facts: { businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'FR1' } } } }), [{ index: 0, reason: 'minimum_spend' }])
   assert.deepEqual(basket({ facts: { businessId: { state: 'unavailable' } } }), [])
   // Outside the EU the identifier removes nothing.
-  assert.deepEqual(basket({ facts: { businessId: { state: 'valid' } }, input: { customerType: 'business' } }), [])
+  assert.deepEqual(basket({ facts: { businessId: { state: 'valid', identifier: { kind: 'vat_number', value: 'FR1' } } }, input: { customerType: 'business' } }), [])
 })
 
 test('the subtotal for a coupon leaves the cart-coupon rule out and takes a price-change rule in', () => {

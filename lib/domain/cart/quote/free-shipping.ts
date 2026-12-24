@@ -1,5 +1,6 @@
 import { normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
 import type { ShippingOption } from '../providers/types'
+import { destinationCountry } from './destination'
 import { requireDecimal } from './money'
 import type { Money } from './types'
 
@@ -84,8 +85,8 @@ export function freeShippingOption(
   input: { country: string; locale: 'en' | 'de' | 'fr' | 'es'; subtotalBeforeDiscounts: Money; subtotalAfterDiscounts: Money; couponGrants: boolean; minAmountInQuoteCurrency: (gbp: string) => Money },
 ): ShippingOption | null {
   if (!fact.ok) return null
-  const country = normaliseDestination(input.country)
-  if (country === '') return null
+  const country = destinationCountry(input.country)
+  if (country === null) return null
   const method = fact.methods.find((m) => m.countries.includes(country)) ?? fact.methods.find((m) => m.countries.includes('*'))
   if (!method) return null
 

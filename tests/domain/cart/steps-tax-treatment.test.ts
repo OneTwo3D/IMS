@@ -3,9 +3,14 @@ import test from 'node:test'
 
 import { IOSS_THRESHOLD_EUR, VOEC_THRESHOLD_NOK } from '../../../lib/domain/accounting/eu-vat-regime'
 import { computeQuote } from '../../../lib/domain/cart/quote/compute-quote'
-import { businessVatRemoved } from '../../../lib/domain/cart/quote/displayed-subtotal'
+import { pickDestinationRate } from '../../../lib/domain/cart/quote/destination'
+import { businessVatRemoved, displayedSubtotal } from '../../../lib/domain/cart/quote/displayed-subtotal'
+import { emptyState } from '../../../lib/domain/cart/quote/compute-quote'
+import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
+import { buildShippingRequest } from '../../../lib/domain/cart/quote/steps/shipping'
 import type { BusinessIdFact, DutyConfigFact, ProductFact, QuoteFacts, QuoteInput, TaxTreatment } from '../../../lib/domain/cart/quote/types'
 import { toDecimal } from '../../../lib/domain/math/decimal'
+import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
 
 const base: QuoteInput = {
   lines: [{ productId: 'A', quantity: 1 }], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null,
@@ -22,6 +27,14 @@ const product = (price: string): ProductFact => ({
 const dutyConfig: DutyConfigFact = { ddpCountries: ['US', 'CA'], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' }
 const eur = { ok: true as const, currency: 'EUR' as const, rate: '1.17' }
 const nok = { ok: true as const, currency: 'NOK' as const, rate: '1' }
+
+const validVat: BusinessIdFact = { state: 'valid', identifier: { kind: 'vat_number', value: 'FR123' } }
+const unverifiedEori: BusinessIdFact = { state: 'unverified', identifier: { kind: 'eori', value: 'FR999' } }
+
+const vat = (countryCode: string, rate: number): TaxRateCandidate => ({
+  id: `vat-${countryCode}`, name: `VAT ${countryCode}`, rate, accountingTaxType: null, countryCode, taxCategory: 'STANDARD',
+  usedFor: 'SALES', isCompound: false, reverseCharge: false, reportingCategory: null, components: [],
+})
 
 type Basket = { price?: string; country?: string; input?: Partial<QuoteInput>; facts?: Partial<QuoteFacts> }
 
@@ -48,11 +61,20 @@ function treatment(basket: Basket): TaxTreatment {
 const summary = (t: TaxTreatment) => [t.scheme, t.deliveryTerms, t.vatRemoved]
 const none = { thresholdCurrency: null, intrinsicValue: null, convertedValue: null }
 
-test('GB is domestic, and so are the territories of the GB rate', () => {
-  for (const country of ['GB', 'IM', 'JE', 'GG']) {
+test('GB and the Isle of Man are domestic', () => {
+  for (const country of ['GB', 'IM']) {
     assert.deepEqual(treatment({ country, facts: { thresholdFx: { ok: false }, dutyConfig: undefined } }), { scheme: 'domestic', deliveryTerms: null, destination: country, vatRemoved: false, ...none }, country)
   }
   assert.equal(treatment({ country: 'UK' }).destination, 'GB')
+})
+
+test('Jersey and Guernsey are outside the UK VAT area: an export, with the terms of any export', () => {
+  for (const country of ['JE', 'GG']) {
+    assert.deepEqual(treatment({ country, facts: { thresholdFx: { ok: false } } }), { scheme: 'export', deliveryTerms: 'DDU', destination: country, vatRemoved: false, ...none }, country)
+    assert.equal(treatment({ country, facts: { dutyConfig: { ...dutyConfig, ddpCountries: [country] } } }).deliveryTerms, 'DDP')
+    const unknown = quote({ country, facts: { dutyConfig: undefined } })
+    assert.deepEqual([unknown.reasons, unknown.treatment], [['duty_unavailable'], null])
+  }
 })
 
 test('EU private at or under 150 EUR is IOSS', () => {
@@ -82,8 +104,28 @@ test('the value compared is the goods after coupons, before shipping', () => {
 })
 
 test('EU business with a valid identifier has no VAT and ships DDU', () => {
-  const t = treatment({ country: 'FR', price: '500.00', input: { customerType: 'business' }, facts: { businessId: { state: 'valid' }, thresholdFx: { ok: false } } })
-  assert.deepEqual(t, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none })
+  const result = quote({ country: 'FR', price: '500.00', input: { customerType: 'business' }, facts: { businessId: validVat, thresholdFx: { ok: false } } })
+  assert.deepEqual(result.reasons, [])
+  assert.deepEqual(result.treatment, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none })
+  assert.deepEqual(result.trace.filter((t) => t.step === 5), [])
+})
+
+test('an EORI that could not be checked is accepted and marked for a manual check', () => {
+  const result = quote({ country: 'FR', price: '500.00', input: { customerType: 'business' }, facts: { businessId: unverifiedEori } })
+  assert.deepEqual(result.treatment, { scheme: 'eu_business', deliveryTerms: 'DDU', destination: 'FR', vatRemoved: true, ...none })
+  assert.deepEqual(result.trace.filter((t) => t.step === 5), [{ step: 5, code: 'business_id_unverified', detail: {} }])
+  assert.doesNotMatch(JSON.stringify(result.trace), /FR999/)
+  // Outside the EU-27 it changes nothing and marks nothing.
+  assert.deepEqual(quote({ country: 'US', input: { customerType: 'business' }, facts: { businessId: unverifiedEori } }).trace.filter((t) => t.step === 5), [])
+})
+
+test('an identifier with a blank value is not accepted', () => {
+  const blank: BusinessIdFact[] = [{ state: 'valid', identifier: { kind: 'vat_number', value: ' ' } }, { state: 'unverified', identifier: { kind: 'eori', value: '' } }]
+  for (const businessId of blank) {
+    const result = quote({ country: 'FR', input: { customerType: 'business' }, facts: { businessId } })
+    assert.deepEqual(summary(result.treatment!), ['eu_ioss', 'DDP', false])
+    assert.deepEqual(result.trace.filter((t) => t.step === 5), [{ step: 5, code: 'business_id_not_accepted', detail: { state: businessId.state } }])
+  }
 })
 
 test('EU business not validated is treated as private', () => {
@@ -98,29 +140,73 @@ test('EU business not validated is treated as private', () => {
   assert.deepEqual(quote({ country: 'FR' }).trace.filter((t) => t.step === 5), [], 'a private customer')
 })
 
-test('Monaco follows France', () => {
+test('a private Monaco customer follows France', () => {
   assert.deepEqual(summary(treatment({ country: 'MC' })), ['eu_ioss', 'DDP', false])
   assert.deepEqual(summary(treatment({ country: 'MC', price: '500.00' })), ['eu_ddp', 'DDP', false])
-  const business = { customerType: 'business' as const }
-  const facts = { businessId: { state: 'valid' as const } }
-  assert.deepEqual(summary(treatment({ country: 'MC', input: business, facts })), ['eu_business', 'DDU', true])
-  assert.equal(businessVatRemoved({ ...base, ...business, shipTo: { country: 'MC' } }, facts), true)
+})
+
+test('a business in Monaco gets no VAT-free treatment: the ruling is for the EU-27', () => {
+  const input = { customerType: 'business' as const, vatNumber: 'FR123', eori: 'FR999' }
+  for (const businessId of [validVat, unverifiedEori]) {
+    for (const [price, scheme] of [['10.00', 'eu_ioss'], ['500.00', 'eu_ddp']]) {
+      const result = quote({ country: 'MC', price, input, facts: { businessId } })
+      assert.deepEqual(summary(result.treatment!), [scheme, 'DDP', false])
+      assert.deepEqual(result.trace.filter((t) => t.step === 5), [], 'neither accepted nor refused: the identifier does not apply')
+    }
+    assert.equal(businessVatRemoved({ ...base, ...input, shipTo: { country: 'MC' } }, { businessId }), false)
+  }
+})
+
+const monaco = (rates: TaxRateCandidate[], businessId: BusinessIdFact | undefined = validVat) => {
+  const input: QuoteInput = { ...base, customerType: 'business', shipTo: { country: 'MC' } }
+  const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product('25.00')], taxRates: rates, businessId }
+  const state = applyLines(emptyState(), input, facts)
+  return { subtotal: displayedSubtotal(state, input, facts), request: buildShippingRequest({ ...state, totals: { goodsNet: '25.00' } }, input, facts)! }
+}
+
+test('the Monaco rate is used, else the French one, also for a business', () => {
+  assert.equal(monaco([vat('FR', 0.1), vat('MC', 0.2)]).subtotal, '30.00')
+  assert.equal(monaco([vat('FR', 0.2)]).subtotal, '30.00')
+  assert.equal(monaco([vat('FR', 0.2)]).request.vatNumberForRates, null)
+  const pick = (rates: TaxRateCandidate[], country: string) => pickDestinationRate({ productCategory: 'STANDARD', country, rates }).taxRateId
+  assert.equal(pick([vat('FR', 0.2), vat('MC', 0.2)], 'MC'), 'vat-MC')
+  assert.equal(pick([vat('FR', 0.2)], ' mc '), 'vat-FR')
+  assert.equal(pick([vat('FR', 0.2), { ...vat('MC', 0.2), countryCode: null, id: 'global' }], 'MC'), 'vat-FR', 'a rate for every country is not a Monaco rate')
+  assert.equal(pick([vat('FR', 0.2)], 'BE'), null, 'only Monaco borrows the French rate')
+})
+
+test('an alias of a country finds its rate', () => {
+  const pick = (country: string) => pickDestinationRate({ productCategory: 'STANDARD', country, rates: [vat('GB', 0.2), vat('GR', 0.24)] }).taxRateId
+  for (const [country, id] of [['UK', 'vat-GB'], [' GB ', 'vat-GB'], ['gb', 'vat-GB'], ['EL', 'vat-GR']]) assert.equal(pick(country), id, country)
+  for (const country of ['GB', 'UK', ' GB ']) {
+    const input: QuoteInput = { ...base, shipTo: { country } }
+    const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product('27.46')], taxRates: [vat('GB', 0.2)] }
+    assert.equal(displayedSubtotal(applyLines(emptyState(), input, facts), input, facts), '32.95', country)
+  }
+})
+
+test('a coupon maximum is refused for every spelling of the United Kingdom', () => {
+  const coupon = { index: 0, state: 'found' as const, kind: 'percent' as const, amount: '10', expiresAt: null, minimumSpend: null, maximumSpend: '30.00', productIds: [], excludedProductIds: [], categoryIds: [], excludedCategoryIds: [], excludeSaleItems: false, individualUse: false, freeShipping: false, origin: 'ordinary' as const, perCurrency: {}, usageLimitReached: false, emailRestricted: false, modifiedAt: null }
+  for (const country of ['GB', 'UK', ' GB ']) {
+    const result = quote({ country, price: '27.46', input: { codes: ['X'] }, facts: { coupons: [coupon], taxRates: [vat('GB', 0.2)] } })
+    assert.deepEqual(result.rejectedCodes, [{ index: 0, reason: 'maximum_spend' }], country)
+  }
 })
 
 test('the VAT removal of the subtotals and of the treatment never differ', () => {
-  const states: (BusinessIdFact | undefined)[] = [{ state: 'valid' }, { state: 'invalid' }, { state: 'unavailable' }, { state: 'not_checked' }, undefined]
+  const states: (BusinessIdFact | undefined)[] = [validVat, unverifiedEori, { state: 'invalid' }, { state: 'unavailable' }, { state: 'not_checked' }, undefined]
   let removed = 0
-  for (const country of ['FR', 'fr', 'DE', 'GR', 'EL', 'MC', 'mc', 'NO', 'GB', 'UK', 'IM', 'CH', 'US', 'XI']) {
+  for (const country of ['FR', 'fr', 'DE', 'GR', 'EL', 'MC', 'mc', 'NO', 'GB', 'UK', 'IM', 'JE', 'CH', 'US', 'XI', 'ZZ']) {
     for (const customerType of ['private', 'business'] as const) {
       for (const businessId of states) {
         const input = { ...base, customerType, shipTo: { country } }
-        const t = treatment({ country, input: { customerType }, facts: { businessId, thresholdFx: country === 'NO' ? nok : eur } })
-        assert.equal(businessVatRemoved(input, { businessId }), t.vatRemoved, `${country} ${customerType} ${businessId?.state}`)
-        if (t.vatRemoved) removed += 1
+        const result = quote({ country, input: { customerType }, facts: { businessId, thresholdFx: country === 'NO' ? nok : eur } })
+        assert.equal(businessVatRemoved(input, { businessId }), result.treatment?.vatRemoved ?? false, `${country} ${customerType} ${businessId?.state}`)
+        if (result.treatment?.vatRemoved) removed += 1
       }
     }
   }
-  assert.equal(removed, 7, 'FR, fr, DE, GR, EL, MC, mc')
+  assert.equal(removed, 10, 'FR, fr, DE, GR, EL, each with a valid and an unverified identifier')
 })
 
 test('Norway at or under 3000 NOK is VOEC', () => {
@@ -150,8 +236,18 @@ test('a missing threshold rate is incomplete', () => {
   assert.deepEqual(quote({ country: 'NO', facts: { thresholdFx: eur } }).reasons, ['no_exchange_rate'], 'a EUR rate for Norway')
 })
 
-test('a blank country is no address', () => {
-  const result = quote({ country: ' ' })
-  assert.deepEqual(result.reasons, ['no_address'])
-  assert.equal(result.treatment, null)
+test('a country that is not a known code is no address, in steps 4 and 5 alike', () => {
+  const free = { id: 'free_shipping:1', labels: { en: 'a', de: 'b', fr: 'c', es: 'd' }, courierKey: null, countries: ['*'], requires: 'none' as const, minAmount: null, ignoreDiscounts: true }
+  for (const country of [' ', 'DEU', 'Germany', 'ZZ', 'XI']) {
+    const result = quote({ country, facts: { freeShipping: { ok: true, methods: [free] } } })
+    assert.deepEqual(result.reasons, ['no_address'], country)
+    assert.deepEqual([result.treatment, result.shipping, result.shippingOptions, result.totals.shippingNet], [null, null, [], undefined], country)
+    const input: QuoteInput = { ...base, shipTo: { country } }
+    const facts: QuoteFacts = { baseCurrency: 'GBP', products: [product('10.00')] }
+    assert.equal(buildShippingRequest({ ...applyLines(emptyState(), input, facts), totals: { goodsNet: '10.00' } }, input, facts), null, country)
+  }
+})
+
+test('lower case and the aliases UK and EL are known', () => {
+  assert.deepEqual([treatment({ country: 'de' }).destination, treatment({ country: ' uk ' }).destination, treatment({ country: 'EL' }).destination], ['DE', 'GB', 'GR'])
 })

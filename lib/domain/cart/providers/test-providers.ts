@@ -37,7 +37,7 @@ export function fixedBalances(amounts: BalanceFact[]): BalanceProvider & { calls
   return { calls, balances: (codes, currency) => call({ codes, currency }) }
 }
 
-export function fixedBusinessId(state: BusinessIdFact['state']): BusinessIdValidator & { calls: Parameters<BusinessIdValidator['check']>[0][] } {
-  const { calls, call } = recording<Parameters<BusinessIdValidator['check']>[0], BusinessIdFact>({ state })
+export function fixedBusinessId(fact: BusinessIdFact): BusinessIdValidator & { calls: Parameters<BusinessIdValidator['check']>[0][] } {
+  const { calls, call } = recording<Parameters<BusinessIdValidator['check']>[0], BusinessIdFact>(fact)
   return { calls, check: call }
 }

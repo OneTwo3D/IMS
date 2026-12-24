@@ -1,5 +1,6 @@
 import type { ShippingOption, ShippingRequest } from '../../providers/types'
-import { businessVatRemoved, discountedSubtotal, displayedSubtotal } from '../displayed-subtotal'
+import { destinationCountry } from '../destination'
+import { acceptedBusinessId, businessVatRemoved, discountedSubtotal, displayedSubtotal } from '../displayed-subtotal'
 import { freeShippingOption } from '../free-shipping'
 import { toMoney } from '../money'
 import { toQuoteCurrency, usableRate } from '../shop-rate'
@@ -12,7 +13,8 @@ import type { IncompleteReason, ProviderResult, QuoteFacts, QuoteInput, QuoteSta
  * failed, answered nothing or gave a price that cannot be read is `shipping_unavailable`, never a price of zero; choosing the free option does not
  * need the provider. A free-shipping setting that was not gathered or cannot be read is `shipping_unavailable` too.
  *
- * Without an address or without a priced line the step does nothing: the quote already has its reason.
+ * Without an address or without a priced line the step does nothing: the quote already has its reason. A country that is no known code is
+ * `no_address`, with no option at all, free or not.
  */
 
 const isPrice = (net: string) => /^\d+(\.\d+)?$/.test(net)
@@ -25,6 +27,7 @@ function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): 
 
 export const applyShipping: QuoteStep = (state, input, facts) => {
   if (!input.shipTo || state.lines.length === 0) return state
+  if (destinationCountry(input.shipTo.country) === null) return { ...state, reasons: [...state.reasons, 'no_address'] }
   const reasons: IncompleteReason[] = []
   const trace: QuoteTraceEntry[] = []
 
@@ -67,15 +70,16 @@ export const applyShipping: QuoteStep = (state, input, facts) => {
 }
 
 /**
- * What the shipping provider is asked, from the state after step 3. Null where there is nothing true to ask: no address, no lines, or a basket of
+ * What the shipping provider is asked, from the state after step 3. Null where there is nothing true to ask: no address or an unknown country, no lines, or a basket of
  * which a line was left out (rates for a part of it would be wrong).
  *
  * `categoryIds` are the product's own categories (a variant: its parent's), not their parents: the shop's shipping plugin sends
- * `$product->get_category_ids()`. The VAT number goes only for a validated EU business, as on the shop; an EORI stands in where there is none.
+ * `$product->get_category_ids()`. The VAT number goes only for an EU-27 business whose identifier is accepted, as on the shop, and it is that
+ * identifier (VAT number or EORI), never another number from the input.
  */
 export function buildShippingRequest(state: QuoteState, input: QuoteInput, facts: QuoteFacts): ShippingRequest | null {
   const { goodsNet } = state.totals
-  if (!input.shipTo || state.lines.length === 0 || goodsNet === undefined) return null
+  if (!input.shipTo || destinationCountry(input.shipTo.country) === null || state.lines.length === 0 || goodsNet === undefined) return null
   if (state.reasons.includes('product_unavailable') || state.reasons.includes('no_exchange_rate')) return null
 
   const products = new Map((facts.products ?? []).map((p) => [p.productId, p]))
@@ -91,7 +95,7 @@ export function buildShippingRequest(state: QuoteState, input: QuoteInput, facts
   }
   return {
     shipTo: input.shipTo, currency: input.currency, customerType: input.customerType,
-    vatNumberForRates: businessVatRemoved(input, facts) ? input.vatNumber?.trim() || input.eori?.trim() || null : null,
+    vatNumberForRates: businessVatRemoved(input, facts) ? acceptedBusinessId(facts)!.value.trim() : null,
     companyName: input.shipTo.company ?? null, pricedAt: input.pricedAt, lines, goodsNet,
   }
 }

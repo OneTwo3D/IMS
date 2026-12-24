@@ -1,4 +1,4 @@
-import type { ExactAmount, Money, ProviderResult, QuoteAddress } from '../quote/types'
+import type { BusinessIdFact, ExactAmount, Money, ProviderResult, QuoteAddress } from '../quote/types'
 
 /** Contracts of the outside calls a quote needs. They are made before the calculation; their answers are passed in as facts. */
 
@@ -34,4 +34,4 @@ export type BalanceFact = { index: number; balance: Money; currency: string }
 
 export interface BalanceProvider { balances(codes: string[], currency: string): Promise<ProviderResult<BalanceFact[]>> }
 
-export interface BusinessIdValidator { check(input: { vatNumber: string | null; eori: string | null; country: string }): Promise<{ state: 'valid' | 'invalid' | 'unavailable' | 'not_checked' }> }
+export interface BusinessIdValidator { check(input: { vatNumber: string | null; eori: string | null; country: string }): Promise<BusinessIdFact> }

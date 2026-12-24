@@ -1,7 +1,7 @@
 import { Prisma } from '@/app/generated/prisma/client'
-import { EU27, normaliseDestination } from '@/lib/domain/accounting/eu-vat-regime'
+import { EU27 } from '@/lib/domain/accounting/eu-vat-regime'
 import { toDecimal, type Decimal } from '@/lib/domain/math/decimal'
-import { pickTaxRate } from '@/lib/tax/resolve-rate'
+import { destinationCountry, pickDestinationRate } from './destination'
 import { requireDecimal, toMoney } from './money'
 import type { Money, QuoteFacts, QuoteInput, QuoteLine, QuoteState } from './types'
 
@@ -16,18 +16,20 @@ import type { Money, QuoteFacts, QuoteInput, QuoteLine, QuoteState } from './typ
  * has not been checked against WooCommerce.
  */
 
-/**
- * Whether the engine treats a destination as the EU: the EU-27, and Monaco, which follows France as in `SCHEME_DESTINATIONS`. The regime module's
- * `EU27` leaves Monaco out, so every EU test of the engine goes through here.
- */
-export function isEuDestination(country: string): boolean {
-  const code = normaliseDestination(country)
-  return EU27.has(code === 'MC' ? 'FR' : code)
+/** The business identifier that counts, or null: validated, or an EORI that could not be checked. A blank one is none. */
+export function acceptedBusinessId(facts: QuoteFacts): { kind: 'eori' | 'vat_number'; value: string } | null {
+  const fact = facts.businessId
+  if (fact?.state !== 'valid' && fact?.state !== 'unverified') return null
+  return fact.identifier.value.trim() ? fact.identifier : null
 }
 
-/** A validated EU business pays no VAT. The one statement of that rule: the subtotals and the tax treatment step both ask here. */
+/**
+ * An EU-27 business with an accepted identifier pays no VAT (not one in Monaco: the owner's ruling is for the EU-27). The one statement of that
+ * rule: the subtotals, the tax treatment step and the shipping request all ask here.
+ */
 export function businessVatRemoved(input: QuoteInput, facts: QuoteFacts): boolean {
-  return input.customerType === 'business' && facts.businessId?.state === 'valid' && !!input.shipTo && isEuDestination(input.shipTo.country)
+  const country = input.shipTo ? destinationCountry(input.shipTo.country) : null
+  return input.customerType === 'business' && country !== null && EU27.has(country) && acceptedBusinessId(facts) !== null
 }
 
 /** The sum of one amount of each line, with VAT at the destination's rate unless the VAT is removed. */
@@ -38,12 +40,10 @@ function withVat(state: QuoteState, input: QuoteInput, facts: QuoteFacts, amount
     const net = amount(line)
     if (noVat) return total.add(net)
     // No rate for the destination counts as none here; the VAT step is the one that makes such a quote incomplete.
-    const { taxRateValue } = pickTaxRate({
+    const { taxRateValue } = pickDestinationRate({
       productCategory: products.get(line.productId)?.taxCategory ?? 'STANDARD',
-      destinationCountry: input.shipTo?.country ?? null,
-      usedFor: 'SALES',
+      country: input.shipTo?.country ?? '',
       rates: facts.taxRates ?? [],
-      orderDefault: { id: null, name: null, rate: 0, accountingTaxType: null },
     })
     const tax = net.mul(toDecimal(String(taxRateValue)))
     return total.add(net).add(facts.vatRounding === 'per_line' ? tax.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : tax)

@@ -173,7 +173,7 @@ test('the test providers return what they were given and record their calls', as
   const balances = fixedBalances([{ index: 0, balance: '10.00', currency: 'GBP' }])
   assert.deepEqual(await balances.balances(['CODE'], 'EUR'), { ok: true, value: [{ index: 0, balance: '10.00', currency: 'GBP' }] })
   assert.deepEqual(balances.calls, [{ codes: ['CODE'], currency: 'EUR' }])
-  const businessId = fixedBusinessId('invalid')
+  const businessId = fixedBusinessId({ state: 'invalid' })
   const check = { vatNumber: 'FR1', eori: null, country: 'FR' }
   assert.deepEqual(await businessId.check(check), { state: 'invalid' })
   assert.deepEqual(businessId.calls, [check])

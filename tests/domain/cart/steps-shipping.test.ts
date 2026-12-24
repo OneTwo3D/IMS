@@ -9,7 +9,7 @@ import { applyCoupons, resolveCoupons } from '../../../lib/domain/cart/quote/ste
 import { applyDiscountRules } from '../../../lib/domain/cart/quote/steps/discount-rules'
 import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
 import { applyShipping, buildShippingRequest } from '../../../lib/domain/cart/quote/steps/shipping'
-import type { CouponFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
+import type { BusinessIdFact, CouponFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
 
 const PRICED_AT = '2026-12-24T10:00:00.000Z'
@@ -48,6 +48,7 @@ const coupon = (over: Partial<Found> = {}): Found => ({
   usageLimitReached: false, emailRestricted: false, modifiedAt: null, ...over,
 })
 const freeShippingCoupon = coupon({ freeShipping: true })
+const valid = { state: 'valid' as const, identifier: { kind: 'vat_number' as const, value: 'DE123' } }
 
 type Basket = { price?: string; products?: ProductFact[]; quantities?: number[]; coupons?: CouponFact[]; methods?: FreeShippingMethod[]; facts?: Partial<QuoteFacts>; input?: Partial<QuoteInput> }
 
@@ -212,8 +213,18 @@ test('an unreadable setting is not "no free shipping"', () => {
 test('a validated EU business shows no VAT in the subtotal that is compared', () => {
   const methods = [{ ...world, requires: 'min_amount' as const, minAmount: '30.00' }]
   const de = { price: '25.00', methods, input: { shipTo: { country: 'DE' }, customerType: 'business' as const } }
-  assert.deepEqual(offered({ ...de, facts: { businessId: { state: 'valid' } } }), [])
+  assert.deepEqual(offered({ ...de, facts: { businessId: valid } }), [])
   assert.deepEqual(offered({ ...de, facts: { businessId: { state: 'invalid' } } }), ['free_shipping:153'])
+  // A Monaco business keeps its VAT, so the minimum is met: 25.00 is 30.00 including VAT, at the French rate where there is none for Monaco.
+  const mc = { ...de, input: { shipTo: { country: 'MC' }, customerType: 'business' as const }, facts: { businessId: valid, taxRates: [vat('FR')] } }
+  assert.deepEqual(offered(mc), ['free_shipping:153'])
+})
+
+test('the Channel Islands keep their free shipping method', () => {
+  const channel = { ...world, id: 'free_shipping:152', countries: ['GG', 'IM', 'JE'] }
+  for (const country of ['GG', 'IM', 'JE']) {
+    assert.deepEqual(offered({ methods: [uk, channel], coupons: [freeShippingCoupon], input: { shipTo: { country } } }), ['free_shipping:152'], country)
+  }
 })
 
 // --- The request to the provider ---
@@ -243,14 +254,18 @@ test('the shipping request carries what the shipping rules read', () => {
   })
 })
 
-test('the VAT number goes to the provider only for a validated EU business; an EORI stands in for it', () => {
-  const de = (over: Partial<QuoteInput>, state: 'valid' | 'invalid' = 'valid') =>
-    request({ input: { shipTo: { country: 'DE' }, customerType: 'business', ...over }, facts: { businessId: { state } } })!.vatNumberForRates
-  assert.equal(de({ vatNumber: ' DE123 ', eori: 'DE999' }), 'DE123')
-  assert.equal(de({ eori: 'DE999' }), 'DE999')
-  assert.equal(de({ vatNumber: 'DE123' }, 'invalid'), null)
-  assert.equal(de({ vatNumber: 'DE123', customerType: 'private' }), null)
-  assert.equal(de({ vatNumber: 'GB123', shipTo: { country: 'GB' } }), null)
+test('the provider gets the accepted identifier and no other number', () => {
+  const sent = (businessId: BusinessIdFact, over: Partial<QuoteInput> = {}) =>
+    request({ input: { shipTo: { country: 'DE' }, customerType: 'business', vatNumber: 'DE-TYPED-VAT', eori: 'DE-TYPED-EORI', ...over }, facts: { businessId } })!.vatNumberForRates
+  // The EORI was accepted; the invalid VAT number typed beside it is not sent.
+  assert.equal(sent({ state: 'valid', identifier: { kind: 'eori', value: 'DE999' } }), 'DE999')
+  assert.equal(sent({ state: 'unverified', identifier: { kind: 'eori', value: ' DE999 ' } }), 'DE999')
+  assert.equal(sent(valid), 'DE123')
+  assert.equal(sent({ state: 'invalid' }), null)
+  assert.equal(sent({ state: 'unavailable' }), null)
+  assert.equal(sent(valid, { customerType: 'private' }), null)
+  assert.equal(sent(valid, { shipTo: { country: 'GB' } }), null)
+  assert.equal(sent(valid, { shipTo: { country: 'MC' } }), null)
 })
 
 test('there is no request for a basket the provider cannot be asked about', () => {

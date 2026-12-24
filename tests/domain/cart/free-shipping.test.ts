@@ -57,7 +57,7 @@ test('a country named by a method gets that method, every other country the star
   assert.equal(offered([uk], { couponGrants: true, country: 'US' }), null)
   // The named method that is not met does not fall back to the star method.
   assert.equal(offered([uk, { ...world, requires: 'none' }], { subtotalBeforeDiscounts: '1.00' }), null)
-  assert.equal(offered([{ ...world, requires: 'none' }], { country: '' }), null)
+  for (const country of ['', 'ZZ', 'XI', 'DEU']) assert.equal(offered([{ ...world, requires: 'none' }], { country }), null, country)
 })
 
 test('what each requirement needs', () => {

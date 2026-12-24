@@ -127,7 +127,12 @@ export type CouponFact = { index: number } & (
 )
 
 export type ThresholdFxFact = { ok: true; currency: 'EUR' | 'NOK'; rate: string } | { ok: false } // threshold-currency units per one quote-currency unit
-export type BusinessIdFact = { state: 'valid' | 'invalid' | 'unavailable' | 'not_checked' }
+// Which identifier counts, where one does. 'unverified': an EORI of valid format whose EU service could not be reached, accepted and to be checked by hand
+// (owner's decision of 2026-12-08). 'unavailable': a VAT number whose service did not answer, which is not accepted.
+export type BusinessIdFact =
+  | { state: 'valid'; identifier: { kind: 'eori' | 'vat_number'; value: string } }
+  | { state: 'unverified'; identifier: { kind: 'eori'; value: string } }
+  | { state: 'invalid' | 'unavailable' | 'not_checked' }
 export type DutyConfigFact = { ddpCountries: string[]; includeHandling: boolean; transportMode: 'postal' | 'courier' | 'freight'; preferentialRates: boolean; exportCountry: string }
 export type VatRoundingFact = 'at_subtotal' | 'per_line'
 
