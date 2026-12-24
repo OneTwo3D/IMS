@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 
 /**
- * THE COMPANION PLUGIN'S 1.6.0 CART REFERENCE ROUTES (both read only), RUN FOR REAL: each PHP function is lifted out of the plugin and
+ * THE COMPANION PLUGIN'S CART REFERENCE ROUTES (both read only), RUN FOR REAL: each PHP function is lifted out of the plugin and
  * executed by the php binary with the few WordPress functions it calls stubbed. Pattern: tests/wc-helper-plugin-incumbents.test.ts.
  */
 const PHP = readFileSync('lib/connectors/woocommerce/wp-plugin/onetwoinventory-helper.php', 'utf8')
@@ -47,9 +47,9 @@ test('the signature of the roles read binds the ids that are read: a changed ids
   assert.equal(verify({ ts, route, ids: '12', signature: sign(ts, 'GET', ROLES) }).first, 'oti_cart_bad_sig', 'signed without the ids')
 })
 
-test('the plugin is 1.6.0, in the header and in what the probe reports, and has no syntax error', () => {
-  assert.match(PHP, /^\s*\*\s*Version:\s+1\.6\.0\s*$/m)
-  assert.match(PHP, /'plugin_version' => '1\.6\.0'/)
+test('the plugin is 1.7.0, in the header and in what the probe reports, and has no syntax error', () => {
+  assert.match(PHP, /^\s*\*\s*Version:\s+1\.7\.0\s*$/m)
+  assert.match(PHP, /'plugin_version' => '1\.7\.0'/)
   const lint = spawnSync('php', ['-l', 'lib/connectors/woocommerce/wp-plugin/onetwoinventory-helper.php'], { encoding: 'utf8' })
   assert.equal(lint.status, 0, lint.stdout + lint.stderr)
 })
@@ -304,6 +304,8 @@ type Shop = {
   skus?: [post: number, sku: string][]
   terms?: [termTaxonomyId: number, termId: number, taxonomy: string, parent: number, description: string][]
   related?: [object: number, termTaxonomyId: number][]
+  names?: [termId: number, slug: string][]
+  termMeta?: [termId: number, key: string, value: string][]
 }
 const serialised = (members: Record<string, number>) => `a:${Object.keys(members).length}:{${Object.entries(members).map(([k, v]) => `s:${k.length}:"${k}";i:${v};`).join('')}}`
 const group = (ttid: number, taxonomy: 'post_translations' | 'term_translations', members: Record<string, number>): NonNullable<Shop['terms']>[number] => [ttid, ttid, taxonomy, 0, serialised(members)]
@@ -312,7 +314,7 @@ const group = (ttid: number, taxonomy: 'post_translations' | 'term_translations'
 function catalogue(shop: Shop, options: { language?: string | null; failing?: number; nothing?: number } = {}) {
   const run = (answers: Record<string, unknown[]>) => php(`${STUBS}
 ${options.language === null ? '' : `function pll_default_language() { return ${JSON.stringify(options.language ?? 'en')}; }`}
-class FakeWpdb { public $posts = 'wp_posts'; public $postmeta = 'wp_postmeta'; public $term_taxonomy = 'wp_term_taxonomy'; public $term_relationships = 'wp_term_relationships';
+class FakeWpdb { public $posts = 'wp_posts'; public $postmeta = 'wp_postmeta'; public $term_taxonomy = 'wp_term_taxonomy'; public $term_relationships = 'wp_term_relationships'; public $terms = 'wp_terms'; public $termmeta = 'wp_termmeta';
   public $last_error = ''; public $queries = [];
   function get_results($q, $output = null) { $n = count($this->queries); $this->queries[] = $q;
     $this->last_error = $n === ${options.failing ?? -1} ? 'server has gone away' : '';
@@ -329,6 +331,9 @@ echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->sta
   const db = new DatabaseSync(':memory:')
   db.exec('CREATE TABLE wp_posts (ID INTEGER, post_type TEXT, post_status TEXT, post_parent INTEGER, post_title TEXT); CREATE TABLE wp_postmeta (post_id INTEGER, meta_key TEXT, meta_value TEXT)')
   db.exec('CREATE TABLE wp_term_taxonomy (term_taxonomy_id INTEGER, term_id INTEGER, taxonomy TEXT, parent INTEGER, description TEXT); CREATE TABLE wp_term_relationships (object_id INTEGER, term_taxonomy_id INTEGER)')
+  db.exec('CREATE TABLE wp_terms (term_id INTEGER, slug TEXT, name TEXT); CREATE TABLE wp_termmeta (meta_id INTEGER PRIMARY KEY, term_id INTEGER, meta_key TEXT, meta_value TEXT)')
+  for (const [termId, slug] of shop.names ?? []) db.prepare('INSERT INTO wp_terms VALUES (?, ?, ?)').run(termId, slug, `Name of term ${termId}`)
+  for (const row of shop.termMeta ?? []) db.prepare('INSERT INTO wp_termmeta (term_id, meta_key, meta_value) VALUES (?, ?, ?)').run(...row)
   for (const [id, type, status, parent] of shop.posts) db.prepare('INSERT INTO wp_posts VALUES (?, ?, ?, ?, ?)').run(id, type, status, parent, `Name of ${id}`)
   for (const [post, sku] of shop.skus ?? []) {
     db.prepare('INSERT INTO wp_postmeta VALUES (?, ?, ?)').run(post, '_sku', sku)
@@ -346,7 +351,7 @@ echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->sta
 /** The relationships that make ids members of the translation group row `termTaxonomyId`. */
 const members = (termTaxonomyId: number, ...ids: number[]): [number, number][] => ids.map((id) => [id, termTaxonomyId])
 
-const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, variation: false, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], ...over })
+const product = (id: string, over: Record<string, unknown> = {}) => ({ id, parent_id: null, variation: false, sku: null, group: null, sellable: true, category_ids: [], brand_ids: [], shipping_class: null, origin_codes: [], ...over })
 const variation = (id: string, parent: string | null, over: Record<string, unknown> = {}) => product(id, { parent_id: parent, variation: true, ...over })
 
 const SHOP_DB: Shop = {
@@ -397,8 +402,8 @@ test('catalogue map: every product and variation that is not trash, with transla
   })
   // No name, title or price reaches the answer, and the number of queries does not depend on the number of products.
   assert.doesNotMatch(JSON.stringify(out.data), /Name of|German category|12\.34|NOT-A-PRODUCT|GONE/)
-  assert.equal(out.queries.length, 5)
-  assert.equal(catalogue({ posts: [[1, 'product', 'publish', 0]] }).queries.length, 5)
+  assert.equal(out.queries.length, 7)
+  assert.equal(catalogue({ posts: [[1, 'product', 'publish', 0]] }).queries.length, 7)
 })
 
 test('catalogue map: without Polylang every group is null, and without brands the list is empty', () => {
@@ -467,8 +472,33 @@ test('catalogue map: a post and a term with the same id stay in their own transl
 })
 
 test('catalogue map: a database error in any of its queries is an error, never a partial list', () => {
-  for (let query = 0; query < 5; query++) {
+  for (let query = 0; query < 7; query++) {
     assert.equal(catalogue(SHOP_DB, { failing: query }).code, 'oti_cart_catalogue_unreadable', `error in query ${query}`)
     assert.equal(catalogue(SHOP_DB, { nothing: query }).code, 'oti_cart_catalogue_unreadable', `no result of query ${query}`)
+  }
+})
+
+test('catalogue map: the shipping class of a row, a variation without one taking its parent\'s, and the origin codes of the product, a variation its parent\'s', () => {
+  const out = catalogue({
+    posts: [[1, 'product', 'publish', 0], [2, 'product_variation', 'publish', 1], [3, 'product_variation', 'publish', 1], [4, 'product', 'publish', 0], [5, 'product', 'publish', 0]],
+    terms: [[10, 900, 'product_shipping_class', 0, ''], [11, 901, 'product_shipping_class', 0, ''], [20, 800, 'origin', 0, ''], [21, 801, 'origin', 0, ''], [22, 802, 'origin', 0, '']],
+    names: [[900, 'large-items'], [901, 'small-items'], [800, 'origin-a'], [801, 'origin-b'], [802, 'origin-without-code']],
+    termMeta: [[800, 'origin_code', '3PL'], [801, 'origin_code', 'CBG'], [801, 'other', 'x']],
+    // A relationship of a variation with an origin is not read: the shop asks the parent.
+    related: [[1, 10], [3, 11], [1, 20], [4, 20], [4, 21], [5, 22], [2, 21]],
+  })
+  assert.equal(out.code, 200)
+  const products = out.data!.products as { id: string; shipping_class: string | null; origin_codes: string[] }[]
+  assert.deepEqual(products.map((p) => [p.id, p.shipping_class, p.origin_codes]), [
+    ['1', 'large-items', ['3PL']], ['2', 'large-items', ['3PL']], ['3', 'small-items', ['3PL']], ['4', null, ['3PL', 'CBG']], ['5', null, ['']],
+  ])
+  assert.doesNotMatch(JSON.stringify(out.data), /Name of term/)
+})
+
+test('catalogue map: a failed read of the shipping classes or the origins fails the whole read', () => {
+  const shop: Shop = { posts: [[1, 'product', 'publish', 0]] }
+  for (const failing of [4, 5]) {
+    assert.equal(catalogue(shop, { failing }).code, 'oti_cart_catalogue_unreadable', `query ${failing}`)
+    assert.equal(catalogue(shop, { nothing: failing }).code, 'oti_cart_catalogue_unreadable', `query ${failing}`)
   }
 })

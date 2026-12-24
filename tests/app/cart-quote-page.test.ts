@@ -104,7 +104,7 @@ test('an incomplete quote gives its reasons as sentences first and no total', as
 
 test('the basket form labels every field', async () => {
   const { BasketForm } = await client()
-  const html = render(React.createElement(BasketForm, { customers: [], currencies: [{ code: 'GBP', name: 'Pound' }], freeOptions: [], pending: false, onSubmit() {} }))
+  const html = render(React.createElement(BasketForm, { customers: [], currencies: [{ code: 'GBP', name: 'Pound' }], offered: [], pending: false, onSubmit() {} }))
   const controls = [...html.matchAll(/<(input|select|textarea)\b[^>]*>/g)].map((match) => match[0])
   assert.ok(controls.length >= 15, String(controls.length))
   for (const control of controls) {
@@ -124,7 +124,7 @@ test('the source that did not answer is named', async () => {
   assert.match(named('rule_unsupported', { ruleId: '1', why: 'customer_roles_unknown' }), /roles/i)
   assert.match(named('provider_failed', { provider: 'balances' }), /store-credit/i)
   assert.match(named('provider_failed', { provider: 'duty' }), /test duty/i)
-  assert.match(named('provider_failed', { provider: 'shipping' }), /test shipping/i)
+  assert.match(named('provider_failed', { provider: 'shipping', code: 'test_unconfigured' }), /test shipping/i)
   assert.deepEqual(silentSources([{ step: 1, code: 'converted', detail: {} }]), [])
 })
 
@@ -212,7 +212,7 @@ test('removing another row keeps the chosen row and renumbers none', async () =>
 
 const view = async (initial: unknown) => {
   const { BasketForm } = await client()
-  return render(React.createElement(BasketForm, { initial: initial as never, customers: [], currencies: [], freeOptions: [], pending: false, onSubmit() {} }))
+  return render(React.createElement(BasketForm, { initial: initial as never, customers: [], currencies: [], offered: [], pending: false, onSubmit() {} }))
 }
 
 test('emptying the chosen price to retype it keeps the choice', async () => {
@@ -251,7 +251,7 @@ test('a row key is never used again, and the visible numbers have no gaps', asyn
 test('the first row is chosen at the start, shown as having no price until it has one', async () => {
   const { EMPTY_FORM, setShippingRow } = await texts()
   const { BasketForm } = await client()
-  const html = render(React.createElement(BasketForm, { customers: [], currencies: [], freeOptions: [], pending: false, onSubmit() {} }))
+  const html = render(React.createElement(BasketForm, { customers: [], currencies: [], offered: [], pending: false, onSubmit() {} }))
   assert.match(html, /<option value="row-1" selected="">Shipping price 1 \(no price yet\)<\/option>/)
   assert.deepEqual(await chosenInRequest(setShippingRow(EMPTY_FORM, 'row-1', { net: '4' })), { label: 'Test shipping', net: '4' })
 })
@@ -317,7 +317,7 @@ async function mounted() {
     return element.props ? find(element.props.children) : null
   }
   const basket = () => find(page.render().tree)!.props as unknown as {
-    onSubmit: (form: unknown) => Promise<void>; onChange: (form: unknown) => void; initial: { shippingOptionId: string }; freeOptions: { id: string }[]
+    onSubmit: (form: unknown) => Promise<void>; onChange: (form: unknown) => void; initial: { shippingOptionId: string }; offered: { id: string }[]
   }
   return { page, basket }
 }
@@ -328,20 +328,20 @@ test('the free shipping options stay during a calculation and after an error, an
   const { page, basket } = await mounted()
   answerQuote = async () => freeQuote
   await basket().onSubmit(EMPTY_FORM)
-  assert.deepEqual(basket().freeOptions.map((option) => option.id), ['free_shipping:1'])
+  assert.deepEqual(basket().offered.map((option) => option.id), ['free_shipping:1'])
   const chosen = { ...EMPTY_FORM, shippingOptionId: 'free_shipping:1' }
   let fail!: (reason: Error) => void
   answerQuote = () => new Promise((_, reject) => { fail = reject })
   const running = basket().onSubmit(chosen)
-  assert.deepEqual(basket().freeOptions.map((option) => option.id), ['free_shipping:1'], 'during the calculation')
+  assert.deepEqual(basket().offered.map((option) => option.id), ['free_shipping:1'], 'during the calculation')
   fail(new Error('x'))
   await running
-  assert.deepEqual(basket().freeOptions.map((option) => option.id), ['free_shipping:1'], 'after an error')
+  assert.deepEqual(basket().offered.map((option) => option.id), ['free_shipping:1'], 'after an error')
   assert.equal(basket().initial.shippingOptionId, 'free_shipping:1')
   answerQuote = async () => complete
   await basket().onSubmit(chosen)
   assert.equal(basket().initial.shippingOptionId, '')
-  assert.deepEqual(basket().freeOptions, [])
+  assert.deepEqual(basket().offered, [])
   assert.match(page.render().html, /no longer offered/)
   assert.doesNotMatch(page.render().html, /before your changes/)
 })
@@ -540,4 +540,68 @@ test('every trace code and reason in lib/domain/cart has a text', async () => {
   const reasons = [...union.matchAll(/'([a-z_]+)'/g)].map((match) => match[1]!)
   assert.ok(reasons.length >= 11)
   assert.deepEqual(reasons.filter((reason) => reasonText(reason) === reason), [])
+})
+
+// --- Shipping prices from Calcurates ---
+
+const calcurates = { id: 'calcurates:9001_8001', label: 'Example Post', net: '7.15', courierKey: 'calcurates:9001_8001', dutiesIncluded: false, source: 'provider' }
+
+test('with shipping from Calcurates the request asks for live providers, sends no typed price, and keeps a Calcurates choice', async () => {
+  const { buildRequest, EMPTY_FORM } = await texts()
+  assert.equal(EMPTY_FORM.providers, 'test')
+  const form = { ...EMPTY_FORM, providers: 'live' as const, shipping: [{ key: 'row-1', label: 'A', net: '3.95' }], shippingOptionId: calcurates.id }
+  const sent = buildRequest(form)
+  assert.equal(sent.options.providers, 'live')
+  assert.equal(sent.options.testShipping, undefined)
+  assert.equal(sent.input.shippingOptionId, calcurates.id)
+  assert.equal(buildRequest({ ...form, shippingOptionId: 'row-1' }).input.shippingOptionId, null)
+  assert.equal(buildRequest({ ...form, shippingOptionId: 'free_shipping:127' }).input.shippingOptionId, 'free_shipping:127')
+  assert.equal(buildRequest({ ...form, providers: 'test' }).input.shippingOptionId, null)
+})
+
+test('the form offers the choice of source, and with Calcurates lists its options in place of the typed prices', async () => {
+  const { BasketForm } = await client()
+  const { EMPTY_FORM } = await texts()
+  const form = (initial: object) => render(React.createElement(BasketForm, { initial: initial as never, customers: [], currencies: [], offered: [calcurates], pending: false, onSubmit() {} }))
+  const typed = form(EMPTY_FORM)
+  assert.match(typed, /Shipping prices from/)
+  assert.doesNotMatch(typed, /Example Post/)
+  const live = form({ ...EMPTY_FORM, providers: 'live', shippingOptionId: calcurates.id })
+  assert.match(live, /<option value="calcurates:9001_8001" selected="">Example Post \(7\.15\)<\/option>/)
+  assert.doesNotMatch(live, /Shipping price 1/)
+  assert.match(live, /daily allowance/)
+  assert.match(live, /duty is still the test quote/i)
+})
+
+test('a chosen Calcurates option that a new quote no longer offers is cleared, and offered ones are kept for the form', async () => {
+  const { settleChoice, EMPTY_FORM } = await texts()
+  const form = { ...EMPTY_FORM, providers: 'live' as const, shippingOptionId: calcurates.id }
+  assert.deepEqual(settleChoice(form, [calcurates]), { form, dropped: false })
+  assert.deepEqual(settleChoice(form, []), { form: { ...form, shippingOptionId: '' }, dropped: true })
+
+  const { page, basket } = await mounted()
+  answerQuote = async () => ({ ...complete, shippingOptions: [calcurates] })
+  await basket().onSubmit({ ...EMPTY_FORM, providers: 'live', shippingOptionId: '' })
+  assert.deepEqual((basket() as unknown as { offered: { id: string }[] }).offered.map((o) => o.id), [calcurates.id])
+  answerQuote = async () => complete
+  await basket().onSubmit({ ...EMPTY_FORM, providers: 'live', shippingOptionId: calcurates.id })
+  assert.equal(basket().initial.shippingOptionId, '')
+  assert.match(page.render().html, /no longer offered/)
+})
+
+test('what went wrong with Calcurates is said in plain words', async () => {
+  const { silentSources } = await texts()
+  const said = (code: string, detail: object) => silentSources([{ step: 4, code, detail: detail as never }]).join(' ')
+  const failed = (code: string) => said('provider_failed', { provider: 'shipping', reason: 'error', code })
+  assert.equal(failed('test_unconfigured'), 'No test shipping price was given.')
+  assert.match(failed('unconfigured'), /Calcurates is not set up/)
+  assert.match(failed('timeout'), /did not answer in time/)
+  assert.match(failed('calcurates_no_address'), /country and a postcode/)
+  assert.match(failed('calcurates_weight_missing'), /no weight/)
+  assert.match(failed('calcurates_unreadable'), /could not be read/)
+  assert.match(failed('budget_spent'), /allowance/)
+  assert.match(failed('http_500'), /Calcurates did not answer \(http_500\)/)
+  assert.match(said('shipping_provider_unreadable', { why: 'empty' }), /offered no shipping option/)
+  assert.match(said('shipping_price_no_rate', {}), /exchange rate/)
+  assert.match(said('product_terms_unknown', {}), /1\.7\.0/)
 })

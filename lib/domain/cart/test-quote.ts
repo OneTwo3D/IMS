@@ -4,7 +4,8 @@ import { db } from '@/lib/db'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { createStoredWooPort } from '@/lib/tax/vat-difference-run'
 import { failingDuty, failingShipping, fixedDuty, fixedShipping } from './providers/test-providers'
-import type { BusinessIdValidator, ShippingOption } from './providers/types'
+import { calcuratesShippingProvider } from './providers/calcurates-shipping'
+import type { BusinessIdValidator, ShippingOption, ShippingProvider } from './providers/types'
 import { wooBalanceProvider } from './providers/woo-balances'
 import { wooCatalogueSource } from './providers/woo-catalogue'
 import { wooCouponsSource, wooRolesSource, wooRulesSource } from './providers/woo-reference'
@@ -13,8 +14,9 @@ import type { EuFeeConfigFact } from './quote/steps/duty-fees'
 import type { DutyConfigFact, Quote, QuoteInput } from './quote/types'
 
 /**
- * THE STAFF TEST QUOTE. Rules, coupons, customer roles, the catalogue and store-credit balances are the connected shop's, read only. Shipping, the duty
- * quote and the business identifier check are what the person types: there are no live providers for them yet. Nothing is written or logged.
+ * THE STAFF TEST QUOTE. Rules, coupons, customer roles, the catalogue and store-credit balances are the connected shop's, read only. Shipping is
+ * what the person types (`providers: 'test'`) or what Calcurates answers (`'live'`, counted against the daily allowance). The duty quote and the
+ * business identifier check are always what the person types: there are no live providers for them yet. Nothing of a basket is written or logged.
  */
 
 /** Test values, not the shop's settings: the page says so. */
@@ -57,7 +59,7 @@ export type CartTestOptions = z.infer<typeof cartTestRequestSchema>['options']
 
 // --- The sources ---
 
-export type CartQuoteSources = Pick<QuoteDeps, 'catalogue' | 'rules' | 'coupons' | 'roles' | 'balances'>
+export type CartQuoteSources = Pick<QuoteDeps, 'catalogue' | 'rules' | 'coupons' | 'roles' | 'balances'> & { liveShipping?: ShippingProvider }
 
 /** The connected shop's, GET requests only. One catalogue read serves the quote, its rules and its coupons: make one of these for each quote. */
 export function shopSources(): CartQuoteSources {
@@ -100,10 +102,12 @@ function typedBusinessId(answer: NonNullable<CartTestOptions['testBusinessId']>)
 }
 
 export async function runCartTestQuote(input: QuoteInput, options: CartTestOptions, sources: CartQuoteSources = shopSources()): Promise<Quote> {
+  const { liveShipping, ...shop } = sources
   return quote(input, {
-    ...sources,
+    ...shop,
     db,
-    shipping: typedShipping(options.testShipping ?? []),
+    // One provider for one quote: what it remembers is of this run only.
+    shipping: options.providers === 'live' ? liveShipping ?? calcuratesShippingProvider({ useDailyBudget: true }) : typedShipping(options.testShipping ?? []),
     duty: typedDuty(options.testDuty),
     businessIds: typedBusinessId(options.testBusinessId ?? 'invalid'),
     dutyConfig: async () => TEST_DUTY_CONFIG,

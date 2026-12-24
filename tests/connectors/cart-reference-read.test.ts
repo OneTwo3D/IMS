@@ -429,3 +429,16 @@ test('the title the plugin sends for a cart rule with no label is passed on', as
   assert.ok(result.ok)
   assert.equal((result.value[0] as { cart_title?: string }).cart_title, 'Invented Days')
 })
+
+test('catalogue map: shipping class and origin codes are read where the plugin sends them (1.7.0), and absent where it does not', async () => {
+  const answer = async (products: Record<string, unknown>[]) => fetchWooCatalogueMap(fake(() => json({ ...CATALOGUE, products })).deps)
+  const sent = await answer([{ ...PRODUCT, shipping_class: 'large-items', origin_codes: ['3PL', 'CBG'] }, { ...PRODUCT, id: '12', group: null, shipping_class: null, origin_codes: [] }])
+  assert.ok(sent.ok)
+  assert.deepEqual(sent.value.products.map((p) => [p.shippingClass, p.originCodes]), [['large-items', ['3PL', 'CBG']], [null, []]])
+  const older = await answer([PRODUCT])
+  assert.ok(older.ok)
+  assert.ok(!('shippingClass' in older.value.products[0]!) && !('originCodes' in older.value.products[0]!))
+  for (const bad of [{ shipping_class: 5 }, { shipping_class: '' }, { origin_codes: null }, { origin_codes: '3PL' }, { origin_codes: [3] }]) {
+    assert.deepEqual(await answer([{ ...PRODUCT, ...bad }]), { ok: false, code: 'unreadable' }, JSON.stringify(bad))
+  }
+})

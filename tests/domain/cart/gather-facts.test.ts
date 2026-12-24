@@ -61,7 +61,7 @@ function fakeDb(products: Row[], settings: Record<string, string> = {}) {
 
 const catalogue = (ids: string[]): WooCatalogue => ({
   maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set() },
-  termsByProductId: new Map(ids.map((id) => [id, { categoryIds: ['c1'], categoryIdsWithAncestors: ['c1', 'c0'], brandIds: ['b1'] }])),
+  termsByProductId: new Map(ids.map((id) => [id, { categoryIds: ['c1'], categoryIdsWithAncestors: ['c1', 'c0'], brandIds: ['b1'], originCodes: null, shippingClass: null }])),
 })
 
 const coupon = (index: number, over: Partial<Extract<CouponFact, { state: 'found' }>> = {}): CouponFact => ({
@@ -129,7 +129,7 @@ test('gathers the facts of a GB basket and calls neither duty nor business id', 
     productId: 'p1', sku: 'SKU-p1', name: 'p1', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '100', salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1', 'c0'], brandIds: ['b1'],
     hsCodes: ['847780'], countryOfOrigin: 'GB', weightKg: '0.5', oversellAllowed: true, lengthCm: '10', widthCm: '20', heightCm: '30',
-    shippingClass: null, originCode: null, isBackorder: false,
+    shippingClass: null, originCodes: null, isBackorder: false,
   }])
   assert.deepEqual(s.providerCalls(), [1, 0, 0, 0])
   assert.deepEqual([s.calls.catalogue, s.calls.rules.map((d) => d.toISOString()), s.calls.coupons, s.calls.roles], [1, [AT], [], 0])
@@ -441,4 +441,12 @@ test('a stored copy replays a quote with a percent coupon', async () => {
   const first = complete(computeQuote(given, facts))
   assert.equal(first.totals.couponDiscountTotal, '20.00') // 10% of 2 x 100.00
   assert.deepEqual(await quote(given, nothingOutside(JSON.parse(JSON.stringify(facts)))), first)
+})
+
+test('the shop\'s origins and shipping class reach the product facts and the shipping request', async () => {
+  const s = setup()
+  s.deps.catalogue = async () => ({ ok: true, value: { ...catalogue(['p1']), termsByProductId: new Map([['p1', { categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], originCodes: ['3PL'], shippingClass: 'large-items' }]]) } })
+  const facts = await gatherQuoteFacts(input, s.deps)
+  assert.deepEqual([facts.products![0]!.originCodes, facts.products![0]!.shippingClass, facts.products![0]!.isBackorder], [['3PL'], 'large-items', false])
+  assert.deepEqual([s.shipping.calls[0]!.lines[0]!.originCodes, s.shipping.calls[0]!.lines[0]!.shippingClass], [['3PL'], 'large-items'])
 })

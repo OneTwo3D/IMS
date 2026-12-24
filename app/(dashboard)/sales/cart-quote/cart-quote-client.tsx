@@ -27,7 +27,7 @@ export type QuoteCustomer = {
   shippingAddress: AddressData | null; billingAddress: AddressData | null
 }
 type CurrencyOption = { code: string; name: string }
-type FreeOption = { id: string; label: string; net: string }
+type OfferedOption = { id: string; label: string; net: string; source: string }
 
 const DUTY_FIELDS = [
   ['duty', 'Duty'], ['salesTax', 'Import sales tax'], ['additional', 'Additional charges'], ['unionHandling', 'Union handling fee within the additional charges'],
@@ -57,11 +57,11 @@ export function handleSearchEnter<T extends PickedProduct>(
   if (chosen) add(chosen)
 }
 
-export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOptions, pending, onChange, onSubmit }: {
+export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offered, pending, onChange, onSubmit }: {
   initial?: BasketFormState
   customers: QuoteCustomer[]
   currencies: CurrencyOption[]
-  freeOptions: FreeOption[]
+  offered: OfferedOption[] // what the last quote offered that is chosen by its own id
   pending: boolean
   onChange?: (form: BasketFormState) => void
   onSubmit: (form: BasketFormState) => void
@@ -86,8 +86,15 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
     setSearch('')
   }
   const codes = codesProblem(form.codes)
-  const rows = pricedShippingRows(form.shipping)
-  const unpricedChoice = form.shipping.find((row) => row.key === form.shippingOptionId && row.net.trim() === '')
+  const live = form.providers === 'live'
+  const rows = live ? [] : pricedShippingRows(form.shipping)
+  const unpricedChoice = live ? undefined : form.shipping.find((row) => row.key === form.shippingOptionId && row.net.trim() === '')
+  const free = offered.filter((option) => option.source === 'free_shipping')
+  const quoted = live ? offered.filter((option) => option.source === 'provider') : []
+  // A choice belongs to the source that listed it: the other source starts with none, typed rows with the first.
+  const chooseSource = (value: string) => update(value === 'live'
+    ? { providers: 'live', shippingOptionId: '' }
+    : { providers: 'test', shippingOptionId: form.shipping[0]!.key })
 
   return (
     <form className="space-y-4" onSubmit={(event) => {
@@ -173,8 +180,19 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
       </fieldset>
 
       <fieldset className="space-y-2">
-        <legend className="font-semibold">Test shipping (amounts in the chosen currency, without VAT)</legend>
-        {form.shipping.map((row, index) => {
+        <legend className="font-semibold">Shipping (amounts in the chosen currency, without VAT)</legend>
+        <Field id="cq-providers" label="Shipping prices from">
+          <Select id="cq-providers" value={form.providers} onChange={(event) => chooseSource(event.target.value)}>
+            <option value="test">Typed here (test values)</option>
+            <option value="live">Calcurates</option>
+          </Select>
+        </Field>
+        {live && (
+          <p className="text-sm text-muted-foreground">
+            Calculate asks Calcurates, within a daily allowance of requests, and lists what it offers; choose one and calculate again. The duty is still the test quote typed below.
+          </p>
+        )}
+        {!live && form.shipping.map((row, index) => {
           const number = index + 1
           return (
             <div key={row.key} className="flex flex-wrap items-end gap-2">
@@ -195,7 +213,7 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
             </div>
           )
         })}
-        {form.shipping.length < 5 && (
+        {!live && form.shipping.length < 5 && (
           <Button type="button" variant="outline" size="sm" onClick={() => update(addShippingRow(form))}>
             Add a shipping price
           </Button>
@@ -205,7 +223,8 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, freeOp
             <option value="">None chosen</option>
             {rows.map((row) => <option key={row.key} value={row.key}>{row.label} ({row.net})</option>)}
             {unpricedChoice && <option value={unpricedChoice.key}>Shipping price {form.shipping.indexOf(unpricedChoice) + 1} (no price yet)</option>}
-            {freeOptions.map((option) => <option key={option.id} value={option.id}>{option.label} (free shipping)</option>)}
+            {quoted.map((option) => <option key={option.id} value={option.id}>{option.label} ({option.net})</option>)}
+            {free.map((option) => <option key={option.id} value={option.id}>{option.label} (free shipping)</option>)}
           </Select>
         </Field>
       </fieldset>
@@ -393,7 +412,7 @@ export function CartQuoteClient({ customers, currencies, taxRateNames }: { custo
   const [form, setForm] = useState<BasketFormState>(EMPTY_FORM)
   const [result, setResult] = useState<Result | null>(null)
   // Kept through a calculation and an error: only a new quote says what is offered now.
-  const [offered, setOffered] = useState<FreeOption[]>([])
+  const [offered, setOffered] = useState<OfferedOption[]>([])
   const [dropped, setDropped] = useState(0) // how often a choice was taken away: the open form is made anew from `form` then
   const [notice, setNotice] = useState(false)
   const [pending, setPending] = useState(false)
@@ -412,7 +431,8 @@ export function CartQuoteClient({ customers, currencies, taxRateNames }: { custo
     try {
       const quote = await runTestQuote(input, options)
       if (isLatest()) {
-        const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping')
+        // Typed rows are listed by the form itself; free shipping and Calcurates' options are chosen by their own ids.
+        const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping' || submitted.providers === 'live')
         const settled = settleChoice(submitted, listed)
         setOffered(listed)
         setResult({ quote, priced: settled.form })
@@ -438,7 +458,7 @@ export function CartQuoteClient({ customers, currencies, taxRateNames }: { custo
     <div className="space-y-4">
       <Button onClick={() => setOpen(true)}>New test quote</Button>
       <p aria-live="polite" role="status" className="text-sm">
-        {status}{notice && ' The free shipping that was chosen is no longer offered for this basket, so no shipping option is chosen.'}
+        {status}{notice && ' The shipping option that was chosen is no longer offered for this basket, so no shipping option is chosen.'}
       </p>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-h-[90vh] w-[95vw] max-w-[95vw] overflow-y-auto sm:max-w-3xl">
@@ -446,7 +466,7 @@ export function CartQuoteClient({ customers, currencies, taxRateNames }: { custo
             <DialogTitle>Test basket</DialogTitle>
           </DialogHeader>
           <BasketForm key={dropped} initial={form} customers={customers} currencies={currencies} pending={pending} onChange={setForm} onSubmit={calculate}
-            freeOptions={offered} />
+            offered={offered} />
         </DialogContent>
       </Dialog>
       {result && (

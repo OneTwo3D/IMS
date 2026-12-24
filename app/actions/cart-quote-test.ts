@@ -17,7 +17,6 @@ export async function runTestQuote(input: Omit<QuoteInput, 'pricedAt'>, options:
   if (!(await isCartEngineEnabled().catch(() => false))) notFound()
   const request = cartTestRequestSchema.safeParse({ input, options })
   if (!request.success) throw new Error('Invalid quote request')
-  if (request.data.options.providers === 'live') throw new Error('Live providers are not built yet')
   try {
     // Priced at the server's time: a browser's clock would select other rules and rates.
     return await runCartTestQuote({ ...request.data.input, pricedAt: new Date().toISOString() }, request.data.options)

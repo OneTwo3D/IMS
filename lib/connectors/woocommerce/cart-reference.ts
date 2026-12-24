@@ -2,7 +2,7 @@
  * WHAT THE IMS CART ENGINE READS FROM THE SHOP: discount rules, customer roles, coupons, free-shipping methods, the products that
  * still hold a fixed price in another currency and the structure of its catalogue (products, categories, brands). READ ONLY: every request is a GET and nothing here has a method parameter.
  *
- * Two transports, both guarded. Rules, roles, the fixed-price list and the catalogue come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner),
+ * Two transports, both guarded. Rules, roles, the fixed-price list and the catalogue come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner; 1.7.0 or later for origins and shipping classes),
  * signed like the incumbents probe over `timestamp \n GET \n path \n nonce` (the roles read: path and `?ids=`) and held to HELPER_READ_ALLOWLIST (aelia-rates.ts). Coupons
  * and shipping zones come from the WooCommerce REST API through the caller's `WooGetPort` (GET only, a short list of paths).
  *
@@ -373,6 +373,9 @@ export type WooCatalogueRead = {
     group: string | null // shared by the language copies of one product; null without a translation group
     sellable: boolean // published, and for a variation the parent too
     categoryIds: string[]; brandIds: string[] // the product's own terms; empty on a variation, which has its parent's
+    // Helper 1.7.0 and later; absent from an older answer, which is "not known", not "none".
+    shippingClass?: string | null // the class slug; a variation without one has its parent's
+    originCodes?: string[] // the origin codes of the product (a variation: of its parent); [] where it has no origin
   }[]
   /** Every `group` here and above is the id of one of the copies: the default language's where there is one, else the lowest. */
   categories: { id: string; parentId: string | null; group: string | null }[]
@@ -408,6 +411,8 @@ function catalogueOf(root: Record<string, unknown>): WooCatalogueRead {
     const product = {
       ...term(row), parentId: optionalPostId(row.parent_id), variation: row.variation as boolean, sku: row.sku === null ? null : text(row.sku),
       sellable: row.sellable as boolean, categoryIds: termsOf(row.category_ids, categories.ids), brandIds: termsOf(row.brand_ids, brands.ids),
+      ...(row.shipping_class === undefined ? {} : { shippingClass: row.shipping_class === null ? null : text(row.shipping_class) || refuseCatalogue() }),
+      ...(row.origin_codes === undefined ? {} : { originCodes: Array.isArray(row.origin_codes) ? row.origin_codes.map(text) : refuseCatalogue() }),
     }
     // A variation has its parent's terms and none of its own.
     if (product.variation && product.categoryIds.length + product.brandIds.length > 0) refuseCatalogue()

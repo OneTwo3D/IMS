@@ -9,6 +9,7 @@ import { applyCoupons, resolveCoupons } from '../../../lib/domain/cart/quote/ste
 import { applyDiscountRules } from '../../../lib/domain/cart/quote/steps/discount-rules'
 import { applyLines } from '../../../lib/domain/cart/quote/steps/lines'
 import { applyShipping, buildShippingRequest } from '../../../lib/domain/cart/quote/steps/shipping'
+import { calcuratesShippingProvider } from '../../../lib/domain/cart/providers/calcurates-shipping'
 import type { DiscountRule } from '../../../lib/domain/cart/rules/types'
 import type { BusinessIdFact, CouponFact, ProductFact, QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
@@ -24,7 +25,7 @@ const product = (productId: string, price: string, over: Partial<ProductFact> = 
   productId, sku: `SKU-${productId}`, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null, oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false, ...over,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, ...over,
 })
 
 const vat = (countryCode: string): TaxRateCandidate => ({
@@ -231,7 +232,7 @@ test('the Channel Islands keep their free shipping method', () => {
 // --- The request to the provider ---
 
 const sized = product('A', '10.00', {
-  weightKg: '1.2', categoryIds: ['310'], categoryIdsWithAncestors: ['310', '100'], lengthCm: '30.00', widthCm: '20.00', heightCm: '10.00', shippingClass: 'voron', originCode: '3PL', isBackorder: true,
+  weightKg: '1.2', categoryIds: ['310'], categoryIdsWithAncestors: ['310', '100'], lengthCm: '30.00', widthCm: '20.00', heightCm: '10.00', shippingClass: 'voron', originCodes: ['3PL'], isBackorder: true,
 })
 
 function request(basket: Basket) {
@@ -247,9 +248,9 @@ test('the shipping request carries what the shipping rules read', () => {
     lines: [
       {
         productId: 'A', sku: 'SKU-A', quantity: 2, unitPrice: '10.00', net: '16.66', weightKg: '1.2', categoryIds: ['310'], // the product's own, as the shop's shipping plugin sends them
-        lengthCm: '30.00', widthCm: '20.00', heightCm: '10.00', shippingClass: 'voron', originCode: '3PL', backorder: true,
+        lengthCm: '30.00', widthCm: '20.00', heightCm: '10.00', shippingClass: 'voron', originCodes: ['3PL'], backorder: true,
       },
-      { productId: 'B', sku: 'SKU-B', quantity: 1, unitPrice: '5.00', net: '3.34', weightKg: null, categoryIds: [], lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, backorder: false },
+      { productId: 'B', sku: 'SKU-B', quantity: 1, unitPrice: '5.00', net: '3.34', weightKg: null, categoryIds: [], lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, backorder: false },
     ],
     goodsNet: '20.00',
   })
@@ -426,4 +427,62 @@ test('the chosen option has no VAT rate before the VAT step: not known, not 0', 
   const { input, facts } = setup({ price: '10.00', input: { shippingOptionId: 'A' } })
   const state = [applyLines, applyShipping].reduce((current, step) => step(current, input, facts), emptyState())
   assert.deepEqual([state.shipping!.taxRate, state.shipping!.tax], [null, null])
+})
+
+// --- Options priced in another currency (a provider holds no exchange rate) ---
+
+const priced = (currency: string | undefined, net = '3.95'): ShippingOption => ({ ...option('A', net), currency })
+const eurFx = { ok: true as const, rate: '1.173', surchargePercent: '2', asOf: PRICED_AT }
+const sold = { price: '10.00', input: { shippingOptionId: 'A' } }
+
+for (const currency of ['EUR', 'USD']) {
+  test(`a GBP cost of 3.95 is offered at '4.73' in ${currency}`, () => {
+    const result = quote({ ...sold, input: { ...sold.input, currency }, facts: { fx: eurFx, shipping: { ok: true, value: [priced('GBP')] } } })
+    assert.equal(result.shipping?.net, '4.73')
+    assert.deepEqual(result.shippingOptions.filter((o) => o.source === 'provider'), [option('A', '4.73')]) // in the quote's currency, with no currency of its own
+    assert.deepEqual(result.reasons, [])
+  })
+}
+
+test('an option already in the currency of the quote is taken as it is', () => {
+  for (const [currency, given] of [['GBP', 'GBP'], ['EUR', 'EUR'], ['EUR', undefined]] as const) {
+    const result = quote({ ...sold, input: { ...sold.input, currency }, facts: { fx: eurFx, shipping: { ok: true, value: [priced(given)] } } })
+    assert.deepEqual(result.shippingOptions.filter((o) => o.source === 'provider'), [option('A', '3.95')], `${currency} ${given}`)
+  }
+})
+
+test('an option in the base currency without an exchange rate is no price', () => {
+  // Priced lines, then no rate at the shipping step.
+  const { input, facts } = setup({ ...sold, input: { ...sold.input, currency: 'EUR' }, facts: { fx: eurFx, shipping: { ok: true, value: [priced('GBP')] } } })
+  const state = [applyLines, resolveCoupons, applyDiscountRules, applyCoupons].reduce((s, step) => step(s, input, facts), emptyState())
+  const result = applyShipping(state, input, { ...facts, fx: { ok: false } as never })
+  assert.deepEqual(result.shippingOptions, [])
+  assert.equal(result.shipping, null)
+  assert.ok(result.reasons.includes('no_exchange_rate'))
+  assert.equal(result.reasons.filter((r) => r === 'no_exchange_rate').length, 1)
+  assert.ok(result.trace.some((t) => t.code === 'shipping_price_no_rate'))
+})
+
+test('an option in a third currency, or in a currency that cannot be read, makes the answer unreadable', () => {
+  for (const given of ['USD', 'eur', '', 5 as never]) {
+    const result = quote({ ...sold, input: { ...sold.input, currency: 'EUR' }, facts: { fx: eurFx, shipping: { ok: true, value: [priced(given)] } } })
+    assert.deepEqual(result.shippingOptions.filter((o) => o.source === 'provider'), [], String(given))
+    assert.ok(result.trace.some((t) => t.code === 'shipping_provider_unreadable'), String(given))
+  }
+})
+
+test('provider and step together: the pounds Calcurates gives are offered in the currency of the quote', async () => {
+  const provider = calcuratesShippingProvider({ useDailyBudget: false }, {
+    timeoutMs: async () => 1000,
+    rates: async () => ({ ok: true, data: { shippingOptions: {
+      flatRates: [{ id: 1, name: 'Flat', success: true, rate: { cost: 3.95, currency: 'GBP' } }], freeShipping: [], tableRates: [], carriers: [], inStorePickups: [], rateShopping: [], mergedShippingOptions: [], cheapestMergedShippingOptions: [],
+    } } }),
+  })
+  const basket = { ...sold, price: '10.00', products: [product('A', '10.00', { weightKg: '0.5', originCodes: ['3PL'] })], input: { shippingOptionId: 'calcurates:1', currency: 'EUR' } }
+  const { input, facts } = setup({ ...basket, facts: { fx: eurFx } })
+  const state = [applyLines, resolveCoupons, applyDiscountRules, applyCoupons].reduce((s, step) => step(s, input, facts), emptyState())
+  const answer = await provider.options(buildShippingRequest(state, input, facts)!)
+  const result = computeQuote(input, { ...facts, shipping: answer })
+  assert.equal(result.shipping?.net, '4.73')
+  assert.equal(result.shipping?.courierKey, 'calcurates:1')
 })

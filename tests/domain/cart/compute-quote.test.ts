@@ -25,7 +25,7 @@ const part: ProductFact = {
   productId: 'p1', sku: 'SKU-1', name: 'Part', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true,
   salesPriceBase: '12.49', salePriceBase: '9.99', salesPriceTaxInclusive: false, taxCategory: 'STANDARD',
   parentProductId: null, categoryIds: ['c1'], categoryIdsWithAncestors: ['c1'], brandIds: [], hsCodes: ['848590'], countryOfOrigin: 'GB', weightKg: '0.1', oversellAllowed: false,
-  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false,
+  lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false,
 }
 
 function frozenCopy<T>(value: T): T {
@@ -224,7 +224,7 @@ const EXPLAINS: Record<string, IncompleteReason[]> = {
   coupon_no_rate: ['no_exchange_rate'], free_shipping_no_rate: ['no_exchange_rate'], threshold_rate_missing: ['no_exchange_rate'], fee_rate_missing: ['no_exchange_rate'], balance_rate_missing: ['no_exchange_rate'],
   rule_unsupported: ['unsupported_rule'], rules_unusable: ['unsupported_rule'],
   coupon_unsupported: ['unsupported_coupon'],
-  provider_failed: ['shipping_unavailable', 'duty_unavailable', 'balance_unavailable'], shipping_provider_unreadable: ['shipping_unavailable'], shipping_provider_not_gathered: ['shipping_unavailable'], free_shipping_unreadable: ['shipping_unavailable'],
+  provider_failed: ['shipping_unavailable', 'duty_unavailable', 'balance_unavailable'], shipping_provider_unreadable: ['shipping_unavailable'], shipping_price_no_rate: ['no_exchange_rate'], shipping_provider_not_gathered: ['shipping_unavailable'], free_shipping_unreadable: ['shipping_unavailable'],
   vat_rate_missing: ['tax_rate_missing'], coupon_spend_not_judged: ['tax_rate_missing'], vat_rate_unusable: ['tax_rate_missing'], vat_rate_ambiguous: ['tax_rate_missing'],
   export_duty_settings_missing: ['duty_unavailable'], fee_settings_not_gathered: ['duty_unavailable'], fee_setting_unusable: ['duty_unavailable'], duty_regime_unpriced: ['duty_unavailable'], pricing_instant_unreadable: ['duty_unavailable'],
   duty_settings_not_gathered: ['duty_unavailable'], duty_setting_unusable: ['duty_unavailable'], duty_not_gathered: ['duty_unavailable'], duty_answer_unreadable: ['duty_unavailable'],

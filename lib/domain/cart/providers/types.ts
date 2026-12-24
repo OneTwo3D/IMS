@@ -5,6 +5,8 @@ import type { BusinessIdFact, ExactAmount, Money, ProviderResult, QuoteAddress }
 export type ShippingOption = {
   id: string; label: string; courierKey: string | null; net: Money; dutiesIncluded: boolean
   source: 'provider' | 'free_shipping' // 'free_shipping': offered by the engine itself, never by a provider
+  // The currency of `net` as a provider gives it; absent means the quote's. The shipping step converts, and no option of a quote carries it.
+  currency?: string
 }
 
 export type ShippingRequest = {
@@ -13,7 +15,7 @@ export type ShippingRequest = {
   lines: {
     productId: string; sku: string; quantity: number; unitPrice: Money; net: ExactAmount; weightKg: string | null; categoryIds: string[] // net after rules and coupons, excluding VAT, quote currency
     lengthCm: string | null; widthCm: string | null; heightCm: string | null
-    shippingClass: string | null; originCode: string | null; backorder: boolean
+    shippingClass: string | null; originCodes: string[] | null; backorder: boolean
   }[]
   goodsNet: Money
 }

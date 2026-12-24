@@ -106,7 +106,7 @@ export type ProductFact = {
   categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[] // canonical shop term ids, as on QuoteLine; a variant carries its parent's
   hsCodes: string[]; countryOfOrigin: string | null; weightKg: string | null; oversellAllowed: boolean
   lengthCm: string | null; widthCm: string | null; heightCm: string | null // lengthCm is Product.depthCm: the WooCommerce import stores the shop's length there
-  shippingClass: string | null; originCode: string | null; isBackorder: boolean
+  shippingClass: string | null; originCodes: string[] | null; isBackorder: boolean
 }
 
 // rate: 1 base unit = rate quote-currency units, exactly as fx_rates stores it (before any surcharge).

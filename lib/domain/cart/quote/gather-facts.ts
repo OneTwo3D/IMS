@@ -117,7 +117,7 @@ function productFact(row: ProductRow, parent: ProductRow | null): ProductFact {
     lengthCm: own((from) => plain(from.depthCm)), // the WooCommerce import stores the shop's length as the depth
     widthCm: own((from) => plain(from.widthCm)),
     heightCm: own((from) => plain(from.heightCm)),
-    shippingClass: null, originCode: null, isBackorder: false,
+    shippingClass: null, originCodes: null, isBackorder: false,
   }
 }
 

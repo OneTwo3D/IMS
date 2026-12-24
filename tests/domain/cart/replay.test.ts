@@ -191,7 +191,7 @@ test('the recorded rate is inverted, and the markup of the day is put on it', ()
   const product: ProductFact = {
     productId: 'p', sku: 'INV', name: 'Invented', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '4.99', salePriceBase: null, salesPriceTaxInclusive: false,
     taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null,
-    oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false,
+    oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false,
   }
   const priceWith = (fx: ReturnType<typeof at>) => computeQuote(
     { lines: [{ productId: 'p', quantity: 1 }], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null, shipTo: null, billTo: null, currency: 'EUR', codes: [], shippingOptionId: null, pricedAt: '2026-11-02T10:00:00Z' },
@@ -662,4 +662,11 @@ test('coverage counts a coupon type only when the quote took the code', async ()
   }
   assert.deepEqual(await taken({}), ['percent'])
   assert.deepEqual(await taken({ date_expires_gmt: '2026-10-01T00:00:00' }), [], 'a rejected coupon gave no discount')
+})
+
+test('the origins of the recorded catalogue map reach the product facts; a recording without them leaves them not known', () => {
+  const base = recording([{ id: 10, regular: '4.99' }])
+  assert.equal(replayCatalogueOf(base).products['wc-10']!.fact.originCodes, null)
+  base.shop!.catalogueMap.products[0]!.originCodes = ['CBG']
+  assert.deepEqual(replayCatalogueOf(base).products['wc-10']!.fact.originCodes, ['CBG'])
 })

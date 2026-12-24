@@ -38,7 +38,8 @@ const TRACE: Record<string, string> = {
   export_duty_settings_missing: 'The duty settings for this destination are missing',
   shipping_provider_not_gathered: 'No shipping price was asked for',
   shipping_provider_unreadable: 'The shipping answer cannot be read',
-  product_terms_unknown: "The shop's categories of a product are not known",
+  product_terms_unknown: "The shop's categories or origins of a product are not known",
+  shipping_price_no_rate: 'No exchange rate for the shipping prices',
   provider_failed: 'A source did not answer',
   free_shipping_unreadable: 'The free shipping setting cannot be read',
   free_shipping_no_rate: 'No exchange rate for the free shipping minimum',
@@ -83,16 +84,29 @@ const textOf = (table: Record<string, string>, code: string) => (Object.hasOwn(t
 export const reasonText = (reason: string) => textOf(REASONS, reason)
 export const traceText = (code: string) => textOf(TRACE, code)
 
+const SHIPPING_FAILURES: Record<string, string> = {
+  test_unconfigured: 'No test shipping price was given.',
+  unconfigured: 'Calcurates is not set up: no website key is stored, so no shipping price could be asked for.',
+  timeout: 'Calcurates did not answer in time.',
+  calcurates_no_address: 'Calcurates needs a country and a postcode to price shipping.',
+  calcurates_weight_missing: 'A product in the basket has no weight, so shipping cannot be priced.',
+  calcurates_unreadable: "Calcurates' answer could not be read.",
+  budget_spent: "Today's allowance of Calcurates requests for test quotes is used up, or could not be counted.",
+}
+const shippingFailure = (code: string) => (Object.hasOwn(SHIPPING_FAILURES, code) ? SHIPPING_FAILURES[code]! : `Calcurates did not answer (${code}).`)
+
 /** Why something could not be worked out, told from the trace, one sentence each. */
 export function silentSources(trace: QuoteTraceEntry[]): string[] {
   const sentences = trace.flatMap(({ code, detail }) => {
     if (detail.why === 'rules_unreadable') return ["The shop's discount rules did not answer (is the shop connected?)."]
     if (detail.why === 'maps_unreadable' || detail.why === 'product_terms_unknown' || code === 'product_terms_unknown') {
-      return ["The shop's catalogue did not give what is needed: the shop is not connected or did not answer, or a product is not linked to it."]
+      return ["The shop's catalogue did not give what is needed: the shop is not connected or did not answer, a product is not linked to it, or (for Calcurates shipping prices) the shop's helper plugin is older than 1.7.0 and does not tell where a product ships from."]
     }
     if (detail.why === 'customer_roles_unknown') return ["The customer's roles could not be read from the shop."]
     if (code === 'coupon_unsupported' && detail.why === 'other') return ["A code could not be read or judged from the shop's coupons."]
-    if (code === 'provider_failed' && detail.provider === 'shipping') return ['No test shipping price was given.']
+    if (code === 'provider_failed' && detail.provider === 'shipping') return [shippingFailure(String(detail.code))]
+    if (code === 'shipping_provider_unreadable') return [detail.why === 'empty' ? 'Calcurates offered no shipping option for this basket and address.' : 'The shipping answer could not be read.']
+    if (code === 'shipping_price_no_rate') return ["There is no exchange rate to turn the shipping prices into the quote's currency."]
     if (code === 'provider_failed' && detail.provider === 'duty') return ['No test duty quote was given.']
     if (code === 'provider_failed' && detail.provider === 'balances') return ["The shop's store-credit balances did not answer."]
     if (code === 'free_shipping_unreadable') return ['The free shipping setting of this system was not read, so it is not known whether free shipping is offered.']
@@ -182,7 +196,8 @@ export type BasketFormState = {
   customerId: string; customerType: 'private' | 'business'; vatNumber: string; eori: string
   country: string; state: string; postcode: string; city: string; line1: string; line2: string; company: string
   currency: string; codes: string
-  /** A row's key stays with it for as long as it exists. `shippingOptionId` is the chosen row's key, a free shipping option's id, or '' for no choice. */
+  providers: CartTestOptions['providers'] // where shipping prices come from: typed here, or asked from Calcurates
+  /** A row's key stays with it for as long as it exists. `shippingOptionId` is the chosen row's key, the id of an option a quote offered (free shipping, Calcurates), or '' for no choice. */
   shipping: { key: string; label: string; net: string }[]; shippingOptionId: string
   nextRow: number // the number of the next row's key: a key is never used again
   duty: { duty: string; salesTax: string; additional: string; unionHandling: string; excise: string; handling: string }
@@ -192,7 +207,7 @@ export type BasketFormState = {
 export const EMPTY_FORM: BasketFormState = {
   lines: [], customerId: '', customerType: 'private', vatNumber: '', eori: '',
   country: '', state: '', postcode: '', city: '', line1: '', line2: '', company: '',
-  currency: 'GBP', codes: '',
+  currency: 'GBP', codes: '', providers: 'test',
   shipping: [{ key: 'row-1', label: 'Test shipping', net: '' }], shippingOptionId: 'row-1', nextRow: 2,
   duty: { duty: '', salesTax: '', additional: '', unionHandling: '', excise: '', handling: '' },
   businessId: 'invalid',
@@ -205,9 +220,14 @@ const priced = (row: { net: string }) => row.net.trim() !== ''
 export const pricedShippingRows = (rows: BasketFormState['shipping']) =>
   rows.filter(priced).map((row) => ({ key: row.key, label: row.label.trim() || 'Test shipping', net: row.net.trim() }))
 
+const isFreeId = (id: string) => id.startsWith('free_shipping:')
+/** An id a quote gave, not a typed row's key. */
+const isQuotedId = (id: string) => isFreeId(id) || id.startsWith('calcurates:')
+
 /** The id to ask for: found from the chosen row's key when the request is made, so that it follows the row. */
 function requestedOption(form: BasketFormState): string | null {
-  if (form.shippingOptionId.startsWith('free_shipping:')) return form.shippingOptionId
+  if (isFreeId(form.shippingOptionId)) return form.shippingOptionId
+  if (form.providers === 'live') return form.shippingOptionId.startsWith('calcurates:') ? form.shippingOptionId : null
   const position = pricedShippingRows(form.shipping).findIndex((row) => row.key === form.shippingOptionId)
   return position === -1 ? null : `test-${position + 1}`
 }
@@ -239,7 +259,7 @@ export function removeShippingRow(form: BasketFormState, key: string): BasketFor
 
 /** A chosen option that a new quote no longer offers is cleared; `offered` are the options the form lists from the quote. */
 export function settleChoice(form: BasketFormState, offered: { id: string }[]): { form: BasketFormState; dropped: boolean } {
-  const gone = form.shippingOptionId.startsWith('free_shipping:') && !offered.some((option) => option.id === form.shippingOptionId)
+  const gone = isQuotedId(form.shippingOptionId) && !offered.some((option) => option.id === form.shippingOptionId)
   return gone ? { form: { ...form, shippingOptionId: '' }, dropped: true } : { form, dropped: false }
 }
 
@@ -303,8 +323,8 @@ export function buildRequest(form: BasketFormState): { input: Omit<QuoteInput, '
       shippingOptionId: requestedOption(form),
     },
     options: {
-      providers: 'test',
-      testShipping: pricedShippingRows(form.shipping).map(({ label, net }) => ({ label, net })),
+      providers: form.providers,
+      ...(form.providers === 'test' ? { testShipping: pricedShippingRows(form.shipping).map(({ label, net }) => ({ label, net })) } : {}),
       testDuty: dutyGiven
         ? {
             state: amounts.some(([, value]) => Number(value) > 0) ? 'usable' : 'none', ...duty, currency: form.currency,
@@ -333,6 +353,7 @@ export function pricedSummary(priced: BasketFormState, quote: Quote): string {
     `${priced.customerType} customer`,
     treatment ? textOf(SCHEMES, treatment.scheme) : 'tax treatment not known',
     treatment ? (treatment.deliveryTerms ?? 'no delivery terms') : 'delivery terms not known',
+    ...(priced.providers === 'live' ? ['shipping from Calcurates'] : []),
     `${quote.pricedAt.slice(0, 16).replace('T', ' ')} UTC`,
   ].join(', ')}`
 }

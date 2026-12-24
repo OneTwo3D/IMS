@@ -18,7 +18,11 @@ import type { WooIdMaps } from '../rules/parse-woo-rules'
  * not the same as none: take them with `wooTermsOf` and treat null as missing.
  */
 
-export type WooProductTerms = { categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[] }
+export type WooProductTerms = {
+  categoryIds: string[]; categoryIdsWithAncestors: string[]; brandIds: string[]
+  // Of the shop's shipping: origin codes (null: not known, the helper plugin is older than 1.7.0; []: the shop has none) and shipping class slug.
+  originCodes: string[] | null; shippingClass: string | null
+}
 export type WooCatalogue = { maps: WooIdMaps; termsByProductId: Map<string, WooProductTerms> } // key: IMS product id
 export type WooProductLink = { productId: string; externalProductId: string }
 
@@ -70,6 +74,9 @@ export function buildWooCatalogue(read: WooCatalogueRead, links: WooProductLink[
       categoryIds,
       categoryIdsWithAncestors: unique(categoryIds.flatMap(withAncestors)),
       brandIds: canonical(holder.brandIds, brandIdByExternal),
+      // The plugin gives each row its own values already: a variation's origins are its parent's, and its class its own or else the parent's.
+      originCodes: linked!.originCodes ?? null,
+      shippingClass: linked!.shippingClass ?? null,
     })
   }
 

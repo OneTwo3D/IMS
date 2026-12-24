@@ -116,7 +116,7 @@ function judge(fact: CouponFact) {
   const product: ProductFact = {
     productId: 'a', sku: 'A', name: 'A', type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '10', salePriceBase: null,
     salesPriceTaxInclusive: false, taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null,
-    weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false,
+    weightKg: null, oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false,
   }
   const input: QuoteInput = {
     lines: [{ productId: 'a', quantity: 1 }], customer: { kind: 'guest' }, customerType: 'private', vatNumber: null, eori: null,

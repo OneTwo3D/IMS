@@ -75,7 +75,7 @@ test('every existing term maps to the one id of its group, and a variation takes
   const { maps, termsByProductId } = buildWooCatalogue(TERMS, [link('parent', '1'), link('variant', '2')])
   assert.deepEqual(sorted(maps.categoryIdByExternal), { 100: '100', 200: '200', 210: '200', 300: '300', 310: '300', 400: '400', 410: '400', 900: '900', 901: '901' })
   assert.deepEqual(sorted(maps.brandIdByExternal), { 70: '71', 71: '71' })
-  const terms = { categoryIds: ['300', '900'], categoryIdsWithAncestors: ['300', '200', '100', '900', '901'], brandIds: ['71'] }
+  const terms = { categoryIds: ['300', '900'], categoryIdsWithAncestors: ['300', '200', '100', '900', '901'], brandIds: ['71'], originCodes: null, shippingClass: null }
   assert.deepEqual(termsByProductId.get('parent'), terms)
   assert.deepEqual(termsByProductId.get('variant'), terms)
 })
@@ -85,7 +85,7 @@ test('a product whose terms are not known is missing, never given empty lists', 
     read({ products: [product('1'), product('5', { parentId: '4', sellable: false }), product('6', { variation: true, sellable: false })] }),
     [link('known', '1'), link('gone', '99'), link('orphan', '5'), link('parentless', '6')],
   )
-  assert.deepEqual(wooTermsOf(catalogue, 'known'), { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [] })
+  assert.deepEqual(wooTermsOf(catalogue, 'known'), { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null, shippingClass: null })
   for (const id of ['gone', 'orphan', 'parentless', 'never-linked']) assert.equal(wooTermsOf(catalogue, id), null, id)
 })
 
@@ -94,7 +94,7 @@ test('parents are those of the canonical category, not of the linked copy', () =
     read({ products: [product('1', { categoryIds: ['210'] })], categories: [category('100'), category('200', { parentId: '100', group: '200' }), category('210', { group: '200' })] }),
     [link('german', '1')],
   )
-  assert.deepEqual(termsByProductId.get('german'), { categoryIds: ['200'], categoryIdsWithAncestors: ['200', '100'], brandIds: [] })
+  assert.deepEqual(termsByProductId.get('german'), { categoryIds: ['200'], categoryIdsWithAncestors: ['200', '100'], brandIds: [], originCodes: null, shippingClass: null })
 })
 
 test('a parent that is not the canonical copy is taken as its canonical category', () => {
@@ -180,7 +180,7 @@ const AT = new Date('2026-12-24T10:00:00Z')
 const imsProduct = (productId: string, price: string, over: Partial<ProductFact> = {}): ProductFact => ({
   productId, sku: productId, name: productId, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: price, salePriceBase: null, salesPriceTaxInclusive: false,
   taxCategory: 'STANDARD', parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: [], countryOfOrigin: null, weightKg: null,
-  oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCode: null, isBackorder: false, ...over,
+  oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, ...over,
 })
 function quote(products: ProductFact[], facts: Partial<QuoteFacts>, codes: string[] = []): { state: QuoteState; input: QuoteInput; all: QuoteFacts } {
   const input: QuoteInput = {
@@ -322,4 +322,19 @@ test('a coupon whose named products or categories are all gone is never unrestri
   for (const restriction of [{ product_ids: [4] }, { product_ids: [1, 4] }, { excluded_product_ids: [4] }, { product_ids: ['x'] }, { excluded_product_categories: [null] }]) {
     assert.deepEqual(await couponFact(restriction, catalogue), { index: 0, state: 'unsupported', why: 'other' }, JSON.stringify(restriction))
   }
+})
+
+test('origins and shipping class come from the linked shop row; a read without them leaves them not known', () => {
+  const shop = read({ products: [
+    product('1', { originCodes: ['3PL'], shippingClass: 'large-items' }),
+    product('2', { parentId: '1', originCodes: ['3PL'], shippingClass: 'small-items' }),
+    product('3', { originCodes: [], shippingClass: null }),
+    product('4'),
+  ] })
+  const { termsByProductId } = buildWooCatalogue(shop, [link('parent', '1'), link('variant', '2'), link('none', '3'), link('old', '4')])
+  const of = (id: string) => [termsByProductId.get(id)!.originCodes, termsByProductId.get(id)!.shippingClass]
+  assert.deepEqual(of('parent'), [['3PL'], 'large-items'])
+  assert.deepEqual(of('variant'), [['3PL'], 'small-items'])
+  assert.deepEqual(of('none'), [[], null])
+  assert.deepEqual(of('old'), [null, null])
 })

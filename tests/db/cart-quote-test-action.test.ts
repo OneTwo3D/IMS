@@ -83,7 +83,7 @@ test('cart test quote', { skip }, async (t) => {
   const sent: Omit<typeof basket, 'pricedAt'> & { pricedAt?: string } = { ...basket }
   delete sent.pricedAt
   const typed = { providers: 'test' as const, testShipping: [{ label: 'Courier', net: '3.95' }] }
-  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [] }
+  const terms = { categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], originCodes: null as string[] | null, shippingClass: null }
   const shop = () => ({
     catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[cheap, terms], [dearer, terms]]) } }),
     rules: async () => ({ ok: true as const, rules: [] }),
@@ -190,9 +190,27 @@ test('cart test quote', { skip }, async (t) => {
     await assert.rejects(runTestQuote({ ...sent, codes: ['SECRETCODE'] }, typed), (error: Error) => error.message === 'The quote could not be calculated' && error.cause === undefined)
   })
 
-  await t.test('live providers are refused until they are built', async () => {
+  await t.test('with shipping from Calcurates and no key stored the quote is incomplete, and nothing is counted against the allowance', async (s) => {
     await engine(true)
-    await assert.rejects(runTestQuote(sent, { providers: 'live' }), { message: 'Live providers are not built yet' })
+    await db.product.updateMany({ where: { id: { in: [cheap, dearer] } }, data: { weight: '0.5' } })
+    s.after(() => db.product.updateMany({ where: { id: { in: [cheap, dearer] } }, data: { weight: null } }))
+    const origins = { ...terms, originCodes: ['3PL'], shippingClass: null }
+    const sources = () => ({ ...shop(), catalogue: async () => ({ ok: true as const, value: { maps: { productIdByExternal: new Map(), categoryIdByExternal: new Map(), brandIdByExternal: new Map(), sellableProductIds: new Set<string>() }, termsByProductId: new Map([[cheap, origins], [dearer, origins]]) } }) })
+    const failure = async () => {
+      const quote = await runCartTestQuote(basket, { providers: 'live', testShipping: [{ label: 'Courier', net: '3.95' }] }, sources())
+      assert.ok(quote.status === 'incomplete' && quote.reasons.includes('shipping_unavailable'), JSON.stringify(quote))
+      assert.deepEqual(quote.shippingOptions, [], 'no typed price is offered beside Calcurates')
+      return quote.trace.find((entry) => entry.code === 'provider_failed')!.detail.code
+    }
+    const counted = () => db.setting.count({ where: { key: { startsWith: 'cart_shipping_calls:' } } })
+    await db.setting.deleteMany({ where: { key: { in: ['calcurates_website_key', 'cart_shipping_daily_call_budget'] } } })
+    assert.equal(await failure(), 'unconfigured')
+    assert.equal(await counted(), 0)
+    // With a key and an allowance of 0 nothing is sent: a test quote is a budgeted call.
+    await db.setting.createMany({ data: [{ key: 'calcurates_website_key', value: 'stand-in' }, { key: 'cart_shipping_daily_call_budget', value: '0' }] })
+    s.after(() => db.setting.deleteMany({ where: { key: { in: ['calcurates_website_key', 'cart_shipping_daily_call_budget'] } } }))
+    assert.equal(await failure(), 'budget_spent')
+    assert.equal((await runTestQuote(sent, { providers: 'live' })).status, 'incomplete')
   })
 
   await t.test('refuses what is out of bounds or unknown, saying nothing of the content', async () => {
