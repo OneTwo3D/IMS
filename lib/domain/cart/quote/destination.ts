@@ -80,6 +80,8 @@ const isForSales = (rate: TaxRateCandidate) =>
  * - A rate without a country applies to the UK VAT area and the EU, never to an export destination; for a known country only outside the standard
  *   category: a country without a standard rate of its own has none. Where no country is known yet, it applies in any category. The IMS holds its
  *   ZERO rate for GB only, so today a zero-rated product to any EU country, or to Norway under VOEC, has no rate (`tax_rate_missing`).
+ * - A rate of another country than the one asked for is never taken, so the shared resolver's rule that books an export on the zero-rated output
+ *   rate (held for GB) does not make a quote state that rate: the export's rate stays not known.
  * - A rate that is no fraction from 0 to below 1 counts as not configured.
  */
 export function pickDestinationRate({ productCategory, country, rates }: { productCategory: TaxCategory; country: string; rates: TaxRateCandidate[] }): ResolvedTaxRate {
@@ -102,6 +104,11 @@ export function pickDestinationRate({ productCategory, country, rates }: { produ
   const pick = (destination: string | null): ResolvedTaxRate => {
     const picked = pickTaxRate({ productCategory, destinationCountry: destination, usedFor: 'SALES', rates: candidates, orderDefault: NO_RATE })
     const row = picked.matched === 'fallback' ? undefined : candidates.find((rate) => rate.id === picked.taxRateId)
+    // The shared resolver may answer an export with the zero-rated output rate of another country (the one orders and shipping are booked on). A
+    // quote states a rate of the destination or none, so such an answer is the fallback.
+    if (row && row.countryCode !== null && row.countryCode.toUpperCase() !== destination) {
+      return pickTaxRate({ productCategory, destinationCountry: destination, usedFor: 'SALES', rates: [], orderDefault: NO_RATE })
+    }
     if (row && ambiguous.has(row)) return notKnown(picked, AMBIGUOUS_RATE)
     return row && unusable.has(row) ? notKnown(picked, UNUSABLE_RATE) : picked
   }

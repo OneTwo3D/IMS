@@ -267,6 +267,7 @@ Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the cho
 - A country can hold two rates of one category that differ (a mainland and a territory rate). The one named exactly `<CC> VAT` (upper-case country code) is taken. Where that is not exactly one, the rate is not known: `tax_rate_missing`, with the trace entry `vat_rate_ambiguous`. Rates that charge the same: the first in the order they were gathered.
 - A reverse-charge rate is never a candidate.
 - A rate without a country counts for a known country only outside the STANDARD category and only in the UK VAT area and the EU. The IMS holds its ZERO rate for GB only, so a zero-rated product to any EU country, or to Norway under VOEC, is `tax_rate_missing`. A country without a STANDARD rate of its own is `tax_rate_missing`, not 0%.
+- A rate of another country is never taken. Orders and export shipping are booked on the zero-rated output rate the IMS holds for GB; a quote does not state that rate as a destination's, so an export without a rate of its own has none (`tax_rate_missing`).
 
 ## Gathering the facts
 

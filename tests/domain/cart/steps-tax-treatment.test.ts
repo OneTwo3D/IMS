@@ -361,3 +361,20 @@ test('a country-less rate counts for a known country only outside the standard c
 test('a lower-case country code matches', () => {
   assert.equal(chosen([named('de', 'DE VAT', 0.19)], 'DE').taxRateId, 'DE VAT')
 })
+
+test('an export takes no rate of another country: the home zero-rated output rate is not the rate of a destination', () => {
+  const rows = [
+    named('gb', 'GB Standard', 0.2), named('gb', 'GB Zero', 0, { taxCategory: 'ZERO', accountingTaxType: 'ZERORATEDOUTPUT' }),
+    named('gb', 'Taxes & Duties', 0, { countryCode: null, accountingTaxType: 'NONE' }),
+  ]
+  for (const country of ['NO', 'CH', 'US', 'JE']) {
+    for (const category of ['STANDARD', 'REDUCED', 'SECOND_REDUCED', 'ZERO', 'EXEMPT'] as const) {
+      const picked = chosen(rows, country, category)
+      assert.deepEqual([picked.matched, picked.taxRateId, picked.taxRateValue], ['fallback', null, 0], `${country} ${category}`)
+    }
+  }
+  assert.deepEqual([chosen([...rows, named('no', 'NO VAT', 0.25)], 'NO').matched, chosen([...rows, named('no', 'NO VAT', 0.25)], 'NO').taxRateId], ['exact', 'NO VAT'])
+  assert.equal(chosen(rows, 'GB').taxRateId, 'GB Standard')
+  assert.equal(chosen(rows, 'IM').taxRateId, 'GB Standard')
+})
+
