@@ -700,6 +700,12 @@ function createClient(state: State): RefundServiceClient {
       },
     },
     salesOrderRefund: {
+      // The retry's failure write, fenced on the refund still requiring the retry.
+      updateMany: async ({ where, data }: { where: { id: string; accountingRetryRequired: boolean }; data: Record<string, unknown> }) => {
+        const rows = state.refunds.filter((row) => row.id === where.id && (row as Record<string, unknown>).accountingRetryRequired === where.accountingRetryRequired)
+        for (const row of rows) Object.assign(row, data)
+        return { count: rows.length }
+      },
       // Filters on whatever keys the caller supplied. The refund service queries this three
       // ways: by {orderId, externalRefundId} (external replay), by {orderId, chargeback} and
       // by {orderId} alone (the o3d-6oyu.18 cross-path conflict guard).
