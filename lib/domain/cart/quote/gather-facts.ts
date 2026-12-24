@@ -47,7 +47,10 @@ export type QuoteDeps = {
   roles: (customer: QuoteInput['customer']) => Promise<string[]>
   dutyConfig?: () => Promise<DutyConfigFact>
   euFeeConfig?: () => Promise<EuFeeConfigFact>
-  /** A fact given here replaces the gathered one, and its source is not called. `undefined` is not given. */
+  /**
+   * A fact given here replaces the gathered one, and its source is not called. `undefined` is not given. A given rule or coupon that needs the
+   * shop's terms is still refused where the products, gathered here, have none that are known.
+   */
   overrides?: Partial<QuoteFacts>
 }
 
@@ -247,9 +250,9 @@ export async function gatherQuoteFacts(input: QuoteInput, deps: QuoteDeps): Prom
     fact('customerRoles', () => (customer.kind === 'guest' ? [] : attempt(() => deps.roles(customer), undefined))),
     fact('businessId', () => checkBusinessId(input, deps)),
   ])
-  const needsTerms = termsUnknown && !isGiven('rules') && rules?.ok === true && rules.rules.some(ruleNeedsTerms)
+  const needsTerms = termsUnknown && rules?.ok === true && rules.rules.some(ruleNeedsTerms)
   set('rules', needsTerms ? refusedRules('product_terms_unknown') : rules)
-  set('coupons', termsUnknown && !isGiven('coupons')
+  set('coupons', termsUnknown
     ? coupons?.map((coupon): CouponFact => (couponNeedsTerms(coupon) ? { index: coupon.index, state: 'unsupported', why: 'other' } : coupon))
     : coupons)
   set('customerRoles', roles)

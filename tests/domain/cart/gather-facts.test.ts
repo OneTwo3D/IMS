@@ -317,3 +317,34 @@ test('facts are plain data: a stored copy gives the same quote', async () => {
   assert.deepEqual(stored, facts)
   assert.deepEqual(complete(computeQuote(given, stored)), computeQuote(given, facts))
 })
+
+// --- Overridden rules and coupons meet products whose terms are not known ---
+
+const inC1 = rule({ filters: [{ kind: 'categories', method: 'in_list', categoryIds: ['c1'] }] })
+const shippingGiven = { ok: true as const, value: [option] }
+
+test('an overridden category rule is refused where a gathered product has unknown terms', async () => {
+  const s = setup({ known: [], deps: { overrides: { rules: { ok: true, rules: [inC1] }, shipping: shippingGiven } } })
+  const result = incomplete(await quote(input, s.deps))
+  assert.deepEqual(result.reasons, ['unsupported_rule'])
+})
+
+test('an overridden category coupon is refused where the catalogue cannot be read', async () => {
+  const s = setup({
+    deps: {
+      catalogue: async () => ({ ok: false, code: 'unreachable' }),
+      overrides: { coupons: [coupon(0, { excludedCategoryIds: ['c1'] })], shipping: shippingGiven },
+    },
+  })
+  const result = incomplete(await quote({ ...input, codes: ['X'] }, s.deps))
+  assert.deepEqual(result.reasons, ['unsupported_coupon'])
+})
+
+test('with the products overridden too, the catalogue is not read and rules and coupons stay as given', async () => {
+  const gathered = await gatherQuoteFacts(input, setup().deps)
+  const overrides = { products: gathered.products, rules: { ok: true as const, rules: [inC1] }, coupons: [coupon(0, { excludedCategoryIds: ['c9'] })], shipping: shippingGiven }
+  const s = setup({ known: [], deps: { overrides } })
+  const facts = await gatherQuoteFacts({ ...input, codes: ['X'] }, s.deps)
+  assert.deepEqual([facts.rules, facts.coupons, s.calls.catalogue], [overrides.rules, overrides.coupons, 0])
+  complete(computeQuote({ ...input, codes: ['X'] }, facts))
+})

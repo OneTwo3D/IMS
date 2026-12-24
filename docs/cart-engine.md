@@ -205,7 +205,7 @@ Step 7 (`quote/steps/vat.ts`) sets the rate and the tax of each line, of the cho
 
 ## Gathering the facts
 
-`gatherQuoteFacts(input, deps)` (`quote/gather-facts.ts`) builds `QuoteFacts`; `quote(input, deps)` gathers and calls `computeQuote`. It writes nothing and logs nothing. One instant, `pricedAt`, is used throughout; an unreadable one throws before any call. A fact given in `deps.overrides` replaces the gathered one and its source is not called (a key with the value `undefined` is not given). Nothing is cached between quotes.
+`gatherQuoteFacts(input, deps)` (`quote/gather-facts.ts`) builds `QuoteFacts`; `quote(input, deps)` gathers and calls `computeQuote`. It writes nothing and logs nothing. One instant, `pricedAt`, is used throughout; an unreadable one throws before any call. A fact given in `deps.overrides` replaces the gathered one and its source is not called (a key with the value `undefined` is not given). The one exception: where the products are gathered here and their categories and brands are not known, a rule or coupon that needs them is refused even when it was given; with `products` given too, the catalogue is not read and they stay as given. Nothing is cached between quotes.
 
 In this order:
 
