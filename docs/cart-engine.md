@@ -367,7 +367,7 @@ differences expected on real orders are in the [README there](../tests/fixtures/
 
 ## Judging an order
 
-`lib/domain/cart/comparison/` holds the pure rules that judge a quote of a past order. Nothing calls them yet.
+`lib/domain/cart/comparison/` holds the pure rules that judge a quote of a past order, which the comparison run below applies.
 
 - **Parts** (`compare.ts`). The seven parts of the live quote against the order, `diff` = quote less order, to the penny. A missing or incomplete quote has no amounts; its partial totals are never compared.
 - **Skips** beside the replay's own: `other_channel` (eBay only: eBay sets those prices) and `stored_total_rewritten` (created before 2026-12-24 10:32 UTC with a stored total 1 to 3 pence from what was paid; the shop rounded VAT again on REST changes until then). A skip is neither a match nor a failure.
@@ -377,6 +377,20 @@ differences expected on real orders are in the [README there](../tests/fixtures/
 - **The shop's treatment** of an order is read from its destination, `is_vat_exempt`, the fee kinds and, for Norway, whether VAT was charged. Where it cannot be told it is not compared. For a private EU order (and Monaco) `duty_flat` without `duty_fee` is `eu_ioss` and `duty_fee` without `duty_flat` is `eu_ddp`, each with or without the handling fee line `uhf`; both duty lines, `uhf` alone or neither cannot be told. No scheme is compared either where the engine would give another one than the order shows: a VAT-exempt order to Monaco, and a Norwegian order with no VAT and nothing shipped.
 - **Region** (`region.ts`) is a reporting group: `GB` (with IM, JE, GG), `EU_PRIVATE`, `EU_BUSINESS`, `US`, `CH`, `NO`, `OTHER` (Monaco too).
 - **What may be stored** of a quote (`trace-redaction.ts`): an allowlist builds a new object. Descriptions, labels and unlisted fields are dropped, an unlisted trace `detail` key keeps its name with the value `redacted`, and a listed value that does not have its expected shape reads `redacted`. `why`, `reason` and a trace entry's `code` are held to the engine's own words.
+
+## The comparison run
+
+`runCartComparison` (`comparison/run.ts`) quotes past orders and saves one judged row each. It is pure: the shop, the providers, the database and the time come through `ComparisonPorts`, whose behaviour each member states. `comparison/db-ports.ts` is the database side. **Nothing calls the run yet:** the shop and provider side, the scheduled job and the script are not built.
+
+- **Kinds.** `LIVE`: new orders, with the engine as it is now. `REPLAY`: older orders with their own prices, discounts computed by the shop's current rules and coupons, and their own shipping; no shipping, rules, coupons, balance or identifier source may be reached, and duty is asked where due.
+- **Which orders.** WooCommerce links only, never hand-linked ones; "created" is the shop's creation date. LIVE: created at or after `cart_comparison_started_at` (written once, by the first LIVE run) with no LIVE row, oldest first. REPLAY: a date range and regions, orders without a REPLAY row first. A LIVE row is final; a REPLAY row is replaced when the order is replayed again.
+- **A LIVE order.** Skips first, without a quote. Then the live quote, in two passes: the first lists the shipping options, the order's is chosen (courier key where the line stores one, else the label without the duty words; free shipping by method id; two candidates or none: no option, and the order fails as `shipping_rate`), and the quote is asked again with it. Both passes and the replays share the order's sources, and an equal question is answered from memory.
+- **Replays** are run only where the live quote is complete and does not match and there is evidence. In a LIVE run they take the order's prices (and for rule evidence its discounts) over the live quote: shipping, duty, fee and duty settings, tax rates, balances and every product field but the two GBP prices are the live ones.
+- **Evidence.** Price evidence (an observed change, a fixed price) counts only where every line whose unit price differs from the order's has its own. A rule or coupon: the mark `edited_since_order`, or a rule the live quote applied that changed after the order. The surcharge setting is not evidence: the quote uses the order's own rate and surcharge.
+- **Retried, not judged** (no row): a provider that timed out or failed, a business identifier service that was unavailable, a refused read of the shop's order, catalogue, rules, coupons, roles or balances, or of the fee or duty settings. A question the engine never asked (missing weight, address or product terms) is a failure, as is an empty answer.
+- **The run stops early** when a provider's daily budget is spent, when a key is missing (before the first order where `missingSetting` knows it), after three failed shop reads in a row, and when the fixed prices or the currency plugin's markups cannot be read. The rest stays pending. `maxOrders` is at most 200; an order left for later does not count towards it.
+- **The row** (`cart_comparison_results`): ids, verdict, region, currency, the seven amounts, code words (`marks`), both exchange rates, the surcharge used and whether the setting disagrees with the currency plugin, both tax schemes and the redacted quote. No name, address, postcode, e-mail, VAT number, coupon code or credit balance. A trade account (a role in `cart_comparison_trade_roles`) is marked.
+- **Price observations** (`cart_price_observations`): at the start of each LIVE run, a row for every product whose GBP regular or sale price differs from its latest one. A product's first row is a starting point, not a change. A price changed less than one run before an order and observed after it counts as changed after the order.
 
 ## The staff test quote
 

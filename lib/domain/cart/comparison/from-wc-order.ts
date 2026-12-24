@@ -360,7 +360,8 @@ export function asSettled(coupons: CouponFact[]): CouponFact[] {
 /** The dependencies of a `live` quote of a past order: the coupons it gathers are read as `asSettled`. */
 export const settledDeps = (deps: QuoteDeps): QuoteDeps => ({ ...deps, coupons: async (codes) => asSettled(await deps.coupons(codes)) })
 
-const bare = (code: string) => normaliseWcCouponCode(code).replace(/-store_credit$/, '')
+/** The key a `ReplayCatalogue` holds a coupon under. */
+export const couponKeyOf = (code: string) => normaliseWcCouponCode(code).replace(/-store_credit$/, '')
 
 /** The cart labels of the recording's rules, as a virtual coupon line is named. */
 function ruleLabels(rows: ReplayCatalogue['ruleRows']): Set<string> {
@@ -382,7 +383,7 @@ const liveRules = (rows: ReplayCatalogue['ruleRows']) => rows.filter((row) => St
 
 function couponFacts(codes: string[], catalogue: ReplayCatalogue): CouponFact[] {
   // A per-user limit is a usage count too; the shop judged it when the order was placed.
-  const rows = codes.map((code) => (Object.hasOwn(catalogue.coupons, bare(code)) ? { ...catalogue.coupons[bare(code)]!, usage_limit: null, usage_limit_per_user: null } : null))
+  const rows = codes.map((code) => (Object.hasOwn(catalogue.coupons, couponKeyOf(code)) ? { ...catalogue.coupons[couponKeyOf(code)]!, usage_limit: null, usage_limit_per_user: null } : null))
   return asSettled(couponFactsOf(codes, rows, {
     productIdByExternal: new Map(Object.entries(catalogue.productIdByExternal)), categoryIdByExternal: new Map(Object.entries(catalogue.categoryIdByExternal)),
     sellableProductIds: new Set(catalogue.sellableProductIds),
@@ -583,7 +584,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   // changed only by code may not move the date; such an order is then a failure to look at, never a wrong pass.
   const after = (instant: string | null) => instant !== null && Date.parse(instant) > Date.parse(pricedAt)
   const couponChanged = coded.filter((coupon) => !coupon.credit).some(({ code }) => {
-    const modified = Object.hasOwn(catalogue.coupons, bare(code)) ? catalogue.coupons[bare(code)]!.date_modified_gmt : null
+    const modified = Object.hasOwn(catalogue.coupons, couponKeyOf(code)) ? catalogue.coupons[couponKeyOf(code)]!.date_modified_gmt : null
     return typeof modified === 'string' && modified !== '' && after(gmt(modified))
   })
   // The rules the order used: those a line's record names, and those whose cart label a rule coupon line of the order carries.
@@ -627,7 +628,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     const renamed = coupons.some((coupon) => virtual(coupon) && !labels.has(normaliseWcCouponCode(coupon.code)))
     const gone = lines.some((line) => line.record?.saved.gt(0) && (line.record.priceRules.length === 0 || line.record.priceRules.some((id) => !ids.has(id))))
     if (renamed || gone) return skipped('rule_missing')
-    if (coded.some((coupon) => !coupon.credit && !Object.hasOwn(catalogue.coupons, bare(coupon.code)))) return skipped('coupon_missing')
+    if (coded.some((coupon) => !coupon.credit && !Object.hasOwn(catalogue.coupons, couponKeyOf(coupon.code)))) return skipped('coupon_missing')
   }
 
   const products: ProductFact[] = []

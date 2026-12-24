@@ -2704,6 +2704,7 @@ model SalesOrder {
   wmsMergeHolds     WmsMergeHold[]
   wmsOperatorTasks  WmsOperatorTask[]
   wmsOrderDiscrepancies WmsOrderDiscrepancy[]
+  cartComparisonResults CartComparisonResult[]
 
   @@index([status])
   @@index([status, updatedAt(sort: Desc)], map: "sales_orders_status_updatedAt_idx")
@@ -7427,4 +7428,51 @@ model QoblexDeltaApplied {
   @@unique([sourceKind, sourceId, lineKey])
   @@index([runId])
   @@map("qoblex_delta_applied")
+}
+
+/// The cart engine's quote of a past shop order against the order itself: one row per order and kind (LIVE: the engine asked as for a new basket;
+/// REPLAY: an older order, with its recorded prices and shipping). A LIVE row is final; a REPLAY row is replaced when the replay is asked again.
+/// Ids, SKUs, amounts and codes only: no name, address, e-mail, coupon code or free text (lib/domain/cart/comparison/).
+model CartComparisonResult {
+  id                String    @id @default(cuid())
+  salesOrderId      String
+  kind              String    // 'LIVE' | 'REPLAY'
+  status            String    // 'MATCH' | 'PASS_INPUT_CHANGED' | 'FAIL' | 'SKIPPED'
+  cause             String?
+  skipReason        String?
+  region            String
+  tradeAccount      Boolean
+  currency          String
+  orderCreatedAt    DateTime
+  parts             Json      // the seven amounts: the shop's, the engine's, the difference
+  marks             Json      // code words about the case
+  recordedFxRate    Decimal?  @db.Decimal(18, 8) // order currency per base unit, from the order; null in the base currency
+  imsFxRate         Decimal?  @db.Decimal(18, 8) // the same from fx_rates at the order's time
+  fxRateDiffers     Boolean
+  surchargePercent  Decimal?  @db.Decimal(5, 2)
+  surchargeDiffers  Boolean   @default(false)
+  wooScheme         String?
+  imsScheme         String?
+  trace             Json?     // the redacted quote
+  engineVersion     Int
+  comparedAt        DateTime
+
+  salesOrder SalesOrder @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
+
+  @@unique([salesOrderId, kind])
+  @@index([comparedAt])
+  @@map("cart_comparison_results")
+}
+
+/// The base-currency prices of a product as the cart comparison has seen them: a row where the regular or the sale price differs from the latest
+/// one. A product's first row is its starting point; a later row is evidence that its price changed.
+model CartPriceObservation {
+  id           String   @id @default(cuid())
+  productId    String
+  regularPrice Decimal? @db.Decimal(12, 4)
+  salePrice    Decimal? @db.Decimal(12, 4)
+  firstSeenAt  DateTime
+
+  @@index([productId, firstSeenAt])
+  @@map("cart_price_observations")
 }
