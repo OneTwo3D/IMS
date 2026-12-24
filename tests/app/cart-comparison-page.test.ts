@@ -39,6 +39,7 @@ const emptySummary = {
   notCompared: { live: { skipped: 0, total: 0, ebay: 0, reasons: [] }, replay: { skipped: 0, total: 0, ebay: 0, reasons: [] } },
   matchRate: { live: { matched: 0, failed: 0 }, replay: { matched: 0, failed: 0 } },
   causes: [], regions: [], failing: [], failingTotal: 0, fxRateDiffers: 0, surchargeUsed: [], fixedPriceProducts: [],
+  days: 30, comparisonOn: true, latestComparison: '2026-12-23',
 }
 const fullSummary = {
   ...emptySummary,
@@ -59,7 +60,7 @@ const fullSummary = {
   regions: [{ region: 'GB', matched: 21, failed: 1 }],
   failing: [{ salesOrderId: 'so/1', orderNumber: 'WC-1001', kind: 'LIVE', region: 'GB', cause: 'shipping_rate', currency: 'GBP', day: '2026-12-12', tradeAccount: false }],
   failingTotal: 1, fxRateDiffers: 2,
-  surchargeUsed: [{ currency: 'EUR', percent: '2.5', differs: false }, { currency: 'NOK', percent: '3', differs: true }],
+  surchargeUsed: [{ currency: 'EUR', percent: '2.5', markup: '2.5%', differs: false }, { currency: 'NOK', percent: '3', markup: '2%', differs: true }, { currency: 'USD', percent: null, markup: null, differs: true }],
   fixedPriceProducts: [{ sku: 'SKU-7', name: 'Fixed thing' }],
 }
 const row = {
@@ -142,7 +143,7 @@ test('the report shows the count, its blockers, the trade account, given-up and 
   const html = words(await view())
   for (const text of [
     '12 of 30', '12 December 2026', '30 days in a row without a failure are needed; 12 so far', 'United States needs 20 live orders', "surcharge for NOK is not Aelia's markup",
-    'Trade account orders: 5 compared, 2 failed', 'Given up: 6', 'Waiting more than two days to be compared: 3',
+    'Trade account orders: 5 compared, 2 failed', 'Given up: 6', 'Waiting more than two days to be compared, or dated in the future: 3',
   ]) assert.ok(html.includes(text), text)
   assert.match(html, /Switzerland 7 9 20 Not yet/)
   assert.match(html, /United Kingdom 22 0 20 Met/)
@@ -151,7 +152,7 @@ test('the report shows the count, its blockers, the trade account, given-up and 
 
 test('an unreadable start is never shown as no order waiting', async () => {
   const html = words(await view({ gate: { ...fullSummary.gate, uncomparedOlderThanTwoDays: null, blockers: [] } }))
-  assert.match(html, /Waiting more than two days to be compared: not known/)
+  assert.match(html, /Waiting more than two days to be compared, or dated in the future: not known/)
 })
 
 test('ready is said as information that switches nothing on', async () => {
@@ -168,8 +169,9 @@ test('causes, failing orders, the order view link and the notices are shown', as
   assert.match(html, /href="\/sales\/cart-comparison\?order=so%2F1"/)
   assert.match(text, /WC-1001/)
   assert.match(text, /2 orders were compared with another exchange rate/)
-  assert.match(text, /EUR 2\.5% The same as Aelia's markup/)
-  assert.match(text, /NOK 3% Not Aelia's markup/)
+  assert.match(text, /EUR 2\.5% 2\.5% The same as Aelia's markup/)
+  assert.match(text, /NOK 3% 2% Not Aelia's markup/)
+  assert.match(text, /USD none none Not Aelia's markup/)
   assert.match(text, /4 orders differ because of a fixed price/)
   assert.match(text, /SKU-7 Fixed thing/)
   assert.doesNotMatch(text, /more failing orders/)
@@ -219,11 +221,16 @@ test('the shop check says what differs, and a source that did not answer is neve
   assert.match(unread, /Surcharges: could not be read/)
   assert.match(unread, /Free shipping methods: could not be read/)
   assert.doesNotMatch(unread, /no difference/i)
-  const same = show({ surcharges: { ok: true, rows: [{ currency: 'EUR', setting: '2.5', aelia: '2.5%', differs: false }] }, freeShipping: { ok: true, differences: [] } })
+  const same = show({ surcharges: { ok: true, rows: [{ currency: 'EUR', setting: '2.5', aelia: '2.5%', state: 'same' }] }, freeShipping: { ok: true, differences: [], notChecked: [] } })
   assert.match(same, /EUR 2\.5 2\.5% Same/)
-  assert.match(same, /no difference in the shop's enabled methods/i)
+  assert.match(same, /no difference between the setting here and the shop's methods that were checked/i)
+  assert.doesNotMatch(same, /not checked/i)
   assert.doesNotMatch(same, /not listed/)
-  const differs = show({ surcharges: { ok: true, rows: [{ currency: 'NOK', setting: null, aelia: null, differs: true }] }, freeShipping: { ok: true, differences: [{ id: '12', what: 'countries, minAmount' }, { id: '13', what: 'missing' }] } })
+  const differs = show({ surcharges: { ok: true, rows: [{ currency: 'NOK', setting: null, aelia: null, state: 'differs' }, { currency: 'SEK', setting: '0', aelia: null, state: 'not_in_shop' }, { currency: 'USD', setting: '2', aelia: '0.02', state: 'no_rate' }] }, freeShipping: { ok: true, differences: [{ id: '12', what: 'countries, minAmount' }, { id: '13', what: 'missing' }], notChecked: ['14'] } })
+  assert.match(differs, /SEK 0 none Not in the shop/)
+  assert.match(differs, /USD 2 0\.02 Not known: no exchange rate/)
+  assert.match(differs, /Method 14 of the shop's rest-of-world zone is not checked/)
+  assert.match(show({ surcharges: { ok: true, rows: [] }, freeShipping: { ok: false } }), /neither the shop nor the setting here names a currency other than GBP/i)
   assert.match(differs, /NOK none none Differs/)
   assert.match(differs, /Method 12: the countries differ, the minimum amount differs/)
   assert.match(differs, /Method 13: not in the IMS setting/)
@@ -339,4 +346,41 @@ test('a failure without a cause has a sentence, and the new shop differences rea
   assert.equal(causeText('not_known'), 'The cause is not known.')
   assert.equal(differenceText('only_in_setting'), 'in the IMS setting only: the shop has no method of this id')
   assert.equal(differenceText('disabled_in_shop'), 'in the IMS setting, but disabled in the shop')
+})
+
+// --- Leftovers of the report review ---
+
+test('the days of the count come from the report, on the page too', async () => {
+  reset()
+  const text = words(await view({ days: 45 }))
+  assert.match(text, /without a failure: 12 of 45/)
+  assert.match(text, /Match rate, last 45 days/)
+})
+
+test('the page says whether the comparison is on and when it last compared a new order', async () => {
+  reset()
+  assert.match(words(await view()), /comparison of new orders is switched on\. A new order was last compared on 23 December 2026\./i)
+  const off = words(await view({ comparisonOn: false, latestComparison: null }))
+  assert.match(off, /comparison of new orders is switched off, so nothing new is compared\. No new order has been compared yet\./i)
+})
+
+test('every table is named, and its columns and rows have headers', async () => {
+  reset()
+  const html = await view()
+  const tables = html.match(/<table.*?<\/table>/g) ?? []
+  assert.ok(tables.length >= 4)
+  for (const table of tables) {
+    assert.match(table, /<caption[^>]*>[^<]+<\/caption>/)
+    assert.doesNotMatch(table, /<th(?![a-z])(?![^>]*scope=)[^>]*>/)
+    assert.match(table, /<th[^>]*scope="row"/)
+  }
+})
+
+test('the share of orders not compared says what is in it, eBay alone is not "no orders", and waiting counts the dated ahead', async () => {
+  reset()
+  const onlyEbay = { live: { skipped: 0, total: 0, ebay: 3, reasons: [] }, replay: { skipped: 0, total: 0, ebay: 0, reasons: [] } }
+  const text = words(await view({ notCompared: onlyEbay }))
+  assert.match(text, /Not compared: new orders eBay orders only, replayed orders no orders yet/)
+  assert.match(text, /The share counts trade account orders, which the match rate leaves out\. Orders still waiting and results that cannot be read are in neither\./)
+  assert.match(text, /Waiting more than two days to be compared, or dated in the future: 3/)
 })

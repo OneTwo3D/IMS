@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { evaluateGate, type GateRow } from '@/lib/domain/cart/comparison/gate'
+import { evaluateGate, gateWindow, inGateWindow, type GateRow } from '@/lib/domain/cart/comparison/gate'
 import type { Region } from '@/lib/domain/cart/comparison/region'
 
 // Today is 28 December 2026 (London = UTC). `ago(n)`: noon, n London days before today.
@@ -239,4 +239,34 @@ test('the report names the order of the last failure', () => {
   const report = evaluateGate([...full(60), old, row({ status: 'FAIL', orderCreatedAt: ago(50) })], [], NOW)
   assert.deepEqual(report.lastFailure, { salesOrderId: old.salesOrderId, kind: 'LIVE' })
   assert.equal(evaluateGate(full(), [], NOW).lastFailure, null)
+})
+
+// --- Leftovers of the report review ---
+
+test('a trade order compared live and replayed is one trade order, failed once', () => {
+  const live = row({ tradeAccount: true, status: 'FAIL' })
+  const report = evaluateGate([...full(), live, { ...live, kind: 'REPLAY' }, row({ tradeAccount: true })], [], NOW)
+  assert.deepEqual(report.tradeAccount, { compared: 2, failed: 1 })
+})
+
+test('given up counts new orders only, and the window ends before its end', () => {
+  const given = { status: 'SKIPPED' as const, skipReason: 'not_comparable_provider' }
+  assert.equal(evaluateGate([row(given), row({ ...given, kind: 'REPLAY' })], [], NOW).gaveUp, 1)
+  const { toExclusive } = gateWindow(NOW)
+  assert.equal(inGateWindow(row({ orderCreatedAt: toExclusive }), gateWindow(NOW)), false)
+  assert.equal(inGateWindow(row({ orderCreatedAt: new Date(toExclusive.getTime() - 1) }), gateWindow(NOW)), true)
+  assert.equal(evaluateGate([row({ ...given, orderCreatedAt: toExclusive })], [], NOW).gaveUp, 0)
+})
+
+test('a row that cannot be read is in no count and starts no day, but an unreadable failure still ends the run of days', () => {
+  const ahead = row({ orderCreatedAt: new Date(NOW.getTime() + 3_600_000) })
+  assert.equal(evaluateGate([ahead], [], NOW).counts.GB.live, 0)
+  assert.equal(evaluateGate([ahead], [], NOW).cleanDays, 0)
+  assert.deepEqual(evaluateGate([{ ...ahead, tradeAccount: true }], [], NOW).tradeAccount, { compared: 0, failed: 0 })
+  assert.equal(evaluateGate([...full(), row({ status: 'FAIL', region: null, orderCreatedAt: ago(2) })], [], NOW).cleanDays, 2)
+})
+
+test('an odd row older than the window blocks nothing', () => {
+  const report = evaluateGate([...full(), row({ status: 'ODD' as never, orderCreatedAt: ago(40) })], [], NOW)
+  assert.deepEqual([report.ready, report.unreadable], [true, []])
 })

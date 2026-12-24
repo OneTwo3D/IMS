@@ -86,19 +86,18 @@ const dayLabel = (instant: Date) => parseOptionalDateOnly(businessDateYmd(instan
 const earliest = (days: Date[]) => days.reduce<Date | null>((found, day) => (found === null || day < found ? day : found), null)
 
 /**
- * The currencies whose latest compared LIVE row of the window says that the surcharge is not the shop's markup. By the time of the comparison: a
- * run stamps all its rows alike, and then one that differs is enough.
+ * The row that speaks for each currency's surcharge: its latest compared LIVE row of the window, by the time of the comparison. A run stamps all
+ * its rows alike, and then one that differs is taken. The report shows the surcharge and the markup of this row, so that they and the blocker
+ * cannot come from different rows.
  */
-function surchargeMismatches(rows: GateRow[], window: GateWindow, now: Date): string[] {
-  const found = new Map<string, { at: number; differs: boolean }>()
+export function surchargeRows<T extends GateRow>(rows: T[], window: GateWindow, now: Date): Map<string, T> {
+  const found = new Map<string, T>()
   for (const row of rows) {
     if (row.kind !== 'LIVE' || !isCompared(row) || datedAhead(row, now) || row.currency === null || row.comparedAt < window.from) continue
-    const at = row.comparedAt.getTime()
     const held = found.get(row.currency)
-    if (!held || at > held.at) found.set(row.currency, { at, differs: row.surchargeDiffers })
-    else if (at === held.at) held.differs ||= row.surchargeDiffers
+    if (!held || row.comparedAt > held.comparedAt || (row.comparedAt.getTime() === held.comparedAt.getTime() && row.surchargeDiffers && !held.surchargeDiffers)) found.set(row.currency, row)
   }
-  return [...found].flatMap(([currency, { differs }]) => (differs ? [currency] : [])).sort()
+  return found
 }
 
 const orders = (rows: GateRow[]) => new Set(rows.map((row) => row.salesOrderId)).size
@@ -129,7 +128,7 @@ export function evaluateGate(rows: GateRow[], pending: Pending, now: Date): Gate
     return [region, { live: orders(live), replay: orders(replay), needed, met: counted >= needed }]
   })) as GateReport['counts']
 
-  const surchargeMismatch = surchargeMismatches(rows, window, now)
+  const surchargeMismatch = [...surchargeRows(rows, window, now)].flatMap(([currency, row]) => (row.surchargeDiffers ? [currency] : [])).sort()
 
   const blockers: string[] = []
   const counted = (count: number, one: string, more: string) => {
@@ -164,7 +163,7 @@ export function evaluateGate(rows: GateRow[], pending: Pending, now: Date): Gate
   return {
     ready: blockers.length === 0, cleanDays, lastFailureDay: failed === null ? null : failed.toISOString().slice(0, 10), counts,
     uncomparedOlderThanTwoDays: uncompared,
-    tradeAccount: { compared: trade.length, failed: trade.filter((row) => row.status === 'FAIL').length },
+    tradeAccount: { compared: orders(trade), failed: orders(trade.filter((row) => row.status === 'FAIL')) },
     fixedCurrencyPrice: orders(own.filter((row) => row.cause === 'fixed_currency_price')), surchargeMismatch,
     gaveUp: orders(within.filter((row) => row.kind === 'LIVE' && row.skipReason?.startsWith(GIVEN_UP_PREFIX))), blockers,
     lastFailure: last && named(last), unreadable: unreadable.map(named),

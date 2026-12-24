@@ -4,12 +4,12 @@ import { readWooFreeShippingMethods, type WooFreeShippingRow } from '@/lib/conne
 import type { db } from '@/lib/db'
 import { toDecimal } from '@/lib/domain/math/decimal'
 import { createStoredWooPort } from '@/lib/tax/vat-difference-run'
-import { freeShippingMismatches, surchargeMismatches, wooMarkupsSource } from '../providers/woo-reference'
+import { freeShippingMismatches, surchargeMismatches, uncheckedFreeShipping, wooMarkupsSource } from '../providers/woo-reference'
 import { parseFreeShippingMethods, type FreeShippingFact } from '../quote/free-shipping'
-import { CART_FREE_SHIPPING_METHODS_KEY } from '../settings'
+import { CART_COMPARISON_SWITCH_KEY, CART_FREE_SHIPPING_METHODS_KEY } from '../settings'
 import { comparisonDbPorts, pendingOrderDates, undatedOrderCount } from './db-ports'
 import { BASE_CURRENCY } from './from-wc-order'
-import { ALL_REGIONS, FIRST_DAY_ROW, JUDGED_STATUSES, evaluateGate, gateWindow, inGateWindow, isCompared, isUnreadable, rowInstant, type GateReport, type GateRow } from './gate'
+import { ALL_REGIONS, FIRST_DAY_ROW, GATE_DAYS, JUDGED_STATUSES, evaluateGate, gateWindow, inGateWindow, isCompared, isUnreadable, rowInstant, surchargeRows, type GateReport, type GateRow } from './gate'
 
 /**
  * WHAT THE COMPARISON REPORT SHOWS. Reads only: nothing here writes, starts a run or marks a failure. The summary loads no quote trace and no
@@ -22,12 +22,16 @@ export type FailingOrder = { salesOrderId: string; orderNumber: string; kind: st
 export type NotCompared = { skipped: number; total: number; ebay: number; reasons: { reason: string; count: number }[] }
 export type ComparisonSummaryView = {
   from: string; to: string; gate: GateReport
+  /** The number of days of the window, and of clean days the count asks for. */
+  days: number
+  /** Whether the comparison switch is on, and the day a new order was last compared; the hourly job is switched on apart from it. */
+  comparisonOn: boolean; latestComparison: string | null
   matchRate: { live: MatchRate; replay: MatchRate }
   causes: { cause: string; failing: boolean; live: number; replay: number }[]
   regions: { region: string; matched: number; failed: number }[]
   failing: FailingOrder[]; failingTotal: number
   fxRateDiffers: number
-  surchargeUsed: { currency: string; percent: string | null; differs: boolean }[]
+  surchargeUsed: { currency: string; percent: string | null; markup: string | null; differs: boolean }[]
   fixedPriceProducts: { sku: string; name: string }[]
   lastFailure: { salesOrderId: string; orderNumber: string } | null
   unreadable: { salesOrderId: string; orderNumber: string; kind: string }[]; unreadableTotal: number
@@ -42,9 +46,12 @@ export type ComparisonRowView = {
   trace: { step: number | null; code: string; detail: Record<string, string> }[]
 }
 export type ComparisonOrderView = { salesOrderId: string; orderNumber: string; rows: ComparisonRowView[] }
+/** `not_in_shop`: the shop does not list the currency. `no_rate`: the markup is a plain number and there is no exchange rate to judge it by. */
+export type SurchargeState = 'same' | 'differs' | 'not_in_shop' | 'no_rate'
 export type ShopSettingsCheck = {
-  surcharges: { ok: true; rows: { currency: string; setting: string | null; aelia: string | null; differs: boolean }[] } | { ok: false }
-  freeShipping: { ok: true; differences: { id: string; what: string }[] } | { ok: false }
+  surcharges: { ok: true; rows: { currency: string; setting: string | null; aelia: string | null; state: SurchargeState }[] } | { ok: false }
+  /** `notChecked`: ids of the shop's enabled methods that are compared with nothing. */
+  freeShipping: { ok: true; differences: { id: string; what: string }[]; notChecked: string[] } | { ok: false }
 }
 export type ShopSettingsSources = {
   surcharges: () => Promise<Record<string, string> | null>
@@ -58,10 +65,10 @@ export const FAILING_LIST_CAP = 200
 /** The columns of a row the summary takes: never the trace or the amounts. */
 const SUMMARY_FIELDS = {
   salesOrderId: true, kind: true, status: true, cause: true, skipReason: true, region: true, tradeAccount: true, currency: true,
-  surchargeDiffers: true, surchargePercent: true, fxRateDiffers: true, orderCreatedAt: true, comparedAt: true,
+  surchargeDiffers: true, surchargePercent: true, shopMarkup: true, fxRateDiffers: true, orderCreatedAt: true, comparedAt: true,
 } satisfies Prisma.CartComparisonResultSelect
 
-type SummaryRow = GateRow & { fxRateDiffers: boolean; surchargePercent: { toString: () => string } | null }
+type SummaryRow = GateRow & { fxRateDiffers: boolean; surchargePercent: { toString: () => string } | null; shopMarkup: string | null }
 
 const day = (instant: Date) => businessDateYmd(instant)
 const rate = (rows: SummaryRow[]): MatchRate => ({
@@ -130,20 +137,16 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
   const orderNamed = (salesOrderId: string) => ({ salesOrderId, orderNumber: numberOf.get(salesOrderId) ?? salesOrderId })
 
   const fixed = [...new Set(own.filter((row) => row.cause === 'fixed_currency_price').map((row) => row.salesOrderId))]
-  const fixedOrders = fixed.length === 0 ? [] : await client.salesOrder.findMany({
-    where: { id: { in: fixed.slice(0, FAILING_LIST_CAP) } }, select: { lines: { select: { product: { select: { sku: true, name: true } } } } },
+  const products = fixed.length === 0 ? [] : await client.product.findMany({
+    where: { salesOrderLines: { some: { orderId: { in: fixed } } } }, select: { sku: true, name: true },
   })
-  const products = new Map(fixedOrders.flatMap((order) => order.lines.flatMap((line) => (line.product ? [[line.product.sku, line.product] as const] : []))))
-
-  const used = new Map<string, SummaryRow>()
-  for (const row of within) {
-    if (row.kind !== 'LIVE' || row.currency === null || row.currency === BASE_CURRENCY || row.surchargePercent === null) continue
-    const held = used.get(row.currency)
-    if (!held || row.comparedAt > held.comparedAt) used.set(row.currency, row)
-  }
+  const latest = await client.cartComparisonResult.findFirst({ where: { kind: 'LIVE' }, orderBy: { comparedAt: 'desc' }, select: { comparedAt: true } })
+  const switchRow = await client.setting.findUnique({ where: { key: CART_COMPARISON_SWITCH_KEY } })
+  const used = [...surchargeRows(rows, window, now)].filter(([currency]) => currency !== BASE_CURRENCY)
 
   return {
-    from: day(window.from), to: window.today.toISOString().slice(0, 10), gate,
+    from: day(window.from), to: window.today.toISOString().slice(0, 10), gate, days: GATE_DAYS,
+    comparisonOn: switchRow?.value === 'true', latestComparison: latest ? day(latest.comparedAt) : null,
     matchRate: { live: rate(of('LIVE')), replay: rate(of('REPLAY')) },
     causes,
     regions: ALL_REGIONS.map((region) => ({ region, ...rate(own.filter((row) => row.region === region)) })),
@@ -153,10 +156,11 @@ export async function readComparisonSummary(client: typeof db, now: Date): Promi
     })),
     failingTotal: failures.length,
     fxRateDiffers: new Set(own.filter((row) => row.fxRateDiffers).map((row) => row.salesOrderId)).size,
-    surchargeUsed: [...used].sort(([a], [b]) => a.localeCompare(b)).map(([currency, row]) => ({
-      currency, percent: toDecimal(row.surchargePercent!.toString()).toFixed(), differs: gate.surchargeMismatch.includes(currency),
+    surchargeUsed: used.sort(([a], [b]) => a.localeCompare(b)).map(([currency, row]) => ({
+      currency, percent: row.surchargePercent === null ? null : toDecimal(row.surchargePercent.toString()).toFixed(), markup: row.shopMarkup,
+      differs: row.surchargeDiffers,
     })),
-    fixedPriceProducts: [...products.values()].map(({ sku, name }) => ({ sku, name })).sort((a, b) => a.sku.localeCompare(b.sku)),
+    fixedPriceProducts: products.map(({ sku, name }) => ({ sku, name })).sort((a, b) => a.sku.localeCompare(b.sku)),
     lastFailure: gate.lastFailure && orderNamed(gate.lastFailure.salesOrderId),
     unreadable: unreadable.map(({ salesOrderId, kind }) => ({ ...orderNamed(salesOrderId), kind })), unreadableTotal: gate.unreadable.length,
     notCompared: { live: notComparedOf(readable.filter((row) => row.kind === 'LIVE')), replay: notComparedOf(readable.filter((row) => row.kind === 'REPLAY')) },
@@ -199,11 +203,11 @@ export async function readComparisonOrder(client: typeof db, salesOrderId: strin
 
 // --- The shop now, asked only when a person asks ---
 
-export function connectedShopSettingsSources(client: typeof db, now: Date): ShopSettingsSources {
+export function connectedShopSettingsSources(client: typeof db, now: Date, markupDeps: Parameters<typeof wooMarkupsSource>[0] = {}): ShopSettingsSources {
   const ports = comparisonDbPorts(client)
   return {
     surcharges: ports.imsSurcharges,
-    markups: async () => wooMarkupsSource()(),
+    markups: async () => wooMarkupsSource({ ...markupDeps, strict: true })(),
     rate: (currency) => ports.imsFxRate(currency, now),
     freeShippingSetting: async () => parseFreeShippingMethods((await client.setting.findUnique({ where: { key: CART_FREE_SHIPPING_METHODS_KEY } }))?.value ?? null),
     freeShippingRows: async () => readWooFreeShippingMethods(createStoredWooPort()),
@@ -230,13 +234,19 @@ async function surchargeCheck(sources: ShopSettingsSources): Promise<ShopSetting
     if (found !== null) rates[currency] = found
   }
   const differing = new Set(surchargeMismatches(markups, settings, currencies, rates).map((mismatch) => mismatch.currency))
-  return { ok: true, rows: currencies.map((currency) => ({ currency, setting: settings[currency] ?? null, aelia: markups[currency] ?? null, differs: differing.has(currency) })) }
+  const stateOf = (currency: string): SurchargeState => {
+    if (!Object.hasOwn(markups, currency)) return 'not_in_shop'
+    if (!differing.has(currency)) return 'same'
+    const markup = markups[currency]
+    return typeof markup === 'string' && /^\d+(\.\d+)?$/.test(markup) && rates[currency] === undefined ? 'no_rate' : 'differs'
+  }
+  return { ok: true, rows: currencies.map((currency) => ({ currency, setting: settings[currency] ?? null, aelia: markups[currency] ?? null, state: stateOf(currency) })) }
 }
 
 async function freeShippingCheck(sources: ShopSettingsSources): Promise<ShopSettingsCheck['freeShipping']> {
   const [setting, rows] = await Promise.all([read<FreeShippingFact>(sources.freeShippingSetting), read(sources.freeShippingRows)])
   if (!setting?.ok || !rows?.ok) return { ok: false }
-  return { ok: true, differences: freeShippingMismatches(rows.value, setting) }
+  return { ok: true, differences: freeShippingMismatches(rows.value, setting), notChecked: uncheckedFreeShipping(rows.value) }
 }
 
 export async function readShopSettingsCheck(sources: ShopSettingsSources): Promise<ShopSettingsCheck> {

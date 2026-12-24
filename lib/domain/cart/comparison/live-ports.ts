@@ -55,9 +55,13 @@ const TAX_PAGE_SIZE = 100
 const MAX_TAX_PAGES = 50
 const TAX_FIELDS = 'id,country,state,rate,name,class,compound,shipping,priority,postcode,city,postcodes,cities'
 
-async function connectedShop(): Promise<ShopReads> {
-  const creds = await readShadowWcCredentials()
-  if (!creds.ok) throw new Error(creds.code)
+/**
+ * The connected shop. Credentials that are not there or cannot be read are a fault of this system (its database or settings), not of the shop, as
+ * a run is not started without them.
+ */
+export async function connectedShop(credentials: typeof readShadowWcCredentials = readShadowWcCredentials): Promise<ShopReads> {
+  const creds = await credentials()
+  if (!creds.ok) throw new OurFault()
   return {
     openPort: () => createStoredWooPort(),
     order: (externalOrderId) => shopOrderGet(creds, externalOrderId),
@@ -140,6 +144,16 @@ async function storedFreeShipping(client: typeof db): Promise<unknown[] | undefi
   }
 }
 
+/** The code of a read that could not get the stored connection out of our own database or settings: it never reached the shop. */
+const NOT_CONFIGURED = 'not_configured'
+const notOurs = (code: string): void => {
+  if (code === NOT_CONFIGURED) throw new OurFault()
+}
+/** As `notOurs`, for the sources that answer by throwing. */
+const shopOnly = <T>(read: Promise<T>): Promise<T> => read.catch((error: unknown) => {
+  throw error instanceof Error && error.message.endsWith(`_${NOT_CONFIGURED}`) ? new OurFault() : error
+})
+
 /** A read of our own database or settings: what it throws is our fault, not the shop's. */
 const ours = <T>(read: Promise<T>): Promise<T> => read.catch(() => { throw new OurFault() })
 
@@ -165,6 +179,7 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     const read = await catalogue()
     if (!read.ok) {
       if (read.ours) throw new OurFault()
+      notOurs(read.code)
       throw new Error(`woo_catalogue_${read.code}`)
     }
     return read.value.maps
@@ -181,8 +196,14 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     const reads = await shop()
     const [read, rows, rates, fee, free] = await Promise.all([catalogue(), ruleRows(), taxes(), ours(fees()), ours(freeShipping())])
     if (!read.ok && read.ours) throw new OurFault()
-    if (!read.ok) throw new NotRead(`catalogue_${read.code}`)
-    if (!rows.ok) throw new NotRead(`rules_${rows.code}`)
+    if (!read.ok) {
+      notOurs(read.code)
+      throw new NotRead(`catalogue_${read.code}`)
+    }
+    if (!rows.ok) {
+      notOurs(rows.code)
+      throw new NotRead(`rules_${rows.code}`)
+    }
     if (!rates.ok) throw new NotRead('taxes_unreadable')
     const { productIdByExternal, categoryIdByExternal, brandIdByExternal, sellableProductIds } = read.value.maps
 
@@ -233,7 +254,10 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
     const customer = Number(order.customer_id) || 0
     if (customer > 0) {
       const answer = await reads.roles([customer])
-      if (!answer.ok) throw new NotRead(`roles_${answer.code}`)
+      if (!answer.ok) {
+        notOurs(answer.code)
+        throw new NotRead(`roles_${answer.code}`)
+      }
       roles = answer.value
     }
 
@@ -273,8 +297,8 @@ export function comparisonLivePorts(deps: LivePortsDeps = {}): ComparisonPorts {
       for (const key of WC_KEYS) if (!(await configured(key))) return key
       return null
     },
-    fixedPriceProducts: async () => (await shop()).fixedPrices(maps),
-    aeliaMarkups: async () => (await shop()).markups(),
+    fixedPriceProducts: async () => shopOnly((await shop()).fixedPrices(maps)),
+    aeliaMarkups: async () => shopOnly((await shop()).markups()),
     readOrder: async (externalOrderId) => (await shop()).order(externalOrderId),
     catalogue: async (order) => {
       try {

@@ -46,6 +46,8 @@ export type ComparisonRow = {
   parts: PartDiff[]; marks: string[]
   recordedFxRate: string | null; imsFxRate: string | null; fxRateDiffers: boolean
   surchargePercent: string | null; surchargeDiffers: boolean
+  /** The shop's markup of the currency as this run read it; null in the base currency and where the shop states none. */
+  shopMarkup: string | null
   wooScheme: string | null; imsScheme: string | null
   trace: unknown; engineVersion: number; comparedAt: Date
 }
@@ -512,6 +514,7 @@ async function rowOf(ports: ComparisonPorts, run: RunWide, options: ComparisonOp
     ] : [],
     recordedFxRate: fx?.rate ?? null, imsFxRate, fxRateDiffers: foreign && !sameRate,
     surchargePercent: fx ? toDecimal(fx.surchargePercent).toFixed(2) : null, surchargeDiffers,
+    shopMarkup: foreign ? run.markups[order.currency] ?? null : null,
     wooScheme, imsScheme: live?.quote.treatment?.scheme ?? null,
     trace: live ? redactTrace(live.quote) : null, engineVersion: ENGINE_VERSION, comparedAt: options.now,
   }
@@ -586,7 +589,7 @@ function givenUp(options: ComparisonOptions, ref: OrderRef, order: WcFullOrder |
   return {
     salesOrderId: ref.salesOrderId, kind: options.kind, status: 'SKIPPED', cause: null, skipReason: `not_comparable_${word}`,
     region: order ? read(() => regionOfOrder(order)) : null, tradeAccount: false, currency: order?.currency ?? null, orderCreatedAt,
-    parts: [], marks: [], recordedFxRate: null, imsFxRate: null, fxRateDiffers: false, surchargePercent: null, surchargeDiffers: false,
+    parts: [], marks: [], recordedFxRate: null, imsFxRate: null, fxRateDiffers: false, surchargePercent: null, surchargeDiffers: false, shopMarkup: null,
     wooScheme: null, imsScheme: null, trace: null, engineVersion: ENGINE_VERSION, comparedAt: options.now,
   }
 }
@@ -675,7 +678,8 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
         summary.compared++
         summary[outcome === 'MATCH' ? 'matched' : outcome === 'FAIL' ? 'failed' : 'passed']++
       }
-      event = outcome === 'out_of_region' || outcome === 'SKIPPED' ? (seen.skippedEarly ? 'early' : 'skipped') : 'compared'
+      // An order outside the regions read no catalogue either.
+      event = outcome === 'out_of_region' ? 'early' : outcome === 'SKIPPED' ? (seen.skippedEarly ? 'early' : 'skipped') : 'compared'
     } catch (error) {
       const reason = error instanceof Retried ? error.reason : null
       // A verdict at hand is not turned into a give-up because it could not be saved, nor is an order given up for a fault of our own.
@@ -698,7 +702,14 @@ export async function runCartComparison(ports: ComparisonPorts, options: Compari
 
   // An old order whose shop read failed is given up only where the shop gave another in this run, and not where the run stopped because the
   // shop could not be read: else it may be the shop that is down.
+  // The lock can be lost during the last order, or between two of these rows.
+  const lockGone = () => {
+    if (options.lockLost?.()) summary.stopped = 'lock_lost'
+    return summary.stopped === 'lock_lost'
+  }
+  lockGone()
   for (const { ref, order } of oneReadWell && summary.stopped !== 'shop_unreadable' && summary.stopped !== 'lock_lost' ? shopFailed : []) {
+    if (lockGone()) break
     const row = givenUp(options, ref, order, 'shop_read')
     if (!row) continue
     summary.notCompared--

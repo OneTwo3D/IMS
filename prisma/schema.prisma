@@ -7497,6 +7497,7 @@ model CartComparisonResult {
   fxRateDiffers     Boolean
   surchargePercent  Decimal?  @db.Decimal(5, 2)
   surchargeDiffers  Boolean   @default(false)
+  shopMarkup        String?   // the shop's markup of the currency at the comparison
   wooScheme         String?
   imsScheme         String?
   trace             Json?     // the redacted quote

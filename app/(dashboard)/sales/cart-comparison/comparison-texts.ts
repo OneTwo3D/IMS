@@ -99,8 +99,13 @@ export function rateText({ matched, failed }: MatchRate): string {
 }
 
 /** The share that was not compared. Rounded up, and never 100% while one was compared: a few are never none. */
-export function shareText(skipped: number, total: number): string {
-  if (total === 0) return 'no orders yet'
+export function shareText(skipped: number, total: number, ebay = 0): string {
+  if (total === 0) return ebay > 0 ? 'eBay orders only' : 'no orders yet'
   const share = skipped === total ? 100 : Math.min(Math.ceil((skipped * 1000) / total) / 10, 99.9)
   return `${share}% (${skipped} of ${total})`
 }
+
+export const surchargeStateText = textOf({ same: 'Same', differs: 'Differs', not_in_shop: 'Not in the shop', no_rate: 'Not known: no exchange rate' })
+
+/** The shop's markup as it is stored: null where it states none. */
+export const markupText = (markup: string | null) => (markup === null ? 'none' : markup === 'unreadable' ? 'cannot be read' : markup)

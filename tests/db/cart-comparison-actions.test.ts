@@ -132,7 +132,7 @@ test('cart comparison report actions', { skip }, async (t) => {
     const [matched, passed, failed, trade, skipped, replayed] = [await order(5), await order(6), await order(7), await order(8), await order(9), await order(10)]
     failing = failed
     await result(matched)
-    await result(passed, { status: 'PASS_INPUT_CHANGED', cause: 'fixed_currency_price', currency: 'EUR', surchargePercent: '2.00', fxRateDiffers: true })
+    await result(passed, { status: 'PASS_INPUT_CHANGED', cause: 'fixed_currency_price', currency: 'EUR', surchargePercent: '2.00', shopMarkup: '2%', fxRateDiffers: true })
     await result(failed, { status: 'FAIL', cause: 'unexplained', region: 'US' })
     await result(trade, { status: 'FAIL', cause: 'rounding', tradeAccount: true })
     await result(skipped, { status: 'SKIPPED', skipReason: 'not_comparable_provider' })
@@ -150,7 +150,7 @@ test('cart comparison report actions', { skip }, async (t) => {
     assert.equal(view.gate.cleanDays, 0)
     const mine = view.failing.filter((f) => f.orderNumber.startsWith(RUN))
     assert.deepEqual(mine.map((f) => [f.orderNumber, f.cause, f.tradeAccount]).sort(), [[failed.number, 'unexplained', false], [trade.number, 'rounding', true]])
-    assert.deepEqual(view.surchargeUsed.find((s) => s.currency === 'EUR'), { currency: 'EUR', percent: '2', differs: false })
+    assert.deepEqual(view.surchargeUsed.find((s) => s.currency === 'EUR'), { currency: 'EUR', percent: '2', markup: '2%', differs: false })
     assert.ok(view.fixedPriceProducts.some((p) => p.sku === `${RUN}-A`))
     const answer = JSON.stringify(view)
     for (const word of PERSONAL) assert.ok(!answer.includes(word), word)
@@ -194,6 +194,24 @@ test('cart comparison report actions', { skip }, async (t) => {
     await result(replayed, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', comparedAt })
     const both = await actions.getCartComparisonSummary()
     assert.deepEqual([both.gate.cleanDays, both.lastFailure?.salesOrderId], [daysSince(comparedAt), replayed.id])
+    await clear()
+  })
+
+  await t.test('the days start at the oldest judged new order, and the last failure is the newest that counts', async () => {
+    await clear()
+    const days = (n: number) => order(n * 24)
+    await result(await days(90), { status: 'SKIPPED', skipReason: 'cancelled' })
+    const first = await days(80)
+    await result(first)
+    await result(await days(70))
+    assert.equal((await actions.getCartComparisonSummary()).gate.cleanDays, daysSince(first.createdAt) + 1)
+    const ago = (n: number) => new Date(now - n * 24 * HOUR)
+    const [older, newest, trade] = [await days(120), await days(120), await days(120)]
+    await result(older, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', comparedAt: ago(60) })
+    await result(newest, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', comparedAt: ago(50) })
+    await result(trade, { kind: 'REPLAY', status: 'FAIL', cause: 'unexplained', comparedAt: ago(40), tradeAccount: true })
+    const view = await actions.getCartComparisonSummary()
+    assert.deepEqual([view.lastFailure?.salesOrderId, view.gate.cleanDays], [newest.id, daysSince(ago(50))])
     await clear()
   })
 

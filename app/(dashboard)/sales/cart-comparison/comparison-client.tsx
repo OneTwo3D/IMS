@@ -5,11 +5,11 @@ import { useState, useTransition } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { ComparisonOrderView, ComparisonRowView, ComparisonSummaryView, ShopSettingsCheck } from '@/lib/domain/cart/comparison/report'
 
 import { STEP_NAMES, money, traceText } from '../cart-quote/quote-texts'
-import { blockerText, causeText, differenceText, kindText, markText, partText, rateText, regionText, shareText, skipText, statusText } from './comparison-texts'
+import { blockerText, causeText, differenceText, kindText, markText, markupText, partText, rateText, regionText, shareText, skipText, statusText, surchargeStateText } from './comparison-texts'
 
 const PAGE = '/sales/cart-comparison'
 /** A day written `2026-12-24`, in words. */
@@ -36,14 +36,22 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   )
 }
 
-function Rows({ head, rows }: { head: string[]; rows: { key: string; cells: React.ReactNode[] }[] }) {
+/** A table with its name for screen readers; the first cell of a row is that row's header. */
+function Rows({ caption, head, rows }: { caption: string; head: string[]; rows: { key: string; cells: React.ReactNode[] }[] }) {
   return (
     <Table>
+      <TableCaption className="sr-only">{caption}</TableCaption>
       <TableHeader>
-        <TableRow>{head.map((label) => <TableHead key={label}>{label}</TableHead>)}</TableRow>
+        <TableRow>{head.map((label) => <TableHead key={label} scope="col">{label}</TableHead>)}</TableRow>
       </TableHeader>
       <TableBody>
-        {rows.map((row) => <TableRow key={row.key}>{row.cells.map((cell, index) => <TableCell key={head[index]}>{cell}</TableCell>)}</TableRow>)}
+        {rows.map((row) => (
+          <TableRow key={row.key}>
+            {row.cells.map((cell, index) => (index === 0
+              ? <TableHead key={head[index]} scope="row" className="static h-auto whitespace-normal bg-transparent py-2.5 font-normal text-foreground">{cell}</TableHead>
+              : <TableCell key={head[index]}>{cell}</TableCell>))}
+          </TableRow>
+        ))}
       </TableBody>
     </Table>
   )
@@ -57,20 +65,22 @@ function Gate({ summary }: { summary: ComparisonSummaryView }) {
       {gate.ready && <p>Every condition of the count is met. This is information only: it switches nothing on.</p>}
       {gate.blockers.length > 0 && <ul className="list-disc pl-5">{gate.blockers.map((blocker) => <li key={blocker}>{blockerText(blocker)}</li>)}</ul>}
       <p>
-        Not compared: new orders {shareText(summary.notCompared.live.skipped, summary.notCompared.live.total)}, replayed orders {shareText(summary.notCompared.replay.skipped, summary.notCompared.replay.total)}.
+        Not compared: new orders {shareText(summary.notCompared.live.skipped, summary.notCompared.live.total, summary.notCompared.live.ebay)}, replayed orders {shareText(summary.notCompared.replay.skipped, summary.notCompared.replay.total, summary.notCompared.replay.ebay)}.
       </p>
+      <p className="text-muted-foreground">The share counts trade account orders, which the match rate leaves out. Orders still waiting and results that cannot be read are in neither.</p>
       <p>
-        Days in a row without a failure: {gate.cleanDays} of 30. Last failure: {gate.lastFailureDay ? dayText(gate.lastFailureDay) : 'none'}.
+        Days in a row without a failure: {gate.cleanDays} of {summary.days}. Last failure: {gate.lastFailureDay ? dayText(gate.lastFailureDay) : 'none'}.
         {summary.lastFailure && <> Order of the last failure: {orderLink(summary.lastFailure)}</>}
       </p>
       <Rows
+        caption="Orders counted by region"
         head={['Region', 'Live orders', 'Replayed orders', 'Needed', 'State', 'Failed']}
         rows={Object.entries(gate.counts).map(([region, count]) => ({
           key: region,
           cells: [regionText(region), count.live, count.replay, count.needed, count.needed === 0 ? 'Not counted' : count.met ? 'Met' : 'Not yet', failed.get(region) ?? 0],
         }))}
       />
-      <p>Waiting more than two days to be compared: {gate.uncomparedOlderThanTwoDays ?? 'not known'}</p>
+      <p>Waiting more than two days to be compared, or dated in the future: {gate.uncomparedOlderThanTwoDays ?? 'not known'}</p>
       {summary.undated > 0 && <p>Linked orders without a creation date, which cannot be placed in time: {summary.undated}</p>}
       <p>Given up: {gate.gaveUp} (new orders that could not be compared; they do not block).</p>
       <p>Trade account orders: {gate.tradeAccount.compared} compared, {gate.tradeAccount.failed} failed. They are not counted.</p>
@@ -83,6 +93,7 @@ function Failing({ summary }: { summary: ComparisonSummaryView }) {
     <Section title="Failing orders">
       {summary.failing.length === 0 ? <p>None in these days.</p> : (
         <Rows
+          caption="Failing orders"
           head={['Order', 'Kind', 'Region', 'Cause', 'Currency', 'Day']}
           rows={summary.failing.map((order) => ({
             key: `${order.salesOrderId}/${order.kind}`,
@@ -105,19 +116,23 @@ export function ShopSettingsResult({ check }: { check: ShopSettingsCheck }) {
     <div className="space-y-2">
       <p>Surcharges: {surcharges.ok ? "the IMS setting beside Aelia's markup in the shop now." : 'could not be read'}</p>
       {surcharges.ok && (
-        <Rows
-          head={['Currency', 'IMS setting', 'Aelia markup', 'State']}
-          rows={surcharges.rows.map((row) => ({ key: row.currency, cells: [row.currency, row.setting ?? 'none', row.aelia ?? 'none', row.differs ? 'Differs' : 'Same'] }))}
-        />
+        surcharges.rows.length === 0 ? <p>Neither the shop nor the setting here names a currency other than GBP.</p> : (
+          <Rows
+            caption="Surcharges here and in the shop"
+            head={['Currency', 'IMS setting', 'Aelia markup', 'State']}
+            rows={surcharges.rows.map((row) => ({ key: row.currency, cells: [row.currency, row.setting ?? 'none', markupText(row.aelia), surchargeStateText(row.state)] }))}
+          />
+        )
       )}
       <p>
-        Free shipping methods: {!freeShipping.ok ? 'could not be read' : freeShipping.differences.length === 0 ? "no difference in the shop's enabled methods." : 'these differ.'}
+        Free shipping methods: {!freeShipping.ok ? 'could not be read' : freeShipping.differences.length === 0 ? "no difference between the setting here and the shop's methods that were checked." : 'these differ.'}
       </p>
       {freeShipping.ok && (
         <>
           {freeShipping.differences.length > 0 && (
             <ul className="list-disc pl-5">{freeShipping.differences.map(({ id, what }) => <li key={id}>Method {id}: {differenceText(what)}</li>)}</ul>
           )}
+          {freeShipping.notChecked.map((id) => <p key={id}>Method {id} of the shop&apos;s rest-of-world zone is not checked.</p>)}
         </>
       )}
     </div>
@@ -171,7 +186,7 @@ function NotComparedReasons({ summary }: { summary: ComparisonSummaryView }) {
     <>
       <p>Orders that were not compared:</p>
       {reasons.length === 0 ? <p>None.</p> : (
-        <Rows head={['Reason', 'New orders', 'Replayed orders']} rows={reasons.map((reason) => ({ key: reason, cells: [skipText(reason), of(live, reason), of(replay, reason)] }))} />
+        <Rows caption="Orders that were not compared, by reason" head={['Reason', 'New orders', 'Replayed orders']} rows={reasons.map((reason) => ({ key: reason, cells: [skipText(reason), of(live, reason), of(replay, reason)] }))} />
       )}
       {live.ebay + replay.ebay > 0 && <p>eBay orders, which are not meant to be compared: new {live.ebay}, replayed {replay.ebay}. They are not in the figures above.</p>}
     </>
@@ -182,9 +197,13 @@ export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView 
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">Orders from {dayText(summary.from)} to {dayText(summary.to)}, London days.</p>
+      <p className="text-sm">
+        The comparison of new orders is switched {summary.comparisonOn ? 'on' : 'off, so nothing new is compared'}.{' '}
+        {summary.latestComparison ? `A new order was last compared on ${dayText(summary.latestComparison)}.` : 'No new order has been compared yet.'}
+      </p>
       <Gate summary={summary} />
       <Unreadable summary={summary} />
-      <Section title="Match rate, last 30 days">
+      <Section title={`Match rate, last ${summary.days} days`}>
         <p>New orders (live) {rateText(summary.matchRate.live)}</p>
         <p>Replayed orders {rateText(summary.matchRate.replay)}</p>
         <p className="text-muted-foreground">Passed orders count as matching. Trade account orders and orders that were not compared are left out.</p>
@@ -193,6 +212,7 @@ export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView 
       <Section title="Differences by cause">
         {summary.causes.length === 0 ? <p>None in these days.</p> : (
           <Rows
+            caption="Differences by cause"
             head={['Cause', 'Counts as', 'Live orders', 'Replayed orders']}
             rows={summary.causes.map((cause) => ({ key: cause.cause, cells: [causeText(cause.cause), cause.failing ? 'Failure' : 'Pass', cause.live, cause.replay] }))}
           />
@@ -205,10 +225,11 @@ export function ComparisonSummary({ summary }: { summary: ComparisonSummaryView 
         )}
         {summary.surchargeUsed.length === 0 ? <p>No surcharge has been used on a new order in another currency in these days.</p> : (
           <Rows
-            head={['Currency', 'Surcharge used', 'State']}
+            caption="Surcharge used by currency"
+            head={['Currency', 'Surcharge used', "Shop's markup", 'State']}
             rows={summary.surchargeUsed.map((row) => ({
               key: row.currency,
-              cells: [row.currency, row.percent === null ? 'none' : `${row.percent}%`, row.differs ? "Not Aelia's markup" : "The same as Aelia's markup"],
+              cells: [row.currency, row.percent === null ? 'none' : `${row.percent}%`, markupText(row.markup), row.differs ? "Not Aelia's markup" : "The same as Aelia's markup"],
             }))}
           />
         )}
@@ -243,6 +264,7 @@ function OrderRow({ row }: { row: ComparisonRowView }) {
       {row.partsUnreadable && <p>The amounts could not be read.</p>}
       {row.parts.length > 0 && (
         <Rows
+          caption="Amounts of the order, in the shop and in the IMS"
           head={['Part', 'WooCommerce', 'IMS', 'Difference']}
           rows={row.parts.map((part) => ({
             key: part.part,

@@ -1166,3 +1166,42 @@ test('an order whose line list is malformed is counted under the quote step', as
   const summary = await harness({ orders: [wcOrder({ line_items: [null] })] }).run()
   assert.deepEqual(summary.errorsBy, { read: 0, catalogue: 0, quote: 1, save: 0 })
 })
+
+test('a lock lost during the last order is noticed, and no old order is given up after it', async () => {
+  let asked = 0
+  const last = harness({ orders: many(2) })
+  const summary = await last.run({ lockLost: () => asked++ >= 2 })
+  assert.deepEqual([summary.compared, summary.stopped], [2, 'lock_lost'])
+
+  // Two old orders whose own shop read failed, and one read well: the lock is gone by the time they would be given up.
+  const orders = [wcOrder({ date_created_gmt: OLD }), wcOrder({ date_created_gmt: OLD }), wcOrder()]
+  const run = async (lostAt: number) => {
+    let calls = 0
+    let reads = 0
+    const h: ReturnType<typeof harness> = harness({ orders, ports: {
+      pendingOrders: async () => h.refs.map((ref, i) => ({ ...ref, orderCreatedAt: i < 2 ? `${OLD}Z` : CREATED_Z })),
+      catalogue: async () => (reads++ < 2 ? { ok: false, code: 'http_500' } : { ok: true, value: catalogueOf() }),
+    } })
+    const summary = await h.run({ lockLost: () => calls++ >= lostAt })
+    return [summary.stopped, summary.gaveUp, h.rows.length]
+  }
+  assert.deepEqual(await run(99), [null, 2, 3])
+  assert.deepEqual(await run(4), ['lock_lost', 0, 1], 'lost before the give-ups')
+  assert.deepEqual(await run(6), ['lock_lost', 1, 2], 'lost between the two')
+})
+
+test('an order outside the regions reads no catalogue and ends no streak of failed catalogue reads', async () => {
+  const orders = [...'cococ'].map((c) => wcOrder(c === 'o' ? { shipping: { country: 'US' }, billing: { country: 'US' } } : {}))
+  const h = harness({ orders, ports: { catalogue: async () => ({ ok: false, code: 'http_500' }) } })
+  const summary = await h.run({ kind: 'REPLAY', selection: { from: new Date('2026-12-01T00:00:00Z'), to: NOW, regions: ['GB'] } })
+  assert.deepEqual([summary.stopped, summary.outOfRegion], ['shop_unreadable', 2], JSON.stringify(summary))
+})
+
+test('the row holds the markup of the shop it was judged against, none in the base currency', async () => {
+  const h = harness({ orders: [wcOrder({ currency: 'EUR' })], ports: { aeliaMarkups: async () => ({ EUR: '2%' }) } })
+  await h.run()
+  assert.equal(only(h.rows).shopMarkup, '2%')
+  const gbp = harness({ ports: { aeliaMarkups: async () => ({ GBP: '9%' }) } })
+  await gbp.run()
+  assert.equal(only(gbp.rows).shopMarkup, null)
+})

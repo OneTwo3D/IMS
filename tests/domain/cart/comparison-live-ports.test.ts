@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { WcFullOrder } from '@/lib/connectors/woocommerce/sync/types'
-import { comparisonLivePorts, type LivePortsDeps, type ShopReads } from '@/lib/domain/cart/comparison/live-ports'
-import { runCartComparison, type ComparisonRow } from '@/lib/domain/cart/comparison/run'
+import { comparisonLivePorts, connectedShop, type LivePortsDeps, type ShopReads } from '@/lib/domain/cart/comparison/live-ports'
+import { OurFault, runCartComparison, type ComparisonRow } from '@/lib/domain/cart/comparison/run'
 import { fixedDuty, fixedShipping } from '@/lib/domain/cart/providers/test-providers'
 import { liveQuoteDeps } from '@/lib/domain/cart/quote/live-deps'
 import { createWooGetPort } from '@/lib/reconciliation-pack/woo-transport'
@@ -328,4 +328,21 @@ test('a malformed free shipping setting is named as missing', async () => {
   assert.equal(await of('[]'), null)
   assert.equal(await of('nonsense'), 'cart_free_shipping_methods')
   assert.equal(await of('[{"id":"x"}]'), 'cart_free_shipping_methods')
+})
+
+test('credentials that cannot be read, or are not there, are our fault and not the shop\'s', async () => {
+  for (const code of ['wc_credentials_unreadable', 'wc_not_configured'] as const) {
+    await assert.rejects(connectedShop(async () => ({ ok: false, code })), (error: unknown) => error instanceof OurFault, code)
+  }
+  const none = async () => ({ ok: false as const, code: 'not_configured' as const })
+  const cases: [string, Partial<ShopReads>][] = [['catalogue', { catalogue: none }], ['rules', { ruleRows: none }], ['roles', { roles: none }]]
+  for (const [name, over] of cases) {
+    await assert.rejects(portsOf(fakeShop(over).shop).catalogue(order({ customer_id: 7 })), (error: unknown) => error instanceof OurFault, name)
+  }
+  const ports = portsOf(fakeShop({
+    fixedPrices: async () => { throw new Error('woo_fixed_prices_not_configured') }, markups: async () => { throw new Error('woo_markups_not_configured') },
+  }).shop)
+  for (const read of [() => ports.fixedPriceProducts(), () => ports.aeliaMarkups()]) await assert.rejects(read(), (error: unknown) => error instanceof OurFault)
+  const unreachable = portsOf(fakeShop({ markups: async () => { throw new Error('woo_markups_unreachable') } }).shop)
+  await assert.rejects(unreachable.aeliaMarkups(), (error: unknown) => !(error instanceof OurFault))
 })

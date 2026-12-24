@@ -242,12 +242,17 @@ export function wooFixedPriceProductsSource(port: CartReferenceDeps, maps: () =>
 /** The mark of a currency Aelia lists with an entry that cannot be read. It never matches a surcharge. */
 const UNREADABLE_MARKUP = 'unreadable'
 
-/** Aelia's markup per currency, as it returns it. Throws on a failed or refused read. */
-export function wooMarkupsSource(deps: { read?: AeliaRatesReadDeps; now?: Date } = {}): () => Promise<Record<string, string | null>> {
+/**
+ * Aelia's markup per currency, as it returns it. Throws on a failed or refused read. `strict`: also where an entry names no currency, as it is
+ * then not known which currencies the shop lists.
+ */
+export function wooMarkupsSource(deps: { read?: AeliaRatesReadDeps; now?: Date; strict?: boolean } = {}): () => Promise<Record<string, string | null>> {
   return async () => {
     const read = await readAeliaRatesFromWc(deps.read)
     if (!read.ok) throw new Error(`woo_markups_${read.reason}`)
     const parsed = parseAeliaRatesPayload(read.body, deps.now)
+    const unnamed = parsed.refused.filter((refusal) => refusal.currency === null).length
+    if (deps.strict && unnamed > 0) throw new Error(`woo_markups_unnamed_entries_${unnamed}`)
     const markups: Record<string, string | null> = {}
     for (const entry of parsed.entries) markups[entry.currency] = entry.markup
     for (const { currency } of parsed.refused) if (currency !== null) markups[currency] = UNREADABLE_MARKUP
@@ -305,6 +310,9 @@ function differences(row: WooFreeShippingRow, method: FreeShippingMethod): strin
   }
   return out
 }
+
+/** The shop's enabled methods of its rest-of-world zone: the setting cannot express that zone, so they are compared with nothing. */
+export const uncheckedFreeShipping = (shop: WooFreeShippingRow[]): string[] => shop.filter((row) => row.enabled && row.zoneId === REST_OF_WORLD_ZONE).map((row) => row.id)
 
 /**
  * The differences both ways: enabled methods of the shop that the setting does not hold, or holds with other values, and methods of the setting

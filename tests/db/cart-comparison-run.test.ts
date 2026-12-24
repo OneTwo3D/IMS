@@ -69,7 +69,7 @@ test('cart comparison in the database', { skip }, async (t) => {
   const rowOf = (salesOrderId: string, over: object = {}) => ({
     salesOrderId, kind: 'LIVE' as const, status: 'MATCH' as const, cause: null, skipReason: null, region: 'GB' as const, tradeAccount: false, currency: 'GBP',
     orderCreatedAt: new Date('2026-12-27T10:00:00Z'), parts: [{ part: 'total' as const, woo: '1.00', ims: '1.00', diff: '0.00' }], marks: ['edited_since_order'],
-    recordedFxRate: null, imsFxRate: null, fxRateDiffers: false, surchargePercent: null, surchargeDiffers: false, wooScheme: 'domestic', imsScheme: 'domestic',
+    recordedFxRate: null, imsFxRate: null, fxRateDiffers: false, surchargePercent: null, surchargeDiffers: false, shopMarkup: null, wooScheme: 'domestic', imsScheme: 'domestic',
     trace: { status: 'complete' }, engineVersion: 1, comparedAt: new Date('2026-12-28T09:00:00Z'), ...over,
   })
 

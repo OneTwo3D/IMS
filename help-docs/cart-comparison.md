@@ -12,10 +12,12 @@ The page only reads. It starts no comparison, marks no failure as dealt with and
 - **Replayed order:** an older order, priced again with its own prices and shipping. Replaying it again replaces the earlier result.
 - **Same amounts:** lines, discounts, shipping, duty, fees, VAT and total are equal to the penny.
 - **Passed:** the amounts differ, and a price, discount rule or coupon has changed since the order. With the order's own prices and discounts the engine gets the same amounts.
-- **Failed:** the amounts differ and nothing explains it as a change since the order.
+- **Failed:** the amounts differ and nothing explains it as a change since the order. It also counts as failed when this system could not work out the whole price (for example no shipping price or no duty), when it cannot price the order at all, and when only VAT, discounts or the total differ by a few pence.
 - **Not compared:** the order cannot be compared, for the reason shown. It counts neither way.
 
 ## Ready or not ready
+
+At the top the page says whether the comparison of new orders is switched on, and when a new order was last compared. If it is off, or the date is old, a **Ready** rests on a comparison that has stopped.
 
 The count looks at the last 30 days (London days, today included). It reads **Ready** only when all of these hold:
 
@@ -45,5 +47,5 @@ What is not met is listed under the heading. Orders of trade accounts are shown 
 - **Linked orders without a creation date**, and the order of the last failure, however old it is.
 - **Differences by cause**, failures first.
 - **Failing orders.** The order number opens the comparison of that order: the amounts of WooCommerce and of this system for each part, and how this system worked them out. From there a link opens the sales order. At most 200 orders are listed; the page says how many there are.
-- **Currencies and prices:** orders where this system holds another exchange rate than the order, the surcharge used per currency beside the shop's markup, and products with a fixed price in another currency.
-- **Shop settings now.** The button **Check the shop settings now** reads the shop's surcharges and free shipping methods and shows where the settings here differ. Nothing is changed. Where the shop does not answer, it reads **could not be read**, which does not mean that there is no difference. A free shipping method that is only in the setting here, or is disabled in the shop, is listed as a difference.
+- **Currencies and prices:** orders where this system holds another exchange rate than the order, the surcharge used per currency beside the shop's markup at the time of the comparison, and the products of the orders that differ because of a fixed price in another currency.
+- **Shop settings now.** The button **Check the shop settings now** reads the shop's surcharges and free shipping methods and shows where the settings here differ. Nothing is changed. Where the shop does not answer, it reads **could not be read**, which does not mean that there is no difference. A free shipping method that is only in the setting here, or is disabled in the shop, is listed as a difference. A method of the shop's "rest of the world" area is named as not checked. A currency the shop does not have reads **Not in the shop**; one that cannot be judged because there is no exchange rate here reads **Not known: no exchange rate**.
