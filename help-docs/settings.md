@@ -260,11 +260,15 @@ A VAT rate row on **Settings > Accounting > Tax** is a **tax profile**, not just
 
 #### Which rate a sales line gets
 
-IMS picks a sales line's VAT rate from the destination **country** (the shipping address, else the billing address, else the company's country) and the product's tax category. It applies to a line on a sales order you create or edit (unless you chose a rate on the line), to a WooCommerce line whose store tax rate has no mapping, and to the VAT taken out of VAT-inclusive list prices for margins.
+IMS picks a sales line's VAT rate from the destination **country** (the shipping address, else the billing address, else the company's country; a blank country counts as missing) and the product's tax category. A WooCommerce line does not use the company's country: with no country on either address it has no destination. It applies to a line on a sales order you create or edit (unless you chose a rate on the line), to a WooCommerce line whose store tax rate has no mapping, and to the VAT taken out of VAT-inclusive list prices for margins.
 
 1. A rate for that country and category.
 2. Otherwise the general rate (no country code) for the category.
 3. Otherwise the order's default VAT rate (or, for margins, no rate at all).
+
+**Exports.** For a destination outside UK VAT and the EU (Jersey and Guernsey included), when steps 2 and 3 end on a 0% rate whose accounting tax type is not `ZERORATEDOUTPUT` (for example a general "No VAT" rate), the line takes your 0% `ZERORATEDOUTPUT` sales rate instead, whichever country or category that rate is set up for. This does not replace a rate above 0%, a rate you set up for the destination country itself, a reverse-charge rate, a rate chosen on the line or mapped from the shop, or the rate of an EXEMPT product; gift-card and no-tax fee lines from WooCommerce stay on "No VAT". With no `ZERORATEDOUTPUT` rate nothing changes.
+
+On a sales order you create in IMS with no order VAT (no default VAT rate, or one that is "No VAT") to such a destination, shipping (fees included) is invoiced on `ZERORATEDOUTPUT` too, and so is an order discount when every line is on it.
 
 **When a country has two rates for the same category**, the one with the **highest effective rate** is used (components included). Extra rates for one country are usually regional reductions (for example the Azores or the Canary Islands) and IMS only knows the country, so the highest is the mainland rate. For an order going to such a region, choose the regional rate on the line.
 
@@ -277,11 +281,14 @@ Country codes are matched whatever their letter case. A rate whose country is st
 IMS warns, without blocking or holding the order, when:
 
 - several rates matched and they differ in percentage, accounting tax type or reverse charge (the message names the one used and the others);
-- a UK (including the Isle of Man) or EU destination has no rate of its own, so a general rate was used.
+- a UK (including the Isle of Man) or EU destination has no rate of its own, so a general rate was used;
+- the destination country is text IMS does not recognise as a country (for example "Germny"), so a general rate was used.
 
 Nothing is said when a destination outside the UK and the EU (Jersey and Guernsey included) takes a general rate, or when a ZERO or EXEMPT product takes a 0% rate.
 
 **Orders already in IMS** keep their stored rates. Two things re-read the choice for lines IMS priced (not lines with a mapped WooCommerce rate): releasing a held sales invoice, which reports the order as changed if a line now resolves differently, and the rewrite of an unpaid order after a WooCommerce edit, which gives its lines the rate chosen now.
+
+When you edit a saved order, a line with no stored VAT rate shows the rate that saving will apply, with a warning if that differs from the stored figure.
 
 On the sales order form the warning is the yellow triangle beside the line's VAT rate (hover to read it). For a saved order, and for a WooCommerce import, it is a **Warning** entry on the [Activity](activity-log.md) page under the **sales** tag (`tax_rate_choice_warning`), one per order save or import. It is not shown on the order's own page.
 

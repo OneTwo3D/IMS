@@ -162,3 +162,44 @@ test('[db] a WooCommerce US order with no tax lines takes the lowest general rat
   const lines = await db.salesOrderLine.findMany({ where: { orderId: link.orderId }, select: { taxRateId: true } })
   assert.deepEqual(lines.map((l) => l.taxRateId), [zero.id])
 })
+
+test('[db] a WooCommerce GB order that charged no VAT resolves the GB rate and is held as not reconciling', { skip }, async (t) => {
+  const { db } = await load()
+  // The accounting mock of the test above stays in force for this one.
+  const { importWcOrder } = await import('@/lib/connectors/woocommerce/sync/order-import')
+  const sfx = randomUUID().slice(0, 8)
+  const externalId = 1_000_000 + Math.floor(Math.random() * 1_000_000_000)
+  const gb = await db.taxRate.create({ data: { name: `VC GB home ${sfx}`, rate: 0.2, usedFor: 'SALES', accountingTaxType: 'OUTPUT2', countryCode: 'gb', taxCategory: 'STANDARD' } })
+  const warehouse = await db.warehouse.create({ data: { code: `VG-${sfx}`, name: 'VAT home warehouse', syncToStore: true, availableForSale: true } })
+  t.after(async () => {
+    const orderId = (await db.shoppingOrderLink.findFirst({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } }))?.orderId
+    if (orderId) {
+      await db.accountingSyncLog.deleteMany({ where: { referenceId: orderId } })
+      await db.activityLog.deleteMany({ where: { entityId: orderId } })
+      await db.payment.deleteMany({ where: { orderId } })
+      await db.salesOrderLine.deleteMany({ where: { orderId } })
+      await db.salesOrder.deleteMany({ where: { id: orderId } })
+    }
+    await db.shoppingSyncLog.deleteMany({ where: { externalId: String(externalId) } })
+    await db.shoppingOrderLink.deleteMany({ where: { connector: 'woocommerce', externalOrderId: String(externalId) } })
+    await db.warehouse.deleteMany({ where: { id: warehouse.id } })
+    await db.taxRate.deleteMany({ where: { id: { in: [gb.id] } } })
+  })
+  const address = { first_name: 'A', last_name: 'B', company: '', address_1: '1 Main St', address_2: '', city: 'Leeds', state: '', postcode: 'LS1 1AA', country: 'GB', email: `vg-${sfx}@example.test`, phone: '' }
+  const result = await importWcOrder({
+    id: externalId, number: String(externalId), order_key: `wc_order_${externalId}`, status: 'processing', currency: 'GBP',
+    prices_include_tax: false, customer_note: '', customer_id: 0, payment_method: 'bacs', payment_method_title: 'Bank', transaction_id: '',
+    date_paid_gmt: '2026-11-02T09:05:00', date_created: '2026-11-02T09:00:00', date_created_gmt: '2026-11-02T09:00:00', date_modified: '2026-11-02T09:00:00', date_modified_gmt: '2026-11-02T09:00:00',
+    billing: address, shipping: address, meta_data: [],
+    line_items: [{ id: 1, name: 'Widget', product_id: 1, variation_id: 0, quantity: 1, tax_class: '', subtotal: '100.00', subtotal_tax: '0.00', total: '100.00', total_tax: '0.00', sku: `VG-WC-${sfx}`, price: 100, taxes: [], meta_data: [] }],
+    fee_lines: [], coupon_lines: [], refunds: [], tax_lines: [], shipping_lines: [],
+    total: '100.00', total_tax: '0.00', discount_total: '0.00', discount_tax: '0.00', shipping_total: '0.00', shipping_tax: '0.00',
+  } as never)
+  assert.equal(result.success, true, JSON.stringify(result))
+  const link = await db.shoppingOrderLink.findFirst({ where: { connector: 'woocommerce', externalOrderId: String(externalId) }, select: { orderId: true } })
+  assert.ok(link, 'the order was imported')
+  const actions = (await db.activityLog.findMany({ where: { entityId: link.orderId }, select: { action: true } })).map((a) => a.action)
+  assert.ok(actions.includes('wc_invoice_tax_does_not_reconcile'), actions.join(', '))
+  const lines = await db.salesOrderLine.findMany({ where: { orderId: link.orderId }, select: { taxRateId: true } })
+  assert.deepEqual(lines.map((l) => l.taxRateId), [gb.id])
+})

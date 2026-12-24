@@ -133,6 +133,7 @@ import {
 import { isMissingFxRateError } from '@/lib/currencies/fx-lookup'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase, usableStoredFxRate } from '@/lib/currencies/stored-document-rate'
 import { toIsoCountryCode } from '@/lib/countries'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, pickExportZeroRate, salesDestinationCountryText, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import {
   buildChargebackRefundLines,
   createSalesOrderRefund,
@@ -1288,6 +1289,27 @@ async function discountSplitTaxCodeRefusalFor(
 }
 
 /**
+ * The destination country a sales order's VAT is chosen by: the shipping address, else the billing address, else the company's country (salesDestinationCountryText), as a lower-case ISO-2 code;
+ * free text IMS cannot read is returned lower-cased, and the rate choice warns on it.
+ */
+async function salesOrderDestinationCountry(shippingAddress: unknown, billingAddress: unknown): Promise<string | null> {
+  let raw = salesDestinationCountryText(
+    (shippingAddress as { country?: string | null } | null | undefined)?.country,
+    (billingAddress as { country?: string | null } | null | undefined)?.country,
+  )
+  if (!raw) {
+    try {
+      const { getOrganisation } = await import('./company')
+      const org = await getOrganisation()
+      raw = org?.country ?? null
+    } catch { /* Fallback to null — resolver will use order default */ }
+  }
+  // Normalize free-text country values ("United Kingdom", "UK", "gb") to
+  // the lowercase ISO-2 code the resolver compares against.
+  return (toIsoCountryCode(raw) ?? raw)?.toLowerCase() || null
+}
+
+/**
  * Everything a sales order's write needs that is READ rather than computed, then the pure builder: the table FX rate (a missing rate refuses), the lines' products (sellable only), each line's tax rate
  * (manual override, else the category / destination resolver, else the order default), the inclusive-prices-without-a-rate refusal and the caller's tax assertions. Shared by createSalesOrder and
  * updateSalesOrder so an edited draft is priced by the same path as a fresh one (no second pricing path). Writes nothing.
@@ -1304,23 +1326,7 @@ async function prepareSalesOrderWrite(input: CreateSoInput, options?: { pinnedFx
   // resolve a per-line VAT rate via `(destCountry, category, SALES)`.
   // Manual overrides (input.lines[i].taxRateId) skip the resolver and use
   // the rate row directly.
-  const shipAddr = input.shippingAddress as { country?: string | null } | null | undefined
-  const billAddr = input.billingAddress as { country?: string | null } | null | undefined
-  let destCountryRaw: string | null =
-    (shipAddr?.country as string | null | undefined) ??
-    (billAddr?.country as string | null | undefined) ??
-    null
-  if (!destCountryRaw) {
-    try {
-      const { getOrganisation } = await import('./company')
-      const org = await getOrganisation()
-      destCountryRaw = org?.country ?? null
-    } catch { /* Fallback to null — resolver will use order default */ }
-  }
-  // Normalize free-text country values ("United Kingdom", "UK", "gb") to
-  // the lowercase ISO-2 code the resolver compares against.
-  const destCountryIso = toIsoCountryCode(destCountryRaw)
-  const destCountry: string | null = destCountryIso ? destCountryIso.toLowerCase() : (destCountryRaw ? destCountryRaw.toLowerCase() : null)
+  const destCountry = await salesOrderDestinationCountry(input.shippingAddress, input.billingAddress)
 
   const productIds = Array.from(new Set(input.lines.map((l) => l.productId).filter(Boolean)))
   const productRows = productIds.length
@@ -2208,6 +2214,8 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
       taxRateName: true,
       taxRatePercent: true,
       pricesIncludeVat: true,
+      shippingAddress: true,
+      billingAddress: true,
       shoppingLinks: { select: { connector: true, handLinked: true } },
       discountAmount: true,
       discountTaxSplit: true,
@@ -2302,6 +2310,19 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
   // Each group's code is read from its rate now (refreshedDiscountSplit), as the goods lines' codes are and as the finalisation check reads it, so the two cannot disagree.
   const storedDiscountSplit = discountForeign > 0 ? parseDiscountTaxSplit(so.discountTaxSplit) : null
   const discountSplit = storedDiscountSplit ? await refreshedDiscountSplit(reader, storedDiscountSplit) : null
+  // AN EXPORT WITH NO ORDER VAT (lib/tax/export-shipping-zero-rate.ts): shipping and the header discount would go out with no code, or on "No VAT", and be refused. Untaxed export shipping is zero-rated, and so is a discount
+  // whose goods lines are all zero-rated output (checked below, once the lines' codes are known). An order default with any real code of its own is left alone.
+  const orderDefaultHasNoCode = !orderDefaultTaxType?.trim() || isNoTaxType(orderDefaultTaxType)
+  const exportZeroRate = vatPct === 0 && orderDefaultHasNoCode && (shippingSendForeign > 0 || discountForeign > 0)
+    && takesExportZeroRate(await salesOrderDestinationCountry(so.shippingAddress, so.billingAddress))
+    ? pickExportZeroRate((await reader.taxRate.findMany({
+        where: { active: true, accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false, usedFor: { in: ['SALES', 'BOTH'] } },
+        select: { id: true, rate: true, accountingTaxType: true, reverseCharge: true, active: true, countryCode: true },
+      })).map((r) => ({ ...r, rate: Number(r.rate) })))
+    : null
+  // The rate shipping's code is read from, and the code it carries now.
+  const shippingRate = exportZeroRate && shippingSendForeign > 0 ? exportZeroRate : orderDefaultRate
+
   // AN UPDATE OF A POSTED INVOICE KEEPS ITS POSTED CODES (owner ruling: a later remap only affects new invoices). Each line whose VAT rate the posted record names is sent on the code that rate's lines were posted
   // on; a new rate, a line with no rate and the no-tax fee take the current code. The same for the discount's per-rate parts, the single header-rate discount and shipping. With no usable record (none, an update in
   // flight, an unreadable one) every code is the current one, as before, and the update writes an activity WARNING saying so (below). A first post has no accounting invoice id and reads nothing.
@@ -2316,7 +2337,7 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     const defaultRateId = orderDefaultRate?.id ?? null
     const keptCodes = new Set<string>()
     for (const l of so.lines) { const code = postedLineTaxType(posted, l.taxRateId); if (code) keptCodes.add(code) }
-    for (const code of [postedShippingTaxType(posted, defaultRateId), postedHeaderDiscountTaxType(posted, defaultRateId), ...(storedDiscountSplit ?? []).map((entry) => postedDiscountTaxType(posted, entry, defaultRateId))]) if (code) keptCodes.add(code)
+    for (const code of [postedShippingTaxType(posted, shippingRate?.id ?? null), postedHeaderDiscountTaxType(posted, exportZeroRate?.id ?? defaultRateId), ...(storedDiscountSplit ?? []).map((entry) => postedDiscountTaxType(posted, entry, defaultRateId))]) if (code) keptCodes.add(code)
     const kept = [...keptCodes]
     const retired = parseRetiredCodes((await reader.setting.findUnique({ where: { key: RETIRED_CODES_SETTING }, select: { value: true } }))?.value)
     if (kept.some((code) => Object.prototype.hasOwnProperty.call(retired, code))) { posted = null; postedFallbackReason = 'retired-code' }
@@ -2372,8 +2393,14 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
 
   // Shipping and the single header discount keep the posted code only while the order's default rate is still the rate the record read it from (an edit that changes the header rate, or a WooCommerce zero-rated postage bound
   // to its own rate, takes the current code, as it always did).
-  const shippingSentType = postedShippingTaxType(posted, orderDefaultRate?.id ?? null) ?? orderDefaultTaxType ?? undefined
-  const discountSentType = postedHeaderDiscountTaxType(posted, orderDefaultRate?.id ?? null) ?? orderDefaultTaxType ?? undefined
+  const shippingCurrentType = shippingRate?.accountingTaxType ?? undefined
+  const shippingSentType = postedShippingTaxType(posted, shippingRate?.id ?? null) ?? shippingCurrentType
+  // Every goods line zero-rated output: the discount comes off zero-rated goods.
+  const discountRate = exportZeroRate && discountForeign > 0 && so.lines.every((l) => l.taxRate?.accountingTaxType === exportZeroRate.accountingTaxType)
+    ? exportZeroRate
+    : orderDefaultRate
+  const discountCurrentType = discountRate?.accountingTaxType ?? undefined
+  const discountSentType = postedHeaderDiscountTaxType(posted, discountRate?.id ?? null) ?? discountCurrentType
   const currentPartType = (rateId: string): string | null => {
     const entry = (discountSplit ?? []).find((e) => e.taxRateId === rateId)
     return entry ? discountSplitEntryTaxType(entry, { orderDefaultTaxType, reverseChargeSalesTaxType: settings.reverseChargeSalesTaxType }) : null
@@ -2437,11 +2464,11 @@ async function queueSalesInvoiceForOrder(id: string, options?: { checkOnly?: boo
     shippingDescription: 'Shipping',
     shippingAccountCode: settings.shippingAccount || undefined,
     shippingTaxType: shippingSentType,
-    ...(shippingSentType !== (orderDefaultTaxType ?? undefined) && orderDefaultRate?.id ? { shippingPostedFromRateId: orderDefaultRate.id, shippingPostedFromRateBasis: 'plain' } : rateBinding(orderDefaultRate?.id, 'plain', 'shipping')),
+    ...(shippingSentType !== shippingCurrentType && shippingRate?.id ? { shippingPostedFromRateId: shippingRate.id, shippingPostedFromRateBasis: 'plain' } : rateBinding(shippingRate?.id, 'plain', 'shipping')),
     discountAmount: discountForeign > 0 ? discountForeign : undefined,
     discountAccountCode: settings.discountAccount || undefined,
     discountTaxType: discountSentType,
-    ...(discountSentType !== (orderDefaultTaxType ?? undefined) && orderDefaultRate?.id ? { discountPostedFromRateId: orderDefaultRate.id, discountPostedFromRateBasis: 'plain' } : rateBinding(orderDefaultRate?.id, 'plain', 'discount')),
+    ...(discountSentType !== discountCurrentType && discountRate?.id ? { discountPostedFromRateId: discountRate.id, discountPostedFromRateBasis: 'plain' } : rateBinding(discountRate?.id, 'plain', 'discount')),
     ...(discountParts.length > 0
       ? { discountParts: discountParts.map((part) => ({ amount: part.amount, taxType: part.taxType ?? undefined, ...(part.taxRateId && part.taxType !== (currentPartType(part.taxRateId) ?? undefined) ? { postedFromRateId: part.taxRateId, postedFromRateBasis: 'sales_line' } : rateBinding(part.taxRateId, 'sales_line')) })) }
       : {}),

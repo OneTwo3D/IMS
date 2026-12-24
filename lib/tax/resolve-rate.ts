@@ -1,6 +1,7 @@
 import { db } from '@/lib/db'
 import type { Prisma, TaxCategory } from '@/app/generated/prisma/client'
 import { pickTaxRate, type ResolvedTaxRate, type TaxRateCandidate, type TaxRateOrderDefault, type TaxUsedFor } from '@/lib/tax/pick-tax-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
 
 export { pickTaxRate, taxRateMatchesUsedFor } from '@/lib/tax/pick-tax-rate'
@@ -95,6 +96,10 @@ export async function resolveLineTaxRateBatch<L extends { id: string; productCat
             }
           : undefined,
         { countryCode: null, taxCategory: { in: distinctCategories } },
+        // The zero-rated output rates an export falls to (pickTaxRate), whatever their country or category.
+        usedFor === 'SALES' && takesExportZeroRate(destinationCountry)
+          ? { accountingTaxType: EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, reverseCharge: false }
+          : undefined,
       ].filter(Boolean) as Array<Record<string, unknown>>,
     },
     // pickTaxRate does not depend on the order; this keeps the rows the same from one read to the next.
