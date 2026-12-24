@@ -413,3 +413,21 @@ test('drain: a job with no lock is skipped, never actioned', async () => {
   assert.deepEqual(recorded.retryIds, [])
   assert.equal(result.failed, 1)
 })
+
+test('drain: an order with a refund waiting for its accounting HOLDS the job: no attempt spent, offered again in 15 minutes', async () => {
+  const recorded: Recorded = { successIds: [], retryIds: [], deferrals: [], unmatched: [] }
+  const retries: Array<Record<string, unknown>> = []
+  const deps = drainDeps(
+    [{ id: 'job-held', attempts: 9, lockedAt: new Date(), payloadJson: { orderId: 'order-1', refundId: 'refund-1' } }],
+    async () => ({ success: false, committed: false, waitingForRefund: true }),
+    recorded,
+  )
+  deps.markRetry = async (input) => { retries.push(input as unknown as Record<string, unknown>) }
+  const result = await processRefundReservationReleaseOutbox(deps)
+  assert.deepEqual(result, { claimed: 1, succeeded: 0, failed: 0, held: 1 })
+  assert.equal(retries.length, 1)
+  assert.equal(retries[0]!.heldWithoutAttempt, true)
+  assert.equal(retries[0]!.retryDelayMs, 15 * 60_000)
+  assert.equal(recorded.deferrals.length, 0)
+  assert.deepEqual(recorded.successIds, [])
+})

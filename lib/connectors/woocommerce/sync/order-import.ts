@@ -4488,7 +4488,7 @@ async function importWcOrderOnce(wcOrder: WcFullOrder, options: ImportWcOrderOpt
     if (!TERMINAL_STATUSES.includes(imsStatus) && lifecycleStatus !== 'DRAFT' && !outsideIms.historical && !(outsideIms.refunded && !outsideIms.despatched)) {
       const { autoAllocateOrder } = await import('@/app/actions/allocation')
       const allocation = await autoAllocateOrder(so.id, { internalBypassToken: INTERNAL_ACTION_BYPASS })
-      if (!allocation.success && allocation.error !== 'No stock available for allocation') {
+      if (!allocation.success && !allocation.waitingForRefund && allocation.error !== 'No stock available for allocation') {
         throw new Error(`WooCommerce order imported but auto-allocation failed: ${allocation.error ?? 'Unknown error'}`)
       }
     }

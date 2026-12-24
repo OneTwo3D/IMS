@@ -97,7 +97,7 @@ export function isFulfilmentStatus(status: string): boolean {
 }
 
 export type PreFulfilmentReallocationResult =
-  | { attempted: false; reason: 'not-fulfilment-entry' | 'fully-covered' | 'has-shipments' | 'order-missing' }
+  | { attempted: false; reason: 'not-fulfilment-entry' | 'fully-covered' | 'has-shipments' | 'order-missing' | 'waiting-for-refund' }
   /** The allocator declined under its own lock — a shipment or status appeared in between. */
   | { attempted: false; reason: 'refused-under-lock'; stillShort: true }
   | { attempted: true; stillShort: boolean }
@@ -151,6 +151,10 @@ export async function reconcileAllocationBeforeFulfilment(
     // an explicit no-op rather than rewriting allocations fulfilment now owns.
     requireStatusUnderLock: PRE_FULFILMENT_STATUSES,
   }).catch(() => undefined)
+
+  // A refund of the order still owes its accounting: its reservations wait, silently here. The status transition's
+  // recordShortfallUnderLock reads the coverage itself and records a short order whatever this returned.
+  if (run?.waitingForRefund) return { attempted: false, reason: 'waiting-for-refund' }
 
   // The allocator declines cleanly rather than throwing when a shipment or a status change
   // appeared under its lock. Reporting that as "an attempt did not close the shortfall" is

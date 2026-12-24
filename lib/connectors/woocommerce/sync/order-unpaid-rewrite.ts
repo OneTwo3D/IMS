@@ -441,6 +441,8 @@ export async function rewriteUnpaidOrderFromWc(orderId: string, wcOrder: WcFullO
       let unallocatedQty = 0
       if (allocationsBefore > 0 || ['PENDING_PAYMENT', 'PROCESSING', 'ALLOCATED'].includes(current.status)) {
         const allocation = await allocateSalesOrder(tx as never, { orderId, userId: null, runInCallerTransaction: true })
+        // Waiting for a refund's accounting clears by itself: roll back and try again, never a refusal that is dead-lettered.
+        if (allocation.waitingForRefund) throw new RewriteAbort({ kind: 'skipped', retry: true, reason: allocation.error ?? 'a refund of the order is waiting for its accounting' })
         if (!allocation.success) throw new RewriteAbort({ kind: 'refused', code: 'ALLOCATION', detail: `stock could not be re-reserved for the rewritten order (${allocation.error ?? 'unknown reason'}), so nothing was changed` })
         unallocatedQty = allocation.unallocatedQty ?? 0
         syncProductIds = allocation.syncProductIds ?? []

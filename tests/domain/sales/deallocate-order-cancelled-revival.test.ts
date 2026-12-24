@@ -70,6 +70,8 @@ mock.module('@/lib/domain/sales/allocation-service', {
 })
 
 const tx = {
+  // No refund of this order is waiting for its accounting (deallocate asks before it releases).
+  salesOrderRefund: { findFirst: async () => null },
   $queryRaw: async () => [],
   salesOrder: {
     findUnique: async ({ where }: { where: { id: string } }) => {

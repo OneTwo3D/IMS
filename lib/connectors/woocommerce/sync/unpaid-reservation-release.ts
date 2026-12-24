@@ -195,7 +195,7 @@ async function allocateAgain(orderId: string): Promise<void> {
   const { autoAllocateOrder } = await import('@/app/actions/allocation')
   const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
   const allocation = await autoAllocateOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
-  if (!allocation.success && allocation.error !== 'No stock available for allocation') {
+  if (!allocation.success && !allocation.waitingForRefund && allocation.error !== 'No stock available for allocation') {
     const message = `allocation after the release failed: ${allocation.error ?? 'unknown'}`
     // The order keeps its release marker, so the reallocation sweep retries it; the failure is also on its timeline.
     await logActivity({ entityType: 'SALES_ORDER', entityId: orderId, action: 'wc_unpaid_reallocation_failed', tag: 'sync', level: 'WARNING', resolveUser: false, description: `Could not reserve stock again for an order released from its unpaid hold: ${allocation.error ?? 'unknown'}. The reallocation sweep will retry.` })

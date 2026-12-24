@@ -34,6 +34,8 @@ export type ReallocationResult = {
   // Set true ONLY when the allocation transaction actually COMMITTED (reservedQty reconciled). A pre-transaction
   // bail (no eligible warehouse) leaves it false — that is NOT a completed release.
   committed?: boolean
+  // A refund of the order is still waiting for its accounting: the release waits with it (nothing was written).
+  waitingForRefund?: boolean
 }
 
 export type PostRefundReleaseDeps = {
@@ -95,17 +97,23 @@ export async function releaseReservationsAfterRefund(
   let released = false
   let refused = false
   let committed = false
+  let waiting = false
   try {
     const result = await deps.allocate(input.orderId)
     if (result.failed) releaseError = result.error ?? 'reservation release transaction rolled back'
     refused = result.refused === true
     committed = result.committed === true
     released = result.success === true
+    waiting = result.waitingForRefund === true
   } catch (error) {
     // autoAllocateOrder catches its own throws, so a throw here is a module-load / injection failure — the
     // release definitely did not run.
     releaseError = String(error)
   }
+
+  // The refund's accounting is not done yet: the release is meant to wait, so no warning here (the refund's own accounting
+  // warning says it) and the backstop stays PENDING.
+  if (waiting) return { released: false, warned: false, refused: false, reconciled: false }
 
   // A genuine transaction failure (or a throw) — the reservation is stale. Surface it and leave the backstop
   // PENDING (reconciled:false) so the drain retries.

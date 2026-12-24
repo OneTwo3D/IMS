@@ -91,7 +91,7 @@ export const cronFailureFields: Record<CronOutcomeSlug, CronFieldDeclaration> = 
     consumed: ['errors', 'directCreateMarkers.errors', 'failures', 'stockEnqueueFailures'],
     probes: { failures: { ok: false } },
   },
-  'refund-reservation-release': { consumed: ['release.failed', 'unmatchedWarnings.failed'] },
+  'refund-reservation-release': { consumed: ['accountingRetry.error', 'release.failed', 'unmatchedWarnings.failed'] },
   'shopping-webhook-inbox': {
     consumed: [
       'connectors.woocommerce.failed',
