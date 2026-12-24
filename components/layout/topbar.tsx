@@ -250,7 +250,7 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
   }
 
   return (
-    <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b bg-card px-3 py-2.5 sm:px-6">
+    <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b bg-card px-3 py-2.5 sm:px-6 compact:relative compact:gap-x-2 compact:gap-y-1 compact:py-2">
       {onToggleSidebar && (
         <Tooltip>
           <TooltipTrigger
@@ -273,11 +273,11 @@ export function Topbar({ userName, userEmail, userPictureUrl, onToggleSidebar, s
       )}
       <StatusPills initial={statusSummary} />
       {showSearch && <GlobalSearch />}
-      <div className="flex-1 max-md:hidden" />
+      <div className="flex-1 max-md:hidden compact:hidden" />
       {sectionTitle && (
-        <h1 className="min-w-0 truncate text-lg font-bold max-2xl:order-50 max-2xl:basis-full max-2xl:text-xl">{sectionTitle}</h1>
+        <h1 className="min-w-0 truncate text-lg font-bold max-2xl:order-50 max-2xl:basis-full max-2xl:text-xl compact:order-1 compact:flex-1 compact:basis-0 compact:text-base">{sectionTitle}</h1>
       )}
-      <div className="ml-auto flex items-center gap-1 max-md:order-2">
+      <div className="ml-auto flex items-center gap-1 max-md:order-2 compact:order-4">
       <DropdownMenu>
         <DropdownMenuTrigger
           render={

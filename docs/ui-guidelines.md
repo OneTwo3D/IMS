@@ -34,6 +34,7 @@ One colour means one thing everywhere. The meanings are defined once, in `lib/ui
 - Colour is reserved for meaning. Do not use a state colour decoratively.
 - The background is calm; exceptions are the loudest thing on the page. Lists of alerts and exceptions are ranked by priority (needs action first).
 - Primary actions sit in the same place on every screen (top right of the page header, or the right end of a dialog footer).
+- On a small screen, fixed parts take as little height as possible. Use the `compact:` variant (below `md` wide, or 500 px high or less, so a phone held sideways counts): page headers scroll away there, and only the row with the form's actions (Cancel, Save) may stay fixed.
 - Confirm destructive actions with a dialog that states the consequence ("This cancels 3 allocations and cannot be undone"), using `ConfirmDialog`, never the browser `confirm()`.
 - Feedback is immediate and local: a toast or an inline message next to the thing that was acted on.
 - Plain-language labels. No raw enum codes (`PENDING_PAYMENT`), ISO timestamps or internal ids as visible text.

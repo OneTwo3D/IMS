@@ -56,9 +56,10 @@ export function StatusPills({ initial }: { initial: ShellStatusSummary }) {
   ].filter((p): p is NonNullable<typeof p> => Boolean(p))
   if (pills.length === 0) return null
 
+  // Small screens: count and icon only; on a narrow one the pills take the second row of the top bar.
   return (
-    <nav aria-label="Status summary">
-      <ul className="m-0 flex list-none flex-wrap items-center gap-2 p-0 max-sm:gap-1.5">
+    <nav aria-label="Status summary" className="compact:order-2 compact:max-[35rem]:order-5 compact:max-[35rem]:basis-full">
+      <ul className="m-0 flex list-none flex-wrap items-center gap-2 p-0 max-sm:gap-1.5 compact:gap-1.5 compact:[&_a>span]:sr-only">
         {pills.map((p) => (
           <li key={p.tone}>
             <StatusPill tone={p.tone} count={p.count} href={p.href} label={p.label} onClick={(event) => refreshInPlace(event, p.href)} />
