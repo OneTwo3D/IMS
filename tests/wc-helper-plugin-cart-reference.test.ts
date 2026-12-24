@@ -38,6 +38,15 @@ class WP_REST_Request { function __construct(private $method, private $route, pr
   function get_header($n) { return $this->headers[$n] ?? null; } function get_param($n) { return $this->params[$n] ?? null; } }
 `
 
+test('the signature of the roles read binds the ids that are read: a changed ids is refused', () => {
+  const ts = now()
+  const route = '/oti/v1/cart-reference/customer-roles'
+  const signature = sign(ts, 'GET', `${ROLES}?ids=12`)
+  assert.equal(verify({ ts, route, ids: '12', signature }).first, 'ok')
+  for (const ids of ['1', '12,1', '13', '', undefined]) assert.equal(verify({ ts, route, ids, signature }).first, 'oti_cart_bad_sig', String(ids))
+  assert.equal(verify({ ts, route, ids: '12', signature: sign(ts, 'GET', ROLES) }).first, 'oti_cart_bad_sig', 'signed without the ids')
+})
+
 test('the plugin is 1.6.0, in the header and in what the probe reports, and has no syntax error', () => {
   assert.match(PHP, /^\s*\*\s*Version:\s+1\.6\.0\s*$/m)
   assert.match(PHP, /'plugin_version' => '1\.6\.0'/)
@@ -59,11 +68,11 @@ test('the routes are GET only and use the signed permission callback', () => {
 const sign = (ts: number, method: string, path: string, nonce = NONCE) => createHmac('sha256', SECRET).update(`${ts}\n${method}\n${path}\n${nonce}`).digest('hex')
 const now = () => Math.floor(Date.now() / 1000)
 
-function verify(input: { method?: string; route?: string; ts: number; signature: string }) {
+function verify(input: { method?: string; route?: string; ts: number; signature: string; ids?: string }) {
   return php(`${STUBS}
 function oti_claim_nonce($scope, $nonce, $window) { if (isset($GLOBALS['used'][$scope . $nonce])) { return false; } $GLOBALS['used'][$scope . $nonce] = true; return true; }
 ${phpFunction('oti_verify_cart_reference_signature')}
-$r = new WP_REST_Request(${JSON.stringify(input.method ?? 'GET')}, ${JSON.stringify(input.route ?? '/oti/v1/cart-reference/discount-rules')}, ['x-oti-signature' => ${JSON.stringify(input.signature)}, 'x-oti-timestamp' => ${JSON.stringify(String(input.ts))}, 'x-oti-nonce' => ${JSON.stringify(NONCE)}]);
+$r = new WP_REST_Request(${JSON.stringify(input.method ?? 'GET')}, ${JSON.stringify(input.route ?? '/oti/v1/cart-reference/discount-rules')}, ['x-oti-signature' => ${JSON.stringify(input.signature)}, 'x-oti-timestamp' => ${JSON.stringify(String(input.ts))}, 'x-oti-nonce' => ${JSON.stringify(NONCE)}], ${input.ids === undefined ? '[]' : `['ids' => ${JSON.stringify(input.ids)}]`});
 $a = oti_verify_cart_reference_signature($r);
 $b = oti_verify_cart_reference_signature($r);
 echo json_encode(['first' => $a === true ? 'ok' : $a->code, 'second' => $b === true ? 'ok' : $b->code]);`)
@@ -72,7 +81,7 @@ echo json_encode(['first' => $a === true ? 'ok' : $a->code, 'second' => $b === t
 test('the signature binds method, path, timestamp and a single-use nonce inside 60 seconds', () => {
   const ts = now()
   assert.deepEqual(verify({ ts, signature: sign(ts, 'GET', RULES) }), { first: 'ok', second: 'oti_cart_replayed' })
-  assert.equal(verify({ ts, route: '/oti/v1/cart-reference/customer-roles', signature: sign(ts, 'GET', ROLES) }).first, 'ok')
+  assert.equal(verify({ ts, route: '/oti/v1/cart-reference/customer-roles', ids: '12,13', signature: sign(ts, 'GET', `${ROLES}?ids=12,13`) }).first, 'ok')
   assert.equal(verify({ ts, route: '/oti/v1/cart-reference/customer-roles', signature: sign(ts, 'GET', RULES) }).first, 'oti_cart_bad_sig', 'signed for the other route')
   assert.equal(verify({ ts, method: 'POST', signature: sign(ts, 'GET', RULES) }).first, 'oti_cart_bad_sig')
   assert.equal(verify({ ts: ts - 61, signature: sign(ts - 61, 'GET', RULES) }).first, 'oti_cart_stale')
@@ -85,6 +94,8 @@ class FakeWpdb { public $prefix = 'wp_'; public $last_error = ''; public $querie
   function get_results($q, $output = null) { $this->queries[] = $q; ${setup} } }
 $wpdb = new FakeWpdb();
 if (!defined('ARRAY_A')) { define('ARRAY_A', 'ARRAY_A'); }
+${constant('OTI_CONDITION_TYPES_WITH_OPTIONS')}
+${phpFunction('oti_cart_redact_conditions')}
 ${phpFunction('oti_handle_cart_discount_rules')}
 $resp = oti_handle_cart_discount_rules(new WP_REST_Request('GET', '/oti/v1/cart-reference/discount-rules'));
 echo json_encode(['code' => $resp instanceof WP_Error ? $resp->code : $resp->status, 'data' => $resp instanceof WP_Error ? null : $resp->data, 'queries' => $wpdb->queries]);`)
@@ -219,4 +230,47 @@ test('fixed prices: a value that cannot be decoded fails the read, and an object
 test('fixed prices: a failed database read is an error, never an empty list', () => {
   assert.equal(fixedPrices([], 'server has gone away').code, 'oti_cart_prices_unreadable')
   assert.equal(fixedPrices(null).code, 'oti_cart_prices_unreadable')
+})
+
+test('usage_limit_reached is 1 exactly where the shop\'s front-end query leaves the rule out', () => {
+  const query = (rules(`return [];`) as { queries: string[] }).queries[0]!
+  const expression = /(CASE WHEN .*? END) AS usage_limit_reached/.exec(query)![1]!
+  assert.equal(expression, 'CASE WHEN (usage_limits > used_limits OR used_limits IS NULL OR usage_limits = 0) THEN 0 ELSE 1 END')
+  const db = new DatabaseSync(':memory:')
+  db.exec('CREATE TABLE r (usage_limits INTEGER, used_limits INTEGER)')
+  const reached = (limit: number | null, used: number | null) => {
+    db.exec('DELETE FROM r')
+    db.prepare('INSERT INTO r VALUES (?, ?)').run(limit, used)
+    return Number((db.prepare(`SELECT ${expression} AS reached FROM r`).get() as { reached: number }).reached)
+  }
+  const cases: Array<[number | null, number | null, number]> = [
+    [0, 0, 0], [0, 500, 0], [null, null, 0], [null, 3, 1], [5, null, 0], [5, 4, 0], [5, 5, 1], [5, 6, 1],
+  ]
+  for (const [limit, used, expected] of cases) assert.equal(reached(limit, used), expected, `limit ${limit}, used ${used}`)
+})
+
+// I3
+function redacted(conditions: string | null) {
+  const out = rules(`return [['id' => '3', 'conditions' => ${conditions === null ? 'null' : `json_decode(${JSON.stringify(JSON.stringify(conditions))})`}]];`) as { code: number | string; data: { rules: Array<{ conditions: string | null }> } | null }
+  return out.data === null ? out.code : out.data.rules[0]!.conditions
+}
+
+test('rule conditions leave the shop with options only for cart_item_products; any other type is named and nothing more', () => {
+  const stored = JSON.stringify({
+    1: { type: 'cart_item_products', options: { operator: 'in_list', value: ['157607'], qty: '1', product_variants: [] } },
+    2: { type: 'cart_coupon', options: { operator: 'custom_coupon', custom_value: 'SECRET-COUPON' } },
+    3: { type: 'user_email', options: { value: 'someone@example.test' } },
+    4: { type: 'user_list', options: { value: ['42'] }, extra: 'someone' },
+  })
+  assert.deepEqual(JSON.parse(redacted(stored) as string), {
+    1: { type: 'cart_item_products', options: { operator: 'in_list', value: ['157607'], qty: '1', product_variants: [] } },
+    2: { type: 'cart_coupon' }, 3: { type: 'user_email' }, 4: { type: 'user_list' },
+  })
+  assert.equal(redacted(JSON.stringify([{ type: 'user_role', options: { value: ['x'] } }])), '[{"type":"user_role"}]')
+  for (const empty of [null, '', '[]']) assert.equal(redacted(empty), empty)
+  assert.equal(redacted('{}'), '{}')
+})
+
+test('conditions that cannot be read fail the rules read rather than leave the shop unredacted', () => {
+  for (const bad of ['not json', '"text"', '5', '[1]', '{"1":{"options":{}}}', '{"1":{"type":5}}']) assert.equal(redacted(bad), 'oti_cart_rules_unreadable', bad)
 })

@@ -87,6 +87,13 @@ test('an error result never contains the response body or the secret', async () 
   }
 })
 
+test('the roles read signs the ids it asks for', async () => {
+  const { sent, deps } = fake(() => json({ ok: true, roles: {} }))
+  await fetchWooCustomerRoles([12, 13], deps)
+  const expected = createHmac('sha256', SECRET).update(`1700000000\nGET\n${CUSTOMER_ROLES_PATH}?ids=12,13\n${'ab'.repeat(16)}`).digest('hex')
+  assert.equal((sent[0]!.init.headers as Record<string, string>)['X-OTI-Signature'], expected)
+})
+
 test('rule rows keep only the known columns, with usage_limit_reached as a yes or no', async () => {
   const { deps } = fake(() => json({ ok: true, rules: [{ ...RULE_ROW, title: 'TITLE', used_limits: '4', created_by: '1' }, { ...RULE_ROW, id: '4', usage_limit_reached: '1' }] }))
   const result = await fetchWooDiscountRuleRows(deps)

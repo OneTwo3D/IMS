@@ -1213,7 +1213,8 @@ const OTI_CART_REFERENCE_WINDOW = 60;
 if (!function_exists('oti_verify_cart_reference_signature')) {
     /**
      * The scheme of the incumbents probe: HMAC-SHA256, hex, of "timestamp \n METHOD \n path \n nonce" with the shared secret, headers
-     * X-OTI-Signature, X-OTI-Timestamp and X-OTI-Nonce. The path is the route asked for, so a signature for one route does not open the other.
+     * X-OTI-Signature, X-OTI-Timestamp and X-OTI-Nonce. The path is the route asked for, so a signature for one route does not open another.
+     * On the customer-roles route the path ends in "?ids=<value>", the very value its handler reads.
      */
     function oti_verify_cart_reference_signature(WP_REST_Request $request)
     {
@@ -1232,6 +1233,10 @@ if (!function_exists('oti_verify_cart_reference_signature')) {
             return new WP_Error('oti_cart_stale', 'Timestamp outside the window', ['status' => 401]);
         }
         $path = '/wp-json' . $request->get_route();
+        if (strtolower(rtrim((string) $request->get_route(), '/')) === '/oti/v1/cart-reference/customer-roles') {
+            $ids = $request->get_param('ids');
+            $path .= '?ids=' . (is_string($ids) ? $ids : '');
+        }
         $expected = hash_hmac('sha256', $timestamp . "\n" . strtoupper($request->get_method()) . "\n" . $path . "\n" . $nonce, $secret);
         if (!hash_equals($expected, (string) $signature)) {
             return new WP_Error('oti_cart_bad_sig', 'Invalid signature', ['status' => 401]);
@@ -1243,10 +1248,43 @@ if (!function_exists('oti_verify_cart_reference_signature')) {
     }
 }
 
+// The rule condition types whose options leave the shop. Any other condition is named without its options, which can hold coupon codes or customer data.
+const OTI_CONDITION_TYPES_WITH_OPTIONS = ['cart_item_products'];
+
+if (!function_exists('oti_cart_redact_conditions')) {
+    /**
+     * A rule's `conditions` column with every condition cut down to its type, and its options where the type is on the list above. Null and
+     * an empty value stay as they are. False when the text cannot be read as conditions: it is then not passed on at all.
+     */
+    function oti_cart_redact_conditions($stored)
+    {
+        if ($stored === null || trim((string) $stored) === '') {
+            return $stored;
+        }
+        $decoded = json_decode((string) $stored, false, 512, JSON_BIGINT_AS_STRING);
+        if (json_last_error() !== JSON_ERROR_NONE || (!is_array($decoded) && !is_object($decoded))) {
+            return false;
+        }
+        $kept = [];
+        foreach ((array) $decoded as $key => $condition) {
+            if (!is_object($condition) || !isset($condition->type) || !is_string($condition->type)) {
+                return false;
+            }
+            $entry = ['type' => $condition->type];
+            if (in_array($condition->type, OTI_CONDITION_TYPES_WITH_OPTIONS, true) && isset($condition->options)) {
+                $entry['options'] = $condition->options;
+            }
+            $kept[$key] = (object) $entry;
+        }
+        return json_encode(is_array($decoded) ? array_values($kept) : (object) $kept);
+    }
+}
+
 if (!function_exists('oti_handle_cart_discount_rules')) {
     /**
      * The enabled, not deleted rows of Woo Discount Rules, with the columns that decide a price or show that a rule cannot be copied. No
      * title, description, author, used coupons or usage count. usage_limit_reached is the shop's own test (its front-end query), as 0 or 1.
+     * Conditions are redacted (oti_cart_redact_conditions).
      */
     function oti_handle_cart_discount_rules(WP_REST_Request $request)
     {
@@ -1257,6 +1295,16 @@ if (!function_exists('oti_handle_cart_discount_rules')) {
         if (!is_array($rows) || $wpdb->last_error !== '') {
             // A missing or changed table is an error: an empty list would mean "the shop has no rules".
             return new WP_Error('oti_cart_rules_unreadable', 'The discount rules could not be read', ['status' => 500]);
+        }
+        foreach ($rows as $index => $row) {
+            if (!array_key_exists('conditions', $row)) {
+                continue;
+            }
+            $conditions = oti_cart_redact_conditions($row['conditions']);
+            if ($conditions === false) {
+                return new WP_Error('oti_cart_rules_unreadable', 'The conditions of rule ' . (int) $row['id'] . ' could not be read', ['status' => 500]);
+            }
+            $rows[$index]['conditions'] = $conditions;
         }
         return new WP_REST_Response(['ok' => true, 'rules' => $rows], 200);
     }

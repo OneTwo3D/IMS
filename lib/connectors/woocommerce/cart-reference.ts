@@ -3,12 +3,13 @@
  * still hold a fixed price in another currency. READ ONLY: every request is a GET and nothing here has a method parameter.
  *
  * Two transports, both guarded. Rules, roles and the fixed-price list come from the onetwoInventory Helper plugin (1.6.0 or later, installed by the owner),
- * signed like the incumbents probe over `timestamp \n GET \n path \n nonce` and held to HELPER_READ_ALLOWLIST (aelia-rates.ts). Coupons,
+ * signed like the incumbents probe over `timestamp \n GET \n path \n nonce` (the roles read: path and `?ids=`) and held to HELPER_READ_ALLOWLIST (aelia-rates.ts). Coupons,
  * and shipping zones come from the WooCommerce REST API through the caller's `WooGetPort` (GET only, a short list of paths).
  *
  * This module returns plain data in the shop's own terms; it does not know the cart engine's types (code under lib/ may not import them).
  * A failed or unreadable answer is a failure with a closed code, never an empty result, and no error carries a response body, a URL or
- * a secret. No e-mail address and no coupon code leaves it.
+ * a secret. No e-mail address and no coupon code is returned by the coupon read; the plugin passes on the options of a rule condition
+ * only for `cart_item_products`, so coupon codes and customer data named in other conditions do not leave the shop.
  */
 
 import { createHmac, randomBytes } from 'node:crypto'
@@ -36,7 +37,7 @@ export type CartReferenceDeps = {
   nonce?: () => string
 }
 
-/** The signature the plugin checks. Exported so a test signs the same way. */
+/** The signature the plugin checks; `path` of the roles read ends in `?ids=<value>`. Exported so a test signs the same way. */
 export function signCartReferenceRead(path: string, input: { timestamp: number; nonce: string }, secret: string): string {
   return createHmac('sha256', secret).update(`${input.timestamp}\nGET\n${path}\n${input.nonce}`).digest('hex')
 }
@@ -67,11 +68,13 @@ async function helperRead(path: string, query: Readonly<Record<string, string>>,
   for (const [name, value] of Object.entries(query)) endpoint.searchParams.set(name, value)
   const timestamp = Math.floor((deps.now ?? Date.now)() / 1000)
   const nonce = (deps.nonce ?? (() => randomBytes(16).toString('hex')))()
+  // The ids of the roles read are signed with the path, as the plugin reads them (not URL-encoded).
+  const signedPath = query.ids === undefined ? path : `${path}?ids=${query.ids}`
   let res: Response
   try {
     res = await (deps.fetchImpl ?? connectorFetch)(endpoint, {
       method: 'GET',
-      headers: { Accept: 'application/json', 'X-OTI-Timestamp': String(timestamp), 'X-OTI-Nonce': nonce, 'X-OTI-Signature': signCartReferenceRead(path, { timestamp, nonce }, secret) },
+      headers: { Accept: 'application/json', 'X-OTI-Timestamp': String(timestamp), 'X-OTI-Nonce': nonce, 'X-OTI-Signature': signCartReferenceRead(signedPath, { timestamp, nonce }, secret) },
       signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     }, { connectorName: 'WooCommerce', env: deps.env, refuseRedirects: true, hopGate: (hop) => helperReadHopRefusal(base, hop) })
   } catch {

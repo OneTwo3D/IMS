@@ -902,13 +902,13 @@ The IMS can read, without changing anything in the shop, what its cart engine ne
 
 | Read | Where it comes from | What is returned |
 |---|---|---|
-| Discount rules | helper plugin, `GET /wp-json/oti/v1/cart-reference/discount-rules` | The enabled, not deleted Woo Discount Rules rows: the columns that decide a price or show that a rule cannot be copied, and `usage_limit_reached` (yes or no). No title, description, author, used coupons or usage count |
+| Discount rules | helper plugin, `GET /wp-json/oti/v1/cart-reference/discount-rules` | The enabled, not deleted Woo Discount Rules rows: the columns that decide a price or show that a rule cannot be copied, and `usage_limit_reached` (yes or no). A condition keeps its options only when it is of type `cart_item_products`; any other condition is passed on as its type alone, so coupon codes and customer data named in conditions stay in the shop. No title, description, author, used coupons or usage count |
 | Customer roles | helper plugin, `GET /wp-json/oti/v1/cart-reference/customer-roles?ids=` | Role slugs of at most 100 user ids per request. No name, e-mail address or login |
 | Coupons | WooCommerce REST API, `coupons?code=`, one request per code | The fields a coupon is judged by. E-mail restrictions are reduced to yes or no inside the reader; `used_by` is not asked for; the code is not passed on |
 | Free shipping | WooCommerce REST API, shipping zones with their locations and methods | The `free_shipping` methods of every zone, the rest-of-the-world zone included. `min_amount` is in GBP |
 | Fixed currency prices | helper plugin, `GET /wp-json/oti/v1/cart-reference/fixed-price-products` | Which products and variants (drafts and private ones too, not trash) still hold an Aelia fixed price in a currency other than GBP: id, parent id and currency. No price. One database read, because the REST product list is filtered by language; a stored value that cannot be decoded fails the read |
 
-The three helper-plugin routes are signed with the webhook secret over the timestamp, method, path and a single-use nonce, inside a 60 second window (the `ids` of the roles request are not part of the signature). **They work only after the owner has installed plugin 1.6.0 on the store**; the IMS release does not install it. Until then the reads answer `helper_too_old`. The other two reads use the WooCommerce API key IMS already holds. A coupon code is part of the request address, so it can appear in the shop's own web server log.
+The three helper-plugin routes are signed with the webhook secret over the timestamp, method, path and a single-use nonce, inside a 60 second window; on the roles request the `ids` are signed with the path. **They work only after the owner has installed plugin 1.6.0 on the store**; the IMS release does not install it. Until then the reads answer `helper_too_old`. The other two reads use the WooCommerce API key IMS already holds. A coupon code is part of the request address, so it can appear in the shop's own web server log.
 
 ### Signed reads are never cached
 
