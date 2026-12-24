@@ -44,6 +44,7 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     moveTargets,
     scrapReasons,
     stockCounts: true,
+    transfers: mayTransfer,
     parcel: parcel ? { from: parcel.from, to: parcel.to } : null,
     push,
     quarantine,

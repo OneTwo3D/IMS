@@ -40,6 +40,8 @@ export type Meta = {
   stockCounts: true
   /** A parcel can be sent to the 3PL (the /parcel routes): from Restock to the 3PL warehouse; else null. */
   parcel: { from: CountWarehouse; to: CountWarehouse } | null
+  /** Transfers can be received (the /transfers routes): false when the role may not transfer stock. */
+  transfers: boolean
   /** Notifications are switched on and the sending key is configured (GET/PUT /push). */
   push: boolean
   /** The quarantine warehouse the IMS runs itself; null when there is none or more than one. */
@@ -99,6 +101,21 @@ export type ExpectedPo = {
   expectedDelivery: string | null
   trackingNumber: string | null
   linesOpen: number
+}
+
+export type ExpectedTransfer = {
+  id: string
+  reference: string
+  from: CountWarehouse
+  to: CountWarehouse
+  dispatchedAt: string | null
+  courier: string | null
+  trackingNumber: string | null
+  linesOpen: number
+}
+
+export type TransferForReceipt = ExpectedTransfer & {
+  lines: { id: string; productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qtySent: string; qtyOutstanding: string }[]
 }
 
 export type PoForReceipt = ExpectedPo & {
