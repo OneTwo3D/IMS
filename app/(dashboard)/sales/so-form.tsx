@@ -21,6 +21,7 @@ import { ProductLink } from '@/components/inventory/product-link'
 import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
 import { pickTaxRate } from '@/lib/tax/pick-tax-rate'
+import { salesDestinationCountryText } from '@/lib/tax/export-shipping-zero-rate'
 import { INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE, inclusivePricesWithoutOrderRate } from '@/lib/domain/sales/sales-order-vat-basis'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -76,21 +77,29 @@ type ResolvedRate = {
   warning: string | null
 }
 
+/** The order's default VAT rate as the form hands it to the picker (the server passes the same facts of the named rate). */
+type FormOrderDefault = { id: string | null; name: string | null; rate: number; accountingTaxType: string | null; reverseCharge: boolean }
+
+function formOrderDefault(rate: TaxRateRow | undefined): FormOrderDefault {
+  return { id: rate?.id ?? null, name: rate?.name ?? null, rate: rate?.rate ?? 0, accountingTaxType: rate?.accountingTaxType ?? null, reverseCharge: rate?.reverseCharge ?? false }
+}
+
 /** The live preview of the server's VAT rate choice: the same picker, over the rates the page holds. The server re-resolves from the DB and is authoritative. */
 function resolveRateClientSide(
   category: TaxCategory,
   destinationCountry: string | null,
   rates: TaxRateRow[],
   usedFor: 'SALES' | 'PURCHASE',
-  orderDefault: { id: string | null; name: string | null; rate: number },
+  orderDefault: FormOrderDefault,
 ): ResolvedRate {
   // Normalize free-text values ("United Kingdom", "UK") to ISO-2
   const resolved = pickTaxRate({
     productCategory: category,
     destinationCountry: toIsoCountryCode(destinationCountry) ?? destinationCountry,
     usedFor,
-    rates: rates.filter((r) => r.active),
-    orderDefault: { ...orderDefault, accountingTaxType: null },
+    // Active rows with their active components only, as the server reads them.
+    rates: rates.filter((r) => r.active).map((r) => ({ ...r, components: r.components.filter((c) => c.active) })),
+    orderDefault,
   })
   return { taxRateId: resolved.taxRateId, taxRateValue: resolved.taxRateValue, taxRateName: resolved.taxRateName, warning: resolved.warning }
 }
@@ -117,14 +126,22 @@ function formatAddr(a: AddressData | null): string {
 /** The form lines for a saved order. A line whose stored rate is not what the resolver would pick today is kept as a manual override; the rest re-resolve as the order is edited. */
 function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates: TaxRateRow[], homeCountry: string | null): LineItem[] {
   const selected = taxRates.find((t) => t.active && t.name === order.taxRateName)
-  const orderDefault = { id: selected?.id ?? null, name: selected?.name ?? null, rate: selected?.rate ?? 0 }
-  const country = (order.shippingAddress as { country?: string | null } | null)?.country
-    ?? (order.billingAddress as { country?: string | null } | null)?.country
-    ?? homeCountry
+  const orderDefault = formOrderDefault(selected)
+  const country = salesDestinationCountryText(
+    (order.shippingAddress as { country?: string | null } | null)?.country,
+    (order.billingAddress as { country?: string | null } | null)?.country,
+    homeCountry,
+  )
   return order.lines.map((l) => {
     const category: TaxCategory = products.find((p) => p.id === l.productId)?.taxCategory ?? 'STANDARD'
     const resolved = resolveRateClientSide(category, country, taxRates, 'SALES', orderDefault)
-    const auto = resolved.taxRateId === l.taxRateId
+    // A line with no stored rate id sends none, so the server chooses its rate afresh: the form shows that choice, not the stored figure.
+    const unstored = !l.taxRateId
+    const auto = unstored || resolved.taxRateId === l.taxRateId
+    const stored = l.taxRatePercent ?? 0
+    const changed = unstored && resolved.taxRateValue !== stored
+      ? `No VAT rate is stored on this line: saving applies ${Number((resolved.taxRateValue * 100).toFixed(2))}% (it was ${Number((stored * 100).toFixed(2))}%).`
+      : null
     return {
       key: makeKey(),
       orderLineId: l.id,
@@ -135,10 +152,10 @@ function editLinesFromOrder(order: SoDetail, products: PickerProduct[], taxRates
       unitPrice: l.unitPriceForeign,
       discount: l.discountStr ?? (l.discountAmount > 0 ? String(l.discountAmount) : ''),
       productCategory: category,
-      taxRateId: l.taxRateId,
-      taxRateValue: l.taxRatePercent ?? 0,
-      taxRateName: l.taxRateName,
-      taxRateWarning: auto ? resolved.warning : null,
+      taxRateId: unstored ? resolved.taxRateId : l.taxRateId,
+      taxRateValue: unstored ? resolved.taxRateValue : stored,
+      taxRateName: unstored ? resolved.taxRateName : l.taxRateName,
+      taxRateWarning: auto ? [changed, resolved.warning].filter(Boolean).join(' ') || null : null,
       taxRateAutoResolved: auto,
     }
   })
@@ -229,19 +246,11 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
   const vatRate = selectedTaxRate?.rate ?? 0
 
   // Destination country: shippingAddress.country → billingAddress.country → home
-  const destCountry =
-    (shippingAddrObj?.country && shippingAddrObj.country.trim()) ||
-    (billingAddrObj?.country && billingAddrObj.country.trim()) ||
-    companyHomeCountry ||
-    null
+  const destCountry = salesDestinationCountryText(shippingAddrObj?.country, billingAddrObj?.country, companyHomeCountry)
 
   const salesRates = taxRates.filter((t) => t.usedFor === 'SALES' || t.usedFor === 'BOTH')
 
-  const orderDefault = {
-    id: taxRateId || null,
-    name: selectedTaxRate?.name ?? null,
-    rate: vatRate,
-  }
+  const orderDefault = formOrderDefault(selectedTaxRate)
 
   function resolveForCategory(cat: TaxCategory): ResolvedRate {
     return resolveRateClientSide(cat, destCountry, taxRates, 'SALES', orderDefault)
@@ -300,11 +309,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
       // New shipping country → re-resolve auto lines against the new
       // destination. Compute the new country inline since state updates
       // from setShippingAddrObj haven't flushed yet.
-      const newDest =
-        (c.shippingAddress?.country && c.shippingAddress.country.trim()) ||
-        (c.billingAddress?.country && c.billingAddress.country.trim()) ||
-        companyHomeCountry ||
-        null
+      const newDest = salesDestinationCountryText(c.shippingAddress?.country, c.billingAddress?.country, companyHomeCountry)
       setLines((prev) =>
         prev.map((l) => {
           if (!l.taxRateAutoResolved) return l
@@ -459,7 +464,7 @@ export function SoFormDialog({ lineProducts = [], warehouses, currencies, taxRat
     // Defer re-resolve until state settles: use the helper directly with
     // the new default baked in.
     const picked = taxRates.find((t) => t.id === newId)
-    const newDefault = { id: newId || null, name: picked?.name ?? null, rate: newRate }
+    const newDefault = formOrderDefault(picked)
     setLines((prev) =>
       prev.map((l) => {
         if (!l.taxRateAutoResolved) return l

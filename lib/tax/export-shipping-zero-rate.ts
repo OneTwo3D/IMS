@@ -10,6 +10,8 @@
  * are never touched by this rule.
  */
 
+import { toIsoCountryCode } from '@/lib/countries'
+
 export const EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE = 'ZERORATEDOUTPUT'
 
 /** UK spellings, Northern Ireland and the Crown Dependencies: the same set the warehouse merge check treats as the UK. */
@@ -35,6 +37,32 @@ export function expectsOwnSalesVatRate(country: string | null | undefined): bool
   return /^[A-Z]{2}$/.test(code) && !isExportDestination(code) && !NO_OWN_SALES_VAT_RATE.has(code)
 }
 
+/** Codes IMS accepts that are not in the assigned ISO list: Northern Ireland, the Greek VAT prefix and Kosovo. */
+const EXTRA_COUNTRY_CODES: ReadonlySet<string> = new Set(['XI', 'EL', 'XK'])
+
+/** True when the text names a country: an ISO code, a country name IMS knows, or one of the extra codes. */
+export function isRecognisedCountry(country: string): boolean {
+  return toIsoCountryCode(country) !== null || EXTRA_COUNTRY_CODES.has(country.trim().toUpperCase())
+}
+
+/**
+ * Destinations whose goods (and, on a manual order, untaxed shipping) take the export zero rate when nothing else settles the rate:
+ * a RECOGNISED country outside UK VAT and the EU. That is every export destination above, plus Jersey and Guernsey.
+ */
+export function takesExportZeroRate(country: string | null | undefined): boolean {
+  const text = (country ?? '').trim()
+  const code = toIsoCountryCode(text) ?? text.toUpperCase()
+  return isRecognisedCountry(code) && (isExportDestination(code) || NO_OWN_SALES_VAT_RATE.has(code))
+}
+
+/**
+ * The destination country text of a sales order: the shipping address, else the billing address, else the company's country.
+ * A blank value counts as missing. The order form's preview and the server both use this.
+ */
+export function salesDestinationCountryText(...countries: ReadonlyArray<string | null | undefined>): string | null {
+  return countries.find((c) => typeof c === 'string' && c.trim() !== '')?.trim() ?? null
+}
+
 export type ExportZeroRateCandidate = {
   id: string
   rate: number
@@ -58,4 +86,17 @@ export function pickExportZeroRate<T extends ExportZeroRateCandidate>(rates: rea
   if (matching.length === 0) return null
   const rank = (r: T): number => ((r.countryCode ?? '').trim() === '' ? 0 : r.countryCode!.trim().toUpperCase() === 'GB' ? 1 : 2)
   return [...matching].sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0]
+}
+
+/**
+ * The zero-rated output rate a destination takes instead of having no usable code: `pickExportZeroRate`'s choice among the sales rates, or null when the destination does not take it
+ * (`takesExportZeroRate`) or has a sales rate OF ITS OWN above 0%, of any category: a country IMS charges VAT in (Norway, Monaco) is not zero-rated by default. `rate` is the effective rate, components included.
+ */
+export function pickExportZeroRateFor<T extends ExportZeroRateCandidate & { usedFor: string }>(destination: string | null | undefined, rates: readonly T[]): T | null {
+  const text = (destination ?? '').trim()
+  if (!takesExportZeroRate(text)) return null
+  const code = toIsoCountryCode(text) ?? text.toUpperCase()
+  const sales = rates.filter((r) => (r.usedFor || 'BOTH').toUpperCase() !== 'PURCHASE')
+  if (sales.some((r) => r.active && r.rate > 0 && (r.countryCode ?? '').trim().toUpperCase() === code)) return null
+  return pickExportZeroRate(sales)
 }

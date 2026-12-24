@@ -1,5 +1,6 @@
 import { db } from '@/lib/db'
 import { resolveLineTaxRateBatch } from '@/lib/tax/resolve-rate'
+import { toIsoCountryCode } from '@/lib/countries'
 
 /**
  * The facts a purchase-order margin needs about a product's list price, read once and shared by the PO
@@ -62,7 +63,7 @@ export async function loadListPriceFacts(productIds: readonly string[], client: 
   if (needVat.length > 0) {
     const resolved = await resolveLineTaxRateBatch(
       needVat.map((p) => ({ id: p.id, productCategory: p.taxCategory })),
-      { destinationCountry: org?.country ?? null, usedFor: 'SALES', orderDefault: { id: null, name: null, rate: 0, accountingTaxType: null } },
+      { destinationCountry: toIsoCountryCode(org?.country) ?? org?.country ?? null, usedFor: 'SALES', orderDefault: { id: null, name: null, rate: 0, accountingTaxType: null } },
       client,
     )
     for (const [id, r] of resolved) rateByProduct.set(id, r.matched !== 'fallback' ? r.taxRateValue : null)

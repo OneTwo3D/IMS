@@ -1,5 +1,5 @@
 import type { TaxCategory } from '@/app/generated/prisma/client'
-import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, expectsOwnSalesVatRate } from '@/lib/tax/export-shipping-zero-rate'
+import { EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE, expectsOwnSalesVatRate, isRecognisedCountry, pickExportZeroRateFor, takesExportZeroRate } from '@/lib/tax/export-shipping-zero-rate'
 import { effectiveTaxRateFromComponents } from '@/lib/tax/tax-rate-components'
 
 /**
@@ -115,14 +115,35 @@ function resolvedTaxRateFromCandidate(
  * by running the 4-step fallback chain described in the tax plan.
  *
  * Several rows at one step: see `chooseRate`.
+ *
+ * EXPORTS (`withExportZeroRate`): a sales line to a destination outside UK VAT and the EU that ends on a general or order-default 0% rate which is not zero-rated output takes the zero-rated output rate instead.
  */
-export function pickTaxRate(args: {
+export function pickTaxRate(args: PickTaxRateArgs): ResolvedTaxRate {
+  return withExportZeroRate(args, pickBySteps(args))
+}
+
+type PickTaxRateArgs = {
   productCategory: TaxCategory
   destinationCountry: string | null
   usedFor: TaxUsedFor
   rates: TaxRateCandidate[]
   orderDefault: TaxRateOrderDefault
-}): ResolvedTaxRate {
+}
+
+/**
+ * The general 0% "No VAT" rate cannot be sent on a goods line, so an export takes the store's zero-rated output rate (the one untaxed export shipping takes, `pickExportZeroRate`), wherever that rate's own country and category.
+ * Left alone: a rate above 0%, a reverse-charge rate, a purchase, an EXEMPT product, a destination with a sales rate of its own above 0% in any category (or whose own rate matched), and everything when there is no zero-rated output rate.
+ */
+function withExportZeroRate(args: PickTaxRateArgs, resolved: ResolvedTaxRate): ResolvedTaxRate {
+  if (args.usedFor !== 'SALES' || args.productCategory === 'EXEMPT' || !takesExportZeroRate(args.destinationCountry)) return resolved
+  if (resolved.matched !== 'global' && resolved.matched !== 'fallback') return resolved
+  if (resolved.taxRateValue !== 0 || resolved.reverseCharge || resolved.accountingTaxType === EXPORT_SHIPPING_ZERO_RATE_TAX_TYPE) return resolved
+  const picked = pickExportZeroRateFor(args.destinationCountry, args.rates
+    .map((row) => ({ row, id: row.id, rate: effectiveRate(row), accountingTaxType: row.accountingTaxType, reverseCharge: row.reverseCharge, countryCode: row.countryCode, usedFor: row.usedFor, active: true })))
+  return picked ? resolvedTaxRateFromCandidate(picked.row, 'global', []) : resolved
+}
+
+function pickBySteps(args: PickTaxRateArgs): ResolvedTaxRate {
   const { productCategory, usedFor, rates, orderDefault } = args
   const destCountry = args.destinationCountry ? args.destinationCountry.toLowerCase() : null
 
@@ -161,7 +182,9 @@ export function pickTaxRate(args: {
     const expectsOwn = expectsOwnSalesVatRate(destCountry)
     const elsewhere = !expectsOwn && /^[a-z]{2}$/.test(destCountry ?? '')
     const warnings = elsewhere ? [] : tieWarnings(global, `general ${salesOrPurchase} VAT rates`)
-    if (expectsOwn && !zeroAsIntended(global.chosen)) {
+    if (destCountry && !isRecognisedCountry(destCountry)) {
+      warnings.unshift(`Destination country "${args.destinationCountry}" is not a recognised country code or name; the general rate ${describe(global.chosen)} is used.`)
+    } else if (expectsOwn && !zeroAsIntended(global.chosen)) {
       const category = productCategory === 'STANDARD' ? '' : ` (${productCategory})`
       warnings.unshift(`No ${salesOrPurchase} VAT rate for ${destCountry!.toUpperCase()}${category}; the general rate ${describe(global.chosen)} is used.`)
     }

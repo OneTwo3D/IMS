@@ -9,6 +9,7 @@ import { Prisma, type AccountingSyncType } from '@/app/generated/prisma/client'
 import type { db } from '@/lib/db'
 import type { AccountingSettings } from '@/lib/accounting'
 import { resolveSalesLineTaxType } from '@/lib/accounting/reverse-charge'
+import { loadExportOrderZeroRate } from '@/lib/tax/export-order-zero-rate'
 import { resolveBaseCurrencyCode } from '@/lib/base-currency'
 import { isMissingStoredFxRateError, resolveStoredFxRateToBase } from '@/lib/currencies/stored-document-rate'
 import { copyCostLayerSourceLinesProportionally } from '@/lib/cost-layers'
@@ -5023,6 +5024,9 @@ export async function createSalesOrderRefund(
         currency: true,
         taxForeign: true,
         discountAmount: true,
+        // The destination, for the code an export's shipping and discount will be invoiced on (lib/tax/export-order-zero-rate.ts).
+        shippingAddress: true,
+        billingAddress: true,
         shoppingLinks: { select: { connector: true, handLinked: true } },
         lines: {
           select: {
@@ -5096,8 +5100,13 @@ export async function createSalesOrderRefund(
     const postedInvoiceCodes = postedInvoiceRecord.codes
     const postedCodeByLineId = postedTaxTypeByLineId(so.lines, postedInvoiceCodes)
     // The shipping line and the single (header-rate) discount line were posted on the order default rate's code as it was THEN, which the record states when it names the rate it was read from; else the current default.
-    const shippingTaxType = postedShippingTaxType(postedInvoiceCodes) ?? orderDefaultTaxType
-    const headerDiscountTaxType = postedHeaderDiscountTaxType(postedInvoiceCodes) ?? orderDefaultTaxType
+    // Before the invoice has posted, an export with no order VAT takes the code the invoice will (lib/tax/export-order-zero-rate.ts).
+    const extrasTaxType = (so.accountingInvoiceId ? null : (await loadExportOrderZeroRate(tx, so, {
+      orderDefaultTaxType,
+      lineTaxType: (l) => resolveSalesLineTaxType({ baseTaxType: l.taxRate?.accountingTaxType ?? orderDefaultTaxType, reverseCharge: l.taxRate?.reverseCharge, reverseChargeSalesTaxType: input.accountingSettings?.reverseChargeSalesTaxType }),
+    }))?.accountingTaxType) ?? orderDefaultTaxType
+    const shippingTaxType = postedShippingTaxType(postedInvoiceCodes) ?? extrasTaxType
+    const headerDiscountTaxType = postedHeaderDiscountTaxType(postedInvoiceCodes) ?? extrasTaxType
     // A rate the posted record gives two different codes is REFUSED, not read on its current code (that would be a guess): the refund lines' rates here, the split's rates where the discount is cut.
     const ambiguousPosted = postedCodesAmbiguityRefusal(postedInvoiceCodes, refundLines.map((l) => (l.lineId ? so.lines.find((x) => x.id === l.lineId)?.taxRateId : null)))
     if (ambiguousPosted) return { error: ambiguousPosted } as const
