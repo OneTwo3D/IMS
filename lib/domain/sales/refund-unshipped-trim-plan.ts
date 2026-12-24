@@ -29,8 +29,9 @@ import { floorFulfillmentQty } from '@/lib/products/fulfillment-coverage'
  * WHAT THIS DELIBERATELY DOES NOT TOUCH: the rows' cost-layer snapshots and the order's posted allocation amount. Those
  * belong to the refund's accounting reversal, which consumes them for the units IT books as unshipped (and later refunds
  * replay that consumption), so shrinking them here would count the same units twice. That booking takes unshipped units
- * first, like this trim, only for a refund that brought nothing back and is not a storefront refund or chargeback (it
- * records how many on the refund line, `bookedUnshippedQty`); the others take SHIPPED units first.
+ * first, like this trim, for a refund that brought nothing back and is not a chargeback, and for a storefront refund (up to
+ * the units not dispatched, less those a logged return covers); it records how many on the refund line,
+ * `bookedUnshippedQty`. The others take SHIPPED units first.
  */
 export type TrimLine = {
   id: string

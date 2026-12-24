@@ -374,12 +374,13 @@ because of the other and neither could ever be reopened. **Reopen the second shi
 shipment on the order has to be back to a draft before the refunded units' reservation can be
 released.
 
-That exception applies **only to a picking or packed sibling**, because only those can be reopened
-afterwards. If the order carries a **dispatched** shipment, **Reopen for repack** is not offered at
-all, on any shipment on that order — and if you invoke it another way IMS refuses and changes
-nothing. Reopening there would turn a shipment that can still go out into a draft that stock could
-never be re-allocated to: the re-allocation is refused while any shipment on the order is not a
-draft, and a dispatched shipment can never go back to being one. See the warning below.
+**When the order carries a dispatched shipment**, the order cannot be re-allocated: a dispatched
+shipment can never go back to being a draft. So **Reopen for repack** is offered only on a picking or
+packed shipment that holds units a refund removed, which could not be dispatched anyway. Reopening it
+turns it back into a draft and, in the same step, releases the refunded units' reservation. Then unpack
+the parcel and use **Create Shipments** to build what is still owed. It is refused while a refund on the order still has accounting to
+finish: use **Retry Accounting** first. Any other shipment on such an order
+is not offered the button: it can be dispatched as it is.
 
 Once nothing committed is left, the draft shows a **Finish repack recovery** button, which runs the
 missing re-netting and releases the refunded units' reservation. It is a different button from
@@ -396,14 +397,11 @@ along with the reservation. **"Create Shipments" is not a substitute** — it re
 already-netted quantity without releasing the stale reservation.
 
 **Do not dispatch the second shipment instead of reopening it.** A dispatched shipment still counts
-as committed for this check *and* can never be reopened afterwards, so dispatching it closes the only
-door: the order can then no longer be reopened for repack, and neither button is shown in that state,
-rather than one being shown and doing nothing — IMS will not let you reopen anything else on that
-order either, so an order that is already in that position cannot be made worse by a click. The
-refunded units' reservation is **not** left stranded by this: a refund on an order whose other shipment
-has been dispatched releases the refunded units' unshipped reservation automatically (the refund
-itself trims it, and the refund-reservation-release backstop resolves the row), without any action
-from you. Only the repack reopen itself is a dead end.
+as committed for this check *and* can never be reopened afterwards. After that the order cannot be
+re-allocated, and only a shipment that holds refunded units can still be reopened. A draft already
+reopened then shows no **Finish repack recovery** button. The refunded units' reservation is **not**
+left stranded by this: a refund on an order whose other shipment has been dispatched releases the
+refunded units' unshipped reservation automatically, without any action from you.
 
 If a release row has a status this version of IMS does not recognise (typically written by a newer
 version before a rollback), IMS cannot finish it and shows no button for it. Dispatch is refused and the
@@ -449,6 +447,10 @@ Direct (non-storefront) orders can optionally email the customer a branded dispa
 Off by default; enable in **Settings > Sales > Dispatch Email**. See [Documents & Email](documents-email.md) for details.
 
 ## Refunds
+
+**Log a returned parcel BEFORE refunding in WooCommerce, if the customer still wants the rest of the order.** A WooCommerce refund does not
+say whether the goods had shipped. IMS cancels units that have not shipped first. If a parcel is logged first (Returns inbox or scanner), IMS
+treats those units as returned, and the rest of the order still ships. See *Which units a WooCommerce refund cancels*.
 
 To process a refund:
 
@@ -560,12 +562,39 @@ stock held until someone reconciled it by hand.
 
 The accounting follows the same order for a refund you make in IMS **without** a return warehouse: nothing came back, so
 the refunded units count as not yet shipped first. Their deferred revenue (Unearned Revenue) and allocated stock value
-are reversed, and the revenue and cost of what did ship stay as they are. With a return warehouse, or for a refund
-imported from the shop or a chargeback, shipped units are counted first. Refunds made before this behaviour keep the way
+are reversed, and the revenue and cost of what did ship stay as they are. With a return warehouse, or for a
+chargeback, shipped units are counted first. A refund from the shop follows its own rule, below. Refunds made before this behaviour keep the way
 they were booked. A refund whose accounting released Allocated Inventory cannot be deleted afterwards, and that now includes a refund
 without a return on a partly shipped line.
 
-A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. The refund button is available once an order has shipped, or to top up an order that is already partly refunded.
+A refund of units that never shipped only releases the demand: the stock was never taken out of the warehouse, so there is nothing to put back and no stock is returned for those units. For a WooCommerce refund see *Which units a WooCommerce refund cancels*. The refund button is available once an order has shipped, or to top up an order that is already partly refunded.
+
+#### Which units a WooCommerce refund cancels
+
+A refund made in WooCommerce names a quantity. It does not say whether those units had shipped. IMS decides when the refund is recorded, for
+each line:
+
+1. Units covered by a **logged return** are returned goods. A logged return is a Returns inbox row (or scan) for the order and product that no
+   refund has used yet: New, Under review, Quarantined, Refunded only, or Restocked. Replaced, Inspect and Dismissed rows do not count. A row is
+   used once. A kit counts in whole kits. Without a return warehouse only Restocked rows count.
+2. The rest is **cancelled**, up to the units not yet dispatched. A picked or packed unit is not dispatched.
+3. Anything left over has shipped, so it is returned goods.
+
+Cancelled units are not shipped, not restocked, and their deferred revenue and allocated stock value are reversed. The number is stored on the
+refund when it is recorded and never worked out again. A later parcel does not change it. It can still be booked into stock through the Returns
+inbox or the scanner. The order activity says how many units were cancelled and what happened to the returned ones.
+
+- If the warehouse sends a cancelled unit anyway, check the activity log. For a full refund IMS adds a warning asking whether the units left.
+- A picked or packed parcel that now holds cancelled units cannot be dispatched. Use **Reopen for repack**, unpack the cancelled units, then use
+  **Create Shipments**. This also works when another shipment of the order has already been dispatched.
+- If a refund withdrew a draft or a parcel and the warehouse then reports the order sent, IMS adds a warning asking whether the cancelled units
+  left.
+- With no return warehouse, the task says which returned units are already in stock from the Returns inbox. Add only the others.
+- A restocked parcel is adopted by the refund, so it is not booked twice. Adoption takes all the returned units or none. If restocked parcels
+  cover only some of them, IMS books them all and warns which units may be counted twice. Count the stock and record a stock adjustment if it is
+  too high.
+
+Refunds made in IMS and chargebacks are not affected.
 
 #### Did the goods come back?
 
@@ -605,7 +634,7 @@ Every unit that is restocked carries a cost layer at the **issued cost** of the 
 
 ### Refunds without a shipment source
 
-A refund you record by hand with a return warehouse on an order that has **no shipment at all** is refused with *"Cannot return refunded stock before the order has shipped"*: there is no stock movement to reverse, and IMS never restocks from an allocation. Process it as cash-only by leaving the return warehouse unset (on a partly shipped order, the units that never shipped only release their reservation; see *Refunds on a partly shipped order*). A WooCommerce refund cannot be refused: units that never shipped are not restocked, and if nothing it refunds has shipped, no return warehouse is recorded at all.
+A refund you record by hand with a return warehouse on an order that has **no shipment at all** is refused with *"Cannot return refunded stock before the order has shipped"*: there is no stock movement to reverse, and IMS never restocks from an allocation. Process it as cash-only by leaving the return warehouse unset (on a partly shipped order, the units that never shipped only release their reservation; see *Refunds on a partly shipped order*). A WooCommerce refund cannot be refused: it cancels units that have not shipped first (see *Which units a WooCommerce refund cancels*), and if it returns nothing, no return warehouse is recorded at all.
 
 ### A refund whose returned stock could not be booked
 
@@ -615,7 +644,7 @@ Retry Accounting also books the stock for an older refund that is still waiting 
 
 Before stock is booked after the refund was saved (when its reversals are first staged, or on a retry), IMS looks for returned units of the same order that the warehouse has restocked (returns inbox or return scan) **since the refund was recorded**. If they cover everything the refund returns and the reversals are not yet recorded, the refund adopts that arrival (no second stock-in, no reversal of its own; see *A refund adopts a return the warehouse already restocked*). Otherwise, if any such unit has arrived, the returned stock is not booked and the accounting reversals are not queued (the credit note can still be), and the refund shows a warning. Retry Accounting succeeds once the rest of the refund's returned units have been restocked the same way, because the refund then adopts them. Until a retry succeeds the refund stays on the accounting retry list and further refunds on the order stay blocked. If the rest will not arrive, check the order's return movements, correct any units still missing with a stock adjustment and have the reversals posted by hand in the accounting system; an administrator then has to clear the flag, and there is no screen for that. A stock adjustment you made by hand cannot be recognised, so do not add the units yourself while the refund can still succeed on a retry.
 
-Units restocked **before** the refund was recorded do not count here: the refund decided about them when it was recorded. **Known limit:** with returns in transit switched off, a refund with a return warehouse restocks its returned units even if the warehouse had already restocked them through the returns inbox, so they are counted twice. When the goods were booked in first, check the stock afterwards and correct the extra units with a stock adjustment.
+Units restocked **before** the refund was recorded do not count here: the refund decided about them when it was recorded. **Known limit:** with returns in transit switched off, a refund made in IMS with a return warehouse restocks its returned units even if the warehouse had already restocked them through the returns inbox, so they are counted twice. A WooCommerce refund adopts such an arrival instead; only where it covers some of the returned units is there a double count, and IMS warns about it. When the goods were booked in first, check the stock afterwards and correct the extra units with a stock adjustment.
 
 A refund whose accounting is no longer pending but whose returned stock was never booked appears in the accounting invariant report as `refund_return_stock_not_booked`, and a rise in that count notifies administrators. It is listed only where IMS can still prove it: the units had shipped, they are stock products, and the refund is newer than the oldest stock movement the retention setting has kept. IMS does not correct it by itself: check the return movements and the warehouse count, and book any missing units with a stock adjustment.
 
@@ -966,7 +995,7 @@ The check, the allocation release and the delete all run under a single lock on 
 
 With **returns in transit** switched on, a refund normally books its returned goods as *Stock in Transit* until they arrive. If the warehouse has **already restocked** that return (a Returns inbox arrival marked Restocked for the same order and product), the refund **adopts** it instead: it links to the arrival and creates no return expectation, no second stock-in and no transit entry for those units, so the goods are counted once. The order's activity log shows *refund_adopted_returns_inbox*. Adoption happens only when every returned product on the refund is fully covered by restocked arrivals that nothing else has claimed: units a return expectation already received, units an earlier refund restocked itself and units an earlier refund adopted (counted per arrival and quantity, so a partly used arrival offers only what is left) are not available. The quantity a refund needs is the quantity it would actually return: units that never shipped, and shipped units whose issued cost is unknown, are not counted. A partly covered refund behaves as before. Two refunds recorded at the same moment cannot both adopt one arrival.
 
-With returns in transit switched **off**, a refund adopts nothing when it is recorded (see the known limit under *A refund whose returned stock could not be booked*). In either setting, a refund whose stock is booked after it was saved can still adopt units restocked since it was recorded.
+With returns in transit switched **off**, a refund made in IMS adopts nothing when it is recorded (see the known limit under *A refund whose returned stock could not be booked*). A WooCommerce refund adopts an arrival in either setting. In either setting, a refund whose stock is booked after it was saved can still adopt units restocked since it was recorded.
 
 **Accounting.** IMS posts **no journal** for an adopting refund. The warehouse's restock may already have booked *Dr Inventory / Cr the stock-gain reason account*, and the refund books no COGS reversal of its own, so the margin needs a manual reclass. The refund raises **one owed-posting record** (exception inbox, *refund_adoption_reclass_journal*) naming the refund, the inbox rows and the quantities adopted, and the original shipped cost IMS can compute. Where the restock journalled a row that the refund adopted whole, post *Dr the restock's reason account / Cr COGS* at the original shipped cost. A row adopted only in part, or a mix of journalled and unjournalled rows, is marked **ADVISORY**: IMS cannot tell which units were journalled, so check the ledger first. Where IMS found no restock journal, the restock's own owed record carries the Inventory debit. **Never post Dr Inventory for this record.** Deleting the refund closes the record.
 

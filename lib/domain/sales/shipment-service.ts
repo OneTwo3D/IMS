@@ -21,6 +21,7 @@ import {
   lockStockLevels,
   validateAllocationIntegrity,
   validateCommittedShipmentCoverage,
+  trimUnshippedAllocationsForRefundTx,
 } from '@/lib/domain/sales/allocation-service'
 import {
   isStockMovementIdempotencyConflict,
@@ -419,6 +420,28 @@ async function validateActiveShipmentTotalsWithinOrder(
   }
 
   return null
+}
+
+/**
+ * The picked or packed shipments that hold units a refund has since removed: with the other committed shipments they carry more of
+ * a line than may still ship. Drafts are not counted: "Create Shipments" replaces them.
+ */
+export async function findShipmentsHoldingMoreThanRemains(client: ShipmentServiceClient, orderId: string): Promise<Set<string>> {
+  const quantities = await loadOrderLeafQuantities(client, orderId)
+  const committed = await client.shipmentLine.findMany({
+    where: { shipment: { orderId, status: { in: ['PICKING', 'PACKED'] } } },
+    select: { shipmentId: true, lineId: true, productId: true, qty: true },
+  })
+  const planned = new Map<string, Prisma.Decimal>()
+  for (const line of committed) {
+    const key = `${line.lineId}|${line.productId}`
+    planned.set(key, (planned.get(key) ?? new Prisma.Decimal(0)).add(toDecimal(line.qty)))
+  }
+  return new Set(committed.filter((line) => {
+    const key = `${line.lineId}|${line.productId}`
+    return (quantities.refundedByLeaf.get(key)?.gt(0) ?? false)
+      && planned.get(key)!.gt(shippableLeafQty(quantities, key).add(SHIPMENT_QTY_EPSILON_DECIMAL))
+  }).map((line) => line.shipmentId))
 }
 
 /** One order line that has shipped less than it was ordered, net of refunds. */
@@ -883,6 +906,11 @@ export type ReopenShipmentForRepackResult =
       trackingNumber: string | null
       shippingService: string | null
       lineCount: number
+      /**
+       * Set when the order already has a dispatched shipment: the cancelled units' reservation was released in this same
+       * transaction, so the caller must NOT re-allocate (it would be refused). "Create Shipments" rebuilds what is still owed.
+       */
+      released?: { syncProductIds: string[]; retiredTrackingNumbers: string[] }
     }
 
 /**
@@ -1012,16 +1040,26 @@ export async function reopenShipmentForRepack(
       select: { id: true, status: true },
     })
     const unreopenable = siblings.filter((sibling) => shipmentIsUnreopenableCommitment(String(sibling.status)))
-    if (unreopenable.length > 0) {
+    // A parcel that holds cancelled units can neither be dispatched nor re-allocated beside a dispatched one. It goes back to a
+    // draft and the cancelled units are released here, in place of the re-allocation.
+    const releaseInstead = unreopenable.length > 0 && (await findShipmentsHoldingMoreThanRemains(tx, shipment.orderId)).has(shipmentId)
+    if (unreopenable.length > 0 && !releaseInstead) {
       return {
         success: false as const,
         code: 'UNREOPENABLE_SIBLING' as const,
         orderId: shipment.orderId,
         orderRef,
         error: `Order ${orderRef} has ${unreopenable.length} dispatched shipment(s), which cannot be reopened. `
-          + 'Reopening this one would leave it a draft that stock could never be re-allocated to — the '
-          + 're-allocation is refused while any shipment on the order is not a draft. Nothing was changed. '
-          + 'Reconcile the outstanding refund reservation against the dispatched shipment instead (o3d-339).',
+          + 'This one holds nothing that a refund removed, so it can be dispatched as it is. Nothing was changed.',
+      }
+    }
+
+    // The release below re-files the posted allocation records. A refund that has not finished its accounting still has to read
+    // them, so it must finish first.
+    if (releaseInstead && await tx.salesOrderRefund.count({ where: { orderId: shipment.orderId, deletedAt: null, accountingRetryRequired: true } }) > 0) {
+      return {
+        success: false as const,
+        error: `A refund on order ${orderRef} still has accounting to finish. Use "Retry Accounting" on the order, then reopen this parcel. Nothing was changed.`,
       }
     }
 
@@ -1057,8 +1095,23 @@ export async function reopenShipmentForRepack(
         },
       },
     })
+    let released: { syncProductIds: string[]; retiredTrackingNumbers: string[] } | undefined
+    if (releaseInstead) {
+      const trimmed = await trimUnshippedAllocationsForRefundTx(tx, {
+        orderId: shipment.orderId,
+        noDemand: false,
+        userId: audit.userId ?? null,
+        cause: 'reopening a parcel that holds refunded units',
+        refileRecords: true,
+      })
+      released = {
+        syncProductIds: trimmed.syncProductIds,
+        retiredTrackingNumbers: trimmed.retiredPendingShipments.flatMap((row) => (row.trackingNumber ? [row.trackingNumber] : [])),
+      }
+    }
     return {
       success: true as const,
+      ...(released ? { released } : {}),
       orderId: shipment.orderId,
       orderRef,
       previousStatus,

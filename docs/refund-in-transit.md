@@ -177,9 +177,15 @@ shipped/ordered ratio for that line only.
 A refund made in IMS with **no return warehouse**, that is not a chargeback and adopted no returns-inbox arrival, brought
 nothing back, so it books **unshipped** units first (up to what no committed shipment covers), then shipped ones. Its
 Unearned Revenue is reversed, and its Allocated Inventory is relieved as far as a cost basis exists for units that will
-never ship: a backordered or unallocated unit is still booked as unshipped, with no Allocated relief. Every other refund
-(a return warehouse, even one that ended with nothing to return; an adopted arrival; a storefront refund; a chargeback)
-books **shipped** units first, as before.
+never ship: a backordered or unallocated unit is still booked as unshipped, with no Allocated relief.
+
+A **storefront** refund (not a chargeback) books **undispatched** units first too, except the units a logged return
+covers. The split is made when the refund is recorded, stored on the refund line (`booked_unshipped_qty`) and never
+worked out again. Its returned units are only the rest, with or without a return warehouse, and it adopts an already
+restocked arrival whether returns in transit is on or off.
+
+Every other refund (made in IMS with a return warehouse, even one that ended with nothing to return; an adopted arrival
+on an IMS refund; a chargeback) books **shipped** units first, as before.
 
 **The cost pins after a refund.** An allocation row's pins are every unit Group A2 debited for it that has not been
 reversed. Units shipped, or relieved by a refund, stay in the pins and are netted when read, by the row id their shipment

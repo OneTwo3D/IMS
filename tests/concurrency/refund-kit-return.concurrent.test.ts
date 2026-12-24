@@ -639,15 +639,20 @@ for (const all of [true, false]) {
   })
 }
 
-// Units the warehouse restocked BEFORE the refund was recorded: the refund decided about them then. With returns in transit off it restocks
-// its own units all the same (the documented double count), and nothing is held or refused afterwards.
+// Units the warehouse restocked BEFORE the refund was recorded: the refund decided about them then. A shop refund adopts them
+// (returns in transit off too), so where they cover everything it returns, no second stock-in is booked; where they cover only
+// part, it books its own units all the same, and nothing is held or refused afterwards.
 for (const full of [false, true]) {
   for (const path of ['first attempt', 'retry'] as const) {
-    test(`${full ? 'every unit' : 'one unit'} restocked before the refund does not hold its ${path}: booked as without that arrival, order not blocked`, { skip }, async () => {
+    // With full cover the refund adopts when it is recorded, so there is no stock-in left to fail and retry.
+    const title = full
+      ? `every unit restocked before the refund is adopted (${path} variant): no second stock-in, order not blocked`
+      : `one unit restocked before the refund does not hold its ${path}: booked as without that arrival, order not blocked`
+    test(title, { skip }, async () => {
       await withOrder({}, async (s) => {
         await arrive(s, s.c1, full ? 3 : 1)
         if (full) await arrive(s, s.c2, 6)
-        if (path === 'retry') {
+        if (path === 'retry' && !full) {
           const refundId = await s.refundFailingStaging([kitItem(s, KITS)])
           const retried = await retryOf(s, refundId)
           assert.equal(retried.success, true, retried.success ? '' : retried.error)
@@ -658,8 +663,8 @@ for (const full of [false, true]) {
           await s.db.salesOrderRefund.update({ where: { id: result.createdRefund.id }, data: { accountingRetryRequired: false } })
           await s.refund([kitItem(s, 1)])
         }
-        assert.deepEqual((await arrivedOnly(s)).map(([moved]) => moved), full ? [6, 12] : [4, 6])
-        assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refund: { orderId: s.orderId } } }), 0)
+        assert.deepEqual((await arrivedOnly(s)).map(([moved]) => moved), full ? [3, 6] : [4, 6])
+        assert.equal(await s.db.salesOrderRefundInboxAdoption.count({ where: { refund: { orderId: s.orderId } } }), full ? 4 : 0)
       })
     })
   }
@@ -781,7 +786,7 @@ test('the refund action says that the goods are not in stock when booking them f
       if (failing) await failingOnce(s, async () => { result = await act() })
       else result = await act()
       assert.equal(result.success, true, result.error)
-      assert.deepEqual(result.returnStock, { bookedUnits: failing ? 0 : 9, notBooked: failing })
+      assert.deepEqual(result.returnStock, { bookedUnits: failing ? 0 : 9, notBooked: failing, cancelledUnits: 0, returnedUnits: KITS, adoptedUnits: 0, unmatchedUnits: 0 })
       if (failing) assert.match(result.warning ?? '', /NOT in stock yet: use "Retry Accounting"/)
       await s.db.salesOrderLine.update({ where: { id: s.kitLineId }, data: { taxRateId: null } })
       await s.db.taxRate.delete({ where: { id: taxRate.id } })

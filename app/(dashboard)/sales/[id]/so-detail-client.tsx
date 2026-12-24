@@ -1218,6 +1218,7 @@ function ShipmentsPanel({
                     recoveryOutstanding: s.repackRecoveryOutstanding,
                     orderHasCommittedShipment: s.orderHasCommittedShipment,
                     orderHasUnreopenableCommitment: s.orderHasUnreopenableCommitment,
+                    holdsMoreThanRemains: s.holdsMoreThanRemains,
                   })
                   return (
                     <>

@@ -7,7 +7,7 @@ import { WORK_SLOT_OCCUPIED_WHERE } from '@/lib/domain/accounting/ledger-standin
 import type { PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
 import { buildInventoryAdjustmentJournal } from '@/lib/domain/inventory/stock-adjustment-apply'
 import { getAverageUnitCost, getHistoricalAverageUnitCost } from '@/lib/cost-layers'
-import { parseClearedLines } from '@/lib/domain/inventory/return-parcel-ledger'
+import { loadReturnParcelLedger, parseClearedLines } from '@/lib/domain/inventory/return-parcel-ledger'
 import type { RefundReturnRow } from '@/lib/domain/sales/refund-service'
 import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
 
@@ -211,6 +211,173 @@ export async function queueReturnRestockValueJournal(
 export type InboxAdoption = { inboxId: string; qty: number }
 
 /**
+ * Takes the units live refunds restocked themselves off the restocked rows the parcel ledger says they used, and returns the ones
+ * that stand on no parcel at all (charged oldest first by the caller).
+ *
+ * A booking on an OPEN parcel (or one closed without a restock) costs no restocked row anything. On a RESTOCKED row, the units the
+ * restock did not book (quantity less its movements) are already off what is free; only a booking beyond those is taken off. Those
+ * unbooked units also stand for bookings the ledger could not place (see `bookedByRefundCover`).
+ */
+async function chargeRefundRestockedUnits(
+  tx: Prisma.TransactionClient,
+  params: { orderId: string; productId: string; restocked: number; free: Array<{ id: string; free: number }> },
+): Promise<number> {
+  if (!(params.restocked > 0)) return 0
+  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [params.productId] })
+  const rows = await tx.wmsReturnsInbox.findMany({
+    where: { orderId: params.orderId, productId: params.productId, status: 'RESTOCKED' },
+    select: { id: true, qty: true },
+  })
+  const movements = new Map<string, number>()
+  for (const g of await tx.stockMovement.groupBy({
+    by: ['referenceId'],
+    where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: rows.map((r) => r.id) }, productId: params.productId },
+    _sum: { qty: true },
+  })) movements.set(g.referenceId ?? '', Number(g._sum.qty ?? 0))
+  let unplaced = params.restocked
+  for (const units of ledger.bookingsByParcel.values()) unplaced -= Number(units)
+  for (const row of rows) {
+    const placed = Number(ledger.bookingsByParcel.get(row.id) ?? 0)
+    const unbooked = Math.max(0, Number(row.qty ?? 0) - (movements.get(row.id) ?? 0))
+    unplaced -= Math.max(0, unbooked - placed)
+    const entry = params.free.find((candidate) => candidate.id === row.id)
+    if (entry) entry.free = Math.max(0, entry.free - Math.max(0, placed - unbooked))
+  }
+  return Math.max(0, unplaced)
+}
+
+/**
+ * The order's RESTOCKED returns-inbox rows of a product, each with the units it put into stock that nothing has claimed yet (see
+ * `findRestockedInboxesToAdopt`), oldest first. The caller holds the order row lock.
+ */
+async function loadFreeRestockedRows(
+  tx: Prisma.TransactionClient,
+  params: { orderId: string; productId: string; restockedSince?: Date },
+): Promise<Array<{ id: string; free: number }>> {
+  const { productId } = params
+  const inboxes = await tx.wmsReturnsInbox.findMany({
+    where: { orderId: params.orderId, productId, status: 'RESTOCKED', erasedAt: null },
+    select: { id: true, clearedLines: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  if (inboxes.length === 0) return []
+  const inboxIds = inboxes.map((i) => i.id)
+  const movementByInbox = new Map<string, number>()
+  for (const g of await tx.stockMovement.groupBy({
+    by: ['referenceId'],
+    where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds }, productId },
+    _sum: { qty: true },
+  })) movementByInbox.set(g.referenceId ?? '', Number(g._sum.qty ?? 0))
+  const adoptedByInbox = new Map<string, number>()
+  for (const g of await tx.salesOrderRefundInboxAdoption.groupBy({
+    by: ['inboxId'],
+    where: { inboxId: { in: inboxIds }, refund: { deletedAt: null } },
+    _sum: { qty: true },
+  })) adoptedByInbox.set(g.inboxId, Number(g._sum.qty ?? 0))
+  const free = inboxes.map((i) => ({ id: i.id, free: Math.max(0, (movementByInbox.get(i.id) ?? 0) - (adoptedByInbox.get(i.id) ?? 0)) }))
+
+  // Claims not tied to a row: expectation receipts, and units live refunds restocked themselves that the parcel ledger places nowhere,
+  // charged to the oldest rows first.
+  const receivedByExpectations = Number((await tx.returnExpectationLine.aggregate({
+    where: { productId, expectation: { orderId: params.orderId } },
+    _sum: { qtyReceived: true },
+  }))._sum.qtyReceived ?? 0)
+  const liveRefunds = await tx.salesOrderRefund.findMany({ where: { orderId: params.orderId, deletedAt: null }, select: { id: true } })
+  const restockedByRefunds = liveRefunds.length === 0 ? 0 : Number((await tx.stockMovement.aggregate({
+    where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: liveRefunds.map((r) => r.id) }, productId },
+    _sum: { qty: true },
+  }))._sum.qty ?? 0)
+  // Receipts are charged to the rows whose restock cleared them FIRST (their pin, `cleared_lines`: the same rows the parcel ledger holds for the document),
+  // so a refund can never adopt a parcel that is pinned to a document; only the receipts no pin accounts for (legacy rows) go to the oldest rows.
+  let pinnedTotal = 0
+  for (const row of free) {
+    const pinned = (parseClearedLines(inboxes.find((i) => i.id === row.id)?.clearedLines) ?? []).reduce((sum, pin) => sum + Number(pin.qty), 0)
+    const used = Math.min(row.free, pinned)
+    row.free -= used
+    pinnedTotal += pinned
+  }
+  // What a refund restocked itself is first the parcel the ledger gives it: an open parcel, or a restocked one. Only the rest is charged here.
+  const unplaced = await chargeRefundRestockedUnits(tx, { orderId: params.orderId, productId, restocked: restockedByRefunds, free })
+  let claims = Math.max(0, receivedByExpectations - pinnedTotal) + unplaced
+  for (const row of free) {
+    const used = Math.min(row.free, claims)
+    row.free -= used
+    claims -= used
+  }
+
+  // Offer only the rows restocked since then (the claims above are charged over every row first). Exact, not a race: the restock and the
+  // refund both hold the order row lock from before they write, and both stamp their row's time under it.
+  if (params.restockedSince) {
+    const late = new Set((await tx.stockMovement.findMany({
+      where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds }, productId, createdAt: { gte: params.restockedSince } },
+      select: { referenceId: true },
+    })).map((movement) => movement.referenceId))
+    for (const row of free) if (!late.has(row.id)) row.free = 0
+  }
+
+  return free
+}
+
+/** Statuses of a returns-inbox row that is logged and not yet restocked, and still stands for a refunded unit. */
+const OPEN_LOGGED_STATUSES = ['NEW', 'UNDER_REVIEW', 'QUARANTINED', 'REFUNDED_ONLY'] as const
+
+/**
+ * THE LOGGED RETURN UNITS OF AN ORDER THAT NO REFUND HAS USED, per component product: what a new shop refund may treat as goods
+ * that came back. Restocked rows count their unclaimed units (as adoption counts them). With `includeOpen` (a return warehouse
+ * is there to book them into), the units of open rows count too, as the parcel ledger still offers them. A row closed Refunded
+ * only is not claimed by refunds made after it was closed, so what such refunds have already returned is taken off here: a
+ * parcel is used once. The caller holds the order row lock.
+ */
+export async function loadFreeLoggedReturnUnits(
+  tx: Prisma.TransactionClient,
+  params: { orderId: string; productIds: readonly string[]; includeOpen: boolean },
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>()
+  for (const productId of new Set(params.productIds)) {
+    const restocked = await loadFreeRestockedRows(tx, { orderId: params.orderId, productId })
+    out.set(productId, restocked.reduce((sum, row) => sum + row.free, 0))
+  }
+  if (!params.includeOpen || out.size === 0) return out
+  const rows = await tx.wmsReturnsInbox.findMany({
+    where: { orderId: params.orderId, productId: { in: [...out.keys()] }, status: { in: [...OPEN_LOGGED_STATUSES] }, erasedAt: null },
+    select: { id: true, productId: true, status: true, firstClosedAt: true, resolvedAt: true },
+  })
+  if (rows.length === 0) return out
+  const ledger = await loadReturnParcelLedger(tx, { orderIds: [params.orderId], productIds: [...out.keys()] })
+  for (const productId of out.keys()) {
+    let open = 0
+    let closed = 0
+    let firstClosedAt: Date | null = null
+    for (const row of rows) {
+      if (row.productId !== productId) continue
+      const left = Number(ledger.parcelsLeft.get(row.id) ?? 0)
+      const closedAt = row.status === 'REFUNDED_ONLY' ? (row.firstClosedAt ?? row.resolvedAt) : null
+      if (!closedAt) { open += left; continue }
+      closed += left
+      if (firstClosedAt === null || closedAt < firstClosedAt) firstClosedAt = closedAt
+    }
+    if (closed > 0 && firstClosedAt) closed = Math.max(0, closed - await returnedByRefundsSince(tx, { orderId: params.orderId, productId, since: firstClosedAt }))
+    out.set(productId, (out.get(productId) ?? 0) + open + closed)
+  }
+  return out
+}
+
+/** Component units that live refunds made since `since` returned: booked into stock, or expected on a return document. */
+async function returnedByRefundsSince(tx: Prisma.TransactionClient, params: { orderId: string; productId: string; since: Date }): Promise<number> {
+  const ids = (await tx.salesOrderRefund.findMany({ where: { orderId: params.orderId, deletedAt: null, createdAt: { gte: params.since } }, select: { id: true } })).map((r) => r.id)
+  if (ids.length === 0) return 0
+  const booked = await tx.stockMovement.aggregate({
+    where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: ids }, productId: params.productId },
+    _sum: { qty: true },
+  })
+  const expected = await tx.returnExpectationLine.aggregate({
+    where: { productId: params.productId, expectation: { refundId: { in: ids } } },
+    _sum: { qty: true },
+  })
+  return Number(booked._sum.qty ?? 0) + Number(expected._sum.qty ?? 0)
+}
+
+/**
  * o3d-iil0b (owner decision 2026-11-18): A REFUND ADOPTS A RETURNS-INBOX ARRIVAL THAT IS ALREADY RESTOCKED for the same order and product.
  *
  * The warehouse booked the return first (inbox status RESTOCKED, a RETURN_INBOUND movement valued and journalled Dr Inventory / Cr the
@@ -220,6 +387,7 @@ export type InboxAdoption = { inboxId: string; qty: number }
  * WHAT IS LEFT TO ADOPT, per product: the units the order's RESTOCKED inbox rows put into stock, LESS EVERY EXISTING CLAIM ON THEM:
  *   - units the order's return expectations already received (an arrival matched to an expectation is that expectation's, not free),
  *   - units live refunds on the order already restocked themselves (the legacy restock-at-once refund's RETURN_INBOUND movements),
+ *     taken off the parcel the ledger gives them (see `chargeRefundRestockedUnits`),
  *   - units earlier live refunds already adopted, counted PER INBOX ROW (`sales_order_refund_inbox_adoptions`, so a row consumed in full is never adopted again
  *     and a partly consumed row offers only what is left). A soft-deleted refund's adoptions release their units.
  * Claims that are not tied to a row are charged against the oldest rows first, so what remains is a conservative, never an optimistic, figure.
@@ -243,62 +411,8 @@ export async function findRestockedInboxesToAdopt(
   await lockSalesOrder(tx, params.orderId)
   const adoptions = new Map<string, number>()
   for (const [productId, qty] of wanted) {
-    const inboxes = await tx.wmsReturnsInbox.findMany({
-      where: { orderId: params.orderId, productId, status: 'RESTOCKED', erasedAt: null },
-      select: { id: true, clearedLines: true },
-      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    })
-    if (inboxes.length === 0) return null
-    const inboxIds = inboxes.map((i) => i.id)
-    const movementByInbox = new Map<string, number>()
-    for (const g of await tx.stockMovement.groupBy({
-      by: ['referenceId'],
-      where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds }, productId },
-      _sum: { qty: true },
-    })) movementByInbox.set(g.referenceId ?? '', Number(g._sum.qty ?? 0))
-    const adoptedByInbox = new Map<string, number>()
-    for (const g of await tx.salesOrderRefundInboxAdoption.groupBy({
-      by: ['inboxId'],
-      where: { inboxId: { in: inboxIds }, refund: { deletedAt: null } },
-      _sum: { qty: true },
-    })) adoptedByInbox.set(g.inboxId, Number(g._sum.qty ?? 0))
-    const free = inboxes.map((i) => ({ id: i.id, free: Math.max(0, (movementByInbox.get(i.id) ?? 0) - (adoptedByInbox.get(i.id) ?? 0)) }))
-
-    // Claims not tied to a row: expectation receipts and units live refunds restocked themselves, charged to the oldest rows first.
-    const receivedByExpectations = Number((await tx.returnExpectationLine.aggregate({
-      where: { productId, expectation: { orderId: params.orderId } },
-      _sum: { qtyReceived: true },
-    }))._sum.qtyReceived ?? 0)
-    const liveRefunds = await tx.salesOrderRefund.findMany({ where: { orderId: params.orderId, deletedAt: null }, select: { id: true } })
-    const restockedByRefunds = liveRefunds.length === 0 ? 0 : Number((await tx.stockMovement.aggregate({
-      where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: { in: liveRefunds.map((r) => r.id) }, productId },
-      _sum: { qty: true },
-    }))._sum.qty ?? 0)
-    // Receipts are charged to the rows whose restock cleared them FIRST (their pin, `cleared_lines`: the same rows the parcel ledger holds for the document),
-    // so a refund can never adopt a parcel that is pinned to a document; only the receipts no pin accounts for (legacy rows) go to the oldest rows.
-    let pinnedTotal = 0
-    for (const row of free) {
-      const pinned = (parseClearedLines(inboxes.find((i) => i.id === row.id)?.clearedLines) ?? []).reduce((sum, pin) => sum + Number(pin.qty), 0)
-      const used = Math.min(row.free, pinned)
-      row.free -= used
-      pinnedTotal += pinned
-    }
-    let claims = Math.max(0, receivedByExpectations - pinnedTotal) + Math.max(0, restockedByRefunds)
-    for (const row of free) {
-      const used = Math.min(row.free, claims)
-      row.free -= used
-      claims -= used
-    }
-
-    // Offer only the rows restocked since then (the claims above are charged over every row first). Exact, not a race: the restock and the
-    // refund both hold the order row lock from before they write, and both stamp their row's time under it.
-    if (params.restockedSince) {
-      const late = new Set((await tx.stockMovement.findMany({
-        where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds }, productId, createdAt: { gte: params.restockedSince } },
-        select: { referenceId: true },
-      })).map((movement) => movement.referenceId))
-      for (const row of free) if (!late.has(row.id)) row.free = 0
-    }
+    const free = await loadFreeRestockedRows(tx, { orderId: params.orderId, productId, restockedSince: params.restockedSince })
+    if (free.length === 0) return null
 
     let need = qty
     for (const row of free) {
