@@ -273,7 +273,7 @@ const CALCURATES_SILENT = ({ code, detail }: QuoteTraceEntry) =>
  * The options the form lists after a quote, and the choice. Where the quote does not say what a source offers (it failed or was not asked, or
  * nothing has to be shipped), the source's earlier options and a choice of one of them stay: the next good answer settles it.
  */
-export function afterQuote(form: BasketFormState, before: Quote['shippingOptions'], quote: Quote) {
+export function afterQuote<T extends { id: string; source: string }>(form: BasketFormState, before: T[], quote: Quote) {
   const live = form.providers === 'live'
   const step4 = quote.trace.filter((entry) => entry.step === 4)
   const notJudged = step4.some((entry) => entry.code === 'shipping_not_needed') ||
@@ -284,7 +284,7 @@ export function afterQuote(form: BasketFormState, before: Quote['shippingOptions
   }
   // Typed rows are listed by the form itself; free shipping and Calcurates' options are chosen by their own ids.
   const listed = quote.shippingOptions.filter((option) => option.source === 'free_shipping' || live)
-  const offered = [...listed, ...before.filter((option) => silent[option.source] && !listed.some((now) => now.id === option.id))]
+  const offered = [...listed, ...before.filter((option) => silent[option.source === 'free_shipping' ? 'free_shipping' : 'provider'] && !listed.some((now) => now.id === option.id))]
   const kept = silent[isFreeId(form.shippingOptionId) ? 'free_shipping' : 'provider']
   return { offered, settle: (current: BasketFormState) => (kept ? { form: current, dropped: false } : settleChoice(current, offered)) }
 }
