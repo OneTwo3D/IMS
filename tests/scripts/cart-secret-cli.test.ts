@@ -56,7 +56,7 @@ test('stores either key encrypted, with an audit entry that names who, why and t
 })
 
 test('an empty value or one with a space inside is refused and nothing is written', async () => {
-  for (const input of ['', '\n', '   \n', 'two words', 'a\tb', 'first\nsecond', 'x'.repeat(2001)]) {
+  for (const input of ['', '\n', '   \n', 'two words', 'a\tb', 'first\nsecond', 'x'.repeat(2001), 'key\u0007bell', 'key\u201dquote', 'key\u00e9', 'key\u007f']) {
     const s = setup(input)
     assert.equal(await s.run(), 3, JSON.stringify(input.slice(0, 20)))
     assert.deepEqual([s.settings.size, s.audits.length], [0, 0])

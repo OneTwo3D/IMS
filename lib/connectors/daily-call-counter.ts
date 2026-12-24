@@ -20,6 +20,7 @@ export const CART_ROWS = {
 export type CounterPrefix = typeof CART_ROWS.shippingCalls | typeof CART_ROWS.dutyCalls | typeof CART_ROWS.dutyLiveCalls
 
 const KEPT_DAYS = 7
+const KEPT_CACHE_DAYS = 2 // an answer is usable for one day
 const dayOf = (date: Date): string => date.toISOString().slice(0, 10)
 /** A count or a budget as stored: a whole number, else null. */
 export const wholeNumber = (value: string): number | null => (/^\d{1,9}$/.test(value) ? Number(value) : null)
@@ -27,19 +28,25 @@ export const wholeNumber = (value: string): number | null => (/^\d{1,9}$/.test(v
 type SettingClient = Pick<Prisma.TransactionClient, 'setting'>
 
 /**
- * Removes the engine's rows that are more than 7 days old: a counter by the date in its name, a cached duty answer by when it was written. The
- * prefixes are compared here, not only in the query: `_` in a LIKE pattern matches any character.
+ * Removes the engine's old rows: a counter more than 7 days old by the date in its name, a cached duty answer more than 2 days after it was
+ * written (repeated in the delete, so that one written again in between stays). The prefixes are compared here, not only in the query: `_` in a
+ * LIKE pattern matches any character.
  */
 export async function pruneCartRows(client: SettingClient, now: Date): Promise<void> {
   const prefixes: string[] = Object.values(CART_ROWS)
-  const cutoff = new Date(now.getTime() - KEPT_DAYS * 86_400_000)
+  const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000)
+  const [oldestDay, cacheCutoff] = [dayOf(daysAgo(KEPT_DAYS)), daysAgo(KEPT_CACHE_DAYS)]
   const rows = await client.setting.findMany({ where: { OR: prefixes.map((startsWith) => ({ key: { startsWith } })) }, select: { key: true, updatedAt: true } })
-  const old = rows.filter(({ key, updatedAt }) => {
+  const counters: string[] = []
+  const answers: string[] = []
+  for (const { key, updatedAt } of rows) {
     const prefix = prefixes.find((candidate) => key.startsWith(candidate))
-    if (prefix === undefined) return false
-    return prefix === CART_ROWS.dutyCache ? updatedAt < cutoff : key.slice(prefix.length) < dayOf(cutoff)
-  })
-  if (old.length > 0) await client.setting.deleteMany({ where: { key: { in: old.map((row) => row.key) } } })
+    if (prefix === undefined) continue
+    if (prefix === CART_ROWS.dutyCache) { if (updatedAt < cacheCutoff) answers.push(key) }
+    else if (key.slice(prefix.length) < oldestDay) counters.push(key)
+  }
+  if (counters.length + answers.length === 0) return
+  await client.setting.deleteMany({ where: { OR: [{ key: { in: counters } }, { key: { in: answers }, updatedAt: { lt: cacheCutoff } }] } })
 }
 
 /** Runs `work` on the day's counter of `prefix`, one caller at a time. `lockTimeoutMs`: a caller with a time limit does not wait for the lock past it. */

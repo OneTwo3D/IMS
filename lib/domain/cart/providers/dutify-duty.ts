@@ -10,12 +10,17 @@
  * read as 0. The combined totals are not read. All five 0 is an answer of its own (`none`).
  *
  * PAID ONCE A DAY: an answer is kept for 24 hours under a key of what can change it, as the plugin's (`consignmentKey`), in this instance and in
- * the settings table. Two equal requests made at the same moment can both go out; that is accepted.
+ * the settings table. Two equal requests made at the same moment can both go out; that is accepted. AN INSTANCE LIVES FOR ONE QUOTE OR ONE RUN:
+ * what it remembers never expires, so it must not be kept for the life of a process.
+ *
+ * Our own stored reads and writes are waited for 1 second each: a read that hangs is a miss (the default, for the timeout setting), and a write
+ * that hangs does not hold an answer that is paid for.
  */
 
 import { createHash } from 'node:crypto'
 
 import { CART_ROWS, pruneCartRows } from '@/lib/connectors/daily-call-counter'
+import { atMost } from '@/lib/connectors/deadline'
 import { fetchDutifyQuote, type DutifyDeps, type DutifyResult } from '@/lib/connectors/dutify/landed-cost-client'
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
@@ -28,6 +33,7 @@ const DEFAULT_TIMEOUT_MS = 8000
 const MIN_TIMEOUT_MS = 1000
 const MAX_TIMEOUT_MS = 30_000
 const KEPT_MS = 86_400_000
+const STORE_LIMIT_MS = 1000
 /** Changed whenever the key or the stored answer changes meaning, so that older answers are asked again. */
 const KEY_VERSION = 1
 const DESCRIPTION = 'IMS cart engine'
@@ -39,6 +45,7 @@ export type DutifyProviderDeps = {
   cache?: DutyCache
   timeoutMs?: () => Promise<number>
   now?: () => Date
+  storeLimitMs?: number
 }
 
 const number = (value: string): number => toDecimal(value).toNumber()
@@ -50,7 +57,7 @@ export function buildDutifyPayload(req: DutyRequest): unknown {
     certificate_of_origin: req.preferentialRates,
     unit_price: number(line.unitPrice),
     quantity: line.quantity,
-    product_title: line.title.trim() || `Product ${line.key}`, // never without one: a line with no HS code is classified from it
+    product_title: sentTitle(line),
     external_id: line.key,
     ...(line.hsCode !== null && { product_classification_hs: line.hsCode }),
     ...(line.hsCode !== null && line.hsCountry !== null && { product_classification_hs_country_code: line.hsCountry }),
@@ -74,10 +81,13 @@ export function buildDutifyPayload(req: DutyRequest): unknown {
 
 const fourPlaces = (value: string) => toDecimal(value).toFixed(4)
 
-/** What a line is to the answer: not its key, and its title only where there is no HS code to classify by. */
+/** Never without a title: a line with no HS code is classified from it. */
+const sentTitle = (line: Line) => line.title.trim() || `Product ${line.key}`
+
+/** What a line is to the answer: not its key, and its title, as sent, only where there is no HS code to classify by. */
 const lineKey = (line: Line) => JSON.stringify([
   line.hsCode, line.hsCountry, line.originCountry, fourPlaces(line.unitPrice), line.quantity, line.weightKg === null ? '' : fourPlaces(line.weightKg),
-  line.hsCode === null ? line.title.replace(/\s+/g, ' ').trim().toLowerCase() : '',
+  line.hsCode === null ? sentTitle(line).replace(/\s+/g, ' ').toLowerCase() : '',
 ])
 
 /**
@@ -160,6 +170,10 @@ function storedAnswer(text: string, now: Date): DutyQuote | null {
   }
 }
 
+/** A kept answer is judged like a fresh one: in the currency asked, and one that priced nothing holds no amount. */
+const fits = (quote: DutyQuote, asked: string) => quote.currency === asked &&
+  (quote.state !== 'none' || [...AMOUNTS.map((key) => quote[key]), quote.unionHandling ?? '0'].every((amount) => toDecimal(amount).isZero()))
+
 export const storedDutyCache: DutyCache = {
   async read(hash, now) {
     const { db } = await import('@/lib/db')
@@ -195,14 +209,15 @@ const failed = (code: string) => {
 export function dutifyDutyProvider(options: { useDailyBudget: boolean }, deps: DutifyProviderDeps = {}): DutyProvider {
   const answered = new Map<string, Promise<ProviderResult<DutyQuote>>>()
   const cache = () => deps.cache ?? storedDutyCache
+  const bounded = <T>(work: Promise<T>) => atMost(work, deps.storeLimitMs ?? STORE_LIMIT_MS)
 
   async function ask(req: DutyRequest, hash: string): Promise<ProviderResult<DutyQuote>> {
     const now = (deps.now ?? (() => new Date()))()
-    const kept = await cache().read(hash, now).catch(() => null)
-    if (kept) return { ok: true, value: kept }
+    const kept = await bounded(cache().read(hash, now)).catch(() => null)
+    if (kept && fits(kept, req.currency)) return { ok: true, value: kept }
     let answer: DutifyResult
     try {
-      const timeoutMs = await (deps.timeoutMs ?? storedTimeoutMs)()
+      const timeoutMs = await bounded((deps.timeoutMs ?? storedTimeoutMs)()).catch(() => DEFAULT_TIMEOUT_MS)
       answer = await (deps.quote ?? fetchDutifyQuote)(buildDutifyPayload(req), { timeoutMs, useDailyBudget: options.useDailyBudget })
     } catch {
       return failed('dutify_network')
@@ -210,7 +225,7 @@ export function dutifyDutyProvider(options: { useDailyBudget: boolean }, deps: D
     if (!answer.ok) return failed(answer.code)
     const value = readAnswer(answer.attributes, answer.included, req.currency)
     if (!value) return failed('dutify_unreadable')
-    await cache().write(hash, value, now).catch(() => console.warn('[dutify] cache_write_failed'))
+    await bounded(cache().write(hash, value, now)).catch(() => console.warn('[dutify] cache_write_failed'))
     return { ok: true, value }
   }
 

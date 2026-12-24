@@ -10,6 +10,7 @@
  */
 
 import { CART_ROWS, takeBudgetedCall } from '@/lib/connectors/daily-call-counter'
+import { startDeadline } from '@/lib/connectors/deadline'
 import { connectorFetch } from '@/lib/security/connector-fetch'
 
 export const CALCURATES_DEFAULT_BASE_URL = 'https://api.calcurates.com'
@@ -61,15 +62,8 @@ export async function fetchCalcuratesRates(
   options: { timeoutMs: number; useDailyBudget: boolean },
   deps: CalcuratesDeps = {},
 ): Promise<CalcuratesRatesResult> {
-  // Our own timer: AbortSignal.timeout does not keep the process alive while a settings read hangs.
-  const deadline = new AbortController()
-  const endsAt = Date.now() + options.timeoutMs
-  const timer = setTimeout(() => deadline.abort(), options.timeoutMs)
-  const { signal } = deadline
-  const expired = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true }))
-  expired.catch(() => {})
-  const within = <T>(work: Promise<T>): Promise<T> => Promise.race([work, expired])
-  const late = () => signal.aborted || Date.now() >= endsAt
+  const deadline = startDeadline(options.timeoutMs)
+  const { signal, within, late } = deadline
   const timedOut = { ok: false, code: 'timeout' } as const
 
   try {
@@ -89,7 +83,7 @@ export async function fetchCalcuratesRates(
       try {
         // The lock is given a little longer than we wait, so that our timer decides.
         const take = deps.takeCall ?? ((ms: number) => takeDailyCall(new Date(), ms))
-        if (!(await within(take(Math.max(0, endsAt - Date.now()) + 100)))) return { ok: false, code: 'budget_spent' }
+        if (!(await within(take(deadline.left() + 100)))) return { ok: false, code: 'budget_spent' }
       } catch {
         return late() ? timedOut : { ok: false, code: 'budget_spent' } // uncounted is not sent
       }
@@ -118,6 +112,6 @@ export async function fetchCalcuratesRates(
       return signal.aborted ? timedOut : { ok: false, code: 'unreachable' }
     }
   } finally {
-    clearTimeout(timer)
+    deadline.stop()
   }
 }

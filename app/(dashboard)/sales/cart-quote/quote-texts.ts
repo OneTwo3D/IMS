@@ -35,7 +35,7 @@ const TRACE: Record<string, string> = {
   recorded_discounts: 'Discounts taken from a past order',
   recorded_discounts_missing: 'A past order holds no discount for a line',
   threshold_rate_missing: 'No exchange rate for the currency of the EU or Norway threshold',
-  export_duty_settings_missing: 'The duty settings for this destination are missing',
+  export_duty_settings_missing: 'The duty settings for this destination are missing or cannot be read',
   shipping_not_needed: 'Nothing has to be shipped',
   shipping_provider_not_gathered: 'No shipping price was asked for',
   shipping_provider_unreadable: 'The shipping answer cannot be read',
@@ -61,7 +61,7 @@ const TRACE: Record<string, string> = {
   duty_not_gathered: 'No duty quote was asked for',
   duty_regime_unpriced: 'The duty rules of this destination cannot be priced',
   duty_setting_unusable: 'A duty setting cannot be used',
-  duty_settings_not_gathered: 'The duty settings are missing',
+  duty_settings_not_gathered: 'The duty settings are missing or cannot be read',
   fee_settings_not_gathered: 'The fee settings are missing',
   pricing_instant_unreadable: 'The pricing time cannot be read',
   fee_rate_missing: 'An exchange rate for a fee is missing',
@@ -134,7 +134,7 @@ export function silentSources(trace: QuoteTraceEntry[]): string[] {
     if (code === 'provider_failed' && detail.provider === 'balances') return ["The shop's store-credit balances did not answer."]
     if (code === 'free_shipping_unreadable') return ['The free shipping setting of this system was not read, so it is not known whether free shipping is offered.']
     if (code === 'threshold_rate_missing') return [`There is no exchange rate for ${detail.currency ?? 'the currency'}, which the import threshold of this destination is judged in.`]
-    if (code === 'export_duty_settings_missing') return ['The duty settings for exports are missing, so the delivery terms of this destination are not known.']
+    if (code === 'export_duty_settings_missing') return ['The duty settings for exports are missing or cannot be read, so the delivery terms of this destination are not known.']
     return []
   })
   return [...new Set(sentences)]

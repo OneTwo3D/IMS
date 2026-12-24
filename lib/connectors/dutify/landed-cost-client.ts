@@ -7,9 +7,14 @@
  *
  * A budgeted call (the comparison run, a staff test quote) is refused once the day's budget is used. Live checkout has its own counter and no
  * cut-off: the call that takes a UTC day past the alert level tells the administrators, once; a notification that fails is not sent again that day.
+ *
+ * The alert can be missed for a day, which is accepted: the count is committed before the level is read, so where that read fails, or the count's
+ * own limit of 1 second passes (also a count that finishes after it), the one call that equals level + 1 raises nothing and `count_failed` is
+ * logged although it was counted. A level lowered below the day's count raises none either; one raised later that day raises a second.
  */
 
 import { CART_ROWS, countCall, takeBudgetedCall, wholeNumber } from '@/lib/connectors/daily-call-counter'
+import { atMost, startDeadline } from '@/lib/connectors/deadline'
 import { connectorFetch } from '@/lib/security/connector-fetch'
 
 const URL_BASE = 'https://dutify.com/api/v1/landed_cost_calculator'
@@ -70,13 +75,6 @@ async function answerOf(res: Response): Promise<DutifyResult> {
   }
 }
 
-/** `work`, or a rejection after `ms`. What `work` does later, a rejection too, is ignored. */
-function atMost<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const slow = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('slow')), ms) })
-  return Promise.race([work, slow]).finally(() => clearTimeout(timer))
-}
-
 /** `timeoutMs` is the limit of the whole call: the key, the wait for the count, the request and its answer. */
 export async function fetchDutifyQuote(
   payload: unknown,
@@ -88,16 +86,9 @@ export async function fetchDutifyQuote(
   // The answer is asked for in the currency of the amounts sent.
   if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)) return { ok: false, code: 'dutify_bad_request' }
 
-  // Our own timer: AbortSignal.timeout does not keep the process alive while a settings read hangs.
-  const deadline = new AbortController()
-  const endsAt = Date.now() + options.timeoutMs
-  const timer = setTimeout(() => deadline.abort(), options.timeoutMs)
-  const { signal } = deadline
-  const expired = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true }))
-  expired.catch(() => {})
-  const within = <T>(work: Promise<T>): Promise<T> => Promise.race([work, expired])
-  const late = () => signal.aborted || Date.now() >= endsAt
-  const left = () => Math.max(0, endsAt - Date.now()) + 100 // a lock is given a little longer than we wait, so that our timer decides
+  const deadline = startDeadline(options.timeoutMs)
+  const { signal, within, late } = deadline
+  const left = () => deadline.left() + 100 // a lock is given a little longer than we wait, so that our timer decides
   const timedOut = { ok: false, code: 'timeout' } as const
 
   try {
@@ -120,7 +111,7 @@ export async function fetchDutifyQuote(
     } else {
       try {
         // Never more than half of what is left, so that a slow counter leaves time for the request.
-        const limit = Math.min(LIVE_COUNT_LIMIT_MS, Math.ceil((endsAt - Date.now()) / 2))
+        const limit = Math.min(LIVE_COUNT_LIMIT_MS, Math.ceil(deadline.left() / 2))
         const { count, level } = await within(atMost((deps.countLive ?? storedLiveCount)(limit), limit))
         // Exactly one call of a day is given this count, so the notification goes once.
         if (count === level + 1) {
@@ -157,6 +148,6 @@ export async function fetchDutifyQuote(
     if (alerting) await within(alerting).catch(() => {})
     return result
   } finally {
-    clearTimeout(timer)
+    deadline.stop()
   }
 }

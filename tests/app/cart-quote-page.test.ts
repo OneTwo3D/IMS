@@ -19,10 +19,12 @@ mock.module('next/link', {
 })
 let engineReadFails = false
 let dutyStored = false
+let dutyUnreadable = false
 mock.module('@/lib/domain/cart/settings', {
   namedExports: {
     isCartEngineEnabled: async () => { if (engineReadFails) throw new Error('setting read failed'); return engineOn },
     isDutyConfigStored: async () => dutyStored,
+    readDutyConfig: async () => { if (dutyUnreadable) throw new Error('cart_duty_transport_mode is not a transport mode'); return {} },
   },
 })
 mock.module('@/lib/db', { namedExports: { db: { taxRate: { findMany: async () => [{ id: 't', name: 'GB VAT' }] } } } })
@@ -458,11 +460,25 @@ test('a fee that may be owed and is not listed has a "not known" row', async () 
   assert.doesNotMatch(await resultView(complete), row)
 })
 
+test('the page names everything Dutify is told, and says when the stored duty settings cannot be read', async () => {
+  engineOn = true
+  authorized = true
+  dutyStored = false
+  assert.match(render(await (await page())()), /the goods, their value, the shipping price and the destination country and state to Dutify/)
+  dutyStored = true
+  dutyUnreadable = true
+  const html = render(await (await page())())
+  assert.match(html, /stored duty settings cannot be read/i)
+  assert.doesNotMatch(html, /duty is worked out with the stored duty settings/i)
+  dutyStored = false
+  dutyUnreadable = false
+})
+
 test('the threshold, export duty and free shipping failures have sentences, also on a complete quote', async () => {
   const { silentSources } = await texts()
   const said = (step: number, code: string, detail: object = {}) => silentSources([{ step: step as 4, code, detail: detail as never }]).join(' ')
   assert.match(said(5, 'threshold_rate_missing', { currency: 'EUR' }), /no exchange rate for EUR/i)
-  assert.match(said(5, 'export_duty_settings_missing'), /duty settings/i)
+  assert.match(said(5, 'export_duty_settings_missing'), /duty settings.*cannot be read/i)
   assert.match(said(4, 'free_shipping_unreadable', { why: 'unreadable' }), /free shipping setting/i)
   const html = await resultView({ ...complete, trace: [{ step: 2, code: 'rule_unsupported', detail: { ruleId: '*', why: 'rules_unreadable' } }] })
   assert.match(html, new RegExp(escaped("The shop's discount rules did not answer")))

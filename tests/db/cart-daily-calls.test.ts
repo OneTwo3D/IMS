@@ -49,16 +49,15 @@ test('the daily call counters of the cart engine', { skip }, async (t) => {
     assert.equal(await count('cart_duty_calls:2031-04-20'), '1')
   })
 
-  await t.test('rows of the engine older than 7 days go, and no other row does', async () => {
+  await t.test('counters older than 7 days and kept answers older than 2 days go, and no other row does', async () => {
     await clear()
-    const old = new Date(NOW.getTime() - 8 * 86_400_000)
-    const recent = new Date(NOW.getTime() - 6 * 86_400_000)
-    const gone = ['cart_duty_cache:old', 'cart_duty_calls:2031-04-12', 'cart_duty_live_calls:2031-04-12', 'cart_shipping_calls:2031-04-12']
+    const gone = ['cart_duty_cache:old', 'cart_duty_cache:threedays', 'cart_duty_calls:2031-04-12', 'cart_duty_live_calls:2031-04-12', 'cart_shipping_calls:2031-04-12']
     const kept = [
       'cart_duty_cache:recent', 'cart_duty_calls:2031-04-13', 'cart_duty_live_calls:2031-04-13', 'cart_shipping_calls:2031-04-13',
       'cart_duty_daily_call_budget', 'cart_duty_cacheXold', 'cartXduty_cache:old', 'zz_cart_duty_cache:old',
     ]
-    for (const key of [...gone, ...kept]) await db.setting.create({ data: { key, value: '1', updatedAt: key.endsWith(':recent') ? recent : old } })
+    const ageDays = (key: string) => (key.endsWith(':recent') ? 1 : key.endsWith(':threedays') ? 3 : 8)
+    for (const key of [...gone, ...kept]) await db.setting.create({ data: { key, value: '1', updatedAt: new Date(NOW.getTime() - ageDays(key) * 86_400_000) } })
     await db.$transaction((tx) => pruneCartRows(tx, NOW))
     const left = (await db.setting.findMany({ where: mine, select: { key: true } })).map((row) => row.key)
     assert.deepEqual(left.sort(), [...kept].sort())

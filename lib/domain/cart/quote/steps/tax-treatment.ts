@@ -22,6 +22,9 @@ import { virtualLines } from '../virtual'
  * decimals: `goodsNet` less the virtual lines, which are never shipped (`virtual_lines_not_in_customs_value`). The shop's thresholds may count them;
  * how they do was not read. A missing rate or missing duty settings leave the treatment out, with a reason; neither is guessed. An export of virtual
  * goods only needs no duty settings. A country that is no known code is `no_address`.
+ *
+ * A basket of vouchers only (nothing is shipped and every line is ZERO) crosses no border: no threshold is judged and no threshold rate needed. The
+ * scheme is the destination's below the threshold (`eu_ioss`, `voec`, else `export`), without delivery terms.
  */
 
 const UK_VAT_AREA = ['GB', 'IM']
@@ -81,6 +84,11 @@ export const applyTaxTreatment: QuoteStep = (state, input, facts) => {
     trace.push({ step: 5, code: 'business_id_not_accepted', detail: { state: facts.businessId?.state ?? 'not_gathered' } })
   }
   const threshold = eu ? EUR : destination === 'NO' ? NOK : null
+  const zero = new Set((facts.products ?? []).filter((product) => product.taxCategory === 'ZERO').map((product) => product.productId))
+  if (state.shippingNotNeeded && state.lines.every((line) => zero.has(line.productId))) {
+    noteVirtual()
+    return treated({ scheme: eu ? 'eu_ioss' : threshold ? 'voec' : 'export', deliveryTerms: null })
+  }
   if (!threshold) return exported()
 
   const rate = thresholdRate(facts.thresholdFx, threshold.currency)

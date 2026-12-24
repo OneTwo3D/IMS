@@ -72,7 +72,8 @@ export async function runCartSecretCli(options: CartSecretCliOptions = {}): Prom
   let db = options.db
   try {
     const secret = (await (options.readInput ?? readStdin)()).trim()
-    if (!secret || secret.length > VALUE_MAX || /\s/.test(secret)) return refuse('The value on standard input is empty, too long or holds white space. Nothing was written.')
+    // Printable ASCII only: the key is sent in a header.
+    if (!/^[\x21-\x7e]+$/.test(secret) || secret.length > VALUE_MAX) return refuse('The value on standard input is empty, too long or holds white space or another character that is not printable ASCII. Nothing was written.')
     db ??= (await import('@/lib/db')).db as unknown as CliDb
     const stored = serializeSettingValue(key, secret)
     await db.$transaction(async (tx) => {

@@ -5,6 +5,10 @@ import test from 'node:test'
 
 import { fetchDutifyQuote, type DutifyResult } from '../../../lib/connectors/dutify/landed-cost-client'
 import { buildDutifyPayload, dutifyDutyProvider, type DutyCache } from '../../../lib/domain/cart/providers/dutify-duty'
+import { runSteps } from '../../../lib/domain/cart/quote/compute-quote'
+import { buildDutyRequest } from '../../../lib/domain/cart/quote/steps/duty-fees'
+import { applyTaxTreatment } from '../../../lib/domain/cart/quote/steps/tax-treatment'
+import type { QuoteFacts, QuoteInput } from '../../../lib/domain/cart/quote/types'
 import type { DutyQuote, DutyRequest } from '../../../lib/domain/cart/providers/types'
 
 /** The duty provider: the payload the shop's duty plugin builds, the answer read strictly, one paid request per consignment and day. */
@@ -73,6 +77,79 @@ test('what is not known is sent as unknown or left out, and nothing personal is 
   assert.deepEqual(data.line_items[0], { origin_country_code: null, certificate_of_origin: true, unit_price: 194.19, quantity: 1, product_title: 'Product ref-eu-1', external_id: 'ref-eu-1' })
   assert.equal(data.line_items[1]!.product_classification_hs_country_code, 'GB')
   assert.deepEqual(Object.keys(data).sort(), ['description', 'export_country_code', 'import_country_code', 'import_state_code', 'import_type', 'input_currency_code', 'line_items', 'mode_of_transport'])
+})
+
+test('every field of every line is one of the list, and nothing of the customer or the address reaches the body', () => {
+  const who = { name: 'Zebedee Quillfeather', line1: '17 Marmalade Passage', city: 'Little Snoring', postcode: 'QX9 7ZZ', company: 'Quillfeather Widgets', vat: 'DE811222333', eori: 'DE1234567890123', code: 'secret-code-77' }
+  const address = { country: 'CH', line1: who.line1, line2: who.name, city: who.city, postcode: who.postcode, company: who.company }
+  const input: QuoteInput = {
+    lines: [{ productId: 'p1', quantity: 2 }, { productId: 'p2', quantity: 1 }], customer: { kind: 'customer', customerId: who.name }, customerType: 'business',
+    vatNumber: who.vat, eori: who.eori, shipTo: address, billTo: address, currency: 'GBP', codes: [who.code], shippingOptionId: 'A', pricedAt: '2026-12-01T10:00:00.000Z',
+  }
+  const product = (productId: string) => ({
+    productId, sku: `SKU-${productId}`, name: `Item ${productId}`, type: 'SIMPLE', lifecycleStatus: 'ACTIVE', sellable: true, salesPriceBase: '10.00', salePriceBase: null,
+    salesPriceTaxInclusive: false, taxCategory: 'STANDARD' as const, parentProductId: null, categoryIds: [], categoryIdsWithAncestors: [], brandIds: [], hsCodes: ['8477.80'],
+    countryOfOrigin: 'CN', weightKg: '0.2', oversellAllowed: false, lengthCm: null, widthCm: null, heightCm: null, shippingClass: null, originCodes: null, isBackorder: false, virtual: null,
+  })
+  const facts: QuoteFacts = {
+    baseCurrency: 'GBP', products: [product('p1'), product('p2')], rules: { ok: true, rules: [] }, coupons: [{ index: 0, state: 'not_found' }], taxRates: [],
+    fx: { ok: true, rate: '1', surchargePercent: '0', asOf: '2026-12-01T10:00:00.000Z' }, freeShipping: { ok: true, methods: [] },
+    shipping: { ok: true, value: [{ id: 'A', label: 'A', courierKey: null, net: '10.00', dutiesIncluded: false, source: 'provider' }] },
+    dutyConfig: { ddpCountries: ['CH'], includeHandling: true, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' },
+  }
+  const duty = buildDutyRequest(runSteps(input, facts, applyTaxTreatment), input, facts)
+  assert.ok(duty, 'a request is made')
+  const body = buildDutifyPayload(duty) as { data: Record<string, unknown> & { line_items: Record<string, unknown>[] } }
+  const allowed = ['certificate_of_origin', 'external_id', 'measurements', 'origin_country_code', 'product_classification_hs', 'product_classification_hs_country_code', 'product_title', 'quantity', 'unit_price']
+  assert.equal(body.data.line_items.length, 2)
+  for (const sent of body.data.line_items) for (const key of Object.keys(sent)) assert.ok(allowed.includes(key), key)
+  assert.deepEqual(Object.keys(body.data).filter((key) => !['description', 'export_country_code', 'import_country_code', 'import_state_code', 'import_type', 'input_currency_code', 'line_items', 'mode_of_transport', 'shipping_cost'].includes(key)), [])
+  const text = JSON.stringify(body)
+  for (const [name, value] of Object.entries(who)) assert.ok(!text.includes(value), name)
+})
+
+test('two products with a blank title and no HS code are not one consignment', async () => {
+  const s = setup()
+  await s.ask(request({ lines: [line({ key: 'a', hsCode: null, title: ' ' })] }))
+  await s.ask(request({ lines: [line({ key: 'b', hsCode: null, title: '' })] }))
+  assert.equal(s.sent.length, 2)
+})
+
+test('a stored answer in another currency, or one that priced nothing and holds amounts, is asked again', async () => {
+  const good: DutyQuote = { state: 'usable', duty: '1.00', salesTax: '2.00', additional: '0.00', excise: '0.00', handling: '0.00', currency: 'EUR', unionHandling: '0.00' }
+  const zero: DutyQuote = { ...good, state: 'none', duty: '0.00', salesTax: '0.00' }
+  for (const kept of [{ ...good, currency: 'USD' }, { ...good, state: 'none' as const }, { ...zero, unionHandling: '1.00' }]) {
+    const s = setup()
+    s.deps.cache = { read: async () => kept, write: async () => {} }
+    assert.equal((await s.ask()).ok, true)
+    assert.equal(s.sent.length, 1, JSON.stringify(kept))
+  }
+  for (const kept of [good, zero]) {
+    const s = setup()
+    s.deps.cache = { read: async () => kept, write: async () => {} }
+    assert.deepEqual(await s.ask(), { ok: true, value: kept })
+    assert.equal(s.sent.length, 0)
+  }
+})
+
+test('a cache or a timeout setting that hangs does not hold the quote', async () => {
+  const hang = () => new Promise<never>(() => {})
+  const soon = <T,>(work: Promise<T>) => Promise.race([work, new Promise<'held'>((resolve) => setTimeout(() => resolve('held'), 500).unref())])
+  const keep = setInterval(() => {}, 50)
+  try {
+    for (const part of ['read', 'write', 'timeout'] as const) {
+      const s = setup()
+      if (part === 'read') s.deps.cache = { ...s.deps.cache, read: hang }
+      if (part === 'write') s.deps.cache = { ...s.deps.cache, write: hang }
+      if (part === 'timeout') s.deps.timeoutMs = hang
+      const result = await soon(dutifyDutyProvider({ useDailyBudget: true }, { ...s.deps, storeLimitMs: 20 }).quote(request()))
+      assert.ok(result !== 'held' && result.ok, `${part}: ${JSON.stringify(result)}`)
+      assert.equal(s.sent.length, 1, part)
+      if (part === 'timeout') assert.equal((s.sent[0]!.options as { timeoutMs: number }).timeoutMs, 8000)
+    }
+  } finally {
+    clearInterval(keep)
+  }
 })
 
 test('reads the five totals', async () => {
@@ -162,6 +239,16 @@ test('the order of the lines makes no difference; everything that can change the
   ]
   for (const variant of variants) await s.ask(request({ lines: [a, b], ...variant }))
   assert.equal(s.sent.length, 1 + variants.length)
+})
+
+test('the currency is part of the key: one instance does not serve another currency what it remembers', async () => {
+  const s = setup()
+  const provider = dutifyDutyProvider({ useDailyBudget: true }, s.deps)
+  assert.equal((await provider.quote(request())).ok, true)
+  s.state.result = answer({ currency_code: 'USD' })
+  const american = await provider.quote(request({ currency: 'USD' }))
+  assert.ok(american.ok && american.value.currency === 'USD', JSON.stringify(american))
+  assert.equal(s.sent.length, 2)
 })
 
 test('shipping is left out of the key for the United States only, and titles count only without a code', async () => {

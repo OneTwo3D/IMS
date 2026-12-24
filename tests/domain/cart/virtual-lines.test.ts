@@ -93,6 +93,27 @@ test('a basket of virtual lines only has no duty, no fees, no duty question and 
   }
 })
 
+test('a basket of vouchers only needs no threshold rate and gets its scheme from the destination, without delivery terms', () => {
+  for (const [country, currency, scheme] of [['DE', 'EUR', 'eu_ioss'], ['MC', 'EUR', 'eu_ioss'], ['NO', 'NOK', 'voec'], ['US', 'USD', 'export'], ['CH', 'GBP', 'export']] as const) {
+    const basket = { products: [card('V', '9000.00')], country, currency, facts: { thresholdFx: undefined, taxRates: RATES } }
+    const result = quote(basket)
+    assert.deepEqual(result.reasons, [], country)
+    const t = result.treatment!
+    assert.deepEqual([t.scheme, t.deliveryTerms, t.thresholdCurrency, t.intrinsicValue, t.convertedValue], [scheme, null, null, null, null], country)
+    assert.deepEqual(result.fees, [], country)
+    assert.deepEqual(taxed(result), [[scheme === 'export' ? null : 'ZERO-GB', '0']], country) // an export names no rate
+  }
+})
+
+test('virtual goods that are no vouchers, and a voucher beside a refused line, still need the threshold rate', () => {
+  const download = quote({ products: [product('A', '10.00', { virtual: true })], facts: { thresholdFx: undefined } })
+  assert.deepEqual(download.reasons, ['no_exchange_rate'])
+  const both = quote({ products: [card('V', '10.00'), product('A', '10.00', { virtual: true })], facts: { thresholdFx: undefined } })
+  assert.deepEqual(both.reasons, ['no_exchange_rate'])
+  const refused = quote({ products: [card('V', '10.00')], facts: { thresholdFx: undefined }, input: { lines: [{ productId: 'V', quantity: 1 }, { productId: 'gone', quantity: 1 }] } })
+  assert.deepEqual(refused.reasons, ['product_unavailable', 'no_exchange_rate'])
+})
+
 // --- Vouchers: virtual and ZERO ---
 
 const taxed = (result: ReturnType<typeof quote>) => result.lines.map((l) => [l.taxRateId, l.taxRate])
