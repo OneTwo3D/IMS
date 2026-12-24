@@ -44,6 +44,7 @@ import {
   REVERSAL_STAGING_STAGED,
   reversalRecordVerdict,
 } from '@/lib/domain/sales/refund-reversal-record'
+import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import { refundWouldExceedOrderTotal } from '@/lib/domain/sales/o2c-guards'
 import { REFUND_PARK_MANUAL_RESOLUTION_HINT } from '@/lib/domain/sales/refund-manual-resolution'
 import { findGrossOverPaidBalance, findOverAllocatedRefundTarget, invalidQuantityRefusal, nonSaleRowRefusal, overAllocatedRefundTargetMessage, publicRefundLineRefusal } from '@/lib/domain/sales/refund-target-balances'
@@ -584,7 +585,8 @@ export type CreateSalesOrderRefundResult =
     }
 
 export type RetrySalesOrderRefundAccountingResult =
-  | { success: false; error: string }
+  /** `notWaiting`: there was nothing for this run to do (gone, discharged, or no longer waiting). */
+  | { success: false; error: string; notWaiting?: true }
   | {
       success: true
       orderId: string
@@ -4746,7 +4748,8 @@ function formatRefundAccountingError(error: unknown): string {
 }
 
 function accountingWarningMessage(error: unknown): string {
-  return `Refund was created, but accounting reversal staging failed: ${formatRefundAccountingError(error)}`
+  const detail = formatRefundAccountingError(error).trim().replace(/\.$/, '')
+  return `Refund was created, but accounting reversal staging failed: ${detail}. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -7554,6 +7557,11 @@ export async function retrySalesOrderRefundAccounting(
      * different figure from the refund it settles.
      */
     creditNotePostingEnabled?: boolean
+    /**
+     * The automatic retry: act only on a refund that is still WAITING (findWaitingRefund's test), decided here under the
+     * order lock, so it can never re-queue one that a concurrent run has staged (a held credit note included).
+     */
+    onlyIfWaiting?: boolean
   },
 ): Promise<RetrySalesOrderRefundAccountingResult> {
   try {
@@ -7643,9 +7651,12 @@ export async function retrySalesOrderRefundAccounting(
         },
       })
       // SOFT DELETE: a deleted refund is closed; a retry would re-stage its credit note and journals.
-      if (!refund || refund.deletedAt) return { success: false, error: 'Refund not found' }
+      if (!refund || refund.deletedAt) return { success: false, error: 'Refund not found', notWaiting: true }
       if (!refund.accountingRetryRequired) {
-        return { success: false, error: 'No failed refund accounting action is pending for this refund' }
+        return { success: false, error: 'No failed refund accounting action is pending for this refund', notWaiting: true }
+      }
+      if (input.onlyIfWaiting && !isWaitingRefund(refund)) {
+        return { success: false, error: 'This refund is no longer waiting for its accounting', notWaiting: true }
       }
 
       // -------------------------------------------------------------------------------------------

@@ -65,6 +65,8 @@ type AllocResult = {
   syncProductIds?: string[]
   /** o3d-6ab: the under-lock status was no longer allocation-eligible; nothing was written. */
   skipped?: boolean
+  /** A refund of the order still owes its accounting: nothing was written. */
+  waitingForRefund?: boolean
 }
 
 export type ReallocationSweepResult = {
@@ -398,6 +400,8 @@ export async function sweepUnallocatedProcessingOrders(
       for (const pid of res.syncProductIds ?? []) syncProductIds.add(pid)
       if (res.success && (res.allocationCount ?? 0) > 0) {
         result.allocated += 1
+      } else if (res.waitingForRefund) {
+        // A refund of the order still owes its accounting: its reservations wait. Neither done nor failed.
       } else if (res.skipped) {
         // The order left the eligible set between selection and the lock. Nothing was written. It is
         // not an error and not lost: the sweep is cyclic, so if it becomes eligible again while still

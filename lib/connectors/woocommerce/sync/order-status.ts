@@ -279,7 +279,7 @@ export async function advanceReleasedOrder(orderId: string, orderNumber: string 
   try {
     const [{ autoAllocateOrder }, { INTERNAL_ACTION_BYPASS }] = await Promise.all([import('@/app/actions/allocation'), import('@/lib/internal-action-bypass')])
     const allocation = await autoAllocateOrder(orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
-    if (!allocation.success && allocation.error !== 'No stock available for allocation') {
+    if (!allocation.success && !allocation.waitingForRefund && allocation.error !== 'No stock available for allocation') {
       await logActivity({
         entityType: 'SALES_ORDER', entityId: orderId, action: 'status_sync_allocate_after_payment_failed', tag: 'sync', level: 'WARNING', resolveUser: false,
         description: `Order #${orderNumber ?? orderId} was released by the store but allocating it again failed (${allocation.error ?? 'unknown'}); the reallocation sweep will retry.`,

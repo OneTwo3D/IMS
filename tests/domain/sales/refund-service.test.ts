@@ -5202,7 +5202,7 @@ test('createSalesOrderRefund rejects restocking a refund line with no shipped so
 
   assert.deepEqual(result, {
     success: false,
-    error: 'Cannot restock product product-2 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line.',
+    error: 'Cannot restock product product-2 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
   })
   assert.equal(state.refunds.length, 0)
   assert.equal(state.refundLines.length, 0)
@@ -5247,7 +5247,7 @@ test('createSalesOrderRefund unwraps transaction-wrapped return source errors', 
 
   assert.deepEqual(result, {
     success: false,
-    error: 'Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line.',
+    error: 'Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
   })
   assert.equal(state.refunds.length, 0)
   assert.equal(state.refundLines.length, 0)
@@ -6239,7 +6239,7 @@ test('retrySalesOrderRefundAccounting does not restock allocation-only refund ro
   assert.equal(result.success, false)
   assert.equal(
     result.success ? '' : result.error,
-    'Refund was created, but accounting reversal staging failed: Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line.',
+    'Refund was created, but accounting reversal staging failed: Cannot restock product product-1 for refund: no shipment line exists on the original order. Process as cash-only or refund a shipped line. The refunded units stay reserved until this is finished. IMS retries by itself every 15 minutes.',
   )
   assert.equal(state.movements.length, 0)
   assert.equal(state.stockLevels.length, 0)

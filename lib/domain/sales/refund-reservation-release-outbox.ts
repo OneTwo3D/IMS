@@ -38,6 +38,7 @@ import {
   type IntegrationOutboxClient,
   type IntegrationOutboxRow,
 } from '@/lib/domain/integrations/outbox'
+import { isWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
 import {
   SalesRefundReservationReleaseOutboxPayloadSchema,
   SalesRefundUnmatchedWarningOutboxPayloadSchema,
@@ -59,7 +60,7 @@ export type OutboxStatusPredicate = { in: string[] } | { not: string }
 
 /** o3d-2k5r r4: the READ half — what "is a repack recovery still outstanding?" needs. */
 export type OutstandingReleaseReadClient = {
-  salesOrderRefund: { findMany(args: unknown): Promise<Array<{ id: string }>> }
+  salesOrderRefund: { findMany(args: unknown): Promise<Array<{ id: string } & Parameters<typeof isWaitingRefund>[0]>> }
   integrationOutbox: {
     count(args: unknown): Promise<number>
     /** Optional so narrow fakes keep working; the real client always has it. */
@@ -332,7 +333,12 @@ async function countRefundReservationReleasesAt(
 ): Promise<number> {
   const client = options.client ?? (db as unknown as OutstandingReleaseReadClient)
   // Includes soft-deleted refunds on purpose: the release job of a deleted refund is resolved here, not left running.
-  const refunds = await client.salesOrderRefund.findMany({ where: { orderId }, select: { id: true } })
+  // A WAITING refund's row is not counted: its release is meant to wait for the retry, which runs it. It is no repack
+  // recovery (nothing to press) and it must not stop a first dispatch, after which the retry still ends at zero.
+  const refunds = (await client.salesOrderRefund.findMany({
+    where: { orderId },
+    select: { id: true, deletedAt: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true },
+  })).filter((refund) => !isWaitingRefund(refund))
   if (refunds.length === 0) return 0
   const idempotencyKeys = refunds.map((refund) => buildOutboxIdempotencyKey(
     REFUND_RESERVATION_RELEASE_OUTBOX_CONNECTOR,
@@ -462,6 +468,19 @@ export async function resolveRefundReservationReleaseOutbox(
   return count
 }
 
+/** Whether this refund's release was scheduled and has not happened yet (a dead-lettered row included). */
+export async function isRefundReservationReleaseOwed(refundId: string): Promise<boolean> {
+  const count = await db.integrationOutbox.count({
+    where: {
+      connector: REFUND_RESERVATION_RELEASE_OUTBOX_CONNECTOR,
+      operation: REFUND_RESERVATION_RELEASE_OUTBOX_OPERATION,
+      idempotencyKey: buildOutboxIdempotencyKey(REFUND_RESERVATION_RELEASE_OUTBOX_CONNECTOR, REFUND_RESERVATION_RELEASE_OUTBOX_OPERATION, refundId),
+      status: UNFINISHED_RELEASE_STATUS_PREDICATE,
+    },
+  })
+  return count > 0
+}
+
 /** The subset of autoAllocateOrder's result the drain classifies on. */
 export type ReleaseAllocationResult = {
   success: boolean
@@ -474,6 +493,8 @@ export type ReleaseAllocationResult = {
   // Set true ONLY when the allocation transaction committed (reservedQty reconciled). A pre-transaction bail
   // (no eligible warehouse) leaves it false — that is NOT a completed release and must retry (Codex review r3).
   committed?: boolean
+  // A refund of the order is still waiting for its accounting: nothing was written. The job is held, not failed.
+  waitingForRefund?: boolean
 }
 
 export type RefundWarningParams = { orderId: string; refundId: string; refundOrderRef?: string }
@@ -621,7 +642,11 @@ export async function writeRefundWarningOnce(
   return 'written'
 }
 
-export type ProcessRefundReservationReleaseResult = { claimed: number; succeeded: number; failed: number }
+/** `held`: jobs whose release waits for a refund's accounting (not failures; they spend no attempt). */
+export type ProcessRefundReservationReleaseResult = { claimed: number; succeeded: number; failed: number; held?: number }
+
+/** How long a held release job waits before the drain offers it again. A successful retry releases at once, without it. */
+const WAITING_REFUND_HOLD_MS = 15 * 60_000
 
 /**
  * Drain pending reservation-release backstop jobs. Each job re-runs allocation for
@@ -676,6 +701,21 @@ async function processOneRefundReservationReleaseJob(
     // dead-letter visibly (Codex review r3/r4).
     if (allocation.committed === true) {
       result.succeeded++
+      return
+    }
+    if (allocation.waitingForRefund === true) {
+      // Waiting is not a failed attempt: the row must not dead-letter however long the accounting takes.
+      await deps.markRetry({
+        id: job.id,
+        workerId: REFUND_RESERVATION_RELEASE_OUTBOX_WORKER,
+        lockedAt,
+        error: new Error('waiting for a refund\'s accounting to finish; the reservation is released after that'),
+        attemptsBeforeFailure: job.attempts,
+        maxAttempts: DEFAULT_INTEGRATION_OUTBOX_MAX_ATTEMPTS,
+        heldWithoutAttempt: true,
+        retryDelayMs: WAITING_REFUND_HOLD_MS,
+      })
+      result.held = (result.held ?? 0) + 1
       return
     }
     if (allocation.refused === true) {

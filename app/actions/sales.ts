@@ -4314,33 +4314,7 @@ export async function createRefund(
     // demand; refuseIfShipmentsExist stops the rebuild once any shipment exists (the
     // shipment build caps shippable qty net of refunds) and trimUnshippedWhenShipmentsExist gives the refunded units' unshipped reservation back instead. Limited to PROCESSING/ALLOCATED
     // so a refund can't promote a DRAFT/PENDING_PAYMENT order to ALLOCATED.
-    await releaseReservationsAfterRefund(
-      { orderId, refundId: refundResult.createdRefund?.id, eligible: refundResult.releaseEligible === true },
-      {
-        // The dynamic import lives INSIDE the guarded closure so a module-load/eval rejection is
-        // caught by releaseReservationsAfterRefund rather than bubbling to createRefund's outer
-        // catch, which would report success:false for an ALREADY-COMMITTED refund.
-        allocate: async (id) => {
-          const { autoAllocateOrder } = await import('./allocation')
-          const { resolveRefundReservationReleaseOutbox } = await import('@/lib/domain/sales/refund-reservation-release-outbox')
-          return autoAllocateOrder(id, {
-            internalBypassToken: INTERNAL_ACTION_BYPASS,
-            refuseIfShipmentsExist: true,
-            // Once a shipment exists the order is not rebuilt; the refunded units' UNSHIPPED reservation is given back
-            // instead (shipped rows, shipments and their cost records untouched).
-            trimUnshippedWhenShipmentsExist: true,
-            // o3d-67y (Codex r11): resolve the durable backstop ATOMICALLY with the reservation mutations. The
-            // committed allocation and the outbox SUCCEEDED write share one transaction, so a crash cannot leave
-            // the row pending for a redundant, non-idempotent re-allocation. Runs on the committed path only; a
-            // refuse/bail leaves the row PENDING for the drain to retry.
-            onReconciledInTx: async (tx) => {
-              await resolveRefundReservationReleaseOutbox(refundResult.createdRefund.id, { client: tx })
-            },
-          })
-        },
-        log: logActivity,
-      },
-    )
+    await releaseRefundReservations(orderId, refundResult.createdRefund?.id, refundResult.releaseEligible === true)
 
     // THE EXCHANGE'S FOLLOW-UPS (after the commit): reserve stock for the replacement lines (the allocator also gives back the returned units' reservation in the same pass) and push the storefront stock of every product it touched.
     // A reservation that does not complete leaves the replacement on backorder, which is reported (never silent) and picked up by the reallocation sweep; the exchange itself is committed.
@@ -4352,7 +4326,8 @@ export async function createRefund(
         try {
           const { autoAllocateOrder } = await import('./allocation')
           const allocation = await autoAllocateOrder(orderId, { refuseIfCommittedShipmentsExist: true })
-          if (!allocation.success) exchangeWarnings.push(`stock was NOT reserved for the replacement items (${allocation.error ?? 'no stock was available'}); they wait for stock`)
+          if (allocation.waitingForRefund) exchangeWarnings.push('the replacement items are not reserved yet: this waits for the refund\'s accounting, which IMS retries by itself every 15 minutes')
+          else if (!allocation.success) exchangeWarnings.push(`stock was NOT reserved for the replacement items (${allocation.error ?? 'no stock was available'}); they wait for stock`)
           else if ((allocation.unallocatedQty ?? 0) > 0) exchangeWarnings.push(`${allocation.unallocatedQty} replacement unit(s) could not be reserved and are on backorder`)
           syncProductIds = [...new Set([...syncProductIds, ...(allocation.syncProductIds ?? [])])]
         } catch (allocationError) {
@@ -5174,10 +5149,59 @@ function parseEnabledAt(value: string | null): Date | null {
   return Number.isFinite(at.getTime()) ? at : null
 }
 
+/**
+ * The post-commit reservation release of a refund, run at creation and again by the retry that finishes a waiting refund.
+ * Never throws (releaseReservationsAfterRefund records what did not happen). Not an export: a plain helper of a 'use server' module stays private.
+ */
+async function releaseRefundReservations(orderId: string, refundId: string | undefined, eligible: boolean): Promise<void> {
+  await releaseReservationsAfterRefund(
+    { orderId, refundId, eligible },
+    {
+      // The dynamic import lives INSIDE the guarded closure so a module-load/eval rejection is
+      // caught by releaseReservationsAfterRefund rather than bubbling to createRefund's outer
+      // catch, which would report success:false for an ALREADY-COMMITTED refund.
+      allocate: async (id) => {
+        const { autoAllocateOrder } = await import('./allocation')
+        const { resolveRefundReservationReleaseOutbox } = await import('@/lib/domain/sales/refund-reservation-release-outbox')
+        return autoAllocateOrder(id, {
+          internalBypassToken: INTERNAL_ACTION_BYPASS,
+          refuseIfShipmentsExist: true,
+          // Once a shipment exists the order is not rebuilt; the refunded units' UNSHIPPED reservation is given back
+          // instead (shipped rows, shipments and their cost records untouched).
+          trimUnshippedWhenShipmentsExist: true,
+          // o3d-67y (Codex r11): resolve the durable backstop ATOMICALLY with the reservation mutations. The
+          // committed allocation and the outbox SUCCEEDED write share one transaction, so a crash cannot leave
+          // the row pending for a redundant, non-idempotent re-allocation. Runs on the committed path only; a
+          // refuse/bail leaves the row PENDING for the drain to retry.
+          onReconciledInTx: async (tx) => {
+            if (refundId) await resolveRefundReservationReleaseOutbox(refundId, { client: tx })
+          },
+        })
+      },
+      log: logActivity,
+    },
+  )
+}
+
+/**
+ * Retry Accounting. The order page's button (permission `sales.refund`), and the release job's automatic retry of
+ * waiting refunds, which proves itself with the unforgeable internal token and passes `automatic`: it then only
+ * stages a refund that is still waiting (never re-queues one already staged, e.g. with a held credit note), and logs
+ * a refusal only when its text is not the one already stored on the refund.
+ */
 export async function retryRefundAccounting(
   refundId: string,
-): Promise<{ success: boolean; error?: string }> {
-  await requirePermission('sales.refund')
+  options?: { internalBypassToken?: symbol; automatic?: { previousWarning: string | null } },
+): Promise<{ success: boolean; error?: string; skipped?: true }> {
+  const internal = options?.internalBypassToken === INTERNAL_ACTION_BYPASS
+  if (!internal) await requirePermission('sales.refund')
+  const automatic = internal ? options?.automatic ?? null : null
+  /** A refusal of the automatic retry: kept on the refund, and logged only when its text changed. */
+  const storeAutomaticRefusal = async (error: string): Promise<boolean> => {
+    if (!automatic) return true
+    await db.salesOrderRefund.updateMany({ where: { id: refundId, deletedAt: null, accountingRetryRequired: true }, data: { accountingWarning: error } })
+    return error !== automatic.previousWarning
+  }
 
   try {
     const accountingSettings = await getAccountingSettings()
@@ -5195,8 +5219,12 @@ export async function retryRefundAccounting(
       // both questions — will one post at all, and is the identity each line snapshotted still worth
       // the VAT the money bore — against the tax table as it stands now.
       creditNotePostingEnabled,
+      ...(automatic ? { onlyIfWaiting: true } : {}),
     })
     if (!result.success) {
+      // Somebody else got there first: nothing to report.
+      if (result.notWaiting) return { success: false, error: result.error, skipped: true }
+      if (!await storeAutomaticRefusal(result.error)) return { success: false, error: result.error }
       const auditContext = await loadRefundAuditContext(refundId)
       await logActivity({
         entityType: 'SALES_ORDER',
@@ -5232,6 +5260,7 @@ export async function retryRefundAccounting(
     // hand-off settled as "will never exist".
     const discharge = await clearRefundAccountingRetryState(result.refundId, handOffSettlement)
     if (!discharge.discharged) {
+      if (!await storeAutomaticRefusal(discharge.reason)) return { success: false, error: discharge.reason }
       await logActivity({
         entityType: 'SALES_ORDER',
         entityId: result.orderId,
@@ -5290,6 +5319,16 @@ export async function retryRefundAccounting(
       },
     })
 
+    // THE RELEASE THAT WAITED. Only where creation would have released: its durable backstop row, written in the refund's
+    // own transaction when (and only when) that test passed, is still unfinished (dead-lettered included). A release that
+    // does not complete here never fails the retry: the row stays for the release job.
+    try {
+      const { isRefundReservationReleaseOwed } = await import('@/lib/domain/sales/refund-reservation-release-outbox')
+      await releaseRefundReservations(result.orderId, refundId, await isRefundReservationReleaseOwed(refundId))
+    } catch (releaseError) {
+      console.error('[refund] the reservation release after a retry could not run', releaseError)
+    }
+
     revalidatePath('/sales')
     revalidatePath(`/sales/${result.orderId}`)
     return { success: true }
@@ -5302,6 +5341,7 @@ export async function retryRefundAccounting(
         accountingWarning: String(e),
       },
     }).catch(() => undefined)
+    if (automatic && String(e) === automatic.previousWarning) return { success: false, error: String(e) }
     const erasedOrder = await refundOrderIsErasedOrUnknown(auditContext?.orderId ?? null)
     await logActivity({
       entityType: 'SALES_ORDER',

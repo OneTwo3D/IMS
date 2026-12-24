@@ -163,6 +163,8 @@ export async function allocateBackordersForProducts(
       if (res.success && (res.allocationCount ?? 0) > 0 && !res.unchanged) {
         result.allocated += 1
         result.orderIds.push(order.id)
+      } else if (res.waitingForRefund) {
+        // A refund of the order still owes its accounting: its reservations wait. Neither done nor failed.
       } else if (res.skipped) {
         skippedOrders.push({ orderId: order.id, orderRef, status: res.skippedStatus ?? null })
         // The order left the eligible set between selection and the lock. Nothing was written, so

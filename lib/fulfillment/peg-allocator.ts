@@ -69,6 +69,8 @@ export async function allocatePeggedOrdersForProducts(
         capPeggedLines: true,
         logOnlyIfChanged: true,
       })
+      // A refund of the order still owes its accounting: its reservations wait. Neither done nor failed.
+      if (res.waitingForRefund) continue
       if (res.skipped) result.skipped += 1
       else if (res.success && (res.allocationCount ?? 0) > 0 && !res.unchanged) {
         result.allocated += 1

@@ -95,6 +95,8 @@ import { buildAllocationDebitUnstageUpdate, parseAllocationDebitPasses, sumAlloc
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { destinationAndOperationForSyncType, xeroProducerSeamVerdict } from '@/lib/domain/accounting/xero-producer-seam'
 import { withScannerActivity } from '@/lib/mobile/principal'
+import { findWaitingRefund } from '@/lib/domain/sales/refund-staging-pending'
+import { WAITING_REFUND_RESERVATIONS_REFUSAL } from '@/lib/domain/sales/waiting-refund-text'
 
 export const ALLOCATION_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 
@@ -244,6 +246,9 @@ export type AllocateSalesOrderResult = {
   // o3d-67y: true when refuseIfShipmentsExist declined because a shipment exists — the
   // reservation was deliberately left untouched (not a failure, not a reconciliation).
   refused?: boolean
+  // A refund of this order is still waiting for its accounting (findWaitingRefund): nothing was written. Not `refused`,
+  // which means a shipment exists; `error` carries the operator text for the buttons and the callers that roll back.
+  waitingForRefund?: boolean
   // o3d-6ab: true when requireStatusUnderLock was set and the under-lock status was no longer
   // allocation-eligible. Explicit no-op: nothing was written, nothing was committed, and it is NOT a
   // failure — `error` is undefined so batch callers don't log it as one.
@@ -3642,6 +3647,8 @@ export async function closeOrderWithoutRefundInTx(
   if (!order) throw new PermanentStatusTransitionError('Order not found')
   // The durable marker: survives COMPLETED -> DELIVERED, so a repeat (a double click, a retried request) is a no-op whatever the status is now.
   if (order.noRefundClosedAt) return { outcome: 'already_closed' }
+  // A direct trim, outside the allocator: it waits for the refund's accounting too. Not permanent, the retry clears it.
+  if (await findWaitingRefund(tx, input.orderId)) throw new Error(WAITING_REFUND_RESERVATIONS_REFUSAL)
   const sentScopeDespatched = order.wmsOrderPush ? await wmsSentScopeDespatched(tx, order.wmsOrderPush, input.orderId) : false
   const verdict = assessNoRefundClose(noRefundCloseFacts(order, sentScopeDespatched))
   if (!verdict.eligible) throw new PermanentStatusTransitionError(verdict.reason)
@@ -4499,6 +4506,13 @@ export async function allocateSalesOrder(
     })
     const lockedStatus = locked?.status ?? so.status
     const awaitingShopPayment = locked != null && isAwaitingShopPayment({ paidAt: locked.paidAt, status: lockedStatus, shopImported: locked.shoppingLinks.length > 0 })
+
+    // THE RELEASE WAITS. A refund whose reversals and returned stock are not booked yet is retried from the order's
+    // reservations and posted batch amounts as they stand, so no route may rebuild or trim them until it succeeds. Read
+    // under the order lock, which refund creation also commits under.
+    if (await findWaitingRefund(tx, orderId)) {
+      return { nextAllocations: [], syncProductIds: [], waitingForRefund: true as const, skippedStatus: null }
+    }
 
     if (input.refuseIfShipmentsExist || input.refuseIfCommittedShipmentsExist) {
       const shipmentExists = await tx.shipment.findFirst({
@@ -5487,6 +5501,22 @@ export async function allocateSalesOrder(
       isShoppingOrder,
       shipFromWarehouseId: so.shipFromWarehouseId,
       skipped: true,
+    }
+  }
+
+  if ('waitingForRefund' in allocationResult) {
+    return {
+      success: false,
+      error: WAITING_REFUND_RESERVATIONS_REFUSAL,
+      syncProductIds: [],
+      allocationCount: 0,
+      unallocatedLines: [],
+      unallocatedQty: 0,
+      backorderLineCount: 0,
+      orderRef,
+      isShoppingOrder,
+      shipFromWarehouseId: so.shipFromWarehouseId,
+      waitingForRefund: true,
     }
   }
 
