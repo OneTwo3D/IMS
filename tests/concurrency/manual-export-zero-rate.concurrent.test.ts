@@ -212,7 +212,7 @@ test('a destination with a sales rate of its own above 0% takes no export rate, 
     for (const product of ['standard', 'reduced', 'zero'] as const) {
       const r = await order(w, country, {}, product)
       const where = `${country} ${product}`
-      if (product !== 'zero') assert.notEqual(r.payload.lines[0]!.taxType, 'ZERORATEDOUTPUT', where)
+      assert.notEqual(r.payload.lines[0]!.taxType, 'ZERORATEDOUTPUT', where)
       assert.notEqual(r.payload.shippingTaxType, 'ZERORATEDOUTPUT', `${where} shipping`)
     }
     const discounted = await order(w, country, { orderDiscountForeign: 1, orderDiscountStr: '1' }, 'reduced')
