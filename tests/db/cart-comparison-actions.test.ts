@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import test, { mock } from 'node:test'
+import { config } from 'dotenv'
+
+/**
+ * THE COMPARISON REPORT'S ACTIONS (app/actions/cart-comparison.ts) against a real database: who may ask, the switch, and what an answer holds. No
+ * shop is connected. GATED on RUN_DB_RETENTION_TESTS (npm run test:db).
+ */
+const skip = process.env.RUN_DB_RETENTION_TESTS !== '1'
+if (skip && process.env.REQUIRE_DB_RETENTION_TESTS === '1') {
+  throw new Error('REQUIRE_DB_RETENTION_TESTS=1 but RUN_DB_RETENTION_TESTS is not 1, so every test in tests/db/cart-comparison-actions.test.ts would have been skipped')
+}
+
+const SWITCH = 'cart_engine_enabled'
+const STARTED = 'cart_comparison_started_at'
+const HOUR = 3_600_000
+/** Words that must never be in an answer. */
+const PERSONAL = ['Quillfeather', 'quill@example.invalid', 'Secretive Lane', 'SECRETCOUPON', 'GB999999973']
+
+test('cart comparison report actions', { skip }, async (t) => {
+  config({ path: '.env.local', quiet: true })
+  config({ quiet: true })
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required when RUN_DB_RETENTION_TESTS=1')
+
+  const { hasPermission } = await import('@/lib/permissions')
+  const { PermissionDeniedError } = await import('@/lib/auth/session-gates')
+  let role: import('@/lib/permissions').Role = 'MANAGER'
+  const asked: string[] = []
+  mock.module('@/lib/auth/server', {
+    namedExports: {
+      requirePermission: async (permission: import('@/lib/permissions').Permission) => {
+        asked.push(permission)
+        if (!hasPermission(role, permission)) throw new PermissionDeniedError(`Forbidden: missing permission ${permission}`, permission)
+        return { user: { id: 'u', role } }
+      },
+    },
+  })
+
+  const { db } = await import('@/lib/db')
+  const actions = await import('@/app/actions/cart-comparison')
+
+  const RUN = `CCA-${process.pid}-${randomUUID().slice(0, 8)}`
+  const made = { orders: [] as string[], products: [] as string[] }
+  const previous = await db.setting.findMany({ where: { key: { in: [SWITCH, STARTED] } } })
+  const setting = async (key: string, value: string | null) => {
+    await db.setting.deleteMany({ where: { key } })
+    if (value !== null) await db.setting.create({ data: { key, value } })
+  }
+  t.after(async () => {
+    await db.salesOrderLine.deleteMany({ where: { orderId: { in: made.orders } } })
+    await db.salesOrder.deleteMany({ where: { id: { in: made.orders } } })
+    await db.product.deleteMany({ where: { id: { in: made.products } } })
+    await db.setting.deleteMany({ where: { key: { in: [SWITCH, STARTED] } } })
+    for (const { key, value } of previous) await db.setting.create({ data: { key, value } })
+  })
+  await setting(STARTED, null)
+
+  const product = await db.product.create({ data: { sku: `${RUN}-A`, name: `${RUN} product`, type: 'SIMPLE', salesPriceBase: '10.0000' }, select: { id: true } })
+  made.products.push(product.id)
+  let n = 0
+  const now = Date.now()
+  const order = async (hoursAgo: number) => {
+    const label = `${RUN}-${++n}`
+    const row = await db.salesOrder.create({
+      data: {
+        orderNumber: label, status: 'COMPLETED', currency: 'GBP', subtotalForeign: 10, totalForeign: 12, subtotalBase: 10, totalBase: 12,
+        customerName: 'Quillfeather', customerEmail: 'quill@example.invalid', customerVatNumber: 'GB999999973', notes: 'SECRETCOUPON',
+        shippingAddress: { country: 'GB', line1: '1 Secretive Lane' }, billingAddress: { country: 'GB', line1: '1 Secretive Lane' },
+        externalCreatedAt: new Date(now - hoursAgo * HOUR),
+        lines: { create: { productId: product.id, sku: `${RUN}-A`, description: 'Quillfeather special', qty: 1, unitPriceForeign: 10, unitPriceBase: 10, totalForeign: 10, totalBase: 10 } },
+        shoppingLinks: { create: { connector: 'woocommerce', externalOrderId: label } },
+      },
+      select: { id: true },
+    })
+    made.orders.push(row.id)
+    return { id: row.id, number: label, createdAt: new Date(now - hoursAgo * HOUR) }
+  }
+  type Made = Awaited<ReturnType<typeof order>>
+  const parts = [{ part: 'total', woo: '12.00', ims: '11.00', diff: '-1.00' }]
+  const result = (of: Made, over: object = {}) => db.cartComparisonResult.create({
+    data: {
+      salesOrderId: of.id, kind: 'LIVE', status: 'MATCH', cause: null, skipReason: null, region: 'GB', tradeAccount: false, currency: 'GBP', orderCreatedAt: of.createdAt,
+      parts, marks: ['limited_tax_rates'], recordedFxRate: null, imsFxRate: null, fxRateDiffers: false, surchargePercent: null, surchargeDiffers: false,
+      wooScheme: 'domestic', imsScheme: 'domestic', trace: { status: 'complete', lines: [{ sku: `${RUN}-A` }], trace: [{ step: 1, code: 'converted', detail: { rate: '1.2' } }] },
+      engineVersion: 1, comparedAt: new Date(of.createdAt.getTime() + HOUR), ...over,
+    },
+  })
+  const isNotFound = (error: unknown) => String((error as { digest?: unknown }).digest).includes('404')
+  const calls: (() => Promise<unknown>)[] = [() => actions.getCartComparisonSummary(), () => actions.getCartComparisonOrder('nobody'), () => actions.checkCartShopSettings()]
+
+  await t.test('every action answers not found while cart_engine_enabled is off', async () => {
+    for (const value of [null, 'false']) {
+      await setting(SWITCH, value)
+      for (const call of calls) await assert.rejects(call(), isNotFound)
+    }
+  })
+
+  await t.test('every action refuses a user without the sales permission, before the switch is read', async () => {
+    role = 'SUPPLIER'
+    for (const value of [null, 'true']) {
+      await setting(SWITCH, value)
+      for (const call of calls) {
+        asked.length = 0
+        await assert.rejects(call(), (error: unknown) => error instanceof PermissionDeniedError)
+        assert.deepEqual(asked, ['sales'])
+      }
+    }
+    role = 'MANAGER'
+  })
+
+  await setting(SWITCH, 'true')
+
+  await t.test('an unknown order is not found, and an argument that is no id is refused', async () => {
+    await assert.rejects(actions.getCartComparisonOrder(`${RUN}-nobody`), isNotFound)
+    for (const bad of ['', 'x'.repeat(65), 5, null, { id: 1 }]) await assert.rejects(actions.getCartComparisonOrder(bad as never), /Invalid request/)
+  })
+
+  let failing: Made
+  await t.test('the summary gives match rate, counts by cause and by region, the failing orders and the gate report', async () => {
+    const before = await actions.getCartComparisonSummary()
+    const [matched, passed, failed, trade, skipped, replayed] = [await order(5), await order(6), await order(7), await order(8), await order(9), await order(10)]
+    failing = failed
+    await result(matched)
+    await result(passed, { status: 'PASS_INPUT_CHANGED', cause: 'fixed_currency_price', currency: 'EUR', surchargePercent: '2.00', fxRateDiffers: true })
+    await result(failed, { status: 'FAIL', cause: 'unexplained', region: 'US' })
+    await result(trade, { status: 'FAIL', cause: 'rounding', tradeAccount: true })
+    await result(skipped, { status: 'SKIPPED', skipReason: 'not_comparable_provider' })
+    await result(replayed, { kind: 'REPLAY', region: 'CH' })
+    const view = await actions.getCartComparisonSummary()
+    const delta = (read: (v: typeof view) => number) => read(view) - read(before)
+    assert.deepEqual([delta((v) => v.matchRate.live.matched), delta((v) => v.matchRate.live.failed), delta((v) => v.matchRate.replay.matched)], [2, 1, 1])
+    const cause = (v: typeof view, word: string) => v.causes.find((c) => c.cause === word)?.live ?? 0
+    assert.deepEqual([delta((v) => cause(v, 'unexplained')), delta((v) => cause(v, 'fixed_currency_price')), delta((v) => cause(v, 'rounding'))], [1, 1, 0])
+    const flags = view.causes.map((c) => c.failing)
+    assert.deepEqual(flags, [...flags].sort((a, b) => Number(b) - Number(a)), 'failing causes first')
+    const region = (v: typeof view, word: string) => v.regions.find((r) => r.region === word)!
+    assert.deepEqual([delta((v) => region(v, 'US').failed), delta((v) => region(v, 'GB').matched), delta((v) => v.gate.counts.CH.replay), delta((v) => v.gate.counts.US.live)], [1, 2, 1, 1])
+    assert.deepEqual([view.gate.ready, delta((v) => v.gate.tradeAccount.failed), delta((v) => v.gate.gaveUp), delta((v) => v.gate.fixedCurrencyPrice), delta((v) => v.fxRateDiffers)], [false, 1, 1, 1, 1])
+    assert.equal(view.gate.cleanDays, 0)
+    const mine = view.failing.filter((f) => f.orderNumber.startsWith(RUN))
+    assert.deepEqual(mine.map((f) => [f.orderNumber, f.cause, f.tradeAccount]).sort(), [[failed.number, 'unexplained', false], [trade.number, 'rounding', true]])
+    assert.deepEqual(view.surchargeUsed.find((s) => s.currency === 'EUR'), { currency: 'EUR', percent: '2', differs: false })
+    assert.ok(view.fixedPriceProducts.some((p) => p.sku === `${RUN}-A`))
+    const answer = JSON.stringify(view)
+    for (const word of PERSONAL) assert.ok(!answer.includes(word), word)
+    assert.ok(!answer.includes('"trace"') && !answer.includes('"parts"'))
+  })
+
+  await t.test('a failure older than the window still sets the last failure day', async () => {
+    const own = (await db.cartComparisonResult.findMany({ where: { status: 'FAIL', salesOrderId: { in: made.orders } }, select: { salesOrderId: true } })).map((r) => r.salesOrderId)
+    await db.cartComparisonResult.updateMany({ where: { salesOrderId: { in: own } }, data: { status: 'MATCH', cause: null } })
+    const old = await order(45 * 24)
+    await result(old, { status: 'FAIL', cause: 'unexplained' })
+    const view = await actions.getCartComparisonSummary()
+    assert.ok(view.gate.cleanDays >= 44 && view.gate.cleanDays <= 46, String(view.gate.cleanDays))
+    assert.ok(!view.failing.some((f) => f.salesOrderId === old.id))
+  })
+
+  await t.test('orders not yet compared: none without a start, those waiting two days with one, unknown where it cannot be read', async () => {
+    const waiting = () => actions.getCartComparisonSummary().then((v) => v.gate.uncomparedOlderThanTwoDays)
+    await order(72)
+    await order(24)
+    assert.equal(await waiting(), 0)
+    await setting(STARTED, new Date(now - 100 * HOUR).toISOString())
+    const found = await waiting()
+    assert.ok(found !== null && found >= 1)
+    await order(73)
+    assert.equal(await waiting(), found + 1)
+    for (const value of ['', 'yesterday', '2999-01-01']) {
+      await setting(STARTED, value)
+      assert.equal(await waiting(), null, value)
+    }
+    await setting(STARTED, null)
+  })
+
+  await t.test('the list of failing orders is capped and says how many there are', async () => {
+    for (let i = 0; i < 201; i++) await result(await order(2), { status: 'FAIL', cause: 'unexplained' })
+    const view = await actions.getCartComparisonSummary()
+    assert.equal(view.failing.length, 200)
+    assert.ok(view.failingTotal >= 201)
+  })
+
+  await t.test('the order view gives the shop parts beside the quote\'s and the trace, and no customer field', async () => {
+    await db.cartComparisonResult.updateMany({ where: { salesOrderId: failing.id }, data: { status: 'FAIL', cause: 'unexplained' } })
+    await result(failing, { kind: 'REPLAY' })
+    const view = await actions.getCartComparisonOrder(failing.id)
+    assert.deepEqual([view.orderNumber, view.salesOrderId, view.rows.map((r) => r.kind)], [failing.number, failing.id, ['LIVE', 'REPLAY']])
+    const live = view.rows[0]!
+    assert.deepEqual(live.parts, parts)
+    assert.deepEqual(live.trace, [{ step: 1, code: 'converted', detail: { rate: '1.2' } }])
+    assert.deepEqual([live.status, live.cause, live.marks], ['FAIL', 'unexplained', ['limited_tax_rates']])
+    const answer = JSON.stringify(view)
+    for (const word of PERSONAL) assert.ok(!answer.includes(word), word)
+  })
+
+  await t.test('with no shop connected the check says that it could not read', async () => {
+    assert.deepEqual(await actions.checkCartShopSettings(), { surcharges: { ok: false }, freeShipping: { ok: false } })
+  })
+})

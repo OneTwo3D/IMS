@@ -60,6 +60,22 @@ async function startedAt(client: typeof db): Promise<Date | null> {
   return Number.isNaN(started.getTime()) ? null : started
 }
 
+/** The LIVE orders still to be compared, since `started`. One rule for the run's queue and for the report's count. */
+const pendingWhere = (started: Date) =>
+  ({ externalCreatedAt: { gte: started }, shoppingLinks: { some: LINKED }, cartComparisonResults: { none: { kind: 'LIVE' } } }) satisfies Prisma.SalesOrderWhereInput
+
+/**
+ * The creation date of every order not yet compared LIVE, for the report. None before the comparison has a start; null where a start is stated
+ * and cannot be read, or lies ahead: what is pending is then not known.
+ */
+export async function pendingOrderDates(client: typeof db, now: Date): Promise<{ orderCreatedAt: Date }[] | null> {
+  if ((await settingValue(client, CART_COMPARISON_STARTED_AT_KEY)) === null) return []
+  const started = await startedAt(client)
+  if (!started || started.getTime() > now.getTime() + START_CLOCK_SLACK_MS) return null
+  const orders = await client.salesOrder.findMany({ where: pendingWhere(started), select: { externalCreatedAt: true } })
+  return orders.map((order) => ({ orderCreatedAt: order.externalCreatedAt! }))
+}
+
 const settingValue = async (client: typeof db, key: string) => (await client.setting.findUnique({ where: { key } }))?.value ?? null
 
 const rowData = (row: ComparisonRow) => ({
@@ -127,7 +143,7 @@ export function comparisonDbPorts(client: typeof db = db): ComparisonDbPorts {
       const started = await startedAt(client)
       if (!started) return []
       const orders = await client.salesOrder.findMany({
-        where: { externalCreatedAt: { gte: started }, shoppingLinks: { some: LINKED }, cartComparisonResults: { none: { kind: 'LIVE' } } },
+        where: pendingWhere(started),
         select: ORDER_FIELDS, orderBy: [{ externalCreatedAt: 'asc' }, { id: 'asc' }], take: limit,
       })
       return orders.map(refOf)
