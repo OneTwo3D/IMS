@@ -7,8 +7,10 @@ import { roundQuantity, toDecimal } from '@/lib/domain/math/decimal'
 import { isStockTrackedProductType } from '@/lib/domain/inventory/backorder-policy'
 import { loadProvenReturnedUnitsByRefund } from '@/lib/domain/sales/in-transit-returned-units'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
+import { calculateCoverageByLine } from '@/lib/products/fulfillment-coverage'
 import {
   lineFulfillmentRequirementQuantities,
+  lineFulfillmentRequirements,
   refundLineResolvableLine,
 } from '@/lib/products/fulfillment-requirement-snapshot'
 import { INTERNAL_ACTION_BYPASS } from '@/lib/internal-action-bypass'
@@ -19,7 +21,7 @@ import { isWmsConnectorId, resolveWmsOrderLookupConnector } from '@/lib/connecto
 import { isMixedWarehousePushEnabled } from '@/lib/domain/wms/mixed-scope-flag'
 import { loadMixedScopeForOrder } from '@/lib/domain/wms/mixed-scope-loader'
 import { sameScopeLines, warehouseShipmentsMatchAllocations } from '@/lib/domain/wms/scoped-despatch-checks'
-import { describeDespatchQuantityExit, describeDespatchQuantityMismatch, despatchQuantityMismatchKey, findDespatchQuantityMismatch, type DespatchQuantity, type DespatchQuantityMismatch } from '@/lib/fulfillment/despatch-quantity-check'
+import { describeDespatchQuantityExit, describeDespatchQuantityMismatch, despatchQuantityMismatchKey, despatchReportedNoMoreThanBooked, findDespatchQuantityMismatch, type DespatchQuantity, type DespatchQuantityMismatch } from '@/lib/fulfillment/despatch-quantity-check'
 import { SNAPSHOT_RUNNING_MARK } from '@/lib/domain/sales/despatch-instant'
 
 // A fulfillment update originates from either a storefront (shopping) connector
@@ -66,6 +68,11 @@ export type ExternalFulfillmentUpdate = {
    * The caller sends it only while `wms_despatch_quantity_check_enabled` is on. See lib/fulfillment/despatch-quantity-check.ts.
    */
   despatchedQuantities?: ReadonlyArray<DespatchQuantity>
+  /**
+   * WMS source only: the same figures, sent whatever that switch says. They never hold a despatch; they only decide whether
+   * a person is asked to check units cancelled before they were sent (see warnCancelledUnitsMayHaveLeft).
+   */
+  reportedQuantities?: ReadonlyArray<DespatchQuantity>
   /**
    * WMS source only: the warehouse order (the link's `externalOrderId` as the caller read it) whose despatch this is. The despatch record against the push link
    * is stamped with THIS id, and nothing is recorded when the link has since moved to another warehouse order (a re-push while the despatch was applied) or when
@@ -472,8 +479,9 @@ const EXTERNAL_FULFILLMENT_QTY_EPSILON = new Prisma.Decimal('0.000001')
  * TWO CASES DELIBERATELY STAY REFUND-LEVEL, because for them the mark IS the line-level fact:
  *
  *   • A CHARGEBACK. scjz.70 suppresses restock precisely because the customer keeps the goods, so
- *     there is no return movement to measure and none is expected. The whole refunded quantity is
- *     goods that left.
+ *     there is no return movement to measure and none is expected. The units that had been sent are
+ *     goods that left; the ones that had not (`bookedUnshippedQty` on the refund line) are not sent
+ *     any more and net as cancelled.
  *   • A RESTOCK WHOSE RETURN IS STILL OWED (`accountingRetryRequired`). The movement is written in a
  *     later transaction when accounting staging failed first (refund-service.ts), so an empty
  *     measurement there means "not yet", not "nothing came back". Treating the mark as covering the
@@ -545,6 +553,8 @@ export async function findExternalFulfillmentShortfall(
         salesOrderLineId: true,
         productId: true,
         qty: true,
+        // Of a chargeback: the units that had not been sent when the money was taken back (they never will be).
+        bookedUnshippedQty: true,
         // Which refund this line belongs to, so its return movements can be found (round 5).
         refundId: true,
         // What the refund itself says about where the goods are (o3d-okbd round 3). Set by the
@@ -636,19 +646,24 @@ export async function findExternalFulfillmentShortfall(
     const marked = refundEvidencesGoodsLeft(refundLine.refund)
     // A chargeback, or a restock whose movements are still owed: the mark stands for the whole
     // refund, so none of it nets (round 3's rule, kept where it is still the best evidence).
-    if (marked && refundLine.refund && refundGoodsLeftIsUnmeasured(refundLine.refund)) continue
+    // EXCEPT a chargeback's UNSENT units, which the refund records (`bookedUnshippedQty`): sending stopped for them, so
+    // they cancel demand like any other refunded unsent unit. NULL (recorded before the column) keeps the whole mark.
+    const unsentChargedBack = refundLine.refund?.chargeback && refundLine.bookedUnshippedQty != null
+      ? toDecimal(refundLine.bookedUnshippedQty)
+      : null
+    if (marked && unsentChargedBack == null && refundLine.refund && refundGoodsLeftIsUnmeasured(refundLine.refund)) continue
     // o3d-4gw0: through the line the refund names, so it nets against the SAME pinned recipe the
     // demand above was built from (see `refundLineResolvableLine`).
     const refundedResolvable = refundLineResolvableLine(
       { salesOrderLineId: refundLine.salesOrderLineId, productId: refundLine.productId },
       orderLineById,
     )
-    for (const [componentId, componentQty] of lineFulfillmentRequirementQuantities(refundedResolvable, toDecimal(refundLine.qty), graph)) {
+    for (const [componentId, componentQty] of lineFulfillmentRequirementQuantities(refundedResolvable, unsentChargedBack ?? toDecimal(refundLine.qty), graph)) {
       const leafKey = key(refundLine.salesOrderLineId, componentId)
       const current = demandByLeaf.get(leafKey)
       if (current === undefined) continue
       let netQty = componentQty
-      if (marked) {
+      if (marked && unsentChargedBack == null) {
         // Only the units with a return movement behind them are goods that left. The rest of this
         // line was cancelled before it ever shipped, and still nets — that is the whole of round 5.
         const budgetKey = key(refundLine.refundId, componentId)
@@ -1148,7 +1163,70 @@ async function guardUnscopedDespatch(update: ExternalFulfillmentUpdate, order: R
   return scopeMismatchRefusal(update, order.id, orderRef, link.scopeFrozenAt ? 'a change to the order after it was sent could not be applied in the warehouse (it was already past New)' : 'the order is now split across warehouses although the warehouse was sent the whole order', link.scopeVersion)
 }
 
+/**
+ * A despatch that was ACCEPTED for an order with units cancelled before they were sent (a chargeback, or a full refund without
+ * a return). IMS booked no stock or cost for those units, so unless the warehouse's quantities show that only booked units
+ * went, a person is asked to check. It never changes the outcome. Logged once per order.
+ */
+async function warnCancelledUnitsMayHaveLeft(update: ExternalFulfillmentUpdate): Promise<void> {
+  const action = 'external_fulfillment_cancelled_units_check'
+  const order = await lookUpExternalFulfillmentOrder(update.source, update.lookup)
+  if (!order || 'unsupportedReason' in order) return
+  const cancelled = await db.salesOrderRefundLine.findMany({
+    where: {
+      bookedUnshippedQty: { gt: 0 },
+      refund: { orderId: order.id, deletedAt: null, OR: [{ chargeback: true }, { returnWarehouseId: null, order: { refundStatus: 'FULL' } }] },
+    },
+    select: { salesOrderLineId: true, bookedUnshippedQty: true },
+  })
+  if (cancelled.length === 0) return
+  const [lines, shipped] = await Promise.all([
+    db.salesOrderLine.findMany({ where: { orderId: order.id }, select: { id: true, productId: true, sku: true, description: true, qty: true, fulfillmentRequirements: true, product: { select: { sku: true, name: true } } } }),
+    db.shipmentLine.findMany({ where: { shipment: { orderId: order.id, status: 'SHIPPED' } }, select: { lineId: true, productId: true, qty: true } }),
+  ])
+  const graph = await loadFulfillmentProductGraph(db, lines.map((line) => line.productId).filter((id): id is string => !!id))
+  const coverage = calculateCoverageByLine(
+    new Map(lines.filter((line) => line.productId).map((line) => [line.id, lineFulfillmentRequirements(line, graph)
+      .map((requirement) => ({ productId: requirement.productId, factor: requirement.factor.toNumber() }))])),
+    shipped.map((row) => ({ lineId: row.lineId, productId: row.productId, qty: Number(row.qty) })),
+  )
+  const unbooked = lines.flatMap((line) => {
+    const units = cancelled.filter((row) => row.salesOrderLineId === line.id).reduce((sum, row) => sum + Number(row.bookedUnshippedQty), 0)
+    const qty = Math.min(units, Number(line.qty) - (coverage.get(line.id) ?? 0))
+    return qty > 1e-6 ? [{ sku: line.sku || line.product?.sku || line.product?.name || line.description, qty: Math.round(qty * 10000) / 10000 }] : []
+  })
+  if (unbooked.length === 0) return
+  // Proven only when the warehouse reports no more of anything than IMS booked from its warehouse.
+  if (update.reportedQuantities?.length && await despatchReportedNoMoreThanBooked({ orderId: order.id, wmsWarehouseId: await wmsDespatchWarehouseId(order.id), wmsQuantities: update.reportedQuantities })) return
+  if (await db.activityLog.findFirst({ where: { entityType: 'SALES_ORDER', entityId: order.id, action }, select: { id: true } })) return
+  const units = unbooked.map((entry) => `${entry.qty} x ${entry.sku}`).join(', ')
+  await logActivity({
+    entityType: 'SALES_ORDER',
+    entityId: order.id,
+    action,
+    tag: 'sync',
+    level: 'WARNING',
+    description: `${update.source} reported order ${order.externalOrderNumber ?? order.orderNumber ?? order.id} despatched, but ${units} had been cancelled by a refund or chargeback before being sent, `
+      + 'so IMS booked no stock movement or cost of goods sold for them. Check with the warehouse: did these units leave? If they did, correct the stock with a stock adjustment that removes them. If they did not, nothing needs doing.',
+    metadata: { source: update.source, units: unbooked },
+    resolveUser: false,
+  })
+}
+
 export async function applyExternalFulfillmentUpdate(
+  update: ExternalFulfillmentUpdate,
+): Promise<ExternalFulfillmentOutcome> {
+  const outcome = await applyExternalFulfillment(update)
+  if (outcome.success && !('noop' in outcome && outcome.noop) && update.targetShipmentStatus === 'SHIPPED' && isWmsConnectorId(update.source)) {
+    // The despatch is already applied: a failed check must not report it as refused.
+    await warnCancelledUnitsMayHaveLeft(update).catch((error) => {
+      console.error('[external-fulfillment] could not check the cancelled units of a despatched order', error)
+    })
+  }
+  return outcome
+}
+
+async function applyExternalFulfillment(
   update: ExternalFulfillmentUpdate,
 ): Promise<ExternalFulfillmentOutcome> {
   const order = await lookUpExternalFulfillmentOrder(update.source, update.lookup)

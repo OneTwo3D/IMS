@@ -10653,13 +10653,12 @@ test('[Codex r3 HIGH] relief already credited reduces the open balance the text 
 })
 
 test('[Codex r3 HIGH] NO FIGURE: a relief that is itself unresolved (asserted reversal) -> the partial remedy prescribes no figure', async () => {
-  const state = a2StagedWithOrphanReversalState()
+  // Four units pinned and debited, one refunded: three still ship and need only three pins, so relief IS due on this one.
+  const state = a2StagedFourUnitState()
+  state.orders[0].allocationReversalAmount = 10
   seedPostedAllocationReversal(state, 'SYNCED', { externalTransactionId: 'TYPED-R1', settlementBasis: 'OPERATOR_ASSERTION' })
   const result = await createSalesOrderRefund(createClient(state), {
     ...COMPLETE_REFUND,
-    // A shop refund books against the pinned unit. A refund made here without a return would take the unit that has no
-    // allocation left (the other one still ships), and would owe no Allocated relief at all.
-    externalRefundId: 4711,
     lines: [{ lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 1, totalBase: 25 }],
   })
   assert.equal(result.success, true)
@@ -10669,6 +10668,21 @@ test('[Codex r3 HIGH] NO FIGURE: a relief that is itself unresolved (asserted re
   assert.doesNotMatch(note, /credit the LESSER: DR/)
   assert.equal(assertedWithheldLogs(state).length, 1)
   console.log('r3 no figure: relief unresolved -> no figure prescribed')
+})
+
+test('a partial refund that leaves the only pinned unit still to send owes no Allocated relief, so nothing is withheld', async () => {
+  // Two ordered, one already taken off the allocation: the refunded unit is the one with no pin, and the pinned one ships.
+  const state = a2StagedWithOrphanReversalState()
+  seedPostedAllocationReversal(state, 'SYNCED', { externalTransactionId: 'TYPED-R1', settlementBasis: 'OPERATOR_ASSERTION' })
+  const result = await createSalesOrderRefund(createClient(state), {
+    ...COMPLETE_REFUND,
+    externalRefundId: 4711,
+    lines: [{ lineId: 'line-1', productId: 'product-1', description: 'Product 1', qty: 1, totalBase: 25 }],
+  })
+  assert.equal(result.success, true)
+  assert.equal(findAllocatedInventoryCredit(result), null)
+  assert.equal(state.refunds[0].allocationBasisUnresolved ?? null, null)
+  assert.equal(assertedWithheldLogs(state).length, 0)
 })
 
 test('[Codex r3 HIGH] FULL refund states the open balance with its figures (recorded debit less relief already credited)', async () => {

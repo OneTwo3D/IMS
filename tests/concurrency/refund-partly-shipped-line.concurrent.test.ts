@@ -70,7 +70,7 @@ async function scenario(rig: Rig, options: Options) {
   const main = await db.warehouse.create({ data: { code: `PM${suffix.slice(0, 8)}`, name: `ps main ${suffix}` }, select: { id: true } })
   const returns = await db.warehouse.create({ data: { code: `PR${suffix.slice(0, 8)}`, name: `ps returns ${suffix}` }, select: { id: true } })
   const product = await db.product.create({ data: { sku: `PS-${suffix}`, name: `ps ${suffix}`, type: options.kit ? 'KIT' : 'SIMPLE' }, select: { id: true } })
-  const parts: Array<Part & { productId: string; layerId: string; allocationId: string }> = []
+  const parts: Array<Part & { productId: string; warehouseId: string; layerId: string; allocationId: string }> = []
   const order = await db.salesOrder.create({
     data: {
       orderNumber: `PS-${suffix.slice(0, 8)}`, status: options.status ?? 'ALLOCATED', currency: 'GBP', fxRateToBase: D(1),
@@ -89,7 +89,7 @@ async function scenario(rig: Rig, options: Options) {
     const layer = await db.costLayer.create({ data: { productId, warehouseId: main.id, receivedQty: D(ORDERED * part.factor), remainingQty: D(ORDERED * part.factor), unitCostBase: D(part.unitCost) }, select: { id: true } })
     const allocation = await db.orderAllocation.create({ data: { orderId: order.id, lineId, productId, warehouseId: main.id, qty: D(allocated * part.factor) }, select: { id: true } })
     await db.stockLevel.create({ data: { productId, warehouseId: main.id, quantity: D(ORDERED * part.factor), reservedQty: D(allocated * part.factor) } })
-    parts.push({ ...part, productId, layerId: layer.id, allocationId: allocation.id })
+    parts.push({ ...part, productId, warehouseId: main.id, layerId: layer.id, allocationId: allocation.id })
   }
   const productIds = [...new Set([product.id, ...parts.map((part) => part.productId)])]
 
@@ -693,3 +693,300 @@ test('refund 1 without a return, then 3 with a return, 3 of 5 shipped: 3 restock
     assert.deepEqual(await s.balances(), { unearned: -10, allocated: 4, cogs: 0, sales: 0 })
   })
 })
+
+// A CHARGEBACK (payment reversed) ON THE WHOLE ORDER: stop sending the rest and release the unsent units' Unearned and
+// Allocated amounts. What shipped stays in COGS and nothing is restocked.
+async function chargedBack(s: Scenario, expected: { cogs: number; unsent: number }) {
+  const refundId = await s.refund(5, { chargeback: true })
+  assert.deepEqual(await s.booked(), [expected.unsent])
+  await s.release()
+  await s.batch()
+  await s.batch() // a rerun adds nothing
+  // Sales 0: the 50 invoiced is credited in full. COGS is what left, and is the loss.
+  assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: expected.cogs, sales: 0 })
+  assert.equal(await s.inventory(), -20 + 4 * expected.unsent, 'only the unsent units\' cost goes back to Inventory')
+  assert.equal(await s.restocked(), 0, 'no stock added')
+  for (const part of s.parts) {
+    const level = await s.db.stockLevel.findUniqueOrThrow({ where: { productId_warehouseId: { productId: part.productId, warehouseId: part.warehouseId } } })
+    assert.equal(Number(level.reservedQty), 0, 'nothing stays reserved')
+    assert.equal(Number(level.quantity), expected.cogs / 4 * -part.factor + 5 * part.factor, 'on-hand stock is only what did not leave')
+  }
+  const { findExternalFulfillmentShortfall } = await import('@/lib/fulfillment/external-fulfillment')
+  assert.deepEqual(await findExternalFulfillmentShortfall(s.orderId), [], 'nothing unsent is still asked of a warehouse dispatch')
+  return refundId
+}
+
+test('chargeback, ordered 5, 3 shipped and journaled: the 2 unsent are released', { skip }, async () => {
+  await threeShipped({}, async (s) => { await chargedBack(s, { cogs: 12, unsent: 2 }) })
+})
+
+test('chargeback on a partly shipped order whose rest is backordered: released, not refused', { skip }, async () => {
+  await threeShipped({ allocated: 3 }, async (s) => { await chargedBack(s, { cogs: 12, unsent: 2 }) })
+})
+
+test('chargeback on a fully shipped order: all cost stays in COGS', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await s.ship(5)
+    await s.batch()
+    await chargedBack(s, { cogs: 20, unsent: 0 })
+  })
+})
+
+test('chargeback on a never-shipped order: everything is released', { skip }, async () => {
+  await withOrder({}, async (s) => {
+    await s.batch()
+    await chargedBack(s, { cogs: 0, unsent: 5 })
+  })
+})
+
+test('chargeback on a partly shipped kit', { skip }, async () => {
+  await threeShipped({ kit: [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }] }, async (s) => { await chargedBack(s, { cogs: 12, unsent: 2 }) })
+})
+
+test('chargeback while 3 units are dispatched and not journaled: deferred by the poller path, then the same end state', { skip }, async () => {
+  await dispatchedNotJournaled(3, async (s) => {
+    const { raiseChargebackForReversedOrder } = await import('@/app/actions/sales')
+    const { INTERNAL_ACTION_BYPASS } = await import('@/lib/internal-action-bypass')
+    const deferred = await raiseChargebackForReversedOrder(s.orderId, { internalBypassToken: INTERNAL_ACTION_BYPASS })
+    assert.equal(deferred.raised, false)
+    assert.match(deferred.error ?? '', /not yet journaled/)
+    assert.deepEqual(await s.booked(), [])
+    await s.batch()
+    await chargedBack(s, { cogs: 12, unsent: 2 })
+  })
+})
+
+test('partly shipped is counted in whole line units, kits included', { skip }, async () => {
+  const kit: Part[] = [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }]
+  for (const options of [{}, { kit }]) {
+    await threeShipped(options, async (s) => {
+      const { isOrderPartlyShipped } = await import('@/lib/domain/sales/refund-partly-shipped')
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), true)
+      await s.ship(2)
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), false)
+    })
+  }
+})
+
+// A REFUND OF EVERY UNIT OF A BACKORDERED LINE: the units never allocated have no cost basis, and must not fail it.
+for (const [name, how] of [
+  ['with a return', { withReturn: true }],
+  ['from the shop with a return', { storefront: true, withReturn: true }],
+  ['from the shop without a return', { storefront: true }],
+] as const) {
+  for (const kit of [undefined, [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }]]) {
+    test(`backordered rest, full refund ${name}${kit ? ' (kit)' : ''}: it books`, { skip }, async () => {
+      await threeShipped({ allocated: 3, kit }, async (s) => {
+        await s.refund(5, how)
+        const back = 'withReturn' in how
+        // A kit's restock writes back only its first component (an older fault, the same on a fully shipped kit): not judged here.
+        if (!kit) assert.equal(await s.restocked(), back ? 3 : 0)
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: back ? 0 : 12, sales: 0 })
+      })
+    })
+  }
+}
+
+for (const trimmed of [false, true]) {
+  test(`a stuck full refund of a backordered line books on retry${trimmed ? ' after the reservation release' : ''}`, { skip }, async () => {
+    await threeShipped({ allocated: 3 }, async (s) => {
+      const refundId = await s.refundFailingStaging(5, { storefront: true, withReturn: true })
+      if (trimmed) await s.release()
+      await s.retry(refundId)
+      assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 0, sales: 0 })
+    })
+  })
+}
+
+for (const [name, how] of [['chargeback', { chargeback: true }], ['refund with a return', { withReturn: true }], ['refund without a return', {}]] as const) {
+  test(`a lost allocation snapshot is still reported on a ${name}`, { skip }, async () => {
+    await threeShipped({}, async (s) => {
+      await s.db.orderAllocation.updateMany({ where: { orderId: s.orderId }, data: { costLayerSnapshot: [] } })
+      const result = await s.request(5, how)
+      assert.equal(result.success, true)
+      assert.match((result.success && result.accountingWarning) || '', /allocation cost basis/)
+    })
+  })
+}
+
+test('several lines: a backordered line books beside a fully allocated one', { skip }, async () => {
+  await withOrder({ allocated: 3 }, async (s) => {
+    const { Prisma } = s.rig
+    const D = (v: number) => new Prisma.Decimal(v)
+    const suffix = randomUUID().slice(0, 8)
+    const warehouseId = s.parts[0].warehouseId
+    const product = await s.db.product.create({ data: { sku: `PS2-${suffix}`, name: `ps2 ${suffix}`, type: 'SIMPLE' }, select: { id: true } })
+    const line = await s.db.salesOrderLine.create({ data: { orderId: s.orderId, productId: product.id, description: 'ps2', qty: D(2), unitPriceForeign: D(10), unitPriceBase: D(10), taxForeign: D(0), taxBase: D(0), totalForeign: D(20), totalBase: D(20) }, select: { id: true } })
+    await s.db.salesOrder.update({ where: { id: s.orderId }, data: { subtotalForeign: D(70), totalForeign: D(70), subtotalBase: D(70), totalBase: D(70) } })
+    await s.db.costLayer.create({ data: { productId: product.id, warehouseId, receivedQty: D(2), remainingQty: D(2), unitCostBase: D(3) } })
+    await s.db.orderAllocation.create({ data: { orderId: s.orderId, lineId: line.id, productId: product.id, warehouseId, qty: D(2) } })
+    await s.db.stockLevel.create({ data: { productId: product.id, warehouseId, quantity: D(2), reservedQty: D(2) } })
+    try {
+      await s.batch()
+      await s.ship(3)
+      // The second line has sent one of its two units.
+      const layer = await s.db.costLayer.findFirstOrThrow({ where: { productId: product.id }, select: { id: true } })
+      const allocation = await s.db.orderAllocation.findFirstOrThrow({ where: { lineId: line.id }, select: { id: true } })
+      await s.db.shipment.create({ data: { orderId: s.orderId, warehouseId, status: 'SHIPPED', shippedAt: new Date(), lines: { create: [{ lineId: line.id, productId: product.id, qty: D(1), costLayerSnapshot: [{ costLayerId: layer.id, qty: '1', unitCostBase: '3', orderAllocationId: allocation.id }] }] } } })
+      await s.db.costLayer.update({ where: { id: layer.id }, data: { remainingQty: D(1) } })
+      await s.db.stockLevel.update({ where: { productId_warehouseId: { productId: product.id, warehouseId } }, data: { quantity: D(1), reservedQty: D(1) } })
+      await s.batch()
+      const result = await s.rig.createSalesOrderRefund(s.db, {
+        orderId: s.orderId,
+        lines: [{ lineId: s.lineId, productId: s.productId, description: 'ps', qty: 5, totalBase: 50 }, { lineId: line.id, productId: product.id, description: 'ps2', qty: 2, totalBase: 20 }],
+        reason: 'Customer refund', creditNotePrefix: `PS2${suffix}-`, returnWarehouseId: s.returnsId, accountingSettings, activeAccountingConnector: 'xero',
+      })
+      assert.equal(result.success, true, result.success ? '' : result.error)
+      assert.equal(result.success && result.accountingWarning, undefined)
+      const snapshots = await s.db.salesOrderRefundLine.findMany({ where: { refund: { orderId: s.orderId } }, select: { salesOrderLineId: true, costLayerSnapshot: true } })
+      const units = (lineId: string) => (snapshots.find((row) => row.salesOrderLineId === lineId)!.costLayerSnapshot as Array<{ source: string; qty: string }>).map((entry) => `${entry.source}:${Number(entry.qty)}`)
+      assert.deepEqual(units(s.lineId), ['shipment:3'])
+      assert.deepEqual(units(line.id), ['shipment:1', 'allocation:1'])
+    } finally {
+      await s.db.salesOrderRefundLine.deleteMany({ where: { salesOrderLineId: line.id } })
+      await s.db.shipmentLine.deleteMany({ where: { lineId: line.id } })
+      await s.db.orderAllocation.deleteMany({ where: { lineId: line.id } })
+      await s.db.salesOrderLine.delete({ where: { id: line.id } })
+      await s.db.costLayer.deleteMany({ where: { productId: product.id } })
+      await s.db.stockLevel.deleteMany({ where: { productId: product.id } })
+      await s.db.stockMovement.deleteMany({ where: { productId: product.id } })
+      await s.db.product.delete({ where: { id: product.id } }).catch(() => {})
+    }
+  })
+})
+
+test('an in-transit return counts nothing as cancelled: the unsent units still make the order partly shipped', { skip }, async () => {
+  await threeShipped({}, async (s) => {
+    const { isOrderPartlyShipped } = await import('@/lib/domain/sales/refund-partly-shipped')
+    const key = 'refund_returns_in_transit_enabled'
+    await s.db.setting.upsert({ where: { key }, create: { key, value: 'true' }, update: { value: 'true' } })
+    try {
+      const transit = { ...(accountingSettings as object), transitAccount: '1220' } as never
+      const first = await s.request(2, { withReturn: true }, transit)
+      assert.equal(first.success && first.accountingWarning, undefined)
+      if (first.success) await s.db.salesOrderRefund.update({ where: { id: first.createdRefund.id }, data: { accountingRetryRequired: false } })
+      assert.equal((await s.db.salesOrderRefund.findFirst({ where: { orderId: s.orderId }, select: { returnInTransit: true } }))?.returnInTransit, true)
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), true)
+      await s.request(2, {}, transit)
+      assert.equal(await isOrderPartlyShipped(s.db, s.orderId), false, 'the two unsent units are cancelled')
+    } finally {
+      // The in-transit document would block the rig's clean-up, and a left-over order is batched by the next test.
+      const documents = await s.db.returnExpectation.findMany({ where: { orderId: s.orderId }, select: { id: true } })
+      await s.db.returnExpectationLine.deleteMany({ where: { expectationId: { in: documents.map((row) => row.id) } } })
+      await s.db.returnExpectation.deleteMany({ where: { orderId: s.orderId } })
+      await s.db.setting.deleteMany({ where: { key } })
+    }
+  })
+})
+
+// THE WAREHOUSE DESPATCHES AFTER THE UNSENT UNITS WERE CANCELLED: accepted, and a person is asked to check unless its figures prove only booked units went.
+for (const [name, how, refunded, reported, warns] of [
+  ['chargeback, no figures', { chargeback: true }, 5, null, true],
+  ['chargeback, warehouse reports all 5', { chargeback: true }, 5, 5, true],
+  ['chargeback, warehouse reports the 3 sent earlier', { chargeback: true }, 5, 3, false],
+  ['full refund without a return', {}, 5, null, true],
+] as const) {
+  test(`despatch after a ${name}: ${warns ? 'a warning' : 'no warning'}`, { skip }, async () => {
+    await threeShipped({}, async (s) => {
+      await s.refund(refunded, how)
+      const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+      const sku = (await s.db.product.findUniqueOrThrow({ where: { id: s.productId }, select: { sku: true } })).sku
+      const outcome = await applyExternalFulfillmentUpdate({
+        source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED',
+        ...(reported === null ? {} : { reportedQuantities: [{ sku, qty: reported }] }),
+      })
+      assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+      const rows = await s.db.activityLog.findMany({ where: { entityId: s.orderId, action: 'external_fulfillment_cancelled_units_check' }, select: { level: true, description: true } })
+      assert.equal(rows.length, warns ? 1 : 0, JSON.stringify(rows))
+      if (warns) {
+        assert.equal(rows[0].level, 'WARNING')
+        assert.match(rows[0].description, /did these units leave/i)
+      }
+    })
+  })
+}
+
+// A BACKORDER FILLED AFTER THE ALLOCATION BATCH: re-allocation grows the row in place and keeps A2's amount and pin (for 3
+// units of 5). The two later units were never debited, so they are not a lost cost basis.
+/** The row growing when stock arrives, as re-allocation does it: the order goes back to the allocation batch for the increment. */
+async function backorderFilled(s: Scenario) {
+  await s.db.salesOrder.update({ where: { id: s.orderId }, data: { inventoryAllocatedDate: null, inventoryAllocatedBatchRef: null } })
+  for (const part of s.parts) {
+    await s.db.orderAllocation.update({ where: { id: part.allocationId }, data: { qty: 5 * part.factor } })
+    await s.db.stockLevel.update({ where: { productId_warehouseId: { productId: part.productId, warehouseId: part.warehouseId } }, data: { reservedQty: { increment: 2 * part.factor } } })
+  }
+}
+const KIT = [{ factor: 1, unitCost: 2 }, { factor: 2, unitCost: 1 }]
+
+test('backorder filled, nothing shipped, refund 1 without a return, then the other 4 ship', { skip }, async () => {
+  await withOrder({ allocated: 3 }, async (s) => {
+    await s.batch()
+    await backorderFilled(s)
+    await s.refund(1)
+    await s.release()
+    await s.ship(4)
+    await s.batch()
+    assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: 16, sales: 40 })
+    assert.equal(await s.inventory(), -16)
+  })
+})
+
+for (const [name, shipped, qty, how, cogs] of [
+  ['full refund without a return', 0, 5, {}, 0],
+  ['full refund without a return', 3, 5, {}, 12],
+  ['refund of 1 without a return', 3, 1, {}, 12],
+  ['full refund with a return', 3, 5, { withReturn: true }, 0],
+  ['full chargeback', 3, 5, { chargeback: true }, 12],
+] as const) {
+  for (const kit of [undefined, KIT]) {
+    test(`backorder filled, ${shipped} shipped, ${name}${kit ? ' (kit)' : ''}: it books`, { skip }, async () => {
+      await withOrder({ allocated: 3, kit }, async (s) => {
+        await s.batch()
+        if (shipped) { await s.ship(shipped); await s.batch() }
+        await backorderFilled(s)
+        await s.refund(qty, how)
+        // A part refund leaves one unit to send.
+        if (qty < 5) { await s.release(); await s.ship(1); await s.batch() }
+        assert.deepEqual(await s.balances(), { unearned: 0, allocated: 0, cogs: qty < 5 ? cogs + 4 : cogs, sales: 50 - qty * 10 })
+      })
+    })
+  }
+}
+
+test('backorder filled and part of the pin lost: still reported', { skip }, async () => {
+  await withOrder({ allocated: 3 }, async (s) => {
+    await s.batch()
+    await backorderFilled(s)
+    await s.db.orderAllocation.update({ where: { id: s.parts[0].allocationId }, data: { costLayerSnapshot: [{ costLayerId: s.parts[0].layerId, qty: '1', unitCostBase: '4', postedUnitCostBase: '4' }] } })
+    const result = await s.request(5)
+    assert.equal(result.success, true)
+    assert.match((result.success && result.accountingWarning) || '', /allocation cost basis/)
+  })
+})
+
+// A KIT IS COMPARED IN COMPONENT UNITS, however the warehouse lists it.
+for (const [name, reported, warns] of [
+  ['the 3 kits sent, by kit SKU', { kit: 3 }, false],
+  ['the 3 kits sent, by components', { parts: 3 }, false],
+  ['all 5 kits, by kit SKU', { kit: 5 }, true],
+  ['all 5 kits, by components', { parts: 5 }, true],
+] as const) {
+  test(`despatch of a kit after a chargeback, warehouse reports ${name}: ${warns ? 'a warning' : 'no warning'}`, { skip }, async () => {
+    await threeShipped({ kit: KIT }, async (s) => {
+      // The recipe as allocation pins it on the line.
+      await s.db.salesOrderLine.update({ where: { id: s.lineId }, data: { sku: null, fulfillmentRequirements: { version: 1, productId: s.productId, requirements: s.parts.map((part) => ({ productId: part.productId, factor: String(part.factor) })), graphVersion: 0 } as never } })
+      await s.refund(5, { chargeback: true })
+      const skuOf = async (id: string) => (await s.db.product.findUniqueOrThrow({ where: { id }, select: { sku: true } })).sku
+      const quantities = 'kit' in reported
+        ? [{ sku: await skuOf(s.productId), qty: reported.kit }]
+        : await Promise.all(s.parts.map(async (part) => ({ sku: await skuOf(part.productId), qty: reported.parts * part.factor })))
+      const { applyExternalFulfillmentUpdate } = await import('@/lib/fulfillment/external-fulfillment')
+      const outcome = await applyExternalFulfillmentUpdate({ source: 'mintsoft', lookup: { orderId: s.orderId }, targetShipmentStatus: 'SHIPPED', reportedQuantities: quantities })
+      assert.equal(outcome.success, true, outcome.success ? '' : outcome.error)
+      const rows = await s.db.activityLog.findMany({ where: { entityId: s.orderId, action: 'external_fulfillment_cancelled_units_check' }, select: { description: true } })
+      assert.equal(rows.length, warns ? 1 : 0, JSON.stringify(rows))
+      if (warns) assert.match(rows[0].description, new RegExp(`2 x ${await skuOf(s.productId)}`), 'named by the product, never the line id')
+    })
+  })
+}

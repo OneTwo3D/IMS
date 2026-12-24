@@ -170,6 +170,8 @@ import { decideChargebackOrderDiscount, resolvePostedOrderDiscount } from '@/lib
 import { claimDocumentNumber, mintCommittedDocumentNumber, retryWhenNumberTaken } from '@/lib/domain/numbering/mint'
 import { nonHandLinkedConnectors } from '@/lib/domain/sales/imported-woo-link'
 import { otherOrdersHoldingInvoiceNumber } from '@/lib/domain/invoice-documents/number-uniqueness'
+import { isOrderPartlyShipped } from '@/lib/domain/sales/refund-partly-shipped'
+import { returnQuestionRefusal } from '@/lib/domain/sales/refund-return-question'
 import { invoiceNumberIsExternallySupplied, resolveInvoiceNumberToRecord, resolveSalesInvoiceNumberForPost } from '@/lib/domain/accounting/sales-invoice-number'
 import { decideChargebackDiscountLine, readPostedSalesInvoiceDiscountForOrder } from '@/lib/domain/accounting/posted-document-discount'
 import {
@@ -379,6 +381,8 @@ export type WooDutyTaxMirror = {
 }
 
 export type SoDetail = SoRow & {
+  /** Something is dispatched and units are still to send: the refund dialog asks whether the goods came back (see refund-partly-shipped.ts). */
+  partlyShipped?: boolean
   /** Set while a WooCommerce cancellation or withdrawal on this hand-linked order is open: the order is held from the warehouse until an operator marks it handled. */
   handLinkedStatusHold?: { detail: string; kind: string; inWarehouse: boolean } | null
   /** The duty/tax results mirrored from WooCommerce; null when the order carries none of them. */
@@ -1194,7 +1198,10 @@ export async function getSalesOrder(id: string): Promise<SoDetail | null> {
   const noRefundClose = closeRow ? assessNoRefundClose(noRefundCloseFacts(closeRow, closeScopeDespatched)).eligible : false
 
   const handLinkedStatusHoldRow = await db.shoppingSyncLog.findFirst({ where: { ...wcHandLinkedStatusWhere(), entityId: so.id }, select: { errorMessage: true, payload: true } })
+  const partlyShipped = await isOrderPartlyShipped(db, id)
+
   return {
+    partlyShipped,
     ...(canSeeCosts ? detailRow : withholdSoRowCosts(detailRow)),
     handLinkedStatusHold: handLinkedStatusHoldRow
       ? { detail: handLinkedStatusHoldRow.errorMessage ?? '', kind: String((handLinkedStatusHoldRow.payload as { kind?: string } | null)?.kind ?? 'cancelled'), inWarehouse: (handLinkedStatusHoldRow.payload as { inWarehouse?: boolean } | null)?.inWarehouse === true }
@@ -3964,6 +3971,11 @@ export async function createRefund(
      * Operator only: an internal caller (the storefront sync) restocks to the default return warehouse and states none. Ignored with the switch off.
      */
     returnCondition?: ReturnCondition | null
+    /**
+     * The answer to "Did the goods come back?". Required from an operator on a partly shipped order: true with a return
+     * warehouse, false without one. Internal callers (the storefront sync, the chargeback) are never asked.
+     */
+    goodsCameBack?: boolean
   },
   // Two independent outcomes ride alongside `error`:
   //   `conflict`   (o3d-6oyu.18) — the refund transaction refused this credit note because the
@@ -3991,6 +4003,11 @@ export async function createRefund(
     }
     // o3d-ngmt.16: a quote has nothing to refund (it takes no payment and is never invoiced).
     if ((await db.salesOrder.findUnique({ where: { id: orderId }, select: { isQuote: true } }))?.isQuote) return { success: false, error: QUOTE_ACTION_REFUSAL('it cannot be refunded') }
+    // A PARTLY SHIPPED ORDER: the operator says whether the goods came back, so no unit is assumed to be back (or not).
+    if (!isInternal && lines.some((line) => line.qty > 0)) {
+      const refusal = returnQuestionRefusal({ partlyShipped: await isOrderPartlyShipped(db, orderId), goodsCameBack: options?.goodsCameBack, returnWarehouseId })
+      if (refusal) return { success: false, error: refusal }
+    }
     // AN EXCHANGE: prepared (priced, gated on the warehouse) before the refund transaction; the transaction re-checks every gate under the order lock.
     let exchangeHook: ReturnExchangeHook | undefined
     let appliedExchange: AppliedExchange | null = null
