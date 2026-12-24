@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { Prisma } from '@/app/generated/prisma/client'
+
 import { cappedRelievedQty, reduceSnapshotTailByQty, refundRelievedQtyByAllocation, unaccountedAllocationQty } from '@/lib/cost-layer-snapshots'
 import { evaluateAccountingInvariantRows } from '@/lib/domain/accounting/invariants'
+import { planAccountedRecordCarryOver } from '@/lib/domain/sales/allocation-service'
 
 const pin = (costLayerId: string, qty: number, unitCostBase: number) => ({ costLayerId, qty: String(qty), unitCostBase: String(unitCostBase) })
 
@@ -52,4 +55,18 @@ test('a finished, refunded order with Allocated Inventory still open is reported
   assert.equal(findings({ allocationDebitStanding: 'NOT_POSTED' }).length, 0, 'no debit reached the ledger')
   assert.equal(findings({ shipments: [{ status: 'SHIPPED', shipmentJournalDate: null }] }).length, 0, 'a dispatch not yet journaled')
   assert.equal(findings({ refunds: [{ accountingRetryRequired: true }] }).length, 0, 'an unresolved refund')
+})
+
+test('carry-over after a refund: a kept row holds its relieved pins, a dropped row lets the newest go with no reversal', () => {
+  const posted = (costLayerId: string, qty: number, unit: number) => ({ ...pin(costLayerId, qty, unit), postedUnitCostBase: String(unit) })
+  const row = (id: string, warehouseId: string, snapshot: unknown[]) => ({ id, lineId: 'line', productId: 'p', warehouseId, costLayerSnapshot: snapshot as never })
+  const existing = [row('a1', 'w1', [posted('l1', 3, 4)]), row('a2', 'w2', [posted('l1', 1, 4), posted('l2', 2, 6)])]
+  // One unit of w2 was refunded (its newest, at 6); the re-allocation drops w2 and keeps w1 at 3.
+  const { records, orphaned } = planAccountedRecordCarryOver(existing, [{ lineId: 'line', productId: 'p', warehouseId: 'w1', qty: new Prisma.Decimal(3) }], new Map([['a2', new Prisma.Decimal(1)]]))
+  assert.deepEqual(orphaned.map((entry) => [entry.costLayerId, Number(entry.qty)]), [['l1', 1], ['l2', 1]])
+  assert.equal([...records.values()].find((record) => record.write)?.write ?? null, null, 'the kept row is left as it was')
+
+  // With one unit of w1 refunded as well, its 3 pins stay although the row now holds 2.
+  const kept = planAccountedRecordCarryOver([existing[0]!], [{ lineId: 'line', productId: 'p', warehouseId: 'w1', qty: new Prisma.Decimal(2) }], new Map([['a1', new Prisma.Decimal(1)]]))
+  assert.deepEqual(kept.orphaned, [])
 })
