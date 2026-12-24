@@ -11,6 +11,7 @@ import { applyShipping } from '../../../lib/domain/cart/quote/steps/shipping'
 import { applyTaxTreatment } from '../../../lib/domain/cart/quote/steps/tax-treatment'
 import type { DutyConfigFact, ProductFact, QuoteFacts, QuoteInput, QuoteState } from '../../../lib/domain/cart/quote/types'
 import type { TaxRateCandidate } from '../../../lib/tax/resolve-rate'
+import { DEFAULT_EU_FEE_CONFIG } from '../../../lib/trade/eu-customs-fees'
 
 const AT = '2026-12-01T10:00:00.000Z'
 
@@ -426,3 +427,82 @@ test('a missing rate is said, not guessed', () => {
   assert.deepEqual(shipment([REDUCED], { taxRates: [vat('DE')] }), { lines: [null], shipping: null, standard: { taxRateId: 'vat-DE', taxRate: '0.21' } })
   assert.deepEqual(shipment([product('A', '10.00')], { taxRates: [] }), { lines: [null], shipping: null, standard: null })
 })
+
+// --- Settings that cannot be used ---
+
+const unusable = (basket: Basket, key: string, code = 'fee_setting_unusable') => {
+  const result = quote(basket)
+  assert.deepEqual([result.reasons, result.fees], [['duty_unavailable'], []])
+  assert.deepEqual(result.trace.filter((t) => t.step === 6).map((t) => [t.code, t.detail]), [[code, { key }]])
+}
+const settings = (value: unknown) => ({ euFeeConfig: value as QuoteFacts['euFeeConfig'] })
+
+const BAD_SETTINGS: [string, string, unknown][] = [
+  ['an invalid date', 'uhfEffective', new Date('garbage')],
+  ['uhfEnabled undefined', 'uhfEnabled', undefined],
+  ['uhfPerUnit undefined', 'uhfPerUnit', undefined],
+  ['uhfPerUnit empty', 'uhfPerUnit', ''],
+  ['dutyEnabled undefined', 'dutyEnabled', undefined],
+  ['a negative amount', 'dutyPerUnit', '-3'],
+  ['a date as text', 'uhfEffective', '2026-11-01T00:00:00.000Z'],
+  ['an amount that is no number', 'uhfPerUnit', 'abc'],
+  ['a mode that is not known', 'uhfOverThreshold', 'auto'],
+  ['a switch as text', 'dutyFeeLineTaxable', 'no'],
+  ['null', 'thresholdEur', null],
+  ['digits that are no whole number', 'hsDigits', Number.NaN],
+]
+for (const [name, key, value] of BAD_SETTINGS) {
+  test(`a fee setting that cannot be used (${name}) leaves the quote incomplete`, () => {
+    unusable({ facts: settings({ [key]: value }) }, key)
+  })
+}
+
+test('the fees the unusable settings must not drop', () => {
+  assert.deepEqual(fees({}).map((f) => f.net), ['3.00', '2.00'])
+  assert.deepEqual(fees({ facts: settings({ ...DEFAULT_EU_FEE_CONFIG }) }).map((f) => f.net), ['3.00', '2.00'])
+})
+
+// Every key the module has: one added to it is tried here too.
+for (const key of Object.keys(DEFAULT_EU_FEE_CONFIG)) {
+  test(`${key} present and undefined is unusable`, () => unusable({ facts: settings({ [key]: undefined }) }, key))
+}
+
+test('fee settings that are not an object are unusable', () => {
+  for (const value of ['dutify', 7, []]) unusable({ facts: settings(value) }, 'euFeeConfig')
+})
+
+const OVER = [product('A', '900.00')]
+const quoted = (facts: Partial<QuoteFacts> = {}): Basket => ({ products: OVER, facts: { duty: duty({ duty: '10.00' }), ...facts } })
+
+test('over 150 EUR the fee is 12.42', () => assert.deepEqual(fees(quoted()).map((f) => f.net), ['12.42']))
+for (const [name, key, value] of BAD_SETTINGS.slice(0, 2)) {
+  test(`over 150 EUR, ${name} does not drop the handling fee`, () => unusable(quoted(settings({ [key]: value })), key))
+}
+
+test('quoted handling is included: 20.42', () => {
+  assert.deepEqual(fees(quoted({ duty: duty({ duty: '10.00', handling: '8.00' }) })).map((f) => f.net), ['20.42'])
+})
+
+test('includeHandling that is no boolean leaves the quote incomplete', () => {
+  for (const includeHandling of [undefined, null, 'yes']) {
+    const bad = { ...dutyConfig, includeHandling: includeHandling as unknown as boolean }
+    unusable(quoted({ duty: duty({ duty: '10.00', handling: '8.00' }), dutyConfig: bad }), 'includeHandling', 'duty_setting_unusable')
+  }
+})
+
+// --- Provider amounts beyond the penny ---
+
+const tooFine: [string, Partial<DutyQuote>, QuoteFacts['euFeeConfig']][] = [
+  ['a fee of 1.714', { duty: '3.334', additional: '1.714', unionHandling: '1.714' }, {}],
+  ['a fee of 0.004', { duty: '10.00', additional: '0.004', unionHandling: '0.004' }, SHOP],
+  ['a negative tax component', { duty: '3.335', additional: '1.715', unionHandling: '1.715' }, { dutyFeeLineTaxable: true, uhfOverThreshold: 'dutify' }],
+]
+for (const [name, parts, euFeeConfig] of tooFine) {
+  test(`more than 2 decimals is unreadable: ${name}`, () => unavailable(over(parts, { euFeeConfig }), 'duty_answer_unreadable'))
+}
+
+for (const [name, value] of [['null', null], ['text', 'ok'], ['a number', 0], ['a list', []]] as const) {
+  test(`a duty answer that is ${name} is unreadable, not an exception`, () => {
+    unavailable(us({}, { duty: { ok: true, value: value as unknown as DutyQuote } }), 'duty_answer_unreadable')
+  })
+}

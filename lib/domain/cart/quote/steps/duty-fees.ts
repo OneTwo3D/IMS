@@ -21,7 +21,8 @@ import { thresholdRate } from './tax-treatment'
  * - A chosen option that includes duties: no duty fee; in the EU the handling fee, which is not duty, is charged alone.
  * - Monaco is charged as France. No other fees anywhere.
  *
- * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete.
+ * Unlike the shop, a duty quote that cannot be had is never replaced by a percentage of the goods: the quote is incomplete. So is one whose fee or
+ * duty settings hold a value that cannot be used: the module would read it as "not owed" or throw.
  *
  * A fee carries its rate; its `tax` and `totals.feesNet` are for the later steps.
  */
@@ -32,6 +33,31 @@ const LABELS: Record<QuoteFee['kind'], string> = { duty_flat: 'EU Import Duty', 
 const HS_DIGITS_SENT = 6
 const ZERO = toDecimal(0)
 const PENNY = toDecimal('0.01')
+
+const isPlainAmount = (value: unknown) => typeof value === 'string' && /^\d+(\.\d+)?$/.test(value)
+const isSwitch = (value: unknown) => typeof value === 'boolean'
+
+/** What each fee setting may hold, where it is given at all. A Record, so a setting added to the module does not compile until it has a rule. */
+const SETTING_RULES: Record<keyof EuFeeConfig, (value: unknown) => boolean> = {
+  dutyPerUnit: isPlainAmount,
+  uhfPerUnit: isPlainAmount,
+  thresholdEur: isPlainAmount,
+  uhfEffective: (value) => value instanceof Date && !Number.isNaN(value.getTime()), // text too: a stored fact is not revived here
+  dutyEnabled: isSwitch,
+  uhfEnabled: isSwitch,
+  hsDigits: Number.isInteger,
+  chargeUncoded: isSwitch,
+  dutyFallbackPercent: isPlainAmount,
+  uhfOverThreshold: (value) => value === 'wclc' || value === 'dutify',
+  dutyFeeLineTaxable: isSwitch,
+}
+
+/** The keys of the fee settings that cannot be used. A key that is present must hold a value: undefined would overwrite the module's default. */
+function unusableSettings(config: unknown): string[] {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) return ['euFeeConfig']
+  const values = config as Record<string, unknown>
+  return Object.entries(SETTING_RULES).filter(([key, isUsable]) => Object.hasOwn(values, key) && !isUsable(values[key])).map(([key]) => key)
+}
 
 type Outcome = { fees?: QuoteFee[]; reasons?: IncompleteReason[]; trace?: QuoteTraceEntry[] }
 
@@ -59,6 +85,8 @@ type EuContext = { state: QuoteState; treatment: TaxTreatment; at: Date; config:
 
 function euContext(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, facts: QuoteFacts): EuContext | Outcome {
   if (!facts.euFeeConfig) return incomplete('duty_unavailable', 'fee_settings_not_gathered') // never the module's defaults unasked: the shop's differ
+  const bad = unusableSettings(facts.euFeeConfig)
+  if (bad.length > 0) return { reasons: ['duty_unavailable'], trace: bad.map((key) => entry('fee_setting_unusable', { key })) } // the key, never its value
   const rate = thresholdRate(facts.thresholdFx, 'EUR')
   if (rate === null) return incomplete('no_exchange_rate', 'fee_rate_missing')
   const at = new Date(input.pricedAt)
@@ -110,10 +138,11 @@ function handlingAlone(eu: EuContext): Outcome {
 
 const AMOUNTS = ['duty', 'salesTax', 'additional', 'excise', 'handling'] as const
 
-const isAmount = (value: unknown): value is string => typeof value === 'string' && /^\d+(\.\d+)?$/.test(value)
+const isAmount = (value: unknown): value is string => typeof value === 'string' && /^\d+(\.\d{1,2})?$/.test(value) // to the penny, as shipping prices
 
-/** The provider's answer is checked, not trusted: plain amounts of zero or more in the quote's currency, and none above zero in one that priced nothing. */
+/** The provider's answer is checked, not trusted: an object, amounts of zero or more in the quote's currency, and none above zero in one that priced nothing. */
 function isReadable(quote: DutyQuote, currency: string): boolean {
+  if (typeof quote !== 'object' || quote === null) return false
   if (quote.currency !== currency || (quote.state !== 'usable' && quote.state !== 'none')) return false
   const amounts: unknown[] = AMOUNTS.map((key) => quote[key])
   if (quote.unionHandling !== null) amounts.push(quote.unionHandling)
@@ -181,6 +210,7 @@ function dutyFee(state: QuoteState, treatment: TaxTreatment, input: QuoteInput, 
     return { ...alone, trace: [entry('duty_included_in_shipping'), ...(alone.trace ?? [])] }
   }
   if (!facts.dutyConfig) return incomplete('duty_unavailable', 'duty_settings_not_gathered')
+  if (typeof facts.dutyConfig.includeHandling !== 'boolean') return incomplete('duty_unavailable', 'duty_setting_unusable', { key: 'includeHandling' })
   if (!facts.duty) return incomplete('duty_unavailable', 'duty_not_gathered')
   if (!facts.duty.ok) {
     const { reason, code } = facts.duty

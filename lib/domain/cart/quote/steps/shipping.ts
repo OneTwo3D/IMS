@@ -27,6 +27,9 @@ function providerOptions(answer: ProviderResult<ShippingOption[]> | undefined): 
   if (!answer) return unusable('shipping_provider_not_gathered', {})
   if (!answer.ok) return unusable('shipping_provider_failed', { reason: answer.reason, code: /^[a-z0-9_]{1,60}$/.test(answer.code) ? answer.code : 'other' })
   const options = answer.value
+  if (!Array.isArray(options) || !options.every((option) => typeof option === 'object' && option !== null)) {
+    return unusable('shipping_provider_unreadable', { why: 'unreadable' })
+  }
   if (options.length === 0) return unusable('shipping_provider_unreadable', { why: 'empty' })
   const ids = new Set(options.map((option) => option.id))
   if (ids.size !== options.length || !options.every((option) => isPrice(option.net) && !isFreeShippingId(option.id))) {

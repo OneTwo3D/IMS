@@ -370,3 +370,11 @@ test('an unknown country with every line refused gives both reasons', () => {
   const result = quote({ products: [product('A', '10.00', { sellable: false })], input: { shipTo: { country: 'ZZ' } } })
   assert.deepEqual(result.reasons, ['no_address', 'product_unavailable'])
 })
+
+for (const [name, value] of [['null', null], ['an object', { length: 1 }], ['text', 'A'], ['a list holding null', [null]]] as const) {
+  test(`a shipping answer that is ${name} is unreadable, not an exception`, () => {
+    const result = quote({ price: '10.00', facts: { shipping: { ok: true, value: value as unknown as ShippingOption[] } }, input: { shippingOptionId: 'A' } })
+    assert.deepEqual(result.reasons, ['shipping_unavailable'])
+    assert.deepEqual(traced(result), [['shipping_provider_unreadable', { why: 'unreadable' }]])
+  })
+}
