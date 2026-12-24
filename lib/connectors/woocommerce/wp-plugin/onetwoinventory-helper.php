@@ -6,7 +6,7 @@
  *              buttons to WooCommerce, and accepts FX rate pushes from IMS so
  *              the storefront's multi-currency display matches the rates used
  *              in IMS and Xero.
- * Version:     1.5.3
+ * Version:     1.5.4
  * Author:      One Two Enterprises Ltd
  * Requires PHP: 7.4
  * Requires at least: 6.0
@@ -1162,7 +1162,7 @@ if (!function_exists('oti_handle_incumbents')) {
         }
         return new WP_REST_Response([
             'ok'            => true,
-            'plugin_version' => '1.5.3',
+            'plugin_version' => '1.5.4',
             'generated_at'  => time(),
             'bridge'        => [
                 'slug'                   => OTI_BRIDGE_PLUGIN_SLUG,
@@ -1180,6 +1180,59 @@ if (!function_exists('oti_handle_incumbents')) {
                 'order_note_off_present' => $xeroom_off !== null && $xeroom_off !== false,
             ],
         ], 200);
+    }
+}
+
+/* ============================================================
+ * Signed GET reads are never cached (1.5.4)
+ * ============================================================ */
+
+// The signature of these reads is in request headers, which a page cache does not key on: a stored answer could be served to an unsigned request.
+// Every answer of the namespace is marked, so a route added later is covered, and so are a 404 and a GET URL answered as another method (`?_method=`).
+add_filter('rest_post_dispatch', 'oti_never_cache_signed_reads', 10, 3);
+
+if (!function_exists('oti_mark_response_uncacheable')) {
+    /**
+     * Mark the current response as not to be stored by the browser, a proxy, LiteSpeed or a page cache plugin. Safe on a host without
+     * LiteSpeed: the action has no listener.
+     *
+     * Pass the WP_REST_Response when there is one. The header is ALSO sent directly, because `?_envelope` replaces the response object
+     * after `rest_post_dispatch` and because output that ends in `exit` never returns to REST.
+     *
+     * @param WP_REST_Response|null $response
+     * @return WP_REST_Response|null the same object
+     */
+    function oti_mark_response_uncacheable($response = null, string $reason = 'oti signed read')
+    {
+        if (!defined('DONOTCACHEPAGE')) {
+            define('DONOTCACHEPAGE', true);
+        }
+        do_action('litespeed_control_set_nocache', $reason);
+        $cache_control = 'no-store, no-cache, private';
+        if (is_object($response) && method_exists($response, 'header')) {
+            $response->header('Cache-Control', $cache_control);
+        }
+        if (!headers_sent()) {
+            header('Cache-Control: ' . $cache_control);
+        }
+        return $response;
+    }
+}
+
+if (!function_exists('oti_never_cache_signed_reads')) {
+    /**
+     * Marks every answer in this plugin's namespace, refusals included: `rest_post_dispatch` also receives the WP_Error of a
+     * permission_callback (which refuses before the route's callback runs) and `rest_no_route`. WordPress matches routes without
+     * regard to case.
+     */
+    function oti_never_cache_signed_reads($response, $server, $request)
+    {
+        $route = strtolower(rtrim((string) $request->get_route(), '/'));
+        $root = '/' . OTI_FX_NAMESPACE;
+        if ($route !== $root && strpos($route, $root . '/') !== 0) {
+            return $response;
+        }
+        return oti_mark_response_uncacheable($response);
     }
 }
 
@@ -1546,6 +1599,8 @@ if (!function_exists('oti_proxy_invoice_pdf')) {
         }
 
         nocache_headers();
+        // This ends in exit, so `rest_post_dispatch` never sees it.
+        oti_mark_response_uncacheable(null, 'oti invoice pdf');
         header('Content-Type: application/pdf');
         header('Content-Disposition: inline; filename="invoice-' . $order_id . '.pdf"');
         echo $pdf;

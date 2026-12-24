@@ -230,6 +230,26 @@ function countFxPushErrors(results: ReadonlyArray<{ errors: string[] }>): { fail
   return { failures, held }
 }
 
+/** Aelia's own update time older than this at read time is warned about. */
+const AELIA_OLD_UPDATE_WARNING_MS = 48 * 60 * 60 * 1000
+
+/**
+ * THE WARNING ITSELF REFUSES NOTHING: what is stored is decided by lib/currencies/aelia-ingest.ts, which refuses an answer older than the newest stored Aelia rate. Called once per refresh that read Aelia, so it repeats no more often than the refresh runs. An old update time means either that
+ * the store's currency switcher stopped updating or that the answer came from a cache.
+ */
+async function warnIfAeliaUpdateIsOld(updatedAt: Date): Promise<void> {
+  const ageMs = Date.now() - updatedAt.getTime()
+  if (ageMs <= AELIA_OLD_UPDATE_WARNING_MS) return
+  const message = `Aelia last updated its exchange rates ${Math.floor(ageMs / 3_600_000)} hours ago (${updatedAt.toISOString()}). IMS keeps using the latest rates it has stored; rates older than those are refused. Check the currency switcher's rate update on the store, and that the onetwoInventory Helper plugin is 1.5.4 or later.`
+  try {
+    await logActivity({ entityType: 'SYNC', tag: 'sync', action: 'fx_rates_fetched', level: 'WARNING', description: message })
+    await notifyActiveAdmins({ type: 'warning', title: 'Aelia exchange rates are old', message, actionUrl: '/settings/accounting?tab=fx-rates' })
+  } catch (e) {
+    // The read is already dealt with: a warning that cannot be written must not turn the refresh into a failure.
+    console.error('[fx-refresh] could not warn about old Aelia rates:', e)
+  }
+}
+
 /**
  * The scheduled refresh when the FX source is Aelia: ONE read of the helper plugin (no retries here; the next scheduled run is the retry), then lib/currencies/aelia-ingest.ts validates and stores.
  * No frankfurter fallback exists on this path: a read or a currency that cannot be had is reported and the existing rates stay in use. The IMS -> WooCommerce rate push is not run (Aelia owns the rates).
@@ -287,6 +307,7 @@ async function refreshFromAelia(): Promise<FxRefreshResult> {
     description: `Read Aelia FX rates (Aelia updated ${result.updatedAt.toISOString()}): ${result.written.length} stored, ${result.unchanged.length} already stored, ${result.skippedManualOverrides.length} pinned, ${result.refused.length} refused`,
     metadata: { refused: result.refused.map((r) => ({ currency: r.currency, reason: r.reason })) },
   })
+  await warnIfAeliaUpdateIsOld(result.updatedAt)
 
   let pendingWcOrderRetry: { attempted: number; imported: number; stillPending: number; failed: number } | null = null
   let pendingWcOrderRetryFailures = 0
