@@ -986,6 +986,9 @@ export async function updateProduct(
     }
   }
 
+  // A blocker that arrives after the first check is shown at the Type field for a stock tracking change.
+  const RefusalError = structureValidation.stockTrackingChange ? StockTrackingChangeRefusedError : ProductStructureChangedError
+
   let updatedCategoryChange
   try {
     updatedCategoryChange = await db.$transaction(async (tx) => {
@@ -1043,11 +1046,7 @@ export async function updateProduct(
       client: tx,
       allowStockTrackingChange: true,
     })
-    if (!revalidated.ok) {
-      // A blocker that arrived since the first check is shown at the Type field, like the first check's.
-      if (structureValidation.stockTrackingChange) throw new StockTrackingChangeRefusedError(revalidated.message)
-      throw new ProductStructureChangedError(revalidated.message ?? 'Product structure changed')
-    }
+    if (!revalidated.ok) throw new RefusalError(revalidated.message ?? 'Product structure changed')
 
     const previous = await tx.product.findUnique({
       where: { id },
