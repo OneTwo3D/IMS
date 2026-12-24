@@ -143,7 +143,7 @@ export type ShortLine = {
   qtyReceived: string
   qtyShort: string
   since: string | null
-  comingLater: { note: string | null; at: string } | null
+  comingLater: { qty: string; note: string | null; at: string } | null
 }
 
 /** The order behind an RMA. No name, address or price. */

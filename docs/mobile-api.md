@@ -131,15 +131,15 @@ A repeated receipt answers `warnings: []`; the warnings of the first call are no
 - `qtyShort` is the outstanding quantity, as `qtyOutstanding` in `GET /pos/:id` (cut to 4 decimals; a line with 0.0001 or less is not listed). It is not always `qtyOrdered - qtyReceived`: `qtyReceived` is what is booked as received on the line, and units a warehouse connector brought in another way are not in it, while `qtyShort` allows for them.
 - `since` is the last receipt on the order, `null` when there is none.
 - `name` is the line's own description where it has one, else the product's name, as in `GET /pos/:id`.
-- `comingLater` is the newest note on the line, or `null`. `note` may be `null`.
+- `comingLater` is the newest note on the line, or `null`. `note` may be `null`. `qty` (decimal string) is the quantity that was short when the note was written; after a part receipt it can be more than `qtyShort`.
 
 `POST /pos/lines/:poLineId/short` needs `purchasing.receive` and no PIN sign-in: it closes nothing, moves no stock and posts nothing.
 
 - Body: `requestId`, `qty` (at least 0.0001, at most 4 decimals), `resolution`, and an optional `note` (plain text, at most 500 characters after trimming; empty or `null` means none). Anything else is `400 invalid`.
 - `resolution` must be `COMING_LATER`. `SUPPLIER_REFUND` and `WRITTEN_OFF` are `422 refused`.
 - `qty` must equal the line's short quantity at that moment, else `409 changed` (also when nothing is outstanding any more).
-- `422 refused` also: an order that is not partly received, or a destination that is 3PL-run or not active. `404 not_found`: unknown line.
-- A later note replaces the one shown; the earlier ones are kept. The note disappears when nothing is outstanding. The IMS shows it, with its date and author, on the order's line.
+- `422 refused` also: an order that is not partly received, or a destination that is 3PL-run or not active. A closed or cancelled order has nothing outstanding, so it answers `409 changed`, not `422`. `404 not_found`: unknown line.
+- A later note replaces the one shown; the earlier ones are kept. A note is hidden once as many more units have landed on the line as were short when it was written (by any route, units a warehouse connector booked in included), also if the line is raised afterwards, and while nothing is outstanding. A receipt of only some of them leaves it. The IMS shows it, with its quantity, date and author, on the order's line.
 
 ## App update
 
@@ -347,7 +347,7 @@ type TransferForReceipt = ExpectedTransfer & {
 type ShortLine = {
   poId: string; poLineId: string; reference: string; supplier: string; productId: string; sku: string; name: string
   barcode: string | null; imageUrl: string | null; qtyOrdered: string; qtyReceived: string; qtyShort: string
-  since: string | null; comingLater: { note: string | null; at: string } | null
+  since: string | null; comingLater: { qty: string; note: string | null; at: string } | null
 }
 type ParcelItem = { productId: string; sku: string; name: string; barcode: string | null; imageUrl: string | null; qty: string }
 type ParcelView = {

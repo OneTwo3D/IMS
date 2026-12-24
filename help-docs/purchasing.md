@@ -261,7 +261,7 @@ A paired scanner (**Settings > Scanners**) can list the goods orders that are wa
 
 A scanner also lists what is still outstanding on part-received orders into a warehouse you run yourself, oldest receipt first, with or without a bill. An order from which nothing has arrived is only in the waiting list, and orders into a 3PL-run warehouse are not listed. For a short line the operator can note that **the rest is coming later**, with a short remark. It needs a role that may receive purchase orders and no PIN.
 
-The note closes nothing, moves no stock and posts nothing. The order page shows it under the product on that line, with the date and who wrote it. A newer note replaces the one shown, and it disappears once nothing is outstanding on the line. Recording a supplier refund or writing off a missing quantity is not available from the scanner.
+The note closes nothing, moves no stock and posts nothing. The order page shows it under the product on that line, with the quantity that was short when it was written, the date and who wrote it. A newer note replaces the one shown. It disappears once that quantity has arrived (also if you then raise the line), or once nothing is outstanding. Recording a supplier refund or writing off a missing quantity is not available from the scanner.
 
 ### Sales orders pegged to this purchase order
 

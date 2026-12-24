@@ -13,7 +13,11 @@ import { detectStockCountDrift, isMatchedStockCountLine, type StockCountDrift } 
  * INSERT ... ON CONFLICT DO NOTHING (skipDuplicates): an existing row is left as it is.
  */
 export async function materialiseStockRowsTx(tx: Prisma.TransactionClient, warehouseId: string, productIds: string[]): Promise<void> {
-  await tx.stockLevel.createMany({ data: productIds.map((productId) => ({ productId, warehouseId, quantity: 0 })), skipDuplicates: true })
+  await tx.stockLevel.createMany({
+    // Sorted, so that two writers insert missing stock rows in the same order.
+    data: [...productIds].sort().map((productId) => ({ productId, warehouseId, quantity: 0 })),
+    skipDuplicates: true,
+  })
 }
 
 /** `loadedQty`, when sent, is the figure the page showed for the line: see assertLoadedFiguresCurrent. */

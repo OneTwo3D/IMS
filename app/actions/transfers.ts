@@ -945,7 +945,8 @@ export async function cancelDispatchedTransfer(id: string): Promise<TransferResu
         throw new Error('This transfer has already been partly received — finish receiving it instead of cancelling the dispatch.')
       }
 
-      const productIds = [...new Set(lines.map((line) => line.productId))]
+      // Sorted, so that two writers insert missing stock rows in the same order.
+      const productIds = [...new Set(lines.map((line) => line.productId))].sort()
       if (productIds.length > 0) {
         await tx.stockLevel.createMany({
           data: productIds.map((productId) => ({ productId, warehouseId: transfer.fromWarehouseId, quantity: 0 })),

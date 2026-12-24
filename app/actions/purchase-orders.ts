@@ -69,7 +69,7 @@ import {
   requirePoLineLandedQty,
   requirePoLineOutstandingQty,
 } from '@/lib/domain/inventory/po-line-landed-quantity'
-import { loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
+import { isShortNoteOver, loadCurrentShortNotes } from '@/lib/domain/purchasing/po-line-short-note'
 import { isPurchasableProductStatus } from '@/lib/products/lifecycle'
 import { SYSTEM_IMPORT, withSystemActor, type SystemImportContext } from '@/lib/first-load/apply/system-import-capability'
 import { updatePreferredSuppliersForPlacedPurchaseOrder } from '@/lib/domain/purchasing/preferred-supplier'
@@ -290,7 +290,7 @@ export type PoLineRow = {
   /** Short label for the rate (e.g. "REDUCED 5%"). Null when no per-line rate. */
   taxRateName: string | null
   /** "Coming later", noted from the handheld scanner; only while something is outstanding. Set by getPurchaseOrder. */
-  comingLater?: { note: string | null; at: string; by: string } | null
+  comingLater?: { qty: string; note: string | null; at: string; by: string } | null
 }
 
 export type PoRow = {
@@ -915,9 +915,10 @@ async function loadComingLaterForDetail(
   ])
   const names = new Map(users.map((user) => [user.id, user.name]))
   return new Map(noted.flatMap((line) => {
-    if (!hasPoOutstandingQty(requirePoLineOutstandingQty(outstanding, line.id))) return []
+    const short = requirePoLineOutstandingQty(outstanding, line.id)
     const note = notes.get(line.id)!
-    return [[line.id, { note: note.note, at: note.createdAt.toISOString(), by: names.get(note.createdById) ?? 'a former user' }] as const]
+    if (!hasPoOutstandingQty(short) || isShortNoteOver(note, short.landed.qty)) return []
+    return [[line.id, { qty: note.qty.toString(), note: note.note, at: note.createdAt.toISOString(), by: names.get(note.createdById) ?? 'a former user' }] as const]
   }))
 }
 
@@ -2403,10 +2404,6 @@ export async function updatePurchaseOrder(
 
     revalidatePath('/purchase-orders')
     revalidatePath(`/purchase-orders/${id}`)
-    // Dynamic-route pattern form — guaranteed to bust the Router Cache
-    // for the active detail page in Next.js App Router so `router.refresh()`
-    // actually re-fetches fresh data.
-    revalidatePath('/purchase-orders/[id]', 'page')
     const mapped = mapPoRow(po)
     await logActivity({
       entityType: 'PURCHASE_ORDER',
