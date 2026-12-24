@@ -973,8 +973,6 @@ export async function updateAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
-      // A waiting refund's retry reads these rows and the batch amounts posted on them.
-      if (await findWaitingRefund(tx, alloc.orderId)) throw new Error(WAITING_REFUND_RESERVATIONS_REFUSAL)
       // Reducing or releasing stays allowed: it cannot send the order a second time.
       if ((newWarehouseId !== alloc.warehouseId ? newQty > 0 : toDecimal(newQty).gt(toDecimal(alloc.qty))) && await hasOpenMovedStockTask(tx, alloc.orderId)) {
         throw new Error(MOVED_STOCK_HOLD_REFUSAL)

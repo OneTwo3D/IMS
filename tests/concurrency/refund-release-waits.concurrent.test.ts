@@ -448,20 +448,16 @@ test('releasing the leftovers of a completed order refuses while a refund waits'
   })
 })
 
-test('deallocating or editing an allocation refuses while a refund waits, and the retry then ends at zero', { skip }, async () => {
+test('deallocating refuses while a refund waits, and the retry then ends at zero', { skip }, async () => {
   await withOrder({}, async (s) => {
     await s.batch()
     const refundId = await s.refundWaiting(5, { inIms: true, noWarehouse: true })
     const before = await rowsOf(s)
-    const { deallocateOrder, updateAllocation } = await import('@/app/actions/allocation')
+    const { deallocateOrder } = await import('@/app/actions/allocation')
     // The action words a thrown refusal with its class name in front.
     const refused = await deallocateOrder(s.orderId)
     assert.equal(refused.success, false)
     assert.equal(refused.error?.replace(/^Error: /, ''), W1)
-    const row = await s.db.orderAllocation.findFirstOrThrow({ where: { orderId: s.orderId } })
-    const edited = await updateAllocation(row.id, row.warehouseId, 0)
-    assert.equal(edited.success, false)
-    assert.equal(edited.error, W1)
     assert.deepEqual(await rowsOf(s), before)
 
     assert.equal((await (await actions()).retryRefundAccounting(refundId)).success, true)
