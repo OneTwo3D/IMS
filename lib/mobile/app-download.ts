@@ -1,6 +1,6 @@
 /**
  * The downloadable builds of the Android scanner app. The operator copies APKs into getScannerAppDir(); the newest release version is
- * offered on Settings > Scanners and served by app/api/scanner-app (and its signed link). No name or path ever comes from a client.
+ * offered on Settings > Scanners and served by app/api/scanner-app (and its signed link) and by the scanner API (app/api/mobile/v1/app). No name or path ever comes from a client.
  */
 import { constants } from 'node:fs'
 import { access, lstat, readdir } from 'node:fs/promises'

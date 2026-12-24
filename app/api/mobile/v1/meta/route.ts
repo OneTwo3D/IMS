@@ -5,6 +5,7 @@ import { SCRAP_REASON_WHERE } from '@/lib/domain/inventory/adjustment-reason-dir
 import { hasPermission } from '@/lib/permissions'
 import { getGoodsInWarehouse } from '@/lib/domain/inventory/goods-in-warehouse'
 import { getScannedReturnSetup } from '@/lib/domain/inventory/scanned-return-setup'
+import { findLatestScannerApp } from '@/lib/mobile/app-download'
 import { mobileRoute } from '@/lib/mobile/route'
 import { countWarehouses } from '@/lib/mobile/stock-counts'
 import { findQuarantineWarehouse } from '@/lib/mobile/quarantine'
@@ -17,7 +18,7 @@ export const dynamic = 'force-dynamic'
 export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
   const mayAdjust = hasPermission(ctx.session.user.role, 'stock_control.adjust')
   const mayTransfer = hasPermission(ctx.session.user.role, 'stock_control.transfer')
-  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push, quarantine, returnSetup, returnReasons, parcel] = await Promise.all([
+  const [goodsIn, moveTargets, scrapReasons, stockWarehouses, adjustReasons, push, quarantine, returnSetup, returnReasons, parcel, app] = await Promise.all([
     getGoodsInWarehouse(),
     hasPermission(ctx.session.user.role, 'stock_control') ? getGoodsInTargets() : Promise.resolve([]),
     db.adjustmentReason.findMany({ where: SCRAP_REASON_WHERE, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
@@ -30,10 +31,12 @@ export const GET = mobileRoute({}, async (_req, ctx): Promise<Meta> => {
     getScannedReturnSetup(),
     db.returnReason.findMany({ where: { active: true }, select: { id: true, name: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
     mayTransfer ? findParcelRoute() : Promise.resolve(null),
+    findLatestScannerApp(),
   ])
   return {
     apiVersion: 1,
     serverVersion: packageJson.version,
+    app: app ? { version: app.version, size: app.size } : null,
     device: { id: ctx.deviceId, name: ctx.deviceName },
     operator: ctx.operator,
     pinRequired: ctx.requirePin,

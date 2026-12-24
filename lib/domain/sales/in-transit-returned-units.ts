@@ -63,6 +63,23 @@ export async function loadProvenReturnedUnitsByRefund(client: unknown, refundIds
 }
 
 /**
+ * The most that can still be proven back per `refundId|productId`: the return documents' units less what has been written off.
+ * For readers asking what a refund may yet bring back (not what it has).
+ */
+export async function loadReturnableUnitsByRefund(client: unknown, refundIds: readonly string[]): Promise<Map<string, Decimal>> {
+  const rows = await (client as Client).returnExpectationLine.findMany({
+    where: { expectation: { refundId: { in: [...new Set(refundIds)] } } },
+    select: { productId: true, qty: true, qtyWrittenOff: true, expectation: { select: { refundId: true } } },
+  })
+  const out = new Map<string, Decimal>()
+  for (const row of rows) {
+    const key = refundProductKey(row.expectation.refundId, row.productId)
+    out.set(key, (out.get(key) ?? toDecimal(0)).add(toDecimal(row.qty).sub(toDecimal(row.qtyWrittenOff))))
+  }
+  return out
+}
+
+/**
  * The same proof per return-document line: units back per `refundLineId|componentProductId` (`refundLineProductKey`), in COMPONENT units.
  * A kit refund line carries one document line per component (the proof is keyed by the component, the refund line by the kit), so this is the
  * grain at which a refund line's cost-layer snapshot can be matched to its proof without pooling across lines.

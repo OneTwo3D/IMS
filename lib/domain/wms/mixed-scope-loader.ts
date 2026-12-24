@@ -73,6 +73,7 @@ export async function loadMixedScopeForOrder(
     client.wmsOrderPushLink.findUnique({ where: { orderId }, select: { scopeShippingCarried: true } }),
     client.salesOrderRefundLine.findMany({ where: { refund: { orderId } }, select: { salesOrderLineId: true, qty: true } }),
   ])
+  // The GROSS refunded quantity on purpose: the shipped units read below are already net of those that came back, so netting here as well would send them again.
   const refunded = new Map<string, number>()
   for (const refundLine of refundLines) {
     if (!refundLine.salesOrderLineId) continue

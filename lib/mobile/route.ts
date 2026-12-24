@@ -59,10 +59,13 @@ export async function isMobileApiEnabled(): Promise<boolean> {
   return (await getSettingValue('mobile_api_enabled')) === 'true'
 }
 
-/** Switch and version checks that every mobile route shares, including the unauthenticated `pair`. Returns a refusal, or null to carry on. */
+/** The switch and version checks for a route outside `mobileRoute` (the unauthenticated `pair`). Returns a refusal, or null to carry on. */
 export async function mobileGate(req: Request, options: { versionHeaderRequired: boolean }): Promise<Response | null> {
-  if (!(await isMobileApiEnabled())) return mobileErrorResponse(404, 'not_found', 'Not found.')
-  return versionRefusal(req, options)
+  return (await switchRefusal()) ?? versionRefusal(req, options)
+}
+
+async function switchRefusal(): Promise<Response | null> {
+  return (await isMobileApiEnabled()) ? null : mobileErrorResponse(404, 'not_found', 'Not found.')
 }
 
 function versionRefusal(req: Request, options: { versionHeaderRequired: boolean }): Response | null {
@@ -102,10 +105,15 @@ export type MobileRouteOptions<I, P> = {
   /** Needs an operator PIN session (only while the device's requirePin switch is on). A function decides from the parsed body. */
   operator?: boolean | ((input: I) => boolean)
   write?: MobileWrite<I, P>
+  /**
+   * Answers whatever `X-Api-Version` says, or without it. Only for the app download: an app the server has become too new for
+   * must still be able to fetch its successor. Every other check stays.
+   */
+  anyApiVersion?: boolean
 }
 
 /**
- * Wraps a `/api/mobile/v1` handler: master switch (404), API version (426), device token (401), optional operator session
+ * Wraps a `/api/mobile/v1` handler: master switch (404), API version (426, unless `anyApiVersion`), device token (401), optional operator session
  * (403 pin_required, unless the device's requirePin switch is off), then runs the handler as the device's principal so the server actions it calls see the device's session.
  *
  * A route with `write` answers a request that already committed with its original success BEFORE every refusal that depends on
@@ -126,8 +134,9 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
       if (result === undefined) return new Response(null, { status: 204, headers: NO_STORE })
       return mobileJson(result)
     }
+    const wrongApiVersion = () => (options.anyApiVersion ? null : versionRefusal(req, { versionHeaderRequired: true }))
     try {
-      const refusal = await mobileGate(req, { versionHeaderRequired: true })
+      const refusal = (await switchRefusal()) ?? wrongApiVersion()
       // While the API is off a write is still looked at, so that a committed one can be acknowledged; anything else stays 404.
       const off = refusal?.status === 404
       if (refusal && !(off && options.write)) return refusal
@@ -135,7 +144,7 @@ export function mobileRoute<P = Record<string, never>, I = undefined>(
       const ctx = await authenticateDevice(req.headers.get('authorization'))
       if (!ctx) return off ? refusal! : mobileErrorResponse(401, 'unauthorized', 'The device token is missing, unknown or revoked.')
       // The gate stops at the switch, so a write looked at while off has not had its version checked yet.
-      const wrongVersion = off ? versionRefusal(req, { versionHeaderRequired: true }) : null
+      const wrongVersion = off ? wrongApiVersion() : null
       if (wrongVersion) return wrongVersion
 
       const params = (route?.params ? await route.params : {}) as P

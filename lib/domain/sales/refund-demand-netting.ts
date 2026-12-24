@@ -1,6 +1,6 @@
 import { Prisma } from '@/app/generated/prisma/client'
 import { toDecimal } from '@/lib/domain/math/decimal'
-import { loadProvenReturnedUnitsByRefund } from '@/lib/domain/sales/in-transit-returned-units'
+import { loadProvenReturnedUnitsByRefund, loadReturnableUnitsByRefund } from '@/lib/domain/sales/in-transit-returned-units'
 import { loadFulfillmentProductGraph } from '@/lib/products/kit-fulfillment'
 import { lineFulfillmentRequirementQuantities, refundLineResolvableLine } from '@/lib/products/fulfillment-requirement-snapshot'
 
@@ -56,6 +56,15 @@ function mayHaveReturned(refund: RefundNettingMarks | null | undefined): boolean
   return !!refund && !!refund.returnWarehouseId && !refund.chargeback
 }
 
+export type NettingOptions = {
+  /**
+   * Count the units of a return that is still awaited as if they had already come back (same shipped cap, same kit rule): an
+   * in-transit refund's units not written off, and a restock that is still owed (accounting retry, nothing booked yet). For a
+   * decision that cannot be undone, and so must not rest on units that may yet be owed again. Never for demand as it is now.
+   */
+  awaitedAsReturned?: boolean
+}
+
 /**
  * Returns the same lines with `qty` reduced to the part that is a cancellation (what may net out of
  * demand). Lines of refunds that cannot have returned goods are returned untouched and cost no extra query.
@@ -63,6 +72,7 @@ function mayHaveReturned(refund: RefundNettingMarks | null | undefined): boolean
 export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
   client: unknown,
   refundLines: T[],
+  options: NettingOptions = {},
 ): Promise<T[]> {
   const marked = refundLines.filter((line) => line.salesOrderLineId && line.productId && mayHaveReturned(line.refund))
   if (marked.length === 0) return refundLines
@@ -92,10 +102,13 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
       : budgetKey(`refund:${movement.referenceId ?? ''}`, movement.productId)
     budget.set(k, (budget.get(k) ?? new Prisma.Decimal(0)).add(toDecimal(movement.qty as never)))
   }
+  // A restock still owed has booked nothing yet (it books all its movements at once).
+  const booked = new Set(movements.map((movement) => movement.referenceId))
+  const restockAwaited = (line: T) => !!options.awaitedAsReturned && !line.refund?.returnInTransit && !!line.refund?.accountingRetryRequired && !booked.has(line.refundId ?? '')
   // In-transit refunds: the units proven physically back are this refund's budget (the unattributed per-refund pool).
   const inTransitRefundIds = [...new Set(marked.filter((line) => line.refund?.returnInTransit && line.refundId).map((line) => line.refundId as string))]
   if (inTransitRefundIds.length > 0) {
-    const proven = await loadProvenReturnedUnitsByRefund(client, inTransitRefundIds)
+    const proven = await (options.awaitedAsReturned ? loadReturnableUnitsByRefund : loadProvenReturnedUnitsByRefund)(client, inTransitRefundIds)
     for (const [key, units] of proven) {
       const [refundId, productId] = key.split('\u0000')
       const k = budgetKey(`refund:${refundId}`, productId)
@@ -149,7 +162,7 @@ export async function netRefundLinesForDemand<T extends RefundLineForNetting>(
       if (!factor.gt(0)) continue
       anyRequirement = true
       const available = budget.get(budgetKey(budgetScope, componentId)) ?? new Prisma.Decimal(0)
-      cameBackUnits = Prisma.Decimal.min(cameBackUnits, available.div(factor))
+      if (!restockAwaited(line)) cameBackUnits = Prisma.Decimal.min(cameBackUnits, available.div(factor))
       const shipped = (shippedByLineProduct.get(budgetKey(lineId, componentId)) ?? new Prisma.Decimal(0)).div(factor)
       shippedUnits = shippedUnits === null ? shipped : Prisma.Decimal.min(shippedUnits, shipped)
     }
@@ -193,7 +206,7 @@ type RefundLineReader = {
  * dispatch cap) loads an order's refund lines: read them, then net the returned-shipped-goods part out
  * of the quantity that cancels demand. Sites must not call `netRefundLinesForDemand` themselves.
  */
-export async function loadNettedRefundLines(client: unknown, where: unknown): Promise<NettedRefundLine[]> {
+export async function loadNettedRefundLines(client: unknown, where: unknown, options?: NettingOptions): Promise<NettedRefundLine[]> {
   const rows = await (client as RefundLineReader).salesOrderRefundLine.findMany({
     where,
     select: {
@@ -205,7 +218,7 @@ export async function loadNettedRefundLines(client: unknown, where: unknown): Pr
       refund: { select: { orderId: true, returnWarehouseId: true, chargeback: true, accountingRetryRequired: true, returnInTransit: true } },
     },
   } as never)
-  return netRefundLinesForDemand(client, rows)
+  return netRefundLinesForDemand(client, rows, options)
 }
 
 /**
@@ -218,12 +231,13 @@ export async function loadNettedRefundLines(client: unknown, where: unknown): Pr
 export async function loadRefundedUnitsByOrderLine(
   client: unknown,
   lines: ReadonlyArray<{ id: string; orderId: string; productId: string | null }>,
+  options?: NettingOptions,
 ): Promise<Map<string, Prisma.Decimal>> {
   const refunded = new Map<string, Prisma.Decimal>()
   if (lines.length === 0) return refunded
   const lineById = new Map(lines.map((line) => [line.id, line]))
   const orderIds = [...new Set(lines.map((line) => line.orderId))]
-  for (const row of await loadNettedRefundLines(client, { refund: { orderId: { in: orderIds }, deletedAt: null } })) {
+  for (const row of await loadNettedRefundLines(client, { refund: { orderId: { in: orderIds }, deletedAt: null } }, options)) {
     const line = row.salesOrderLineId ? lineById.get(row.salesOrderLineId) : undefined
     if (!line || line.orderId !== row.refund.orderId || line.productId !== row.productId) continue
     refunded.set(line.id, (refunded.get(line.id) ?? new Prisma.Decimal(0)).add(toDecimal(row.qty as never)))

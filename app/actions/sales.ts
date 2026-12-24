@@ -1497,7 +1497,7 @@ function salesOrderHeaderData(input: CreateSoInput, prepared: { fxRate: number; 
   }
 }
 
-/** The two warning entries a write leaves on the order's activity log: a caller tax assertion that was omitted, and lines that fell back to the order-default rate. Shared by both writers. */
+/** The warning entries a write leaves on the order's activity log: a caller tax assertion that was omitted, lines that fell back to the order-default rate, and a VAT rate choice worth checking. Shared by both writers. */
 async function logSalesOrderTaxWarnings(
   so: { id: string; orderNumber: string | null; externalOrderNumber: string | null },
   input: CreateSoInput,
@@ -1518,6 +1518,19 @@ async function logSalesOrderTaxWarnings(
         pricesIncludeVat: inclVat,
         currency: input.currency,
       },
+    })
+  }
+  // One entry for the order, however many lines share the choice (a fallback line has its own entry above; a rate chosen on the line carries no warning).
+  const choiceWarnings = [...new Set(lineResolved.flatMap((r) => (r.matched !== 'fallback' && r.warning ? [r.warning] : [])))]
+  if (choiceWarnings.length > 0) {
+    await logActivity({
+      entityType: 'SALES_ORDER',
+      entityId: so.id,
+      action: 'tax_rate_choice_warning',
+      tag: 'sales',
+      level: 'WARNING',
+      description: `Sales order ${getSalesOrderReference(so)}: ${choiceWarnings.join(' ')}`,
+      metadata: { orderNumber: so.orderNumber, destCountry, warnings: choiceWarnings },
     })
   }
   // Aggregated warning when any line fell back to the order default.

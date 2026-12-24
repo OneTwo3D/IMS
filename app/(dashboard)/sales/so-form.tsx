@@ -20,6 +20,7 @@ import type { StockLevelEntry } from '@/lib/domain/inventory/stock-level-map'
 import { ProductLink } from '@/components/inventory/product-link'
 import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
 import { formatMoney } from '@/lib/utils'
+import { pickTaxRate } from '@/lib/tax/pick-tax-rate'
 import { INCLUSIVE_PRICES_WITHOUT_ORDER_RATE_MESSAGE, inclusivePricesWithoutOrderRate } from '@/lib/domain/sales/sales-order-vat-basis'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { useBaseCurrency } from '@/components/providers/base-currency-provider'
@@ -75,11 +76,7 @@ type ResolvedRate = {
   warning: string | null
 }
 
-/**
- * Client-side mirror of lib/tax/resolve-rate.ts `pickTaxRate`. Keep the
- * algorithm identical — the server re-resolves from the DB so it's
- * authoritative, but the client needs it for live previews.
- */
+/** The live preview of the server's VAT rate choice: the same picker, over the rates the page holds. The server re-resolves from the DB and is authoritative. */
 function resolveRateClientSide(
   category: TaxCategory,
   destinationCountry: string | null,
@@ -88,48 +85,14 @@ function resolveRateClientSide(
   orderDefault: { id: string | null; name: string | null; rate: number },
 ): ResolvedRate {
   // Normalize free-text values ("United Kingdom", "UK") to ISO-2
-  const iso = toIsoCountryCode(destinationCountry)
-  const dest = iso ? iso.toLowerCase() : (destinationCountry ? destinationCountry.toLowerCase() : null)
-  const applicable = rates.filter((r) => {
-    if (!r.active) return false
-    const uf = (r.usedFor || 'BOTH').toUpperCase()
-    if (uf === 'BOTH') return true
-    return uf === usedFor
+  const resolved = pickTaxRate({
+    productCategory: category,
+    destinationCountry: toIsoCountryCode(destinationCountry) ?? destinationCountry,
+    usedFor,
+    rates: rates.filter((r) => r.active),
+    orderDefault: { ...orderDefault, accountingTaxType: null },
   })
-
-  // Step 1: exact (country + category)
-  if (dest) {
-    const exact = applicable.find(
-      (r) => r.countryCode != null && r.countryCode.toLowerCase() === dest && r.taxCategory === category,
-    )
-    if (exact) {
-      return { taxRateId: exact.id, taxRateValue: exact.rate, taxRateName: exact.name, warning: null }
-    }
-  }
-
-  // Step 2: country STANDARD — only if product category is STANDARD
-  if (dest && category === 'STANDARD') {
-    const cs = applicable.find(
-      (r) => r.countryCode != null && r.countryCode.toLowerCase() === dest && r.taxCategory === 'STANDARD',
-    )
-    if (cs) {
-      return { taxRateId: cs.id, taxRateValue: cs.rate, taxRateName: cs.name, warning: null }
-    }
-  }
-
-  // Step 3: global rate for the category
-  const g = applicable.find((r) => r.countryCode == null && r.taxCategory === category)
-  if (g) {
-    return { taxRateId: g.id, taxRateValue: g.rate, taxRateName: g.name, warning: null }
-  }
-
-  // Step 4: order default — flagged
-  return {
-    taxRateId: orderDefault.id,
-    taxRateValue: orderDefault.rate,
-    taxRateName: orderDefault.name,
-    warning: `No configured sales rate for ${dest ? dest.toUpperCase() : 'unknown country'} / ${category}. Using order default.`,
-  }
+  return { taxRateId: resolved.taxRateId, taxRateValue: resolved.taxRateValue, taxRateName: resolved.taxRateName, warning: resolved.warning }
 }
 
 /** Parse a discount string: "10%" → percentage, "5" → absolute value */

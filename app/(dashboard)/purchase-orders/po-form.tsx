@@ -32,7 +32,7 @@ import { useFormFxRate } from '@/components/currencies/use-form-fx-rate'
 import { FxRateInput, FxRateNotice } from '@/components/currencies/fx-rate-field'
 import { focusFirstInvalid } from '@/lib/forms/field-errors'
 import { FX_RATE_CHANGED_FORM_MESSAGE, fxBlocksSubmit, isFxRateChangedError, usableRate, type FormFxRate } from '@/lib/currencies/form-fx-rate'
-import { formatCountryDisplay, toIsoCountryCode } from '@/lib/countries'
+import { formatCountryDisplay } from '@/lib/countries'
 import { selectablePoWarehouses } from '@/lib/domain/purchasing/po-warehouse-eligibility'
 import type { TaxCategory } from '@/app/generated/prisma/client'
 import { LineNotesField } from './po-line-note'
@@ -123,71 +123,17 @@ type ResolvedRate = {
 }
 
 /**
- * Live tax-rate preview for a line. Purchases follow the order/supplier rate
- * directly (see the early return below); sales mirror lib/tax/resolve-rate.ts
- * `pickTaxRate`. The server re-resolves from the DB and is authoritative.
+ * Live tax-rate preview for a line: the supplier's Default VAT Rate (carried as the order-level rate) is authoritative for every line. There is no destination-country/category
+ * auto-resolution for POs — a "No VAT" supplier (orderDefault.id null, rate 0) yields 0% on every line, and a manual per-line override still wins upstream.
  */
 function resolveRateClientSide(
-  category: TaxCategory,
-  destinationCountry: string | null,
-  rates: TaxRateRow[],
-  usedFor: 'SALES' | 'PURCHASE',
   orderDefault: { id: string | null; name: string | null; rate: number },
 ): ResolvedRate {
-  // Purchases: the supplier's Default VAT Rate (carried as the order-level rate)
-  // is authoritative for every line. There is no destination-country/category
-  // auto-resolution for POs — a "No VAT" supplier (orderDefault.id null, rate 0)
-  // yields 0% on every line, and a manual per-line override still wins upstream.
-  if (usedFor === 'PURCHASE') {
-    return {
-      taxRateId: orderDefault.id,
-      taxRateValue: orderDefault.rate,
-      taxRateName: orderDefault.name,
-      warning: null,
-    }
-  }
-
-  const iso = toIsoCountryCode(destinationCountry)
-  const dest = iso ? iso.toLowerCase() : (destinationCountry ? destinationCountry.toLowerCase() : null)
-  const applicable = rates.filter((r) => {
-    if (!r.active) return false
-    const uf = (r.usedFor || 'BOTH').toUpperCase()
-    if (uf === 'BOTH') return true
-    return uf === usedFor
-  })
-
-  // Step 1: exact (country + category)
-  if (dest) {
-    const exact = applicable.find(
-      (r) => r.countryCode != null && r.countryCode.toLowerCase() === dest && r.taxCategory === category,
-    )
-    if (exact) {
-      return { taxRateId: exact.id, taxRateValue: exact.rate, taxRateName: exact.name, warning: null }
-    }
-  }
-
-  // Step 2: country STANDARD — only if product category is STANDARD
-  if (dest && category === 'STANDARD') {
-    const cs = applicable.find(
-      (r) => r.countryCode != null && r.countryCode.toLowerCase() === dest && r.taxCategory === 'STANDARD',
-    )
-    if (cs) {
-      return { taxRateId: cs.id, taxRateValue: cs.rate, taxRateName: cs.name, warning: null }
-    }
-  }
-
-  // Step 3: global rate for the category
-  const g = applicable.find((r) => r.countryCode == null && r.taxCategory === category)
-  if (g) {
-    return { taxRateId: g.id, taxRateValue: g.rate, taxRateName: g.name, warning: null }
-  }
-
-  // Step 4: order default — flagged
   return {
     taxRateId: orderDefault.id,
     taxRateValue: orderDefault.rate,
     taxRateName: orderDefault.name,
-    warning: `No configured purchase rate for ${dest ? dest.toUpperCase() : 'unknown country'} / ${category}. Using order default.`,
+    warning: null,
   }
 }
 
@@ -210,7 +156,7 @@ function trimPrice(p: string): string {
   return p.includes('.') ? p.replace(/0+$/, '').replace(/\.$/, '') : p
 }
 
-export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currencies, taxRates: taxRatesProp, purchaseUnits, companyHomeCountry, onClose, existingPo, showMargin = false }: Props) {
+export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currencies, taxRates: taxRatesProp, purchaseUnits, onClose, existingPo, showMargin = false }: Props) {
   const router = useRouter()
   const [isPending, startTransition] = useTransition()
   const isEditMode = !!existingPo
@@ -454,12 +400,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
 
   const purchaseRates = taxRates.filter((t) => t.usedFor === 'PURCHASE' || t.usedFor === 'BOTH')
 
-  // Destination country = receiving warehouse → company home country.
   const destWarehouse = warehouses.find((w) => w.id === destinationWarehouseId)
-  const destCountry =
-    (destWarehouse?.country && destWarehouse.country.trim()) ||
-    companyHomeCountry ||
-    null
 
   const orderDefault = {
     id: taxRateId || null,
@@ -467,9 +408,6 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
     rate: vatRate,
   }
 
-  function resolveForCategory(cat: TaxCategory): ResolvedRate {
-    return resolveRateClientSide(cat, destCountry, taxRates, 'PURCHASE', orderDefault)
-  }
 
   // Currency symbol + position lookup
   const symbolMap: Record<string, string> = { [baseCurrency.code]: baseCurrency.symbol }
@@ -514,7 +452,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
   function addProduct(p: PickerProduct) {
     if (lines.some((l) => l.productId === p.id)) return
     const productCategory = (p.taxCategory ?? 'STANDARD') as TaxCategory
-    const resolved = resolveForCategory(productCategory)
+    const resolved = resolveRateClientSide(orderDefault)
     const lineRate = resolved.taxRateValue
     // SupplierProduct.lastUnitCost is always stored NET of VAT. When the
     // form is in "prices incl. VAT" mode, gross up for display using the
@@ -568,7 +506,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
       prev.map((l) => {
         if (l.key !== lineKey) return l
         if (newTaxRateId === 'auto') {
-          const resolved = resolveForCategory(l.productCategory)
+          const resolved = resolveRateClientSide(orderDefault)
           return rescaleLineForRate(l, resolved.taxRateValue, {
             taxRateId: resolved.taxRateId,
             taxRateValue: resolved.taxRateValue,
@@ -617,7 +555,7 @@ export function PoFormDialog({ suppliers, lineProducts = [], warehouses, currenc
     setLines((prev) =>
       prev.map((l) => {
         if (!l.taxRateAutoResolved) return l
-        const resolved = resolveRateClientSide(l.productCategory, destCountry, taxRates, 'PURCHASE', newDefault)
+        const resolved = resolveRateClientSide(newDefault)
         if (resolved.taxRateValue === l.taxRateValue && resolved.taxRateId === l.taxRateId) {
           return { ...l, taxRateWarning: resolved.warning }
         }
