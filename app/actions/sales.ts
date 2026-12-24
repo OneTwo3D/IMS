@@ -4613,8 +4613,8 @@ export async function raiseChargebackForReversedOrder(
   // accounting (credit-note / reversal staging) hasn't completed yet
   // (accountingRetryRequired), the financial reversal is NOT done — surface an error
   // so the payment poller holds paidAt and re-surfaces the failure instead of
-  // clearing payment state on an incomplete reversal. The refund-accounting retry
-  // sweep re-queues the credit note; once it succeeds the flag clears and a later
+  // clearing payment state on an incomplete reversal. A retry re-queues the credit note
+  // ("Retry Accounting"; the release job retries only refunds not yet staged); once it succeeds the flag clears and a later
   // poll returns the benign "already exists".
   const existingChargeback = await db.salesOrderRefund.findFirst({
     where: { orderId, chargeback: true, deletedAt: null }, // a soft-deleted chargeback is not the order's chargeback
@@ -4939,8 +4939,8 @@ export async function raiseChargebackForReversedOrder(
   // the payment poller logs the failure and leaves paidAt set, rather than silently
   // advancing as if the chargeback fully posted — the existing-chargeback pre-check
   // would otherwise block any further automatic attempt. The refund's
-  // accountingRetryRequired flag still drives the refund-accounting retry sweep that
-  // re-queues the failed credit note.
+  // accountingRetryRequired flag stays set: "Retry Accounting" re-queues the failed credit note,
+  // and the release job retries by itself a refund whose staging never finished.
   if (result.warning) return { raised: false, error: result.warning }
   // o3d-w00 (Codex r8 #3): the posted-VAT fence refused the reversal — deliberate, non-transient, and
   // already recorded on the order by the activity log below. Say so, so the poller reconciles payment
@@ -5138,7 +5138,7 @@ export async function raisePartialPaymentRemovalCreditNote(
     if (result.transient) return { raised: false, error: result.error, transient: true }
     return manual(`the credit note was refused: ${result.error ?? 'no reason given'}`)
   }
-  // The credit note exists and the record is linked to it (in the refund transaction). A warning means its accounting staging is unfinished; the refund-accounting retry sweep completes it.
+  // The credit note exists and the record is linked to it (in the refund transaction). A warning means its accounting is unfinished: the release job retries a refund that is not yet staged, "Retry Accounting" does the rest.
   if (result.warning) return { raised: true, error: result.warning }
   return { raised: true }
 }
