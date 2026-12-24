@@ -3737,9 +3737,16 @@ export async function recordRefundParkManually(
         // o3d-w00 (Codex r7 #3): say what happened to the GOODS as well as the money. A hand-recorded
         // itemised refund now brings its units back; the reader has to be able to tell that from a
         // monetary one that brought none back, without opening the metadata.
-        (restockedUnits > 0
-          ? ` ${restockedUnits} unit(s) were returned to stock.`
-          : ' No units were returned (monetary refund).')
+        (restockedUnits === 0
+          ? ' No units were returned (monetary refund).'
+          : result.returnStock?.refusedForArrivals
+            ? ` This refund did NOT book the ${restockedUnits} returned unit(s): returned units of the order were restocked after it was recorded, so see the warning before adding any stock.`
+          : result.returnStock?.notBooked
+            ? ` The ${restockedUnits} returned unit(s) are NOT in stock yet: booking them failed. Use "Retry Accounting" on the order.`
+            : (result.returnStock?.bookedUnits ?? 0) > 0
+              ? ` ${result.returnStock!.bookedUnits} unit(s) were returned to stock.`
+              : ` ${restockedUnits} unit(s) were refunded; this refund booked no stock itself (check the order).`) +
+        (result.warning ? ` Warning: ${result.warning}` : '')
       .replace(/\s+/g, ' '),
       // The evidence: exactly which parts of the order the operator attributed the money to, gross and
       // net, the units returned against each, and the storefront figure they were checked against.
@@ -3750,6 +3757,7 @@ export async function recordRefundParkManually(
         parkedGrossForeign: parkedGross.toFixed(2),
         returnWarehouseId: returnWarehouseId ?? null,
         restockedUnits,
+        ...(result.returnStock ? { returnStock: result.returnStock } : {}),
         // o3d-w00 (Codex r8 #2): units WooCommerce says came back on a line IMS cannot identify. Nobody
         // can restock these — the automatic route cannot either — so they are recorded here rather than
         // silently dropped or used to refuse a refund that has no other problem.

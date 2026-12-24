@@ -126,7 +126,12 @@ test('the partial unique index violation is recognised by name and by column', (
 
 test('refund_synced says what happened: with a warehouse, shipped units restocked; without, nothing restocked and no COGS reversed', () => {
   assert.equal(refundSyncedNote(false, false), '(monetary only)')
-  assert.match(refundSyncedNote(true, true), /restocked into the default return warehouse/)
+  assert.match(refundSyncedNote(true, true, { bookedUnits: 2, notBooked: false }), /2 shipped unit\(s\) were restocked into the default return warehouse/)
+  const failed = refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true })
+  assert.match(failed, /NOT in stock yet.*Retry Accounting/)
+  assert.doesNotMatch(failed, /were restocked/)
+  assert.match(refundSyncedNote(true, true, { bookedUnits: 0, notBooked: false }), /booked no stock/)
+  assert.doesNotMatch(refundSyncedNote(true, true), /were restocked/)
   const without = refundSyncedNote(true, false)
   assert.match(without, /NO default return warehouse/)
   assert.match(without, /nothing was restocked/)

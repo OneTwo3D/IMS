@@ -232,7 +232,7 @@ export type InboxAdoption = { inboxId: string; qty: number }
  */
 export async function findRestockedInboxesToAdopt(
   tx: Prisma.TransactionClient,
-  params: { orderId: string; lines: ReadonlyArray<{ productId?: string | null; qty: number }> },
+  params: { orderId: string; lines: ReadonlyArray<{ productId?: string | null; qty: number }>; restockedSince?: Date },
 ): Promise<InboxAdoption[] | null> {
   const wanted = new Map<string, number>()
   for (const line of params.lines) {
@@ -288,6 +288,16 @@ export async function findRestockedInboxesToAdopt(
       const used = Math.min(row.free, claims)
       row.free -= used
       claims -= used
+    }
+
+    // Offer only the rows restocked since then (the claims above are charged over every row first). Exact, not a race: the restock and the
+    // refund both hold the order row lock from before they write, and both stamp their row's time under it.
+    if (params.restockedSince) {
+      const late = new Set((await tx.stockMovement.findMany({
+        where: { type: 'RETURN_INBOUND', referenceType: 'WmsReturnsInbox', referenceId: { in: inboxIds }, productId, createdAt: { gte: params.restockedSince } },
+        select: { referenceId: true },
+      })).map((movement) => movement.referenceId))
+      for (const row of free) if (!late.has(row.id)) row.free = 0
     }
 
     let need = qty

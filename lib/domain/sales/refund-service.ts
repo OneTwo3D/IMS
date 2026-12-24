@@ -108,7 +108,7 @@ import { LEDGER_STANDING_SELECT, ledgerStanding, workSlotStanding } from '@/lib/
 import { findDurableShadowRecords, shadowRecordNamesSyncLog } from '@/lib/domain/outbound-shadow/durable-evidence'
 import { withSavepoint } from '@/lib/db/savepoint'
 import { clearOrderAllocatedReversalRefusals, type PostingRefusalClient } from '@/lib/domain/accounting/posting-refusal-inbox'
-import { lockSalesOrder } from '@/lib/domain/sales/allocation-service'
+import { lockSalesOrder, lockStockLevels } from '@/lib/domain/sales/allocation-service'
 
 export const REFUND_TX_OPTIONS = { maxWait: 5000, timeout: 20000 }
 export { REFUND_ACCOUNTING_LOCK_KEY } from '@/lib/db/advisory-locks'
@@ -520,6 +520,12 @@ export type CreateSalesOrderRefundResult =
       accountingSyncs: RefundAccountingSyncRequest[]
       accountingWarning?: string
       returnedRows: Array<{ productId: string; sku: string; qty: number }>
+      /** A restock-at-once refund whose stock could not be booked: the goods are NOT in stock until the accounting retry books them. */
+      returnStockNotBooked?: boolean
+      /** The stock was not booked because returned units were restocked after the refund was recorded: "Retry Accounting" alone does not help. */
+      returnStockRefusedForArrivals?: true
+      /** A retry staged this refund before its own first attempt could: that retry owns the accounting flag and booked the stock. */
+      stagedElsewhere?: true
       /** True when this is an idempotent replay of an already-recorded refund (duplicate
        *  external delivery), not a newly created one — callers skip one-time side effects. */
       replayed?: boolean
@@ -573,6 +579,24 @@ async function lockCostLayers(
   await tx.$queryRaw(
     Prisma.sql`SELECT id FROM "cost_layers" WHERE id IN (${Prisma.join(ids)}) FOR UPDATE`,
   )
+}
+
+/**
+ * The return warehouse's stock rows are locked BEFORE any cost layer, in productId order: the order dispatch and transfers use (order, then
+ * stock levels, then layers). A product the refund restocks gets its row created so it can be locked; another of the order's products is
+ * only locked where it already has one.
+ */
+async function lockReturnStockLevels(
+  tx: Prisma.TransactionClient,
+  warehouseId: string,
+  restockRows: ReadonlyArray<RefundReturnRow>,
+  orderProductIds: ReadonlyArray<string>,
+): Promise<void> {
+  const restocked = new Set(restockRows.map((row) => row.productId))
+  for (const productId of [...new Set([...restocked, ...orderProductIds])].sort()) {
+    if (restocked.has(productId)) await tx.stockLevel.upsert({ where: { productId_warehouseId: { productId, warehouseId } }, create: { productId, warehouseId, quantity: 0, reservedQty: 0 }, update: { quantity: { increment: 0 } } })
+    await lockStockLevels(tx, [productId], [warehouseId])
+  }
 }
 
 function aggregateRefundReturnRows(
@@ -666,6 +690,135 @@ async function persistReturnShipmentQty(
     byKey.set(key, entry)
   }
   await tx.salesOrderRefund.update({ where: { id: refundId }, data: { returnShipmentQty: [...byKey.values()] as never } })
+}
+
+/**
+ * Books a refund's inbound stock from the staged rows reconciled with the fallback rows. It runs in the CALLER's transaction, the one that
+ * creates the refund or records its staged journals, so a failed restock never leaves accounting to release for stock that was not booked.
+ */
+async function restockRefundReturnTx(
+  tx: Prisma.TransactionClient,
+  params: { refundId: string; warehouseId: string; stagedRows: ReadonlyArray<RefundReturnRow>; fallbackRows: ReadonlyArray<RefundReturnRow> },
+): Promise<Array<{ productId: string; sku: string; qty: number }>> {
+  // Staged (journaled shipments) and fallback (the rest) rows are reconciled per source shipment, so a refund
+  // spanning both restocks every unit once; the Group B split keeps only the fallback-restocked shares.
+  const reconciled = reconcileStagedAndFallbackReturnRows(params.stagedRows, params.fallbackRows)
+  if (params.stagedRows.length > 0) await persistReturnCostSplit(tx, params.refundId, reconciled.split)
+  await persistReturnShipmentQty(tx, params.refundId, reconciled.rows)
+  return applyReturnInboundStockTx(tx, {
+    referenceType: 'SalesOrderRefund',
+    referenceId: params.refundId,
+    warehouseId: params.warehouseId,
+    rows: reconciled.rows,
+    note: 'Refund return',
+  })
+}
+
+/** Takes the order lock. True while a refund that restocks at once has neither a return movement nor a record of what it restocked. */
+async function refundRestockIsOwed(
+  tx: Prisma.TransactionClient,
+  refund: { id: string; orderId: string; returnWarehouseId: string | null; returnInTransit: boolean; chargeback: boolean; returnShipmentQty: Prisma.JsonValue },
+): Promise<boolean> {
+  if (!refund.returnWarehouseId || refund.chargeback || refund.returnInTransit || refund.returnShipmentQty != null) return false
+  await lockSalesOrder(tx, refund.orderId)
+  const booked = await tx.stockMovement.findMany({
+    where: { type: 'RETURN_INBOUND', referenceType: 'SalesOrderRefund', referenceId: refund.id },
+    select: { id: true },
+    take: 1,
+  })
+  return booked.length === 0
+}
+
+/** Whether the returns inbox (or a return scan) has put any unit of these products back for this order that no refund or document has claimed. */
+async function warehouseRestockedAny(tx: Prisma.TransactionClient, orderId: string, rows: ReadonlyArray<RefundReturnRow>, restockedSince: Date): Promise<boolean> {
+  for (const productId of new Set(rows.map((row) => row.productId))) {
+    if (await findRestockedInboxesToAdopt(tx, { orderId, restockedSince, lines: [{ productId, qty: 0.000001 }] })) return true
+  }
+  return false
+}
+
+/**
+ * For a restock made after the refund committed: the warehouse may have put the goods back since. All of them: the refund adopts those
+ * arrivals as creation does (no second stock-in, and staging then posts no reversal of its own). Some only: refused, so none is counted twice.
+ * Only arrivals restocked since the refund was created count: creation already decided about the earlier ones.
+ */
+async function adoptArrivalsBeforeRestock(
+  tx: Prisma.TransactionClient,
+  params: { refundId: string; orderId: string; orderRef: string; creditNoteNumber: string | null; rows: ReadonlyArray<RefundReturnRow>; refundCreatedAt: Date },
+): Promise<'none' | 'adopted' | 'refused'> {
+  const restockedSince = params.refundCreatedAt
+  const adoptions = await findRestockedInboxesToAdopt(tx, { orderId: params.orderId, lines: params.rows, restockedSince })
+  if (!adoptions?.length) return (await warehouseRestockedAny(tx, params.orderId, params.rows, restockedSince)) ? 'refused' : 'none'
+  await tx.salesOrderRefundInboxAdoption.createMany({ data: adoptions.map((a) => ({ refundId: params.refundId, inboxId: a.inboxId, qty: a.qty })) })
+  await tx.salesOrderRefund.update({ where: { id: params.refundId }, data: { returnWarehouseId: null, returnCostSplit: Prisma.DbNull } })
+  await logAdoptedReturnsInbox(tx, { ...params, adoptions })
+  await raiseAdoptionReclassTask(tx, { refundId: params.refundId, orderId: params.orderId, orderRef: params.orderRef, adoptions, rows: params.rows })
+  return 'adopted'
+}
+
+async function logAdoptedReturnsInbox(
+  tx: Prisma.TransactionClient,
+  params: { refundId: string; orderId: string; creditNoteNumber: string | null; adoptions: readonly InboxAdoption[] },
+): Promise<void> {
+  await tx.activityLog.create({
+    data: {
+      entityType: 'SALES_ORDER', entityId: params.orderId, action: 'refund_adopted_returns_inbox', tag: 'sales', level: 'INFO',
+      description: `Refund ${params.creditNoteNumber ?? params.refundId} adopted ${params.adoptions.length} returns-inbox arrival(s) the warehouse had already restocked: no new stock, return expectation or stock-in-transit entry was created for those units.`,
+      metadata: { refundId: params.refundId, adoptions: [...params.adoptions] },
+    },
+  })
+}
+
+const LATE_RESTOCK_ARRIVAL_REFUSAL = withLedgerCheck('The returned stock of this refund has not been booked, and since the refund was recorded the warehouse has restocked returned units of the same order '
+  + '(returns inbox or return scan), so booking it now could count them twice. The returned stock was not booked and the accounting reversals were not queued (the credit note can still be). '
+  + 'Retrying succeeds once the rest of this refund\'s returned units have been restocked the same way: the refund then adopts them. Until a retry succeeds it stays on the accounting retry list and further refunds on the order stay blocked. '
+  + 'If the rest will not arrive, check the order\'s return movements, correct any units still missing with a stock adjustment and have the reversals posted by hand in the accounting system; an administrator then has to clear the flag, and there is no screen for that.')
+
+class LateRestockArrivalError extends Error {
+  constructor() {
+    super(LATE_RESTOCK_ARRIVAL_REFUSAL)
+  }
+}
+
+/**
+ * A refund whose journals were recorded while its restock failed (an earlier build ran them in separate transactions): books the missing stock
+ * from the refund's own cost snapshot (what staging valued) before those journals are released.
+ */
+async function restockOwedRefundReturnTx(
+  tx: Prisma.TransactionClient,
+  refund: Parameters<typeof refundRestockIsOwed>[1] & { createdAt: Date; externalRefundId: number | null; lines: ReadonlyArray<{ id: string; costLayerSnapshot: Prisma.JsonValue | null }> },
+  replayLines: CreatedRefundLine[],
+): Promise<{ ok: true; returnedRows: Array<{ productId: string; sku: string; qty: number }> } | { ok: false; error: string }> {
+  if (!(await refundRestockIsOwed(tx, refund))) return { ok: true, returnedRows: [] }
+  const entries = refund.lines.flatMap((line) => parseCostLayerSnapshot(line.costLayerSnapshot)
+    .filter((entry) => entry.source === 'shipment')
+    .map((entry) => ({ refundLineId: line.id, entry })))
+  const layers = await tx.costLayer.findMany({ where: { id: { in: entries.map(({ entry }) => entry.costLayerId) } }, select: { id: true, productId: true, poLineId: true } })
+  const layerById = new Map(layers.map((layer) => [layer.id, layer]))
+  const shipmentLines = await tx.shipmentLine.findMany({ where: { id: { in: entries.flatMap(({ entry }) => entry.shipmentLineId ? [entry.shipmentLineId] : []) } }, select: { id: true, shipmentId: true } })
+  const shipmentByLine = new Map(shipmentLines.map((line) => [line.id, line.shipmentId]))
+  const stagedRows: RefundReturnRow[] = entries.flatMap(({ refundLineId, entry }) => {
+    const layer = layerById.get(entry.costLayerId)
+    if (!layer) return []
+    return [{
+      productId: layer.productId,
+      qty: refundBoundaryNumber(entry.qty),
+      refundLineId,
+      unitCostBase: entry.unitCostBase,
+      poLineId: layer.poLineId ?? null,
+      sourceCostLayerId: entry.costLayerId,
+      shipmentId: entry.shipmentLineId ? shipmentByLine.get(entry.shipmentLineId) ?? null : null,
+    }]
+  })
+  if (stagedRows.length !== entries.length) throw new Error('A cost layer named by the refund\'s own cost snapshot no longer exists, so its returned stock cannot be booked')
+  let fallbackRows: RefundReturnRow[] = []
+  try {
+    fallbackRows = await buildRefundFallbackReturnRows(tx, refund.orderId, replayLines, refund.id, { skipUnshipped: refund.externalRefundId != null })
+  } catch (error) {
+    if (stagedRows.length === 0 || !isRefundReturnSourceError(error)) throw error
+  }
+  if (await warehouseRestockedAny(tx, refund.orderId, [...stagedRows, ...fallbackRows], refund.createdAt)) return { ok: false, error: LATE_RESTOCK_ARRIVAL_REFUSAL }
+  return { ok: true, returnedRows: await restockRefundReturnTx(tx, { refundId: refund.id, warehouseId: refund.returnWarehouseId!, stagedRows, fallbackRows }) }
 }
 
 /**
@@ -1475,6 +1628,8 @@ async function createReturnInboundMovementAndCostLayersTx(
       select: { id: true },
       data: {
         type: 'RETURN_INBOUND',
+        // The writer's clock after its order lock, not the transaction's start: what "restocked after the refund" compares.
+        createdAt: new Date(),
         productId: params.movementRow.productId,
         toWarehouseId: params.warehouseId,
         qty: params.movementRow.qty,
@@ -1837,6 +1992,8 @@ async function stageRefundAccountingReversals(
     refundId: string
     refundLines: CreatedRefundLine[]
     returnWarehouseId?: string
+    /** The rows the restock that follows in this transaction is expected to book: their return-warehouse stock rows are locked first. */
+    restockRows?: ReadonlyArray<RefundReturnRow>
     accountingSettings: AccountingSettings
     so: {
       unearnedRevenueAmount: Prisma.Decimal | number | string | null
@@ -2079,6 +2236,9 @@ async function stageRefundAccountingReversals(
         ))
       )),
     ]))
+    if (params.returnWarehouseId && !params.returnInTransit) {
+      await lockReturnStockLevels(tx, params.returnWarehouseId, params.restockRows ?? [], (orderAccounting?.shipments ?? []).flatMap((shipment) => shipment.lines.map((line) => line.productId)))
+    }
     await lockCostLayers(tx, referencedCostLayerIds)
     const referencedCostLayers = referencedCostLayerIds.length > 0
       ? await tx.costLayer.findMany({
@@ -6085,6 +6245,8 @@ export async function createSalesOrderRefund(
         wcAmendment: input.wcAmendment === true,
         returnWarehouseId: restockWarehouseId || null,
         returnInTransit,
+        // Stamped under the order lock, on the same clock as a returns-inbox restock's movement (see findRestockedInboxesToAdopt).
+        createdAt: new Date(),
         // scjz.70: persist so a later accounting retry that RE-STAGES (vs replays
         // the stored syncs) reproduces the revenue-only treatment.
         chargeback: input.chargeback ?? false,
@@ -6290,11 +6452,9 @@ export async function createSalesOrderRefund(
     }
 
     // Build fallback rows inside the refund transaction so source-stock errors
-    // roll back the refund and its lines. Stock application remains in the
-    // later return-stock transaction because accounting staging may provide a
-    // fresher cost-layer snapshot; if that later step fails, the persisted
-    // refund is retained and marked for accounting retry like other post-refund
-    // side-effect failures.
+    // roll back the refund and its lines. With accounting staging to follow, stock is
+    // applied in the staging transaction (it may provide a fresher cost-layer snapshot);
+    // with none, here: either way a failed restock commits nothing that depends on it.
     // A refund of an order whose invoice WAS posted that had to read the rates' CURRENT codes for some line (no readable record of the posted codes, an update still in flight, a line with no rate or an unbound
     // shipping / discount): the credit note may then sit on another code than the invoice. Flagged once for the refund, naming the lines and the codes used; the refund itself is not refused.
     if (so.accountingInvoiceId) {
@@ -6359,6 +6519,11 @@ export async function createSalesOrderRefund(
       })
     }
 
+    // No staging will follow, so nothing would ever bring a failed restock back: it commits with the refund or not at all.
+    const returnedRows = restockWarehouseId && !returnInTransit && !accountingStagingFollows
+      ? await restockRefundReturnTx(tx, { refundId: createdRefund.id, warehouseId: restockWarehouseId, stagedRows: [], fallbackRows: fallbackReturnRows })
+      : []
+
     // Returned units in transit: the DOCUMENT is written here, in the refund's own transaction, so a refund that
     // routes its goods in transit can never commit without it (a crash, a failed write or a replay cannot leave
     // returned goods with no expectation). It is built from the refund's quantities; when accounting staging
@@ -6367,13 +6532,7 @@ export async function createSalesOrderRefund(
     // valued now, there being nothing later to price it.
     if (inboxAdoptions.length > 0) {
       await tx.salesOrderRefundInboxAdoption.createMany({ data: inboxAdoptions.map((a) => ({ refundId: createdRefund.id, inboxId: a.inboxId, qty: a.qty })) })
-      await tx.activityLog.create({
-        data: {
-          entityType: 'SALES_ORDER', entityId: input.orderId, action: 'refund_adopted_returns_inbox', tag: 'sales', level: 'INFO',
-          description: `Refund ${creditNoteNumber ?? createdRefund.id} adopted ${inboxAdoptions.length} returns-inbox arrival(s) the warehouse had already restocked: no new stock, return expectation or stock-in-transit entry was created for those units.`,
-          metadata: { refundId: createdRefund.id, adoptions: inboxAdoptions },
-        },
-      })
+      await logAdoptedReturnsInbox(tx, { refundId: createdRefund.id, orderId: input.orderId, creditNoteNumber, adoptions: inboxAdoptions })
       // The restock may already have booked Dr Inventory / Cr the stock-gain reason; this refund returns no stock of its own. IMS posts nothing for the margin:
       // it raises ONE owed-posting record naming the refund, rows and quantities for a person to reclass by hand.
       const adoptedRows = restockableRows ?? await buildRefundFallbackReturnRows(tx, input.orderId, createdRefundLines, createdRefund.id, { skipUnshipped: storefrontRefund })
@@ -6449,6 +6608,7 @@ export async function createSalesOrderRefund(
       restockWarehouseId,
       returnInTransit,
       costedShipmentsOnlyStaging,
+      returnedRows,
     }
   }).catch((error) => {
     if (isRefundReturnSourceError(error)) {
@@ -6501,7 +6661,10 @@ export async function createSalesOrderRefund(
 
   let accountingSyncs: RefundAccountingSyncRequest[] = []
   let accountingWarning: string | undefined
-  let snapshotReturnRows: RefundReturnRow[] | null = null
+  let returnedRows = txResult.returnedRows
+  let returnStockNotBooked = false
+  let returnStockRefusedForArrivals = false
+  let stagedElsewhere = false
   if ((txResult.so.revenueDeferredDate || txResult.costedShipmentsOnlyStaging) && input.accountingSettings) {
     try {
       // ---------------------------------------------------------------------------------------
@@ -6529,12 +6692,31 @@ export async function createSalesOrderRefund(
       // transaction has just rolled back.
       // ---------------------------------------------------------------------------------------
       const staged = await runInTransaction(client, async (tx) => {
+        // A "Retry Accounting" may have run between the refund's commit and this transaction: read what it did under the order lock.
+        await lockSalesOrder(tx, input.orderId)
+        const current = await tx.salesOrderRefund.findUnique({
+          where: { id: txResult.createdRefund.id },
+          select: { createdAt: true, deletedAt: true, accountingRetryRequired: true, accountingRetrySyncs: true, reversalStagingState: true },
+        })
+        if (!current || current.deletedAt || current.accountingRetryRequired === false || current.accountingRetrySyncs != null
+          || current.reversalStagingState === REVERSAL_STAGING_STAGED) return null
+        // Goods scanned in since the refund committed: the same check the retry makes, before anything is staged or restocked.
+        let restockWarehouseId = txResult.returnInTransit ? undefined : txResult.restockWarehouseId
+        if (restockWarehouseId) {
+          const arrivals = await adoptArrivalsBeforeRestock(tx, {
+            refundId: txResult.createdRefund.id, orderId: input.orderId, orderRef: refundOrderRef,
+            creditNoteNumber: txResult.creditNoteNumber, rows: txResult.fallbackReturnRows, refundCreatedAt: current.createdAt,
+          })
+          if (arrivals === 'refused') throw new LateRestockArrivalError()
+          if (arrivals === 'adopted') restockWarehouseId = undefined
+        }
         const result = await stageRefundAccountingReversals(tx, {
+          restockRows: txResult.fallbackReturnRows,
           orderId: input.orderId,
           orderRef: refundOrderRef,
           refundId: txResult.createdRefund.id,
           refundLines: txResult.createdRefundLines,
-          returnWarehouseId: txResult.restockWarehouseId,
+          returnWarehouseId: txResult.returnInTransit ? txResult.restockWarehouseId : restockWarehouseId,
           returnInTransit: txResult.returnInTransit,
           accountingSettings: input.accountingSettings!,
           so: txResult.so,
@@ -6643,14 +6825,31 @@ export async function createSalesOrderRefund(
             reversalStaged: stagedAReversal(result.accountingSyncs),
           },
         })
-        return result
+        // The restock commits with the staged journals: if it fails, none of them is recorded and the retry redoes both.
+        // restockWarehouseId is undefined for a chargeback, so no inbound movement (the customer keeps the goods).
+        const restocked = restockWarehouseId
+          ? await restockRefundReturnTx(tx, {
+            refundId: txResult.createdRefund.id,
+            warehouseId: restockWarehouseId,
+            stagedRows: result.snapshotReturnRows ?? [],
+            fallbackRows: txResult.fallbackReturnRows,
+          })
+          : []
+        return { ...result, returnedRows: restocked }
       })
-      accountingSyncs = staged.accountingSyncs
-      snapshotReturnRows = staged.snapshotReturnRows
+      if (staged) {
+        accountingSyncs = staged.accountingSyncs
+        returnedRows = staged.returnedRows
+      } else {
+        stagedElsewhere = true
+      }
       // bcz9.4: the COGS subledger row is recorded later, atomically with queuing the
       // COGS_REVERSAL sync (queueRefundAccountingActions), not here at staging.
     } catch (error) {
-      accountingWarning = accountingWarningMessage(error)
+      returnStockNotBooked = Boolean(txResult.restockWarehouseId) && !txResult.returnInTransit
+      returnStockRefusedForArrivals = error instanceof LateRestockArrivalError
+      accountingWarning = error instanceof LateRestockArrivalError ? error.message : accountingWarningMessage(error)
+      if (returnStockNotBooked && !(error instanceof LateRestockArrivalError)) accountingWarning += ' The returned goods are NOT in stock yet: use "Retry Accounting" on the order to book them.'
       await client.salesOrderRefund.update({
         where: { id: txResult.createdRefund.id },
         data: {
@@ -6659,28 +6858,6 @@ export async function createSalesOrderRefund(
         },
       })
     }
-  }
-
-  let returnedRows: Array<{ productId: string; sku: string; qty: number }> = []
-  // scjz.70: effectiveReturnWarehouseId is undefined for a chargeback, so the
-  // inbound return movement is skipped (the customer keeps the goods).
-  if (txResult.restockWarehouseId && !accountingWarning && !txResult.returnInTransit) {
-    const snapshotRows = snapshotReturnRows ?? []
-
-    returnedRows = await runInTransaction(client, async (tx) => {
-      // Staged (journaled shipments) and fallback (the rest) rows are reconciled per source shipment, so a refund
-      // spanning both restocks every unit once; the Group B split keeps only the fallback-restocked shares.
-      const reconciled = reconcileStagedAndFallbackReturnRows(snapshotRows, txResult.fallbackReturnRows)
-      if (snapshotRows.length > 0) await persistReturnCostSplit(tx, txResult.createdRefund.id, reconciled.split)
-      await persistReturnShipmentQty(tx, txResult.createdRefund.id, reconciled.rows)
-      return applyReturnInboundStockTx(tx, {
-        referenceType: 'SalesOrderRefund',
-        referenceId: txResult.createdRefund.id,
-        warehouseId: txResult.restockWarehouseId!,
-        rows: reconciled.rows,
-        note: 'Refund return',
-      })
-    })
   }
 
   return {
@@ -6697,6 +6874,9 @@ export async function createSalesOrderRefund(
     accountingSyncs,
     accountingWarning,
     returnedRows,
+    returnStockNotBooked,
+    ...(returnStockRefusedForArrivals ? { returnStockRefusedForArrivals: true as const } : {}),
+    ...(stagedElsewhere ? { stagedElsewhere: true as const } : {}),
     releaseEligible: txResult.releaseEligible,
     releaseUnmatchedAnomaly: txResult.releaseUnmatchedAnomaly,
   }
@@ -7037,6 +7217,9 @@ export async function retrySalesOrderRefundAccounting(
   try {
     return await runInTransaction(client, async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${REFUND_ACCOUNTING_LOCK_KEY})`
+      // The order lock BEFORE the refund is read: its first attempt stages under that lock without the one above, and must be seen.
+      const owner = await tx.salesOrderRefund.findUnique({ where: { id: input.refundId }, select: { orderId: true } })
+      if (owner) await lockSalesOrder(tx, owner.orderId)
 
       const refund = await tx.salesOrderRefund.findUnique({
         where: { id: input.refundId },
@@ -7044,9 +7227,11 @@ export async function retrySalesOrderRefundAccounting(
           id: true,
           deletedAt: true,
           orderId: true,
+          createdAt: true,
           returnWarehouseId: true,
           // Decided once at creation: the retry stages the same treatment even if the switch has moved.
           returnInTransit: true,
+          returnShipmentQty: true,
           creditNoteNumber: true,
           externalRefundId: true,
           chargeback: true,
@@ -7187,6 +7372,9 @@ export async function retrySalesOrderRefundAccounting(
           })
           if (!repaired.ok) return { success: false, error: repaired.error }
         }
+        // A restock an earlier build lost is made good BEFORE the journals are released, in this transaction.
+        const owed = await restockOwedRefundReturnTx(tx, refund, replayLines)
+        if (!owed.ok) return { success: false, error: owed.error }
         // bcz9.4: the COGS subledger row is recorded by queueRefundAccountingActions
         // when it re-queues these persisted syncs, atomically with the COGS_REVERSAL.
         return {
@@ -7195,7 +7383,7 @@ export async function retrySalesOrderRefundAccounting(
           refundId: refund.id,
           refundOrderRef: getSalesOrderReference(refund.order),
           accountingSyncs: persistedSyncs,
-          returnedRows: [],
+          returnedRows: owed.returnedRows,
         }
       }
       // o3d-2sm1: THE ORDER'S DEFERRAL BEING GONE IS NOT PROOF THAT NOTHING WAS OWED — it is
@@ -7277,13 +7465,15 @@ export async function retrySalesOrderRefundAccounting(
               + 'nothing was owed, clear this flag by hand. Retrying cannot decide it.'),
           }
         }
+        const owed = await restockOwedRefundReturnTx(tx, refund, replayLines)
+        if (!owed.ok) return { success: false, error: owed.error }
         return {
           success: true,
           orderId: refund.orderId,
           refundId: refund.id,
           refundOrderRef: getSalesOrderReference(refund.order),
           accountingSyncs: [],
-          returnedRows: [],
+          returnedRows: owed.returnedRows,
         }
       }
       // Re-staging builds a fresh credit note from the same stored lines, so the fence applies
@@ -7297,12 +7487,31 @@ export async function retrySalesOrderRefundAccounting(
       // Refund classification comes from the orthogonal refundStatus now (the lifecycle
       // status is no longer set to REFUNDED on a full refund).
       const newStatus = refund.order.refundStatus === 'FULL' ? 'REFUNDED' : 'PARTIALLY_REFUNDED'
+      // A restock made late: the warehouse may have put the goods back since. If it restocked all of them, adopt those arrivals as
+      // creation does (no second stock-in, no COGS reversal of our own); if only some, refuse rather than count any twice.
+      let returnWarehouseId = refund.returnWarehouseId ?? undefined
+      let restockRows: RefundReturnRow[] = []
+      if (await refundRestockIsOwed(tx, refund)) {
+        let owedRows: RefundReturnRow[] = []
+        try {
+          owedRows = await buildRefundFallbackReturnRows(tx, refund.orderId, refundLines, refund.id, { skipUnshipped: refund.externalRefundId != null })
+        } catch (error) {
+          if (!isRefundReturnSourceError(error)) throw error
+        }
+        const arrivals = await adoptArrivalsBeforeRestock(tx, {
+          refundId: refund.id, orderId: refund.orderId, orderRef: refundOrderRef, creditNoteNumber: refund.creditNoteNumber, rows: owedRows, refundCreatedAt: refund.createdAt,
+        })
+        if (arrivals === 'refused') return { success: false, error: LATE_RESTOCK_ARRIVAL_REFUSAL }
+        if (arrivals === 'adopted') returnWarehouseId = undefined
+        else restockRows = owedRows
+      }
       const staged = await stageRefundAccountingReversals(tx, {
         orderId: refund.orderId,
         orderRef: refundOrderRef,
         refundId: refund.id,
         refundLines,
-        returnWarehouseId: refund.returnWarehouseId ?? undefined,
+        returnWarehouseId,
+        restockRows,
         returnInTransit: refund.returnInTransit,
         accountingSettings: input.accountingSettings,
         so: refund.order,
@@ -7313,7 +7522,7 @@ export async function retrySalesOrderRefundAccounting(
       })
 
       let returnedRows: Array<{ productId: string; sku: string; qty: number }> = []
-      if (refund.returnWarehouseId && !refund.chargeback) {
+      if (returnWarehouseId && !refund.chargeback) {
         const snapshotRows = staged.snapshotReturnRows ?? []
         let fallbackRows: RefundReturnRow[] = []
         try {
@@ -7344,7 +7553,7 @@ export async function retrySalesOrderRefundAccounting(
             refundId: refund.id,
             orderId: refund.orderId,
             creditNoteNumber: refund.creditNoteNumber,
-            expectedWarehouseId: refund.returnWarehouseId,
+            expectedWarehouseId: returnWarehouseId,
             rows: returnRows,
             transit: returnExpectationTransitLinkFromSyncs(staged.accountingSyncs),
           })
@@ -7352,7 +7561,7 @@ export async function retrySalesOrderRefundAccounting(
           returnedRows = await applyReturnInboundStockTx(tx, {
             referenceType: 'SalesOrderRefund',
             referenceId: refund.id,
-            warehouseId: refund.returnWarehouseId!,
+            warehouseId: returnWarehouseId,
             rows: returnRows,
             note: 'Refund return',
           })

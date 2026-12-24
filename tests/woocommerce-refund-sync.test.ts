@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { Prisma } from '@/app/generated/prisma/client'
-import { refundIsInIms, refundMayStillReachIms, refundOutcomeFailed, resolveMonetaryRefundVatRate, syncWcRefund, type WcRefundSyncDependencies } from '@/lib/connectors/woocommerce/sync/refund-sync'
+import { refundIsInIms, refundMayStillReachIms, refundOutcomeFailed, resolveMonetaryRefundVatRate, syncWcRefund, refundSyncedNote, type WcRefundSyncDependencies } from '@/lib/connectors/woocommerce/sync/refund-sync'
 import type { WcRefund } from '@/lib/connectors/woocommerce/sync/types'
 import { refundWouldExceedOrderTotal } from '@/lib/domain/sales/o2c-guards'
 import { isFullRefundAmount } from '@/lib/domain/sales/refund-thresholds'
@@ -365,7 +365,8 @@ function makeDependencies(options: {
         return { success: false, error: 'not uniformly taxed; parked for manual resolution', quarantine: true }
       }
       refunds.push({ id: `refund-${refunds.length + 1}`, externalRefundId: createOptions?.externalRefundId ?? 0, orderId: 'so-1' })
-      return { success: true }
+      // A fresh refund always says what it booked (createRefund leaves it out only on a replay).
+      return { success: true, returnStock: { bookedUnits: _returnWarehouseId ? 1 : 0, notBooked: false } }
     },
     async logActivity(input) {
       activityLogs.push(input)
@@ -425,7 +426,14 @@ test('with a return warehouse the same refund raises no task and the activity sa
   assert.equal(state.raisedTasks.length, 0)
   const actions = (state.activityLogs as Array<{ action: string; description: string }>)
   assert.deepEqual(actions.map((a) => a.action), ['refund_synced'])
-  assert.match(actions[0]!.description, /shipped units were restocked into the default return warehouse/)
+  assert.match(actions[0]!.description, /1 shipped unit\(s\) were restocked into the default return warehouse/)
+})
+
+test('the stock note does not advise a retry, or say the goods are not in stock, when restocked arrivals hold the booking', () => {
+  const held = refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true, refusedForArrivals: true })
+  assert.match(held, /restocked after it was recorded/)
+  assert.doesNotMatch(held, /Retry Accounting|NOT in stock/)
+  assert.match(refundSyncedNote(true, true, { bookedUnits: 0, notBooked: true }), /NOT in stock yet.*Retry Accounting/)
 })
 
 test('a monetary-only refund with no return warehouse is not a warning: no quantities, nothing to restock', async () => {

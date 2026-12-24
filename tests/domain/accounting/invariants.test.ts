@@ -1,3 +1,4 @@
+import { Prisma } from '@/app/generated/prisma/client'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -1359,6 +1360,8 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
     salesOrder: { async findMany() { return [] } },
     shipment: { async findMany() { return [] } },
     accountingSyncLog: { async findMany() { return [] } },
+    stockMovement: { async findFirst() { return { createdAt: new Date('2026-01-01T00:00:00.000Z') } }, async findMany() { return [] } },
+    shipmentLine: { async findMany() { return [] } },
     salesOrderRefund: {
       async findMany(args: unknown) {
         refundQueries.push(args as { where: unknown; select?: Record<string, unknown> })
@@ -1380,6 +1383,13 @@ test('o3d-o97 r4 + o3d-2sm1: the refund queries carry no refundStatus, status or
       // exactly the row this set exists for, so the per-order query's `refundStatus` exclusion
       // would remove every one of them.
       { accountingRetryRequired: true, deletedAt: null },
+      // Restocks that never happened although the accounting was released: bounded to rows with no restock record.
+      {
+        deletedAt: null, returnWarehouseId: { not: null }, returnInTransit: false, chargeback: false, accountingRetryRequired: { equals: false },
+        returnShipmentQty: { equals: Prisma.DbNull },
+        createdAt: { gt: new Date('2026-01-01T00:00:00.000Z') },
+        lines: { some: { salesOrderLineId: { not: null }, qty: { gt: 0 } } },
+      },
     ],
   )
 
