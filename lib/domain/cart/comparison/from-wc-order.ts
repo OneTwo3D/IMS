@@ -109,7 +109,7 @@ export type ReplayCatalogue = {
   virtualProductIds: string[]
 }
 
-const BASE_CURRENCY = 'GBP'
+export const BASE_CURRENCY = 'GBP'
 const PAID_TOLERANCE = toDecimal('0.05')
 // What the REST API's rounding of a line subtotal can differ by.
 const HALF_PENNY = toDecimal('0.005')
@@ -192,10 +192,14 @@ const sum = (values: unknown[]): Decimal => values.reduce<Decimal>((total, value
 /** A GMT time of the shop as an instant; WooCommerce writes it without a zone, so no machine's time zone is applied. */
 const gmt = (raw: string): string => (/(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`)
 
-const instantOf = (order: Order): string => gmt(String((order as { date_created_gmt?: unknown }).date_created_gmt ?? ''))
+/** When the order was created, as an ISO instant; text that no date can be read from where the order has none. */
+export const instantOf = (order: Order): string => gmt(String((order as { date_created_gmt?: unknown }).date_created_gmt ?? ''))
 
 const isDispatchLine = (line: { method_title?: string; total?: string }) =>
   (line.method_title ?? '').trim().toLowerCase() === 'shipped by fedex' && amount(line.total ?? '0').isZero()
+
+/** The `_wclc_fee_kind` of a fee line; '' where it has none. */
+export const feeKindOf = (fee: { meta_data?: unknown }): string => String(meta(fee.meta_data as Meta, '_wclc_fee_kind') ?? '')
 
 const isDutyFee = (fee: { name?: string; meta_data?: Meta }) =>
   Boolean(meta(fee.meta_data, '_wclc_fee_kind')) || LEGACY_DUTY_FEE_NAMES.includes((fee.name ?? '').trim())
@@ -323,7 +327,7 @@ function thresholdFxOf(order: Order, country: string | null, settings: ReplaySet
   return stated ? { ok: true, currency, rate: stated } : { ok: false }
 }
 
-function identityOf(order: Order): Pick<QuoteInput, 'customerType' | 'vatNumber'> & { businessId: NonNullable<QuoteFacts['businessId']> } {
+export function identityOf(order: Order): Pick<QuoteInput, 'customerType' | 'vatNumber'> & { businessId: NonNullable<QuoteFacts['businessId']> } {
   const exempt = ['yes', '1', 'true'].includes(String(meta(order.meta_data as Meta, 'is_vat_exempt') ?? '').toLowerCase())
   const numbered = VAT_NUMBER_META_KEYS.some((key) => String(meta(order.meta_data as Meta, key) ?? '').trim() !== '')
   if (exempt) return { customerType: 'business', vatNumber: RECORDED_ID, businessId: { state: 'valid', identifier: { kind: 'vat_number', value: RECORDED_ID } } }
@@ -337,6 +341,9 @@ const addressOf = (address: AddressFields | undefined): QuoteAddress | null =>
   address?.country
     ? { country: address.country, state: address.state || null, postcode: address.postcode || null, city: address.city || null, line1: address.address_1 || null, line2: address.address_2 || null, company: address.company || null }
     : null
+
+/** The address the order was shipped to: the shipping address, else the billing one. */
+export const shipToOf = (order: WcFullOrder): QuoteAddress | null => addressOf(order.shipping as AddressFields) ?? addressOf(order.billing as AddressFields)
 
 /**
  * A settled order's coupons were usable when it was placed: usage counts and an e-mail binding are not judged again. The shop accepted the code,
@@ -524,8 +531,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
   if (hasBlankAmount(order)) return skipped('blank_amount')
   const lines = linesOf(order, catalogue)
   if (typeof lines === 'string') return skipped(lines)
-  const kindOf = (fee: { meta_data?: unknown }) => String(meta(fee.meta_data as Meta, '_wclc_fee_kind') ?? '')
-  if ((order.fee_lines ?? []).some((fee) => kindOf(fee) !== '' && !RECORDED_FEE_KINDS.includes(kindOf(fee)))) return skipped('unknown_fee_kind')
+  if ((order.fee_lines ?? []).some((fee) => feeKindOf(fee) !== '' && !RECORDED_FEE_KINDS.includes(feeKindOf(fee)))) return skipped('unknown_fee_kind')
 
   const recordedShipping = options.recordedShipping === true || mode === 'recorded_all'
   const recordedDuty = options.recordedDuty === true || mode === 'recorded_all'
@@ -550,7 +556,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
 
   const coded = coupons.map((coupon, position) => ({ ...coupon, position })).filter((coupon) => coupon.code !== '' && !virtual(coupon))
   const codes = coded.map((coupon) => coupon.code)
-  const shipTo = addressOf(order.shipping as AddressFields) ?? addressOf(order.billing as AddressFields)
+  const shipTo = shipToOf(order)
   const identity = identityOf(order)
   const fx = fxOf(order, pricedAt)
 
@@ -570,9 +576,12 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     pricedAt,
   }
   const settled: Partial<QuoteFacts> = { baseCurrency: BASE_CURRENCY, fx, businessId: identity.businessId, vatRounding: vatRoundingOf(order) }
-  // Rules and coupons are used as they are now; a case judged with one changed since the order says so.
+  // Rules and coupons are used as they are now; a case judged with one changed since the order says so. It is the comparison's evidence for
+  // `rule_or_coupon_changed`. Store credit is left out: it is payment, not a discount, and spending it may touch its record. Using an ordinary coupon
+  // does not move its modified date (read in WooCommerce's source, and seen on 98 uses of 83 coupons since September 2026). Known gap: an amount
+  // changed only by code may not move the date; such an order is then a failure to look at, never a wrong pass.
   const after = (instant: string | null) => instant !== null && Date.parse(instant) > Date.parse(pricedAt)
-  const couponChanged = codes.some((code) => {
+  const couponChanged = coded.filter((coupon) => !coupon.credit).some(({ code }) => {
     const modified = Object.hasOwn(catalogue.coupons, bare(code)) ? catalogue.coupons[bare(code)]!.date_modified_gmt : null
     return typeof modified === 'string' && modified !== '' && after(gmt(modified))
   })
@@ -585,7 +594,7 @@ export function quoteInputFromWcOrder(order: WcFullOrder, catalogue: ReplayCatal
     ...(vatRoundingFound(order) === 'undecided' ? ['vat_rounding_undecided' as const] : []),
   ]
   const country = shipTo ? destinationCountry(shipTo.country) : null
-  const dutyFees = (order.fee_lines ?? []).filter(isDutyFee).filter((fee) => !['duty_flat', 'uhf'].includes(kindOf(fee)))
+  const dutyFees = (order.fee_lines ?? []).filter(isDutyFee).filter((fee) => !['duty_flat', 'uhf'].includes(feeKindOf(fee)))
 
   /** The shipping and duty taken from the order, where asked for: the same in every mode. */
   const fromOrder = (): Partial<QuoteFacts> => {

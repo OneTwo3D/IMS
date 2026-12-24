@@ -643,6 +643,19 @@ test('a rule or coupon the order used and that changed after it marks the case',
   assert.deepEqual(taken({ other: after, virtual: true }), ['edited_since_order'], 'used as the cart rule its coupon line names')
 })
 
+test('a store credit touched since the order marks nothing; a percent coupon does', () => {
+  // Store credit is payment, not a discount, and spending it may move its modified date.
+  const marks = (code: string, row: Record<string, unknown>, type: string) => {
+    const o = order({ coupons: [{ code, discount: '1.00', type }] })
+    const shop = catalogue(undefined, { coupons: [{ code: 'coupon-1', row: couponRow({ ...row, date_modified_gmt: '2026-11-03T09:00:00' }) }] })
+    const read = quoteInputFromWcOrder(o, shop, 'recorded_prices')
+    assert.equal(read.skip, null)
+    return read.marks.filter((mark) => mark === 'edited_since_order')
+  }
+  assert.deepEqual(marks('coupon-1-STORE_CREDIT', { discount_type: 'smart_coupon' }, 'smart_coupon'), [])
+  assert.deepEqual(marks('coupon-1', {}, 'percent'), ['edited_since_order'])
+})
+
 test('free shipping stays known from the order\'s record where the coupon is gone', () => {
   const o = order({ coupons: [{ code: 'coupon-1', discount: '0.50' }] })
   ;(o.coupon_lines![0] as unknown as { meta_data: unknown[] }).meta_data = [{ id: 1, key: 'coupon_info', value: JSON.stringify([5, 'coupon-1', 'percent', 10, true]) }]
