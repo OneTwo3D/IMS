@@ -184,12 +184,12 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offere
         <Field id="cq-providers" label="Shipping prices from">
           <Select id="cq-providers" value={form.providers} onChange={(event) => chooseSource(event.target.value)}>
             <option value="test">Typed here (test values)</option>
-            <option value="live">Calcurates</option>
+            <option value="live">Calcurates, with duty from Dutify</option>
           </Select>
         </Field>
         {live && (
           <p className="text-sm text-muted-foreground">
-            Calculate asks Calcurates, within a daily allowance of requests, and lists what it offers; choose one and calculate again. The duty is still the test quote typed below.
+            Calculate asks Calcurates for shipping prices and, where duty is needed, Dutify for the duty, each within a daily allowance of requests. Each Dutify request is billed. Choose a shipping option that is offered and calculate again.
           </p>
         )}
         {!live && form.shipping.map((row, index) => {
@@ -230,9 +230,9 @@ export function BasketForm({ initial = EMPTY_FORM, customers, currencies, offere
       </fieldset>
 
       <fieldset className="grid gap-3 sm:grid-cols-2">
-        <legend className="font-semibold">Test duty quote and business identifier check</legend>
-        <p className="text-sm text-muted-foreground sm:col-span-2">Leave all duty amounts empty for no duty quote: an order that needs one is then incomplete.</p>
-        {DUTY_FIELDS.map(([key, label]) => (
+        <legend className="font-semibold">{live ? 'Business identifier check (test value)' : 'Test duty quote and business identifier check'}</legend>
+        {!live && <p className="text-sm text-muted-foreground sm:col-span-2">Leave all duty amounts empty for no duty quote: an order that needs one is then incomplete.</p>}
+        {!live && DUTY_FIELDS.map(([key, label]) => (
           <Field key={key} id={`cq-duty-${key}`} label={label}>
             <Input id={`cq-duty-${key}`} inputMode="decimal" pattern={MONEY_PATTERN} value={form.duty[key]} onChange={(event) => update({ duty: { ...form.duty, [key]: event.target.value } })} />
           </Field>

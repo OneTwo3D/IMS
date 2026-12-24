@@ -50,3 +50,31 @@ test('the registered switches carry the keys the readers read, default off and A
     assert.equal(def?.adminOnly, true, key)
   }
 })
+
+// --- The duty settings ---
+
+test('the duty settings are read with their defaults, and handling is not known without its row', async () => {
+  rows.clear()
+  const { readDutyConfig } = await settings()
+  assert.deepEqual(await readDutyConfig(), { ddpCountries: [], includeHandling: null, transportMode: 'courier', preferentialRates: false, exportCountry: 'GB' })
+  rows.set('cart_duty_ddp_countries', ' ch, US ,')
+  rows.set('cart_duty_transport_mode', 'freight')
+  rows.set('cart_duty_preferential_rates', 'true')
+  rows.set('cart_duty_include_handling', 'false')
+  assert.deepEqual(await readDutyConfig(), { ddpCountries: ['CH', 'US'], includeHandling: false, transportMode: 'freight', preferentialRates: true, exportCountry: 'GB' })
+  for (const [value, expected] of [['true', true], ['TRUE', null], ['1', null]] as const) {
+    rows.set('cart_duty_include_handling', value)
+    assert.equal((await readDutyConfig()).includeHandling, expected, value)
+  }
+  rows.set('cart_duty_preferential_rates', 'TRUE')
+  assert.equal((await readDutyConfig()).preferentialRates, false)
+})
+
+test('a DDP country that is none, or a transport mode that is not known, is refused', async () => {
+  const { readDutyConfig } = await settings()
+  for (const [key, value] of [['cart_duty_ddp_countries', 'CH,UK'], ['cart_duty_ddp_countries', 'CH;US'], ['cart_duty_transport_mode', 'air'], ['cart_duty_transport_mode', 'Courier']] as const) {
+    rows.clear()
+    rows.set(key, value)
+    await assert.rejects(readDutyConfig(), new RegExp(key), value)
+  }
+})

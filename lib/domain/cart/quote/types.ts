@@ -139,7 +139,7 @@ export type BusinessIdFact =
   | { state: 'valid'; identifier: { kind: 'eori' | 'vat_number'; value: string } }
   | { state: 'unverified'; identifier: { kind: 'eori'; value: string } }
   | { state: 'invalid' | 'unavailable' | 'not_checked' }
-export type DutyConfigFact = { ddpCountries: string[]; includeHandling: boolean; transportMode: 'postal' | 'courier' | 'freight'; preferentialRates: boolean; exportCountry: string }
+export type DutyConfigFact = { ddpCountries: string[]; includeHandling: boolean | null; /* null: not set, and a duty fee is then refused */ transportMode: 'postal' | 'courier' | 'freight'; preferentialRates: boolean; exportCountry: string }
 export type VatRoundingFact = 'at_subtotal' | 'per_line'
 
 /** Everything a quote needs from outside, gathered before the calculation. */

@@ -186,8 +186,7 @@ export async function runSettingsCli(options: SettingsCliOptions): Promise<numbe
     }
     if (def.adminOnly && yes && !confirmAdmin) { stderr.error(adminRefusal(def)); return 3 }
     if (!yes) {
-      const noScreen = def.key === CART_FREE_SHIPPING_METHODS_KEY || def.key === CART_CURRENCY_SURCHARGES_KEY
-      if (def.adminOnly) stdout.log(`${def.key} ${noScreen ? 'is an ADMIN setting and has no settings screen' : 'is an ADMIN switch in the screen'}; writing it needs --yes --confirm-admin (ADMIN authority is assumed from shell access).`)
+      if (def.adminOnly) stdout.log(`${def.key} ${def.noScreen ? 'is an ADMIN setting and has no settings screen' : 'is an ADMIN switch in the screen'}; writing it needs --yes --confirm-admin (ADMIN authority is assumed from shell access).`)
       stdout.log(`Dry run. ${def.key}: current ${current.stored === null ? `(no row, default ${def.defaultValue})` : current.stored}, proposed ${proposed}${current.stored === proposed ? (def.turnOnInterlock === 'purchase-fx-bill-writer' && proposed === 'true' ? ' (no change; the checks passed, and --yes records an audit entry of the re-assertion)' : ' (no change)') : ''}.`)
       stdout.log(`By ${by}: ${reason}`)
       for (const line of advisories) stdout.log(line)

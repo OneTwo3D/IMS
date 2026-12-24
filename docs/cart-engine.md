@@ -121,7 +121,7 @@ Step 4 (`quote/steps/shipping.ts`) lists the options and applies the one the cus
 
 | Setting | Meaning |
 |---|---|
-| `calcurates_website_key` | The website key, stored encrypted. It is kept in the owner's password store as "Calcurates website key". No settings screen or command stores it yet |
+| `calcurates_website_key` | The website key, stored encrypted. It is kept in the owner's password store as "Calcurates website key". Stored with `npm run cart:secret:set` (below) |
 | `calcurates_base_url` | Default `https://api.calcurates.com`. Only an `https` address is used |
 | `cart_shipping_timeout_ms` | The limit of the whole call: settings, the count of the day, the request. Default 10000; a value that is not a whole number from 1 to 60000 counts as the default |
 | `cart_shipping_daily_call_budget` | Default 50 calls a UTC day for the comparison run and staff test quotes; 0 stops them, and so does a value that is not a whole number |
@@ -226,6 +226,25 @@ Step 6 (`quote/steps/duty-fees.ts`) charges what the shop's landed cost plugin (
 - **Budget and alert.** The comparison run and staff test quotes are counted under `cart_duty_calls:<UTC date>` and stop at `cart_duty_daily_call_budget`. Live checkout (not built) is counted under `cart_duty_live_calls:<UTC date>` with no cut-off; the call that takes a day past `cart_duty_live_alert_calls` notifies the active administrators once. A cached answer counts in neither.
 - **Failures** carry a code only: `unconfigured`, `timeout`, `budget_spent`, `dutify_auth`, `dutify_quota`, `dutify_rate_limited`, `dutify_http_<status>`, `dutify_network`, `dutify_unreadable`, `dutify_bad_request`. The quote is then `duty_unavailable`; no estimate takes its place. A redirect is refused.
 - **Cleanup.** Each write of a counter or a kept answer deletes the engine's rows of this kind, Calcurates counters included, that are more than 7 days old.
+
+**Settings of the duty provider and of the duty settings** (rows of the settings table):
+
+| Setting | Meaning |
+|---|---|
+| `dutify_api_key` | The Dutify API key, stored encrypted. It is kept in the owner's password store as "Dutify API key". Stored with `npm run cart:secret:set` (below) |
+| `cart_duty_timeout_ms` | The limit of the whole call. Default 8000; a value outside 1000 to 30000 counts as the default |
+| `cart_duty_daily_call_budget` | Default 25 calls a UTC day for the comparison run and staff test quotes; 0 stops them, and so does a value that is not a whole number |
+| `cart_duty_live_alert_calls` | Default 100: the number of live calls of a UTC day past which the administrators are notified; an unreadable value counts as the default |
+| `cart_duty_ddp_countries` | Country codes separated by commas: the destinations outside the EU and Norway thresholds that are quoted delivered duty paid. Default none. A code that is none stops the duty settings being read |
+| `cart_duty_transport_mode` | `postal`, `courier` (default) or `freight`; another value stops the duty settings being read |
+| `cart_duty_preferential_rates` | `true` states a certificate of origin on every line; anything else is no |
+| `cart_duty_include_handling` | `true` or `false`, whether the duty fee includes the carrier handling of the quote. No default: without it a duty fee is refused |
+
+### Storing the settings and keys
+
+The plain settings above and those of Calcurates (except `calcurates_base_url`) are set with `npm run settings:set -- --key <key> --value <value> --by <name> --reason "<text>" --confirm-admin --yes` (without `--yes` it shows what would change). None has a settings screen.
+
+The two keys are set with `npm run cart:secret:set -- --key dutify_api_key --by <name> --reason "<text>"` (or `calcurates_website_key`), with the key piped in on standard input from the password store, never typed as an argument. The command stores it encrypted, records who set it and why, and prints neither the key nor its length. Run both commands in the installation's environment (`set -a; . <env file>; set +a`).
 
 ## VAT
 
@@ -347,12 +366,12 @@ differences expected on real orders are in the [README there](../tests/fixtures/
 
 ## The staff test quote
 
-**Sales → Cart test quote** (`/sales/cart-quote`; the help article is `help-docs/cart-test-quote.md`). `runTestQuote` (`app/actions/cart-quote-test.ts`) checks, in this order, the permission `sales.create`, the switch `cart_engine_enabled` (off is "not found"), and the request against a strict schema (unknown keys refused; at most 200 lines and 20 codes, quantities whole numbers from 1 to 100000). It then calls `runCartTestQuote` (`lib/domain/cart/test-quote.ts`). It writes nothing and logs nothing, and what it throws says nothing of the request or a cause.
+**Sales → Cart test quote** (`/sales/cart-quote`; the help article is `help-docs/cart-test-quote.md`). `runTestQuote` (`app/actions/cart-quote-test.ts`) checks, in this order, the permission `sales.create`, the switch `cart_engine_enabled` (off is "not found"), and the request against a strict schema (unknown keys refused; at most 200 lines and 20 codes, quantities whole numbers from 1 to 100000). It then calls `runCartTestQuote` (`lib/domain/cart/test-quote.ts`). It stores no basket, quote or address and writes no log entry (live providers save their day's counts, and Dutify's answers for a day), and what it throws says nothing of the request or a cause.
 
 - **Real, read only:** discount rules, coupons, customer roles, the catalogue (one read for each quote) and store-credit balances of the connected shop; products, exchange rates, VAT rates and settings of the IMS. A source that does not answer leaves the quote incomplete.
-- **Shipping:** with `providers: 'test'` the typed prices (option ids `test-1`, `test-2`, ...); with `providers: 'live'` Calcurates, counted against the daily allowance, one provider for each quote, and typed prices are not used.
-- **Typed:** the duty quote (none typed is `unconfigured`, so duty is never 0 by default) and what the business identifier check answers (`invalid` unless chosen).
-- **Test settings, constants:** DDP to CH and US, handling included, courier, no preferential rates, export from GB; EU fee settings `{}`.
+- **Shipping and duty:** with `providers: 'test'` the typed prices (option ids `test-1`, `test-2`, ...) and the typed duty quote (none typed is `unconfigured`, so duty is never 0 by default); with `providers: 'live'` Calcurates and Dutify (`useDailyBudget` true, each counted against its own daily allowance), one provider of each for each quote, and typed values are not used.
+- **Typed:** what the business identifier check answers (`invalid` unless chosen).
+- **Duty settings:** with live providers the stored ones (`readDutyConfig`, `lib/domain/cart/settings.ts`) once the row `cart_duty_ddp_countries` exists, else, and with typed values, test constants (DDP to CH and US, handling included, courier, no preferential rates, export from GB). The page says which apply to live quotes. EU fee settings are `{}`.
 - The browser code imports only types from the cart engine.
 - The time of a quote is the server's: the request carries none.
 - `next.config.ts` sets `logging.serverFunctions: false`, so `next dev` does not print action arguments (typed codes and addresses) either.

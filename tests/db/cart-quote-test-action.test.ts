@@ -36,6 +36,7 @@ test('cart test quote', { skip }, async (t) => {
   const { db } = await import('@/lib/db')
   const { runTestQuote } = await import('@/app/actions/cart-quote-test')
   const { runCartTestQuote } = await import('@/lib/domain/cart/test-quote')
+  const { fixedDuty, fixedShipping } = await import('@/lib/domain/cart/providers/test-providers')
 
   const RUN = `CTQ-${process.pid}-${randomUUID().slice(0, 8)}`
   const made: { products: string[]; rates: string[]; currencies: string[] } = { products: [], rates: [], currencies: [] }
@@ -188,6 +189,34 @@ test('cart test quote', { skip }, async (t) => {
     delegate.findMany = async () => { throw new Error('cause-SECRETCODE') }
     s.after(() => { delegate.findMany = original })
     await assert.rejects(runTestQuote({ ...sent, codes: ['SECRETCODE'] }, typed), (error: Error) => error.message === 'The quote could not be calculated' && error.cause === undefined)
+  })
+
+  await t.test('with Calcurates, duty comes from the live duty provider, with the stored duty settings once they are entered', async (s) => {
+    await engine(true)
+    const duty = fixedDuty({ state: 'usable', currency: 'GBP', duty: '2.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '1.00', unionHandling: '0.00' })
+    const sources = () => ({ ...shop(), liveDuty: duty, liveShipping: fixedShipping([{ id: 'calcurates:1', label: 'Post', courierKey: null, net: '3.00', dutiesIncluded: false, source: 'provider' as const }]) })
+    const swiss = { ...basket, shipTo: { country: 'CH', postcode: '8001' }, shippingOptionId: 'calcurates:1' }
+    const ask = () => runCartTestQuote(swiss, { providers: 'live', testDuty: null }, sources())
+    const keys = ['cart_duty_ddp_countries', 'cart_duty_include_handling']
+    await db.setting.deleteMany({ where: { key: { in: keys } } })
+    s.after(() => db.setting.deleteMany({ where: { key: { in: keys } } }))
+    // Without the settings the test values apply: Switzerland is delivered duty paid, handling included.
+    const before = await ask()
+    assert.equal(before.fees[0]?.components?.duty, '3.00', JSON.stringify(before))
+    assert.equal(duty.calls.length, 1)
+    await db.setting.create({ data: { key: keys[0]!, value: '' } })
+    const stored = await ask()
+    assert.equal(stored.treatment?.deliveryTerms, 'DDU', 'the stored list is empty')
+    assert.equal(duty.calls.length, 1)
+    await db.setting.update({ where: { key: keys[0]! }, data: { value: 'CH' } })
+    const unhandled = await ask()
+    assert.ok(unhandled.status === 'incomplete' && unhandled.reasons.includes('duty_unavailable'), 'handling is not set')
+    await db.setting.create({ data: { key: keys[1]!, value: 'false' } })
+    assert.equal((await ask()).fees[0]?.components?.duty, '2.00')
+    // Typed prices keep the test values.
+    const typedDuty = { state: 'usable' as const, duty: '2.00', salesTax: '0.00', additional: '0.00', excise: '0.00', handling: '1.00', unionHandling: '0.00', currency: 'GBP' }
+    const test = await runCartTestQuote({ ...swiss, shippingOptionId: 'test-1' }, { ...typed, testDuty: typedDuty }, sources())
+    assert.equal(test.fees[0]?.components?.duty, '3.00')
   })
 
   await t.test('with shipping from Calcurates and no key stored the quote is incomplete, and nothing is counted against the allowance', async (s) => {

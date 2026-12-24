@@ -1,6 +1,7 @@
 import { logActivityInTransaction } from '@/lib/activity-log'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/settings-store'
 import { COUPON_DISCOUNT_ENABLED_AT_KEY, COUPON_DISCOUNT_SWITCH_KEY, COUPON_RECLASS_JOURNALS_POSTED_KEY, COUPON_DEMO_CHECKS_PASSED_KEY } from '@/lib/domain/accounting/coupon-discount-shape'
+import { CART_TRANSPORT_MODES, isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
 import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/lib/domain/wms/merge-candidate-mode'
 
 /**
@@ -32,14 +33,18 @@ import { WMS_MERGE_CANDIDATE_MODES, WMS_MERGE_CANDIDATE_MODE_SETTING } from '@/l
  * of the e-mails is anchored to it.
  */
 
-export type SwitchKind = 'boolean' | 'enum' | 'json'
+export type SwitchKind = 'boolean' | 'enum' | 'json' | 'value'
 
 export type SwitchDefinition = {
   readonly key: string
   readonly kind: SwitchKind
   readonly allowed: readonly string[]
-  /** `json` only: what a refusal says the value must be. */
+  /** `json` and `value`: what a refusal says the value must be. */
   readonly valueRule?: string
+  /** `value` only: the text to store, or null where the value is not usable. */
+  readonly parse?: (raw: string) => string | null
+  /** No settings screen holds this setting; the dry run says so. */
+  readonly noScreen?: boolean
   /** What the reader assumes when no row exists. */
   readonly defaultValue: string
   /** Switches that must already be `true` / a given value before this one may be turned on. */
@@ -72,8 +77,18 @@ const booleanSwitch = (key: string, requires?: SwitchDefinition['requires'], adm
 })
 
 const jsonSetting = (key: string, defaultValue: string, valueRule: string): SwitchDefinition => ({
-  key, kind: 'json', allowed: [], defaultValue, valueRule, adminOnly: true,
+  key, kind: 'json', allowed: [], defaultValue, valueRule, adminOnly: true, noScreen: true,
 })
+
+const valueSetting = (key: string, defaultValue: string, valueRule: string, parse: (raw: string) => string | null): SwitchDefinition => ({
+  key, kind: 'value', allowed: [], defaultValue, valueRule, parse, adminOnly: true, noScreen: true,
+})
+
+const wholeBetween = (min: number, max: number) => (raw: string) => (/^\d{1,9}$/.test(raw) && Number(raw) >= min && Number(raw) <= max ? raw : null)
+const callCount = (key: string, defaultValue: string) => valueSetting(key, defaultValue, 'a whole number from 0 to 999999999', wholeBetween(0, 999_999_999))
+const timeLimit = (key: string, defaultValue: string, min: number, max: number) =>
+  valueSetting(key, defaultValue, `a whole number of milliseconds from ${min} to ${max}`, wholeBetween(min, max))
+const cartBoolean = (key: string, defaultValue: string): SwitchDefinition => ({ ...booleanSwitch(key, undefined, true), defaultValue, noScreen: true })
 
 // Literals, not imports of the connector's constants: that module imports the database client, which this registry (and its tests) must not load.
 // tests/settings-cli.test.ts holds them equal to the connector's exported constants.
@@ -176,6 +191,17 @@ export const SYSTEM_SWITCHES: readonly SwitchDefinition[] = [
   // Their keys and parsers are in lib/domain/cart/; literals here, held equal by tests.
   jsonSetting('cart_currency_surcharges', '{}', 'a JSON object of currency code (three capital letters, not the base currency) to percentage written as text, from "0" to "20" with at most 2 decimals, for example {"EUR":"2"}'),
   jsonSetting('cart_free_shipping_methods', '[]', 'a JSON array of free shipping methods, each with id ("free_shipping:<number>"), labels (en, de, fr, es), courierKey (text or null), countries, requires (none, coupon, min_amount, either or both), minAmount (text, or null where no minimum is needed) and ignoreDiscounts, with no id or country in two methods (see docs/cart-engine.md)'),
+  // The plain settings of the cart engine's shipping and duty providers (lib/domain/cart/, lib/connectors/calcurates/, lib/connectors/dutify/).
+  // ADMIN: they change what a basket costs and what the providers bill. Literals, held equal to the readers' keys by tests.
+  timeLimit('cart_shipping_timeout_ms', '10000', 1, 60_000),
+  callCount('cart_shipping_daily_call_budget', '50'),
+  timeLimit('cart_duty_timeout_ms', '8000', 1000, 30_000),
+  callCount('cart_duty_daily_call_budget', '25'),
+  callCount('cart_duty_live_alert_calls', '100'),
+  valueSetting('cart_duty_ddp_countries', '', 'country codes (ISO 3166-1 alpha-2) separated by commas, or empty for none', (raw) => parseCountryList(raw)?.join(',') ?? null),
+  valueSetting('cart_duty_transport_mode', 'courier', `one of: ${CART_TRANSPORT_MODES.join(', ')}`, (raw) => (isTransportMode(raw) ? raw : null)),
+  cartBoolean('cart_duty_preferential_rates', 'false'),
+  cartBoolean('cart_duty_include_handling', 'none: not set, and a duty fee is then refused'),
   booleanSwitch('trackship_refire_enabled'),
   booleanSwitch('wc_withdrawal_outcome_enabled'),
   // The order discount of a manual order is taxed at its lines' rates (and the invoice, refund and VAT report follow). ADMIN: it changes the tax IMS stores on new orders and the lines it posts to the LIVE ledger. Off keeps the header-rate treatment byte for byte.
@@ -362,6 +388,10 @@ function canonicalJsonText(raw: string): string | null {
 
 /** Normalise and validate a proposed value the way the owning reader and screen do. `accepts` is the reader's parser of a `json` value. */
 export function validateSwitchValue(def: SwitchDefinition, raw: string, accepts?: (value: string) => boolean): { ok: true; value: string } | SwitchRefusal {
+  if (def.kind === 'value') {
+    const value = def.parse!(raw)
+    return value === null ? { ok: false, error: `${def.key} must be ${def.valueRule}. Nothing was written.` } : { ok: true, value }
+  }
   if (def.kind === 'json') {
     const value = canonicalJsonText(raw)
     if (value === null || !accepts?.(value)) return { ok: false, error: `${def.key} must be ${def.valueRule}. Nothing was written.` }
@@ -381,6 +411,7 @@ export function validateSwitchValue(def: SwitchDefinition, raw: string, accepts?
 export function effectiveValue(def: SwitchDefinition, stored: string | null | undefined): string {
   if (stored === null || stored === undefined) return def.defaultValue
   if (def.kind === 'json') return stored
+  if (def.kind === 'value') return def.parse!(stored) ?? 'none: the stored value is not valid'
   if (def.kind === 'enum') return stored.trim().toLowerCase() === 'flag' ? 'flag' : 'off'
   return stored === 'true' ? 'true' : 'false'
 }

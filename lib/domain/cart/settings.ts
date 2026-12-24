@@ -1,4 +1,7 @@
+import { isTransportMode, parseCountryList } from '@/lib/domain/settings/cart-setting-values'
 import { getSettingValue } from '@/lib/settings-store'
+
+import type { DutyConfigFact } from './quote/types'
 
 /**
  * The cart engine's switches. Both are off by default and read on only for the exact string `true`. They are registered in
@@ -20,4 +23,36 @@ export async function isCartEngineEnabled(): Promise<boolean> {
 /** The comparison run needs the engine: its own row alone does not switch it on. */
 export async function isCartComparisonEnabled(): Promise<boolean> {
   return (await isCartEngineEnabled()) && (await getSettingValue(CART_COMPARISON_SWITCH_KEY)) === 'true'
+}
+
+export const CART_DUTY_SETTINGS = {
+  ddpCountries: 'cart_duty_ddp_countries', transportMode: 'cart_duty_transport_mode',
+  preferentialRates: 'cart_duty_preferential_rates', includeHandling: 'cart_duty_include_handling',
+} as const
+
+/** The country the goods leave from. Not a setting: every parcel of the shop's duty quotes leaves Great Britain. */
+const EXPORT_COUNTRY = 'GB'
+
+/** Whether the duty settings have been entered: the row of the countries quoted delivered duty paid exists, empty or not. */
+export async function isDutyConfigStored(): Promise<boolean> {
+  const { db } = await import('@/lib/db')
+  return (await db.setting.findUnique({ where: { key: CART_DUTY_SETTINGS.ddpCountries } })) !== null
+}
+
+/**
+ * The stored duty settings. A value that cannot be read is refused with an error that names the setting, so that a quote goes without duty
+ * settings and is incomplete. Handling is null without its row (or one that is not exactly `true` or `false`): there is no safe default.
+ */
+export async function readDutyConfig(): Promise<DutyConfigFact> {
+  const [countries, mode, preferential, handling] = await Promise.all(Object.values(CART_DUTY_SETTINGS).map((key) => getSettingValue(key)))
+  const ddpCountries = parseCountryList(countries ?? '')
+  if (ddpCountries === null) throw new Error(`${CART_DUTY_SETTINGS.ddpCountries} is not a list of country codes`)
+  const transportMode = mode ?? 'courier'
+  if (!isTransportMode(transportMode)) throw new Error(`${CART_DUTY_SETTINGS.transportMode} is not a transport mode`)
+  return {
+    ddpCountries, transportMode,
+    includeHandling: handling === 'true' ? true : handling === 'false' ? false : null,
+    preferentialRates: preferential === 'true',
+    exportCountry: EXPORT_COUNTRY,
+  }
 }

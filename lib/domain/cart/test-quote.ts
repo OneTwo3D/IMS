@@ -5,18 +5,22 @@ import { toDecimal } from '@/lib/domain/math/decimal'
 import { createStoredWooPort } from '@/lib/tax/vat-difference-run'
 import { failingDuty, failingShipping, fixedDuty, fixedShipping } from './providers/test-providers'
 import { calcuratesShippingProvider } from './providers/calcurates-shipping'
-import type { BusinessIdValidator, ShippingOption, ShippingProvider } from './providers/types'
+import { dutifyDutyProvider } from './providers/dutify-duty'
+import type { BusinessIdValidator, DutyProvider, ShippingOption, ShippingProvider } from './providers/types'
 import { wooBalanceProvider } from './providers/woo-balances'
 import { wooCatalogueSource } from './providers/woo-catalogue'
 import { wooCouponsSource, wooRolesSource, wooRulesSource } from './providers/woo-reference'
 import { quote, type QuoteDeps } from './quote/gather-facts'
+import { isDutyConfigStored, readDutyConfig } from './settings'
 import type { EuFeeConfigFact } from './quote/steps/duty-fees'
 import type { DutyConfigFact, Quote, QuoteInput } from './quote/types'
 
 /**
- * THE STAFF TEST QUOTE. Rules, coupons, customer roles, the catalogue and store-credit balances are the connected shop's, read only. Shipping is
- * what the person types (`providers: 'test'`) or what Calcurates answers (`'live'`, counted against the daily allowance). The duty quote and the
- * business identifier check are always what the person types: there are no live providers for them yet. Nothing of a basket is written or logged.
+ * THE STAFF TEST QUOTE. Rules, coupons, customer roles, the catalogue and store-credit balances are the connected shop's, read only. Shipping and
+ * duty are what the person types (`providers: 'test'`), or what Calcurates and Dutify answer (`'live'`, each counted against its daily allowance;
+ * Dutify bills each request, and its answers are kept for a day). The business identifier check is always what the person types: there is no live
+ * check yet. With live providers the stored duty settings apply once they are entered, else and with typed values the test settings below. No
+ * basket, quote or address is stored or logged.
  */
 
 /** Test values, not the shop's settings: the page says so. */
@@ -59,7 +63,7 @@ export type CartTestOptions = z.infer<typeof cartTestRequestSchema>['options']
 
 // --- The sources ---
 
-export type CartQuoteSources = Pick<QuoteDeps, 'catalogue' | 'rules' | 'coupons' | 'roles' | 'balances'> & { liveShipping?: ShippingProvider }
+export type CartQuoteSources = Pick<QuoteDeps, 'catalogue' | 'rules' | 'coupons' | 'roles' | 'balances'> & { liveShipping?: ShippingProvider; liveDuty?: DutyProvider }
 
 /** The connected shop's, GET requests only. One catalogue read serves the quote, its rules and its coupons: make one of these for each quote. */
 export function shopSources(): CartQuoteSources {
@@ -102,15 +106,16 @@ function typedBusinessId(answer: NonNullable<CartTestOptions['testBusinessId']>)
 }
 
 export async function runCartTestQuote(input: QuoteInput, options: CartTestOptions, sources: CartQuoteSources = shopSources()): Promise<Quote> {
-  const { liveShipping, ...shop } = sources
+  const { liveShipping, liveDuty, ...shop } = sources
+  const live = options.providers === 'live'
   return quote(input, {
     ...shop,
     db,
     // One provider for one quote: what it remembers is of this run only.
-    shipping: options.providers === 'live' ? liveShipping ?? calcuratesShippingProvider({ useDailyBudget: true }) : typedShipping(options.testShipping ?? []),
-    duty: typedDuty(options.testDuty),
+    shipping: live ? liveShipping ?? calcuratesShippingProvider({ useDailyBudget: true }) : typedShipping(options.testShipping ?? []),
+    duty: live ? liveDuty ?? dutifyDutyProvider({ useDailyBudget: true }) : typedDuty(options.testDuty),
     businessIds: typedBusinessId(options.testBusinessId ?? 'invalid'),
-    dutyConfig: async () => TEST_DUTY_CONFIG,
+    dutyConfig: async () => (live && (await isDutyConfigStored()) ? readDutyConfig() : TEST_DUTY_CONFIG),
     euFeeConfig: async () => TEST_EU_FEE_CONFIG,
   })
 }

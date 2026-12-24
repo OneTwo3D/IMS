@@ -102,6 +102,18 @@ const SHIPPING_FAILURES: Record<string, string> = {
 }
 const shippingFailure = (code: string) => (Object.hasOwn(SHIPPING_FAILURES, code) ? SHIPPING_FAILURES[code]! : `Calcurates did not answer (${code}).`)
 
+const DUTY_FAILURES: Record<string, string> = {
+  test_unconfigured: 'No test duty quote was given.',
+  unconfigured: 'Dutify is not set up: no API key is stored, so no duty could be asked for.',
+  timeout: 'Dutify did not answer in time.',
+  budget_spent: "Today's allowance of Dutify requests for test quotes is used up, or could not be counted.",
+  dutify_auth: 'Dutify refused the key.',
+  dutify_quota: "Dutify refused the request: the account's allowance of requests is used up.",
+  dutify_rate_limited: 'Dutify refused the request: too many requests.',
+  dutify_unreadable: "Dutify's answer could not be read.",
+}
+const dutyFailure = (code: string) => (Object.hasOwn(DUTY_FAILURES, code) ? DUTY_FAILURES[code]! : `Dutify did not answer (${code}).`)
+
 /** Why something could not be worked out, told from the trace, one sentence each. */
 export function silentSources(trace: QuoteTraceEntry[]): string[] {
   const unweighed = [...new Set(trace.filter((entry) => entry.code === 'shipping_weight_missing').map((entry) => String(entry.detail.sku)))]
@@ -118,7 +130,7 @@ export function silentSources(trace: QuoteTraceEntry[]): string[] {
     }
     if (code === 'shipping_provider_unreadable') return [detail.why === 'empty' ? 'Calcurates offered no shipping option for this basket and address.' : 'The shipping answer could not be read.']
     if (code === 'shipping_price_no_rate') return ["There is no exchange rate to turn the shipping prices into the quote's currency."]
-    if (code === 'provider_failed' && detail.provider === 'duty') return ['No test duty quote was given.']
+    if (code === 'provider_failed' && detail.provider === 'duty') return [dutyFailure(String(detail.code))]
     if (code === 'provider_failed' && detail.provider === 'balances') return ["The shop's store-credit balances did not answer."]
     if (code === 'free_shipping_unreadable') return ['The free shipping setting of this system was not read, so it is not known whether free shipping is offered.']
     if (code === 'threshold_rate_missing') return [`There is no exchange rate for ${detail.currency ?? 'the currency'}, which the import threshold of this destination is judged in.`]
@@ -207,7 +219,7 @@ export type BasketFormState = {
   customerId: string; customerType: 'private' | 'business'; vatNumber: string; eori: string
   country: string; state: string; postcode: string; city: string; line1: string; line2: string; company: string
   currency: string; codes: string
-  providers: CartTestOptions['providers'] // where shipping prices come from: typed here, or asked from Calcurates
+  providers: CartTestOptions['providers'] // where shipping prices and duty come from: typed here, or asked from Calcurates and Dutify
   /** A row's key stays with it for as long as it exists. `shippingOptionId` is the chosen row's key, the id of an option a quote offered (free shipping, Calcurates), or '' for no choice. */
   shipping: { key: string; label: string; net: string }[]; shippingOptionId: string
   nextRow: number // the number of the next row's key: a key is never used again
@@ -354,7 +366,8 @@ export function applyCustomer(form: BasketFormState, customer: FormCustomer | nu
 export function buildRequest(form: BasketFormState): { input: Omit<QuoteInput, 'pricedAt'>; options: CartTestOptions } {
   const { unionHandling, ...typed } = form.duty
   const amounts = Object.entries(typed).map(([key, value]) => [key, value.trim() || '0'] as const)
-  const dutyGiven = Object.values(form.duty).some((value) => value.trim() !== '')
+  // With live providers the duty comes from Dutify: what was typed before is not sent.
+  const dutyGiven = form.providers === 'test' && Object.values(form.duty).some((value) => value.trim() !== '')
   const duty = Object.fromEntries(amounts) as Omit<BasketFormState['duty'], 'unionHandling'>
   return {
     input: {

@@ -75,7 +75,7 @@ const SET = ['--by', 'jan', '--reason', 'switchover step M']
 
 test('allowlist contains exactly the switches that exist on development, and none is a credential', () => {
   assert.deepEqual([...SYSTEM_SWITCH_KEYS].sort(), [
-    'cart_comparison_enabled', 'cart_currency_surcharges', 'cart_engine_enabled', 'cart_free_shipping_methods', 'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'mobile_api_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_release_unpaid_pending_reservations_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_parallel_draft_invoice_prefix', 'xero_parallel_draft_sales_invoices_enabled', 'xero_refund_payment_cash_out_date_enabled', 'xero_store_credit_settlement_enabled',
+    'cart_comparison_enabled', 'cart_currency_surcharges', 'cart_duty_daily_call_budget', 'cart_duty_ddp_countries', 'cart_duty_include_handling', 'cart_duty_live_alert_calls', 'cart_duty_preferential_rates', 'cart_duty_timeout_ms', 'cart_duty_transport_mode', 'cart_engine_enabled', 'cart_free_shipping_methods', 'cart_shipping_daily_call_budget', 'cart_shipping_timeout_ms', 'first_load_mintsoft_archive_enabled', 'landed_cost_floor_cogs_enabled', 'mintsoft_align_up_requires_receipt_evidence', 'mintsoft_asn_send_supplier_enabled', 'mintsoft_asn_supplier_required', 'mintsoft_parent_sku_delete_enabled', 'mintsoft_product_parity_enabled', 'mintsoft_supplier_create_enabled', 'mobile_api_enabled', 'purchase_event_fx_rates_enabled', 'refund_delete_enabled', 'refund_returns_in_transit_enabled', 'return_condition_check_enabled', 'sales_order_discount_tax_apportion_enabled', 'stock_adjustment_reason_cost_required', 'stock_adjustment_release_reserved', 'storefront_customer_email_enabled', 'trackship_refire_enabled', 'wc_invoice_document_enabled', 'wc_invoice_note_enabled', 'wc_order_amendment_unpaid_rewrite_enabled', 'wc_order_amendment_write_enabled', 'wc_refund_credit_note_parity_enabled', 'wc_release_unpaid_pending_reservations_enabled', 'wc_withdrawal_outcome_enabled', 'wms_despatch_date_enabled', 'wms_despatch_quantity_check_enabled', 'wms_merge_candidate_mode', 'wms_merge_hold_enabled', 'wms_mixed_warehouse_push_enabled', 'wms_refund_remainder_task_enabled', 'wms_sku_rename_remap_enabled', 'xero_coupon_demo_checks_passed', 'xero_coupon_discount_account_enabled', 'xero_coupon_reclass_journals_posted', 'xero_credit_note_allocation_enabled', 'xero_credit_note_duplicate_check_enabled', 'xero_defer_unpaid_invoiced_revenue_enabled', 'xero_parallel_draft_invoice_prefix', 'xero_parallel_draft_sales_invoices_enabled', 'xero_refund_payment_cash_out_date_enabled', 'xero_store_credit_settlement_enabled',
   ])
   for (const k of SYSTEM_SWITCH_KEYS) assert.equal(SENSITIVE_SETTING_KEYS.has(k), false)
 })
@@ -981,3 +981,49 @@ test('settings:get shows a JSON value, and says when the stored one cannot be re
   assert.match(bad.out, /effective: none: the stored value is not valid/)
 })
 
+
+// --- The plain cart settings of the providers ---
+
+test('the cart provider settings are ADMIN values, checked as their readers read them, and stored normalised', async () => {
+  const good: [string, string, string][] = [
+    ['cart_shipping_timeout_ms', '1', '1'], ['cart_shipping_timeout_ms', '60000', '60000'], ['cart_shipping_daily_call_budget', '0', '0'],
+    ['cart_duty_timeout_ms', '1000', '1000'], ['cart_duty_timeout_ms', '30000', '30000'], ['cart_duty_daily_call_budget', '25', '25'],
+    ['cart_duty_live_alert_calls', '100', '100'], ['cart_duty_ddp_countries', ' ch, us,', 'CH,US'], ['cart_duty_ddp_countries', '', ''],
+    ['cart_duty_transport_mode', 'postal', 'postal'], ['cart_duty_preferential_rates', 'false', 'false'], ['cart_duty_include_handling', 'true', 'true'],
+  ]
+  for (const [key, value, stored] of good) {
+    const r = await run('set', ['--key', key, '--value', value, ...SET, '--yes', '--confirm-admin'], fakeDb({ [key]: 'before' }))
+    assert.equal(r.code, 0, `${key} ${value}: ${r.err}`)
+    assert.equal(r.f.settings.get(key)!.value, stored, key)
+    assert.equal(findSwitch(key)!.adminOnly, true, key)
+  }
+  const bad: [string, string][] = [
+    ['cart_shipping_timeout_ms', '0'], ['cart_shipping_timeout_ms', '60001'], ['cart_shipping_daily_call_budget', '-1'], ['cart_shipping_daily_call_budget', '1.5'],
+    ['cart_duty_timeout_ms', '999'], ['cart_duty_timeout_ms', '30001'], ['cart_duty_daily_call_budget', 'ten'], ['cart_duty_live_alert_calls', ''],
+    ['cart_duty_ddp_countries', 'UK'], ['cart_duty_ddp_countries', 'CH;US'], ['cart_duty_transport_mode', 'air'], ['cart_duty_transport_mode', 'Courier'],
+    ['cart_duty_preferential_rates', 'TRUE'], ['cart_duty_include_handling', '1'],
+  ]
+  for (const [key, value] of bad) {
+    const r = await run('set', ['--key', key, '--value', value, ...SET, '--yes', '--confirm-admin'])
+    assert.equal(r.code, 3, `${key} ${value}`)
+    assert.equal(r.f.settings.size, 0, key)
+  }
+  const read = await run('get', ['--key', 'cart_duty_include_handling'])
+  assert.match(read.out, /default:\s+none/)
+  const unreadable = await run('get', ['--key', 'cart_duty_timeout_ms'], fakeDb({ cart_duty_timeout_ms: 'soon' }))
+  assert.match(unreadable.out, /effective:\s+none: the stored value is not valid/)
+  const dry = await run('set', ['--key', 'cart_duty_daily_call_budget', '--value', '5', ...SET])
+  assert.match(dry.out, /has no settings screen/)
+})
+
+test('the cart provider setting keys are the ones the readers use', async () => {
+  const cart = await import('../lib/domain/cart/settings')
+  const calcurates = await import('../lib/connectors/calcurates/rates-client')
+  const dutify = await import('../lib/connectors/dutify/landed-cost-client')
+  const shipping = await import('../lib/domain/cart/providers/calcurates-shipping')
+  const duty = await import('../lib/domain/cart/providers/dutify-duty')
+  for (const key of [
+    ...Object.values(cart.CART_DUTY_SETTINGS), calcurates.SHIPPING_BUDGET_SETTING, shipping.SHIPPING_TIMEOUT_SETTING, duty.DUTY_TIMEOUT_SETTING,
+    dutify.DUTY_BUDGET_SETTING, dutify.DUTY_ALERT_SETTING,
+  ]) assert.ok(findSwitch(key), key)
+})

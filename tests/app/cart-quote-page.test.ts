@@ -18,8 +18,12 @@ mock.module('next/link', {
   defaultExport: ({ children, href }: { children?: React.ReactNode; href: string }) => React.createElement('a', { href }, children),
 })
 let engineReadFails = false
+let dutyStored = false
 mock.module('@/lib/domain/cart/settings', {
-  namedExports: { isCartEngineEnabled: async () => { if (engineReadFails) throw new Error('setting read failed'); return engineOn } },
+  namedExports: {
+    isCartEngineEnabled: async () => { if (engineReadFails) throw new Error('setting read failed'); return engineOn },
+    isDutyConfigStored: async () => dutyStored,
+  },
 })
 mock.module('@/lib/db', { namedExports: { db: { taxRate: { findMany: async () => [{ id: 't', name: 'GB VAT' }] } } } })
 mock.module('@/lib/auth/server', {
@@ -123,7 +127,7 @@ test('the source that did not answer is named', async () => {
   assert.match(named('coupon_unsupported', { index: 0, why: 'other' }), /coupon/i)
   assert.match(named('rule_unsupported', { ruleId: '1', why: 'customer_roles_unknown' }), /roles/i)
   assert.match(named('provider_failed', { provider: 'balances' }), /store-credit/i)
-  assert.match(named('provider_failed', { provider: 'duty' }), /test duty/i)
+  assert.match(named('provider_failed', { provider: 'duty', code: 'test_unconfigured' }), /test duty/i)
   assert.match(named('provider_failed', { provider: 'shipping', code: 'test_unconfigured' }), /test shipping/i)
   assert.deepEqual(silentSources([{ step: 1, code: 'converted', detail: {} }]), [])
 })
@@ -570,7 +574,11 @@ test('the form offers the choice of source, and with Calcurates lists its option
   assert.match(live, /<option value="calcurates:9001_8001" selected="">Example Post \(7\.15\)<\/option>/)
   assert.doesNotMatch(live, /Shipping price 1/)
   assert.match(live, /daily allowance/)
-  assert.match(live, /duty is still the test quote/i)
+  assert.match(live, /Dutify/)
+  assert.match(live, /billed/)
+  assert.match(typed, /Import sales tax/)
+  assert.doesNotMatch(live, /Import sales tax/, 'no test duty is typed')
+  assert.doesNotMatch(live, /duty is still the test quote/i)
 })
 
 test('a chosen Calcurates option that a new quote no longer offers is cleared, and offered ones are kept for the form', async () => {
@@ -743,4 +751,42 @@ test('changing the source in the form starts Calcurates with no choice and typed
   choose('live')
   choose('test')
   assert.deepEqual(changes.map((c) => [c.providers, c.shippingOptionId]), [['live', ''], ['test', 'row-1']])
+})
+
+// --- Duty from Dutify ---
+
+test('with Calcurates no typed duty is sent', async () => {
+  const { buildRequest, EMPTY_FORM } = await texts()
+  const form = { ...EMPTY_FORM, duty: { ...EMPTY_FORM.duty, duty: '5.00' } }
+  assert.equal(buildRequest({ ...form, providers: 'live' }).options.testDuty, null)
+  assert.equal(buildRequest(form).options.testDuty?.duty, '5.00')
+})
+
+test('what went wrong with the duty quote is said in plain words', async () => {
+  const { silentSources } = await texts()
+  const failed = (code: string) => silentSources([{ step: 6, code: 'provider_failed', detail: { provider: 'duty', code } }]).join(' ')
+  assert.match(failed('test_unconfigured'), /No test duty quote was given/)
+  assert.match(failed('unconfigured'), /Dutify is not set up/)
+  assert.match(failed('timeout'), /Dutify did not answer in time/)
+  assert.match(failed('budget_spent'), /allowance of Dutify requests/)
+  assert.match(failed('dutify_auth'), /Dutify refused the key/)
+  assert.match(failed('dutify_quota'), /account/)
+  assert.match(failed('dutify_rate_limited'), /too many requests/)
+  assert.match(failed('dutify_unreadable'), /could not be read/)
+  assert.match(failed('dutify_http_500'), /Dutify did not answer \(dutify_http_500\)/)
+})
+
+test('the page says which duty settings a quote with Calcurates uses, and that Dutify is told about the goods', async () => {
+  engineOn = true
+  authorized = true
+  dutyStored = false
+  const without = render(await (await page())())
+  assert.match(without, /Dutify/)
+  assert.match(without, /bills each request/)
+  assert.match(without, /no duty settings are stored/i)
+  dutyStored = true
+  const stored = render(await (await page())())
+  assert.match(stored, /stored duty settings/i)
+  assert.doesNotMatch(stored, /no duty settings are stored/i)
+  dutyStored = false
 })
