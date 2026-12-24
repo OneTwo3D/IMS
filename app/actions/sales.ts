@@ -2173,7 +2173,7 @@ export async function updateSalesOrderAddressesAndNotes(
           return { error: `This change moves the order's destination ${move}, which can change its VAT rates, and editing the addresses does not choose them again. ${destinationChangeWayOut(gate)} Nothing was changed.` } as const
         }
         if (before !== after && current.status !== 'DRAFT' && before && takesExportZeroRate(before) && await zeroRatedGoodsWouldChange(tx, id, after)) {
-          warning = `This order's destination moved ${move}, but its VAT rates were not chosen again: goods are still on the zero-rated export rate, so its invoice stays zero-rated. Once the invoice is in the accounting system, open it there and check its VAT for the new destination; if VAT is due, correct that invoice and do not raise a second one.`
+          warning = `This order's destination moved ${move}, but its VAT rates were not chosen again: goods are still on the zero-rated export rate, so its invoice stays zero-rated. Once the invoice is in the accounting system, open it there and check its VAT for the new destination; if VAT is due, correct that invoice in the accounting system; do not raise a second one.`
         }
       }
       await tx.salesOrder.update({
