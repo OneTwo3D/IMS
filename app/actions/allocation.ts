@@ -973,8 +973,8 @@ export async function updateAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, alloc.orderId)
-      // Allowed while a refund waits for its accounting: the edit reverses its own batch amounts and the retry still ends at
-      // zero (tests/concurrency/refund-release-waits-edits).
+      // Allowed while a refund waits for its accounting: the edit reverses its own batch amounts, and the retry refuses until
+      // that reversal journal has posted, then ends at zero (tests/concurrency/refund-release-waits-edits).
       // Reducing or releasing stays allowed: it cannot send the order a second time.
       if ((newWarehouseId !== alloc.warehouseId ? newQty > 0 : toDecimal(newQty).gt(toDecimal(alloc.qty))) && await hasOpenMovedStockTask(tx, alloc.orderId)) {
         throw new Error(MOVED_STOCK_HOLD_REFUSAL)
@@ -1030,8 +1030,8 @@ export async function addAllocation(
 
     await db.$transaction(async (tx) => {
       await lockSalesOrder(tx, orderId)
-      // Allowed while a refund waits for its accounting: added units are reclassified like any other and the retry still
-      // ends at zero (tests/concurrency/refund-release-waits-edits).
+      // Allowed while a refund waits for its accounting: added units are reclassified like any other. A reversal journal of
+      // this order still unposted makes the retry wait for it (tests/concurrency/refund-release-waits-edits).
       // Switch return_condition_check_enabled, re-checked under the warehouse row lock (see updateAllocation).
       if (await quarantineTargetUnderLock(tx, warehouseId)) throw new Error(QUARANTINE_ALLOCATION_REFUSAL)
       await assertNotQuoteUnderLock(tx, orderId, 'stock cannot be allocated to it')

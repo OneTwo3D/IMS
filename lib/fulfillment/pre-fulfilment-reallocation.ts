@@ -152,8 +152,8 @@ export async function reconcileAllocationBeforeFulfilment(
     requireStatusUnderLock: PRE_FULFILMENT_STATUSES,
   }).catch(() => undefined)
 
-  // A refund of the order still owes its accounting: its reservations wait, silently. The under-lock shortfall record
-  // of the status transition is separate and still applies.
+  // A refund of the order still owes its accounting: its reservations wait, silently here. The status transition's
+  // recordShortfallUnderLock reads the coverage itself and records a short order whatever this returned.
   if (run?.waitingForRefund) return { attempted: false, reason: 'waiting-for-refund' }
 
   // The allocator declines cleanly rather than throwing when a shipment or a status change

@@ -544,7 +544,7 @@ Defaults are what the Scheduler shows until you change them. "On" means switched
 | `/api/cron/xero-tax-rate-drift` | Compare IMS tax rates with the live Xero rates and raise the drift alert | Hourly | On |
 | `/api/cron/accounting-fx-revaluation` | **Retired.** Answers a successful skip and does nothing: Xero revalues open foreign balances itself | — | Not in the Scheduler list; do not schedule it, and remove it from the server's own cron if it is there |
 | `/api/cron/delivery-status` | Tracking provider polling | Every 15 min | On |
-| `/api/cron/refund-reservation-release` | Retries refund accounting that did not finish, then releases stock reservations for refunded units | Every 15 min | On |
+| `/api/cron/refund-reservation-release` | Retries refund accounting that did not finish (nothing is retried while accounting sync is off), then releases stock reservations for refunded units | Every 15 min | On |
 | `/api/cron/product-sync-marks` | Sends the shop and warehouse sync owed by products edited by CSV, 25 products per run | Every 5 min | On |
 | `/api/cron/reallocation-sweep` | Re-run allocation for processing orders left short | Every 15 min | On |
 | `/api/cron/invariant-check` | Scheduled data-integrity check (see below) | Daily at 04:00 | On |
